@@ -231,7 +231,7 @@ import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
 import { defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneCpuHistoryChanged, laneCpuPayload, laneTargetPayload, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneCpuLearnerSource, type LaneMemoryReading, type LaneTarget, type RunningLane } from "./lane-governor.js";
-import type { LaneGovernorMode } from "./policy.js";
+import { loadLaneGovernorMode, type LaneGovernorMode } from "./policy.js";
 import {
   createDaemonMemoryGovernor, createHeapShadow, heapSamplePath, installedHeapShadow, installHeapShadow, quantileOf, reclaimBeforeMemoryRestart, reclaimLedgerFields, type DaemonMemoryGovernor, type HeapShadowOptions,
   decideContainerShed, readContainerShedReading, MEMORY_SHED_HELD_STEP, MEMORY_SHED_STEP,
@@ -1224,10 +1224,9 @@ export interface DaemonOpts {
    *  `maxSpawnInfraBackoffMs` uses, for a different signal. Policy data (rule 2). See
    *  {@link reasonAboutApiWindow} for why task identity is the discriminator (W1-T2517). */
   maxApiWindowHoldMs?: number;
-  /** How wide this tick's dispatch batch may be — `SweepPolicy.dispatchLanes` (policy data, rule 2),
-   *  resolved by the real command, never re-derived here. Ships dark: default 1, which is also the
-   *  floor, and at 1 the selection, callbacks and ordering are byte-identical to before this parameter
-   *  existed. W1-T344 owns raising the row that flips it (W1-T343). Forensics: docs/forensics/daemon.md. */
+  /** Shadow-mode width for this tick's dispatch batch — `SweepPolicy.dispatchLanes` (policy data, rule 2),
+   *  resolved by the real command, never re-derived here. Enforce mode sizes the build pool from the governor.
+   *  Forensics: docs/forensics/daemon.md. */
   laneCount?: number;
   /** Record dispatch selection timings. Defaults on. */
   selectionTiming?: boolean;
@@ -2063,7 +2062,7 @@ export interface DaemonDeps {
   /** W1-T4089: files and folds the fleet's own findings, on its own timer beside the main loop. */
   fleetLane?: FleetLaneDeps<number | Promise<number>>;
   /** W1-T9097: the lane governor's mode, memory reading and CPU count (lib/lane-governor.ts). Absent, the real ports over
-   *  `fleetLane`'s state directory; neither, no governor. Consulted only at two or more lanes. */
+   *  `fleetLane`'s state directory; neither, no governor. Single-lane shadow reads only the mode. */
   laneGovernor?: LaneGovernorPorts;
   /** W1-T4390: the SRE governor's second enforcer, evaluated every tick over the SRE instance's
    *  ledger ({@link stepSreGovernor}). Absent, it reads `fleetLane`'s state root — TRAP: the
@@ -5245,8 +5244,8 @@ export async function runDaemon(
   let idleLaneDispatchable = 0;
   let idleLaneBusyLanes = 0;
   let idleLaneFreshnessDrain = false;
-  // W1-T8235: the lanes this daemon fills — the figure the refill path sizes its pool by.
-  const idleLaneCapacity = Math.max(1, opts.laneCount ?? 1);
+  // Use the same capacity for admission and idle accounting, including when the learned CPU bound grows the pool.
+  let laneCount = Math.max(1, opts.laneCount ?? 1);
   let livenessPulse: ReturnType<typeof startLivenessPulse> | undefined;
   // W1-T14608: the no-start watch. Unwired, it does not exist: no ledger read, no predicate, no row.
   const noStart = deps.onNoTaskStarted === undefined ? undefined : {
@@ -5345,7 +5344,7 @@ export async function runDaemon(
       cause: idleLaneTickCause,
       freshnessDrain: idleLaneFreshnessDrain,
       selectionRan,
-      capacity: idleLaneCapacity,
+      capacity: laneCount,
       ...(idleLaneTickHold ? { hold: idleLaneTickHold } : {}),
     });
     // W1-T8235: one row when the (cause, idle slots, hold) triple changes, never one per tick.
@@ -5356,7 +5355,7 @@ export async function runDaemon(
         checkpoint: true,
         cause: after.cause,
         idle_slots: after.idleSlots,
-        capacity: idleLaneCapacity,
+        capacity: laneCount,
         dispatchable: after.dispatchable,
         hold: after.hold,
         // W1-T11139: the charged, unsummarized window rides the checkpoint, so a kill loses none of it.
@@ -5382,8 +5381,8 @@ export async function runDaemon(
     const state = idleLaneAccount.state;
     idleLaneAccount = accountIdleLaneMinutes(idleLaneAccount, {
       atMs,
-      busyLanes: idleLaneCapacity - state.idleSlots,
-      capacity: idleLaneCapacity,
+      busyLanes: laneCount - state.idleSlots,
+      capacity: laneCount,
       dispatchable: state.dispatchable,
       cause: state.cause ?? undefined,
       freshnessDrain: idleLaneFreshnessDrain,
@@ -6001,20 +6000,22 @@ export async function runDaemon(
   // pass ticker waits stay on the plain clock, so they cannot consume an event without reconciling it
   // through the ordinary gated full pass (W1-T2568).
   const sleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
-  // Resolved once, for this process's whole lifetime: `DaemonOpts` is the frozen-at-boot configuration. Floored at 1,
-  // never 0, so a misconfigured lane count can never silently mean "dispatch nothing"; the budget helper floors its
-  // own input the same way, so a value below 1 clamps up here rather than producing two disagreeing floors (W1-T343).
-  const laneCount = Math.max(1, opts.laneCount ?? 1);
   // W1-T9097 (ADR 0007 C): the lane target, re-read at most once per poll interval and ledgered on each reading.
   // Shadow changes nothing; enforce caps NEW admissions only, so a running lane is never stopped by a lower target.
-  const laneGovernorPorts = laneCount < 2 ? undefined
-    : deps.laneGovernor ?? (deps.fleetLane ? defaultLaneGovernorPorts(deps.fleetLane.stateDir) : undefined);
+  // Constructing the default ports installs a memory reader for reviews, so apply the single-lane shadow guard first.
   let laneGovernorMode: LaneGovernorMode = "shadow";
-  try { if (laneGovernorPorts) laneGovernorMode = laneGovernorPorts.mode(); }
-  catch (error) {
-    // An unreadable mode never enforces: the governor stays in shadow and the row names why.
-    log(LANE_TARGET_STEP, { mode: "shadow", mode_unread: error instanceof Error ? error.message : String(error) });
+  try {
+    if (deps.laneGovernor) laneGovernorMode = deps.laneGovernor.mode();
+    else if (deps.fleetLane) laneGovernorMode = loadLaneGovernorMode();
+  } catch (error) {
+    // Wide shadow pools report why mode could not be read, as before.
+    if (laneCount >= 2) log(LANE_TARGET_STEP, { mode: "shadow", mode_unread: error instanceof Error ? error.message : String(error) });
   }
+  const laneGovernorPorts = laneCount < 2 && laneGovernorMode === "shadow" ? undefined
+    : deps.laneGovernor ?? (deps.fleetLane ? defaultLaneGovernorPorts(deps.fleetLane.stateDir) : undefined);
+  // W1-T15381: shadow keeps dispatchLanes as its width. Enforce starts with CPU-sized capacity.
+  const poolLanes = laneGovernorPorts && laneGovernorMode === "enforce" ? Math.max(2, laneGovernorPorts.cpuCount()) : laneCount;
+  laneCount = poolLanes;
   let laneTargetReading: { atMs: number; result: LaneTarget } | undefined;
   // W1-T11129: the CPU arm learns from the container's cgroup cpu.stat, crediting each interval to the lanes that ran
   // THROUGH it: each dispatch lane is an implement build (by task id), each review (in process or a run child) a review.
@@ -6083,11 +6084,14 @@ export async function runDaemon(
       }
       const cpuReading = sampleLaneCpu(nowMs)!;
       const result = laneTarget({
-        previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu, maxLanes: laneCount,
+        previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu,
+        ...(laneGovernorMode === "enforce" ? {} : { maxLanes: laneCount }),
       });
       laneTargetReading = { atMs: nowMs, result };
+      // A learned CPU bound can fit more builds than the boot count. Keep slots stable and gate admissions by target.
+      if (laneGovernorMode === "enforce") laneCount = Math.max(laneCount, result.target);
       log(LANE_TARGET_STEP, {
-        ...laneTargetPayload(result, { mode: laneGovernorMode, fixed: laneCount, inFlight }),
+        ...laneTargetPayload(result, { mode: laneGovernorMode, ...(laneGovernorMode === "enforce" ? {} : { fixed: laneCount }), inFlight }),
         // A governor with no CPU counter and no saved history has no learner to report: its row stays as it was.
         ...(laneGovernorPorts.cpuUsageUsec !== undefined || laneGovernorPorts.loadCpuLearner !== undefined
           ? laneCpuPayload(cpuReading.learner, laneGovernorPorts.cpuCount(), laneCpuLearnerSource) : {}),
@@ -7614,9 +7618,10 @@ export async function runDaemon(
       if (sinceLastStartMs < 2 * pollIntervalMs) return undefined;
       const bound = (noStart.bound ??= noStartBound(noStartRows(ledgerReader?.() ?? []), pollIntervalMs));
       if (sinceLastStartMs < bound.boundMs) return undefined;
+      const target = enforcedLaneTarget(prev.inFlight, prev.admission?.wipLimit);
       const wipBudget = laneCount <= 1 ? laneCount
         : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: prev.admission });
-      const freeLanes = Math.min(wipBudget, enforcedLaneTarget(prev.inFlight, prev.admission?.wipLimit)) - prev.inFlight;
+      const freeLanes = Math.min(wipBudget, target) - prev.inFlight;
       const dispatchable = freeLanes >= 1 ? noStartDispatchable(prev) : 0;
       noStart.ticks = dispatchable >= 1 ? noStart.ticks + 1 : 0;
       if (noStart.ticks < 2 || noStart.paged) return undefined;
@@ -10100,14 +10105,18 @@ export async function runDaemon(
         log("console.kick_held", { task: forcedNext.id, origin: forcedKick.origin, ...flowHold, ...kickRepoField(forcedKick) });
         idleLaneTickHold = { reason: flowHold.reason };
       }
-      dispatchSet = flowHold || hasChildTask(forcedNext.id) || occupiedTasks.length >= laneCount ? [] : [forcedNext];
+      const forcedTarget = laneGovernorMode === "enforce"
+        ? enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit)
+        : Infinity;
+      dispatchSet = flowHold || hasChildTask(forcedNext.id) || occupiedTasks.length >= laneCount || forcedTarget <= occupiedTasks.length
+        ? [] : [forcedNext];
       tickEligible = [...dispatchSet];
     } else {
+      const tickLaneTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
       const wipBudget = laneCount <= 1
         ? laneCount
         : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit,
           openPrCount: tickTiming.probe("openPrCount", () => deps.openPrCount?.()), queueAdmission: tickQueueAdmission });
-      const tickLaneTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
       // W1-T14600: a lane held for a capacity-deferred target job is one core does not fill this tick.
       // W1-T15171: an expedite tick passed the WIP hold for one free lane, whatever the WIP budget reads.
       const room = tickExpedite
