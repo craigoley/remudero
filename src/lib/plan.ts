@@ -1187,6 +1187,8 @@ function cachedBlobParser(
   pathForLabel = (label: string) => label.slice(label.indexOf(":") + 1),
   /** W1-T13969: answer a blob this path no longer pins from any parse of the same content kept by `retained`. */
   acrossRefs = false,
+  /** W1-T15662: the parse a miss runs; a strict merge binds its YAML options and dependency mode here. */
+  parse: (text: string, label: string, onDuplicate?: (id: string) => void) => Task[] = parseTasksFromYaml,
 ): typeof parseTasksFromYaml {
   return (text, label, onDuplicate) => {
     const path = pathForLabel(label);
@@ -1200,7 +1202,7 @@ function cachedBlobParser(
       counts.parsedBlobs++;
       entry = { hash, label, tasks: [], duplicates: [] };
       try {
-        entry.tasks = parseTasksFromYaml(text, label, onDuplicate && ((id) => entry!.duplicates.push(id)));
+        entry.tasks = parse(text, label, onDuplicate && ((id) => entry!.duplicates.push(id)));
       } catch (err) {
         if (!(err instanceof PlanError)) throw err;
         // Strip only the diagnostic's generated prefix, never occurrences in the author's YAML.
@@ -1633,11 +1635,28 @@ export function parseBlobBatch(raw: string, ref: string, relPaths: string[]): st
 export function mergePlanBlobs(
   blobs: Array<{ label: string; text: string }>,
   yamlOptions: Pick<DocumentOptions, "logLevel"> = {},
-  opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency } = {},
+  opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency; cache?: PlanBlobCache } = {},
 ): Plan {
   const parse = yamlOptions.logLevel === undefined && opts.dependencyMode === undefined ? parseTasksFromYaml
     : (text: string, label: string, onDuplicate?: (id: string) => void) => parseTasksFromYaml(text, label, onDuplicate, yamlOptions, opts.dependencyMode);
-  return validatedPlan(mergeBlobTasks(blobs, undefined, undefined, parse), opts.dependencyMode, opts.keepsUnseenDependency);
+  // W1-T15662: with a cache, a blob whose path and content are unchanged answers its last parse, so a new revision
+  // parses only the blobs it changed. Duplicates and dependencies are still checked over the whole merge. The cache
+  // must be bound to one set of YAML options and one dependency mode, as a revision store's own cache is.
+  if (!opts.cache) return validatedPlan(mergeBlobTasks(blobs, undefined, undefined, parse), opts.dependencyMode, opts.keepsUnseenDependency);
+  const next = new Map<string, CachedPlanBlob>();
+  const counts = { parsedBlobs: 0, reusedBlobs: 0 };
+  let merged = false;
+  try {
+    const tasks = mergeBlobTasks(blobs, undefined, undefined, cachedBlobParser(opts.cache, next, counts, undefined, false, parse));
+    merged = true;
+    return validatedPlan(tasks, opts.dependencyMode, opts.keepsUnseenDependency);
+  } finally {
+    // Each entry is one blob's own parse, valid whatever validation decided. A merge that read every blob holds exactly
+    // this revision's paths; one that stopped at a bad blob keeps the paths it never reached.
+    if (!merged) for (const [path, entry] of opts.cache.entries) if (!next.has(path)) next.set(path, entry);
+    opts.cache.entries = next;
+    Object.assign(opts.cache, counts);
+  }
 }
 
 function mergeBlobTasks(
