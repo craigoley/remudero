@@ -170,3 +170,14 @@ test("W1-T15858: the CLI main prints help, one row per record, and returns the s
     { cwd: REPO_ROOT, encoding: "utf8" });
   assert.equal(real.status, 1, real.stderr);
 });
+
+test("W1-T15858: a record that vanishes or fails mid-sweep is never released by the sweep (each catch arm)", t => {
+  const vanished = slotDir(t, holder());
+  const gone = sweep(vanished.dir, operatorProc, () => { rmSync(vanished.path); return census([]); });
+  assert.deepEqual(gone.out.map(row => [row.outcome, row.reason]), [["kept", "reservation changed during the sweep; re-observe"]], JSON.stringify(gone.out));
+  const failing = slotDir(t, holder());
+  const failed = sweep(failing.dir, operatorProc, () => { throw new Error("census exploded"); });
+  assert.equal(failed.out[0]?.outcome, "kept");
+  assert.match(failed.out[0]!.reason, /sweep could not verify the reservation: Error: census exploded/);
+  assert.equal(readFileSync(failing.path, "utf8"), failing.text);
+});

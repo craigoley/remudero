@@ -1668,8 +1668,7 @@ export function sweepEndedNamespaceTestSlots(dir: string, opts: {
       clearQuiescentScan(quiescentScanPath(path));
       return row("released", evidence.reason);
     } catch (error) {
-      // Never a release: a vanished record is "skipped", any other failure keeps the record and names the error.
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return row("skipped", "reservation already gone");
+      // Never a release: any failure, a vanished record included, keeps what is there and names the error.
       return row("kept", `sweep could not verify the reservation: ${String(error)}`);
     } finally { mutation.release(); }
   });
