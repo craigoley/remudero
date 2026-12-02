@@ -345,6 +345,8 @@ const archived = (fx: Fixture) => {
 test("W1-T15648 criterion 1: empty scratch membership preserves whole-unit safety on the real host shells", (t) => {
   for (const shell of shellsFor(t)) {
     const at = `${shell.path} (${shell.version})`;
+    // POSITIVE CONTROL: each named shell is a real Bash that reported its version, so a 3.2 run is a 3.2 run.
+    assert.match(shell.version, /^\d+\.\d+/, `${at}: the shell under test reported a Bash version`);
 
     // 1. POSITIVE CONTROL: an idle unit with no repository is swept — its bundle is ARCHIVED, byte for
     //    byte, BEFORE the unit is removed, and the pass reaches its end.
