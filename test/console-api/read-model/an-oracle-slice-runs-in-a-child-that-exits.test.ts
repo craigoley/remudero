@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -90,8 +90,13 @@ test("C5: an oracle slice runs in a child process that answers, exits, and names
   assert.equal(row?.instance, "core");
   assert.equal(row?.entry, "tsx", "a parent preloading TypeScript keeps its children on source, as its threads");
   const peak = Number(row?.child_max_rss_bytes);
-  assert.ok(peak > 10 * 1024 * 1024, `the child's peak resident size is named: ${peak}`);
-  assert.ok(peak < ballast.length, `the peak (${peak}) is the child's own since its exec, not its parent's ballast carried over by the fork`);
+  if (existsSync("/proc/self/status")) {
+    t.diagnostic("checking the real child peak from procfs");
+    assert.ok(peak > 10 * 1024 * 1024, `the child's peak resident size is named: ${peak}`);
+    assert.ok(peak < ballast.length, `the peak (${peak}) is the child's own since its exec, not its parent's ballast carried over by the fork`);
+  } else {
+    assert.equal(row?.child_max_rss_bytes, null);
+  }
   assert.ok(Number(row?.spawn_sync_ms) >= 0 && Number(row?.ready_ms) >= 0 && Number(row?.wall_ms) >= Number(row?.ready_ms), JSON.stringify(row));
   assert.equal(pids.length, 1);
   assert.equal(isAlive(pids[0]!), false, "no process outlives its slice");
@@ -172,7 +177,8 @@ test("C5: the oracle child body says it is ready, answers one slice with its pea
   assert.equal(sent[1]?.id, 7);
   assert.equal(String((sent[1]?.result as { error?: string }).error), `the oracle could not attach to ${dbPath}: unable to open database file`,
     "the same failure for every user, root included");
-  assert.ok(Number(sent[1]?.maxRssBytes) > 0);
+  if (existsSync("/proc/self/status")) assert.ok(Number(sent[1]?.maxRssBytes) > 0);
+  else assert.equal(sent[1]?.maxRssBytes, undefined);
   assert.equal(exits, 1);
   onDisconnect!();
   assert.equal(exits, 2, "a parent that goes away ends the child too");
@@ -217,5 +223,6 @@ test("C5: the child's peak is read from its own status, and an unreadable status
   assert.equal(residentPeakBytes(join(dir, "status")), 123_456 * 1024);
   assert.equal(residentPeakBytes(join(dir, "bare")), undefined, "a status without VmHWM names no peak");
   assert.equal(residentPeakBytes(join(dir, "absent")), undefined, "no /proc names no peak");
-  assert.ok(Number(residentPeakBytes()) > 0, "this host's own status names one");
+  if (existsSync("/proc/self/status")) assert.ok(Number(residentPeakBytes()) > 0, "this host's own status names one");
+  else assert.equal(residentPeakBytes(), undefined);
 });

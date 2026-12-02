@@ -43,6 +43,7 @@ import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate
 import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-spool.js";
 import { preopenGateHealth, type PreopenGateHealth } from "./preopen-gate-health.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle } from "./inflight-lock.js";
+import { producerAudit, producerAuditLedgerField, PRODUCER_AUDIT_METHOD, type ProducerAudit } from "./producer-audit.js";
 
 export const PREOPEN_GATE_STEP = "implement.preopen_gate";
 export const PREOPEN_UNMEASURED_ALERT_AT = 3;
@@ -137,7 +138,9 @@ export type PreopenGateResult = (
   | ({ kind: "fail"; failedSteps: string[]; durationMs: number; containment?: GateContainmentMode; pushGate?: PreopenPushGate } & GateStepDetail)
   | ({ kind: "unmeasured"; reason: string; durationMs: number; deadlineEnforcedBy?: GateDeadlineEnforcer; containment?: GateContainmentMode } & GateStepDetail)
   | { kind: "skipped"; reason: "gate-unhealthy"; durationMs: number }
-) & { sandboxMetrics?: GateSandboxMeasurement; containment?: GateContainmentMode; backstopMs?: number; backstopBasis?: PreopenGateHealth["backstopBasis"]; canary?: boolean; light?: LightGateShadow; gateMode?: "light" };
+) & { sandboxMetrics?: GateSandboxMeasurement; containment?: GateContainmentMode; backstopMs?: number; backstopBasis?: PreopenGateHealth["backstopBasis"]; canary?: boolean; light?: LightGateShadow; gateMode?: "light";
+  /** W1-T11257: the shadow producer audit of a measured tree; it never changes the kind or the steps. */
+  producerAudit?: ProducerAudit };
 
 /**
  * W1-T9556 — who ended a gate at its backstop: coreutils `timeout` (needs no node loop), the deadline runner
@@ -231,6 +234,20 @@ export interface PreopenGateOptions {
   runPushGate?: (cwd: string) => Promise<PushGateOutcome>;
   /** W1-T10267: the procfs-write census asked of the changed test files; default {@link changedProcfsWriteOffences}. */
   scanProcfsWrites?: (cwd: string) => string[];
+  /** W1-T11257: the shadow producer audit; default {@link producerAudit} when the gate runner is the harness's own. */
+  auditProducers?: (cwd: string) => Promise<ProducerAudit>;
+}
+
+/** W1-T11257: run the shadow producer audit, recording a throw as unaudited; undefined when no audit applies. */
+async function shadowProducerAudit(worktreePath: string, deps: PreopenGateOptions): Promise<ProducerAudit | undefined> {
+  // An injected gate runner owns the whole gate; it gets the audit only when it injects one too.
+  const audit = deps.auditProducers ?? (deps.runGate ? undefined : (cwd: string) => producerAudit(cwd));
+  if (!audit) return undefined;
+  try {
+    return await audit(worktreePath);
+  } catch (error) {
+    return { audited: false, method: PRODUCER_AUDIT_METHOD, durationMs: 0, reason: `the producer audit threw: ${String((error as Error)?.message ?? error).slice(0, 160)}` };
+  }
 }
 
 /** W1-T10267: fs entry points that block when handed a procfs path (same list as the W1-T3345 census). */
@@ -787,8 +804,14 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
   const lightMode = run.gateMode === "light";
   const fast = lightMode ? lightGateVerdict(classified, derived) : classified;
   const light = lightMode ? lightModeShadow(derived) : derived;
-  const shadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}) });
-  if (fast.kind === "unmeasured") return shadow(fast);
+  const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}) });
+  if (fast.kind === "unmeasured") return lightShadow(fast);
+  // W1-T11257: in shadow, recorded beside the gate's own verdict and never handed to the worker.
+  const audited = await shadowProducerAudit(worktreePath, deps);
+  const shadow = <R extends PreopenGateResult>(result: R): R => {
+    const lit = lightShadow(result);
+    return audited === undefined ? lit : { ...lit, producerAudit: audited };
+  };
   // W1-T10267: a procfs write in a changed test blocks until timeout-minutes in CI; refuse it here, before a PR opens.
   const procfs = (deps.scanProcfsWrites ?? changedProcfsWriteOffences)(worktreePath);
   if (procfs.length > 0) {
@@ -893,6 +916,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
     ...(result.sandboxMetrics ?? (result.containment === "sandboxed" ? { sandbox_unmeasured: "the child wrote no sandbox measurement" } : {})),
     ...lightGateLedgerFields(result.light),
     ...(result.gateMode === "light" ? { gate_mode: "light", light_skipped_jobs: [...LIGHT_GATE_SKIPPED_JOBS] } : {}),
+    ...(result.producerAudit ? { producer_audit: producerAuditLedgerField(result.producerAudit) } : {}),
     ...(push ? {
       push_gate: push.outcome,
       push_gate_ms: push.durationMs,

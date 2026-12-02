@@ -1,0 +1,556 @@
+/**
+ * lib/review-shadow-pairs.ts — W1-T15448: a live review is paired with a shadow review on the other provider.
+ *
+ * W1-T12145 scores reviewer models against known answers, but only on historical cases and only while the fleet reads
+ * idle, which it rarely does: by 2026-11-30 it had measured nothing. This module pairs LIVE reviews instead. After a
+ * live review posts at a head, one shadow review of that head runs on the other provider (the W1-T12145 runner shape:
+ * `rmd review --reviewer-shadow --reviewer-model <provider>:<model>`), which posts no status, comment or label. Each
+ * pair is one `review.shadow_pair` row; once the pull request's later history decides which verdict was right, the
+ * pair gets one `review.shadow_pair.scored` row, and {@link pairScores} turns those into the per-model false-FAIL and
+ * detection scores {@link scoreCalibrationModel} reports.
+ *
+ * ADMISSION is the shadow provider's measured headroom alone ({@link providerEligibility}, the live auction's own test):
+ * no count, share or percent bound. A pair without headroom is skipped, and its row names the short resource.
+ *
+ * This module never changes which verdict gates a merge: the shadow publishes nothing, and nothing here reads a pair
+ * back into a live decision (W1-T15449 will read the scores).
+ */
+import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
+import { systemClock, type Clock } from "./clock.js";
+import { isWorkerProviderId, type Config } from "./config.js";
+import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
+import { appendLedger } from "./ledger.js";
+import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
+import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
+import {
+  CALIBRATION_HEAD_FLAG, calibrationCaseResult, readCalibrationAttemptRows, REVIEWER_MODEL_PIN_FLAG, reviewedByModel, scoreCalibrationModel,
+  type CalibrationModel, type CalibrationModelScore, type CalibrationOutcomeInput, type CalibrationRun,
+} from "./reviewer-calibration.js";
+import { REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_STEP_PREFIX, REVIEWER_SHADOW_VERDICT_STEP } from "./reviewer-health.js";
+import { isVerdictOutcomeKind, VERDICT_OUTCOME_STEP } from "./verdict-calibration.js";
+import { readClaudeProviderCapacity } from "./worker.js";
+import { providerEligibility, readCodexCapacity, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
+
+/** One pair: both providers, models, verdicts and per-criterion disagreements, or a skip naming the short resource. */
+export const REVIEW_SHADOW_PAIR_STEP = "review.shadow_pair" as const;
+/** One decided pair: which verdict the pull request's later history showed right, and on what basis. */
+export const REVIEW_SHADOW_PAIR_SCORED_STEP = "review.shadow_pair.scored" as const;
+
+/** The providers a pair compares: each live review on one is shadowed on the other. */
+const PAIRED_PROVIDER: Partial<Record<WorkerProviderId, WorkerProviderId>> = { claude: "codex", codex: "claude" };
+
+/** The shadow's own verdict row (W1-T10269), which this task's review.ts change gives per-criterion met values. */
+const SHADOW_VERDICT_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEWER_SHADOW_VERDICT_STEP}`;
+/** `rmd review`'s row when a shadow pinned to a head finds its open pull request moved on: it judges nothing. */
+export const REVIEW_SHADOW_HEAD_MOVED_STEP = "review.shadow_head_moved";
+const SHADOW_HEAD_MOVED_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEW_SHADOW_HEAD_MOVED_STEP}`;
+
+export type PairVerdict = "PASS" | "FAIL";
+
+export interface PairCriterion {
+  claim: string;
+  met: boolean;
+}
+
+/** A posted live review, as its `review.posted` row names it. */
+export interface PostedLiveReview {
+  prUrl: string;
+  headSha: string;
+  provider: WorkerProviderId;
+  model: string;
+  verdict: PairVerdict;
+  criteria: PairCriterion[];
+  ts: string;
+  reviewAttemptId?: string;
+}
+
+type Row = Record<string, unknown>;
+
+/** The criteria a verdict carries, or undefined when any entry lacks a claim or a boolean met. */
+function criteriaOf(value: unknown): PairCriterion[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: PairCriterion[] = [];
+  for (const c of value) {
+    if (c === null || typeof c !== "object") return undefined;
+    const { claim, met } = c as Row;
+    if (typeof claim !== "string" || typeof met !== "boolean") return undefined;
+    out.push({ claim, met });
+  }
+  return out;
+}
+
+/** A live `review.posted` row as a review a shadow can pair with, or undefined: a non-terminal state, a row naming no
+ *  worker provider and model, or a verdict without readable criteria is no live review to pair. */
+export function postedLiveReviewOf(row: Row): PostedLiveReview | undefined {
+  if (row.step !== "review.posted" || (row.state !== "success" && row.state !== "failure")) return undefined;
+  if (typeof row.pr_url !== "string" || typeof row.head_sha !== "string" || typeof row.ts !== "string") return undefined;
+  const model = reviewedByModel(row);
+  if (model === undefined || !isWorkerProviderId(model.provider)) return undefined;
+  const verdict = row.decision_verdict;
+  const criteria = verdict !== null && typeof verdict === "object" ? criteriaOf((verdict as Row).criteria) : undefined;
+  if (criteria === undefined) return undefined;
+  return {
+    prUrl: row.pr_url, headSha: row.head_sha, provider: model.provider, model: model.model,
+    verdict: row.state === "success" ? "PASS" : "FAIL", criteria, ts: row.ts,
+    ...(typeof row.review_attempt_id === "string" ? { reviewAttemptId: row.review_attempt_id } : {}),
+  };
+}
+
+/** The provider a live review on `provider` is shadowed on, or undefined when no pairing covers it. */
+export const shadowProviderOf = (provider: WorkerProviderId): WorkerProviderId | undefined => PAIRED_PROVIDER[provider];
+
+/** The model the newest live review on `provider` requested: the model a shadow on that provider is pinned to. */
+export function latestModelOf(provider: WorkerProviderId, rows: readonly Row[]): string | undefined {
+  let newest: { ts: string; model: string } | undefined;
+  for (const row of rows) {
+    if (row.step !== "review.posted" || typeof row.ts !== "string") continue;
+    const model = reviewedByModel(row);
+    if (model?.provider === provider && (newest === undefined || row.ts > newest.ts)) newest = { ts: row.ts, model: model.model };
+  }
+  return newest?.model;
+}
+
+/** Whether a shadow of a live review starts: admitted on the shadow provider's measured headroom, or skipped with why. */
+export type ShadowPairAdmission =
+  | { admitted: true; provider: WorkerProviderId; model: string; headroomPercent: number | null }
+  | { admitted: false; provider?: WorkerProviderId; short: "no-paired-provider" | "no-shadow-model" | "capacity-unread" | "headroom" | "no-pr-number";
+    reason: string; headroomPercent: number | null };
+
+/**
+ * The admission for one live review's shadow. Only the shadow provider's measured headroom decides it — the live
+ * auction's own {@link providerEligibility} over its capacity reading and reserve — and nothing counts pairs or caps a
+ * share of them.
+ */
+export function shadowPairAdmission(
+  live: Pick<PostedLiveReview, "provider">,
+  shadowModel: string | undefined,
+  capacity: ProviderCapacity | undefined,
+  reservePercent: number,
+  timing?: ProviderHeadroomTiming,
+): ShadowPairAdmission {
+  const provider = shadowProviderOf(live.provider);
+  if (provider === undefined) {
+    return { admitted: false, short: "no-paired-provider", reason: `no pairing shadows a live review on ${live.provider}`, headroomPercent: null };
+  }
+  if (shadowModel === undefined) {
+    return { admitted: false, provider, short: "no-shadow-model", reason: `no live review names a ${provider} model to pin`, headroomPercent: null };
+  }
+  if (capacity === undefined) {
+    return { admitted: false, provider, short: "capacity-unread", reason: `${provider} capacity could not be read`, headroomPercent: null };
+  }
+  const eligibility = providerEligibility(capacity, reservePercent, timing);
+  if (!eligibility.eligible) {
+    const short = eligibility.reason === "unreadable" ? "capacity-unread" : "headroom";
+    const where = eligibility.headroomPercent === null ? "no readable window" : `${eligibility.headroomPercent}% remaining`;
+    return { admitted: false, provider, short, reason: `${provider} is ${eligibility.reason ?? "ineligible"} (${where}, reserve ${reservePercent}%)`,
+      headroomPercent: eligibility.headroomPercent };
+  }
+  // A shadow runs on subscription headroom only: the auction's credits lane is spend past the reserve, and a measurement
+  // that publishes nothing never spends what a build would need. No subscription headroom is a headroom skip.
+  if (eligibility.lane !== undefined) {
+    return { admitted: false, provider, short: "headroom",
+      reason: `${provider} has no subscription headroom above the reserve (${eligibility.headroomPercent ?? "no"}% remaining, reserve ${reservePercent}%); ` +
+        `the ${eligibility.lane} lane is not spent on a shadow`, headroomPercent: eligibility.headroomPercent };
+  }
+  return { admitted: true, provider, model: shadowModel, headroomPercent: eligibility.headroomPercent };
+}
+
+/** What one shadow review gave: its verdict and criteria, or null with the reason it gave none. */
+export interface ShadowReviewOutcome {
+  verdict: PairVerdict | null;
+  criteria: PairCriterion[] | null;
+  costUsd: number | null;
+  reason?: string;
+}
+
+/** The shadow's outcome from the rows it wrote under its attempt id: the W1-T12145 case result (the right head, the
+ *  pinned model, a finished reviewer) plus the per-criterion met values its verdict row names. */
+export function shadowReviewOutcome(
+  live: Pick<PostedLiveReview, "headSha">,
+  model: CalibrationModel,
+  rows: readonly Row[],
+  exit: { code: number | undefined; failure?: string },
+): ShadowReviewOutcome {
+  const moved = rows.findLast((r) => r.step === SHADOW_HEAD_MOVED_STEP);
+  if (moved !== undefined) {
+    return { verdict: null, criteria: null, costUsd: null,
+      reason: `the pull request moved to ${String(moved.current_head_sha)} before the shadow started; no shadow judged the paired head` };
+  }
+  const result = calibrationCaseResult({ headSha: live.headSha }, model, rows, exit);
+  if (result.verdict === null) return { verdict: null, criteria: null, costUsd: result.costUsd, ...(result.reason === undefined ? {} : { reason: result.reason }) };
+  const criteria = criteriaOf(rows.findLast((r) => r.step === SHADOW_VERDICT_STEP)?.criteria);
+  if (criteria === undefined) return { verdict: null, criteria: null, costUsd: result.costUsd, reason: "the shadow verdict row names no per-criterion verdicts" };
+  return { verdict: result.verdict, criteria, costUsd: result.costUsd };
+}
+
+/** One criterion the two reviews read differently. */
+export interface CriterionDisagreement {
+  criterion: number;
+  claim: string;
+  live_met: boolean;
+  shadow_met: boolean;
+}
+
+/** Every criterion the live and shadow reviews disagree on, matched by claim text (a criterion's number is its live
+ *  position, from 1). A claim only one side judged is no disagreement: there is nothing to compare. */
+export function criterionDisagreements(live: readonly PairCriterion[], shadow: readonly PairCriterion[]): CriterionDisagreement[] {
+  const shadowByClaim = new Map(shadow.map((c) => [c.claim, c.met]));
+  const out: CriterionDisagreement[] = [];
+  live.forEach((c, i) => {
+    const shadowMet = shadowByClaim.get(c.claim);
+    if (shadowMet !== undefined && shadowMet !== c.met) out.push({ criterion: i + 1, claim: c.claim, live_met: c.met, shadow_met: shadowMet });
+  });
+  return out;
+}
+
+const liveFields = (live: PostedLiveReview): Row => ({
+  provider: live.provider, model: live.model, verdict: live.verdict, criteria: live.criteria,
+  ...(live.reviewAttemptId === undefined ? {} : { review_attempt_id: live.reviewAttemptId }),
+});
+
+/** The pair row for a skipped shadow: no review ran, and the row names the short resource. */
+export function skippedPairRow(live: PostedLiveReview, admission: Extract<ShadowPairAdmission, { admitted: false }>, at: string): Row {
+  return {
+    step: REVIEW_SHADOW_PAIR_STEP, outcome: "skipped", at, pr_url: live.prUrl, head_sha: live.headSha, live: liveFields(live),
+    ...(admission.provider === undefined ? {} : { shadow_provider: admission.provider }),
+    short_resource: admission.short, reason: admission.reason, headroom_percent: admission.headroomPercent,
+  };
+}
+
+/** The pair row for a shadow that ran: both providers, models and verdicts, and every criterion they disagree on. */
+export function shadowPairRow(
+  live: PostedLiveReview,
+  admission: Extract<ShadowPairAdmission, { admitted: true }>,
+  outcome: ShadowReviewOutcome,
+  shadowAttemptId: string,
+  at: string,
+  startedAt: string = at,
+): Row {
+  return {
+    step: REVIEW_SHADOW_PAIR_STEP, outcome: "paired", at, started_at: startedAt, pr_url: live.prUrl, head_sha: live.headSha, live: liveFields(live),
+    shadow: {
+      provider: admission.provider, model: admission.model, verdict: outcome.verdict, criteria: outcome.criteria,
+      review_attempt_id: shadowAttemptId, cost_usd: outcome.costUsd, ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+    },
+    headroom_percent: admission.headroomPercent,
+    disagreements: outcome.criteria === null ? null : criterionDisagreements(live.criteria, outcome.criteria),
+  };
+}
+
+// ── Scoring ────────────────────────────────────────────────────────────────────────────────────
+
+/** One side of a decided-or-pending pair. */
+export interface PairSide {
+  provider: string;
+  model: string;
+  verdict: PairVerdict;
+  criteria: PairCriterion[];
+}
+
+/** A pair both of whose reviews gave a verdict: the only pairs a later history can score. */
+export interface ShadowPair {
+  prUrl: string;
+  headSha: string;
+  at: string;
+  /** When the shadow started: a review of a later head after this, even one posted while the shadow ran, is later history. */
+  startedAt: string;
+  live: PairSide;
+  shadow: PairSide;
+}
+
+function sideOf(value: unknown): PairSide | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const { provider, model, verdict, criteria } = value as Row;
+  const parsed = criteriaOf(criteria);
+  if (typeof provider !== "string" || typeof model !== "string" || (verdict !== "PASS" && verdict !== "FAIL") || parsed === undefined) return undefined;
+  return { provider, model, verdict, criteria: parsed };
+}
+
+/** A paired row as a scorable pair, or undefined: a skip, or a pair one of whose reviews gave no verdict. */
+export function shadowPairFromRow(row: Row): ShadowPair | undefined {
+  if (row.step !== REVIEW_SHADOW_PAIR_STEP || row.outcome !== "paired") return undefined;
+  if (typeof row.pr_url !== "string" || typeof row.head_sha !== "string" || typeof row.at !== "string") return undefined;
+  const live = sideOf(row.live);
+  const shadow = sideOf(row.shadow);
+  const startedAt = typeof row.started_at === "string" ? row.started_at : row.at;
+  return live && shadow ? { prUrl: row.pr_url, headSha: row.head_sha, at: row.at, startedAt, live, shadow } : undefined;
+}
+
+/** What the pull request's later history says about a pair. */
+export type PairDecision =
+  | { decided: false; reason: string }
+  | { decided: true; right: PairVerdict; basis: "reverted" | "followup_fixed" | "merged-clean" | "later-head-fixed"; claim?: string };
+
+/** The history a pair is scored against: the outcome rows of merged heads and the live reviews of later heads. */
+export interface PairHistory {
+  outcomes: readonly CalibrationOutcomeInput[];
+  laterReviews: readonly PostedLiveReview[];
+}
+
+/**
+ * Which verdict a pair's later history shows right. The paired head merged and was reverted or follow-up fixed
+ * (W1-T12425's `verdict_calibration.outcome`): FAIL. It merged and stayed clean: PASS. It did not merge, and a later
+ * head of the same pull request was reviewed with a criterion met that a side failed at the paired head: the later
+ * head fixed it, so FAIL. Anything else is undecided, and an undecided pair is never scored.
+ */
+export function scorePair(pair: ShadowPair, history: PairHistory): PairDecision {
+  const kinds = new Set(history.outcomes.filter((o) => o.head_sha === pair.headSha).map((o) => o.outcome));
+  if (kinds.has("reverted")) return { decided: true, right: "FAIL", basis: "reverted" };
+  if (kinds.has("followup_fixed")) return { decided: true, right: "FAIL", basis: "followup_fixed" };
+  if (kinds.has("clean")) return { decided: true, right: "PASS", basis: "merged-clean" };
+  const failed = new Set([...pair.live.criteria, ...pair.shadow.criteria].filter((c) => !c.met).map((c) => c.claim));
+  for (const later of history.laterReviews) {
+    if (later.prUrl !== pair.prUrl || later.headSha === pair.headSha || later.ts <= pair.startedAt) continue;
+    const fixed = later.criteria.find((c) => c.met && failed.has(c.claim));
+    if (fixed !== undefined) return { decided: true, right: "FAIL", basis: "later-head-fixed", claim: fixed.claim };
+  }
+  return { decided: false, reason: failed.size === 0 ? "both reviews passed and the head has no merge outcome yet" : "no later head fixed a failed criterion and the head has no merge outcome yet" };
+}
+
+/** The scored row for a decided pair. */
+export function scoredPairRow(pair: ShadowPair, decision: Extract<PairDecision, { decided: true }>, at: string): Row {
+  const side = (s: PairSide): Row => ({ provider: s.provider, model: s.model, verdict: s.verdict, right: s.verdict === decision.right });
+  return {
+    step: REVIEW_SHADOW_PAIR_SCORED_STEP, at, pr_url: pair.prUrl, head_sha: pair.headSha, right: decision.right, basis: decision.basis,
+    ...(decision.claim === undefined ? {} : { claim: decision.claim }), live: side(pair.live), shadow: side(pair.shadow),
+  };
+}
+
+/**
+ * Per-model scores from scored pair rows, in {@link scoreCalibrationModel}'s shapes: a pair whose right verdict is
+ * PASS is a control (a FAIL there is a false FAIL), one whose right verdict is FAIL is an escaped defect (a FAIL there
+ * is a detection). Each rate carries its case count.
+ */
+export function pairScores(rows: readonly Row[]): CalibrationModelScore[] {
+  const runs: CalibrationRun[] = [];
+  const models = new Map<string, CalibrationModel>();
+  for (const row of rows) {
+    if (row.step !== REVIEW_SHADOW_PAIR_SCORED_STEP || (row.right !== "PASS" && row.right !== "FAIL")) continue;
+    for (const s of [row.live, row.shadow]) {
+      if (s === null || typeof s !== "object") continue;
+      const { provider, model, verdict } = s as Row;
+      if (typeof provider !== "string" || typeof model !== "string" || (verdict !== "PASS" && verdict !== "FAIL")) continue;
+      models.set(`${provider}:${model}`, { provider, model });
+      runs.push({
+        epoch: 0, caseId: `${String(row.pr_url)}@${String(row.head_sha)}`, kind: row.right === "PASS" ? "control" : "escaped-defect",
+        provider, model, verdict, costUsd: null, durationMs: 0, at: typeof row.at === "string" ? row.at : "", incumbent: false,
+      });
+    }
+  }
+  return [...models.values()].sort((a, b) => `${a.provider}:${a.model}`.localeCompare(`${b.provider}:${b.model}`))
+    .map((m) => scoreCalibrationModel(m, runs));
+}
+
+/** Every pair the rows hold that later history now decides and no scored row covers yet, as its scored row. */
+export function newlyScoredPairRows(rows: readonly Row[], at: string): Row[] {
+  const scored = new Set(rows.filter((r) => r.step === REVIEW_SHADOW_PAIR_SCORED_STEP).map((r) => `${String(r.pr_url)}\0${String(r.head_sha)}`));
+  const outcomes: CalibrationOutcomeInput[] = [];
+  const laterReviews: PostedLiveReview[] = [];
+  for (const row of rows) {
+    if (row.step === VERDICT_OUTCOME_STEP && typeof row.head_sha === "string" && isVerdictOutcomeKind(row.outcome)) {
+      outcomes.push({ task_id: String(row.task_id ?? ""), head_sha: row.head_sha, merge_sha: typeof row.merge_sha === "string" ? row.merge_sha : "", outcome: row.outcome });
+    }
+    const live = postedLiveReviewOf(row);
+    if (live !== undefined) laterReviews.push(live);
+  }
+  const out: Row[] = [];
+  for (const row of rows) {
+    const pair = shadowPairFromRow(row);
+    if (pair === undefined) continue;
+    const key = `${pair.prUrl}\0${pair.headSha}`;
+    if (scored.has(key)) continue;
+    const decision = scorePair(pair, { outcomes, laterReviews });
+    if (!decision.decided) continue;
+    scored.add(key);
+    out.push(scoredPairRow(pair, decision, at));
+  }
+  return out;
+}
+
+// ── The pass ───────────────────────────────────────────────────────────────────────────────────
+
+/** What a pairing call needs. Every leaf is injected, so a fixture starts no reviewer and reads no capacity. */
+export interface ShadowPairPorts {
+  /** Every row the pairing reads (review.posted, pair, scored and outcome rows) off the WHOLE ledger union. */
+  readRows: () => Promise<Row[]>;
+  capacity: (provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
+  reservePercent: number;
+  timing?: ProviderHeadroomTiming;
+  /** Runs one shadow review of the live review's pull request with `model` pinned on `provider`; never publishes. */
+  runShadow: (live: PostedLiveReview, model: CalibrationModel, attemptId: string) => Promise<ShadowReviewOutcome>;
+  log: (row: Row) => void;
+  clock: Clock;
+  /** The shadow's review attempt id for a pull request number: `review-PR<n>-<uuid>`, the only shape `rmd review` accepts. */
+  attemptId?: (prNumber: number) => string;
+}
+
+export type ShadowPairResult = "paired" | "skipped" | "no-live-review" | "already-paired" | "in-flight";
+
+/** Heads this process is pairing now: a second call for one head before its pair row lands starts no second shadow. */
+const inFlight = new Set<string>();
+
+/**
+ * One live review's pairing, called after the review lane's live post settles. It finds the newest posted live
+ * review of the pull request's head, starts exactly one shadow of it on the other provider when that provider's
+ * measured headroom admits it (else writes a skipped row naming why), writes the pair row, and then scores every
+ * pair the history now decides.
+ */
+export async function pairLiveReview(pr: { prUrl: string; headSha: string }, ports: ShadowPairPorts): Promise<ShadowPairResult> {
+  const key = `${pr.prUrl}\0${pr.headSha}`;
+  if (inFlight.has(key)) return "in-flight";
+  inFlight.add(key);
+  try {
+    const rows = await ports.readRows();
+    const result = await pairFromRows(pr, rows, ports);
+    await scoreShadowPairs(ports);
+    return result;
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
+async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readonly Row[], ports: ShadowPairPorts): Promise<ShadowPairResult> {
+  // One shadow per head: a paired or skipped row settles the head; an `unread` row (no rows read) settles nothing.
+  if (rows.some((r) => r.step === REVIEW_SHADOW_PAIR_STEP && (r.outcome === "paired" || r.outcome === "skipped") &&
+    r.pr_url === pr.prUrl && r.head_sha === pr.headSha)) return "already-paired";
+  const live = rows.map(postedLiveReviewOf).filter((r): r is PostedLiveReview => r !== undefined && r.prUrl === pr.prUrl && r.headSha === pr.headSha)
+    .sort((a, b) => a.ts.localeCompare(b.ts)).at(-1);
+  if (live === undefined) return "no-live-review";
+  const provider = shadowProviderOf(live.provider);
+  const model = provider === undefined ? undefined : latestModelOf(provider, rows);
+  let capacity: ProviderCapacity | undefined;
+  try {
+    capacity = provider === undefined || model === undefined ? undefined : await ports.capacity(provider);
+  } catch {
+    // An unread capacity admits nothing: the skipped row says `capacity-unread`, never a guessed headroom.
+    capacity = undefined;
+  }
+  const admission = shadowPairAdmission(live, model, capacity, ports.reservePercent, ports.timing);
+  if (!admission.admitted) {
+    ports.log(skippedPairRow(live, admission, ports.clock.iso()));
+    return "skipped";
+  }
+  const prNumber = prNumberOf(live.prUrl);
+  if (prNumber === undefined) {
+    ports.log(skippedPairRow(live, { admitted: false, provider: admission.provider, short: "no-pr-number",
+      reason: `the pull request URL ${live.prUrl} names no number`, headroomPercent: admission.headroomPercent }, ports.clock.iso()));
+    return "skipped";
+  }
+  const attemptId = (ports.attemptId ?? shadowAttemptIdFor)(prNumber);
+  const startedAt = ports.clock.iso();
+  let outcome: ShadowReviewOutcome;
+  try {
+    outcome = await ports.runShadow(live, { provider: admission.provider, model: admission.model }, attemptId);
+  } catch (error) {
+    // A shadow that could not run gave no verdict: the pair row records why and the pair is never scored.
+    outcome = { verdict: null, criteria: null, costUsd: null, reason: `the shadow review could not run: ${String((error as Error)?.message ?? error)}` };
+  }
+  ports.log(shadowPairRow(live, admission, outcome, attemptId, ports.clock.iso(), startedAt));
+  return "paired";
+}
+
+// ── The production leaves ──────────────────────────────────────────────────────────────────────
+
+/** The steps the pairing reads. */
+export const SHADOW_PAIR_READ_STEPS = ["review.posted", REVIEW_SHADOW_PAIR_STEP, REVIEW_SHADOW_PAIR_SCORED_STEP, VERDICT_OUTCOME_STEP];
+
+/** Every pairing row of the whole ledger union, archives included. An incomplete union throws: a pairing over a short
+ *  history would start a second shadow of a head already paired, or score a pair twice. */
+export async function readShadowPairRows(stateDir: string): Promise<Row[]> {
+  const read = await readLedgerUnionRawLinesAsync(stateDir, { step: SHADOW_PAIR_READ_STEPS, refuseIncomplete: true });
+  if (!read.ok) throw new Error(`the ledger union under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
+  return read.rawLines.flatMap((line) => {
+    try {
+      const row: unknown = JSON.parse(line);
+      return row !== null && typeof row === "object" && !Array.isArray(row) ? [row as Row] : [];
+    } catch {
+      // A step-filtered read never returns a torn line; were one returned, it is no row and is not guessed at.
+      return [];
+    }
+  });
+}
+
+/** The `rmd review` arguments of one shadow: the live review's pull request, shadow mode, the model pinned. Every other
+ *  provider is excluded by the caller's option flags, so the shadow runs only on the paired provider. */
+export function shadowReviewArgs(repo: string, model: CalibrationModel, headSha: string): string[] {
+  return ["--repo", repo, REVIEWER_SHADOW_FLAG, CALIBRATION_HEAD_FLAG, headSha, REVIEWER_MODEL_PIN_FLAG, `${model.provider}:${model.model}`];
+}
+
+/** A shadow's review attempt id, in the one shape `rmd review` accepts: `review-PR<n>-<uuid>`. */
+export const shadowAttemptIdFor = (prNumber: number): string => `review-PR${prNumber}-${randomUUID()}`;
+
+/** The review command the shadow runs through: the review lane's own (`rmd review` in process). */
+export type ShadowReviewCommand = (
+  pr: string,
+  args: string[],
+  opts: { executionMode: "semantic"; reviewAttemptId?: string; excludeProviders?: readonly WorkerProviderId[] },
+) => Promise<number>;
+
+/** The pull request number a pull request URL names, or undefined. */
+const prNumberOf = (url: string): number | undefined => {
+  const m = /\/pull\/([1-9][0-9]*)$/.exec(url);
+  return m ? Number(m[1]) : undefined;
+};
+
+/**
+ * The live pairing ports of a review lane: the whole-union read beside its ledger, each provider's live capacity read
+ * (the auction's own readers), the routing policy's reserve, and the lane's own review command run in shadow mode
+ * with the model pinned and every other provider excluded. The shadow publishes nothing (W1-T10269).
+ */
+export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; repo: string; runId: string; reviewCommand: ShadowReviewCommand }): ShadowPairPorts {
+  const stateDir = dirname(w.ledgerPath);
+  const reservePercent = resolveProviderRoutingPolicy(w.config.root, w.config).reservePercent;
+  return {
+    readRows: () => readShadowPairRows(stateDir),
+    capacity: (provider) => provider === "codex" ? readCodexCapacity(w.config, { reservePercent })
+      : provider === "claude" ? readClaudeProviderCapacity(w.config) : Promise.resolve(undefined),
+    reservePercent,
+    runShadow: async (live, model, attemptId) => {
+      const prNumber = prNumberOf(live.prUrl);
+      if (prNumber === undefined) return { verdict: null, criteria: null, costUsd: null, reason: `the pull request URL ${live.prUrl} names no number` };
+      const sinceIso = systemClock.iso();
+      const code = await w.reviewCommand(String(prNumber), shadowReviewArgs(w.repo, model, live.headSha), {
+        executionMode: "semantic", reviewAttemptId: attemptId, excludeProviders: WORKER_PROVIDER_IDS.filter((p) => p !== model.provider),
+      });
+      return shadowReviewOutcome(live, model, await readCalibrationAttemptRows(stateDir, attemptId, sinceIso), { code });
+    },
+    log: (row) => appendLedger(w.ledgerPath, { run_id: w.runId, task_id: "REVIEWER-CALIBRATION", lane: "review", ...row, step: String(row.step) }),
+    clock: systemClock,
+  };
+}
+
+/**
+ * The review lane's hook: start one pairing and never reject into the lane. A pairing that throws past its own
+ * handling (an unreadable ledger union) writes an `unread` row naming why, so a missing pair is never silent.
+ */
+export function shadowPairHook(ports: ShadowPairPorts): (pr: { prUrl: string; headSha: string }) => void {
+  return (pr) => {
+    void pairLiveReview(pr, ports).catch((e: unknown) =>
+      ports.log({ step: REVIEW_SHADOW_PAIR_STEP, outcome: "unread", at: ports.clock.iso(), pr_url: pr.prUrl, head_sha: pr.headSha,
+        reason: String((e as Error)?.message ?? e) }));
+  };
+}
+
+/** Score every pair the ledger now decides and no scored row covers yet; returns how many it scored. */
+export async function scoreShadowPairs(ports: Pick<ShadowPairPorts, "readRows" | "log" | "clock">): Promise<number> {
+  const rows = newlyScoredPairRows(await ports.readRows(), ports.clock.iso());
+  for (const row of rows) ports.log(row);
+  return rows.length;
+}
+
+/**
+ * The measurement cadence's scoring: it writes the `verdict_calibration.outcome` rows that decide most pairs, so it
+ * scores them in the same fire rather than leaving them until another full review settles. A history that cannot be
+ * read in full writes an `unread` row naming why and scores nothing.
+ */
+export async function scoreShadowPairsFromLedger(ledgerPath: string, runId: string, clock: Clock): Promise<number> {
+  const log = (row: Row): void =>
+    appendLedger(ledgerPath, { run_id: runId, task_id: "REVIEWER-CALIBRATION", lane: "measurement-cadence", ...row, step: String(row.step) });
+  try {
+    return await scoreShadowPairs({ readRows: () => readShadowPairRows(dirname(ledgerPath)), log, clock });
+  } catch (e) {
+    log({ step: REVIEW_SHADOW_PAIR_STEP, outcome: "unread", at: clock.iso(), reason: String((e as Error)?.message ?? e) });
+    return 0;
+  }
+}

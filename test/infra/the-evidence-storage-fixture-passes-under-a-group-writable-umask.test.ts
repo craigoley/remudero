@@ -41,7 +41,7 @@ function freshPrivateTmpdir(t: TestContext): string {
   return dir;
 }
 
-test("evidence-storage fixtures pass under ordinary and group-writable umasks", (t) => {
+test("W1-T15651 criterion 1: evidence-storage fixtures pass under ordinary and group-writable umasks", (t) => {
   const tmp = freshPrivateTmpdir(t);
   for (const umask of ["0022", "0002"] as const) {
     const result = runSuite(umask, tmp);

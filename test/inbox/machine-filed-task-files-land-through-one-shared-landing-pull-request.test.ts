@@ -419,3 +419,135 @@ test("W1-T12199 criterion 12: the escalation triage accepts an amendment that wa
   assert.throws(() => planAmendmentReceipt(A, { outcome: "text_drift" }), /amendment not opened: text_drift/);
   assert.throws(() => planAmendmentReceipt(A, undefined), /amendment not opened: unavailable/);
 });
+
+test("W1-T15406: a split survives the queue and lands the parent and every child in one Git commit", async () => {
+  const f = fixture();
+  const children = ["W1-T90004", "W1-T90005"];
+  const ids = [A, ...children];
+  const inputs = ids.map((id) => ({
+    relPath: pathOf(id), content: id === A ? shard(A).replace("queued", "blocked") : shard(id),
+    claim: id, proof: `grep: ^- id: ${id} in ${pathOf(id)}`, atomicGroup: "split",
+    ...(id === A ? {} : { newFile: true as const }),
+  }));
+  const stage = await landTaskFilesAsync(f.checkout.dir, inputs, { ...f.landingOpts(), stageOnly: true });
+  assert.deepEqual(stage.waiting, ids.map(pathOf));
+  const landed = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir, [], f.landingOpts()));
+  assert.deepEqual(landed.landed, ids.map(pathOf));
+  const tip = f.branchSha();
+  assert.ok(tip);
+  for (const input of inputs) assert.equal(f.origin.git("show", `${tip}:${input.relPath}`).trimEnd(), input.content.trimEnd());
+});
+
+test("W1-T15406: a waiting parent, existing child or timed-out preflight never stages part of a split", async () => {
+  for (const failure of ["waiting parent", "existing child", "timeout", "red preflight"] as const) {
+    const f = fixture();
+    const id = failure === "existing child" ? B : "W1-T90004";
+    const parent = { relPath: pathOf(A), content: `${shard(A).replace("queued", "blocked")}  # ${failure}\n`, claim: A, proof: "parent" };
+    const child = { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const };
+    const opts = f.landingOpts();
+    if (failure === "waiting parent") {
+      await landTaskFilesAsync(f.checkout.dir, [{ ...parent, content: `${shard(A)}  # other edit\n` }], { ...opts, stageOnly: true });
+    }
+    if (failure === "red preflight") f.preflight.red.add(id);
+    const result = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir,
+      [parent, child].map((file) => ({ ...file, atomicGroup: "split" })), {
+        ...opts, ...(failure === "timeout" ? { planPrPreflight: () => ({ ...GREEN, timedOut: LINT_RED.failures }) } : {}),
+      }));
+    assert.deepEqual(result.refused.map((entry) => entry.path), [parent.relPath, child.relPath], failure);
+    assert.deepEqual(result.landed, failure === "waiting parent" ? [parent.relPath] : [], failure);
+    const tip = f.branchSha();
+    if (tip !== undefined) assert.match(f.origin.git("show", `${tip}:${parent.relPath}`), /status: queued/, failure);
+    assert.ok(stagedTaskFiles(f.root).every(({ relPath }) => relPath === parent.relPath), failure);
+  }
+});
+
+test("W1-T15406: moving one split path on main sets the whole staged split aside", async () => {
+  const f = fixture();
+  const id = "W1-T90004";
+  const files = [
+    { relPath: pathOf(A), content: shard(A).replace("queued", "blocked"), claim: A, proof: "parent" },
+    { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const },
+  ].map((input) => ({ ...input, atomicGroup: "split" }));
+  const staged = await landTaskFilesAsync(f.checkout.dir, files, { ...f.landingOpts(), stageOnly: true });
+  assert.deepEqual(staged.waiting, files.map(({ relPath }) => relPath), JSON.stringify(staged));
+  f.commitOnMain(pathOf(A), `${shard(A)}  # updated elsewhere\n`);
+  const result = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir, [], f.landingOpts()));
+  assert.deepEqual(result.setAside.map((entry) => entry.path), files.map(({ relPath }) => relPath), JSON.stringify(result));
+  assert.deepEqual(result.landed, []);
+  assert.equal(f.branchSha(), undefined);
+});
+
+test("W1-T15406: a split staged during another edit's preflight keeps ownership of the parent", async () => {
+  const f = fixture();
+  const id = "W1-T90006";
+  const parent = { relPath: pathOf(A), claim: A, proof: "parent" };
+  const group = [
+    { ...parent, content: shard(A).replace("queued", "blocked") },
+    { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const },
+  ].map((input) => ({ ...input, atomicGroup: "race" }));
+  const opts = { ...f.landingOpts(), stageOnly: true };
+  const result = await landTaskFilesAsync(f.checkout.dir,
+    [{ ...parent, content: `${shard(A)}  # competing edit\n` }], {
+      ...opts,
+      planPrPreflight: async () => {
+        const split = await landTaskFilesAsync(f.checkout.dir, group, opts);
+        assert.deepEqual(split.waiting, group.map(({ relPath }) => relPath));
+        return GREEN;
+      },
+    });
+  assert.equal(result.refused[0]?.path, parent.relPath);
+  const landed = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir, [], f.landingOpts()));
+  assert.deepEqual(landed.landed, group.map(({ relPath }) => relPath));
+  assert.match(f.origin.git("show", `${f.branchSha()}:${parent.relPath}`), /status: blocked/);
+});
+
+test("W1-T15406: a rebuild isolating a red child sets aside the whole split and lands an independent edit", async () => {
+  const f = fixture();
+  const id = "W1-T90007";
+  const opts = f.landingOpts();
+  const group = [
+    { relPath: pathOf(A), content: shard(A).replace("queued", "blocked"), claim: A, proof: "parent" },
+    { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const },
+  ].map((input) => ({ ...input, atomicGroup: "rebuild" }));
+  const independent = { relPath: pathOf(B), content: `${shard(B)}  # independent edit\n`, claim: B, proof: "independent" };
+  const staged = await landTaskFilesAsync(f.checkout.dir, [...group, independent], { ...opts, stageOnly: true });
+  assert.equal(staged.waiting.length, 3);
+  f.commitOnMain(pathOf(C), `${shard(C)}  # intervening main update\n`);
+  f.preflight.red.add(id);
+  const landed = await withLiveWritesAllowed(() => landTaskFilesAsync(f.checkout.dir, [], opts));
+  assert.deepEqual(landed.landed, [independent.relPath]);
+  assert.deepEqual(landed.setAside.map(({ path }) => path), group.map(({ relPath }) => relPath));
+  assert.match(f.origin.git("show", `${f.branchSha()}:${pathOf(A)}`), /status: queued/);
+});
+
+test("W1-T15406: a split naming one task file twice is refused before anything stages", async () => {
+  const f = fixture();
+  const file = { relPath: pathOf(A), content: shard(A).replace("queued", "blocked"), claim: A, proof: "parent", atomicGroup: "twice" };
+  const result = await landTaskFilesAsync(f.checkout.dir, [file, { ...file, proof: "again" }], { ...f.landingOpts(), stageOnly: true });
+  assert.deepEqual(result.refused.map(({ path, reason }) => [path, reason]),
+    [[file.relPath, "the atomic landing needs distinct task files"], [file.relPath, "the atomic landing needs distinct task files"]]);
+  assert.deepEqual(result.waiting, []);
+  assert.deepEqual(stagedTaskFiles(f.root), []);
+});
+
+test("W1-T15406: an edit staged during a split's preflight keeps the path and refuses the split", async () => {
+  const f = fixture();
+  const id = "W1-T90008";
+  const opts = { ...f.landingOpts(), stageOnly: true };
+  const competing = { relPath: pathOf(A), content: `${shard(A)}  # competing edit\n`, claim: A, proof: "competing" };
+  const group = [
+    { relPath: pathOf(A), content: shard(A).replace("queued", "blocked"), claim: A, proof: "parent" },
+    { relPath: pathOf(id), content: shard(id), claim: id, proof: "child", newFile: true as const },
+  ].map((input) => ({ ...input, atomicGroup: "late" }));
+  const result = await landTaskFilesAsync(f.checkout.dir, group, {
+    ...opts,
+    planPrPreflight: async () => {
+      const edit = await landTaskFilesAsync(f.checkout.dir, [competing], opts);
+      assert.deepEqual(edit.waiting, [competing.relPath]);
+      return GREEN;
+    },
+  });
+  assert.deepEqual(result.refused.map(({ path, reason }) => [path, reason]),
+    group.map(({ relPath }) => [relPath, "another edit of an atomic landing path waits for its landing"]));
+  assert.deepEqual(stagedTaskFiles(f.root).map(({ relPath }) => relPath), [competing.relPath]);
+});
