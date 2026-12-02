@@ -72,7 +72,7 @@ function cadenceFixture(refusal?: "fleet" | "foundry-claude", throws = false, re
     proofDebtInput: () => undefined,
     bakeoff: { rawSpawn, repoClone: (args) => { seed.git("clone", "-q", origin.dir, args.at(-1)!); } },
   });
-  return { ...f, registry, calls, selected, hooks, clean: () => { f.clean(); seed.cleanup(); origin.cleanup(); } };
+  return { ...f, registry, calls, selected, hooks, config, clean: () => { f.clean(); seed.cleanup(); origin.cleanup(); } };
 }
 
 test("W1-T10840: the measurement cadence runs the deployment bake-off once for an untrialed deployment", async () => {
@@ -126,6 +126,23 @@ test("W1-T10840: the measurement cadence runs the deployment bake-off once for a
     else process.env.HOME = savedHome;
     f.clean();
   }
+});
+
+test("an automatic bake-off keeps its Claude subscription arms off API-key billing", async () => {
+  const f = cadenceFixture();
+  try {
+    f.config.overflow = "api_key";
+    f.config.dailyCapUsd = 10;
+    await f.hooks().runMeasurementCadence();
+
+    const claude = f.calls.filter((call) => call.mountProvider === "claude");
+    const cash = f.calls.filter((call) => call.mountProvider === "cash");
+    assert.ok(claude.length > 0);
+    assert.ok(cash.length > 0);
+    assert.ok(claude.every((call) => call.config?.overflow === "none"));
+    assert.ok(cash.every((call) => call.config?.overflow === "api_key"));
+    assert.equal(f.config.overflow, "api_key");
+  } finally { f.clean(); }
 });
 
 test("W1-T10840: a changed deployment is trialed again", async () => {
@@ -221,7 +238,12 @@ test("W1-T10840: an allowance refusal stops the candidate and reports a partial 
         .every((row) => row.cashUsd === (throws ? 0 : 0.012)), "a stopped proposal cannot count the previous call's spend twice");
       const count = f.calls.length;
       await f.hooks().runMeasurementCadence();
-      assert.equal(f.calls.length, count);
+      if (limit === "fleet" && throws) {
+        assert.ok(f.calls.slice(count).some((call) => call.mountProvider === "cash"),
+          "a zero-spend fleet refusal leaves the deployment eligible for the next pass");
+      } else {
+        assert.equal(f.calls.length, count);
+      }
     } finally { f.clean(); }
   }
 });

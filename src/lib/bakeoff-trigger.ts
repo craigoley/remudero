@@ -4,11 +4,14 @@ import { join } from "node:path";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { updateProposalRegistry, type Proposal } from "./inbox.js";
-import { renderBakeoff, type BakeoffCandidate, type BakeoffRow } from "./inbox-bakeoff.js";
+import {
+  BAKEOFF_CASH_RESERVED_STEP, bakeoffHasNoCashReservation, renderBakeoff, type BakeoffCandidate, type BakeoffRow,
+} from "./inbox-bakeoff.js";
 import { CASH_RESPONSES_DEPLOYMENTS } from "./cash-responses.js";
 import { invoiceLeadEligibility, readNewestInvoiceVerdictsAsync } from "./cash-invoice-reconcile.js";
-import { readLedgerUnionRecordsSync } from "./ledger-grep.js";
-import { isFoundryClaudeDeployment, OPENWEIGHT_REASONING_EFFORTS } from "./worker-provider.js";
+import { ledgerLivePath, readLedgerUnionRecordsSync } from "./ledger-grep.js";
+import { appendLedger } from "./ledger.js";
+import { isFoundryClaudeDeployment, OPENWEIGHT_REASONING_EFFORTS, withCashReservationObserver } from "./worker-provider.js";
 import { systemClock, type Clock } from "./clock.js";
 import { JUDGE_REPLAY_STALE_DAYS, judgeReplayPoolRefusal, readJudgeShadowPoolRecord, recordJudgeReplayFigures, type JudgeReplayFigures } from "./judge-shadow.js";
 import type { JudgeReplayFinishedRow } from "./judge-replay-batch.js";
@@ -61,12 +64,37 @@ export function deploymentCandidates(models: readonly DeployedModel[], incumbent
   })];
 }
 
+interface PendingTrial {
+  id: string;
+  models: string[];
+  proposal?: Proposal;
+  recovery?: {
+    inboxKeys: string[];
+    judgeKeys: string[];
+    since: string;
+    cashReservationObserved: boolean;
+  };
+}
+
 interface TrialState {
-  trialed: string[]; readinessDigests?: Record<string, string>; pending?: { id: string; models: string[]; proposal?: Proposal };
+  trialed: string[]; readinessDigests?: Record<string, string>; pending?: PendingTrial;
   /** W1-T12422: the models whose direct judge replay ran, and the readiness digest it ran at. */
   judgeTrialed?: string[]; judgeDigests?: Record<string, string>;
   /** W1-T14841: when each model's judge replay was last started, so stale figures buy one replay per bound, not one per pass. */
   judgeReplayedAt?: Record<string, string>;
+}
+
+function stringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function validPendingTrial(pending: PendingTrial): boolean {
+  if (typeof pending.id !== "string" || !stringArray(pending.models)) return false;
+  if (pending.proposal && (pending.proposal.id !== pending.id || typeof pending.proposal.summary !== "string")) return false;
+  const recovery = pending.recovery;
+  return recovery === undefined || (recovery !== null && stringArray(recovery.inboxKeys)
+    && stringArray(recovery.judgeKeys) && typeof recovery.since === "string" && Number.isFinite(Date.parse(recovery.since))
+    && typeof recovery.cashReservationObserved === "boolean");
 }
 
 export function readBakeoffTrialState(stateDir: string): TrialState {
@@ -77,17 +105,15 @@ export function readBakeoffTrialState(stateDir: string): TrialState {
     throw error;
   }
   const state = JSON.parse(raw) as TrialState;
-  if (!Array.isArray(state.trialed) || state.trialed.some((id) => typeof id !== "string") ||
+  if (!stringArray(state.trialed) ||
     (state.readinessDigests !== undefined && (state.readinessDigests === null || typeof state.readinessDigests !== "object" ||
       Array.isArray(state.readinessDigests) || Object.values(state.readinessDigests).some((digest) => typeof digest !== "string"))) ||
-    (state.judgeTrialed !== undefined && (!Array.isArray(state.judgeTrialed) || state.judgeTrialed.some((id) => typeof id !== "string"))) ||
+    (state.judgeTrialed !== undefined && !stringArray(state.judgeTrialed)) ||
     (state.judgeDigests !== undefined && (state.judgeDigests === null || typeof state.judgeDigests !== "object" || Array.isArray(state.judgeDigests) ||
       Object.values(state.judgeDigests).some((digest) => typeof digest !== "string"))) ||
     (state.judgeReplayedAt !== undefined && (state.judgeReplayedAt === null || typeof state.judgeReplayedAt !== "object" ||
       Array.isArray(state.judgeReplayedAt) || Object.values(state.judgeReplayedAt).some((at) => typeof at !== "string"))) ||
-    (state.pending && (typeof state.pending.id !== "string" || !Array.isArray(state.pending.models) ||
-      state.pending.models.some((id) => typeof id !== "string") ||
-      (state.pending.proposal && (state.pending.proposal.id !== state.pending.id || typeof state.pending.proposal.summary !== "string"))))) {
+    (state.pending && !validPendingTrial(state.pending))) {
     throw new Error("bake-off trial history is unreadable; refusing to spend");
   }
   return state;
@@ -162,7 +188,28 @@ export function renderJudgeReplays(outcomes: ReadonlyArray<{ key: string; outcom
     "| Model | Roles | Corpus | Cases sent | Rejected | Median $ per case | Pool |", "| --- | --- | --- | --- | --- | --- | --- |", ...lines].join("\n");
 }
 
-/** Claim before spending: an abandoned sweep or a restart cannot buy a second trial. */
+function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refusal?: unknown; cashUsd?: unknown; cashHeldUsd?: unknown }): boolean {
+  // Older bake-off rows included held reservations in cashUsd.
+  return row.billing === "cash" && row.status === "partial" && row.refusal === "fleet"
+    && row.cashUsd === 0 && (row.cashHeldUsd === undefined || row.cashHeldUsd === 0);
+}
+
+function unclaim(keys: readonly string[], trialed: readonly string[], ...digests: Array<Record<string, string> | undefined>): string[] {
+  const removed = new Set(keys);
+  for (const digest of digests) {
+    if (digest !== undefined) for (const id of removed) delete digest[id];
+  }
+  return trialed.filter((id) => !removed.has(id));
+}
+
+function canRequeueInterruptedTrial(stateDir: string, pending: PendingTrial): pending is PendingTrial & Required<Pick<PendingTrial, "recovery">> {
+  // Legacy claims predate the producer fence. A prepared proposal is already ready to publish.
+  const recovery = pending.recovery;
+  if (pending.proposal || !recovery || recovery.cashReservationObserved) return false;
+  return bakeoffHasNoCashReservation(stateDir, pending.id, recovery.since);
+}
+
+/** Claim first and persist possible spend before any paid request can be sent. */
 export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promise<Proposal[]> {
   let lock;
   try { lock = acquireDrainLock(join(input.stateDir, "bakeoff-trialed.lock")); }
@@ -187,15 +234,23 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       save();
       return proposal;
     };
-    // Recover the report write independently of the paid replay.
-    if (state.pending) return [publish()];
+    if (state.pending) {
+      if (!canRequeueInterruptedTrial(input.stateDir, state.pending)) return [publish()];
+      const { inboxKeys, judgeKeys } = state.pending.recovery;
+      state.trialed = unclaim(inboxKeys, state.trialed, state.readinessDigests);
+      state.judgeTrialed = unclaim(judgeKeys, state.judgeTrialed ?? [], state.judgeDigests, state.judgeReplayedAt);
+      delete state.pending;
+      save();
+      return [];
+    }
     if (!input.replay && !input.judgeReplay) return [];
     if (missing) {
       const history = readLedgerUnionRecordsSync(input.stateDir, { step: "inbox.bakeoff", refuseIncomplete: true });
       if (!history.ok) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${history.unread.join(", ")}`);
       for (const record of history.rows) {
-        const row = record as { step?: string; candidate?: string; model?: string; billing?: string; status?: string };
-        if (row.step !== "inbox.bakeoff" || row.status === "capacity_shortfall") continue;
+        const row = record as { step?: string; candidate?: string; model?: string; billing?: string; status?: string;
+          refusal?: string; cashUsd?: number; cashHeldUsd?: number };
+        if (row.step !== "inbox.bakeoff" || row.status === "capacity_shortfall" || zeroSpendFleetRefusal(row)) continue;
         if (typeof row.model === "string" && (row.billing === "cash" || row.billing === "subscription"))
           state.trialed.push(`${row.billing}:${row.model}`);
         for (const model of input.deployed) {
@@ -222,12 +277,15 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     const untrialed = input.judgeReplay ? findUntrialedModels(judgeable, state.judgeTrialed, state.judgeDigests) : [];
     const judged = input.judgeReplay ? [...untrialed, ...staleJudgeModels(judgeable, input, state, nowMs)
       .filter((model) => !untrialed.some((u) => key(u) === key(model)))] : [];
+    if (models.length === 0 && judged.length === 0) {
+      save();
+      return [];
+    }
+    const startedAt = clock.iso();
     if (judged.length > 0) {
       state.judgeReplayedAt ??= {};
-      for (const model of judged) state.judgeReplayedAt[key(model)] = clock.iso();
+      for (const model of judged) state.judgeReplayedAt[key(model)] = startedAt;
     }
-    save();
-    if (models.length === 0 && judged.length === 0) return [];
     const ids = models.map(key);
     const judgedIds = judged.map(key);
     const id = `bakeoff:${randomUUID()}`;
@@ -235,25 +293,40 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     for (const model of models) if (model.readinessDigest) state.readinessDigests[key(model)] = model.readinessDigest;
     state.judgeTrialed = [...new Set([...state.judgeTrialed, ...judgedIds])];
     for (const model of judged) if (model.readinessDigest) state.judgeDigests[key(model)] = model.readinessDigest;
-    state.pending = { id, models: [...new Set([...ids, ...judgedIds])] };
+    const recovery = { inboxKeys: ids, judgeKeys: judgedIds, since: startedAt, cashReservationObserved: false };
+    state.pending = { id, models: [...new Set([...ids, ...judgedIds])], recovery };
     save();
+    let fenceWritten = false;
+    const recordReservation = (requestId: string): void => {
+      if (fenceWritten) return;
+      // The state fence outlives rotation. Write it before the ledger and before the provider can be called.
+      recovery.cashReservationObserved = true;
+      save();
+      appendLedger(ledgerLivePath(input.stateDir), {
+        step: BAKEOFF_CASH_RESERVED_STEP, run_id: id, task_id: "inbox-bakeoff", request_id: requestId,
+      });
+      fenceWritten = true;
+    };
     let summary: string;
     try {
       const candidates = deploymentCandidates(models, input.incumbent);
-      const rows = models.length > 0 && input.replay ? await input.replay(candidates) : [];
-      // Capacity refusals bought no trial. Keep them eligible when the learned quota changes.
+      const replay = input.replay;
+      const rows = models.length > 0 && replay
+        ? await withCashReservationObserver(recordReservation, () => replay(candidates))
+        : [];
+      // Keep a model eligible if every arm hit a capacity or zero-spend fleet allowance refusal.
       const skipped = models.filter((model) => {
         const arms = candidates.filter((c) => c.id.startsWith(`${key(model)}:`));
-        return arms.length > 0 && arms.every((c) => rows.some((r) => r.candidate === c.id && r.status === "capacity_shortfall"));
+        return arms.length > 0 && arms.every((c) => rows.some((r) => r.candidate === c.id
+          && (r.status === "capacity_shortfall" || zeroSpendFleetRefusal(r))));
       }).map(key);
-      state.trialed = state.trialed.filter((id) => !skipped.includes(id));
-      for (const id of skipped) delete state.readinessDigests[id];
+      state.trialed = unclaim(skipped, state.trialed, state.readinessDigests);
       // W1-T10858: an open-weight arm is marked not eligible to lead until Azure's bill reconciles with its list price.
       const eligibility = models.length === 0 ? "" : invoiceLeadEligibility(rows, await readNewestInvoiceVerdictsAsync(input.stateDir));
       // W1-T12422: one replay at a time; a 429 or a budget stop leaves the model untrialed for a later pass.
       const replays: Array<{ key: string; outcome: JudgeReplayOutcome }> = [];
       for (const model of judged) {
-        const outcomes = await input.judgeReplay!(model);
+        const outcomes = await withCashReservationObserver(recordReservation, () => input.judgeReplay!(model));
         for (const outcome of outcomes) {
           replays.push({ key: key(model), outcome });
           if (outcome.row.outcome === "finished") {

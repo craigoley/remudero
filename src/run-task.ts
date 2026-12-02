@@ -38660,9 +38660,12 @@ function createInboxBakeoffReplay(
           const prior = refusals.get(candidate.id);
           if (prior) throw new Error(`bake-off candidate ${candidate.id} stopped: ${prior}`);
           const cash = candidate.billing === "cash";
+          // Automatic subscription trials must not reach an API-key transport outside the cash reservation fence.
+          const spawnConfig = candidates !== undefined && !cash && config.overflow === "api_key"
+            ? { ...config, overflow: "none" as const } : config;
           // The trial pins its deployment separately from the inbox mount's routing capability.
           const args = buildInboxDraftSpawnArgs({
-            cwd: worktreePath, settingsFile, prompt, config,
+            cwd: worktreePath, settingsFile, prompt, config: spawnConfig,
             mount: cash ? { ...baseMount, provider: "cash", model: candidate.mountModel ?? baseMount.model }
               : { ...baseMount, model: candidate.model, provider: "claude" },
             disallowedTools: INBOX_DRAFT_DISALLOWED_TOOLS,
@@ -38706,7 +38709,11 @@ function createInboxBakeoffReplay(
       }, runId });
       for (const row of rows) {
         const refusal = refusals.get(row.candidate);
-        if (refusal) row.label += ` PARTIAL (${refusal})`;
+        if (refusal) {
+          row.label += ` PARTIAL (${refusal})`;
+          row.status = "partial";
+          row.refusal = refusal;
+        }
       }
       console.log(`inbox-bakeoff: ${proposals.length} proposals (${proposals.map((p) => p.id).join(", ")}) on branch ${branch}\n`);
       return rows;
