@@ -8,6 +8,7 @@ import { CASH_INVOICE_RECONCILED_STEP, COST_EXPORTS_DIR, cashInvoiceAccounts, in
 import { runDeploymentBakeoff, type DeployedModel, type DeploymentBakeoffCandidate } from "#src/lib/bakeoff-trigger.js";
 import { renderBakeoff, type BakeoffRow } from "#src/lib/inbox-bakeoff.js";
 import type { Config } from "#src/lib/config.js";
+import { OPENWEIGHT_PRICES } from "#src/lib/worker-provider.js";
 import { buildMeasurementCadenceDaemonHooks, cashReconcileCommand } from "#test/helpers/run-task-test.js";
 
 type Row = Record<string, unknown>;
@@ -38,7 +39,9 @@ const close = (actual: number | null | undefined, expected: number, label: strin
   assert.ok(actual !== null && actual !== undefined && Math.abs(actual - expected) < 1e-9, `${label}: ${actual} is not ${expected}`);
 
 test("W1-T10858: a day is reconciled per deployment and meter against the actual-cost export", () => {
-  const result = reconcileCashInvoice({ day, accounts,
+  // DeepSeek-V4.1-Flash left the live price table (W1-T15593); a fixture row keeps the V4-vs-V4.1 meter split under test.
+  const prices = { ...OPENWEIGHT_PRICES, "DeepSeek-V4.1-Flash": { inputUsdPerMillion: 0.30, outputUsdPerMillion: 1.20, readAt: "2026-10-27" } };
+  const result = reconcileCashInvoice({ day, accounts, prices,
     receipts: [nano, deepseek, receipt("DeepSeek-V4-Flash", { input: 9_000_000, output: 9_000_000 }, "2026-11-13T23:59:59.000Z"),
       { ...deepseek, provider: "codex" }, { ...deepseek, step: "verdict" }],
     exportCsv: csv([...controlBill(0.102, 0.396), ...deepseekBill(0.1919, 0.02828, 0.5151),

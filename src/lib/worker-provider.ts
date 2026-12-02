@@ -1150,10 +1150,10 @@ export interface OpenWeightContextWindow {
 export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightContextWindow>> = {
   // Microsoft Learn: models sold directly by Azure, read 2026-10-27.
   "DeepSeek-V4-Flash": { totalTokens: 1_000_000, readAt: "2026-10-27" },
-  // Third-party figure; the V4.1 window is unconfirmed on Azure.
-  "DeepSeek-V4.1-Flash": { totalTokens: 1_000_000, readAt: "2026-10-27" },
   // Microsoft Learn: Kimi-K2.6 context window, read 2026-10-27.
   "Kimi-K2.6": { totalTokens: 262_144, readAt: "2026-10-27" },
+  // Foundry catalog: Kimi-K3.1-Pro (Direct from Azure, version 2026-11-04) context window 1,048,576, read 2026-12-01.
+  "Kimi-K3.1-Pro": { totalTokens: 1_048_576, readAt: "2026-12-01" },
   "claude-haiku-5-5": { totalTokens: 1_000_000, readAt: "2026-10-07" },
   "gpt-oss-120b": { totalTokens: 131_072, readAt: "2026-09-15" },
   "gpt-5-nano": { totalTokens: 272_000, readAt: "2026-09-15" },
@@ -4476,17 +4476,21 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
     inputUsdPerMillion: 0.19, outputUsdPerMillion: 0.51, cachedInputUsdPerMillion: 0.028,
     reservationInputUsdPerMillion: 0.19, readAt: "2026-10-27",
   },
-  // Azure Retail Prices API: Azure Deepseek Models / V4.1 Flash Input/Output/cached Glbl 1M
-  // Tokens, effective 2026-10-01; the same conservative cache reservation applies.
-  "DeepSeek-V4.1-Flash": {
-    inputUsdPerMillion: 0.30, outputUsdPerMillion: 1.20, cachedInputUsdPerMillion: 0.006,
-    reservationInputUsdPerMillion: 0.30, readAt: "2026-10-27",
-  },
+  // DeepSeek-V4.1-Flash was REMOVED from every cash table (W1-T15593): Microsoft retires the preview on
+  // 2026-12-15 with no replacement (model retirement schedule, read 2026-12-01). Its meter stem in
+  // cash-invoice-reconcile.ts is inert: the reconciler reads it only for a deployment the price table names.
   // Azure Retail Prices API: Azure Kimi / K2.6 Thinking Inp/Outp glbl Tokens, effective
   // 2026-05-01; K2.6 cached glbl Tokens effective 2026-07-01. Reserve full input rate.
   "Kimi-K2.6": {
     inputUsdPerMillion: 0.95, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.16,
     reservationInputUsdPerMillion: 0.95, readAt: "2026-10-27",
+  },
+  // Azure Retail Prices API: Azure Kimi / Kimi 3.1 Pro Inp Glbl, Kimi 3.1 Pro Outp Glbl, Kimi 3.1 Cached Inp Glbl
+  // 1M Tokens, effective 2026-11-01, read 2026-12-01 (the Direct-from-Azure family that bills K2.6, not the
+  // Fireworks or Baseten listings). Reserve the full input rate, as for every open-weight arm.
+  "Kimi-K3.1-Pro": {
+    inputUsdPerMillion: 2.3, outputUsdPerMillion: 11.5, cachedInputUsdPerMillion: 0.23,
+    reservationInputUsdPerMillion: 2.3, readAt: "2026-12-01",
   },
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
   // Azure serverless published rate. These are the two numbers this adapter has always used;
@@ -4614,7 +4618,6 @@ export const FOUNDRY_CLAUDE_DAILY_CAP_USD = { normal: 5, squeezed: 10 } as const
 export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly string[]>> = {
   // Clean json_object measured on the adapter's Azure route; Kimi remains undeclared.
   "DeepSeek-V4-Flash": ["json_object"],
-  "DeepSeek-V4.1-Flash": ["json_object"],
   "gpt-6.1-sol": ["json_object"],
 };
 
@@ -4622,8 +4625,9 @@ export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly strin
  *  admitted efforts enable it. Measured 2026-10-27; Kimi admits no effort parameter. */
 export const OPENWEIGHT_REASONING_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   "DeepSeek-V4-Flash": ["low", "medium", "high"],
-  "DeepSeek-V4.1-Flash": ["low", "medium", "high"],
   "Kimi-K2.6": [],
+  // Measured 2026-12-01: the Responses route refuses every reasoning.effort, as for K2.6.
+  "Kimi-K3.1-Pro": [],
 };
 
 /** Raised INSTEAD of sending a structured-output request a deployment cannot honour. Thrown before
@@ -4662,8 +4666,9 @@ export function openWeightResponseFormatField(
 export const OPENWEIGHT_TEMPERATURE: Readonly<Record<string, number | null>> = {
   // All three accepted temperature: 0 on the adapter's route, measured 2026-10-27.
   "DeepSeek-V4-Flash": 0,
-  "DeepSeek-V4.1-Flash": 0,
   "Kimi-K2.6": 0,
+  // Kimi-K3.1-Pro accepted temperature 0 with a correct tool call, measured 2026-12-01.
+  "Kimi-K3.1-Pro": 0,
   "claude-haiku-5-5": null,
   "gpt-oss-120b": 0,
   "gpt-5-nano": null,

@@ -750,7 +750,7 @@ export function reviewerCodeAdvanceFor(
     postPending: (pr) => postReviewPending({
       owner: at.owner, repo: at.repo, sha: pr.headSha, taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber), runId: at.runId,
       ledgerPath: at.ledgerPath, prUrl: pr.prUrl, reviewInputDigest: pr.reviewInputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION,
-      fetchLifecycle: () => fetchPrLifecycleAsync(pr.prUrl), judgeReviewerCode: judge,
+      fetchLifecycle: () => fetchPrLifecycleAsync(pr.prUrl), judgeReviewerCode: judge, requeueOnly: true,
     }),
   };
 }
@@ -1354,7 +1354,12 @@ export function buildSweepHook(
     // times only the start, since the batch runs on past the pass; its own inbox.draft_batch row reports the batch.
     const startDraftBatch = async () => {
       const passEndMs = systemClock.now();
-      if (!draftRunning && (draftStartedAtMs === undefined || passEndMs - draftStartedAtMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS)) {
+      // 2026-12-01: read the stored start on every pass, not only at boot. A restart overlaps the old daemon and the new
+      // one, and each started a batch the other had not seen: 5 of 34 gaps from 11-29 23:49Z to 12-01 11:51Z were under
+      // 50 minutes, each across a hand-off, the shortest 19.7.
+      const storedStartMs = readInboxDraftBatchStartMs(draftStartPath, passEndMs);
+      const lastStartMs = Math.max(draftStartedAtMs ?? Number.NEGATIVE_INFINITY, storedStartMs ?? Number.NEGATIVE_INFINITY);
+      if (!draftRunning && passEndMs - lastStartMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS) {
         draftStartedAtMs = passEndMs;
         try {
           writeAtomic(draftStartPath, JSON.stringify({ startedAtMs: passEndMs }) + "\n");
