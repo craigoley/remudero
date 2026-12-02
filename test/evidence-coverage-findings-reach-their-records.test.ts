@@ -283,11 +283,13 @@ test("private coverage context: the default API transport shells out and incompl
 test("W1-T15646 criterion 1: the default API transport subprocess reaches its shim under this process's own TMPDIR", (t) => {
   // A host whose temp root is not the default one (macOS's per-user TMPDIR) must not lose the subprocess's calls to the
   // shim. The own root sits outside /tmp, where a child given no TMPDIR falls back, so such a child reads a different
-  // root. It goes under this process's TMPDIR when that is already outside /tmp (a review sandbox makes only that,
-  // /tmp and the worktree writable); else under /var/tmp.
+  // root. The first writable parent outside /tmp wins: this process's TMPDIR, then /var/tmp, then the checkout's test/
+  // folder (ci-parity's `.tmp-w1-*` precedent). A review sandbox has no /var/tmp and only its worktree is writable
+  // outside /tmp; a host with none of the three fails here by name, never by skipping.
   const fallbackRoot = "/tmp";
   const outside = (path: string) => path !== fallbackRoot && !path.startsWith(`${fallbackRoot}/`);
-  const own = mkdtempSync(join(outside(tmpdir()) ? tmpdir() : "/var/tmp", "rmd-evidence-own-tmpdir-"));
+  const parents = [tmpdir(), "/var/tmp", join(REPO_ROOT, "test")].filter(outside);
+  const own = ownTempRoot(parents);
   const saved = process.env.TMPDIR;
   process.env.TMPDIR = own;
   t.after(() => {
@@ -299,6 +301,19 @@ test("W1-T15646 criterion 1: the default API transport subprocess reaches its sh
   assert.ok(outside(own), `the own TMPDIR ${own} sits outside the fallback temp root ${fallbackRoot}`);
   defaultTransportShellsOut(t);
 });
+
+/** A fresh `.tmp-w1-t15646-*` directory under the first parent that takes one; names every parent that refused. */
+function ownTempRoot(parents: string[]): string {
+  const refused: string[] = [];
+  for (const parent of parents) {
+    try {
+      return mkdtempSync(join(parent, ".tmp-w1-t15646-own-tmpdir-"));
+    } catch (error) {
+      refused.push(`${parent}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+    }
+  }
+  throw new Error(`no writable temp parent outside /tmp: ${refused.join("; ") || "none outside /tmp"}`);
+}
 
 function defaultTransportShellsOut(t: TestContext): void {
   const f = fixture(t);
