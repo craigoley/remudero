@@ -30,7 +30,7 @@ test("a new lane is charged its typical peak with one tail shared against the re
   assert.deepEqual([shared.target, shared.binding], [5, "container"]);
   assert.equal(shared.projectionMib, CONTAINER_BASE + 5 * 1767);
   assert.ok(shared.projectionMib! <= LIVE.containerOnsetMib!, "the projection at the target stays under memory.high");
-  assert.equal(laneTargetPayload(shared, { mode: "enforce", fixed: 3, inFlight: 0 }).per_lane_typical_mib, 1767);
+  assert.equal(laneTargetPayload(shared, { mode: "enforce", inFlight: 0 }).per_lane_typical_mib, 1767);
 });
 
 test("a new lane's tail above the reserved one is charged once, not per lane", () => {
@@ -77,8 +77,9 @@ test("readLaneMemory carries the class typical and both reserved tails from the 
 
 // OBSERVED 2026-11-19 04:07Z-04:24Z, Azure core daemon after this file's fix: the target grew one lane a reading to 6
 // over a fixed pool of 3, so a pressure shed (the previous target less one) would have read 5, 4, 3 before it held a
-// single admission back.
-test("the lane target never grows past the lane pool, so a pressure shed bites on its first reading", () => {
+// single admission back. W1-T15381: the shed is now taken from the lanes in flight, so it bites at once with or without
+// a pool bound; enforce passes none, and only shadow still holds the target to sweep.dispatchLanes.
+test("the lane target never grows past a shadow lane pool, and a pressure shed bites on its first reading", () => {
   const roomy = { ...LIVE, containerBaseMib: 2000, hostBaseAvailableMib: 50_000, perLaneTypicalMib: 816, containerTailMib: 4275, hostTailMib: 4275 };
   let previous = laneTarget({ inFlight: 2, cpuCount: 8, maxLanes: 3, memory: roomy }).next;
   for (let tick = 0; tick < 5; tick++) previous = laneTarget({ previous, inFlight: 2, cpuCount: 8, maxLanes: 3, memory: roomy }).next;
@@ -86,5 +87,12 @@ test("the lane target never grows past the lane pool, so a pressure shed bites o
   assert.deepEqual([capped.target, capped.binding], [3, "fixed"]);
 
   const shed = laneTarget({ previous: capped.next, inFlight: 2, cpuCount: 8, maxLanes: 3, memory: { ...roomy, containerPressed: true } });
-  assert.deepEqual([shed.target, shed.binding], [2, "pressure"], "the first pressed reading admits no new lane over the two running");
+  assert.deepEqual([shed.target, shed.binding], [1, "pressure"], "the first pressed reading admits no new lane over the two running");
+
+  // Unbounded by a pool (enforce), the same climb reaches 6 as observed, and the first pressed reading still sheds at once.
+  let open = laneTarget({ inFlight: 2, cpuCount: 8, memory: roomy }).next;
+  for (let tick = 0; tick < 5; tick++) open = laneTarget({ previous: open, inFlight: 2, cpuCount: 8, memory: roomy }).next;
+  assert.ok(open.target > 3, `the unbounded target outgrew the pool: ${open.target}`);
+  const openShed = laneTarget({ previous: open, inFlight: 2, cpuCount: 8, memory: { ...roomy, containerPressed: true } });
+  assert.deepEqual([openShed.target, openShed.binding], [1, "pressure"]);
 });

@@ -7,7 +7,7 @@ import { runFixRung, buildSweepEffects, runPlanScopedFixRound, routeFix,
   finishTransientRetry, implementAttemptOutcome } from "./helpers/run-task-test.js";
 import type { WorkerResult } from "../src/lib/worker.js";
 import { buildFixProgressInput, FIX_BUDGET_JUDGE_SITES, type FixProgressJudge } from "../src/lib/fix-progress-judge.js";
-import { judgeSloRebuild, BLOCKER_SLO_MS } from "../src/lib/pr-blocker.js";
+import { judgeSloRebuild } from "../src/lib/pr-blocker.js";
 import { systemClock } from "../src/lib/clock.js";
 import { createSweepFixAdmissionController, checkQueueGovernor, deriveQueueGovernorTrailingFlow,
   DEFAULT_SWEEP_POLICY, runSweep, readFixHostPressure, PLAN_REPAIR_DISPATCH_STEP, REARMED_AFTER_DISARM_STEP,
@@ -173,7 +173,8 @@ describe("test/every-fixed-repair-budget-defers-to-the-progress-judge.test.ts", 
 
   test("a third rebuild on the same day is judged instead of refused", async () => {
     const slo = { blocker: "escalated" as const, owner: "NONE", reasonClass: "no-op-hold" as const,
-      blockerAgeMs: BLOCKER_SLO_MS + 1, nowMs: NOW,
+      // W1-T15382: any measured deadline; the hold is one millisecond past it.
+      deadlineMs: 30 * 60_000, blockerAgeMs: 30 * 60_000 + 1, nowMs: NOW,
       rungHistory: Array.from({ length: 2 }, () => ({ rung: "rebuild" as const, atMs: NOW, atThisHead: true })) };
     assert.equal((await judgeSloRebuild(slo, input(), async facts => {
       assert.equal(facts.remedyHistory?.length, 2);
