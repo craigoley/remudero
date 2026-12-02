@@ -1,8 +1,44 @@
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { systemClock, type Clock } from "./clock.js";
 import { writeAtomicAsync } from "./fs-race-safe.js";
+import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, realLedgerFs, rotationStatKey } from "./ledger-union.js";
+
+/** Bytes from live, rotation and digest files. Rotations count source reads for parsing, including failed decodes. */
+export function gardenLedgerMeter() {
+  let bytes = 0;
+  let rotations = 0;
+  return {
+    fs: {
+      ...realLedgerFs,
+      readFileSync(path: string): Buffer {
+        const buffer = realLedgerFs.readFileSync(path);
+        bytes += buffer.length;
+        rotations += ledgerRotationEntries([basename(path)], dirname(path)).length;
+        return buffer;
+      },
+      readRangeSync(path: string, start: number, end: number): Buffer {
+        const buffer = realLedgerFs.readRangeSync(path, start, end);
+        bytes += buffer.length;
+        return buffer;
+      },
+    },
+    fields: () => ({ ledger_bytes_read: bytes, ledger_rotations_parsed: rotations }),
+  };
+}
+
+export type GardenLedgerReadFields = ReturnType<ReturnType<typeof gardenLedgerMeter>["fields"]>;
+
+export function readWindowedGardenLedger(stateDir: string, holder: string, steps: readonly string[],
+  sinceTs: string | undefined, { fs }: ReturnType<typeof gardenLedgerMeter>) {
+  const wanted = new Set(steps);
+  const { rotationRecords } = ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    { holder, reducerVersion: `1:${JSON.stringify(steps)}`,
+      statKey: (path) => rotationStatKey(fs.statSync(path), true) }, fs);
+  // Keep the union's archive cutoff and unread-file handling. A digest holds the whole rotation's requested steps.
+  return readLedgerUnionRecordsSync(stateDir, { step: steps, sinceTs, refuseIncomplete: true, rotationRecords }, fs);
+}
 
 export const GARDENER_RUNTIME_VERSION = 1;
 export const GARDENER_RUNTIME_FILE = "gardener-runtime.json";

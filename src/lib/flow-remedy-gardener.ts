@@ -10,6 +10,7 @@ import { rowPrNumber } from "./fix-progress-judge.js";
 import { measureRemedy, prHoursMetric, REMEDY_WIDENED_BEFORE_WINDOW_MS } from "./remedy-effect.js";
 import { slug } from "./feedback-docket.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
+import { gardenLedgerMeter, type GardenLedgerReadFields } from "./gardener-runtime.js";
 import { ghExec } from "./github-transport.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { createHash } from "node:crypto";
@@ -230,12 +231,12 @@ export function ladderRotationDigests(stateDir: string, steps: readonly string[]
 /** The ledger union the ladder reads: `steps` plus the kind's own receipt and escalation rows. Archived rotations come
  *  from {@link ladderRotationDigests}; an injected hook replaces them, and `null` parses every archive. */
 export function readLadderRecords(stateDir: string, kind: LadderKind, steps: readonly string[] = ["sweep.disposed"],
-  rotationRecords?: LedgerRotationHook | null): LedgerRecord[] {
+  rotationRecords?: LedgerRotationHook | null, fs?: LedgerGrepFsDeps): LedgerRecord[] {
   const step = [...new Set([...steps, kind.receiptStep, kind.escalatedStep, PR_TERMINAL_STEP])];
-  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step) : rotationRecords;
+  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step, fs) : rotationRecords;
   const read = readLedgerUnionRecordsSync(stateDir, {
     step, requireArchives: true, refuseIncomplete: true, ...(hook === null ? {} : { rotationRecords: hook }),
-  });
+  }, fs);
   if (!read.ok) throw new Error(`${kind.stem} ledger union unreadable: ${read.unread.join(", ") || "missing or incomplete rotations"}`);
   return read.rows as LedgerRecord[];
 }
@@ -754,9 +755,9 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
 /** W1-T5538: prices observed PR waits and files one admitted remedy for an unowned or uncleared cause. */
 export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): GardenSpec<"draft", Inventory, FlowAction, GardenCheckout> {
   const clock = deps.clock ?? systemClock;
-  const inventory = (fileable?: LadderFileable): Inventory => {
+  const inventory = (meter: ReturnType<typeof gardenLedgerMeter>, fileable?: LadderFileable): Inventory => {
     const records = sources.ledgerRecords ? sources.ledgerRecords()
-      : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, ...FLOW_ROUND_STEPS]);
+      : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, ...FLOW_ROUND_STEPS], undefined, meter.fs);
     const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER);
     if (plan.degraded) deps.log("flow.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable?.length) throw new Error(`flow plan shards unreadable: ${plan.unreadable.join(", ")}`);
@@ -767,14 +768,12 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
   };
   const admission = sources.admission;
   const enabled = admission?.settings?.mode === "shadow" && admission.settings.disposition === "shadow";
-  return ladderGardenSpec(deps, {
-    kind: FLOW_LADDER, sources,
-    inventory,
-    ...(enabled ? { inventoryAsync: async (fileable?: LadderFileable): Promise<Inventory> => {
-      const ordinary = inventory(fileable);
+  const inventoryWithAdmission = enabled ? async (meter: ReturnType<typeof gardenLedgerMeter>, fileable?: LadderFileable): Promise<Inventory> => {
+      const ordinary = inventory(meter, fileable);
       try {
         const report = await observeAdmissionFlow(deps, admission);
-        const records = sources.ledgerRecords ? sources.ledgerRecords() : readLadderRecords(deps.stateDir, ADMISSION_FLOW_LADDER, [ADMISSION_FLOW_STEP]);
+        const records = sources.ledgerRecords ? sources.ledgerRecords() :
+          readLadderRecords(deps.stateDir, ADMISSION_FLOW_LADDER, [ADMISSION_FLOW_STEP], undefined, meter.fs);
         const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, ADMISSION_FLOW_LADDER);
         if (plan.degraded || plan.unreadable?.length) throw new Error("admission-plan-unreadable");
         // The default plan status/trailer-only history cannot manufacture a build merge. A
@@ -794,6 +793,22 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
       } catch { // Admission evidence loss holds only its proposal; ordinary trusted flow remains available.
         deps.log("admission_flow.proposal_unknown", { reason: "admission-inventory-unreadable", permission: "not-granted" }); return ordinary;
       }
+  } : undefined;
+  const ledgerReads = new WeakMap<Inventory, GardenLedgerReadFields>();
+  const measured = (result: Inventory, meter: ReturnType<typeof gardenLedgerMeter>): Inventory => {
+    if (sources.ledgerRecords === undefined) ledgerReads.set(result, meter.fields());
+    return result;
+  };
+  return ladderGardenSpec(deps, {
+    kind: FLOW_LADDER, sources,
+    inventory: (fileable) => {
+      const meter = gardenLedgerMeter();
+      return measured(inventory(meter, fileable), meter);
+    },
+    ...(inventoryWithAdmission ? { inventoryAsync: async (fileable?: LadderFileable) => {
+      const meter = gardenLedgerMeter();
+      return measured(await inventoryWithAdmission(meter, fileable), meter);
     } } : {}),
+    onScorecard: (result, card) => { Object.assign(card, ledgerReads.get(result)); },
   });
 }

@@ -10,6 +10,7 @@ import { RULE_SUITE_NAME_RE } from "./ci-parity.js";
 import { ghIssueGatewayAsync, type Escalation } from "./escalate.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, gardenUnitJournal, type GardenTaskIdMinter } from "./gardener.js";
+import { gardenLedgerMeter, type GardenLedgerReadFields } from "./gardener-runtime.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { ensureHeldTokenFresh } from "./github-app.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
@@ -278,6 +279,8 @@ export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepF
   };
 }
 
+const ciFrictionReadFields = new WeakMap<readonly LedgerRecord[], GardenLedgerReadFields>();
+
 /**
  * The gardener's whole ledger history. Archived rotations are answered from durable digests, so a pass after
  * the first decompresses only rotations cut since the last one; the rows are the full union's, unchanged.
@@ -285,10 +288,12 @@ export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepF
 export function readCiFrictionLedgerRecords(
   stateDir: string,
   reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
-  digests: CiFrictionRotationDigests = ciFrictionRotationDigests(stateDir),
+  digests?: CiFrictionRotationDigests,
 ): LedgerRecord[] {
+  const meter = digests === undefined && reader === readLedgerUnionRecordsSync ? gardenLedgerMeter() : undefined;
+  const rotations = digests ?? ciFrictionRotationDigests(stateDir, meter?.fs);
   const checked = (options: Parameters<typeof readLedgerUnionRecordsSync>[1]): LedgerRecord[] => {
-    const read = reader(stateDir, options);
+    const read = reader(stateDir, options, meter?.fs);
     if (!read.ok) {
       const reason = read.archiveCount === 0
         ? "no ledger rotations"
@@ -299,27 +304,31 @@ export function readCiFrictionLedgerRecords(
     }
     return read.rows as LedgerRecord[];
   };
-  const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.steps });
+  const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: rotations.steps });
+  const finish = (): LedgerRecord[] => {
+    if (meter) ciFrictionReadFields.set(rows, meter.fields());
+    return rows;
+  };
   const byRun = runPrIndex(rows);
   const byHead = headPrIndex(rows);
   const missing = new Set<string>();
   for (const row of rows) {
     if (row.step === "fix.dispatch" && typeof row.head_sha === "string" && !byHead.has(row.head_sha) && !byRun.has(String(row.run_id))) missing.add(row.head_sha);
   }
-  if (missing.size === 0) return rows;
+  if (missing.size === 0) return finish();
   // headPrIndex also accepts association witnesses from review/verdict rows. Recover only heads
   // the retained dispatches need, preserving that attribution without keeping every unrelated row.
   const pattern = new RegExp([...missing].map(head => JSON.stringify(head).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
   const recovered = new Set<string>();
   // The pattern narrows the live file; each archive answers with its witnesses, which the head check below narrows.
-  for (const row of checked({ pattern, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.witnesses })) {
+  for (const row of checked({ pattern, requireArchives: true, refuseIncomplete: true, rotationRecords: rotations.witnesses })) {
     if (typeof row.head_sha !== "string" || !missing.has(row.head_sha) || recovered.has(row.head_sha)) continue;
     const pr = typeof row.pr_number === "number" ? row.pr_number : prNumberFromUrl(row.pr_url);
     if (pr === undefined) continue;
     rows.push({ step: row.step, head_sha: row.head_sha, pr_number: pr });
     recovered.add(row.head_sha);
   }
-  return rows;
+  return finish();
 }
 
 export interface CiFrictionCause {
@@ -1996,6 +2005,7 @@ export function ciFrictionEscalation(action: CiFrictionGardenAction): Escalation
 /** The repo's own CI friction as a gardener spec (gardener.ts, W1-T4110). */
 export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGardenSources): GardenSpec<CiFrictionGardenClass, CiFrictionInventory, CiFrictionGardenAction, GardenCheckout> {
   const clock: Clock = deps.clock ?? systemClock;
+  const inventoryLedgerReads = new WeakMap<CiFrictionInventory, GardenLedgerReadFields>();
   // W1-T14624: this pass's release I/O. A garden child exits when its pass returns, so the awaited path waits for it.
   let releasing: Promise<unknown> = Promise.resolve();
   const freshToken = sources.freshToken ?? (() => ensureHeldTokenFresh());
@@ -2003,16 +2013,19 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
    *  token near expiry there, and it logs each stage's duration. The sync path runs it straight through and keeps
    *  W1-T14623's refusal of an expired token; only an `awaited` pass renews. */
   function* inventorySteps(awaited: boolean): Generator<"github_read", CiFrictionInventory, void> {
+    let ledgerRead: GardenLedgerReadFields | undefined;
     const timed = <T>(name: CiFrictionStage, run: () => T): T => {
       const startedAt = clock.now();
       try {
         return run();
       } finally {
-        deps.log(CI_FRICTION_STAGE_STEP, { name, started_at: fixedClock(startedAt).iso(), duration_ms: Math.max(0, clock.now() - startedAt) });
+        deps.log(CI_FRICTION_STAGE_STEP, { name, started_at: fixedClock(startedAt).iso(), duration_ms: Math.max(0, clock.now() - startedAt),
+          ...(name === "unit_collection" ? ledgerRead : undefined) });
       }
     };
     const { records, plan, ownerSearch, collected } = timed("unit_collection", () => {
       const records = sources.ledgerRecords();
+      ledgerRead = ciFrictionReadFields.get(records);
       const plan = sources.planState();
       const ownerSearch: CiFrictionOwnerSearch = sources.ownerSearch.pin?.() ?? sources.ownerSearch;
       return { records, plan, ownerSearch, collected: ciFrictionRoundsFromLedger(records) };
@@ -2053,7 +2066,9 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     if (workflowGaps.length > 0) deps.log("ci-friction.workflow_ownership_unresolved", { gaps: workflowGaps });
     const registrations = plan.tasks.flatMap((task) => task.preventionSource && !("state" in task.preventionSource) ? [task.preventionSource] : []).slice(0, 32);
     const preventionSources = { registrations, unavailable: plan.tasks.length - registrations.length };
-    return { priced, rounds, ladder, preventionSources, ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
+    const inventory = { priced, rounds, ladder, preventionSources, ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) } satisfies CiFrictionInventory;
+    if (ledgerRead !== undefined) inventoryLedgerReads.set(inventory, ledgerRead);
+    return inventory;
   }
   const spec: GardenSpec<CiFrictionGardenClass, CiFrictionInventory, CiFrictionGardenAction, GardenCheckout> = {
     name: "ci-friction",
@@ -2102,6 +2117,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       deps.log(CI_FRICTION_STAGE_STEP, { name: "scorecard" satisfies CiFrictionStage, started_at: fixedClock(startedAt).iso(),
         duration_ms: Math.max(0, clock.now() - startedAt) });
       return {
+        ...inventoryLedgerReads.get(inv),
         ownership_reconsiderations: plan.actions.flatMap(action => action.decision.kind === "draft" && action.decision.reconsideration ? [action.decision.reconsideration] : []),
         prevention_sources: inv.preventionSources?.registrations ?? [],
         prevention_source_unavailable: inv.preventionSources?.unavailable ?? null,

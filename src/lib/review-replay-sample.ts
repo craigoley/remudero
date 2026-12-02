@@ -3,11 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { systemClock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { createIncrementalLedgerUnion, type readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { loadReviewerHealthState, reviewerHealthStatePath } from "./reviewer-health.js";
 import { classifyReviewOutcome, reviewReplayInputDigest, type ReviewOutcomeClass,
   type ReviewOutcomeDecision, type ReviewReplayInput } from "./review-outcome-class.js";
 import { gardenLedgerBucket, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
+import { gardenLedgerMeter, type GardenLedgerReadFields } from "./gardener-runtime.js";
 
 export const REVIEW_REPLAY_SAMPLE_PATH = "test/fixtures/review-replay/sample.ndjson";
 export const REVIEW_REPLAY_READ_STEPS = ["review.replay_input", "review.posted", "review.reviewer.skipped",
@@ -228,9 +229,16 @@ function reviewerRegressionExclusions(stateDir: string): string[] {
   return [...shas];
 }
 
+const reviewReplayMeter = gardenLedgerMeter();
+const reviewReplayLedgerUnion = createIncrementalLedgerUnion({
+  holder: "review-replay", reducerVersion: "1", strictFileIdentity: true,
+  // Keep torn lines from every step, including steps outside the replay query.
+  rawPattern: /(?:)/,
+}, reviewReplayMeter.fs);
+
 function readReviewReplaySample(options: { stateDir: string; generatorRevision: string;
   since?: string; readLedger?: typeof readLedgerUnionRecordsSync }): ReviewReplaySample {
-  const ledger = (options.readLedger ?? readLedgerUnionRecordsSync)(options.stateDir,
+  const ledger = (options.readLedger ?? reviewReplayLedgerUnion)(options.stateDir,
     { step: REVIEW_REPLAY_READ_STEPS, requireArchives: true, refuseIncomplete: true });
   if (!ledger.ok || ledger.torn > 0) throw new Error("review replay refuses an incomplete ledger union");
   return deriveReviewReplaySample(ledger.rows, { ...options,
@@ -247,9 +255,18 @@ export function refreshReviewReplaySample(options: { stateDir: string; root: str
 export function reviewReplayGardenSpec(deps: GardenerDeps, generatorRevision: () => string,
   options: { readLedger?: typeof readLedgerUnionRecordsSync } = {}):
   GardenSpec<"refresh", string, GardenAction<"refresh"> & { content: string }, GardenCheckout> {
-  const inventory = (): string => serializeReviewReplaySample(readReviewReplaySample({
-    stateDir: deps.stateDir, generatorRevision: generatorRevision(), readLedger: options.readLedger,
-  }));
+  let ledgerRead: GardenLedgerReadFields | undefined;
+  const inventory = (): string => {
+    const rotationsBefore = reviewReplayMeter.fields().ledger_rotations_parsed;
+    const content = serializeReviewReplaySample(readReviewReplaySample({
+      stateDir: deps.stateDir, generatorRevision: generatorRevision(), readLedger: options.readLedger,
+    }));
+    if (options.readLedger === undefined) ledgerRead = {
+      ledger_bytes_read: reviewReplayLedgerUnion.lastPass().readBytes,
+      ledger_rotations_parsed: reviewReplayMeter.fields().ledger_rotations_parsed - rotationsBefore,
+    };
+    return content;
+  };
   return { name: "review-replay", classes: ["refresh"], decision: ["refresh"],
     cheapFingerprint: () => `${generatorRevision()}:${gardenLedgerBucket(deps.clock ?? systemClock)}`,
     inventory, fingerprint: content => content,
@@ -258,7 +275,7 @@ export function reviewReplayGardenSpec(deps: GardenerDeps, generatorRevision: ()
       return existsSync(path) && readFileSync(path, "utf8") === content ? [] :
         [{ class: "refresh", target: REVIEW_REPLAY_SAMPLE_PATH, reason: "new recorded review inputs", content }];
     },
-    scorecard: (_content, plan) => ({ proposed: plan.actions.length }),
+    scorecard: (_content, plan) => ({ proposed: plan.actions.length, ...ledgerRead }),
     apply: (ws, plan) => {
       const content = plan.actions[0]?.content;
       if (content === undefined) return undefined;

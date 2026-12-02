@@ -11,6 +11,7 @@ import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenTaskIdMinter, type GardenTaskIdRelease } from "./gardener.js";
 import { pullsForCommitRestArgs } from "./fold-debt-pull.js";
+import { gardenLedgerMeter } from "./gardener-runtime.js";
 import { ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ledgerRotationDigests, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { linkWorktreeNodeModules } from "./worker.js";
@@ -897,13 +898,13 @@ export const SELECTOR_SHADOW_OBSERVATION_DIGEST_VERSION = "1";
  *  so a live-only read was a rolling window that could never accumulate: OBSERVED 2026-11-04 on the fleet
  *  host, 118 live runs against 2631 in the union. A pass is a fresh child, so each archive is answered from
  *  its durable digest and only a rotation cut since the last pass is decompressed. */
-export function readSelectorShadowObservations(stateDir: string): { observations: SelectorShadowObservation[]; unreadable: number } {
+export function readSelectorShadowObservations(stateDir: string, meter = gardenLedgerMeter()): { observations: SelectorShadowObservation[]; unreadable: number } {
   // ledger-read-intent: union — rotation retains only the newest rows of the step live.
   const read = readLedgerUnionRecordsSync(stateDir, {
     pattern: SELECTOR_SHADOW_OBSERVATION_LINE, step: SELECTOR_SHADOW_OBSERVATION_STEP, refuseIncomplete: true,
     rotationRecords: ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => row.step === SELECTOR_SHADOW_OBSERVATION_STEP),
-      { holder: "selector-shadow.observation", reducerVersion: SELECTOR_SHADOW_OBSERVATION_DIGEST_VERSION }).rotationRecords,
-  });
+      { holder: "selector-shadow.observation", reducerVersion: SELECTOR_SHADOW_OBSERVATION_DIGEST_VERSION }, meter.fs).rotationRecords,
+  }, meter.fs);
   if (!read.ok) throw new Error(`selector shadow: the observation store is unreadable: ${read.unread.join(", ")}`);
   const observations = new Map<number, SelectorShadowObservation>();
   let unreadable = read.torn;
@@ -1306,9 +1307,10 @@ async function repairSelectorShadowMisses(
 async function accumulateSelectorShadow(
   deps: GardenerDeps, readings: readonly SelectorShadowReading[], window: SelectorShadowReport, replay: SelectorShadowReplay | undefined,
   attribute: (observation: SelectorShadowObservation) => Promise<SelectorShadowObservation>,
-  reattribute: (observation: SelectorShadowObservation) => Promise<SelectorShadowObservation> = attribute,
+  reattribute: (observation: SelectorShadowObservation) => Promise<SelectorShadowObservation>,
+  meter: ReturnType<typeof gardenLedgerMeter>,
 ): Promise<SelectorShadowAccumulatedReport> {
-  const stored = readSelectorShadowObservations(deps.stateDir);
+  const stored = readSelectorShadowObservations(deps.stateDir, meter);
   const all = new Map(stored.observations.map((o) => [o.runId, o]));
   let appended = 0;
   const append = (observation: SelectorShadowObservation): void => {
@@ -1743,10 +1745,12 @@ export async function runSelectorShadowGardener(
   // A stored run is re-asked only about main at its base: this window's retry recoveries are not its evidence.
   const reattribute = (observation: SelectorShadowObservation) => attributeSelectorShadowObservation(observation,
     { recoveredInWindow: new Set(), ...(main === undefined ? {} : { mainFailures: main }) });
-  const accumulated = await accumulateSelectorShadow(deps, readings, report, options.replay, attribute, reattribute);
+  const meter = gardenLedgerMeter();
+  const accumulated = await accumulateSelectorShadow(deps, readings, report, options.replay, attribute, reattribute, meter);
   deps.log("selector-shadow.report", {
     ...accumulated, misses: accumulated.misses.slice(0, 20),
     unattributed: { ...accumulated.unattributed, misses: accumulated.unattributed.misses.slice(0, 20) },
+    ...meter.fields(),
   });
   // The W1-T5350 guard still sees every unseen miss, so a mass or base run is skipped whole as before;
   // an unattributed miss it keeps is ledgered with its reason and never files a repair shard.

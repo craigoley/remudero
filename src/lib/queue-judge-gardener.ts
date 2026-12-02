@@ -11,13 +11,12 @@ import {
   gardenEffectsPath, gardenStatePath, initialGardenState, readGardenEffects, readGardenState, writeGardenEffects,
   type GardenAction, type GardenCheckout, type GardenEffect, type GardenerDeps, type GardenSpec,
 } from "./gardener.js";
-import { medianMs } from "./gardener-runtime.js";
+import { gardenLedgerMeter, medianMs, readWindowedGardenLedger, type GardenLedgerReadFields } from "./gardener-runtime.js";
 import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
 import { readIncidentLifecycleStore, type IncidentLifecycleRecord } from "./incident-lifecycle.js";
 import { JudgeWorkerFailedError } from "./issue-revalidation-garden.js";
 import type { CapabilityLadder, Mount } from "./mounts.js";
 import { OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEffectiveWindow, selectOpenWeightModel } from "./worker-provider.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { reparkStaleRuling } from "./machine-filing.js";
 import { backlogCitedSteps, backlogLandingGuard } from "./backlog-gardener.js";
 import { streakRefusal } from "./non-worker-verdict.js";
@@ -1005,7 +1004,8 @@ export function applyQueueJudgeActions(
 const fmt = (n: number | null): string => (n === null ? "none" : String(n));
 
 /** The spec's sources: production readers over `deps`, each replaceable by `overrides`. */
-export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<QueueJudgeSources> = {}): QueueJudgeSources {
+export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<QueueJudgeSources> = {},
+  meter = gardenLedgerMeter()): QueueJudgeSources {
   const clock = overrides.clock ?? deps.clock ?? systemClock;
   const sources: QueueJudgeSources = {
     repoRoot: deps.repoRoot,
@@ -1014,7 +1014,8 @@ export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<Qu
     plan: () => planInventory(deps.repoRoot, deps.stateDir),
     readShard: (rel) => readFileSync(join(deps.repoRoot, rel), "utf8"),
     ledger: (steps, sinceIso) => {
-      const read = readLedgerUnionRecordsSync(deps.stateDir, { step: steps, refuseIncomplete: true, ...(sinceIso ? { sinceTs: sinceIso } : {}) });
+      const holder = `queue-judge.${evidenceHash(steps)}`;
+      const read = readWindowedGardenLedger(deps.stateDir, holder, steps, sinceIso, meter);
       if (!read.ok) throw new Error(`queue judge: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },
@@ -1049,6 +1050,7 @@ export function queueJudgeGardenSpec(
 ): GardenSpec<QueueJudgeClass, QueueJudgeInventory, QueueJudgeAction, GardenCheckout> {
   const sources = buildQueueJudgeSources(deps, overrides);
   const clock = sources.clock;
+  const ledgerReads = new WeakMap<QueueJudgeInventory, GardenLedgerReadFields>();
   return {
     name: QUEUE_JUDGE_NAME,
     classes: QUEUE_JUDGE_CLASSES,
@@ -1062,7 +1064,12 @@ export function queueJudgeGardenSpec(
       return changed >= ranking.threshold ? `due:${changed}` : `quiet:${ranking.at}`;
     },
     inventory: () => { throw new Error("the queue judge asks its judge asynchronously: drive it with runGardenAsync"); },
-    inventoryAsync: () => queueJudgeInventory(sources, deps),
+    inventoryAsync: async () => {
+      const meter = gardenLedgerMeter();
+      const inventory = await queueJudgeInventory(buildQueueJudgeSources(deps, overrides, meter), deps);
+      if (overrides.ledger === undefined) ledgerReads.set(inventory, meter.fields());
+      return inventory;
+    },
     fingerprint: (i) => `${i.signature}:${i.moves.length}`,
     unfinished: (i) => i.moves.length > 0,
     candidates: (i) => i.moves,
@@ -1071,7 +1078,7 @@ export function queueJudgeGardenSpec(
         open: i.open, asked: i.asked, skipped: i.skipped ?? null, moves: i.moves.length, shadowed: i.shadowed.map((a) => a.target), escalated: i.escalated,
         refused: i.refused.length, scored: i.scored.map((o) => `${o.task_id}:${o.verdict}`), acting: plan.acting,
         deferred: i.deferred.map((a) => ({ task_id: a.target, class: a.class, expected_cost_of_delay: a.expectedCostOfDelay })),
-        bound: i.bound ?? null, records: i.records,
+        bound: i.bound ?? null, records: i.records, ...ledgerReads.get(i),
       };
       if (i.asked) deps.log(QUEUE_JUDGE_SCORECARD_STEP, card);
       return card;
