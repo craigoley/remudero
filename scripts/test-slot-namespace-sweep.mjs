@@ -22,11 +22,14 @@ export function runNamespaceSweep(argv, seams = {}) {
   }
 }
 
-if (isMainModule(import.meta.url)) {
-  if (process.argv.includes('--help') || process.argv.includes('-h')) { console.log(HELP); }
-  else {
-    const { rows, status } = runNamespaceSweep(process.argv.slice(2));
-    for (const row of rows) console.log(JSON.stringify(row));
-    process.exitCode = status;
-  }
+/** The CLI: prints help, or one JSON line per slot record; returns the exit status. */
+export function main(argv, print = line => console.log(line), seams = {}) {
+  if (argv.includes('--help') || argv.includes('-h')) { print(HELP); return 0; }
+  const { rows, status } = runNamespaceSweep(argv, seams);
+  for (const row of rows) print(JSON.stringify(row));
+  return status;
 }
+
+// diff-cov: process-boundary - direct CLI guard; imported tests cover `main()`, while this wrapper
+// only translates its return code into process.exitCode for a real invocation.
+if (isMainModule(import.meta.url)) process.exitCode = main(process.argv.slice(2));

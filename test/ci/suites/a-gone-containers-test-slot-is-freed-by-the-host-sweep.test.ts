@@ -10,6 +10,7 @@
  * owner container absent from a complete census); heartbeat silence alone, a live container or an incomplete census keeps it.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +21,8 @@ import {
   type ContainerCensus, type ReservedTreeProbeHost, type TestSlotHolder,
 } from "#src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { runNamespaceSweep } from "#scripts/test-slot-namespace-sweep.mjs";
+import { main, runNamespaceSweep } from "#scripts/test-slot-namespace-sweep.mjs";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const NOW = Date.parse("2026-12-02T17:00:00.000Z");
 const GONE = "a0e551fdb3f4";
@@ -150,4 +152,21 @@ test("W1-T15858: the CLI prints one row per slot and refuses an unreadable dir o
   assert.deepEqual(swept.rows.map(row => [row.step, row.outcome]), [["test_slot.namespace_sweep", "released"]]);
   assert.equal(runNamespaceSweep(["--slot-dir", join(fixture.dir, "absent")]).status, 1);
   assert.equal(runNamespaceSweep(["--bogus"]).status, 2);
+});
+
+test("W1-T15858: the CLI main prints help, one row per record, and returns the status", t => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15858-cli-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const printed: string[] = [];
+  assert.equal(main(["--help"], line => printed.push(line)), 0);
+  assert.match(printed[0]!, /usage: node --import tsx scripts\/test-slot-namespace-sweep\.mjs/);
+  printed.length = 0;
+  assert.equal(main(["--slot-dir", dir], line => printed.push(line)), 0);
+  assert.equal(printed.length, 0, "an empty slot dir prints no rows");
+  assert.equal(main(["--slot-dir", join(dir, "absent")], line => printed.push(line)), 1);
+  assert.equal(JSON.parse(printed[0]!).outcome, "refused");
+  // The real process: the guard sets the exit code main() returns.
+  const real = spawnSync(process.execPath, ["--import", "tsx", "scripts/test-slot-namespace-sweep.mjs", "--slot-dir", join(dir, "absent")],
+    { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.equal(real.status, 1, real.stderr);
 });
