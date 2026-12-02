@@ -1,6 +1,7 @@
 import { buildFixProgressInput, rowPrNumber } from "./fix-progress-judge.js";
 import { spendRoleOf } from "./spend-rows.js";
 import { currentStallDepth, economicsRedSet, fixRoundEconomics, shadowRowsOfPr } from "./fix-round-economics.js";
+import { dropDerivativeAggregateCiFailure } from "./derivative-ci-failure.js";
 
 type Row = Record<string, unknown>;
 type Criterion = { claim: string; met: boolean; proof_exec: string };
@@ -15,6 +16,10 @@ export interface LoopDecisionInput {
   mergeClean: boolean;
   changedFiles?: readonly string[];
   pushThroughFollowUp?: boolean;
+  /** The head's failing check names, as the sweep read them (populated when its checks are red). */
+  ciFailures?: readonly string[];
+  /** The files the head conflicts on with its base, as the sweep read them (populated when it is dirty). */
+  conflictedFiles?: readonly string[];
   ledger: readonly Row[];
 }
 export interface LoopDecision {
@@ -147,16 +152,24 @@ function prStallDepth(input: LoopDecisionInput, unmetClaims: ReadonlySet<string>
 }
 
 /**
- * W1-T15403: the red the PR's next fix round would be dispatched against. The sweep passes the PR's merge and check
- * states but not the conflicted files or failing check names, so a conflict or a CI red reads its names from this PR's
- * latest dispatch of that mode; with none, the red is unknown and empty, which no completed round matches (depth 0).
- * A green PR with a failing review is red on its unmet claims.
+ * W1-T15403: the red the PR's next fix round would be dispatched against, in the fix rung's own red format
+ * (economicsRedSet). A conflict or a CI red is the head's own conflicted files or failing checks when the sweep read
+ * them (dropping the aggregate `ci` check beside real ones, as the rung's dispatch does); otherwise it falls back to
+ * this PR's latest dispatch of that mode, and with neither the red is unknown and empty, which no completed round
+ * matches (depth 0). A green PR with a failing review is red on its unmet claims.
  */
 function nextRoundRed(input: LoopDecisionInput, ledger: readonly Row[], unmetClaims: ReadonlySet<string>, reviewFailing: boolean): string[] {
   const latestDispatch = (mode: string) => ledger.filter(row => row.step === "fix.dispatch" && row.mode === mode).at(-1);
-  const conflict = input.mergeClean ? undefined : latestDispatch("merge-conflict");
-  if (conflict !== undefined) return economicsRedSet(conflict);
+  if (!input.mergeClean) {
+    if ((input.conflictedFiles?.length ?? 0) > 0) return economicsRedSet({ mode: "merge-conflict", conflicted_files: [...input.conflictedFiles!] });
+    const conflict = latestDispatch("merge-conflict");
+    if (conflict !== undefined) return economicsRedSet(conflict);
+  }
   if (!input.checksGreen) {
+    if ((input.ciFailures?.length ?? 0) > 0) {
+      const named = dropDerivativeAggregateCiFailure(input.ciFailures!.map(name => ({ name }))).map(f => f.name);
+      return economicsRedSet({ mode: "ci-log", ci_failures: named });
+    }
     const ci = latestDispatch("ci-log");
     return ci === undefined ? [] : economicsRedSet(ci);
   }
