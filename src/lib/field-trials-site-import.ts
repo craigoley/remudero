@@ -13,9 +13,10 @@
  * scoped to remudero-site alone must carry Contents and Pull requests write (plannerPrWriteToken).
  * Without it the outcome names the exact grant and nothing is written.
  * Core passes the exporter's unstamped note to the site's stage mode. The site owns publication and
- * review fields; the owner's merge is the review. Nothing here arms, enqueues, approves or merges;
+ * review fields; the fleet reviews the PR (W1-T15768) and only the owner merges it. Nothing here arms, enqueues, approves or merges;
  * the branch is outside every fleet shape, carries no Remudero-Task trailer, and the sweep's arm
- * effect refuses any `field-trials/` head (isOwnerMergeOnlyHead in sweep.ts) even with armSessionPrs.
+ * effect refuses any `field-trials/` head (isOwnerMergeOnlyHead in sweep.ts) even with armSessionPrs; the sweep's hold
+ * yields to its review lane alone.
  * Falsifier: test/routing/a-field-note-candidate-opens-one-reviewed-site-pr.test.ts.
  */
 import { spawnSync } from "node:child_process";
@@ -242,7 +243,7 @@ async function publish(fetch: GhApiFetcher, siteDir: string, workDir: string,
     content: readFileSync(join(siteDir, path), "utf8") })) });
   if (typeof tree?.sha !== "string") throw new Error("git-tree-write-returned-no-sha");
   const title = `feat(field-trials): stage daily field note ${releaseId}`;
-  const commit = post("git/commits", { message: `${title}\n\nStaged by the core field-trials collector; the owner's merge is the review.`,
+  const commit = post("git/commits", { message: `${title}\n\nStaged by the core field-trials collector; the fleet reviews it and only the owner merges it.`,
     tree: tree.sha, parents: [baseSha] });
   if (typeof commit?.sha !== "string") throw new Error("git-commit-write-returned-no-sha");
   try {

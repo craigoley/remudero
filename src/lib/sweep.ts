@@ -830,9 +830,23 @@ export function sweepArmTaskId(pr: { taskId?: string; prNumber: number }, armSes
  *  trailer-less PR arms as `PR-<n>`, so the branch shape alone cannot keep the sweep off it. */
 export const OWNER_MERGE_ONLY_HEAD_PREFIX = "field-trials/";
 
-/** W1-T10832 — is this head one the sweep never reviews, fixes, arms, merges or closes? */
+/** W1-T10832 — is this head one the sweep never fixes, arms, merges or closes? Since W1-T15768 the review lane
+ *  alone reaches it (see {@link ownerMergeOnlyHeadHeld}). */
 export function isOwnerMergeOnlyHead(head: string | undefined): boolean {
   return typeof head === "string" && head.startsWith(OWNER_MERGE_ONLY_HEAD_PREFIX);
+}
+
+/** W1-T15768 — the owner's hold on a `field-trials/` head, minus the review lane. Site main requires
+ *  `remudero-review` with admins enforced, so a head no lane reviews can never merge (site #302 sat from
+ *  11-27). The operator ruled 12-02 that the fleet reviews these heads semantically. The hold yields only
+ *  when the next matching row is a review-lane job or a review already in flight; fix, arm, merge, close and
+ *  every escalation stay held, and the arm effect still refuses the head on its own. */
+function ownerMergeOnlyHeadHeld(pr: OpenPrView, policy: SweepPolicy, ageDays: number, now: number, facts?: DispositionFacts): boolean {
+  if (!isOwnerMergeOnlyHead(pr.headRefName)) return false;
+  const self = DISPOSITION_RULES.findIndex((rule) => rule.when === ownerMergeOnlyHeadHeld);
+  const next = DISPOSITION_RULES.slice(self + 1).find((rule) => rule.when(pr, policy, ageDays, now, facts));
+  if (next === undefined) return true;
+  return !(isReviewLaneDisposition(next.disposition) || (next.disposition === "wait" && next.blocker === "awaiting-review"));
 }
 
 /** W1-T5813 — the arm's ledger gate reads only THIS PR's `review.posted` rows (a legacy row with
@@ -14770,14 +14784,14 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
 
 export const DISPOSITION_RULES: readonly DispositionRule[] = [
   {
-    // W1-T10832 — THE OWNER'S MERGE IS THE REVIEW. Core's daily site import PR is published only by the
-    // owner merging it, so no lane may review, fix, arm, merge or close it: FIRST, above every close-out row,
-    // because a PR left past the page's 72 h label stays open and is refreshed in place by core.
+    // W1-T10832 — ONLY THE OWNER MERGES. Core's daily site import PR is published only by the owner merging
+    // it, so no lane may fix, arm, merge or close it: FIRST, above every close-out row, because a PR left past
+    // the page's 72 h label stays open and is refreshed in place by core. W1-T15768: the review lane passes.
     disposition: "wait",
-    when: (pr) => isOwnerMergeOnlyHead(pr.headRefName),
+    when: ownerMergeOnlyHeadHeld,
     blocker: "operator-hold",
-    reason: (pr) => `owner-merge-only head ${pr.headRefName ?? ""} (W1-T10832): the owner's merge is the review — `
-      + "the sweep never reviews, arms or merges it",
+    reason: (pr) => `owner-merge-only head ${pr.headRefName ?? ""} (W1-T10832): only the owner merges it — `
+      + "the sweep reviews it but never fixes, arms or merges it",
   },
   {
     // W1-T920 (DECISIONS.md #1987) — ROUTED THROUGH THE EXISTING "stale" disposition, never a new

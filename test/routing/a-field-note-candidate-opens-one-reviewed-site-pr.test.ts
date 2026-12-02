@@ -412,6 +412,29 @@ test("W1-T10832: core stamps no review fields and nothing merges the site PR", a
   }
 });
 
+test("W1-T15768: the sweep reviews the field-note import PR and still never fixes, arms or merges it", () => {
+  const view = (headRefName: string, state: Partial<OpenPrView>): OpenPrView => ({ prNumber: 302, headRefName,
+    headSha: "b".repeat(40), prUrl: "https://github.com/craigoley/remudero-site/pull/302", autoMergeArmed: false,
+    reviewState: "none", checksState: "green", unmetCriteria: [], priorStrikes: 0, lastActivityAt: new Date().toISOString(),
+    createdAt: new Date(Date.now() - 86_400_000).toISOString(), body: "staged", ...state });
+  const control = "run-unfiled-1795467848601";
+  // A green head with no review is admitted to the review lane, exactly as the control run- head is.
+  assert.equal(deriveDisposition(view(SITE_IMPORT_BRANCH, {})).disposition, "post-review", "a green, unreviewed import head is reviewed");
+  assert.equal(deriveDisposition(view(control, {})).disposition, "post-review");
+  // A review already in flight keeps its own wait row rather than the owner's hold.
+  assert.deepEqual(pick(deriveDisposition(view(SITE_IMPORT_BRANCH, { reviewState: "pending" }))), ["wait", "awaiting-review"]);
+  // Everything past the review stays the owner's: a failed review is never fixed, a pass is never armed, red is never fixed.
+  const failed = { reviewState: "failure", unmetCriteria: ["claim"], priorReviewAttemptsForInput: 1 } as const;
+  for (const state of [failed, { reviewState: "success" }, { checksState: "red" }] as Partial<OpenPrView>[]) {
+    assert.deepEqual(pick(deriveDisposition(view(SITE_IMPORT_BRANCH, state))), ["wait", "operator-hold"], `held: ${JSON.stringify(state)}`);
+    assert.notEqual(deriveDisposition(view(control, state)).blocker, "operator-hold", `the control is not held: ${JSON.stringify(state)}`);
+  }
+});
+
+function pick(result: { disposition: string; blocker: string }): [string, string] {
+  return [result.disposition, result.blocker];
+}
+
 test("W1-T10832: a site release unknown to the private window record bounds the next candidate", async (t) => {
   const root = tempRoot("site-only-release");
   try {
