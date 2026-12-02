@@ -70,6 +70,20 @@ export async function probeMerge(input: { headSha: string; mainSha: string; git:
   }
 }
 
+/** W1-T15713: one PR head's test merge with freshly fetched origin/main, naming the main it was judged against. */
+export type HeadMergeProbe = MergeProbeResult & { mainSha?: string };
+
+/** W1-T15713: fetch origin/main and the PR's head, then test-merge them. A failed fetch reads as unreadable, never as clean. */
+export async function probeHeadAgainstMain(pr: { prNumber: number; headSha: string }, git: MergeProbeGit): Promise<HeadMergeProbe> {
+  const fetched = await git(["fetch", "--no-tags", "--quiet", "origin", "main"]);
+  const main = fetched.status === 0 ? await git(["rev-parse", "FETCH_HEAD"]) : fetched;
+  const mainSha = main.status === 0 ? main.stdout.trim() : "";
+  if (mainSha === "") return { verdict: "unreadable", reason: `origin/main could not be fetched (git exited ${main.status})` };
+  const head = await git(["fetch", "--no-tags", "--quiet", "origin", `refs/pull/${pr.prNumber}/head`]);
+  if (head.status !== 0) return { verdict: "unreadable", reason: `pull head could not be fetched (git exited ${head.status})`, mainSha };
+  return { ...(await probeMerge({ headSha: pr.headSha, mainSha, git })), mainSha };
+}
+
 const unreadMergeability = (pr: OpenPrView): boolean => pr.mergeState === undefined && pr.mergeableState === undefined;
 const needsConflictEvidence = (pr: OpenPrView): boolean =>
   pr.mergeState === "dirty" || pr.mergeableState === "dirty" || pr.mergeableState === "unknown" || unreadMergeability(pr);

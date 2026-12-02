@@ -435,6 +435,7 @@ import type {
 } from "./supersession.js";
 export type { SupersessionDiffFinding, SupersessionEvidence, SupersessionStatus, SupersessionVerdict };
 import type { ConflictFileDiff, MergeConflictEvidence, MergeState } from "./merge-state.js";
+import type { HeadMergeProbe } from "./merge-probe.js";
 import type { WorkflowRunJobObservation, WorkflowRunObservation } from "./workflow-run.js";
 import type { ReviewCapacityPolicy } from "./review-capacity.js";
 import {
@@ -17967,6 +17968,8 @@ export function reviewerImageDecisionDigest(
 export interface ReviewerCodeAdvance {
   judge: (codeSha: unknown) => Promise<ReviewerCodeFreshness>;
   postPending: (pr: OpenPrView) => Promise<{ posted: boolean; reason?: string }>;
+  /** W1-T15713: test-merges the head with origin/main before pending is posted. Omitted: no merge read. */
+  mergeProbe?: (pr: OpenPrView) => Promise<HeadMergeProbe>;
 }
 
 const REVIEWER_CODE_REQUEUE_DISPOSITIONS: ReadonlySet<Disposition> =
@@ -18025,6 +18028,24 @@ async function reviewerCodeRequeue(
     return { admit: false, reason: `${judged} — the requeue waits for a pass that admits its review; no pending is posted, ` +
       "so the delivered verdict stays showing (W1-T13704)" };
   }
+  // W1-T15713: #21379 drew three requeued reviews on one head that conflicted with main all along; the sweep read its
+  // mergeability as unread or "clean" on every requeue pass. A conflicting head cannot merge, and its resolution is a new
+  // head that earns its own review, so the requeue holds without posting.
+  let probed = "";
+  if (advance.mergeProbe) {
+    let merge: HeadMergeProbe;
+    try {
+      merge = await advance.mergeProbe(pr);
+    } catch (error) {
+      merge = { verdict: "unreadable", reason: String((error as Error)?.message ?? error) };
+    }
+    if (merge.verdict === "conflict") {
+      return { admit: false, reason: `${judged} — head ${pr.headSha.slice(0, 7)} conflicts with origin/main ` +
+        `${merge.mainSha?.slice(0, 7) ?? "?"} (git merge-tree: ${merge.paths.join(", ") || "paths unnamed"}); its resolution is a ` +
+        "new head that earns its own review, so no pending is posted and no review is admitted (W1-T15713)" };
+    }
+    if (merge.verdict === "unreadable") probed = ` — merge with origin/main unread (${merge.reason}), so the review proceeds`;
+  }
   let pending: { posted: boolean; reason?: string };
   try {
     pending = await advance.postPending(pr);
@@ -18032,7 +18053,7 @@ async function reviewerCodeRequeue(
     pending = { posted: false, reason: String((error as Error)?.message ?? error) };
   }
   return pending.posted
-    ? { admit: true, reason: `${judged} — posted pending on ${pr.headSha.slice(0, 7)}; one fresh review of this head (W1-T11847)` }
+    ? { admit: true, reason: `${judged} — posted pending on ${pr.headSha.slice(0, 7)}; one fresh review of this head (W1-T11847)${probed}` }
     : { admit: false, reason: `${judged} — pending was not posted (${pending.reason ?? "no reason"}); no review is admitted until it is` };
 }
 
