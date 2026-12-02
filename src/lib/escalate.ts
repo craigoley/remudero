@@ -859,7 +859,18 @@ export interface EscalationJudgeVerdict {
   reason: string;
   /** W1-T15393: the fleet directive id; present only on `answer`. */
   directive?: string;
+  /** W1-T15631: what kind of ask this is; evidence only. */
+  category?: EscalationAskCategory;
 }
+
+/** W1-T15631: the judge's ask category. `other` is the judge's own "none of these". */
+export const ESCALATION_ASK_CATEGORIES = ["gate", "security", "ruling", "product", "other"] as const;
+export type EscalationAskCategory = (typeof ESCALATION_ASK_CATEGORIES)[number];
+const ASK_CATEGORY_PROMPT: readonly string[] = [
+  `Also name what kind of ask this is, on its own line:`,
+  `  ESCALATION_JUDGE_CATEGORY: <${ESCALATION_ASK_CATEGORIES.join("|")}: a gate or check, security, an operator ruling, a product decision, or other>`,
+  ``,
+];
 
 /** Classes exempt from judgement ENTIRELY — MANUAL and GRILL are operator-owned by rule. Anything
  *  the operator's own CLI escalated is exempt STRUCTURALLY, not by a field read here:
@@ -900,6 +911,7 @@ export function buildEscalationJudgePrompt(e: Escalation): string {
     ``,
     `RECOMMENDATION: ${e.recommendation}`,
     ``,
+    ...ASK_CATEGORY_PROMPT,
     ...(e.answerable === "fix-constraint" ? FLEET_ANSWER_PROMPT : DELIVER_OR_DEMOTE_PROMPT),
   ];
   return lines.filter((l): l is string => l !== undefined).join("\n");
@@ -994,7 +1006,10 @@ function parseEscalationJudgeOutput(text: string, answerOffered = false): { verd
   }
   const reasonMatch = text.match(/ESCALATION_JUDGE_REASON:\s*(.+)/i);
   const reason = reasonMatch?.[1]?.trim() || "(no reason stated)";
-  return { verdict: answered ? { decision, reason, directive } : { decision, reason }, state: "accepted" };
+  const named = text.match(/ESCALATION_JUDGE_CATEGORY:[ \t]*([a-z]+)/i)?.[1]?.toLowerCase();
+  const category = ESCALATION_ASK_CATEGORIES.find((c) => c === named);
+  const verdict: EscalationJudgeVerdict = answered ? { decision, reason, directive } : { decision, reason };
+  return { verdict: category === undefined ? verdict : { ...verdict, category }, state: "accepted" };
 }
 
 /** Injectable judge dependency — real callers wire this to {@link realEscalationJudge}; tests
@@ -2132,6 +2147,7 @@ function* triageRoute(
         run_id: deps.runId, task_id: e.taskId, step: ESCALATION_JUDGED_STEP,
         class: e.class, judge_decision: verdict.decision, judge_reason: verdict.reason,
         ...(verdict.directive === undefined ? {} : { judge_directive: verdict.directive }),
+        judge_category: ESCALATION_ASK_CATEGORIES.find((c) => c === verdict.category) ?? "unread",
         ...escalationJudgeReceiptFields(verdict),
       });
       outcome = triageEscalation(e, evidence, verdict);

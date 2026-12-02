@@ -1,6 +1,7 @@
 /**
  * test-file-admission — a `node --test` FILE CHILD waits, before its test file loads, while the memory headroom cannot
- * hold one more file beside the growth its admitted siblings still have to make.
+ * hold one more file beside the growth its admitted siblings still have to make, or while the host's CPU cannot run
+ * one more beside them (W1-T15634: a hand-typed `--test-concurrency=8` on the 8-core host ran 8 files at load 33).
  *
  * WHY HERE. OBSERVED 2026-10-10 in the core daemon container: a worker typed `node --test <many files>` by hand, Node ran
  * cores − 1 file children at once, and the tree reached 2.8 GB (7–8 children at 300–570 MB each). Node refuses
@@ -11,7 +12,8 @@
  * TIERED, NEVER A REFUSAL:
  *   no reading (macOS) or not a runner's file child → run at once, nothing recorded;
  *   first in line with no admitted sibling             → run (the floor: one file always progresses);
- *   first in line, headroom ≥ one file plus every admitted sibling's not-yet-reached peak → run;
+ *   first in line, headroom ≥ one file plus every admitted sibling's not-yet-reached peak, and {@link cpuAdmission}
+ *     over the measured load with the running siblings as its grants leaves a core → run;
  *   otherwise                                          → wait, re-reading each poll, and say so once;
  *   admission directory unusable                       → `unqueued`: run at once, and say why.
  * Siblings queue first-come by an atomically claimed sequence number in a directory keyed by the runner's pid and start
@@ -24,7 +26,7 @@ import { basename, join } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
 
 import { systemClock, type Clock } from "./clock.js";
-import { readMemoryHeadroom, TEST_FILE_PEAK_BYTES, testSlotProcessFacts } from "./test-slot.js";
+import { cpuAdmission, readHostLoad, readMemoryHeadroom, TEST_FILE_PEAK_BYTES, testSlotProcessFacts, type HostLoad } from "./test-slot.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 
 const ADMISSION_POLL_MS = 500;
@@ -62,6 +64,7 @@ export interface TestFileAdmissionOptions {
   facts?: (pid: number) => { start: string; parent: number } | undefined;
   rss?: (pid: number) => number | undefined;
   headroom?: () => number | undefined;
+  load?: () => HostLoad;
   perFileBytes?: number;
   dir?: string;
   pollMs?: number;
@@ -126,6 +129,7 @@ export async function admitTestFile(opts: TestFileAdmissionOptions = {}): Promis
   const key = createHash("sha256").update(runnerStart).digest("hex").slice(0, 12);
   const dir = opts.dir ?? join(tmpdir(), `${RMD_TMP_PREFIX}test-admit-${runnerPid}-${key}`);
   const rss = opts.rss ?? procRss;
+  const load = opts.load ?? readHostLoad;
   const log = opts.log ?? ((line: string) => void process.stderr.write(`${line}\n`));
   let path: string | undefined;
   const release = () => {
@@ -177,7 +181,8 @@ export async function admitTestFile(opts: TestFileAdmissionOptions = {}): Promis
       const running = live.filter((t) => t.state === "running");
       const room = running.length === 0 ? undefined : headroom();
       const need = running.reduce((sum, t) => sum + Math.max(0, perFile - (rss(t.pid) ?? 0)), perFile);
-      if (ahead.length === 0 && (room === undefined || room >= need)) {
+      const cpu = running.length === 0 || ahead.length > 0 ? undefined : cpuAdmission(load(), running.length);
+      if (ahead.length === 0 && (room === undefined || room >= need) && (cpu === undefined || cpu.left >= 1)) {
         const promoted = `${path}.running`;
         writeFresh(promoted, ticket("running"));
         renameSync(promoted, path!);
@@ -190,6 +195,7 @@ export async function admitTestFile(opts: TestFileAdmissionOptions = {}): Promis
         log(JSON.stringify({
           step: "test_file_admission.waiting", pid, ahead: ahead.length, running: running.length,
           ...(room === undefined ? {} : { headroomMiB: Math.round(room / 1024 ** 2), needMiB: Math.round(need / 1024 ** 2) }),
+          ...(cpu === undefined ? {} : { cores: cpu.cores, nonTestLoad: cpu.nonTestLoad, coresLeft: cpu.left }),
         }));
       }
       await (opts.sleep ?? sleepAsync)(opts.pollMs ?? ADMISSION_POLL_MS);

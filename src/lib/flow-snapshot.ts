@@ -19,7 +19,7 @@
  * OBSERVATION ONLY: nothing reads the snapshot to decide anything yet. {@link publishFlowSnapshot} never throws.
  */
 
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -376,7 +376,10 @@ export function publishFlowSnapshot(
     }
     const history = foldFlowHistory(prior, lines, board, now);
     const snapshot = buildFlowSnapshot(board, lines, history, instance, now, clock.iso());
-    write(historyPath, `${JSON.stringify(history)}\n`);
+    // The history lives beside the ledger, so it never creates a directory the ledger does not live in: a sweep given
+    // a ledger path with no directory (a test's "/unused/x") must not mkdir it on the real filesystem.
+    const historyHome = opts.historyPath !== undefined || opts.write !== undefined || existsSync(dirname(historyPath));
+    if (historyHome) write(historyPath, `${JSON.stringify(history)}\n`);
     write(join((opts.location ?? defaultLocation)().dir, FLOW_SNAPSHOT_SUBDIR, flowSnapshotFileName(instance.name)), `${JSON.stringify(snapshot)}\n`);
     return snapshot;
   } catch (error) {
