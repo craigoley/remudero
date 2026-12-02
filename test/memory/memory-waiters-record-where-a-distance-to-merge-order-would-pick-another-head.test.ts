@@ -5,7 +5,9 @@ import { test } from "node:test";
 
 import { awaitMemoryAdmission, resetMemoryAdmissionStateForTests, type AdmissionPorts } from "#src/lib/host-memory-admission.js";
 import type { HostMemoryReading, ReadingEntry } from "#src/lib/host-memory-ledger.js";
-import { MERGE_DISTANCE_PRIORITY_PROPOSAL, MERGE_DISTANCE_SHADOW_STEP } from "#src/lib/host-memory-priority.js";
+import {
+  HOST_MEMORY_PRIORITY_PROPOSAL, MERGE_DISTANCE_PRIORITY_PROPOSAL, MERGE_DISTANCE_SHADOW_STEP, type HostMemoryPriorityPolicy,
+} from "#src/lib/host-memory-priority.js";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,7 +41,7 @@ function reading(entries: Array<Partial<ReadingEntry>>): HostMemoryReading {
     reservedMib: full.reduce((sum, e) => sum + e.estimateMib, 0) };
 }
 
-function ports(w: World): Partial<AdmissionPorts> {
+function ports(w: World, livePolicy: HostMemoryPriorityPolicy | null = HOST_MEMORY_PRIORITY_PROPOSAL): Partial<AdmissionPorts> {
   return {
     clock: { now: () => w.now.ms, date: () => new Date(w.now.ms), iso: () => new Date(w.now.ms).toISOString() },
     readFile: (path) => {
@@ -61,6 +63,8 @@ function ports(w: World): Partial<AdmissionPorts> {
     readTail: () => `${JSON.stringify({ ts: new Date(NOW - 3_600_000).toISOString(), step: "x" })}\n`,
     readLedger: () => reading(w.entries),
     policy: () => POLICY,
+    // W1-T15398 made the distance order the default; this suite tests the shadow against the order it replaced.
+    ...(livePolicy === null ? {} : { priorityPolicy: () => livePolicy }),
     write: (_path, row) => void w.rows.push(row as LedgerLine),
     stderr: () => undefined,
     instance: () => "state2",
@@ -90,14 +94,15 @@ const base = { root: "/home/node/Remudero", runId: "W1-T1-1", taskId: "W1-T1" };
 
 /** Two starts held on memory; room for one opens after two back-offs, then the snapshot fills again until the next. */
 async function race(first: { workerClass: "advisory" | "fix" | "review" | "implement"; lane?: string },
-  second: { workerClass: "advisory" | "fix" | "review" | "implement"; lane?: string }, gapMs: number) {
+  second: { workerClass: "advisory" | "fix" | "review" | "implement"; lane?: string }, gapMs: number,
+  livePolicy: HostMemoryPriorityPolicy | null = HOST_MEMORY_PRIORITY_PROPOSAL) {
   resetShadowMemoryStateForTests();
   resetMemoryAdmissionStateForTests();
   const w: World = { rows: [], now: { ms: NOW }, availableMib: 2500, entries: [{ id: "busy" }], sleeps: 0, onSleep: () => undefined };
   let freeAfter = 2;
   w.onSleep = () => { if (w.sleeps >= freeAfter) w.availableMib = 9000; };
   const order: string[] = [];
-  const admit = (req: typeof first) => awaitMemoryAdmission({ ...base, ...req }, ports(w)).then((outcome) => {
+  const admit = (req: typeof first) => awaitMemoryAdmission({ ...base, ...req }, ports(w, livePolicy)).then((outcome) => {
     order.push(req.workerClass);
     w.availableMib = 2500;
     freeAfter = w.sleeps + 2;
@@ -137,6 +142,14 @@ test("W1-T15397 criterion 2: where both orders agree no shadow row is written an
   assert.ok(MERGE_DISTANCE_PRIORITY_PROPOSAL.classWeight.review > MERGE_DISTANCE_PRIORITY_PROPOSAL.classWeight.fix);
   assert.ok(MERGE_DISTANCE_PRIORITY_PROPOSAL.classWeight.fix > MERGE_DISTANCE_PRIORITY_PROPOSAL.classWeight.implement);
   assert.ok(MERGE_DISTANCE_PRIORITY_PROPOSAL.classWeight.implement > MERGE_DISTANCE_PRIORITY_PROPOSAL.classWeight.advisory);
+});
+
+test("W1-T15398 criterion 2: under the default policy the fix is admitted first and no shadow row is written", async () => {
+  // null pins nothing, so the default ports' policy ranks: now the distance order, so both orders agree.
+  const { order, rows } = await race({ workerClass: "advisory", lane: "retro" }, { workerClass: "fix", lane: "sweep-fix" }, 5 * 60_000,
+    null);
+  assert.deepEqual(order, ["fix", "advisory"], "the fix that unblocks a red head is admitted before the older advisory start");
+  assert.equal(rows.length, 0, "both orders agree, so the shadow writes nothing");
 });
 
 test("W1-T15397 criterion 2: an appended shadow row never evicts an in-window daemon sample, so the memory verdict is unchanged", (t) => {
