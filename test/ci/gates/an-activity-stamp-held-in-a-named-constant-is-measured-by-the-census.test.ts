@@ -145,6 +145,8 @@ test("W1-T15284 criterion 3: only fixed, resolvable stamps are measured and exem
     "  // expiring-fixture: exempt -- pinned clock",
     "  return { updatedAt: X };",
     "}",
+    "// const X = Date.now();",
+    "/* const X = new Date(); */",
     "const positive = { lastActivityAt: X };",
     "function liveRow() {",
     "  const X = new Date();",
@@ -155,7 +157,7 @@ test("W1-T15284 criterion 3: only fixed, resolvable stamps are measured and exem
     "}",
   ].join("\n"));
   assert.equal(result.population, 3);
-  assert.deepEqual(locations(result.reported), [[FILE, 21, "lastActivityAt", CROSSING]]);
+  assert.deepEqual(locations(result.reported), [[FILE, 23, "lastActivityAt", CROSSING]]);
   assert.deepEqual(locations(result.exempt), [[FILE, 17, "updated_at", CROSSING], [FILE, 19, "updatedAt", CROSSING]]);
 });
 

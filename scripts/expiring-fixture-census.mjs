@@ -246,6 +246,55 @@ function braceDepthAt(lines) {
   return depths;
 }
 
+/** Remove JavaScript comments without changing offsets, so comment text cannot invent bindings. */
+function codeWithoutComments(lines) {
+  let inBlockComment = false;
+  return lines.map((line) => {
+    let result = "";
+    let quote = "";
+    let escaped = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const char = line[i];
+      const next = line[i + 1];
+      if (inBlockComment) {
+        if (char === "*" && next === "/") {
+          result += "  ";
+          i += 1;
+          inBlockComment = false;
+        } else result += " ";
+        continue;
+      }
+      if (escaped) {
+        result += char;
+        escaped = false;
+        continue;
+      }
+      if (quote && char === "\\") {
+        result += char;
+        escaped = true;
+        continue;
+      }
+      if (quote) {
+        result += char;
+        if (char === quote) quote = "";
+        continue;
+      }
+      if (char === "\"" || char === "'" || char === "`") {
+        quote = char;
+        result += char;
+      } else if (char === "/" && next === "*") {
+        result += "  ";
+        i += 1;
+        inBlockComment = true;
+      } else if (char === "/" && next === "/") {
+        result += " ".repeat(line.length - i);
+        break;
+      } else result += char;
+    }
+    return result;
+  });
+}
+
 function parameterShadows(lines) {
   const shadows = [];
   for (let i = 0; i < lines.length; i += 1) {
@@ -277,9 +326,10 @@ export function fileClockConstants(text) {
   const anchors = new Map();
   const units = new Map();
   const lines = text.split("\n");
-  const depths = braceDepthAt(lines);
-  const shadows = parameterShadows(lines);
-  for (const [index, line] of lines.entries()) {
+  const codeLines = codeWithoutComments(lines);
+  const depths = braceDepthAt(codeLines);
+  const shadows = parameterShadows(codeLines);
+  for (const [index, line] of codeLines.entries()) {
     // Find each declarator independently, including declarations after a comma on the same line.
     const declarations = [...line.matchAll(/(?:^|\bconst\s+|,)\s*([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*/g)];
     for (const declaration of declarations) {
