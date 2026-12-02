@@ -508,7 +508,9 @@ const SEED_ROWS: readonly SeedRow[] = [
       "and PR body stand down with no worker. `reason` is the worker's question. `covers_criteria` lists the unmet " +
       "claims the round was given, and `covers_checks` the red check names it was given. The sweep splits the covered " +
       "criteria into a held follow-up task, or closes and rebuilds the pull request when the hold covers every " +
-      "criterion or only red checks. `needs_design_kind` and `needs_design_remedy` name W1-T12714's route.",
+      "criterion or only red checks. `needs_design_kind` and `needs_design_remedy` name W1-T12714's route. " +
+      "`kept_head_sha` names a landed repair and `kept_paths` lists its changed paths up to the refusal path cap. " +
+      "`kept_diff_outcome` and `kept_diff_reason` describe a refused commit or a push that did not land.",
     writer: ["runFixRung"],
     outcomes: ["amendment-proposed", "escalate"],
   },
