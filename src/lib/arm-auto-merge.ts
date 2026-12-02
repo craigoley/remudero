@@ -2824,6 +2824,17 @@ type VerdictArmInjection<R> = {
 
 /** The gates both review arms run BEFORE the effector, in one order: the dependabot and draft
  *  stand-downs, then {@link decideAutoMergeArm}. `skipped` is already ledgered; a decision arms. */
+/** W1-T10832 — the head prefix of a PR only its OWNER merges: core's daily site data import
+ *  (`field-trials/daily-field-note`, src/lib/field-trials-site-import.ts). With `armSessionPrs` on, a
+ *  trailer-less PR arms as `PR-<n>`, so the branch shape alone cannot keep an arm off it. */
+export const OWNER_MERGE_ONLY_HEAD_PREFIX = "field-trials/";
+
+/** W1-T10832 — is this head one no lane fixes, arms, merges or closes? Since W1-T15768 the review lane reviews it
+ *  (sweep.ts ownerMergeOnlyHeadHeld), and its pass arm refuses it in {@link verdictArmGate}. */
+export function isOwnerMergeOnlyHead(head: string | undefined): boolean {
+  return typeof head === "string" && head.startsWith(OWNER_MERGE_ONLY_HEAD_PREFIX);
+}
+
 function verdictArmGate(
   verdict: Pick<ReviewVerdict, "state" | "capped" | "planOnly">,
   ctx: VerdictArmCtx,
@@ -2831,6 +2842,13 @@ function verdictArmGate(
 ): "skipped" | { reason: string } {
   if (ctx.headRefName?.startsWith("dependabot/")) {
     ctx.log("automerge.arm_skipped", { reason: "dependabot PR — the dep-review lane owns arming for these", head_sha: ctx.headSha });
+    return "skipped";
+  }
+  // W1-T15862: a review PASS on an owner-merge-only head is the review, never the merge. Before this, site #302
+  // (field-trials/daily-field-note) was merged by this arm 10 s after its pass, bypassing the owner's merge.
+  if (isOwnerMergeOnlyHead(ctx.headRefName)) {
+    ctx.log("automerge.arm_skipped", { outcome: "hold-refused", head_ref: ctx.headRefName, head_sha: ctx.headSha, task_id: ctx.taskId,
+      reason: "owner-merge-only head (W1-T10832): the review passed it; only the owner merges it" });
     return "skipped";
   }
   // W1-T3551 — checked BEFORE `deps.arm` is ever touched (real or injected): GitHub refuses

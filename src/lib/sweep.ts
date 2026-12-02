@@ -139,7 +139,7 @@ import { ghExec, ghJson, ghJsonAsync, ghLinesAsync, ghTextAsync, GhPaceWouldBloc
 import { readReviewEvidenceRecord } from "./review-evidence-record.js";
 import { withdrawStaleConflictedJudgePr } from "./machine-filing-judge.js";
 import type { AdmissionObserver, AdmissionSettings, AdmissionRead } from "./contributor-admission.js";
-import { observeContributorAdmission } from "./arm-auto-merge.js";
+import { isOwnerMergeOnlyHead, observeContributorAdmission } from "./arm-auto-merge.js";
 // @ts-expect-error — pure ESM policy constant shared with the dependency-free producer; tsconfig includes TS only.
 import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs";
 // @ts-expect-error — pure ESM read-only adapter, the read path security-merge-admission.ts already uses.
@@ -825,16 +825,9 @@ export function sweepArmTaskId(pr: { taskId?: string; prNumber: number }, armSes
   return armSessionPrs ? (pr.taskId ?? `PR-${pr.prNumber}`) : pr.taskId;
 }
 
-/** W1-T10832 — the head prefix of a PR only its OWNER merges: core's daily site data import
- *  (`field-trials/daily-field-note`, src/lib/field-trials-site-import.ts). With `armSessionPrs` on, a
- *  trailer-less PR arms as `PR-<n>`, so the branch shape alone cannot keep the sweep off it. */
-export const OWNER_MERGE_ONLY_HEAD_PREFIX = "field-trials/";
-
-/** W1-T10832 — is this head one the sweep never fixes, arms, merges or closes? Since W1-T15768 the review lane
- *  alone reaches it (see {@link ownerMergeOnlyHeadHeld}). */
-export function isOwnerMergeOnlyHead(head: string | undefined): boolean {
-  return typeof head === "string" && head.startsWith(OWNER_MERGE_ONLY_HEAD_PREFIX);
-}
+/** W1-T10832 — the owner-merge-only head test lives beside the review arm's gate (W1-T15862), which
+ *  refuses it too; re-exported here for the sweep's callers. */
+export { isOwnerMergeOnlyHead, OWNER_MERGE_ONLY_HEAD_PREFIX } from "./arm-auto-merge.js";
 
 /** W1-T15768 — the owner's hold on a `field-trials/` head, minus the review lane. Site main requires
  *  `remudero-review` with admins enforced, so a head no lane reviews can never merge (site #302 sat from
