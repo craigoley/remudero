@@ -22,6 +22,13 @@ import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { reviewCommand } from "#test/helpers/run-task-test.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const HEAD = childProcess.execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
 const NUMBER = 13435;
 const PR = `https://github.com/acme/remudero/pull/${NUMBER}`;
@@ -30,7 +37,7 @@ const savedPath = process.env.PATH;
 let root: string;
 
 const row = (state: "open" | "closed", merged: boolean) => ({
-  number: NUMBER, state, merged, merged_at: merged ? "2026-11-17T00:00:00Z" : null,
+  number: NUMBER, state, merged, merged_at: merged ? clockAt(0) : null,
   head: { sha: HEAD, ref: "fixture" }, base: { ref: "main" }, body: BODY,
 });
 
@@ -50,7 +57,7 @@ async function drive(pending: (opts: Captured) => Promise<review.PostReviewPendi
   console.log = () => {};
   try {
     const code = await reviewCommand(String(NUMBER), ["--repo", "acme/remudero"], {
-      fetchView: () => ({ number: NUMBER, html_url: PR, head: { ref: "fixture", sha: HEAD }, updated_at: "2026-11-17T00:00:00Z", body: BODY }),
+      fetchView: () => ({ number: NUMBER, html_url: PR, head: { ref: "fixture", sha: HEAD }, updated_at: clockAt(0), body: BODY }),
       loadConfig: () => ({ root, claudeBin: "/bin/true" }),
       fetchHead: () => {},
       materialize: () => ({ worktreePath: undefined, failure: { errorClass: "other", message: "not needed" } }),

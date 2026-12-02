@@ -144,6 +144,7 @@ import {
   CLAUDE_CONFIG_REL,
   ensureWorkerKeychain,
   materializeSpawnWorkerHome as materializeWorkerHome,
+  workerClaudeStoreEnv,
   perRunWorkerHomeDir,
   reapWorkerHome,
   refreshClaudeFleetCredentialEarly,
@@ -3707,9 +3708,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // since this module writes no ledger rows by design.
     // Why: a real `.claude` DIRECTORY in the symlink slot left the usage probe logged out for days with nothing on disk
     //      saying so (W1-T417-adjacent).
-    const lostGrants = lostWorkerHomeGrants(
-      materializeWorkerHome({ workerHome, realHome, workerKeychainPath }),
-    );
+    const workerHomeGrants = materializeWorkerHome({ workerHome, realHome, workerKeychainPath, platform });
+    const lostGrants = lostWorkerHomeGrants(workerHomeGrants);
 
     // Shell isolation, resolved from config and never hardcoded, so a worker sources no operator rc. HOME is redirected
     // above, so CLAUDE_CODE_SHELL's Bash-tool snapshot resolves to the scratch HOME's empty rc whatever the operator's
@@ -3740,6 +3740,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // Attribution markers merged in AFTER the allowlist and extras above, so they are authoritative whatever `args.env`
     // contains — no caller has a legitimate reason to set REMUDERO_RUN_ID/TASK_ID/SCOPE itself (W1-T117).
     Object.assign(childEnv, workerMarkerEnv(args.runId, args.taskId, workerInstallationScope(config.root)));
+    // W1-T15510: off darwin the home's `.claude` is private, so the CLI is told where the shared credential lives.
+    Object.assign(childEnv, workerClaudeStoreEnv(workerHomeGrants));
     // The git-credential half of the boundary (design (ii)): a LOCAL, per-worktree config write.
     // Best-effort and guarded, mirroring `lostWorkerHomeGrants`'s never-throw contract above.
     // NOT SWALLOWED. A failure here means the boundary DID NOT APPLY and git falls back to the

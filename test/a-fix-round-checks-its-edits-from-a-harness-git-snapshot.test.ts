@@ -523,12 +523,39 @@ async function productionCensusCaller(t: TestContext, competingOwner: boolean | 
   const local = join(root, "repos/remudero");
   renameSync(clone.dir, local);
   symlinkSync(join(ROOT, "node_modules"), join(local, "node_modules"), "dir");
+  // A fixture-owned identity, so the harness's trailer amend succeeds on every host. Without one it fails on a
+  // host with no derivable identity (hosted CI) and succeeds on one with a derivable email (a macOS desktop).
+  repo.git("-C", local, "config", "user.name", "Fixture Harness");
+  repo.git("-C", local, "config", "user.email", "fixture-harness@example.invalid");
   const planPath = join(root, "tasks.yaml"); writeFileSync(planPath, planText);
   const shim = ghShim([]);
   const savedPath = process.env.PATH;
   process.env.PATH = `${shim.dir}:${savedPath}`;
   t.after(() => { process.env.PATH = savedPath; rmSync(shim.dir, { recursive: true, force: true }); });
   let calls = 0, head = "", worktree = "", branch = "";
+  // Every push to the fixture origin republishes the fake PR's head, so each read answers with the head on origin.
+  const prHeadFiles = { headRefName: join(shim.dir, "pr-head-ref-name.json"), headRefOid: join(shim.dir, "pr-head-ref-oid.json"),
+    pull: join(shim.dir, "pr-pull.json") };
+  const publishPrHead = (ref: string, sha: string) => {
+    writeFileSync(prHeadFiles.headRefName, JSON.stringify({ headRefName: ref, headRefOid: sha, body: "" }));
+    writeFileSync(prHeadFiles.headRefOid, JSON.stringify({ headRefOid: sha, headRefName: ref }));
+    writeFileSync(prHeadFiles.pull, JSON.stringify({ state: "open", merged: false, mergeable: true, mergeable_state: "clean",
+      head: { sha, ref }, base: { sha: newMain, ref: "main" } }));
+  };
+  writeFileSync(join(origin.dir, "hooks", "post-receive"), `#!${process.execPath}
+const fs = require("node:fs");
+const files = ${JSON.stringify(prHeadFiles)}, base = ${JSON.stringify(newMain)};
+for (const line of fs.readFileSync(0, "utf8").split("\\n")) {
+  const [, sha, ref] = line.trim().split(" ");
+  if (!ref?.startsWith("refs/heads/run-") || /^0+$/.test(sha)) continue;
+  const name = ref.slice("refs/heads/".length);
+  fs.writeFileSync(files.headRefName, JSON.stringify({ headRefName: name, headRefOid: sha, body: "" }));
+  fs.writeFileSync(files.headRefOid, JSON.stringify({ headRefOid: sha, headRefName: name }));
+  fs.writeFileSync(files.pull, JSON.stringify({ state: "open", merged: false, mergeable: true, mergeable_state: "clean",
+    head: { sha, ref: name }, base: { sha: base, ref: "main" } }));
+}
+`, { mode: 0o755 });
+  const publishedHead = () => JSON.parse(readFileSync(prHeadFiles.headRefOid, "utf8")).headRefOid as string;
   const worker = (text: string): WorkerResult => ({ sessionId: "fixture", costUsd: 0, numTurns: 1, text,
     blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [],
     childEnvKeys: [], model: "test", effort: "test", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
@@ -554,15 +581,18 @@ async function productionCensusCaller(t: TestContext, competingOwner: boolean | 
       head = repo.git("-C", worktree, "rev-parse", "HEAD");
       repo.git("push", "origin", `${newMain}:refs/heads/main`);
       repo.git("-C", worktree, "fetch", "origin");
-      shim.addRoute({ when: "--json headRefName", stdout: JSON.stringify({ headRefName: branch, headRefOid: head, body: "" }) });
-      shim.addRoute({ when: "--json headRefOid", stdout: JSON.stringify({ headRefOid: head, headRefName: branch }) });
+      // The fake PR reports the branch's CURRENTLY PUBLISHED head, as GitHub would: the harness may amend the
+      // worker's commit (its Remudero-Task trailer) and push again, so the SHA read here can be superseded.
+      publishPrHead(branch, head);
+      shim.addRoute({ when: "--json headRefName", stdoutFile: prHeadFiles.headRefName });
+      shim.addRoute({ when: "--json headRefOid", stdoutFile: prHeadFiles.headRefOid });
       shim.addRoute({ when: "--json body", stdout: JSON.stringify({ body: "" }) });
       shim.addRoute({ when: "--json files", stdout: JSON.stringify({ files: [{ path: "src/lib/unreached.ts" }] }) });
       shim.addRoute({ when: "check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "completed", conclusion: "success" }] }) });
       shim.addRoute({ when: "/status", stdout: JSON.stringify({ statuses: [] }) });
       shim.addRoute({ when: "--json statusCheckRollup", stdout: JSON.stringify({ statusCheckRollup: [{ name: "ci", conclusion: "SUCCESS" }] }) });
       shim.addRoute({ when: "compare/", stdout: JSON.stringify({ behind_by: 1 }) });
-      shim.addRoute({ when: "pulls/1", stdout: JSON.stringify({ state: "open", merged: false, mergeable: true, mergeable_state: "clean", head: { sha: head, ref: branch }, base: { sha: newMain, ref: "main" } }) });
+      shim.addRoute({ when: "pulls/1", stdoutFile: prHeadFiles.pull });
       return worker(`REPORT\nPR_URL: ${url}\n`);
     },
     runReview: async () => {
@@ -583,7 +613,7 @@ async function productionCensusCaller(t: TestContext, competingOwner: boolean | 
           return open(file, flags, mode);
         });
       }
-      return { state: "failure", headSha: head, reviewerOutcome: "failure", testTheater: false, summary: "cleanup needs proof",
+      return { state: "failure", headSha: publishedHead(), reviewerOutcome: "failure", testTheater: false, summary: "cleanup needs proof",
         floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, criteria: [] };
     },
   }));
@@ -602,11 +632,12 @@ async function productionCensusCaller(t: TestContext, competingOwner: boolean | 
   assert.ok(rows.some(row => row.step === "fix.census_refresh" && row.outcome === "requested"),
     JSON.stringify(rows.filter(row => row.step === "fix.census_refresh")));
   assert.equal(updates.length, 1);
-  assert.ok(updates[0]!.includes(`expected_head_sha=${head}`));
+  assert.notEqual(publishedHead(), head, "positive control: the harness amended the worker's commit and published it again");
+  assert.ok(updates[0]!.includes(`expected_head_sha=${publishedHead()}`), `the refresh names the published head (${updates[0]})`);
   assert.equal(existsSync(claimPath), false);
 }
 
-test("inherited census baseline drift refreshes before another fix worker through production runTask", async t => {
+test("W1-T15637 criterion 1: inherited census baseline drift refreshes before another fix worker through production runTask", async t => {
   await productionCensusCaller(t);
 });
 

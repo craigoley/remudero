@@ -381,7 +381,7 @@ export function freshnessAdvanceWorth(change: DeployWorthChange): DeployWorthVer
 export interface FreshnessDecision {
   action: "restart" | "defer";
   reason: string;
-  restartTrigger?: "change" | "idle" | "age" | "withheld_reviews" | "unreadable" | "stall";
+  restartTrigger?: "change" | "idle" | "handover" | "age" | "withheld_reviews" | "unreadable" | "stall";
   /** W1-T14751: present on the decision for a daemon with nothing in flight, whatever its trigger. */
   idle?: true;
   /** Change pressure: the summed freshness weight of every advance scored this lifetime. */
@@ -430,6 +430,53 @@ function freshnessAgePressure(input: {
   return { agePressure: loop ?? 0, horizonMs: input.loopOnlyHorizonMs };
 }
 
+/**
+ * W1-T15401 — whether a busy daemon could hand over to a standby now, from what it measures. Merges that change daemon
+ * code waited 9-11 h overnight (11-16..11-30: p95 355 min from merge to restart) because a busy daemon with pressure under
+ * the limit waits for an idle moment, which overnight never came; pressure crossed 4.5-9.5 h after the merge. Busy work the restart drain WAITS FOR rather than interrupts (an in-flight
+ * review, a detached fix round) leaves a handover safe when the drain's own prediction says every item ends inside the
+ * drain limit and the standby has memory to boot. Other work in flight, an unmeasured drain, a predicted wait past the
+ * limit or too little headroom is not safe, and the reason names which.
+ */
+export type FreshnessHandover = { safe: true; detail: string } | { safe: false; reason: string };
+/** The busy reasons the freshness drain waits out (`drainBeforeRestart`); every other one a restart interrupts. */
+export const HANDOVER_DRAINED_BUSY_REASONS: readonly string[] = ["reviews", "detached_work"];
+
+export function freshnessHandover(input: {
+  /** The blue-green switch (`state/daemon-handoff.on`). */
+  enabled: boolean;
+  busyReasons: readonly string[];
+  /** The drain's prediction at now: each kind in flight with its measured source, and the largest wait. */
+  drain?: { derivedWaitMs: number; predictions: ReadonlyArray<{ kind: string; source: string }> };
+  maxDrainWaitMs: number;
+  /** The standby's memory check, as the handoff applies it; absent when the handoff cannot say. */
+  headroom?: { ok: boolean; detail: string };
+  /** The live lanes behind a `lanes` busy reason: run in this process, or a child adoption would refuse. */
+  lanes?: { inProcess: number; notAdoptable: number };
+}): FreshnessHandover {
+  if (!input.enabled) return { safe: false, reason: "the handoff switch is off" };
+  // A lane the successor adopts is not busy (W1-T14662). One left in `lanes` either runs in this process, which the pool
+  // awaits however long its build runs (the drain predicts no build length), or is a child adoption would refuse.
+  if (input.busyReasons.includes("lanes")) {
+    const lanes = input.lanes;
+    return { safe: false, reason: lanes === undefined ? "lanes the successor cannot adopt are in flight"
+      : `lanes the successor cannot adopt are in flight: ${lanes.inProcess} in-process (awaited for the whole build, which the drain does not predict),` +
+        ` ${lanes.notAdoptable} child(ren) adoption would refuse` };
+  }
+  const interrupted = input.busyReasons.filter((reason) => !HANDOVER_DRAINED_BUSY_REASONS.includes(reason));
+  if (interrupted.length > 0) return { safe: false, reason: `${interrupted.join(", ")} in flight, which a restart would interrupt` };
+  if (input.headroom === undefined) return { safe: false, reason: "the standby's memory headroom is unread" };
+  if (!input.headroom.ok) return { safe: false, reason: `no memory headroom for the standby: ${input.headroom.detail}` };
+  if (input.drain === undefined) return { safe: false, reason: "the drain's wait is unpredicted" };
+  const unmeasured = input.drain.predictions.filter((prediction) => prediction.source !== "observed").map((prediction) => prediction.kind);
+  if (unmeasured.length > 0) return { safe: false, reason: `no measured length covers the ${unmeasured.join(", ")} in flight` };
+  if (input.drain.derivedWaitMs > input.maxDrainWaitMs) {
+    return { safe: false, reason: `the drain's predicted wait ${input.drain.derivedWaitMs} ms passes its limit ${input.maxDrainWaitMs} ms` };
+  }
+  return { safe: true, detail: `the drain's predicted wait ${input.drain.derivedWaitMs} ms fits its limit ${input.maxDrainWaitMs} ms` +
+    ` and the standby has headroom (${input.headroom.detail})` };
+}
+
 function boundedStallShare(share = 0): number {
   return Number.isFinite(share) ? Math.min(1, Math.max(0, share)) : 0;
 }
@@ -461,6 +508,8 @@ export function decideFreshnessRestart(input: {
   /** W1-T12230: when the daemon first read the earliest commit of each class. A class absent here runs from
    *  `staleSinceMs`. */
   classSinceMs?: Partial<Record<"reviewer" | "loop", number>>;
+  /** W1-T15401: a busy daemon's measured handover precondition ({@link freshnessHandover}); absent, as before. */
+  handover?: FreshnessHandover;
 }): FreshnessDecision {
   const threshold = input.threshold ?? DEPLOY_RESTART_SCORE_THRESHOLD;
   const stalenessHorizonMs = input.ageHorizonMs ?? DEPLOY_RESTART_RATE_CEILING_MS;
@@ -485,7 +534,8 @@ export function decideFreshnessRestart(input: {
   const scores = { weight, agePressure, pressure, state, ...classes, ...(stallShare > 0 ? { stallPressure } : {}) };
   const pressureTerms = `change ${weight} + staleness ${agePressure}`;
   const stallTerm = stallShare > 0 ? ` + stall ${stallPressure}` : "";
-  const restartTrigger = input.changes === undefined ? "unreadable"
+  const restartTrigger = input.busy && input.handover?.safe === true && weight > 0 ? "handover"
+    : input.changes === undefined ? "unreadable"
     : withheldPressure > 0 ? "withheld_reviews"
     : weight >= threshold.value ? "change"
     : !input.busy ? "idle"
@@ -493,6 +543,21 @@ export function decideFreshnessRestart(input: {
   if (!input.busy) {
     const stall = stallShare > 0 ? ` (stall pressure ${stallPressure})` : "";
     return { action: "restart", restartTrigger, idle: true, reason: `idle: nothing in flight, so the restart costs only a boot${stall}`, ...scores };
+  }
+  // A busy daemon must not let age or other score pressure bypass an explicitly unsafe handover. The pressure
+  // remains in the evidence, but the daemon keeps running until its unmet handover precondition changes.
+  if (input.handover?.safe === false) {
+    return {
+      action: "defer",
+      reason: `busy, and pressure ${pressure} (${pressureTerms}${stallTerm}): wait for an idle moment; ` +
+        `no safe handover: ${input.handover.reason}`,
+      ...scores,
+    };
+  }
+  // A safe handover takes a positive-weight advance immediately, even when ordinary change or withheld-review
+  // pressure would otherwise select a different restart trigger.
+  if (restartTrigger === "handover" && input.handover?.safe === true) {
+    return { action: "restart", restartTrigger, reason: `busy, but a safe handover is available: ${input.handover.detail}`, ...scores };
   }
   if (withheldPressure > 0) {
     return {
@@ -512,9 +577,11 @@ export function decideFreshnessRestart(input: {
       ...scores,
     };
   }
+  const handoverWhy = input.handover === undefined ? ""
+    : "; a safe handover is available, but the advance changes no code this daemon runs";
   return {
     action: "defer",
-    reason: `busy, and pressure ${pressure} (${pressureTerms}${stallTerm}) < ${threshold.value}: wait for an idle moment`,
+    reason: `busy, and pressure ${pressure} (${pressureTerms}${stallTerm}) < ${threshold.value}: wait for an idle moment${handoverWhy}`,
     ...scores,
   };
 }

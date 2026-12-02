@@ -134,10 +134,11 @@ test("materializeWorkerHome: a per-run home's auth symlinks (.claude/.gitconfig)
   const realHome = tmp();
   const home = perRunWorkerHomeDir(root, "run-auth");
   try {
-    mkdirSync(join(realHome, ".claude"), { recursive: true });
-    writeFileSync(join(realHome, ".claude", "session.json"), "{}");
-    materializeWorkerHome({ workerHome: home, realHome });
-    assert.equal(readFileSync(join(home, ".claude", "session.json"), "utf8"), "{}");
+    // W1-T15510: off darwin only the store's `projects/` is linked into a private `.claude`.
+    mkdirSync(join(realHome, ".claude", "projects"), { recursive: true });
+    writeFileSync(join(realHome, ".claude", "projects", "session.jsonl"), "{}");
+    materializeWorkerHome({ workerHome: home, realHome, platform: "linux" });
+    assert.equal(readFileSync(join(home, ".claude", "projects", "session.jsonl"), "utf8"), "{}");
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(realHome, { recursive: true, force: true });

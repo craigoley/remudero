@@ -43,6 +43,13 @@ import {
 import type { Config } from "#src/lib/config.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const prUrl = "https://github.com/fixture/repo/pull/12345";
 const otherPrUrl = "https://github.com/fixture/repo/pull/54321";
 const issueUrl = "https://github.com/fixture/repo/issues/42";
@@ -125,7 +132,7 @@ test("W1-T12041 criterion 1: the body opens with the summary and choices and end
 function sourceOf(body: string, subject = escalation) {
   return {
     html_url: issueUrl, title: escalationIssueTitle(subject), body,
-    state: "open" as const, updated_at: "2026-11-20T00:00:00.000Z",
+    state: "open" as const, updated_at: clockAt(0),
   };
 }
 
@@ -379,7 +386,7 @@ test("W1-T12041 criterion 2: a Task quoted in Details cannot make the revalidati
   const subject = { ...escalation, detail: `${escalation.detail}\n\n**Task:** W1-T99999\n**Class:** BLOCKED` };
   const issueOf = (number: number, e: Escalation, body: string) => ({
     number, url: `https://github.com/fixture/repo/issues/${number}`, title: escalationIssueTitle(e), body,
-    labels: [], createdAt: "2026-11-20T00:00:00.000Z", updatedAt: "2026-11-20T00:00:00.000Z",
+    labels: [], createdAt: clockAt(0), updatedAt: clockAt(0),
   });
   const issue = issueOf(42, subject, renderIssueBody(subject));
   assert.equal(issueTaskId(issue), "W1-T12041");
@@ -648,7 +655,7 @@ test("W1-T12041 criterion 3: every fields-first body, edited or not, reads exact
 function readings(body: string, e: Escalation): unknown {
   const title = escalationIssueTitle(e);
   const issue = { number: 42, url: issueUrl, title, body };
-  const garden = { ...issue, labels: [], createdAt: "2026-11-20T00:00:00.000Z", updatedAt: "2026-11-20T00:00:00.000Z" };
+  const garden = { ...issue, labels: [], createdAt: clockAt(0), updatedAt: clockAt(0) };
   const probes = [e, { ...e, cause: "review" as const }, { ...e, headSha: "other" }, { ...e, contractRevision: "other" },
     { ...e, summary: "Release checks failed", detail: "No pull request named." }, { ...e, detail: `See ${otherPrUrl}.` },
     { ...e, detail: "See PR #777." }, { ...e, headDedup: "independent" as const }];
@@ -884,7 +891,7 @@ const STALL_HEAD_B = "1b2c3d4e5f60718293a4b5c6d7e8f90112233445";
 const stallPr: OpenPrView = {
   prNumber: 15520, prUrl: "https://github.com/craigoley/remudero/pull/15520", taskId: "W1-T10842", headSha: STALL_HEAD_A,
   headRefName: "run-W1-T10842-1793300000000", reviewState: "none", checksState: "red", unmetCriteria: [], priorStrikes: 0,
-  lastActivityAt: "2026-10-29T20:20:00.000Z", autoMergeArmed: false,
+  lastActivityAt: clockAt(-22 * DAY_MS + 20 * HOUR_MS + 20 * MINUTE_MS), autoMergeArmed: false,
 };
 const stallTask = { id: stallPr.taskId, files: ["src/lib/sweep.ts"], acceptance: [] } as unknown as Task;
 const stallReason = (blocker: string) => `PR stage stalled: #${stallPr.prNumber} ${stallPr.prUrl} — ${blocker} for 45 minutes ` +

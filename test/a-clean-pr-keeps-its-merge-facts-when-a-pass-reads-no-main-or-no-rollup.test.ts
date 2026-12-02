@@ -10,6 +10,13 @@ import {
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 // #18726 on 2026-11-16, read from the core ledger. Head 7481c5d disposed clean at main ef8b749 from 13:20:13Z
 // to 13:28:54Z; sweep.merge_probe read it clean against ef8b749 at 13:58:14Z; a pass with no main tip wrote
 // merge_state clean with no merge_main_sha at 13:58:41Z; and at 14:23:20Z the sweep escalated it "not positively
@@ -25,7 +32,7 @@ function view(over: Partial<OpenPrView> = {}): OpenPrView {
   return {
     prNumber: PR, prUrl: PR_URL, taskId: TASK, headRefName: `run-${TASK}-1794841008000`, headSha: HEAD,
     reviewState: "success", checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
-    lastActivityAt: "2026-11-16T13:10:00.000Z", ...over,
+    lastActivityAt: clockAt(13 * HOUR_MS + 10 * MINUTE_MS), ...over,
   };
 }
 const unread = (over: Partial<OpenPrView> = {}) => view({ mergeState: undefined, mergeable: undefined, mergeableState: undefined, ...over });
@@ -37,7 +44,7 @@ const disposedClean = (ts: string, extra: Record<string, unknown> = {}) => ({
 const cleanAtMain = ["13:20:13", "13:22:20", "13:24:31", "13:26:42", "13:28:54"].map(t => disposedClean(`2026-11-16T${t}.000Z`));
 const probe = (verdict: "clean" | "conflict", mainSha: string, extra: Record<string, unknown> = {}) => ({
   run_id: "SWEEP-probe", task_id: "SWEEP", step: "sweep.merge_probe", pr_number: PR, head_sha: HEAD, main_sha: mainSha,
-  verdict, conflict_paths: [], ts: "2026-11-16T13:58:14.000Z", ...extra,
+  verdict, conflict_paths: [], ts: clockAt(13 * HOUR_MS + 58 * MINUTE_MS + 14000), ...extra,
 });
 
 function harness(prior: Record<string, unknown>[], mainTip: string | undefined, at: string) {
@@ -57,14 +64,14 @@ function harness(prior: Record<string, unknown>[], mainTip: string | undefined, 
 
 test("W1-T13195 criterion 1: a pass with no main tip records the inherited main, so a later pass at that main inherits clean", async () => {
   // The 13:58:41Z pass: mergeability unread and no main tip.
-  const noMain = harness(cleanAtMain, undefined, "2026-11-16T13:58:41.000Z");
+  const noMain = harness(cleanAtMain, undefined, clockAt(13 * HOUR_MS + 58 * MINUTE_MS + 41000));
   await runSweep([unread()], noMain.deps, DEFAULT_SWEEP_POLICY);
   const row = noMain.disposed();
   assert.equal(row?.merge_state, "clean", "positive control: the pass inherited clean");
   assert.equal(row?.merge_main_sha, MAIN, "the inherited record's main is written with its state");
 
   // The 14:23:20Z pass at main ef8b749 reads the ledger the 13:58:41Z pass left.
-  const later = harness([...cleanAtMain, ...noMain.rows], MAIN, "2026-11-16T14:23:20.000Z");
+  const later = harness([...cleanAtMain, ...noMain.rows], MAIN, clockAt(14 * HOUR_MS + 23 * MINUTE_MS + 20000));
   await runSweep([unread()], later.deps, DEFAULT_SWEEP_POLICY);
   const after = later.disposed();
   assert.equal(after?.merge_state, "clean", "clean at ef8b749 is still inherited at ef8b749");
@@ -73,7 +80,7 @@ test("W1-T13195 criterion 1: a pass with no main tip records the inherited main,
   assert.doesNotMatch(String(after?.reason), /not inherited \(W1-T11166\)/);
 
   // A clean observed on a pass with no main tip and no earlier record names no main, so it records no merge_state.
-  const fresh = harness([], undefined, "2026-11-16T13:58:41.000Z");
+  const fresh = harness([], undefined, clockAt(13 * HOUR_MS + 58 * MINUTE_MS + 41000));
   await runSweep([view({ mergeState: "clean", mergeable: true, mergeableState: "clean" })], fresh.deps, DEFAULT_SWEEP_POLICY);
   assert.equal(fresh.disposed()?.merge_state, undefined, "no clean is recorded without its main");
   assert.equal(fresh.disposed()?.merge_main_sha, undefined);
@@ -85,7 +92,7 @@ test("W1-T13195 criterion 1: a pass with no main tip records the inherited main,
 });
 
 test("W1-T13195 criterion 1: a conflict seen with no main tip is never followed by an older clean being inherited", async () => {
-  const conflictSeen = (rows: Record<string, unknown>[]) => harness(rows, undefined, "2026-11-16T13:58:41.000Z");
+  const conflictSeen = (rows: Record<string, unknown>[]) => harness(rows, undefined, clockAt(13 * HOUR_MS + 58 * MINUTE_MS + 41000));
   const dirtyView = view({ mergeState: "dirty", mergeable: false, mergeableState: "dirty" });
 
   // An older clean at ef8b749 names a main: the conflict row records dirty against that main and hides the clean.
@@ -99,7 +106,7 @@ test("W1-T13195 criterion 1: a conflict seen with no main tip is never followed 
   assert.equal(next.pr.mergeState, "dirty", "the next pass at ef8b749 inherits the conflict, never the older clean");
 
   // No record names a main: the conflict is still recorded (W1-T4470 hysteresis), and it hides the older clean.
-  const legacy = [disposedClean("2026-11-16T13:28:54.000Z", { merge_main_sha: undefined })];
+  const legacy = [disposedClean(clockAt(13 * HOUR_MS + 28 * MINUTE_MS + 54000), { merge_main_sha: undefined })];
   assert.equal(withInheritedMergeState(unread(), legacy, MAIN).refused?.state, "clean", "positive control: mergeInheritanceRefused refuses the legacy clean");
   const unnamed = conflictSeen(legacy);
   await runSweep([dirtyView], unnamed.deps, DEFAULT_SWEEP_POLICY);
@@ -116,10 +123,10 @@ test("W1-T13195 criterion 1: a conflict seen with no main tip is never followed 
 
 test("W1-T13195 criterion 2: a merge probe row is a read against its main_sha", async () => {
   // The legacy 13:58:41Z row had no main; a later clean probe against ef8b749 is the newest read.
-  const legacy = disposedClean("2026-11-16T13:58:41.000Z", { merge_main_sha: undefined });
-  const rows = [legacy, probe("clean", MAIN, { ts: "2026-11-16T14:05:00.000Z" })];
+  const legacy = disposedClean(clockAt(13 * HOUR_MS + 58 * MINUTE_MS + 41000), { merge_main_sha: undefined });
+  const rows = [legacy, probe("clean", MAIN, { ts: clockAt(14 * HOUR_MS + 5 * MINUTE_MS) })];
   const known = lastKnownMergeStateFromLedger(rows, PR, HEAD);
-  assert.deepEqual(known, { state: "clean", observedAt: "2026-11-16T14:05:00.000Z", mainSha: MAIN });
+  assert.deepEqual(known, { state: "clean", observedAt: clockAt(14 * HOUR_MS + 5 * MINUTE_MS), mainSha: MAIN });
   assert.equal(lastKnownMergeStateFromLedger([legacy], PR, HEAD)?.mainSha, undefined, "positive control: the legacy row alone has no main");
   assert.equal(withInheritedMergeState(unread(), rows, MAIN).pr.mergeState, "clean");
 
@@ -134,7 +141,7 @@ test("W1-T13195 criterion 2: a merge probe row is a read against its main_sha", 
   assert.equal(lastKnownMergeStateFromLedger([probe("clean", MAIN, { pr_number: 1 })], PR, HEAD), undefined, "another PR's probe is not this PR's read");
   assert.equal(lastKnownMergeStateFromLedger([{ ...probe("clean", MAIN), verdict: "unreadable" }], PR, HEAD), undefined);
 
-  const sweepAt = harness(rows, MAIN, "2026-11-16T14:23:20.000Z");
+  const sweepAt = harness(rows, MAIN, clockAt(14 * HOUR_MS + 23 * MINUTE_MS + 20000));
   await runSweep([unread()], sweepAt.deps, DEFAULT_SWEEP_POLICY);
   const row = sweepAt.disposed();
   assert.equal(row?.merge_state, "clean", "the probe's clean at the current main is inherited");
@@ -144,19 +151,19 @@ test("W1-T13195 criterion 2: a merge probe row is a read against its main_sha", 
 
 test("W1-T13195 criterion 3: invariant clean-only-at-its-own-main — clean and behind need their own main, dirty does not", () => {
   for (const state of ["clean", "behind"] as const) {
-    const other = withInheritedMergeState(unread(), [disposedClean("2026-11-16T13:20:13.000Z", { merge_state: state, merge_main_sha: OLD_MAIN })], MAIN);
+    const other = withInheritedMergeState(unread(), [disposedClean(clockAt(13 * HOUR_MS + 20 * MINUTE_MS + 13000), { merge_state: state, merge_main_sha: OLD_MAIN })], MAIN);
     assert.equal(other.pr.mergeState, undefined, `${state} at another main is not inherited`);
     assert.equal(other.refused?.state, state);
-    const absent = withInheritedMergeState(unread(), [disposedClean("2026-11-16T13:20:13.000Z", { merge_state: state, merge_main_sha: undefined })], MAIN);
+    const absent = withInheritedMergeState(unread(), [disposedClean(clockAt(13 * HOUR_MS + 20 * MINUTE_MS + 13000), { merge_state: state, merge_main_sha: undefined })], MAIN);
     assert.equal(absent.pr.mergeState, undefined, `${state} with no recorded main is not inherited`);
-    const same = withInheritedMergeState(unread(), [disposedClean("2026-11-16T13:20:13.000Z", { merge_state: state })], MAIN);
+    const same = withInheritedMergeState(unread(), [disposedClean(clockAt(13 * HOUR_MS + 20 * MINUTE_MS + 13000), { merge_state: state })], MAIN);
     assert.equal(same.pr.mergeState, state, `positive control: ${state} at this main is inherited`);
   }
   const oldProbe = withInheritedMergeState(unread(), [probe("clean", OLD_MAIN)], MAIN);
   assert.equal(oldProbe.pr.mergeState, undefined, "a clean probe at an older main is not inherited");
   assert.equal(oldProbe.refused?.mainSha, OLD_MAIN);
 
-  const dirtyRow = disposedClean("2026-11-16T13:20:13.000Z", { merge_state: "dirty", merge_main_sha: OLD_MAIN });
+  const dirtyRow = disposedClean(clockAt(13 * HOUR_MS + 20 * MINUTE_MS + 13000), { merge_state: "dirty", merge_main_sha: OLD_MAIN });
   assert.equal(withInheritedMergeState(unread(), [dirtyRow], MAIN).pr.mergeState, "dirty", "a dirty record is inherited at any main");
   assert.equal(withInheritedMergeState(unread(), [probe("conflict", OLD_MAIN)], MAIN).pr.mergeState, "dirty", "a conflict probe is inherited at any main");
 });
@@ -167,7 +174,7 @@ async function viewWithFailedRollupRead(): Promise<OpenPrView> {
     const path = args.find(a => a.startsWith("repos/")) ?? "";
     if (path.includes("state=open")) {
       return [{ number: PR, html_url: PR_URL, state: "open", draft: false, title: "plan", body: `Remudero-Task: ${TASK}`,
-        updated_at: "2026-11-16T13:10:00Z", created_at: "2026-11-16T13:00:00Z", head: { ref: `run-${TASK}-1794841008000`, sha: HEAD } }];
+        updated_at: clockAt(13 * HOUR_MS + 10 * MINUTE_MS), created_at: clockAt(13 * HOUR_MS), head: { ref: `run-${TASK}-1794841008000`, sha: HEAD } }];
     }
     throw new Error("HTTP 502: rollup read failed");
   };
@@ -198,8 +205,8 @@ test("W1-T13195 criterion 4: a failed rollup read waits as unread, never 'checks
   assert.equal(built.reviewState, "none");
 
   // Old enough that an absent suite would be re-pushed (W1-T9408), as #18847's 923534 ms snapshot was.
-  const pr = { ...built, mergeState: "clean" as const, lastActivityAt: "2026-11-16T10:00:00.000Z" };
-  const h = harness(cleanAtMain, MAIN, "2026-11-16T14:23:20.000Z");
+  const pr = { ...built, mergeState: "clean" as const, lastActivityAt: clockAt(10 * HOUR_MS) };
+  const h = harness(cleanAtMain, MAIN, clockAt(14 * HOUR_MS + 23 * MINUTE_MS + 20000));
   const result = await runSweep([pr], h.deps, DEFAULT_SWEEP_POLICY);
   const row = h.disposed();
   assert.equal(row?.disposition, "wait");
@@ -212,7 +219,7 @@ test("W1-T13195 criterion 4: a failed rollup read waits as unread, never 'checks
   assert.equal(h.rows.filter(r => r.step === "sweep.absent_repush").length, 0);
   assert.equal(h.calls.escalate, 0);
 
-  const control = harness(cleanAtMain, MAIN, "2026-11-16T14:23:20.000Z");
+  const control = harness(cleanAtMain, MAIN, clockAt(14 * HOUR_MS + 23 * MINUTE_MS + 20000));
   await runSweep([{ ...pr, rollupUnreadable: undefined }], control.deps, DEFAULT_SWEEP_POLICY);
   assert.notEqual(control.disposed()?.disposition, "wait", "positive control: a read empty rollup takes the absent-checks rows");
   assert.equal(control.disposed()?.rollup_unreadable, undefined);
@@ -223,14 +230,14 @@ test("W1-T13195 criterion 5: invariant unread-is-never-green — an unread rollu
     // A view that somehow still reads green and success must not be trusted when its rollup read failed.
     const pr = view({ mergeState: "clean", mergeable: true, mergeableState: "clean", rollupUnreadable: true,
       isPlanFiling, ...(isPlanFiling ? { taskId: undefined, planFilingSource: "github-files" as const } : {}) });
-    const h = harness(cleanAtMain, MAIN, "2026-11-16T14:23:20.000Z");
+    const h = harness(cleanAtMain, MAIN, clockAt(14 * HOUR_MS + 23 * MINUTE_MS + 20000));
     const result = await runSweep([pr], h.deps, DEFAULT_SWEEP_POLICY);
     assert.notEqual(result.actions[0]?.disposition, "mergeable");
     assert.equal(h.disposed()?.disposition, "wait");
     assert.equal(h.calls.arm, 0, "never armed and never merged: a direct merge also goes through arm");
     assert.equal(h.rows.filter(r => r.step === "automerge.armed" || r.arm_outcome === "armed" || r.arm_outcome === "direct-merged").length, 0);
 
-    const control = harness(cleanAtMain, MAIN, "2026-11-16T14:23:20.000Z");
+    const control = harness(cleanAtMain, MAIN, clockAt(14 * HOUR_MS + 23 * MINUTE_MS + 20000));
     await runSweep([{ ...pr, rollupUnreadable: undefined }], control.deps, DEFAULT_SWEEP_POLICY);
     assert.equal(control.disposed()?.disposition, "mergeable", "positive control: the same PR with a read rollup is mergeable");
   }

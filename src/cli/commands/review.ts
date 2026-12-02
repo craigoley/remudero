@@ -22,7 +22,8 @@ import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
-import { isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
+import { CALIBRATION_HEAD_FLAG, isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
+import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { reapWorkerScratch } from "../../lib/worker-scratch.js";
@@ -202,6 +203,7 @@ export const REVIEW_EXIT_CAUSES = [
   "task-metadata-unavailable", "semantic-setup-unavailable", "own-task-record-missing",
   "shadow-verdict-withheld", "replayed-verdict-withheld", "verdict-not-posted",
   "verdict-failure", "verdict-pending", "verdict-not-success", "review-claim-held", "reviewer-stale-at-start",
+  "shadow-head-moved",
   "record-withheld", "record-unwritten", "record-unreadable",
   ...REVIEW_EXIT_STEPS.map((step) => `threw-in-${step}` as const),
 ] as const;
@@ -1520,9 +1522,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   runtimeImageSha?: string | null;
   /** `files` (W1-T322): the task's declared scope — see {@link "../../lib/review.js".ReviewEvidence.taskDeclaredFiles}'s
    *  doc. Every real caller already passes the full plan `Task`, so this widens for free. */
-  task: { catalog?: "public" | "ops"; id: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string } & ReviewTaskNarrativeInput;
+  task: { catalog?: "public" | "ops"; id: string; repo?: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string } & ReviewTaskNarrativeInput;
   /** W1-T14902 test seam: the named task's `dispatch_hold` reading. Omitted, the guarded poster reads it at main. */
   taskHold?: TaskHoldReading;
+  /** Whether the command resolved the acceptance criteria from the task record at this head. */
+  criteriaFromTaskRecord?: boolean;
   /** W1-T3704 (completed here) — injectable producer for the review-reuse pair recorded on this verdict's
    *  `review.posted` line (`own_diff_digest`/`merge_base_sha`). Production omits it and gets one
    *  best-effort REST compare against `main`; a test supplies a stub so it never reaches the
@@ -1713,7 +1717,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   async function claimedReviewSpan(): Promise<ReviewRunResult> {
   const phases: Record<string, number> = { started: systemClock.now() };
   // W1-T11149: the phase reaches the CPU bound (setup, proofs) or the provider bound (judge, posting), in process or as a child.
-  const reportPhase = (phase: string): void => (args.onPhase ?? reportReviewPhase)(phase);
+  let planPhase = false;
+  const reportPhase = (phase: string): void => {
+    // Preserve the exact head in each subsequent phase, including across a detached review.
+    (args.onPhase ?? reportReviewPhase)(planPhase ? "plan-only:" + headSha + ":" + phase : phase);
+  };
   reportPhase("setup");
   const { attributeWorkerStreamEvent, ledgeredNonDispatchSpawn, lintPlanForReview, readHeadShaRest, reviewPostedDescription } = host;
   const { owner, repo, prUrl, task, report, log, say } = args;
@@ -1973,14 +1981,16 @@ export async function runReview(host: ReviewCommandHost, args: {
       });
     }
   }
-  const decisionClaim = await claimReviewDecision({
+  // A shadow measures a fresh verdict for the same inputs without joining live adjudication: it owns a claim it never
+  // took, so it neither replays nor waits on the live decision and releases nothing.
+  const decisionClaim: Awaited<ReturnType<typeof claimReviewDecision>> = args.shadow ? { kind: "owned", release: () => {} } : await claimReviewDecision({
     ledgerPath: args.ledgerPath, taskId: task.id, prUrl, digest: decisionDigest, headCheckoutDir: args.headCheckoutDir,
     ...(planLintRetry === undefined ? {} : { planLintRetry }),
   });
   phases.decision = systemClock.now();
   if (decisionClaim.kind === "replay") {
     const priorVerdict = decisionClaim.terminal.verdict;
-    const replayHistory = args.shadow || priorVerdict.state !== "success"
+    const replayHistory = priorVerdict.state !== "success"
       ? initialStatusHistory : await readStatusHistory(owner, repo, prUrl, headSha);
     const guarded = applyReviewStatusHistoryGuard(priorVerdict, headSha, replayHistory);
     if (guarded.kind === "pending") {
@@ -2047,6 +2057,10 @@ export async function runReview(host: ReviewCommandHost, args: {
   // floor, lint-plan, and the plan-PR emitter — is untouched and still runs.
   // The predicate is review.ts's own `planOnlyDiff`, never a second copy of the expression.
   const planOnlySkip = planOnlyDiff(diff);
+  if (planOnlySkip) {
+    planPhase = true;
+    reportPhase("classified");
+  }
   // W1-T13151: the lane's signal aborted (or the lint says its own run was aborted), so this review judged nothing.
   // It posts no remudero-review verdict and writes one review.lane_aborted row. The pending status stays, so the
   // next sweep pass admits this head again through the ordinary post-review route. A lint that could not run for
@@ -2101,6 +2115,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     baseTaskIdDeclarations: taskIdEvidence.baseDeclarations,
     implementationReport: args.implementationReport,
     target: { owner, repo },
+    filingTaskRepo: task.repo,
     // W1-T1100: threaded straight from this call's own args — see this arg's own doc.
     reportIsSubstitute: args.reportIsSubstitute,
     reportSubstituteCause: args.reportSubstituteCause,
@@ -2111,6 +2126,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     addedTestFiles: args.addedTestFiles,
     // W1-T322: advisory-only inputs — see ReviewEvidence's own doc for both fields.
     taskDeclaredFiles: task.files,
+    criteriaFromTaskRecord: args.criteriaFromTaskRecord,
     openTaskIds: args.openTaskIds,
     moverRemoval: args.moverRemoval,
   };
@@ -2556,7 +2572,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     budgetUsd: task.budget_usd ?? args.budgetUsd,
     ...narrative,
   });
-  const prior = args.ledgerPath && inputDigest !== undefined
+  const prior = !args.shadow && args.ledgerPath && inputDigest !== undefined
     ? priorReviewVerdictFromLedger(priorReviewRows().filter((line) => line.review_input_digest === inputDigest), task.id, args.prUrl)
     : undefined;
   let { verdict, suppressed } = applyVerdictStability(computed, headSha,
@@ -2597,8 +2613,9 @@ export async function runReview(host: ReviewCommandHost, args: {
 
   // W1-T10269: the shadow's would-be terminal. It reached publication and publishes nothing.
   if (args.shadow) {
+    // W1-T15448: each criterion's met value, so a live-and-shadow pair names the criteria the two reviews read differently.
     log(REVIEWER_SHADOW_VERDICT_STEP, { state: verdict.state, head_sha: headSha, pr_url: prUrl, reviewer_outcome: outcome,
-      review_decision_digest: decisionDigest });
+      review_decision_digest: decisionDigest, criteria: verdict.criteria.map((c) => ({ claim: c.claim, met: c.met })) });
     // W1-T15438 A: the shadow stops before the task-id hold below, so an unreadable reservation's withhold rides along.
     return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: shadowVerdictWithheld(verdict),
       reviewDecisionDigest: decisionDigest, decisionDisposition, evaluatorProvenance,
@@ -3889,6 +3906,19 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // W1-T15438 C4: the code sha this process loaded (REVIEW_CODE_SHA_AT_LOAD, or the command's seam, read at its entry),
   // carried from here to the record: a checkout moved during the review never stands in for the code that judged.
   const loadedAtStart = recordOnlyPath !== undefined ? (deps.loadedCodeSha ?? codeShaAtLoad)() : null;
+  // W1-T15448: a shadow pinned to a head judges that head or nothing. GitHub can advance an open pull request after
+  // the live review it shadows posted, and this command reads the CURRENT head, so a moved head is declined unjudged.
+  const pinnedHead = shadow ? flagValue(rest, CALIBRATION_HEAD_FLAG) : undefined;
+  if (pinnedHead !== undefined && pinnedHead !== view.headRefOid) {
+    appendLedger(ledgerPathFor(loadConfigDep()), {
+      run_id: runId, task_id: `PR-${view.number}`, lane: "review", step: reviewerShadowStep(REVIEW_SHADOW_HEAD_MOVED_STEP, true),
+      pr_number: view.number, pinned_head_sha: pinnedHead, current_head_sha: view.headRefOid,
+      ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
+    });
+    console.log(`rmd review: PR #${view.number} moved from ${pinnedHead} to ${view.headRefOid}; the pinned shadow judged nothing`);
+    exit.as("shadow-head-moved");
+    return 2;
+  }
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
   // W1-T15439: a decision judged elsewhere, posted here after this host's own claims and guards. Never with a shadow.
@@ -4033,6 +4063,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // Acceptance: block — never a reason to fail the review.
   let taskCatalog: "public" | "ops" | undefined;
   let taskDeclaredFiles: string[] | undefined;
+  let taskRepo: string | undefined;
   let taskRisk: TaskRisk | undefined;
   let taskBudgetUsd: number | undefined;
   let taskNarrative: ReviewTaskNarrativeInput = {};
@@ -4101,6 +4132,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     criteria = resolved.criteria;
     if (resolved.source) source = resolved.source;
     taskDeclaredFiles = resolved.taskDeclaredFiles;
+    taskRepo = resolved.taskRepo;
     taskRisk = resolved.taskRisk;
     taskBudgetUsd = resolved.taskBudgetUsd;
     taskNarrative = resolved.taskNarrative ?? {};
@@ -4159,6 +4191,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       }
       criteria = contract.criteria;
       taskDeclaredFiles = contract.taskDeclaredFiles;
+      taskRepo = found.task.repo;
       taskRisk = contract.taskRisk;
       taskBudgetUsd = contract.taskBudgetUsd;
       taskNarrative = contract.taskNarrative ?? {};
@@ -4464,6 +4497,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             onPhase: deps.onPhase,
             ...(deps.planLintRetryHead === undefined ? {} : { planLintRetryHead: deps.planLintRetryHead }),
             reviewReplaySetupInput: replaySetupInput,
+            criteriaFromTaskRecord: headTaskResolved && !criteriaFromBody,
             owner,
             repo,
             prUrl: view.url,
@@ -4473,6 +4507,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             task: {
               id: reviewKey,
               catalog: taskCatalog,
+              repo: taskRepo,
               acceptance: criteria,
               files: taskDeclaredFiles,
               risk: taskRisk,

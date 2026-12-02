@@ -28,7 +28,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearClaudeCapacityCache, openUsageProbeSession, readClaudeProviderCapacity } from "../src/lib/worker.js";
-import { materializeWorkerHome, WorkerKeychainError } from "../src/lib/worker-home.js";
+import { materializeWorkerHome, workerClaudeStoreEnv, WorkerKeychainError } from "../src/lib/worker-home.js";
 import {
   usageSnapshotFromSdk,
   WEEKLY_ALL_MODELS_LABEL,
@@ -269,11 +269,12 @@ test("the usage control session observes the actual narrowed Linux worker creden
     mkdirSync(join(realHome, ".claude"), { recursive: true });
     mkdirSync(join(realHome, ".claude-fleet"), { recursive: true });
     writeFileSync(join(realHome, ".claude-fleet", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fixture-access" } }));
-    materializeWorkerHome({ workerHome, realHome });
+    const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
     const q = fakeQuery({ omitMethod: true });
     let params: Parameters<import("../src/lib/worker.js").UsageProbeQueryFn>[0] | undefined;
     const session = openUsageProbeSession((p) => { params = p; return (q.fn as () => ReturnType<typeof openUsageProbeSession>)(); }, { realHome, platform: "linux" });
-    assert.equal(realpathSync(params!.options.env!.CLAUDE_CONFIG_DIR!), realpathSync(join(workerHome, ".claude")));
+    // W1-T15510: a Linux worker's CLI reads its credential from the store CLAUDE_SECURESTORAGE_CONFIG_DIR names.
+    assert.equal(realpathSync(params!.options.env!.CLAUDE_CONFIG_DIR!), realpathSync(workerClaudeStoreEnv(plan).CLAUDE_SECURESTORAGE_CONFIG_DIR));
     assert.deepEqual(params!.options.settingSources, []);
     const next = params!.prompt[Symbol.asyncIterator]().next();
     let inputEnded = false;
@@ -587,16 +588,16 @@ test("the usage control and real worker HOME grant use an explicitly provisioned
   writeFileSync(join(shared, ".credentials.json"), JSON.stringify({ claudeAiOauth: { refreshToken: "fixture-refresh", expiresAt: Date.now() + 60 * 60 * 1_000 } }), { mode: 0o600 });
   const workerHome = join(root, "worker");
   try {
-    materializeWorkerHome({ realHome, workerHome });
-    for (const home of [realHome, workerHome]) {
-      let selected: string | undefined;
-      const session = openUsageProbeSession((params) => {
-        selected = params.options.env?.CLAUDE_CONFIG_DIR;
-        return { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => READING };
-      }, { realHome: home, platform: "linux" });
-      assert.equal(realpathSync(selected!), realpathSync(shared));
-      assert.equal(await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET!(), READING);
-      await session.return?.();
-    }
+    const plan = materializeWorkerHome({ realHome, workerHome, platform: "linux" });
+    // W1-T15510: the worker HOME's `.claude` is private; its CLI is pointed at the store by env.
+    assert.equal(realpathSync(workerClaudeStoreEnv(plan).CLAUDE_SECURESTORAGE_CONFIG_DIR), realpathSync(shared));
+    let selected: string | undefined;
+    const session = openUsageProbeSession((params) => {
+      selected = params.options.env?.CLAUDE_CONFIG_DIR;
+      return { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => READING };
+    }, { realHome, platform: "linux" });
+    assert.equal(realpathSync(selected!), realpathSync(shared));
+    assert.equal(await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET!(), READING);
+    await session.return?.();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -56,6 +56,13 @@ import {
 } from "./plan-pr-merge-safety.js";
 import type { OwnFilesHunkShadow } from "./own-files-hunk-shadow.js";
 import { readLedgerLines } from "./status.js";
+import { appendLedger } from "./ledger.js";
+import {
+  SHARED_COMMITS_DETAIL_PREFIX,
+  sharedCommitsGuardSteps,
+  type SharedCommitsCheck,
+  type SharedCommitsReadOptions,
+} from "./shared-commits-guard.js";
 import { boardPlanOnlyFiling, freshPullRowRead, readPullRequestNamedTaskHold, type PlanOnlyFilingRead, type PullRowRead, type TaskDispatchHoldSources } from "./task-dispatch-hold.js";
 import { describeRatchetRows, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetUpdateRefusal, ratchetVerdictHolds, mainChangedPathsSteps, readMergedRatchetInputsSteps, type MergedRatchetInputs, type MergedRatchetJudgement, type RatchetUpdateWithheldEvidence } from "./merged-ratchet-verdict.js";
 import { judgeMergedRatchetsInWorker } from "./merged-ratchet-worker.js";
@@ -687,6 +694,9 @@ export interface ArmDeps<A extends boolean = false> {
   enqueue?: (prUrl: string) => MaybeAsync<void, A>;
   /** W1-T4581 — explicit stack parents must all be merged before either arm or direct-merge path. */
   stackPrerequisite?: (prUrl: string) => MaybeAsync<StackPrerequisiteCheck, A>;
+  /** W1-T15506 — OPTIONAL. Does this PR's head carry commits of another OPEN PR, not on main, whose head has no passing
+   *  review? `blocked`, `unreadable` or a throw refuses every arm and direct merge; absent keeps every path as before. */
+  sharedCommits?: (prUrl: string) => MaybeAsync<SharedCommitsCheck, A>;
   /** W1-T14902 — OPTIONAL. The `dispatch_hold` of the task the PR's `Remudero-Task:` trailer names, read at the plan's
    *  main. `held`, `unread` or a throw refuses every arm and direct merge; absent keeps every path as before. */
   taskHold?: (prUrl: string) => MaybeAsync<TaskHoldReading, A>;
@@ -792,6 +802,21 @@ export function realArmDeps(
   };
 }
 
+/** W1-T15506 — the shared-commits guard in the PR repository's clone, on the daemon's async transport. `openHeads` is
+ *  the caller's open-PR list when it holds one; without it the guard reads the list once. */
+export function readSharedCommitsAsync(
+  prUrl: string,
+  loadConfigImpl: typeof loadConfig = loadConfig,
+  openHeads?: SharedCommitsReadOptions["openHeads"],
+  record?: SharedCommitsReadOptions["record"],
+): Promise<SharedCommitsCheck> {
+  const target = mergeTargetFromPrUrl(prUrl);
+  const config = loadConfigImpl();
+  const git = planSafetyGitAsync(join(config.root, "repos", target?.repo ?? ""));
+  return runStepsAsync(sharedCommitsGuardSteps(prUrl, { openHeads, rest: ghJsonAsync, git,
+    record: record ?? ((row) => appendLedger(ledgerPathFor(config), { run_id: "shared-commits-guard", ...row })) }));
+}
+
 /** W1-T14902: the synchronous arm's reading — unread, so attemptArm refuses and its row names why. */
 export const SYNC_ARM_TASK_HOLD = (): TaskHoldReading => ({ outcome: "unread", taskId: "the named task",
   reason: "the synchronous arm has no task-hold reader; this lane must arm through the awaited arm" });
@@ -822,6 +847,8 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
     // W1-T14902: as the sweep's Actions status reader (W1-T5939), the live read is left out under the test runner, where
     // a suite spreading these deps with some fakes would otherwise read a real PR body; its own suite injects it.
     ...(isTestRunner() ? {} : { taskHold: (prUrl: string) => readPullRequestTaskHold(prUrl, loadConfigImpl) }),
+    // W1-T15506: an arm outside the sweep holds no open-PR list, so the guard reads one; the sweep supplies its own.
+    ...(isTestRunner() ? {} : { sharedCommits: (prUrl: string) => readSharedCommitsAsync(prUrl, loadConfigImpl) }),
     closingReferences: (prUrl) => runStepsAsync(closingReferenceGuardSteps(prUrl, ghJsonAsync, async (args) => {
       assertLiveWriteAllowed("gh-pr-merge", `rewriting a closing keyword in the body of ${prUrl} before merging it`);
       return ghTextAsync(args);
@@ -877,6 +904,25 @@ function runningInstanceIsShadow(prUrl: string, getConfig: typeof loadConfig): b
     root = undefined;
   }
   return instanceMode(`${target.owner}/${target.repo}`, root === undefined ? undefined : readInstanceRegistryText(root)) === "shadow";
+}
+
+/** W1-T15506 — the shared-commits refusal: a read that throws is unreadable, and unreadable refuses as blocked does. */
+function* sharedCommitsRefusalSteps(
+  prUrl: string,
+  deps: Pick<ArmDeps<true>, "say"> & Partial<Pick<ArmDeps<true>, "sharedCommits">>,
+): Steps<ArmAttemptResult | undefined> {
+  if (!deps.sharedCommits) return undefined;
+  let check: SharedCommitsCheck;
+  try {
+    check = yield* step(() => deps.sharedCommits!(prUrl));
+  } catch (e) {
+    // Reason: a failed comparison proves nothing about the head, so it withholds the arm and carries why.
+    check = { state: "unreadable", parents: [], detail: `${SHARED_COMMITS_DETAIL_PREFIX} the read threw: ${String((e as Error)?.message ?? e)}` };
+  }
+  if (check.state === "clear") return undefined;
+  const detail = check.detail ?? `${SHARED_COMMITS_DETAIL_PREFIX} state ${check.state}`;
+  deps.say(`automerge.shared_commits_refused (W1-T15506): ${detail} — arm and direct merge withheld: ${prUrl}`);
+  return { outcome: "stack-parent-refused", error: detail };
 }
 
 /** W1-T13698 — the shadow refusal both arm entry points run FIRST: no read, no ledger lookup, no write. */
@@ -1785,7 +1831,7 @@ export async function readPullRequestTaskHold(
 export function attemptArm(
   prUrl: string,
   deps: Pick<ArmDeps<false>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<false>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+    Partial<Pick<ArmDeps<false>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   priorHeadSha?: string,
   // W1-T3551: read off `OpenPrView.isDraft` (POSITIVE match only — `undefined`/`false` both fall
   // through unchanged). This is the ONE shared call site {@link armAutoMergeDetailed} (ledger-gated
@@ -1802,7 +1848,7 @@ export function attemptArm(
 export function attemptArmAsync(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleep" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleep" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   priorHeadSha?: string,
   isDraft?: boolean,
 ): Promise<ArmAttemptResult> {
@@ -1812,7 +1858,7 @@ export function attemptArmAsync(
 function* attemptArmSteps(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   priorHeadSha?: string,
   isDraft?: boolean,
 ): Steps<ArmAttemptResult> {
@@ -1854,6 +1900,10 @@ function* attemptArmSteps(
       return { outcome: "stack-parent-refused", error: detail };
     }
   }
+  // W1-T15506: an undeclared stack is refused like a declared one — a head carrying another open PR's unreviewed
+  // commits would ship them with its own squash (#21398 carried #21397's failed-review commits into main).
+  const sharedRefusal = yield* sharedCommitsRefusalSteps(prUrl, deps);
+  if (sharedRefusal) return sharedRefusal;
   // Before every arm, enqueue and merge below: a closing keyword naming another open PR would
   // close it when this one merges. A body that cannot be read or rewritten withholds the arm, and
   // the next pass retries it.
@@ -2495,7 +2545,7 @@ function* attemptQueueArmSteps(
 export function armAutoMergeAtOpen(
   prUrl: string,
   deps: (Pick<ArmDeps, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "sleepSync" | "stackPrerequisite" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>) = realArmDeps(),
+    Partial<Pick<ArmDeps, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "sleepSync" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>) = realArmDeps(),
   irreversible = false,
   // W1-T3551: threaded straight through to {@link attemptArm}'s shared gate — see that function's
   // own doc. Defaults false, so every existing call site (which predates this parameter and never
@@ -2511,7 +2561,7 @@ export function armAutoMergeAtOpen(
 export async function armAutoMergeAtOpenAsync(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleep" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">> = realArmDepsAsync(),
+    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleep" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">> = realArmDepsAsync(),
   irreversible = false,
   isDraft = false,
   // W1-T14902: handed the whole attempt, so the run's `automerge.armed` row can name a refusal's reason (a task's
@@ -2527,7 +2577,7 @@ export async function armAutoMergeAtOpenAsync(
 function* armAtOpenSteps(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   irreversible: boolean,
   isDraft: boolean,
 ): Steps<ArmAttemptResult> {
