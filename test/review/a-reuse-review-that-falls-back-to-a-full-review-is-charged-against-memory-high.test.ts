@@ -120,9 +120,12 @@ function fixture(t: TestContext, reviewRunner: NonNullable<BuildSweepEffectsDeps
 test("W1-T15184 criterion 1: a reuse fallback is charged for its full runner's lifetime", async (t) => {
   const gate = blocked();
   const attempts: Array<string | undefined> = [];
-  const f = fixture(t, async (pr, _isPlanFiling, attempt) => {
+  const runnerEntryCharges: number[] = [];
+  const f = fixture(t, async (pr, _isPlanFiling, attempt, onPhase) => {
     attempts.push(attempt);
+    runnerEntryCharges.push(inFlightFullReviewCount());
     if (attempts.length === 1) throw new GhPaceWouldBlockError(1);
+    onPhase?.("posted");
     return gate.wait(pr);
   });
   f.deps.reviewMemoryHigh!.read = () => assert.fail("fallback is part of the admitted reuse attempt");
@@ -133,7 +136,8 @@ test("W1-T15184 criterion 1: a reuse fallback is charged for its full runner's l
     assert.ok(f.logs.some(({ step }) => step === "sweep.review_reuse_unreadable"));
     assert.ok(attempts[0]);
     assert.deepEqual(attempts, [attempts[0], attempts[0]], "a pre-run pacing gap retries the same attempt");
-    assert.equal(inFlightFullReviewCount(), 1, "reuse is charged while the fallback runner is blocked");
+    assert.deepEqual(runnerEntryCharges, [1, 1], "reuse is charged before entering either fallback call");
+    assert.equal(inFlightFullReviewCount(), 1, "posting does not release the charge while the runner is blocked");
   } finally {
     gate.release();
     await pass;
@@ -146,14 +150,18 @@ test("W1-T15184 criterion 2: semantic restore refusal and discriminate-only fall
     const gate = blocked();
     const f = fixture(t, (pr) => gate.wait(pr));
     const pr = mode === "restore" ? restoreCandidate(21102) : reuseCandidate(21103, mode);
-    if (mode === "restore") f.deliver(pr, pr.headSha, "not_attempted_deterministic_mode");
+    f.deliver(pr, mode === "restore" ? pr.headSha : PRIOR_HEAD, "not_attempted_deterministic_mode");
     const pass = f.run(pr);
     try {
       assert.equal(await started(gate.entered, pass), pr.prNumber);
       const withheld = f.logs.find(({ step }) => step === "sweep.review_restore_withheld");
       const fallback = f.logs.find(({ step }) => step === "sweep.review_reuse_discrimination_fallback");
-      if (mode === "restore") assert.equal(withheld?.fields?.reason, "semantic-review-not-run: not_attempted_deterministic_mode");
-      else assert.equal(fallback?.fields?.requested_review_mode, mode);
+      const reason = "semantic-review-not-run: not_attempted_deterministic_mode";
+      if (mode === "restore") assert.equal(withheld?.fields?.reason, reason);
+      else {
+        assert.equal(fallback?.fields?.requested_review_mode, mode);
+        assert.equal(fallback?.fields?.fallback_reason, reason);
+      }
       assert.equal(inFlightFullReviewCount(), 1, `${mode} is charged during fallback`);
     } finally {
       gate.release();

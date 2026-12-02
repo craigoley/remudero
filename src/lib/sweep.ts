@@ -23442,25 +23442,11 @@ export async function drainInboxDraftBatches(boundMs: number, onWait: (item: Res
 /** W1-T15116: this process's admitted full reviews still running, from every pass and surface (a light pass's
  *  per-PR runSweep included), each of which the memory.high admission charges until it settles. */
 export function inFlightFullReviewCount(): number {
-  // A child-hosted full review is adopted into childWork and then postReview returns, settling its
-  // in-process wrapper while the child continues to consume memory. Count it until child settlement.
-  // During the brief handoff both registries can contain the same review, so deduplicate by PR/head.
-  const running = new Set<string>();
-  let anonymous = 0;
-  const add = (prNumber: number | undefined, headSha: string | undefined): void => {
-    if (prNumber === undefined || headSha === undefined) anonymous++;
-    else running.add(`${prNumber}@${headSha}`);
-  };
-  for (const review of inFlightReviewRuns.values()) {
-    if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha);
-  }
-  for (const work of childWork.values()) {
-    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha);
-  }
-  return running.size + anonymous;
+  return inFlightFullReviewPids().length;
 }
 
-/** W1-T15116: the same deduplicated full-review population, with a process pid only for hosted children. */
+/** W1-T15116: deduplicate by PR/head across the in-process registry and the hosted child registry.
+ * After the in-process wrapper settles, the child remains charged until its own settlement. */
 function inFlightFullReviewPids(): Array<number | undefined> {
   const running = new Map<string, number | undefined>();
   let anonymous = 0;
