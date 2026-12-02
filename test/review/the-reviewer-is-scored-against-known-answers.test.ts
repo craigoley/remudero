@@ -18,7 +18,7 @@ import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import { replayIdleGate } from "#src/lib/golden-corpus.js";
 import { wilsonInterval } from "#src/lib/model-drift.js";
-import { REVIEWER_SHADOW_FLAG } from "#src/lib/reviewer-health.js";
+import { REVIEWER_SHADOW_FLAG, reviewerShadowStep } from "#src/lib/reviewer-health.js";
 import * as cal from "#src/lib/reviewer-calibration.js";
 import {
   MIN_POPULATION_FLOOR, UNREADABLE_REVIEWER_MODEL, VERDICT_OUTCOME_STEP, mineVerdictRows, verdictCalibrationReport, type VerdictRow,
@@ -27,6 +27,7 @@ import { reviewCommand, runReview, type ReviewCommandHost } from "#src/cli/comma
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
+import { isProducedSpendRow } from "#src/lib/spend-rows.js";
 import { spawnWorker, type WorkerResult } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -660,17 +661,17 @@ test("W1-T12145: a calibration case review starts no shadow judge", async (t) =>
   process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
   t.after(() => { process.env.PATH = previousPath; });
   const host: ReviewCommandHost = { ...HOST, readHeadShaRest: () => headSha };
-  const review = async (calibrationCase: boolean) => {
-    const rows: string[] = [];
+  const review = async (calibrationCase: boolean, votes?: readonly string[]) => {
+    const rows: Row[] = [];
     let spawns = 0;
     await runReview(host, { owner: "acme", repo: "remudero", prUrl, task, report, shadow: true, ...(calibrationCase ? { calibrationCase: true } : {}),
       settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, claudeBin: "/unused" } as never,
       requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath: join(repo.dir, ".git", "ledger.ndjson"),
-      runId: "w1t12145-judge", log: (step: string) => { rows.push(step); }, say: () => {}, account: (result: WorkerResult) => result,
+      runId: "w1t12145-judge", log: (step: string, fields: Row = {}) => { rows.push({ ...fields, step: reviewerShadowStep(step, true) }); }, say: () => {}, account: (result: WorkerResult) => result,
       reviewerMount: { model: "sonnet", effort: "high", maxTurns: 10, contextBudget: 120000 }, budgetUsd: 0.5,
       reviewerSpawnWorker: async () => {
         spawns++;
-        return { sessionId: "w1t12145-judge", text: "REVIEW_VERDICT 1: PASS", blocks: [], stderr: "", exit: { kind: "exit", code: 0 }, costUsd: 0, numTurns: 1,
+        return { sessionId: "w1t12145-judge", text: `REVIEW_VERDICT 1: ${votes?.[spawns - 1] ?? "PASS"}`, blocks: [], stderr: "", exit: { kind: "exit", code: 0 }, costUsd: votes === undefined ? 0 : spawns, numTurns: 1,
           permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "high", provider: "claude", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
           modelUsage: {}, compactionEvents: [], qualitySuspect: false, subtype: "success", isError: false, apiError: false } as WorkerResult;
       },
@@ -679,11 +680,18 @@ test("W1-T12145: a calibration case review starts no shadow judge", async (t) =>
     return { rows, spawns };
   };
   const control = await review(false);
-  assert.ok(control.rows.some((step) => step.startsWith("shadow_judge.")), "the control: this decision's sample starts the shadow judge");
+  assert.ok(control.rows.some((row) => String(row.step).startsWith(reviewerShadowStep("shadow_judge.", true))), "the control: this decision's sample starts the shadow judge");
   const calibration = await review(true);
-  assert.deepEqual(calibration.rows.filter((step) => step.startsWith("shadow_judge.")), [], "a calibration case starts no shadow judge");
+  assert.deepEqual(calibration.rows.filter((row) => String(row.step).startsWith(reviewerShadowStep("shadow_judge.", true))), [], "a calibration case starts no shadow judge");
   assert.equal(calibration.spawns, 1, "only the reviewer under test is spawned");
-  assert.ok(calibration.rows.includes("review.reviewer"), "and the reviewer under test did run");
+  assert.ok(calibration.rows.some((row) => row.step === "shadow.review.reviewer"), "and the reviewer under test did run");
+  const flip = await review(true, ["FAIL (c) — fixture downgrade", "PASS", "PASS"]);
+  assert.equal(flip.spawns, 3, "the failing first vote and disagreement require three calls");
+  assert.deepEqual(cal.calibrationCaseResult({ headSha }, { provider: "claude", model: "sonnet" }, flip.rows, { code: 0 }),
+    { verdict: "PASS", costUsd: 6 }, "the calibration case charges all three completed reviewer calls");
+  const calls = flip.rows.filter((row) => row.step === reviewerShadowStep("review.reviewer", true));
+  assert.deepEqual(calls.map((row) => row.total_cost_usd), [1, 2, 3]);
+  assert.equal(calls.some(isProducedSpendRow), false, "the case total is the spend producer");
 });
 
 test("W1-T15450 a pass that ran no cases writes outcome no-cases", async (t) => {
