@@ -4236,7 +4236,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }) : undefined;
         if (hosted !== undefined) {
           // Carry the daemon's hold through child startup and settlement, including a failed child.
-          const settled = hosted.settled.finally(releaseHead);
+          const releaseHostedHead = releaseHead;
+          const settled = hosted.settled.finally(() => {
+            releaseHostedHead();
+            // A hosted review can exit nonzero after posting FAIL. Check for the posted row on either settlement.
+            pairAfterLiveReview(pr, mode);
+          });
           releaseHead = undefined;
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
@@ -4246,9 +4251,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId });
-          // A hosted review can exit nonzero after posting FAIL. Check for the posted row on either settlement.
-          const pairPostedReview = () => pairAfterLiveReview(pr, mode);
-          void hosted.settled.then(pairPostedReview, pairPostedReview);
           return;
         }
         // A child withheld because the release landed during its admission wait never falls back to an in-process review.
