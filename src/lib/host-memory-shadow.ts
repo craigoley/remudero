@@ -43,7 +43,7 @@ import {
   type WorkerClass,
 } from "./host-memory-ledger.js";
 import {
-  HOST_MEMORY_PRIORITY_PROPOSAL,
+  MERGE_DISTANCE_PRIORITY_PROPOSAL,
   WOULD_YIELD_TO_REVIEW,
   createDeferralDiagnostics,
   createShortfallTracker,
@@ -1268,7 +1268,8 @@ export function defaultShadowMemoryPorts(): ShadowMemoryPorts {
     stderr: (line) => console.error(line),
     readReviewDemand: () => readReviewDemand(),
     readHostServe: (now) => readHostServeEvidence({ clock: fixedClock(now) }),
-    priorityPolicy: () => HOST_MEMORY_PRIORITY_PROPOSAL,
+    // W1-T15398: waiting starts are admitted nearest-to-merge first (W1-T15397's shadow, read after 24 h), aging kept.
+    priorityPolicy: () => MERGE_DISTANCE_PRIORITY_PROPOSAL,
     instance: (root) => defaultInstance(root).name,
     daemonPid: () => {
       const pid = Number(process.env[DAEMON_PID_ENV]);
