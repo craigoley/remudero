@@ -199,6 +199,8 @@ import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload,
 import { assertRunnable, readTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
 import { resolveReleases, closedUnmergedRunBranchRefs, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
+import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
+import { laneBudgetBackoff } from "./drain.js";
 import type { ProjectPlanPhases, StatusProjection } from "./status.js";
 import { ENVIRONMENTAL_BLOCK_COOLDOWN_MS, INDEPENDENT_BLOCK_RELEASED_STEP, isEnvironmentalBlock, PRE_RESTORE_RUN_VERDICT_STAGES, type IndependentBlockRelease } from "./status.js";
 import { explainDispatchScore, openDependentFanout, type DispatchValueContext } from "./dispatch-value.js";
@@ -1239,6 +1241,10 @@ export interface DaemonOpts {
    * this is how many lanes still fit under the ceiling right now. Without it a wide batch could overshoot by up to
    * `laneCount - 1` before the next tick caught it. Never consulted at one lane, whose budget is 1 unconditionally. */
   wipLimit?: number;
+  /** Open-PR build backoff policy (`SweepPolicy.buildBackoff`, open-pr-build-backoff.ts). With
+   *  `DaemonDeps.boardOpenPrCount` it lowers the build-lane ceiling as the open board grows, at every
+   *  lane count, including one. Absent, the build lanes are sized as before. */
+  buildBackoff?: OpenPrBuildBackoffPolicy;
   /** The wall-clock bound in ms on the full reconciliation pass. Policy data (rule 2): the real entry threads the
    * policy value, never a literal at the call site. A pass still in flight after this many real ms is abandoned — the
    * tick ledgers it and returns control rather than awaiting forever. Why: a fix-rung worker's shell loop with no
@@ -1879,6 +1885,9 @@ export interface DaemonDeps {
    *  builds for `checkQueueGovernor`, never a second read path. Consulted only at two or more lanes.
    *  Optional — omitted, a wide batch is bounded by `laneCount` alone (W1-T343). */
   openPrCount?: () => number;
+  /** The WHOLE open board this daemon builds for (fleet-owned plus foreign, every managed repo the
+   *  `openPrCount` reading sums), from the same batch: the open-PR build backoff's input. */
+  boardOpenPrCount?: () => number;
   /** The reading behind `checkQueueGovernor`'s most recent ADMISSION; present, it sizes the lane budget
    *  in place of `wipLimit`/`openPrCount` — see `LaneBudgetInput.queueAdmission` (drain.ts). */
   readQueueAdmission?: () => QueueAdmissionReading | undefined;
@@ -6074,6 +6083,12 @@ export async function runDaemon(
   // pass ticker waits stay on the plain clock, so they cannot consume an event without reconciling it
   // through the ordinary gated full pass (W1-T2568).
   const sleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
+  // Open-PR build backoff: every build-lane budget below reads the board through this one helper.
+  // A throwing board read propagates exactly as `openPrCount`'s does at the same site.
+  const openPrBackoff = () => ({ boardOpenPrCount: deps.boardOpenPrCount?.(), policy: opts.buildBackoff });
+  const logOpenPrBackoff = createOpenPrBuildBackoffLogger(log);
+  /** The build-lane budget the one-lane bypasses keep: `laneCount`, lowered by the backoff. */
+  const singleLaneBudget = (): number => Math.min(laneCount, laneBudgetBackoff({ laneCount, openPrBackoff: openPrBackoff() })?.laneCeiling ?? laneCount);
   // W1-T9097 (ADR 0007 C): the lane target, re-read at most once per poll interval and ledgered on each reading.
   // Shadow changes nothing; enforce caps NEW admissions only, so a running lane is never stopped by a lower target.
   // Constructing the default ports installs a memory reader for reviews, so apply the single-lane shadow guard first.
@@ -7788,8 +7803,9 @@ export async function runDaemon(
       const bound = (noStart.bound ??= noStartBound(noStartRows(ledgerReader?.() ?? []), pollIntervalMs));
       if (sinceLastStartMs < bound.boundMs) return undefined;
       const target = enforcedLaneTarget(prev.inFlight, prev.admission?.wipLimit);
-      const wipBudget = laneCount <= 1 ? laneCount
-        : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: prev.admission });
+      const wipBudget = laneCount <= 1 ? singleLaneBudget()
+        : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: prev.admission,
+          openPrBackoff: openPrBackoff() });
       const freeLanes = Math.min(wipBudget, target) - prev.inFlight;
       const dispatchable = freeLanes >= 1 ? noStartDispatchable(prev) : 0;
       noStart.ticks = dispatchable >= 1 ? noStart.ticks + 1 : 0;
@@ -9966,7 +9982,8 @@ export async function runDaemon(
         // W1-T14576: the job takes a FREE lane under the same limit core's own dispatch uses, never only an empty daemon.
         const inFlight = unsettledChildCount();
         const laneTarget = enforcedLaneTarget(inFlight, tickQueueAdmission?.wipLimit);
-        const wipBudget = laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: tickQueueAdmission });
+        const wipBudget = laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: tickQueueAdmission,
+          openPrBackoff: openPrBackoff() });
         const sharedLanes = Math.min(laneCount, wipBudget, laneTarget);
         const lanePayload = { lane_target: Number.isFinite(laneTarget) ? laneTarget : null, wip_budget: wipBudget };
         // W1-T14600: every deferral counts toward the stall bound from the job's first deferral in this process, whether
@@ -10303,11 +10320,14 @@ export async function runDaemon(
         ? [] : [forcedNext];
       tickEligible = [...dispatchSet];
     } else {
+      const tickBackoff = tickTiming.probe("boardOpenPrCount", openPrBackoff);
+      logOpenPrBackoff(laneBudgetBackoff({ laneCount, openPrBackoff: tickBackoff }), opts.buildBackoff);
       const tickLaneTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
       const wipBudget = laneCount <= 1
-        ? laneCount
+        ? Math.min(laneCount, laneBudgetBackoff({ laneCount, openPrBackoff: tickBackoff })?.laneCeiling ?? laneCount)
         : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit,
-          openPrCount: tickTiming.probe("openPrCount", () => deps.openPrCount?.()), queueAdmission: tickQueueAdmission });
+          openPrCount: tickTiming.probe("openPrCount", () => deps.openPrCount?.()), queueAdmission: tickQueueAdmission,
+          openPrBackoff: tickBackoff });
       // W1-T14600: a lane held for a capacity-deferred target job is one core does not fill this tick.
       // W1-T15171: an expedite tick passed the WIP hold for one free lane, whatever the WIP budget reads.
       const room = tickExpedite
@@ -11074,7 +11094,8 @@ export async function runDaemon(
           let openPrCount: number | undefined;
           try { openPrCount = timing.probe("openPrCount", () => deps.openPrCount?.()); } catch (e) { boardUnreadable = true; throw e; }
           const queueAdmission = timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.());
-          const budget = expediteRefill ? laneCount : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount, queueAdmission });
+          const budget = expediteRefill ? laneCount : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount, queueAdmission,
+            openPrBackoff: timing.probe("boardOpenPrCount", openPrBackoff) });
           const flow = enforceBuildShare(Math.max(0, budget - inFlightTasks.size), inFlightTasks.size);
           flowHold = flow.flowHold;
           if (flowHold) {
@@ -11389,6 +11410,7 @@ export async function runDaemon(
         // A throwing reader/logger is a pool fault, not a success-shaped refusal.
         const budget = refillGovernor ? laneCount : laneDispatchBudget({
           laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: deps.readQueueAdmission?.(),
+          openPrBackoff: openPrBackoff(),
         });
         const flowHold = enforceBuildShare(Math.max(0, budget - inFlightTasks.size), inFlightTasks.size).flowHold;
         const reason = refillClosed ??

@@ -27310,6 +27310,8 @@ async function drainCommand(
     // either is a policy-data edit, never a CLI flag or a second constant here.
     laneCount: DEFAULT_SWEEP_POLICY.dispatchLanes,
     wipLimit: DEFAULT_SWEEP_POLICY.wipLimit,
+    // W1-T15547: the open-PR build backoff, from the same SweepPolicy as the two rows above.
+    buildBackoff: DEFAULT_SWEEP_POLICY.buildBackoff,
   };
   const opts: DrainOpts = curatedSelection ? applyCuratedSelection(baseOpts, curatedSelection) : baseOpts;
   const config = deps.config ?? loadConfig();
@@ -27675,6 +27677,11 @@ async function drainCommand(
         // own doc for why UNREACHABLE reads as held, never as clear.
         checkPause: () => checkSharedPause(config.root, realDeps().sharedPauseGit),
         openPrCount, // W1-T172: the governor's WIP-ceiling input on the multi-lane path.
+        // W1-T15547: the whole board, owned plus foreign, for the open-PR build backoff.
+        boardOpenPrCount: () => {
+          const board = openPrOwnership();
+          return board.owned + board.foreign;
+        },
         log,
       },
       opts,

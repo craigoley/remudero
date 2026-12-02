@@ -1414,6 +1414,7 @@
     "dispatch.lane_wake_failed": "W1-T15197: records a failed background wake for a parked refill lane so operators can diagnose a missed re-offer. The daemon uses its in-memory state to schedule subsequent wakes.",
     "dispatch.no_start.detected": "W1-T14608: the daemon's own row for a no-start page; the operator reads it, and the catalogue's escalated row carries the dedup",
     "dispatch.no_start.unassessed": "W1-T14608: a diagnostic for a no-start judgement that could not be made; it records the error and pages nothing",
+    "dispatch.open_pr_backoff": "W1-T15547: one evidence row each time the open-PR build backoff's lane ceiling changes (tier, open-PR count, lane ceiling, thresholds), so an operator can see when builds backed off; the ceiling itself is recomputed from the board each tick, so nothing re-reads the row.",
     "dispatch.ops_pending_wait": "W1-T15197: records the measured bound and when a pending ops source held or released fresh build admission. The daemon decides from the hold timestamps and its boot samples.",
     "dispatch.ops_selection_changed": "An audit row for the operator (W1-T13462): it names the previous and the new ops dispatch selection when the flag changes between cycles, never the repository; nothing decides on it.",
     "dispatch.refill_read": "Observability for W1-T14893: whether each lane refill reused the published tick read or read afresh, and why; no decision reads it.",

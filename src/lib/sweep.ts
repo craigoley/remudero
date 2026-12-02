@@ -9310,6 +9310,9 @@ export interface SweepPolicy {
    *  `plan/policy.yaml`. // Why: this also bounded the REVIEW lane until W1-T1049 split it out, and
    *  two ceilings added — docs/forensics/sweep.md. */
   dispatchLanes: number;
+  /** Open-PR build backoff (open-pr-build-backoff.ts): the build-lane ceiling falls as the whole open
+   *  board grows, from `plan/policy.yaml`'s `sweep.buildBackoff*` rows. */
+  buildBackoff: OpenPrBuildBackoffPolicy;
   /** W1-T1049 — THE REVIEW LANE'S OWN CONCURRENCY BUDGET, read directly off `plan/policy.yaml`.
    *  Floored at 1 in `runSweep`, so a misconfigured 0 can never mean "review nothing". A CEILING,
    *  NEVER A TARGET. // Why: it used to be a second read of {@link dispatchLanes}, and the two
@@ -9535,6 +9538,7 @@ export const DEFAULT_SWEEP_POLICY: SweepPolicy = {
   // override, never a constant folded into the predicate.
   queueGovernorFlowWindowMinutes: 60,
   dispatchLanes: POLICY_SWEEP.dispatchLanes,
+  buildBackoff: POLICY_SWEEP.buildBackoff,
   reviewLanes: REVIEW_POLICY.value,
   reviewLaneMin: REVIEW_POLICY.min,
   // W1-T11841: the ceiling is the host worker budget. `sweep.reviewLanes.max` bounds only edits of
@@ -37074,6 +37078,7 @@ import { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 import { spendRoleOf, spendAmountUsd } from "./spend-rows.js";
 import { clarificationAsk, renderClarificationAsk, type ClarificationAsk } from "./clarification-ask.js";
 import { isTaskShardName } from "./task-shard-name.js";
+import type { OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import {
   askRefreshJudge, decideRefresh, dueRefreshOutcomes, forcedRefreshRow, judgedVerdicts, observedCiMinutes,
   observedRefreshBenefitWeight, productionRefreshJudge, refreshDecidedRow, selectPacedRefreshRequest, REFRESH_DECIDED_STEP, REFRESH_OUTCOME_STEP,
