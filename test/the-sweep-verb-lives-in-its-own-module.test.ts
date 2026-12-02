@@ -387,6 +387,33 @@ test("2026-11-29: a full pass settles while its draft batch runs, and starts the
   batches[2]!.settle();
 });
 
+test("2026-12-01: two daemons that overlap across a restart keep one gap between their draft batches", async (t) => {
+  const f = sweepFixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-30T15:28:25.000Z") });
+  let batches = 0;
+  (f.host as unknown as { buildInboxDraftHook: unknown }).buildInboxDraftHook = () => async () => { batches++; };
+  const boot = () => buildSweepHook(f.host, "acme", "fixture", f.config, f.ledgerPath, "DETACH", f.plan,
+    f.log, undefined, {} as GitHub, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => ({ openPrError: "snapshot unavailable" }) as never);
+  const outgoing = boot();
+  const incoming = boot();
+  await outgoing();
+  await new Promise((done) => setImmediate(done));
+  assert.equal(batches, 1, "positive control: the outgoing daemon's pass starts a batch");
+  t.mock.timers.tick(10 * 60_000);
+  await incoming();
+  await new Promise((done) => setImmediate(done));
+  assert.equal(batches, 1, "the incoming daemon, booted before that start, starts none 10 minutes later");
+  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS - 10 * 60_000);
+  await incoming();
+  await new Promise((done) => setImmediate(done));
+  assert.equal(batches, 2, "once the gap has passed, the incoming daemon starts one");
+  t.mock.timers.tick(10 * 60_000);
+  await outgoing();
+  assert.equal(batches, 2, "the outgoing daemon, whose own last start is 60 minutes old, starts none 10 minutes after the other's");
+});
+
 test("2026-11-29: a restarted daemon keeps the gap since the last draft batch start", async (t) => {
   const f = sweepFixture(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-29T17:00:00.000Z") });

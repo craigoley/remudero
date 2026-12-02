@@ -1,5 +1,6 @@
-import { rowPrNumber } from "./fix-progress-judge.js";
+import { buildFixProgressInput, rowPrNumber } from "./fix-progress-judge.js";
 import { spendRoleOf } from "./spend-rows.js";
+import { currentStallDepth, economicsRedSet, fixRoundEconomics, shadowRowsOfPr } from "./fix-round-economics.js";
 
 type Row = Record<string, unknown>;
 type Criterion = { claim: string; met: boolean; proof_exec: string };
@@ -17,10 +18,13 @@ export interface LoopDecisionInput {
   ledger: readonly Row[];
 }
 export interface LoopDecision {
-  trigger: "repeated-claim" | "needs-scope-or-design" | "six-fix-rounds" | "repeated-change-approach";
+  trigger: "repeated-claim" | "needs-scope-or-design" | "economics-restructure" | "repeated-change-approach";
   route: "push-through" | "split" | "close-and-rebuild";
   unmet_classes: string[];
   tokens_spent: number;
+  /** W1-T15403: with the economics trigger, the expected worker time to merge by another round and by a rebuild. */
+  expected_fix_ms?: number;
+  expected_restructure_ms?: number;
 }
 
 const object = (value: unknown): Row => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
@@ -93,7 +97,6 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
     } else if (row.step === "fix.done") {
       completed.add(typeof row.round_id === "string" ? row.round_id : `legacy:${index}`);
       if (reviewFailing && (row.fix_outcome === "NEEDS_SCOPE" || row.fix_outcome === "NEEDS_DESIGN")) trigger ??= "needs-scope-or-design";
-      if (completed.size >= 6) trigger ??= "six-fix-rounds";
     } else if (row.step === "fix.progress_judged" && row.verdict === "change-approach" && typeof row.red_class === "string" && row.red_class !== "") {
       const seen = approaches.get(row.red_class) ?? new Set<string>();
       seen.add(typeof row.input_key === "string" ? row.input_key : `row:${index}`);
@@ -101,6 +104,14 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
       if (seen.size >= 2) trigger ??= "repeated-change-approach";
     }
   }
+  // W1-T15403: no fixed round count. Once the other triggers are silent, the PR loops when another fix round is
+  // expected to cost more worker time to merge than rebuilding the task (W1-T15388), over the whole lane's ledger.
+  const economics = trigger === undefined && completed.size > 0
+    ? fixRoundEconomics(input.ledger, { completedRounds: completed.size,
+      stallDepth: prStallDepth(input, currentCriteria === undefined ? failedClaims : new Set(currentCriteria.filter(c => !c.met).map(c => c.claim)),
+        reviewFailing) })
+    : undefined;
+  if (economics?.decision === "restructure") trigger = "economics-restructure";
   if (!trigger) return undefined;
   const unmet = (currentCriteria ?? []).filter(c => !c.met);
   const unmetClasses = [...new Set(unmet.map(c => c.proof_exec === "executed_pass" ? "semantic-downgrade" : c.proof_exec || "unobserved-proof"))].sort();
@@ -116,5 +127,38 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
     paths !== undefined && paths.length > 0 && paths.every(p => !protectedPath(p)) && input.pushThroughFollowUp !== true;
   const split = new Set(unmet.map(c => c.claim)).size >= 2 && (currentCriteria?.length ?? 0) >= 4 && new Set(paths).size >= 4;
   return { trigger, route: pushThrough ? "push-through" : split ? "split" : "close-and-rebuild",
-    unmet_classes: unmetClasses, tokens_spent: tokens };
+    unmet_classes: unmetClasses, tokens_spent: tokens,
+    ...(trigger === "economics-restructure" && economics ? { expected_fix_ms: economics.expectedFixMs,
+      expected_restructure_ms: economics.expectedRestructureMs } : {}) };
+}
+
+/**
+ * W1-T15403: the PR's current stall depth as the fix rung prices it (W1-T15388): its completed rounds in a row on the
+ * red its NEXT round would be dispatched against, over the shadow's view of this PR's rows. That red is the PR's
+ * current one, in the fix rung's mode order (prompt-render.ts FIX_MODE_RULES: a merge conflict, then CI, then the
+ * review): never the latest dispatch's red, which a round that fixed CI or one claim has already left behind.
+ */
+function prStallDepth(input: LoopDecisionInput, unmetClaims: ReadonlySet<string>, reviewFailing: boolean): number {
+  const taskId = input.taskId ?? `PR-${input.prNumber}`;
+  const ledger = shadowRowsOfPr(input.ledger, input.prUrl, taskId);
+  const currentRed = nextRoundRed(input, ledger, unmetClaims, reviewFailing);
+  const { rounds } = buildFixProgressInput({ taskId, prNumber: input.prNumber, headSha: input.headSha, currentRed, ledger }, economicsRedSet);
+  return currentStallDepth(rounds, currentRed);
+}
+
+/**
+ * W1-T15403: the red the PR's next fix round would be dispatched against. The sweep passes the PR's merge and check
+ * states but not the conflicted files or failing check names, so a conflict or a CI red reads its names from this PR's
+ * latest dispatch of that mode; with none, the red is unknown and empty, which no completed round matches (depth 0).
+ * A green PR with a failing review is red on its unmet claims.
+ */
+function nextRoundRed(input: LoopDecisionInput, ledger: readonly Row[], unmetClaims: ReadonlySet<string>, reviewFailing: boolean): string[] {
+  const latestDispatch = (mode: string) => ledger.filter(row => row.step === "fix.dispatch" && row.mode === mode).at(-1);
+  const conflict = input.mergeClean ? undefined : latestDispatch("merge-conflict");
+  if (conflict !== undefined) return economicsRedSet(conflict);
+  if (!input.checksGreen) {
+    const ci = latestDispatch("ci-log");
+    return ci === undefined ? [] : economicsRedSet(ci);
+  }
+  return reviewFailing ? economicsRedSet({ mode: "reviewer-unmet", unmet_claims: [...unmetClaims] }) : [];
 }
