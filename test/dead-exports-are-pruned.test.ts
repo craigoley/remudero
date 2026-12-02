@@ -255,13 +255,15 @@ test("W1-T4117: this measured deletion batch removes its five exact exports", as
   assert.equal(Object.hasOwn(replyInterpreter, "isInterpreterMessage"), false);
 });
 
-test("W1-T15735 criterion 1: the export gardener reads every candidate's references in one git grep, not one per candidate", () => {
+test("W1-T15735 criterion 1: the export gardener reads every candidate's references in one pass, not one git grep per candidate", () => {
   // Many reported exports, every one still named elsewhere: the measured pass of 2026-12-02 (6,906
   // candidates, none unreferenced) ran one grep each and found no action.
   const live = Array.from({ length: 40 }, (_, i) => `liveExport${i}`);
   const repo = repoWith({
     "src/lib/many.ts": live.map((n) => `export function ${n}(): number {\n  return 1;\n}\n`).join("\n") + `\nexport function trulyDead(): number {\n  return 0;\n}\n`,
     "src/lib/uses.ts": `import { ${live.join(", ")} } from "./many.js";\n\nexport const all = [${live.join(", ")}];\n`,
+    // A binary file is not read, as `git grep -I` reads none: its bytes name trulyDead and keep nothing.
+    "assets/blob.bin": "trulyDead\0\n",
   });
   const h = harness(repo);
   const reported = [...live, "trulyDead"].map((n): [string, string] => ["src/lib/many.ts", n]);
@@ -272,5 +274,5 @@ test("W1-T15735 criterion 1: the export gardener reads every candidate's referen
   const counted: typeof referencesOutside = (root, targets) => (calls.push(targets.length), referencesOutside(root, targets));
   const candidates = exportGardenCandidates(exportInventory(repo.dir, h.stateDir), repo.dir, counted);
   assert.deepEqual(candidates.map((a) => a.name), ["trulyDead"], "the same candidate the one-name read finds");
-  assert.deepEqual(calls, [live.length + 1, 1], "one grep reads all 41 names, and the one survivor is confirmed alone");
+  assert.deepEqual(calls, [live.length + 1, 1], "one read takes all 41 names, and the one survivor is confirmed alone by git grep");
 });

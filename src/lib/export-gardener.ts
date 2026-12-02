@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join, posix } from "node:path";
 
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
@@ -188,37 +188,65 @@ export function exportDeclarationSpan(text: string, name: string): { start: numb
 /** One export whose references {@link referencesOutside} reads. */
 export interface ReferenceTarget { file: string; name: string; span: { start: number; end: number } }
 
+const REFERENCE_PATHSPEC = ["--", ".", ":(exclude)*.md", ":(exclude)plan/**"];
+
 /**
- * For each target, every place `git grep` finds its name as a whole word in `root`'s tracked files,
- * outside its own declaration span — code, tests, scripts, JSON registries, string lookups. Only
- * prose (`*.md` and the plan) is not read. W1-T15735: one `git grep` reads every target's name, so
- * a scan of thousands of candidates is one process, not one each. A grep that fails is reported as
- * a reference of every target, so an unreadable tree keeps every export.
+ * For each target, every place its name stands as a whole word in `root`'s tracked files, outside
+ * its own declaration span — code, tests, scripts, JSON registries, string lookups. Only prose
+ * (`*.md` and the plan) is not read. One target is read by `git grep -w -F`. W1-T15735: several are
+ * read in one pass over `git ls-files`, a token set lookup per line (binary files skipped, as `-I`
+ * does), since one `git grep -f` of thousands of names grows past a grep per name (2,000 names:
+ * 109 s, measured 2026-12-02). A token equal to a name is a whole-word match `git grep -w` also
+ * finds; a name only `-w` sees (beside a `$`) reads as unreferenced, which the caller's single-name
+ * read confirms. A failed read is a reference of every target, so an unreadable tree keeps every
+ * export.
  */
 export function referencesOutside(root: string, targets: readonly ReferenceTarget[]): string[][] {
   if (targets.length === 0) return [];
-  const names = [...new Set(targets.map((t) => t.name))];
-  const r = spawnSync("git", ["-C", root, "grep", "-n", "-o", "-w", "-F", "-I", "-f", "-", "--", ".", ":(exclude)*.md", ":(exclude)plan/**"], {
-    encoding: "utf8",
-    input: names.join("\n") + "\n",
-    maxBuffer: 1 << 28,
-  });
-  if (r.status === 1) return targets.map(() => []);
+  const one = targets.length === 1 ? targets[0]! : undefined;
+  const args = ["-C", root, ...(one ? ["grep", "-n", "-w", "-F", "-I", "-e", one.name] : ["ls-files", "-z"]), ...REFERENCE_PATHSPEC];
+  const r = spawnSync("git", args, { encoding: "utf8", maxBuffer: 1 << 28 });
+  if (one && r.status === 1) return [[]];
   if (r.status !== 0) {
-    const failed = `git grep failed (${r.status ?? r.signal}): ${String(r.stderr).trim()}`;
+    const failed = `git ${args[2]} failed (${r.status ?? r.signal}): ${String(r.stderr).trim()}`;
     return targets.map(() => [failed]);
   }
-  const byName = new Map<string, Array<{ hit: string; file: string; line: number }>>();
-  for (const hit of r.stdout.split("\n")) {
-    const m = /^(.*?):(\d+):(.*)$/.exec(hit);
-    if (!m) continue;
-    const rows = byName.get(m[3]!) ?? [];
-    rows.push({ hit, file: m[1]!, line: Number(m[2]) - 1 });
-    byName.set(m[3]!, rows);
-  }
-  return targets.map((t) => (byName.get(t.name) ?? [])
+  const hits = one ? singleNameHits(r.stdout, one.name) : tokenHits(root, r.stdout, new Set(targets.map((t) => t.name)));
+  return targets.map((t) => (hits.get(t.name) ?? [])
     .filter((h) => h.file !== t.file || h.line < t.span.start || h.line > t.span.end)
     .map((h) => h.hit));
+}
+
+type NameHit = { hit: string; file: string; line: number };
+
+function singleNameHits(stdout: string, name: string): Map<string, NameHit[]> {
+  const rows: NameHit[] = [];
+  for (const hit of stdout.split("\n")) {
+    const m = /^(.*?):(\d+):/.exec(hit);
+    if (m) rows.push({ hit, file: m[1]!, line: Number(m[2]) - 1 });
+  }
+  return new Map([[name, rows]]);
+}
+
+function tokenHits(root: string, lsFiles: string, names: ReadonlySet<string>): Map<string, NameHit[]> {
+  const out = new Map<string, NameHit[]>();
+  for (const file of lsFiles.split("\0").filter(Boolean)) {
+    const path = join(root, file);
+    // `git grep` reads neither a submodule nor a symlink's target directory: only regular files are read.
+    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+    const bytes = readFileIfExists(path);
+    if (bytes === undefined || bytes.includes("\0")) continue;
+    const lines = bytes.split("\n");
+    for (const [line, text] of lines.entries()) {
+      for (const [token] of text.matchAll(/[A-Za-z0-9_$]+/g)) {
+        if (!names.has(token)) continue;
+        const rows = out.get(token) ?? [];
+        rows.push({ hit: `${file}:${line + 1}:${token}`, file, line });
+        out.set(token, rows);
+      }
+    }
+  }
+  return out;
 }
 
 /** Remove the span, and one blank line beside it so no run of blank lines is left. */
@@ -293,9 +321,9 @@ export function exportGardenCandidates(inv: ExportInventory, repoRoot: string, r
     const span = exportDeclarationSpan(readFileSync(path, "utf8"), found.name);
     if (span) eligible.push({ id, ...found, span });
   }
-  // W1-T15735: one grep over every name drops each export it finds referenced (a printed hit is a
-  // real whole-word match); a survivor is confirmed alone, so a match one name hid of another's
-  // never deletes an export.
+  // W1-T15735: one read of every name drops each export it finds referenced (a hit is a real
+  // whole-word match); a survivor is confirmed alone by `git grep`, so a match the batched read
+  // cannot see never deletes an export.
   const all = eligible.length > 1 ? references(repoRoot, eligible) : undefined;
   const out: ExportGardenAction[] = [];
   for (const [k, found] of eligible.entries()) {
