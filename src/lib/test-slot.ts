@@ -2519,6 +2519,9 @@ export interface StaticAdmission {
   release(): void;
 }
 
+/** One peak a static admission's scan counted: a slot's, or a static record's with when (if ever) it was admitted. */
+interface CountedPeak { bytes: number; slot: boolean; admittedAtMs?: number }
+
 const STATIC_RECORD = /^static-[0-9a-f-]{36}\.json$/;
 const SLOT_RECORD = /^slot-[1-9][0-9]*\.json$/;
 
@@ -2661,12 +2664,12 @@ export function publishStaticWorkProjection(availableMib: number | null, atMs: n
   } catch { /* A missing shared directory leaves warm admission on its raw headroom, as before. */ }
 }
 
-function freshStaticWorkProjection(nowMs: number, dir: string): number | undefined {
+function freshStaticWorkProjection(nowMs: number, dir: string): { availableBytes: number; atMs: number } | undefined {
   try {
     const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { availableBytes?: unknown; atMs?: unknown };
     if (typeof p.availableBytes !== "number" || !Number.isFinite(p.availableBytes) || typeof p.atMs !== "number" ||
       !Number.isFinite(p.atMs) || nowMs - p.atMs < 0 || nowMs - p.atMs > STATIC_WORK_PROJECTION_STALE_MS) return undefined;
-    return p.availableBytes;
+    return { availableBytes: p.availableBytes, atMs: p.atMs };
   } catch (error) {
     // An absent, malformed, stale, or unreadable shared snapshot leaves the pre-existing raw-headroom fallback in force.
     void error;
@@ -2751,10 +2754,11 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     return live?.startsWith("proc:") && live !== held.processStart ? `pid ${held.pid} started at ${live}, not ${held.processStart}` : undefined;
   };
   /** The live peers' named peaks, or why memory cannot judge them (a private or unreadable slot record). */
-  const scan = (): { peaks: number; holders: string[]; inheritedFrom?: string; unjudgeable?: string } => {
-    const seen = { peaks: 0, holders: [] as string[] };
-    const count = (held: TestSlotHolder): void => {
+  const scan = (): { peaks: number; holders: string[]; counted: CountedPeak[]; inheritedFrom?: string; unjudgeable?: string } => {
+    const seen = { peaks: 0, holders: [] as string[], counted: [] as CountedPeak[] };
+    const count = (held: TestSlotHolder & { admittedAt?: string }, slot: boolean): void => {
       seen.peaks += held.memoryBytes ?? 0;
+      seen.counted.push({ bytes: held.memoryBytes ?? 0, slot, admittedAtMs: held.admittedAt === undefined ? undefined : Date.parse(held.admittedAt) });
       seen.holders.push(`${held.label} (pid ${held.pid}${held.memoryBytes ? `, ${mib(held.memoryBytes)} MiB` : ""})`);
     };
     const foreign: StaticRead[] = [];
@@ -2791,13 +2795,13 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       // Another namespace on this boot: judged after every read, so the scan postdates each record it clears.
       if (!slot && linux && !ownNs && held.bootId !== undefined && held.bootId === bootId() &&
         /^proc:[0-9]+$/.test(held.processStart ?? "")) foreign.push(record);
-      else count(held);
+      else count(held, slot);
     }
     const starts = foreign.length > 0 ? (opts.processStartScan ?? scanProcessStarts)() : undefined;
     for (const record of foreign) {
       const reason = `no process on boot ${record.held.bootId} started at ${record.held.processStart}`;
       const proven = starts?.complete === true && !starts.starts.has(record.held.processStart!);
-      if (!proven || !removeDead(record, "boot-start-scan", reason)) count(record.held);
+      if (!proven || !removeDead(record, "boot-start-scan", reason)) count(record.held, false);
     }
     return seen;
   };
@@ -2823,11 +2827,20 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
           NODE_COMPILE_CACHE: join(dir, "node-compile-cache") } }) };
     };
     // W1-T15179: the workers' remaining claims, published by this daemon, must hold this stage's own peak too.
-    const projected = freshStaticWorkProjection(clock.now(), dir);
-    const projectedShort = projected !== undefined && projected < opts.memoryBytes;
-    const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims`;
+    const projection = freshStaticWorkProjection(clock.now(), dir), projected = projection?.availableBytes;
+    // W1-T15478: the projection already charged each static stage admitted by its cut, at peak less what its tree holds,
+    // and nothing for a holder it cannot see. Charging those again at full peak against raw headroom waits on room the
+    // projection shows free; only what it has not charged (a slot, an earlier waiter, a later admission) is added.
+    const uncharged = projection === undefined ? 0 : seen.counted.reduce((sum, held) => sum + (held.slot ||
+      held.admittedAtMs === undefined || !Number.isFinite(held.admittedAtMs) || held.admittedAtMs > projection.atMs ? held.bytes : 0), 0);
+    const projectedNeed = opts.memoryBytes + uncharged;
+    const projectedShort = projected !== undefined && projected < projectedNeed;
+    const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims, ${mib(projectedNeed)} MiB needed of it`;
     if (!projectedShort && (headroom === undefined || Number.isNaN(headroom))) return admit("open", "static admission OPEN: no memory reading on this host");
-    if (!projectedShort && (seen.holders.length === 0 || headroom! >= need)) {
+    if (projected !== undefined && !projectedShort && headroom! >= opts.memoryBytes) {
+      return admit("admitted", `static admission by projection: ${mib(projected)} MiB holds ${mib(projectedNeed)} MiB for this stage and ${mib(uncharged)} MiB the projection has not charged; headroom ${mib(headroom!)} MiB${beside}`);
+    }
+    if (projected === undefined && (seen.holders.length === 0 || headroom! >= need)) {
       return admit("admitted", `static admission by memory: headroom ${mib(headroom!)} MiB holds ${mib(need)} MiB for this stage and ${seen.holders.length} live holder(s)${beside}`);
     }
     if (waited() >= waitBoundMs) {
@@ -2837,7 +2850,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     if (!announced) {
       announced = true;
       log(JSON.stringify({ step: "test_slot.static_waiting", label, headroomMiB: mib(headroom ?? 0), needMiB: mib(need), holders: seen.holders,
-        ...(projected === undefined ? {} : { projectedMiB: mib(projected) }) }));
+        ...(projected === undefined ? {} : { projectedMiB: mib(projected), projectedNeedMiB: mib(projectedNeed) }) }));
     }
     yield Math.min(pollMs, Math.max(0, waitBoundMs - waited()));
   }

@@ -102,6 +102,7 @@ test("W1-T2759: the implement prompt over a fixture task carries no line from CL
   assert.deepEqual(names, [
     "doctrine",
     "rule_headlines",
+    "reviewer_rubric", // W1-T15530: the review's own rubric, stable, after the headlines
     "task_claims",
     "recon",
     "operator_notes",

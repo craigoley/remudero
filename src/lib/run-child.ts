@@ -680,6 +680,9 @@ export interface SpawnRunChildInput {
   work?: DetachedWorkSpec;
   /** Rechecks a fix's exact-head review claim after memory admission and before any run spec or child exists. */
   reviewInFlight?: () => string | undefined;
+  /** W1-T15455: asked after a fix's memory admission and before any run spec or child exists: why the round yields to
+   *  waiting reviews, or `undefined` to start it. */
+  reviewPrecedence?: () => string | undefined;
   /** Synchronous final flow check after memory admission and engine pinning. */
   beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
 }
@@ -845,6 +848,8 @@ export type RunChildAbandoned = {
   { reason: "admission-abandoned" }
   /** Present when the post-admission review check withheld a fix child. */
   | { reason: "review-in-flight"; reviewRun: string }
+  /** W1-T15455: present when the post-admission review precedence check withheld a fix child. */
+  | { reason: "review-precedence"; detail: string }
 );
 
 export type RunChildLaunch = { started: false; reason: string; abandoned?: undefined } | RunChildAbandoned | RunChildHandle;
@@ -1032,6 +1037,13 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
       reservation.releaseOccupancy();
       reservation = undefined;
       return { started: false, abandoned: true, reason: "review-in-flight", reviewRun, runId, waitedMs: admissionWaitMs };
+    }
+    // W1-T15455: the child's own claim never sees the review queue, so the daemon asks here whether reviews go first.
+    const precedence = input.work?.kind === "fix-dispatch" ? input.reviewPrecedence?.() : undefined;
+    if (precedence !== undefined) {
+      reservation.releaseOccupancy();
+      reservation = undefined;
+      return { started: false, abandoned: true, reason: "review-precedence", detail: precedence, runId, waitedMs: admissionWaitMs };
     }
     // A held reservation spends any carried wait; a state root that refuses the removal fails the spawn like writeSpec would.
     rmSync(admissionWaitPath(input.stateRoot, input.taskId), { force: true });
@@ -1485,6 +1497,8 @@ export interface DetachedWorkChildHost {
     onPending?: (pending: RunChildPending) => void;
     /** Re-reads the exact-head review claim in the daemon after child admission. */
     reviewInFlight?: () => string | undefined;
+    /** W1-T15455: asked after child admission: why the round yields to waiting reviews, or `undefined`. */
+    reviewPrecedence?: () => string | undefined;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; settled: Promise<unknown>; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | RunChildAbandoned | undefined>;
   spawnRetro: (input: { decision: Record<string, unknown> }) => ReturnType<DetachedWorkChildHost["spawnFix"]>;
@@ -1979,7 +1993,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       return { runId: launch.runId, pid: launch.pid, reservationId: launch.reservationId, settled: launch.settled, acknowledge: launch.acknowledge,
         readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
     },
-    async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, beforeLaunch }) {
+    async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, reviewPrecedence, beforeLaunch }) {
       // A fix has no shadow probe of its own: the review's probe already round-trips the contract. Only `on` moves it.
       if (mode() !== "on") return undefined;
       const placement = detachedWorkPlacement("fix-dispatch", { mode: "on", hosted: HOSTED_DETACHED_WORK_KINDS, ...ledgerEvidence() });
@@ -1989,6 +2003,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
         taskId: pr.taskId ?? `PR-${pr.prNumber}`, lane: "sweep-fix", stateRoot: input.stateRoot, repoDir: input.repoDir, root: input.root,
         plan: async () => ({ plan: { tasks: [] } }), options: options(), log, work, ...(onPending === undefined ? {} : { onPending }),
         ...(reviewInFlight === undefined ? {} : { reviewInFlight }), beforeLaunch,
+        ...(reviewPrecedence === undefined ? {} : { reviewPrecedence }),
       });
       if (!launch.started) return launch.abandoned ? launch : undefined;
       return { runId: launch.runId, settled: launch.settled, acknowledge: launch.acknowledge };

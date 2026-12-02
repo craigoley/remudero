@@ -144,7 +144,8 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // continuation semantics are exercised by checkpoint-publication-contract.test.ts.
   // W1-T8834 adds admitted_outside_files; its proof titles and artifact generators are exercised
   // by the-build-prompt-names-what-the-harness-admits-outside-files.test.ts.
-  assert.equal(sha256(implement), "d4c4279dd5c19ee98485488b2b4a8b6bb80d0ab685dd84c66f19a3d6a312fa71");
+  // W1-T15530 adds the reviewer_rubric part; test/worker/the-implement-prompt-names-what-the-reviewer-checks.test.ts pins it.
+  assert.equal(sha256(implement), "b46e34911e2b4b5758b2fd957e37eeef1cb3595ea3ae5934984bad714c462e93");
 });
 
 test("prompt renderers: run-task keeps compatibility re-exports of the lib templates", () => {
