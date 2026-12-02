@@ -45,7 +45,7 @@
  * every other W3-T* panel module's header draws.
  */
 
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { loadPlan, type Task } from "./plan.js";
 import { lintTask, type LintResult } from "./task-linter.js";
 import { captureFeedback, feedbackEntryRepoPath, setFeedbackStatus, type FeedbackEntry } from "./feedback.js";
@@ -53,6 +53,7 @@ import { queueFeedbackRecord } from "./feedback-landing.js";
 import { loadSkill, loadSkillRegistry, searchGroundingSources, skillsDir, type GroundingNote, type Skill } from "./skill.js";
 import type { Route } from "./service.js";
 import { appendPanelLedger, bearerTokenId, isRecord, jsonAction, sendJson } from "./panel-actions.js";
+import { resolveVerbTask } from "./verb-task-lookup.js";
 
 export interface PanelSkillRunDeps {
   /** Repo root — `.remudero/skills/`, `plan/tasks.yaml`, and `plan/feedback/` all live under here. */
@@ -207,7 +208,7 @@ export function buildRunSkillRoute(deps: PanelSkillRunDeps): Route {
     scope: "write",
     // W1-T404: HIGH — executes a skill against the operator's own checkout.
     tier: "high",
-    handler: jsonAction(validateRunSkill, (input, req, res) => {
+    handler: jsonAction(validateRunSkill, async (input, req, res) => {
       const registry = loadSkillRegistry(skillsDir(deps.root));
       if (!registry.some((s) => s.name === input.skill)) {
         sendJson(res, 400, { error: "invalid_request", detail: `skill '${input.skill}' is not in the registry (.remudero/skills/)` });
@@ -230,12 +231,16 @@ export function buildRunSkillRoute(deps: PanelSkillRunDeps): Route {
       }
 
       const plan = loadPlan(deps.planPath);
-      const task = plan.byId.get(input.taskId);
-      if (!task) {
+      const located = await resolveVerbTask(input.taskId, id => plan.byId.has(id)
+        ? { ok: true, plan, planPath: deps.planPath, root: deps.root, via: "cwd" }
+        : { ok: false, searched: [deps.planPath], error: `no plan task '${id}'` },
+      () => dirname(deps.ledgerPath));
+      if (!located.ok) {
         sendJson(res, 404, { error: "not_found", detail: `no plan task '${input.taskId}'` });
         return;
       }
 
+      const { task } = located;
       // W1-T935: refactored onto the wider (root, task, query, skillName) signature explicitly —
       // Refine still asks the same question (task.id, against "plan") it always did; the point is
       // that the call site now NAMES the query/skill instead of a 2-arg call that could only ever

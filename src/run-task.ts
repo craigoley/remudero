@@ -3217,7 +3217,7 @@ import { branchCitationPattern, branchNamesFingerprint, decideAutomaticBranchRea
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
 import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
-import { resolveVerbTask } from "./lib/verb-task-lookup.js";
+import { catalogTasksForVerb, resolveVerbTask, type VerbTaskResolution } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, refusalExcerptFromFixReport, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
 import { fetchPrDiff, ghPrDiffAsync, prDiffSourceAsync } from "./lib/pr-diff.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GATEWAY_FETCH_TIMEOUT_MS, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
@@ -14417,7 +14417,11 @@ export async function evaluateRiskJudgeDispositionCommand(rest: string[]): Promi
   }
 }
 
-export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps = {}): number {
+export function checkAcceptanceCommand(rest: string[], deps?: CheckAcceptanceDeps): number;
+export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps,
+  resolveTask: (taskId: string) => Promise<VerbTaskResolution>): number | Promise<number>;
+export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps = {},
+  resolveTask?: (taskId: string) => Promise<VerbTaskResolution>): number | Promise<number> {
   // design (i): `--base <ref>`, the same spelling/semantics as `check-proof --base`. Matched and
   // its value token excluded BEFORE the body-file scan below — the identical guard
   // `checkProofCommand` uses to keep an omitted `--base` from ever eating argv[0] (baseFlagIdx is
@@ -14446,28 +14450,31 @@ export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps
   // design (i): trailer → that task's shard, exactly as `reviewCommand` resolves it — falling
   // through to the body block only when the trailer is absent or resolves zero criteria.
   const taskId = reviewTaskIdFromBody(body);
-  // W1-T10925: the trailer's task resolves in the instance's target plan when cwd's lacks it.
-  const located = deps.planPath === undefined && taskId ? verbTaskPlan(taskId) : undefined;
-  if (located && !located.ok) {
-    // The body may still supply acceptance criteria, but an unresolved trailer must remain
-    // visible: the operator needs every searched plan and the target checkout's --repo-root.
-    console.error(`rmd check-acceptance: unknown task '${taskId}' (${located.error}); checking the body Acceptance: block`);
-  }
-  const planPath = deps.planPath ?? (located?.ok ? located.planPath : join(repoRoot, "plan", "tasks.yaml"));
-  let criteria: AcceptanceCriterion[] = [];
-  let declaredFilesForTrailer: string[] = [];
-  if (taskId) {
-    try {
-      const plan = loadPlan(planPath);
-      const t = plan.byId.get(taskId);
-      if (t?.acceptance?.length) criteria = t.acceptance;
-      // W1-T2669: read off the SAME task object, never a second plan load.
-      declaredFilesForTrailer = t?.files ?? [];
-    } catch {
-      // A bad/absent plan is not this command's concern either — fall through to the body,
-      // exactly like reviewCommand's own catch does.
+  const finish = (task?: Task, error?: string): number => {
+    if (error !== undefined) {
+      console.error(`rmd check-acceptance: unknown task '${taskId}' (${error}); checking the body Acceptance: block`);
     }
+    return reportCheckAcceptance(file, body, baseRef, taskId, task, deps);
+  };
+  if (!taskId) return finish();
+  if (resolveTask !== undefined) {
+    return resolveTask(taskId).then(located => located.ok ? finish(located.task) : finish(undefined, located.error));
   }
+
+  const located = deps.planPath === undefined ? verbTaskPlan(taskId) : undefined;
+  const planPath = deps.planPath ?? (located?.ok ? located.planPath : join(repoRoot, "plan", "tasks.yaml"));
+  let task: Task | undefined;
+  try {
+    task = loadPlan(planPath).byId.get(taskId);
+  } catch {
+    // An unreadable plan leaves the PR body as the source of criteria.
+  }
+  return finish(task, located?.ok === false ? located.error : undefined);
+}
+
+function reportCheckAcceptance(file: string, body: string, baseRef: string | undefined, taskId: string | undefined,
+  task: Task | undefined, deps: CheckAcceptanceDeps): number {
+  let criteria = task?.acceptance ?? [];
   const trailerResolved = criteria.length > 0;
 
   const d = acceptanceBlockDiagnostics(body);
@@ -14486,7 +14493,7 @@ export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps
   // never touches while its own criteria went unread (#3559's first draft, caught by hand).
   // ADVISORY ONLY: a legitimate build can widen beyond its declared files, so this names the
   // mismatch and changes neither the resolved criteria nor the exit code.
-  const unrelated = trailerResolved ? trailerScopeMismatch(taskId!, declaredFilesForTrailer, deps) : undefined;
+  const unrelated = trailerResolved ? trailerScopeMismatch(taskId!, task?.files ?? [], deps) : undefined;
 
   console.log(`file:            ${file}`);
   console.log(`criteria source: ${source}`);
@@ -39224,10 +39231,18 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   const instancePlan = instanceVerbPlanRoot(() => join(config.root, "state"));
   const plan = loadPlan(join(instancePlan.root, "plan", "tasks.yaml"));
   const ledgerPath = ledgerPathFor(config);
+  const stateDir = dirname(ledgerPath);
   const { owner, repo } = instancePlan.target ?? resolveOwnerRepo();
 
+  const suppliedRead = deps.readInboxCatalog;
+  let suppliedCatalog: ReturnType<NonNullable<PanelGraphDeps["readInboxCatalog"]>> | undefined;
+  const readSuppliedCatalog = suppliedRead && (() => suppliedCatalog ??= suppliedRead(() => plan));
+  const tasks = await catalogTasksForVerb({ plan, stateDir, readOpsPlan: readSuppliedCatalog && (async () => {
+    const catalog = await readSuppliedCatalog();
+    return catalog?.outcome === "ok" ? catalog.plan : undefined;
+  }) });
   // W1-T12715: tasks held for an operator answer come first; the console reads the same gates.
-  const held = renderHeldTaskQuestions(projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`));
+  const held = renderHeldTaskQuestions(projectHeldTaskQuestionGates(tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`));
   if (held) console.log(held);
   const registryPath = join(config.root, "state", "inbox-proposals.json");
   const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
@@ -39264,7 +39279,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
 
   const deriveDeps: DeriveDeps = { ledgerPath, github: deps.github ?? buildBatchedGithub(owner, repo) };
   // W1-T15105: an ask for an ops-catalog task is judged on that task, as serve's Inbox judges it.
-  const askPlan = await readAskTaskPlan(plan, proposals, dirname(ledgerPath), deps.readInboxCatalog);
+  const askPlan = await readAskTaskPlan(plan, proposals, stateDir, readSuppliedCatalog);
   const { isMerged, depsUnobservable } = buildDepsReadinessAccessors(askPlan, deriveDeps);
   const openProposalIds = new Set(proposals.map((p) => p.id));
   // W1-T190: re-derive "already ratified" from the ledger on every `rmd inbox` pass, never
@@ -46593,7 +46608,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["skill-eval", async (rest) => await skillEvalCommand(rest,
     skillEvalProductionInput(repoRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk))],
   ["procedures", (rest) => proceduresCommand(rest, proceduresProductionInput())],
-  ["check-acceptance", (rest) => checkAcceptanceCommand(rest)],
+  ["check-acceptance", (rest) => checkAcceptanceCommand(rest, {}, id => resolveVerbTask(id, verbTaskPlan, instanceStateDirIfConfigured))],
   ["next-task-id", async (rest) => await withGhTransportFloorMode("wait", () => nextTaskIdCommand(rest))],
   ["migration-preview", (rest) => withGhTransportFloorMode("enforce", () => previewPlanTaskMigration(rest))],
   ["move-task", (rest) => withGhTransportFloorMode("enforce", () => movePlanTask(rest, { ledger: (row) => appendLedger(ledgerPathFor(loadConfig()), row) }))],

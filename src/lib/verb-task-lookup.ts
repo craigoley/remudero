@@ -1,4 +1,5 @@
 import { planDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
+import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
 import type { Plan, Task } from "./plan.js";
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 
@@ -61,4 +62,21 @@ export async function resolveVerbTask(
     ok: true, catalog: "ops", task: found.task, repo: found.task.repo,
     owner: named.outcome === "named" ? named.owner : undefined,
   };
+}
+
+async function readVerbOpsPlan(repository: string, stateDir: string): Promise<Plan | undefined> {
+  const snapshot = await readOpsCatalogSnapshotAsync({ repository }, undefined, { stateDir });
+  return snapshot.outcome === "ok" ? snapshot.plan : undefined;
+}
+
+/** List the public tasks followed by records found only in the current ops catalog. */
+export async function catalogTasksForVerb({ plan, stateDir, readOpsPlan = readVerbOpsPlan }: {
+  plan: Plan;
+  stateDir: string;
+  readOpsPlan?: typeof readVerbOpsPlan;
+}): Promise<readonly Task[]> {
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named") return plan.tasks;
+  const ops = await readOpsPlan(`${destination.owner}/${destination.repo}`, stateDir);
+  return ops === undefined ? plan.tasks : [...plan.tasks, ...ops.tasks.filter(task => !plan.byId.has(task.id))];
 }
