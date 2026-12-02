@@ -233,9 +233,10 @@ test("W1-T10279: pacing follows retry-after, x-ratelimit and secondary-limit ref
   pacer.record(40_000, secondary);
   assert.equal(pacer.holdUntilMs, 40_000 + 120_000, "the second refusal in a row holds twice the floor");
   assert.equal(pacer.gapMs, 6_000);
-  // Successes narrow the gap again, additively, and clear the refusal streak.
+  // Successes narrow the gap again and clear the refusal streak: halving back to the starting guess, then
+  // additively below it (W1-T15742).
   for (let i = 0; i < 4; i += 1) assert.equal(pacer.record(200_000 + i, { headers: "HTTP/2.0 200 OK", stderr: "", status: 200, exitCode: 0 }), "ok");
-  assert.equal(pacer.gapMs, 6_000 - 4 * 150);
+  assert.equal(pacer.gapMs, 1_500 - 2 * 150);
   assert.equal(pacer.secondaryRefusals, 0);
   pacer.record(300_000, secondary);
   assert.equal(pacer.holdUntilMs, 360_000, "a new streak starts again at the floor");
@@ -274,7 +275,7 @@ test("W1-T10279: pacing follows retry-after, x-ratelimit and secondary-limit ref
   await broker.read({ op: "read", args: ["api", "repos/o/r/pulls/2"], class: "interactive", caller: "s" });
   assert.equal(clock.now() - startedAt, 45_000, "held for exactly the retry-after");
   const status = broker.status() as { limiters: Record<string, { gap_ms: number }> };
-  assert.equal(status.limiters.core.gap_ms, 3_000 - 150, "doubled on the refusal, narrowed after the success");
+  assert.equal(status.limiters.core.gap_ms, 1_500, "doubled on the refusal, halved back to the starting guess after the success (W1-T15742)");
 });
 
 /** Fire one PreToolUse call at the real hook with an isolated cache root. */

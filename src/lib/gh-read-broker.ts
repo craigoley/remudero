@@ -213,8 +213,8 @@ export interface GhUpstreamSignal {
 
 /**
  * One limiter's pacing. The gap STARTS at the transport's DEFAULT_GH_PACE_MIN_GAP_MS as a guess, WIDENS
- * multiplicatively on each secondary-limit refusal and NARROWS additively after each success: AIMD,
- * so it settles where GitHub stops refusing rather than where anyone guessed. `retry-after` holds the
+ * multiplicatively on each secondary-limit refusal and NARROWS after each success, halving while it is above
+ * the starting guess and additively below it, so it settles where GitHub stops refusing rather than where anyone guessed. `retry-after` holds the
  * limiter for exactly that long; a secondary refusal without one holds with exponential backoff from
  * GitHub's documented "at least one minute"; the primary budget is spread over the time to its reset.
  */
@@ -269,7 +269,11 @@ export class GhLimiterPacer {
     }
     if (signal.exitCode !== 0) return "failed";
     this.secondaryRefusals = 0;
-    this.gapMs = Math.max(0, this.gapMs - this.narrowStepMs);
+    // W1-T15742: a gap the doublings widened past the starting guess halves back toward it, so it recovers in as
+    // many successes as it took refusals; at or below the guess it narrows additively as before.
+    this.gapMs = this.gapMs > this.initialGapMs
+      ? Math.max(this.gapMs / 2, this.initialGapMs)
+      : Math.max(0, this.gapMs - this.narrowStepMs);
     return "ok";
   }
 }
