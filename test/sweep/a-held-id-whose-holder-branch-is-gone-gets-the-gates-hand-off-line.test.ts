@@ -26,11 +26,18 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import * as sweep from "#test/helpers/sweep-test.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type CiFailure, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 // The gate's own matcher, read from the script the check runs (it ships no type declarations).
 const GATE: string = "#scripts/task-id-existence-check.mjs";
 const { shardNoteRecordsReservationHandoff } = (await import(GATE)) as { shardNoteRecordsReservationHandoff(text: string, holder: string, filer: string): boolean };
 
-const NOW = Date.parse("2026-11-19T07:30:00Z");
+const NOW = Date.parse(clockAt(7 * HOUR_MS + 30 * MINUTE_MS));
 const HOLDER = "run-unfiled-1795065820000";
 const FILER = "run-unfiled-1795065953000";
 const IDS = ["W1-T13787", "W1-T13788", "W1-T13789"];
@@ -181,7 +188,7 @@ function fixture(t: TestContext, opts: {
   host.git("config", "user.name", "remudero test fixture");
   host.git("config", "user.email", "fixture@remudero.invalid");
   const rows = opts.openPrOnHolder || opts.unreadableOpenPr
-    ? [{ number: 19600, html_url: "https://github.com/acme/remudero/pull/19600", state: "open", title: "x", body: "", updated_at: "2026-11-19T05:00:00Z", head: { ref: opts.unreadableOpenPr ? undefined : HOLDER, sha: "c".repeat(40) } }]
+    ? [{ number: 19600, html_url: "https://github.com/acme/remudero/pull/19600", state: "open", title: "x", body: "", updated_at: clockAt(5 * HOUR_MS), head: { ref: opts.unreadableOpenPr ? undefined : HOLDER, sha: "c".repeat(40) } }]
     : [];
   const hooksDir = join(ownedFixtureDir(t, "t13829-effects").dir, "hooks");
   mkdirSync(hooksDir);
@@ -338,7 +345,7 @@ test("W1-T13829 criterion 2: a fork PR opened during the final ref lookup stops 
   const writes: string[] = [];
   f.readJson = async () => opened ? [{
     number: 19600, html_url: "https://github.com/acme/remudero/pull/19600", state: "open", title: "holder filing", body: "",
-    updated_at: "2026-11-19T05:00:00Z", head: { ref: HOLDER, sha: f.headSha, repo: { full_name: "fork/remudero" } },
+    updated_at: clockAt(5 * HOUR_MS), head: { ref: HOLDER, sha: f.headSha, repo: { full_name: "fork/remudero" } },
   }] : [];
   const out = await handOff(f, planPr({ headSha: f.headSha }), async (cwd, args) => {
     const result = await hostWorktreeGitAsync(cwd, args);
@@ -770,8 +777,8 @@ test("W1-T13829 criterion 5: dry-run previews a hand-off without taking or spend
 });
 
 // W1-T14198: #19604's reservation started 05:24:07.232Z, so a sweep inside the 2 h grace stood down and spent the head.
-const STARTED = "2026-11-19T05:24:07.232Z";
-const RETRY_AT = "2026-11-19T07:24:07.232Z";
+const STARTED = clockAt(5 * HOUR_MS + 24 * MINUTE_MS + 7232);
+const RETRY_AT = clockAt(7 * HOUR_MS + 24 * MINUTE_MS + 7232);
 
 function handoffRows(ledger: readonly Record<string, unknown>[]) {
   return ledger.filter((l) => l.step === sweep.PLAN_REPAIR_STEP && l.signature === "held-task-id-handoff");
@@ -813,7 +820,7 @@ function youngHolderSweeps(t: TestContext, opts: Partial<Parameters<typeof fixtu
 
 test("W1-T14198 criterion 1: a stand-down for a young reservation is ledgered with its retry time and does not spend the head", async (t) => {
   const s = youngHolderSweeps(t);
-  await s.pass("2026-11-19T05:40:00Z");
+  await s.pass(clockAt(5 * HOUR_MS + 40 * MINUTE_MS));
   assert.equal(s.outcomes.length, 1, "the hand-off was tried");
   assert.equal(s.outcomes[0]!.outcome, "stood-down");
   assert.equal(s.outcomes[0]!.retryAtMs, Date.parse(RETRY_AT));
@@ -830,9 +837,9 @@ test("W1-T14198 criterion 1: a stand-down for a young reservation is ledgered wi
 
 test("W1-T14198 criterion 2: a sweep before the retry time does not try the hand-off again", async (t) => {
   const s = youngHolderSweeps(t);
-  await s.pass("2026-11-19T05:40:00Z");
-  await s.pass("2026-11-19T06:30:00Z");
-  await s.pass("2026-11-19T07:24:07.000Z");
+  await s.pass(clockAt(5 * HOUR_MS + 40 * MINUTE_MS));
+  await s.pass(clockAt(6 * HOUR_MS + 30 * MINUTE_MS));
+  await s.pass(clockAt(7 * HOUR_MS + 24 * MINUTE_MS + 7000));
   assert.equal(s.outcomes.length, 1, "repairPlanPr ran only in the first sweep");
   assert.equal(s.rows().length, 1, "no second plan repair row");
   assert.deepEqual(s.claims(), []);
@@ -840,10 +847,10 @@ test("W1-T14198 criterion 2: a sweep before the retry time does not try the hand
 
 test("W1-T14198 criterion 3: the first sweep after the retry time hands off at the same head", async (t) => {
   const s = youngHolderSweeps(t);
-  await s.pass("2026-11-19T05:40:00Z");
-  await s.pass("2026-11-19T07:00:00Z");
+  await s.pass(clockAt(5 * HOUR_MS + 40 * MINUTE_MS));
+  await s.pass(clockAt(7 * HOUR_MS));
   assert.equal(s.f.remote.git("rev-parse", `refs/heads/${FILER}`), s.f.headSha, "no new head was pushed in between");
-  await s.pass("2026-11-19T07:30:00Z");
+  await s.pass(clockAt(7 * HOUR_MS + 30 * MINUTE_MS));
   assert.deepEqual(s.outcomes.map((o) => o.outcome), ["stood-down", "handed-off"], "repairPlanPr ran once after the retry time");
   assert.deepEqual(s.rows().map((r) => r.outcome), ["stood-down", "handed-off"]);
   const head = s.f.remote.git("rev-parse", `refs/heads/${FILER}`);
@@ -854,12 +861,12 @@ test("W1-T14198 criterion 3: the first sweep after the retry time hands off at t
 
 test("W1-T14198 criterion 4: a holder branch on origin beside a young reservation still spends the head", async (t) => {
   const s = youngHolderSweeps(t, { holderOnOrigin: true });
-  await s.pass("2026-11-19T05:40:00Z");
+  await s.pass(clockAt(5 * HOUR_MS + 40 * MINUTE_MS));
   assert.equal(s.outcomes.length, 1);
   assert.deepEqual(s.outcomes[0], { outcome: "stood-down", reason: `holder branch ${HOLDER} of ${IDS[0]} is on origin` });
   assert.equal(s.rows()[0]!.retry_at, undefined);
   assert.equal(s.spent(), true);
-  await s.pass("2026-11-19T07:30:00Z");
+  await s.pass(clockAt(7 * HOUR_MS + 30 * MINUTE_MS));
   assert.equal(s.outcomes.length, 1, "not tried again after the grace");
 });
 
@@ -934,7 +941,7 @@ test("W1-T14198 criterion 4: a claim that cannot be given back keeps the head sp
     return { outcome: "stood-down", reason: `the reservation of W1-T13787 started at ${STARTED}; it must be older than 2 h`,
       retryAtMs: Date.parse(RETRY_AT) };
   });
-  deps.now = () => Date.parse("2026-11-19T05:40:00Z");
+  deps.now = () => Date.parse(clockAt(5 * HOUR_MS + 40 * MINUTE_MS));
   await runSweep([planPr()], deps, DEFAULT_SWEEP_POLICY);
   const [row] = handoffRows(ledger);
   assert.equal(row!.retry_at, undefined);
