@@ -310,3 +310,32 @@ test("W1-T12212 criterion 7: a landing for one repository never carries or sets 
   assert.equal(stagedTaskFiles(w.root).length, 3, "each file waits for the merge of its own landing pull request");
   assert.ok(!existsSync(join(w.root, "state", "task-files-landing-refused")), "no file is set aside");
 });
+
+test("W1-T15728 criterion 1: a new task file filed in the destination is gone from the garden checkout before the preflight reads its code", async (t) => {
+  const w = world(t, { kinds: ["task"] });
+  const seen: Array<{ onDisk: boolean; untracked: string; staged: string }> = [];
+  const opts = w.checkoutOpts("gate", false);
+  const ws = await gardenCheckoutAsync({ ...opts, preflight: (input) => {
+    const code = input.codeRoot!;
+    const git = (...args: string[]) => w.pub.clone.git("-C", code, ...args);
+    seen.push({
+      onDisk: existsSync(join(code, pathOf("W1-T95011"))) || existsSync(join(code, pathOf("W1-T95012"))),
+      untracked: git("ls-files", "--others", "--exclude-standard", "--", "plan/tasks.d"),
+      staged: git("diff", "--cached", "--name-only"),
+    });
+    return GREEN;
+  } });
+  try {
+    writeFileSync(join(ws.root, pathOf("W1-T95011")), shard("W1-T95011"));
+    // A gardener may stage its new file in the garden checkout before it lands it.
+    writeFileSync(join(ws.root, pathOf("W1-T95012")), shard("W1-T95012"));
+    w.pub.clone.git("-C", ws.root, "add", "--", pathOf("W1-T95012"));
+    const body = `File two tasks.\n\n## Acceptance\n- claim: the task W1-T95011 is filed\n  proof: grep: id: W1-T95011 in ${pathOf("W1-T95011")}\n- claim: the task W1-T95012 is filed\n  proof: grep: id: W1-T95012 in ${pathOf("W1-T95012")}`;
+    const out = await land(ws, [pathOf("W1-T95011"), pathOf("W1-T95012")], body);
+    assert.match(String(out), /^https:\/\/github\.com\/acme\/remudero-ops\/pull\//, "the pull request opens in the destination");
+    assert.deepEqual(seen, [{ onDisk: false, untracked: "", staged: "" }], "the garden checkout holds neither new file when the preflight reads it");
+    for (const id of ["W1-T95011", "W1-T95012"]) assert.equal(w.ops.origin.git("show", `${ws.branch}:${pathOf(id)}`), shard(id).trimEnd());
+  } finally {
+    await ws.dispose();
+  }
+});

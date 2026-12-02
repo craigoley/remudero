@@ -34,6 +34,7 @@ function outcomes(stateDir: string) {
 function shellPass(f: ReturnType<typeof fixture>, routing: number, cases: number, snapshot: number,
   options: { credentialFailure?: boolean; noPreviousCases?: boolean } = {}) {
   const bin = join(f.dir, "bin"); mkdirSync(bin);
+  writeFileSync(join(bin, "flock"), '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -n ] && [ "$2" = 9 ]\n', { mode: 0o700 });
   const registry = join(f.dir, "instances.yaml");
   for (const name of ["site", "console"]) {
     mkdirSync(join(f.dir, name, "state"), { recursive: true });

@@ -11,6 +11,22 @@ import {checkAuthorCheckout} from '#scripts/lib/author-checkout-preconditions.mj
 // @ts-expect-error -- shared with the dependency-free operator launcher.
 import {remainingSubprocessTimeout, spawnWithinBudget} from '#scripts/lib/bounded-subprocess.mjs';
 
+// The diagnostic refuses any environment Git config pair beyond the suite's own containment (gc and dead-push pairs).
+// A session that hands its own pairs to every child (a desktop agent's safe.directory) would trip that guard before
+// any assertion here, so this file keeps only the containment pairs the test preload installed.
+const CONTAINMENT_KEY = /^(gc\.auto|receive\.autogc|url\.file:\/\/\/nonexistent\/.*\.pushInsteadOf)$/;
+function keepOnlyContainmentGitConfig(env: NodeJS.ProcessEnv): void {
+  const count = Number(env.GIT_CONFIG_COUNT ?? 0), kept: Array<[string, string]> = [];
+  for (let i = 0; i < count; i++) {
+    const key = env['GIT_CONFIG_KEY_' + i], value = env['GIT_CONFIG_VALUE_' + i];
+    if (key !== undefined && value !== undefined && CONTAINMENT_KEY.test(key)) kept.push([key, value]);
+  }
+  for (const name of Object.keys(env)) if (/^GIT_CONFIG_(KEY|VALUE)_[0-9]+$/.test(name)) delete env[name];
+  kept.forEach(([key, value], i) => { env['GIT_CONFIG_KEY_' + i] = key; env['GIT_CONFIG_VALUE_' + i] = value; });
+  if (kept.length) env.GIT_CONFIG_COUNT = String(kept.length); else delete env.GIT_CONFIG_COUNT;
+}
+keepOnlyContainmentGitConfig(process.env);
+
 const upstream = 'https://github.com/craigoley/remudero.git';
 function fixture(t: Pick<TestContext, 'after'>) {
   const repo = gitRepo({scope: t, seedCommit: false, kind: 'checkout-controls'});
@@ -134,4 +150,17 @@ test('checkout diagnostics detect a changing source and sanitize failed observat
     return out;
   }});
   assert.equal(r.state, 'unknown'); assert(r.failures.some((x: {code: string}) => x.code === 'source-changed-during-observation'));
+});
+test('W1-T15645 criterion 1: an inherited Git config pair is dropped and the suite containment pairs are kept, renumbered', () => {
+  const push = 'url.file:///nonexistent/W1-T4805-live-github-push-blocked-by-the-test-suite/.pushInsteadOf';
+  const env: NodeJS.ProcessEnv = {GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*',
+    GIT_CONFIG_KEY_1: 'gc.auto', GIT_CONFIG_VALUE_1: '0', GIT_CONFIG_KEY_2: push, GIT_CONFIG_VALUE_2: 'https://github.com/'};
+  keepOnlyContainmentGitConfig(env);
+  assert.deepEqual(env, {GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'gc.auto', GIT_CONFIG_VALUE_0: '0',
+    GIT_CONFIG_KEY_1: push, GIT_CONFIG_VALUE_1: 'https://github.com/'});
+  const only: NodeJS.ProcessEnv = {GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: 'osxkeychain'};
+  keepOnlyContainmentGitConfig(only);
+  assert.deepEqual(only, {}, 'with no containment pair left, the count goes too');
+  const count = Number(process.env.GIT_CONFIG_COUNT ?? 0);
+  for (let i = 0; i < count; i++) assert.match(process.env['GIT_CONFIG_KEY_' + i] ?? '', CONTAINMENT_KEY, 'this process keeps only containment pairs');
 });

@@ -2020,7 +2020,12 @@ denied_inside() {
 }
 ALTERNATES_DENIED=""
 snapshot_alternates() {
-  local root files file lines line target
+  local roots root files file lines line target
+  roots="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$SCRATCH_ROOTS" "$SCRATCH_PARENTS" "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" "$TMP_ROOTS" | tr ':' '\n'
+    # The preserve-then-retire phase judges these too, so their borrowers count in a full pass.
+    [ "$ONLY_TMP" = 1 ] || printf '%s\n' "$PRESERVE_ROOTS" | tr ':' '\n'
+    for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done
+    state_units)"
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
@@ -2038,11 +2043,7 @@ snapshot_alternates() {
 "
       done <<< "$lines"
     done <<< "$files"
-  done < <({ printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$SCRATCH_ROOTS" "$SCRATCH_PARENTS" "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" "$TMP_ROOTS" | tr ':' '\n'
-             # the preserve-then-retire phase judges these too, so their borrowers count (full pass only)
-             [ "$ONLY_TMP" = 1 ] || printf '%s\n' "$PRESERVE_ROOTS" | tr ':' '\n'
-             for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done
-             state_units; })
+  done <<< "$roots"
 }
 # Sets SCRATCH_REASON and fails when unit $1 must stay: it borrows from a store that is gone, or a
 # borrower outside it still names it. A borrower removed earlier in this pass no longer holds it.
@@ -2514,6 +2515,41 @@ check_archive_root() {
   fi
   ARCHIVE_OK=1
 }
+# W1-T15446: only an ENROLLED store is archived. Enrollment is the provisioned writer lock that
+# deploy/rmd-claude-transcript-writer.sh shares: a root-owned immutable pin naming the store's and the
+# lock's physical identity. Any other store, such as an operator running Claude directly, is never
+# touched, and the exclusive claim on fd 6 is held through the final idle check, copy and removal.
+TRANSCRIPT_WRITER_LOCK=.rmd-transcript-writers.lock
+STORE_REASON=""
+writer_lock_stable() {
+  local attrs
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' -- "$1" 2>/dev/null)" = 0:444 ] || return 1
+  attrs="$(lsattr -d -- "$1" 2>/dev/null)" || return 1
+  [[ "${attrs%% *}" == *i* ]]
+}
+store_enrollment_intact() {
+  local store="$1" lock="$1/$TRANSCRIPT_WRITER_LOCK" pin="$1/$TRANSCRIPT_WRITER_LOCK-id" ids
+  writer_lock_stable "$pin" && writer_lock_stable "$lock" || return 1
+  ids="$(cat -- "$pin" 2>/dev/null)" || return 1
+  [[ "$ids" =~ ^[0-9]+:[0-9]+\ [0-9]+:[0-9]+$ ]] || return 1
+  [ "$(stat -Lc '%d:%i' -- "$store" 2>/dev/null)" = "${ids%% *}" ] &&
+    [ "$(stat -Lc '%d:%i' -- "$lock" 2>/dev/null)" = "${ids#* }" ]
+}
+claim_transcript_store() {
+  local store="$1" lock="$1/$TRANSCRIPT_WRITER_LOCK" rc=0
+  STORE_REASON="transcript store is not enrolled for writer coordination"
+  store_enrollment_intact "$store" || return 1
+  exec 6<"$lock" || return 1
+  $FLOCK_CMD -n -E 73 6 || rc=$?
+  if [ "$rc" != 0 ]; then
+    exec 6<&-
+    if [ "$rc" = 73 ]; then STORE_REASON="a coordinated writer holds the transcript store"
+    else STORE_REASON="transcript store lock unavailable (unknown)"; fi
+    return 1
+  fi
+  # The claim proves exclusion only for the provisioned inode: recheck it is still the lock in place.
+  if ! store_enrollment_intact "$store" || [ ! "$lock" -ef /dev/fd/6 ]; then exec 6<&-; return 1; fi
+}
 archive_transcript() {
   local summary_class=transcripts summary_path="$1"
   local f="$1" rel dest idle_status bytes
@@ -2526,10 +2562,14 @@ archive_transcript() {
   esac
   if is_open "$f"; then log "KEEP $f: held open by a process"; return; fi
   rel="${f#"$CLEAN_HOME"/}"; dest="$ARCHIVE_ROOT/$rel"
+  if ! claim_transcript_store "$CLEAN_HOME/${rel%%/*}/.claude"; then log "KEEP $f: $STORE_REASON"; return; fi
+  is_idle "$f"; idle_status=$?
+  if [ "$idle_status" != 0 ]; then exec 6<&-; log "KEEP $f: written before the writer claim was held"; return; fi
   log "ARCHIVE $f -> $dest"
   bytes="$(du_bytes "$f")"
-  if [ "$DRY_RUN" = 1 ]; then log "DRYRUN would: move $f to $dest"; tally "transcripts $ARCHIVE_ROOT" "$bytes"; return; fi
+  if [ "$DRY_RUN" = 1 ]; then exec 6<&-; log "DRYRUN would: move $f to $dest"; tally "transcripts $ARCHIVE_ROOT" "$bytes"; return; fi
   mkdir -p "$(dirname "$dest")" && cp -p -- "$f" "$dest" && rm -f -- "$f" && tally "transcripts $ARCHIVE_ROOT" "$bytes"
+  exec 6<&-
 }
 
 # ── preserve-then-retire (operator 2026-10-23): the Mac preserve-retire.py design on this janitor's
@@ -3591,9 +3631,34 @@ else
 fi
 log "rmd-host-cleanup: retention idle $(fmt_minutes "$IDLE_MINUTES"), scratch $(fmt_minutes "$SCRATCH_IDLE_MINUTES"), tsx $(fmt_minutes "$TSX_MAX_AGE_MINUTES") ($IDLE_SOURCE)"
 
+# W1-T15655: one line per phase with its wall and CPU seconds, so a long pass names the phase that dominates.
+# CPU is this shell's utime+stime plus its waited-for children's, from /proc/$$/stat (read without a fork);
+# with no /proc it says "cpu unknown". Measurement only: no phase's work changes.
+PHASE_NAME="" PHASE_WALL0="" PHASE_CPU0=""
+PHASE_TICKS="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+phase_now() { if [ -n "${EPOCHREALTIME:-}" ]; then printf '%s' "${EPOCHREALTIME/[.,]/}"; else printf '%s000000' "$SECONDS"; fi; }
+phase_cpu_ticks() {
+  local stat f
+  [ -r "/proc/$$/stat" ] && IFS= read -r stat < "/proc/$$/stat" || { printf ''; return; }
+  read -r -a f <<< "${stat##*) }"
+  printf '%s' "$(( f[11] + f[12] + f[13] + f[14] ))"
+}
+phase() {   # phase <name>: closes the open phase (its line) and opens <name>; `phase ""` only closes
+  local wall cpu
+  wall="$(phase_now)"; cpu="$(phase_cpu_ticks)"
+  if [ -n "$PHASE_NAME" ]; then
+    local cpu_text="cpu unknown"
+    [ -n "$cpu" ] && [ -n "$PHASE_CPU0" ] && cpu_text="cpu $(awk -v t="$(( cpu - PHASE_CPU0 ))" -v hz="$PHASE_TICKS" 'BEGIN { printf "%.2f", t / hz }')s"
+    log "rmd-host-cleanup: phase $PHASE_NAME wall $(awk -v us="$(( wall - PHASE_WALL0 ))" 'BEGIN { printf "%.2f", us / 1000000 }')s $cpu_text"
+  fi
+  PHASE_NAME="$1" PHASE_WALL0="$wall" PHASE_CPU0="$cpu"
+}
+
+phase open-snapshot
 snapshot_open
 [ "$OPEN_OK" = 1 ] || log "REFUSE sweeps: $OPEN_FAILURE — keeping everything (fail closed)"
 
+phase scratch
 snapshot_docker
 snapshot_alternates
 while IFS= read -r root; do
@@ -3612,6 +3677,7 @@ while IFS= read -r parent; do
   [ -n "$parent" ] && sweep_state_parent "$parent"
 done < <(printf '%s\n' "$STATE_PARENTS" | tr ':' '\n')
 
+phase tmp-roots
 for root in $(printf '%s' "$TMP_ROOTS" | tr ':' ' '); do
   [ -d "$root" ] || continue
   for g in $TMP_GLOBS; do
@@ -3626,6 +3692,7 @@ for root in $(printf '%s' "$TMP_ROOTS" | tr ':' ' '); do
   done < <(find "$root" -maxdepth 3 -type f -size "+${BIG_MB}M" 2>/dev/null)
 done
 
+phase coverage
 while IFS= read -r root; do
   [ -n "$root" ] && sweep_nested_coverage "$root"
 done < <(printf '%s\n' "$NESTED_COVERAGE_ROOTS" | tr ':' '\n')
@@ -3634,9 +3701,11 @@ while IFS= read -r coverage; do
   [ -n "$coverage" ] && [ -e "$coverage" ] && sweep_path "$coverage"
 done < <(printf '%s\n' "$COVERAGE_PATHS" | tr ':' '\n')
 
+phase inflight-locks
 reclaim_host_inflight_locks
 
 if [ "$ONLY_TMP" != 1 ]; then
+  phase worktrees
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue
     if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
@@ -3652,16 +3721,23 @@ if [ "$ONLY_TMP" != 1 ]; then
     done
   done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
 
+  phase home-clones
   sweep_home_clone_worktrees
+  phase regenerable-caches
   sweep_regenerable_caches
+  phase shadowed-roots
   sweep_shadowed_worktree_roots
+  phase live-checkouts
   while IFS= read -r checkout; do
     [ -n "$checkout" ] && sweep_live_checkout "$checkout"
   done < <(printf '%s\n' "$LIVE_CHECKOUTS" | tr ':' '\n')
 
+  phase preserve-retire
   preserve_then_retire
+  phase dumps
   dump_housekeeping
 
+  phase transcripts
   check_archive_root
   if [ "$ARCHIVE_OK" = 1 ]; then
     for f in "$CLEAN_HOME"/*/.claude/projects/*/*.jsonl; do
@@ -3681,12 +3757,16 @@ if [ "$ONLY_TMP" != 1 ]; then
       fi
     fi
   fi
+  phase preserved-copies
   expire_preserved_copies
+  phase codex-sessions
   sweep_codex_sessions
+  phase agent-scratch
   while IFS= read -r root; do
     [ -n "$root" ] && sweep_agent_scratch "$root"
   done < <(printf '%s\n' "$AGENT_SCRATCH" | tr ':' '\n')
 
+  phase watch
   for wr in $WATCH_ROOTS; do
     [ -d "$wr" ] || continue
     find "$wr" -maxdepth 3 -type f -size "+${WATCH_MB}M" 2>/dev/null | while IFS= read -r f; do
@@ -3696,7 +3776,9 @@ if [ "$ONLY_TMP" != 1 ]; then
 else
   log "rmd-host-cleanup: temporary-roots-only mode"
 fi
+phase retention
 retention
+phase ""
 
 if [ "$PRUNED_COUNT" -gt 0 ]; then
   log "rmd-host-cleanup: pruned $PRUNED_COUNT regenerable trees from kept scratch units ($PRUNED_BYTES bytes)"

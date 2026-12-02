@@ -13782,6 +13782,13 @@ export interface LiveReviewHeadHoldersOpts {
 /** A matching record is live while the same process generation and start identity are present.
  * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
 export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
+  return liveReviewHeadHolds(ledgerPath, opts).filter((record) => record.head_sha === headSha);
+}
+
+/** W1-T15389: every live review head hold record, whatever its head, so a writer that knows only the PR it would update
+ *  (the arm preflight) or only the remote tip it would replace (the push leaf) can match it. Same liveness and same
+ *  refusal as {@link liveReviewHeadHolders}: an unreadable directory throws rather than reading as no review. */
+export function liveReviewHeadHolds(ledgerPath: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
   const dir = reviewHeadHoldDir(ledgerPath);
   let names: string[];
   try {
@@ -13805,7 +13812,7 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
       // A malformed record carries no process identity.
       continue;
     }
-    if (!record || (record as { ended?: unknown }).ended === true || record.head_sha !== headSha || typeof record.pr_url !== "string" ||
+    if (!record || (record as { ended?: unknown }).ended === true || typeof record.head_sha !== "string" || typeof record.pr_url !== "string" ||
         (opts.prUrl !== undefined && record.pr_url.toLowerCase() !== opts.prUrl.toLowerCase())) continue;
     const holder = record.holder;
     if (typeof record.run_id !== "string" || record.run_id.length === 0 || !holder || !Number.isSafeInteger(holder.pid) ||
@@ -15411,6 +15418,12 @@ export interface PostReviewPendingOpts {
   reviewInputDigest?: string;
   reviewEngineRevision?: string;
   fetchLifecycle: () => PrLifecycleState | Promise<PrLifecycleState>;
+  /**
+   * W1-T15389: when the fresh lifecycle read names a head other than `sha`, post nothing and return `headMoved`: a
+   * head write landed after the review read its view, and a claim on the old head would be void. Set by the review
+   * command; the read is the one this function already makes, so it costs no GitHub call.
+   */
+  standDownOnMovedHead?: boolean;
   /** Combined commit-status reader; the default observes claims from every host. */
   fetchStatus?: GhApiFetcher;
   /** Injected raw poster (tests) — forwarded to {@link postReviewStatusGuarded} unchanged. */
@@ -15439,6 +15452,8 @@ export interface PostReviewPendingResult {
   reason?: string;
   lifecycle?: "merged" | "closed";
   outbox?: "posted" | "held";
+  /** W1-T15389: the live head the lifecycle read found, when `standDownOnMovedHead` refused a moved head. */
+  headMoved?: string;
 }
 
 /** Single pending-post entry point (design (a)/(d)): `runReview`, `reviewCommand` and transitively sweep
@@ -15460,6 +15475,9 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       head_sha: opts.sha, pr_url: opts.prUrl, reason,
     });
     return { posted: false, lifecycle: closed, reason: `PR is already ${closed}` };
+  }
+  if (opts.standDownOnMovedHead === true && lifecycle.reviewInputHeadSha !== undefined && lifecycle.reviewInputHeadSha !== opts.sha) {
+    return { posted: false, headMoved: lifecycle.reviewInputHeadSha, reason: `the head moved from ${opts.sha} to ${lifecycle.reviewInputHeadSha}` };
   }
   if (opts.prUrl !== undefined && opts.reviewInputDigest !== undefined) {
     const drained = await drainReviewOutbox({

@@ -9,7 +9,8 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { bashWithMapfile } from "#test/helpers/bash-capability.js";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -135,7 +136,7 @@ const WHOLE_TEST_ORDER = [...DRIFTING].sort(byTime);
 const FIFTEEN = DRIFTING.map((suite) => suite.file);
 assert.deepEqual(Object.keys(WHOLE_SECONDS).sort(), [...FIFTEEN].sort(), "every suite has a measured whole-file time");
 assert.equal(new Set(FIFTEEN).size, 15, "fifteen distinct suites");
-const BASH_HAS_MAPFILE = spawnSync("bash", ["-c", "type mapfile"], { stdio: "ignore" }).status === 0;
+const BASH_HAS_MAPFILE = bashWithMapfile() !== undefined;
 /** The names this host can run: the bash-4 tests only where `bash` has `mapfile`. */
 const pinned = (suite: (typeof DRIFTING)[number]) => [...suite.tests, ...(BASH_HAS_MAPFILE ? suite.bash4 ?? [] : [])];
 const exactName = (name: string) => `^${name.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")}$`;

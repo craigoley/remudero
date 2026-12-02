@@ -58,7 +58,8 @@ function probeShell(path: string): Shell | null {
 
 function namedShells(): Shell[] {
   const onPath = spawnSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).stdout.trim();
-  const candidates = ["/bin/bash", process.env.RMD_TEST_HISTORICAL_BASH ?? "", onPath, "/opt/homebrew/bin/bash", "/usr/local/bin/bash"];
+  const candidates = ["/bin/bash", process.env.RMD_TEST_HISTORICAL_BASH ?? "", onPath,
+    "/opt/homebrew/opt/bash/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"];
   const seen = new Set<string>();
   const shells: Shell[] = [];
   for (const c of candidates) {
@@ -187,7 +188,7 @@ interface Rung {
 
 function runRung(shell: Shell, opts: { seed: Snap[]; env?: Record<string, string>; args?: string[] }): Rung {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}shellport-stub-`));
-  const rec = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}shellport-rec-`));
+  const rec = realpathSync(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}shellport-rec-`)));
   const docker = [
     "#!/usr/bin/env bash",
     'case "$1 $2" in "info --format") echo "$STUB_REC"; exit 0 ;; "system df") echo "TYPE TOTAL"; exit 0 ;; esac',
@@ -341,9 +342,11 @@ const archived = (fx: Fixture) => {
   return existsSync(d) ? readdirSync(d).map((n) => join(d, n)) : [];
 };
 
-test("empty scratch membership preserves whole-unit safety on the real host shells", (t) => {
+test("W1-T15648 criterion 1: empty scratch membership preserves whole-unit safety on the real host shells", (t) => {
   for (const shell of shellsFor(t)) {
     const at = `${shell.path} (${shell.version})`;
+    // POSITIVE CONTROL: each named shell is a real Bash that reported its version, so a 3.2 run is a 3.2 run.
+    assert.match(shell.version, /^\d+\.\d+/, `${at}: the shell under test reported a Bash version`);
 
     // 1. POSITIVE CONTROL: an idle unit with no repository is swept — its bundle is ARCHIVED, byte for
     //    byte, BEFORE the unit is removed, and the pass reaches its end.
