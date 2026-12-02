@@ -47,6 +47,7 @@ import { failureRecordingPoster, reviewCommand as reviewCommandFromModule, runRe
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
+import { liveShadowPairPorts, shadowPairHook } from "../../lib/review-shadow-pairs.js";
 
 type HostFn = (...args: any[]) => any;
 
@@ -654,6 +655,12 @@ export function buildSweepEffects(
     reclaimWorkerImpl: (info) => reclaimAbandonedWorker(info, { log: deps.log }),
     registeredWorktreeOwnerImpl: registeredFixWorktreeOwner,
     reviewCommandImpl: reviewGateCall,
+    // W1-T15448: a settled full review is paired with one shadow on the other provider; none under test.
+    ...(deriveLedgerActor() === "test" ? {} : {
+      pairAfterLiveReviewImpl: shadowPairHook(liveShadowPairPorts({
+        config: deps.config, ledgerPath: deps.ledgerPath, repo: deps.repo, runId: deps.runId, reviewCommand: reviewGateCall,
+      })),
+    }),
     reviewReuseRunner,
     reviewerCodeStaleThisPassImpl: reviewerCodeGate.staleThisPass,
     reviewerCodeAdvanceImpl: deriveLedgerActor() === "test" ? undefined

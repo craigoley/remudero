@@ -80,6 +80,8 @@ export interface HandoffAttempt {
 /** What `runDaemon` holds: whether the switch is on, and how to start one handoff. */
 export interface DaemonHandoff {
   enabled(): boolean;
+  /** Enables busy-handover decisions using `begin`'s memory check without starting a standby. */
+  headroom?(): { ok: boolean; detail: string };
   /** Never rejects: a refused criterion is logged as daemon.handoff_aborted and resolves undefined. */
   begin(newSha: string): Promise<HandoffAttempt | undefined>;
 }
@@ -99,6 +101,15 @@ export function daemonHandoff(ports: HandoffPorts): DaemonHandoff {
   };
   return {
     enabled: () => ports.switchOn(),
+    headroom: () => {
+      try {
+        const peak = ports.peakBytes(), room = ports.headroom(), needed = peak + HANDOFF_HEADROOM_MARGIN_BYTES;
+        if (room.availableBytes === undefined) return { ok: false, detail: `no memory reading (${room.source})` };
+        return { ok: room.availableBytes >= needed, detail: `${room.availableBytes} bytes free (${room.source}), the standby needs ${needed}` };
+      } catch (error) {
+        return { ok: false, detail: `memory unreadable: ${reason(error)}` };
+      }
+    },
     begin: async (newSha) => {
       const startedAtMs = ports.clock.now();
       let peak: number;

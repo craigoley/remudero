@@ -14,7 +14,14 @@ import { boardClosedCollectionPath, boardClosedRowsDigest, boardSnapshotPath, cr
 import { fixedClock } from "#src/lib/clock.js";
 import type { BoardIssueRest, BoardPrRest } from "#src/lib/open-prs-rest.js";
 
-const clock = fixedClock(Date.parse("2026-11-18T12:00:00.000Z"));
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
+const clock = fixedClock(Date.parse(clockAt(12 * HOUR_MS)));
 const pr = (n: number, title = `pr ${n}`): BoardPrRest => ({
   number: n, url: `https://github.com/o/r/pull/${n}`, state: "MERGED", headRefName: `run-W1-T${n}-1`, headRefOid: "a".repeat(40),
   body: `body of ${n} `.repeat(10), title, autoMergeRequest: null, updatedAt: `2026-11-1${n % 8}T00:00:00Z`,
@@ -22,7 +29,7 @@ const pr = (n: number, title = `pr ${n}`): BoardPrRest => ({
 }) as BoardPrRest;
 const prs = (count: number) => Array.from({ length: count }, (_, i) => pr(i + 1));
 /** A row GitHub edited: a new title and a new updatedAt, so the commit sees a new version. */
-const edited = (n: number, title: string): BoardPrRest => ({ ...pr(n, title), updatedAt: "2026-11-18T11:00:00Z" });
+const edited = (n: number, title: string): BoardPrRest => ({ ...pr(n, title), updatedAt: clockAt(11 * HOUR_MS) });
 
 function root(t: { after: (fn: () => void) => void }): string {
   const dir = mkdtempSync(join(tmpdir(), "rmd-board-carry-"));
@@ -78,7 +85,7 @@ test("W1-T13665: an issues commit carries every closed line without serializing 
   const c = open(dir);
   assert.equal(c.commitClosed(prs(300)), true);
   const issues = [{ number: 9001, url: "https://github.com/o/r/issues/9001", title: "an issue", state: "OPEN",
-    updatedAt: "2026-11-18T00:00:00Z" }] as unknown as BoardIssueRest[];
+    updatedAt: clockAt(0) }] as unknown as BoardIssueRest[];
   let accepted = false;
   // Each row comparison reads both rows' keys; a carried closed line is reused without one.
   const keys = t.mock.method(Object, "keys");

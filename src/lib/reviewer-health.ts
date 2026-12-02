@@ -2173,13 +2173,18 @@ function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): 
     return [{ start: at, end: at }];
   });
   const inputFields = lines.slice(inputs, classifier).join("\n");
-  const inputBinding = scope === "outcome" ? /\breviewer_outcome:\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1]
-    : /\bverdict_lines:\s*recordedReviewVerdictLines\s*\(\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1];
+  const verdictInputs = scope === "verdicts"
+    ? /\bverdict_lines:\s*(?:([A-Za-z_$][\w$]*)\s*\?\?\s*)?recordedReviewVerdictLines\s*\(\s*([A-Za-z_$][\w$]*)/.exec(inputFields)
+    : null;
+  const inputBinding = scope === "outcome" ? /\breviewer_outcome:\s*([A-Za-z_$][\w$]*)/.exec(inputFields)?.[1] : verdictInputs?.[2];
   if (inputBinding === undefined) return { spans, inputs: importedInputs };
   const owner = (topLevelUnits(source) ?? []).find((unit) => unit.start <= inputs + 1 && unit.end >= classifier + 1);
   if (owner === undefined) return { spans, inputs: importedInputs };
   const code = maskLiterals(lines.slice(owner.start - 1, inputs).join("\n")).split("\n");
   const used = new Set([inputBinding]);
+  // Follow the settled lines when present and the original transcript used by the fallback.
+  const settledLinesBinding = verdictInputs?.[1];
+  if (settledLinesBinding !== undefined) used.add(settledLinesBinding);
   const transcriptValues = scope === "verdicts" ? new Set([inputBinding]) : new Set<string>();
   for (let index = code.length - 1; index >= 0; index--) {
     const assignment = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:[^=]+)?\s*=(?!=|>)(.*)$/.exec(code[index]!);

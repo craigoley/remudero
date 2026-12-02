@@ -27,6 +27,14 @@ import type { OpenPrView, SecurityMergeObservation, SweepDeps } from "#src/lib/s
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+function reEsc(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
 const REASON = "codeql-configuration-not-found";
 const UNRECOGNIZED = "security-analysis-failed-or-unrecognized";
 const CAPTURED = "security.codeql_configuration_warning_captured";
@@ -41,7 +49,7 @@ const LINK = `[View all branch alerts](${ALERTS}).`;
 const SUMMARY = "Code scanning could not compare this pull request with its base: 1 configuration present on " +
   "refs/heads/main was not found.\n\n * .github/workflows/codeql.yml:analyze/language:actions\n\n" + LINK;
 const APP = { slug: "github-advanced-security", id: 57789, owner: { login: "github" } };
-const T1 = "2026-11-17T03:20:00Z", T2 = "2026-11-17T03:24:00Z", T3 = "2026-11-17T03:26:00Z";
+const T1 = clockAt(-7 * DAY_MS + 3 * HOUR_MS + 20 * MINUTE_MS), T2 = clockAt(-7 * DAY_MS + 3 * HOUR_MS + 24 * MINUTE_MS), T3 = clockAt(-7 * DAY_MS + 3 * HOUR_MS + 26 * MINUTE_MS);
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
 type Check = Record<string, any>;
@@ -229,8 +237,8 @@ test("W1-T13470 criterion 3: the head waits with no fix round or strike, GitHub'
   };
   const captured = ledger.filter((r) => r.step === CAPTURED);
   for (const [why, runs] of [
-    ["a completed re-run began after the standing check", { workflow_runs: [run({ created_at: "2026-11-17T03:27:00Z",
-      run_started_at: "2026-11-17T03:27:00Z", updated_at: "2026-11-17T03:27:00Z" })] }],
+    ["a completed re-run began after the standing check", { workflow_runs: [run({ created_at: clockAt(-7 * DAY_MS + 3 * HOUR_MS + 27 * MINUTE_MS),
+      run_started_at: clockAt(-7 * DAY_MS + 3 * HOUR_MS + 27 * MINUTE_MS), updated_at: clockAt(-7 * DAY_MS + 3 * HOUR_MS + 27 * MINUTE_MS) })] }],
     ["a run still in progress", { workflow_runs: [run({ status: "in_progress" })] }],
     ["an unreadable listing", { message: "Not Found" }],
   ] as const) {
@@ -242,7 +250,7 @@ test("W1-T13470 criterion 3: the head waits with no fix round or strike, GitHub'
   // producing run is created before the check and updated after it, as on #15133 and #17217.
   for (const [why, runs] of [
     ["the run that produced the warning, never re-judged",
-      { workflow_runs: [run({ created_at: "2026-11-17T03:25:00Z", updated_at: "2026-11-17T03:30:00Z" })] }],
+      { workflow_runs: [run({ created_at: clockAt(-7 * DAY_MS + 3 * HOUR_MS + 25 * MINUTE_MS), updated_at: clockAt(-7 * DAY_MS + 3 * HOUR_MS + 30 * MINUTE_MS) })] }],
     ["another head's run", { workflow_runs: [run({ head_sha: OTHER })] }],
   ] as const) {
     const escalated = await escalation(captured, runs);
@@ -253,7 +261,7 @@ test("W1-T13470 criterion 3: the head waits with no fix round or strike, GitHub'
   const fired = await escalation(captured, { workflow_runs: [run({})] });
   assert.equal(fired.calls.escalated.length, 1);
   assert.equal(fired.calls.escalated[0]!.owner, TASK, "the PR's task owns it");
-  assert.match(fired.calls.escalated[0]!.reason, /CodeQL workflow run 700 \(attempt 1\) completed at 2026-11-17T03:24:00Z/);
+  assert.match(fired.calls.escalated[0]!.reason, new RegExp(`CodeQL workflow run 700 \\(attempt 1\\) completed at ${reEsc(T2)}`));
   assert.ok(fired.calls.escalated[0]!.reason.includes(JSON.stringify(gen3warn.observation?.configurationWarning)), "the receipt is the evidence");
   const row = fired.rows.find((r) => r.step === ESCALATED);
   assert.deepEqual([row?.check_id, row?.workflow_run_id, row?.owner, row?.receipt], [3, 700, TASK, gen3warn.observation?.configurationWarning]);
@@ -380,7 +388,7 @@ test("W1-T13470 criterion 4: no new success path — every input keeps origin/ma
 });
 
 /** W1-T14681 — the publish step over a pinned read: the PR, its one file, the given checks and this head's workflow runs. */
-const NOW_14681 = Date.parse("2026-11-24T16:26:00Z");
+const NOW_14681 = Date.parse(clockAt(16 * HOUR_MS + 26 * MINUTE_MS));
 const codeqlRun = (over: Record<string, unknown> = {}) => ({ id: 45437, path: ".github/workflows/codeql.yml", head_sha: HEAD,
   status: "in_progress", run_started_at: new Date(NOW_14681 - 2 * 60_000).toISOString(), repository: { full_name: "craigoley/remudero" }, ...over });
 async function publish(checks: Check[], runs: unknown[]) {

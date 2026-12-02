@@ -1834,6 +1834,9 @@ export function prFilesRestArgs(owner: string, repo: string, prNumber: number): 
  *  service's payload and a missing key must degrade rather than throw. */
 interface RestPrFile {
   filename?: string;
+  /** A renamed file's source path (W1-T15331 C4). */
+  previous_filename?: unknown;
+  status?: unknown;
   additions?: number;
   deletions?: number;
   patch?: string;
@@ -2079,18 +2082,22 @@ export function* hydratePlanFilingFilesSteps(
     }
     const paths: string[] = [];
     let malformed = false;
+    const wellFormed = (path: unknown): path is string =>
+      typeof path === "string" && path.length > 0 && path.length <= 1_024 && !/[\0\r\n]/.test(path);
     for (const value of raw) {
-      const filename = value && typeof value === "object" ? (value as RestPrFile).filename : undefined;
-      if (
-        typeof filename !== "string" ||
-        filename.length === 0 ||
-        filename.length > 1_024 ||
-        /[\0\r\n]/.test(filename)
-      ) {
+      const file = value && typeof value === "object" ? (value as RestPrFile) : undefined;
+      // Both sides of a rename belong to the review scope. A reported rename without its source is unreadable.
+      if (file === undefined || !wellFormed(file.filename)) {
         malformed = true;
         break;
       }
-      paths.push(filename);
+      const previous = file.previous_filename;
+      if ((file.status === "renamed" || previous !== undefined) && !wellFormed(previous)) {
+        malformed = true;
+        break;
+      }
+      paths.push(file.filename);
+      if (previous !== undefined && !paths.includes(previous)) paths.push(previous);
     }
     if (malformed) {
       out.set(candidate.number, { state: "unreadable", reason: "malformed" });
