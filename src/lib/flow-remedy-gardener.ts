@@ -12,7 +12,8 @@ import { slug } from "./feedback-docket.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
 import { ghExec } from "./github-transport.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
-import { ledgerRotationEntries, readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { createHash } from "node:crypto";
+import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { machineShardFilingRefusal, machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import { retirementReopensAt, type RetirementDated } from "./mechanical-rulings.js";
 import { newTestPath, parseTasksFromYaml } from "./plan.js";
@@ -204,10 +205,36 @@ export const CI_LESSON_HANDOFF_STEP = "ci_learning.ladder_handoff";
 export const isFleet = (actor: string | undefined) =>
   actor === "remudero-fleet[bot]" || actor === "app/remudero-fleet" || actor === "remudero-fleet";
 
-/** The ledger union the ladder reads: `steps` plus the kind's own receipt and escalation rows. */
-export function readLadderRecords(stateDir: string, kind: LadderKind, steps: readonly string[] = ["sweep.disposed"]): LedgerRecord[] {
+/** Bump whenever {@link ladderRotationDigests}' reduce changes. */
+export const LADDER_DIGEST_VERSION = "1";
+/** A ladder read's digest store: one per step set, so two ladders' reads never replace each other's digests. */
+export function ladderDigestHolder(steps: readonly string[]): string {
+  return `ladder.${createHash("sha256").update([...new Set(steps)].sort().join("\n")).digest("hex").slice(0, 16)}`;
+}
+
+/**
+ * W1-T15630: a ladder read's archived rotations, answered from durable digests ({@link ledgerRotationDigests}) reduced to
+ * `steps`. A ladder pass is a fresh garden child process, and its read has no time window, so before this every pass
+ * gunzipped and parsed every archived rotation (330 on the fleet host, 1.41 GB, 47 new a day) once per ladder it reads.
+ * OBSERVED 2026-12-01: one flow-remedy pass used 283.7 CPU-seconds. A rotation is written once, so a later pass
+ * decompresses only rotations cut since the last one; the rows are the full read's. Only a line naming a wanted step
+ * (or a torn one) is parsed.
+ */
+export function ladderRotationDigests(stateDir: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps): LedgerRotationHook {
+  const wanted = new Set(steps);
+  const rawPattern = new RegExp([...wanted].map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).concat("^[^{]", "[^}]$").join("|"));
+  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    { holder: ladderDigestHolder(steps), reducerVersion: LADDER_DIGEST_VERSION, rawPattern }, fsDeps).rotationRecords;
+}
+
+/** The ledger union the ladder reads: `steps` plus the kind's own receipt and escalation rows. Archived rotations come
+ *  from {@link ladderRotationDigests}; an injected hook replaces them, and `null` parses every archive. */
+export function readLadderRecords(stateDir: string, kind: LadderKind, steps: readonly string[] = ["sweep.disposed"],
+  rotationRecords?: LedgerRotationHook | null): LedgerRecord[] {
+  const step = [...new Set([...steps, kind.receiptStep, kind.escalatedStep, PR_TERMINAL_STEP])];
+  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step) : rotationRecords;
   const read = readLedgerUnionRecordsSync(stateDir, {
-    step: [...new Set([...steps, kind.receiptStep, kind.escalatedStep, PR_TERMINAL_STEP])], requireArchives: true, refuseIncomplete: true,
+    step, requireArchives: true, refuseIncomplete: true, ...(hook === null ? {} : { rotationRecords: hook }),
   });
   if (!read.ok) throw new Error(`${kind.stem} ledger union unreadable: ${read.unread.join(", ") || "missing or incomplete rotations"}`);
   return read.rows as LedgerRecord[];

@@ -10,6 +10,13 @@ import {
   type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 // W1-T13440 — #19122's fix rung waited 17 minutes for the work host to admit its run child while later passes stood down on
 // "already claimed this pass". A queued host fix dispatch now names its wait, is ledgered once, and is released past a bound.
 
@@ -20,7 +27,7 @@ const RUN = "work-fix-dispatch-W1-T13440-1";
 const UNMET = [{ claim: "a criterion", proof: "unit test: x", met: false, reason: "not done", proof_exec: "not_executable" as const }];
 const pr = (): OpenPrView => ({
   prNumber: 19122, prUrl: "https://github.com/craigoley/remudero/pull/19122", taskId: TASK, reviewState: "failure", checksState: "green",
-  unmetCriteria: UNMET, priorStrikes: 0, lastActivityAt: "2026-11-17T16:00:00Z", headSha: HEAD, headRefName: `run-${TASK}-1`, autoMergeArmed: false,
+  unmetCriteria: UNMET, priorStrikes: 0, lastActivityAt: clockAt(16 * HOUR_MS), headSha: HEAD, headRefName: `run-${TASK}-1`, autoMergeArmed: false,
 });
 
 type FixAsk = { fixKey: string; onPending?: (pending: { runId: string; abort: () => Promise<void> }) => void };
@@ -28,7 +35,7 @@ type FixAsk = { fixKey: string; onPending?: (pending: { runId: string; abort: ()
 /** A sweep whose installed work host queues every fix child until the test admits or the sweep aborts it. */
 function rig(opts: { reportsPending: boolean }) {
   const dir = mkdtempSync(join(tmpdir(), "rmd-t13440-"));
-  let now = Date.parse("2026-11-17T16:44:25Z");
+  let now = Date.parse(clockAt(16 * HOUR_MS + 44 * MINUTE_MS + 25000));
   const rows: Array<Record<string, unknown>> = [];
   const asked: FixAsk[] = [];
   const aborts: string[] = [];

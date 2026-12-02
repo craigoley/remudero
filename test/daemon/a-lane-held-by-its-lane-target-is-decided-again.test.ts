@@ -13,6 +13,7 @@ import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import type { LaneGovernorPorts, LaneMemoryReading } from "#src/lib/lane-governor.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 type Line = { step: string; extra?: Record<string, unknown> };
 
@@ -43,7 +44,7 @@ function deferred<T>() {
 
 const settle = async (): Promise<void> => { for (let i = 0; i < 30; i++) await drainMicrotasks(); };
 
-/** A runs long and B short. B finishes under a pressed reading, so its lane meets a lane target of 1. */
+/** A runs long and B short. B finishes under pressure and its lane parks. */
 async function parkedHarness() {
   const steps: Line[] = [];
   const started: string[] = [];
@@ -66,6 +67,7 @@ async function parkedHarness() {
   const run = runDaemon(
     plan(),
     {
+      ...hostIndependentDaemonDeps(),
       refreshMerged: () => (id: string) => merged.has(id),
       log: (step: string, extra?: Record<string, unknown>) => steps.push({ step, extra }),
       runOne,
@@ -86,27 +88,31 @@ async function parkedHarness() {
   clock.ms += 1000;
   release.B.resolve(ok("B"));
   await settle();
-  const settleA = async () => {
+  const finishA = () => {
     aSettled = true;
     release.A.resolve(ok("A"));
+  };
+  const settleA = async () => {
+    finishA();
+    await settle();
     for (let i = 0; i < 20 && sleepers.length > 0; i++) await poll();
     return run;
   };
-  return { steps, started, startedWhileARan, memory, poll, settleA };
+  return { steps, started, startedWhileARan, memory, poll, finishA, settleA, run };
 }
 
 const rows = (steps: Line[], step: string) => steps.filter((l) => l.step === step).map((l) => l.extra!);
 
 test("W1-T12292: a lane held by its lane target parks while a sibling runs", async () => {
   const h = await parkedHarness();
-  assert.deepEqual(h.startedWhileARan, ["B"], "a target of 1 with 1 lane busy starts nothing at that moment");
+  assert.deepEqual(h.startedWhileARan, ["B"], "the pressed target closes admission while A runs");
   const parked = rows(h.steps, "dispatch.lane_parked");
   assert.equal(parked.length, 1);
   assert.deepEqual({ ...parked[0], phase_age_ms: undefined },
     { lane: 1, finished_task: "B", reason: "lane target", phase_age_ms: undefined, waiting_on: ["A"] });
   assert.equal(rows(h.steps, "dispatch.lane_refill_held").length, 0, "the lane is not ended for the rest of the phase");
   const targets = rows(h.steps, "dispatch.lane_target").map((r) => [r.target, r.in_flight]);
-  assert.deepEqual(targets.at(-1), [1, 1]);
+  assert.deepEqual(targets.at(-1), [0, 1]);
   h.memory.pressed = false;
   await h.settleA();
 });
@@ -115,8 +121,10 @@ test("W1-T12292: a parked lane starts a task when a later poll raises the lane t
   const h = await parkedHarness();
   h.memory.pressed = false;
   await h.poll();
+  assert.deepEqual(h.startedWhileARan, ["B"], "the first quiet reading fits the running sibling alone");
+  await h.poll();
   assert.deepEqual(h.startedWhileARan, ["B", "C"], "C started on B's lane while A still ran");
-  assert.deepEqual(rows(h.steps, "dispatch.lane_target").map((r) => [r.target, r.in_flight]).slice(-2), [[1, 1], [2, 1]]);
+  assert.deepEqual(rows(h.steps, "dispatch.lane_target").map((r) => [r.target, r.in_flight]).slice(-3), [[0, 1], [1, 1], [2, 1]]);
   assert.deepEqual(rows(h.steps, "dispatch.lane_refilled"), [{ lane: 1, finished_task: "B", next_task: "C" }]);
   const summary = await h.settleA();
   assert.equal(summary.stopReason, "max_reached");
@@ -127,16 +135,23 @@ test("W1-T12292: a parked lane starts a task when a later poll raises the lane t
 test("W1-T12292: a lane target that stays low starts nothing and writes one park row", async () => {
   const h = await parkedHarness();
   for (let i = 0; i < 3; i++) await h.poll();
-  assert.deepEqual(h.startedWhileARan, ["B"], "no poll starts a task while the target reads 1 with 1 lane busy");
+  assert.deepEqual(h.startedWhileARan, ["B"], "no poll starts a task while pressure persists");
   assert.ok(rows(h.steps, "dispatch.lane_target").filter((r) => r.in_flight === 1).length >= 3, "each poll read the target again");
   assert.equal(rows(h.steps, "dispatch.lane_parked").length, 1, "one park row, not one per poll");
   assert.equal(rows(h.steps, "dispatch.lane_refill_held").length, 0);
-  // When A ends no lane is in flight, so the parked lane wakes and the phase does not wait on it.
-  const summary = await h.settleA();
+  const settledIds = () => (rows(h.steps, "dispatch.settled_set") as Array<{ tasks: Array<{ id: string }> }>)
+    .map((pass) => pass.tasks.map((task) => task.id));
+  h.finishA();
+  await settle();
+  await h.poll();
+  assert.deepEqual(settledIds(), [["A", "B"]], "the phase settles when its last running lane ends");
+  assert.deepEqual(h.started, ["A", "B"], "the empty pool still holds new admissions under pressure");
+  h.memory.pressed = false;
+  await h.poll();
+  const summary = await h.run;
   assert.equal(summary.stopReason, "max_reached");
   assert.deepEqual(h.started, ["A", "B", "C"]);
-  const passes = rows(h.steps, "dispatch.settled_set") as Array<{ tasks: Array<{ id: string }> }>;
-  assert.deepEqual(passes.map((p) => p.tasks.map((t) => t.id)), [["A", "B", "C"]]);
+  assert.deepEqual(settledIds(), [["A", "B"], ["C"]]);
 });
 
 test("W1-T12292: the idle sample names the lane target hold", async () => {

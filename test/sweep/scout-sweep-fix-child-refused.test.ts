@@ -15,13 +15,20 @@ import {
 } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const floorMib = 3_072;
 const estimateMib = 5_864;
 const typicalMib = 1_628;
 const pr: OpenPrView = {
   prNumber: 13105, prUrl: "https://github.com/acme/widget/pull/13105", taskId: "W1-T13105", headSha: "13105cafe",
   reviewState: "failure", checksState: "green", unmetCriteria: [], priorStrikes: 0,
-  lastActivityAt: "2026-11-19T20:30:00Z", autoMergeArmed: false,
+  lastActivityAt: clockAt(20 * HOUR_MS + 30 * MINUTE_MS), autoMergeArmed: false,
 };
 const spec = {
   schema: RUN_CHILD_SCHEMA, taskId: "W1-T13105", runId: "work-fix-dispatch-W1-T13105",
