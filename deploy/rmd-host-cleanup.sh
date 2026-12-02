@@ -3591,9 +3591,34 @@ else
 fi
 log "rmd-host-cleanup: retention idle $(fmt_minutes "$IDLE_MINUTES"), scratch $(fmt_minutes "$SCRATCH_IDLE_MINUTES"), tsx $(fmt_minutes "$TSX_MAX_AGE_MINUTES") ($IDLE_SOURCE)"
 
+# W1-T15655: one line per phase with its wall and CPU seconds, so a long pass names the phase that dominates.
+# CPU is this shell's utime+stime plus its waited-for children's, from /proc/$$/stat (read without a fork);
+# with no /proc it says "cpu unknown". Measurement only: no phase's work changes.
+PHASE_NAME="" PHASE_WALL0="" PHASE_CPU0=""
+PHASE_TICKS="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+phase_now() { if [ -n "${EPOCHREALTIME:-}" ]; then printf '%s' "${EPOCHREALTIME/[.,]/}"; else printf '%s000000' "$SECONDS"; fi; }
+phase_cpu_ticks() {
+  local stat f
+  [ -r "/proc/$$/stat" ] && IFS= read -r stat < "/proc/$$/stat" || { printf ''; return; }
+  read -r -a f <<< "${stat##*) }"
+  printf '%s' "$(( f[11] + f[12] + f[13] + f[14] ))"
+}
+phase() {   # phase <name>: closes the open phase (its line) and opens <name>; `phase ""` only closes
+  local wall cpu
+  wall="$(phase_now)"; cpu="$(phase_cpu_ticks)"
+  if [ -n "$PHASE_NAME" ]; then
+    local cpu_text="cpu unknown"
+    [ -n "$cpu" ] && [ -n "$PHASE_CPU0" ] && cpu_text="cpu $(awk -v t="$(( cpu - PHASE_CPU0 ))" -v hz="$PHASE_TICKS" 'BEGIN { printf "%.2f", t / hz }')s"
+    log "rmd-host-cleanup: phase $PHASE_NAME wall $(awk -v us="$(( wall - PHASE_WALL0 ))" 'BEGIN { printf "%.2f", us / 1000000 }')s $cpu_text"
+  fi
+  PHASE_NAME="$1" PHASE_WALL0="$wall" PHASE_CPU0="$cpu"
+}
+
+phase open-snapshot
 snapshot_open
 [ "$OPEN_OK" = 1 ] || log "REFUSE sweeps: $OPEN_FAILURE — keeping everything (fail closed)"
 
+phase scratch
 snapshot_docker
 snapshot_alternates
 while IFS= read -r root; do
@@ -3612,6 +3637,7 @@ while IFS= read -r parent; do
   [ -n "$parent" ] && sweep_state_parent "$parent"
 done < <(printf '%s\n' "$STATE_PARENTS" | tr ':' '\n')
 
+phase tmp-roots
 for root in $(printf '%s' "$TMP_ROOTS" | tr ':' ' '); do
   [ -d "$root" ] || continue
   for g in $TMP_GLOBS; do
@@ -3626,6 +3652,7 @@ for root in $(printf '%s' "$TMP_ROOTS" | tr ':' ' '); do
   done < <(find "$root" -maxdepth 3 -type f -size "+${BIG_MB}M" 2>/dev/null)
 done
 
+phase coverage
 while IFS= read -r root; do
   [ -n "$root" ] && sweep_nested_coverage "$root"
 done < <(printf '%s\n' "$NESTED_COVERAGE_ROOTS" | tr ':' '\n')
@@ -3634,9 +3661,11 @@ while IFS= read -r coverage; do
   [ -n "$coverage" ] && [ -e "$coverage" ] && sweep_path "$coverage"
 done < <(printf '%s\n' "$COVERAGE_PATHS" | tr ':' '\n')
 
+phase inflight-locks
 reclaim_host_inflight_locks
 
 if [ "$ONLY_TMP" != 1 ]; then
+  phase worktrees
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue
     if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
@@ -3652,16 +3681,23 @@ if [ "$ONLY_TMP" != 1 ]; then
     done
   done < <(printf '%s\n' "$WORKTREE_ROOTS" | tr ':' '\n')
 
+  phase home-clones
   sweep_home_clone_worktrees
+  phase regenerable-caches
   sweep_regenerable_caches
+  phase shadowed-roots
   sweep_shadowed_worktree_roots
+  phase live-checkouts
   while IFS= read -r checkout; do
     [ -n "$checkout" ] && sweep_live_checkout "$checkout"
   done < <(printf '%s\n' "$LIVE_CHECKOUTS" | tr ':' '\n')
 
+  phase preserve-retire
   preserve_then_retire
+  phase dumps
   dump_housekeeping
 
+  phase transcripts
   check_archive_root
   if [ "$ARCHIVE_OK" = 1 ]; then
     for f in "$CLEAN_HOME"/*/.claude/projects/*/*.jsonl; do
@@ -3681,12 +3717,16 @@ if [ "$ONLY_TMP" != 1 ]; then
       fi
     fi
   fi
+  phase preserved-copies
   expire_preserved_copies
+  phase codex-sessions
   sweep_codex_sessions
+  phase agent-scratch
   while IFS= read -r root; do
     [ -n "$root" ] && sweep_agent_scratch "$root"
   done < <(printf '%s\n' "$AGENT_SCRATCH" | tr ':' '\n')
 
+  phase watch
   for wr in $WATCH_ROOTS; do
     [ -d "$wr" ] || continue
     find "$wr" -maxdepth 3 -type f -size "+${WATCH_MB}M" 2>/dev/null | while IFS= read -r f; do
@@ -3696,7 +3736,9 @@ if [ "$ONLY_TMP" != 1 ]; then
 else
   log "rmd-host-cleanup: temporary-roots-only mode"
 fi
+phase retention
 retention
+phase ""
 
 if [ "$PRUNED_COUNT" -gt 0 ]; then
   log "rmd-host-cleanup: pruned $PRUNED_COUNT regenerable trees from kept scratch units ($PRUNED_BYTES bytes)"
