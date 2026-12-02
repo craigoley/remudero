@@ -37,6 +37,7 @@ import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
   settleSemanticSamples } from "../../lib/review-verdict-settle.js";
+import { REVIEWER_DURATION_TAIL, reviewerDurationTail } from "../../lib/reviewer-duration-tail.js";
 import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLines, reviewReplayLedgerFields, unclassifiedDowngrades, type ReviewReplayInput, type ReviewOutcomeDecision } from "../../lib/review-outcome-class.js";
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -2138,6 +2139,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerSubtype: string | undefined;
   let reviewerExit: WorkerResult["exit"];
   let reviewerSpawnFailed = false;
+  let reviewerTailStop: { assignment: WorkerSelectionAssignment; bound_ms: number; observed_duration_ms: number } | undefined;
   // W1-T15439: a recorded decision carries its reviewer's text, so findings and follow-ups are kept on this host.
   let reviewerFindingText: string | undefined = recorded?.reviewer_finding_text ?? undefined;
   if (recorded?.evaluator_provenance) evaluatorProvenance = recorded.evaluator_provenance;
@@ -2154,8 +2156,9 @@ export async function runReview(host: ReviewCommandHost, args: {
     // The proofs are done; the LLM judge waits on its provider, not this host's CPU (the binding judge after it reuses them).
     reportPhase("judge");
     try {
+      const reviewerHistory = priorReviewRows();
       const priorHeadFindings = priorHeadFindingsFromLedger(
-        await priorHeadReviewRows(args.ledgerPath, priorReviewRows(), task.id, prUrl, { prCreatedAt, signal }),
+        await priorHeadReviewRows(args.ledgerPath, reviewerHistory, task.id, prUrl, { prCreatedAt, signal }),
         task.id, prUrl, headSha,
       );
       // W1-T115: routed through withTempDir so this throwaway cwd is ALWAYS
@@ -2212,23 +2215,60 @@ export async function runReview(host: ReviewCommandHost, args: {
         // receipt records the plan task's class.
         const reviewedWork = reviewedTaskWork(task, replayInput);
         const reviewerSpawnWorker: typeof spawnWorker = (spawnArgs) => reviewerSpawn(withReceiptWork(spawnArgs, reviewedWork));
+        // The calibration case reports its total separately; its call rows supply that total.
+        const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
         // W1-T4615: assigned before the provider call, so every later stream event names the routed model.
         let reviewerAssignment: WorkerSelectionAssignment | undefined;
+        const spawnWithinDurationTail = async (spawnArgs: SpawnWorkerArgs): Promise<WorkerResult> => {
+          const stop = new AbortController();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const result = args.account(await reviewerSpawnWorker({
+              ...spawnArgs,
+              signal: stop.signal,
+              onSelectionAssignment: (assignment) => {
+                if (stop.signal.aborted) return;
+                reviewerAssignment = assignment;
+                clearTimeout(timer);
+                const model = assignment.selected.model;
+                const boundMs = model === undefined ? undefined : reviewerDurationTail(reviewerHistory, model);
+                if (boundMs === undefined) return;
+                const startedAt = systemClock.now();
+                timer = setTimeout(() => {
+                  reviewerTailStop = { assignment, bound_ms: boundMs, observed_duration_ms: systemClock.now() - startedAt };
+                  stop.abort(new Error(REVIEWER_DURATION_TAIL));
+                }, Math.floor(boundMs) + 1);
+                timer.unref();
+              },
+            }));
+            if (reviewerTailStop !== undefined) {
+              const { assignment } = reviewerTailStop;
+              log("review.reviewer", { ...workerLedgerFields(result), session_id: result.sessionId,
+                subtype: REVIEWER_DURATION_TAIL, verdict: REVIEWER_DURATION_TAIL, ...calibrationSpend,
+                provider: assignment.selected.provider, routed_model: assignment.selected.model,
+                selection_assignment_id: assignment.id,
+                ...(assignment.routing.exclusion_unhonoured ? { exclusion_unhonoured: assignment.routing.exclusion_unhonoured } : {}) });
+              stop.signal.throwIfAborted();
+            }
+            return result;
+          } finally {
+            clearTimeout(timer);
+            if (stop.signal.aborted) reapWorkerScratch(snapshot.cwd);
+          }
+        };
         // W1-T14037: the proofs the orchestrator recorded at this head; a reviewer command call that re-runs one is its own
         // kind in worker.tool_lineage. Recorded only: nothing reads the kind to decide anything.
         const recordedProofCommands = proofExecutions()
           .filter((execution) => execution.cwd === args.headCheckoutDir)
           .map(({ command, args: argv, cwd }) => ({ command, args: [...argv], cwd }));
-        // The calibration case reports its total separately; its call rows supply that total.
-        const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
         // W1-T15413: one semantic sample of this exact input, run again (fresh) by the flip settle below.
         const askReviewer = async (): Promise<WorkerResult> => {
           let reviewer: WorkerResult;
           let priorSignal: string | undefined;
           for (;;) {
             reviewerAssignment = undefined as WorkerSelectionAssignment | undefined;
-            reviewer = args.account(
-              await reviewerSpawnWorker({
+            reviewer = await spawnWithinDurationTail(
+              {
                 cwd: snapshot.cwd,
                 permissionMode: "bypassPermissions",
                 settingsFile: args.settingsFile,
@@ -2260,14 +2300,13 @@ export async function runReview(host: ReviewCommandHost, args: {
                 // (and leave `remudero-review=pending`) forever.  The deterministic floor still posts
                 // a terminal verdict when this bound trips.
                 ...reviewerClockBound,
-                onSelectionAssignment: (assignment) => { reviewerAssignment = assignment; },
                 streamObserver: args.workerTelemetry
                   ? (event) => args.workerTelemetry!.observer(attributeWorkerStreamEvent({ ...event, workerRole: "reviewer", cwd: snapshot.cwd, provider: reviewerSpawnMount!.provider, requestedModel: reviewerSpawnMount!.model }, reviewerAssignment))
                   : undefined,
                 reviewer: { recordedProofCommands, cwd: snapshot.cwd },
                 promptTemplate,
                 prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
-              }),
+              },
             );
             assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha);
             if (priorSignal !== undefined && reviewer.exit?.kind === "signal") {
@@ -2396,7 +2435,7 @@ export async function runReview(host: ReviewCommandHost, args: {
                   : {}),
               });
             } catch (error) {
-              if (error instanceof WorkerSpawnRetiredError) throw error;
+              if (reviewerTailStop !== undefined || error instanceof WorkerSpawnRetiredError) throw error;
               // An extra sample that could not run casts no vote; the first sample's evidence still stands.
               samples.push(semanticSample("", criteria.length, false));
               sessions.push(null);
@@ -2432,15 +2471,25 @@ export async function runReview(host: ReviewCommandHost, args: {
         await proofReuseRead; // settled before the stand-down, so no gh read outlives this review (it never rejects)
         return retiredStandDown(e.reason);
       }
-      // Advisory only — the deterministic floor still binds and posts below.
-      reviewerSpawnFailed = true;
-      if (e instanceof WorkerAbandonedError) {
-        log("review.reviewer.abandoned", reviewerAbandonmentLedgerFields(e));
+      if (reviewerTailStop !== undefined) {
+        const { assignment, ...duration } = reviewerTailStop;
+        evaluatorProvenance = { ...evaluatorProvenance, provider: assignment.selected.provider,
+          routedModel: assignment.selected.model, selectionAssignmentId: assignment.id, servedModel: null, sessionId: null };
+        log("review.reviewer.tail_stopped", { reason: REVIEWER_DURATION_TAIL, outcome: REVIEWER_DURATION_TAIL,
+          head_sha: headSha, provider: assignment.selected.provider, routed_model: assignment.selected.model,
+          selection_assignment_id: assignment.id, ...duration });
+        semantic = semanticClauses = reviewerUnable = reviewerFindingText = undefined;
+      } else {
+        // Advisory only — the deterministic floor still binds and posts below.
+        reviewerSpawnFailed = true;
+        if (e instanceof WorkerAbandonedError) {
+          log("review.reviewer.abandoned", reviewerAbandonmentLedgerFields(e));
+        }
+        if (e instanceof ReviewerSnapshotError) {
+          log(`review.reviewer.${e.phase}_error`, reviewerSnapshotErrorRow(e));
+        }
+        log("review.reviewer.error", { error: String((e as Error)?.message ?? e) });
       }
-      if (e instanceof ReviewerSnapshotError) {
-        log(`review.reviewer.${e.phase}_error`, reviewerSnapshotErrorRow(e));
-      }
-      log("review.reviewer.error", { error: String((e as Error)?.message ?? e) });
     }
   }
   // W1-T63/P10-a: LEGIBLE outcome of the reviewer spawn — a floor-only PASS
@@ -2451,7 +2500,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   // run. A deterministic or advisory run keeps the bare `not_attempted` (W1-T14156 criterion 3).
   const noCriteriaFinal = args.requireSemanticReview === true && criteria.length === 0 && !planOnlySkip && !attemptReviewer &&
     args.moverRemoval?.verified !== true;
-  const outcome = recorded !== undefined ? recorded.reviewer_outcome : noCriteriaFinal ? NO_CRITERIA_REVIEWER_OUTCOME : reviewerOutcome({
+  const outcome = reviewerTailStop !== undefined ? REVIEWER_DURATION_TAIL
+    : recorded !== undefined ? recorded.reviewer_outcome : noCriteriaFinal ? NO_CRITERIA_REVIEWER_OUTCOME : reviewerOutcome({
     attempted: attemptReviewer,
     subtype: reviewerSubtype,
     exit: reviewerExit,
@@ -2466,21 +2516,28 @@ export async function runReview(host: ReviewCommandHost, args: {
     // bare `not_attempted` ("no criteria") value it always reported.
     deterministicMode: args.spawnReviewer === false && criteria.length > 0,
   });
+  // A completed deterministic failure still binds when the reviewer timed out.
+  const tailFloorFailure = reviewerTailStop !== undefined && preliminaryProofs?.floorState === "failure";
   replayInput = { ...replayInput, stage: "semantic", plan_only: planOnlySkip,
-    required_semantic: args.requireSemanticReview === true || settledRequiresCompleteVerdicts,
+    required_semantic: !tailFloorFailure && (args.requireSemanticReview === true || settledRequiresCompleteVerdicts),
     criteria_count: criteria.length, reviewer_outcome: outcome,
     verdict_lines: settledVerdictLines ?? recordedReviewVerdictLines(reviewerFindingText ?? "", criteria.length) };
   const completionDecision = classifyReviewOutcome(replayInput);
-  const withholdSemanticVerdict = (decision: ReviewOutcomeDecision): ReviewRunResult => {
-    const semanticRefusal = decision.reason;
-    recordReplay(decision);
+  const noteIncompleteSemantic = (semanticRefusal: string): void => {
     log("review.semantic_incomplete", { reason: semanticRefusal, head_sha: headSha, pr_url: prUrl,
       reviewer_outcome: outcome, review_decision_digest: decisionDigest,
       // W1-T13945: the evaluator that withheld, so a repeat withhold at this input is re-run on another provider.
       ...(evaluatorProvenance.provider !== null ? { provider: evaluatorProvenance.provider } : {}),
       ...(evaluatorProvenance.routedModel ? { routed_model: evaluatorProvenance.routedModel } : {}),
       ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}),
+      ...(reviewerTailStop === undefined ? {} : { bound_ms: reviewerTailStop.bound_ms,
+        observed_duration_ms: reviewerTailStop.observed_duration_ms }),
       ...(semanticRefusal === DOWNGRADE_UNCLASSIFIED ? { downgrade_unclassified: replayInput.downgrade_unclassified } : {}) });
+  };
+  const withholdSemanticVerdict = (decision: ReviewOutcomeDecision): ReviewRunResult => {
+    const semanticRefusal = reviewerTailStop === undefined ? decision.reason : REVIEWER_DURATION_TAIL;
+    recordReplay(decision);
+    noteIncompleteSemantic(semanticRefusal);
     say(`remudero-review: verdict WITHHELD — ${semanticRefusal}; no verdict publication or merge effect`);
     return { state: "failure", criteria: [], cannotEvaluate: true, testTheater: false,
       summary: semanticRefusal, floorDegraded: true, capped: true, keywordOnly: false, planOnly: false,
@@ -2488,6 +2545,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       reviewDecisionDigest: decisionDigest, evaluatorProvenance };
   };
   if (completionDecision.class !== "posted") return withholdSemanticVerdict(completionDecision);
+  if (reviewerTailStop !== undefined) noteIncompleteSemantic(REVIEWER_DURATION_TAIL);
   // A missing envelope is UNKNOWN, not a measured zero. Parse is bounded and purely
   // advisory; a filesystem/telemetry problem cannot become a review failure.
   let findingCapture: FindingCapture = { state: "unavailable", findings: [], verifiedCount: 0, invalidCount: 0, droppedCount: 0 };

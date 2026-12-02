@@ -899,6 +899,15 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["waived"],
   },
   {
+    step: "review.reviewer.tail_stopped",
+    meaning:
+      "The routed reviewer's duration passed its model's observed bound and triggered a spawn abort. " +
+      "`provider` and `routed_model` identify the evaluator, `bound_ms` is the learned limit, and " +
+      "`observed_duration_ms` is elapsed time at the abort.",
+    writer: ["runReview"],
+    outcomes: ["reviewer-duration-tail"],
+  },
+  {
     // W1-T15413: a failing semantic judgment sampled again on the same input before remudero-review posts.
     step: "review.verdict_settled",
     meaning:
