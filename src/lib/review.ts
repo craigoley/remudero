@@ -13672,6 +13672,8 @@ export interface PrLifecycleState {
   /** Content address of the live head+body returned by the SAME single-PR REST read. Optional
    *  only for legacy/injected callers that can observe lifecycle but not the review subject. */
   reviewInputDigest?: string;
+  /** W1-T15389: the live head sha from that SAME single-PR REST read; absent for legacy/injected callers. */
+  headSha?: string;
 }
 
 /** ANCHORED ON `/pull/<n>`, mirroring run-task.ts's own `prUrlTarget` — duplicated locally rather than imported,
@@ -13735,6 +13737,7 @@ function prLifecycleFromRow(row: RestPullRow, engineRevision: string): PrLifecyc
     ...(typeof baseRef === "string" && baseRef ? { baseRef } : {}),
     ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
     ...(currentInput !== undefined ? { reviewInputDigest: currentInput } : {}),
+    ...(typeof headSha === "string" && headSha !== "" ? { headSha } : {}),
   };
 }
 
@@ -15170,6 +15173,12 @@ export interface PostReviewPendingOpts {
   reviewInputDigest?: string;
   reviewEngineRevision?: string;
   fetchLifecycle: () => PrLifecycleState | Promise<PrLifecycleState>;
+  /**
+   * W1-T15389: when the fresh lifecycle read names a head other than `sha`, post nothing and return `headMoved`: a
+   * head write landed after the review read its view, and a claim on the old head would be void. Set by the review
+   * command; the read is the one this function already makes, so it costs no GitHub call.
+   */
+  standDownOnMovedHead?: boolean;
   /** Combined commit-status reader; the default observes claims from every host. */
   fetchStatus?: GhApiFetcher;
   /** Injected raw poster (tests) — forwarded to {@link postReviewStatusGuarded} unchanged. */
@@ -15198,6 +15207,8 @@ export interface PostReviewPendingResult {
   reason?: string;
   lifecycle?: "merged" | "closed";
   outbox?: "posted" | "held";
+  /** W1-T15389: the live head the lifecycle read found, when `standDownOnMovedHead` refused a moved head. */
+  headMoved?: string;
 }
 
 /** Single pending-post entry point (design (a)/(d)): `runReview`, `reviewCommand` and transitively sweep
@@ -15219,6 +15230,9 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       head_sha: opts.sha, pr_url: opts.prUrl, reason,
     });
     return { posted: false, lifecycle: closed, reason: `PR is already ${closed}` };
+  }
+  if (opts.standDownOnMovedHead === true && lifecycle.headSha !== undefined && lifecycle.headSha !== opts.sha) {
+    return { posted: false, headMoved: lifecycle.headSha, reason: `the head moved from ${opts.sha} to ${lifecycle.headSha}` };
   }
   if (opts.prUrl !== undefined && opts.reviewInputDigest !== undefined) {
     const drained = await drainReviewOutbox({

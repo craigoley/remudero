@@ -59,7 +59,6 @@ test("the orphan sweep leaves a live review worker alone while its review runs, 
   let duringReview: OrphanSweepReport & { signalled: number[] } | undefined;
   try {
     const deps = {
-      rereadHeadSha: () => HEAD,
       fetchView: () => ({
         headRefOid: HEAD,
         headRefName: "codex/orphan-sweep-fixture",

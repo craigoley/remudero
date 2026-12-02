@@ -72,7 +72,6 @@ test("the real review command protects its child worker from a separate orphan s
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
   let observed = false;
   const deps = {
-    rereadHeadSha: () => head,
     fetchView: () => ({ headRefOid: head, headRefName: "fixture", body: "Acceptance:\n- it works | grep: review in src/lib/review.ts\n", url: "https://github.com/craigoley/remudero/pull/1", number: 1 }),
     fetchHead: () => {},
     loadConfig: () => ({ root, installRoot: REPO_ROOT, claudeBin: "/bin/true" }),

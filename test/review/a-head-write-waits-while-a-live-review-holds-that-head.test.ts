@@ -15,7 +15,7 @@ import type { Config } from "#src/lib/config.js";
 import { gitPushRunBranch, HeadHeldByReviewError, PushFailedError } from "#src/lib/git-push.js";
 import { acquireInflightLock } from "#src/lib/inflight-lock.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { reviewHeadHoldDir } from "#src/lib/review.js";
+import { postReviewPending, reviewHeadHoldDir } from "#src/lib/review.js";
 import { HOLD_OWNER as OWNER, HOLD_PR as PR, HOLD_PR_URL as PR_URL, HOLD_REPO as REPO, holdInstance as instance, liveReviewHold } from "#test/helpers/review-head-hold-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -118,9 +118,13 @@ const reviewHost: ReviewCommandHost = {
 
 const BODY = "## Acceptance\n- the review command module defines the review command | grep: export async function reviewCommand( in src/cli/commands/review.ts\n";
 
-/** One `rmd review` whose re-read of the PR head returns `liveHead`; returns the ledger and the claims it posted. */
+/**
+ * One `rmd review` whose claim post's fresh lifecycle read finds `liveHead`; returns the ledger and the claims it
+ * posted. A moved head runs the REAL postReviewPending, which must refuse before any GitHub write; the same head
+ * stands in for the post, so the fixture reaches no network.
+ */
 async function reviewWhile(root: string, ledgerPath: string, liveHead: string) {
-  let reads = 0;
+  let flagged = 0;
   let posted = 0;
   const restRow = (sha: string) => ({ number: PR, html_url: PR_URL, updated_at: "t", body: BODY, state: "open", merged: false,
     head: { ref: BRANCH, sha } });
@@ -128,10 +132,14 @@ async function reviewWhile(root: string, ledgerPath: string, liveHead: string) {
   console.log = () => {};
   const deps: ReviewCommandDeps = {
     fetchView: (args) => args.join(" ").endsWith(`/pulls/${PR}`) ? restRow(HEAD) : {},
-    rereadHeadSha: () => { reads++; return liveHead; },
     fetchHead: () => {},
     loadConfig: () => ({ root, installRoot: REPO_ROOT, claudeBin: "/bin/true", enabledProviders: ["claude"] }) as Config,
-    postReviewPending: async () => { posted++; return { posted: true }; },
+    postReviewPending: async (opts) => {
+      if (opts.standDownOnMovedHead === true) flagged++;
+      if (liveHead === opts.sha) { posted++; return { posted: true }; }
+      return postReviewPending({ ...opts, fetchLifecycle: () => ({ merged: false, closed: false, headSha: liveHead }),
+        post: () => { throw new Error("a moved head must post nothing"); } });
+    },
     materialize: () => { throw new Error("the review must stand down before materializing"); },
     reviewerCodeFreshness: () => ({ status: "fresh", codeSha: HEAD, originMainSha: HEAD, advance: "none" }),
   } satisfies ReviewCommandDeps;
@@ -145,7 +153,7 @@ async function reviewWhile(root: string, ledgerPath: string, liveHead: string) {
   }
   const rows = existsSync(ledgerPath)
     ? readFileSync(ledgerPath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>) : [];
-  return { code, posted, rows, reads };
+  return { code, posted, rows, flagged };
 }
 
 test("W1-T15389 criterion 3: a review that finds a head write in flight stands down before its claim", async (t) => {
@@ -156,19 +164,21 @@ test("W1-T15389 criterion 3: a review that finds a head write in flight stands d
   assert.ok(stood, `a review.stood_down row with reason ${HEAD_WRITE_IN_FLIGHT}; steps: ${moved.rows.map((r) => r.step).join(",")}`);
   assert.match(String(stood.detail), new RegExp(`moved from ${HEAD} to ${OTHER}`));
   assert.equal(moved.code, 2);
+  assert.equal(moved.flagged, 1, "the review asks its claim post to refuse a moved head");
 
-  // A live fix round on the head branch stands the review down too, before any re-read.
+  // A live fix round on the head branch stands the review down too, before the claim post.
   const inflightDir = join(root, "state", "inflight");
   const claim = acquireInflightLock(inflightDir, fixBranchClaimKey(OWNER, REPO, BRANCH), { run_id: "fix-run-1" });
   t.after(() => claim.release());
-  let reread = 0;
-  const reason = await headWriteInFlight({ inflightDir, owner: OWNER, repo: REPO, headRefName: BRANCH, headSha: HEAD,
-    claimKey: fixBranchClaimKey, readHead: async () => { reread++; return HEAD; } });
+  const reason = headWriteInFlight({ inflightDir, owner: OWNER, repo: REPO, headRefName: BRANCH, claimKey: fixBranchClaimKey });
   assert.match(String(reason), /fix round fix-run-1/);
-  assert.equal(reread, 0);
+  const fixHeld = await reviewWhile(root, ledgerPath, HEAD);
+  assert.equal(fixHeld.posted, 0, "no claim is posted while a fix round holds the head branch");
+  assert.ok(fixHeld.rows.some((row) => row.step === "review.stood_down" && row.reason === HEAD_WRITE_IN_FLIGHT &&
+    /fix round fix-run-1/.test(String(row.detail))));
   // Its holder dead, the claim is no write in flight: liveness comes from the holder, never a time bound.
-  const dead = await headWriteInFlight({ inflightDir, owner: OWNER, repo: REPO, headRefName: BRANCH, headSha: HEAD,
-    claimKey: fixBranchClaimKey, readHead: async () => HEAD, isPidAlive: () => false });
+  const dead = headWriteInFlight({ inflightDir, owner: OWNER, repo: REPO, headRefName: BRANCH, claimKey: fixBranchClaimKey,
+    isPidAlive: () => false });
   assert.equal(dead, undefined);
 });
 
@@ -189,7 +199,7 @@ test("W1-T15389 criterion 4: a head no live review holds is written exactly as t
   assert.equal(headWriteHeldByReview({ headSha: HEAD }, { via: "probe" }), undefined);
   assert.ok(!rows().some((row) => row.step === HEAD_WRITE_DEFERRED_STEP), "no deferral row");
 
-  // A review whose re-read finds the same head and no fix round claims it as today.
+  // A review whose claim post finds the same head and no fix round claims it as today.
   const same = await reviewWhile(root, ledgerPath, HEAD);
   assert.equal(same.posted, 1, "the claim is posted");
   assert.ok(!same.rows.some((row) => row.reason === HEAD_WRITE_IN_FLIGHT));

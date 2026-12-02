@@ -75,7 +75,6 @@ test("the review lane writes every row of a run-unfiled PR under PR-<n>, plan-on
       await assert.rejects(
         () =>
           reviewCommand(String(PR), ["--repo", "craigoley/remudero"], {
-            rereadHeadSha: () => HEAD_SHA,
             fetchView: () => ({
               body: BODY,
               html_url: PR_URL,

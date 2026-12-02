@@ -19,7 +19,6 @@ async function review(body: string, headRefName = "codex/not-a-run-branch") {
   let captured: Record<string, any> | undefined;
   try {
     const deps = {
-      rereadHeadSha: () => HEAD,
       fetchView: () => ({
         headRefOid: HEAD,
         headRefName,
@@ -161,7 +160,6 @@ test("explicit semantic setup failure refuses before pending status, materializa
   try {
     const code = await reviewCommand("fixture-branch", ["--execution-mode", "semantic"], {
       resolveOwnerRepo: () => ({ owner: "acme", repo: "fixture" }),
-      rereadHeadSha: () => HEAD,
       fetchView: () => ({ headRefOid: HEAD, headRefName: "topic", body: "## Acceptance\n- x | grep: fixed in src/x.ts\n", url: "https://github.com/acme/fixture/pull/1", number: 1 }),
       loadConfig: () => ({ root, installRoot: join(root, "missing-install"), claudeBin: "/bin/true" }) as Config,
       fetchHead: () => {},
