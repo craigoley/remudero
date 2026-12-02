@@ -46,6 +46,7 @@ import { RMD_TMP_PREFIX } from "./tmp.js";
 import { RmdError } from "./errors.js";
 import { isTaskShardName } from "./task-shard-name.js";
 import { budgetedSpawn, inTreeCheckBudgetMs, killBudgetLeftovers, waitForProcessGroupExit } from "./in-tree-budget.js";
+import { isDialectGrepProof } from "./proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { lowPriorityCommand, testRunArgv } from "./test-slot.js";
 
@@ -900,9 +901,32 @@ async function runInTreeAsync(cwd: string, relPath: string, argv: string[], budg
   return runChildAsync(file, args, cwd, env, budgetMs);
 }
 
-const proofCheckStatus = (r: PlanPrPreflightReading): ProofCheckStatus =>
+/** W1-T15402: a `grep:` proof matching MORE lines at head than at origin/main was made true in more places by this
+ *  change, so it discriminates by count, as scripts/proof-discrimination-gate.mjs's `countDiscriminated` credits it
+ *  in CI. Reads check-proof's own `hits:` and `base hits:` lines; a missing or unequal-shaped count is not grown. */
+export function grepCountGrew(proof: string, output: string): boolean {
+  // The CI gate credits only a proof spelled with the `grep:` prefix at its start; a code-span spelling keeps its
+  // backticks there, so crediting it here would land a proof CI then reports stale.
+  if (!proof.startsWith("grep:") || !isDialectGrepProof(proof)) return false;
+  // check-proof prints the head count before its matched-line preview, then the base count
+  // after it. A matched line can contain U+2028/U+2029 and count-shaped text, so do not use
+  // multiline anchors (which treat those characters as line breaks) or accept preview counts.
+  const lines = output.split("\n");
+  const count = (line: string, label: "hits" | "base hits"): number | undefined => {
+    const match = new RegExp(`^${label}:\\s*(\\d+)\\s*\\r?$`).exec(line);
+    return match === null ? undefined : Number(match[1]);
+  };
+  const headIndex = lines.findIndex((line) => count(line, "hits") !== undefined);
+  const baseIndex = lines.findLastIndex((line) => count(line, "base hits") !== undefined);
+  if (headIndex < 0 || baseIndex <= headIndex) return false;
+  const head = count(lines[headIndex], "hits");
+  const base = count(lines[baseIndex], "base hits");
+  return head !== undefined && base !== undefined && head > base;
+}
+const proofCheckStatus = (r: PlanPrPreflightReading, proof: string): ProofCheckStatus =>
   r.timedOutMs !== undefined ? { timedOutMs: r.timedOutMs }
-    : r.status === CHECK_PROOF_STALE_EXIT && r.output.split("\n").includes(COMMENT_ONLY_DISCRIMINATION_LINE) ? { commentOnly: true } : r.status;
+    : r.status === CHECK_PROOF_STALE_EXIT && r.output.split("\n").includes(COMMENT_ONLY_DISCRIMINATION_LINE) ? { commentOnly: true }
+    : r.status === CHECK_PROOF_STALE_EXIT && grepCountGrew(proof, r.output) ? 0 : r.status;
 const commentOnlyStatus = (status: ProofCheckStatus): boolean => status !== null && typeof status === "object" && "commentOnly" in status;
 
 export type CheckProofChildLog = (step: string, extra?: Record<string, unknown>) => void;
@@ -964,7 +988,7 @@ const defaultPreflightChecks = {
   },
   shardCensus: (cwd: string, budgetMs: number): PlanPrPreflightReading => runShardCensus(cwd, budgetMs),
   checkProof: (cwd: string, proof: string, budgetMs: number, log?: CheckProofChildLog, storeRoot?: string | false, codeRoot?: string): ProofCheckStatus =>
-    proofCheckStatus(runProofInTree(cwd, codeRoot ?? cwd, proof, budgetMs, log, storeRoot)),
+    proofCheckStatus(runProofInTree(cwd, codeRoot ?? cwd, proof, budgetMs, log, storeRoot), proof),
 };
 /** A test's stand-ins for any of {@link defaultPreflightChecks}, and for the budget each in-tree check gets. */
 export type PlanPrPreflightChecks = Partial<typeof defaultPreflightChecks> & PlanPrDestinationChecks & { budgetMs?: () => number; log?: CheckProofChildLog; storeRoot?: string | false };
@@ -979,7 +1003,7 @@ const defaultPreflightChecksAsync = {
   },
   shardCensus: (cwd: string, budgetMs: number): Promise<PlanPrPreflightReading> => runShardCensusAsync(cwd, budgetMs),
   checkProof: async (cwd: string, proof: string, budgetMs: number, log?: CheckProofChildLog, storeRoot?: string | false, codeRoot?: string): Promise<ProofCheckStatus> =>
-    proofCheckStatus(await runProofInTreeAsync(cwd, codeRoot ?? cwd, proof, budgetMs, log, storeRoot)),
+    proofCheckStatus(await runProofInTreeAsync(cwd, codeRoot ?? cwd, proof, budgetMs, log, storeRoot), proof),
 };
 export type PlanPrPreflightAsyncChecks = Partial<typeof defaultPreflightChecksAsync> & PlanPrDestinationChecks & { budgetMs?: () => number; log?: CheckProofChildLog; storeRoot?: string | false };
 
