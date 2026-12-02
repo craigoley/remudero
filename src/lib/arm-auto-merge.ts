@@ -54,6 +54,7 @@ import {
   type PlanMergeSafeBasis,
   type PlanMergeSafetyReadings,
 } from "./plan-pr-merge-safety.js";
+import type { OwnFilesHunkShadow } from "./own-files-hunk-shadow.js";
 import { readLedgerLines } from "./status.js";
 import { boardPlanOnlyFiling, freshPullRowRead, readPullRequestNamedTaskHold, type PlanOnlyFilingRead, type PullRowRead, type TaskDispatchHoldSources } from "./task-dispatch-hold.js";
 import { describeRatchetRows, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetUpdateRefusal, ratchetVerdictHolds, mainChangedPathsSteps, readMergedRatchetInputsSteps, type MergedRatchetInputs, type MergedRatchetJudgement, type RatchetUpdateWithheldEvidence } from "./merged-ratchet-verdict.js";
@@ -1228,6 +1229,8 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   /** W1-T9536 — why main's changes since the merge base refreshed a behind PR, and the files. */
   ownFilesCause?: "overlap" | "baseline" | "unread";
   mainChangedOwnFiles?: string[];
+  /** What the narrower hunk-level rule would have decided on this refresh; shadow evidence only. */
+  ownFilesHunkShadow?: OwnFilesHunkShadow;
   mergeabilityUnknownElapsedMs?: number;
   /** W1-T5748 — why a behind plan PR was safe to merge as-is. */
   planMergeSafe?: PlanMergeSafeBasis;
@@ -1461,7 +1464,8 @@ function* directMergePreflightSteps(
   // went red. An overlap, a refresh-relevant path or an unread list refreshes instead.
   let planEvidence: Partial<DirectMergePreflightEvidence> = {};
   if (!behindBlocksThisMerge && (planTouch === undefined || planTouch === "untouched")) {
-    const own = deps.readOwnFiles ? mainChangedOwnFiles(yield* readOwnFilesOrError(prUrl, deps)) : undefined;
+    const ownReadings = deps.readOwnFiles ? yield* readOwnFilesOrError(prUrl, deps) : undefined;
+    const own = ownReadings === undefined ? undefined : mainChangedOwnFiles(ownReadings);
     if (own === undefined) {
       const held = yield* ratchetCollisionSteps(prUrl, deps, observedHead, baseEvidence, context, judged);
       if ("hold" in held) return { proceed: false, result: held.hold };
@@ -1470,7 +1474,7 @@ function* directMergePreflightSteps(
         evidence: { ...baseEvidence, ...(planTouch !== undefined ? { planTouch } : {}), remedy: "direct-merge", ...judgeEvidence(held.judge) },
       };
     }
-    planEvidence = { ...(planTouch !== undefined ? { planTouch } : {}), ...ownFilesEvidence(own) };
+    planEvidence = { ...(planTouch !== undefined ? { planTouch } : {}), ...ownFilesEvidence(own, ownReadings) };
   } else if (planTouch !== undefined) {
     // W1-T5748: A PLAN PR WHOSE MERGED PLAN IS SAFE MERGES AS-IS. A refresh costs ~15 min of checks
     // and review, and main moved faster than that all evening on 2026-10-04, so #9138 and #9155 were
@@ -1488,7 +1492,7 @@ function* directMergePreflightSteps(
         );
         return { proceed: true, evidence: { ...baseEvidence, planTouch, planMergeSafe: safety.basis, remedy: "direct-merge", ...judgeEvidence(held.judge) } };
       }
-      planEvidence = { planTouch, ...ownFilesEvidence(own) };
+      planEvidence = { planTouch, ...ownFilesEvidence(own, ownReadings) };
     }
     if (safety.action === "escalate") {
       const refreshedHeads = [...safety.heads, ...(observedHead !== undefined ? [observedHead] : [])];
@@ -1643,8 +1647,12 @@ function gitStderrEvidence(readings: PlanMergeSafetyReadings | undefined): Pick<
   return gitStderr === undefined ? {} : { gitStderr };
 }
 
-function ownFilesEvidence(own: NonNullable<ReturnType<typeof mainChangedOwnFiles>>): Partial<DirectMergePreflightEvidence> {
-  return { reason: "main_changed_own_files", ownFilesCause: own.cause, mainChangedOwnFiles: own.files };
+function ownFilesEvidence(
+  own: NonNullable<ReturnType<typeof mainChangedOwnFiles>>,
+  readings: OwnFilesReadings | undefined,
+): Partial<DirectMergePreflightEvidence> {
+  return { reason: "main_changed_own_files", ownFilesCause: own.cause, mainChangedOwnFiles: own.files,
+    ...(readings?.hunkShadow !== undefined ? { ownFilesHunkShadow: readings.hunkShadow } : {}) };
 }
 
 /** W1-T5748 — read the merge-safety inputs (a reader that throws reads as an error) and this PR's
@@ -2679,6 +2687,7 @@ export function logArmAttribution(
         ...(directMergePreflight.refreshedHeads !== undefined ? { refreshed_heads: directMergePreflight.refreshedHeads } : {}),
         ...(directMergePreflight.ownFilesCause !== undefined ? { own_files_cause: directMergePreflight.ownFilesCause } : {}),
         ...(directMergePreflight.mainChangedOwnFiles !== undefined ? { main_changed_own_files: directMergePreflight.mainChangedOwnFiles } : {}),
+        ...(directMergePreflight.ownFilesHunkShadow !== undefined ? { own_files_hunk_shadow: directMergePreflight.ownFilesHunkShadow } : {}),
       }
     : {};
   // W1-T13698: the sweep's own ledger step, written for every lane that reaches this one attribution site.
