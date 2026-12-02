@@ -67,7 +67,8 @@ test("check with a separator and a real file runs its scoped test and typecheck 
       allowJs: true, skipLibCheck: true, types: [],
     }, files: ["-probe.test.mjs"] }));
     const r = spawnSync(process.execPath, [SCRIPT, "--", "-probe.test.mjs"], {
-      cwd: root, encoding: "utf8", timeout: 30_000, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+      cwd: root, encoding: "utf8", timeout: 30_000,
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined, RMD_TEST_SLOT_DIR: join(root, "typecheck-slots") },
     });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /the real scoped child runs/);
