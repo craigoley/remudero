@@ -25,6 +25,12 @@ export interface AskPrState {
   pendingRequiredChecks?: readonly string[];
 }
 
+/** W1-T15760: a parked-PR remedy already taken on this pull request, and how many times (parked-pr-remedy.ts askPerson). */
+export interface AskRemedy {
+  remedy: string;
+  count: number;
+}
+
 export type AskOption = "re-dispatch-with-constraint" | "revise-spec";
 
 export interface ClarificationAsk {
@@ -47,10 +53,18 @@ function sameClaims(a: readonly string[] | undefined, b: readonly string[] | und
   return left.every((claim, i) => claim === right[i]);
 }
 
-export function renderAskProgress(strikes: readonly AskStrike[]): string {
-  if (strikes.length === 0) return "Progress so far: no fix round has run for this question.";
+const remediesText = (remedies: readonly AskRemedy[]) => remedies.map((r) => `${r.count} x ${r.remedy}`).join(", ");
+const remediesTaken = (remedies: readonly AskRemedy[]) => remedies.reduce((n, r) => n + r.count, 0);
+
+export function renderAskProgress(strikes: readonly AskStrike[], remedies: readonly AskRemedy[] = []): string {
+  const taken = remediesTaken(remedies) > 0 ? `parked-PR remedies already taken: ${remediesText(remedies)}` : undefined;
+  if (strikes.length === 0) {
+    return taken === undefined ? "Progress so far: no fix round has run for this question."
+      : `Progress so far: no fix-rung round has run; ${taken}.`;
+  }
   const trail = strikes.map((s) => String(s.unmetCount)).join(" → ");
-  return `Progress so far: ${plural(strikes.length, "fix round", "fix rounds")}; unmet criteria going into each: ${trail}.`;
+  return `Progress so far: ${plural(strikes.length, "fix round", "fix rounds")}; unmet criteria going into each: ${trail}` +
+    `${taken === undefined ? "" : `; ${taken}`}.`;
 }
 
 export function renderAskVerification(pr: AskPrState): string {
@@ -72,7 +86,7 @@ export function renderAskVerification(pr: AskPrState): string {
  * left the same criteria unmet: another round on the same spec has stopped moving. Otherwise a
  * constrained fix round is the cheaper next step.
  */
-export function recommendAskOption(strikes: readonly AskStrike[]): ClarificationAsk["recommended"] {
+export function recommendAskOption(strikes: readonly AskStrike[], remedies: readonly AskRemedy[] = []): ClarificationAsk["recommended"] {
   const last = strikes.at(-1);
   const before = strikes.at(-2);
   if (before && last && [before, last].every((s) => s.ciGreen && s.reviewState === "failure") &&
@@ -82,15 +96,19 @@ export function recommendAskOption(strikes: readonly AskStrike[]): Clarification
       why: `the last two fix rounds left the same ${plural(last.unmetClaims!.length, "criterion", "criteria")} unmet, so another round on this spec has stopped moving`,
     };
   }
-  if (!last) return { label: "re-dispatch-with-constraint", why: "no fix round has run yet, so a constrained round is the cheaper first step" };
+  if (!last) {
+    return remediesTaken(remedies) > 0
+      ? { label: "re-dispatch-with-constraint", why: `${remediesText(remedies)} already ran without an answer from you, so the next round needs your answer as its constraint` }
+      : { label: "re-dispatch-with-constraint", why: "no fix round has run yet, so a constrained round is the cheaper first step" };
+  }
   if (before && last.unmetCount < before.unmetCount) {
     return { label: "re-dispatch-with-constraint", why: `the fix rounds are still moving (unmet criteria ${before.unmetCount} → ${last.unmetCount})` };
   }
   return { label: "re-dispatch-with-constraint", why: "the fix rounds have not repeated the same failure, so a constrained round can still move it" };
 }
 
-export function clarificationAsk(pr: AskPrState, strikes: readonly AskStrike[]): ClarificationAsk {
-  return { progress: renderAskProgress(strikes), verification: renderAskVerification(pr), recommended: recommendAskOption(strikes) };
+export function clarificationAsk(pr: AskPrState, strikes: readonly AskStrike[], remedies: readonly AskRemedy[] = []): ClarificationAsk {
+  return { progress: renderAskProgress(strikes, remedies), verification: renderAskVerification(pr), recommended: recommendAskOption(strikes, remedies) };
 }
 
 /** The ask's three lines, as the issue detail shows them. */
