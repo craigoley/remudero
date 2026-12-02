@@ -1563,6 +1563,117 @@ export function releaseTestSlotForOwner(path: string, request: OwnerReleaseReque
   } finally { mutation.release(); }
 }
 
+/** Every container this host's docker daemon knows, running or stopped, or why that list is incomplete. */
+export type ContainerCensus = { complete: true; ids: string[]; hostnames: string[] } | { complete: false; reason: string };
+
+/** The default census: `docker ps -aq --no-trunc`, then each container's configured hostname. Any failure is incomplete. */
+export function dockerContainerCensus(run: (args: string[]) => string = args =>
+  execFileSync("docker", args, { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] })): ContainerCensus {
+  try {
+    const ids = run(["ps", "-aq", "--no-trunc"]).split("\n").map(line => line.trim()).filter(Boolean);
+    if (!ids.every(id => /^[0-9a-f]{64}$/.test(id))) return { complete: false, reason: "docker ps printed a line that is not a full container id" };
+    const hostnames = ids.length === 0 ? [] : run(["inspect", "--format", "{{.Config.Hostname}}", ...ids]).split("\n").map(line => line.trim()).filter(Boolean);
+    if (hostnames.length !== ids.length) return { complete: false, reason: `docker inspect named ${hostnames.length} hostname(s) for ${ids.length} container(s)` };
+    return { complete: true, ids, hostnames };
+  } catch (error) { return { complete: false, reason: `docker census failed: ${String(error)}` }; }
+}
+
+/**
+ * W1-T15858: a record's owner container is gone when its recorded host is a docker short id (the default hostname)
+ * that no container on this host, running or stopped, carries as its id prefix or its hostname. A container's pid
+ * namespace cannot outlive the container, so on the same boot this ends the namespace without reading /proc.
+ */
+export function ownerContainerGone(held: TestSlotHolder, census: ContainerCensus): ReservedTreeEvidence {
+  const evidence = (state: ReservedTreeEvidence["state"], reason: string): ReservedTreeEvidence => ({
+    state, coverage: "owner-container-gone", reason,
+    ...(state === "ended" ? { complete: true, reservation: testSlotReservationIdentity(held) } : {}),
+  });
+  if (!/^[0-9a-f]{12}$/.test(held.host)) return evidence("unknown", `recorded host ${JSON.stringify(held.host)} is not a docker short id`);
+  if (!census.complete) return evidence("unknown", census.reason);
+  if (census.ids.some(id => id.startsWith(held.host)) || census.hostnames.includes(held.host)) {
+    return evidence("live", `container ${held.host} still exists on this host`);
+  }
+  return evidence("ended", `no container among ${census.ids.length} on this host, running or stopped, is ${held.host}`);
+}
+
+/** One slot record's outcome in {@link sweepEndedNamespaceTestSlots}. */
+export interface NamespaceSweepRow {
+  slot: string;
+  outcome: "released" | "kept" | "skipped";
+  reason: string;
+}
+
+/**
+ * W1-T15858 — free the slots of a container that is gone, from the host's initial pid namespace. A waiter inside a
+ * container cannot see a sibling container's processes (W1-T15112), so a record whose owner container was recreated
+ * stays UNKNOWN to every waiter and holds the slot forever. The host's own namespace can see every namespace, so it
+ * runs the SAME proof an initial-namespace waiter runs ({@link probeRecordedPidNamespace}: no process is a member of
+ * the recorded namespace after a complete scan, or its init started after the owner) and releases on "ended". When that
+ * proof is inconclusive (a non-root host cannot read every /proc entry), it asks docker whether the owner container
+ * still exists ({@link ownerContainerGone}).
+ * Nothing new counts as evidence; heartbeat silence alone never releases. Only an aged foreign hold on this boot is
+ * judged, each under the slot mutation guard, and the unlink re-checks the exact inode and bytes. It takes no slot.
+ */
+export function sweepEndedNamespaceTestSlots(dir: string, opts: {
+  host?: ReservedTreeProbeHost;
+  hostname?: () => string;
+  bootId?: () => string | undefined;
+  pidNamespace?: () => string | undefined;
+  clock?: Clock;
+  log?: (line: string) => void;
+  /** Taken once per sweep, only when a record's namespace proof is inconclusive. */
+  containerCensus?: () => ContainerCensus;
+} = {}): NamespaceSweepRow[] {
+  const log = opts.log ?? ((line: string) => void process.stderr.write(`${line}\n`));
+  const clock = opts.clock ?? systemClock;
+  const boot = (opts.bootId ?? readBootId)();
+  const waiterNs = (opts.pidNamespace ?? readPidNamespace)();
+  const names = readdirSync(dir).filter(name => /^slot-[1-9][0-9]*\.json$/.test(name)).sort();
+  let census: ContainerCensus | undefined;
+  const takeCensus = (): ContainerCensus => census ??= (opts.containerCensus ?? dockerContainerCensus)();
+  return names.map((name): NamespaceSweepRow => {
+    const path = join(dir, name);
+    const row = (outcome: NamespaceSweepRow["outcome"], reason: string): NamespaceSweepRow => ({ slot: name, outcome, reason });
+    const mutation = acquireSlotMutation(path);
+    if (mutation.state !== "acquired") return row("kept", "slot mutation pending; re-observe");
+    try {
+      const st = lstatSync(path);
+      if (!st.isFile() || (st.mode & 0o077) === 0) return row("skipped", "private or non-file reservation: owner-lane release required");
+      const held = readTestSlotHolder(path, st);
+      if (!held || !testSlotReservationIdentity(held) || held.ownershipProtocol !== undefined) return row("skipped", "owner identity unknown");
+      if (!boot || held.bootId !== boot) return row("skipped", "record is not of this boot: waiters judge an earlier boot themselves");
+      const age = judgeTestSlotHoldAge(held, { hostname: (opts.hostname ?? hostname)(), bootId: boot, pidNs: waiterNs,
+        slotDir: dir, slot: Number(name.slice(5, -5)) }, clock.now());
+      if (age === undefined) return row("skipped", "owner is local to this namespace: its own waiters judge it");
+      if (!age.aged) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${age.boundMs})`);
+      const namespace = probeRecordedPidNamespace(structuredClone(held), opts.host ?? {});
+      const evidence = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
+      if (evidence.state !== "ended") {
+        return row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
+          (evidence === namespace ? "" : `; container census: ${evidence.reason}`));
+      }
+      const result = reclaimStaleLock(path, {
+        parseHolder: raw => ({ holder: parseTestSlotHolder(raw) }),
+        isStale: current => current.holder !== null && JSON.stringify(current.holder) === JSON.stringify(held),
+        onReclaim: () => log(JSON.stringify({ step: "test_slot.reclaimed_quiescent", label: "namespace-sweep", slot: name, pid: held.pid,
+          holder: held.label, host: held.host, ownerNonce: held.ownerNonce, processStart: held.processStart, bootId: held.bootId,
+          pidNs: held.pidNs, reservation: testSlotReservationIdentity(held), coverage: evidence.coverage, reason: evidence.reason,
+          silentMs: age.silentMs })),
+        onLostReclaim: () => {},
+      }, {
+        openSync, readFileSync, closeSync, fstatSync, statSync: lstatSync,
+        unlinkSync: () => unlinkObservedTestSlot(path, st, held),
+      });
+      if (result.outcome !== "reclaimed") return row("kept", "reservation changed during the sweep; re-observe");
+      clearQuiescentScan(quiescentScanPath(path));
+      return row("released", evidence.reason);
+    } catch (error) {
+      // Never a release: any failure, a vanished record included, keeps what is there and names the error.
+      return row("kept", `sweep could not verify the reservation: ${String(error)}`);
+    } finally { mutation.release(); }
+  });
+}
+
 /** Seams for {@link acquireTestSlot}; every field defaults to the real host. */
 export interface TestSlotOptions {
   /** Explicit ceiling; it only lowers CPU/memory-derived capacity. */
