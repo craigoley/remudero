@@ -61,3 +61,43 @@ test("an injected pass spawn is used as-is, bounded, and never reaches the child
   assert.equal(await spawnPass("plan", [], { stopped: false }), 7);
   assert.deepEqual(calls, ["plan"]);
 });
+
+test("W1-T15725 criterion 1: the daemon's garden lane starts a third pass beside two running passes that use little CPU", async (t) => {
+  assert.equal(typeof build, "function", "run-task exports daemonGardenPassSpawn");
+  type Hold = { release: () => void };
+  const holds = new Map<string, Hold>();
+  const started: string[] = [];
+  // Each pass starts its process, reports 1 ms of CPU, and holds until released: about a thousandth of a core.
+  const injected: GardenPassSpawn = async (name, _args, signal) => {
+    signal.admitted?.();
+    started.push(name);
+    await new Promise<void>((release) => holds.set(name, { release }));
+    await new Promise((settle) => setTimeout(settle, 25));
+    signal.onCpu?.({ cpuMs: 1, descendantCpuMs: 0 });
+    return 0;
+  };
+  const spawnPass = build!(() => {}, injected);
+  t.after(() => { for (const hold of holds.values()) hold.release(); });
+  const settled = (name: string) => new Promise<void>((done, fail) => {
+    const deadline = Date.now() + 2_000;
+    const wait = () => (holds.has(name) ? done() : Date.now() > deadline
+      ? fail(new Error(`${name} never started; started: ${started.join(", ")}`)) : setTimeout(wait, 1));
+    wait();
+  });
+  // One measured pass each, run one at a time, so export and gate both carry a measured share.
+  for (const name of ["export", "gate"] as const) {
+    const pass = spawnPass(name, [], { stopped: false });
+    await settled(name);
+    holds.get(name)!.release();
+    assert.equal(await pass, 0);
+    holds.delete(name);
+  }
+  const exportPass = spawnPass("export", [], { stopped: false });
+  const gatePass = spawnPass("gate", [], { stopped: false });
+  await Promise.all([settled("export"), settled("gate")]);
+  const inboxPass = spawnPass("inbox", [], { stopped: false });
+  await settled("inbox");
+  assert.deepEqual(started.slice(-3), ["export", "gate", "inbox"], "inbox starts while export and gate still run");
+  for (const hold of holds.values()) hold.release();
+  assert.deepEqual(await Promise.all([exportPass, gatePass, inboxPass]), [0, 0, 0]);
+});
