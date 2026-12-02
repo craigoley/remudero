@@ -227,11 +227,15 @@ EOF
 # colours share every other scratch bind. The moved dirs stay in SCRATCH_DIRS, so scratch_prepare
 # records them for the boot-time restore.
 scratch_serve_colour() {
-  local suffix="${1:-}" old_tmp="${SCRATCH_CONTAINER_TMP}" old_code="${SCRATCH_CODE_DIR:-}" new_tmp i
+  local suffix="${1:-}" old_tmp="${SCRATCH_CONTAINER_TMP}" old_code="${SCRATCH_CODE_DIR:-}" new_tmp i bind binds=""
   [ -n "${suffix}" ] && [ -n "${old_tmp}" ] || return 0
   new_tmp="${old_tmp%/tmp}${suffix}/tmp"
   SCRATCH_CONTAINER_TMP="${new_tmp}"
-  SCRATCH_BINDS="${SCRATCH_BINDS//"${old_tmp}	/tmp"/"${new_tmp}	/tmp"}"
+  while IFS= read -r bind; do
+    [ "$bind" != "${old_tmp}"$'\t/tmp' ] || bind="${new_tmp}"$'\t/tmp'
+    binds="${binds}${bind}"$'\n'
+  done <<< "$SCRATCH_BINDS"
+  SCRATCH_BINDS="${binds%$'\n'}"
   for i in "${!SCRATCH_ARGS[@]}"; do
     [ "${SCRATCH_ARGS[i]}" = "${old_tmp}:/tmp" ] && SCRATCH_ARGS[i]="${new_tmp}:/tmp"
   done

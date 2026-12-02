@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
-import { age, fixture, run, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
+import { age, enrollTranscriptStore, fixture, run, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
 
 function mount(fx: Fixture, path: string): void {
   const docker = join(fx.root, "docker-mounted");
@@ -80,7 +80,10 @@ test("container mounts keep source transcripts while unmounted transcripts are a
   const mounted = join(fx.home, "mounted-agent", ".claude"), peer = join(fx.home, "peer-agent", ".claude");
   const a = join(mounted, "projects", "session", "history.jsonl"), b = join(peer, "projects", "session", "history.jsonl");
   file(a, "{}\n"); file(b, "{}\n"); mount(fx, mounted);
-  const r = run(fx, scope(fx));
+  // Only an enrolled store is archived (W1-T15446), so enroll both and let the mount decide.
+  enrollTranscriptStore(fx, mounted);
+  const { env } = enrollTranscriptStore(fx, peer);
+  const r = run(fx, { ...scope(fx), ...env });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(readFileSync(a, "utf8"), "{}\n");
   assert.equal(existsSync(join(fx.archive, relative(fx.home, a))), false);

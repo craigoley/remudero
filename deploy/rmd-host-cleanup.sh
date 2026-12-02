@@ -2020,7 +2020,12 @@ denied_inside() {
 }
 ALTERNATES_DENIED=""
 snapshot_alternates() {
-  local root files file lines line target
+  local roots root files file lines line target
+  roots="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$SCRATCH_ROOTS" "$SCRATCH_PARENTS" "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" "$TMP_ROOTS" | tr ':' '\n'
+    # The preserve-then-retire phase judges these too, so their borrowers count in a full pass.
+    [ "$ONLY_TMP" = 1 ] || printf '%s\n' "$PRESERVE_ROOTS" | tr ':' '\n'
+    for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done
+    state_units)"
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
@@ -2038,11 +2043,7 @@ snapshot_alternates() {
 "
       done <<< "$lines"
     done <<< "$files"
-  done < <({ printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$SCRATCH_ROOTS" "$SCRATCH_PARENTS" "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" "$TMP_ROOTS" | tr ':' '\n'
-             # the preserve-then-retire phase judges these too, so their borrowers count (full pass only)
-             [ "$ONLY_TMP" = 1 ] || printf '%s\n' "$PRESERVE_ROOTS" | tr ':' '\n'
-             for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done
-             state_units; })
+  done <<< "$roots"
 }
 # Sets SCRATCH_REASON and fails when unit $1 must stay: it borrows from a store that is gone, or a
 # borrower outside it still names it. A borrower removed earlier in this pass no longer holds it.
@@ -2514,6 +2515,41 @@ check_archive_root() {
   fi
   ARCHIVE_OK=1
 }
+# W1-T15446: only an ENROLLED store is archived. Enrollment is the provisioned writer lock that
+# deploy/rmd-claude-transcript-writer.sh shares: a root-owned immutable pin naming the store's and the
+# lock's physical identity. Any other store, such as an operator running Claude directly, is never
+# touched, and the exclusive claim on fd 6 is held through the final idle check, copy and removal.
+TRANSCRIPT_WRITER_LOCK=.rmd-transcript-writers.lock
+STORE_REASON=""
+writer_lock_stable() {
+  local attrs
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' -- "$1" 2>/dev/null)" = 0:444 ] || return 1
+  attrs="$(lsattr -d -- "$1" 2>/dev/null)" || return 1
+  [[ "${attrs%% *}" == *i* ]]
+}
+store_enrollment_intact() {
+  local store="$1" lock="$1/$TRANSCRIPT_WRITER_LOCK" pin="$1/$TRANSCRIPT_WRITER_LOCK-id" ids
+  writer_lock_stable "$pin" && writer_lock_stable "$lock" || return 1
+  ids="$(cat -- "$pin" 2>/dev/null)" || return 1
+  [[ "$ids" =~ ^[0-9]+:[0-9]+\ [0-9]+:[0-9]+$ ]] || return 1
+  [ "$(stat -Lc '%d:%i' -- "$store" 2>/dev/null)" = "${ids%% *}" ] &&
+    [ "$(stat -Lc '%d:%i' -- "$lock" 2>/dev/null)" = "${ids#* }" ]
+}
+claim_transcript_store() {
+  local store="$1" lock="$1/$TRANSCRIPT_WRITER_LOCK" rc=0
+  STORE_REASON="transcript store is not enrolled for writer coordination"
+  store_enrollment_intact "$store" || return 1
+  exec 6<"$lock" || return 1
+  $FLOCK_CMD -n -E 73 6 || rc=$?
+  if [ "$rc" != 0 ]; then
+    exec 6<&-
+    if [ "$rc" = 73 ]; then STORE_REASON="a coordinated writer holds the transcript store"
+    else STORE_REASON="transcript store lock unavailable (unknown)"; fi
+    return 1
+  fi
+  # The claim proves exclusion only for the provisioned inode: recheck it is still the lock in place.
+  if ! store_enrollment_intact "$store" || [ ! "$lock" -ef /dev/fd/6 ]; then exec 6<&-; return 1; fi
+}
 archive_transcript() {
   local summary_class=transcripts summary_path="$1"
   local f="$1" rel dest idle_status bytes
@@ -2526,10 +2562,14 @@ archive_transcript() {
   esac
   if is_open "$f"; then log "KEEP $f: held open by a process"; return; fi
   rel="${f#"$CLEAN_HOME"/}"; dest="$ARCHIVE_ROOT/$rel"
+  if ! claim_transcript_store "$CLEAN_HOME/${rel%%/*}/.claude"; then log "KEEP $f: $STORE_REASON"; return; fi
+  is_idle "$f"; idle_status=$?
+  if [ "$idle_status" != 0 ]; then exec 6<&-; log "KEEP $f: written before the writer claim was held"; return; fi
   log "ARCHIVE $f -> $dest"
   bytes="$(du_bytes "$f")"
-  if [ "$DRY_RUN" = 1 ]; then log "DRYRUN would: move $f to $dest"; tally "transcripts $ARCHIVE_ROOT" "$bytes"; return; fi
+  if [ "$DRY_RUN" = 1 ]; then exec 6<&-; log "DRYRUN would: move $f to $dest"; tally "transcripts $ARCHIVE_ROOT" "$bytes"; return; fi
   mkdir -p "$(dirname "$dest")" && cp -p -- "$f" "$dest" && rm -f -- "$f" && tally "transcripts $ARCHIVE_ROOT" "$bytes"
+  exec 6<&-
 }
 
 # ── preserve-then-retire (operator 2026-10-23): the Mac preserve-retire.py design on this janitor's

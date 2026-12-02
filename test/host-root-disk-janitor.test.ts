@@ -13,7 +13,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { SCRIPT, age, fixture, git, repos, run, scratchDir, type Fixture } from "./helpers/host-cleanup-fixture.js";
+import { SCRIPT, age, enrollTranscriptStore, fixture, git, repos, run, scratchDir, type Fixture } from "./helpers/host-cleanup-fixture.js";
 
 test("a janitor override under six hours is clamped and logged, and the pass still reclaims", () => {
   const cases: [Record<string, string>, RegExp][] = [
@@ -237,8 +237,9 @@ test("W1-T4770: dry run changes nothing and a same-filesystem archive is refused
   assert.equal(existsSync(fx.archive), false, "a refused archive must not be created");
   assert.equal(existsSync(idle), false, "the temp sweep is independent of the archive arm");
 
-  // on another filesystem the transcript is ARCHIVED (moved, not deleted)
-  const ok = run(fx, { FAKE_ARCHIVE_FSID: "2" });
+  // on another filesystem the transcript of an enrolled store (W1-T15446) is ARCHIVED (moved, not deleted)
+  const { env: enrolled } = enrollTranscriptStore(fx, join(fx.home, "agent", ".claude"));
+  const ok = run(fx, { ...enrolled, FAKE_ARCHIVE_FSID: "2" });
   assert.equal(ok.status, 0, ok.stderr + ok.stdout);
   assert.equal(existsSync(transcript), false);
   assert.equal(existsSync(join(fx.archive, "agent", ".claude", "projects", "p", "session.jsonl")), true, "archived, not deleted");

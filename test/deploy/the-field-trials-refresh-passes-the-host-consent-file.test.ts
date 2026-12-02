@@ -24,6 +24,11 @@ function pass(placement: Placement, credentialsUnavailable = false) {
   const dir = mkdtempSync(join(tmpdir(), "rmd-consent-refresh-"));
   const stateDir = join(dir, "core", "state"), outDir = join(stateDir, "field-trials"), bin = join(dir, "bin");
   mkdirSync(outDir, { recursive: true }); mkdirSync(bin);
+  writeFileSync(join(bin, "flock"), '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -n ] && [ "$2" = 9 ]\n', { mode: 0o700 });
+  writeFileSync(join(bin, "stat"), `#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = -c ] && [ "$2" = %a ] || exit 2
+exec ${JSON.stringify(process.execPath)} -p '(require("node:fs").statSync(process.argv[1]).mode & 0o7777).toString(8)' "$3"
+`, { mode: 0o700 });
   writeFileSync(join(stateDir, "ledger.ndjson"), "");
   writeFileSync(join(outDir, "case-files-latest.json"), "[]");
   for (const name of ["site", "console"]) {
