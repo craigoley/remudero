@@ -26,6 +26,13 @@ import * as sweep from "#src/lib/sweep.js";
 import type { OpenPrView } from "#src/lib/sweep.js";
 import { gitRepo, originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const url = (n: number) => `https://github.com/craigoley/remudero/pull/${n}`;
 const HEAD = "a".repeat(40);
 const OLD_MAIN = "1".repeat(40);
@@ -36,7 +43,7 @@ const CLEAN: MergedRatchetJudgement = { verdict: "clean", rows: [], counted: [..
 
 function armedPr(n = 13708, headSha = HEAD): OpenPrView {
   return {
-    prNumber: n, prUrl: url(n), taskId: "W1-T13708", headSha, lastActivityAt: "2026-11-18T12:00:00.000Z",
+    prNumber: n, prUrl: url(n), taskId: "W1-T13708", headSha, lastActivityAt: clockAt(12 * HOUR_MS),
     reviewState: "success", checksState: "pending", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: true, mergeState: "behind",
     changedFiles: ["src/lib/sweep.ts"],
   } as OpenPrView;
@@ -62,7 +69,7 @@ function harness(ledger: Record<string, unknown>[], tip: string, reader?: Change
     appendLine: (_p: string, row: Record<string, unknown>) => { ledger.push(row); },
     readMainTip: () => tip,
     readMergedRatchets: async (pr: OpenPrView) => { judged.push(`${pr.prNumber}@${tip}`); return { ...CLEAN, mainSha: tip, headSha: pr.headSha }; },
-    now: () => Date.parse("2026-11-18T18:00:00.000Z"),
+    now: () => Date.parse(clockAt(18 * HOUR_MS)),
     ...(reader === undefined ? {} : {
       readMainChangedPaths: () => async (prUrl: string, from: string, to: string) => { asked.push([from, to]); return reader(prUrl, from, to); },
     }),
@@ -202,7 +209,7 @@ test("W1-T13708 criterion 5: the reader buildSweepEffects builds carries a plan-
       await sweep.runArmedRatchetRejudge([armedPr()], {
         ledgerPath: join(root, "ledger.ndjson"), runId: "W1-T13708-test", readLedger: () => ledger,
         appendLine: (_p: string, row: Record<string, unknown>) => { ledger.push(row); },
-        readMainTip: () => tip, now: () => Date.parse("2026-11-18T18:00:00.000Z"),
+        readMainTip: () => tip, now: () => Date.parse(clockAt(18 * HOUR_MS)),
         readMergedRatchets: async (pr: OpenPrView) => { judged.push(`${pr.prNumber}@${tip}`); return { ...CLEAN, mainSha: tip, headSha: pr.headSha }; },
         readMainChangedPaths: effects.readMainChangedPaths,
       });

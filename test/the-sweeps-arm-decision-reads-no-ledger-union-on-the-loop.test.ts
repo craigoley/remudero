@@ -10,12 +10,19 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 // W1-T13288. OBSERVED 2026-11-17: two daemon loop stalls of 79 s and 109 s, about 70% of each in decideSweepArm's
 // default readArmLedgerUnion closure, which read every rotation synchronously (resolveLedgerUnion) whenever a
 // mergeable PR's review.posted row had rotated out of the live file. Each test here drives the real runSweep with
 // deps.readLedgerUnion unset, as every production caller does, over a state dir with real gzip archives.
 
-const NOW = Date.parse("2026-11-17T00:30:00Z");
+const NOW = Date.parse(clockAt(30 * MINUTE_MS));
 const HEAD = "head-13288";
 /** A whole-second mtime, so restoring it reproduces the size:mtime key a digest is bound to. */
 const MTIME_S = 1_794_000_000;
@@ -30,7 +37,7 @@ function pr(n: number, over: Partial<OpenPrView> = {}): OpenPrView {
     checksState: "green",
     unmetCriteria: [],
     priorStrikes: 0,
-    lastActivityAt: "2026-11-16T23:00:00Z",
+    lastActivityAt: clockAt(-1 * DAY_MS + 23 * HOUR_MS),
     headSha: HEAD,
     autoMergeArmed: false,
     ...over,
@@ -39,7 +46,7 @@ function pr(n: number, over: Partial<OpenPrView> = {}): OpenPrView {
 
 function posted(n: number, over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    ts: "2026-11-16T22:00:00.000Z", run_id: "DAEMON-1", task_id: `W1-T${n}`, step: "review.posted",
+    ts: clockAt(-1 * DAY_MS + 22 * HOUR_MS), run_id: "DAEMON-1", task_id: `W1-T${n}`, step: "review.posted",
     context: "remudero-review", state: "success", pr_url: `https://github.com/craigoley/remudero/pull/${n}`,
     head_sha: HEAD, proof_exec: ["exec_error"], capped: true, keyword_only: false, plan_only: false, ...over,
   };
@@ -68,8 +75,8 @@ function corpus(prefix: string, archived: Array<Record<string, unknown>>, opts: 
   writeLedger([noise(1000)], {
     dir,
     rotations: opts.noArchive ? [] : [
-      { at: "2026-11-16T20:00:00.000Z", rows: filler.slice(0, 200) },
-      { at: "2026-11-16T22:30:00.000Z", rows: [...filler.slice(200), ...archived], gz: opts.gz ?? true },
+      { at: clockAt(-1 * DAY_MS + 20 * HOUR_MS), rows: filler.slice(0, 200) },
+      { at: clockAt(-1 * DAY_MS + 22 * HOUR_MS + 30 * MINUTE_MS), rows: [...filler.slice(200), ...archived], gz: opts.gz ?? true },
     ],
   });
   pinMtimes(dir);
