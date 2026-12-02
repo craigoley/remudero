@@ -98,3 +98,20 @@ test("W1-T4441: a constant imported but never referenced outside its import clau
     (findings) => assert.ok(findings.has("NEVER_READ_MS"), "an import with no further reference must remain a no-caller finding"),
   );
 });
+
+test("W1-T15749 criterion 1: a plain value constant spread by a reachable importing module is not reported as symbol-no-caller", () => {
+  withFindings(
+    {
+      "src/lib/steps.ts": 'export const SPREAD_STEPS = ["a", "b"];\nexport const MEMBER_ONLY_STEPS = ["c"];\n',
+      "src/run-task.ts": [
+        'import { SPREAD_STEPS, MEMBER_ONLY_STEPS } from "./lib/steps.js";',
+        "const all = [...SPREAD_STEPS];",
+        "console.log(all, config.MEMBER_ONLY_STEPS);",
+      ].join("\n"),
+    },
+    (findings) => {
+      assert.ok(!findings.has("SPREAD_STEPS"), "a spread of an imported constant is a read and must clear the finding");
+      assert.ok(findings.has("MEMBER_ONLY_STEPS"), "a same-named member access is not a read of the import and must remain a finding");
+    },
+  );
+});
