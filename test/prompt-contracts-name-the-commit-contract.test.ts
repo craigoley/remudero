@@ -87,7 +87,7 @@ test("the reviewer prompt asks for a one-line explanation, not its reasoning", (
   assert.doesNotMatch(prompt, /write out your reasoning/i);
 });
 
-test("the machine-readable reviewer verdict contract is byte-identical to its pre-change text", () => {
+test("the machine-readable reviewer verdict contract matches its pinned text", () => {
   // Hashes measured at origin/main 231b7673b, before the wording change in `buildReviewPrompt`; re-measured once
   // for W1-T11209, which deliberately names the clause budget in the contract (its criterion 3), and once for
   // W1-T11428, which deliberately adds the UNABLE verdict form for a reviewer that could not inspect, and once for

@@ -5009,6 +5009,20 @@ const REVIEWER_OWN_SANDBOX_SOCKET_PREFIX =
 const REVIEWER_SOCKET_REFUSAL = /^(?=.*\b(?:eperm|refused|blocked)\b)(?=.*\b(?:listen(?:ing)?|bind(?:ing)?|connect(?:ion|ing)?|sockets?|ipc[\s-]+pipes?|loopback)\b)/i;
 const REVIEWER_OTHER_TOOL_FAILURE = /\b(?:erofs|enoent|eacces|node_modules|not\s+installed|segfault|bus\s+error|could\s+not\s+read|deny-floor)\b/i;
 
+function hasPriorOwnSocketPendingReview(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  taskId: string,
+  headSha: string,
+  reviewInputDigest: string,
+): boolean {
+  return lines.some((line) => {
+    if (line.step !== "review.posted" || line.state !== "pending" || line.task_id !== taskId ||
+        line.head_sha !== headSha || line.review_input_digest !== reviewInputDigest) return false;
+    const summary = (line.decision_verdict as Partial<ReviewVerdict> | undefined)?.summary;
+    return typeof summary === "string" && summary.startsWith(REVIEWER_OWN_SANDBOX_SOCKET_PREFIX);
+  });
+}
+
 /** An UNABLE clause can describe a socket refused by the reviewer's own shell on a proof the orchestrator ran. */
 export function reviewerOwnSandboxSocketRefusal(clause: string, proofExec: ProofExecOutcome): boolean {
   return (proofExec === "executed_pass" || proofExec === "executed_fail" || proofExec === "exec_error" || proofExec === "inconclusive_load") &&
@@ -15090,12 +15104,8 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
     }
     if (planLintRetryIdentity !== undefined) appendPlanLintRetryRow(opts.ledgerPath, planLintRetryIdentity, heldRetry !== undefined ? "held" : "published");
     const ownSocketRefusal = opts.description?.startsWith(REVIEWER_OWN_SANDBOX_SOCKET_PREFIX) === true;
-    const repeatedSocketRefusal = ownSocketRefusal && opts.reviewInputDigest !== undefined && lines.some((line) => {
-      if (line.step !== "review.posted" || line.state !== "pending" || line.task_id !== opts.taskId ||
-          line.head_sha !== opts.sha || line.review_input_digest !== opts.reviewInputDigest) return false;
-      const summary = (line.decision_verdict as Partial<ReviewVerdict> | undefined)?.summary;
-      return typeof summary === "string" && summary.startsWith(REVIEWER_OWN_SANDBOX_SOCKET_PREFIX);
-    });
+    const repeatedSocketRefusal = ownSocketRefusal && opts.reviewInputDigest !== undefined &&
+      hasPriorOwnSocketPendingReview(lines, opts.taskId, opts.sha, opts.reviewInputDigest);
     if (opts.state === "pending" && opts.description?.startsWith("remudero-review: cannot-evaluate") &&
         !/^remudero-review: cannot-evaluate — promise harvest (?:unavailable:|corpus is unreadable)/.test(opts.description) && opts.prUrl &&
         (!ownSocketRefusal || repeatedSocketRefusal) &&
