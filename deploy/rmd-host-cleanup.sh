@@ -355,6 +355,7 @@ AUDIT_LOG="${RMD_CLEANUP_AUDIT_LOG:-$CLEAN_HOME/.local/state/remudero/janitor-au
 DECISION_LOG="${RMD_CLEANUP_DECISION_LOG:-$CLEAN_HOME/.local/state/remudero/janitor-decisions.tsv}"
 GROWTH_FILE="${RMD_CLEANUP_GROWTH_FILE:-$CLEAN_HOME/.local/state/remudero/janitor-disk-usage-$RUN_UID.tsv}"
 GROWTH_HORIZON_HOURS=72
+GROWTH_WINDOW_HOURS=48   # W1-T15869: the span of samples the growth fit reads
 # A dry run writes nothing anywhere: no receipt, no audit line, no lock file (operator 2026-10-23).
 if [ "$DRY_RUN" = 1 ]; then DECISION_LOG=/dev/null
 else mkdir -p "$(dirname "$DECISION_LOG")" && : >> "$DECISION_LOG" || exit 2; fi
@@ -3396,24 +3397,44 @@ retention() {
 fmt_kb() { if [ "$1" -ge 1048576 ]; then printf '%sG' "$(( $1 / 1048576 ))"; else printf '%sM' "$(( $1 / 1024 ))"; fi; }
 mark_text() { printf '%s%%' "$1"; [ -z "$2" ] || printf '/%s' "$2"; }
 
+# W1-T15869: each file keeps GROWTH_WINDOW_HOURS of samples per device, and the estimate is a least-squares fit over
+# every sample in that window from this file and its janitor-disk-usage-*.tsv siblings (the hourly root pass and the
+# six-hourly user pass), falls included, so one rise between two close samples is not extrapolated to a day.
+growth_files() {
+  local dir="${GROWTH_FILE%/*}" f
+  [ "$dir" != "$GROWTH_FILE" ] || dir=.
+  [ -f "$GROWTH_FILE" ] && [ ! -L "$GROWTH_FILE" ] && printf '%s\n' "$GROWTH_FILE"
+  for f in "$dir"/janitor-disk-usage-*.tsv; do
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$f" != "$GROWTH_FILE" ] && printf '%s\n' "$f"
+  done
+}
 report_disk_growth() {
   local now="$1" device="$2" used="$3" avail="$4" mount="$5" line
-  [ -f "$GROWTH_FILE" ] && [ ! -L "$GROWTH_FILE" ] || return 0
+  local -a files=()
+  [ "$DRY_RUN" != 1 ] || return 0
+  while IFS= read -r line; do files+=("$line"); done < <(growth_files)
+  [ "${#files[@]}" -gt 0 ] || return 0
   line="$(awk -F '\t' -v now="$now" -v device="$device" -v used="$used" -v avail="$avail" -v mount="$mount" \
-    -v horizon="$GROWTH_HORIZON_HOURS" '
-      $1 == device && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && now > $2 && used > $3 {
-        elapsed = now - $2
-        growth = used - $3
-        hours = avail * elapsed / growth / 3600
+    -v horizon="$GROWTH_HORIZON_HOURS" -v window="$GROWTH_WINDOW_HOURS" -v uid="$RUN_UID" '
+      $1 == device && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $2 < now && $2 >= now - window * 3600 { t[++n] = $2; u[n] = $3 }
+      END {
+        if (n == 0) exit
+        t[++n] = now; u[n] = used; first = now
+        for (i = 1; i <= n; i++) { mt += t[i]; mu += u[i]; if (t[i] < first) first = t[i] }
+        mt /= n; mu /= n
+        for (i = 1; i <= n; i++) { sxy += (t[i] - mt) * (u[i] - mu); sxx += (t[i] - mt) ^ 2 }
+        if (sxx <= 0) exit
+        slope = sxy / sxx
+        if (slope <= 0) exit
+        hours = avail / slope / 3600
         if (hours <= horizon)
-          printf "DISK-GROWTH mount=%s device=%s fills_within_hours=%.1f free_bytes=%.0f growth_bytes_per_day=%.0f",
-            mount, device, hours, avail * 1024, growth * 1024 * 86400 / elapsed
-        exit
-      }' "$GROWTH_FILE" 2>/dev/null)" || return 0
+          printf "DISK-GROWTH mount=%s device=%s fills_within_hours=%.1f free_bytes=%.0f growth_bytes_per_day=%.0f samples=%d span_hours=%.1f uid=%s",
+            mount, device, hours, avail * 1024, slope * 1024 * 86400, n, (now - first) / 3600, uid
+      }' "${files[@]}" 2>/dev/null)" || return 0
   [ -z "$line" ] || log "$line"
 }
 save_disk_growth() {
-  local samples="$1" dir="${GROWTH_FILE%/*}" temp
+  local samples="$1" now="$2" dir="${GROWTH_FILE%/*}" temp kept=""
   [ "$DRY_RUN" != 1 ] && [ -n "$samples" ] || return 0
   [ "$dir" != "$GROWTH_FILE" ] || dir=.
   if [ -L "$GROWTH_FILE" ] || { [ -e "$GROWTH_FILE" ] && [ ! -f "$GROWTH_FILE" ]; } ||
@@ -3421,7 +3442,12 @@ save_disk_growth() {
     log "WARN $GROWTH_FILE: disk growth sample could not be written"
     return 0
   fi
-  if ! { printf '%s' "$samples" > "$temp" && mv -f -- "$temp" "$GROWTH_FILE"; }; then
+  if [ -f "$GROWTH_FILE" ]; then
+    kept="$(awk -F '\t' -v now="$now" -v window="$GROWTH_WINDOW_HOURS" \
+      'NF == 3 && $2 ~ /^[0-9]+$/ && $2 < now && $2 >= now - window * 3600' "$GROWTH_FILE" 2>/dev/null)"
+    [ -z "$kept" ] || kept="$kept"$'\n'
+  fi
+  if ! { printf '%s%s' "$kept" "$samples" > "$temp" && mv -f -- "$temp" "$GROWTH_FILE"; }; then
     rm -f -- "$temp"
     log "WARN $GROWTH_FILE: disk growth sample could not be written"
   fi
@@ -3467,7 +3493,7 @@ judge_filesystems() {
       FS_FAILED=1
     fi
   done
-  save_disk_growth "$samples"
+  save_disk_growth "$samples" "$now"
   [ -z "$fails" ] || printf '%s' "$fails"
 }
 
