@@ -296,7 +296,9 @@ import { ledgerCompactCommand, type LedgerCompactCommandDeps } from "./lib/ledge
 import { compactLedgerInWorker } from "./lib/ledger-compact-worker.js";
 import { readModelCommand } from "./lib/read-model-cli.js";
 export { ledgerCompactCommand } from "./lib/ledger-compact.js";
+import { writeLedgerColdShadowCutoff } from "./lib/ledger-cold-index.js";
 import {
+  DEFAULT_LEDGER_COMPACTION_TRIGGER,
   decideLedgerCompaction,
   ledgerCompactionProtectedHours,
   readLedgerCorpusPressure,
@@ -22790,10 +22792,14 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       const config = configFor();
       const ledgerPath = ledgerPathFor(config);
       const stateDir = dirname(ledgerPath);
+      const sized: Array<{ name: string; bytes: number }> = [];
       const pressure = readLedgerCorpusPressure(stateDir, {
         readdir: readdirSync,
         sizeOf: (path) => statSync(path).size,
+        onRotation: (name, bytes) => sized.push({ name, bytes }),
       });
+      writeLedgerColdShadowCutoff(stateDir, sized, DEFAULT_LEDGER_COMPACTION_TRIGGER.maxArchiveBytes, clock,
+        (path, content) => writeAtomic(path, content));
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
       return decideLedgerCompaction(pressure, lastFiredAtMs, clock.now());
     });
