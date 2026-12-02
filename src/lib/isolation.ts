@@ -1,8 +1,11 @@
 import { mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { loadConfig, type Config } from "./config.js";
 import { capStderrExcerpt, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
+import { ISOLATION_PROBE_STEP, updateIsolationProbeAlert } from "./isolation-health.js";
+import { ledgerPathFor } from "./ledger-path.js";
+import { createIncrementalLedgerUnion } from "./ledger-union.js";
 import { reapWorkerScratch } from "./worker-scratch.js";
 
 /**
@@ -162,35 +165,9 @@ export function assessIsolation(e: IsolationEvidence): { isolated: boolean; reas
 }
 
 /**
- * W1-T2755 — the reason a FAILED isolation verdict reports, chosen from the signal that
- * actually produced the failure.
- *
- * THE DEFECT THIS CLOSES. {@link assessIsolation} sees only {@link IsolationEvidence} — two
- * counts. It cannot see whether the probe SPAWN failed, so a probe that never ran (a CLI
- * refusing to start, a transport failure, a spawn error) yields `NaN` counts and gets the
- * "counts could not be parsed" reason, which then travels into BOTH the
- * `isolation_preflight_failed` ledger row and the thrown {@link IsolationError} message. A
- * reader following that verdict investigates the report PARSER; the real cause is sitting in
- * `isError`/`transcript`, already carried into this function and used only for the row's
- * `stderr_excerpt`. MEASURED COST: a full day of investigation aimed at the isolation prompt
- * and the parser when the actual cause was the Codex CLI refusing a non-git-repo cwd (fixed
- * separately as W1-T2754). Same shape as the #981 ledger defect CLAUDE.md records — a line
- * must carry the reason from the decision that produced its outcome.
- *
- * THE VERDICT IS UNTOUCHED. This chooses a STRING. `assessIsolation` still decides
- * `isolated`, the caller still throws, and an unproven probe still fails closed. Nothing here
- * can turn a failure into a pass.
- *
- * THE THREE CASES, in the order they are distinguished:
- *  1. PROVEN BROKEN — counts parsed and at least one is nonzero. `assessIsolation`'s reason
- *     already names the observed leakage exactly; it is returned unchanged. A spawn that
- *     errored but still somehow produced parseable nonzero counts is a real leak either way.
- *  2. SPAWN FAILED — counts unparseable AND `isError`. The probe did not produce a report to
- *     parse; report the spawn's own text.
- *  3. GENUINELY UNPARSEABLE — counts unparseable, no error, but the probe DID return output.
- *     This is the case the parse-failure message exists for, and it keeps it verbatim.
- *  4. AMBIGUOUS — counts unparseable, no error signal, and no output either. Neither signal is
- *     present, so neither explanation is earned; say exactly that rather than blame the parser.
+ * W1-T2755: explain the result from the observed evidence. Parsed counts determine
+ * the verdict. When counts are missing, distinguish a spawn failure, an unparseable
+ * report, and an empty transcript with no error signal.
  */
 export function isolationFailureReason(
   evidence: IsolationEvidence,
@@ -211,6 +188,41 @@ export function isolationFailureReason(
   if (transcript.trim() !== "") return verdict.reason; // (3) real parse failure — keep the message it exists for
   // (4) no counts, no error, no output.
   return "the probe returned no output and reported no error, so neither a parse failure nor a spawn failure is established — isolation UNPROVEN";
+}
+
+const CONFIG_NOTICE = /^Claude configuration file not found at: [^\r\n]+\r?\nA backup file exists at: [^\r\n]+\r?\nYou can manually restore it by running: cp -f [^\r\n]+(?:\r?\n|$)/gm;
+const WORKER_ERROR_PREFIX = "[collectWorkerResult] error-result throw swallowed: ";
+const SDK_ERROR_PREFIX = "Claude Code returned an error result: ";
+const readProbeHistory = createIncrementalLedgerUnion({
+  holder: "isolation-probe-health", reducerVersion: "1",
+  project: ({ ts, step, run_id, isolated, cached, reason }) => ({ ts, step, run_id, isolated, cached, reason }),
+});
+
+function envelopeError(line: string): string | undefined {
+  if (!line.trimStart().startsWith("{") || !line.includes('"errors"')) return undefined;
+  try {
+    const envelope = JSON.parse(line);
+    if (envelope.type === "result" && envelope.is_error === true && Array.isArray(envelope.errors)) {
+      return envelope.errors.find((entry: unknown) => typeof entry === "string" && entry.trim())?.trim();
+    }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // A partial envelope remains in the excerpt as ordinary transcript text.
+  }
+  return undefined;
+}
+
+function probeDiagnostic(raw: string): { transcript: string; error?: string } {
+  const transcript = raw.replace(CONFIG_NOTICE, "");
+  const lines = transcript.split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    const payload = line.startsWith(WORKER_ERROR_PREFIX) ? line.slice(WORKER_ERROR_PREFIX.length) : envelopeError(line);
+    if (payload === undefined || payload.trim() === "") continue;
+    const error = payload.startsWith(SDK_ERROR_PREFIX) ? payload.slice(SDK_ERROR_PREFIX.length) : payload;
+    lines.splice(index, 1);
+    return { transcript: [line, ...lines].join("\n"), error: error.trim().split(/\r?\n/, 1)[0] };
+  }
+  return { transcript };
 }
 
 /** What one probe execution returns to the verdict layer. */
@@ -418,7 +430,8 @@ export async function probeIsolation(opts: {
   exec?: ProbeExecutor;
 }): Promise<{ isolated: true; reason: string; evidence: IsolationEvidence; costUsd: number }> {
   const log = opts.log ?? (() => {});
-  const exec = opts.exec ?? defaultExecutor(opts.settingsFile, opts.config ?? loadConfig(), opts.budgetUsd);
+  let config = opts.config;
+  const exec = opts.exec ?? defaultExecutor(opts.settingsFile, config ??= loadConfig(), opts.budgetUsd);
 
   const r = await exec();
   const evidence: IsolationEvidence = { aliasCount: r.aliasCount, functionCount: r.functionCount };
@@ -427,58 +440,56 @@ export async function probeIsolation(opts: {
   if (r.functionNames) evidence.functionNames = r.functionNames;
   const verdict = assessIsolation(evidence);
   const costUsd = r.costUsd ?? 0;
-  // W1-T2755: pick the reason from the signal that actually produced this outcome, BEFORE the
-  // first ledger row is written. Hoisted above `isolation.probe` on purpose: that row is
-  // written on EVERY probe, so it is the one a reader scanning probe history sees, and leaving
-  // it saying "counts could not be parsed" on a spawn failure would recreate this task's own
-  // defect on the forensic surface it did its damage on. TOTAL and SAFE to call
-  // unconditionally: `isolationFailureReason` returns `verdict.reason` untouched whenever the
-  // counts parsed, which covers every isolated (0/0) and proven-broken (nonzero) outcome — only
-  // the unparseable-counts paths can differ, and those are exactly the misattributed ones.
-  const failureReason = isolationFailureReason(evidence, verdict, r);
+  const diagnostic = r.isError ? probeDiagnostic(r.transcript) : { transcript: r.transcript };
+  const reason = diagnostic.error
+    ? capStderrExcerpt(diagnostic.error) + "\n" + isolationFailureReason(evidence, verdict, { isError: r.isError })
+    : isolationFailureReason(evidence, verdict, { isError: r.isError, transcript: diagnostic.transcript });
+  const diagnosticFields = {
+    reason,
+    ...(r.isError ? { stderr_excerpt: capStderrExcerpt(diagnostic.transcript) } : {}),
+  };
+  // The spend-role census keys cost-bearing log calls by their literal step.
   log("isolation.probe", {
     isolated: verdict.isolated,
-    reason: failureReason,
     alias_count: evidence.aliasCount,
     function_count: evidence.functionCount,
     alias_names: evidence.aliasNames ?? null,
     function_names: evidence.functionNames ?? null,
     cost_usd: costUsd,
-    // W1-T238: the probe spawn's own stderr/error-result text, capped, ONLY when
-    // the underlying worker call itself errored — a clean probe spawn never
-    // gets this field, so a passing run's ledger line stays exactly as it was.
-    ...(r.isError ? { stderr_excerpt: capStderrExcerpt(r.transcript) } : {}),
+    ...diagnosticFields,
   });
+  if (config && opts.log) {
+    // Run-task supplies both the config and its durable ledger logger.
+    try {
+      const stateDir = dirname(ledgerPathFor(config));
+      updateIsolationProbeAlert({
+        stateDir,
+        readRows: () => {
+          const read = readProbeHistory(stateDir, { step: ISOLATION_PROBE_STEP, refuseIncomplete: true });
+          if (!read.ok) throw new Error(`isolation probe history unreadable: ${read.unread.join(", ")}`);
+          return read.rows;
+        },
+      });
+    } catch (error) {
+      console.warn("could not update isolation probe alert: " + String(error));
+    }
+  }
   if (!verdict.isolated) {
-    // Named error carrying the OBSERVED count (W1-T17 acceptance #1) AND, when the
-    // probe reported them, the OBSERVED names — logged as its own ledger event,
-    // distinct from the run-level `verdict` line the caller (run-task.ts) appends
-    // when it converts this throw into a terminal run outcome.
+    // This probe row precedes the terminal run verdict recorded by the caller.
     log("isolation_preflight_failed", {
       alias_count: evidence.aliasCount,
       function_count: evidence.functionCount,
       alias_names: evidence.aliasNames ?? null,
       function_names: evidence.functionNames ?? null,
-      reason: failureReason,
-      // W1-T1112: this row is the run-terminating VERDICT — the one a reader follows
-      // when the run dies — so it must carry the spawn's own error text itself, not
-      // just point at the sibling `isolation.probe` row written the same millisecond.
-      // SAME condition as that row's `stderr_excerpt` (W1-T238): present only when the
-      // underlying worker call itself errored, so a proven-broken (nonzero count) or
-      // unproven (unparseable count) verdict on a CLEAN spawn still carries no excerpt.
-      ...(r.isError ? { stderr_excerpt: capStderrExcerpt(r.transcript) } : {}),
+      ...diagnosticFields,
     });
-    // OBSERVED (W1-T91/P23 part i): the actual measured counts when both parsed
-    // cleanly (a proven-broken state — nonzero leakage), or the literal "unproven"
-    // when either count was unparseable (NaN) — the SAME unproven state
-    // assessIsolation already fails closed on, now named explicitly for readers
-    // that never see the prose `reason`.
+    // W1-T91/P23: carry the measured counts or the explicit unproven state.
     const observed =
       Number.isFinite(evidence.aliasCount) && Number.isFinite(evidence.functionCount)
         ? `${evidence.aliasCount} aliases, ${evidence.functionCount} functions`
         : "unproven";
     throw new IsolationError(
-      `isolation_preflight_failed: ${failureReason} — FAIL CLOSED, the run does not proceed`,
+      `isolation_preflight_failed: ${isolationFailureReason(evidence, verdict, r)} — FAIL CLOSED, the run does not proceed`,
       observed,
       r.childEnvKeys ?? [],
       r.accountLabel,
