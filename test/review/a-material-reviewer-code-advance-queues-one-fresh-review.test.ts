@@ -21,7 +21,9 @@ import {
   DEFAULT_SWEEP_POLICY, REVIEW_REQUEUED_STEP, REVIEW_STATUS_RESTORED_STEP, runSweep, type OpenPrView, type ReviewDispatchMode,
   type SweepDeps,
 } from "#src/lib/sweep.js";
-import { buildSweepEffects as commandEffects, reviewerCodeAdvanceFor, type SweepCommandHost } from "#src/cli/commands/sweep.js";
+import {
+  buildSweepEffects as commandEffects, reviewerCodeAdvanceFor, withReviewerCodeMergeProbe, type SweepCommandHost,
+} from "#src/cli/commands/sweep.js";
 // @ts-expect-error — plain .mjs script with no type declarations
 import { attest } from "#scripts/merge-queue-review-attest.mjs";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
@@ -449,4 +451,42 @@ test("W1-T14577: the reviewer advance fixture stays fresh at any clock", async (
   assert.equal(f.requeues().length, 0, "no reviewer-code advance, so nothing is requeued");
   assert.equal(f.reviews.length, 0);
   assert.equal(gh.posts().length, 0);
+});
+
+test("W1-T15713 criterion 2: the sweep's requeue merge read test-merges the fetched pull head with fetched origin/main", async (t) => {
+  const origin = gitRepo({ scope: t, kind: "t15713-origin" });
+  const commit = (path: string, text: string): string => {
+    writeFileSync(join(origin.dir, path), text);
+    origin.git("add", "-A");
+    origin.git("commit", "--quiet", "-m", path);
+    return origin.git("rev-parse", "HEAD");
+  };
+  const base = commit("a.txt", "base\n");
+  origin.git("checkout", "--quiet", "-b", "conflicting");
+  const conflicting = commit("a.txt", "head\n");
+  origin.git("checkout", "--quiet", "-b", "clean", base);
+  const clean = commit("b.txt", "beside\n");
+  origin.git("checkout", "--quiet", "main");
+  const main = commit("a.txt", "main\n");
+  origin.git("update-ref", "refs/pull/7/head", conflicting);
+  origin.git("update-ref", "refs/pull/8/head", clean);
+  const checkout = gitRepo({ scope: t, kind: "t15713-checkout", cloneFrom: origin.dir });
+
+  const advance = reviewerCodeAdvanceFor({ owner: OWNER, repo: REPO, ledgerPath: join(makeTempDir("t15713"), "ledger.ndjson"),
+    runId: "sweep-t15713" }, judgeAt(HISTORY.code));
+  const probe = withReviewerCodeMergeProbe(advance, checkout.dir)?.mergeProbe;
+  assert.ok(probe, "the entrypoint's reviewer-code effects carry the merge read");
+  const view = (prNumber: number, headSha: string) => ({ prNumber, headSha }) as OpenPrView;
+  assert.deepEqual(await probe(view(7, conflicting)), { verdict: "conflict", paths: ["a.txt"], mainSha: main });
+  const merged = await probe(view(8, clean));
+  assert.equal(merged.verdict, "clean", JSON.stringify(merged));
+  assert.equal(merged.mainSha, main);
+  const missing = await probe(view(9, clean));
+  assert.equal(missing.verdict, "unreadable", JSON.stringify(missing));
+  assert.match(String((missing as { reason?: string }).reason), /pull head could not be fetched/);
+  assert.equal(missing.mainSha, main);
+  const gone = await withReviewerCodeMergeProbe(advance, join(checkout.dir, "absent"))!.mergeProbe!(view(7, conflicting));
+  assert.equal(gone.verdict, "unreadable", JSON.stringify(gone));
+  assert.match(String((gone as { reason?: string }).reason), /origin\/main could not be fetched/);
+  assert.equal(withReviewerCodeMergeProbe(undefined, checkout.dir), undefined, "no reviewer-code effects, no merge read");
 });
