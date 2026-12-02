@@ -2214,16 +2214,16 @@ export async function runReview(host: ReviewCommandHost, args: {
         // W1-T14146: every reviewer call, the judge's and its shadow's, carries the reviewed work, so its assignment
         // receipt records the plan task's class.
         const reviewedWork = reviewedTaskWork(task, replayInput);
-        const reviewerSpawnWorker: typeof spawnWorker = (spawnArgs) => reviewerSpawn(withReceiptWork(spawnArgs, reviewedWork));
+        const reviewerSpawnWithReceipt: typeof spawnWorker = (spawnArgs) => reviewerSpawn(withReceiptWork(spawnArgs, reviewedWork));
         // The calibration case reports its total separately; its call rows supply that total.
         const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
         // W1-T4615: assigned before the provider call, so every later stream event names the routed model.
         let reviewerAssignment: WorkerSelectionAssignment | undefined;
-        const spawnWithinDurationTail = async (spawnArgs: SpawnWorkerArgs): Promise<WorkerResult> => {
+        const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs): Promise<WorkerResult> => {
           const stop = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
-            const result = args.account(await reviewerSpawnWorker({
+            const result = args.account(await reviewerSpawnWithReceipt({
               ...spawnArgs,
               signal: stop.signal,
               onSelectionAssignment: (assignment) => {
@@ -2267,47 +2267,45 @@ export async function runReview(host: ReviewCommandHost, args: {
           let priorSignal: string | undefined;
           for (;;) {
             reviewerAssignment = undefined as WorkerSelectionAssignment | undefined;
-            reviewer = await spawnWithinDurationTail(
-              {
-                cwd: snapshot.cwd,
-                permissionMode: "bypassPermissions",
-                settingsFile: args.settingsFile,
-                // MOUNT-GOVERNED (§9, W1-T63/P10): model/effort/max_turns come from the
-                // resolved "reviewer" mount, never a hardcoded literal. Before this, an
-                // undeclared 12-turn cap with no model/effort override walled
-                // `error_max_turns` on every substantive code PR — a floor-only PASS silently masquerading
-                // as a completed review (P10-a; reviewerOutcome below makes it legible).
-                model: reviewerSpawnMount!.model,
-                mountProvider: reviewerSpawnMount!.provider,
-                excludeProviders: args.excludeProviders,
-                effort: reviewerSpawnMount!.effort,
-                maxTurns: reviewerSpawnMount!.maxTurns,
-                maxBudgetUsd: args.budgetUsd,
-                config: args.config,
-                queryFn: args.reviewerQueryFn, // W1-T2205: absent ⇒ the real SDK query(), unchanged.
-                // W1-T2829/W1-T2946: preserve read-only tools while granting Codex narrow TMPDIR writes and dependency reads.
-                tools: SPECIALIST_TOOLS, sandboxIntent: "disposable-review", sandboxReadRoots: snapshot.dependencyReadRoots,
-                // REVIEW-CASH-DIVERT: OFFER THE CASH SURFACE. Without this the auction's divert chain refuses
-                // this spawn outright ("tool surface is not implementable by cash"), which under a
-                // full squeeze takes the REQUIRED `remudero-review` check down and with it every
-                // merge on the board. One unconditional line, exactly like recon/diagnose — the
-                // branch lives in `cashDivertSpawnFields`, where a unit test can reach it.
-                ...cashDivertSpawnFields("review"),
-                runId: args.runId,
-                taskId: task.id,
-                // Reviews are admission-gating work.  Give the advisory worker the same idle-activity
-                // watchdog as dispatch workers so a provider/SDK stall cannot hold the decision claim
-                // (and leave `remudero-review=pending`) forever.  The deterministic floor still posts
-                // a terminal verdict when this bound trips.
-                ...reviewerClockBound,
-                streamObserver: args.workerTelemetry
-                  ? (event) => args.workerTelemetry!.observer(attributeWorkerStreamEvent({ ...event, workerRole: "reviewer", cwd: snapshot.cwd, provider: reviewerSpawnMount!.provider, requestedModel: reviewerSpawnMount!.model }, reviewerAssignment))
-                  : undefined,
-                reviewer: { recordedProofCommands, cwd: snapshot.cwd },
-                promptTemplate,
-                prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
-              },
-            );
+            reviewer = await reviewerSpawnWorker({
+              cwd: snapshot.cwd,
+              permissionMode: "bypassPermissions",
+              settingsFile: args.settingsFile,
+              // MOUNT-GOVERNED (§9, W1-T63/P10): model/effort/max_turns come from the
+              // resolved "reviewer" mount, never a hardcoded literal. Before this, an
+              // undeclared 12-turn cap with no model/effort override walled
+              // `error_max_turns` on every substantive code PR — a floor-only PASS silently masquerading
+              // as a completed review (P10-a; reviewerOutcome below makes it legible).
+              model: reviewerSpawnMount!.model,
+              mountProvider: reviewerSpawnMount!.provider,
+              excludeProviders: args.excludeProviders,
+              effort: reviewerSpawnMount!.effort,
+              maxTurns: reviewerSpawnMount!.maxTurns,
+              maxBudgetUsd: args.budgetUsd,
+              config: args.config,
+              queryFn: args.reviewerQueryFn, // W1-T2205: absent ⇒ the real SDK query(), unchanged.
+              // W1-T2829/W1-T2946: preserve read-only tools while granting Codex narrow TMPDIR writes and dependency reads.
+              tools: SPECIALIST_TOOLS, sandboxIntent: "disposable-review", sandboxReadRoots: snapshot.dependencyReadRoots,
+              // REVIEW-CASH-DIVERT: OFFER THE CASH SURFACE. Without this the auction's divert chain refuses
+              // this spawn outright ("tool surface is not implementable by cash"), which under a
+              // full squeeze takes the REQUIRED `remudero-review` check down and with it every
+              // merge on the board. One unconditional line, exactly like recon/diagnose — the
+              // branch lives in `cashDivertSpawnFields`, where a unit test can reach it.
+              ...cashDivertSpawnFields("review"),
+              runId: args.runId,
+              taskId: task.id,
+              // Reviews are admission-gating work.  Give the advisory worker the same idle-activity
+              // watchdog as dispatch workers so a provider/SDK stall cannot hold the decision claim
+              // (and leave `remudero-review=pending`) forever.  The deterministic floor still posts
+              // a terminal verdict when this bound trips.
+              ...reviewerClockBound,
+              streamObserver: args.workerTelemetry
+                ? (event) => args.workerTelemetry!.observer(attributeWorkerStreamEvent({ ...event, workerRole: "reviewer", cwd: snapshot.cwd, provider: reviewerSpawnMount!.provider, requestedModel: reviewerSpawnMount!.model }, reviewerAssignment))
+                : undefined,
+              reviewer: { recordedProofCommands, cwd: snapshot.cwd },
+              promptTemplate,
+              prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
+            });
             assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha);
             if (priorSignal !== undefined && reviewer.exit?.kind === "signal") {
               log("review.reviewer.signal_ended_twice", {
@@ -2383,7 +2381,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           mounts: () => [args.reviewerMount!, resolveRiskJudgeMount(loadMounts(mountsPath(repoRoot)))],
           log,
           judge: async (mount) => {
-            const shadow = args.account(await reviewerSpawnWorker({
+            const shadow = args.account(await reviewerSpawnWithReceipt({
               cwd: snapshot.cwd, permissionMode: "bypassPermissions", settingsFile: args.settingsFile,
               model: mount.model, mountProvider: mount.provider, effort: mount.effort,
               maxTurns: Math.min(mount.maxTurns, 12), maxBudgetUsd: SHADOW_JUDGE_MAX_BUDGET_USD,
