@@ -563,3 +563,33 @@ test("W1-T14973 criterion 1: retained Codex sessions are measured when safety pr
     }
   }
 });
+
+test("W1-T15869 criterion 1: the disk growth estimate fits every sample in its window, falls included, across the pass identities' files", () => {
+  const { fx, env } = setup();
+  const dir = join(fx.root, "growth");
+  mkdirSync(dir);
+  const own = join(dir, "janitor-disk-usage-1000.tsv");
+  const sibling = join(dir, "janitor-disk-usage-0.tsv");
+  const now = Math.floor(Date.now() / 1000);
+  const row = (hoursAgo: number, used: number) => `/dev/fake\t${now - hoursAgo * 3600}\t${used}\n`;
+  // A sawtooth: flat for a day, a fall an hour ago, back up now. The last single rise reads as 100000 KB an hour.
+  writeFileSync(own, row(24, 500000) + row(12, 500000) + row(60, 100000));
+  writeFileSync(sibling, row(18, 500000) + row(6, 500000) + row(1, 400000));
+  const flat = run(fx, { ...env, RMD_CLEANUP_GROWTH_FILE: own, FAKE_USED: "500000", RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(flat.status, 0, flat.stderr);
+  assert.doesNotMatch(flat.stdout, /^DISK-GROWTH /m, `a flat day with one dip is not growth:\n${flat.stdout}`);
+  const saved = readFileSync(own, "utf8");
+  assert.doesNotMatch(saved, new RegExp(`\\t${now - 60 * 3600}\\t`), "a sample older than the window is dropped");
+  assert.equal(saved.trim().split("\n").length, 3, saved);
+
+  // A steady rise of 10000 KB an hour over a day, read from both files.
+  writeFileSync(own, row(24, 260000) + row(12, 380000));
+  writeFileSync(sibling, row(18, 320000) + row(6, 440000));
+  const rising = run(fx, { ...env, RMD_CLEANUP_GROWTH_FILE: own, FAKE_USED: "500000", RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(rising.status, 0, rising.stderr);
+  assert.match(rising.stdout, /^DISK-GROWTH .*device=\/dev\/fake fills_within_hours=50\.0 .* samples=5 span_hours=24\.0 uid=\d+$/m);
+
+  const dry = run(fx, { ...env, RMD_CLEANUP_GROWTH_FILE: own, FAKE_USED: "500000", DRY_RUN: "1", RMD_CLEANUP_ONLY_TMP: "1" });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.doesNotMatch(dry.stdout, /^DISK-GROWTH /m, "a dry run neither reports nor saves");
+});
