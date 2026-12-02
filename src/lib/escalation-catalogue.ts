@@ -7,7 +7,7 @@ import {
 } from "./daemon.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
-import { readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
 import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
 import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
@@ -1243,9 +1243,10 @@ export const CLAIM_STALL_CLEARED_STEP = "dispatch.claim_stall.cleared";
 
 type ClaimStallCtx = { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway };
 
-/** The stall's own rows, read off the event loop from the ledger union (live file and rotations). */
+/** The page's own rows, read off the event loop from the ledger union (live file and rotations). W1-T15633: through the
+ *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation. */
 async function claimStallRows(ctx: ClaimStallCtx, steps: readonly string[]): Promise<Array<Record<string, unknown>>> {
-  return readLedgerUnionRecords(dirname(ctx.ledgerPath), { step: steps });
+  return (await ledgerRowsFor(dirname(ctx.ledgerPath), { steps: [...steps] })).rows;
 }
 
 /**

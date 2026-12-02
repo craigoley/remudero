@@ -532,6 +532,24 @@ export function parseBaseline(text, label) {
 }
 
 /**
+ * The baseline's keys out of order: `writeOnly` entries and `recordOnly` keys must each be in default sort order.
+ * Sorted, two branches that each add a different key edit different lines and merge cleanly; an entry added at the
+ * top of `recordOnly` (the old habit) made every such pair conflict. Returns the first misplaced key per list.
+ */
+export function baselineOrderViolations(baseline) {
+  const firstMisplaced = (keys) => keys.find((key, i) => i > 0 && keys[i - 1] > key);
+  return [["writeOnly", firstMisplaced(baseline.writeOnly)], ["recordOnly", firstMisplaced(Object.keys(baseline.recordOnly))]]
+    .filter(([, key]) => key !== undefined).map(([list, key]) => ({ list, key }));
+}
+
+/** The refusal for an unsorted baseline, naming each misplaced key and the fix. */
+export function formatOrderReport(violations, baselinePath) {
+  return [`${GATE}: BLOCKED — ${baselinePath} is not in sorted order, so concurrent additions to it would conflict:`,
+    ...violations.map(({ list, key }) => `  ${list}: "${key}" sorts before the entry above it`),
+    `Keep "writeOnly" and the keys of "recordOnly" sorted: add a new entry at its sorted place, never at the top.`].join("\n");
+}
+
+/**
  * The ratchet. Refuses a write-only step recorded nowhere, a debt entry that is no longer write-only,
  * a debt entry that was not debt at the merge base, and a record-only entry with an empty reason.
  * `recordOnlyRead` is reported only. `baseWriteOnly` (the merge base tree's own write-only steps, or
@@ -633,6 +651,12 @@ export function main(argv, { log = console.log } = {}) {
       return 2;
     }
     const baseline = parseBaseline(readText(join(root, values.baseline), values.baseline), values.baseline);
+    // Only this checkout's own baseline: a merge base cut before the file was sorted is not this diff's to fix.
+    const disorder = baselineOrderViolations(baseline);
+    if (disorder.length > 0) {
+      log(formatOrderReport(disorder, values.baseline));
+      return 1;
+    }
     const mergeBase = gitText(root, ["merge-base", values.base, "HEAD"], `cannot resolve the merge base against ${values.base}`).trim();
     const shown = git(["show", `${mergeBase}:${values.baseline}`], { cwd: root });
     const baseBaseline = shown.status === 0 ? parseBaseline(shown.stdout, `${mergeBase}:${values.baseline}`) : null;
