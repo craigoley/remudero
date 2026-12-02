@@ -109,6 +109,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "sweep.update_branch.attempted": A_LANE_RUN_ID,
   "sweep.update_branch.pending_guard": A_LANE_RUN_ID,
   "sweep.update_branch.error": A_LANE_RUN_ID,
+  "sweep.update_branch.skipped_not_open": A_LANE_RUN_ID, // W1-T15400: the full sweep slot's stand-down, under the sweep pass's run_id
   "automerge.hold_withdrawal": A_LANE_RUN_ID,
   "automerge.shadow_refused": A_LANE_RUN_ID,
   "refusal_amendment.drafted": A_LANE_RUN_ID,
@@ -179,10 +180,12 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "review.diff_unreadable": AFTER_PR_OPENED,
   "review.finding": AFTER_PR_OPENED,
   "review.plan_lint_retry": AFTER_PR_OPENED, // W1-T11390: an explicit retry of a review that already ran
+  "review.reviewer.rerun": AFTER_PR_OPENED, // signal retry spend is read by review calibration, after the review's PR opened
   "review.post_failed": AFTER_PR_OPENED,
   "review.posted_reappended": AFTER_PR_OPENED,
   "review.skipped_closed_lifecycle": AFTER_PR_OPENED,
   "review.verdict_conflict": AFTER_PR_OPENED,
+  "review.verdict_settled": AFTER_PR_OPENED, // W1-T15413: a failing semantic sample re-asked inside a review
   "run.handoff_declined": AFTER_PR_OPENED,
   "shadow.verdict": AFTER_PR_OPENED,
   // Another run's PR.

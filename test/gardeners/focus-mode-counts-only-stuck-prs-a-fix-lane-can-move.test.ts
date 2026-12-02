@@ -40,9 +40,17 @@ function disposed(pr: number, blocker: string, ageMs: number, ts = new Date(NOW)
   return { ts, step: "sweep.disposed", pr_number: pr, blocker, blocker_age_ms: ageMs };
 }
 
+/** W1-T15382: the SLO is measured. Twenty cleared awaiting-ci episodes of 27..46 minutes on PRs nobody owns put the
+ *  pooled p95 every ageing class reads at 45 minutes. */
+const DWELL = Array.from({ length: 20 }, (_, i) => {
+  const start = NOW - 30 * 24 * 60 * MIN + i * 24 * 60 * MIN;
+  return [disposed(100 + i, "awaiting-ci", 0, new Date(start).toISOString()),
+    disposed(100 + i, "awaiting-arm", 0, new Date(start + (27 + i) * MIN).toISOString())];
+}).flat();
+
 /** The 2026-11-20 shape: 12 parked (escalated or operator-hold), 4 ageing past the SLO, 2 ageing under it, 3 moving. */
 function incidentLines(): Array<Record<string, unknown>> {
-  const lines: Array<Record<string, unknown>> = [];
+  const lines: Array<Record<string, unknown>> = [...DWELL];
   for (let pr = 1; pr <= 10; pr++) lines.push(disposed(pr, "escalated", 0));
   lines.push(disposed(11, "operator-hold", 0), disposed(12, "operator-hold", 5 * MIN));
   for (let pr = 13; pr <= 16; pr++) lines.push(disposed(pr, pr % 2 ? "own-red" : "review-failed", 50 * MIN));
@@ -143,7 +151,7 @@ test("W1-T13990 criterion 1: deriveMovableStuckOwnedCount counts the ageing clas
     "a row with no age reads as progressing");
   for (const blocker of Object.keys(adaptiveWip.WIP_BLOCKER_CLASS)) {
     const cls = adaptiveWip.WIP_BLOCKER_CLASS[blocker as keyof typeof adaptiveWip.WIP_BLOCKER_CLASS];
-    assert.equal(adaptiveWip.deriveMovableStuckOwnedCount([disposed(1, blocker, 60 * MIN)], [1], NOW), cls === "ageing" ? 1 : 0, blocker);
+    assert.equal(adaptiveWip.deriveMovableStuckOwnedCount([...DWELL, disposed(1, blocker, 60 * MIN)], [1], NOW), cls === "ageing" ? 1 : 0, blocker);
   }
 });
 

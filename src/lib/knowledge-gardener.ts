@@ -10,7 +10,7 @@ import { buildKnowledgeInventory, danglingWhyPointers, inventoryTotals, type Kno
 import { resolveCanonicalRuleId, slugifyRuleId, type MergedRuleGroup } from "./doctrine-lifecycle.js";
 import { MERGED_RULES_FILE } from "./learnings.js";
 import { GUARD_RETIREMENT_ZERO_STREAK } from "./retro-closure.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { ledgerRotationDigests, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 import { buildSkillEffectivenessReport, loadInjectableSkills, SKILL_EFFECTIVENESS_LEDGER_STEPS, stageSkillLifecycleProposal, type InjectableSkill, type SkillEffectivenessArm } from "./skill-workshop.js";
 import { updateProposalRegistry, type Proposal } from "./inbox.js";
@@ -209,16 +209,39 @@ function retireCertainties(usage: LearningUsage, activeIds: string[], rng: () =>
   return out;
 }
 
+/** Bump whenever {@link knowledgeGardenRotationDigests}' reduce changes. */
+export const KNOWLEDGE_GARDEN_DIGEST_VERSION = "1";
+/** The digest store of the measured-outcomes read, and of the skill-effectiveness read. */
+export const KNOWLEDGE_MEASURED_DIGEST_HOLDER = "knowledge-garden.measured";
+export const KNOWLEDGE_SKILL_DIGEST_HOLDER = "knowledge-garden.skill-effectiveness";
+
+/**
+ * W1-T15509: a knowledge read's archived rotations, answered from durable digests ({@link ledgerRotationDigests}),
+ * reduced to `steps`. A knowledge pass is a fresh garden child process every time, and before this every pass
+ * gunzipped and parsed every archived rotation to keep one step's rows. OBSERVED 2026-12-01 on the fleet host: one
+ * `garden run knowledge` child used 200 CPU-seconds in a 604 s sample while the host ran 10.26 cores of demand on 8,
+ * over 324 rotations (1,335 MiB gzipped). A rotation is written once, so a later pass decompresses only rotations
+ * cut since the last one; the rows are the full read's. Only a line naming a wanted step (or a torn one) is parsed.
+ */
+export function knowledgeGardenRotationDigests(stateDir: string, holder: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps): LedgerRotationHook {
+  const wanted = new Set(steps);
+  const rawPattern = new RegExp([...steps.map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "^[^{]", "[^}]$"].join("|"));
+  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    { holder, reducerVersion: KNOWLEDGE_GARDEN_DIGEST_VERSION, rawPattern }, fsDeps).rotationRecords;
+}
+
 /** W1-T14141: the newest `knowledge.measured` learnings ({@link newestMeasuredLearningOutcomes}), read
  *  through the ledger union bounded to that one step. An incomplete or unreadable union is
  *  `unreadable`, never a partial answer: a newer row the read missed could have withdrawn an older
- *  `hurts`, so no measured retirement is proposed from it. */
+ *  `hurts`, so no measured retirement is proposed from it. Archived rotations come from
+ *  {@link knowledgeGardenRotationDigests} (W1-T15509); `null` reads every archive. */
 export function readMeasuredLearningOutcomes(
   stateDir: string,
   reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
+  rotationRecords: LedgerRotationHook | null = knowledgeGardenRotationDigests(stateDir, KNOWLEDGE_MEASURED_DIGEST_HOLDER, [KNOWLEDGE_MEASURED_STEP]),
 ): { outcomes: LearningOutcome[] } | { unreadable: string } {
   try {
-    const read = reader(stateDir, { step: KNOWLEDGE_MEASURED_STEP, refuseIncomplete: true });
+    const read = reader(stateDir, { step: KNOWLEDGE_MEASURED_STEP, refuseIncomplete: true, ...(rotationRecords === null ? {} : { rotationRecords }) });
     if (!read.ok) return { unreadable: `incomplete ledger union: ${read.unread.join(", ")}` };
     return { outcomes: newestMeasuredLearningOutcomes(read.rows) };
   } catch (error) {
@@ -752,7 +775,8 @@ export function stageSkillLifecycleForAction(
   if (actions.length === 0) return;
   let ledger: ReturnType<typeof readLedgerUnionRecordsSync>;
   try {
-    ledger = readLedgerUnionRecordsSync(stateDir, { step: SKILL_EFFECTIVENESS_LEDGER_STEPS, refuseIncomplete: true });
+    ledger = readLedgerUnionRecordsSync(stateDir, { step: SKILL_EFFECTIVENESS_LEDGER_STEPS, refuseIncomplete: true,
+      rotationRecords: knowledgeGardenRotationDigests(stateDir, KNOWLEDGE_SKILL_DIGEST_HOLDER, SKILL_EFFECTIVENESS_LEDGER_STEPS) });
   } catch (error) {
     log("knowledge.gardener_failed", { phase: "skill-lifecycle-evidence", error: String(error) });
     return;

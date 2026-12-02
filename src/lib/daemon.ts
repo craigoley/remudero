@@ -1,11 +1,19 @@
 import { settledSpansByClass } from "./cost-anomaly.js";
-import { BLOCKED_ON_LOADED_CODE_STEP, blockedOnLoadedCodeRows, pendingIncidentFixes, restartCycleLedgerRows, restartCycleRow } from "./restart-cycle.js";
+import {
+  BLOCKED_ON_LOADED_CODE_STEP,
+  blockedOnLoadedCodeRows,
+  pendingIncidentFixes,
+  restartCycleLedgerRows,
+  restartCycleRow,
+  stoppedCycleRow,
+  unionIntervals,
+} from "./restart-cycle.js";
 import { createHash } from "node:crypto";
 import { GH_CHECK_IDENTITY_UNREADABLE } from "./poll-read-retry.js";
 import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMode, type FlowAllocationReading } from "./flow-allocation.js";
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
 import { dirname, join } from "node:path";
-import { defaultInstance } from "./host-memory-ledger.js";
+import { defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, flowWorkerLaunchHold } from "./host-memory-ledger.js";
 import type { LedgerRecord } from "./retro.js";
 import type { ReleaseEvidence } from "./operator-release.js";
 /** Scheduler core (W1-T12a): headless loop; launchd lives in lib/launchd.ts (W1-T12b).
@@ -56,7 +64,7 @@ import {
 import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
-import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBounds } from "./deploy-judge.js";
+import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBounds } from "./deploy-judge.js";
 import { INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   nextRunnable,
@@ -104,6 +112,7 @@ import {
   canExpeditePastWip,
   checkExpeditedStart,
   declaredExpediteReason,
+  expediteReason,
   logExpeditePastWip,
   logExpeditePastWipSettled,
   wipOnlyHold,
@@ -132,6 +141,14 @@ import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, Queu
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
   DEFAULT_SWEEP_POLICY,
+  readSweepFlowPlan,
+  readPendingSweepFlowClaims,
+  countPendingSweepFlowWorkers,
+  type SweepFlowWorkerClaim,
+  publishPendingSweepFlowWorker,
+  withSweepFlowAdmissionLock,
+  sweepFlowPeerOverage,
+  sweepFlowOccupancy,
   drainInboxDraftBatches,
   detectStaleBody,
   trackStaleReviewerSkipRecurrence,
@@ -217,7 +234,7 @@ import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
 import { defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneCpuHistoryChanged, laneCpuPayload, laneTargetPayload, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneCpuLearnerSource, type LaneMemoryReading, type LaneTarget, type RunningLane } from "./lane-governor.js";
-import type { LaneGovernorMode } from "./policy.js";
+import { loadLaneGovernorMode, type LaneGovernorMode } from "./policy.js";
 import {
   createDaemonMemoryGovernor, createHeapShadow, heapSamplePath, installedHeapShadow, installHeapShadow, quantileOf, reclaimBeforeMemoryRestart, reclaimLedgerFields, type DaemonMemoryGovernor, type HeapShadowOptions,
   decideContainerShed, readContainerShedReading, MEMORY_SHED_HELD_STEP, MEMORY_SHED_STEP,
@@ -241,7 +258,10 @@ import {
   type IdleLaneCause,
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
-import { recordBuildDemandSince, reviewPrecedenceHold } from "./review-precedence.js";
+import { recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold } from "./review-precedence.js";
+import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
+
+export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
 
 /** W1-T3978: the implement producer's exact refusal, carried as runtime metadata without widening
  * the shared RunResult union used by every other dispatch lane. */
@@ -319,6 +339,9 @@ export function startDaemonSreLane(
 /** Terminal loop states. Headroom exhaustion and pause idle in process to avoid supervisor relaunch
  * loops (W1-T197; 2026-07-22); stale exits to load newer code through a restart (W1-T126). */
 
+/** W1-T15427: drains in-flight work for a signal stop, then resolves; the caller exits after it. */
+export type SignalDrain = (signal: NodeJS.Signals) => Promise<void>;
+
 export type DaemonStopReason = "stopped" | "blocked" | "max_reached" | "error" | "stale" | "heap_pressure" | "idle_starved";
 
 /** Filesystem-free idle fallback; daemonCommand supplies the live policy value (W1-T253).
@@ -326,8 +349,6 @@ export type DaemonStopReason = "stopped" | "blocked" | "max_reached" | "error" |
  * even the type-only return edge here as a cycle. Keep this export canonical for its other callers
  * rather than re-exporting it (W1-T2895). */
 export const DEFAULT_POLL_INTERVAL_MS = 60_000;
-/** W1-T14532: the row a cycle writes when it clears the ops dispatch hold the previous cycle held. */
-export const OPS_CATALOG_HOLD_CLEARED_STEP = "dispatch.ops_catalog_hold_cleared";
 /** W1-T14532: the row a cycle writes when it skips the move tick because an earlier one has not settled. */
 export const PLAN_TASK_MOVE_IN_FLIGHT_STEP = "plan.move.tick_in_flight";
 /** W1-T14532: at most one in-flight row an hour for the same unsettled tick. */
@@ -540,6 +561,9 @@ export const RESTART_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60_000;
 /** W1-T8927: a seven-day sampling window, not a yield threshold; durations come only from completed observations. */
 /** Read the restart comparison's complete recent corpus once at boot, including phases archived out of the live tail;
  *  it carries the settled full passes too, so the sweep-bound seed survives a restart (W1-T9632). */
+/** W1-T15427: the rows stoppedCycleRow (restart-cycle.ts) bounds a predecessor's lifetime and its end by. */
+const STOPPED_CYCLE_BOUNDARY_STEPS: readonly string[] = ["daemon.boot", "daemon.freshness_exit", "daemon.memory_exit",
+  "daemon.signal_exit", "daemon.stop", "daemon.signal_drain.started", "daemon.signal_drain.completed"];
 /** The steps {@link readRestartHistoryLines} reads; a standby's rotation cache keys its warm read by the same list (W1-T14635). */
 export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict", "pr.opened", "run.phase", "recon.done", "implement.done",
   "implement.unfinished", "fallback_push.cause", SWEEP_SETTLED_STEP, EXPEDITED_STEP,
@@ -549,8 +573,11 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   "run_child.spawned", "run_child.abort",
   // W1-T15198: rotation archives the picks' waits, so the starvation bound's boot seed reads them here.
   DISPATCH_PICK_SCORED_STEP,
+  OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP,
   // W1-T11139: rotation archives the idle checkpoints, so the boot recovers a killed process's charge from the union.
-  "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary"];
+  "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary",
+  // W1-T15427 (#21395 review): a stopped cycle's boundary, which rotation may archive before the successor's boot reads it.
+  ...STOPPED_CYCLE_BOUNDARY_STEPS];
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
   rotationRecords?: LedgerRotationHook): readonly string[] {
   const read = readLedgerUnionRecordsSync(stateDir, {
@@ -1200,10 +1227,9 @@ export interface DaemonOpts {
    *  `maxSpawnInfraBackoffMs` uses, for a different signal. Policy data (rule 2). See
    *  {@link reasonAboutApiWindow} for why task identity is the discriminator (W1-T2517). */
   maxApiWindowHoldMs?: number;
-  /** How wide this tick's dispatch batch may be — `SweepPolicy.dispatchLanes` (policy data, rule 2),
-   *  resolved by the real command, never re-derived here. Ships dark: default 1, which is also the
-   *  floor, and at 1 the selection, callbacks and ordering are byte-identical to before this parameter
-   *  existed. W1-T344 owns raising the row that flips it (W1-T343). Forensics: docs/forensics/daemon.md. */
+  /** Shadow-mode width for this tick's dispatch batch — `SweepPolicy.dispatchLanes` (policy data, rule 2),
+   *  resolved by the real command, never re-derived here. Enforce mode sizes the build pool from the governor.
+   *  Forensics: docs/forensics/daemon.md. */
   laneCount?: number;
   /** Record dispatch selection timings. Defaults on. */
   selectionTiming?: boolean;
@@ -1363,7 +1389,7 @@ export interface TargetJobStallInfo {
   origin: string;
   repo: string;
   deferredForMs: number;
-  reason: "no free lane" | "lane target" | "wip budget" | "lane reserved by another job";
+  reason: "no free lane" | "lane target" | "wip budget" | "lane reserved by another job" | "flow allocation";
   inFlight: number;
   /** The enforced lane target the deferral read; `null` when no lane governor enforces one. */
   laneTarget: number | null;
@@ -1626,6 +1652,8 @@ export function isOpsPullRequestWatchRow(line: string): boolean {
 }
 
 export interface DaemonDeps {
+  /** Immutable identity of the code loaded at boot, independent of later checkout changes. */
+  loadedCodeSha?: string;
   /** W1-T13286: the selection-timing row's own clock, so timing never consumes a reading of `now` a decision depends on. */
   selectionTimingNow?: () => number;
   /** Absent by default. This reads completed state only; it never awaits a private source on the tick. */
@@ -1674,7 +1702,10 @@ export interface DaemonDeps {
   reloadPlan?: () => Plan | null | Promise<Plan | null>;
   /** Fresh merged predicate each call (re-derived from GitHub between iterations). */
   refreshMerged: (plan?: Plan) => MergedSet;
-  refreshMergedAsync?: (plan?: Plan) => Promise<MergedSet>;
+  /** Catalog reselection refreshes dispatch eligibility while preserving the tick's published review generation. */
+  refreshMergedAsync?: (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet>;
+  /** Discard the supplemental catalog projection when selection returns to public work. */
+  restorePublicDispatchProjection?: () => MergedSet | void;
   /** W1-T14893: the lane refill's merged-set read, which may reuse the tick read published moments ago; absent, the refill reads through `refreshMergedAsync`. */
   refreshMergedForRefill?: (plan?: Plan) => Promise<MergedSet>;
   /** W1-T14644: where the last refreshMerged read's projection spent its time, handed over once; undefined when it measured nothing. */
@@ -2019,6 +2050,9 @@ export interface DaemonDeps {
   /** W1-T11327: read and delete the `RESTART_REQUESTED` marker, consumed once. A defined return asks this process to
    *  leave through its freshness exit (DAEMON_EXIT_STALE), leaving run children for the next boot to adopt. */
   consumeRestartRequest?: () => { origin: string; requestedAt: string; codeSha?: string } | null;
+  /** W1-T15427: receives the drain a SIGTERM runs before the process exits (daemonCommand's `onSignal`): the drain the
+   *  freshness exit takes, bounded by the predicted end of the work in flight. The returned function withdraws it. */
+  registerSignalDrain?: (drain: SignalDrain) => () => void;
   /** W1-T14545: a freshness restart hands off to a standby while `state/daemon-handoff.on` exists. Absent: today's exit. */
   handoff?: DaemonHandoff;
   /** W1-T14662: whether a successor booting now would adopt the run child in `dir` (run-child.ts `runChildHandsOver`). Under
@@ -2040,7 +2074,7 @@ export interface DaemonDeps {
   /** W1-T4089: files and folds the fleet's own findings, on its own timer beside the main loop. */
   fleetLane?: FleetLaneDeps<number | Promise<number>>;
   /** W1-T9097: the lane governor's mode, memory reading and CPU count (lib/lane-governor.ts). Absent, the real ports over
-   *  `fleetLane`'s state directory; neither, no governor. Consulted only at two or more lanes. */
+   *  `fleetLane`'s state directory; neither, no governor. Single-lane shadow reads only the mode. */
   laneGovernor?: LaneGovernorPorts;
   /** W1-T4390: the SRE governor's second enforcer, evaluated every tick over the SRE instance's
    *  ledger ({@link stepSreGovernor}). Absent, it reads `fleetLane`'s state root — TRAP: the
@@ -2082,6 +2116,7 @@ export interface DaemonDeps {
   readFlowAllocation?: (now: number) => FlowAllocationReading;
   flowAllocationInstance?: string;
   flowAllocationPolicyPath?: string;
+  flowAllocationLocation?: Parameters<typeof readSweepFlowPlan>[0]["location"];
   /** The level-triggered PR-pipeline reconciler: the same entry point `rmd sweep` invokes, wired here so
    *  it runs once per poll iteration, re-deriving every open PR to a disposition and taking its gated
    *  action. Best-effort, and called alongside dispatch, never instead of it (W1-T77, ratifies P22).
@@ -3605,6 +3640,10 @@ function recordNearLimitHeapSample(deps: DaemonDeps, surface: string): NearLimit
 }
 
 const heapAdmissionLatches = new WeakMap<DaemonDeps, HeapAdmissionHoldLatch>();
+/** W1-T15427 (#21395 review): set once a signal drain begins. Every light pass then carries this refusal, whichever
+ *  clock or ticker runs it, and every full pass's gate asks it, so nothing new is admitted beside a drain the process
+ *  exits after. */
+const signalAdmissionHolds = new WeakMap<DaemonDeps, RestartAdmission>();
 
 function heapAdmissionHold(deps: DaemonDeps, surface: string, sample: NearLimitSample | undefined) {
   return heapAdmissionLatches.get(deps)?.read(surface, sample);
@@ -3697,8 +3736,15 @@ function heapHeldLightPass<S extends LightPassScope | undefined>(
   deps: DaemonDeps, log: (step: string, extra?: Record<string, unknown>) => void, scope: S,
 ): S | LightPassScope {
   const hold = heapHoldWhileLatched(deps, "light-pass", log);
-  if (!hold) return scope;
-  const admit: RestartAdmission = Object.assign(() => false, { heldBy: hold.reason });
+  const prior = hold ? Object.assign(() => false, { heldBy: hold.reason }) : scope?.admit;
+  if (!deps.registerSignalDrain) return hold ? { ...(scope ?? { reviewOnly: false }), admit: prior } : scope;
+  // A pass can be awaiting GitHub when SIGTERM arrives. Its captured callback must read the live hold.
+  const current = () => signalAdmissionHolds.get(deps) ?? prior;
+  const admit: RestartAdmission = Object.assign(
+    (...args: Parameters<RestartAdmission>) => current()?.(...args) !== false,
+    { recycleWait: scope?.admit?.recycleWait },
+  );
+  Object.defineProperty(admit, "heldBy", { get: () => current()?.heldBy });
   return { ...(scope ?? { reviewOnly: false }), admit };
 }
 
@@ -4107,10 +4153,14 @@ async function runGatedSweep(
     if (sweepBound.seededFrom) log("daemon.sweep.seeded", { samples: bound.samples, source: sweepBound.seededFrom });
     sweepBound.seededFrom = undefined;
     log("daemon.sweep.started", { bound_ms: bound.boundMs, bound_basis: bound.basis, samples: bound.samples });
+    // W1-T15427 (#21395 review): a top-of-tick pass carries no latch, so a signal drain closes it here too.
+    const latched = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ?? latchedAdmission?.();
     const continueReviewAdmissions = ((reviewClass: "review" | "plan-review" = "review") => deps.checkStop?.() === undefined &&
-      deps.checkPause?.() === undefined && latchedAdmission?.()?.(reviewClass, "full-sweep") !== false &&
+      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep") !== false &&
       !heapHoldWhileLatched(deps, "full-sweep", log)) as ReviewAdmissionGate;
     const workerAdmissionHold = (kind?: "review"): string | undefined => {
+      const signalHold = signalAdmissionHolds.get(deps);
+      if (signalHold) { signalHold(kind ?? "fix-dispatch", "full-sweep"); return signalHold.heldBy; }
       const sample = recordNearLimitHeapSample(deps, "admission:full-sweep");
       const hold = deps.workerAdmissionHold?.() ?? (recyclePause ? resolveFleetControlHold(deps) : undefined);
       const heap = hold ? undefined : heapWorkerAdmissionHold(deps, "full-sweep", sample, log);
@@ -4850,8 +4900,8 @@ export type LanePoolControl<R = unknown, T = { id: string }> = {
   /** W1-T13695: set by the pool. Offers one of those lanes a promised task, counted as a refill while `decide` resolves;
    *  the task starts through `admit` as a refill does. False, and `decide` is never called, for any other lane. */
   offer?: (lane: number, decide: () => Promise<T | undefined>, after?: (started: boolean) => void) => boolean;
-  /** W1-T15171: set by the caller. A refill `admit` refused may hand its lane a promised re-decision, counted as a
-   *  refill while it resolves; undefined retires the lane as before. */
+  /** A refused admission may give its lane a promised re-decision. It passes through the refill gates;
+   *  undefined retires the lane. */
   readmit?: (task: T, lane: number) => Promise<T | undefined> | undefined;
 };
 
@@ -4911,6 +4961,7 @@ export function runLanePool<T extends { id: string }, R>(
     let detachable: ((id: string) => boolean) | undefined;
     // W1-T13695: lanes past the first wave that an offer is deciding or started; `done` once the pool resolved.
     const grown = new Set<number>();
+    const readmitting = new Set<number>();
     let done = false;
     return new Promise<LanePoolOutcome<T, R>>((resolve) => {
       const finishIfIdle = (): void => {
@@ -4967,15 +5018,17 @@ export function runLanePool<T extends { id: string }, R>(
         });
         if (fault || externalFault) finishIfIdle();
       };
-      const readmit = (lane: number, task: T, isRefill: boolean): void => {
-        const again = isRefill ? control?.readmit?.(task, lane) : undefined;
+      const readmit = (lane: number, task: T): void => {
+        const again = control?.readmit?.(task, lane);
         if (again === undefined) return finishIfIdle();
+        readmitting.add(lane);
         refilling++;
         void again.then(
           (value): PromiseSettledResult<T | undefined> => ({ status: "fulfilled", value }),
           (reason: unknown): PromiseSettledResult<T | undefined> => ({ status: "rejected", reason }),
         ).then((proposal) => {
           if (detaching || fault || externalFault) return; // as a promised refill: no late start once starts closed
+          readmitting.delete(lane);
           refilling--;
           if (proposal.status === "rejected") return fail(task, lane, "refill", proposal.reason);
           take(lane, proposal.value, true);
@@ -4984,10 +5037,11 @@ export function runLanePool<T extends { id: string }, R>(
       const take = (lane: number, task: T | undefined, isRefill: boolean): void => {
         if (detaching || fault || externalFault || task === undefined) return finishIfIdle();
         const occupied = (control?.occupied?.get(task) ?? control?.occupied?.get(task.id));
-        try { if (!occupied && admit && !admit(task, lane, isRefill)) return readmit(lane, task, isRefill); }
+        try { if (!occupied && admit && !admit(task, lane, isRefill)) return readmit(lane, task); }
         catch (reason) { /* Retain the admission failure in the pool's first-fault envelope. */ return fail(task, lane, "admit", reason); }
         if (fault || externalFault) return finishIfIdle();
         const i = tasks.push(task) - 1;
+        if (lane >= initial.length) grown.add(lane);
         active++;
         owned.set(i, task.id);
         lanes.inFlight++;
@@ -5004,7 +5058,7 @@ export function runLanePool<T extends { id: string }, R>(
       if (control) control.unstarted = (laneCount) => {
         const free: number[] = [];
         if (done || initializing || detaching || fault || externalFault) return free;
-        for (let lane = initial.length; lane < laneCount; lane++) if (!grown.has(lane)) free.push(lane);
+        for (let lane = initial.length; lane < laneCount; lane++) if (!grown.has(lane) && !readmitting.has(lane)) free.push(lane);
         return free;
       };
       if (control) control.offer = (lane, decide, after) => {
@@ -5096,6 +5150,8 @@ export async function runDaemon(
     },
   });
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  // W1-T15455: the work host's fix-child precedence check decides on this cadence from the first sweep on.
+  recordDaemonPrecedenceCadence(pollIntervalMs);
   // W1-T1044: see DaemonOpts.sweepWallClockBoundMs's own doc — POLICY DATA (rule 2), threaded
   // by the real `rmd daemon` entry, defaulted here for a direct/test caller that omits it.
   const sweepWallClockBoundMs = opts.sweepWallClockBoundMs ?? DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS;
@@ -5141,6 +5197,10 @@ export async function runDaemon(
   let staleSinceMs: number | undefined;
   // W1-T12230: when this lifetime first read each commit of a stale advance, by sha.
   const changeFirstReadMs = new Map<string, number>();
+  // W1-T15462: when this lifetime itself first read each commit behind origin, by sha. Never the earlier start a
+  // live-edit restore carries (heldSinceMs dates the restart pressure above, not when this commit was first seen), so a
+  // fix's blocked rows run from its own first stale reading.
+  const changeOwnFirstReadMs = new Map<string, number>();
   let lastAdvanceSha: string | undefined;
   let lastAdvanceAtMs: number | undefined;
   let advancesCoalesced = 0;
@@ -5200,8 +5260,8 @@ export async function runDaemon(
   let idleLaneDispatchable = 0;
   let idleLaneBusyLanes = 0;
   let idleLaneFreshnessDrain = false;
-  // W1-T8235: the lanes this daemon fills — the figure the refill path sizes its pool by.
-  const idleLaneCapacity = Math.max(1, opts.laneCount ?? 1);
+  // Use the same capacity for admission and idle accounting, including when the learned CPU bound grows the pool.
+  let laneCount = Math.max(1, opts.laneCount ?? 1);
   let livenessPulse: ReturnType<typeof startLivenessPulse> | undefined;
   // W1-T14608: the no-start watch. Unwired, it does not exist: no ledger read, no predicate, no row.
   const noStart = deps.onNoTaskStarted === undefined ? undefined : {
@@ -5300,7 +5360,7 @@ export async function runDaemon(
       cause: idleLaneTickCause,
       freshnessDrain: idleLaneFreshnessDrain,
       selectionRan,
-      capacity: idleLaneCapacity,
+      capacity: laneCount,
       ...(idleLaneTickHold ? { hold: idleLaneTickHold } : {}),
     });
     // W1-T8235: one row when the (cause, idle slots, hold) triple changes, never one per tick.
@@ -5311,7 +5371,7 @@ export async function runDaemon(
         checkpoint: true,
         cause: after.cause,
         idle_slots: after.idleSlots,
-        capacity: idleLaneCapacity,
+        capacity: laneCount,
         dispatchable: after.dispatchable,
         hold: after.hold,
         // W1-T11139: the charged, unsummarized window rides the checkpoint, so a kill loses none of it.
@@ -5337,8 +5397,8 @@ export async function runDaemon(
     const state = idleLaneAccount.state;
     idleLaneAccount = accountIdleLaneMinutes(idleLaneAccount, {
       atMs,
-      busyLanes: idleLaneCapacity - state.idleSlots,
-      capacity: idleLaneCapacity,
+      busyLanes: laneCount - state.idleSlots,
+      capacity: laneCount,
       dispatchable: state.dispatchable,
       cause: state.cause ?? undefined,
       freshnessDrain: idleLaneFreshnessDrain,
@@ -5676,6 +5736,20 @@ export async function runDaemon(
   // immediately; it cannot synchronously reread the seven-day ledger union on the throttled tick. A new boot, new rung.
   containerShedBoots.set(deps, { teardownMs: restartWorkHistory(restartHistoryLines, clockFromDateFn(deps.now).now()).yieldCost.ms });
   deps.bootPhases?.mark("restart_history");
+  // W1-T15427: this boot, after any other end or after a lifetime that wrote no end, gets its cycle now: nothing in it
+  // waits for a verdict. Earlier boots are not backfilled, as rotation may have removed the boot rows that bound their
+  // lifetimes. The row prices no restart, so the restart bounds never read it (measuredRestarts needs `handed_off`).
+  // #21395 review: rotation keeps no boundary for a lifetime that did not end by freshness, and the append of this
+  // boot can archive the predecessor's boot, so its boundary rows are read from the union read above as well.
+  const stoppedCycleRows = restartHistoryLines === bootLedgerLines ? restartLedger.rows : [...restartLedger.rows,
+    ...restartCycleLedgerRows(restartHistoryLines.filter(raw => STOPPED_CYCLE_BOUNDARY_STEPS.some(step => raw.includes(`"${step}"`)))).rows];
+  const stoppedCycle = restartBoots.length > 0 && !recordedRestartStarts.has(restartStartedAtMs) &&
+    stoppedCycleRows.some(row => row.step === "daemon.boot" && Date.parse(String(row.ts)) < restartStartedAtMs)
+    ? stoppedCycleRow(stoppedCycleRows, restartStartedAtMs) : null;
+  if (stoppedCycle) {
+    log("daemon.restart_cycle", { ...stoppedCycle });
+    recordedRestartStarts.add(restartStartedAtMs);
+  }
   // W1-T8235: the gap since the previous process's last idle record is charged to `restart` (this process's first
   // sample ends it), at the idle slots that record left. W1-T11139: the record may sit in a rotated archive, so the
   // union is read beside the live file; the newest record by its own time wins, wherever it sits.
@@ -5691,6 +5765,8 @@ export async function runDaemon(
   // W1-T9632: the union holds the live file too, so ONE source seeds the learner and no live row counts twice.
   for (const ms of settledSweepDurations(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines)) recordSettledSweep(sweepBound, ms);
   sweepBound.seededFrom = sweepSeedSource;
+  const opsPendingBound = learnedSweepBound({ fallbackMs: 0, settledMs:
+    opsPendingHoldSpans(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines).slice(-SWEEP_BOUND_WINDOW) });
   // W1-T15198: the union adds the rotated picks; dispatchPickWaits drops a row both reads hold.
   if (restartHistoryLines !== bootLedgerLines) pickWaits.splice(0, pickWaits.length, ...dispatchPickWaits([...bootLedgerLines, ...restartHistoryLines], SWEEP_BOUND_WINDOW));
   const endedRunEvidence = endedRunBranchEvidence(bootLedgerLines);
@@ -5781,31 +5857,104 @@ export async function runDaemon(
   const { mode: flowAllocationMode, policy_error: flowPolicyError } = readFlowAllocation
     ? readFlowAllocationMode(deps.flowAllocationPolicyPath) : {};
   // Match the snapshot publisher's instance identity, derived from the same ledger root.
-  const flowInstance = deps.flowAllocationInstance ?? (flowAllocationMode === "enforce" && deps.fleetLane
-    ? defaultInstance(dirname(dirname(deps.fleetLane.ledgerPath))).name : undefined);
-  const observeFlow = (read: NonNullable<DaemonDeps["readFlowAllocation"]>) => {
+  const flowIdentity = deps.flowAllocationInstance !== undefined ? { name: deps.flowAllocationInstance, hostUnique: false }
+    : flowAllocationMode === "enforce" && deps.fleetLane ? defaultInstance(dirname(dirname(deps.fleetLane.ledgerPath))) : undefined;
+  const flowInstance = flowIdentity?.name;
+  const claimOwner = flowIdentity === undefined ? undefined : { instance: flowIdentity, generation: defaultGeneration() };
+  const useSharedFlowPlan = flowAllocationMode === "enforce" &&
+    (deps.readFlowAllocation === undefined || deps.flowAllocationLocation !== undefined);
+  const flowLocation = useSharedFlowPlan ? deps.flowAllocationLocation ?? defaultMemoryLedgerLocation() : undefined;
+  const observeFlow = (read: NonNullable<DaemonDeps["readFlowAllocation"]>, readOnly = false) => {
     const now = daemonClock.now();
+    const hostWorkerBudget = DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget;
+    const wipLimit = opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit;
     let observation: FlowAllocationReading;
-    try { observation = read(now); }
-    catch (error) {
+    let plan: ReturnType<typeof readSweepFlowPlan>;
+    let pendingWorkers: ReturnType<typeof countPendingSweepFlowWorkers> | undefined;
+    try {
+      observation = read(now);
+      if (useSharedFlowPlan) {
+        plan = readSweepFlowPlan({ now, snapshots: observation.snapshots, hostWorkerBudget, wipLimit,
+          location: flowLocation, readOnly, claimOwner, readOccupancy: () => read(now) });
+        if (plan !== undefined) {
+          const claims = readPendingSweepFlowClaims(flowLocation, claimOwner);
+          observation = read(now);
+          pendingWorkers = countPendingSweepFlowWorkers(claims, observation.registeredFlowClaims);
+        }
+      }
+    } catch (error) {
       // An unreadable allocation leaves the legacy lane budget in force. The tick row records the read failure.
-      observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reportingFaultDetail(error) };
+      const reason = reportingFaultDetail(error);
+      observation = { snapshots: [], unreadable_snapshots: 0, snapshot_read_error: reason, occupancy_read_error: reason };
     }
-    const { snapshots, ...reading } = observation;
-    const allocation = computeFlowAllocation({ snapshots, now, mode: flowAllocationMode,
-      hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
-      wipLimit: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit });
-    return { allocation, snapshots, reading };
+    const { snapshots, registeredFlowClaims: _registered, occupiedByInstance, ...reading } = observation;
+    const occupancy = sweepFlowOccupancy(snapshots, pendingWorkers ?? new Map(), occupiedByInstance);
+    const allocation = computeFlowAllocation({ snapshots: useSharedFlowPlan ? [] : snapshots, now,
+      mode: flowAllocationMode, hostWorkerBudget, wipLimit });
+    if (plan !== undefined) {
+      allocation.instances = plan.instances.map(row => ({
+        ...row, in_flight: occupancy.get(row.instance) ?? null,
+      }));
+      allocation.unallocated = hostWorkerBudget - plan.instances.reduce((sum, row) =>
+        sum + row.shares.build + row.shares.review + row.shares.fix, 0);
+    }
+    return { allocation, snapshots, reading, occupancy };
   };
-  const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>) => {
+  const enforceBuildShare = (room: number, buildsInFlight: number, observed?: ReturnType<typeof observeFlow>, ownClaim = 0) => {
     if (room <= 0 || flowAllocationMode !== "enforce" || flowInstance === undefined || !readFlowAllocation) return { budget: room };
-    const { allocation, snapshots } = observed ?? observeFlow(readFlowAllocation);
-    const instance = allocation.instances.find(row => row.instance === flowInstance);
-    const stages = snapshots.find(row => row.snapshot.instance === flowInstance)?.snapshot.stages;
+    const { allocation, snapshots, occupancy, reading } = observed ?? observeFlow(readFlowAllocation);
+    const local = snapshots.find(row => row.snapshot.instance === flowInstance);
+    const running = occupancy.get(flowInstance);
+    // A valid host plan has already assigned its slots. A new peer needs a share in the next plan.
+    const planned = allocation.instances.find(row => row.instance === flowInstance) ??
+      (useSharedFlowPlan && allocation.instances.length > 0 ? {
+        instance: flowInstance,
+        shares: { build: 0, review: 0, fix: 0 },
+        in_flight: running ?? null,
+        open_pull_requests: local?.snapshot.open.total ?? 0,
+        in_flight_target: opts.wipLimit ?? DEFAULT_SWEEP_POLICY.wipLimit,
+        build_held: true,
+      } : undefined);
+    const peerOverage = useSharedFlowPlan ? sweepFlowPeerOverage(occupancy, allocation.instances, flowInstance) : 0;
+    const overage = planned === undefined ? 0 : peerOverage + Math.max(0,
+      (running?.review ?? 0) + (running?.fix ?? 0) -
+      planned.shares.review - planned.shares.fix);
+    const instance = planned === undefined ? undefined : {
+      ...planned, shares: { ...planned.shares,
+        build: reading.occupancy_read_error === undefined ? Math.max(0, planned.shares.build - overage) : 0 },
+    };
+    const stages = local?.snapshot.stages;
     return laneDispatchDecision({ laneCount: room, flowAllocation: {
-      mode: allocation.mode, instance, buildsInFlight,
+      mode: allocation.mode, instance, buildsInFlight: Math.max(buildsInFlight, (running?.build ?? 0) - ownClaim),
       reviewBacklog: stages ? stages.fleet.awaiting_review + stages.operator.awaiting_review : 0,
     } });
+  };
+  const claimBuildFlow = (buildsInFlight: number): { slot?: SweepFlowWorkerClaim; reason?: string } => {
+    if (!flowLocation || !readFlowAllocation || flowInstance === undefined) {
+      return enforceBuildShare(1, buildsInFlight).budget === 0 ? { reason: "flow allocation" } : {};
+    }
+    // The selection read may publish a fresh plan. Under the lock, a no-plan admission still publishes its pending slot.
+    observeFlow(readFlowAllocation);
+    try {
+      const publish = (storageFault?: unknown) => {
+        const current = observeFlow(readFlowAllocation, true);
+        if (storageFault !== undefined && current.allocation.instances.length > 0) throw storageFault;
+        if (enforceBuildShare(1, buildsInFlight, current).budget === 0) return { reason: "flow allocation" };
+        const slot = publishPendingSweepFlowWorker(flowLocation, flowInstance, "build", {
+          owner: claimOwner, hasPlan: () => observeFlow(readFlowAllocation, true).allocation.instances.length > 0,
+          beforeLaunch: reservationPublished => {
+            const latest = observeFlow(readFlowAllocation, true);
+            if (latest.allocation.instances.length === 0) return undefined;
+            return reservationPublished === false || enforceBuildShare(1, 0, latest, 1).budget === 0
+              ? "flow allocation build share exhausted — build remains queued" : undefined;
+          },
+        });
+        return slot === undefined ? { reason: "flow allocation" } : { slot };
+      };
+      return withSweepFlowAdmissionLock(publish, flowLocation, publish);
+    } catch (error) {
+      return { reason: reportingFaultDetail(error) };
+    }
   };
   // W1-T8883: the heap-ceiling shadow learns from live heap samples kept across boots (7 days) and ledgers the ceiling
   // it would propose, at start and hourly. REPORT ONLY: the ceiling in force is unchanged. Needs the state directory.
@@ -5867,10 +6016,6 @@ export async function runDaemon(
   // pass ticker waits stay on the plain clock, so they cannot consume an event without reconciling it
   // through the ordinary gated full pass (W1-T2568).
   const sleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
-  // Resolved once, for this process's whole lifetime: `DaemonOpts` is the frozen-at-boot configuration. Floored at 1,
-  // never 0, so a misconfigured lane count can never silently mean "dispatch nothing"; the budget helper floors its
-  // own input the same way, so a value below 1 clamps up here rather than producing two disagreeing floors (W1-T343).
-  const laneCount = Math.max(1, opts.laneCount ?? 1);
   // Open-PR build backoff: every build-lane budget below reads the board through this one helper.
   // A throwing board read propagates exactly as `openPrCount`'s does at the same site.
   const openPrBackoff = () => ({ boardOpenPrCount: deps.boardOpenPrCount?.(), policy: opts.buildBackoff });
@@ -5879,14 +6024,20 @@ export async function runDaemon(
   const singleLaneBudget = (): number => Math.min(laneCount, laneBudgetBackoff({ laneCount, openPrBackoff: openPrBackoff() })?.laneCeiling ?? laneCount);
   // W1-T9097 (ADR 0007 C): the lane target, re-read at most once per poll interval and ledgered on each reading.
   // Shadow changes nothing; enforce caps NEW admissions only, so a running lane is never stopped by a lower target.
-  const laneGovernorPorts = laneCount < 2 ? undefined
-    : deps.laneGovernor ?? (deps.fleetLane ? defaultLaneGovernorPorts(deps.fleetLane.stateDir) : undefined);
+  // Constructing the default ports installs a memory reader for reviews, so apply the single-lane shadow guard first.
   let laneGovernorMode: LaneGovernorMode = "shadow";
-  try { if (laneGovernorPorts) laneGovernorMode = laneGovernorPorts.mode(); }
-  catch (error) {
-    // An unreadable mode never enforces: the governor stays in shadow and the row names why.
-    log(LANE_TARGET_STEP, { mode: "shadow", mode_unread: error instanceof Error ? error.message : String(error) });
+  try {
+    if (deps.laneGovernor) laneGovernorMode = deps.laneGovernor.mode();
+    else if (deps.fleetLane) laneGovernorMode = loadLaneGovernorMode();
+  } catch (error) {
+    // Wide shadow pools report why mode could not be read, as before.
+    if (laneCount >= 2) log(LANE_TARGET_STEP, { mode: "shadow", mode_unread: error instanceof Error ? error.message : String(error) });
   }
+  const laneGovernorPorts = laneCount < 2 && laneGovernorMode === "shadow" ? undefined
+    : deps.laneGovernor ?? (deps.fleetLane ? defaultLaneGovernorPorts(deps.fleetLane.stateDir) : undefined);
+  // W1-T15381: shadow keeps dispatchLanes as its width. Enforce starts with CPU-sized capacity.
+  const poolLanes = laneGovernorPorts && laneGovernorMode === "enforce" ? Math.max(2, laneGovernorPorts.cpuCount()) : laneCount;
+  laneCount = poolLanes;
   let laneTargetReading: { atMs: number; result: LaneTarget } | undefined;
   // W1-T11129: the CPU arm learns from the container's cgroup cpu.stat, crediting each interval to the lanes that ran
   // THROUGH it: each dispatch lane is an implement build (by task id), each review (in process or a run child) a review.
@@ -5955,11 +6106,14 @@ export async function runDaemon(
       }
       const cpuReading = sampleLaneCpu(nowMs)!;
       const result = laneTarget({
-        previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu, maxLanes: laneCount,
+        previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu,
+        ...(laneGovernorMode === "enforce" ? {} : { maxLanes: laneCount }),
       });
       laneTargetReading = { atMs: nowMs, result };
+      // A learned CPU bound can fit more builds than the boot count. Keep slots stable and gate admissions by target.
+      if (laneGovernorMode === "enforce") laneCount = Math.max(laneCount, result.target);
       log(LANE_TARGET_STEP, {
-        ...laneTargetPayload(result, { mode: laneGovernorMode, fixed: laneCount, inFlight }),
+        ...laneTargetPayload(result, { mode: laneGovernorMode, ...(laneGovernorMode === "enforce" ? {} : { fixed: laneCount }), inFlight }),
         // A governor with no CPU counter and no saved history has no learner to report: its row stays as it was.
         ...(laneGovernorPorts.cpuUsageUsec !== undefined || laneGovernorPorts.loadCpuLearner !== undefined
           ? laneCpuPayload(cpuReading.learner, laneGovernorPorts.cpuCount(), laneCpuLearnerSource) : {}),
@@ -5999,9 +6153,12 @@ export async function runDaemon(
     pauseReview.reported = 0;
   };
   let ownedServicesClosed = false;
+  // W1-T15427: set once the signal drain is registered; a signal after the loop ends takes the caller's immediate exit.
+  let withdrawSignalDrain: (() => void) | undefined;
   const closeOwnedServices = async (report: typeof emitLog = log): Promise<void> => {
     if (ownedServicesClosed) return;
     ownedServicesClosed = true;
+    withdrawSignalDrain?.();
     repositoryMaintenanceStopped = true;
     dueRungsStopped = true;
     if (dueRungsTimer) clearInterval(dueRungsTimer);
@@ -6029,10 +6186,19 @@ export async function runDaemon(
     for (const child of children.values()) child.detach?.();
     if (failures.length) throw new AggregateError(failures, "owned daemon cleanup failed");
   };
+  let signalStop: { signal: NodeJS.Signals; drained: Promise<void> } | undefined;
+  const waitForSignalDrain = (drained: Promise<void>): Promise<void> =>
+    drained.catch(() => { /* daemonCommand records the drain failure before re-raising the signal. */ });
   const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
+    const stoppingForSignal = signalStop;
+    if (stoppingForSignal) {
+      await waitForSignalDrain(stoppingForSignal.drained);
+      stopReason = "stopped";
+      stopDetail = `${stoppingForSignal.signal} received; drained`;
+    }
     await closeOwnedServices(report);
-    if (stopReason === "stopped") {
+    if (stopReason === "stopped" && !stoppingForSignal) {
       if (backgroundSweep) await backgroundSweep;
       // The pump is stopped above, so no new handoff starts; the active one finishes within the review bound.
       // A full pass leaves its inbox draft batch running past the pass, so a stop waits for it too, within the same bound.
@@ -6330,6 +6496,7 @@ export async function runDaemon(
   };
   const opsDispatchContexts = new WeakMap<Plan, OpsDispatchContext>();
   let lastOpsDispatchHold: string | undefined;
+  let opsPendingHold: { sinceMs: number; reported?: "wait" | "expired" } | undefined;
   // W1-T14532: when this process last launched a move tick, and when it last said a tick was still in flight.
   let planTaskMoveTickStartedAtMs: number | undefined;
   let planTaskMoveInFlightRowAtMs: number | undefined;
@@ -6342,6 +6509,8 @@ export async function runDaemon(
     ? reason : "selection_unreadable";
   const holdOpsDispatch = (reason: string, observation: OpsTaskDispatchRead, record?: CompositionRecordFailure): void => {
     const safeReason = opsDispatchHoldLabel(reason);
+    if (safeReason === "source_pending") opsPendingHold ??= { sinceMs: daemonClock.now() };
+    else opsPendingHold = undefined;
     const stage = opsCatalogRefusalStage(observation.outcome === "off" ? undefined : observation.source);
     let revision: string | undefined;
     try {
@@ -6355,7 +6524,7 @@ export async function runDaemon(
     const signature = JSON.stringify([safeReason, record?.taskId, record?.field, record?.side, stage, revision]);
     if (signature === lastOpsDispatchHold) return;
     try {
-      log("dispatch.ops_catalog_held", { outcome: safeReason, ...(stage ? { refusal_stage: stage } : {}),
+      log(OPS_CATALOG_HELD_STEP, { outcome: safeReason, ...(stage ? { refusal_stage: stage } : {}),
         ...(record?.taskId === undefined ? {} : { task_id: record.taskId }),
         ...(record === undefined ? {} : { field: record.field, side: record.side }) });
     } catch (error) { void error; /* A diagnostic failure cannot authorize ops work or stop public selection. */ }
@@ -6365,6 +6534,7 @@ export async function runDaemon(
   // a hold that never clears and one that cleared silently no longer read the same in the ledger.
   const clearOpsDispatchHold = (): void => {
     if (lastOpsDispatchHold === undefined) return;
+    opsPendingHold = undefined;
     let cleared = "unknown";
     try { cleared = String((JSON.parse(lastOpsDispatchHold) as unknown[])[0]); }
     catch (error) { void error; /* An unreadable signature still clears; the row names it unknown. */ }
@@ -6375,6 +6545,21 @@ export async function runDaemon(
   /** W1-T13681: why ops dispatch is held this iteration (the hold's own outcome label), or undefined while it is not. */
   const opsDispatchHoldReason = (): string | undefined => deps.readOpsTaskDispatch === undefined ? "ops_dispatch_unwired"
     : lastOpsDispatchHold === undefined ? undefined : String((JSON.parse(lastOpsDispatchHold) as unknown[])[0]);
+  const fitsOpsPendingWait = (task: Task): boolean => resumableHandoffs.has(task.id) || expediteReason(task) !== undefined;
+  const shouldRefreshOpsPendingWait = (hold: typeof opsPendingHold): boolean =>
+    hold !== undefined && hold.reported !== "expired" && opsPendingBound.boundMs > 0;
+  const waitForOpsDispatch = (hold: typeof opsPendingHold): boolean => {
+    const { boundMs, basis, samples } = opsPendingBound;
+    if (!hold || boundMs === 0 || hold.reported === "expired") return false;
+    const nowMs = daemonClock.now();
+    const outcome = opsPendingWaitDecision(boundMs, hold.sinceMs, nowMs);
+    if (outcome !== hold.reported) {
+      hold.reported = outcome;
+      try { log("dispatch.ops_pending_wait", { outcome, bound_ms: boundMs, basis, samples, elapsed_ms: Math.max(0, nowMs - hold.sinceMs) }); }
+      catch (error) { void error; /* A lost diagnostic does not change the wait decision. */ }
+    }
+    return outcome === "wait";
+  };
   // W1-T13749: the per-task holds the last composed ops plan wrote, by id; a row is written when a hold starts or its
   // edge changes, and a cleared row when the id composes again, never one per tick.
   let lastOpsTaskHolds = new Map<string, string>();
@@ -6476,6 +6661,19 @@ export async function runDaemon(
       } catch (error) { void error; /* The skip stands either way; only the diagnostic is lost. */ }
     }
   };
+  const opsSelectionMatches = (captured: OpsDispatchContext, latest: OpsTaskDispatchRead): boolean =>
+    latest.outcome === "selected" && latest.source.outcome === "ok" &&
+    latest.publicCommit === captured.publicCommit && latest.source.identityDigest === captured.source.identityDigest &&
+    latest.source.opsCommit === captured.source.opsCommit;
+  const readRevokedOpsCatalog = (snapshot: Plan): OpsTaskDispatchRead | undefined => {
+    const captured = opsDispatchContexts.get(snapshot);
+    if (!captured) return;
+    const latest = readOpsDispatch(captured.publicPlan);
+    if (opsSelectionMatches(captured, latest)) return;
+    if (latest.outcome === "off") clearOpsDispatchHold();
+    else holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
+    return latest;
+  };
   const opsAdmissionStillCurrent = (task: Task, snapshot: Plan): boolean => {
     const captured = opsDispatchContexts.get(snapshot);
     // A plan without a captured ops context is the unchanged public-only selection.
@@ -6483,9 +6681,7 @@ export async function runDaemon(
     if (captured === undefined) return true;
     if (!captured.opsIds.has(task.id)) return true;
     const latest = readOpsDispatch(captured.publicPlan);
-    if (latest.outcome === "selected" && latest.source.outcome === "ok" &&
-      latest.publicCommit === captured.publicCommit && latest.source.identityDigest === captured.source.identityDigest &&
-      latest.source.opsCommit === captured.source.opsCommit) return true;
+    if (opsSelectionMatches(captured, latest)) return true;
     holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
     return false;
   };
@@ -6568,6 +6764,7 @@ export async function runDaemon(
     // the stale reading; a commit first read later, from that reading.
     const readAtMs = changeFirstReadMs.size === 0 || heldSinceMs !== undefined ? staleSinceMs : nowMs;
     for (const change of changes ?? []) changeFirstReadMs.set(change.sha, Math.min(changeFirstReadMs.get(change.sha) ?? readAtMs, readAtMs));
+    for (const change of changes ?? []) if (!changeOwnFirstReadMs.has(change.sha)) changeOwnFirstReadMs.set(change.sha, nowMs);
     if (newSha !== lastAdvanceSha) {
       lastAdvanceSha = newSha;
       lastAdvanceAtMs = nowMs;
@@ -6625,11 +6822,25 @@ export async function runDaemon(
       const readAtMs = changeFirstReadMs.get(change.sha) ?? staleAtMs;
       if (changeClass !== "worker_only") classSinceMs[changeClass] = Math.min(classSinceMs[changeClass] ?? readAtMs, readAtMs);
     }
+    // W1-T15401: busy, ask whether the blue-green handover could take the advance now. The drain is predicted only when
+    // every busy reason is one it waits out, as deriveLatchDrainDeadline would predict it at a latch taken now.
+    // The production handoff exposes a headroom probe; older adapters only implement starting a standby.
+    const handoff = deps.handoff;
+    const handsOff = handoff?.enabled() === true;
+    const drained = busy && handsOff && handoff?.headroom !== undefined &&
+      busyReasons.every((busyReason) => HANDOVER_DRAINED_BUSY_REASONS.includes(busyReason));
+    const inProcessLanes = lanes.filter((dir) => dir === undefined).length;
+    const handoverDrain = drained ? deriveLatchDrainDeadline(nowMs, "precise") : undefined;
+    const handover = busy && handoff?.headroom ? freshnessHandover({ enabled: handsOff, busyReasons, maxDrainWaitMs: freshnessMaxDrainWaitMs,
+      ...(adoptableLanes !== undefined
+        ? { lanes: { inProcess: inProcessLanes, notAdoptable: lanes.length - inProcessLanes - adoptableLanes } } : {}),
+      ...(handoverDrain ? { drain: handoverDrain } : {}),
+      ...(drained ? { headroom: handoff.headroom() } : {}) }) : undefined;
     const decision = decideFreshnessRestart({ changes, busy, staleSinceMs: staleAtMs, nowMs, state: freshnessPressure, withheldReviews,
       threshold: bounds.threshold, ageHorizonMs: bounds.stalenessHorizonMs,
-      loopOnlyHorizonMs: bounds.loopOnlyHorizonMs ?? bounds.stalenessHorizonMs, classSinceMs, stallShare });
+      loopOnlyHorizonMs: bounds.loopOnlyHorizonMs ?? bounds.stalenessHorizonMs, classSinceMs, stallShare, ...(handover ? { handover } : {}) });
     freshnessPressure = decision.state;
-    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, ledgerRead };
+    return { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover, handoverDrain, ledgerRead };
   };
 
   const measureLoopStalls = (nowMs: number) => {
@@ -6641,6 +6852,7 @@ export async function runDaemon(
     return { blockedMs, windowMs, share: windowMs > 0 ? blockedMs / windowMs : 0 };
   };
   let freshnessDecidedAtMs: number | undefined;
+  let safeHandoverDrain: { newSha: string; atMs: number; deadline: DrainDeadline } | undefined;
   // W1-T12231: the last score's change weight and stale reading, used with the current stall share to predict release.
   let freshnessOutlook: { weight: number; staleSinceMs: number } | undefined;
   const freshnessPhases: { decision_to_latch?: number; lanes?: number; pre_exit_pass?: number; drain?: number;
@@ -6648,6 +6860,9 @@ export async function runDaemon(
   // W1-T15462: each recurrence, while stale, of an incident a pending fix declares it ends; written once per lifetime.
   const blockedRecurrencesWritten = new Set<string>();
   const blockedReadErrorsWritten = new Set<string>();
+  // W1-T15462: the union so far of this lifetime's blocked intervals, carried on each row so the successor's cycle reads
+  // it whole from the newest row though rotation keeps only the newest rows of the step.
+  let lifetimeBlockedIntervals: [number, number][] = [];
   const noteBlockedOnLoadedCode = (freshness: Extract<DaemonFreshness, { stale: true }>,
     read: { lines: readonly string[] } | { error: string } | undefined): void => {
     if (!deps.taskEndsIncidents || read === undefined) return;
@@ -6661,11 +6876,13 @@ export async function runDaemon(
       }
       return;
     }
-    for (const row of blockedOnLoadedCodeRows(read.lines, fixes, (sha) => changeFirstReadMs.get(sha))) {
+    for (const row of blockedOnLoadedCodeRows(read.lines, fixes, (sha) => changeOwnFirstReadMs.get(sha))) {
       const key = `${row.fingerprint}\u0000${row.until_ms}`;
       if (blockedRecurrencesWritten.has(key)) continue;
       blockedRecurrencesWritten.add(key);
-      log(BLOCKED_ON_LOADED_CODE_STEP, { ...row, code_sha: freshness.oldSha, origin_sha: freshness.newSha });
+      lifetimeBlockedIntervals = unionIntervals([...lifetimeBlockedIntervals, [row.since_ms, row.until_ms]]);
+      log(BLOCKED_ON_LOADED_CODE_STEP, { ...row, code_sha: freshness.oldSha, origin_sha: freshness.newSha,
+        lifetime_blocked_intervals: lifetimeBlockedIntervals });
     }
   };
   const decideFreshness = (freshness: Extract<DaemonFreshness, { stale: true }>, lanes: readonly (string | undefined)[] = []): "restart" | "defer" => {
@@ -6673,7 +6890,8 @@ export async function runDaemon(
     observeFreshnessAdvance(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
     const staleAtMs = staleSinceMs!;
     const stall = measureLoopStalls(nowMs);
-    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, ledgerRead } = scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
+    const { decision, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover, handoverDrain, ledgerRead } =
+      scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
     noteBlockedOnLoadedCode(freshness, ledgerRead);
     freshnessOutlook = { weight: decision.weight, staleSinceMs: staleAtMs };
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
@@ -6697,7 +6915,12 @@ export async function runDaemon(
         : {}),
     };
     const action = coalesced.action === "hold" ? "defer" : coalesced.action;
-    if (action === "restart") freshnessDecidedAtMs ??= nowMs;
+    if (action === "restart") {
+      freshnessDecidedAtMs ??= nowMs;
+      if (handover?.safe && handoverDrain) {
+        safeHandoverDrain = { newSha: freshness.newSha, atMs: nowMs, deadline: handoverDrain };
+      }
+    }
     const released = ["window_quiet", "upper_age", INSTALL_INPUTS_RELEASE, EXPEDITE_RELEASE, LOOP_STALL_RELEASE].includes(coalesced.reason);
     if (coalesced.action === "hold" || freshnessHeld || released) {
       log("daemon.freshness_coalesced", {
@@ -6719,6 +6942,8 @@ export async function runDaemon(
       busy,
       busy_reasons: busyReasons,
       ...(adoptableLanes !== undefined ? { adoptable_lanes: adoptableLanes } : {}),
+      // W1-T15401: whether a busy daemon could hand over now, and why not.
+      ...(handover ? { handover: handover.safe ? { safe: true, detail: handover.detail } : { safe: false, reason: handover.reason } } : {}),
       background,
       weight: decision.weight,
       age_pressure: decision.agePressure,
@@ -6793,7 +7018,8 @@ export async function runDaemon(
     return { watch, snapshot, release };
   };
   type LatchDrain = { latchAtMs: number; reviews: ReadonlySet<Promise<void>>; detached: number; started: boolean;
-    observation: ReturnType<typeof observeDrain>; done?: true; deadline: DrainDeadline; windowDeadlineMs: number };
+    observation: ReturnType<typeof observeDrain>; done?: true; deadline: DrainDeadline; handoverDeadline?: DrainDeadline;
+    windowDeadlineMs: number };
   // W1-T12231 — THE DRAIN'S TIME LIMIT IS THE PREDICTED END OF THE WORK IN FLIGHT. It was the decision plus
   // `sweepWallClockBoundMs` (~9 min) whatever was in flight, and 2026-11-04..11 the drain gave up 13 reviews and 20 fix
   // rounds (median age 51 min) at it. Now each kind in flight at the decision is predicted as the recycle predicts its
@@ -6802,8 +7028,13 @@ export async function runDaemon(
   type DrainPrediction = { kind: string; wait_ms: number; source: DerivedDrainWait["source"] | "no_history"; samples: number;
     lanes: ReadonlyArray<{ run_id: string; age_s: number; remaining_s?: number; basis?: string }> };
   type DrainDeadline = { deadlineMs: number; source: "derived" | "no_history" | "limit"; derivedWaitMs: number;
-    predictions: DrainPrediction[]; ledgerUnreadable?: string };
-  const deriveLatchDrainDeadline = (latchAtMs: number): DrainDeadline => {
+    predictions: DrainPrediction[]; ledgerUnreadable?: string; uncapped?: true };
+  const deriveLatchDrainDeadline = (
+    latchAtMs: number,
+    precisionOrMaxWait: "whole-seconds" | "precise" | number = "whole-seconds",
+  ): DrainDeadline => {
+    const agePrecision = typeof precisionOrMaxWait === "string" ? precisionOrMaxWait : "whole-seconds";
+    const maxDrainWaitMs = typeof precisionOrMaxWait === "number" ? precisionOrMaxWait : undefined;
     let lines: readonly string[] = [];
     let ledgerUnreadable: string | undefined;
     try {
@@ -6818,8 +7049,11 @@ export async function runDaemon(
       byKind.set(kind, [...(byKind.get(kind) ?? []), work]);
     }
     const predictions = [...byKind].map(([kind, work]): DrainPrediction => {
-      const lanes: DrainWaitLane[] = work.map((item, i) => ({ runId: item.task_id ?? `${kind}-${i}`,
-        ...(item.task_id === undefined ? {} : { taskId: item.task_id }), ageS: Math.max(0, Math.floor((latchAtMs - item.admitted_at_ms) / 1000)) }));
+      const lanes: DrainWaitLane[] = work.map((item, i) => {
+        const ageS = Math.max(0, latchAtMs - item.admitted_at_ms) / 1000;
+        return { runId: item.task_id ?? `${kind}-${i}`, ...(item.task_id === undefined ? {} : { taskId: item.task_id }),
+          ageS: agePrecision === "precise" ? ageS : Math.floor(ageS) };
+      });
       const lengths = kind === "review" ? reviewRunLengthsMs(lines) : kind === "fix-dispatch" ? fixRoundLengthsMs(lines) : [];
       if (lengths.length === 0) return { kind, wait_ms: sweepWallClockBoundMs, source: "no_history", samples: 0,
         lanes: lanes.map((lane) => ({ run_id: lane.runId, age_s: lane.ageS })) };
@@ -6827,13 +7061,16 @@ export async function runDaemon(
       return { kind, wait_ms: derived.waitS * 1000, source: derived.source, samples: derived.samples, lanes: derived.lanes };
     });
     const derivedWaitMs = Math.max(0, ...predictions.map((prediction) => prediction.wait_ms));
-    const source = derivedWaitMs > freshnessMaxDrainWaitMs ? "limit"
+    const source = maxDrainWaitMs !== undefined && derivedWaitMs > maxDrainWaitMs ? "limit"
       : predictions.some((prediction) => prediction.source === "no_history") ? "no_history" : "derived";
-    return { deadlineMs: latchAtMs + Math.min(derivedWaitMs, freshnessMaxDrainWaitMs), source, derivedWaitMs, predictions,
+    const waitMs = maxDrainWaitMs === undefined ? derivedWaitMs : Math.min(derivedWaitMs, maxDrainWaitMs);
+    return { deadlineMs: latchAtMs + waitMs, source, derivedWaitMs, predictions,
+      ...(maxDrainWaitMs === undefined ? { uncapped: true as const } : {}),
       ...(ledgerUnreadable === undefined ? {} : { ledgerUnreadable }) };
   };
   const drainDeadlineFields = (deadline: DrainDeadline, withPredictions: boolean): Record<string, unknown> => ({
-    deadline_source: deadline.source, derived_wait_ms: deadline.derivedWaitMs, max_drain_wait_ms: freshnessMaxDrainWaitMs,
+    deadline_source: deadline.source, derived_wait_ms: deadline.derivedWaitMs,
+    ...(deadline.uncapped ? {} : { max_drain_wait_ms: freshnessMaxDrainWaitMs }),
     drain_deadline_at: fixedClock(deadline.deadlineMs).iso(),
     ...(withPredictions ? { predictions: deadline.predictions } : {}),
     ...(deadline.ledgerUnreadable === undefined ? {} : { ledger_unreadable: deadline.ledgerUnreadable }),
@@ -6845,6 +7082,12 @@ export async function runDaemon(
   type RestartWindow = { deadlineMs: number; lengths: { review?: number; "plan-review"?: number; "fix-dispatch"?: number }; held: number;
     latchAtMs: number; holdEnded?: true; exitDrainBegun?: true };
   let restartWindow: RestartWindow | undefined;
+  // W1-T15427 (#21395 review): a signal drain admits nothing new, whatever fits its window or has no measured length.
+  const signalAdmission: RestartAdmission = Object.assign((kind: Parameters<RestartAdmission>[0], surface?: Parameters<RestartAdmission>[1]) => {
+    if (surface !== undefined) log("daemon.admission_held", { surface, kind, reason: "signal drain" });
+    return false;
+  }, { heldBy: "signal drain: the daemon is stopping and admits no new work" });
+  signalAdmissionHolds.delete(deps);
   // W1-T12231 — A LIKELY RESTART HOLDS WORK BEFORE ITS DECISION. 2026-11-04..11 the drain gave up 13 reviews and 20 fix
   // rounds at its time limit in 36 exits; before the decision every one was admitted, also with the restart minutes
   // away. At `likelyFraction` of the score limit the time to the restart is known (deploy-judge.ts), so a review or a fix
@@ -6899,18 +7142,18 @@ export async function runDaemon(
     (...args: Parameters<RestartAdmission>) => restartAdmission(...args),
     { heldBy: "restart likely, and the work would outlast the predicted restart and its drain" });
   const latchedAdmission = (): RestartAdmission | undefined =>
-    restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined;
+    signalAdmissionHolds.get(deps) ?? (restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined);
   let sweepEndedEarly = false;
   const sweepStopsForRestart = (): boolean => {
     const stop = restartWindow !== undefined || preparedFreshnessExit !== undefined;
     sweepEndedEarly ||= stop;
     return stop;
   };
-  const beginLatchDrain = (latchAtMs: number): void => {
+  const beginLatchDrain = (latchAtMs: number, handoverDeadline?: DrainDeadline): void => {
     if (latchDrain?.latchAtMs === latchAtMs) return;
     closeDirectMergeAdmissions("freshness_latch");
     const lengths = measuredReviewLength();
-    const deadline = deriveLatchDrainDeadline(latchAtMs);
+    const deadline = deriveLatchDrainDeadline(latchAtMs, freshnessMaxDrainWaitMs);
     // Work admitted after the decision is drained on the exit's own bound, so its window keeps today's limit at least.
     const windowDeadlineMs = Math.max(deadline.deadlineMs, latchAtMs + Math.min(sweepWallClockBoundMs, freshnessMaxDrainWaitMs));
     restartWindow = { deadlineMs: windowDeadlineMs, held: 0, latchAtMs,
@@ -6920,7 +7163,7 @@ export async function runDaemon(
     const observation = observeDrain(latchAtMs, latchAtMs);
     for (const item of restartDrainInventory()) observation.watch(item);
     if (freshnessDecidedAtMs !== undefined) freshnessPhases.decision_to_latch = Math.max(0, latchAtMs - freshnessDecidedAtMs);
-    latchDrain = { latchAtMs, reviews, detached, observation, deadline, windowDeadlineMs,
+    latchDrain = { latchAtMs, reviews, detached, observation, deadline, handoverDeadline, windowDeadlineMs,
       started: reviews.size > 0 || detached > 0 || directMergeOperationsInFlight().length > 0 || inboxDraftBatchesInFlight() > 0 };
     if (latchDrain.started) log("daemon.freshness_drain.started", { started_at: "latch", latched_at: fixedClock(latchAtMs).iso(),
       detached_sweep_actions: detached, in_flight_reviews: reviews.size, waited_on: observation.snapshot(),
@@ -6994,8 +7237,8 @@ export async function runDaemon(
     }
   };
   const drainBeforeRestart = async (
-    stepPrefix: "daemon.freshness_drain" | "daemon.memory_drain", latchAtMs?: number, pass?: ExitPass,
-    exitDeadlineAtMs?: number,
+    stepPrefix: "daemon.freshness_drain" | "daemon.memory_drain" | "daemon.signal_drain", latchAtMs?: number, pass?: ExitPass,
+    exitDeadlineAtMs?: number, measuredExitDrain?: DrainDeadline, signalDeadline?: DrainDeadline,
   ): Promise<void> => {
     const fromLatch = stepPrefix === "daemon.freshness_drain" && latchAtMs !== undefined &&
       latchDrain?.latchAtMs === latchAtMs && !latchDrain.done ? latchDrain : undefined;
@@ -7014,7 +7257,12 @@ export async function runDaemon(
     const reviewsAtExit = inFlightReviewRunsNow();
     const reviewsAtFreshness = reviewsAtExit.length;
     const latchStarted = fromLatch?.started === true ? fromLatch : undefined;
-    const latchDeadline = stepPrefix === "daemon.freshness_drain" ? (fromLatch ?? latchDrain)?.deadline : undefined;
+    const measuredDeadline = measuredExitDrain && (fromLatch ? measuredExitDrain : {
+      ...measuredExitDrain, deadlineMs: Math.max(measuredExitDrain.deadlineMs, exitAtMs + sweepWallClockBoundMs),
+    });
+    const latchDeadline = stepPrefix === "daemon.freshness_drain"
+      ? measuredDeadline ?? (fromLatch ?? latchDrain)?.deadline
+      : signalDeadline;
     if (detachedAtFreshness > 0 || reviewsAtFreshness > 0 || directMergesAtFreshness > 0 ||
         inboxDraftBatchesInFlight() > 0 || latchStarted || hasChildrenLeft || pass?.overlapped) {
       const drainStartedAtMs = latchStarted ? latchStarted.latchAtMs : exitAtMs;
@@ -7029,9 +7277,12 @@ export async function runDaemon(
       });
       // Work admitted by an overlapping pass shares the latch's admission window, including work not yet in the
       // inventory; without one, what was in flight at the latch waits for its predicted end (W1-T12231).
-      const latchLeftMs = exitDeadlineAtMs !== undefined ? Math.max(0, exitDeadlineAtMs - exitAtMs)
-        : fromLatch ? Math.max(0, (pass?.overlapped ? fromLatch.windowDeadlineMs : fromLatch.deadline.deadlineMs) - exitAtMs)
-        : sweepWallClockBoundMs;
+      const existingLatchDeadline = pass?.overlapped ? fromLatch?.windowDeadlineMs : fromLatch?.deadline.deadlineMs;
+      const existingDeadlineAtMs = existingLatchDeadline ?? exitAtMs + sweepWallClockBoundMs;
+      const workDeadlineAtMs = exitDeadlineAtMs ?? (measuredDeadline
+        ? pass?.overlapped ? Math.max(measuredDeadline.deadlineMs, existingDeadlineAtMs) : measuredDeadline.deadlineMs
+        : existingDeadlineAtMs);
+      const latchLeftMs = Math.max(0, workDeadlineAtMs - exitAtMs);
       const seen = new Set(reviewsAtExit);
       const settled = new Set<Promise<void>>();
       const watch = (reviews: Iterable<Promise<void>>): void => {
@@ -7054,10 +7305,15 @@ export async function runDaemon(
       // Only a detached action earns that clock: a drain for reviews alone admits nothing new.
       if (reviewLength) restartWindow = { latchAtMs: exitAtMs, ...restartWindow, exitDrainBegun: true, deadlineMs, held: restartWindow?.held ?? 0, lengths: { review: reviewLength.codeMs ?? reviewLength.ms,
         "plan-review": reviewLength.planMs ?? reviewLength.ms, "fix-dispatch": reviewLength.fixMs } };
-      const drainReviewClock =
-        detachedAtFreshness > 0 ? startInterphaseReviewClock(deps, pollIntervalMs, log, "drain", latchedAdmission()) : undefined;
+      // W1-T15427 (#21395 review): a signal drain runs no review clock; the process exits after it.
+      const drainReviewClock = detachedAtFreshness > 0 && stepPrefix !== "daemon.signal_drain"
+        ? startInterphaseReviewClock(deps, pollIntervalMs, log, "drain", latchedAdmission()) : undefined;
       let abandoned: Awaited<ReturnType<typeof drainDetachedSweepActions>>;
       let abandonedReviews: number;
+      // W1-T15427 (#21395 review): a review the first wait gave up on settles when it is aborted, so the second wait no
+      // longer sees it. The count is every review either wait gave up on, each once.
+      const abandonedReviewRuns = new Set<Promise<void>>();
+      const countAbandonedReviews = (returned: number): number => Math.max(returned, abandonedReviewRuns.size);
       let unresolvedMerges: DirectMergeOperation[];
       let reviewPasses = 0;
       let reviewPassesHeld = 0;
@@ -7073,7 +7329,8 @@ export async function runDaemon(
       });
       // An overlapping sweep can start the rung at its tail. Check after that pass, using the same deadline.
       const passDrain = pass?.overlapped ? passWithinLimit(pass) : Promise.resolve();
-      const draftDeadlineMs = Math.min(
+      // W1-T15427: a signal drain's inbox batches share its derived deadline, which no maxDrainWaitMs caps.
+      const draftDeadlineMs = signalDeadline ? signalDeadline.deadlineMs : Math.min(
         exitDeadlineAtMs ?? fromLatch?.windowDeadlineMs ?? exitAtMs + sweepWallClockBoundMs,
         pass?.limitAtMs ?? exitAtMs + freshnessMaxDrainWaitMs,
       );
@@ -7081,12 +7338,12 @@ export async function runDaemon(
         [abandoned, abandonedReviews, unresolvedMerges] = await Promise.all([
           drainDetached(detachedBoundMs),
           drainInFlightReviews({ boundMs: reviewBoundMs, onWait: observation.watch,
-            onAbandon: (item, ageMs) => log("daemon.in_flight_review_abandoned", {
+            onAbandon: (item, ageMs) => { abandonedReviewRuns.add(item.settled); log("daemon.in_flight_review_abandoned", {
               kind: item.kind, ...(item.task_id === undefined ? {} : { task_id: item.task_id }),
               ...(item.pr === undefined ? {} : { pr: item.pr }), admitted_at_ms: item.admitted_at_ms, age_ms: ageMs,
               bound_ms: reviewBoundMs,
-            }),
-            closeRefills: pass?.overlapped !== true && placements.review?.placement !== "child" }),
+            }); },
+            closeRefills: pass?.overlapped !== true && placements.review?.placement !== "child" }).then(countAbandonedReviews),
           drainDirectMergeOperations({ boundMs: detachedBoundMs, onWait: (operation) => observation.watch(directMergeRestartItem(operation)) }),
           passDrain.then(() => drainInboxDraftBatches(draftDeadlineMs - daemonClock.now(), observation.watch)),
         ]);
@@ -7101,10 +7358,10 @@ export async function runDaemon(
         [abandoned, abandonedReviews] = await Promise.all([
           pass?.overlapped ? drainDetached(boundMs) : Promise.resolve(abandoned),
           drainInFlightReviews({ boundMs, onWait: observation.watch,
-            onAbandon: (item, ageMs) => log("daemon.in_flight_review_abandoned", {
+            onAbandon: (item, ageMs) => { abandonedReviewRuns.add(item.settled); log("daemon.in_flight_review_abandoned", {
               kind: item.kind, ...(item.task_id === undefined ? {} : { task_id: item.task_id }),
               ...(item.pr === undefined ? {} : { pr: item.pr }), admitted_at_ms: item.admitted_at_ms, age_ms: ageMs, bound_ms: boundMs,
-            }), closeRefills: placements.review?.placement !== "child" }),
+            }); }, closeRefills: placements.review?.placement !== "child" }).then(countAbandonedReviews),
         ]);
       }
       if (unresolvedMerges.length > 0) cancelUnsubmittedDirectMerges();
@@ -7150,6 +7407,7 @@ export async function runDaemon(
           ...(latchDeadline ? drainDeadlineFields(latchDeadline, false) : {}),
           ...(pass ? { pre_exit_pass: pass.kind, pass_overlap_ms: pass.overlapMs } : {}),
         } : {}),
+        ...(signalDeadline ? { exit_bound_ms: Math.max(reviewBoundMs, detachedBoundMs), ...drainDeadlineFields(signalDeadline, false) } : {}),
         ...(fromLatch ? {
           admitted_after_latch: afterLatch().length,
           abandoned_admitted_after_latch: afterLatch().filter((review) => !settled.has(review)).length,
@@ -7160,12 +7418,35 @@ export async function runDaemon(
       freshnessPhases.drain = (freshnessPhases.drain ?? 0) + Math.max(0, daemonClock.now() - exitAtMs - (pass?.overlapMs ?? 0));
     }
   };
+  // W1-T15427 — A SIGTERM TAKES THE RESTART DRAIN. 11-16..11-30, 24 core boots followed a predecessor's
+  // daemon.signal_exit with no drain row: a deploy or operator recreate killed its in-flight reviews uncounted. The
+  // drain is the freshness exit's own, with nothing latched: its bound is the predicted end of the work in flight at
+  // the signal (deriveLatchDrainDeadline), never capped by maxDrainWaitMs, so measured work alone sets the wait. Its
+  // started row is written before the first await, so a kill mid-drain still leaves the inventory. Admission closes
+  // to every new review, fix, and build run at the signal; the loop waits and stops.
+  let signalHeldBy: string | undefined;
+  const drainForSignal: SignalDrain = (signal) => {
+    if (signalStop) return signalStop.drained;
+    signalHeldBy = `signal drain: ${signal} received`;
+    signalAdmissionHolds.set(deps, signalAdmission);
+    closeDirectMergeAdmissions("signal_exit");
+    const startedAtMs = daemonClock.now();
+    const deadline = deriveLatchDrainDeadline(startedAtMs);
+    const drained = drainBeforeRestart("daemon.signal_drain", undefined, undefined, deadline.deadlineMs, undefined, deadline);
+    signalStop = { signal, drained };
+    return drained;
+  };
+  if (deps.registerSignalDrain) withdrawSignalDrain = deps.registerSignalDrain(drainForSignal);
+  // #21395 review: build admission closes at the signal too (holdWorkerAdmission, decideRefill, admitAtStart), since
+  // a run started during the drain is killed by the exit that follows it.
+  const signalHoldReason = (): string | undefined => signalHeldBy;
 
   // One stale-exit path for both freshness boundaries. Both must preserve the same install, bounded pass, named
   // ledger and stale summary contract; duplicating that sequence would let them drift (W1-T2845).
   let preparedFreshnessExit: Promise<FreshnessPass> | undefined;
   // W1-T14545: started with the exit's preparation, so the standby boots while this daemon drains.
   let handoffStart: Promise<HandoffAttempt | undefined> | undefined;
+  let measuredStandbyReady: Promise<boolean> | undefined;
   let advanceEvidence: { stale_since_ms: number; last_pass_completed_ms: number | null } | undefined;
   const prepareFreshnessExit = async (
     freshness: Extract<DaemonFreshness, { stale: true }>,
@@ -7173,7 +7454,19 @@ export async function runDaemon(
     advanceSinceMs?: number,
   ): Promise<FreshnessPass> => {
     closeDirectMergeAdmissions("freshness_exit");
-    if (deps.handoff?.enabled()) handoffStart ??= deps.handoff.begin(freshness.newSha);
+    // Watchdog requests restart this process in place at its current code sha. Only a code advance has a
+    // different tree for a standby to run, so never prepare a handover for the same-sha request path.
+    if (deps.handoff?.enabled() && freshness.restartRequest === undefined &&
+        (deps.loadedCodeSha ?? freshness.oldSha) !== freshness.newSha) {
+      handoffStart ??= deps.handoff.begin(freshness.newSha);
+    }
+    const exitLatch = dispatchLatchAtMs !== undefined && latchDrain?.latchAtMs === dispatchLatchAtMs ? latchDrain : undefined;
+    const plannedExitDrain = dispatchLatchAtMs === undefined
+      ? freshness.restartRequest === undefined && safeHandoverDrain?.newSha === freshness.newSha ? safeHandoverDrain.deadline : undefined
+      : exitLatch?.handoverDeadline;
+    if (plannedExitDrain && handoffStart) {
+      measuredStandbyReady ??= handoffStart.then((attempt) => attempt?.ready() ?? false);
+    }
     // Install BEFORE the loop stops, so the relaunched process inherits deps matching the new sha (W1-T151).
     if (freshness.installNeeded) {
       deps.runInstall?.();
@@ -7203,7 +7496,7 @@ export async function runDaemon(
     // With a hand-over started, a ready standby ends the wait for the pass at the latch's drain deadline.
     // W1-T14824 (OPERATOR RULING 2026-11-25 13:52Z, "End it once the standby is ready"): from the drain deadline itself, not
     // the end of the latch's drain window, so a standby that is ready, or becomes ready, past the deadline ends the wait.
-    const latchDeadline = dispatchLatchAtMs !== undefined && latchDrain?.latchAtMs === dispatchLatchAtMs ? latchDrain.deadline.deadlineMs : undefined;
+    const latchDeadline = exitLatch && (plannedExitDrain ?? exitLatch.deadline).deadlineMs;
     if (pendingPass && handoffStart && latchDeadline !== undefined && latchDeadline < pass.limitAtMs!) pass.standbyLimitAtMs = latchDeadline;
     const recordPass = () => {
       if (!pendingPass || freshnessPhases.pre_exit_pass !== undefined) return;
@@ -7215,7 +7508,13 @@ export async function runDaemon(
     if (!pass.overlapped) { await passWithinLimit(pass); recordPass(); }
     // W1-T5721: protect live fix workers; cadences and CI waits are re-derived after restart.
     // The caller stops its interphase clock before the final pass (W1-T2865).
-    await drainBeforeRestart("daemon.freshness_drain", dispatchLatchAtMs, pass);
+    // Standby preparation and readiness overlap the sweep and the original cold drain window.
+    // Increase the work wait only after the standby can actually take over.
+    const coldDeadlineAtMs = daemonClock.now() + sweepWallClockBoundMs;
+    const standbyReady = measuredStandbyReady ? await measuredStandbyReady : false;
+    await drainBeforeRestart("daemon.freshness_drain", dispatchLatchAtMs, pass,
+      dispatchLatchAtMs === undefined && measuredStandbyReady && !standbyReady ? coldDeadlineAtMs : undefined,
+      standbyReady ? plannedExitDrain : undefined);
     return preExitPass;
   };
   const stopForFreshness = async (
@@ -7224,7 +7523,8 @@ export async function runDaemon(
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
-    const handedOff = handoff ? await handoff.ready() : false;
+    const standbyAvailable = measuredStandbyReady === undefined || await measuredStandbyReady;
+    const handedOff = handoff && standbyAvailable ? await handoff.ready() : false;
     const requested = freshness.restartRequest;
     const detail = requested
       ? `restart in place requested by ${requested.origin} at ${requested.requestedAt}`
@@ -7406,10 +7706,11 @@ export async function runDaemon(
       if (sinceLastStartMs < 2 * pollIntervalMs) return undefined;
       const bound = (noStart.bound ??= noStartBound(noStartRows(ledgerReader?.() ?? []), pollIntervalMs));
       if (sinceLastStartMs < bound.boundMs) return undefined;
+      const target = enforcedLaneTarget(prev.inFlight, prev.admission?.wipLimit);
       const wipBudget = laneCount <= 1 ? singleLaneBudget()
         : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: prev.admission,
           openPrBackoff: openPrBackoff() });
-      const freeLanes = Math.min(wipBudget, enforcedLaneTarget(prev.inFlight, prev.admission?.wipLimit)) - prev.inFlight;
+      const freeLanes = Math.min(wipBudget, target) - prev.inFlight;
       const dispatchable = freeLanes >= 1 ? noStartDispatchable(prev) : 0;
       noStart.ticks = dispatchable >= 1 ? noStart.ticks + 1 : 0;
       if (noStart.ticks < 2 || noStart.paged) return undefined;
@@ -7573,6 +7874,7 @@ export async function runDaemon(
         return { kind: "continue" };
       }
       if (disposition.kind === "fixable_blocker" && deps.dispatchFix) {
+        if (signalStop) return { kind: "continue" };
         // Drain and reconciler parity: the same evidence the reconciler routes to the fix rung gets a
         // bounded fix attempt here too, before halting. Strike-capped by the same primitive every strike in
         // this module uses, never a separate unbounded loop — exhausting the bound falls through to a
@@ -7669,7 +7971,13 @@ export async function runDaemon(
   const holdReviewPrecedence = (surface: string) =>
     reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs);
   // W1-T15291: the lane refill asks REVIEW precedence after its selection (`review: false` here), so a held one can stamp.
-  const holdWorkerAdmission = (surface: string, review = true): (WorkerAdmissionHold & { reason: string }) | undefined => {
+  const holdWorkerAdmission = (surface: string, review = true):
+    ((WorkerAdmissionHold | { control: "SIGNAL"; detail: string }) & { reason: string }) | undefined => {
+    const signalHeld = signalHoldReason();
+    if (signalHeld !== undefined) {
+      log("daemon.admission_held", { surface, control: "SIGNAL", reason: signalHeld });
+      return { control: "SIGNAL", detail: signalHeld, reason: signalHeld };
+    }
     const sample = recordNearLimitHeapSample(deps, `admission:${surface}`);
     const hold = deps.workerAdmissionHold?.();
     if (!hold) return heapWorkerAdmissionHold(deps, surface, sample, log) ?? (review ? holdReviewPrecedence(surface) : undefined);
@@ -8540,7 +8848,7 @@ export async function runDaemon(
     cycleStageName = name;
     cycleStageAtMs = atMs;
   };
-  for (;;) {
+  dispatchCycle: for (;;) {
     tickLedgerActive = restartCyclePending;
     tickLedger = undefined;
     // The liveness tick: the one row this loop writes unconditionally, every iteration, on every path below.
@@ -8588,6 +8896,7 @@ export async function runDaemon(
     spendGatesOpen = false;
     reservedForTargetJob = undefined;
 
+    if (signalStop) return summary("stopped");
     if (opts.max !== undefined && attempted.length >= opts.max) {
       return summary("max_reached", `${opts.max} task(s)`);
     }
@@ -8805,11 +9114,12 @@ export async function runDaemon(
       planForBatch = captured.plan;
       opsDispatchObservation = captured.observation;
     }
+    const batchOpsPendingHold = opsPendingHold;
     // W1-T13681: the move-task tick, detached after this iteration's ops hold is read.
     startPlanTaskMoveTick(opsDispatchHoldReason);
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
-    const isMerged = deps.refreshMergedAsync ? await deps.refreshMergedAsync(planForBatch) : deps.refreshMerged(planForBatch);
+    let isMerged = deps.refreshMergedAsync ? await deps.refreshMergedAsync(planForBatch) : deps.refreshMerged(planForBatch);
     cycleStage("boot_review_and_gates");
     for (const taskId of pendingMergedCredit) {
       if (!isMerged(taskId)) continue;
@@ -8975,6 +9285,12 @@ export async function runDaemon(
     // restart that never happened, corrupting the very falsifier design (v) exists to hold.
     const requestStaleReviewerRestart = (): Extract<DaemonFreshness, { stale: true }> | undefined => {
       if (tickStaleReviewerAction.kind !== "restart" || tickStaleReviewerAction.originMainSha === checkoutBlockedTarget) return undefined;
+      // The reviewer may have read a different checkout. The code that would be replaced is this daemon's boot code.
+      const oldSha = deps.loadedCodeSha ?? tickStaleReviewerAction.codeSha;
+      const newSha = tickStaleReviewerAction.originMainSha;
+      if (oldSha === newSha) return undefined;
+      const candidate = { stale: true as const, oldSha, newSha };
+      if (deps.handoff?.headroom && decideFreshness(candidate) !== "restart") return undefined;
       staleReviewerRecurrence = staleReviewerRecurrence
         ? { ...staleReviewerRecurrence, restartRequested: true }
         : staleReviewerRecurrence;
@@ -8983,7 +9299,7 @@ export async function runDaemon(
         origin_main_sha: tickStaleReviewerAction.originMainSha,
         streak: tickStaleReviewerAction.streak,
       });
-      return { stale: true, oldSha: tickStaleReviewerAction.codeSha, newSha: tickStaleReviewerAction.originMainSha };
+      return candidate;
     };
 
     // The clock that spans the former gap. It stays live across the reconciliation rungs below and is
@@ -9579,26 +9895,37 @@ export async function runDaemon(
           // A lane core may use is never held for a job the lane target or the WIP budget defers.
           if (reason === "no free lane") reservedForTargetJob = { origin: job.origin };
           await deferJob(job, reason);
+        } else if (enforceBuildShare(1, inFlight).flowHold) {
+          await deferJob(job, "flow allocation");
         } else {
           for (const other of waiting) await deferJob(other, "lane reserved by another job");
-          targetJobDeferrals.delete(job.origin);
-          targetJobStallPaged.delete(job.origin);
-          let closed = false;
-          let charged = false;
-          try { closed = ["ended", "refused"].includes((await deps.runTargetJob(job, deps, () => {
-            if (charged) throw new Error("target job already charged");
-            charged = true;
-            attempted.push(job.taskId);
-            noteTaskStart(job.taskId);
-          })).state); }
-          catch (e) { log("target_job.error", { task: job.taskId, origin: job.origin, repo: job.repo, error: String((e as Error)?.message ?? e) }); }
-          if (closed) continue;
-          // Dispatched and still open: the job spent this tick's lane, and the loop paces itself rather than re-reading
-          // the marker at once. Held or resumed without a dispatch, it spent nothing, and core selection runs below.
-          if (charged) {
-            ticks++;
-            await sleepUntilSweepWake(pollIntervalMs);
-            continue;
+          const flow = claimBuildFlow(inFlight);
+          const hold = flow.reason ?? (flow.slot === undefined ? undefined : await flow.slot.run(() => flowWorkerLaunchHold("implement")));
+          if (hold !== undefined) {
+            flow.slot?.release();
+            await deferJob(job, "flow allocation");
+          } else {
+            targetJobDeferrals.delete(job.origin);
+            targetJobStallPaged.delete(job.origin);
+            let closed = false;
+            let charged = false;
+            const runJob = () => deps.runTargetJob!(job, deps, () => {
+              if (charged) throw new Error("target job already charged");
+              charged = true;
+              attempted.push(job.taskId);
+              noteTaskStart(job.taskId);
+            });
+            try { closed = ["ended", "refused"].includes((await (flow.slot ? flow.slot.run(runJob) : runJob())).state); }
+            catch (e) { log("target_job.error", { task: job.taskId, origin: job.origin, repo: job.repo, error: String((e as Error)?.message ?? e) }); }
+            finally { flow.slot?.release(); }
+            if (closed) continue;
+            // Dispatched and still open: the job spent this tick's lane, and the loop paces itself rather than re-reading
+            // the marker at once. Held or resumed without a dispatch, it spent nothing, and core selection runs below.
+            if (charged) {
+              ticks++;
+              await sleepUntilSweepWake(pollIntervalMs);
+              continue;
+            }
           }
         }
       }
@@ -9607,13 +9934,6 @@ export async function runDaemon(
     // W1-T4077: console PR actions are no longer read here — `startPrActionPump` runs them on their own timer,
     // detached, so a long iteration can neither delay a nudge nor be held by one.
 
-    // Why the daemon is idle. The four eligibility conditions used to decline silently, so a ten-hour
-    // idle emitted about 390 bare idle lines and zero dispatch rows: the record could not distinguish
-    // "starved of work" from "everything filtered". Nothing about what is eligible changes.
-    const idleReasons = tallyDispatchFilters();
-    const tickPassedOver = new Set<string>();
-    const tickDeferredForPriority = new Set<string>();
-    const tickOpenPr = new Set<string>();
     // W1-T8676: every release the latch projects leaves its row, once per blocking run.
     const independentBlockReleasesThisPass = tickTiming.probe("independentBlockReleases", () => deps.independentBlockReleases?.()) ?? new Map<string, IndependentBlockRelease>();
     for (const [taskId, release] of independentBlockReleasesThisPass) {
@@ -9633,9 +9953,6 @@ export async function runDaemon(
     } catch (e) {
       log("dispatch.held_pre_dispatch_refusal_unreadable", { error: String((e as Error)?.message ?? e) });
     }
-    // Eligibility ledgers a circuit-broken decline through its own callback, never the filter tally, so
-    // it is collected here per tick and the census below can name it alongside the other buckets.
-    const circuitBrokenThisTick: string[] = [];
     // One branch sweep per tick, resolved before the options object so the closure below is a
     // set-membership test rather than a round trip per candidate (W1-T916). A failed read refuses
     // nothing, the direction a guard on whether work starts at all must fail.
@@ -9658,13 +9975,6 @@ export async function runDaemon(
             return undefined;
           })
           : undefined;
-      const tickClosedRead = readClosedRowsFor(tickTiming, "tick", tickRunBranchListing, planForBatch, isMerged);
-      const tickClosedRows = tickClosedRead instanceof Promise ? await tickClosedRead : tickClosedRead;
-      const runBranchStateThisTick = runBranchStateFrom(
-        tickRunBranchListing, tickTiming.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
-        lazyClosedUnmerged(tickClosedRows === undefined ? undefined : () => tickClosedRows),
-      );
-      const tickMachineShareRows = await tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines));
       const prefetchLive = (timing: typeof tickTiming, passPlan: Plan, passMerged: MergedSet) => {
         const read = timing.wrap("readLiveState", deps.readLiveState);
         // The batch is wall time. Individual PR reads can overlap, so their summed time may exceed it.
@@ -9678,7 +9988,73 @@ export async function runDaemon(
             return state;
           }
         : undefined;
+    let tickMachineShareRows: Awaited<ReturnType<typeof machineShareRowsFor>>;
+    let refillDispatchOpts: NextRunnableOpts;
+    const occupiedChildren = new Map<Task, RunChildHandle>();
+    let occupiedTasks: Task[];
+    let dispatchSet: Task[];
+    let tickEligible: Task[];
+    let tickContext: DispatchValueContext | undefined;
+    let freshnessReadsAsync: boolean;
+    let selfFreshness: DaemonFreshness | undefined;
+    let admitted: Task[];
+    let expeditePastWip: { task: Task; governor: QueueGovernorResult } | undefined;
+    let expediteLaunchCount = 0;
+    let publicMergedBeforeRefresh: MergedSet | undefined;
+    let autoTriageConsidered = false;
+    const selectTickCatalog = (catalogPlan: Plan, mergedForCatalog: MergedSet, observation: OpsTaskDispatchRead): void => {
+      planForBatch = catalogPlan;
+      isMerged = mergedForCatalog;
+      opsDispatchObservation = observation;
+      if (noStart?.tick) {
+        noStart.tick.plan = planForBatch;
+        noStart.tick.isMerged = isMerged;
+      }
+    };
+    const refreshTickOpsCatalog = (): Promise<void> | undefined => {
+      if (publicMergedBeforeRefresh || !shouldRefreshOpsPendingWait(opsPendingHold)) return;
+      const latest = captureOpsDispatchPlan(publicPlanForBatch);
+      if (latest.plan === planForBatch) return;
+      // The current cycle still owns its review clock while the catalog projection settles.
+      return (async () => {
+        publicMergedBeforeRefresh = isMerged;
+        const mergedForCatalog = await tickTiming.probe("refreshMerged", () =>
+          deps.refreshMergedAsync ? deps.refreshMergedAsync(latest.plan, "catalog-reselection") : deps.refreshMerged(latest.plan));
+        selectTickCatalog(latest.plan, mergedForCatalog, latest.observation);
+        tickTiming.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
+        tickTiming.noteTickReadStages(deps.takeTickReadStages?.());
+      })();
+    };
+    const restorePublicTickCatalog = (): boolean => {
+      if (!publicMergedBeforeRefresh) return false;
+      const latest = readRevokedOpsCatalog(planForBatch);
+      if (!latest) return false;
+      deps.restorePublicDispatchProjection?.();
+      selectTickCatalog(publicPlanForBatch, publicMergedBeforeRefresh, latest);
+      return true;
+    };
+
+    // Reselect from a newly composed catalog without rerunning reconciliation or starting a second cycle.
+    for (;;) {
+      // Why the daemon is idle. The four eligibility conditions used to decline silently, so a ten-hour
+      // idle emitted about 390 bare idle lines and zero dispatch rows: the record could not distinguish
+      // "starved of work" from "everything filtered". Nothing about what is eligible changes.
+      const idleReasons = tallyDispatchFilters();
+      const tickPassedOver = new Set<string>();
+      const tickDeferredForPriority = new Set<string>();
+      const tickOpenPr = new Set<string>();
+      // Eligibility ledgers a circuit-broken decline through its own callback, never the filter tally, so
+      // it is collected here per tick and the census below can name it alongside the other buckets.
+      const circuitBrokenThisTick: string[] = [];
+      const tickClosedRead = readClosedRowsFor(tickTiming, "tick", tickRunBranchListing, planForBatch, isMerged);
+      const tickClosedRows = tickClosedRead instanceof Promise ? await tickClosedRead : tickClosedRead;
+      const runBranchStateThisTick = runBranchStateFrom(
+        tickRunBranchListing, tickTiming.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
+        lazyClosedUnmerged(tickClosedRows === undefined ? undefined : () => tickClosedRows),
+      );
+      tickMachineShareRows = await tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines));
       const tickLive = deps.readLiveState ? await prefetchLive(tickTiming, planForBatch, isMerged) : undefined;
+      if (restorePublicTickCatalog()) continue;
       const dispatchOpts: NextRunnableOpts = {
       onPassedOver: (task, detail) => { tickPassedOver.add(task.id); observePassedOver("tick")(task, detail); },
       priorityBackfill,
@@ -9799,8 +10175,8 @@ export async function runDaemon(
     // exists to apply. Otherwise the candidate walk applies the exact same eligibility chain the
     // single-task selector does, and at one lane the same single task is returned via the same walk, firing
     // the same callbacks in the same order (W1-T343). Forensics: docs/forensics/daemon.md.
-    const occupiedChildren = new Map<Task, RunChildHandle>();
-    const occupiedTasks: Task[] = [...children.values()].map((child) => {
+    occupiedChildren.clear();
+    occupiedTasks = [...children.values()].map((child) => {
       const task: Task = { ...(planForBatch.tasks.find((task) => task.id === child.taskId) ?? {
         id: child.taskId, title: child.taskId, repo: deps.targetRepo ?? "remudero", type: "implement", verify: "auto",
         risk: "low", attempts: 0, depends_on: [], status: "queued",
@@ -9808,9 +10184,7 @@ export async function runDaemon(
       occupiedChildren.set(task, child);
       return task;
     });
-    let dispatchSet: Task[];
-    let tickEligible: Task[] = [];
-    let tickContext: DispatchValueContext | undefined = dispatchOpts.dispatchValueContext;
+    tickContext = dispatchOpts.dispatchValueContext;
     // Hoisted here because the partition is scoped to the else branch below while the rung now runs
     // outside the idle branch. Zero means nothing was deferred this tick; the forced path leaves it zero,
     // which is correct — an operator-forced dispatch is not evidence of a collision.
@@ -9822,23 +10196,32 @@ export async function runDaemon(
     expeditedPicks.clear();
     const tickMerged = isMerged;
     if (forcedNext) {
-      dispatchSet = hasChildTask(forcedNext.id) || occupiedTasks.length >= laneCount ? [] : [forcedNext];
+      const { flowHold } = enforceBuildShare(1, occupiedTasks.length);
+      if (flowHold && forcedKick) {
+        log("console.kick_held", { task: forcedNext.id, origin: forcedKick.origin, ...flowHold, ...kickRepoField(forcedKick) });
+        idleLaneTickHold = { reason: flowHold.reason };
+      }
+      const forcedTarget = laneGovernorMode === "enforce"
+        ? enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit)
+        : Infinity;
+      dispatchSet = flowHold || hasChildTask(forcedNext.id) || occupiedTasks.length >= laneCount || forcedTarget <= occupiedTasks.length
+        ? [] : [forcedNext];
       tickEligible = [...dispatchSet];
     } else {
       const tickBackoff = tickTiming.probe("boardOpenPrCount", openPrBackoff);
       logOpenPrBackoff(laneBudgetBackoff({ laneCount, openPrBackoff: tickBackoff }), opts.buildBackoff);
+      const tickLaneTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
       const wipBudget = laneCount <= 1
         ? Math.min(laneCount, laneBudgetBackoff({ laneCount, openPrBackoff: tickBackoff })?.laneCeiling ?? laneCount)
         : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit,
           openPrCount: tickTiming.probe("openPrCount", () => deps.openPrCount?.()), queueAdmission: tickQueueAdmission,
           openPrBackoff: tickBackoff });
-      const tickLaneTarget = enforcedLaneTarget(occupiedTasks.length, tickQueueAdmission?.wipLimit);
       // W1-T14600: a lane held for a capacity-deferred target job is one core does not fill this tick.
       // W1-T15171: an expedite tick passed the WIP hold for one free lane, whatever the WIP budget reads.
       const room = tickExpedite
         ? Math.min(1, Math.max(0, Math.min(laneCount, tickLaneTarget) - occupiedTasks.length - targetJobReserve()))
         : Math.max(0, Math.min(wipBudget, tickLaneTarget) - occupiedTasks.length - targetJobReserve());
-      const { budget, flowHold } = enforceBuildShare(room, occupiedTasks.length, tickFlow);
+      const { budget, flowHold } = enforceBuildShare(room, occupiedTasks.length, useSharedFlowPlan ? undefined : tickFlow);
       if (flowHold) {
         log("daemon.admission_held", { surface: "dispatch", ...flowHold });
         idleLaneTickHold = { reason: flowHold.reason };
@@ -9932,18 +10315,24 @@ export async function runDaemon(
         if (mode === "enforce") dispatchSet = shadow.dispatch.filter((task) => !hasChildTask(task.id));
       }
     }
+    const selectionOfferedBuildCandidate = dispatchSet.length > 0;
     tickTiming.write();
     logTickPhases();
-    // Keep the selector's output distinct from adopted children, which are re-added to `dispatchSet`
-    // below so their existing lanes can be watched.
-    const selectionOfferedBuildCandidate = dispatchSet.length > 0;
     // W1-T15171: an empty expedite-only selection defers on the WIP hold and preserves ordinary build demand.
     if (tickExpedite && dispatchSet.length === 0) {
       ticks++;
       logDispatchGovernorDefer(tickExpedite, ticks);
-      if (await stopInterphaseReviewClock()) continue;
+      if (await stopInterphaseReviewClock()) continue dispatchCycle;
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
+    }
+
+    if (dispatchSet.length === 0) {
+      const refresh = refreshTickOpsCatalog();
+      if (refresh) {
+        await refresh;
+        continue;
+      }
     }
 
     // Clear an empty ordinary selection before auto-triage can exit the tick.
@@ -9956,11 +10345,14 @@ export async function runDaemon(
     // per held tick, each naming which bound held. Forensics: docs/forensics/daemon.md.
     // W1-T9321: one slot, `autoTriageCadence`; a gated tick owes it this tick's census for the due timer to pay.
     const autoTriageSignals = { deferralPending: deferredPairings > 0, dispatchCount: dispatchSet.length, laneBudget };
-    if (spendThisTick && deps.checkAutoTriage) {
-      if (await runAutoTriage(autoTriageSignals)) continue;
-    } else if (deps.checkAutoTriage && tickExpedite === undefined) {
-      lastAutoTriageSignals = [autoTriageSignals];
-      autoTriageCadence.owe(autoTriageSignals);
+    if (!autoTriageConsidered && deps.checkAutoTriage) {
+      autoTriageConsidered = true;
+      if (spendThisTick) {
+        if (await runAutoTriage(autoTriageSignals)) continue dispatchCycle;
+      } else if (tickExpedite === undefined) {
+        lastAutoTriageSignals = [autoTriageSignals];
+        autoTriageCadence.owe(autoTriageSignals);
+      }
     }
 
     // W1-T14600: a tick holding a lane for a target job admitted no new core task (its budget left that lane free). The
@@ -9970,7 +10362,7 @@ export async function runDaemon(
       await flushLifetimePressure();
       ticks++;
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
 
     dispatchSet.unshift(...occupiedTasks);
@@ -10103,9 +10495,9 @@ export async function runDaemon(
           log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
         }
       }
-      if (await stopInterphaseReviewClock()) continue;
+      if (await stopInterphaseReviewClock()) continue dispatchCycle;
       await sleepIdleWithReviewDemand();
-      continue;
+      continue dispatchCycle;
     }
 
     // A dispatchable task ends any starvation episode — re-arm so a LATER one escalates again.
@@ -10127,6 +10519,10 @@ export async function runDaemon(
     // dispatched (W1-T1065). Nothing has been admitted yet, so a hold observed here defers the whole
     // dispatch set and can never abort a lane already running. Forensics: docs/forensics/daemon.md.
     const workerHold = holdWorkerAdmission("dispatch");
+    if (workerHold?.control === "SIGNAL") {
+      await stopInterphaseReviewClock();
+      return summary("stopped");
+    }
     if (workerHold?.control === "STOP") {
       await stopInterphaseReviewClock();
       log("daemon.stop", { detail: workerHold.detail });
@@ -10144,7 +10540,7 @@ export async function runDaemon(
       }, deps.checkPauseHold?.());
       sampleIdleLane(0, false);
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
     // W1-T11383: a heap hold starts no batch and exits nothing; it is not a pause, so it writes no daemon.pause row.
     if (workerHold?.control === "HEAP" || workerHold?.control === "REVIEW") {
@@ -10154,7 +10550,7 @@ export async function runDaemon(
       [idleLaneTickCause, idleLaneTickHold] = [workerHold.control === "HEAP" ? "memory" : "governor", { reason: workerHold.reason }];
       sampleIdleLane(0, false, dispatchSet.length);
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
     const restopped = deps.checkStop?.();
     if (restopped) {
@@ -10175,7 +10571,7 @@ export async function runDaemon(
       }, deps.checkPauseHold?.());
       sampleIdleLane(0, false);
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
 
     // Awaited reconciliation rungs (incl. auto-merge) can make the top-of-tick freshness result stale
@@ -10198,8 +10594,8 @@ export async function runDaemon(
     // false. `reviewerCodeStale` is still computed here because `refetchedFreshness` (and the
     // `daemon.freshness_deferred` log below, which IS reached) reads it.
     const selfFreshnessRead = checkFreshness?.();
-    const freshnessReadsAsync = isPendingFreshness(selfFreshnessRead);
-    const selfFreshness = isPendingFreshness(selfFreshnessRead) ? await selfFreshnessRead : selfFreshnessRead;
+    freshnessReadsAsync = isPendingFreshness(selfFreshnessRead);
+    selfFreshness = isPendingFreshness(selfFreshnessRead) ? await selfFreshnessRead : selfFreshnessRead;
     logNotStaleFreshness(selfFreshness);
     const reviewerCodeStale = tickStaleReviewerAction.kind === "restart" ? sweepCycleOutcome?.reviewerCodeStale : undefined;
     const refetchedFreshness: DaemonFreshness | undefined =
@@ -10222,15 +10618,27 @@ export async function runDaemon(
       });
     }
 
+    // Freshness, branch, and live reads can yield while the ops source settles.
+    if (restorePublicTickCatalog()) continue;
+    const refresh = refreshTickOpsCatalog();
+    if (refresh) {
+      await refresh;
+      continue;
+    }
+    refillDispatchOpts = dispatchOpts;
+    // A source wait cannot spend the first cycle that freshness leaves open for dispatch.
+    const firstCycleDefersFreshness = cyclesEntered === 1 && (freshness?.stale || refetchedFreshness?.stale);
+    const opsPendingWait = !firstCycleDefersFreshness && waitForOpsDispatch(opsPendingHold);
+
     // The per-lane governor gate, adopted verbatim from `runDrainLanes`. A sequential loop taking its own
     // fresh reading per candidate — never one reading admitting the whole batch — so a ceiling crossed
     // between lanes refuses the later one without touching the earlier: the break stops ADMITTING and
     // never revokes a lane already admitted. At one candidate this runs exactly once (W1-T342, W1-T343).
-    const admitted: Task[] = [];
+    admitted = [];
     let deferredVerdict: DispatchGovernorVerdict | undefined;
+    let withheldByOps = false;
     // W1-T15171: the one expedited start this tick admitted past the WIP hold, and the hold it passed.
-    let expeditePastWip: { task: Task; governor: QueueGovernorResult } | undefined;
-    let expediteLaunchCount = 0;
+    expeditePastWip = undefined;
     for (const t of dispatchSet) {
       if (hasChildTask(t.id)) { admitted.push(t); continue; }
       // W1-T15171: a fresh reading, as drain.ts takes it, so a pressure hold arriving since the tick gate still refuses.
@@ -10251,21 +10659,40 @@ export async function runDaemon(
         }
         break;
       }
+      if (opsPendingWait && !fitsOpsPendingWait(t)) {
+        withheldByOps = true;
+        if (noStart) noStart.tick = undefined;
+        continue;
+      }
       if (start?.governor) expeditePastWip = { task: t, governor: start.governor };
       admitted.push(t);
     }
     // W1-T15291: a candidate the memory governor held is build demand; the pool's start clears it again.
     if (deferredVerdict?.kind === "memory" || (deferredVerdict?.kind === "queue" && deferredVerdict.result.measuredBound === 0 &&
       deferredVerdict.result.pressure)) stampBuildDemand();
+    else if (withheldByOps && deferredVerdict === undefined && admitted.every(t => hasChildTask(t.id))) noteBuildDemandSince(undefined);
+    if (admitted.length === 0 && deferredVerdict === undefined) {
+      noteBootFirstDispatch({ heldReason: "source_pending" });
+      idleLaneTickHold = { reason: "source_pending" };
+      scheduleRepositoryMaintenance(false);
+      await flushLifetimePressure();
+      ticks++;
+      log("daemon.idle", { tick: ticks, poll_interval_ms: pollIntervalMs });
+      sampleIdleLane(0, true, dispatchSet.length);
+      claimStallStreak = 0;
+      if (await stopInterphaseReviewClock()) continue dispatchCycle;
+      await sleepIdleWithReviewDemand();
+      continue dispatchCycle;
+    }
     if (admitted.length === 0) {
       noteBootFirstDispatch({ heldReason: `governor:${deferredVerdict!.kind}` });
       await flushLifetimePressure();
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
       sampleIdleLane(0, true, dispatchSet.length);
-      if (await stopInterphaseReviewClock()) continue;
+      if (await stopInterphaseReviewClock()) continue dispatchCycle;
       await sleepUntilSweepWake(pollIntervalMs);
-      continue;
+      continue dispatchCycle;
     }
 
     // The light-sweep ticker: while admitted lanes are unbounded and in flight, tick the restricted light
@@ -10286,7 +10713,13 @@ export async function runDaemon(
         // ticker below must own it — but the batch is dispatched and the wake is honoured at the
         // NEXT tick boundary. Every worker is cut a fresh worktree from origin/main HEAD anyway.
         const interphaseWakeSeen = await stopInterphaseReviewClock();
+        if (restorePublicTickCatalog()) {
+          restartInterphaseReviewClock();
+          continue;
+        }
         if (interphaseWakeSeen) log("daemon.dispatch.wake_deferred", { tasks: admitted.map((t) => t.id) });
+        break;
+    }
     // Concurrent dispatch: settle-all, never fail-fast, so a sibling lane's rejection can never abort another lane
     // in flight, and every lane's outcome is recorded before this tick decides anything (W1-T343). W1-T4416: a lane
     // that frees while a sibling runs refills from a FRESH read through the same gates; one lane never refills.
@@ -10309,13 +10742,16 @@ export async function runDaemon(
     const refillAdmissions = new WeakMap<Task, {
       snapshot: { plan: Plan; isMerged: MergedSet }; finishedTaskId: string | null;
       eligible: Task[]; context: DispatchValueContext | undefined; grow?: LaneGrow; expediteLaunchCount?: number;
-      finished?: Task;
+      finished?: Task; supplementalCatalog?: boolean;
     }>();
     // A promised handoff owns only its proposal, never an attempt or active-worker slot.
     // Other freed lanes must not choose its ID/scope before the pool accepts it.
     const refillProposals = new Set<Task>();
     // W1-T15171: an expedite proposal the start recheck refused, kept for the pool's readmit to park its lane.
     const refusedExpedites = new WeakMap<Task, { finished: Task; reason: string }>();
+    const revokedAdmissions = new WeakMap<Task, { finished?: Task; grow?: LaneGrow; isMerged?: MergedSet; initial?: boolean }>();
+    let initialPublicFallback: MergedSet | undefined;
+    let initialPublicReadmit = Promise.resolve();
     let newBuildHeld = false;
     let refillClosed: string | undefined;
     let phaseApiWindow = apiWindowHoldState;
@@ -10338,8 +10774,10 @@ export async function runDaemon(
     const decideRestart = (freshness: Extract<DaemonFreshness, { stale: true }>): void => {
       if (!restartDecided) {
         restartDecided = freshness;
-        restartWait.decidedAtMs = daemonClock.now();
-        beginLatchDrain(restartWait.decidedAtMs);
+        const handover = freshness.restartRequest === undefined && safeHandoverDrain?.newSha === freshness.newSha
+          ? safeHandoverDrain : undefined;
+        restartWait.decidedAtMs = handover?.atMs ?? daemonClock.now();
+        beginLatchDrain(restartWait.decidedAtMs, handover?.deadline);
       }
       if (childMode) releaseChildren?.();
     };
@@ -10352,6 +10790,7 @@ export async function runDaemon(
     // A measured bound parks such a lane instead; a dispatch tick or a sibling's finish re-decides it.
     const parkedLanes: Array<{ lane: number; finished: Task; wake: (next: Promise<Task | undefined>) => void }> = [];
     const laneParkedFor = new Map<number, string>();
+    let opsPendingWakeScheduled = false;
     // One row per lane and reason, not per tick; the row for a closed API window names when the lane is asked again.
     const parkLane = (lane: number, finished: Task, reason: string, phaseAgeMs: number): Promise<Task | undefined> => {
       if (laneParkedFor.get(lane) !== reason) log("dispatch.lane_parked", { lane, finished_task: finished.id, reason, phase_age_ms: phaseAgeMs,
@@ -10359,6 +10798,17 @@ export async function runDaemon(
         waiting_on: [...inFlightTasks].map((t) => t.id) });
       sampleLaneChange();
       laneParkedFor.set(lane, reason);
+      if (reason === "source_pending" && !opsPendingWakeScheduled) {
+        opsPendingWakeScheduled = true;
+        // Leave the single-consumer GitHub wake signal with the sweep ticker.
+        void deps.sleep(pollIntervalMs).then(() => {
+          opsPendingWakeScheduled = false;
+          wakeParkedLanes();
+        }, (error: unknown) => {
+          opsPendingWakeScheduled = false;
+          log("dispatch.lane_wake_failed", { reason: "source_pending", error: String((error as Error)?.message ?? error) });
+        });
+      }
       return new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished, wake }));
     };
     const wakeParkedLanes = (): void => {
@@ -10425,9 +10875,19 @@ export async function runDaemon(
     };
     type RefillExpediteCheck = { allowed: boolean; launchCount: number; timing: ReturnType<typeof dispatchSelectionTiming> };
     const decideRefill = (lane: number, finished: Task | undefined, grow?: LaneGrow,
-      expediteCheck?: RefillExpediteCheck): Task | undefined | Promise<Task | undefined> => {
+      expediteCheck?: RefillExpediteCheck, publicFallback?: { isMerged?: MergedSet }): Task | undefined | Promise<Task | undefined> => {
       const timing = expediteCheck?.timing ?? dispatchSelectionTiming("lane-refill", selectionTimingClock, timingSink);
       const phaseAgeMs = daemonClock.now() - dispatchPhaseStartedAtMs;
+      // W1-T15427: a signal drain retires the lane before any park, read or governor: nothing starts past the signal.
+      const signalHeld = signalHoldReason();
+      if (signalHeld !== undefined) {
+        timing.write();
+        if (grow) return holdGrow(lane, signalHeld);
+        laneParkedFor.delete(lane);
+        log("dispatch.lane_refill_held", { lane, finished_task: finished!.id, reason: signalHeld });
+        sampleLaneChange();
+        return undefined;
+      }
       const phaseBound = !refillClosed && phaseBoundHolds() ? "phase bound" : undefined;
       // With no history no sibling can ever read slow, so parking could only end as a hold: hold now (W1-T5761).
       if (phaseBound && measuredRefillBound && inFlightTasks.size > 0) {
@@ -10446,7 +10906,7 @@ export async function runDaemon(
       if (wip && expediteCheck === undefined && deps.readExpeditePastWipHistory) {
         const launchCount = expediteLaunchCount;
         return timing.probe("canExpeditePastWip", () => canExpeditePastWip(wip, plan, expediteDeps))
-          .then((allowed) => decideRefill(lane, finished, grow, { allowed, launchCount, timing }));
+          .then((allowed) => decideRefill(lane, finished, grow, { allowed, launchCount, timing }, publicFallback));
       }
       const expediteRefill = wip !== undefined && expediteCheck?.allowed === true &&
         expediteCheck.launchCount === expediteLaunchCount ? expediteCheck : undefined;
@@ -10500,6 +10960,12 @@ export async function runDaemon(
         let nextSnapshot: { plan: Plan; isMerged: MergedSet } | undefined;
         let refillEligible: Task[] = [];
         let refillContext: DispatchValueContext | undefined;
+        let refillOpsPendingHold: typeof opsPendingHold;
+        let refillPublicPlan = plan;
+        let refillReselectionPlan: Plan | undefined;
+        let revalidateRefillCatalog = false;
+        let publicRefillFallback = publicFallback;
+        let withheldForOps: Task | undefined;
         let boardUnreadable = false;
         let flowHold: ReturnType<typeof enforceBuildShare>["flowHold"];
         let offered: boolean | undefined; // W1-T15291: whether this refill's selection offered a candidate
@@ -10508,6 +10974,11 @@ export async function runDaemon(
         const expediteSelecting = expediteRefill !== undefined && reason === undefined;
         const decide = (snapshot: { plan: Plan; isMerged: MergedSet }, live: Awaited<ReturnType<typeof prefetchLive>> | undefined,
           closedRows: string | undefined): void => {
+          if (revalidateRefillCatalog && readRevokedOpsCatalog(snapshot.plan)) {
+            publicRefillFallback = {};
+            refillReselectionPlan = refillPublicPlan;
+            return;
+          }
           let openPrCount: number | undefined;
           try { openPrCount = timing.probe("openPrCount", () => deps.openPrCount?.()); } catch (e) { boardUnreadable = true; throw e; }
           const queueAdmission = timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.());
@@ -10525,7 +10996,7 @@ export async function runDaemon(
           );
           const limit = budget > inFlightTasks.size ? laneCount : 0;
           const pass = timing.selectionInputs(snapshot.plan, snapshot.isMerged, limit, {
-            ...dispatchOpts,
+            ...refillDispatchOpts,
             ...(expediteRefill ? { expeditesOnly: true } : {}),
             ...runBranchDispatchOpts(runBranchState, planOnlyReceiptsThisTick, log, reportedRunBranchReleases),
             readLiveState: liveStateLogged(live),
@@ -10533,7 +11004,7 @@ export async function runDaemon(
             machineShare: machineShareFor(snapshot.plan, tickMachineShareRows, phaseStarts),
             // Re-read at each refill: a lane that settled since the tick began may have written or spent a receipt.
             resumableTaskIds: new Set(resumableHandoffs.keys()),
-            excludeIds: new Set([...(dispatchOpts.excludeIds ?? []), ...pendingMergedCredit, ...passIds,
+            excludeIds: new Set([...(refillDispatchOpts.excludeIds ?? []), ...pendingMergedCredit, ...passIds,
               ...[...refillProposals].map((proposal) => proposal.id)]),
             // W1-T8502: pack the pool disjoint from the occupied lanes too, so a head they block cannot crowd out the rest.
             inFlight: [...inFlightTasks, ...refillProposals],
@@ -10553,8 +11024,23 @@ export async function runDaemon(
           // The same row the tick path writes, for pool tasks only: an occupied lane's own deferral is not a refill's.
           const poolIds = new Set(pool.map((t) => t.id));
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
-          const candidates = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t));
-          offered = candidates.length > 0;
+          if (!publicRefillFallback && shouldRefreshOpsPendingWait(refillOpsPendingHold)) {
+            const latest = captureOpsDispatchPlan(refillPublicPlan);
+            refillOpsPendingHold = opsPendingHold;
+            if (latest.plan !== snapshot.plan) {
+              refillReselectionPlan = latest.plan;
+              return;
+            }
+          }
+          const waitingForOps = waitForOpsDispatch(refillOpsPendingHold);
+          const fitted = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t));
+          const candidates = waitingForOps ? fitted.filter(fitsOpsPendingWait) : fitted;
+          if (candidates.length < fitted.length) {
+            if (candidates.length === 0) reason = "source_pending";
+            withheldForOps = restartDecided && !refillClosed
+              ? fitted.find(t => !fitsOpsPendingWait(t) && runsAsChild(t)) : fitted.find(t => !fitsOpsPendingWait(t));
+          }
+          offered = fitted.length > 0;
           if (restartDecided && !refillClosed) {
             next = timing.probe("runsAsChild", () => candidates.find(runsAsChild));
             heldForRestart = !next && candidates.length > 0;
@@ -10582,6 +11068,11 @@ export async function runDaemon(
           prefetchLive(timing, refillPlan, isMerged).then((live) => decideWithClosed({ plan: refillPlan, isMerged }, live))
             .then(conclude, (e) => { readFailed(e); return conclude(); });
         const conclude = (): Task | undefined | Promise<Task | undefined> => {
+          if (refillReselectionPlan) {
+            const latest = refillReselectionPlan;
+            refillReselectionPlan = undefined;
+            return decideFromPlan(latest);
+          }
           const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill") : undefined;
           // A review hold may take precedence over an empty expedite refill, but that selection still
           // represents the WIP-held path and must not erase ordinary build demand.
@@ -10591,13 +11082,16 @@ export async function runDaemon(
             return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);
           }
           // W1-T6274: the reads above are awaited; a restart, stop or pause decided meanwhile still holds the lane.
-          if (next) {
-            const latched = refillClosed ?? (restartDecided && (grow || !runsAsChild(next)) ? "stale code" : undefined) ??
+          const lateCandidate = next ?? withheldForOps;
+          if (lateCandidate) {
+            const latched = signalHoldReason() ?? refillClosed ??
+              (restartDecided && (grow || !runsAsChild(lateCandidate)) ? "stale code" : undefined) ??
               (timing.probe("checkStop", () => deps.checkStop?.()) ? "stop" : undefined) ??
               (timing.probe("checkPause", () => deps.checkPause?.()) ? "pause" : undefined);
             if (latched !== undefined) {
               reason = `${latched} (decided while the refill read was in flight)`;
               next = undefined;
+              withheldForOps = undefined;
             }
           }
           // W1-T15171: every expedite selection that ends with no task (none ready, a failed read, a latched hold) is
@@ -10611,9 +11105,8 @@ export async function runDaemon(
               return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);
             }
           }
-          laneParkedFor.delete(lane);
           if (review) {
-            if (next) stampBuildDemand();
+            if (next || withheldForOps) stampBuildDemand();
             [reason, next] = [review.reason, undefined];
           }
           // Preserve ordinary build demand after an empty expedite-only selection, including during a review hold.
@@ -10629,31 +11122,52 @@ export async function runDaemon(
               ...(freshnessAction ? { freshness_action: freshnessAction } : {}),
             };
             if (grow) return holdGrow(lane, heldReason, heldFields);
+            // A source-pending wait is temporary: keep a finished lane available while a sibling runs,
+            // then re-run this selection on the next dispatch tick or sibling completion. Retiring it
+            // here loses the lane even after the source clears or the learned wait expires.
+            if (heldReason === "source_pending" && inFlightTasks.size > 0) {
+              return parkLane(lane, finished!, heldReason, phaseAgeMs);
+            }
+            laneParkedFor.delete(lane);
             log("dispatch.lane_refill_held", { lane, finished_task: finished!.id, reason: heldReason, ...heldFields });
             sampleLaneChange();
             return undefined;
           }
+          laneParkedFor.delete(lane);
           // A promised refill still crosses the pool's handoff before it actually starts. No
           // attempt/snapshot/overlap slot is committed here. Give concurrent decisions distinct keys.
           const candidate = { ...next };
           refillAdmissions.set(candidate, { snapshot: nextSnapshot!, finishedTaskId: finished?.id ?? null,
             eligible: refillEligible, context: refillContext, ...(grow ? { grow } : {}), ...(finished ? { finished } : {}),
+            ...(revalidateRefillCatalog ? { supplementalCatalog: true } : {}),
             ...(expediteRefill ? { expediteLaunchCount: expediteRefill.launchCount } : {}) });
           refillProposals.add(candidate);
           return candidate;
         };
-        const decideFromPlan = (): Task | undefined | Promise<Task | undefined> => {
+        const decideFromPlan = (selectedPlan?: Plan): Task | undefined | Promise<Task | undefined> => {
           try {
-            const refillPlan = deps.readOpsTaskDispatch ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(plan).plan) : plan;
+            if (selectedPlan === undefined) refillPublicPlan = plan;
+            const pendingBeforeCapture = shouldRefreshOpsPendingWait(opsPendingHold) || shouldRefreshOpsPendingWait(batchOpsPendingHold);
+            const refillPlan = selectedPlan ?? (!publicRefillFallback && deps.readOpsTaskDispatch
+              ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(refillPublicPlan).plan) : refillPublicPlan);
+            refillOpsPendingHold = refillPlan === refillPublicPlan ? opsPendingHold : undefined;
+            const restored = publicRefillFallback?.isMerged;
+            if (restored) return deps.readLiveState ? decideLive(refillPlan, restored)
+              : decideThenConclude({ plan: refillPlan, isMerged: restored });
             // W1-T5846: with the async port wired the merged set is read through it, never `refreshMerged`, whose
             // stale-generation fallback (W1-T5762) is a synchronous live read on the event loop. Only a deps
             // object that supplies no async port keeps the synchronous read, and its refill stays synchronous.
             // W1-T14644: drop phases an earlier read left, so the row names only this probe's own.
             deps.takeRefreshMergedPhases?.();
             deps.takeTickReadStages?.();
-            const refillRead = deps.refreshMergedAsync ? (deps.refreshMergedForRefill ?? deps.refreshMergedAsync) : undefined;
+            // A public cache cannot answer for new ops tasks, and its observations may predate a revoked refill.
+            revalidateRefillCatalog = refillPlan !== refillPublicPlan && (selectedPlan !== undefined || pendingBeforeCapture);
+            const freshProjection = revalidateRefillCatalog || publicRefillFallback !== undefined;
+            const refillRead = freshProjection ? deps.refreshMergedAsync
+              : deps.refreshMergedAsync && (deps.refreshMergedForRefill ?? deps.refreshMergedAsync);
             if (refillRead) {
-              return timing.probe("refreshMerged", () => refillRead(refillPlan)).then(
+              return timing.probe("refreshMerged", () =>
+                freshProjection ? refillRead(refillPlan, "catalog-reselection") : refillRead(refillPlan)).then(
                 (isMerged) => {
                   timing.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
                   timing.noteTickReadStages(deps.takeTickReadStages?.());
@@ -10676,7 +11190,7 @@ export async function runDaemon(
         };
         if (reason !== undefined) return conclude();
         // W1-T7743: the reload is awaited (its git runs off the loop); a deps object with no reloader stays synchronous.
-        return deps.reloadPlan ? timing.probe("reloadPlan", reloadPlanBinding).then(decideFromPlan) : decideFromPlan();
+        return deps.reloadPlan ? timing.probe("reloadPlan", reloadPlanBinding).then(() => decideFromPlan()) : decideFromPlan();
       };
       const runBranchRead = reason === undefined ? readRunBranchesFor(timing, "lane-refill", tickRunBranchListing) : undefined;
       return runBranchRead instanceof Promise ? runBranchRead.then(chooseRefill) : chooseRefill(runBranchRead);
@@ -10751,8 +11265,21 @@ export async function runDaemon(
     const lanes = { inFlight: 0 };
     sweepRetrigger.lanesInFlight = () => lanes.inFlight;
     const stopTicker = startInFlightTicker(deps, pollIntervalMs, log, "dispatch", diskHeadroomLatch, sweepRetrigger, headroomSampler).stop;
+    const pendingFlowBuilds = new Map<string, SweepFlowWorkerClaim>();
     const admitAtStart = (task: Task, lane: number, isRefill: boolean): boolean => {
       const refill = isRefill ? refillAdmissions.get(task) : undefined;
+      // W1-T15427: the last admission read before runOne, so a signal during any await before it starts nothing.
+      const signalHeld = signalHoldReason();
+      if (signalHeld !== undefined) {
+        if (!isRefill) {
+          log("daemon.admission_held", { surface: "dispatch", control: "SIGNAL", task: task.id, lane, reason: signalHeld });
+          return false;
+        }
+        refillProposals.delete(task);
+        log("dispatch.lane_refill_held", { lane, finished_task: refill?.finishedTaskId ?? null, reason: signalHeld });
+        sampleLaneChange();
+        return false;
+      }
       let refillGovernor: QueueGovernorResult | undefined;
       if (isRefill) {
         refillProposals.delete(task);
@@ -10827,10 +11354,26 @@ export async function runDaemon(
           admission_stage: "contract_reoffer",
         });
       }
-      // Recheck only catalog-owned work against its immutable admission snapshot. Public work
-      // keeps the legacy path; no run identity or claim is fabricated for a held private task.
       const admissionSnapshot = refill === undefined ? planForBatch : refill.snapshot.plan;
-      if (!opsAdmissionStillCurrent(task, admissionSnapshot)) return false;
+      if (!isRefill && publicMergedBeforeRefresh && admissionSnapshot !== publicPlanForBatch) {
+        // A revoked supplemental catalog invalidates the whole unstarted first wave, including public picks
+        // whose eligibility and packing were decided alongside the ops picks.
+        if (!initialPublicFallback && readRevokedOpsCatalog(admissionSnapshot)) {
+          initialPublicFallback = deps.restorePublicDispatchProjection?.() || publicMergedBeforeRefresh;
+        }
+        if (initialPublicFallback) {
+          revokedAdmissions.set(task, { grow: { target: laneCount, inFlight: inFlightTasks.size },
+            isMerged: initialPublicFallback, initial: true });
+          return false;
+        }
+      } else if (refill?.supplementalCatalog) {
+        if (readRevokedOpsCatalog(admissionSnapshot)) {
+          revokedAdmissions.set(task, { finished: refill.finished, grow: refill.grow });
+          return false;
+        }
+      } else if (!opsAdmissionStillCurrent(task, admissionSnapshot)) {
+        return false;
+      }
       const startedAtMs = daemonClock.now();
       // Last admission read: no await or fallible logging between this decision and runOne.
       const reservation = checkNewBuildReservation(deps, task);
@@ -10842,6 +11385,14 @@ export async function runDaemon(
         if (isRefill) sampleLaneChange();
         return false;
       }
+      const flow = claimBuildFlow(inFlightTasks.size);
+      if (flow.reason !== undefined) {
+        log(isRefill ? "dispatch.lane_refill_held" : "daemon.admission_held", {
+          task: task.id, lane, reason: flow.reason, surface: "dispatch",
+        });
+        return false;
+      }
+      if (flow.slot !== undefined) pendingFlowBuilds.set(task.id, flow.slot);
       preparedStartTimes.set(task.id, startedAtMs);
       if (refillGovernor) expeditePastWip = { task, governor: refillGovernor };
       return true;
@@ -10885,6 +11436,16 @@ export async function runDaemon(
     const batchChildren = new Map(occupiedChildren);
     const poolControl: LanePoolControl<RunResult, Task> = { occupied: new Map([...occupiedChildren].map(([task, child]) => [task, child.settled])) };
     poolControl.readmit = (task, lane) => {
+      const revoked = revokedAdmissions.get(task);
+      if (revoked) {
+        revokedAdmissions.delete(task);
+        const reselect = () => decideRefill(lane, revoked.finished, revoked.grow, undefined, { isMerged: revoked.isMerged });
+        if (!revoked.initial) return Promise.resolve().then(reselect);
+        const next = initialPublicReadmit.then(reselect);
+        // Let the pool admit this replacement and account for its capacity before selecting the next lane.
+        initialPublicReadmit = next.then(() => new Promise<void>(resolve => setImmediate(resolve)), () => {});
+        return next;
+      }
       const refused = refusedExpedites.get(task);
       if (!refused) return undefined;
       refusedExpedites.delete(task);
@@ -10927,7 +11488,10 @@ export async function runDaemon(
         expeditePastWip = undefined;
       }
       // Launched synchronously, as the pool launches it; a synchronous throw is this lane's rejection, settled too.
-      const lane = new Promise<RunResult>((done) => done(launchLane()));
+      const slot = pendingFlowBuilds.get(id);
+      pendingFlowBuilds.delete(id);
+      const launched = new Promise<RunResult>((done) => done(slot === undefined ? launchLane() : slot.run(launchLane)));
+      const lane = slot === undefined ? launched : launched.finally(slot.release);
       if (expedited) settleExpeditePastWip(id, lane, () => boundRunId);
       return lane;
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
@@ -11230,6 +11794,10 @@ export async function runDaemon(
       return summary("blocked", blockedDetail, reporting);
     }
 
+    if (signalStop) {
+      await stopInterphaseReviewClock();
+      return summary("stopped", undefined, reporting);
+    }
     if (restartDecided && !deps.checkStop?.() && !deps.checkPause?.()) {
       await stopInterphaseReviewClock();
       markSettle("interphase_stop");

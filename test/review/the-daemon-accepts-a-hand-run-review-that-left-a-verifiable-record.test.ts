@@ -10,14 +10,21 @@ import { runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { withGhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
+/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
+ *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
+ *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
+const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
+const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
+function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+
 const PR = "https://github.com/acme/remudero/pull/42";
 const HEAD = "a".repeat(40);
 const REVIEWER_CODE = "c".repeat(40);
 const REPORT = "The review evidence works.";
 const DIGEST = reviewInputDigest(HEAD, REPORT);
 const FLEET = { login: "remudero-fleet[bot]", type: "Bot" };
-const STATUS_AT = "2026-11-19T10:01:00Z";
-const COMMENT_AT = "2026-11-19T10:01:01Z";
+const STATUS_AT = clockAt(10 * HOUR_MS + 1 * MINUTE_MS);
+const COMMENT_AT = clockAt(10 * HOUR_MS + 1 * MINUTE_MS + 1000);
 const CRITERION = { claim: "the review evidence works", proof: "a prose proof", met: true,
   reason: "recorded by the reviewer", proof_exec: "not_executable" } as const;
 const ROW = {
@@ -222,7 +229,7 @@ test("W1-T12159 criterion 2: the status author's entry also supplies the timesta
   const comments = [comment(renderReviewEvidenceRecord(ROW))];
   const cases = [
     { name: "author and matching metadata in the same entry", createdAt: STATUS_AT, codeSha: REVIEWER_CODE, reviewers: 0 },
-    { name: "author's same-state status is newer than the comment", createdAt: "2026-11-19T10:02:00Z", codeSha: REVIEWER_CODE, reviewers: 1 },
+    { name: "author's same-state status is newer than the comment", createdAt: clockAt(10 * HOUR_MS + 2 * MINUTE_MS), codeSha: REVIEWER_CODE, reviewers: 1 },
     { name: "author's same-state status has a different code SHA", createdAt: STATUS_AT, codeSha: "d".repeat(40), reviewers: 1 },
   ];
   for (const { name, createdAt, codeSha, reviewers: expectedReviewers } of cases) {
@@ -241,7 +248,7 @@ test("W1-T2299 activity-after-failure reruns the reviewer instead of recovering 
   const failed = renderReviewEvidenceRecord({ ...ROW, state: "failure" });
   const { reviewers, rows } = await sweep(t, [comment(failed)], "failure", reads([comment(failed)], "failure"), {
     reviewVerdictPostedAt: STATUS_AT,
-    lastActivityAt: "2026-11-19T10:01:02Z",
+    lastActivityAt: clockAt(10 * HOUR_MS + 1 * MINUTE_MS + 2000),
   });
   assert.equal(reviewers, 1);
   assert.deepEqual(rows, []);
@@ -262,8 +269,8 @@ test("W1-T12159 criterion 3: missing, mismatched, foreign and damaged evidence p
     { name: "foreign status and author agree", comments: [comment(valid, foreign)], routes: reads([comment(valid, foreign)], "success", foreign) },
     { name: "unparseable", comments: [comment(valid.replace("{", "["))] },
     { name: "invalid checksum", comments: [comment(valid.replace("recorded by the reviewer", "altered"))] },
-    { name: "older than the status", comments: [{ ...comment(valid), created_at: "2026-11-19T09:00:00Z", updated_at: "2026-11-19T09:00:00Z" }] },
-    { name: "edited comment", comments: [{ ...comment(valid), updated_at: "2026-11-19T12:00:00Z" }] },
+    { name: "older than the status", comments: [{ ...comment(valid), created_at: clockAt(9 * HOUR_MS), updated_at: clockAt(9 * HOUR_MS) }] },
+    { name: "edited comment", comments: [{ ...comment(valid), updated_at: clockAt(12 * HOUR_MS) }] },
     { name: "unreadable comments", comments: [], routes: [{ when: "issues/42/comments", exit: 1, stderr: "HTTP 503" }] },
   ];
   for (const { name, comments, routes } of cases) {

@@ -40,6 +40,7 @@ import { ghExec } from "./github-transport.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { loadMounts, mountsPath } from "./mounts.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
+import { WorkerNotStartedError } from "./worker.js";
 import { readVerifyHumanCadencePlan, type TaskLookupOptions, type VerifyHumanCadencePlan } from "./task-lookup.js";
 import { isGardenLandRefused, isGardenLandWaiting, type GardenWorkspacePort, type PrState } from "./gardener.js";
 import { stagedTaskFiles } from "./feedback-landing.js";
@@ -438,6 +439,8 @@ export async function judgeMachineShard(
     const codeRoot = ports.codeRoot;
     verdict = await ports.riskJudge(machineJudgeInput(task, record, codeRoot === undefined ? undefined : (p) => existsSync(join(codeRoot, p)), ports.evidence));
   } catch (e) {
+    // W1-T15068: a judge whose worker never started ruled nothing; the record stays unjudged and is asked again next pass.
+    if (e instanceof WorkerNotStartedError) return { kind: "unavailable", task, reason: `the risk judge's worker never started (${e.notStarted})` };
     return { kind: "unavailable", task, reason: `the risk judge threw: ${String((e as Error)?.message ?? e)}` };
   }
   if (ports.log) {
@@ -569,6 +572,23 @@ function withoutJudgedAt(text: string): string {
  *  the whole plan (2026-09-30: validating in isolation threw on every dependency and killed each pass). */
 const shardRecord = (text: string, relPath: string): Task => parseTasksFromYaml(text, relPath)[0]!;
 
+/** Serialize a judgment already made for this record's exact contract. */
+export function renderFilingRulingBlock(task: Task, ruling: FilingRiskRuling, releaseSource = task): string {
+  const ruled = recordFilingRiskRuling(task, ruling, taskRulingPin);
+  const block = [
+    "  risk_ruling:",
+    `    verdict: ${q(ruling.verdict)}`,
+    `    action: ${ruling.action}`,
+    `    confidence: ${ruling.confidence}`,
+    "    reasons:",
+    ...(ruling.reasons.length > 0 ? ruling.reasons.map((r) => `      - ${q(r)}`) : ["      - \"(the judge recorded no reason)\""]),
+    `    judged_at: ${q(ruling.judgedAt)}`,
+    `    pin: ${q(ruled.risk_ruling!.pin)}`,
+    ...(ruling.verdict === "operator" ? [`    operator_release_pin: ${q(operatorReleasePin(releaseSource))}`] : []),
+  ];
+  return block.join("\n") + "\n";
+}
+
 /**
  * Rewrite ONE shard's text with a ruling: `verify:` set by the action and the ruling appended,
  * pinned to the record AS REWRITTEN. Returns undefined, with the reason, when the text is not a
@@ -606,19 +626,7 @@ export function renderRuledShard(
   const after = shardRecord(flipped, relPath);
   // The judge ruled on the record it read. If this checkout's copy differs, the ruling is not about it.
   if (taskRulingPin({ ...before, verify: "auto" }) !== judgedPin) return { refused: `${after.id} changed since it was judged` };
-  const ruled = recordFilingRiskRuling(after, ruling, taskRulingPin);
-  const block = [
-    "  risk_ruling:",
-    `    verdict: ${q(ruling.verdict)}`,
-    `    action: ${ruling.action}`,
-    `    confidence: ${ruling.confidence}`,
-    "    reasons:",
-    ...(ruling.reasons.length > 0 ? ruling.reasons.map((r) => `      - ${q(r)}`) : ["      - \"(the judge recorded no reason)\""]),
-    `    judged_at: ${q(ruling.judgedAt)}`,
-    `    pin: ${q(ruled.risk_ruling!.pin)}`,
-    ...(ruling.verdict === "operator" ? [`    operator_release_pin: ${q(operatorReleasePin(before))}`] : []),
-  ];
-  const contents = flipped + block.join("\n") + "\n";
+  const contents = flipped + renderFilingRulingBlock(after, ruling, before);
   const reparsed = shardRecord(contents, relPath);
   // The pin is taken from `after`, whose pinned fields the block above does not touch, and a
   // `proceed` is written at `verify: auto` while an `escalate` stays `verify: human`: the written
@@ -815,6 +823,20 @@ export interface MachineJudgePorts {
   openOpsWorkspace?: GardenWorkspacePort;
   /** W1-T14656: the code checkout an ops record's declared files and the judge mount are read from. */
   codeRoot?: string;
+}
+
+/** Judge each new split record under the normal filing policy and deterministic backstop. */
+export function machineSplitChildJudge(
+  ports: Pick<MachineJudgePorts, "riskJudge" | "riskPolicy" | "clock" | "codeRoot" | "log">,
+): (task: Task, catalog: Plan) => Promise<MachineJudgement> {
+  return async (task, catalog) => {
+    // A draft has no build credit. Do not grant the parent family's earned confidence to its children.
+    const record = familyTrackRecord(catalog, judgementFamily(task), () => false);
+    return judgeMachineShard(task, record, {
+      riskJudge: ports.riskJudge, policy: ports.riskPolicy?.() ?? DEFAULT_RISK_POLICY,
+      clock: ports.clock, codeRoot: ports.codeRoot, log: ports.log,
+    });
+  };
 }
 
 /** W1-T14656: the code checkout to judge `task` against: the public one for an ops record, else its own. */
