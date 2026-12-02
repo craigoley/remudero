@@ -30034,16 +30034,47 @@ export function registeredGardenDueProbe(name: RegisteredGardenName, ctx: Garden
 }
 
 /** Run one garden pass; handled domain failures remain failures at the child-process boundary. */
+/** W1-T15726: the one stderr line a failed garden child writes, so its parent's garden.pass row names the cause: the
+ *  first failing step, its reason or error, and the checks of the latest preflight refusal before it. Pure. */
+export function gardenPassFailureLine(step: string, extra: Record<string, unknown> | undefined, refusedChecks: readonly string[]): string {
+  const said = extra?.reason ?? extra?.error;
+  const why = said === undefined ? "" : `: ${String(said).replace(/\s+/g, " ").slice(0, 400)}`;
+  const checks = refusedChecks.length === 0 ? "" : ` (preflight refused: ${refusedChecks.join(", ")})`;
+  return `GardenPassError: ${step}${why}${checks}`;
+}
+
+/** W1-T15726: a garden pass's log, watched for the steps that fail it. The parent's garden.pass row keeps only the child's
+ *  stderr, so a failure the pass ledgered (gate at 2026-12-02 06:36Z: gate.garden_filing_failed after a shard-census
+ *  preflight refusal) left that row "exit-only". `cause` is the first failing step's {@link gardenPassFailureLine}. */
+export function gardenFailureObserver(log: GardenBuildContext["log"]): { log: GardenBuildContext["log"]; cause: () => string | undefined } {
+  let cause: string | undefined;
+  let refusedChecks: string[] = [];
+  return {
+    log: (step, extra) => {
+      const kind = classifyGardenerStep(step)?.kind;
+      if (step.endsWith(".preflight_refused") && Array.isArray(extra?.failures)) {
+        refusedChecks = extra.failures.map((failed: { check?: unknown }) => String(failed?.check ?? "?"));
+      }
+      if (kind === "failed" || kind === "filing_failed" || step === "gardener_overseer.overseer_failed") {
+        cause ??= gardenPassFailureLine(step, extra, refusedChecks);
+      }
+      log(step, extra);
+    },
+    cause: () => cause,
+  };
+}
+
 export function runRegisteredGardenPass(name: RegisteredGardenName, args: readonly string[], ctx: GardenBuildContext, signal: { readonly stopped: boolean } = { stopped: false }): Promise<number> {
   if (signal.stopped) return Promise.resolve(0);
   return withManagedGardenTokenRefresh(name, ctx.log, async () => {
-    let failed = false;
-    const observed: GardenBuildContext = { ...ctx, log: (step, extra) => {
-      const kind = classifyGardenerStep(step)?.kind;
-      if (kind === "failed" || kind === "filing_failed" || step === "gardener_overseer.overseer_failed") failed = true;
-      ctx.log(step, extra);
-    } };
-    const run = (pass: RegisteredGardenPass): Promise<number> => Promise.resolve(pass()).then(() => failed ? 1 : 0);
+    const failure = gardenFailureObserver(ctx.log);
+    const observed: GardenBuildContext = { ...ctx, log: failure.log };
+    const run = (pass: RegisteredGardenPass): Promise<number> => Promise.resolve(pass()).then(() => {
+      const cause = failure.cause();
+      if (cause === undefined) return 0;
+      process.stderr.write(`${cause}\n`);
+      return 1;
+    });
     const built = buildRegisteredGarden(name, observed, { hourly: args.includes(GARDEN_HOURLY_FLAG) });
     return Promise.resolve(built).then((pass) => signal.stopped ? 0 : run(pass));
   }, { refresh: refreshInstallationToken });
