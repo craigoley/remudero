@@ -1108,6 +1108,7 @@ import {
   checkoutRepoFacts,
   isDraftStale,
   isRatifiedInLedger,
+  ledgerProposalVerdicts,
   materializeDraftTaskIds,
   parseDraftAttemptCache,
   parseDraftCache,
@@ -38883,7 +38884,8 @@ export function buildInboxDraftHook(
         draftSelection = {
           ...draftSelection,
           grepAnchorTrue: (a: EvidenceAnchor) => warmedAnchorGrep(anchorGrepCache, sha, grepFailures, a, grepAnchorSync),
-          isRatified: (id) => isRatifiedInLedger(liveRows, id),
+          // One pass over the live ledger, not one `.some()` per proposal on the daemon loop (W1-T4261's index).
+          isRatified: ledgerProposalVerdicts(liveRows).isRatified,
           isDeclined: declinedWithReceipts(liveRows, inboxState),
         };
       } catch (e) {

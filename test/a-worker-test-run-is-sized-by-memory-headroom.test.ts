@@ -183,7 +183,7 @@ function child(dir: string, over: Partial<TestFileAdmissionOptions> = {}): TestF
   return {
     env: { NODE_TEST_CONTEXT: "child-v8" }, pid: 201, runnerPid: 100, dir,
     isRunner: (pid) => pid === 100, facts: (pid) => ({ start: `s${pid}`, parent: 100 }), rss: () => undefined,
-    headroom: () => 4 * GiB, sleep: async () => {}, log: () => {}, ...over,
+    headroom: () => 4 * GiB, load: () => ({ cores: 16, load1: 0 }), sleep: async () => {}, log: () => {}, ...over,
   };
 }
 const ticket = (dir: string, seq: number, pid: number, state: "waiting" | "running") =>
