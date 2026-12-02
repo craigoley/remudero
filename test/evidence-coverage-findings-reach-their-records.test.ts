@@ -283,13 +283,17 @@ test("private coverage context: the default API transport shells out and incompl
 test("W1-T15646 criterion 1: the default API transport subprocess reaches its shim under this process's own TMPDIR", (t) => {
   // A host whose temp root is not the default one (macOS's per-user TMPDIR) must not lose the subprocess's calls to the
   // shim. Outside the default root, so a child that falls back to it reads a different temp root.
-  const own = mkdtempSync(join(tmpdir() === "/var/tmp" ? "/tmp" : "/var/tmp", "rmd-evidence-own-tmpdir-"));
+  const defaultRoot = tmpdir();
+  const own = mkdtempSync(join(defaultRoot === "/var/tmp" ? "/tmp" : "/var/tmp", "rmd-evidence-own-tmpdir-"));
   const saved = process.env.TMPDIR;
   process.env.TMPDIR = own;
   t.after(() => {
     if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved;
     rmSync(own, { recursive: true, force: true });
   });
+  // POSITIVE CONTROL: this process now reads its own temp root, and that root is not the default one.
+  assert.equal(tmpdir(), own, "the test process reads the TMPDIR it set");
+  assert.ok(!own.startsWith(`${defaultRoot}/`), `the own TMPDIR ${own} sits outside the default temp root ${defaultRoot}`);
   defaultTransportShellsOut(t);
 });
 
