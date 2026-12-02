@@ -238,7 +238,9 @@ test("W1-T15448 a posted live review gets one shadow review on the other provide
       const target = { prUrl: PR_URL, headSha };
       assert.equal(await pairLiveReview(target, ports), "paired");
       assert.equal(await pairLiveReview(target, ports), "already-paired");
-      assert.deepEqual(spawns, ["codex:gpt-6.2-sol", "claude:claude-sonnet-5-5"]);
+      // W1-T15413: a failing semantic judgment is asked again before it stands, so the shadow's FAIL takes a second
+      // sample on its own provider. Both samples fail, so no third is taken.
+      assert.deepEqual(spawns, ["codex:gpt-6.2-sol", "claude:claude-sonnet-5-5", "claude:claude-sonnet-5-5"]);
       assert.deepEqual(shim.calls().slice(callsBeforeShadow).filter((call) => /-X (POST|PATCH|PUT|DELETE)|[- ]f (state|body)=|pr (comment|edit|merge)/.test(call)), []);
       const [pair] = (await readShadowPairRows(stateDir)).filter((row) => row.step === REVIEW_SHADOW_PAIR_STEP);
       assert.equal((pair!.shadow as Row).verdict, "FAIL");
