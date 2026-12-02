@@ -1520,9 +1520,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   runtimeImageSha?: string | null;
   /** `files` (W1-T322): the task's declared scope — see {@link "../../lib/review.js".ReviewEvidence.taskDeclaredFiles}'s
    *  doc. Every real caller already passes the full plan `Task`, so this widens for free. */
-  task: { catalog?: "public" | "ops"; id: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string } & ReviewTaskNarrativeInput;
+  task: { catalog?: "public" | "ops"; id: string; repo?: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string } & ReviewTaskNarrativeInput;
   /** W1-T14902 test seam: the named task's `dispatch_hold` reading. Omitted, the guarded poster reads it at main. */
   taskHold?: TaskHoldReading;
+  /** Whether the command resolved the acceptance criteria from the task record at this head. */
+  criteriaFromTaskRecord?: boolean;
   /** W1-T3704 (completed here) — injectable producer for the review-reuse pair recorded on this verdict's
    *  `review.posted` line (`own_diff_digest`/`merge_base_sha`). Production omits it and gets one
    *  best-effort REST compare against `main`; a test supplies a stub so it never reaches the
@@ -1713,7 +1715,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   async function claimedReviewSpan(): Promise<ReviewRunResult> {
   const phases: Record<string, number> = { started: systemClock.now() };
   // W1-T11149: the phase reaches the CPU bound (setup, proofs) or the provider bound (judge, posting), in process or as a child.
-  const reportPhase = (phase: string): void => (args.onPhase ?? reportReviewPhase)(phase);
+  let planPhase = false;
+  const reportPhase = (phase: string): void => {
+    // Preserve the exact head in each subsequent phase, including across a detached review.
+    (args.onPhase ?? reportReviewPhase)(planPhase ? "plan-only:" + headSha + ":" + phase : phase);
+  };
   reportPhase("setup");
   const { attributeWorkerStreamEvent, ledgeredNonDispatchSpawn, lintPlanForReview, readHeadShaRest, reviewPostedDescription } = host;
   const { owner, repo, prUrl, task, report, log, say } = args;
@@ -2047,6 +2053,10 @@ export async function runReview(host: ReviewCommandHost, args: {
   // floor, lint-plan, and the plan-PR emitter — is untouched and still runs.
   // The predicate is review.ts's own `planOnlyDiff`, never a second copy of the expression.
   const planOnlySkip = planOnlyDiff(diff);
+  if (planOnlySkip) {
+    planPhase = true;
+    reportPhase("classified");
+  }
   // W1-T13151: the lane's signal aborted (or the lint says its own run was aborted), so this review judged nothing.
   // It posts no remudero-review verdict and writes one review.lane_aborted row. The pending status stays, so the
   // next sweep pass admits this head again through the ordinary post-review route. A lint that could not run for
@@ -2101,6 +2111,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     baseTaskIdDeclarations: taskIdEvidence.baseDeclarations,
     implementationReport: args.implementationReport,
     target: { owner, repo },
+    filingTaskRepo: task.repo,
     // W1-T1100: threaded straight from this call's own args — see this arg's own doc.
     reportIsSubstitute: args.reportIsSubstitute,
     reportSubstituteCause: args.reportSubstituteCause,
@@ -2111,6 +2122,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     addedTestFiles: args.addedTestFiles,
     // W1-T322: advisory-only inputs — see ReviewEvidence's own doc for both fields.
     taskDeclaredFiles: task.files,
+    criteriaFromTaskRecord: args.criteriaFromTaskRecord,
     openTaskIds: args.openTaskIds,
     moverRemoval: args.moverRemoval,
   };
@@ -4033,6 +4045,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // Acceptance: block — never a reason to fail the review.
   let taskCatalog: "public" | "ops" | undefined;
   let taskDeclaredFiles: string[] | undefined;
+  let taskRepo: string | undefined;
   let taskRisk: TaskRisk | undefined;
   let taskBudgetUsd: number | undefined;
   let taskNarrative: ReviewTaskNarrativeInput = {};
@@ -4101,6 +4114,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     criteria = resolved.criteria;
     if (resolved.source) source = resolved.source;
     taskDeclaredFiles = resolved.taskDeclaredFiles;
+    taskRepo = resolved.taskRepo;
     taskRisk = resolved.taskRisk;
     taskBudgetUsd = resolved.taskBudgetUsd;
     taskNarrative = resolved.taskNarrative ?? {};
@@ -4159,6 +4173,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       }
       criteria = contract.criteria;
       taskDeclaredFiles = contract.taskDeclaredFiles;
+      taskRepo = found.task.repo;
       taskRisk = contract.taskRisk;
       taskBudgetUsd = contract.taskBudgetUsd;
       taskNarrative = contract.taskNarrative ?? {};
@@ -4464,6 +4479,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             onPhase: deps.onPhase,
             ...(deps.planLintRetryHead === undefined ? {} : { planLintRetryHead: deps.planLintRetryHead }),
             reviewReplaySetupInput: replaySetupInput,
+            criteriaFromTaskRecord: headTaskResolved && !criteriaFromBody,
             owner,
             repo,
             prUrl: view.url,
@@ -4473,6 +4489,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             task: {
               id: reviewKey,
               catalog: taskCatalog,
+              repo: taskRepo,
               acceptance: criteria,
               files: taskDeclaredFiles,
               risk: taskRisk,
