@@ -352,7 +352,7 @@ const NEEDS_DESIGN_CAPABILITY: ReadonlyArray<readonly [NeedsDesignCapability, Re
   ["commit-message", /\bcommit[- ](?:message|metadata)\b[^.\n]{0,40}\b(?:rewrite|reword|prohibited|not allowed)\b|\b(?:rewrite|reword)\b[^.\n]{0,20}\bcommit[- ](?:message|metadata)\b/i],
   ["id-reservation", /\breserved? (?:a |an )?(?:new )?(?:task )?id\b|\b(?:task )?id reservation\b/i],
   ["plan-edit", /\b(?:prohibits?|forbids?|cannot make|may not make|no)\b[^.\n]{0,20}\bplan (?:changes?|edits?)\b/i],
-  ["body-edit", /\b(?:pr|pull request) body\b|\bno (?:gh|rest)\b[^.\n]{0,20}\baccess\b/i],
+  ["body-edit", /\b(?:pr|pull request)[- ](?:body|claim)\b|\bno (?:gh|rest)\b[^.\n]{0,20}\baccess\b|\bgithub connector\b[^.\n]{0,60}\bapproval\b/i],
 ];
 const NEEDS_DESIGN_CONTRACT =
   /\bcriteri(?:on|a)\b[^.\n]{0,60}\b(?:conflicts?|contradicts?|incompatible)\b|\b(?:conflicts?|contradicts?) with (?:the (?:task'?s )?design|another task|criterion)\b|\bstale\b[^.\n]{0,30}\bproof\b|\bparent-owned amendment\b/i;
