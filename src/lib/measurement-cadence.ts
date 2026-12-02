@@ -641,14 +641,24 @@ async function defaultAdoptionShipDateAsync(checkoutDir: string, file: string, n
 
 const adoptionShipDateKey = (file: string, needle?: string) => JSON.stringify([file, needle ?? null]);
 
+function readGitFile(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EISDIR" || code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 /** The origin URL, read from git config with no spawn: slots share it (W1-T15752). */
 function adoptionRepositoryIdentity(checkoutDir: string): string | undefined {
   try {
     let gitDir = join(checkoutDir, ".git");
-    const pointer = /^gitdir:\s*(.+)$/m.exec(statSync(gitDir).isFile() ? readFileSync(gitDir, "utf8") : "");
+    const pointer = /^gitdir:\s*(.+)$/m.exec(readGitFile(gitDir) ?? "");
     if (pointer) gitDir = resolve(checkoutDir, pointer[1].trim());
-    const common = join(gitDir, "commondir");
-    if (existsSync(common)) gitDir = resolve(gitDir, readFileSync(common, "utf8").trim());
+    const common = readGitFile(join(gitDir, "commondir"));
+    if (common !== undefined) gitDir = resolve(gitDir, common.trim());
     const config = readFileSync(join(gitDir, "config"), "utf8");
     const origin = /^\[remote "origin"\][^\[]*?^\s*url\s*=\s*(.+)$/m.exec(config);
     return origin ? origin[1].trim().replace(/^([a-z+]+:\/\/)[^@/]*@/i, "$1").replace(/\.git$/, "") : undefined;

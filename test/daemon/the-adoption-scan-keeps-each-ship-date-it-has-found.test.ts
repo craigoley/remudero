@@ -180,3 +180,18 @@ for (const [mode, run] of Object.entries(runners)) {
     assert.match(String(f.metrics().at(-1)!.store_read_error), /another checkout/);
   });
 }
+
+test("W1-T15752: a checkout whose git config cannot be read keeps the checkout path as its store identity", async (t) => {
+  const f = fixture(t);
+  const odd = join(f.repo.dir, "odd-checkout");
+  mkdirSync(join(odd, "src/lib"), { recursive: true });
+  writeFileSync(join(odd, "src/lib/lonely.ts"), "export function first() { return 1; }\n");
+  writeFileSync(join(odd, "not-a-dir"), "plain file\n");
+  // Its gitdir is a regular file, so reading `<gitdir>/commondir` fails with ENOTDIR, not ENOENT.
+  writeFileSync(join(odd, ".git"), "gitdir: not-a-dir\n");
+  await runMeasurementCadenceReport({ ...f.opts, cwd: odd, checkoutDir: odd });
+  const stored = f.readStore();
+  assert.equal(stored.checkoutDir, odd);
+  assert.equal(stored.repository, undefined, "an unreadable config names no repository");
+  assert.equal(f.metrics().at(-1)!.store_read_error, undefined);
+});
