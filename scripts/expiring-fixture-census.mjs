@@ -218,45 +218,105 @@ export const AGED_FIELDS = [
     source: "src/lib/refusal-amendment.ts",
     evidence: ["REFUSAL_AMENDMENT_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000", "Date.parse(row.ts)", "nowMs - at > maxAgeMs"],
     offsetDays: 3,
-    consumers: ["draftRefusalAmendments"],
+    consumers: ["draftRefusalAmendments", "noPrVerdictRowsFromLedger"],
     derived: true,
-    usesInjectedClock: hasOnlyInjectedSweepClocks,
+    readsWithRealClock: readsRefusalWindowWithRealClock,
   },
 ];
 
-function hasOnlyInjectedSweepClocks(text) {
+function syntaxSome(node, predicate) {
+  return node !== null && typeof node === "object" &&
+    (predicate(node) || Object.values(node).some((child) => syntaxSome(child, predicate)));
+}
+
+function syntaxName(node) {
+  if (node?.type === "Computed") return node.expression.type === "StringLiteral" ? node.expression.value : undefined;
+  if (node?.type === "MemberExpression") return syntaxName(node.property);
+  return node?.value;
+}
+
+function isOpaqueSweepOption(property) {
+  return property.type === "SpreadElement" ||
+    (property.key?.type === "Computed" && syntaxName(property.key) === undefined);
+}
+
+function sweepOptionName(property) {
+  return syntaxName(property.key ?? property);
+}
+
+function lastSweepOption(deps, name) {
+  return deps.properties.findLast((property) => isOpaqueSweepOption(property) || sweepOptionName(property) === name);
+}
+
+function isMissingOption(node) {
+  return node?.type === "NullLiteral" || (node?.type === "Identifier" && node.value === "undefined");
+}
+
+function readsSystemClock(expression) {
+  return syntaxSome(expression, (node) =>
+    (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+      syntaxName(node.callee) === "now" && ["Date", "systemClock"].includes(node.callee.object.value)) ||
+    (node.type === "NewExpression" && node.callee.value === "Date" && !node.arguments?.length),
+  );
+}
+
+function sweepReadsRefusalWindow(deps) {
+  if (deps.type !== "ObjectExpression") return true;
+  const draft = lastSweepOption(deps, "draftRefusalAmendments");
+  const surface = lastSweepOption(deps, "repairAdmissionSurface");
+  const clock = lastSweepOption(deps, "now");
+  if (!draft || isMissingOption(draft.value) || surface?.value?.value === "light") return false;
+  return !clock || isOpaqueSweepOption(clock) || isMissingOption(clock.value);
+}
+
+function readsRefusalWindowWithRealClock(text) {
   let tree;
   try {
     tree = parseSync(text, { syntax: "typescript" });
   } catch (error) {
     if (error.code !== "GenericFailure") throw error;
-    return false;
+    return text.includes("draftRefusalAmendments") && text.includes("runSweep");
   }
 
-  let sawSweep = false;
-  const mayUseRealClock = (node) => {
-    if (!node || typeof node !== "object") return false;
-    if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.value === "runSweep") {
-      sawSweep = true;
-      const deps = node.arguments[1];
-      if (deps?.spread || deps?.expression.type !== "ObjectExpression") return true;
-      const clock = deps.expression.properties.findLast((property) =>
-        property.type === "SpreadElement" || property.key?.type === "Computed" ||
-        (property.key?.value ?? property.value) === "now",
-      );
-      if (!clock || clock.type === "SpreadElement" || clock.key?.type === "Computed") return true;
-      if (clock.type === "KeyValueProperty" &&
-          (clock.value.type === "NullLiteral" || clock.value.value === "undefined")) return true;
+  const initializers = new Map();
+  let hasDraftOption = false;
+  const bindingKey = (identifier) => `${identifier.ctxt}:${identifier.value}`;
+  syntaxSome(tree, (node) => {
+    if (node.type === "ObjectExpression" && node.properties.some((p) => sweepOptionName(p) === "draftRefusalAmendments")) {
+      hasDraftOption = true;
     }
-    return Object.values(node).some(mayUseRealClock);
-  };
-  return !mayUseRealClock(tree) && sawSweep;
+    if (node.type === "VariableDeclaration" && node.kind === "const") {
+      for (const { id, init } of node.declarations) {
+        if (id.type === "Identifier" && init) initializers.set(bindingKey(id), init);
+      }
+    }
+    return false;
+  });
+  const resolve = (node) => node?.type === "Identifier" ? initializers.get(bindingKey(node)) ?? node : node;
+
+  return syntaxSome(tree, (node) => {
+    if (node.type !== "CallExpression") return false;
+    const callee = syntaxName(node.callee);
+    // Drafting receives already-selected candidates. A direct caller ages ledger rows only if
+    // it runs the verdict filter with the wall clock and the default three-day window.
+    if (callee === "noPrVerdictRowsFromLedger") {
+      const maxAge = resolve(node.arguments[2]?.expression);
+      return (maxAge === undefined || maxAge.value === "undefined" ||
+        maxAge.value === "REFUSAL_AMENDMENT_MAX_AGE_MS" || maxAge.value === 3 * MS_PER_DAY) &&
+        readsSystemClock(resolve(node.arguments[1]?.expression));
+    }
+    if (callee !== "runSweep" || !hasDraftOption) return false;
+    const deps = node.arguments[1];
+    // Opaque deps may wire the effect. An object we can inspect has to wire it on this call,
+    // enable the refusal pass, and use the real-time default.
+    return Boolean(deps && (deps.spread || sweepReadsRefusalWindow(resolve(deps.expression))));
+  });
 }
 
 /** True when `row` applies to a file with this text: an unscoped row applies everywhere, a row
  *  with `consumers` only where the file names one of its entry points and uses the real clock. */
 export function rowAppliesTo(row, text) {
-  return (!row.consumers || row.consumers.some((c) => text.includes(c))) && !row.usesInjectedClock?.(text);
+  return (!row.consumers || row.consumers.some((c) => text.includes(c))) && (row.readsWithRealClock?.(text) ?? true);
 }
 
 /** A row's key, bare, quoted or JSON-escaped inside a string, after a left word boundary, then an

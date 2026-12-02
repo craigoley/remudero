@@ -20,6 +20,7 @@ const SWEEP = `
       arm: () => {}, close: () => {}, dispatchFix: () => {}, escalate: () => {}, ledgerPath,
       runId: "fixture-sweep", draftRefusalAmendments: effects.draftRefusalAmendments, log: deps.log,
     }));`;
+const DIRECT_DRAFT = "await effects.draftRefusalAmendments!(candidates);";
 
 // The clock anchor, verdict timestamp, and sweep dependencies from the W1-T14528 fixture.
 function refusalFixture(sweep: string) {
@@ -74,6 +75,37 @@ test("W1-T14970 criterion 2: the injected sweep clock stays clean and dispatch k
   const mixed = census({ [REFUSAL_SUITE]: refusalFixture(pinnedSweep + SWEEP) });
   assert.equal(mixed.reported.length, 1);
   assert.equal(mixed.reported[0].expiresAt, REFUSAL_CROSSING);
+});
+
+test("direct drafting counts only when the verdict window is read with a real clock", () => {
+  const direct = (clock: string, maxAge = "") => `
+    const now = ${clock};
+    const candidates = noPrVerdictRowsFromLedger(rows, now${maxAge});
+    ${DIRECT_DRAFT}`;
+  const real = "test/direct-real-clock.test.ts";
+  const result = census({
+    [real]: refusalFixture(direct("Date.now()")),
+    "test/direct-fixed-clock.test.ts": refusalFixture(direct("NOW_MS")),
+    "test/direct-candidates.test.ts": refusalFixture(DIRECT_DRAFT),
+    "test/direct-other-window.test.ts": refusalFixture(direct("Date.now()", ", 60_000")),
+  });
+  assert.equal(result.population, 1);
+  assert.deepEqual(result.reported.map(({ file, threshold, expiresAt }) => ({ file, threshold, expiresAt })), [
+    { file: real, threshold: REFUSAL_THRESHOLD, expiresAt: REFUSAL_CROSSING },
+  ]);
+});
+
+test("an unrelated or light sweep does not age the verdicts in a direct-draft fixture", () => {
+  const pinnedSweep = SWEEP.replace("    }));", "      now: () => NOW_MS,\n    }));");
+  const unrelatedSweep = "await runSweep([], { ledgerPath });";
+  const lightSweep = SWEEP.replace("    }));", '      repairAdmissionSurface: "light",\n    }));');
+  const result = census({
+    "test/direct-with-unrelated-sweep.test.ts": refusalFixture(DIRECT_DRAFT + unrelatedSweep),
+    "test/direct-with-opaque-sweep-deps.test.ts": refusalFixture(DIRECT_DRAFT + "await runSweep([], sweepDeps());"),
+    "test/pinned-with-unrelated-sweep.test.ts": refusalFixture(pinnedSweep + unrelatedSweep),
+    "test/direct-with-light-sweep.test.ts": refusalFixture(DIRECT_DRAFT + lightSweep),
+  });
+  assert.equal(result.population, 0);
 });
 
 test("an unparseable fixture still has its refusal timestamp measured", () => {
