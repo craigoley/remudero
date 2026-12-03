@@ -1,24 +1,28 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { gitRepo } from "#test/helpers/git-repo.js";
 import * as machine from "#src/lib/machine-filing-judge.js";
 import * as registry from "#src/lib/garden-registry.js";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { clockFromMillisFn } from "#src/lib/clock.js";
+import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { GARDEN_HOURLY_FLAG, GARDEN_PASS_STEP, gardenPacingPath, startGardenOffLoop, type GardenPassSpawn } from "#src/lib/garden-registry.js";
 import { evidenceCoverageStatePath } from "#src/lib/evidence-coverage-gardener.js";
 import { machineJudgeInputs } from "#src/lib/machine-filing-judge.js";
 import { CONFIG_TEND_INTERVAL_MS, configCanariesDue, configCanariesPath } from "#src/lib/config-gardener.js";
 import { gardenEffectsPath, gardenPassDue, gardenPendingSignal, gardenPendingWatchPath, gardenStatePath } from "#src/lib/gardener.js";
+import { initialGardenState } from "#src/lib/gardener.js";
+import { PLAN_GARDEN_CLASSES, PLAN_STATE_AGREEMENT_STEP, planCheapFingerprint } from "#src/lib/plan-gardener.js";
 import { boardOpenSnapshotPath } from "#src/lib/board-snapshot-cache.js";
 import { readOriginMainSha } from "#src/lib/inbox.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { buildRegisteredGarden, registeredGardenDueProbe, type GardenBuildContext } from "#src/run-task.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 // MEASURED 2026-10-01 14:00-15:54Z, after W1-T5114 moved every garden pass into a child process: 322
 // garden.pass rows in about two hours (each garden every 3-4 minutes, median 29 s, all exit 0), about 5.4
@@ -134,6 +138,53 @@ test("the daemon's due probe answers from the built garden and is due until it i
   const overseer = registeredGardenDueProbe("overseer", ctx);
   await settle();
   assert.equal(overseer(), true, "a garden with no due probe of its own always spawns");
+});
+
+test("the registered plan garden records live merge credit without writing a cache", async (t) => {
+  const fixture = gitRepo({ kind: "plan-state-agreement-live" });
+  t.after(() => fixture.cleanup());
+  const repoRoot = fixture.dir;
+  const stateDir = join(repoRoot, "state");
+  const config = { root: repoRoot, claudeBin: "/bin/true" };
+  mkdirSync(stateDir);
+  mkdirSync(join(repoRoot, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(repoRoot, "plan", "tasks.yaml"), "[]\n");
+  writeFileSync(join(repoRoot, "plan", "tasks.d", "W1-T1-test.yaml"), [
+    "- id: W1-T1", "  title: test task W1-T1", "  repo: remudero", "  depends_on: []",
+    "  type: implement", "  status: queued", "  files: [src/lib/example.ts]", "",
+  ].join("\n"));
+  fixture.git("add", "plan");
+  fixture.git("commit", "-qm", "file the public plan");
+  mkdirSync(join(repoRoot, ".config", "remudero"), { recursive: true });
+  writeFileSync(join(repoRoot, ".config", "remudero", "config.json"), JSON.stringify(config));
+  writeFileSync(gardenStatePath(stateDir, "plan"), JSON.stringify({
+    ...initialGardenState(PLAN_GARDEN_CLASSES), lastCheap: planCheapFingerprint(repoRoot, stateDir),
+  }));
+  const mergedAt = "2026-01-10T23:59:00Z";
+  const mergedPr = {
+    number: 1, html_url: "https://github.com/acme/remudero/pull/1", title: "implement W1-T1",
+    state: "closed", merged_at: mergedAt, updated_at: mergedAt, body: "Remudero-Task: W1-T1",
+    head: { ref: "run-W1-T1-1768089540000", sha: "a".repeat(40) },
+  };
+  const pass = await buildRegisteredGarden("plan", {
+    config, repoRoot, owner: "acme", repo: "remudero", raiseDuplicate: () => { throw new Error("unexpected escalation"); },
+    log: (step, fields) => writeFileSync(join(stateDir, LEDGER_FILENAME), `${JSON.stringify({ step, ...fields })}\n`, { flag: "a" }),
+  });
+  assert.equal(await pass.due!(), true);
+  const calls = await withGhShim([
+    { when: "api repos/acme/remudero/pulls?state=open", stdout: "[]" },
+    { when: "api repos/acme/remudero/pulls?state=closed", stdout: JSON.stringify([mergedPr]) },
+  ], async (shim) => {
+    await pass();
+    return shim.calls();
+  });
+  assert.ok(calls.some((call) => call.includes("/pulls?state=closed")), "the real gateway fetched closed PRs");
+  assert.equal(await pass.due!(), false);
+  const rows = readFileSync(join(stateDir, LEDGER_FILENAME), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].step, PLAN_STATE_AGREEMENT_STEP);
+  assert.deepEqual(rows[0].counts, { agree: 0, open_but_credited: 1, closed_but_uncredited: 0, unobservable: 0 });
+  assert.deepEqual((await import("node:fs")).readdirSync(stateDir).sort(), [LEDGER_FILENAME, "plan-gardener.json"]);
 });
 
 test("config is due only while an active canary's tend interval has elapsed", (t) => {

@@ -1258,7 +1258,6 @@
     "target_job.resumed",
     "target_job.unknown",
     "task_files_landing.closed",
-    "task_files_landing.opened",
     "task_files_landing.set_aside",
     "task_files_landing.waiting",
     "task_files_landing.waiting_on_pr",
