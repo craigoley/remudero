@@ -252,7 +252,11 @@ export function settledClassOf(role: LiveSettledRole, option: string | null): st
   if (Object.hasOwn(classes, plain)) return classes[plain]!;
   if (role !== "ci-judge") return null;
   let read: unknown;
-  try { read = JSON.parse(plain); } catch { return null; }
+  try { read = JSON.parse(plain); } catch {
+    // Text that is not JSON is no compared key: like an unknown word, it chose none of the three options, and both are
+    // left unscored by the one caller (judgeSettledFigures), so the two collapse into null on purpose.
+    return null;
+  }
   const add = isRecord(read) ? read.add : undefined;
   if (!isRecord(read) || !Array.isArray(add) || typeof read.escalateFull !== "boolean") return null;
   return classes[read.escalateFull ? "escalate_full" : add.length > 0 ? "add_suites" : "no_change"]!;
