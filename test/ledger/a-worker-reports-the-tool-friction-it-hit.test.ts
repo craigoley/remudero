@@ -7,9 +7,11 @@ import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
 import { outputContractLines } from "#src/lib/compaction.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
-import type { GardenLandOpts, GardenerDeps } from "#src/lib/gardener.js";
+import { landTaskFilesAsync, stagedTaskFiles, type LandTaskFilesOpts } from "#src/lib/feedback-landing.js";
+import { gardenStatePath, type GardenCheckoutAsync, type GardenLandOpts, type GardenerDeps } from "#src/lib/gardener.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -44,6 +46,7 @@ async function fixture(t: TestContext) {
   let prState: "open" | "merged" | "closed" = "open";
   let opsRead: PlanOpsRead = { outcome: "off" };
   let readOps = () => opsRead;
+  let land: GardenCheckoutAsync["land"] = async () => "https://github.com/acme/remudero-ops/pull/900";
   const landings: GardenLandOpts[] = [];
   const scorecards: Array<Record<string, unknown>> = [];
   const clock = { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() };
@@ -52,12 +55,12 @@ async function fixture(t: TestContext) {
     repoRoot: root, stateDir, clock, seed: 1,
     log: (step, fields) => { if (step === "papercuts.scorecard" && fields) scorecards.push(fields); },
     prState: () => prState,
-    openWorkspace: () => {
+    openWorkspace: async () => {
       opened++;
       return { root, branch: "papercuts-garden-123", land: (opts) => {
         landings.push(opts);
-        return "https://github.com/acme/remudero-ops/pull/900";
-      }, dispose: () => {} };
+        return land(opts);
+      }, dispose: async () => {} };
     },
   };
   const spec = () => papercutGardenSpec(deps, {
@@ -72,7 +75,8 @@ async function fixture(t: TestContext) {
     return { recorded: rows.length, refused };
   };
   return {
-    root, stateDir, ledger, landings, scorecards, logReport, spec, WORKER_PAPERCUT_STEP,
+    root, stateDir, ledger, landings, scorecards, logReport, spec, clock, WORKER_PAPERCUT_STEP,
+    landUsing: (publish: GardenCheckoutAsync["land"]) => { land = publish; },
     readOpsUsing: (reader: () => PlanOpsRead) => { readOps = reader; },
     pass: () => runPapercutGarden(spec(), deps),
     after: (elapsed: number) => { now = START + elapsed; },
@@ -198,6 +202,103 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
     assert.equal(f.mints(), 1, "the merged origin is read before reserving a duplicate ID");
     assert.equal(f.landings.length, 1);
   });
+
+  await t.test("a sealed filing survives watch release and closure without a merge", async t => {
+    const f = await fixture(t);
+    const { clone: ops } = originWithClone(join(f.root, "ops"), { scope: t, seed: { "plan/tasks.yaml": "[]\n" } });
+    const url = "https://github.com/acme/remudero-ops/pull/900";
+    let closed = false;
+    let opened = 0;
+    let preflightTimedOut = true;
+    const options: LandTaskFilesOpts = {
+      stateRoot: f.root, clock: f.clock,
+      targetRepository: { owner: "acme", repo: "remudero-ops" },
+      gh: args => {
+        if (args[0] === "pr" && args[1] === "list") return "[]";
+        if (args[0] === "pr" && args[1] === "create") { opened++; return url; }
+        if (args[0] === "pr" && args[1] === "view") return JSON.stringify({ state: closed ? "CLOSED" : "OPEN" });
+        assert.fail(`unexpected GitHub call ${args.join(" ")}`);
+      },
+      sourceRepository: { owner: "acme", repo: "remudero" },
+      planPrPreflight: async () => ({ ok: true, failures: [], unreadable: [], ...(preflightTimedOut ? { timedOut: [] } : {}) }),
+      log: (step, fields) => appendLedger(f.ledger, { ...fields, step, run_id: "ops-landing", task_id: "W1-T1000" }, { clock: f.clock }),
+    };
+    const flush = () => withLiveWritesAllowed(() => landTaskFilesAsync(ops.dir, [], options));
+    f.landUsing(async opts => {
+      const inputs = opts.paths.map(relPath => {
+        const content = readFileSync(join(f.root, relPath), "utf8");
+        const [task] = loadPlanFromYaml(content, relPath).tasks;
+        return { relPath, content, claim: "file the original tool fingerprint", proof: `grep: ${task!.origin} in ${relPath}`, newFile: true as const };
+      });
+      const result = await withLiveWritesAllowed(() => landTaskFilesAsync(ops.dir, inputs, { ...options, stageOnly: true }));
+      if (result.refused.length > 0) return { refused: result.refused };
+      return { waiting: { paths: result.waiting, stateRoot: f.root, filed: true } };
+    });
+    await f.pass();
+    f.after(DAY);
+    f.logReport("run-one", reported("git"));
+    f.logReport("run-two", reported("git"));
+    const { tool_fingerprint: fingerprint } = JSON.parse(readFileSync(f.ledger, "utf8").split("\n")[0]!);
+    const name = `W1-T9999-papercut-${fingerprint.slice(0, 16)}.yaml`;
+    const candidate = `plan/tasks.d/${name}`;
+    const apparentReceipt = { branch: "task-files-landing", pr_url: url, files: [candidate] };
+    options.log!("task_files_landing.waiting", apparentReceipt);
+    for (const fields of [
+      { ...apparentReceipt, branch: "feedback-landing" },
+      { ...apparentReceipt, branch: "task-files-landing-worker" },
+      { ...apparentReceipt, pr_url: "not a PR URL" },
+      { ...apparentReceipt, files: candidate },
+      { ...apparentReceipt, files: [null, `test/${name}`] },
+    ]) options.log!("task_files_landing.opened", fields);
+    f.after(7 * DAY);
+    await f.pass();
+    assert.equal(f.landings.length, 1, "nonreceipts do not prevent an initial filing");
+    assert.deepEqual(stagedTaskFiles(f.root), [], "a preflight refusal was never accepted or staged");
+    assert.equal(opened, 0);
+    f.after(7.25 * DAY);
+    f.logReport("run-after-preflight", reported("git"));
+    preflightTimedOut = false;
+    await f.pass();
+    assert.equal(f.landings.length, 2, "the preflight-refused finding remains eligible");
+    const mintsAtAcceptance = f.mints();
+    const [path] = f.landings[1]!.paths;
+    assert.deepEqual(stagedTaskFiles(f.root), [{ relPath: path }], "the separate sealed publisher has not accepted the staged file yet");
+    assert.equal(opened, 0);
+    f.after(7.5 * DAY);
+    const landed = await flush();
+    assert.equal(landed.prUrl, url);
+    assert.deepEqual(landed.landed, [path]);
+    assert.deepEqual(stagedTaskFiles(f.root), [{ relPath: path, prUrl: url }]);
+    const rows = readFileSync(f.ledger, "utf8").trimEnd().split("\n");
+    const receipt = rows.find(line => {
+      const row = JSON.parse(line);
+      return row.step === "task_files_landing.opened" && Array.isArray(row.files) && row.files.includes(path);
+    });
+    assert.ok(receipt, "the independent flush recorded its own acceptance receipt");
+    const cutAt = f.clock.iso().replace(/[:.]/g, "-");
+    const archive = join(f.stateDir, `ledger.${cutAt}.ndjson.gz`);
+    writeFileSync(archive, gzipSync(receipt + "\n"));
+    writeFileSync(f.ledger, rows.filter(line => line !== receipt).join("\n") + "\n");
+
+    const gardener = gardenStatePath(f.stateDir, "papercuts");
+    await f.pass();
+    assert.equal(JSON.parse(readFileSync(gardener, "utf8")).pending?.prUrl, url);
+    f.after(9 * DAY);
+    await f.pass();
+    assert.equal(JSON.parse(readFileSync(gardener, "utf8")).pending, undefined, "the open PR watch was released");
+    rmSync(archive);
+    closed = true;
+    const abandoned = await flush();
+    assert.deepEqual(abandoned.setAside.map(file => file.path), [path]);
+    assert.deepEqual(stagedTaskFiles(f.root), []);
+    assert.doesNotMatch(ops.git("ls-tree", "-r", "origin/main"), /papercut-/);
+    f.after(10 * DAY);
+    f.logReport("run-three", reported("git"));
+    await f.pass();
+    assert.equal(f.mints(), mintsAtAcceptance, "an accepted fingerprint must survive set-aside and receipt archive pruning");
+    assert.equal(f.landings.length, 2, "the garden never redrafts the previously accepted filing");
+    assert.equal(opened, 1);
+  });
 });
 
 test("W1-T15815: a silent report writes no papercut row", async t => {
@@ -276,4 +377,21 @@ test("an unreadable ledger cannot consume any of the seven-day shadow period", a
   f.after(DAY);
   await f.pass();
   assert.equal(f.scorecards.at(-1)?.mode, "shadow");
+});
+
+test("an unreadable acceptance history blocks filing", async t => {
+  const f = await fixture(t);
+  const accepted = join(f.stateDir, "papercuts-accepted-filings.json");
+  await f.pass();
+  f.after(7 * DAY);
+  writeFileSync(accepted, "{}");
+  await assert.rejects(f.pass(), /accepted filing keys are unreadable/);
+  f.after(8 * DAY);
+  writeFileSync(accepted, '["corrupt"]');
+  await assert.rejects(f.pass(), /accepted filing keys are unreadable/);
+  assert.equal(f.opened(), 0);
+  f.after(9 * DAY);
+  writeFileSync(accepted, '["ffffffffffffffff"]');
+  await f.pass();
+  assert.equal(f.scorecards.at(-1)?.mode, "filing");
 });

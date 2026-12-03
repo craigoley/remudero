@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join, relative } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
-import { stagedTaskFileOrigins } from "./feedback-landing.js";
+import { isLandingRef, stagedTaskFileOrigins } from "./feedback-landing.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import {
   gardenLedgerBucket, prepareGardenTaskIds, runGardenAsync,
@@ -17,6 +17,7 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const WORKER_PAPERCUT_STEP = "worker.papercut";
+const ACCEPTED_FILING_STEP = "task_files_landing.opened";
 const LANDING_CLASS = "file-root-cause";
 const SHADOW_MS = 7 * 24 * 60 * 60 * 1_000;
 
@@ -52,6 +53,7 @@ export function papercutToolResolver(repoRoot: string, isRmdVerb: (name: string)
 
 const fingerprintOf = (name: string): string => createHash("sha256").update(name).digest("hex");
 const originOf = (fingerprint: string): string => `papercut:${fingerprint}`;
+const filingKey = (fingerprint: string): string => fingerprint.slice(0, 16);
 
 export function workerPapercutRows(
   parsed: { tools: readonly string[]; missingTool: number },
@@ -106,16 +108,14 @@ function readShadowStart(stateDir: string, clock: Clock): number | undefined {
   return startedAt;
 }
 
-function startShadow(stateDir: string, clock: Clock): number {
-  const started = clock.iso();
-  writeAtomic(shadowStartPath(stateDir), started + "\n");
-  return Date.parse(started);
+function startShadow(stateDir: string, clock: Clock): void {
+  writeAtomic(shadowStartPath(stateDir), clock.iso() + "\n");
 }
 
 function findRecurrences(rows: readonly Record<string, unknown>[], identifyTool: PapercutToolResolver): Recurrence[] {
   const byFingerprint = new Map<string, Recurrence>();
   for (const row of rows) {
-    if (typeof row.tool !== "string" || typeof row.run_id !== "string" || !/^[\w.-]+$/.test(row.run_id)) continue;
+    if (row.step !== WORKER_PAPERCUT_STEP || typeof row.tool !== "string" || typeof row.run_id !== "string" || !/^[\w.-]+$/.test(row.run_id)) continue;
     const tool = identifyTool(row.tool);
     if (tool === undefined) continue;
     const fingerprint = fingerprintOf(tool.name);
@@ -131,24 +131,51 @@ function findRecurrences(rows: readonly Record<string, unknown>[], identifyTool:
     .sort((a, b) => a.tool.name.localeCompare(b.tool.name));
 }
 
+/** Remember accepted shared-lane filings after their spool or rotated ledger can disappear. */
+function acceptedFilingKeys(stateDir: string, rows: readonly Record<string, unknown>[]): Set<string> {
+  const path = join(stateDir, "papercuts-accepted-filings.json");
+  const saved = readFileIfExists(path);
+  const prior: unknown = saved === undefined ? [] : JSON.parse(saved);
+  if (!Array.isArray(prior) || !prior.every(key => typeof key === "string" && /^[a-f0-9]{16}$/.test(key))) {
+    throw new Error("papercuts: accepted filing keys are unreadable");
+  }
+  const keys = new Set<string>(prior);
+  const before = keys.size;
+  for (const row of rows) {
+    if (row.step !== ACCEPTED_FILING_STEP || typeof row.branch !== "string" ||
+      !/^task-files-landing(?:-|$)/.test(row.branch) || !isLandingRef(row.branch) ||
+      typeof row.pr_url !== "string" || !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(row.pr_url) ||
+      !Array.isArray(row.files)) continue;
+    for (const file of row.files) {
+      if (typeof file !== "string") continue;
+      const key = /^plan\/tasks\.d\/W1-T\d+-papercut-([a-f0-9]{16})\.yaml$/.exec(file)?.[1];
+      if (key !== undefined) keys.add(key);
+    }
+  }
+  if (keys.size !== before) writeAtomic(path, JSON.stringify([...keys].sort()) + "\n");
+  return keys;
+}
+
 async function readPapercutInventory(
   deps: GardenerDeps<GardenCheckout, PrState | Promise<PrState>>,
   ports: PapercutGardenPorts,
   clock: Clock,
 ): Promise<PapercutInventory> {
   const previousStart = readShadowStart(deps.stateDir, clock);
-  const steps = [WORKER_PAPERCUT_STEP];
-  const rotationLines = ledgerLineDigests(deps.stateDir, { holder: "papercuts", version: "1", steps });
+  const shadow = previousStart === undefined || clock.now() < previousStart + SHADOW_MS;
+  // The spool may be cleared once an edit lands or is set aside. Snapshot it before
+  // reading any later receipt or catalog that could still reflect the earlier state.
+  const stagedOrigins = shadow ? [] : stagedTaskFileOrigins(join(deps.stateDir, "..")).map((file) => file.origin);
+  const steps = [WORKER_PAPERCUT_STEP, ACCEPTED_FILING_STEP];
+  const rotationLines = ledgerLineDigests(deps.stateDir, { holder: "papercuts", version: "2", steps });
   const evidence = await ledgerRowsFor(deps.stateDir, { steps }, { refuseIncomplete: true, rotationLines });
   if (!evidence.ok) throw new Error("papercuts: the worker report ledger is incomplete");
-  const startedAt = previousStart ?? startShadow(deps.stateDir, clock);
-  const shadow = clock.now() < startedAt + SHADOW_MS;
+  if (previousStart === undefined) startShadow(deps.stateDir, clock);
   const recurring = findRecurrences(evidence.rows, ports.identifyTool);
-  if (shadow || recurring.length === 0) return { shadow, recurring, unfiled: [] };
+  if (shadow) return { shadow, recurring, unfiled: [] };
+  const accepted = acceptedFilingKeys(deps.stateDir, evidence.rows);
+  if (recurring.length === 0) return { shadow, recurring, unfiled: [] };
 
-  // A landing can clear its staged file as soon as the Ops merge becomes visible.
-  // Hold the spool's origins before taking the catalog snapshot across that transition.
-  const stagedOrigins = stagedTaskFileOrigins(join(deps.stateDir, "..")).map((file) => file.origin);
   const ops = await ports.readOpsPlan();
   if (ops.outcome === "unavailable") throw new Error(`papercuts: the ops plan is unavailable (${ops.reason})`);
   // Public spool entries can disappear as soon as the landing fetches their merged bytes.
@@ -158,7 +185,7 @@ async function readPapercutInventory(
   const plan = await loadPlanAtRefAsync(deps.repoRoot, publicPlanPath, publicMain);
   const tasks = ops.outcome === "ok" ? [...plan.tasks, ...ops.tasks] : plan.tasks;
   const alreadyFiled = new Set([...tasks.map((task) => task.origin), ...stagedOrigins]);
-  const unfiled = recurring.filter((item) => !alreadyFiled.has(originOf(item.fingerprint)));
+  const unfiled = recurring.filter((item) => !accepted.has(filingKey(item.fingerprint)) && !alreadyFiled.has(originOf(item.fingerprint)));
   return { shadow, recurring, unfiled };
 }
 
@@ -234,7 +261,7 @@ export function papercutGardenSpec(
       const files = plan.actions.map((action, index) => {
         const taskId = heldIds?.[index];
         if (!taskId) throw new Error("papercuts: task ID was not reserved");
-        const path = join("plan", "tasks.d", `${taskId}-papercut-${action.finding.fingerprint.slice(0, 16)}.yaml`);
+        const path = join("plan", "tasks.d", `${taskId}-papercut-${filingKey(action.finding.fingerprint)}.yaml`);
         writeAtomic(join(workspace.root, path), renderFiling(action, taskId));
         return { path, origin: action.origin };
       });

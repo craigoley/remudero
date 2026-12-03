@@ -211,6 +211,21 @@ test("W1-T15815: papercut prose cannot replace a separately declared operator qu
   assert.doesNotMatch(JSON.stringify(rows), /private-tool-clarification/);
 });
 
+test("W1-T15815: a decision marker in papercut prose cannot resume the worker", async () => {
+  const text = "REPORT: no change made\nPAPERCUT: tool=git | happened=DECISION_REQUEST private-marker-prose\n- The checkout is stale.";
+  const { result, rows, attempts } = await blockedImplement(
+    workerResult({ provider: "codex", text }),
+    workerResult({ provider: "codex", text: "REPORT: no change made" }),
+  );
+  assert.equal(result.verdict, "no_pr");
+  assert.equal(attempts, 1);
+  assert.equal(rows.some(row => row.step === "decision.autochoose"), false);
+  assert.equal(rows.filter(row => row.step === "worker.papercut").length, 1);
+  const verdict = rows.find(row => row.step === "verdict" && row.verdict === "no_pr");
+  assert.equal(verdict?.report_excerpt, "REPORT: no change made\n- The checkout is stale.");
+  assert.deepEqual(rows.filter(row => JSON.stringify(row).includes("private-marker-prose")).map(row => row.step), []);
+});
+
 test("W1-T15815: an exhausted cash attempt keeps papercut details out of its retry and verdict", async () => {
   const { result, rows } = await blockedImplement(workerResult({
     provider: "cash", text: blockedPapercutReport, stderr: "The next request was refused.",
