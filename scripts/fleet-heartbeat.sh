@@ -2013,6 +2013,42 @@ DRAFT_LAST_TS="$(printf '%s' "$DRAFT_LAST_LINE" | grep -o '"ts":"[^"]*"' | head 
 DRAFT_LAST_EPOCH="$(epoch_of "$DRAFT_LAST_TS")"
 DRAFT_LAST_AGE_S=""
 if [ -n "$DRAFT_LAST_EPOCH" ]; then DRAFT_LAST_AGE_S="$((NOW_EPOCH - DRAFT_LAST_EPOCH))"; fi
+# 2026-12-03: a gap between batches names its own cause. Each start of the draft rung that drafts nothing writes
+# inbox.draft_batch.skipped (no open proposals, nothing due, a held lock, a batch still running past the gap),
+# inbox.draft_batch.deferred (a usage window) or inbox.draft_rung.error, and rotation keeps their newest rows live.
+# A gap over DRAFT_STALL_AFTER_S (twice INBOX_DRAFT_BATCH_MIN_GAP_MS, src/cli/commands/sweep.ts) reads as idle or
+# deferred when the newest outcome since the last batch says so, and as STALLED otherwise. With no outcome row at all
+# since the last batch, the full passes are not reaching the rung: the 12-01 18:58 to 21:32Z gap had that shape.
+DRAFT_STALL_AFTER_S=6000
+DRAFT_OUTCOME_LINE="$(grep -aE '"step":"inbox\.(draft_batch\.(skipped|deferred)|draft_rung\.error)"' "$LEDGER" 2>/dev/null | tail -n 1)"
+draft_outcome_field() { printf '%s' "$DRAFT_OUTCOME_LINE" | grep -o "\"$1\":\"[^\"]*\"" | head -n 1 | cut -d'"' -f4; }
+DRAFT_OUTCOME_TS="$(draft_outcome_field ts)"
+DRAFT_OUTCOME=""
+case "$(draft_outcome_field step)" in
+  inbox.draft_batch.skipped) DRAFT_OUTCOME="skipped: $(draft_outcome_field reason)" ;;
+  inbox.draft_batch.deferred) DRAFT_OUTCOME="deferred until $(draft_outcome_field until)" ;;
+  inbox.draft_rung.error) DRAFT_OUTCOME="error: $(draft_outcome_field error | cut -c1-160)" ;;
+esac
+DRAFT_STALL_VERDICT="ok"
+if [ -z "$DRAFT_LAST_TS" ] && [ -z "$DRAFT_OUTCOME_TS" ]; then
+  DRAFT_STALL_VERDICT="unknown — no draft rung row in the live ledger"
+elif [ -n "$DRAFT_LAST_AGE_S" ] && [ "$DRAFT_LAST_AGE_S" -le "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="ok"
+elif [ -z "$DRAFT_OUTCOME_TS" ] || [[ "$DRAFT_OUTCOME_TS" < "$DRAFT_LAST_TS" ]]; then
+  DRAFT_STALL_VERDICT="STALLED — no batch for ${DRAFT_LAST_AGE_S}s and no draft rung row since; full passes are not reaching the rung"
+else
+  case "$DRAFT_OUTCOME" in
+    "skipped: no open proposals"|"skipped: nothing due") DRAFT_STALL_VERDICT="idle — ${DRAFT_OUTCOME#skipped: } at ${DRAFT_OUTCOME_TS}" ;;
+    "deferred until "*)
+      DRAFT_UNTIL_EPOCH="$(epoch_of "${DRAFT_OUTCOME#deferred until }")"
+      if [ -n "$DRAFT_UNTIL_EPOCH" ] && [ "$DRAFT_UNTIL_EPOCH" -gt "$NOW_EPOCH" ]; then
+        DRAFT_STALL_VERDICT="deferred — ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}"
+      else
+        DRAFT_STALL_VERDICT="STALLED — no batch for ${DRAFT_LAST_AGE_S:-unknown}s; newest rung outcome: ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}, now past"
+      fi ;;
+    *) DRAFT_STALL_VERDICT="STALLED — no batch for ${DRAFT_LAST_AGE_S:-unknown}s; newest rung outcome: ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}" ;;
+  esac
+fi
 DRAFT_RECALL_STATE_FILE="${RMD_ROOT}/state/heartbeat-draft-recall.txt"
 draft_recall_prev() { awk -F= -v k="$1" '$1==k {print $2; exit}' "$DRAFT_RECALL_STATE_FILE" 2>/dev/null; }
 DRAFT_RECALL_STATE="$(grep -aF '"step":"inbox.draft_shortlist_recall"' "$LEDGER" 2>/dev/null | LC_ALL=C awk \
@@ -2146,6 +2182,9 @@ escalation_spool_drain_ts=${SPOOL_DRAIN_TS:-none}${SPOOL_LINES}"
 
 PAYLOAD="${PAYLOAD}
 draft_last_batch_ts=${DRAFT_LAST_TS:-none}
+draft_last_outcome_ts=${DRAFT_OUTCOME_TS:-none}
+draft_last_outcome=${DRAFT_OUTCOME:-none}
+draft_stall_verdict=${DRAFT_STALL_VERDICT}
 draft_recall_verdict=${DRAFT_RECALL_VERDICT}
 draft_recall_since=${DRAFT_RECALL_SINCE_TS:-none}
 draft_recall_rows=${DRAFT_RECALL_ROWS:-0}

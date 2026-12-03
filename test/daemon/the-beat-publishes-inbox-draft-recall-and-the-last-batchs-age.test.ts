@@ -99,3 +99,59 @@ test("a real ledger rotation keeps the newest batch and the uncounted recall row
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const ago = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString();
+const SKIP = (ts: string, reason: string): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_batch.skipped", reason });
+const DEFER = (ts: string, until: string): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_batch.deferred", until, remaining_ms: 1 });
+const RUNG_ERROR = (ts: string, error: string): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_rung.error", error });
+
+test("2026-12-03: the beat names why the draft rung has gone without a batch, and calls a gap with no reason a stall", () => {
+  const verdict = (ledger: string[]) => runBeat({ ledger }).published;
+  const recent = verdict([BATCH(ago(30)), SKIP(ago(5), "the previous draft batch is still running")]);
+  assert.equal(field(recent, "draft_stall_verdict"), "ok", "a batch inside twice the gap is no stall, whatever came after it");
+  assert.equal(field(recent, "draft_last_outcome"), "skipped: the previous draft batch is still running");
+
+  const idle = verdict([BATCH(ago(180)), SKIP(ago(20), "nothing due")]);
+  assert.match(field(idle, "draft_stall_verdict") ?? "", /^idle — nothing due at /, "nothing due since the last batch is idle, not a stall");
+
+  const locked = verdict([BATCH(ago(180)), SKIP(ago(10), "another draft batch holds the lock")]);
+  assert.match(field(locked, "draft_stall_verdict") ?? "", /^STALLED — no batch for \d+s; newest rung outcome: skipped: another draft batch holds the lock at /);
+
+  const silent = verdict([SKIP(ago(240), "nothing due"), BATCH(ago(180))]);
+  assert.match(field(silent, "draft_stall_verdict") ?? "", /^STALLED — no batch for \d+s and no draft rung row since; full passes are not reaching the rung$/,
+    "an outcome older than the last batch explains nothing about the gap after it");
+
+  const deferred = verdict([BATCH(ago(180)), DEFER(ago(15), new Date(Date.now() + 3_600_000).toISOString())]);
+  assert.match(field(deferred, "draft_stall_verdict") ?? "", /^deferred — deferred until /);
+  const lapsed = verdict([BATCH(ago(180)), DEFER(ago(90), ago(60))]);
+  assert.match(field(lapsed, "draft_stall_verdict") ?? "", /^STALLED — .* now past$/, "a usage window that has ended explains no later gap");
+
+  const failing = verdict([BATCH(ago(180)), RUNG_ERROR(ago(10), "registry unreadable")]);
+  assert.equal(field(failing, "draft_last_outcome"), "error: registry unreadable");
+  assert.match(field(failing, "draft_stall_verdict") ?? "", /^STALLED — .*error: registry unreadable at /);
+
+  const empty = verdict([]);
+  assert.equal(field(empty, "draft_stall_verdict"), "unknown — no draft rung row in the live ledger");
+  assert.equal(field(empty, "draft_last_outcome"), "none");
+});
+
+test("2026-12-03: a real ledger rotation keeps the newest draft rung outcomes live for the beat", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-beat-outcome-rotation-"));
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    const noise = Array.from({ length: 250 }, (_, n) =>
+      JSON.stringify({ ts: ago(1), run_id: "DAEMON-1", step: "sweep.noise", n, pad: "x".repeat(40) }));
+    writeFileSync(ledgerPath, [BATCH(ago(300)), DEFER(ago(250), ago(240)), RUNG_ERROR(ago(200), "boom"),
+      SKIP(ago(150), "another draft batch holds the lock"), ...noise].join("\n") + "\n");
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 2000, smoothingWindowMs: 0 }).rotated, true, "setup: the live file rotated");
+    const live = readFileSync(ledgerPath, "utf8").split("\n").filter((line) => line !== "");
+    for (const step of ["inbox.draft_batch.deferred", "inbox.draft_rung.error", "inbox.draft_batch.skipped"]) {
+      assert.ok(live.some((line) => line.includes(`"step":"${step}"`)), `${step} survives rotation`);
+    }
+    const beat = runBeat({ ledger: live }).published;
+    assert.equal(field(beat, "draft_last_outcome"), "skipped: another draft batch holds the lock");
+    assert.match(field(beat, "draft_stall_verdict") ?? "", /^STALLED — /);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

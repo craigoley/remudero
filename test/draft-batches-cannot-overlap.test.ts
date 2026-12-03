@@ -241,3 +241,38 @@ test("the post-batch commit outwaits a registry lock held past 2 s, so the batch
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ── 2026-12-03: a start that drafts nothing says why ─────────────────────────────────────────
+// Each start holds the next one off for the sweep's least gap, so a silent return here left the 12-01 gap unexplained.
+
+test("a draft start with no open proposals writes why it drafted nothing", async () => {
+  const root = seedRoot([]);
+  try {
+    const logs: Array<{ step: string; extra: Record<string, unknown> }> = [];
+    const counter = { spawned: 0 };
+    await buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", (s, e = {}) => logs.push({ step: s, extra: e }), countingBatch(counter))();
+    assert.equal(counter.spawned, 0);
+    assert.deepEqual(logs.filter((l) => l.step === "inbox.draft_batch.skipped").map((l) => l.extra), [{ reason: "no open proposals" }]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a draft start that finds nothing due writes why it drafted nothing, and a start that drafts writes no skip", async () => {
+  const root = seedRoot(["P1"]);
+  try {
+    const logs: Array<{ step: string; extra: Record<string, unknown> }> = [];
+    const log = (s: string, e: Record<string, unknown> = {}) => logs.push({ step: s, extra: e });
+    const counter = { spawned: 0 };
+    await buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", log, countingBatch(counter),
+      undefined, undefined, undefined, undefined, "P-NOT-OPEN")();
+    assert.equal(counter.spawned, 0);
+    assert.deepEqual(logs.filter((l) => l.step === "inbox.draft_batch.skipped").map((l) => l.extra), [{ reason: "nothing due", proposals: 0 }]);
+    logs.length = 0;
+    await buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", log, countingBatch(counter))();
+    assert.equal(counter.spawned, 1, "positive control: the same root with its open proposal drafts it");
+    assert.deepEqual(logs.filter((l) => l.step === "inbox.draft_batch.skipped"), [], "a start that drafts writes no skip");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

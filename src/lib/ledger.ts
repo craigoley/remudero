@@ -951,6 +951,11 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // read) and for the recall rows each beat adds to its running sum; archived rows would read as no batch, or go uncounted.
   "inbox.draft_batch",
   "inbox.draft_shortlist_recall",
+  // 2026-12-03: the same beat names the newest draft rung outcome that was not a batch, so a long gap since the last
+  // inbox.draft_batch row reads as idle, deferred or stalled, with its reason, from the live file alone.
+  "inbox.draft_batch.skipped",
+  "inbox.draft_batch.deferred",
+  "inbox.draft_rung.error",
   "ratify.approved",
   "approve.id_materialized", // The saved improvement filing receipt recovers the actual task identities from this row.
   "ratify.reframed",
