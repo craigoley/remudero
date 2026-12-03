@@ -5413,20 +5413,26 @@ export function parseReport(text: string): Report | null {
   return { raw: text, prUrl: anchoredPrUrl(text), ...(commitMessage === undefined ? {} : { commitMessage }) };
 }
 
+const WORKER_REPORT_LABEL_SOURCE = String.raw`REPORT(?:[ \t]*(?:\([^()]+\)|\[[^[\]]+\]))?[ \t]*(?:([:—–-]).*)?`;
+const WORKER_REPORT_LABEL = new RegExp(`^${WORKER_REPORT_LABEL_SOURCE}$`, "i");
+const EMPHASIZED_WORKER_REPORT_LABEL = new RegExp(`^(\\*{1,3}|_{1,3})(${WORKER_REPORT_LABEL_SOURCE})\\1(.*)$`, "i");
+
 function isWorkerReportHeading(line: string): boolean {
   const heading = /^ {0,3}(?:(#{1,6})[ \t]+)?(\S.*)$/.exec(line);
   if (!heading) return false;
   const [, atx, title] = heading;
   const trimmed = title!.trimEnd();
   const label = atx ? trimmed.replace(/(?<=[ \t])#+$/, "").trimEnd() : trimmed;
-  if (/^REPORT[ \t]*(?:[:—–-].*)?$/i.test(label)) return true;
+  if (WORKER_REPORT_LABEL.test(label)) return true;
 
-  const emphasis = /^(\*{1,3}|_{1,3})(REPORT(?:[ \t]*[:—–-].*?)?)\1(.*)$/i.exec(label);
+  const emphasis = EMPHASIZED_WORKER_REPORT_LABEL.exec(label);
   if (!emphasis) return false;
-  const [, , marked, rest] = emphasis;
-  // The delimiter can be outside the emphasis, or inside it with plain prose after it.
-  return /^[ \t]*(?:[:—–-].*)?$/.test(rest!) ||
-    (/^REPORT[ \t]*[:—–-]/i.test(marked!) && /^[ \t]+\S/.test(rest!));
+  const [, , marked, delimiter, rest] = emphasis;
+  // Status qualifiers and delimiters may follow the emphasis. An internal delimiter
+  // also makes plain text after the marker part of the heading.
+  return delimiter === undefined
+    ? WORKER_REPORT_LABEL.test(marked! + rest!)
+    : /^[ \t]*(?:[:—–-].*)?$|^[ \t]+\S/.test(rest!);
 }
 
 /** Only anchored papercut lines within an implement REPORT are evidence. The four

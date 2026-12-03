@@ -137,6 +137,9 @@ test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
   const prUrl = "https://github.com/acme/remudero/pull/42";
   const inReport = (heading: string) => `${heading}\nPAPERCUT: tool=git\nPR_URL: ${prUrl}`;
   for (const heading of [
+    "REPORT (implementation complete)", "## **REPORT (implementation complete)**",
+    "**REPORT** (implementation complete)", "REPORT (implementation complete): checked",
+    "REPORT [checks complete]", "## __REPORT [checks complete]__ ##", "_REPORT (unit_test complete)_",
     "REPORT:", "REPORT — replacement ready", "REPORT\n------", "**REPORT**\n======",
     "### REPORT ###", "### REPORT: ready ###", "   ## REPORT — ready ##", "**REPORT**", "**REPORT**: ready",
     "**REPORT:** ready", "**REPORT — ready**", "**REPORT: tests passed** and ready", "__REPORT:__", "*report*", "_REPORT_",
@@ -146,6 +149,9 @@ test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
     assert.deepEqual(f.logReport("styled-run", inReport(heading)), { recorded: 1, refused: 0 }, heading);
   }
   for (const example of [
+    "", "REPORTER (build output)", "REPORTING [changes]", "REPORT (missing close", "REPORT [missing close",
+    "## **RECON REPORT (implementation complete)**", "> REPORT (implementation complete)",
+    "REPORT (implementation complete) is an example",
     "> **REPORT**", "- **REPORT**", "`REPORT`", "    REPORT", "\t# REPORT", "####### REPORT",
     "**REPORT_**", "**REPORT___", "*RECON REPORT*", "**REPORTING**", "**REPORT** generation started",
     "Some prose quotes **REPORT**", "```md\n**REPORT**\n```",
