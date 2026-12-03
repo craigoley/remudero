@@ -10804,7 +10804,7 @@ export async function runDaemon(
       noteBootFirstDispatch({ heldReason: "source_pending" });
       idleLaneTickHold = { reason: "source_pending" };
       scheduleRepositoryMaintenance(false);
-      await held("flush_lifetime_pressure", flushLifetimePressure());
+      await flushLifetimePressure();
       ticks++;
       log("daemon.idle", { tick: ticks, poll_interval_ms: pollIntervalMs });
       sampleIdleLane(0, true, dispatchSet.length);
