@@ -27,7 +27,8 @@ test("W1-T15396 criterion 1: a proof check or push gate start writes a memory_bu
       "validation verdicts do not append shadow summaries, errors, deferrals, or capacity rows");
     assert.deepEqual(shadow.map(row => row.worker_class), ["check-proof", "push-gate"], "one verdict row per start, in the start's own root's ledger");
     for (const row of shadow) {
-      assert.equal(row.mode, "shadow", "validation classes stay shadow: the row is evidence, not a wait");
+      // The row names the class's shipped mode: check-proof enforces (operator 2026-11-30), push-gate stays shadow.
+      assert.equal(row.mode, row.worker_class === "check-proof" ? "enforce" : "shadow", "the row records its class's mode");
       assert.equal(row.reservation_id, "res-1");
       assert.equal(typeof row.would_admit, "boolean", "the row says whether enforcing would have made it wait");
     }

@@ -1821,6 +1821,15 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/sandbox-subject-generator.test.ts",
     ].includes(p)),
     remedy: "preserve isolating sandbox subjects when learning bindings change" },
+  // W1-T15786: the overBound census walks src/ for a reader of the flag, so a source file that now names overBound,
+  // the rung itself, or the suite asks it before the push. A fixture tree that never had the suite starts no child.
+  { testFile: "test/rules/the-over-bound-flag-claims-no-deferral-no-reader-performs.test.ts", gitFree: true,
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      "src/lib/ledger-compaction-rung.ts", "scripts/census-precheck.mjs",
+      "test/rules/the-over-bound-flag-claims-no-deferral-no-reader-performs.test.ts",
+    ].includes(p) || (p.startsWith("src/") && p.endsWith(".ts") && /\boverBound\b/.test(readHead?.(p) ?? "")))
+      && readHead?.("test/rules/the-over-bound-flag-claims-no-deferral-no-reader-performs.test.ts") != null,
+    remedy: "keep the overBound doc comment a measurement, or update it in ledger-compaction-rung.ts when a reader consults the flag" },
 ];
 
 export const GATE_REPAIR_RULES = [...PRECHECK_TRIGGERED_SUITES, ...PRECHECK_PATH_TRIGGERED_SUITES]

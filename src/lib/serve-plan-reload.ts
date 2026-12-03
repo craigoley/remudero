@@ -19,6 +19,7 @@ import { dirname } from "node:path";
 import { planDestinationRepository } from "./plan-destination.js";
 import { defaultOpsCatalogApi, readBranchSha, readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
 import type { AcceptanceCriterion, Task } from "./plan.js";
+import { isInFlightCatalogMove } from "./status.js";
 
 const HOUSE_LAYOUT = resolveRepoLayout("", () => undefined);
 const PLAN_MONOLITH = `${HOUSE_LAYOUT.planDir}/tasks.yaml`;
@@ -265,12 +266,21 @@ export async function readBoardCatalogs(readPublic: () => Plan | undefined, stat
 
 function composeBoardCatalog(primary: Plan, ops: Plan, observedAt: string): BoardCatalogContext {
   const refused = (reason: string): BoardCatalogContext => catalogContext({ outcome: "unreadable", observedAt, reason }, primary);
-  const opsIds = new Set(ops.tasks.map(t => t.id));
-  if (ops.tasks.some(t => primary!.byId.has(t.id))) return refused("duplicate_task_id");
-  if (primary.tasks.some(t => t.depends_on.some(id => opsIds.has(id))) ||
-    ops.tasks.some(t => t.depends_on.some(id => !primary!.byId.has(id) && !opsIds.has(id)))) return refused("invalid_cross_catalog_dependency");
-  const combined: Plan = { tasks: [...primary.tasks, ...ops.tasks], byId: new Map([...primary.byId, ...ops.byId]) };
-  return catalogContext({ outcome: "ok", observedAt, taskCount: ops.tasks.length }, primary, combined, opsIds);
+  const opsIds = new Set<string>();
+  const inFlight = new Set<string>();
+  for (const opsTask of ops.tasks) {
+    opsIds.add(opsTask.id);
+    const publicTask = primary.byId.get(opsTask.id);
+    if (publicTask === undefined) continue;
+    if (!isInFlightCatalogMove(publicTask, opsTask)) return refused("duplicate_task_id");
+    inFlight.add(opsTask.id);
+  }
+  const publicTasks = inFlight.size === 0 ? primary.tasks : primary.tasks.filter(task => !inFlight.has(task.id));
+  if (publicTasks.some(task => task.depends_on.some(id => opsIds.has(id))) ||
+    ops.tasks.some(task => task.depends_on.some(id => !primary.byId.has(id) && !opsIds.has(id)))) return refused("invalid_cross_catalog_dependency");
+  const publicView: Plan = inFlight.size === 0 ? primary : { tasks: publicTasks, byId: new Map(publicTasks.map(task => [task.id, task])) };
+  const combined: Plan = { tasks: [...publicTasks, ...ops.tasks], byId: new Map([...publicView.byId, ...ops.byId]) };
+  return catalogContext({ outcome: "ok", observedAt, taskCount: ops.tasks.length }, publicView, combined, opsIds);
 }
 
 /** Private composite for the scoped board only. Legacy task-card/graph readers retain the public plan. */
