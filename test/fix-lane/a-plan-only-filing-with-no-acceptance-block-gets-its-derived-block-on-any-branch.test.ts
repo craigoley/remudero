@@ -10,7 +10,7 @@ import {
   DEFAULT_SWEEP_POLICY, MISSING_TASK_TRAILER_REPAIR_STEP, missingTaskTrailerRepairDecision, runSweep,
   type MissingTaskTrailerRepair, type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
-import { buildSweepEffects } from "#src/run-task.js";
+import { buildSweepEffects } from "#test/helpers/run-task-test.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
