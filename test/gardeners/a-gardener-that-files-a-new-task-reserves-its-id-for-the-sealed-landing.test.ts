@@ -9,19 +9,22 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 
-import { clockFromMillisFn } from "#src/lib/clock.js";
+import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { isLandingRef, landTaskFilesAsync, stagedTaskFileOrigins, stagedTaskFiles, taskFilesLandingBranchAsync } from "#src/lib/feedback-landing.js";
 import {
-  gardenStatePath, GARDEN_WAITING_FILING_PREFIX, initialGardenState, isGardenLandWaiting, landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, runGardenAsync,
+  gardenLedgerBucket, gardenPendingWatchPath, gardenStatePath, GARDEN_WAITING_FILING_PREFIX, initialGardenState, isGardenLandWaiting, landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, runGardenAsync,
   type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter,
 } from "#src/lib/gardener.js";
+import { REGISTERED_GARDEN_NAMES, gardenSchedule } from "#src/lib/garden-registry.js";
+import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
 import {
   formatReservationHolderLine, parseReservationHolderLine, RESERVATION_PUSH_GRACE_MS, reservationHolderDrift,
 } from "#src/lib/task-id-reservation.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { daemonGardenWorkspace, GARDEN_NAMES, gardenCheckoutAsync, type GardenCheckoutOpts, type GardenName } from "#test/helpers/run-task-test.js";
+import { buildRegisteredGarden, daemonGardenWorkspace, GARDEN_BRANCH_RE, GARDEN_NAMES, gardenCheckoutAsync, type GardenCheckoutOpts, type GardenName } from "#test/helpers/run-task-test.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -412,4 +415,67 @@ test("papercuts cannot publish a scratch branch in Ops if the sealed proof is mi
   } finally {
     await ws.dispose();
   }
+});
+
+test("papercuts runs off-loop without direct plan publication authority", async t => {
+  const w = world(t);
+  mkdirSync(w.stateDir, { recursive: true });
+  writeFileSync(join(w.stateDir, LEDGER_FILENAME), "");
+  assert.ok(REGISTERED_GARDEN_NAMES.includes("papercuts"));
+  assert.ok(gardenSchedule("papercuts").intervalFor(1) > 1);
+  assert.equal(GARDEN_BRANCH_RE.test("papercuts-garden-123"), false);
+  const logs: string[] = [];
+  const garden = await buildRegisteredGarden("papercuts", {
+    config: { root: w.root } as Parameters<typeof buildRegisteredGarden>[1]["config"], repoRoot: w.repo.dir,
+    owner: "acme", repo: "remudero", log: (step) => { logs.push(step); }, raiseDuplicate: () => "unexpected",
+  });
+  assert.equal(await garden.due?.(), true);
+  await garden();
+  assert.ok(logs.includes("papercuts.scorecard"));
+  assert.equal(await garden.due?.(), false);
+});
+
+test("a shared Ops landing is read in Ops and the papercut garden cannot close it", async t => {
+  const w = world(t);
+  mkdirSync(w.stateDir, { recursive: true });
+  writeFileSync(join(w.stateDir, LEDGER_FILENAME), "");
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1_000;
+  const clock = fixedClock(now);
+  t.mock.method(Date, "now", () => clock.now());
+  const prUrl = "https://github.com/acme/private-ops/pull/901";
+  writeFileSync(join(w.stateDir, "plan-destination.json"), JSON.stringify({ repository: "acme/private-ops", kinds: ["task"] }));
+  writeFileSync(join(w.stateDir, "papercuts-gardener.json"), JSON.stringify({
+    classes: { "file-root-cause": { alpha: 3, beta: 1 } },
+    lastCheap: `${gardenLedgerBucket(clock)}:false`,
+    pending: {
+      prUrl, actionClass: "file-root-cause",
+      baseline: { trials: 0, successes: 0 },
+    },
+    pendingRecordedAt: new Date(now - 3 * day).toISOString(),
+  }));
+  const steps: string[] = [];
+  const garden = await buildRegisteredGarden("papercuts", {
+    config: { root: w.root } as Parameters<typeof buildRegisteredGarden>[1]["config"], repoRoot: w.repo.dir, owner: "acme", repo: "remudero",
+    log: step => { steps.push(step); }, raiseDuplicate: () => "unexpected",
+  });
+  const watchPath = gardenPendingWatchPath(w.stateDir, "papercuts");
+  writeFileSync(watchPath, JSON.stringify({
+    prUrl, signal: "pr:unknown main:unknown",
+    lastPassAt: clock.iso(), quietSince: new Date(now - day).toISOString(),
+  }));
+  assert.equal(await garden.due?.(), false, "the quiet Ops watch stays quiet even though core main is known");
+  rmSync(watchPath);
+  await withGhShim([
+    { when: "repos/acme/remudero/pulls/901", stdout: '{"state":"closed","merged":false}' },
+    { when: "repos/acme/private-ops/pulls/901", stdout: '{"state":"open","merged":false}' },
+  ], async shim => {
+    await garden();
+    const calls = shim.calls();
+    assert.ok(calls.some(call => call.includes("repos/acme/private-ops/pulls/901")));
+    assert.ok(calls.every(call => !call.includes("repos/acme/remudero/pulls/901")));
+    assert.ok(calls.every(call => !/close|PATCH|POST/.test(call)), "no write against the shared plan PR");
+  }, { kind: "papercuts-ops", parent: w.root });
+  assert.ok(steps.includes("papercuts.pending_released"), "the shared PR exceeded the decision wait");
+  assert.ok(!steps.includes("papercuts.pending_closed"));
 });

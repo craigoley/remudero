@@ -521,7 +521,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     return { root, planPath, config, cleanup: () => { origin.cleanup(); seed.cleanup(); rmSync(root, { recursive: true, force: true }); } };
   }
   /** Recon, then the implement worker commits; any later call is a continuation that commits again. */
-  function selfCheckSpawnRecording() {
+  function selfCheckSpawnRecording(papercut?: string) {
     const prompts: Array<{ prompt: string; resumeSessionId?: string }> = [];
     let calls = 0;
     const spawn = (async (args: { cwd: string; prompt: string; resumeSessionId?: string }) => {
@@ -530,14 +530,22 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
       prompts.push({ prompt: args.prompt, resumeSessionId: args.resumeSessionId });
       writeFileSync(join(args.cwd, "README.md"), `seed\nthe worker's change ${calls}\n`);
       execFileSync("git", ["-C", args.cwd, "-c", "user.email=w@remudero.invalid", "-c", "user.name=w", "commit", "-qam", `fix: the worker's change ${calls}`]);
-      return selfCheckWorkerResult("REPORT\ncommitted, no PR opened\n");
+      const result = selfCheckWorkerResult("REPORT\ncommitted, no PR opened\n");
+      if (papercut !== undefined) {
+        result.provider = calls === 2 ? "codex" : "claude";
+        if (calls === 2) result.text = `REPORT\n${papercut}\ncommitted, no PR opened\n`;
+      }
+      return result;
     }) as unknown as typeof spawnWorker;
     return { spawn, prompts };
   }
 
-  async function selfCheckDrive(implementSelfCheck: ((args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>) | undefined) {
+  async function selfCheckDrive(
+    implementSelfCheck: ((args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>) | undefined,
+    papercut?: string,
+  ) {
     const fx = selfCheckBuildRun("grep: NEVER_WRITTEN_MARK in README.md");
-    const worker = selfCheckSpawnRecording();
+    const worker = selfCheckSpawnRecording(papercut);
     const order: string[] = [];
     let proofCalls = 0;
     try {
@@ -600,5 +608,21 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     assert.deepEqual(out.rows.filter((r) => r.step === "implement.self_check").map((r) => r.state), ["uncleared", "clear"]);
     assert.equal(out.rows.filter((r) => r.step === "implement.preopen_continued" && r.continued_by === "self_check").length, 1,
       "the continuation is priced as the pre-open continuation it is");
+  });
+
+  test("W1-T15815: an implement report survives a silent self-check continuation", async () => {
+    let checks = 0;
+    const out = await selfCheckDrive(async () => ({
+      transcript: ++checks === 1 ? "REVIEW_VERDICT 1: FAIL (a) the mark is missing" : "REVIEW_VERDICT 1: PASS",
+    }), "PAPERCUT: tool=rmd preflight | tried=private-dir/token | happened=secret marker | suggested-fix=private fix");
+    assert.equal(checks, 2);
+    assert.equal(out.rows.filter((r) => r.step === "implement.preopen_continued" && r.continued_by === "self_check").length, 1);
+    const rows = out.rows.filter((r) => r.step === "worker.papercut");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.tool, "rmd preflight");
+    assert.equal(rows[0]?.provider, "codex");
+    assert.equal(rows[0]?.task_class, "docs");
+    assert.equal(rows[0]?.run_id, out.result.runId);
+    assert.doesNotMatch(JSON.stringify(rows[0]), /private-dir|secret marker|private fix/);
   });
 }

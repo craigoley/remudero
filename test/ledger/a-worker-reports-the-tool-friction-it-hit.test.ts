@@ -1,25 +1,19 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
-import type { Config } from "#src/lib/config.js";
 import { outputContractLines } from "#src/lib/compaction.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
-import { REGISTERED_GARDEN_NAMES, gardenSchedule } from "#src/lib/garden-registry.js";
-import { gardenLedgerBucket, gardenPendingWatchPath, type GardenLandOpts, type GardenerDeps } from "#src/lib/gardener.js";
+import type { GardenLandOpts, GardenerDeps } from "#src/lib/gardener.js";
 import { appendLedger } from "#src/lib/ledger.js";
-import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { parseReport, type WorkerResult } from "#src/lib/worker.js";
-import { GARDEN_BRANCH_RE, buildRegisteredGarden, runTask } from "#test/helpers/papercuts-run-task.js";
-import { withGhShim } from "#test/helpers/gh-shim.js";
-import { gitRepo } from "#test/helpers/git-repo.js";
+import { parseReport } from "#src/lib/worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const REPORT = "REPORT\nPR_URL: https://github.com/acme/remudero/pull/42";
@@ -174,22 +168,6 @@ test("W1-T15815: a silent report writes no papercut row", async t => {
   assert.match(outputContractLines("W1-T15815").join("\n"), /Optional:.*tool problem[\s\S]*PAPERCUT: tool=/);
 });
 
-test("papercuts runs off-loop without direct plan publication authority", async t => {
-  const f = await fixture(t);
-  assert.ok(REGISTERED_GARDEN_NAMES.includes("papercuts"));
-  assert.ok(gardenSchedule("papercuts").intervalFor(1) > 1);
-  assert.equal(GARDEN_BRANCH_RE.test("papercuts-garden-123"), false);
-  const logs: string[] = [];
-  const garden = await buildRegisteredGarden("papercuts", {
-    config: { root: f.root } as Parameters<typeof buildRegisteredGarden>[1]["config"], repoRoot: REPO_ROOT,
-    owner: "acme", repo: "remudero", log: (step) => { logs.push(step); }, raiseDuplicate: () => "unexpected",
-  });
-  assert.equal(await garden.due?.(), true);
-  await garden();
-  assert.ok(logs.includes("papercuts.scorecard"));
-  assert.equal(await garden.due?.(), false);
-});
-
 test("papercut filing waits for complete evidence and the other pass to finish", async t => {
   const f = await fixture(t);
   const lock = acquireDrainLock(join(f.stateDir, "papercuts-garden.lock"));
@@ -258,124 +236,4 @@ test("an unreadable ledger cannot consume any of the seven-day shadow period", a
   f.after(DAY);
   await f.pass();
   assert.equal(f.scorecards.at(-1)?.mode, "shadow");
-});
-
-test("a shared Ops landing is read in Ops and the papercut garden cannot close it", async t => {
-  const f = await fixture(t);
-  const clock = fixedClock(START);
-  t.mock.method(Date, "now", () => clock.now());
-  const prUrl = "https://github.com/acme/private-ops/pull/901";
-  writeFileSync(join(f.stateDir, "plan-destination.json"), JSON.stringify({ repository: "acme/private-ops", kinds: ["task"] }));
-  writeFileSync(join(f.stateDir, "papercuts-gardener.json"), JSON.stringify({
-    classes: { "file-root-cause": { alpha: 3, beta: 1 } },
-    lastCheap: `${gardenLedgerBucket(clock)}:false`,
-    pending: {
-      prUrl, actionClass: "file-root-cause",
-      baseline: { trials: 0, successes: 0 },
-    },
-    pendingRecordedAt: new Date(START - 3 * DAY).toISOString(),
-  }));
-  const steps: string[] = [];
-  const garden = await buildRegisteredGarden("papercuts", {
-    config: { root: f.root } as Config, repoRoot: REPO_ROOT, owner: "acme", repo: "remudero",
-    log: step => { steps.push(step); }, raiseDuplicate: () => "unexpected",
-  });
-  const watchPath = gardenPendingWatchPath(f.stateDir, "papercuts");
-  writeFileSync(watchPath, JSON.stringify({
-    prUrl, signal: "pr:unknown main:unknown",
-    lastPassAt: clock.iso(), quietSince: new Date(START - DAY).toISOString(),
-  }));
-  assert.equal(await garden.due?.(), false, "the quiet Ops watch stays quiet even though core main is known");
-  rmSync(watchPath);
-  await withGhShim([
-    { when: "repos/acme/remudero/pulls/901", stdout: '{"state":"closed","merged":false}' },
-    { when: "repos/acme/private-ops/pulls/901", stdout: '{"state":"open","merged":false}' },
-  ], async shim => {
-    await garden();
-    const calls = shim.calls();
-    assert.ok(calls.some(call => call.includes("repos/acme/private-ops/pulls/901")));
-    assert.ok(calls.every(call => !call.includes("repos/acme/remudero/pulls/901")));
-    assert.ok(calls.every(call => !/close|PATCH|POST/.test(call)), "no write against the shared plan PR");
-  }, { kind: "papercuts-ops", parent: f.root });
-  assert.ok(steps.includes("papercuts.pending_released"), "the shared PR exceeded the decision wait");
-  assert.ok(!steps.includes("papercuts.pending_closed"));
-});
-
-test("the implement command retains the original terminal report across a self-check continuation", async t => {
-  const f = await fixture(t);
-  const remote = gitRepo({ bare: true, kind: "papercuts-origin" });
-  const seed = gitRepo({ kind: "papercuts-seed" });
-  t.after(() => { seed.cleanup(); remote.cleanup(); });
-  mkdirSync(join(seed.dir, "plan"));
-  writeFileSync(join(seed.dir, "plan", "tasks.yaml"), "[]\n");
-  seed.git("add", "plan/tasks.yaml");
-  seed.git("commit", "-m", "seed an empty plan");
-  seed.addRemote("origin", remote.dir);
-  seed.git("push", "--quiet", "origin", "HEAD:main");
-  const checkout = gitRepo({ cloneFrom: remote.dir, kind: "papercuts-checkout" });
-  mkdirSync(join(f.root, "repos"), { recursive: true });
-  renameSync(checkout.dir, join(f.root, "repos", "remudero"));
-  const planPath = join(f.root, "implement.yaml");
-  const taskId = "T-PAPERCUT";
-  writeFileSync(planPath, [
-    `- id: ${taskId}`, "  title: report a tool problem", "  repo: remudero", "  type: implement",
-    "  verify: auto", "  risk: medium", "  files: [README.md]", "  origin: test", "  status: queued",
-    "  acceptance:", "    - claim: the repo carries the fixture marker", "      proof: 'grep: fixture marker in README.md'", "",
-  ].join("\n"));
-  const epoch = START;
-  const branch = `run-${taskId}-${epoch}`;
-  const routes = [
-    { when: "headRefName", stdout: JSON.stringify({ headRefName: branch }) },
-    { when: "statusCheckRollup", stdout: '{"statusCheckRollup":[{"name":"ci","conclusion":"FAILURE"}]}' },
-    { when: "/check-runs", stdout: '{"check_runs":[{"name":"ci","status":"completed","conclusion":"failure"}]}' },
-    { when: "/status", stdout: '{"state":"failure","statuses":[]}' },
-    { when: "/pulls/", stdout: JSON.stringify({ number: 42, state: "open", merged: false, head: { sha: "deadbee", ref: branch } }) },
-    { when: "body", stdout: '{"body":""}' },
-  ];
-  const now = t.mock.method(Date, "now", () => epoch);
-  let calls = 0;
-  let checks = 0;
-  const worker = (text: string): WorkerResult => ({
-    text, provider: "codex", sessionId: "papercuts-test", costUsd: 0, numTurns: 1, blocks: [],
-    stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [],
-    childEnvKeys: [], model: "default", effort: "default", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
-    modelUsage: {}, compactionEvents: [], qualitySuspect: false,
-  });
-  try {
-    await withGhShim(routes, () => withLiveWritesAllowed(() => runTask(taskId, {
-      skipGitSync: true, planPath,
-      config: { claudeBin: "/bin/true", root: f.root, installRoot: REPO_ROOT } as Config,
-      github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
-      spawn: async () => {
-        calls++;
-        if (calls === 1) return worker("RECON REPORT\nOBSERVED: -\nINFERRED: -\nCOULDN'T-VERIFY: -\n");
-        return calls === 2 ? worker(reported("rmd preflight"))
-          : { ...worker("REPORT\nPR_URL: https://github.com/acme/remudero/pull/42\n"), provider: "claude" };
-      },
-      preopenGate: async () => ({ kind: "pass", durationMs: 0 }),
-      prOpenProofRunner: async () => ({ status: 0, stdout: "verdict:    pass\n" }),
-      implementSelfCheck: async () => ({
-        transcript: ++checks === 1 ? "REVIEW_VERDICT 1: FAIL (a) the fixture marker is missing" : "REVIEW_VERDICT 1: PASS",
-      }),
-      containmentExec: async (token) => ({
-        transcript: `touch ../${token}.txt: Operation not permitted`, outsideWriteCreated: false, insideWriteCreated: true, costUsd: 0,
-      }),
-      isolationExec: async () => ({
-        transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -",
-        aliasCount: 0, functionCount: 0, functionNames: "-", costUsd: 0,
-      }),
-    })), { kind: "papercuts-gh", parent: f.root });
-  } finally {
-    now.mock.restore();
-  }
-  const rows = readFileSync(f.ledger, "utf8").trim().split("\n").map(line => JSON.parse(line));
-  assert.equal(calls, 3, "recon, original implement, and the silent continuation");
-  assert.equal(checks, 2);
-  const papercuts = rows.filter(row => row.step === f.WORKER_PAPERCUT_STEP);
-  assert.equal(papercuts.length, 1);
-  assert.equal(papercuts[0].run_id, `${taskId}-${epoch}`);
-  assert.equal(papercuts[0].tool, "rmd preflight");
-  assert.equal(papercuts[0].provider, "codex");
-  assert.equal(papercuts[0].task_class, "docs");
-  assert.doesNotMatch(JSON.stringify(papercuts[0]), /private-dir|secret marker|private fix/);
 });

@@ -29788,7 +29788,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // W1-T5454: the scout looks for work nobody asked for -- a recurring failure-shaped ledger step no task
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.
     case "papercuts": {
-      const d = deps("papercuts");
+      const d: GardenerDeps<GardenCheckout, PrState | Promise<PrState>> = deps("papercuts");
       // A sealed landing can be in Ops and can contain records from multiple gardens.
       // Read that repository's PR state without giving this pass authority to close it.
       delete d.closePr;
@@ -29801,7 +29801,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       };
       d.prState = (url) => {
         const at = targetOf(url);
-        return at ? gardenPrState(at.owner, at.repo, url, ghJson) : "unknown";
+        return at ? gardenPrState(at.owner, at.repo, url, ghJsonAsync) : "unknown";
       };
       d.pendingSignal = (url) => {
         const at = targetOf(url);

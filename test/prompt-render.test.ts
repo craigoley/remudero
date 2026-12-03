@@ -145,7 +145,9 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // W1-T8834 adds admitted_outside_files; its proof titles and artifact generators are exercised
   // by the-build-prompt-names-what-the-harness-admits-outside-files.test.ts.
   // W1-T15530 adds the reviewer_rubric part; test/worker/the-implement-prompt-names-what-the-reviewer-checks.test.ts pins it.
-  assert.equal(sha256(implement), "b46e34911e2b4b5758b2fd957e37eeef1cb3595ea3ae5934984bad714c462e93");
+  // W1-T15815 teaches the worker to optionally report tool friction in its REPORT.
+  assert.ok(implement.includes("`PAPERCUT: tool=<tool name> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`."));
+  assert.equal(sha256(implement), "8bbb77f1984948cb41d376325e61dd1d95198aa02c390ebc087e95f285725213");
 });
 
 test("prompt renderers: run-task keeps compatibility re-exports of the lib templates", () => {

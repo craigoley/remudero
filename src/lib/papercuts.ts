@@ -7,7 +7,7 @@ import { stagedTaskFileOrigins } from "./feedback-landing.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import {
   gardenLedgerBucket, prepareGardenTaskIds, runGardenAsync,
-  type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter,
+  type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter, type PrState,
 } from "./gardener.js";
 import { ledgerLineDigests, ledgerRowsFor } from "./ledger-union.js";
 import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
@@ -87,6 +87,8 @@ interface PapercutAction extends GardenAction<typeof LANDING_CLASS> {
   finding: Recurrence;
   origin: string;
 }
+type PapercutGardenDeps = GardenerDeps<GardenCheckout, PrState | Promise<PrState>>;
+
 interface PapercutGardenPorts {
   identifyTool: PapercutToolResolver;
   readOpsPlan: () => PlanOpsRead | Promise<PlanOpsRead>;
@@ -131,7 +133,7 @@ function findRecurrences(rows: readonly Record<string, unknown>[], identifyTool:
 }
 
 async function readPapercutInventory(
-  deps: GardenerDeps,
+  deps: PapercutGardenDeps,
   ports: PapercutGardenPorts,
   clock: Clock,
 ): Promise<PapercutInventory> {
@@ -185,7 +187,7 @@ function renderFiling(state: PapercutAction, taskId: string): string {
 
 type PapercutGarden = GardenSpec<typeof LANDING_CLASS, PapercutInventory, PapercutAction, GardenCheckout>;
 
-export function papercutGardenSpec(deps: GardenerDeps, ports: PapercutGardenPorts): PapercutGarden {
+export function papercutGardenSpec(deps: PapercutGardenDeps, ports: PapercutGardenPorts): PapercutGarden {
   const clock = deps.clock ?? systemClock;
   return {
     name: "papercuts",
@@ -247,7 +249,7 @@ export function papercutGardenSpec(deps: GardenerDeps, ports: PapercutGardenPort
 }
 
 /** A manually started pass and the scheduled pass share the same filing state and lock. */
-export async function runPapercutGarden(spec: PapercutGarden, deps: GardenerDeps): Promise<void> {
+export async function runPapercutGarden(spec: PapercutGarden, deps: PapercutGardenDeps): Promise<void> {
   let lock;
   try {
     lock = acquireDrainLock(join(deps.stateDir, "papercuts-garden.lock"));
