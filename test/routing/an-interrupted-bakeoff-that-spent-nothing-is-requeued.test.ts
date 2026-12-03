@@ -7,6 +7,7 @@ import { gzipSync } from "node:zlib";
 import { readBakeoffTrialState, runDeploymentBakeoff, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
 import { loadProposalRegistry } from "#src/lib/inbox.js";
 import { scoreCandidate } from "#src/lib/inbox-bakeoff.js";
+import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -25,7 +26,10 @@ function fixture(t: TestContext) {
 }
 
 /** The child exits without running finally handlers so the next pass sees the real claim left on disk. */
-function interrupt(input: ReturnType<typeof fixture>, phase: "before-send" | "draft-send" | "judge-send" | "second-send") {
+function interrupt(
+  input: ReturnType<typeof fixture> & { judgeReplayRoles?: readonly string[] },
+  phase: "before-send" | "draft-send" | "judge-before-send" | "judge-send" | "second-send",
+) {
   const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
     import { runDeploymentBakeoff } from "#src/lib/bakeoff-trigger.js";
     import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
@@ -49,8 +53,8 @@ function interrupt(input: ReturnType<typeof fixture>, phase: "before-send" | "dr
     };
     await runDeploymentBakeoff({
       ...input,
-      replay: phase === "before-send" ? stop : phase === "judge-send" ? undefined : spend,
-      judgeReplay: phase === "judge-send" ? spend : async () => [],
+      replay: phase === "before-send" ? stop : phase.startsWith("judge-") ? undefined : spend,
+      judgeReplay: phase === "judge-before-send" ? stop : phase === "judge-send" ? spend : async () => [],
     });
   `, JSON.stringify(input), phase], { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 });
   assert.equal(child.status, 23, child.error?.message ?? child.stderr);
@@ -65,8 +69,10 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
   const other = { ...cash, model: "gpt-6.1-terra" };
   const otherKey = `cash:${other.model}`;
   input.deployed.push(other);
+  const priorRefusalAt = new Date(Date.now() - 86_400_000).toISOString();
   writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
     trialed: [cashKey], readinessDigests: { [cashKey]: cash.readinessDigest },
+    judgeReplayedAt: { [judgeKey]: priorRefusalAt },
   }));
   interrupt(input, "before-send");
   // An old rotation could not contain this claim, even if unreadable. A recent row for
@@ -94,10 +100,110 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
   assert.deepEqual(recovered.readinessDigests, { [cashKey]: cash.readinessDigest });
   assert.deepEqual(recovered.judgeTrialed, []);
   assert.deepEqual(recovered.judgeDigests, {});
-  assert.deepEqual(recovered.judgeReplayedAt, {});
   assert.equal((await pass()).length, 1);
   assert.ok(attempts.includes(other.model));
   assert.ok(attempts.includes(judged.model));
+
+  for (const [reason, priorDigest] of [["staleness", cash.readinessDigest], ["a changed readiness digest", "older-price"]] as const) {
+    await t.test(`an unpaid judge refresh triggered by ${reason} restores the earlier paid checkpoint`, async (t) => {
+      const { stateDir, ...base } = fixture(t);
+      const role = "verify-human";
+      const trial = { ...base, stateDir, deployed: [cash], judgeReplayRoles: [role] };
+      const now = Date.now();
+      const finishedAt = new Date(now - 8 * 86_400_000).toISOString();
+      const replayedAt = new Date(now - (reason === "staleness" ? 9 : 1) * 86_400_000).toISOString();
+      const before = {
+        trialed: [cashKey], readinessDigests: { [cashKey]: cash.readinessDigest },
+        judgeTrialed: [cashKey], judgeDigests: { [cashKey]: priorDigest }, judgeReplayedAt: { [cashKey]: replayedAt },
+      };
+      writeFileSync(join(stateDir, "bakeoff-trialed.json"), JSON.stringify(before));
+      const figures = { corpus: "machine-judge-probes", sent: 12, rejected: 0, medianCaseUsd: 0.002, finishedAt };
+      recordJudgeReplayFigures(stateDir, role, cashKey, figures);
+
+      interrupt(trial, "judge-before-send");
+      const claim = readBakeoffTrialState(stateDir);
+      assert.deepEqual(claim.pending?.recovery?.judgeKeys, [cashKey]);
+      assert.equal(claim.judgeDigests?.[cashKey], cash.readinessDigest);
+      assert.notEqual(claim.judgeReplayedAt?.[cashKey], replayedAt);
+
+      let replays = 0;
+      const pass = () => runDeploymentBakeoff({ ...trial, judgeReplay: async () => { replays++; return []; } });
+      assert.deepEqual(await pass(), []);
+      assert.deepEqual(readBakeoffTrialState(stateDir), before);
+      assert.deepEqual(readJudgeShadowPoolRecord(stateDir).replays[role]?.[cashKey], figures);
+      assert.deepEqual(proposals(stateDir), []);
+      assert.equal(replays, 0);
+      assert.equal((await pass()).length, 1);
+      assert.equal(replays, 1);
+    });
+  }
+  await t.test("an unpaid draft refresh restores the earlier priced checkpoint", async (t) => {
+    const input = { ...fixture(t), deployed: [cash] };
+    const before = {
+      trialed: [cashKey], readinessDigests: { [cashKey]: "earlier-pricing" },
+      judgeTrialed: [cashKey], judgeDigests: { [cashKey]: cash.readinessDigest },
+    };
+    writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(before));
+
+    interrupt(input, "before-send");
+    const claim = readBakeoffTrialState(input.stateDir);
+    assert.deepEqual(claim.pending?.recovery?.inboxKeys, [cashKey]);
+    assert.deepEqual(claim.pending?.recovery?.judgeKeys, []);
+    assert.equal(claim.readinessDigests?.[cashKey], cash.readinessDigest);
+
+    let replays = 0;
+    const pass = () => runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+      replays++;
+      return candidates.map((candidate) => scoreCandidate(candidate, 1, [], 0));
+    } });
+    assert.deepEqual(await pass(), []);
+    assert.deepEqual(readBakeoffTrialState(input.stateDir), before);
+    assert.deepEqual(proposals(input.stateDir), []);
+    assert.equal(replays, 0);
+    assert.equal((await pass()).length, 1);
+    assert.equal(replays, 1);
+  });
+  assert.deepEqual(recovered.judgeReplayedAt, { [judgeKey]: priorRefusalAt });
+});
+
+test("legacy pending trials keep their claims when the prior judge or draft state is unknown", async (t) => {
+  for (const lane of ["draft", "judge"]) {
+    await t.test(lane, async (t) => {
+      const input = fixture(t);
+      const started = new Date().toISOString();
+      const prior = {
+        trialed: [cashKey], readinessDigests: { [cashKey]: cash.readinessDigest },
+        judgeTrialed: [cashKey], judgeDigests: { [cashKey]: cash.readinessDigest }, judgeReplayedAt: { [cashKey]: started },
+      };
+      const pending = { id: "bakeoff:legacy", models: [cashKey], recovery: {
+        inboxKeys: lane === "draft" ? [cashKey] : [],
+        judgeKeys: lane === "judge" ? [cashKey] : [],
+        since: started, cashReservationObserved: false,
+      } };
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({ ...prior, pending }));
+
+      const result = await runDeploymentBakeoff(input);
+      assert.equal(result[0]?.id, pending.id);
+      assert.match(result[0]!.summary, /interrupted/);
+      assert.deepEqual(readBakeoffTrialState(input.stateDir), prior);
+    });
+  }
+});
+
+test("a pending trial cannot restore a checkpoint for a different model key", async (t) => {
+  const input = fixture(t);
+  const path = join(input.stateDir, "bakeoff-trialed.json");
+  const raw = JSON.stringify({
+    trialed: [cashKey],
+    pending: { id: "bakeoff:mismatched-checkpoint", models: [cashKey], recovery: {
+      inboxKeys: [cashKey], judgeKeys: [], previousInbox: [{ id: judgeKey, trialed: true }],
+      previousJudges: [], since: new Date().toISOString(), cashReservationObserved: false,
+    } },
+  });
+  writeFileSync(path, raw);
+  await assert.rejects(runDeploymentBakeoff(input), /bake-off trial history is unreadable/);
+  assert.equal(readFileSync(path, "utf8"), raw);
+  assert.deepEqual(proposals(input.stateDir), []);
 });
 
 test("an interrupted bake-off that spent something stays trialed and is published as interrupted", async (t) => {

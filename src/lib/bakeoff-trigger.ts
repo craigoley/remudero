@@ -64,6 +64,13 @@ export function deploymentCandidates(models: readonly DeployedModel[], incumbent
   })];
 }
 
+interface TrialClaimCheckpoint {
+  id: string;
+  trialed: boolean;
+  digest?: string;
+  replayedAt?: string;
+}
+
 interface PendingTrial {
   id: string;
   models: string[];
@@ -71,6 +78,8 @@ interface PendingTrial {
   recovery?: {
     inboxKeys: string[];
     judgeKeys: string[];
+    previousInbox?: TrialClaimCheckpoint[];
+    previousJudges?: TrialClaimCheckpoint[];
     since: string;
     cashReservationObserved: boolean;
   };
@@ -92,9 +101,20 @@ function validPendingTrial(pending: PendingTrial): boolean {
   if (typeof pending.id !== "string" || !stringArray(pending.models)) return false;
   if (pending.proposal && (pending.proposal.id !== pending.id || typeof pending.proposal.summary !== "string")) return false;
   const recovery = pending.recovery;
-  return recovery === undefined || (recovery !== null && stringArray(recovery.inboxKeys)
-    && stringArray(recovery.judgeKeys) && typeof recovery.since === "string" && Number.isFinite(Date.parse(recovery.since))
-    && typeof recovery.cashReservationObserved === "boolean");
+  if (recovery === undefined) return true;
+  if (recovery === null || !stringArray(recovery.inboxKeys) || !stringArray(recovery.judgeKeys)
+    || typeof recovery.since !== "string" || !Number.isFinite(Date.parse(recovery.since))
+    || typeof recovery.cashReservationObserved !== "boolean") return false;
+  return validClaimCheckpoints(recovery.previousInbox, recovery.inboxKeys)
+    && validClaimCheckpoints(recovery.previousJudges, recovery.judgeKeys);
+}
+
+function validClaimCheckpoints(previous: unknown, keys: readonly string[]): boolean {
+  return previous === undefined || (Array.isArray(previous) && previous.length === keys.length
+    && previous.every((row, index) => row !== null && typeof row === "object"
+      && row.id === keys[index] && typeof row.trialed === "boolean"
+      && (row.digest === undefined || typeof row.digest === "string")
+      && (row.replayedAt === undefined || typeof row.replayedAt === "string")));
 }
 
 export function readBakeoffTrialState(stateDir: string): TrialState {
@@ -194,12 +214,41 @@ function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refus
     && row.cashUsd === 0 && (row.cashHeldUsd === undefined || row.cashHeldUsd === 0);
 }
 
-function unclaim(keys: readonly string[], trialed: readonly string[], ...digests: Array<Record<string, string> | undefined>): string[] {
+function unclaim(keys: readonly string[], trialed: readonly string[], digests?: Record<string, string>): string[] {
   const removed = new Set(keys);
-  for (const digest of digests) {
-    if (digest !== undefined) for (const id of removed) delete digest[id];
-  }
+  if (digests !== undefined) for (const id of removed) delete digests[id];
   return trialed.filter((id) => !removed.has(id));
+}
+
+function checkpointClaims(
+  keys: readonly string[],
+  trialed: readonly string[],
+  digests: Readonly<Record<string, string>>,
+  replayedAt?: Readonly<Record<string, string>>,
+): TrialClaimCheckpoint[] {
+  const measured = new Set(trialed);
+  return keys.map((id) => ({ id, trialed: measured.has(id), digest: digests[id], replayedAt: replayedAt?.[id] }));
+}
+
+function restoreClaims(
+  previous: readonly TrialClaimCheckpoint[],
+  trialedKeys: readonly string[],
+  digests: Record<string, string>,
+  replayedAt?: Record<string, string>,
+): string[] {
+  const trialed = new Set(trialedKeys);
+  for (const checkpoint of previous) {
+    const { id, digest, replayedAt: started } = checkpoint;
+    if (checkpoint.trialed) trialed.add(id);
+    else trialed.delete(id);
+    if (digest === undefined) delete digests[id];
+    else digests[id] = digest;
+    if (replayedAt !== undefined) {
+      if (started === undefined) delete replayedAt[id];
+      else replayedAt[id] = started;
+    }
+  }
+  return [...trialed];
 }
 
 /** Claim first and persist possible spend before any paid request can be sent. */
@@ -229,12 +278,19 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     };
     if (state.pending) {
       const { recovery, proposal, id } = state.pending;
-      // Legacy claims lack a pre-spend fence. Prepared proposals only need to finish publishing.
-      if (!recovery || proposal || recovery.cashReservationObserved ||
+      if (!recovery || proposal || recovery.cashReservationObserved) return [publish()];
+      const { inboxKeys, judgeKeys, previousInbox, previousJudges } = recovery;
+      // A pre-checkpoint claim can have overwritten either lane's last completed digest.
+      if ((inboxKeys.length > 0 && previousInbox === undefined) ||
+        (judgeKeys.length > 0 && previousJudges === undefined) ||
         !(await bakeoffHasNoCashReservation(input.stateDir, id, recovery.since))) return [publish()];
-      const { inboxKeys, judgeKeys } = recovery;
-      state.trialed = unclaim(inboxKeys, state.trialed, state.readinessDigests);
-      state.judgeTrialed = unclaim(judgeKeys, state.judgeTrialed ?? [], state.judgeDigests, state.judgeReplayedAt);
+      if (previousInbox && previousInbox.length > 0) {
+        state.trialed = restoreClaims(previousInbox, state.trialed, state.readinessDigests ??= {});
+      }
+      if (previousJudges && previousJudges.length > 0) {
+        state.judgeTrialed = restoreClaims(previousJudges, state.judgeTrialed ?? [],
+          state.judgeDigests ??= {}, state.judgeReplayedAt ??= {});
+      }
       delete state.pending;
       save();
       return [];
@@ -277,19 +333,21 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       save();
       return [];
     }
-    const startedAt = clock.iso();
-    if (judged.length > 0) {
-      state.judgeReplayedAt ??= {};
-      for (const model of judged) state.judgeReplayedAt[key(model)] = startedAt;
-    }
     const ids = models.map(key);
     const judgedIds = judged.map(key);
+    const previousInbox = checkpointClaims(ids, state.trialed, state.readinessDigests);
+    const previousJudges = checkpointClaims(judgedIds, state.judgeTrialed, state.judgeDigests, state.judgeReplayedAt);
+    const startedAt = clock.iso();
+    if (judgedIds.length > 0) {
+      state.judgeReplayedAt ??= {};
+      for (const id of judgedIds) state.judgeReplayedAt[id] = startedAt;
+    }
     const id = `bakeoff:${randomUUID()}`;
     state.trialed = [...new Set([...state.trialed, ...ids])];
     for (const model of models) if (model.readinessDigest) state.readinessDigests[key(model)] = model.readinessDigest;
     state.judgeTrialed = [...new Set([...state.judgeTrialed, ...judgedIds])];
     for (const model of judged) if (model.readinessDigest) state.judgeDigests[key(model)] = model.readinessDigest;
-    const recovery = { inboxKeys: ids, judgeKeys: judgedIds, since: startedAt, cashReservationObserved: false };
+    const recovery = { inboxKeys: ids, judgeKeys: judgedIds, previousInbox, previousJudges, since: startedAt, cashReservationObserved: false };
     state.pending = { id, models: [...new Set([...ids, ...judgedIds])], recovery };
     save();
     let fenceWritten = false;
