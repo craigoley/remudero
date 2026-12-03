@@ -115,6 +115,19 @@ test("W1-T15908 criterion 2: ci-judge settles from the merged pull request's pos
   assert.deepEqual(projectJudgeSettlementRow(borrowed), { kind: "main-ci", sha: sha(99), state: "red" }, "a run settles the commit that ran it");
   assert.deepEqual(projectJudgeSettlementRow(legacy), { kind: "main-ci", sha: sha(14), state: "green" }, "a legacy row decided its own sha");
   assert.equal(projectJudgeSettlementRow(pending), undefined);
+  // The deciding run's own conclusion is decided_state: main reads undetermined while a newer commit still runs, or
+  // stale, or a red cleared at the head, yet the merge commit's CI concluded.
+  const behindPending = { step: "main.health.observed", ts: later(1), sha: sha(40), state: "undetermined", decided_by_sha: sha(41), decided_state: "green" };
+  const staleGreen = { step: "main.health.observed", ts: later(1), sha: sha(42), state: "stale", decided_by_sha: sha(43), decided_state: "green" };
+  const clearedRed = { step: "main.health.observed", ts: later(1), sha: sha(44), state: "undetermined", decided_by_sha: sha(45), decided_state: "red" };
+  const undecided = { step: "main.health.observed", ts: later(1), sha: sha(46), state: "undetermined", decided_by_sha: sha(46) };
+  assert.deepEqual([behindPending, staleGreen, clearedRed, undecided].map(projectJudgeSettlementRow), [
+    { kind: "main-ci", sha: sha(41), state: "green" }, { kind: "main-ci", sha: sha(43), state: "green" },
+    { kind: "main-ci", sha: sha(45), state: "red" }, undefined]);
+  const deciding = evidence([41, 43, 45, 46].map((n) => settlePull({ number: n, mergedAt: later(0.5), mergeCommitSha: sha(n) })),
+    [behindPending, staleGreen, clearedRed, undecided]);
+  assert.deepEqual([41, 43, 45, 46].map((n) => settledOutcomeOf("ci-judge", `PR${n}@${head(n)}`, AT, deciding)),
+    ["no_change", "no_change", "widen", null]);
   const pulls = [10, 11, 12, 13, 14, 99].map((n) => settlePull({ number: n, mergedAt: later(0.5), mergeCommitSha: sha(n) }));
   const ev = evidence([...pulls, settlePull({ number: 16, closedAt: later(1) })], [red, green, borrowed, legacy, pending,
     { ...green, sha: sha(10), decided_by_sha: sha(10), ts: later(2) }]);
@@ -129,7 +142,7 @@ test("W1-T15908 criterion 2: ci-judge settles from the merged pull request's pos
     settledClassOf("ci-judge", "{not json"), settledClassOf("ci-judge", JSON.stringify({ add: "a" })), settledClassOf("ci-judge", null)],
   ["widen", "widen", "no_change", "widen", "widen", "no_change", null, null, null]);
 
-  // Through the snapshot: a decision model and a cash shadow on the same two settled judgments.
+  // Through the snapshot: a decision model and a cash shadow, two judge invocations each, on the same two judgments.
   const rows = [red, green,
     compared("ci-judge", `PR10@${head(10)}`, "add_suites", key([], false)),
     compared("ci-judge", `PR11@${head(11)}`, "escalate_full", key([], false)),
@@ -141,28 +154,33 @@ test("W1-T15908 criterion 2: ci-judge settles from the merged pull request's pos
   assert.deepEqual([decision.settled, decision.correct, decision.primary.settled, decision.primary.correct], [2, 1, 2, 1]);
   assert.deepEqual([cashed.settled, cashed.correct, cashed.primary.correct], [2, 2, 1]);
   assert.equal(decision.outcomeSource, "post-merge-main-ci");
-  // The primary judge has a cell of its own: one answer per judgment, though two shadows answered beside it.
+  // The primary judge has a cell of its own: one answer per invocation (each wrote one shadow row).
   const primary = cellOf(cells, "ci-judge", PRIMARY);
-  assert.deepEqual([primary.decisions, primary.side, primary.modelSurface, primary.settled?.settled, primary.settled?.correct], [2, "primary", "text", 2, 1]);
+  assert.deepEqual([primary.decisions, primary.side, primary.modelSurface, primary.settled?.settled, primary.settled?.correct], [4, "primary", "text", 4, 2]);
 });
 
 test("W1-T15908 criterion 3: refresh-value settles from the next review at a new head — a changed verdict is overlap, the same verdict is independent", () => {
   const review = (n: number, hours: number, reviewedHead: string, state: string): Row => ({ step: "review.posted", ts: later(hours / 24),
-    pr_url: `https://github.com/${REPO}/pull/${n}`, head_sha: reviewedHead, decision_verdict: { state } });
+    pr_url: `https://github.com/${REPO}/pull/${n}`, head_sha: reviewedHead, state, decision_verdict: { state, criteria: [] } });
+  // A verdict an operator's review outside the daemon posted, recovered from its GitHub comment: a top-level state only.
+  const recovered = (n: number, hours: number, reviewedHead: string, state: string): Row => ({ step: "review.posted", ts: later(hours / 24),
+    pr_url: `https://github.com/${REPO}/pull/${n}`, head_sha: reviewedHead, state, review_source: "github-comment" });
   const rows = [
-    review(20, -1, head(20), "REQUEST_CHANGES"), review(20, 1, head(20), "APPROVE"), review(20, 2, head(200), "APPROVE"),
-    review(21, -1, head(21), "APPROVE"), review(21, 3, head(210), "APPROVE"),
-    review(22, -1, head(22), "APPROVE"),
-    review(23, 2, head(230), "APPROVE"),
+    review(20, -1, head(20), "failure"), review(20, 1, head(20), "success"), review(20, 2, head(200), "success"),
+    review(21, -1, head(21), "success"), review(21, 3, head(210), "success"),
+    review(22, -1, head(22), "success"),
+    review(23, 2, head(230), "success"),
+    review(25, -1, head(25), "failure"), recovered(25, 2, head(250), "success"),
   ];
   const ev = evidence([], rows);
   const settle = (n: number) => settledOutcomeOf("refresh-value", `${n}@${head(n)}`, AT, ev);
-  assert.deepEqual([20, 21, 22, 23].map(settle), ["overlap", "independent", null, null],
-    "a review at the judged head is not the next review; no later review, or none before, is unsettled");
-  assert.deepEqual(projectJudgeSettlementRow({ step: "review.posted", ts: AT, pr_number: 24, head_sha: null, decision_verdict: { state: "APPROVE" } }),
-    { kind: "review", prNumber: 24, head: null, state: "APPROVE" });
-  assert.equal(projectJudgeSettlementRow({ step: "review.posted", ts: AT, pr_number: 24, decision_verdict: {} }), undefined);
-  assert.equal(projectJudgeSettlementRow({ step: "review.posted", ts: AT, decision_verdict: { state: "APPROVE" } }), undefined);
+  assert.deepEqual([20, 21, 22, 23, 25].map(settle), ["overlap", "independent", null, null, "overlap"],
+    "a review at the judged head is not the next review; no later review, or none before, is unsettled; a recovered verdict counts");
+  assert.deepEqual(projectJudgeSettlementRow({ step: "review.posted", ts: AT, pr_number: 24, head_sha: null, decision_verdict: { state: "failure" } }),
+    { kind: "review", prNumber: 24, head: null, state: "failure" }, "a row with its verdict's state alone");
+  assert.equal(projectJudgeSettlementRow({ step: "review.posted", ts: AT, pr_number: 24, state: "pending", decision_verdict: {} }), undefined,
+    "a held review is no verdict");
+  assert.equal(projectJudgeSettlementRow({ step: "review.posted", ts: AT, state: "success" }), undefined);
   assert.equal(projectJudgeSettlementRow({ step: "verdict", ts: AT }), undefined);
 
   const cell = cellOf(cellsOf([...rows,
@@ -218,6 +236,10 @@ test("W1-T15908 criterion 4: each live cell carries settled and correct answers,
   assert.ok(Math.abs(primaryCell.settled!.settledUsd! - 0.016) < 1e-12, String(primaryCell.settled!.settledUsd));
   assert.equal(figures.thin, true);
   assert.equal(figures.outcomeSource, "pull-request-terminal");
+  // A body edit or changed CI evidence judges PR1 again at the same head: a second invocation, its own answer and dollars.
+  const again = cellOf(cellsOf([compared("fix-progress", `PR1@${head(1)}`, "continue", "continue", 0.01),
+    compared("fix-progress", `PR1@${head(1)}`, "continue", "escalate", 0.01, later(0.1))], [pull(1, { mergedAt: later(2) })]), "fix-progress", PRIMARY).settled!;
+  assert.deepEqual([again.settled, again.correct, again.settledUsd, again.settledUsdPerCorrect], [2, 1, 0.008, 0.008]);
 
   // Thin until JUDGE_SETTLED_THIN_ANSWERS settled answers; no answers reads null, never zero accuracy.
   assert.equal(JUDGE_SETTLED_THIN_ANSWERS, 30);
@@ -244,7 +266,7 @@ test("W1-T15908 criterion 4: each live cell carries settled and correct answers,
   // Private by construction: no pull request number, head or sha enters a cell, and the snapshot names them as private keys.
   const snapshot = buildFieldTrialsFlowSnapshot({ asOf: AS_OF, sources: [{ label: "core", repo: REPO, ledger: ledger([...rows,
     { step: "main.health.observed", ts: later(1), sha: sha(10), state: "red", decided_by_sha: sha(10) },
-    { step: "review.posted", ts: later(1), pr_number: 20, head_sha: head(200), decision_verdict: { state: "APPROVE" } }]) }],
+    { step: "review.posted", ts: later(1), pr_number: 20, head_sha: head(200), state: "success" }]) }],
   github: { version: "field-trials-github-v1", repos: { [REPO]: { ...emptyRepoStore(), pulls: Object.fromEntries(pulls.map((p) => [p.nodeId, p])) } } } });
   const text = JSON.stringify(snapshot.families.judges);
   for (const secret of [head(1), head(5), sha(10), head(200), "PR1@"]) assert.ok(!text.includes(secret), secret);

@@ -165,16 +165,21 @@ function pullDecisionKey(row: Record<string, unknown>): string | null {
 /**
  * W1-T15908: a `main.health.observed` row's concluded CI, green or red, keyed by the commit whose run decided it: its
  * `decided_by_sha` when main had moved on before that run was observed, else its own sha (legacy rows carry no
- * `decided_by_sha`); or a `review.posted` row's review verdict state. Any other row has no settlement fields.
+ * `decided_by_sha`). The deciding run's own conclusion is `decided_state`, which main's state can differ from (a newer
+ * commit still running, staleness, a head re-reading); a row from before `decided_state` existed is read by its state.
+ * Or a `review.posted` row's terminal review state, success or failure: the row's own `state`, which a verdict
+ * recovered from its GitHub comment carries alone, else its verdict's. Any other row has no settlement fields.
  */
 export function projectJudgeSettlementRow(row: Record<string, unknown>): JudgeSettlementProjection | undefined {
   if (row.step === MAIN_HEALTH_OBSERVED_STEP) {
     const sha = text(row.decided_by_sha) ?? text(row.sha);
-    if (sha === null || (row.state !== "green" && row.state !== "red")) return undefined;
-    return { kind: "main-ci", sha, state: row.state };
+    const state = Object.hasOwn(row, "decided_state") ? row.decided_state : row.state;
+    if (sha === null || (state !== "green" && state !== "red")) return undefined;
+    return { kind: "main-ci", sha, state };
   }
-  if (row.step !== REVIEW_POSTED_STEP || !isRecord(row.decision_verdict)) return undefined;
-  const state = text(row.decision_verdict.state);
+  if (row.step !== REVIEW_POSTED_STEP) return undefined;
+  const state = [text(row.state), isRecord(row.decision_verdict) ? text(row.decision_verdict.state) : null]
+    .find((candidate) => candidate === "success" || candidate === "failure") ?? null;
   const fromUrl = PULL_URL_NUMBER.exec(typeof row.pr_url === "string" ? row.pr_url : "")?.[1];
   const prNumber = fromUrl !== undefined ? Number(fromUrl) : Number.isSafeInteger(row.pr_number) ? row.pr_number as number : null;
   if (state === null || prNumber === null) return undefined;
@@ -332,9 +337,11 @@ export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRo
       out.push({ source, ts: row.ts, fingerprint: row.fingerprint, basis: judge.basis, corpusDigest, role: first.role, model: first.model,
         modelSurface: first.modelSurface, latencyMs: index === 0 ? judge.latencyMs : null, settledUsd: index === 0 ? judge.settledUsd : null, answers, refused: false,
         ...settled });
-      // W1-T15908: the primary's own answer, once per judgment, so the primary judge has a settled cell of its own.
+      // W1-T15908: the primary's own answer, once per judge invocation, so the primary judge has a settled cell of its
+      // own. An invocation writes one shadow row (its one arm asks one model), so a second judgment at the same head
+      // (a body edit, changed CI evidence) is a second primary answer with its own dollars, settled by the same key.
       const primary = judge.primary;
-      const judgment = JSON.stringify([first.role, judge.decisionKey]);
+      const judgment = JSON.stringify([first.role, row.fingerprint]);
       if (primary === undefined || judge.decisionKey === null || !("settledOutcome" in settled) || first.incumbent === null
         || primaryJudgments.has(judgment)) return;
       primaryJudgments.add(judgment);
