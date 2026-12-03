@@ -49,5 +49,5 @@
     confidence: 1
     reasons:
       - "deterministic backstop: it touches secrets, auth, tokens or permissions (\"OAuth\") — irreversible or privileged work goes to a person"
-    judged_at: "2026-10-28T23:01:55.550Z"
-    pin: "2d2dfde6f4a473faabc100e25ed6af7f93dc004df43a15e552849429c812f6d9"
+    judged_at: "2026-12-03T15:33:53.946Z"
+    pin: "0c86e8884597b3dfef1f020a91b6febad8a194766965bdc02b090835f7399011"
