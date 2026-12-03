@@ -17,7 +17,7 @@ import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { parseReport, type WorkerResult } from "#src/lib/worker.js";
-import { GARDEN_BRANCH_RE, buildRegisteredGarden, runTask } from "#src/run-task.js";
+import { GARDEN_BRANCH_RE, buildRegisteredGarden, runTask } from "#test/helpers/papercuts-run-task.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
