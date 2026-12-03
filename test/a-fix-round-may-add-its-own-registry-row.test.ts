@@ -328,6 +328,7 @@ function verbScope(t: { after(fn: () => void): void }, worker: Record<string, st
       scopeAmendmentWritePorts: { repoDir: repo.dir, findShard: () => undefined, lookupIdentity: () => undefined,
         probeExisting: () => undefined } as unknown as NonNullable<Parameters<typeof runFixRung>[0]["deps"]["scopeAmendmentWritePorts"]>,
       push: () => {},
+      readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
       waitForCiGreen: async () => "green",
       runReview: async () => ({ ...review, state: "success", headSha: repo.git("rev-parse", "HEAD") }),
       issues: { create: (_title, body) => { issues.push(body); return "https://github.com/acme/remudero/issues/1"; },
@@ -340,6 +341,17 @@ function verbScope(t: { after(fn: () => void): void }, worker: Record<string, st
   const committed = () => repo.git("diff", "--name-only", `${headSha}..HEAD`).split("\n").filter(Boolean).sort();
   return { repo, run, rows, issues, headSha, committed, spawns: () => spawns };
 }
+
+test("a fix round whose harness committed the worker's edits claims the pushed head for the worker's provider", async (t) => {
+  for (const reasked of [false, true]) {
+    const f = verbScope(t, Object.fromEntries(verbSurfaces.map((path) => [path, withRow(path)])), { reasked });
+    await runFixRung(f.run);
+    // The worker wrote no commit of its own; the harness committed its edits, so the pushed head is still the worker's.
+    const claims = f.rows.filter((row) => row.step === "pr.head_provider");
+    assert.deepEqual(claims.map((row) => [row.availability, row.provider ?? row.reason]),
+      reasked ? [["unavailable", "worker-provider-unavailable"]] : [["known", "codex"]]);
+  }
+});
 
 test("W1-T13378 criterion 1: a fix round's NEEDS_SCOPE for its own verb's rows commits them instead of escalating", async (t) => {
   for (const reasked of [false, true]) {

@@ -684,11 +684,19 @@ export function capStderrExcerpt(s: string, cap: number = STDERR_EXCERPT_CAP): s
   return s.length > cap ? `${s.slice(0, cap)}…[truncated, ${s.length - cap} more chars]` : s;
 }
 
+/** Omit papercut declarations before a worker report is copied to a ledger excerpt. */
+export function withoutPapercutDeclarations(text: string): string {
+  return text.replace(/^[ \t]*PAPERCUT:[^\r\n]*(?:\r\n?|\n|$)/gim, "");
+}
+
 /** The capped, ledger-safe excerpt of a FAILED spawn's stderr plus error-result text (W1-T238). Returns `undefined` for a
  * clean spawn, so a success line never carries an empty excerpt. */
 export function workerFailureExcerpt(r: Pick<WorkerResult, "isError" | "stderr" | "text">): string | undefined {
   if (!r.isError) return undefined;
-  const combined = [r.stderr, r.text].filter((s) => s && s.trim().length > 0).join("\n");
+  const combined = [r.stderr, r.text]
+    .map((text) => text && withoutPapercutDeclarations(text))
+    .filter((text) => text && text.trim().length > 0)
+    .join("\n");
   return combined ? capStderrExcerpt(combined) : undefined;
 }
 
@@ -709,7 +717,7 @@ export function workerTranscript(r: Pick<WorkerResult, "text" | "blocks">): stri
  * never a blank field, like {@link workerFailureExcerpt}. */
 export function noPrReportExcerpt(r: Pick<WorkerResult, "text" | "blocks">): string | undefined {
   const combined = [r.text, r.blocks.join("\n")].filter((s) => s && s.trim().length > 0).join("\n");
-  const trimmed = combined.trim();
+  const trimmed = withoutPapercutDeclarations(combined).trim();
   return trimmed ? capStderrExcerpt(trimmed, REPORT_EXCERPT_CAP) : undefined;
 }
 
@@ -4695,6 +4703,9 @@ function sealProviderExchange(binding: ProviderExchangeBindingV1, detail: Omit<P
   return Object.freeze({ version: "canary-provider-exchange-v1", ...binding, ...detail });
 }
 
+/** W1-T15943: the SDK's own wording when it replaces a process's exit error with the error result it already saw. */
+const SDK_ERROR_RESULT_PREFIX = "Claude Code returned an error result:";
+
 /** Reduce the SDK message stream into a {@link WorkerResult}. Split out of spawnWorker so the error-envelope behaviour is
  * unit-testable without a real worker. TRAP (SDK 0.3.209, the WS-1 root cause): the SDK YIELDS the `type:"result"` envelope
  * for an error subtype — carrying `num_turns` and `total_cost_usd` — and only THEN throws, so letting that throw escape loses
@@ -4776,6 +4787,9 @@ export async function collectWorkerResult(
   let assistantStopReason: string | undefined;
   let permissionDenials: unknown[] = [];
   let sawResult = false;
+  // W1-T15943: the call ended in an error RESULT — the envelope's own is_error, or the SDK's "returned an error result"
+  // throw (SDK 0.3.332 replaces the exit error with it once an error result was seen) — as opposed to a later exit signal.
+  let errorResult = false;
   // W1-T6027: only an SDK throw reports the process's end; a clean envelope saw none.
   let exit: WorkerExit = { kind: "unobserved" };
   let tokens: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
@@ -4932,6 +4946,7 @@ export async function collectWorkerResult(
         streamObserver?.({ kind: "message", tsMs: nowFn(), turnsSoFar });
         subtype = r.subtype;
         isError = r.is_error;
+        if (r.is_error === true) errorResult = true;
         textOutput.finish();
         textOutput = new BoundedOutput(WORKER_OUTPUT_BYTES);
         textOutput.push(r.result ?? "");
@@ -4979,6 +4994,7 @@ export async function collectWorkerResult(
     const swallowed = String((err as Error)?.message ?? err);
     stderrOutput.push(`\n[collectWorkerResult] error-result throw swallowed: ${swallowed}\n`);
     isError = true;
+    if (swallowed.startsWith(SDK_ERROR_RESULT_PREFIX)) errorResult = true;
     exit = workerExitOfError(err);
     // CLASSIFY THE REFUSAL HERE, while the message still exists. `detectUsageLimitRefusal` (lib/classify.ts) is the fleet's
     // ONE usage-limit detector, already wired into the fix-retry loop; this is a second CALLER, never a second classifier
@@ -5032,7 +5048,11 @@ export async function collectWorkerResult(
     blocks: retainedBlocks.chunks,
     stderr: retainedStderr.chunks.join(""),
     outputRetention,
-    subtype: incomplete && (!sawResult || subtype === "success") ? "error_incomplete_output" : subtype,
+    // W1-T15943: an error RESULT is never written as "success" — a swallowed "OAuth session expired" was logged as a
+    // successful call, and so was a usage refusal (its verdict says usage_refused). A process signal after a clean
+    // envelope is not an error result.
+    subtype: incomplete && (!sawResult || subtype === "success") ? "error_incomplete_output"
+      : errorResult && subtype === "success" ? "error_during_execution" : subtype,
     isError: isError || incomplete,
     exit,
     apiError,
@@ -5410,6 +5430,60 @@ export function parseReport(text: string): Report | null {
   }
   const commitMessage = anchoredCommitMessage(text);
   return { raw: text, prUrl: anchoredPrUrl(text), ...(commitMessage === undefined ? {} : { commitMessage }) };
+}
+
+const WORKER_REPORT_LABEL_SOURCE = String.raw`REPORT(?:[ \t]*(?:\([^()]+\)|\[[^[\]]+\]))?[ \t]*(?:([:—–-]).*)?`;
+const WORKER_REPORT_LABEL = new RegExp(`^${WORKER_REPORT_LABEL_SOURCE}$`, "i");
+const EMPHASIZED_WORKER_REPORT_LABEL = new RegExp(`^(\\*{1,3}|_{1,3})(${WORKER_REPORT_LABEL_SOURCE})\\1(.*)$`, "i");
+
+function isWorkerReportHeading(line: string): boolean {
+  const heading = /^ {0,3}(?:(#{1,6})[ \t]+)?(\S.*)$/.exec(line);
+  if (!heading) return false;
+  const [, atx, title] = heading;
+  const trimmed = title!.trimEnd();
+  const label = atx ? trimmed.replace(/(?<=[ \t])#+$/, "").trimEnd() : trimmed;
+  if (WORKER_REPORT_LABEL.test(label)) return true;
+
+  const emphasis = EMPHASIZED_WORKER_REPORT_LABEL.exec(label);
+  if (!emphasis) return false;
+  const [, , marked, delimiter, rest] = emphasis;
+  // Status qualifiers and delimiters may follow the emphasis. An internal delimiter
+  // also makes plain text after the marker part of the heading.
+  return delimiter === undefined
+    ? WORKER_REPORT_LABEL.test(marked! + rest!)
+    : /^[ \t]*(?:[:—–-].*)?$|^[ \t]+\S/.test(rest!);
+}
+
+/** Only anchored papercut lines within an implement REPORT are evidence. The four
+ * descriptive fields stay in worker output and are never returned for ledgering. */
+export function parseWorkerPapercuts(text: string): { tools: string[]; missingTool: number } {
+  const tools: string[] = [];
+  let missingTool = 0;
+  let inReport = false;
+  let fence: string | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence !== undefined) {
+      if (marker?.[1]?.startsWith(fence) && marker[2]?.trim() === "") fence = undefined;
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
+    if (isWorkerReportHeading(line)) {
+      inReport = true;
+    } else if (/^[ \t]*PR_URL:/i.test(line)) {
+      inReport = false;
+    } else if (inReport) {
+      const papercut = /^ {0,3}PAPERCUT:[ \t]*(.*)$/i.exec(line);
+      if (!papercut) continue;
+      const tool = /^tool[ \t]*=[ \t]*([^|]*)/i.exec(papercut[1]!)?.[1]?.trim();
+      if (tool) tools.push(tool);
+      else missingTool++;
+    }
+  }
+  return { tools, missingTool };
 }
 
 /** One id a worker's `LEARNINGS_USED` line named that was never injected into ITS run — refused
