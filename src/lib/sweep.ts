@@ -2782,7 +2782,7 @@ export function productionFixProgressJudge(opts: {
       // Advisory: the verdict returned below is the primary's, whatever the shadow answers or refuses.
       await runJudgeShadow({
         surface: "fix-progress", key: shadowKey,
-        mount, primaryArgs, primaryVerdict: verdict, parse: parseFixProgressVerdict,
+        mount, primaryArgs, primaryVerdict: verdict, primaryCostUsd: result.costUsd, parse: parseFixProgressVerdict,
         agreementKey: (v) => JUDGE_SHADOW_COMPARED_KEY["fix-progress"](v) ?? "",
         spawn, log: opts.log,
       });

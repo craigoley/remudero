@@ -111,15 +111,17 @@ test("W1-T15908 criterion 2: ci-judge settles from the merged pull request's pos
   const legacy = { step: "main.health.observed", ts: later(1), sha: sha(14), state: "green" };
   const pending = { step: "main.health.observed", ts: later(1), sha: sha(15), state: "pending" };
   assert.deepEqual(projectJudgeSettlementRow(red), { kind: "main-ci", sha: sha(10), state: "red" });
-  assert.equal(projectJudgeSettlementRow(borrowed), undefined, "a run of another sha does not settle this one");
+  // Main moved on before CI was observed: the row names the newer tip in sha and the merge commit whose run decided it.
+  assert.deepEqual(projectJudgeSettlementRow(borrowed), { kind: "main-ci", sha: sha(99), state: "red" }, "a run settles the commit that ran it");
   assert.deepEqual(projectJudgeSettlementRow(legacy), { kind: "main-ci", sha: sha(14), state: "green" }, "a legacy row decided its own sha");
   assert.equal(projectJudgeSettlementRow(pending), undefined);
-  const pulls = [10, 11, 12, 13, 14].map((n) => settlePull({ number: n, mergedAt: later(0.5), mergeCommitSha: sha(n) }));
+  const pulls = [10, 11, 12, 13, 14, 99].map((n) => settlePull({ number: n, mergedAt: later(0.5), mergeCommitSha: sha(n) }));
   const ev = evidence([...pulls, settlePull({ number: 16, closedAt: later(1) })], [red, green, borrowed, legacy, pending,
     { ...green, sha: sha(10), decided_by_sha: sha(10), ts: later(2) }]);
   const settle = (n: number) => settledOutcomeOf("ci-judge", `PR${n}@${head(n)}`, AT, ev);
-  assert.deepEqual([10, 11, 12, 13, 14, 16].map(settle), ["widen", "no_change", null, null, "no_change", null],
-    "red on the merge commit is widen even after a green rerun; no CI, a borrowed run or an unmerged pull request is unsettled");
+  assert.deepEqual([10, 11, 12, 13, 14, 99, 16].map(settle), ["widen", "no_change", null, null, "no_change", "widen", null],
+    "red on the merge commit is widen even after a green rerun, and when a later tip's row carries it; a tip whose own run "
+    + "never concluded, no CI, or an unmerged pull request is unsettled");
   // Three options whatever arm answered: an option name, a compared key, or a primary's verdict.
   const key = (add: string[], escalateFull: boolean) => JSON.stringify({ add, escalateFull });
   assert.deepEqual([settledClassOf("ci-judge", "escalate_full"), settledClassOf("ci-judge", "string:add_suites"), settledClassOf("ci-judge", "no_change"),
@@ -167,6 +169,18 @@ test("W1-T15908 criterion 3: refresh-value settles from the next review at a new
     compared("refresh-value", `20@${head(20)}`, "overlap", "independent"),
     compared("refresh-value", `21@${head(21)}`, "overlap", "independent")], []), "refresh-value");
   assert.deepEqual([cell.settled?.settled, cell.settled?.correct, cell.settled?.primary.correct], [2, 1, 1]);
+
+  // A decision model answering as the refresh judge's primary writes decision.answered with the pull request and head
+  // and no decision key: its answer settles the same way.
+  const primaryAnswer = (n: number, option: string): Row => ({ step: "decision.answered", ts: AT, run_id: `decision-${n}`, role: "refresh-value",
+    input_digest: `d${n}`, candidate: "refresh-primary", deployment: "refresh-primary-deployment", shape: "openai-decisions", model_surface: "decisions",
+    outcome: "answered", served_model: "refresh-primary", latency_ms: 40, reserved_usd: 0.002, settled_usd: 0.002, held_usd: 0, usage: null,
+    question_count: 1, head_sha: head(n), pr_url: `https://github.com/${REPO}/pull/${n}`,
+    answers: [{ name: "refresh-value", outcome: "distribution", confidence: null,
+      distribution: [{ option: option, probability: 0.9 }, { option: option === "overlap" ? "independent" : "overlap", probability: 0.1 }] }] });
+  const direct = cellOf(cellsOf([...rows, primaryAnswer(20, "overlap"), primaryAnswer(21, "overlap"), primaryAnswer(22, "overlap")], []),
+    "refresh-value", "refresh-primary");
+  assert.deepEqual([direct.decisions, direct.settled?.settled, direct.settled?.correct], [3, 2, 1]);
 });
 
 test("W1-T15908 criterion 4: each live cell carries settled and correct answers, accuracy with a 95% Wilson interval, balanced accuracy, abstentions, dollars per correct and the primary's accuracy", () => {

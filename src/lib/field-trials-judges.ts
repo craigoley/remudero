@@ -106,7 +106,8 @@ export function projectJudgeTrialRow(row: Record<string, unknown>): JudgeTrialPr
     latencyMs: finished ? null : amount(row.latency_ms),
     // A judge_shadow row names its dollars cost_usd. A refused call made no request, so it has none.
     settledUsd: finished || refused ? null : amount(shadow ? row.cost_usd : arm ? row.shadow_cost_usd : row.settled_usd),
-    decisionKey: text(row.decision_key),
+    // W1-T15908: a decision model answering as a judge's primary writes the pull request and head, not a decision key.
+    decisionKey: text(row.decision_key) ?? pullDecisionKey(row),
     answers: Array.isArray(typed) ? typed.flatMap((answer) => { const read = readTypedAnswer(answer); return read ? [read] : []; }) : [],
     ...(refused ? { refused } : {}),
     ...(request ? { request } : {}),
@@ -154,14 +155,22 @@ export type JudgeSettlementProjection =
 
 const PULL_URL_NUMBER = /\/pull\/(\d+)(?:[/?#]|$)/;
 
+/** W1-T15908: the `<n>@<head>` key of a row that names its pull request's URL and the head judged, or null. */
+function pullDecisionKey(row: Record<string, unknown>): string | null {
+  const prNumber = PULL_URL_NUMBER.exec(typeof row.pr_url === "string" ? row.pr_url : "")?.[1];
+  const head = text(row.head_sha);
+  return prNumber === undefined || head === null ? null : `${prNumber}@${head}`;
+}
+
 /**
- * W1-T15908: a `main.health.observed` row decided by a CI run of its own sha (legacy rows carry no `decided_by_sha`),
- * green or red, or a `review.posted` row's review verdict state. Any other row has no settlement fields.
+ * W1-T15908: a `main.health.observed` row's concluded CI, green or red, keyed by the commit whose run decided it: its
+ * `decided_by_sha` when main had moved on before that run was observed, else its own sha (legacy rows carry no
+ * `decided_by_sha`); or a `review.posted` row's review verdict state. Any other row has no settlement fields.
  */
 export function projectJudgeSettlementRow(row: Record<string, unknown>): JudgeSettlementProjection | undefined {
   if (row.step === MAIN_HEALTH_OBSERVED_STEP) {
-    const sha = text(row.sha);
-    if (sha === null || (text(row.decided_by_sha) ?? sha) !== sha || (row.state !== "green" && row.state !== "red")) return undefined;
+    const sha = text(row.decided_by_sha) ?? text(row.sha);
+    if (sha === null || (row.state !== "green" && row.state !== "red")) return undefined;
     return { kind: "main-ci", sha, state: row.state };
   }
   if (row.step !== REVIEW_POSTED_STEP || !isRecord(row.decision_verdict)) return undefined;

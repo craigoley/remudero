@@ -272,6 +272,12 @@ test("W1-T13365 criterion 4: the snapshot's judge family has a live cell per sur
   assert.deepEqual(keys.filter((key) => !key.endsWith("|primary")).sort(), [CI_CELL, FIX_CELL].sort());
   // W1-T15908: and one cell of each judge's own primary answers.
   assert.deepEqual(keys.filter((key) => key.endsWith("|primary")).map((key) => key.split("|")[3]).sort(), ["ci-judge", "fix-progress"]);
+  // W1-T15908: every shadow row names the primary worker's own dollars, so the primary's cell has them.
+  const paired = rows.filter((row) => row.step === "judge_shadow.paired");
+  assert.ok(paired.length > 0 && paired.every((row) => row.primary_cost_usd === 0.01), JSON.stringify(paired.map((row) => row.primary_cost_usd)));
+  for (const key of keys.filter((cell) => cell.endsWith("|primary"))) {
+    assert.equal(withRows.families.judges[key]!.cells.settledUsd.median, 0.01, `${key}: the primary's own dollars`);
+  }
   const ci = withRows.families.judges[CI_CELL]!.cells;
   assert.deepEqual({ source: ci.source, period: ci.period, basis: ci.basis, role: ci.role, model: ci.model, modelSurface: ci.modelSurface, corpusDigest: ci.corpusDigest },
     { source: "core", period: WEEK, basis: "live", role: "ci-judge", model: DEEPSEEK, modelSurface: "text", corpusDigest: null });

@@ -117,6 +117,8 @@ export interface JudgeShadowRequest<T> {
   primaryArgs: SpawnWorkerArgs;
   /** The verdict the caller acts on. `undefined` when the primary gave none. */
   primaryVerdict: T | undefined;
+  /** W1-T15908: the primary worker's dollars for this judgement, recorded as `primary_cost_usd`; absent when unknown. */
+  primaryCostUsd?: number;
   parse: (text: string) => T | undefined;
   /** Two verdicts agree when these keys are equal. */
   agreementKey: (verdict: T) => string;
@@ -221,7 +223,7 @@ export async function runJudgeShadow<T>(request: JudgeShadowRequest<T>): Promise
   if (arm.provider === "decisions" || arm.provider === "auto") {
     // W1-T12417: not awaited, so the caller never waits on the decision model. W1-T12422: nor on its pool's member.
     void shadowJudgeCall({ role: request.surface as FixedOptionJudgeRole, key: request.key, mount: request.mount, primaryArgs: request.primaryArgs,
-      primary: {}, primaryAnswer: request.primaryVerdict, parse: request.parse, agreementKey: request.agreementKey,
+      primary: request.primaryCostUsd === undefined ? {} : { costUsd: request.primaryCostUsd }, primaryAnswer: request.primaryVerdict, parse: request.parse, agreementKey: request.agreementKey,
       decisionAnswer: request.surface === "ci-judge" ? ciJudgeDecisionAnswer : request.agreementKey,
       head: headOfKey(request.key), spawn: request.spawn, log: request.log, ...(request.decisions === undefined ? {} : { decisions: request.decisions }) });
     return { kind: "deferred" };
@@ -230,6 +232,7 @@ export async function runJudgeShadow<T>(request: JudgeShadowRequest<T>): Promise
   const record = shadowRecorder(request.log, {
     surface: request.surface, decision_key: request.key,
     primary_model: request.mount.model, primary_provider: request.mount.provider ?? null,
+    primary_cost_usd: request.primaryCostUsd ?? null,
     primary_verdict: request.primaryVerdict ?? null,
     shadow_deployment: arm.deployment, shadow_effort: args.effort,
   });

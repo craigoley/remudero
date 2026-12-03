@@ -512,7 +512,7 @@ export function productionCiJudgePorts(opts: {
           const parse = (text: string) => { const parsed = parseCiJudgeOutput(text, suites); return parsed.kind === "parsed" ? parsed.output : undefined; };
           await runJudgeShadow({
             surface: "ci-judge", key: pr ? `PR${pr.number}@${pr.headSha}` : "unknown", mount, primaryArgs: args,
-            primaryVerdict: parse(result.text), parse,
+            primaryVerdict: parse(result.text), primaryCostUsd: result.costUsd, parse,
             // W1-T13365: the shared table's key; a parsed verdict always has one.
             agreementKey: (output) => JUDGE_SHADOW_COMPARED_KEY["ci-judge"](output) ?? "",
             spawn, log: opts.log,
