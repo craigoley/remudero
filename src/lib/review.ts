@@ -9364,6 +9364,17 @@ export const LIKELIHOOD_BAR_RULE =
   `PASS and a REVIEW_FOLLOW_UP line. An absolute claim ("never", "exactly as on origin/main") is judged on those ` +
   `ordinary inputs.`;
 
+/** Craig's 2026-12-03 ruling (R1): reviewers note fixes and follow-ups and never stick a PR on a nit. Only a
+ *  blocking defect FAILs; polish is a REVIEW_FINDING note. Rendered after {@link LIKELIHOOD_BAR_RULE} in step 4
+ *  and the verdict contract. */
+export const BLOCKING_DEFECT_RULE =
+  `Only a blocking defect is a FAIL: on an ordinary input the change does not do what the criterion claims, or it ` +
+  `breaks behaviour that works on origin/main (a previously passing test, a production path). Never FAIL for test ` +
+  `strength beyond what the claim needs while the proof still exercises the claim, a missing extra test, naming, ` +
+  `comments, docs, wording, style or a cleaner design: emit PASS and record each as a REVIEW_FINDING with severity ` +
+  `"low" and its remedy, so the author sees it as a note. An out-of-claim issue that breaks nothing on origin/main ` +
+  `is (b).`;
+
 /** Render the prompt for a FRESH-context REVIEW worker (acceptance #1/#3). The worker is read-only plus gh: it reads
  * the diff, the criteria and the implement REPORT, and verdicts each criterion against its proof. It does NOT post the
  * status — the deny-floor (W1-T203) refuses any status POST from a worker — so it emits `REVIEW_VERDICT` lines and the
@@ -9471,6 +9482,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     ]),
     `   ${COUNTEREXAMPLE_PRODUCER_RULE}`,
     `   ${LIKELIHOOD_BAR_RULE}`,
+    `   ${BLOCKING_DEFECT_RULE}`,
     `5. ${REVIEW_PRODUCER_TRACE_LINES[0]}`,
     ...REVIEW_PRODUCER_TRACE_LINES.slice(1).map((line) => `   ${line}`),
     `6. Inspect the WIDENED PATHS closely for harmful behavior that makes a claim false:`,
@@ -9520,6 +9532,7 @@ export function reviewerVerdictContract(count: number): string {
     `(a) or (c) finding on the same criterion, alongside the follow-up line.`,
     COUNTEREXAMPLE_PRODUCER_RULE,
     LIKELIHOOD_BAR_RULE,
+    BLOCKING_DEFECT_RULE,
     ``,
     `ON A FAIL, THE TEXT AFTER THE TOKEN IS THE WHOLE POINT. It is recorded verbatim`,
     `on that criterion's row and is the ONLY thing an author or operator ever sees`,
