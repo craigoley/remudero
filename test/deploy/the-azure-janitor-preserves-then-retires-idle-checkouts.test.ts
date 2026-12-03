@@ -452,3 +452,54 @@ test("W1-T15896 criterion 1: one walk of a unit finds both its repositories and 
   assert.equal(prunedWalks.filter(l => l.includes("*.bundle") || l.includes(".git -prune -print")).length, 1,
     `one pruned walk of the unit lists both:\n${prunedWalks.join("\n")}`);
 });
+
+test("W1-T15891 criterion 1: the symlink snapshot reads link targets without a fork per link, and the lender verdict is unchanged", () => {
+  const fx = phaseFixture();
+  const root = units(fx);
+  const lender = cloneAt(fx, join(root, "lender"));
+  work(lender);
+  const borrower = cloneAt(fx, join(root, "borrower"));
+  work(borrower);
+  rmSync(join(borrower, "node_modules"), { recursive: true, force: true });
+  // a relative target through `..`: the snapshot must normalize it to the lender's node_modules
+  symlinkSync(join("..", "lender", "node_modules"), join(borrower, "node_modules"));
+  // many links that point nowhere near the lender, as on the host (2,078 links in one pass)
+  const noise = cloneAt(fx, join(root, "noise"));
+  for (let i = 0; i < 40; i++) symlinkSync(join(noise, "README"), join(noise, `link-${i}`));
+  writeFileSync(join(borrower, "today.txt"), "live\n");
+  age(root, 13);
+  const old = new Date(Date.now() - 13 * 3600_000);
+  lutimesSync(join(borrower, "node_modules"), old, old);
+  for (let i = 0; i < 40; i++) lutimesSync(join(noise, `link-${i}`), old, old);
+  age(join(borrower, "today.txt"), 1);
+
+  const shim = join(fx.root, "readlink-shim");
+  mkdirSync(shim);
+  const calls = join(fx.root, "readlink-calls.txt");
+  const realReadlink = execFileSync("sh", ["-c", "command -v readlink"], { encoding: "utf8" }).trim();
+  writeFileSync(join(shim, "readlink"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(calls)}\nexec ${JSON.stringify(realReadlink)} "$@"\n`);
+  chmodSync(join(shim, "readlink"), 0o755);
+  const path = `${shim}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+  const linkCalls = () => (existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(l => /link-\d+|borrower/.test(l)).length : 0);
+  const verdict = new RegExp(`KEEP ${lender}: preserve-then-retire hold: lends files to symlinks ${borrower}/node_modules`);
+
+  // a find with -printf names every target itself: no readlink runs for any link
+  const fast = pass(fx, root, { PATH: path, RMD_CLEANUP_DRY_RUN: "1" });
+  assert.equal(fast.status, 0, fast.stderr + fast.stdout);
+  assert.match(fast.stdout, verdict, fast.stdout);
+  assert.equal(linkCalls(), 0, "no readlink per link when find names the targets");
+
+  // a find without -printf (BSD find on macOS) still reaches the same verdict, reading each target
+  const bsdFind = join(fx.root, "bin", "find-no-printf");
+  writeFileSync(bsdFind, [
+    "#!/usr/bin/env bash",
+    'for a; do [ "$a" = -printf ] && { echo "find: -printf: unknown primary or operator" >&2; exit 1; }; done',
+    `exec ${JSON.stringify(fx.env.RMD_CLEANUP_FIND)} "$@"`,
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const slow = pass(fx, root, { PATH: path, RMD_CLEANUP_DRY_RUN: "1", RMD_CLEANUP_FIND: bsdFind });
+  assert.equal(slow.status, 0, slow.stderr + slow.stdout);
+  assert.match(slow.stdout, verdict, slow.stdout);
+  assert.ok(linkCalls() >= 41, `the fallback reads each target:\n${existsSync(calls) ? readFileSync(calls, "utf8") : ""}`);
+  assert.equal(existsSync(lender), true);
+});
