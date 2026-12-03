@@ -68,11 +68,21 @@ test("W1-T14793 criterion 2: foreign and stale stores are rebuilt and absent fil
   const foreignStore = f.read();
   const current = () => runMeasurementCadenceReport(f.options(f.slotB.dir));
   current();
-  const rebuilt = f.read();
+  let rebuilt = f.read();
   assert.match(String(f.metrics().store_read_error), /another checkout/);
   assert.equal(f.metrics().kept_dates_read, 0);
   assert.equal(f.metrics().git_lookups, files.length);
   assert.notDeepEqual(rebuilt.dates, foreignStore.dates);
+
+  current();
+  const sameOriginStore = f.read();
+  f.repo.git("remote", "set-url", "origin", "https://example.invalid/owner/another-repo.git");
+  current();
+  assert.match(String(f.metrics().store_read_error), /another checkout/);
+  assert.equal(f.metrics().kept_dates_read, 0);
+  assert.equal(f.metrics().git_lookups, files.length);
+  assert.notEqual(f.read().origin, sameOriginStore.origin);
+  rebuilt = f.read();
 
   f.repo.git("worktree", "remove", f.slotA.dir);
   f.write({ version: 1, repository: origin, checkoutDir: f.slotA.dir, dates: foreignStore.dates });
