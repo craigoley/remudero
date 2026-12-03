@@ -947,11 +947,13 @@ test("ledger-incomplete causes criterion 1: a strict refusal names each reservat
   assert.deepEqual(memoryAdmission.ledgerIncompleteCauses(undefined), ["ledger-incomplete:unread"]);
   assert.deepEqual(memoryAdmission.ledgerIncompleteCauses({ ...reading([]), state: "reset" }), ["ledger-incomplete:state-reset"]);
   const mixed = { ...reading([{ id: "held", status: "uncertain", holdReason: "identity-unreadable" }, { id: "partial", walkComplete: false },
+    { id: "peer", owner: "other@c2", status: "uncertain", sinceVerifiedMs: 20 * 60_000 },
     { id: "fresh", walkComplete: null }, { id: "fine" }]), scope: "local" as const };
-  mixed.counts = { ...mixed.counts, uncertain: 1, incompleteWalk: 1 };
+  mixed.counts = { ...mixed.counts, uncertain: 2, incompleteWalk: 1 };
   assert.deepEqual(memoryAdmission.ledgerIncompleteCauses(mixed), [
-    "ledger-incomplete:scope-local", "ledger-incomplete:count-uncertain=1", "ledger-incomplete:count-incompleteWalk=1",
+    "ledger-incomplete:scope-local", "ledger-incomplete:count-uncertain=2", "ledger-incomplete:count-incompleteWalk=1",
     "ledger-incomplete:entry held uncertain identity-unreadable", "ledger-incomplete:entry partial walk-incomplete",
+    "ledger-incomplete:entry peer uncertain unverified",
     "ledger-incomplete:entry fresh walk-unrecorded",
   ]);
   // Through the strict admission: the refusal still reads ledger-incomplete, and its details now name the entry.

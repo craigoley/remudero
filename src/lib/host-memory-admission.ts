@@ -214,7 +214,9 @@ export function ledgerIncompleteCauses(ledger: HostMemoryReading | undefined): s
     if (ledger.counts[key] !== 0) causes.push(`ledger-incomplete:count-${key}=${ledger.counts[key]}`);
   }
   for (const entry of ledger.entries) {
-    if (entry.status === "uncertain") causes.push(`ledger-incomplete:entry ${entry.id} uncertain${entry.holdReason ? ` ${entry.holdReason}` : ""}`);
+    // An uncertain entry with no hold reason is a foreign reservation whose verification expired (readingOf's
+    // UNVERIFIED_AFTER_MS), the same wording the uncertain-entry widening uses.
+    if (entry.status === "uncertain") causes.push(`ledger-incomplete:entry ${entry.id} uncertain ${entry.holdReason ?? "unverified"}`);
     else if (entry.walkComplete === false) causes.push(`ledger-incomplete:entry ${entry.id} walk-incomplete`);
     else if (entry.walkComplete !== true) causes.push(`ledger-incomplete:entry ${entry.id} walk-unrecorded`);
   }
