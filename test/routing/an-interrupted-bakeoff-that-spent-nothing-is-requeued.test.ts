@@ -141,7 +141,7 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
   await t.test("an unpaid draft refresh restores the earlier priced checkpoint", async (t) => {
     const input = { ...fixture(t), deployed: [cash] };
     const before = {
-      trialed: [cashKey], readinessDigests: { [cashKey]: "earlier-pricing" },
+      trialed: [cashKey], readinessDigests: { [cashKey]: "earlier-pricing" }, draftFleetRefusalReconciliation: true,
       judgeTrialed: [cashKey], judgeDigests: { [cashKey]: cash.readinessDigest },
     };
     writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(before));
@@ -186,7 +186,9 @@ test("legacy pending trials keep their claims when the prior judge or draft stat
       const result = await runDeploymentBakeoff(input);
       assert.equal(result[0]?.id, pending.id);
       assert.match(result[0]!.summary, /interrupted/);
-      assert.deepEqual(readBakeoffTrialState(input.stateDir), prior);
+      assert.deepEqual(readBakeoffTrialState(input.stateDir), {
+        ...prior, ...(lane === "draft" ? { draftFleetRefusalReconciliation: [cashKey] } : {}),
+      });
     });
   }
 });
@@ -359,9 +361,19 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     assert.equal(attempted.filter((candidate) => candidate === `${multiKey}:low`).length, 2);
   });
 
-  for (const laterComplete of [false, true]) {
-    await t.test(laterComplete ? "a later completed replay supersedes an older partial replay" : "restore keeps the mixed replay eligible", async (t) => {
+  for (const [existing, laterComplete] of [[false, false], [false, true], [true, false], [true, true]]) {
+    await t.test(`${existing ? "upgrade" : "restore"} ${laterComplete ? "keeps a later completed replay" : "requeues the mixed replay"}`, async (t) => {
       const input = { ...fixture(t), deployed: [multiEffort] };
+      const otherKey = "cash:gpt-6.1";
+      const other = {
+        trialed: [otherKey], readinessDigests: { [otherKey]: "unrelated-draft" },
+        judgeTrialed: [multiKey], judgeDigests: { [multiKey]: "judge-digest" },
+        judgeReplayedAt: { [multiKey]: "2026-12-01T00:00:00.000Z" },
+      };
+      if (existing) writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
+        ...other, trialed: [otherKey, multiKey],
+        readinessDigests: { ...other.readinessDigests, [multiKey]: multiEffort.readinessDigest },
+      }));
       const active = join(input.stateDir, "ledger.ndjson");
       const runStart = Date.now() - 60_000;
       const runId = `BAKEOFF-${runStart}`;
@@ -376,14 +388,87 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         for (const effort of ["off", ...multiEffort.efforts]) write(nextRunId, effort);
       }
       // A manual replay can overlap. Its late row still belongs to the older replay.
-      write(runId, "low", { status: "partial", refusal: "fleet", cashUsd: 0, cashHeldUsd: 0 });
+      write(runId, "low", { model: undefined, candidate: `cash-${multiEffort.model}-low`,
+        status: "partial", refusal: "fleet", cashUsd: 0, cashHeldUsd: 0 });
       let attempted = false;
       await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
         attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
       } });
       assert.equal(attempted, !laterComplete);
-      assert.equal(readBakeoffTrialState(input.stateDir).trialed.includes(multiKey), laterComplete);
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.equal(state.trialed.includes(multiKey), laterComplete);
+      if (existing) {
+        assert.equal(state.readinessDigests?.[multiKey], laterComplete ? multiEffort.readinessDigest : undefined);
+        assert.ok(state.trialed.includes(otherKey));
+        assert.equal(state.readinessDigests?.[otherKey], other.readinessDigests[otherKey]);
+        assert.deepEqual(state.judgeTrialed, other.judgeTrialed);
+        assert.deepEqual(state.judgeDigests, other.judgeDigests);
+        assert.deepEqual(state.judgeReplayedAt, other.judgeReplayedAt);
+      }
+    });
+  }
+
+  for (const cashReservationObserved of [false, true]) {
+    await t.test(`publishing an interrupted ${cashReservationObserved ? "paid" : "uncertain"} claim protects it during the later upgrade`, async (t) => {
+      const input = { ...fixture(t), deployed: [cash, multiEffort] };
+      const statePath = join(input.stateDir, "bakeoff-trialed.json");
+      const active = join(input.stateDir, "ledger.ndjson");
+      const archive = join(input.stateDir, "ledger.1.ndjson.gz");
+      const since = new Date().toISOString();
+      const run_id = `BAKEOFF-${Date.parse(since) - 60_000}`;
+      for (const model of [cash, multiEffort]) appendLedger(active, {
+        step: "inbox.bakeoff", run_id, task_id: "inbox-bakeoff", billing: "cash", model: model.model,
+        candidate: `cash:${model.model}:off`, status: "partial", refusal: "fleet", cashUsd: 0,
+      });
+      const prior = {
+        trialed: [cashKey, multiKey], readinessDigests: { [cashKey]: cash.readinessDigest, [multiKey]: multiEffort.readinessDigest },
+        judgeTrialed: [cashKey], judgeDigests: { [cashKey]: "judge-digest" }, judgeReplayedAt: { [cashKey]: since },
+      };
+      const id = "bakeoff:interrupted-after-older-refusal";
+      writeFileSync(statePath, JSON.stringify({ ...prior, pending: { id, models: [cashKey], recovery: {
+        inboxKeys: [cashKey], judgeKeys: [], previousInbox: [{ id: cashKey, trialed: true, digest: cash.readinessDigest }],
+        previousJudges: [], since, cashReservationObserved,
+      } } }));
+      writeFileSync(archive, "unreadable archive");
+      const attempted: string[] = [];
+      const pass = () => runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+        attempted.push(...candidates.slice(1).map(({ model }) => model));
+        return candidates.map((candidate) => scoreCandidate(candidate, 1, [], 0));
+      } });
+      const [proposal] = await pass();
+      assert.equal(proposal?.id, id);
+      assert.match(proposal!.summary, /interrupted/);
+      assert.deepEqual(proposals(input.stateDir), [proposal]);
+      assert.equal(readBakeoffTrialState(input.stateDir).pending, undefined);
+      assert.deepEqual(attempted, []);
+
+      const beforeRetry = readFileSync(statePath, "utf8");
+      if (!cashReservationObserved) {
+        await assert.rejects(pass(), /bake-off ledger history is unreadable/);
+        assert.equal(readFileSync(statePath, "utf8"), beforeRetry);
+        assert.deepEqual(attempted, []);
+      }
+      unlinkSync(archive);
+      if (!cashReservationObserved) {
+        const ledger = readFileSync(active, "utf8");
+        writeFileSync(active, ledger + '{"step":"inbox.bakeoff","run_id":');
+        await assert.rejects(pass(), /bake-off ledger history is unreadable/);
+        assert.equal(readFileSync(statePath, "utf8"), beforeRetry);
+        writeFileSync(active, ledger);
+      }
+      assert.equal((await pass()).length, 1);
+      assert.deepEqual([...new Set(attempted)], [multiEffort.model]);
+      const upgraded = readBakeoffTrialState(input.stateDir);
+      assert.deepEqual(upgraded.trialed, [cashKey, multiKey]);
+      assert.deepEqual(upgraded.readinessDigests, prior.readinessDigests);
+      assert.deepEqual(upgraded.judgeTrialed, prior.judgeTrialed);
+      assert.deepEqual(upgraded.judgeDigests, prior.judgeDigests);
+      assert.deepEqual(upgraded.judgeReplayedAt, prior.judgeReplayedAt);
+
+      writeFileSync(archive, "unreadable again after the completed one-time upgrade");
+      assert.deepEqual(await pass(), []);
+      assert.deepEqual(readBakeoffTrialState(input.stateDir), upgraded);
     });
   }
 

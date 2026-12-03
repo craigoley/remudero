@@ -9,7 +9,7 @@ import {
 } from "./inbox-bakeoff.js";
 import { CASH_RESPONSES_DEPLOYMENTS } from "./cash-responses.js";
 import { invoiceLeadEligibility, readNewestInvoiceVerdictsAsync } from "./cash-invoice-reconcile.js";
-import { ledgerLivePath, readLedgerUnionRecordsSync } from "./ledger-grep.js";
+import { ledgerLivePath, readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-grep.js";
 import { appendLedger } from "./ledger.js";
 import { isFoundryClaudeDeployment, OPENWEIGHT_REASONING_EFFORTS, withCashReservationObserver } from "./worker-provider.js";
 import { systemClock, type Clock } from "./clock.js";
@@ -87,6 +87,8 @@ interface PendingTrial {
 
 interface TrialState {
   trialed: string[]; readinessDigests?: Record<string, string>; pending?: PendingTrial;
+  /** True once old draft claims have been reconciled; until then, lists interrupted claims to preserve. */
+  draftFleetRefusalReconciliation?: true | string[];
   /** W1-T12422: the models whose direct judge replay ran, and the readiness digest it ran at. */
   judgeTrialed?: string[]; judgeDigests?: Record<string, string>;
   /** W1-T14841: when each model's judge replay was last started, so stale figures buy one replay per bound, not one per pass. */
@@ -126,6 +128,8 @@ export function readBakeoffTrialState(stateDir: string): TrialState {
   }
   const state = JSON.parse(raw) as TrialState;
   if (!stringArray(state.trialed) ||
+    (state.draftFleetRefusalReconciliation !== undefined && state.draftFleetRefusalReconciliation !== true &&
+      !stringArray(state.draftFleetRefusalReconciliation)) ||
     (state.readinessDigests !== undefined && (state.readinessDigests === null || typeof state.readinessDigests !== "object" ||
       Array.isArray(state.readinessDigests) || Object.values(state.readinessDigests).some((digest) => typeof digest !== "string"))) ||
     (state.judgeTrialed !== undefined && !stringArray(state.judgeTrialed)) ||
@@ -222,36 +226,39 @@ interface RecordedBakeoffReplay {
 
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
  * still seed a measured model, but cannot tie a refusal to another arm. */
-function trialedFromBakeoffRows(rows: readonly Record<string, unknown>[], deployed: readonly DeployedModel[]): string[] {
+function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], keys: readonly string[]): {
+  measured: Set<string>;
+  fleetRefused: Set<string>;
+} {
   const measured = new Set<string>();
+  const fleetRefused = new Set<string>();
+  // Legacy candidate names use a hyphen between the deployment and the effort.
+  const longestKeysFirst = [...keys].sort((a, b) => b.length - a.length);
   const replaysByModel = new Map<string, Map<string, RecordedBakeoffReplay>>();
   for (const [index, row] of rows.entries()) {
     if (row.step !== "inbox.bakeoff" || row.status === "capacity_shortfall"
       || (row.billing !== "cash" && row.billing !== "subscription")) continue;
     const refused = zeroSpendFleetRefusal(row);
-    const models = new Set<string>();
-    if (typeof row.model === "string") models.add(`${row.billing}:${row.model}`);
     const candidate = typeof row.candidate === "string" ? row.candidate : "";
-    for (const model of deployed) {
-      const legacy = `${model.billing}-${model.model}`;
-      if (row.billing === model.billing && (candidate === legacy || candidate.startsWith(`${legacy}-`)
-        || candidate.startsWith(`${key(model)}:`))) models.add(key(model));
-    }
+    const id = typeof row.model === "string" ? `${row.billing}:${row.model}` : longestKeysFirst.find((id) => {
+      const legacy = id.replace(":", "-");
+      return id.startsWith(`${row.billing}:`) && (candidate === id || candidate.startsWith(`${id}:`)
+        || candidate === legacy || candidate.startsWith(`${legacy}-`));
+    });
+    if (id === undefined) continue;
+    if (!refused) measured.add(id);
 
     const runId = typeof row.run_id === "string" && row.run_id.trim() !== "" ? row.run_id : undefined;
+    if (runId === undefined) continue;
     // Cadence run IDs carry their start, even when an overlapping replay writes its rows late.
-    const runStart = Number(runId?.match(/^BAKEOFF-(\d+)$/)?.[1]);
+    const runStart = Number(runId.match(/^BAKEOFF-(\d+)$/)?.[1]);
     const timestamp = Number.isSafeInteger(runStart) ? runStart : Date.parse(typeof row.ts === "string" ? row.ts : "");
-    for (const id of models) {
-      if (!refused) measured.add(id);
-      if (runId === undefined) continue;
-      const replays = replaysByModel.get(id) ?? new Map<string, RecordedBakeoffReplay>();
-      replaysByModel.set(id, replays);
-      const replay: RecordedBakeoffReplay = replays.get(runId) ?? { firstRow: index, zeroSpendFleetRefused: false };
-      if (Number.isFinite(timestamp)) replay.startedAt = Math.min(replay.startedAt ?? timestamp, timestamp);
-      replay.zeroSpendFleetRefused ||= refused;
-      replays.set(runId, replay);
-    }
+    const replays = replaysByModel.get(id) ?? new Map<string, RecordedBakeoffReplay>();
+    replaysByModel.set(id, replays);
+    const replay: RecordedBakeoffReplay = replays.get(runId) ?? { firstRow: index, zeroSpendFleetRefused: false };
+    if (Number.isFinite(timestamp)) replay.startedAt = Math.min(replay.startedAt ?? timestamp, timestamp);
+    replay.zeroSpendFleetRefused ||= refused;
+    replays.set(runId, replay);
   }
   for (const [id, replays] of replaysByModel) {
     const recorded = [...replays.values()];
@@ -260,9 +267,12 @@ function trialedFromBakeoffRows(rows: readonly Record<string, unknown>[], deploy
       const startOrder = dated ? (a.startedAt ?? 0) - (b.startedAt ?? 0) : 0;
       return startOrder || a.firstRow - b.firstRow;
     });
-    if (recorded.at(-1)?.zeroSpendFleetRefused) measured.delete(id);
+    if (recorded.at(-1)?.zeroSpendFleetRefused) {
+      fleetRefused.add(id);
+      measured.delete(id);
+    }
   }
-  return [...measured];
+  return { measured, fleetRefused };
 }
 
 function unclaim(keys: readonly string[], trialed: readonly string[], digests?: Record<string, string>): string[] {
@@ -321,8 +331,15 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       const proposal = pending.proposal ?? { id: pending.id,
         summary: `Deployment bake-off interrupted for ${pending.models.join(", ")}. No completed table is available. Re-run manually to measure it; routing is unchanged.`,
         evidenceAnchors: [] };
-      // Preserve the manual decision while the Inbox write can still fail or be interrupted.
-      if (!pending.proposal) {
+      // A protected interruption can have charged after the last recorded fleet refusal.
+      const reconciliation = state.draftFleetRefusalReconciliation;
+      const protectedDrafts = reconciliation === true ? [] : (pending.recovery?.inboxKeys ?? pending.models)
+        .filter((id) => id.startsWith("cash:") && state.trialed.includes(id));
+      if (protectedDrafts.length > 0) {
+        state.draftFleetRefusalReconciliation = [...new Set([...(Array.isArray(reconciliation) ? reconciliation : []), ...protectedDrafts])];
+      }
+      // Persist the decision and any exclusion before Inbox publication can fail or be interrupted.
+      if (!pending.proposal || protectedDrafts.length > 0) {
         pending.proposal = proposal;
         save();
       }
@@ -352,10 +369,28 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       return [];
     }
     if (!input.replay && !input.judgeReplay) return [];
+    const reconciliation = state.draftFleetRefusalReconciliation;
     if (missing) {
       const history = readLedgerUnionRecordsSync(input.stateDir, { step: "inbox.bakeoff", refuseIncomplete: true });
       if (!history.ok) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${history.unread.join(", ")}`);
-      state.trialed = [...state.trialed, ...trialedFromBakeoffRows(history.rows, input.deployed)];
+      state.trialed = [...draftHistoryFromBakeoffRows(history.rows, input.deployed.map(key)).measured];
+      state.draftFleetRefusalReconciliation = true;
+    } else if (input.replay && reconciliation !== true) {
+      if (state.trialed.some((id) => id.startsWith("cash:"))) {
+        const unread = new Set<string>();
+        const markUnread = (path: string): void => { unread.add(path); };
+        const rows = await readLedgerUnionRecords(input.stateDir, {
+          step: "inbox.bakeoff",
+          onUnreadDirectory: markUnread, onUnreadArchive: markUnread, onUnreadLive: markUnread,
+          onMalformedRow: ({ path }) => markUnread(path),
+        });
+        if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
+        const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])]);
+        const protectedDrafts = new Set(reconciliation);
+        const retry = state.trialed.filter((id) => history.fleetRefused.has(id) && !protectedDrafts.has(id));
+        state.trialed = unclaim(retry, state.trialed, state.readinessDigests);
+      }
+      state.draftFleetRefusalReconciliation = true;
     }
     state.trialed = [...new Set(state.trialed)];
     state.readinessDigests ??= {};

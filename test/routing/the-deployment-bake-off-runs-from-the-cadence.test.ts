@@ -10,6 +10,7 @@ import { buildMeasurementCadenceDaemonHooks, measurementBakeoffDeployments } fro
 import { runDeploymentBakeoff, readBakeoffTrialState, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
 import { BAKEOFF_CASH_RESERVED_STEP, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { loadProposalRegistry } from "#src/lib/inbox.js";
+import { appendLedger } from "#src/lib/ledger.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { OPENWEIGHT_PRICES, OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_REASONING_EFFORTS, isFoundryClaudeDeployment, OpenWeightAllowanceExhaustedError, OpenWeightRequestTooLargeError, openWeightDeploymentReady, selectOpenWeightModel, markOpenWeightDeploymentAbsent, clearOpenWeightAbsence } from "#src/lib/worker-provider.js";
 import { CASH_RESPONSES_DEPLOYMENTS } from "#src/lib/cash-responses.js";
@@ -132,6 +133,34 @@ test("W1-T10840: the measurement cadence runs the deployment bake-off once for a
     else process.env.HOME = savedHome;
     f.clean();
   }
+});
+
+test("the measurement cadence reconciles an already-trialed zero-spend fleet refusal", async () => {
+  const f = cadenceFixture();
+  try {
+    const cadence = f.hooks();
+    await cadence.runMeasurementCadence();
+    const state = readBakeoffTrialState(f.stateDir);
+    const id = `cash:${terra.model}`;
+    const model = measurementBakeoffDeployments(loadMounts(mountsPath(REPO_ROOT))).find(({ model }) => model === terra.model);
+    assert.ok(state.trialed.includes(id));
+    assert.ok(model?.readinessDigest);
+    assert.equal(state.readinessDigests?.[id], model.readinessDigest);
+    // Keep the real cadence's digest and judge state, but write the pre-upgrade file format.
+    const { trialed, readinessDigests, judgeTrialed, judgeDigests, judgeReplayedAt } = state;
+    writeFileSync(join(f.stateDir, "bakeoff-trialed.json"), JSON.stringify({ trialed, readinessDigests, judgeTrialed, judgeDigests, judgeReplayedAt }));
+    appendLedger(join(f.stateDir, "ledger.ndjson"), { step: "inbox.bakeoff",
+      run_id: `BAKEOFF-${Date.now()}`, task_id: "inbox-bakeoff",
+      candidate: `${id}:low`, billing: "cash", status: "partial", refusal: "fleet", cashUsd: 0,
+    });
+    const before = f.calls.length;
+    await cadence.runMeasurementCadence();
+    const retried = f.calls.slice(before).flatMap((call) => call.routingTrial?.models ?? []);
+    assert.deepEqual([...new Set(retried)], [terra.model]);
+    const after = f.calls.length;
+    await cadence.runMeasurementCadence();
+    assert.equal(f.calls.length, after);
+  } finally { f.clean(); }
 });
 
 test("a bake-off fences a metered Claude subprocess before launch and leaves a no-key launch unfenced", async (t) => {
@@ -361,6 +390,8 @@ test("legacy trial keys acquire readiness digests without another paid trial", a
     assert.equal(replays, 0);
     assert.equal(readBakeoffTrialState(f.stateDir).readinessDigests?.["cash:gpt-6.1-terra"], "original");
     writeFileSync(path, JSON.stringify({ trialed: [], readinessDigests: { "cash:gpt-6.1-terra": 42 } }));
+    assert.throws(() => readBakeoffTrialState(f.stateDir), /trial history is unreadable/);
+    writeFileSync(path, JSON.stringify({ trialed: [], draftFleetRefusalReconciliation: false }));
     assert.throws(() => readBakeoffTrialState(f.stateDir), /trial history is unreadable/);
   } finally { f.clean(); }
 });
