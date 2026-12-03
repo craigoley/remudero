@@ -43,8 +43,13 @@ export function isPapercutRepositoryPath(path: string): boolean {
 
 /** Read tracked identities at the checkout's HEAD. Only ordinary blobs can own findings. */
 export async function readPapercutRepositoryPaths(repoRoot: string): Promise<ReadonlySet<string>> {
-  const files = await hostWorktreeGitAsync(repoRoot, ["ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", "scripts/", ".github/workflows/"])
-    .catch(() => "");
+  const files = await hostWorktreeGitAsync(
+    repoRoot, ["ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", "scripts/", ".github/workflows/"],
+    { env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_NO_REPLACE_OBJECTS: "1" } },
+  ).catch(() => {
+    // An unreadable local tree leaves path claims unresolved. Known commands still resolve.
+    return "";
+  });
   const paths = new Set<string>();
   for (const file of files.split("\0")) {
     const path = /^100(?:644|755) blob [0-9a-f]+\t(.+)$/.exec(file)?.[1];
