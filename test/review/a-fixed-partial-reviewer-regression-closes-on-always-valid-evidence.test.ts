@@ -124,6 +124,18 @@ test("a fixed partial reviewer regression closes on the sequential test where th
   shape.state.shas[legacy.sha] = legacy;
   const refused = Math.floor((closed.n * 6) / 1000);
   assert.equal(afterFix(shape, closed.n - refused, refused).test?.kind, "sequential");
+
+  // A whole checkpoint from before completion times were kept: the five refusals are undated, and all five heads
+  // already posted on newer code before the upgrade. Those saved retests count; only the fresh dated outcomes form the
+  // clean stretch, so the incident closes where the dated control does.
+  const upgraded = incidentAt({ k: 5, n: 100 });
+  const onset = upgraded.state.shas[upgraded.incident.regressedSha]!;
+  delete onset.unitOutcomeAt;
+  const saved = patternRecord(fake("legacy-retests"), ++upgraded.state.seq, "ppppp", affectedHeads(upgraded.state));
+  delete saved.unitOutcomeAt;
+  upgraded.state.shas[saved.sha] = saved;
+  assert.equal(afterFixInOrder(upgraded, `${"p".repeat(closed.n - refused)}${"r".repeat(refused)}`, []).test?.kind, "sequential",
+    `the saved retests count, and the dated outcomes close it at ${closed.n}`);
 });
 
 test("a reviewer still failing at its regressed level never closes, however long it runs", () => {
@@ -237,6 +249,19 @@ test("the sequential close requires successful reviews of the affected PR heads 
   assert.equal(afterFixInOrder(run, "p".repeat(39), laterHeads).returned, false,
     "the first SHA in the opening run supplied an affected head");
   assert.equal(afterFix(run, 39, 0).test?.kind, "sequential");
+
+  // A same-SHA retry that posted before failure times were kept overwrote the refused head's class. Its carry record
+  // still names the failure, so that head must post on newer code too.
+  const retried = incidentAt({ k: 20, n: 25 });
+  const regressedSha = retried.incident.regressedSha;
+  const [overwritten, ...others] = affectedHeads(retried.state);
+  const onsetRec = retried.state.shas[regressedSha]!;
+  const refusedAt = onsetRec.unitOutcomeAt![overwritten!]!;
+  onsetRec.units[overwritten!] = "posted";
+  delete onsetRec.unitOutcomeAt;
+  retried.state.carriedFailures = { [overwritten!]: { "head-task-metadata-unavailable": { sha: regressedSha, at: refusedAt, postedAt: tick() } } };
+  assert.equal(afterFixInOrder(retried, "p".repeat(25), others).returned, false, "19 of 20 heads retested is not enough");
+  assert.equal(afterFixInOrder(retried, "p".repeat(25), [...others, overwritten!]).test?.kind, "sequential");
 
   const incomplete = structuredClone(run);
   delete incomplete.state.shas[early.sha];
@@ -356,6 +381,10 @@ test("a storm that came and went is measured at the rate across the whole incide
   const withGap = sequentialAt(fiveBetween)!;
   assert.equal(gaplessLook.n, 39);
   assert.equal(withGap.n, 40);
+  // The same five posts on the first regressed SHA, after its own burst, lower the window's bound just as much
+  // (6 of 11), so they take the extra look too.
+  const postsOnFirst = incidentAt({ k: 3, n: 8 }, [{ clean: 0, refused: 3 }]);
+  assert.equal(sequentialAt(postsOnFirst)!.n, 40);
 });
 
 test("a total outage still closes no later than the interval test closes it", () => {

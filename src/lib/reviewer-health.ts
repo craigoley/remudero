@@ -814,10 +814,31 @@ function openingRunFrom(state: ReviewerHealthState, trigger: number, run: Review
   return contributing[run.shas - 1]?.seq;
 }
 
-function failureTimes(rec: ReviewerShaRecord): Record<string, string> {
+/** The carry records of unhealed units, by the sha their failure was first counted at. A carry record outlives the
+ *  unit's class: a same-sha retry that posted overwrites the class, and a checkpoint from before failure times were
+ *  kept has no other record that the unit ever failed there. */
+type CarriedFailures = ReadonlyMap<string, ReadonlyMap<string, { at: string; postedAt?: string }>>;
+function carriedFailuresBySha(state: ReviewerHealthState): CarriedFailures {
+  const bySha = new Map<string, Map<string, { at: string; postedAt?: string }>>();
+  for (const [unit, byReason] of Object.entries(state.carriedFailures ?? {})) {
+    if (unit.startsWith(carryKey("", true))) continue;
+    for (const first of Object.values(byReason)) {
+      const units = bySha.get(first.sha) ?? new Map<string, { at: string; postedAt?: string }>();
+      const seen = units.get(unit);
+      if (seen === undefined || first.at > seen.at) units.set(unit, first);
+      bySha.set(first.sha, units);
+    }
+  }
+  return bySha;
+}
+
+function failureTimes(rec: ReviewerShaRecord, carried: CarriedFailures): Record<string, string> {
   const failures = { ...rec.unitFailureAt };
   for (const [unit, cls] of Object.entries(rec.units)) {
     if (isFailure(cls)) failures[unit] ??= rec.unitOutcomeAt?.[unit] ?? "";
+  }
+  for (const [unit, first] of carried.get(rec.sha) ?? []) {
+    if (first.at > (failures[unit] ?? "")) failures[unit] = first.at;
   }
   return failures;
 }
@@ -863,31 +884,31 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   const from = incident.openingRunFrom ?? openingRunFrom(state, incident.regressedSeq, incident.evidence.run);
   if (from === undefined) return { returned: false, judgment };
   const affected = new Map<string, number>();
-  let wk = 0, wn = 0, gapPosts = 0;
+  const carried = carriedFailuresBySha(state);
+  let wk = 0, wn = 0;
   for (const rec of Object.values(state.shas)) {
     if (rec.healed || rec.seq < from || rec.seq > since) continue;
     const c = shaCounts(rec);
     wk += c.k;
     wn += c.n;
-    if (rec.seq > incident.regressedSeq && rec.regressedAt === undefined) gapPosts += c.n - c.k;
-    for (const [unit, time] of Object.entries(failureTimes(rec))) {
+    for (const [unit, time] of Object.entries(failureTimes(rec, carried))) {
       const at = Date.parse(time);
       affected.set(unit, Math.max(affected.get(unit) ?? -Infinity, Number.isFinite(at) ? at : -Infinity));
     }
   }
 
-  const postFix = revalidatedPostFix(state, since, affected);
+  const postFix = revalidatedPostFix(state, since, affected, carried);
   const minimum = Math.max(level.n, affected.size);
   if (postFix === null || postFix.stretch < minimum) return { returned: false, judgment };
 
-  // Where intervening posts lower the bound, require at least one later look and one more clean review than
-  // the gapless comparison would require. The extra look also handles two bounds crossing on the same integer.
+  // Where the window's bound is lower than the newest level's, whichever posts lowered it (on a clean sha between
+  // bursts, or on a regressed sha after its own burst), require one later look and one more clean review than the
+  // newest level's test would. The extra look also handles two bounds crossing on the same integer look.
   const newest = sequentialLevelLower(level);
   const lower = Math.min(newest, sequentialLevelLower({ k: wk, n: wn }));
   if (lower <= 0) return { returned: false, judgment };
-  const gapless = gapPosts === 0 ? lower : Math.min(newest, sequentialLevelLower({ k: wk, n: wn - gapPosts }));
-  const delay = lower < gapless ? 1 : 0;
-  const requiredStretch = Math.max(Math.ceil(minimum * (newest / lower)), Math.ceil(minimum * (newest / gapless)) + delay);
+  const delay = lower < newest ? 1 : 0;
+  const requiredStretch = Math.max(Math.ceil(minimum * (newest / lower)), minimum + delay);
   const sequential = evidenceAtLowerBound(postFix.k, postFix.n - delay, lower);
   return sequential.closes && postFix.stretch >= requiredStretch
     ? { returned: true, judgment, test: { kind: "sequential", logEvidence: sequential.logEvidence, logThreshold: sequential.logThreshold, levelLower: lower } }
@@ -896,13 +917,17 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
 
 /** Use the timestamped outcomes recorded since upgrade. Known failures across older SHAs can interrupt the clean
  *  stretch without entering the newer reviewer's rate. Simultaneous posts and refusals cannot establish an order. */
-function revalidatedPostFix(state: ReviewerHealthState, since: number, affected: ReadonlyMap<string, number>):
-  { k: number; n: number; stretch: number } | null {
+function revalidatedPostFix(state: ReviewerHealthState, since: number, affected: ReadonlyMap<string, number>,
+  carried: CarriedFailures): { k: number; n: number; stretch: number } | null {
   if (affected.size === 0) return null;
   const outcomes: { at: number; failed: boolean }[] = [];
   const latestAffected = new Map<string, { at: number; failed: boolean }>();
   let k = 0, n = 0;
   let startAfter = -Infinity;
+  // A post on post-fix code saved before completion times were kept still retests its head: it is on later code, and
+  // its head's newest failure came before it when that failure is undated too, or when its carry record shows the head
+  // posting after that failure. It joins no stretch.
+  const legacyRetested = new Set<string>();
   for (const rec of Object.values(state.shas)) {
     if (rec.healed) continue;
     const current = rec.seq > since && rec.regressedAt === undefined;
@@ -910,7 +935,11 @@ function revalidatedPostFix(state: ReviewerHealthState, since: number, affected:
       for (const [unit, cls] of Object.entries(rec.units)) {
         if (!isCountedOutcome(cls)) continue;
         const time = rec.unitOutcomeAt?.[unit];
-        if (time === undefined) continue; // Legacy checkpoint prefix. Its undated outcomes cannot form the new sample.
+        if (time === undefined) {
+          // Legacy checkpoint prefix. Its undated outcomes cannot form the new sample.
+          if (cls === "posted" && affected.has(unit)) legacyRetested.add(unit);
+          continue;
+        }
         const at = Date.parse(time);
         if (!Number.isFinite(at)) return null;
         const failed = isFailure(cls);
@@ -923,7 +952,7 @@ function revalidatedPostFix(state: ReviewerHealthState, since: number, affected:
         if (latest === undefined || at > latest.at || (at === latest.at && failed)) latestAffected.set(unit, outcome);
       }
     }
-    for (const [unit, time] of Object.entries(failureTimes(rec))) {
+    for (const [unit, time] of Object.entries(failureTimes(rec, carried))) {
       // Count each current refusal once. A later refusal or one subsequently overwritten by a post still breaks a stretch.
       if (current && isFailure(rec.units[unit]) && rec.unitOutcomeAt?.[unit] === time) continue;
       const at = Date.parse(time);
@@ -932,6 +961,7 @@ function revalidatedPostFix(state: ReviewerHealthState, since: number, affected:
   }
   for (const [unit, refusedAt] of affected) {
     const latest = latestAffected.get(unit);
+    if (latest === undefined && legacyRetested.has(unit) && (refusedAt === -Infinity || postedAfter(state, unit) > refusedAt)) continue;
     if (latest === undefined || latest.failed || latest.at <= refusedAt) return null;
   }
 
@@ -950,6 +980,16 @@ function revalidatedPostFix(state: ReviewerHealthState, since: number, affected:
     stretch = Math.max(stretch, run);
   }
   return { k, n, stretch };
+}
+
+/** When the unit last posted after a counted failure, by its carry records; -Infinity with none. */
+function postedAfter(state: ReviewerHealthState, unit: string): number {
+  let latest = -Infinity;
+  for (const first of Object.values(state.carriedFailures?.[carryKey(unit, false)] ?? {})) {
+    const at = Date.parse(first.postedAt ?? "");
+    if (Number.isFinite(at)) latest = Math.max(latest, at);
+  }
+  return latest;
 }
 
 /** The error a sequential close may make: half bounds the regressed level from below, half the post-fix evidence. One
