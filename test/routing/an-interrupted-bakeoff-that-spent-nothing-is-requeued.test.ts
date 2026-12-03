@@ -951,7 +951,9 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
   }
 
   for (const scenario of ["explicit-manual", "explicit-cadence", "malformed-mode", "legacy-manual", "legacy-other-producer",
-    "legacy-reused-pid", "legacy-cadence-child", "legacy-child-restart", "legacy-competing-cli", "legacy-competing-worktree",
+    "legacy-reused-pid", "legacy-unrelated-daemon-boot", "legacy-unattributed-daemon-boot", "legacy-cadence-child", "legacy-child-restart",
+    "legacy-unrelated-child-restart", "legacy-child-parent", "legacy-unattributed-child",
+    "legacy-competing-cli", "legacy-competing-worktree",
     "legacy-tied-cli", "legacy-unreadable-time", "legacy-cli-help", "legacy-equal-id", "legacy-nonprior-receipt"] as const) {
     await t.test(`an unscored bake-off needs positive manual provenance (${scenario})`, async (t) => {
       const input = { ...fixture(t), deployed: [multiEffort] };
@@ -983,11 +985,19 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       if (scenario.startsWith("legacy-")) cli(scenario === "legacy-equal-id" ? 1000 : 200, "inbox-bakeoff",
         scenario === "legacy-other-producer" ? { actor_pid: 832 } : scenario === "legacy-unreadable-time" ? { ts: "unreadable" }
           : scenario === "legacy-cli-help" ? { argv_shape: ["--help"] } : scenario === "legacy-nonprior-receipt" ? { ts: ts(1010) } : {});
-      if (scenario === "legacy-reused-pid") appendLedger(ledger, { step: "daemon.boot", task_id: "DAEMON", lane: "daemon",
-        run_id: `DAEMON-${started + 500}`, host, actor_pid: 833, ts: ts(500) }, daemon);
-      if (scenario === "legacy-child-restart") appendLedger(ledger, { step: "measurement_cadence.child", outcome: "restarted",
-        task_id: "DAEMON", lane: "daemon", host, pid: 834, actor_pid: 833, attempt: 2,
-        run_id: `MEASUREMENT-CADENCE-CHILD-${started + 100}`, ts: ts(600) }, daemon);
+      if (scenario === "legacy-reused-pid" || scenario === "legacy-unrelated-daemon-boot" || scenario === "legacy-unattributed-daemon-boot") {
+        const bootPid = scenario === "legacy-reused-pid" ? pid : scenario === "legacy-unrelated-daemon-boot" ? 833 : undefined;
+        appendLedger(ledger, { step: "daemon.boot", task_id: "DAEMON", lane: "daemon",
+          run_id: `DAEMON-${started + 500}`, host, actor_pid: bootPid, ts: ts(500) }, daemon);
+      }
+      if (scenario === "legacy-child-restart" || scenario === "legacy-unrelated-child-restart"
+        || scenario === "legacy-child-parent" || scenario === "legacy-unattributed-child") {
+        appendLedger(ledger, { step: "measurement_cadence.child", outcome: "restarted",
+          task_id: "DAEMON", lane: "daemon", host, pid: scenario === "legacy-unattributed-child" ? undefined : 834,
+          previous_pid: scenario === "legacy-child-restart" ? pid : scenario === "legacy-unattributed-child" ? undefined : 835,
+          actor_pid: scenario === "legacy-child-parent" ? pid : 833, attempt: 2,
+          run_id: `MEASUREMENT-CADENCE-CHILD-${started + 100}`, ts: ts(600) }, daemon);
+      }
       if (scenario === "legacy-competing-cli" || scenario === "legacy-tied-cli") {
         cli(scenario === "legacy-tied-cli" ? 200 : 800, "daemon");
       }
@@ -1001,7 +1011,8 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
       } });
-      const retry = ["explicit-manual", "legacy-manual", "legacy-equal-id"].includes(scenario);
+      const retry = ["explicit-manual", "legacy-manual", "legacy-equal-id", "legacy-unrelated-daemon-boot",
+        "legacy-unrelated-child-restart"].includes(scenario);
       assert.equal(attempted, retry);
       const state = readBakeoffTrialState(input.stateDir);
       assert.equal(state.trialed.includes(multiKey), !retry);

@@ -288,9 +288,12 @@ function legacyManualBakeoffWorktree(
   return rows.every((row) => {
     if (row === invocation || row === worktree || row.host !== worktree.host) return true;
     const child = row.step === "measurement_cadence.child";
-    const ownsChildPid = child && row.pid === worktree.actor_pid;
-    const boundary = row.step === "daemon.boot" || (child && row.outcome !== "adopted")
-      || (sameProducer(row) && (row.step === "cli.invoked" || isBakeoffWorktree(row)));
+    const ownsChildPid = child && (row.pid === worktree.actor_pid || row.previous_pid === worktree.actor_pid);
+    const unknownBoot = row.step === "daemon.boot" && ledgerProducer(row.host, row.actor_pid) === undefined;
+    const unknownChild = child && row.outcome !== "adopted" && ledgerProducer(row.host, row.pid) === undefined
+      && ledgerProducer(row.host, row.previous_pid) === undefined;
+    const boundary = unknownBoot || unknownChild
+      || (sameProducer(row) && (row.step === "daemon.boot" || child || row.step === "cli.invoked" || isBakeoffWorktree(row)));
     if (!ownsChildPid && !boundary) return true;
     const at = ledgerRowTime(row);
     return Number.isFinite(at) && (at > worktreeAt || (!ownsChildPid && at < cliStart));
