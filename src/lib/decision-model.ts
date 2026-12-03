@@ -49,6 +49,12 @@ const SHAPE_PATHS: Record<DecisionModelShape, string> = {
   "microsoft-systemone": "providers/microsoft/v1/systemone",
 };
 
+/** W1-T15906: where a decision request for `candidate` at `endpoint` records a 404: the decisions surface and that
+ *  endpoint's request path, the scope sendCashRequest marks and reads. */
+export function decisionAbsenceScope(candidate: Pick<DecisionCandidate, "shape">, endpoint: string): { surface: ModelSurface; route: string } {
+  return { surface: DECISION_MODEL_SURFACE, route: `${endpoint} ${SHAPE_PATHS[candidate.shape]}` };
+}
+
 export type DecisionOptionValue = string | boolean;
 export type DecisionQuestion =
   | { type: "yes-no"; name: string; instructions: string }
