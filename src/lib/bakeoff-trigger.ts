@@ -5,7 +5,7 @@ import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { updateProposalRegistry, type Proposal } from "./inbox.js";
 import {
-  BAKEOFF_CASH_RESERVED_STEP, bakeoffHasNoCashReservation, renderBakeoff, type BakeoffCandidate, type BakeoffRow,
+  BAKEOFF_CANDIDATES, BAKEOFF_CASH_RESERVED_STEP, bakeoffHasNoCashReservation, renderBakeoff, type BakeoffCandidate, type BakeoffRow,
 } from "./inbox-bakeoff.js";
 import { CASH_RESPONSES_DEPLOYMENTS } from "./cash-responses.js";
 import { invoiceLeadEligibility, readNewestInvoiceVerdictsAsync } from "./cash-invoice-reconcile.js";
@@ -219,9 +219,50 @@ function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refus
 }
 
 interface RecordedBakeoffReplay {
+  producerRun?: string;
   startedAt?: number;
   firstRow: number;
   zeroSpendFleetRefused: boolean;
+}
+
+function ledgerRowTime(row: Record<string, unknown>): number {
+  return Date.parse(typeof row.ts === "string" ? row.ts : "");
+}
+
+function bakeoffRunStart(row: Record<string, unknown>): number {
+  // Native IDs carry the start even when an overlapping replay writes its rows late.
+  const start = typeof row.run_id === "string" ? Number(row.run_id.match(/^BAKEOFF-(\d+)$/)?.[1]) : Number.NaN;
+  return Number.isSafeInteger(start) ? start : ledgerRowTime(row);
+}
+
+function bakeoffProducerRun(row: Record<string, unknown>): string | undefined {
+  const { run_id, host, actor_pid } = row;
+  if (typeof run_id === "string" && run_id.trim() !== "" && typeof host === "string" && host.trim() !== ""
+    && typeof actor_pid === "number" && Number.isSafeInteger(actor_pid) && actor_pid > 0) {
+    return JSON.stringify([run_id, host, actor_pid]);
+  }
+  return undefined;
+}
+
+function isBakeoffWorktree(row: Record<string, unknown>): boolean {
+  return row.step === "worktree.add" && (row.task_id === "inbox-bakeoff" || row.lane === "inbox-bakeoff"
+    || (typeof row.run_id === "string" && row.run_id.startsWith("BAKEOFF-")));
+}
+
+function possibleCadenceWorktrees(rows: readonly Record<string, unknown>[]) {
+  const provenManualRuns = new Set<string>();
+  for (const row of rows) {
+    // Only the manual command uses the preset IDs without an explicit model field.
+    if (row.step !== "inbox.bakeoff" || row.model !== undefined
+      || !BAKEOFF_CANDIDATES.some((candidate) => candidate.id === row.candidate && candidate.billing === row.billing)) continue;
+    const producerRun = bakeoffProducerRun(row);
+    if (producerRun !== undefined) provenManualRuns.add(producerRun);
+  }
+  return rows.filter(isBakeoffWorktree).flatMap((row) => {
+    const producerRun = bakeoffProducerRun(row);
+    if (producerRun !== undefined && provenManualRuns.has(producerRun)) return [];
+    return [{ producerRun, startedAt: bakeoffRunStart(row) }];
+  });
 }
 
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
@@ -251,16 +292,17 @@ function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], k
 
     const runId = typeof row.run_id === "string" && row.run_id.trim() !== "" ? row.run_id : undefined;
     if (runId === undefined) continue;
-    // Cadence run IDs carry their start, even when an overlapping replay writes its rows late.
-    const runStart = Number(runId.match(/^BAKEOFF-(\d+)$/)?.[1]);
-    const timestamp = Number.isSafeInteger(runStart) ? runStart : Date.parse(typeof row.ts === "string" ? row.ts : "");
+    const timestamp = bakeoffRunStart(row);
+    const producerRun = scope === "cadence" ? bakeoffProducerRun(row) : undefined;
+    const replayKey = producerRun ?? runId;
     const replays = replaysByModel.get(id) ?? new Map<string, RecordedBakeoffReplay>();
     replaysByModel.set(id, replays);
-    const replay: RecordedBakeoffReplay = replays.get(runId) ?? { firstRow: index, zeroSpendFleetRefused: false };
+    const replay: RecordedBakeoffReplay = replays.get(replayKey) ?? { producerRun, firstRow: index, zeroSpendFleetRefused: false };
     if (Number.isFinite(timestamp)) replay.startedAt = Math.min(replay.startedAt ?? timestamp, timestamp);
     replay.zeroSpendFleetRefused ||= refused;
-    replays.set(runId, replay);
+    replays.set(replayKey, replay);
   }
+  const worktrees = scope === "cadence" ? possibleCadenceWorktrees(rows) : [];
   for (const [id, replays] of replaysByModel) {
     const recorded = [...replays.values()];
     const dated = recorded.every((replay) => replay.startedAt !== undefined);
@@ -268,10 +310,16 @@ function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], k
       const startOrder = dated ? (a.startedAt ?? 0) - (b.startedAt ?? 0) : 0;
       return startOrder || a.firstRow - b.firstRow;
     });
-    if (recorded.at(-1)?.zeroSpendFleetRefused) {
-      fleetRefused.add(id);
-      measured.delete(id);
-    }
+    const latest = recorded.at(-1);
+    if (latest?.zeroSpendFleetRefused !== true) continue;
+    // A newer worktree can have sent a draft before it logged any result for this model.
+    const unresolved = worktrees.some(({ producerRun, startedAt }) => {
+      if (producerRun !== undefined && producerRun === latest.producerRun) return false;
+      return !Number.isFinite(startedAt) || latest.startedAt === undefined || startedAt >= latest.startedAt;
+    });
+    if (unresolved) continue;
+    fleetRefused.add(id);
+    measured.delete(id);
   }
   return { measured, fleetRefused };
 }
@@ -295,12 +343,9 @@ async function provenLegacyJudgeOnlyClaims(stateDir: string, state: TrialState, 
     ["inbox.bakeoff", "worktree.add", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
   if (unread.size > 0) return proven;
 
-  const rowTime = (row: Record<string, unknown>): number => Date.parse(typeof row.ts === "string" ? row.ts : "");
   // Legacy draft replay writes worktree.add before transport, even if it never writes a result row.
   // An overlapping manual bake-off also owns such a worktree, so it cannot prove the draft lane was idle.
-  const draftEvidence = rows.filter((row) => row.step === "inbox.bakeoff" || (row.step === "worktree.add"
-    && (row.task_id === "inbox-bakeoff" || row.lane === "inbox-bakeoff"
-      || (typeof row.run_id === "string" && row.run_id.startsWith("BAKEOFF-"))))).map(rowTime);
+  const draftEvidence = rows.filter((row) => row.step === "inbox.bakeoff" || isBakeoffWorktree(row)).map(ledgerRowTime);
   const judgeEvidence = rows.filter((row) => row.task_id === JUDGE_REPLAY_SENDER && row.lane === "direct" && row.actor === "daemon");
   for (const id of possibleJudges) {
     const started = Date.parse(state.judgeReplayedAt?.[id] ?? "");
@@ -308,7 +353,7 @@ async function provenLegacyJudgeOnlyClaims(stateDir: string, state: TrialState, 
     if (judgeEvidence.some((row) => {
       const model = row.step === JUDGE_REPLAY_ANSWERED_STEP ? row.model : row.candidate;
       const runStart = typeof row.run_id === "string" ? Number(row.run_id.match(/^judge-replay-(\d+)-/)?.[1]) : Number.NaN;
-      return typeof model === "string" && `cash:${model}` === id && runStart >= started && rowTime(row) >= runStart;
+      return typeof model === "string" && `cash:${model}` === id && runStart >= started && ledgerRowTime(row) >= runStart;
     })) proven.add(id);
   }
   return proven;
@@ -417,7 +462,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       state.draftFleetRefusalReconciliation = true;
     } else if (input.replay && reconciliation !== true) {
       if (state.trialed.some((id) => id.startsWith("cash:"))) {
-        const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir, "inbox.bakeoff");
+        const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir, ["inbox.bakeoff", "worktree.add"]);
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], "cadence");
         const protectedDrafts = new Set(reconciliation);
