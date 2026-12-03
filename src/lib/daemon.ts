@@ -4900,8 +4900,9 @@ export type LanePoolControl<R = unknown, T = { id: string }> = {
   close?: (reason: unknown, phase?: string) => void;
   occupied?: ReadonlyMap<string | object, Promise<R>>;
   detach?: (isChild: (id: string) => boolean) => void;
-  /** W1-T13695: set by the pool. The lanes from the first wave's length up to `laneCount` it never started and is not
-   *  deciding; none once it settled, closed, detached or faulted. */
+  /** W1-T13695: set by the pool. The lanes below `laneCount` it is not running or deciding: each one past the first wave
+   *  it never started, and each lane whose refill or re-admission took nothing; none once it settled, closed, detached
+   *  or faulted. */
   unstarted?: (laneCount: number) => number[];
   /** W1-T13695: set by the pool. Offers one of those lanes a promised task, counted as a refill while `decide` resolves;
    *  the task starts through `admit` as a refill does. False, and `decide` is never called, for any other lane. */
@@ -4968,6 +4969,9 @@ export function runLanePool<T extends { id: string }, R>(
     // W1-T13695: lanes past the first wave that an offer is deciding or started; `done` once the pool resolved.
     const grown = new Set<number>();
     const readmitting = new Set<number>();
+    // A lane that ran and then took nothing (its refill or re-admission chose no task) is idle, not gone: a cycle can last
+    // hours behind one long build, and a retired lane the pool never offered again stayed idle for the rest of it.
+    const retired = new Set<number>();
     let done = false;
     return new Promise<LanePoolOutcome<T, R>>((resolve) => {
       const finishIfIdle = (): void => {
@@ -5026,7 +5030,10 @@ export function runLanePool<T extends { id: string }, R>(
       };
       const readmit = (lane: number, task: T): void => {
         const again = control?.readmit?.(task, lane);
-        if (again === undefined) return finishIfIdle();
+        if (again === undefined) {
+          retired.add(lane);
+          return finishIfIdle();
+        }
         readmitting.add(lane);
         refilling++;
         void again.then(
@@ -5041,12 +5048,14 @@ export function runLanePool<T extends { id: string }, R>(
         });
       };
       const take = (lane: number, task: T | undefined, isRefill: boolean): void => {
+        if (task === undefined && isRefill && !detaching && !fault && !externalFault) retired.add(lane);
         if (detaching || fault || externalFault || task === undefined) return finishIfIdle();
         const occupied = (control?.occupied?.get(task) ?? control?.occupied?.get(task.id));
         try { if (!occupied && admit && !admit(task, lane, isRefill)) return readmit(lane, task); }
         catch (reason) { /* Retain the admission failure in the pool's first-fault envelope. */ return fail(task, lane, "admit", reason); }
         if (fault || externalFault) return finishIfIdle();
         const i = tasks.push(task) - 1;
+        retired.delete(lane);
         if (lane >= initial.length) grown.add(lane);
         active++;
         owned.set(i, task.id);
@@ -5064,11 +5073,15 @@ export function runLanePool<T extends { id: string }, R>(
       if (control) control.unstarted = (laneCount) => {
         const free: number[] = [];
         if (done || initializing || detaching || fault || externalFault) return free;
-        for (let lane = initial.length; lane < laneCount; lane++) if (!grown.has(lane) && !readmitting.has(lane)) free.push(lane);
+        for (let lane = 0; lane < laneCount; lane++) {
+          const neverStarted = lane >= initial.length && !grown.has(lane);
+          if ((neverStarted || retired.has(lane)) && !readmitting.has(lane)) free.push(lane);
+        }
         return free;
       };
       if (control) control.offer = (lane, decide, after) => {
         if (!control.unstarted!(lane + 1).includes(lane)) return false;
+        retired.delete(lane);
         grown.add(lane);
         refilling++;
         void decide().then(
