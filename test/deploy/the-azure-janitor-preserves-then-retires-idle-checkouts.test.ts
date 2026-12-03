@@ -475,3 +475,30 @@ test("W1-T15891 criterion 1: the symlink snapshot reads link targets without a f
   assert.ok(linkCalls() >= 41, `the fallback reads each target:\n${existsSync(calls) ? readFileSync(calls, "utf8") : ""}`);
   assert.equal(existsSync(lender), true);
 });
+
+test("W1-T15892 criterion 1: the open-file check matches in the shell against a deduplicated snapshot, with the same verdicts", () => {
+  const fx = phaseFixture();
+  const root = units(fx);
+  const open = cloneAt(fx, join(root, "open-one"));
+  // a sibling whose name only STARTS like the open unit: a held name under open-one never holds it
+  const sibling = cloneAt(fx, join(root, "open-one-2"));
+  for (const u of [open, sibling]) { work(u); age(u, 13); }
+  // lsof names a shared file once per process that maps it; the snapshot keeps each name once
+  writeFileSync(fx.lsofList, `${`/usr/lib/libshared.so.6\n`.repeat(3000)}${open}/notes.md\n`);
+
+  const shim = join(fx.root, "awk-shim");
+  mkdirSync(shim);
+  const calls = join(fx.root, "awk-calls.txt");
+  const realAwk = execFileSync("sh", ["-c", "command -v awk"], { encoding: "utf8" }).trim();
+  writeFileSync(join(shim, "awk"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(calls)}\nexec ${JSON.stringify(realAwk)} "$@"\n`);
+  chmodSync(join(shim, "awk"), 0o755);
+
+  const r = pass(fx, root, { PATH: `${shim}:${process.env.PATH ?? "/usr/bin:/bin"}` });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, new RegExp(`KEEP ${open}: held open by a process`));
+  assert.doesNotMatch(r.stdout, new RegExp(`KEEP ${sibling}: held open by a process`));
+  assert.match(r.stdout, new RegExp(`REMOVE ${sibling}: preserved then retired`), r.stdout);
+  assert.equal(existsSync(open), true);
+  const searches = readFileSync(calls, "utf8").split("\n").filter(l => l.includes(`-v p=${root}/`));
+  assert.deepEqual(searches, [], "no awk is handed a unit to search the open-file snapshot for");
+});
