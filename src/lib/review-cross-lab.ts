@@ -104,3 +104,16 @@ export async function readPrCoAuthors(repoDir: string, headSha: string): Promise
     "--format=%(trailers:key=Co-authored-by,valueonly,separator=%x0a)", headSha, "--not", "origin/main", "--"]);
   return stdout.split("\n").map((line) => line.trim()).filter((line) => line !== "");
 }
+
+/** The co-author read as a value the caller ledgers: the values, or why they are unread. Unread names no lab, so the
+ *  preference adds no exclusion and the row says why. */
+export async function coAuthorsOrUnread(
+  read: (repoDir: string, headSha: string) => Promise<string[]>, repoDir: string, headSha: string,
+): Promise<{ coAuthors: string[] } | { coAuthors: undefined; reason: string }> {
+  try {
+    return { coAuthors: await read(repoDir, headSha) };
+  } catch (e) {
+    const reason = String((e as Error)?.message ?? e).slice(0, 300);
+    return { coAuthors: undefined, reason };
+  }
+}

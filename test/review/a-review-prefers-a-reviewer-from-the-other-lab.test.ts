@@ -10,7 +10,8 @@ import {
   CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, labOfCoAuthor, labOfProvider, readPrCoAuthors,
 } from "#src/lib/review-cross-lab.js";
 import type { ReviewProviderProvenance } from "#src/lib/review-provider-provenance.js";
-import { reviewCommand } from "#src/run-task.js";
+import { reviewCommand, type ReviewCommandHost } from "#src/cli/commands/review.js";
+import { spawnWorker } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const PR = "https://github.com/craigoley/remudero/pull/77";
@@ -87,6 +88,25 @@ test("cross-lab: the default reader shells out to git for the pull request's own
   }
 });
 
+function unexpected(): never { throw new Error("unexpected review fixture dependency"); }
+const host: ReviewCommandHost = {
+  GIT_UNTRACKED_FILES_ALL: "--untracked-files=all",
+  JUDGE_AT_OWN_START_FLAG: "--judge-at-own-start",
+  acceptedReviewAttemptId: (value) => typeof value === "string" ? value : undefined,
+  attributeWorkerStreamEvent: (event) => event,
+  ledgeredNonDispatchSpawn: (_lane, raw) => raw ?? spawnWorker,
+  lintPlanForReview: unexpected,
+  liveWorkerRunIds: new Set<string>(),
+  materializeReviewWorktree: unexpected,
+  readHeadShaRest: unexpected,
+  readMainPlanTreeSha: unexpected,
+  realDeps: () => ({ reviewWorktree: { fetch: () => {} } }) as unknown as ReturnType<ReviewCommandHost["realDeps"]>,
+  reviewPostedDescription: (verdict) => verdict.summary,
+  reviewWorkerLockId: (runId) => runId,
+  reviewerClockBoundMs: () => 60_000,
+  reviewSubjectGit: unexpected,
+};
+
 async function reviewRows(args: string[], readCoAuthors: (repoDir: string, headSha: string) => Promise<string[]>): Promise<Array<Record<string, unknown>>> {
   const root = mkdtempSync(join(tmpdir(), "rmd-cross-lab-review-"));
   const ledgerPath = join(root, "state", "ledger.ndjson");
@@ -94,7 +114,7 @@ async function reviewRows(args: string[], readCoAuthors: (repoDir: string, headS
   const head = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   try {
     appendLedger(ledgerPath, claim({ head_sha: head, provider: "claude" }), { ceilingBytes: Number.MAX_SAFE_INTEGER });
-    await assert.rejects(() => reviewCommand("cross-lab-branch", ["--repo", "craigoley/remudero", ...args], {
+    await assert.rejects(() => reviewCommand(host, "cross-lab-branch", ["--repo", "craigoley/remudero", ...args], {
       fetchView: () => ({ headRefOid: head, headRefName: "cross-lab-branch", body: "Remudero-Task: W1-T1", url: PR, number: 77 }),
       fetchHead: () => {},
       loadConfig: () => ({ root }) as Config,
