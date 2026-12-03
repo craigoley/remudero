@@ -336,23 +336,52 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
     assert.deepEqual(after, prior);
   });
 
-  for (const scenario of ["paid-answer", "held-finish", "reserved-only", "other-process", "replacement", "before-last-score"] as const) {
-    await t.test(`a published legacy interruption preserves only linked judge spend (${scenario})`, async (t) => {
+  for (const scenario of ["paid-answer", "held-finish", "reserved-only", "other-process", "replacement", "before-last-score",
+    "held-before-result", "decision-preclaim", "decision-preclaim-completed", "no-preclaim", "old-preclaim", "unrelated-preclaim"] as const) {
+    await t.test(`a published legacy interruption preserves linked judge exposure (${scenario})`, async (t) => {
       const model = { ...cash, model: "gpt-6.1-terra", efforts: ["low", "medium", "high"] };
       const modelKey = `cash:${model.model}`;
       const input = { ...fixture(t), deployed: [model, judged] };
-      const prior = { trialed: [modelKey], readinessDigests: { [modelKey]: model.readinessDigest },
-        judgeTrialed: [judgeKey], judgeDigests: { [judgeKey]: judged.readinessDigest } };
-      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(prior));
-      const card = { id: "bakeoff:96c7137f-4495-4bde-a92d-4f65e6b953bf", evidenceAnchors: [],
-        summary: `Deployment bake-off interrupted for ${modelKey}, ${judgeKey}. No completed table is available. Re-run manually to measure it; routing is unchanged.` };
-      writeFileSync(join(input.stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [card] }));
-      const ledger = join(input.stateDir, "ledger.ndjson");
       const started = Date.now() - 60_000;
       const ts = (offset: number) => new Date(started + offset).toISOString();
+      const preclaim = scenario === "held-before-result" ? modelKey
+        : ["decision-preclaim", "decision-preclaim-completed", "old-preclaim", "unrelated-preclaim"].includes(scenario) ? judgeKey : undefined;
+      const completed = scenario === "decision-preclaim-completed";
+      const beforeResult = !completed && (preclaim !== undefined || scenario === "no-preclaim");
+      const prior = { trialed: [modelKey], readinessDigests: { [modelKey]: model.readinessDigest },
+        judgeTrialed: preclaim === modelKey ? [modelKey, judgeKey] : [judgeKey],
+        judgeDigests: { [judgeKey]: judged.readinessDigest, ...(preclaim === modelKey ? { [modelKey]: "cash-judge-digest" } : {}) },
+        judgeReplayedAt: preclaim === undefined ? {} : { [preclaim]: ts(scenario === "old-preclaim" ? -200 : -10) },
+      };
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(prior));
+      const claimedModels = scenario === "unrelated-preclaim" ? modelKey : `${modelKey}, ${judgeKey}`;
+      const card = { id: "bakeoff:96c7137f-4495-4bde-a92d-4f65e6b953bf", evidenceAnchors: [],
+        summary: `Deployment bake-off interrupted for ${claimedModels}. No completed table is available. Re-run manually to measure it; routing is unchanged.` };
+      writeFileSync(join(input.stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [card] }));
+      const ledger = join(input.stateDir, "ledger.ndjson");
       const daemon = { actor: () => "daemon" as const };
       const host = "legacy-cadence-host";
-      const pid = 901;
+      let pid = 901;
+      if (scenario === "held-before-result") {
+        // The old judge path reached fetch with only the shared cash reservation persisted.
+        const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+          import { replayJudgeCorpus } from "#src/lib/judge-replay-batch.js";
+          import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
+          const [root, model, repoRoot] = process.argv.slice(1);
+          await replayJudgeCorpus({ root, dailyCapUsd: 25, workerProviders: { cashEndpoint: "https://cash.example.test/" } }, {
+            lane: "direct", model, repoRoot, corpus: "machine-judge-probes",
+            env: { [DEFAULT_CASH_KEY_ENV]: "fixture" }, upstreamFetch: async () => process.exit(23),
+          });
+        `, input.root, model.model, REPO_ROOT], { encoding: "utf8" });
+        assert.equal(child.status, 23, child.stderr);
+        pid = child.pid;
+        const allowance = JSON.parse(readFileSync(join(input.stateDir, "openweight-allowance.json"), "utf8"));
+        const reservations = Object.values(allowance.reservations) as { source: string; settledUsd: number | null; heldUsd: number }[];
+        assert.equal(reservations.length, 1);
+        assert.equal(reservations[0]?.source, "judge-replay");
+        assert.equal(reservations[0]?.settledUsd, null);
+        assert.ok(reservations[0]!.heldUsd > 0);
+      }
       const launch = (at: number) => appendLedger(ledger, { step: "measurement_cadence.child", outcome: "started",
         task_id: "DAEMON", lane: "daemon", host, pid, actor_pid: 900, attempt: 1,
         run_id: `MEASUREMENT-CADENCE-CHILD-${started + at}`, ts: ts(at) }, daemon);
@@ -369,24 +398,28 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
           run_id: `judge-replay-${started + at}-2257137f-4495-4bde-a92d-4f65e6b953bf`,
           actor_pid: scenario === "other-process" ? 902 : pid, ...fields }, daemon);
       if (scenario === "paid-answer") judge(700, "judge_replay.finished", { candidate: judged.model, settled_usd: 0, held_usd: 0 });
-      if (scenario === "held-finish" || scenario === "reserved-only") judge(1000, "judge_replay.finished", {
+      if (scenario === "held-finish" || scenario === "reserved-only" || completed) judge(1000, "judge_replay.finished", {
         candidate: judged.model, settled_usd: 0, reserved_usd: 0.01, held_usd: scenario === "held-finish" ? 0.01 : 0,
       });
-      else judge(scenario === "before-last-score" ? 201 : 1000, "judge_replay.answered", {
+      else if (!beforeResult) judge(scenario === "before-last-score" ? 201 : 1000, "judge_replay.answered", {
         model: judged.model, result: "succeeded", settled_usd: 0.01,
       });
+      if (completed) appendLedger(ledger, { step: "knowledge.measured", task_id: "knowledge-measurement", lane: "measurement-cadence",
+        run_id: `KNOWLEDGE-MEASUREMENT-${started + 1500}`, host, actor_pid: pid, ts: ts(1501) }, daemon);
+      if (beforeResult) assert.doesNotMatch(readFileSync(ledger, "utf8"), /judge_replay\.(answered|finished)/);
       let attempted = false;
       await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
         attempted = candidates.some((candidate) => candidate.model === model.model);
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
       } });
-      const exposed = scenario === "paid-answer" || scenario === "held-finish";
+      const exposed = ["paid-answer", "held-finish", "held-before-result", "decision-preclaim"].includes(scenario);
       assert.equal(attempted, !exposed);
       const state = readBakeoffTrialState(input.stateDir);
       assert.equal(state.trialed.includes(modelKey), exposed);
       assert.equal(state.readinessDigests?.[modelKey], exposed ? model.readinessDigest : undefined);
       assert.deepEqual(state.judgeTrialed, prior.judgeTrialed);
       assert.deepEqual(state.judgeDigests, prior.judgeDigests);
+      assert.deepEqual(state.judgeReplayedAt, prior.judgeReplayedAt);
       const registry = proposals(input.stateDir);
       assert.deepEqual(registry.find(({ id }) => id === card.id), card);
       if (exposed) assert.equal(registry.length, 1);

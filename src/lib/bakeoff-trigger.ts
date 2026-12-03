@@ -220,12 +220,18 @@ function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refus
     && row.cashUsd === 0 && (row.cashHeldUsd === undefined || row.cashHeldUsd === 0);
 }
 
+interface LegacyDraftClaimWindow {
+  launchedAt: number;
+  draftStartedAt: number;
+}
+
 interface RecordedBakeoffReplay {
   key: string;
   runId: string;
   startedAt?: number;
   firstRow: number;
   zeroSpendFleetRefused: boolean;
+  claimWindow?: LegacyDraftClaimWindow;
 }
 
 function ledgerRowTime(row: Record<string, unknown>): number {
@@ -376,6 +382,7 @@ function legacyCadenceReplayEvidence(
   const completedRuns = new Set<string>();
   const completedCadences = new Set<string>();
   const judgeCashExposure = new Map<string, string>();
+  const draftClaimWindows = new Map<string, LegacyDraftClaimWindow>();
   for (const { host, rows: history } of processHistory.values()) {
     const launches = history.filter(isMeasurementChildLaunch);
     if (launches.length === 0) continue;
@@ -404,6 +411,9 @@ function legacyCadenceReplayEvidence(
           const at = ledgerRowTime(row);
           return Number.isFinite(at) && (at < launchAt || at > receiptAt);
         });
+      const cadenceWorktree = nativeBakeoffWorktreeStart(worktree) !== undefined
+        && (worktree.bakeoff_mode === undefined || worktree.bakeoff_mode === "cadence");
+      if (cadenceWorktree && withinReplay(scoreAt)) draftClaimWindows.set(producerRun, { launchedAt: launchAt, draftStartedAt: started });
       const linkedJudges = judges.filter((judge) => {
         const judgeStart = typeof judge.run_id === "string"
           ? Number(judge.run_id.match(/^judge-replay-(\d+)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i)?.[1]) : Number.NaN;
@@ -412,8 +422,6 @@ function legacyCadenceReplayEvidence(
       });
       // The one-shot child writes this measurement only after the bake-off returns.
       const latestTrialAt = Math.max(scoreAt, ...linkedJudges.map(ledgerRowTime));
-      const cadenceWorktree = nativeBakeoffWorktreeStart(worktree) !== undefined
-        && (worktree.bakeoff_mode === undefined || worktree.bakeoff_mode === "cadence");
       const returned = cadenceWorktree && measurements.some((measurement) => {
         const measured = typeof measurement.run_id === "string"
           ? Number(measurement.run_id.match(/^KNOWLEDGE-MEASUREMENT-(\d+)$/)?.[1]) : Number.NaN;
@@ -430,7 +438,7 @@ function legacyCadenceReplayEvidence(
       }
     }
   }
-  return { completedRuns, completedCadences, judgeCashExposure };
+  return { completedRuns, completedCadences, judgeCashExposure, draftClaimWindows };
 }
 
 function scoredCashCadenceProgress(
@@ -473,7 +481,7 @@ function scoredCashCadenceProgress(
     run.scores.add(row.candidate);
     byRun.set(producerRun, run);
   }
-  const { completedRuns, completedCadences, judgeCashExposure } = legacyCadenceReplayEvidence(rows, lastScores);
+  const { completedRuns, completedCadences, judgeCashExposure, draftClaimWindows } = legacyCadenceReplayEvidence(rows, lastScores);
   const passedDeployment = (producerRun: string, id: string): boolean => {
     if (completedRuns.has(producerRun)) return true;
     const run = byRun.get(producerRun);
@@ -482,7 +490,7 @@ function scoredCashCadenceProgress(
     const arms = expectedArms.get(id);
     return run.lastDeployment > position || (arms !== undefined && arms.every((arm) => run.scores.has(arm)));
   };
-  return { passedDeployment, completedCadences, judgeCashExposure };
+  return { passedDeployment, completedCadences, judgeCashExposure, draftClaimWindows };
 }
 
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
@@ -493,11 +501,11 @@ function draftHistoryFromBakeoffRows(
   cadenceIncumbent?: DeploymentBakeoffCandidate,
 ): {
   measured: Set<string>;
-  fleetRefused: Set<string>;
+  fleetRefused: Map<string, RecordedBakeoffReplay>;
   fleetRefusedWithCashExposure: Set<string>;
 } {
   const measured = new Set<string>();
-  const fleetRefused = new Set<string>();
+  const fleetRefused = new Map<string, RecordedBakeoffReplay>();
   const fleetRefusedWithCashExposure = new Set<string>();
   const exposedRuns = new Set<string>();
   const exposedNativeIds = new Set<string>();
@@ -558,9 +566,10 @@ function draftHistoryFromBakeoffRows(
       return !Number.isFinite(startedAt) || latest.startedAt === undefined || startedAt >= latest.startedAt;
     });
     if (unresolved) continue;
-    fleetRefused.add(id);
+    const completed = progress?.completedCadences.has(latest.key) === true;
+    fleetRefused.set(id, { ...latest, claimWindow: completed ? undefined : progress?.draftClaimWindows.get(latest.key) });
     // A native ID can still match a paid row when either side lost its producer stamp.
-    if (!progress?.completedCadences.has(latest.key) && (exposedRuns.has(latest.key) || exposedRuns.has(latest.runId)
+    if (!completed && (exposedRuns.has(latest.key) || exposedRuns.has(latest.runId)
       || (latest.key === latest.runId && exposedNativeIds.has(latest.runId)))) fleetRefusedWithCashExposure.add(id);
     measured.delete(id);
   }
@@ -599,7 +608,7 @@ async function addLegacyBakeoffInvocations(stateDir: string, rows: Record<string
 const INTERRUPTED_BAKEOFF_PREFIX = "Deployment bake-off interrupted for ";
 const INTERRUPTED_BAKEOFF_SUFFIX = ". No completed table is available. Re-run manually to measure it; routing is unchanged.";
 
-async function publishedInterruptedBakeoffModels(stateDir: string): Promise<Set<string> | undefined> {
+async function publishedInterruptedBakeoffClaims(stateDir: string): Promise<Set<string>[] | undefined> {
   const registryPath = join(stateDir, "inbox-proposals.json");
   let raw: string | undefined;
   try { raw = await readFile(registryPath, "utf8"); }
@@ -622,15 +631,15 @@ async function publishedInterruptedBakeoffModels(stateDir: string): Promise<Set<
     process.stderr.write(`bake-off: proposal shards are unreadable (${kind}). Keeping cash-exposed claims.\n`);
     return undefined;
   }
-  const models = new Set<string>();
+  const cards: Set<string>[] = [];
   for (const { id, summary } of byId.values()) {
     if (typeof summary !== "string") return undefined;
     if (!/^bakeoff:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
       || !summary.startsWith(INTERRUPTED_BAKEOFF_PREFIX) || !summary.endsWith(INTERRUPTED_BAKEOFF_SUFFIX)) continue;
     const claims = summary.slice(INTERRUPTED_BAKEOFF_PREFIX.length, -INTERRUPTED_BAKEOFF_SUFFIX.length);
-    for (const model of claims.split(", ")) models.add(model);
+    cards.push(new Set(claims.split(", ")));
   }
-  return models;
+  return cards;
 }
 
 function unclaim(keys: readonly string[], trialed: readonly string[], digests?: Record<string, string>): string[] {
@@ -741,11 +750,21 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
         await addLegacyBakeoffInvocations(input.stateDir, rows);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent);
         const protectedDrafts = new Set(reconciliation);
-        if (history.fleetRefusedWithCashExposure.size > 0) {
-          // A published legacy interruption can follow fully scored arms and still leave an unfinished judge.
-          const interrupted = await publishedInterruptedBakeoffModels(input.stateDir);
-          for (const id of history.fleetRefusedWithCashExposure) {
-            if (interrupted === undefined || interrupted.has(id)) protectedDrafts.add(id);
+        const judgeClaims = (state.judgeTrialed ?? []).map((id) => ({
+          id, at: Date.parse(state.judgeReplayedAt?.[id] ?? ""),
+        }));
+        const possiblyExposed = [...history.fleetRefused].flatMap(([id, replay]) => {
+          const exposed = history.fleetRefusedWithCashExposure.has(id);
+          const window = replay.claimWindow;
+          // Legacy cadence stamped judge claims before draft setup. A judge could send before logging its first result.
+          const judges = window === undefined ? [] : judgeClaims.filter(({ at }) => at >= window.launchedAt && at <= window.draftStartedAt);
+          return exposed || judges.length > 0 ? [{ id, exposed, judges }] : [];
+        });
+        if (possiblyExposed.length > 0) {
+          const interrupted = await publishedInterruptedBakeoffClaims(input.stateDir);
+          for (const { id, exposed, judges } of possiblyExposed) {
+            if (interrupted === undefined || interrupted.some((claims) => claims.has(id)
+              && (exposed || judges.some((judge) => claims.has(judge.id))))) protectedDrafts.add(id);
           }
         }
         const retry = state.trialed.filter((id) => history.fleetRefused.has(id) && !protectedDrafts.has(id));
