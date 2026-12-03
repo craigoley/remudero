@@ -54,8 +54,11 @@ function judged(t: TestContext, transcript: string) {
 test("W1-T15991 criterion 2: removing the rule leaves the contract and prompt as before; a blocking FAIL still binds and a polish note never fails", (t) => {
   const rule = review.BLOCKING_DEFECT_RULE;
   const contract = review.reviewerVerdictContract(2);
-  assert.ok(contract.replace(`${rule}\n`, "").includes(`\n${review.LIKELIHOOD_BAR_RULE}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`));
   const prompt = review.buildReviewPrompt(PROMPT_INPUT as never);
+  assert.ok(typeof rule === "string" && rule.length > 0, "the rule exists");
+  assert.equal(contract.split(rule).length - 1, 1, "the contract carries the rule once, so removing it is one line");
+  assert.equal(prompt.split(rule).length - 1, 1, "the prompt carries the rule once, so removing it is one line");
+  assert.ok(contract.replace(`${rule}\n`, "").includes(`\n${review.LIKELIHOOD_BAR_RULE}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`));
   assert.ok(prompt.replace(`   ${rule}\n`, "").includes(`   ${review.LIKELIHOOD_BAR_RULE}\n5. `));
 
   const blocking = "a PR GitHub reports closed (state=closed on every close) is refreshed at src/lib/sweep.ts:40 on the next pass";
