@@ -678,7 +678,8 @@ snapshot_open() {
     *"Permission denied"*)
       OPEN_OK=0; OPEN_FAILURE="lsof returned incomplete visibility (Permission denied)"; return ;;
   esac
-  OPEN_SNAPSHOT="$(printf '%s\n' "$out" | sed -n 's/^n//p')"
+  # Each held name once, framed by newlines for is_open: lsof lists a shared library once per process using it.
+  OPEN_SNAPSHOT=$'\n'"$(printf '%s\n' "$out" | sed -n 's/^n//p' | LC_ALL=C sort -u)"$'\n'
 }
 is_open() {
   local p="$1" alt="" hp cp
@@ -688,10 +689,12 @@ is_open() {
     hp="${CONTAINER_MAP%%:*}"; cp="${CONTAINER_MAP#*:}"
     case "$p" in "$hp"*) alt="$cp${p#"$hp"}" ;; esac
   fi
-  printf '%s\n' "$OPEN_SNAPSHOT" | awk -v p="$p" -v a="$alt" '
-    $0 == p || index($0, p "/") == 1 { found = 1 }
-    a != "" && ($0 == a || index($0, a "/") == 1) { found = 1 }
-    END { exit found ? 0 : 1 }'
+  # W1-T15892: one in-shell match over the deduplicated snapshot, not a pipe of the whole snapshot into awk per call
+  # (about 80 ms a call on the host, 2026-12-03 trace): a held name is <p> itself or starts with <p>/.
+  case "$OPEN_SNAPSHOT" in *$'\n'"$p"$'\n'*|*$'\n'"$p"/*) return 0 ;; esac
+  [ -n "$alt" ] || return 1
+  case "$OPEN_SNAPSHOT" in *$'\n'"$alt"$'\n'*|*$'\n'"$alt"/*) return 0 ;; esac
+  return 1
 }
 # W1-T15799: split a path list on ':' and newlines in the shell, not with a printf|tr pipe per call.
 split_paths() {   # split_paths <list>...: sets SPLIT_PATHS
