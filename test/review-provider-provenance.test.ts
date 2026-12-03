@@ -319,15 +319,23 @@ test("W1-T2594: production ordering records only after ownership/push and before
   const implementStart = source.indexOf('say("implement worker")');
   const implementSnapshot = source.indexOf("const workerHeadReflogBefore = readWorktreeHeadReflog(worktreePath)", implementStart);
   const implementSpawn = source.indexOf("await spawn({", implementSnapshot);
-  const implementEvidence = source.indexOf("const workerHeadCreatedLocally = workerCreatedCurrentHead(worktreePath", implementSpawn);
+  // The authorship read follows the harness commit of a shell-less worker's edits (and its missing-line recovery): read
+  // before it, the reflog holds no new commit and every harness-committed head was "worker-head-not-created-locally".
+  const harnessCommit = source.indexOf("commitCount = harnessCommitForShellLessWorker({", implementSpawn);
+  const commitLineRecovery = source.indexOf("await resumeForMissingCommitLine({", harnessCommit);
   assert.ok(
-    implementStart >= 0 && implementStart < implementSnapshot && implementSnapshot < implementSpawn && implementSpawn < implementEvidence,
+    implementStart >= 0 && implementStart < implementSnapshot && implementSnapshot < implementSpawn &&
+      implementSpawn < harnessCommit && harnessCommit < commitLineRecovery,
   );
 
   const ownership = source.indexOf("const ownership = checkPrOwnership(prUrl, branch");
   const implementationClaim = source.indexOf("recordHeadProviderAfterPush(", ownership);
+  const implementEvidence = source.indexOf("workerCreatedCurrentHead(worktreePath, workerHeadReflogBefore)", implementationClaim);
   const opened = source.indexOf('log("pr.opened"', ownership);
-  assert.ok(implementEvidence < ownership && ownership < implementationClaim && implementationClaim < opened);
+  assert.ok(commitLineRecovery < ownership && ownership < implementationClaim && implementationClaim < implementEvidence &&
+    implementEvidence < opened);
+  assert.equal(source.indexOf("workerCreatedCurrentHead(worktreePath", implementSpawn), implementEvidence,
+    "no earlier read of the implement worker's authorship");
 
   const fixSnapshot = fixSource.indexOf("const workerHeadReflogBefore = readWorktreeHeadReflog(opts.worktreePath)");
   // W1-T15206: the push base also names an unpushed reproduction head, so the anchor is the declaration's start.
@@ -335,19 +343,22 @@ test("W1-T2594: production ordering records only after ownership/push and before
   // W1-T5682: the fix spawn is wrapped so predecessor transcripts are staged readable first; the wrapper
   // still awaits spawnFixWorkerBounded, so the ordering this test pins is unchanged.
   const fixSpawn = fixSource.indexOf("const spawnOutcome = await withPredecessorTranscriptCopies(fixArgs", fixSnapshot);
-  const fixEvidence = fixSource.indexOf("const workerHeadCreatedLocally = workerCreatedCurrentHead(opts.worktreePath", fixSpawn);
-  const fixPush = fixSource.indexOf("roundPush = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, expectedHeadShaForPush, priorHeadSha, ownedSessionPushGuard)", fixEvidence);
+  const fixPush = fixSource.indexOf("roundPush = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, expectedHeadShaForPush, priorHeadSha, ownedSessionPushGuard)", fixSpawn);
   const fixClaim = fixSource.indexOf("recordHeadProviderAfterPush(", fixPush);
+  // Read at the claim, after every harness commit of the round, never right after the spawn.
+  const fixEvidence = fixSource.indexOf("workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore)", fixClaim);
   const fixCi = fixSource.indexOf("deps.waitForCiGreen(opts.prUrl", fixPush);
   assert.ok(
     fixSnapshot >= 0 &&
       fixSnapshot < fixPushBase &&
       fixPushBase < fixSpawn &&
-      fixSpawn < fixEvidence &&
-      fixEvidence < fixPush &&
+      fixSpawn < fixPush &&
       fixPush < fixClaim &&
-      fixClaim < fixCi,
+      fixClaim < fixEvidence &&
+      fixEvidence < fixCi,
   );
+  assert.equal(fixSource.indexOf("workerCreatedCurrentHead(opts.worktreePath", fixSpawn), fixEvidence,
+    "no earlier read of the fix worker's authorship");
 });
 
 test("W1-T2594: provider and model labels stay out of the semantic reviewer prompt", () => {
