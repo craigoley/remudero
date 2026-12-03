@@ -3,12 +3,13 @@
 // `gardenCheckoutAsync` (or `daemonGardenWorkspace`) over real git against a bare origin, with fakes only for
 // GitHub and for the plan preflight verdict. The preflight fake runs the gate's own holder check.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 
+import { CHECK_PROOF_CHILD_ENTRY } from "#src/lib/check-proof.js";
 import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { isLandingRef, landTaskFilesAsync, stagedTaskFileOrigins, stagedTaskFiles, taskFilesLandingBranchAsync } from "#src/lib/feedback-landing.js";
 import {
@@ -412,6 +413,61 @@ test("papercuts cannot publish a scratch branch in Ops if the sealed proof is mi
     assert.deepEqual(core.gh.own, []);
     assert.deepEqual(core.staged(), []);
     assert.deepEqual(ops.heads(), ["main"], "the temporary papercuts branch was never pushed to Ops");
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("the named Ops papercut landing runs its body proof against the candidate shard", async t => {
+  const core = world(t);
+  const ops = world(t);
+  mkdirSync(core.stateDir, { recursive: true });
+  writeFileSync(join(core.stateDir, "plan-destination.json"), JSON.stringify({ repository: "acme/remudero-ops", kinds: ["task"] }));
+  const trace = join(core.root, "proof-calls.ndjson");
+  const entry = join(core.repo.dir, CHECK_PROOF_CHILD_ENTRY);
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, `
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+const [proof] = process.argv.slice(2);
+const [, needle, path] = /^grep: (.+) in (.+)$/.exec(proof);
+const candidate = existsSync(path);
+const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" }).trim();
+appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ proof, candidate, common, entry: fileURLToPath(import.meta.url) }) + "\\n");
+process.exitCode = !candidate ? 4 : readFileSync(path, "utf8").includes(needle) ? 0 : 1;
+`);
+  const url = "https://github.com/acme/remudero-ops/pull/9500";
+  const ghCalls: string[][] = [];
+  const ws = await gardenCheckoutAsync({
+    ...core.checkoutOpts("papercuts", true),
+    taskDestination: { outcome: "destination", owner: "acme", repo: "remudero-ops", checkoutDir: ops.repo.dir },
+    taskFilesLanding: { stateRoot: core.root, gh: args => {
+      ghCalls.push(args);
+      return args[0] === "pr" && args[1] === "create" ? url : "[]";
+    } },
+  });
+  try {
+    const land = async (id: string, expectedOrigin: string) => {
+      const path = pathOf(id);
+      writeFileSync(join(ws.root, path), shard(id, `papercut:${id}`));
+      const proof = `grep: ${expectedOrigin} in ${path}`;
+      const result = await withLiveWritesAllowed(() => ws.land({ paths: [path], title: "chore(plan): file a papercut",
+        body: `## Acceptance\n- claim: the papercut task is filed\n  proof: ${proof}` }));
+      return { path, proof, result };
+    };
+    const refused = await land("W1-T95007", "papercut:wrong");
+    assert.deepEqual(ops.heads(), ["main"], "a false body proof refuses before any push to Ops");
+    assert.ok(typeof refused.result === "object" && refused.result?.refused?.some(row => row.path === refused.path));
+    const valid = await land("W1-T95008", "papercut:W1-T95008");
+    assert.equal(valid.result, url);
+    assert.ok(ghCalls.some(args => args[0] === "pr" && args[1] === "create" && args.includes("acme/remudero-ops")));
+    assert.ok(ops.heads().some(isLandingRef));
+    assert.equal(existsSync(join(core.repo.dir, valid.path)), false);
+    assert.equal(existsSync(join(ops.repo.dir, valid.path)), false);
+    const checks = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const expected = { candidate: true, common: realpathSync(join(ops.repo.dir, ".git")), entry: realpathSync(entry) };
+    assert.deepEqual(checks, [{ ...expected, proof: refused.proof }, { ...expected, proof: valid.proof }]);
   } finally {
     await ws.dispose();
   }
