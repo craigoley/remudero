@@ -63,7 +63,7 @@ import {
   wrappedGrepPattern,
 } from "../src/lib/review.ts";
 import { rule15SplitViolation } from "../src/lib/ci-parity.ts";
-import { loadPlan, loadPlanAtRef, mergePlanBlobs, readBlobsAtRef } from "../src/lib/plan.ts";
+import { loadPlan, loadPlanAtRef } from "../src/lib/plan.ts";
 import { isInPlanScope } from "../src/lib/plan-scope.ts";
 import { lintTask } from "../src/lib/task-linter.ts";
 import { taskIdFromRunBranch } from "../src/lib/status.ts";
@@ -395,30 +395,10 @@ function scopeGit(root) {
  * @param {string} mergeBase
  * @param {string} root
  * @param {string | undefined} [stateDir]
- * @returns {CanonicalTaskScope}
+ * @returns {Promise<CanonicalTaskScope>}
  */
-export function readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir) {
-  // Load the host readers only on a public miss. The gate's mutation fixture relocates the script.
-  const requireFromRepo = createRequire(join(REPO_ROOT, "package.json"));
-  const { instanceStateDir } = requireFromRepo("./src/lib/feedback.ts");
-  const { planDestinationRepository } = requireFromRepo("./src/lib/plan-destination.ts");
-  const destination = planDestinationRepository(stateDir ?? instanceStateDir());
-  if (destination.outcome !== "named") return { outcome: "unreadable" };
-  const git = scopeGit(destination.checkoutDir);
-  if (git(["rev-parse", "--is-shallow-repository"]).trim() !== "false") return { outcome: "unreadable" };
-  const timestamp = scopeGit(root)(["show", "-s", "--format=%ct", mergeBase]).trim();
-  if (!/^\d+$/.test(timestamp)) return { outcome: "unreadable" };
-  const { readOpsCheckoutAtMainSync } = requireFromRepo("./src/lib/ops-checkout-at-main.ts");
-  const { sha: opsMain } = readOpsCheckoutAtMainSync(destination.checkoutDir, { paths: [] });
-  const commit = git(["rev-list", "--first-parent", "-1", `--before=@${timestamp}`, opsMain]).trim();
-  if (!COMMIT_SHA.test(commit)) return { outcome: "unreadable" };
-  const shards = git(["ls-tree", "--name-only", "-z", commit, "--", "plan/tasks.d/"])
-    .split("\0").filter(path => /\.ya?ml$/.test(path));
-  const paths = ["plan/tasks.yaml", ...shards];
-  const texts = readBlobsAtRef(git, commit, paths);
-  const blobs = paths.map((path, index) => ({ label: `${commit}:${path}`, text: texts[index] }));
-  const task = mergePlanBlobs(blobs, { logLevel: "error" }, { dependencyMode: "preserve-external" }).byId.get(taskId);
-  return task === undefined ? { outcome: "absent" } : { outcome: "found", files: task.files };
+export async function readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir) {
+  return readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir);
 }
 
 /**
@@ -939,7 +919,7 @@ export function resolveEventPath(flagValue, env = process.env) {
 }
 
 /** @param {string[]} argv @param {{ root?: string, readOpsScope?: OpsScopeReader }} [options] */
-export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMergeBase } = {}) {
+export async function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMergeBase } = {}) {
   const { values } = parseArgs({
     args: argv,
     options: { "event-path": { type: "string" }, "commit-trailer-only": { type: "boolean" } },
@@ -962,6 +942,20 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
   const effectiveBaseSha = resolveEffectiveBaseSha({ baseSha: payload.baseSha, headSha: payload.headSha, root });
   const trailerCommits = commitTaskTrailersAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root });
   const changedPaths = changedPathsAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root });
+  const planOnly = isPlanOnlyDiff(changedPaths);
+  const identity = resolveTaskIdentity({ body: payload.body, headRefName: payload.headRefName, planOnly });
+  const trailerResolves = planTrailerResolver(root);
+  let mergeBaseOpsScope;
+  if (identity.taskId !== undefined && trailerResolves?.(identity.taskId) !== true) {
+    try {
+      const ancestor = scopeGit(root)(["merge-base", effectiveBaseSha, payload.headSha]).trim();
+      if (COMMIT_SHA.test(ancestor) && !loadPlanAtRef(root, "plan/tasks.yaml", ancestor, scopeGit(root)).byId.has(identity.taskId)) {
+        mergeBaseOpsScope = await readOpsScope(identity.taskId, ancestor, root);
+      }
+    } catch {
+      mergeBaseOpsScope = { outcome: "unreadable" };
+    }
+  }
   const taskFilesForId = planTaskFilesResolver(root);
   const result = values["commit-trailer-only"]
     ? evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFilesForId })
@@ -972,7 +966,7 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
       // Read only for a mover-shaped head ref, so no other pull request pays for (or is changed by) the extra git reads.
       moverPublic: String(payload.headRefName ?? "").startsWith(MOVER_BRANCH_PREFIX)
         ? moverPublicAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }) : undefined,
-      trailerResolves: planTrailerResolver(root),
+      trailerResolves,
       criteriaFromHeadPlan: criteriaResolveAtHead({
         body: bodyWithRecoveredIdentity(payload.body, resolveTaskIdentity({ body: payload.body, headRefName: payload.headRefName, planOnly: isPlanOnlyDiff(changedPaths) })),
         headSha: payload.headSha,
@@ -983,7 +977,8 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
       changedPaths,
       taskFilesForId,
       taskAcceptanceForId: planTaskAcceptanceResolver(root),
-      canonicalScopeForId: canonicalTaskScopeResolver({ baseSha: effectiveBaseSha, headSha: payload.headSha, root, readOpsScope }),
+      canonicalScopeForId: canonicalTaskScopeResolver({ baseSha: effectiveBaseSha, headSha: payload.headSha, root,
+        readOpsScope: () => mergeBaseOpsScope ?? { outcome: "unreadable" } }),
       rule15Verdict: rule15SplitAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }),
       root,
     });
@@ -999,5 +994,47 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
 
 // Only run when executed directly (`node scripts/acceptance-author-gate.mjs ...`), never on import.
 if (isMainModule(import.meta.url)) {
-  main(process.argv.slice(2));
+  await main(process.argv.slice(2));
+}
+
+/** @param {string} taskId @param {string} mergeBase @param {string} root @param {string | undefined} stateDir */
+async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir) {
+  const requireFromRepo = createRequire(join(REPO_ROOT, "package.json"));
+  const { instanceStateDir } = requireFromRepo("./src/lib/feedback.ts");
+  const { planDestinationRepository } = requireFromRepo("./src/lib/plan-destination.ts");
+  const { findTaskInCatalogs } = requireFromRepo("./src/lib/task-lookup.ts");
+  const { defaultOpsCatalogApi } = requireFromRepo("./src/lib/ops-catalog-source.ts");
+  if (!COMMIT_SHA.test(mergeBase)) return { outcome: "unreadable" };
+  const mergeBaseTime = scopeGit(root)(["show", "-s", "--format=%cI", mergeBase]).trim();
+  if (!/^\d{4}-\d\d-\d\dT/.test(mergeBaseTime)) return { outcome: "unreadable" };
+  const destination = planDestinationRepository(stateDir ?? instanceStateDir());
+  if (destination.outcome === "off") return { outcome: "absent" };
+  if (destination.outcome !== "named") return { outcome: "unreadable" };
+  const rawApi = defaultOpsCatalogApi();
+  let defaultBranch;
+  let historicalCommit;
+  const historicalApi = async (path) => {
+    if (path === `repos/${destination.owner}/${destination.repo}`) {
+      const repository = await rawApi(path);
+      defaultBranch = repository?.default_branch;
+      return repository;
+    }
+    const refPrefix = `repos/${destination.owner}/${destination.repo}/git/ref/heads/`;
+    if (typeof defaultBranch === "string" && path.startsWith(refPrefix)) {
+      if (historicalCommit === undefined) {
+        const params = new URLSearchParams({ sha: defaultBranch, until: mergeBaseTime, per_page: "1" });
+        const commits = await rawApi(`repos/${destination.owner}/${destination.repo}/commits?${params}`);
+        historicalCommit = Array.isArray(commits) && COMMIT_SHA.test(commits[0]?.sha) ? commits[0].sha : null;
+      }
+      if (historicalCommit === null) throw new Error("ops history unavailable at public merge base");
+      return { object: { type: "commit", sha: historicalCommit } };
+    }
+    return rawApi(path);
+  };
+  const lookup = await findTaskInCatalogs(taskId, {
+    byId: new Map(), stateDir: stateDir ?? instanceStateDir(), api: historicalApi,
+  });
+  if (lookup.outcome === "absent") return { outcome: "absent" };
+  if (lookup.outcome !== "found" || lookup.catalog !== "ops") return { outcome: "unreadable" };
+  return { outcome: "found", files: lookup.task.files };
 }

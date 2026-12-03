@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
@@ -8,9 +8,8 @@ import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 type OpsScope = { outcome: "found"; files: readonly string[] } | { outcome: "unreadable" };
 type OpsReader = (taskId: string, mergeBase: string, root: string) => OpsScope;
 // @ts-expect-error The script is outside the repository's TypeScript project.
-const { main, readOpsScopeAtMergeBase } = await import("#scripts/acceptance-author-gate.mjs") as {
-  main: (argv: string[], options: { root: string; readOpsScope?: OpsReader }) => void;
-  readOpsScopeAtMergeBase: (taskId: string, mergeBase: string, root: string, stateDir: string) => OpsScope;
+const { main } = await import("#scripts/acceptance-author-gate.mjs") as {
+  main: (argv: string[], options: { root: string; readOpsScope?: (taskId: string, mergeBase: string, root: string) => OpsScope | Promise<OpsScope> }) => Promise<void>;
 };
 
 const taskId = "W1-T900974";
@@ -60,13 +59,13 @@ function fixture(t: TestContext, publicRecord = false) {
   return { root: repo.dir, ancestor, event };
 }
 
-function check(t: TestContext, f: ReturnType<typeof fixture>, readOpsScope?: OpsReader) {
+async function check(t: TestContext, f: ReturnType<typeof fixture>, readOpsScope?: OpsReader) {
   const lines: string[] = [];
   const log = t.mock.method(console, "log", (line: string) => { lines.push(line); });
   const error = t.mock.method(console, "error", (line: string) => { lines.push(line); });
   const previousCode = process.exitCode;
   try {
-    main(["--event-path", f.event], { root: f.root, readOpsScope });
+    await main(["--event-path", f.event], { root: f.root, readOpsScope });
     return { code: process.exitCode, lines };
   } finally {
     log.mock.restore();
@@ -75,9 +74,9 @@ function check(t: TestContext, f: ReturnType<typeof fixture>, readOpsScope?: Ops
   }
 }
 
-test("W1-T14974 criterion 1: the ops record at the merge base bounds the PR diff", t => {
+test("W1-T14974 criterion 1: the ops record at the merge base bounds the PR diff", async t => {
   const f = fixture(t);
-  const result = check(t, f, (id, mergeBase, root) => {
+  const result = await check(t, f, (id, mergeBase, root) => {
     assert.equal(id, taskId);
     assert.equal(mergeBase, f.ancestor);
     assert.equal(root, f.root);
@@ -87,9 +86,9 @@ test("W1-T14974 criterion 1: the ops record at the merge base bounds the PR diff
   assert.match(result.lines.join("\n"), /canonical-task-scope-exceeded.*scope: "b"\./);
 });
 
-test("W1-T14974 criterion 2: public scope wins and unreadable ops scope is named once", t => {
+test("W1-T14974 criterion 2: public scope wins and unreadable ops scope is named once", async t => {
   let opsReads = 0;
-  const publicTask = check(t, fixture(t, true), () => {
+  const publicTask = await check(t, fixture(t, true), () => {
     opsReads++;
     return { outcome: "found", files: ["a", "b"] };
   });
@@ -102,7 +101,7 @@ test("W1-T14974 criterion 2: public scope wins and unreadable ops scope is named
     (): OpsScope => ({ outcome: "unreadable" }),
     () => { throw new Error("private checkout diagnostic"); },
   ]) {
-    const result = check(t, f, readOpsScope);
+    const result = await check(t, f, readOpsScope);
     assert.equal(result.code, 0);
     assert.equal(result.lines.length, 1);
     assert.match(result.lines[0], new RegExp(`\\b${taskId}\\b.*scope unenforced: ops record unreadable`));
@@ -110,28 +109,28 @@ test("W1-T14974 criterion 2: public scope wins and unreadable ops scope is named
   }
 });
 
-test("the configured ops checkout supplies committed scope from before a later amendment", t => {
+test("a shared catalog filing is enforced when the local ops tracking ref predates it", async t => {
   const f = fixture(t);
   const ops = gitRepo({ scope: t, seedCommit: false });
-  const stateDir = join(f.root, "state");
-  mkdirSync(stateDir);
-  mkdirSync(join(f.root, "repos"));
-  writeFileSync(join(stateDir, "plan-destination.json"), JSON.stringify({ repository: "fixture/ops", kinds: [] }));
   const shardDir = join(ops.dir, "plan", "tasks.d");
   mkdirSync(shardDir, { recursive: true });
   writeFileSync(join(ops.dir, "plan", "tasks.yaml"), "[]\n");
   const shard = join(shardDir, `${taskId}-fixture.yaml`);
-  const commit = (files: string, date: string) => {
-    writeFileSync(shard, record(files, "W1-T1"));
-    ops.git("add", ".");
-    commitAt(ops.dir, "scope", date);
-  };
-  commit("a", "2026-01-01T00:00:00Z");
-  commit("a, b", "2026-01-03T00:00:00Z");
+  ops.git("add", ".");
+  commitAt(ops.dir, "empty ops catalog", "2026-01-01T00:00:00Z");
   ops.git("update-ref", "refs/remotes/origin/main", "HEAD");
-  renameSync(ops.dir, join(f.root, "repos", "ops"));
-
-  const result = check(t, f, (id, ancestor, root) => readOpsScopeAtMergeBase(id, ancestor, root, stateDir));
+  // The source's verified shared snapshot has the filed record, while this host's tracking ref does not.
+  writeFileSync(shard, record("a", "W1-T1"));
+  ops.git("add", ".");
+  commitAt(ops.dir, "file task", "2026-01-03T00:00:00Z");
+  const result = await check(t, f, (id, ancestor, root) => {
+    assert.equal(id, taskId);
+    assert.equal(ancestor, f.ancestor);
+    assert.equal(root, f.root);
+    return { outcome: "found", files: ["a"] };
+  });
   assert.equal(result.code, 1, result.lines.join("\n"));
   assert.match(result.lines.join("\n"), /canonical-task-scope-exceeded.*scope: "b"\./);
+  assert.deepEqual(ops.git("ls-tree", "-r", "--name-only", "refs/remotes/origin/main").split("\n")
+    .includes(`plan/tasks.d/${taskId}-fixture.yaml`), false);
 });
