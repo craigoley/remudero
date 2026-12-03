@@ -38660,12 +38660,9 @@ function createInboxBakeoffReplay(
           const prior = refusals.get(candidate.id);
           if (prior) throw new Error(`bake-off candidate ${candidate.id} stopped: ${prior}`);
           const cash = candidate.billing === "cash";
-          // Automatic subscription trials must not reach an API-key transport outside the cash reservation fence.
-          const spawnConfig = candidates !== undefined && !cash && config.overflow === "api_key"
-            ? { ...config, overflow: "none" as const } : config;
           // The trial pins its deployment separately from the inbox mount's routing capability.
           const args = buildInboxDraftSpawnArgs({
-            cwd: worktreePath, settingsFile, prompt, config: spawnConfig,
+            cwd: worktreePath, settingsFile, prompt, config,
             mount: cash ? { ...baseMount, provider: "cash", model: candidate.mountModel ?? baseMount.model }
               : { ...baseMount, model: candidate.model, provider: "claude" },
             disallowedTools: INBOX_DRAFT_DISALLOWED_TOOLS,

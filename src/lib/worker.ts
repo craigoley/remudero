@@ -212,6 +212,7 @@ import {
   codexHarnessCommits,
   codexReadOnly,
   spawnOpenWeightWorker,
+  captureClaudeApiLaunchObserver,
   FOUNDRY_CLAUDE_API_KEY_ENV,
   FOUNDRY_CLAUDE_ENDPOINT_ENV,
   type CodexCapacityDeps,
@@ -3782,6 +3783,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // sandbox config therefore lives inside the settings file, and the probe (verdict 7) confirms empirically that it engaged
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
+    const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -3795,7 +3797,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       // `stderrOutput` is fed from THIS closure rather than an `Options.stderr` callback, which the SDK never invokes for a
       // custom spawn (W1-T117).
       spawnClaudeCodeProcess: buildContainedSpawnFn(
-        spawnContained,
+        (spawnOpts, onStderr, onSpawnError) => {
+          observeClaudeApiLaunch?.(spawnOpts.env);
+          return spawnContained(spawnOpts, onStderr, onSpawnError);
+        },
         (chunk, failure) => {
           stderrOutput.push(chunk);
           if (failure) stderrFailure = failure;

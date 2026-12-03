@@ -5686,9 +5686,19 @@ export function reserveOpenWeightBudget(
 
 const cashReservationObserver = new AsyncLocalStorage<(requestId: string) => void>();
 
-/** A replay may save a restart fence before any admitted paid request can reach its transport. */
+/** A replay may save a restart fence before an admitted paid request or metered SDK launch. */
 export function withCashReservationObserver<T>(observer: (requestId: string) => void, replay: () => T): T {
   return cashReservationObserver.run(observer, replay);
+}
+
+/** API-key Claude workers bill through the SDK rather than the cash reservation store. Capture
+ * the replay observer before the SDK can invoke its launch callback from another async scope. */
+export function captureClaudeApiLaunchObserver(): ((env: NodeJS.ProcessEnv) => void) | undefined {
+  const observe = cashReservationObserver.getStore();
+  if (!observe) return undefined;
+  return (env) => {
+    if (env.ANTHROPIC_API_KEY) observe(`claude-api-launch-${randomUUID()}`);
+  };
 }
 
 /** W1-T14846: when a decision-model request settles, the day's settled decision dollars are written

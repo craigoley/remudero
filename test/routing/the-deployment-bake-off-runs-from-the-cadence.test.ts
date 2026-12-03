@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { AsyncResource } from "node:async_hooks";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
@@ -6,13 +8,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { buildMeasurementCadenceDaemonHooks, measurementBakeoffDeployments } from "#test/helpers/run-task-test.js";
 import { runDeploymentBakeoff, readBakeoffTrialState, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
-import { scoreCandidate } from "#src/lib/inbox-bakeoff.js";
+import { BAKEOFF_CASH_RESERVED_STEP, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { loadProposalRegistry } from "#src/lib/inbox.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { OPENWEIGHT_PRICES, OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_REASONING_EFFORTS, isFoundryClaudeDeployment, OpenWeightAllowanceExhaustedError, OpenWeightRequestTooLargeError, openWeightDeploymentReady, selectOpenWeightModel, markOpenWeightDeploymentAbsent, clearOpenWeightAbsence } from "#src/lib/worker-provider.js";
 import { CASH_RESPONSES_DEPLOYMENTS } from "#src/lib/cash-responses.js";
 import type { Config } from "#src/lib/config.js";
 import { spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
+import { spawnDetachedGroup } from "#src/lib/worker-containment.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -62,7 +65,7 @@ function cadenceFixture(refusal?: "fleet" | "foundry-claude", throws = false, re
     }
     return result;
   };
-  const hooks = () => buildMeasurementCadenceDaemonHooks({
+  const hooks = (spawnClaude?: (args: SpawnWorkerArgs) => Promise<WorkerResult> | undefined) => buildMeasurementCadenceDaemonHooks({
     config,
     policy: { values: { measurementCadence: { escalate: false } } } as never,
     creditedMergedIds: () => new Set(),
@@ -70,7 +73,10 @@ function cadenceFixture(refusal?: "fleet" | "foundry-claude", throws = false, re
     successorWatch: async () => ({}) as never,
     measurementReport: async () => ({}) as never,
     proofDebtInput: () => undefined,
-    bakeoff: { rawSpawn, repoClone: (args) => { seed.git("clone", "-q", origin.dir, args.at(-1)!); } },
+    bakeoff: { rawSpawn: (args) => {
+      const claude = args.mountProvider === "claude" ? spawnClaude?.(args) : undefined;
+      return claude ?? rawSpawn(args);
+    }, repoClone: (args) => { seed.git("clone", "-q", origin.dir, args.at(-1)!); } },
   });
   return { ...f, registry, calls, selected, hooks, config, clean: () => { f.clean(); seed.cleanup(); origin.cleanup(); } };
 }
@@ -128,21 +134,80 @@ test("W1-T10840: the measurement cadence runs the deployment bake-off once for a
   }
 });
 
-test("an automatic bake-off keeps its Claude subscription arms off API-key billing", async () => {
-  const f = cadenceFixture();
-  try {
+test("a bake-off fences a metered Claude subprocess before launch and leaves a no-key launch unfenced", async (t) => {
+  for (const withKey of [true, false]) await t.test(withKey ? "API overflow" : "subscription", async (t) => {
+    const f = cadenceFixture();
+    t.after(f.clean);
+    const savedHome = process.env.HOME;
+    const savedKey = process.env.ANTHROPIC_API_KEY;
+    t.after(() => {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = savedKey;
+    });
+    process.env.HOME = f.root;
+    if (withKey) process.env.ANTHROPIC_API_KEY = "fixture-only";
+    else delete process.env.ANTHROPIC_API_KEY;
     f.config.overflow = "api_key";
     f.config.dailyCapUsd = 10;
-    await f.hooks().runMeasurementCadence();
 
-    const claude = f.calls.filter((call) => call.mountProvider === "claude");
-    const cash = f.calls.filter((call) => call.mountProvider === "cash");
-    assert.ok(claude.length > 0);
-    assert.ok(cash.length > 0);
-    assert.ok(claude.every((call) => call.config?.overflow === "none"));
-    assert.ok(cash.every((call) => call.config?.overflow === "api_key"));
+    const sdkTransport = new AsyncResource("fixture-claude-sdk-transport");
+    t.after(() => sdkTransport.emitDestroy());
+    let started = false;
+    let completed = false;
+    const queryFn = (({ options }: { options: {
+      env: Record<string, string>;
+      spawnClaudeCodeProcess: (opts: unknown) => ChildProcessWithoutNullStreams;
+    } }) => (async function* () {
+      const pending = readBakeoffTrialState(f.stateDir).pending;
+      assert.equal(pending?.recovery?.cashReservationObserved, false, "the SDK has yet to start its child");
+      const child = sdkTransport.runInAsyncScope(options.spawnClaudeCodeProcess, undefined, {
+        command: process.execPath, cwd: f.root, env: { ...options.env, NODE_V8_COVERAGE: "" },
+        args: ["--input-type=module", "-e", `
+          import assert from "node:assert/strict";
+import { AsyncResource } from "node:async_hooks";
+          import { readFileSync } from "node:fs";
+          import { join } from "node:path";
+          const [stateDir, expectApi] = process.argv.slice(1);
+          assert.equal(Boolean(process.env.ANTHROPIC_API_KEY), expectApi === "true");
+          const pending = JSON.parse(readFileSync(join(stateDir, "bakeoff-trialed.json"), "utf8")).pending;
+          assert.equal(pending.recovery.cashReservationObserved, expectApi === "true");
+        `, f.stateDir, String(withKey)],
+      });
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", resolve);
+      });
+      assert.equal(code, 0, "the child sees its configured billing and the matching fence at process start");
+      completed = true;
+      yield { type: "result", subtype: "success", is_error: false, result: "done",
+        session_id: "cadence-claude", total_cost_usd: 0.02, num_turns: 1 };
+    })()) as unknown as SpawnWorkerArgs["queryFn"];
+    await f.hooks((args) => {
+      if (started || args.model !== "claude-sonnet-5-5") return undefined;
+      started = true;
+      return spawnWorker({
+        ...args,
+        queryFn,
+        keychain: {
+          platform: "linux", readCredentialFile: () => JSON.stringify({ claudeAiOauth: { accessToken: "fixture", expiresAt: 4102444800000 } }),
+        },
+        containment: { spawn: (options, onStderr, onSpawnError) => {
+          assert.equal(readBakeoffTrialState(f.stateDir).pending?.recovery?.cashReservationObserved, withKey,
+            "the restart fence must be present before invoking the real process launcher");
+          return spawnDetachedGroup(options, onStderr, onSpawnError);
+        } },
+      });
+    }).runMeasurementCadence();
+
+    assert.ok(started && completed, "the cadence reached the real non-frontier Claude spawn path");
+    const ledger = readFileSync(join(f.stateDir, "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const fences = ledger.filter(row => row.step === BAKEOFF_CASH_RESERVED_STEP);
+    assert.equal(fences.length, withKey ? 1 : 0);
+    if (withKey) assert.match(fences[0].request_id, /^claude-api-launch-/);
     assert.equal(f.config.overflow, "api_key");
-  } finally { f.clean(); }
+  });
 });
 
 test("W1-T10840: a changed deployment is trialed again", async () => {
