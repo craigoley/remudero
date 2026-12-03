@@ -1858,6 +1858,16 @@ scratch_guard() {
   done < <(printf '%s\n' "$PROTECTED_WORKTREE_ROOTS" | tr ':' '\n')
   return 0
 }
+# W1-T15931: rmd_retirement_git returns 128 for any promisor config on a Git without --no-lazy-fetch (Azure's 2.43),
+# so no read can fetch objects. That hold is right; this names it, so a healthy partial clone is not counted as broken
+# metadata. A config read touches no objects. The hold itself is unchanged: the caller still holds the unit.
+PARTIAL_CLONE_REASON="partial clone: this Git cannot read it without fetching"
+partial_clone_held() {
+  local repo="$1" top
+  [ "${RMD_RETIREMENT_NO_LAZY_FETCH:-0}" != 1 ] || return 1
+  top=$(cd -P -- "$repo" 2>/dev/null && pwd -P) || return 1
+  [ -n "$(git -c safe.directory="$top" -C "$repo" config --get-regexp '^(extensions\.partialclone|remote\..*\.promisor)$' 2>/dev/null)" ]
+}
 scratch_repo_check() {
   local repo="$1" gitdir status
   if [ -L "$repo/.git" ]; then SCRATCH_REASON="Git metadata has an unexpected type"; return 1; fi
@@ -2916,7 +2926,9 @@ preserve_unit() {
       case "$entry" in */.git) repo="${entry%/.git}" ;; *) descend="unreadable repository path"; break ;; esac
       if [ -L "$entry" ]; then descend="Git metadata has an unexpected type ($repo)"; break; fi
       if ! gitdir="$(rgit "$repo" rev-parse --absolute-git-dir 2>/dev/null)" || [ ! -d "$gitdir" ]; then
-        descend="history-unrecoverable: Git metadata is unreadable or missing ($repo)"; break
+        if partial_clone_held "$repo"; then descend="$PARTIAL_CLONE_REASON ($repo)"
+        else descend="history-unrecoverable: Git metadata is unreadable or missing ($repo)"; fi
+        break
       fi
       if [ -f "$gitdir/locked" ]; then descend="Git worktree is locked ($repo)"; break; fi
       if ! git_head_idle "$repo"; then descend="recent or unverified Git HEAD activity ($repo)"; break; fi
