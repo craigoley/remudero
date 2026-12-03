@@ -1718,7 +1718,7 @@ export const HOST_CAUSED_SUITE_REDS: HostCausedSuiteRedEntry[] = [
     file: "test/worker.test.ts",
     cause: "w1-t2205-e2e-darwin-keychain-asymmetry",
     count: 1,
-    note: "the e2e's CLAUDE_CODE_OAUTH_TOKEN determinism bypass (worker-home.ts) exists only on non-darwin; darwin has no token bypass at all",
+    note: "the e2e's CLAUDE_CODE_OAUTH_TOKEN determinism bypass (worker-home.ts) was non-darwin only; W1-T15917 gives darwin the same token bypass, so retire this entry once a darwin census counts 0",
     appliesTo: (f) => f.platform === "darwin",
   },
   {

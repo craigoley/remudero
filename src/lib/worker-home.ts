@@ -1431,6 +1431,10 @@ export interface EnsureWorkerKeychainOpts extends WorkerKeychainPaths {
    *  {@link classifyCredentialSidecar} to `Math.max(skew, expectedRunMs)`, so the constant becomes a
    *  FLOOR. (2) It then THROWS `credential-too-short-for-run` rather than spawning doomed to lose auth. */
   expectedRunMs?: number;
+  /** W1-T15917: the long-lived setup token (`CLAUDE_CODE_OAUTH_TOKEN`), which the CLI ranks above the keychain credential.
+   *  Set and non-empty, this call never reads the login keychain: a headless (ssh) session, whose login keychain is
+   *  locked, still spawns. Omitted reads `process.env.CLAUDE_CODE_OAUTH_TOKEN`. Appended LAST, so no positional caller shifts. */
+  envToken?: string;
 }
 
 /** Why THIS call did (or didn't) provision — the switch's audit trail (W1-T265), now also naming a
@@ -1451,6 +1455,8 @@ export interface WorkerKeychainSummary {
    *  check below and independent of whether `opts.expectedRunMs` was supplied, so a caller logging this
    *  field makes the rate answerable off-host. `undefined` exactly when no numeric expiry is known. */
   observedHeadroomMs?: number;
+  /** W1-T15917: which credential the worker authenticates with: the setup token from the environment, or the keychain copy. */
+  credential?: "oauth-token" | "keychain";
 }
 
 function classifyLoginReadError(err: unknown): WorkerKeychainReasonClass {
@@ -1907,6 +1913,13 @@ function deriveProvisionGate(opts: EnsureWorkerKeychainOpts, storeExists: boolea
  *  Provisioning requires an unlocked login keychain, initially and after account changes (W1-T265).
  *  Steady-state calls touch only the worker store, even when login is locked at cold boot. */
 export function ensureWorkerKeychain(opts: EnsureWorkerKeychainOpts): WorkerKeychainSummary {
+  // W1-T15917: a set setup token is the credential, as it already is off darwin (assertWorkerCredentialFile). Nothing is
+  // read from the login keychain, so a locked one (every ssh session) no longer refuses the spawn. Unset, nothing changes.
+  const envToken = "envToken" in opts ? opts.envToken : process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  if (typeof envToken === "string" && envToken.trim().length > 0) {
+    return { keychainPath: opts.keychainPath, provisioned: false, unlocked: true, account_label: opts.accountId,
+      reason: "skipped", credential: "oauth-token" };
+  }
   const runner = opts.runner ?? defaultSecurityRunner;
   const exists = opts.exists ?? existsSync;
 
@@ -2093,5 +2106,6 @@ export function ensureWorkerKeychain(opts: EnsureWorkerKeychainOpts): WorkerKeyc
           ? "credential-expired"
           : "skipped",
     observedHeadroomMs,
+    credential: "keychain",
   };
 }
