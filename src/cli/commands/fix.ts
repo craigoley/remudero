@@ -6,12 +6,12 @@ import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolve
 import { decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { buildFixProgressInput as buildShadowFixProgressInput, FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
-import { buildFixProgressInputWithHostedProofs, conflictRoundHeldHead, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
+import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
-import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
+import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeDeclaredAtMain } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
@@ -34,7 +34,7 @@ import { conflictedFilePaths } from "../../lib/hot-file-gardener.js";
 import { billingMode } from "../../lib/env.js";
 import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
-import { escalateWithJudge, escalationCause, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
+import { escalateWithJudge, escalationCause, escalationContractRevision, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
@@ -1018,10 +1018,12 @@ function resolveClearedEscalation(
   taskId: string,
   issueUrl: string,
   clearedCause: string,
+  contractChanged = false,
 ): void {
   const comment =
     `Resolved by change (W1-T5908): the cause this escalation was raised for has cleared — ${clearedCause}. ` +
-    `The fleet's merge-conflict repair is dispatched for this PR, so no human decision is pending; closing automatically.`;
+    (contractChanged ? "No human decision is pending." :
+      "The fleet's merge-conflict repair is dispatched for this PR, so no human decision is pending; closing automatically.");
   const row = { task_id: taskId, superseded_issue_url: issueUrl, resolved_by: "change", cleared_cause: clearedCause };
   try {
     if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
@@ -1104,7 +1106,8 @@ async function fixRungStandDownReason(
     redCheckNames?: readonly string[];
     pendingAnswer?: { spent?: true };
     current?: { conflictEvidenceCaptured: boolean; baseSha?: string; conflictRound?: true };
-    resolve?: (candidate: OpenIssue, clearedCause: string) => void;
+    recordedRevision?: (candidate: OpenIssue) => Promise<string | undefined>;
+    resolve?: (candidate: OpenIssue, clearedCause: string, contractChanged: boolean) => void;
   },
 ): Promise<{ reason: string; foreignHead?: { headSha: string; author: string }; foreignTree?: ForeignTreeStandDown; unchangedTree?: true } | undefined> {
   if (!readLiveState) return undefined;
@@ -1188,6 +1191,10 @@ async function fixRungStandDownReason(
     // The probe owns fail-open issue reads. Evaluate every match: a released question whose
     // close fails must not hide another unanswered question at the same held head.
     for (const candidate of openEscalation.find(openEscalation.key)) {
+      const sameHead = escalationHeadSha(candidate.body) === openEscalation.headSha;
+      const recorded = sameHead && escalationContractRevision(candidate.body) === undefined
+        ? await openEscalation.recordedRevision?.(candidate) : undefined;
+      const current = openEscalation.key.contractRevision;
       const alreadyAsked = openEscalationStandDownReason(
         openEscalation.headSha,
         candidate,
@@ -1195,16 +1202,19 @@ async function fixRungStandDownReason(
         openEscalation.current,
         openEscalation.redCheckNames,
         openEscalation.pendingAnswer,
+        recorded,
       );
       if (alreadyAsked) {
         log("fix.contract_hold", { kind: "open-escalation", pr_url: prUrl, head_sha: openEscalation.headSha,
           contract_revision: openEscalation.key.contractRevision, issue_url: candidate.url });
         return alreadyAsked;
       }
-      const clearedCause = escalationHeadSha(candidate.body) === openEscalation.headSha && openEscalation.current
-        ? clearedConflictEscalationCause(candidate.body, openEscalation.current)
-        : undefined;
-      if (clearedCause) openEscalation.resolve?.(candidate, clearedCause);
+      if (recorded !== undefined && current !== undefined && recorded !== current) {
+        openEscalation.resolve?.(candidate, `the task contract changed since this was asked (recorded ${recorded}, current ${current})`, true);
+      } else if (sameHead && openEscalation.current) {
+        const clearedCause = clearedConflictEscalationCause(candidate.body, openEscalation.current);
+        if (clearedCause) openEscalation.resolve?.(candidate, clearedCause, false);
+      }
     }
   }
 
@@ -2519,10 +2529,14 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 }
 
 export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
-  deps: { opsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & {
-    catalogLookup?: Omit<TaskLookupOptions, "stateDir">;
-    io?: Partial<OpsScopeAmendmentIo>;
-  } };
+  task: { catalog?: "public" | "ops" };
+  deps: {
+    opsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & {
+      catalogLookup?: Omit<TaskLookupOptions, "stateDir">;
+      io?: Partial<OpsScopeAmendmentIo>;
+    };
+    scopeDeclaredAtCatalogMain?: (taskId: string, paths: readonly string[]) => Promise<ScopeDeclaredAtMain | { unreadable: true }>;
+  };
   handOffCiWait?: boolean;
   resumeCi?: FixDispatchEvidence["resumeCi"];
   /** Verify and consume the handoff under the branch claim, after the rung's preflight. */
@@ -2733,6 +2747,11 @@ function changeRefusalInstruction(reason: string): string | undefined {
   return undefined;
 }
 
+const readFixEscalationBirths = createEscalationTriageHistoryReader({ slice: {
+  holder: "fix.escalation-births", steps: ["escalation.issue_opened"],
+  project: ({ step, task_id, issue_url, recordedContractRevision }) => ({ step, task_id, issue_url, recordedContractRevision }),
+} });
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
@@ -2757,6 +2776,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       runId: undefined,
       decisionSummary: null,
       contractRevision: undefined,
+      recordedContractRevision: currentContractRevision,
       consequence: null,
     };
   };
@@ -2860,7 +2880,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     criteria: Awaited<ReturnType<typeof reproductionCriteria>> } | undefined;
   const progressConstraint = () => [opts.constraint, progressApproach && `Progress judge approach: ${progressApproach}`,
     opts.failedApproaches?.length ? `Approaches that did not work (earlier rounds on this criterion):\n${opts.failedApproaches.map(a => `- ${a}`).join("\n")}` : undefined,
-    needsDesignNote,
+    needsDesignNote, scopeNote,
   ].filter(Boolean).join("\n\n") || undefined;
   // W1-T3579: computed ONCE, from the live task this rung was dispatched against — never
   // recomputed per round (a task's own contract cannot change mid-rung; only a FRESH `runFixRung`
@@ -2868,12 +2888,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // into both the pre-strike probe's key and the false-block producer below, so the two can never
   // disagree about "current".
   let currentContractRevision = taskContractRevision(opts.task);
-  const readNewPathContractRevision = async (): Promise<string | undefined> => {
+  const readPublicMain = async () => {
     const git = (args: string[], input?: string) =>
       hostWorktreeGitAsync(opts.worktreePath, args, { input, maxBuffer: 1 << 26 });
+    const commit = (await git(["rev-parse", "--verify", "refs/remotes/origin/main"])).trim();
+    return { commit, plan: await loadPlanAtRefAsync(opts.worktreePath, "plan/tasks.yaml", commit, git) };
+  };
+  const readNewPathContractRevision = async (): Promise<string | undefined> => {
     try {
-      const main = (await git(["rev-parse", "--verify", "refs/remotes/origin/main"])).trim();
-      const task = (await loadPlanAtRefAsync(opts.worktreePath, "plan/tasks.yaml", main, git)).byId.get(opts.taskId);
+      const task = (await readPublicMain()).plan.byId.get(opts.taskId);
       return task && taskContractRevision(task);
     } catch (error) {
       deps.log("fix.gate_read_error", { site: "rung.scope_refusal", read: "main_contract", error: String(error) });
@@ -2916,6 +2939,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let retriggers = 0;
   let needsDesignRefunds = 0;
   let needsDesignNote: string | undefined;
+  let scopeNote: string | undefined;
   const branchClaimLost = (): FixRungOutcome | undefined => {
     const reason = deps.branchClaim?.reacquire();
     if (reason === undefined) return undefined;
@@ -3079,6 +3103,29 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return { outcome: "unreadable", reason: String(error) };
     }
   };
+  async function scopeDeclaredAtCatalogMain(taskId: string, paths: readonly string[]): Promise<ScopeDeclaredAtMain | { unreadable: true }> {
+    try {
+      if (deps.scopeDeclaredAtCatalogMain) return await deps.scopeDeclaredAtCatalogMain(taskId, paths);
+      let commit: string | undefined;
+      let files: readonly string[] | undefined;
+      if (opts.task.catalog === "ops") {
+        const found = await findTaskInCatalogs(taskId, { ...deps.opsScopeAmendment?.catalogLookup, opsSnapshot: undefined,
+          stateDir: join(opts.config.root, "state"), byId: new Map() });
+        if (found.outcome !== "found" || found.lastGood) return { unreadable: true };
+        ({ commit, task: { files } } = found);
+      } else {
+        const main = await readPublicMain();
+        commit = main.commit;
+        files = main.plan.byId.get(taskId)?.files;
+      }
+      if (!commit || files === undefined) return { unreadable: true };
+      const undeclared = files.length === 0 ? [...paths] : changedPathsOutsideDeclaredFiles(paths, files);
+      return { declared: paths.filter(path => !undeclared.includes(path)), undeclared, commit };
+    } catch (error) {
+      deps.log("fix.gate_read_error", { site: "rung.scope", read: "main_contract", error: String(error) });
+      return { unreadable: true };
+    }
+  }
   const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false,
     extra: { retry?: 1; dropped_paths?: string[] } = {}, pendingCatalog?: "ops",
   ): Promise<ScopeAmendmentOutcome> => {
@@ -3485,6 +3532,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
     const repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath);
+    const recordedBirth = (history: ReadonlyArray<Record<string, unknown>>, issue: OpenIssue) => history.findLast(row =>
+      row.step === "escalation.issue_opened" && row.task_id === opts.taskId && row.issue_url === issue.url);
+    const birthRevision = (birth: Record<string, unknown> | undefined) => {
+      const revision = birth?.recordedContractRevision;
+      return typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision) ? revision : undefined;
+    };
+    let escalationBirths: ReturnType<typeof readFixEscalationBirths> | undefined;
+    const recordedRevision = async (issue: OpenIssue) => {
+      const live = recordedBirth(holdLedgerRows, issue);
+      if (live) return birthRevision(live);
+      const history = await (escalationBirths ??= readFixEscalationBirths(dirname(deps.ledgerPath)));
+      return history.ok ? birthRevision(recordedBirth(history.rows, issue)) : undefined;
+    };
     const holdHeadSha = prNumber === undefined || repairHistory === undefined ? currentPrHeadSha : conflictRoundHeldHead(
       { taskId: opts.taskId, prNumber, prUrl: opts.prUrl, headSha: currentPrHeadSha },
       holdLedgerRows,
@@ -3544,8 +3604,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             redCheckNames: noReviewYet ? currentCiFailures?.map(f => f.name) : undefined,
             current: { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(currentMergeConflict), baseSha: opts.baseSha,
               ...(hasCapturedMergeConflictEvidence(currentMergeConflict) ? { conflictRound: true as const } : {}) },
-            resolve: (candidate: OpenIssue, clearedCause: string) =>
-              resolveClearedEscalation(deps.issues, deps.log, opts.taskId, candidate.url, clearedCause),
+            recordedRevision: opts.task.catalog === "ops" ? recordedRevision : undefined,
+            resolve: (candidate: OpenIssue, clearedCause: string, contractChanged: boolean) =>
+              resolveClearedEscalation(deps.issues, deps.log, opts.taskId, candidate.url, clearedCause, contractChanged),
           }
         : undefined,
     );
@@ -5729,6 +5790,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log("fix.scope_amendment", { outcome: "registration-admitted", paths: action.paths, head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
       return { kind: "commit" };
     };
+    const checkCatalogScope = async (action: ReturnType<typeof decideFixOutcomeAction>) => {
+      if (action.kind !== "scope-needed" || unfiledScope) return action;
+      const fact = await scopeDeclaredAtCatalogMain(opts.taskId, action.paths);
+      return "unreadable" in fact ? action : decideFixOutcomeAction(fixOutcome, {
+        admitTests: admitFixTests, attribution: action.attribution, declaredAtMain: fact, roundFiles: opts.task.files,
+      });
+    };
     ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
     let fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
     // Attribution gets first say. Only a scope request that still needs action can use saved edits
@@ -5750,6 +5818,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       fixAction = { kind: "commit" };
       fixOutcome = { kind: "FIXED" };
     }
+    fixAction = await checkCatalogScope(fixAction);
     // W1-T8524: one derived subject for every round that left edits; the task title is the last source.
     const roundDerivedCommit = () => derivedFixCommit([priorCiFailures?.[0]?.name, unmet[0]?.claim, gateFailuresNow?.[0]?.reason, opts.task.title]
       .find((source) => source !== undefined && source.trim().length > 0), opts.prUrl);
@@ -5810,7 +5879,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const answeredReport = `${workerTranscript(fixResult)}\n${workerTranscript(answer)}`;
         fixOutcome = anchoredFixOutcome(answeredReport);
         ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
-        fixAction = admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) })));
+        const action = decideFixOutcomeAction(fixOutcome, { admitTests: admitFixTests, attribution: await attributeRed(fixOutcome) });
+        fixAction = await checkCatalogScope(admitUnfiledOwnDiff(admitOwnVerbRows(action)));
         if (["legacy", "commit"].includes(fixAction.kind)) {
           harnessCommitCount = harnessCommit(answeredReport, { subjectSource: "re-asked", ...outcomeCommitOptions(), derivedCommit: roundDerivedCommit() });
         }
@@ -5936,8 +6006,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           `RETRIGGER-SHAPED (W1-T2403: an empty commit, or a subject naming a known-flaky re-trigger) — not ` +
           `spending strike ${attempt}/${opts.strikeCap}: ${opts.prUrl}`,
       );
-    } else {
-      if (renameRefusal || (fixAction.kind !== "scope-needed" && (!harnessCommitRefused || mergeCommitRefused || markerCommitRefused || censusCheck?.refusal !== undefined))) strikes = attempt;
+    } else if (fixAction.kind !== "scope-contract-moved") {
+      const answeringScope = fixAction.kind === "scope-declared" && scopeNote === undefined;
+      if (renameRefusal || (!answeringScope && fixAction.kind !== "scope-needed" && (!harnessCommitRefused || mergeCommitRefused || markerCommitRefused || censusCheck?.refusal !== undefined))) strikes = attempt;
       logFixDispatch({
         round_id: roundId,
         ...fixReceipt.joinFields(),
@@ -5964,7 +6035,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         // W1-T4803: which files conflicted, so the hot-file gardener can rank them by PR minutes.
         conflicted_files: conflictedFilePaths(currentMergeConflict), ...conflictBaseField(),
       });
-      if (!harnessCommitRefused) deps.say(
+      if (!harnessCommitRefused && !answeringScope) deps.say(
         currentMergeConflict !== undefined
           ? `fix rung: strike ${strikes}/${opts.strikeCap} (${round}) — dispatching ONE merge-conflict fix worker for ` +
             `${(currentMergeConflict.files ?? []).length} conflicting file(s)`
@@ -6408,6 +6479,24 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       });
       return decision;
     };
+    if (fixAction.kind === "scope-declared" || fixAction.kind === "scope-contract-moved") {
+      const { paths, commit } = fixAction;
+      const catalog = opts.task.catalog ?? "public";
+      const scopeFields = { paths, catalog, main_sha: commit, head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId };
+      const declaration = `${paths.join(", ")} are declared in ${opts.taskId}'s files at ${catalog} main ${commit}`;
+      if (fixAction.kind === "scope-contract-moved") {
+        const reason = `${declaration}. The fix round's contract predates that scope.`;
+        deps.log("fix.stood_down", { ...scopeFields, site: "rung.scope_contract_moved", reason });
+        logFixDone(undefined, "scope_contract_moved");
+        return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
+      }
+      deps.log("fix.scope_amendment", { ...scopeFields, outcome: "already-declared" });
+      const note = `${declaration}. Edit them and skip NEEDS_SCOPE for those paths.`;
+      if (scopeNote !== note) lastGateSnapshot = undefined;
+      scopeNote = note;
+      logFixDone(undefined, "scope_already_declared");
+      continue;
+    }
     if (fixAction.kind === "scope-needed") {
       const scopeAction = fixAction;
       deps.log("fix.scope_needed", { paths: fixAction.paths, head_sha: priorHeadSha,

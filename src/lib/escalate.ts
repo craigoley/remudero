@@ -150,6 +150,8 @@ export interface Escalation {
   /** W1-T3579: current authoritative taskContractRevision distinguishes newly authorized repairs
    *  on an unchanged head. Like head/cause, absent on either side preserves legacy dedup. */
   contractRevision?: string;
+  /** The fix rung's task revision at issue birth, kept only in the ledger. */
+  recordedContractRevision?: string;
   /** W1-T313: summarizeEscalation's birth-time card, which opens the issue body. */
   decisionSummary?: DecisionSummary | null;
   /** W1-T2498: inaction consequence; missing is annotated, never held. Explicit `null` counts as
@@ -1660,6 +1662,7 @@ export function openEscalationStandDownReason(
   current?: { conflictEvidenceCaptured: boolean; baseSha?: string; conflictRound?: true },
   redCheckNames?: readonly string[],
   pendingAnswer?: { spent?: true; fleetAnswered?: true },
+  recordedContractRevision?: string,
 ): { reason: string } | undefined {
   // W1-T15393: a fleet answer never releases needs-human; that label is the operator's override.
   if (pendingAnswer && !pendingAnswer.spent && !pendingAnswer.fleetAnswered) return undefined;
@@ -1678,7 +1681,7 @@ export function openEscalationStandDownReason(
   // "stop fixing things", so both fail open.
   if (candidateHead === undefined || candidateHead !== headSha) return undefined;
   if (current?.conflictRound && escalationIssueCause(candidate.body) !== "conflict") return undefined;
-  const candidateRevision = escalationContractRevision(candidate.body);
+  const candidateRevision = escalationContractRevision(candidate.body) ?? recordedContractRevision;
   // W1-T3579: a genuine disagreement between the RECORDED and CURRENT contract revision means the
   // question this issue asked has since changed underneath it — re-admit rather than stand down.
   // Either side missing (a legacy issue, or a caller with no live task to hash) says nothing, so
@@ -2100,9 +2103,11 @@ function ledgerClassTier(e: Escalation, ledgerPath: string): TriageEvidence["cla
 
 /** The escalation as the later re-judge reads it back from the `issue_opened` row. An escalation whose
  *  fields cannot be serialised is still raised: it simply carries no subject, so it is never re-judged. */
-function serialisableSubject(e: Escalation): { triage_subject?: Escalation } {
+function serialisableSubject(e: Escalation): { triage_subject?: Escalation; recordedContractRevision?: string } {
+  const { recordedContractRevision, ...subject } = e;
   try {
-    return { triage_subject: JSON.parse(JSON.stringify(e)) as Escalation };
+    return { triage_subject: JSON.parse(JSON.stringify(subject)) as Escalation,
+      ...(recordedContractRevision === undefined ? {} : { recordedContractRevision }) };
   } catch {
     // deliberate: an unserialisable escalation is raised without a subject (see above); nothing is lost but the re-judge.
     return {};

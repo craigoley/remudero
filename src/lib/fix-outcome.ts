@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { BaseProbeOutcome, ImportClosureRead } from "./base-reproduction.js";
 import { censusWalksOf } from "./ci-parity.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { changedPathsOutsideDeclaredFiles } from "./sweep.js";
 
 export type FixOutcome =
   | { kind: "FIXED" | "BASE_RED" | "FLAKE" }
@@ -12,10 +13,13 @@ export type FixOutcome =
 /** W1-T9561: a NEEDS_SCOPE the harness sent to the flake rerun, because the PR's diff cannot reach its red. */
 export type ScopeReroute = { paths: string[]; attribution: RedAttribution };
 
+export type ScopeDeclaredAtMain = { declared: string[]; undeclared: string[]; commit: string };
+
 export type FixOutcomeAction =
   | { kind: "legacy" | "commit" | "verify-base" }
   | { kind: "rerun-once"; rerouted?: ScopeReroute }
   | { kind: "scope-needed"; testPaths: string[]; paths: string[]; attribution?: RedAttribution }
+  | { kind: "scope-declared" | "scope-contract-moved"; paths: string[]; commit: string }
   | { kind: "hand-off"; reason: string };
 
 // The prompt lists each outcome as "FIX_OUTCOME: FLAKE — <what it means>", and workers echo that shape back.
@@ -44,7 +48,9 @@ export function anchoredFixOutcome(report: string): FixOutcome | undefined {
   return undefined;
 }
 
-export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: { admitTests: boolean; attribution?: RedAttribution }): FixOutcomeAction {
+export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
+  admitTests: boolean; attribution?: RedAttribution; declaredAtMain?: ScopeDeclaredAtMain; roundFiles?: readonly string[];
+}): FixOutcomeAction {
   if (!outcome) return { kind: "legacy" };
   switch (outcome.kind) {
     case "FIXED": return { kind: "commit" };
@@ -53,8 +59,18 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
     case "NEEDS_DESIGN": return { kind: "hand-off", reason: outcome.reason };
     case "NEEDS_SCOPE": {
       const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/")) : [];
-      const paths = outcome.paths.filter((path) => !testPaths.includes(path));
+      let paths = outcome.paths.filter((path) => !testPaths.includes(path));
       if (paths.length === 0) return { kind: "commit" };
+      const atMain = facts.declaredAtMain;
+      if (atMain) {
+        if (paths.every(path => atMain.declared.includes(path))) {
+          const outsideRound = facts.roundFiles?.length ? changedPathsOutsideDeclaredFiles(paths, facts.roundFiles) : paths;
+          return outsideRound.length > 0
+            ? { kind: "scope-contract-moved", paths: outsideRound, commit: atMain.commit }
+            : { kind: "scope-declared", paths, commit: atMain.commit };
+        }
+        paths = paths.filter(path => atMain.undeclared.includes(path));
+      }
       // W1-T9561: only evidence the diff cannot reach the red reroutes; `diff-reaches` and `unknown` keep the amendment.
       return facts.attribution?.kind === "diff-cannot-reach"
         ? { kind: "rerun-once", rerouted: { paths: outcome.paths, attribution: facts.attribution } }
