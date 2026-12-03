@@ -5679,20 +5679,18 @@ export function reserveOpenWeightBudget(
       result: { reservedUsd: wantUsd, committedUsd: committedUsd + wantUsd, capUsd },
     };
   }, input.beforeCommit, sharedCashAllowancePath(config) !== undefined);
-  // Report only after admission succeeds, while the caller still cannot send the request.
+  // Fence admitted cash before transport.
   cashReservationObserver.getStore()?.(input.requestId);
   return result;
 }
 
 const cashReservationObserver = new AsyncLocalStorage<(requestId: string) => void>();
 
-/** A replay may save a restart fence before an admitted paid request or metered SDK launch. */
 export function withCashReservationObserver<T>(observer: (requestId: string) => void, replay: () => T): T {
   return cashReservationObserver.run(observer, replay);
 }
 
-/** API-key Claude workers bill through the SDK rather than the cash reservation store. Capture
- * the replay observer before the SDK can invoke its launch callback from another async scope. */
+/** Capture the API-key Claude fence before the SDK changes async scope. */
 export function captureClaudeApiLaunchObserver(): ((env: NodeJS.ProcessEnv) => void) | undefined {
   const observe = cashReservationObserver.getStore();
   if (!observe) return undefined;
