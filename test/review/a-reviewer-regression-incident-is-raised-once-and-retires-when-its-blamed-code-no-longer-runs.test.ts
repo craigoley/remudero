@@ -523,6 +523,8 @@ test("W1-T13393: a sha that read regressed on its run is measured at the run's l
   const state = h.load();
   const incident = state.incident!;
   assert.ok(incident, "the run opens the thin outage");
+  assert.equal(incident.openingRunFrom, state.shas[outage[0]!]!.seq,
+    "the persisted incident includes the first SHA that contributed to its opening judgment");
   const newest = Object.values(state.shas).filter((rec) => rec.regressedAt !== undefined).sort((a, b) => b.seq - a.seq)[0]!;
   assert.ok(newest.regressedRun, "the newest regressed sha read regressed on its run");
   assert.ok(newest.regressedRun.n > health.shaCounts(newest).n, "its run is wider than its own sample");

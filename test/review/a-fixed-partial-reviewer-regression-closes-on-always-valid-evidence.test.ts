@@ -116,6 +116,14 @@ test("a fixed partial reviewer regression closes on the sequential test where th
   const back = afterFix(shape, clean.n, 0);
   assert.ok(back.test?.kind === "sequential" && back.test.logEvidence >= back.test.logThreshold);
   assert.equal(back.test.logThreshold, Math.log(2 / health.REVIEWER_CLOSE_ALPHA));
+
+  // An incremental checkpoint written before timestamps existed has one post on a newer SHA. Its absence of
+  // ordering evidence doesn't invalidate the fresh outcomes recorded after the upgrade.
+  const legacy = shaRecord(fake("legacy-clean-prefix"), ++shape.state.seq, 1, 0);
+  delete legacy.unitOutcomeAt;
+  shape.state.shas[legacy.sha] = legacy;
+  const refused = Math.floor((closed.n * 6) / 1000);
+  assert.equal(afterFix(shape, closed.n - refused, refused).test?.kind, "sequential");
 });
 
 test("a reviewer still failing at its regressed level never closes, however long it runs", () => {
@@ -205,6 +213,35 @@ test("the sequential close requires successful reviews of the affected PR heads 
   shape.state.shas[legacy.sha] = legacy;
   assert.equal(health.returnedToBaseline(shape.state, shape.incident, legacy.sha).returned, false,
     "a legacy state without completion times cannot prove an unbroken stretch");
+  health.ingestReviewerHealthRows(shape.state, Object.keys(legacy.units).map((unit) => {
+    const [pr_url, head_sha] = unit.split("#");
+    return { pr_url, head_sha, reviewer_code_sha: legacy.sha, ts: tick(), step: "review.posted" };
+  }));
+  assert.equal(health.returnedToBaseline(shape.state, shape.incident, legacy.sha).test?.kind, "sequential",
+    "new terminal rows for the same PR heads establish fresh evidence");
+  legacy.unitOutcomeAt![retested[0]!] = "";
+  assert.equal(health.returnedToBaseline(shape.state, shape.incident, legacy.sha).returned, false,
+    "an invalid completion time in new data is not a trustworthy observation");
+
+  const run = incidentAt({ k: 3, n: 3 });
+  const trigger = run.state.shas[run.incident.regressedSha]!;
+  const early = shaRecord(fake("early-run-contributor"), trigger.seq - 1, 0, 0);
+  const firstUnit = affectedHeads(run.state)[0]!;
+  early.units[firstUnit] = trigger.units[firstUnit]!;
+  early.unitOutcomeAt![firstUnit] = trigger.unitOutcomeAt![firstUnit]!;
+  delete trigger.units[firstUnit];
+  delete trigger.unitOutcomeAt![firstUnit];
+  run.state.shas[early.sha] = early;
+  run.incident.evidence.run = { shas: 2, since: null };
+  const laterHeads = affectedHeads(run.state).filter((unit) => unit !== firstUnit);
+  assert.equal(afterFixInOrder(run, "p".repeat(39), laterHeads).returned, false,
+    "the first SHA in the opening run supplied an affected head");
+  assert.equal(afterFix(run, 39, 0).test?.kind, "sequential");
+
+  const incomplete = structuredClone(run);
+  delete incomplete.state.shas[early.sha];
+  assert.equal(afterFix(incomplete, 39, 0).returned, false,
+    "an older checkpoint that already pooled a contributor cannot prove recovery");
 });
 
 test("a clean stretch shorter than the regressed sample does not close the incident", () => {
@@ -243,6 +280,21 @@ test("a clean stretch shorter than the regressed sample does not close the incid
   assert.equal(health.returnedToBaseline(state, state.incident!, newer).returned, false, "the late refusal leaves a clean stretch of only 24");
   health.ingestReviewerHealthRows(state, [shadowOutcome(newer, fresh(8))]);
   assert.equal(health.returnedToBaseline(state, state.incident!, newer).test?.kind, "sequential");
+
+  // A later refusal can also complete on the regressed SHA itself. It cannot supply newer-code
+  // rate evidence, but neither side of that refusal should be joined into one clean stretch.
+  const late = structuredClone(shape.state);
+  late.pooled = { k: 1_600, n: 526_700, shas: 147_500 }; // Leave room for the sequential close after a fresh stretch.
+  const regressed = late.incident!.regressedSha;
+  health.ingestReviewerHealthRows(late, [
+    ...retested.slice(0, 12).map((unit) => shadowOutcome(newer, unit)),
+    shadowOutcome(regressed, retested[12]!, true),
+    ...retested.slice(12).map((unit) => shadowOutcome(newer, unit)),
+    ...Array.from({ length: 5 }, (_, i) => shadowOutcome(newer, fresh(i))),
+  ]);
+  assert.equal(health.returnedToBaseline(late, late.incident!, newer).returned, false, "twelve plus thirteen are separate");
+  health.ingestReviewerHealthRows(late, Array.from({ length: 12 }, (_, i) => shadowOutcome(newer, fresh(i + 5))));
+  assert.equal(health.returnedToBaseline(late, late.incident!, newer).test?.kind, "sequential");
   const back = afterFix(shape, 25, 0);
   assert.equal(back.returned, true, "25 unbroken");
   assert.equal(back.test?.kind, "sequential");
@@ -295,6 +347,15 @@ test("a storm that came and went is measured at the rate across the whole incide
   assert.equal(afterFix(intermittentPartial, 40, 0).returned, false, "the lower bound lengthens the required clean stretch");
   const intermittentClose = sequentialAt(intermittentPartial);
   assert.ok(intermittentClose && intermittentClose.n > 40);
+
+  // The required look can tie after rounding even when the bounds differ. Five posts between two 3/3
+  // bursts distinguish the closes by one look.
+  const twoBursts = incidentAt({ k: 3, n: 3 }, [{ clean: 0, refused: 3 }]);
+  const fiveBetween = incidentAt({ k: 3, n: 3 }, [{ clean: 5, refused: 3 }]);
+  const gaplessLook = sequentialAt(twoBursts)!;
+  const withGap = sequentialAt(fiveBetween)!;
+  assert.equal(gaplessLook.n, 39);
+  assert.equal(withGap.n, 40);
 });
 
 test("a total outage still closes no later than the interval test closes it", () => {
