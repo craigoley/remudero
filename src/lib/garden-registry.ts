@@ -27,7 +27,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
-import { FLOW_GARDENER_FAILED_STEP, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
+import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
 import {
@@ -93,7 +93,7 @@ type PacedGardenName = RegisteredGardenName | "conflict";
 
 /** Operator 2026-11-01 ("something that manages this running as a part of rmd on any repo its managing"): the
  *  gardens that also run on a non-self managed target, over THAT repository. Every other garden stays self-only. */
-export const PER_TARGET_GARDEN_NAMES: readonly RegisteredGardenName[] = ["issue-revalidation"];
+export const PER_TARGET_GARDEN_NAMES: readonly RegisteredGardenName[] = ["flow", "issue-revalidation"];
 
 /** Disabled Inbox mode is represented consistently in starters, due probes and runtime health. */
 export function registeredGardenEnabled(name: RegisteredGardenName, isSelf: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -1007,20 +1007,27 @@ export function selectorShadowGardenPass(
 
 /** W1-T5904: one daily flow pass as the daemon builds it — the ledger union, GitHub's CI timings through
  *  `io` (absent: the gh transport) and the shared filing path. Its due probe skips a reported day. */
-export interface FlowGardenIo extends Pick<SelectorShadowGhReads, "readJson"> { admission?: AdmissionFlowInput }
+export interface FlowGardenIo extends Pick<SelectorShadowGhReads, "readJson"> { admission?: AdmissionFlowInput; shadow?: boolean }
 export function flowGardenPass(
   d: GardenerDeps, owner: string, repo: string, mintTaskId: (filingBranch: string) => string, io: FlowGardenIo = {},
 ): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
+  const shadowRepository = io.shadow ? `${owner}/${repo}` : undefined;
   const pass = async (): Promise<void> => {
+    const deps: GardenerDeps = shadowRepository === undefined ? d
+      : { ...d, log: (step, extra = {}) => d.log(step, { ...extra, repository: shadowRepository }) };
     try {
-      const queueReaderEnabled = io.readJson !== undefined || (io.admission !== undefined && io.admission.readCorpus === undefined);
-      await runFlowGardener(d, { mintTaskId, readCi: flowCiReader(owner, repo, io.readJson),
-        ...(queueReaderEnabled ? { readOpenQueue: flowOpenQueueReader(owner, repo, io.readJson, d.clock) } : {}), admission: io.admission });
+      const queueReaderEnabled = io.shadow || io.readJson !== undefined || (io.admission !== undefined && io.admission.readCorpus === undefined);
+      const shadow = shadowRepository === undefined ? undefined : {
+        repository: shadowRepository,
+        logCandidate: (day: string, key: string, slowest: number[]) => deps.log(FLOW_WOULD_FILE_STEP, { day, mode: "shadow", key, slowest }),
+      };
+      await runFlowGardener(deps, { mintTaskId, readCi: flowCiReader(owner, repo, io.readJson),
+        ...(queueReaderEnabled ? { readOpenQueue: flowOpenQueueReader(owner, repo, io.readJson, d.clock) } : {}), admission: io.admission }, { shadow });
     } catch (e) {
-      d.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
+      deps.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
     }
   };
-  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock) });
+  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) });
 }
 
 /** The conflict pass stays beside the full sweep's snapshot, claims and broker. */

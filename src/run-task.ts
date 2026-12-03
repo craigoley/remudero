@@ -6505,7 +6505,9 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
     ? deps.preflight(tree, sha, { ...meta, headRef: pr.headRefName })
     : planPrPreflightAtCommitAsync(tree, sha, { ...meta, headRef: pr.headRefName }, { log: deps.log });
   let roundId: string | undefined;
+  const target = ownerRepoFromPrUrl(pr.prUrl);
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
+    ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-conflict" });
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
@@ -6596,7 +6598,9 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     : planPrPreflightAtCommitAsync(tree, sha, { ...meta, headRef: pr.headRefName }, { log: deps.log });
   const files = input.task.files.filter((path) => isInPlanScope(path) && !path.split("/").includes(".."));
   let roundId: string | undefined;
+  const target = ownerRepoFromPrUrl(pr.prUrl);
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
+    ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-gate" });
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
@@ -29961,6 +29965,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       return selectorShadowGardenPass(d, owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions));
     }
     case "flow":
+      if (ctx.isSelf === false) {
+        return flowGardenPass(deps("flow"), owner, repo,
+          () => { throw new Error("managed flow cannot mint a task id"); }, { shadow: true });
+      }
       return flowGardenPass(deps("flow"), owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         { admission: { owner, repo, settings: config.contributorAdmission } });
     // W1-T8864: every open issue re-checked against current evidence. Shadow until the operator flips
