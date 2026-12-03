@@ -820,14 +820,22 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   // exact one moves the W1-T11448 reopened incident's close from 22 clean reviews to 31, past the 30 it must close on.
   const level = regressedLevel(incident, regressed.at(-1));
   if (level.n === 0) return { returned: false, judgment };
-  // A clean stretch shorter than the regressed level's own sample closes nothing, by either test: outcomes come in bursts,
-  // not one by one, so a lull shorter than the outage it follows is no evidence the outage ended (replayed without this,
-  // the recorded October rows close the 10-20 storm on 5 clean reviews and reopen it on the next refusals). Every
-  // extension of the incident moves `since`, so the pool, and both tests, start again.
-  if (n < level.n) return { returned: false, judgment };
-  // Both tests measure against the rate across the WHOLE incident, the clean shas between its regressed ones included,
-  // when that is lower than the newest regressed level: the newest regressed sha was picked BECAUSE it read high, and a
-  // storm that comes and goes is not shown fixed by a clean stretch of a length it already had while broken.
+  if (judgment.interval.upper < wilsonInterval(level.k, level.n, judgment.z).lower) return { returned: true, judgment, test: { kind: "interval" } };
+  // The interval test is read afresh at every evaluation and at the family tail, so a PARTIAL regression measured
+  // against a steady background of by-design refusals needs tens of thousands of clean reviews, or never closes
+  // (W1-T13393's measure: 1 of 21 needs 10,063 at k=0 and never closes at 0.3% or more). The sequential test asks the
+  // one question a close asks, once per incident, and stays valid however often it is read. It only ever closes sooner:
+  // the interval close above is origin/main's, unchanged, so nothing it closed stays open longer.
+  // It reads only an UNBROKEN clean stretch at least as long as the regressed level's own sample: outcomes come in
+  // bursts, not one by one, so a lull shorter than the outage it follows is no evidence the outage ended, and a refusal
+  // inside the stretch breaks it (replayed without this, the recorded October rows close the 10-20 storm on 5 clean
+  // reviews and reopen it on the next refusals). Every extension of the incident moves `since`, so the pool, the
+  // stretch and the test start again.
+  if (longestCleanStretch(state, since) < level.n) return { returned: false, judgment };
+  // Its null is the LOWEST failure rate the incident plausibly ran at: the newest regressed level's exact lower bound,
+  // or the whole incident window's (the clean shas between its regressed ones included) when that is lower. The newest
+  // regressed sha was picked BECAUSE it read high; a storm that came and went is never held to a higher rate than the
+  // same bursts with no gap between them, since a clean outcome added to a window only lowers its bound.
   let wk = 0, wn = 0;
   for (const rec of Object.values(state.shas)) {
     if (rec.healed || rec.seq < incident.regressedSeq || rec.seq > since) continue;
@@ -835,16 +843,28 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
     wk += c.k;
     wn += c.n;
   }
-  const against = wn > 0 && wk * level.n < level.k * wn ? { k: wk, n: wn } : level;
-  if (judgment.interval.upper < wilsonInterval(against.k, against.n, judgment.z).lower) return { returned: true, judgment, test: { kind: "interval" } };
-  // The interval test is read afresh at every evaluation and at the family tail, so a PARTIAL regression measured
-  // against a steady background of by-design refusals needs tens of thousands of clean reviews, or never closes
-  // (W1-T13393's measure: 1 of 21 needs 10,063 at k=0 and never closes at 0.3% or more). The sequential test asks the
-  // one question a close asks, once per incident, and stays valid however often it is read.
-  const sequential = sequentialCloseEvidence(k, n, against);
+  const whole = sequentialCloseEvidence(k, n, { k: wk, n: wn });
+  const newest = sequentialCloseEvidence(k, n, level);
+  const sequential = whole.levelLower > 0 && whole.levelLower < newest.levelLower ? whole : newest;
   return sequential.closes
     ? { returned: true, judgment, test: { kind: "sequential", logEvidence: sequential.logEvidence, logThreshold: sequential.logThreshold, levelLower: sequential.levelLower } }
     : { returned: false, judgment };
+}
+
+/** The longest run of counted outcomes with no failure among the non-healed, non-regressed shas after `since`, in the
+ *  order they were first recorded: shas by seq, a sha's units as they were first seen. */
+function longestCleanStretch(state: ReviewerHealthState, since: number): number {
+  const shas = Object.values(state.shas).filter((rec) => rec.seq > since && !rec.healed && rec.regressedAt === undefined)
+    .sort((a, b) => a.seq - b.seq);
+  let run = 0, longest = 0;
+  for (const rec of shas) {
+    for (const cls of Object.values(rec.units)) {
+      if (cls === "withheld-failure" || cls === "withheld-pending" || cls === "carried") continue;
+      run = isFailure(cls) ? 0 : run + 1;
+      longest = Math.max(longest, run);
+    }
+  }
+  return longest;
 }
 
 /** The error a sequential close may make: half bounds the regressed level from below, half the post-fix evidence. One

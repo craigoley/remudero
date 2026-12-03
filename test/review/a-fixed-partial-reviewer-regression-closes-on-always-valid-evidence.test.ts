@@ -30,6 +30,18 @@ function shaRecord(sha: string, seq: number, posted: number, refused: number, re
     ...(regressedAt === undefined ? {} : { regressedAt }) };
 }
 
+/** One reviewer code sha whose units arrive in `pattern` order: "p" a clean post, "r" a setup refusal. */
+function patternRecord(sha: string, seq: number, pattern: string): ShaRecord {
+  const rec = shaRecord(sha, seq, 0, 0);
+  let refused = 0;
+  for (const [i, c] of [...pattern].entries()) {
+    rec.units[`${PULL}/${seq * 10_000 + i}#${fake(`${sha}-${i}`)}`] = c === "r" ? "setup-refused" : "posted";
+    if (c === "r") refused += 1;
+  }
+  if (refused > 0) rec.reasons = { "head-task-metadata-unavailable": refused };
+  return rec;
+}
+
 /**
  * An incident opened on one regressed sha at `level` (k of n), against a pre-incident baseline that carries the steady
  * background of by-design refusals (16 of 5267, 0.3%). `between` adds clean shas between further regressed shas, so the
@@ -58,6 +70,14 @@ function incidentAt(level: { k: number; n: number }, between: Array<{ clean: num
   };
   state.incident = incident;
   return { state, incident };
+}
+
+/** The current reviewer after the fix, its units in `pattern` order on one fresh sha. */
+function afterFixInOrder(shape: ReturnType<typeof incidentAt>, pattern: string) {
+  const s = structuredClone(shape.state);
+  const fixed = fake(`fixed-pattern-${pattern}`);
+  s.shas[fixed] = patternRecord(fixed, s.seq + 1, pattern);
+  return health.returnedToBaseline(s, s.incident!, fixed);
 }
 
 /** The current reviewer after the fix: `posted` clean units and `refused` refusals on one fresh sha. */
@@ -132,7 +152,13 @@ test("invariant: reading the sequential test at every review errs at most half t
         next[k]! += alive[k]! * (1 - p0);
         next[k + 1]! += alive[k]! * p0;
       }
-      for (let k = 0; k < next.length && health.sequentialCloseEvidence(k, n, level).closes; k++) {
+      // The boundary, found by bisection over k (a prefix, as checked above): every path at or below it has crossed.
+      let lo = -1, hi = n + 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (health.sequentialCloseEvidence(mid, n, level).closes) lo = mid; else hi = mid;
+      }
+      for (let k = 0; k <= lo; k++) {
         crossed += next[k]!;
         next[k] = 0;
       }
@@ -158,38 +184,57 @@ test("a reviewer failing at or above its regressed rate carries no evidence of a
 
 test("a clean stretch shorter than the regressed sample does not close the incident", () => {
   // A storm refusing 20 of 25: nine clean reviews in a row already carry evidence past the threshold, but outcomes come
-  // in bursts, and the recorded October rows show a storm resuming after just such a lull. It closes once the clean
-  // stretch is as long as the sample that opened it, still before the interval test would.
+  // in bursts, and the recorded October rows show a storm resuming after just such a lull. The sequential test closes
+  // only on an unbroken clean stretch as long as the sample that opened it, still before the interval test would.
   const level = { k: 20, n: 25 };
   const shape = incidentAt(level);
   const early = Array.from({ length: 24 }, (_, i) => i + 1).find((n) => health.sequentialCloseEvidence(0, n, level).closes);
   assert.ok(early !== undefined && early < 25, `the evidence alone would close at ${early}`);
   assert.equal(afterFix(shape, 24, 0).returned, false);
+  // A refusal breaks the stretch: 12 clean, a refusal, 12 clean carries the evidence of 1 in 25 and closes nothing.
+  const broken = `${"p".repeat(12)}r${"p".repeat(12)}`;
+  assert.ok(health.sequentialCloseEvidence(1, 25, level).closes, "its evidence crosses the threshold");
+  assert.equal(afterFixInOrder(shape, broken).returned, false, "12, a refusal, 12: no stretch of 25");
+  assert.equal(afterFixInOrder(shape, `${"p".repeat(5)}r${"p".repeat(19)}`).returned, false, "5, a refusal, 19: no stretch of 25");
   const back = afterFix(shape, 25, 0);
-  assert.equal(back.returned, true);
+  assert.equal(back.returned, true, "25 unbroken");
   assert.equal(back.test?.kind, "sequential");
-  // The floor holds for the interval test too: after 80 of 100 refused, fifteen clean reviews already clear the interval
-  // test, and still close nothing before the clean stretch is a hundred long.
-  const storm = incidentAt({ k: 80, n: 100 });
-  for (const n of [15, 50, 99]) assert.equal(afterFix(storm, n, 0).returned, false, `${n} clean reviews after 80 of 100`);
-  assert.equal(afterFix(storm, 100, 0).returned, true);
 });
 
 test("a storm that came and went is measured at the rate across the whole incident", () => {
-  // The newest regressed sha refused 3 of 3, but clean shas sat between the regressed ones: the incident's whole window
-  // is the null, so the clean stretch must beat the lower rate.
+  // The sequential test's null is the lower of the newest regressed level's exact lower bound and the whole window's:
+  // the newest regressed sha refused 3 of 3, but clean shas sat between the regressed ones, so the clean stretch must
+  // beat the window's lower rate.
+  const sequentialAt = (shape: ReturnType<typeof incidentAt>) => {
+    for (let n = 1; n <= 2_000; n++) { const back = afterFix(shape, n, 0); if (back.test?.kind === "sequential") return { n, back }; }
+    return null;
+  };
   const steady = incidentAt({ k: 3, n: 3 });
   const comesAndGoes = incidentAt({ k: 3, n: 3 }, [{ clean: 20, refused: 3 }]);
-  const a = closesAt(steady, 0, 2_000, 1)!;
-  assert.equal(a.test, "sequential");
-  assert.equal(afterFix(comesAndGoes, a.n, 0).returned, false, "the clean stretch that closes a steady storm does not close this one");
+  const a = sequentialAt(steady)!;
   const window = health.sequentialCloseEvidence(0, 1, { k: 6, n: 26 }).levelLower;
-  assert.ok(window < health.sequentialCloseEvidence(0, 1, { k: 3, n: 3 }).levelLower, "its null is the window's lower bound");
+  const newest = health.sequentialCloseEvidence(0, 1, { k: 3, n: 3 }).levelLower;
+  assert.ok(window < newest, "the window's lower bound is the lower");
+  assert.equal(afterFix(comesAndGoes, a.n, 0).returned, false, "the clean stretch that closes a steady storm does not close this one");
+  // Every sequential close of the intermittent storm is measured at the window's bound, and none comes before the
+  // window allows (the interval test, origin/main's and unchanged, still closes it on the newest sha's level).
+  const windowFirst = Array.from({ length: 2_000 }, (_, i) => i + 1).find((n) => health.sequentialCloseEvidence(0, n, { k: 6, n: 26 }).closes)!;
+  for (let n = 1; n <= 2_000; n++) {
+    const back = afterFix(comesAndGoes, n, 0);
+    if (back.test?.kind !== "sequential") continue;
+    assert.ok(n >= windowFirst, `a sequential close at ${n}, the window allows ${windowFirst}`);
+    assert.equal(back.test.levelLower, window);
+  }
   const b = closesAt(comesAndGoes, 0, 2_000, 1)!;
   assert.ok(b.n > a.n, `the intermittent storm needs a longer clean stretch (${b.n} against ${a.n})`);
-  // By either test: neither closes before the whole window's rate allows, so the newest sha's 3 of 3 sets no bar.
-  const windowFirst = Array.from({ length: 2_000 }, (_, i) => i + 1).find((n) => health.sequentialCloseEvidence(0, n, { k: 6, n: 26 }).closes)!;
-  assert.ok(b.n >= windowFirst, `closed at ${b.n}, the window allows ${windowFirst}`);
+  // A long storm, a lull, then a short burst: the window reads lower than the burst, but its bound does not, so the
+  // null stays the newest level's. Neither shape is held to a higher rate than the same bursts with no gap.
+  const lullThenBurst = incidentAt({ k: 20, n: 20 }, [{ clean: 19, refused: 3 }]);
+  const noGap = incidentAt({ k: 20, n: 20 }, [{ clean: 0, refused: 3 }]);
+  const lull = sequentialAt(lullThenBurst)!;
+  const gapless = sequentialAt(noGap)!;
+  assert.ok(lull.n >= gapless.n, `came and went at ${lull.n}, no gap at ${gapless.n}`);
+  assert.equal(lull.back.test?.kind === "sequential" && lull.back.test.levelLower, newest);
 });
 
 test("a total outage still closes no later than the interval test closes it", () => {
@@ -199,4 +244,10 @@ test("a total outage still closes no later than the interval test closes it", ()
   let interval = 0;
   for (let n = first.n; n <= 2_000 && interval === 0; n++) if (afterFix(shape, n, 0).test?.kind === "interval") interval = n;
   assert.ok(interval > first.n, `the sequential close (${first.n}) comes before the interval close (${interval})`);
+  // A long total outage: the interval close is origin/main's and unchanged, so the floor on the sequential test (30
+  // unbroken clean reviews) never holds it open past the point the interval test closes it.
+  const long = incidentAt({ k: 30, n: 30 });
+  const closed = closesAt(long, 0, 2_000, 1)!;
+  assert.ok(closed.n < 30, `closes at ${closed.n}, before a 30-review clean stretch`);
+  assert.equal(closed.test, "interval");
 });
