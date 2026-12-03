@@ -551,10 +551,12 @@ feedback_summary: { model: haiku, effort: low, max_turns: 400, context_budget: 6
 # OBSERVED 2026-11-12 from inside remudero-daemon: the East US resource answered 200 on
 # openai/v1/decisions (446, 385, 332 ms); decision-1 answered 200, 200, then 429. Its 429s came
 # after two calls even at capacity 100 (perhaps a fixed Preview limit); a 429 ends as a named reason.
+# W1-T15906: a row may declare context_tokens, the most input tokens the model takes. Microsoft-Decision-1 and 1.1 take
+# 32,768 (model pages for both, read 2026-12-03). A shadow request a model cannot hold goes to a member that can; none is cut.
 decision_models:
   decisions-eastus: { deployment: gpt-6-luna, shape: openai-decisions, endpoint: { cash-entry: gpt-6.1-terra }, input_usd_per_million: 0.10, output_usd_per_million: 0, read_at: "2026-11-12", source: "OpenAI Decisions guide: $0.10 per 1M uncached input, output not charged. Azure publishes no Decisions price; this is the gpt-6-luna Global input rate on the Azure OpenAI pricing page." }
-  systemone-eastus2: { deployment: decision-1, shape: microsoft-systemone, endpoint: cash-default, input_usd_per_million: 0.042, output_usd_per_million: 0.042, read_at: "2026-11-12", source: "Azure Foundry Microsoft models pricing page: $0.042 per 1M input; output is listed as N/A, but replies carry output tokens, so output is priced at the input rate until W1-T10858 reconciles an invoice." }
-  systemone-1-1-eastus2: { deployment: decision-1-1, shape: microsoft-systemone, endpoint: cash-default, input_usd_per_million: 0.042, output_usd_per_million: 0, read_at: "2026-11-23", source: "W1-T14520: Microsoft-Decision-1.1 (GA 2026-11-17), deployed as decision-1-1 on the eastus2 Foundry account beside decision-1 (cash-default). Microsoft blog 2026-11-18: $0.042 per 1M input on Global Standard, output included." }
+  systemone-eastus2: { deployment: decision-1, shape: microsoft-systemone, endpoint: cash-default, context_tokens: 32768, input_usd_per_million: 0.042, output_usd_per_million: 0.042, read_at: "2026-11-12", source: "Azure Foundry Microsoft models pricing page: $0.042 per 1M input; output is listed as N/A, but replies carry output tokens, so output is priced at the input rate until W1-T10858 reconciles an invoice." }
+  systemone-1-1-eastus2: { deployment: decision-1-1, shape: microsoft-systemone, endpoint: cash-default, context_tokens: 32768, input_usd_per_million: 0.042, output_usd_per_million: 0, read_at: "2026-11-23", source: "W1-T14520: Microsoft-Decision-1.1 (GA 2026-11-17), deployed as decision-1-1 on the eastus2 Foundry account beside decision-1 (cash-default). Microsoft blog 2026-11-18: $0.042 per 1M input on Global Standard, output included." }
 
 # ── The shadow of each fixed-option judge with no row of its own (W1-T12417) ─────
 # Same `shadow:` names as above. Each judge acts on its own answer only; the shadow writes one

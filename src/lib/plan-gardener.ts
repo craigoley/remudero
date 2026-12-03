@@ -2,14 +2,17 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
+import { systemClock } from "./clock.js";
 import { landingIdentity, landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { bestNearDuplicate } from "./knowledge-dedup.js";
+import { listedLedgerFiles, openLedgerUnion, realLedgerFs } from "./ledger-union.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
-import { loadPlan, type RetirementReason, type Task } from "./plan.js";
+import { loadPlan, loadPlanAtRefAsync, type MergedResolver, type Plan, type RetirementReason, type Task } from "./plan.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { planPrPreflightAtCommitAsync, type PlanPrPreflightInput } from "./plan-pr-emitter.js";
 import { preflightOnUnmovedRecords } from "./plan-reconcile-batch.js";
+import { planStateAgreement, type PlanStateAgreement } from "./plan-state-agreement.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { loadCreditStore } from "./status.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -363,6 +366,75 @@ export function planCheapFingerprint(repoRoot: string, stateDir: string): string
   const layout = resolveRepoLayout(repoRoot);
   const mtime = (p: string) => (existsSync(p) ? statSync(p).mtimeMs : 0);
   return [mtime(layout.planMonolith), mtime(join(dirname(layout.planMonolith), "tasks.d")), mtime(join(stateDir, "merge-credit.json"))].join(",");
+}
+
+export const PLAN_STATE_AGREEMENT_STEP = "plan.state_agreement";
+
+/** The daily census has its own cadence, including days the editing pass has no work. */
+export function planStateAgreementGarden(
+  deps: Pick<GardenerDeps, "repoRoot" | "stateDir" | "clock">,
+  readOps: PlanGardenOps["read"],
+  readiness: (plan: Plan) => { isMerged: MergedResolver; depsUnobservable: (taskId: string) => string | undefined },
+  record: (fields: Record<string, unknown>) => void,
+): { due: () => Promise<boolean>; run: () => Promise<void> } {
+  const clock = deps.clock ?? systemClock;
+  let recordedDay: string | undefined;
+  let running = false;
+  /** Due while today's row is absent from a wholly readable corpus; an unreadable source holds the census. */
+  const due = async (day: string): Promise<boolean> => {
+    if (recordedDay === day) return false;
+    let unreadable = false;
+    const hold = () => { unreadable = true; };
+    const corpus = listedLedgerFiles(deps.stateDir, realLedgerFs, hold);
+    if (corpus.unclassified.length > 0) return false;
+    for await (const row of openLedgerUnion(deps.stateDir, {
+      since: `${day}T00:00:00.000Z`, step: PLAN_STATE_AGREEMENT_STEP, dedupe: false, corpusSnapshot: corpus,
+      onUnreadArchive: hold, onUnreadLive: hold, onUnreadDirectory: hold, onColdExcluded: hold,
+    })) {
+      if (row.day !== day) continue;
+      recordedDay = day;
+      return false;
+    }
+    return !unreadable;
+  };
+  const today = () => clock.iso().slice(0, 10);
+  return {
+    due: async () => !running && await due(today()),
+    run: async () => {
+      const day = today();
+      if (running) return;
+      running = true;
+      try {
+        if (!(await due(day))) return;
+        let planSha: string | null = null;
+        let ops: PlanOpsRead | undefined;
+        let measurement: PlanStateAgreement | { status: "UNKNOWN"; reason: string };
+        try {
+          const { repoRoot } = deps;
+          planSha = (await hostWorktreeGitAsync(repoRoot, ["rev-parse", "HEAD"])).trim();
+          const planPath = relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith);
+          const publicPlan = await loadPlanAtRefAsync(repoRoot, planPath, planSha,
+            (args, input, opts) => hostWorktreeGitAsync(repoRoot, args, { input, maxBuffer: opts?.maxBuffer }));
+          ops = await readOps();
+          const tasks = [...publicPlan.tasks, ...(ops.outcome === "ok" ? ops.tasks : [])];
+          const plan = { tasks, byId: new Map(tasks.map((task) => [task.id, task])) };
+          const { isMerged, depsUnobservable } = readiness(plan);
+          measurement = planStateAgreement(plan, isMerged, depsUnobservable);
+        } catch (error) {
+          measurement = { status: "UNKNOWN", reason: error instanceof Error ? error.message : String(error) };
+        }
+        if (!(await due(day))) return;
+        record({
+          day, mode: "shadow", plan_sha: planSha, ops_catalog: ops?.outcome ?? "unavailable",
+          ...(ops?.outcome === "ok" ? { ops_plan_sha: ops.pin } : {}),
+          ...measurement,
+        });
+        recordedDay = day;
+      } finally {
+        running = false;
+      }
+    },
+  };
 }
 
 /** The plan queue as a gardener spec. */
