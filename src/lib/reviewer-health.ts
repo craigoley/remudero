@@ -139,6 +139,10 @@ export interface ReviewerShaRecord {
   unitOutcomeAt?: Record<string, string>;
   /** First counted outcome on this SHA. Retries can establish recovery but cannot replace a rated trial. */
   unitFirstCounted?: Record<string, { at: string; failed: boolean }>;
+  /** Refusals still interrupt a clean stretch when the aggregate carries them to another SHA. */
+  lastRefusalAt?: string;
+  /** Saved state without enough retained ledger rows to recover the original affected cases. */
+  historyIncomplete?: true;
   /** Most recent counted failure time for each unit, retained when the same SHA later posts. */
   unitFailureAt?: Record<string, string>;
   /** Reasons of the failing units, the incident's failure signature. */
@@ -251,6 +255,7 @@ export interface ReviewerHealthCursor {
 
 export interface ReviewerHealthState {
   version: typeof REVIEWER_HEALTH_VERSION;
+  sequentialHistory?: 1;
   seededAt: string | null;
   seq: number;
   cursor: ReviewerHealthCursor | null;
@@ -283,7 +288,7 @@ export interface ReviewerHealthState {
 }
 
 export function emptyReviewerHealthState(): ReviewerHealthState {
-  return { version: REVIEWER_HEALTH_VERSION, seededAt: null, seq: 0, cursor: null, shas: {},
+  return { version: REVIEWER_HEALTH_VERSION, sequentialHistory: 1, seededAt: null, seq: 0, cursor: null, shas: {},
     pooled: { k: 0, n: 0, shas: 0 }, bootHeads: {}, pending: {}, holds: {}, incident: null, closed: [],
     operatorHeal: null, coverage: { rows: 0, unattributed: 0 }, pooledModelShas: {}, modelIncidents: {}, modelFails: {} };
 }
@@ -508,6 +513,7 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
     else if (first.sha !== sha || first.at !== outcome.at) cls = "withheld-success";
   }
   const prior = rec.units[outcome.unit];
+  if (isFailure(cls) && outcome.at > (rec.lastRefusalAt ?? "")) rec.lastRefusalAt = outcome.at;
   // Freeze the trial before the health counters can carry a refusal or let a retry overwrite it.
   if (isCountedOutcome(cls) && (prior === undefined || (!isCountedOutcome(prior) && prior !== "carried"))) {
     (rec.unitFirstCounted ??= {})[outcome.unit] ??= { at: outcome.at, failed: isFailure(cls) };
@@ -862,7 +868,8 @@ export type ReviewerCloseTest =
  * the pre-incident baseline AND lie below the newest regressed sha's level, by either test: its interval wholly below
  * that level's, or the always-valid sequential test ({@link sequentialCloseEvidence}).
  */
-export function returnedToBaseline(state: ReviewerHealthState, incident: ReviewerIncident, sha: string): { returned: boolean; judgment: ReviewerShaJudgment; test?: ReviewerCloseTest } {
+export function returnedToBaseline(state: ReviewerHealthState, incident: ReviewerIncident, sha: string,
+  eligibleShas?: ReadonlySet<string>): { returned: boolean; judgment: ReviewerShaJudgment; test?: ReviewerCloseTest } {
   const regressed = incidentRegressed(state, incident);
   const current = state.shas[sha];
   const since = regressed.at(-1)?.seq ?? incident.regressedSeq;
@@ -891,47 +898,30 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   if (from === undefined) return { returned: false, judgment };
   const affected = new Map<string, number>();
   const carried = carriedFailuresBySha(state);
-  const legacyPosts = new Set<string>();
-  let wk = 0, wn = 0, earlierPosts = 0;
+  let wk = 0, wn = 0;
   for (const rec of Object.values(state.shas)) {
     if (rec.healed || rec.seq < from || rec.seq > since) continue;
+    if (rec.historyIncomplete) return { returned: false, judgment };
     const c = shaCounts(rec);
     wk += c.k;
     wn += c.n;
-    if (rec.seq >= incident.regressedSeq && rec.seq < since) earlierPosts += c.n - c.k;
-    for (const [unit, cls] of Object.entries(rec.units)) {
-      if (cls === "posted" && rec.unitOutcomeAt?.[unit] === undefined) legacyPosts.add(unit);
-    }
     for (const [unit, time] of Object.entries(failureTimes(rec, carried))) {
       const at = Date.parse(time);
       affected.set(unit, Math.max(affected.get(unit) ?? -Infinity, Number.isFinite(at) ? at : -Infinity));
     }
   }
-
-  // A late refusal can move the saved carry record after a same-SHA post erased the old class. If a legacy
-  // head posted in the incident window and now has a newer refusal record, require a retest of that case too.
-  for (const [sha, units] of carried) {
-    const rec = state.shas[sha];
-    if (rec === undefined || rec.seq <= since || rec.healed) continue;
-    for (const [unit, first] of units) {
-      if (!legacyPosts.has(unit)) continue;
-      const at = Date.parse(first.at);
-      if (Number.isFinite(at)) affected.set(unit, Math.max(affected.get(unit) ?? -Infinity, at));
-    }
-  }
-  const postFix = revalidatedPostFix(state, since, affected, carried);
+  const postFix = revalidatedPostFix(state, since, affected, carried, eligibleShas);
   const minimum = Math.max(level.n, affected.size);
   if (postFix === null || postFix.stretch < minimum) return { returned: false, judgment };
 
-  // A lower window bound raises the clean floor. Also reserve one further observation for each earlier post
-  // in the incident, so an added lull still lengthens the wait when weaker bounds tie at an integer look.
+  // Reserve the clean observations in a multi-burst incident. Count posts on both burst SHAs and between them:
+  // another lull always adds a required observation, even when two evidence bounds cross on the same integer look.
   const newest = sequentialLevelLower(level);
   const lower = Math.min(newest, sequentialLevelLower({ k: wk, n: wn }));
   if (lower <= 0) return { returned: false, judgment };
-  const delay = lower < newest ? 1 : 0;
-  const reserve = delay * earlierPosts;
-  const requiredStretch = Math.max(Math.ceil(minimum * (newest / lower)), minimum + delay) + reserve;
-  const sequential = evidenceAtLowerBound(postFix.k, postFix.n - delay - reserve, lower);
+  const reserve = regressed.length > 1 ? wn - wk : 0;
+  const requiredStretch = minimum + reserve;
+  const sequential = evidenceAtLowerBound(postFix.k, postFix.n - reserve, lower);
   return sequential.closes && postFix.stretch >= requiredStretch
     ? { returned: true, judgment, test: { kind: "sequential", logEvidence: sequential.logEvidence, logThreshold: sequential.logThreshold, levelLower: lower } }
     : { returned: false, judgment };
@@ -940,7 +930,7 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
 /** Use the timestamped outcomes recorded since upgrade. Known failures across older SHAs can interrupt the clean
  *  stretch without entering the newer reviewer's rate. Simultaneous posts and refusals cannot establish an order. */
 function revalidatedPostFix(state: ReviewerHealthState, since: number, affected: ReadonlyMap<string, number>,
-  carried: CarriedFailures): { k: number; n: number; stretch: number } | null {
+  carried: CarriedFailures, eligibleShas?: ReadonlySet<string>): { k: number; n: number; stretch: number } | null {
   if (affected.size === 0) return null;
   const outcomes: { unit: string; at: number; failed: boolean }[] = [];
   const latestAffected = new Map<string, { at: number; failed: boolean }>();
@@ -951,7 +941,12 @@ function revalidatedPostFix(state: ReviewerHealthState, since: number, affected:
   const legacyRetested = new Set<string>();
   for (const rec of Object.values(state.shas)) {
     if (rec.healed) continue;
-    const current = rec.seq > since && rec.regressedAt === undefined;
+    const current = rec.seq > since && rec.regressedAt === undefined && (eligibleShas?.has(rec.sha) ?? true);
+    if (rec.lastRefusalAt !== undefined) {
+      const last = Date.parse(rec.lastRefusalAt);
+      const inSample = current && Object.values(rec.unitFirstCounted ?? {}).some((first) => first.failed && first.at === rec.lastRefusalAt);
+      if (!inSample && Number.isFinite(last)) startAfter = Math.max(startAfter, last);
+    }
     if (current) {
       for (const [unit, first] of Object.entries(rec.unitFirstCounted ?? {})) {
         const at = Date.parse(first.at);
@@ -3101,7 +3096,7 @@ export function loadReviewerHealthState(path: string): ReviewerHealthState {
     return emptyReviewerHealthState(); // deliberate: a torn state file re-seeds; the ledger is the record
   }
   if (parsed?.version !== REVIEWER_HEALTH_VERSION) return emptyReviewerHealthState();
-  return { ...emptyReviewerHealthState(), ...parsed } as ReviewerHealthState;
+  return { ...emptyReviewerHealthState(), ...parsed, sequentialHistory: parsed.sequentialHistory } as ReviewerHealthState;
 }
 
 export function saveReviewerHealthState(path: string, state: ReviewerHealthState): void {
@@ -3182,6 +3177,37 @@ function signatureOf(rec: ReviewerShaRecord): string[] {
   return Object.keys(rec.reasons).sort();
 }
 
+/** Recover overwritten refusals from the retained ledger without changing the saved units, cursor or incident. */
+function recoverSequentialHistory(state: ReviewerHealthState, legacyShas: ReadonlySet<string>, rows: Iterable<Record<string, unknown>>): void {
+  const seen = new Map<string, Set<string>>();
+  const first = new Set<string>();
+  for (const row of rows) {
+    const outcome = classifyReviewerHealthRow(row);
+    if (outcome?.kind !== "outcome" || outcome.sha === undefined || !legacyShas.has(outcome.sha) || outcome.healed) continue;
+    const rec = state.shas[outcome.sha];
+    if (rec === undefined || rec.healed) continue;
+    if (outcome.at !== "" && outcome.at === rec.firstSeen) first.add(rec.sha);
+    const units = seen.get(rec.sha) ?? new Set();
+    units.add(outcome.unit);
+    seen.set(rec.sha, units);
+    if (isFailure(outcome.cls)) {
+      const times = rec.unitFailureAt ??= {};
+      if (outcome.at > (times[outcome.unit] ?? "")) times[outcome.unit] = outcome.at;
+      if (outcome.at > (rec.lastRefusalAt ?? "")) rec.lastRefusalAt = outcome.at;
+    }
+    if (outcome.cls === "posted" && rec.units[outcome.unit] === "posted") {
+      const times = rec.unitOutcomeAt ??= {};
+      if (outcome.at > (times[outcome.unit] ?? "")) times[outcome.unit] = outcome.at;
+    }
+  }
+  for (const sha of legacyShas) {
+    const rec = state.shas[sha];
+    if (rec === undefined || rec.healed || Object.keys(rec.units).length === 0) continue;
+    if (!first.has(rec.sha) || Object.keys(rec.units).some((unit) => !seen.get(rec.sha)?.has(unit))) rec.historyIncomplete = true;
+  }
+  state.sequentialHistory = 1;
+}
+
 /**
  * Read the reviewer's new outcomes, judge them, open or close the incident, and say how THIS review
  * routes. `originMainSha` is the current reviewer: origin/main's code. The incident's effects reuse
@@ -3200,8 +3226,8 @@ export async function evaluateReviewerHealthNow(
   clock: Pick<Clock, "iso">,
 ): Promise<ReviewerHealthDecision> {
   const state = loadReviewerHealthForEvaluation(statePath);
+  const legacyShas = new Set(state.sequentialHistory === 1 ? [] : Object.keys(state.shas));
   const read = await readRows(state.cursor);
-
   const isAncestor = (ancestor: string, descendant: string): Promise<boolean> =>
     git(["merge-base", "--is-ancestor", ancestor, descendant]).then(() => true, () => false);
 
@@ -3504,9 +3530,26 @@ export async function evaluateReviewerHealthNow(
     // A sequential close waits behind W1-T13393's no-heal close, so an incident that close takes keeps its reason.
     let sequentialClose: ReturnType<typeof returnedToBaseline> | undefined;
     if (state.incident !== null && current !== null) {
-      const back = returnedToBaseline(state, state.incident, current);
+      let back = returnedToBaseline(state, state.incident, current);
+      if (back.test?.kind !== "interval" && state.sequentialHistory !== 1) {
+        // A saved checkpoint loses the original class when a retry posts. Only the ledger can recover those cases.
+        const history = await readRows(null).catch(() => ({ rows: [] }));
+        recoverSequentialHistory(state, legacyShas, history.rows);
+        back = returnedToBaseline(state, state.incident, current);
+      }
       if (back.returned && back.test?.kind !== "sequential") await closeIncident(back.judgment, live, undefined, undefined, back.test);
-      else if (back.returned) sequentialClose = back;
+      else if (back.returned) {
+        const incident = state.incident;
+        const newest = incidentRegressed(state, incident).at(-1)?.sha ?? incident.regressedSha;
+        // A late result can introduce its SHA after a later commit. Only descendants on the path to the current
+        // reviewer can prove recovery. Other SHAs can still break the clean stretch with a refusal.
+        const ancestry = await git(["rev-list", "--ancestry-path", `${newest}..${current}`]).catch(() => "");
+        const eligible = new Set(ancestry.trim().split(/\s+/).filter((value) => SHA.test(value)));
+        if (eligible.has(current)) {
+          const checked = returnedToBaseline(state, incident, current, eligible);
+          if (checked.test?.kind === "sequential") sequentialClose = checked;
+        }
+      }
     }
     // W1-T13393: an incident with no heal in effect closes once today's reviewer is not regressed on its run.
     if (state.incident !== null && current !== null && state.incident.healedTree !== undefined && state.operatorHeal === null) {

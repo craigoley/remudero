@@ -110,16 +110,24 @@ function harness(t: TestContext, lane: Partial<MainRepairLane> = {}) {
   const logs: Array<{ step: string; extra: Row }> = [];
   const log = (step: string, extra: Row = {}) => { logs.push({ step, extra }); };
   const queue: Row[] = [];
+  const archived: Row[] = [];
   let duringRead: (() => Promise<void>) | undefined;
-  const readRows = async () => { await duringRead?.(); duringRead = undefined; return { rows: queue.splice(0), cursor: { liveOffset: 0 } }; };
-  const git: health.GitText = async (args) => { throw new Error(`no git in this fixture: ${args[0]}`); };
+  const readRows = async (cursor: health.ReviewerHealthCursor | null) => {
+    await duringRead?.();
+    duringRead = undefined;
+    return { rows: cursor === null && archived.length > 0 ? [...archived] : queue.splice(0), cursor: { liveOffset: 0 } };
+  };
+  const git: health.GitText = async (args) => {
+    if (args[0] === "rev-list" && args[1] === "--ancestry-path") return args[2]!.split("..")[1]!;
+    throw new Error(`no git in this fixture: ${args[0]}`);
+  };
   const evaluate = (originMainSha: string | null) =>
     health.evaluateReviewerHealthNow({ originMainSha, readEvidenceJson: async () => [] }, statePath, readRows, git, escalation, repair, log, iso);
   const note = (incident: health.ReviewerIncident, healed: health.HealedTree) => health.noteHealedTreeOutcome(statePath, incident, healed, escalation, log, iso);
   const load = () => health.loadReviewerHealthState(statePath);
   const save = (state: health.ReviewerHealthState) => health.saveReviewerHealthState(statePath, state);
   const escalations = () => calls.created.length + calls.comments.length;
-  return { dir, statePath, calls, logs, queue, evaluate, note, load, save, escalations, escalation, log,
+  return { dir, statePath, calls, logs, queue, archived, evaluate, note, load, save, escalations, escalation, log,
     readDuring: (action: () => Promise<void>) => { duringRead = action; }, steps: (step: string) => logs.filter((l) => l.step === step) };
 }
 
@@ -352,6 +360,88 @@ test("where the sequential close and the no-heal close both apply, the incident 
   assert.equal(r.load().incident, null);
   assert.equal(r.load().closed.at(-1)?.closedReason, undefined, "returned to baseline");
   assert.equal(r.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential");
+
+  const late = shape(clean);
+  const regressedSha = late.state.incident!.regressedSha;
+  const currentRecord = late.state.shas[late.current]!;
+  const unit = Object.keys(late.state.shas[regressedSha]!.units)[0]!;
+  const parent = shaRecord(fake("late-parent"), currentRecord.seq, 0, 0);
+  const completed = currentRecord.unitOutcomeAt![unit]!;
+  parent.units[unit] = "posted";
+  parent.unitOutcomeAt = { [unit]: completed };
+  parent.unitFirstCounted = { [unit]: { at: completed, failed: false } };
+  late.state.shas[parent.sha] = parent;
+  delete currentRecord.units[unit];
+  delete currentRecord.unitOutcomeAt![unit];
+  delete currentRecord.unitFirstCounted![unit];
+  const extra = `${PULL}/29999#${fake("extra-clean")}`;
+  currentRecord.units[extra] = "posted";
+  currentRecord.unitOutcomeAt![extra] = tick();
+  currentRecord.unitFirstCounted![extra] = { at: currentRecord.unitOutcomeAt![extra]!, failed: false };
+  const ancestry = harness(t);
+  ancestry.save(late.state);
+  await ancestry.evaluate(late.current);
+  assert.ok(ancestry.load().incident, "first-seen sequence cannot let a post on the regressed commit's parent prove recovery");
+});
+
+test("a legacy reviewer-health checkpoint recovers overwritten refusals from its retained ledger", async (t) => {
+  const { state, incident } = liveShape();
+  delete state.sequentialHistory;
+  state.pooled = { k: 16, n: 5267, shas: 1475 };
+  state.seq = 1475;
+  state.shas = {};
+  const regressed = fake("legacy-regressed");
+  const later = fake("legacy-background");
+  const fixed = fake("legacy-fixed");
+  const prior = Array.from({ length: 25 }, (_, i) => ({ pr_url: `${PULL}/${29500 + i}`, head_sha: fake(`legacy-head-${i}`) }));
+  const row = (sha: string, unit: { pr_url: string; head_sha: string }, refused: boolean) => ({
+    ...unit, ts: tick(), reviewer_code_sha: sha,
+    ...(refused ? { step: "review.semantic_setup_refused", reason: "head-task-metadata-unavailable" } : { step: "review.posted" }),
+  });
+  const affected = prior.slice(0, 20);
+  const unaffected = prior.slice(20);
+  const archive = [
+    ...affected.map((unit) => row(regressed, unit, true)),
+    ...unaffected.map((unit) => row(regressed, unit, false)),
+    row(regressed, prior[0]!, false),
+    row(later, prior[0]!, true),
+    row(later, unaffected[0]!, true),
+  ];
+  health.ingestReviewerHealthRows(state, archive);
+  const onset = state.shas[regressed]!;
+  onset.regressedAt = tick();
+  const level = { k: 20, n: 25, shas: 1, since: null };
+  onset.regressedRun = level;
+  state.incident = { ...incident, regressedSha: regressed, regressedSeq: onset.seq,
+    evidence: { ...incident.evidence, ...level, sha: regressed, run: level } };
+  for (const rec of Object.values(state.shas)) {
+    delete rec.unitOutcomeAt;
+    delete rec.unitFailureAt;
+    delete rec.unitFirstCounted;
+    delete rec.lastRefusalAt;
+  }
+  const outcomes = (complete: boolean) => [
+    ...affected.slice(complete ? 0 : 1).map((unit) => row(fixed, unit, false)),
+    ...Array.from({ length: complete ? 5 : 6 }, (_, i) => row(fixed, { pr_url: `${PULL}/${29600 + i}`, head_sha: fake(`legacy-fresh-${i}`) }, false)),
+  ];
+  for (const complete of [false, true]) {
+    const h = harness(t);
+    h.archived.push(...archive);
+    h.save(state);
+    h.queue.push(...outcomes(complete));
+    await h.evaluate(fixed);
+    if (complete) {
+      assert.equal(h.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential",
+        "the originally unaffected legacy post can still be a background refusal");
+    } else {
+      assert.ok(h.load().incident, "the overwritten refusal still needs a successful review on newer code");
+    }
+  }
+  const incomplete = harness(t);
+  incomplete.save(state);
+  incomplete.queue.push(...outcomes(true));
+  await incomplete.evaluate(fixed);
+  assert.ok(incomplete.load().incident, "a checkpoint without its historical rows cannot prove an early close");
 });
 
 test("W1-T13393 criterion 3: The storm shape with a conflicting revert stays open (6 regressed, 0 closed): the close run keeps the regressed shas, and a revertable incident is untouched by this rule", async (t) => {

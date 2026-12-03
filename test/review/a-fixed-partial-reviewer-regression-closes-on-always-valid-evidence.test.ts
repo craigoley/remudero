@@ -290,6 +290,7 @@ test("the sequential close requires successful reviews of the affected PR heads 
   assert.equal(afterFixInOrder(retried, "p".repeat(25), [...others, overwritten!]).test?.kind, "sequential");
 
   const moved = structuredClone(retried);
+  moved.state.shas[regressedSha]!.unitFailureAt = { [overwritten!]: refusedAt }; // Recovered from the retained ledger.
   const later = patternRecord(fake("moved-carry"), ++moved.state.seq, "");
   const refusedAgainAt = tick();
   later.units[overwritten!] = "setup-refused";
@@ -356,6 +357,23 @@ test("a clean stretch shorter than the regressed sample does not close the incid
   assert.equal(health.returnedToBaseline(late, late.incident!, newer).returned, false, "twelve plus thirteen are separate");
   health.ingestReviewerHealthRows(late, Array.from({ length: 12 }, (_, i) => shadowOutcome(newer, fresh(i + 5))));
   assert.equal(health.returnedToBaseline(late, late.incident!, newer).test?.kind, "sequential");
+
+  const carried = structuredClone(shape.state);
+  const previous = shaRecord(fake("previous-carried-refusal"), shape.incident.regressedSeq - 1, 0, 0);
+  carried.shas[previous.sha] = previous;
+  const unresolved = retested[12]!;
+  carried.carriedFailures = { [unresolved]: { "head-task-metadata-unavailable": {
+    sha: carried.incident!.regressedSha, at: carried.shas[carried.incident!.regressedSha]!.unitOutcomeAt![unresolved]!,
+  } } };
+  health.ingestReviewerHealthRows(carried, [
+    ...retested.slice(0, 12).map((unit) => shadowOutcome(newer, unit)),
+    { ...shadowOutcome(previous.sha, unresolved, true), reason: "head-task-metadata-unavailable" },
+    ...retested.slice(12).map((unit) => shadowOutcome(newer, unit)),
+    ...Array.from({ length: 5 }, (_, i) => shadowOutcome(newer, fresh(i))),
+  ]);
+  assert.equal(carried.shas[previous.sha]?.units[unresolved], "carried");
+  assert.equal(health.returnedToBaseline(carried, carried.incident!, newer).returned, false,
+    "a carried refusal still interrupted the stretch on the older code");
   const back = afterFix(shape, 25, 0);
   assert.equal(back.returned, true, "25 unbroken");
   assert.equal(back.test?.kind, "sequential");
@@ -403,11 +421,10 @@ test("a storm that came and went is measured at the rate across the whole incide
   for (const shape of [gaplessPartial, intermittentPartial]) {
     shape.state.pooled = { k: 160_000, n: 52_670_000, shas: 14_750_000 };
   }
-  const partialClose = afterFix(gaplessPartial, 40, 0);
-  assert.equal(partialClose.test?.kind, "sequential", "each affected head is verified");
-  assert.equal(afterFix(intermittentPartial, 40, 0).returned, false, "the lower bound lengthens the required clean stretch");
+  const partialClose = sequentialAt(gaplessPartial);
   const intermittentClose = sequentialAt(intermittentPartial);
-  assert.ok(intermittentClose && intermittentClose.n > 40);
+  assert.ok(partialClose && intermittentClose && intermittentClose.n > partialClose.n,
+    "the lower bound lengthens the clean stretch after every affected head is verified");
 
   // The required look can tie after rounding even when the bounds differ. Five posts between two 3/3
   // bursts still distinguish the closes.
@@ -429,6 +446,14 @@ test("a storm that came and went is measured at the rate across the whole incide
   const withoutLull = sequentialAt(partialGapless);
   const withLull = sequentialAt(partialGap);
   assert.ok(withoutLull && withLull && withLull.n > withoutLull.n);
+
+  // A post on the newest burst SHA also lengthens the clean requirement. The older burst had
+  // an ordinary post too, so both cases must measure their whole windows.
+  const newerWithout = incidentAt({ k: 3, n: 4 }, [{ clean: 0, refused: 9 }]);
+  const newerWith = incidentAt({ k: 3, n: 4 }, [{ clean: 0, refused: 9, burstClean: 1 }]);
+  const withoutNewestLull = sequentialAt(newerWithout);
+  const withNewestLull = sequentialAt(newerWith);
+  assert.ok(withoutNewestLull && withNewestLull && withNewestLull.n > withoutNewestLull.n);
 
 });
 
