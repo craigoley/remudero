@@ -87,8 +87,6 @@ interface PapercutAction extends GardenAction<typeof LANDING_CLASS> {
   finding: Recurrence;
   origin: string;
 }
-type PapercutGardenDeps = GardenerDeps<GardenCheckout, PrState | Promise<PrState>>;
-
 interface PapercutGardenPorts {
   identifyTool: PapercutToolResolver;
   readOpsPlan: () => PlanOpsRead | Promise<PlanOpsRead>;
@@ -133,7 +131,7 @@ function findRecurrences(rows: readonly Record<string, unknown>[], identifyTool:
 }
 
 async function readPapercutInventory(
-  deps: PapercutGardenDeps,
+  deps: GardenerDeps<GardenCheckout, PrState | Promise<PrState>>,
   ports: PapercutGardenPorts,
   clock: Clock,
 ): Promise<PapercutInventory> {
@@ -187,7 +185,10 @@ function renderFiling(state: PapercutAction, taskId: string): string {
 
 type PapercutGarden = GardenSpec<typeof LANDING_CLASS, PapercutInventory, PapercutAction, GardenCheckout>;
 
-export function papercutGardenSpec(deps: PapercutGardenDeps, ports: PapercutGardenPorts): PapercutGarden {
+export function papercutGardenSpec(
+  deps: GardenerDeps<GardenCheckout, PrState | Promise<PrState>>,
+  ports: PapercutGardenPorts,
+): PapercutGarden {
   const clock = deps.clock ?? systemClock;
   return {
     name: "papercuts",
@@ -249,7 +250,10 @@ export function papercutGardenSpec(deps: PapercutGardenDeps, ports: PapercutGard
 }
 
 /** A manually started pass and the scheduled pass share the same filing state and lock. */
-export async function runPapercutGarden(spec: PapercutGarden, deps: PapercutGardenDeps): Promise<void> {
+export async function runPapercutGarden(
+  spec: PapercutGarden,
+  deps: GardenerDeps<GardenCheckout, PrState | Promise<PrState>>,
+): Promise<void> {
   let lock;
   try {
     lock = acquireDrainLock(join(deps.stateDir, "papercuts-garden.lock"));
