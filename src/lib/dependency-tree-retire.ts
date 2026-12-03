@@ -1,0 +1,131 @@
+/**
+ * W1-T15920: retire the lockfile-keyed dependency trees that `provisionDependencyTree` (worker.ts) installs at
+ * `<config.root>/deps/<package>/<hash>/`. Nothing removed one before: on 2026-12-03 the Azure host held 14 console trees and
+ * 7 site trees of about 460 MB each, one linked. After a new install of a package, each other tree of that package is
+ * removed when no symlink anywhere under `<config.root>` points at or into it and it has gone unused for
+ * {@link DEPS_TREE_IDLE_MS}. Never by count. Modelled on engine-tree.ts's pruneEngineTrees.
+ */
+import { readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, type Dirent } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { dirname, join, resolve, sep } from "node:path";
+import { systemClock, type Clock } from "./clock.js";
+
+/** The unused window. It covers a reuse whose link another process is still writing; a linked tree is never retired. */
+export const DEPS_TREE_IDLE_MS = 6 * 60 * 60 * 1000;
+
+/** A reuse stamps the tree's directory, so its mtime reads as the last time a worktree took it. Advisory: a tree that
+ *  cannot be stamped only looks older, and a linked tree is kept by its link either way. */
+export function stampDependencyTreeUse(tree: string, nowMs: number, utimes: typeof utimesSync = utimesSync): void {
+  try {
+    utimes(tree, nowMs / 1000, nowMs / 1000);
+  } catch {
+    // see above: the link, not the stamp, is what keeps a tree in use
+  }
+}
+
+/** The filesystem and clock seams, each defaulting to the real one. */
+export interface RetireIo {
+  clock: Clock;
+  log: (step: string, fields: Record<string, unknown>) => void;
+  readdir: (dir: string) => Dirent[];
+  readlink: (path: string) => string;
+  mtimeMs: (path: string) => number;
+  rename: (from: string, to: string) => void;
+  bytes: (dir: string) => number;
+}
+
+const realIo: RetireIo = {
+  clock: systemClock,
+  log: () => {},
+  readdir: (dir) => readdirSync(dir, { withFileTypes: true }),
+  readlink: (path) => readlinkSync(path),
+  mtimeMs: (path) => statSync(path).mtimeMs,
+  rename: renameSync,
+  bytes: () => 0,
+};
+
+const errno = (e: unknown): string | undefined => (e as NodeJS.ErrnoException | null)?.code;
+
+/** Every symlink target under `root`, as an absolute path, skipping `skip` (the deps root), `.git` and real `node_modules`
+ *  directories. `undefined` when a folder or link cannot be read: then no tree may be judged unlinked that pass. */
+export function linkTargetsUnder(root: string, skip: string, io: Pick<RetireIo, "readdir" | "readlink"> = realIo): Set<string> | undefined {
+  const targets = new Set<string>();
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop()!;
+    let entries: Dirent[];
+    try {
+      entries = io.readdir(dir);
+    } catch (e) {
+      if (errno(e) === "ENOENT") continue;
+      return undefined;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        try {
+          targets.add(resolve(dir, io.readlink(path)));
+        } catch (e) {
+          if (errno(e) !== "ENOENT") return undefined;
+        }
+      } else if (entry.isDirectory() && path !== skip && entry.name !== ".git" && entry.name !== "node_modules") {
+        stack.push(path);
+      }
+    }
+  }
+  return targets;
+}
+
+/** Remove each tree of `pkgDir` other than `keepHash` that is unused for {@link DEPS_TREE_IDLE_MS} and that no link under
+ *  the deps root's parent names. Each removal holds the tree's install lock (`<hash>.lock`, the one an install takes),
+ *  re-reads the stamp under it, and stages through a rename. Never throws: a failure is ledgered and the tree stays.
+ *  Returns the hashes removed. */
+export function retireUnlinkedDependencyTrees(pkgDir: string, packageName: string, keepHash: string, seams: Partial<RetireIo> = {}): string[] {
+  const io: RetireIo = { ...realIo, ...seams };
+  const nowMs = io.clock.now();
+  const removed: string[] = [];
+  const idle = (tree: string): boolean => nowMs - io.mtimeMs(tree) >= DEPS_TREE_IDLE_MS;
+  try {
+    const depsRoot = dirname(pkgDir);
+    const candidates = io.readdir(pkgDir)
+      .filter((e) => e.isDirectory() && /^[0-9a-f]{64}$/.test(e.name) && e.name !== keepHash)
+      .map((e) => e.name)
+      .filter((hash) => idle(join(pkgDir, hash)));
+    if (!candidates.length) return removed;
+    const targets = linkTargetsUnder(dirname(depsRoot), depsRoot, io);
+    if (targets === undefined) {
+      io.log("deps.retire_deferred", { package: packageName, reason: `a folder or link under ${dirname(depsRoot)} could not be read` });
+      return removed;
+    }
+    const realPkgDir = realpathSync(pkgDir);
+    const named = (tree: string): boolean => [...targets].some((t) => t === tree || t.startsWith(`${tree}${sep}`));
+    for (const hash of candidates) {
+      const tree = join(pkgDir, hash);
+      if (named(tree) || named(join(realPkgDir, hash))) continue;
+      const lockPath = join(pkgDir, `${hash}.lock`);
+      try {
+        writeFileSync(lockPath, String(process.pid), { flag: "wx" });
+      } catch {
+        io.log("deps.retire_deferred", { package: packageName, hash, reason: "its install lock is held" });
+        continue;
+      }
+      try {
+        // A reuse stamps the tree before its caller links it: one that landed since the scan keeps the tree.
+        if (!idle(tree)) continue;
+        const bytes = io.bytes(join(tree, "node_modules"));
+        const staged = join(pkgDir, `.retired-${hash}-${process.pid}-${randomUUID()}`);
+        io.rename(tree, staged);
+        rmSync(staged, { recursive: true, force: true });
+        removed.push(hash);
+        io.log("deps.retired", { package: packageName, hash, size_bytes: bytes, kept: keepHash });
+      } catch (e) {
+        io.log("deps.retire_failed", { package: packageName, hash, reason: String((e as Error)?.message ?? e) });
+      } finally {
+        rmSync(lockPath, { force: true });
+      }
+    }
+  } catch (e) {
+    io.log("deps.retire_failed", { package: packageName, reason: String((e as Error)?.message ?? e) });
+  }
+  return removed;
+}

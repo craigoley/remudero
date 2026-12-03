@@ -57,6 +57,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { recordedWorktreeGitDir } from "./worktree-git.js";
+import { retireUnlinkedDependencyTrees, stampDependencyTreeUse } from "./dependency-tree-retire.js";
 import { engineTreesRoot, isEngineTreeEntryName } from "./engine-paths.js";
 import { readPidNamespace, resolveTestSlotDir } from "./test-slot.js";
 import { performance } from "node:perf_hooks";
@@ -6276,6 +6277,7 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
   const treeNm = join(tree, "node_modules");
   const reused = (): string => {
     opts.log?.("deps.reused", { package: packageName, hash, node_modules: treeNm });
+    stampDependencyTreeUse(tree, now());
     return treeNm;
   };
   if (existsSync(treeNm)) return reused();
@@ -6304,6 +6306,10 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
       timeout_ms: DEPS_INSTALL_TIMEOUT_MS,
       tree_count: readdirSync(pkgDir).filter((n) => !n.startsWith(".") && !n.endsWith(".lock")).length,
       size_bytes: dependencyTreeBytes(treeNm),
+    });
+    // W1-T15920: a new install is when a package's older trees can go; see dependency-tree-retire.ts.
+    retireUnlinkedDependencyTrees(pkgDir, packageName, hash, {
+      clock, bytes: dependencyTreeBytes, log: (step, fields) => opts.log?.(step, fields),
     });
     return treeNm;
   } catch (e) {
