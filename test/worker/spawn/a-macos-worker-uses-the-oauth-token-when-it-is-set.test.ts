@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ensureWorkerKeychain, WorkerKeychainError, workerKeychainPaths } from "#src/lib/worker-home.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const LOCKED = "security: SecKeychainSearchCopyNext: User interaction is not allowed.";
 
 function fixture(t: { after: (fn: () => void) => void }) {
-  const dir = mkdtempSync(join(tmpdir(), "w1-t15917-"));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15917-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const calls: string[][] = [];
   // A login keychain locked the way an ssh session finds it: every read is refused.
