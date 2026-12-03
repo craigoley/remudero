@@ -174,11 +174,11 @@ test("W1-T15815: a silent report writes no papercut row", async t => {
   assert.match(outputContractLines("W1-T15815").join("\n"), /Optional:.*tool problem[\s\S]*PAPERCUT: tool=/);
 });
 
-test("the papercut garden is dispatched off-loop and its own plan branch is recognized", async t => {
+test("papercuts runs off-loop without direct plan publication authority", async t => {
   const f = await fixture(t);
   assert.ok(REGISTERED_GARDEN_NAMES.includes("papercuts"));
   assert.ok(gardenSchedule("papercuts").intervalFor(1) > 1);
-  assert.ok(GARDEN_BRANCH_RE.test("papercuts-garden-123"));
+  assert.equal(GARDEN_BRANCH_RE.test("papercuts-garden-123"), false);
   const logs: string[] = [];
   const garden = await buildRegisteredGarden("papercuts", {
     config: { root: f.root } as Parameters<typeof buildRegisteredGarden>[1]["config"], repoRoot: REPO_ROOT,

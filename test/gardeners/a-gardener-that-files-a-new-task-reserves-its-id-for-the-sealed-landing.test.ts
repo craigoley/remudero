@@ -367,7 +367,9 @@ test("W1-T12222 criterion 8: `daemonGardenWorkspace` declares the route for the 
   // Every other gardener keeps its own branch: gate also lands .github/workflows/ci-gate.yml, and the rest edit task files
   // they do not file, reserve no id, or land other files (knowledge, test, config, export, plan, machine-judge ...).
   const own = GARDEN_NAMES.filter((name) => !declared.includes(name));
-  assert.equal(declared.length + own.length, GARDEN_NAMES.length);
+  const directPublishers: readonly GardenName[] = GARDEN_NAMES;
+  assert.deepEqual(declared.filter((name) => !directPublishers.includes(name)), ["papercuts"],
+    "papercuts uses the shared task-file landing without its own published branch");
   for (const name of [...declared, ...own]) {
     const ws = await daemonGardenWorkspace(ctx, name)();
     try {
@@ -386,4 +388,28 @@ test("W1-T12222 criterion 8: `daemonGardenWorkspace` declares the route for the 
   assert.deepEqual(w.heads(), ["main"], "no refused land pushed anything");
   for (const name of declared) assert.deepEqual(w.steps(`${name}.garden_sealed_landing`).map((r) => r.outcome), ["refused"], `${name} logged its refusal`);
   for (const name of own) assert.deepEqual(w.steps(`${name}.garden_sealed_landing`), [], `${name} landed nothing through the sealed landing`);
+});
+
+
+test("papercuts cannot publish a scratch branch in Ops if the sealed proof is missing", async t => {
+  const core = world(t);
+  const ops = world(t);
+  const ws = await gardenCheckoutAsync({
+    ...core.checkoutOpts("papercuts", true),
+    taskDestination: { outcome: "destination", owner: "acme", repo: "remudero-ops", checkoutDir: ops.repo.dir },
+  });
+  try {
+    const path = pathOf("W1-T95007");
+    writeFileSync(join(ws.root, path), shard("W1-T95007", "papercut:fixture"));
+    const result = await withLiveWritesAllowed(() => ws.land({
+      paths: [path], title: "chore(plan): file a papercut", body: "The draft has no sealed acceptance proof.",
+    }));
+    assert.equal(result, undefined);
+    assert.deepEqual(core.steps("papercuts.garden_sealed_landing").map(row => row.outcome), ["refused"]);
+    assert.deepEqual(core.gh.own, []);
+    assert.deepEqual(core.staged(), []);
+    assert.deepEqual(ops.heads(), ["main"], "the temporary papercuts branch was never pushed to Ops");
+  } finally {
+    await ws.dispose();
+  }
 });
