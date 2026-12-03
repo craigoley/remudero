@@ -346,7 +346,7 @@ test("a clean stretch shorter than the regressed sample does not close the incid
   // A later refusal can also complete on the regressed SHA itself. It cannot supply newer-code
   // rate evidence, but neither side of that refusal should be joined into one clean stretch.
   const late = structuredClone(shape.state);
-  late.pooled = { k: 1_600, n: 526_700, shas: 147_500 }; // Leave room for the sequential close after a fresh stretch.
+  late.pooled = { k: 16, n: 5267, shas: 147_500 }; // Leave room for the sequential close after a fresh stretch.
   const regressed = late.incident!.regressedSha;
   health.ingestReviewerHealthRows(late, [
     ...retested.slice(0, 12).map((unit) => shadowOutcome(newer, unit)),
@@ -417,9 +417,9 @@ test("a storm that came and went is measured at the rate across the whole incide
   const partial = { k: 20, n: 25 };
   const gaplessPartial = incidentAt(partial, [{ clean: 0, refused: 20, burstClean: 5 }]);
   const intermittentPartial = incidentAt(partial, [{ clean: 8, refused: 20, burstClean: 5 }]);
-  // A larger comparison family delays the independent interval test in both replays.
+  // A larger comparison family (more SHAs, the same background rate) delays the independent interval test in both replays.
   for (const shape of [gaplessPartial, intermittentPartial]) {
-    shape.state.pooled = { k: 160_000, n: 52_670_000, shas: 14_750_000 };
+    shape.state.pooled = { k: 16, n: 5267, shas: 14_750_000 };
   }
   const partialClose = sequentialAt(gaplessPartial);
   const intermittentClose = sequentialAt(intermittentPartial);
