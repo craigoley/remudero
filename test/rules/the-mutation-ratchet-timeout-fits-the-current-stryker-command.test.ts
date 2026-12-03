@@ -18,12 +18,13 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 
-import { chooseSplit, mutantSpans } from "#scripts/mutation-split.mjs";
+import { chooseSplit, mergeHalves, mutantSpans, parseRange } from "#scripts/mutation-split.mjs";
 import { repoRoot } from "#test/helpers/repo-root.js";
 
 /** One measured cold Stryker run of the mutation-ratchet job (GitHub Actions job id), read from its log:
@@ -157,7 +158,42 @@ test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside th
   // And the merge fails closed when the two halves do not add up to the whole file.
   const merge = (job("mutation-ratchet").steps ?? []).find((s) => s.name?.startsWith("Merge the two halves"));
   assert.match(merge?.run ?? "", /npx stryker run --dryRunOnly/, "the merge counts the whole file with Stryker itself");
-  assert.match(merge?.run ?? "", /merged !== total/, "the merge refuses a short count");
+  assert.match(
+    merge?.run ?? "",
+    /node scripts\/mutation-split\.mjs --merge .*\n.*steps\.split\.outputs\.first.*steps\.split\.outputs\.second/,
+    "the merge keeps each half's current range and refuses a count that is not the whole file's",
+  );
+
+  // A SECOND push that moves the split (review of #21633). Each half restores its own incremental cache, and Stryker
+  // keeps cached results outside the current --mutate range, so the half whose range shrank still reports mutants
+  // that now belong to the other half. A helper added near the top moves the split; the merge must drop the extras.
+  const helper = ["export const splitProbe = (a: number, b: number): string => (a > 1 && b < 5 ? `x${a + b}` : \"y\");"];
+  const before = await halves(source);
+  const after = await halves([...helper, ...lines].join("\n"));
+  assert.notEqual(after.line, before.line + helper.length, "the added helpers move the split, not only shift it by their own lines");
+  const report = (spans: Array<[number, number]>) => ({
+    files: { [MUTATED]: { mutants: spans.map(([start, end]) => ({ location: { start: { line: start }, end: { line: end } } })) } },
+  });
+  const firstRange: [number, number] = [1, after.line];
+  const secondRange: [number, number] = [after.line + 1, 99999];
+  // What each half reports on that push: every mutant its range EVER held, the old split's range included
+  // (shifted by the added lines, as Stryker's incremental diff maps an unchanged mutant to its new place).
+  const oldLine = before.line + helper.length;
+  // Several mutants can share one line span, so a half's report is a set of mutant INDICES, not of spans.
+  const inRange = (lo: number, hi: number) => after.spans.flatMap(([start, end], i) => (start >= lo && end <= hi ? [i] : []));
+  const halfReport = (...ranges: Array<[number, number]>) =>
+    report([...new Set(ranges.flatMap(([lo, hi]) => inRange(lo, hi)))].map((i) => after.spans[i]!));
+  const shardReport = halfReport([1, oldLine], firstRange);
+  const ratchetReport = halfReport([oldLine + 1, 99999], secondRange);
+  const reported = shardReport.files[MUTATED].mutants.length + ratchetReport.files[MUTATED].mutants.length;
+  assert.ok(reported > after.spans.length, `the cached halves over-report (${reported} for ${after.spans.length}): this is the case the review reproduced`);
+  const { count } = mergeHalves(shardReport, ratchetReport, firstRange, secondRange, after.spans.length);
+  assert.equal(count, after.spans.length, "the merge keeps exactly the whole file's mutants after the split moved");
+  // And it still fails closed when a half is really missing mutants.
+  assert.throws(
+    () => mergeHalves(report([]), ratchetReport, firstRange, secondRange, after.spans.length),
+    /merged \d+ mutants, but Stryker instruments \d+/,
+  );
 });
 
 test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap", () => {
@@ -194,4 +230,34 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
   assert.match(usage.stderr, /usage: node scripts\/mutation-split\.mjs <file>/);
   assert.throws(() => chooseSplit([[1, 1]], 3), /1 mutant\(s\) — nothing to split/);
   assert.throws(() => chooseSplit([[1, 3], [2, 3]], 3), /no line separates the mutants/);
+
+  // The --merge mode CI runs: it writes the merged report, and exits 1 on a count that is not the whole file's.
+  const dir = mkdtempSync(join(tmpdir(), "mutation-split-"));
+  try {
+    const at = (name: string, lines: number[]) => {
+      const path = join(dir, name);
+      writeFileSync(path, JSON.stringify({ files: { f: { mutants: lines.map((l) => ({ location: { start: { line: l }, end: { line: l } } })) } } }));
+      return path;
+    };
+    const a = at("a.json", [1, 2, 9]);
+    const b = at("b.json", [2, 8, 9]);
+    const out = join(dir, "out.json");
+    const merged = spawnSync(process.execPath, [script, "--merge", a, b, "1-5", "6-99999", "4", out], { encoding: "utf8" });
+    assert.equal(merged.status, 0, merged.stderr);
+    assert.match(merged.stdout, /merged both halves: 4 of 4 mutants/);
+    assert.deepEqual(
+      JSON.parse(readFileSync(out, "utf8")).files.f.mutants.map((m: { location: { start: { line: number } } }) => m.location.start.line),
+      [1, 2, 8, 9],
+    );
+    const short = spawnSync(process.execPath, [script, "--merge", a, b, "1-5", "6-99999", "5", out], { encoding: "utf8" });
+    assert.equal(short.status, 1);
+    assert.match(short.stderr, /merged 4 mutants, but Stryker instruments 5/);
+    const noOut = spawnSync(process.execPath, [script, "--merge", a], { encoding: "utf8" });
+    assert.equal(noOut.status, 1);
+    assert.match(noOut.stderr, /usage: node scripts\/mutation-split\.mjs --merge/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.deepEqual(parseRange("328-99999"), [328, 99999]);
+  assert.throws(() => parseRange("328"), /is not a start-end line range/);
 });

@@ -10,7 +10,8 @@
 // merged count against Stryker's whole-file count and fails closed.
 //
 // CLI: node scripts/mutation-split.mjs <file>  ->  GitHub output lines `line=`, `first=`, `second=`, `total=`.
-import { readFileSync } from "node:fs";
+//      node scripts/mutation-split.mjs --merge <first.json> <second.json> <first-range> <second-range> <total> <out.json>
+import { readFileSync, writeFileSync } from "node:fs";
 import { createInstrumenter } from "@stryker-mutator/instrumenter";
 import { commonTokens } from "@stryker-mutator/api/plugin";
 import { createInjector } from "typed-inject";
@@ -50,7 +51,50 @@ export function chooseSplit(spans, lineCount) {
   return { line: best.line, first: best.first, second: best.second, total: spans.length };
 }
 
-async function main([file]) {
+/** Parse a `--mutate` line range ("start-end") into numbers. */
+export function parseRange(range) {
+  const m = /^(\d+)-(\d+)$/.exec(String(range));
+  if (!m) throw new Error(`mutation-split: "${range}" is not a start-end line range`);
+  return [Number(m[1]), Number(m[2])];
+}
+
+/**
+ * Merge the two halves' Stryker reports into one, keeping from each only the mutants wholly inside that half's
+ * CURRENT range. Each half restores its own incremental cache, and Stryker keeps a cached result for a mutant the
+ * current `--mutate` range excludes: once a later push moves the split, the old half reports mutants that now
+ * belong to the other one (review of #21633: 209 reported for 189 instrumented, 406 merged against 386). Filtering
+ * by range drops those; the merged count must still equal Stryker's whole-file count, or the merge fails closed.
+ * Mutant locations in a Stryker report are 1-based lines, the same as the ranges.
+ */
+export function mergeHalves(first, second, firstRange, secondRange, total) {
+  const inside = ([lo, hi]) => (m) => m.location.start.line >= lo && m.location.end.line <= hi;
+  const merged = { ...second, files: {} };
+  const keys = new Set([...Object.keys(first.files ?? {}), ...Object.keys(second.files ?? {})]);
+  for (const k of keys) {
+    const mutants = [
+      ...(first.files?.[k]?.mutants ?? []).filter(inside(firstRange)),
+      ...(second.files?.[k]?.mutants ?? []).filter(inside(secondRange)),
+    ];
+    merged.files[k] = { ...(second.files?.[k] ?? first.files[k]), mutants };
+  }
+  const count = Object.values(merged.files).reduce((n, f) => n + f.mutants.length, 0);
+  if (!(total > 0) || count !== total) {
+    throw new Error(`mutation-split: merged ${count} mutants, but Stryker instruments ${total}: a half is missing or a mutant spans the split`);
+  }
+  return { report: merged, count };
+}
+
+async function main(argv) {
+  if (argv[0] === "--merge") {
+    const [, firstPath, secondPath, firstRange, secondRange, total, outPath] = argv;
+    if (!outPath) throw new Error("usage: node scripts/mutation-split.mjs --merge <first.json> <second.json> <first-range> <second-range> <total> <out.json>");
+    const read = (path) => JSON.parse(readFileSync(path, "utf8"));
+    const { report, count } = mergeHalves(read(firstPath), read(secondPath), parseRange(firstRange), parseRange(secondRange), Number(total));
+    writeFileSync(outPath, JSON.stringify(report));
+    process.stdout.write(`merged both halves: ${count} of ${total} mutants\n`);
+    return;
+  }
+  const [file] = argv;
   if (!file) throw new Error("usage: node scripts/mutation-split.mjs <file>");
   const source = readFileSync(file, "utf8");
   const split = chooseSplit(await mutantSpans(file, source), source.split("\n").length);

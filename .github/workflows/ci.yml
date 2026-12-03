@@ -2959,23 +2959,10 @@ jobs:
           # The whole file's mutant count, from Stryker itself: a dry run instruments without testing.
           npx stryker run --dryRunOnly --incrementalFile reports/stryker-dry-run-incremental.json --reporters clear-text > dry-run.log 2>&1
           TOTAL="$(grep -oE 'Instrumented 1 source file\(s\) with [0-9]+ mutant' dry-run.log | grep -oE '[0-9]+ mutant' | grep -oE '[0-9]+')"
-          node -e '
-            const fs = require("node:fs");
-            const [a, b, total] = [JSON.parse(fs.readFileSync("reports/shard-a/mutation.json", "utf8")),
-              JSON.parse(fs.readFileSync("reports/mutation/mutation.json", "utf8")), Number(process.argv[1])];
-            const keys = new Set([...Object.keys(a.files), ...Object.keys(b.files)]);
-            for (const k of keys) {
-              const mutants = [...(a.files[k]?.mutants ?? []), ...(b.files[k]?.mutants ?? [])];
-              b.files[k] = { ...(b.files[k] ?? a.files[k]), mutants };
-            }
-            const merged = Object.values(b.files).reduce((n, f) => n + f.mutants.length, 0);
-            if (!(total > 0) || merged !== total) {
-              console.error(`merged ${merged} mutants, but Stryker instruments ${total}: a mutant spans the split line or a half is missing — move the split`);
-              process.exit(1);
-            }
-            fs.writeFileSync("reports/mutation/mutation.json", JSON.stringify(b));
-            console.log(`merged both halves: ${merged} of ${total} mutants`);
-          ' "$TOTAL"
+          # Each half's restored incremental cache can still hold mutants from an earlier split; the merge keeps
+          # only those inside each half's current range, then fails closed unless the count is the whole file's.
+          node scripts/mutation-split.mjs --merge reports/shard-a/mutation.json reports/mutation/mutation.json \
+            "${{ steps.split.outputs.first }}" "${{ steps.split.outputs.second }}" "$TOTAL" reports/mutation/mutation.json
       - name: Mutation ratchet (blocks a test-suite-weakening PR)
         if: steps.trigger.outputs.matched == 'true'
         # W1-T2707: `--ledger` is what makes the verdict emission a real production path rather
