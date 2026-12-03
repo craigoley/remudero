@@ -25,7 +25,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const REPORT = "REPORT\nPR_URL: https://github.com/acme/remudero/pull/42";
 const BOOT_SCRIPT = "scripts/core-boot-causes.mts";
-const KNOWN_PATHS = [
+const trackedToolPaths = [
   BOOT_SCRIPT, "scripts/host-parity.ts", "scripts/fleet-heartbeat.sh", "scripts/acceptance-author-gate.mjs",
   "scripts/lib/evidence-fd-exchange.py", "scripts/lib/evidence-fd-snapshot.py", ".github/workflows/ci.yml",
 ];
@@ -46,7 +46,7 @@ async function fixture(t: TestContext) {
     "scripts/companion.md": "# Script maintenance notes\n",
   };
   for (const path of [
-    ...KNOWN_PATHS, "scripts/lib/evidence-storage.d.mts", "scripts/test-tier-manifest.json",
+    ...trackedToolPaths, "scripts/lib/evidence-storage.d.mts", "scripts/test-tier-manifest.json",
     "docs/research/core-container-recycles.md",
   ]) {
     seed[path] = readFileSync(join(REPO_ROOT, path), "utf8");
@@ -196,7 +196,7 @@ test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
     assert.deepEqual(f.logReport("example-run", inReport(example)), { recorded: 0, refused: 0 }, example);
   }
   assert.deepEqual(f.logReport("cash-check", reported("run_check"), "cash"), { recorded: 1, refused: 0 });
-  for (const path of KNOWN_PATHS) {
+  for (const path of trackedToolPaths) {
     assert.deepEqual(f.logReport("documented-script", reported(path), "codex"), { recorded: 1, refused: 0 }, path);
   }
   for (const unknown of [
