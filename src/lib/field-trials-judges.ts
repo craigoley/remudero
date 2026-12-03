@@ -19,6 +19,10 @@
  * models, or one model on two surfaces (W1-T12420), never share a cell. A live answer and a replay
  * answer never share a cell. A replay cell names the corpus digest its replay sent.
  *
+ * W1-T15908: SETTLED OUTCOMES. A live answer of a role in LIVE_SETTLED_OUTCOME_SOURCES
+ * (lib/judge-replay-settled-corpus.ts) is joined by its decision key (`PR<n>@<head>` or `<n>@<head>`) to what really
+ * happened to that pull request, and each live cell of such a role carries the settled figures beside agreement.
+ *
  * PRIVATE. No input digest, decision key, head or run id enters a cell. The snapshot adds them to
  * its private keys, and no release or field note reads this family.
  * A RECORD, NEVER A DECISION INPUT: no gate, route or gardener reads these cells.
@@ -27,6 +31,7 @@ import { DECISION_ANSWERED_STEP } from "./decision-model.js";
 import { decisionRequestOf, isJudgeShadowArmRefusal, JUDGE_SHADOW_ARM_STEPS, JUDGE_SHADOW_REFUSED_STEP, JUDGE_SHADOW_ROW_STEPS,
   judgeCalibrationRow, judgeShadowArmIdentity, judgeShadowRowIdentity } from "./judge-calibration.js";
 import { JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP } from "./judge-replay-batch.js";
+import { FIX_PROGRESS_SETTLE_DAYS, isLiveSettledRole, LIVE_SETTLED_OUTCOME_SOURCES, type LiveSettledRole } from "./judge-replay-settled-corpus.js";
 import { scoreTypedAnswers, type TypedAnswerRow, type TypedAnswerScoreGroup } from "./typed-answer-scores.js";
 import { MODEL_SURFACES, type ModelSurface } from "./worker-provider.js";
 
@@ -42,7 +47,7 @@ export const PLACEHOLDER_DECISION_KEY = /^[a-z]+$/;
  *  record only: nothing reads the flag to decide. */
 export const JUDGE_REPLAY_STALE_DAYS = 7;
 /** W1-T14853: part of every judge unit's digest, so a change to the cell's shape rebuilds the family once. */
-export const JUDGE_TRIAL_CELL_VERSION = "judge-trial-cell-v2" as const;
+export const JUDGE_TRIAL_CELL_VERSION = "judge-trial-cell-v3" as const;
 /** A replay answer whose replay wrote no corpus digest (the batch lane, or a replay that has not finished). */
 export const JUDGE_CORPUS_DIGEST_UNRECORDED = "unrecorded";
 
@@ -65,6 +70,8 @@ export interface JudgeTrialProjection {
   /** W1-T14853: the decision-model request this row belongs to (judge-calibration's decisionRequestOf), private. A
    *  decision-arm judge_shadow row and the live decision.answered row of the same request share it. */
   request?: { key: string; side: "decision" | "shadow" };
+  /** W1-T15908: the primary judge that answered beside a judge_shadow row: its model, its surface and its dollars. */
+  primary?: { model: string; modelSurface: ModelSurface; settledUsd: number | null };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -93,6 +100,7 @@ export function projectJudgeTrialRow(row: Record<string, unknown>): JudgeTrialPr
   const refused = row.step === JUDGE_SHADOW_REFUSED_STEP ? judgeShadowRowIdentity(row)
     : arm && isJudgeShadowArmRefusal(row) ? judgeShadowArmIdentity(row) : undefined;
   const request = decisionRequestOf(row);
+  const primaryModel = shadow || arm ? text(row.primary_model) : null;
   return {
     basis: replay ? "replay" : "live", finished, corpusDigest: replay ? text(row.corpus_digest) : null,
     latencyMs: finished ? null : amount(row.latency_ms),
@@ -102,6 +110,8 @@ export function projectJudgeTrialRow(row: Record<string, unknown>): JudgeTrialPr
     answers: Array.isArray(typed) ? typed.flatMap((answer) => { const read = readTypedAnswer(answer); return read ? [read] : []; }) : [],
     ...(refused ? { refused } : {}),
     ...(request ? { request } : {}),
+    ...(primaryModel !== null ? { primary: { model: primaryModel, modelSurface: row.primary_provider === "decisions" ? "decisions" as const : "text" as const,
+      settledUsd: amount(row.primary_cost_usd) } } : {}),
   };
 }
 
@@ -121,6 +131,141 @@ export interface JudgeTrialRow {
   answers: TypedAnswerRow[];
   /** W1-T13365: true for a refused shadow call, which has no answer. */
   refused: boolean;
+  /** W1-T15908: a live answer of a settled role: the class that really happened, or null while unsettled. Absent for
+   *  every other row. A class, never a key: no pull request number, head or sha enters it. */
+  settledOutcome?: string | null;
+  /** W1-T15908: the primary judge's own answer to a settled judgment, read once per judgment from its shadow rows. */
+  side?: "primary";
+}
+
+/** W1-T15908: the ledger steps that carry settlement evidence for live answers. */
+export const MAIN_HEALTH_OBSERVED_STEP = "main.health.observed";
+export const REVIEW_POSTED_STEP = "review.posted";
+export const JUDGE_SETTLEMENT_STEPS = [MAIN_HEALTH_OBSERVED_STEP, REVIEW_POSTED_STEP] as const;
+/** W1-T15908: fewer settled answers than this in a cell: its settled figures are present and flagged thin. */
+export const JUDGE_SETTLED_THIN_ANSWERS = 30;
+/** W1-T15908: a shadow decision key that names a pull request and the head judged (`PR<n>@<head>` or `<n>@<head>`). */
+export const JUDGE_PULL_DECISION_KEY = /^(?:PR)?(\d+)@([0-9a-f]{7,64})$/i;
+
+/** W1-T15908: the settlement fields of one ledger row. Private: it holds a sha, a head and a pull request number. */
+export type JudgeSettlementProjection =
+  | { kind: "main-ci"; sha: string; state: "green" | "red" }
+  | { kind: "review"; prNumber: number; head: string | null; state: string };
+
+const PULL_URL_NUMBER = /\/pull\/(\d+)(?:[/?#]|$)/;
+
+/**
+ * W1-T15908: a `main.health.observed` row decided by a CI run of its own sha (legacy rows carry no `decided_by_sha`),
+ * green or red, or a `review.posted` row's review verdict state. Any other row has no settlement fields.
+ */
+export function projectJudgeSettlementRow(row: Record<string, unknown>): JudgeSettlementProjection | undefined {
+  if (row.step === MAIN_HEALTH_OBSERVED_STEP) {
+    const sha = text(row.sha);
+    if (sha === null || (text(row.decided_by_sha) ?? sha) !== sha || (row.state !== "green" && row.state !== "red")) return undefined;
+    return { kind: "main-ci", sha, state: row.state };
+  }
+  if (row.step !== REVIEW_POSTED_STEP || !isRecord(row.decision_verdict)) return undefined;
+  const state = text(row.decision_verdict.state);
+  const fromUrl = PULL_URL_NUMBER.exec(typeof row.pr_url === "string" ? row.pr_url : "")?.[1];
+  const prNumber = fromUrl !== undefined ? Number(fromUrl) : Number.isSafeInteger(row.pr_number) ? row.pr_number as number : null;
+  if (state === null || prNumber === null) return undefined;
+  return { kind: "review", prNumber, head: text(row.head_sha), state };
+}
+
+/** W1-T15908: the fields of a pull request that settle a judgment: the refresh's GitHub store already keeps them. */
+export interface JudgeSettlementPull {
+  number: number;
+  state: "open" | "closed";
+  mergedAt: string | null;
+  closedAt: string | null;
+  mergeCommitSha: string | null;
+}
+
+/** W1-T15908: one source's settlement evidence. Private: nothing of it but a class enters a row. */
+export interface JudgeSettlementEvidence {
+  asOf: string;
+  pulls: ReadonlyMap<number, JudgeSettlementPull>;
+  /** A merge commit's own CI on main: red when any observation of it was red. */
+  mainCi: ReadonlyMap<string, "green" | "red">;
+  /** Each pull request's reviews, oldest first. */
+  reviews: ReadonlyMap<number, ReadonlyArray<{ ts: string; head: string | null; state: string }>>;
+}
+
+/** W1-T15908: gather one source's settlement evidence from its GitHub store pulls and its projected ledger rows. */
+export function judgeSettlementEvidence(asOf: string, pulls: Iterable<JudgeSettlementPull>,
+  rows: Iterable<{ ts: string | null; settlement?: JudgeSettlementProjection }>): JudgeSettlementEvidence {
+  const mainCi = new Map<string, "green" | "red">();
+  const reviews = new Map<number, Array<{ ts: string; head: string | null; state: string }>>();
+  for (const row of rows) {
+    const settlement = row.settlement;
+    if (settlement?.kind === "main-ci") {
+      if (mainCi.get(settlement.sha) !== "red") mainCi.set(settlement.sha, settlement.state);
+    } else if (settlement?.kind === "review" && row.ts !== null) {
+      reviews.set(settlement.prNumber, [...(reviews.get(settlement.prNumber) ?? []), { ts: row.ts, head: settlement.head, state: settlement.state }]);
+    }
+  }
+  for (const list of reviews.values()) list.sort((a, b) => a.ts.localeCompare(b.ts));
+  return { asOf, pulls: new Map([...pulls].map((pull) => [pull.number, pull])), mainCi, reviews };
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * W1-T15908: the settled class of one live judgment of a settled role, or null while nothing has settled it (the pull
+ * request is unknown, still open inside the window, not merged, or has no CI or no later review). The rules are
+ * LIVE_SETTLED_OUTCOME_SOURCES's.
+ */
+export function settledOutcomeOf(role: LiveSettledRole, decisionKey: string | null, judgedAt: string | null,
+  evidence: JudgeSettlementEvidence): string | null {
+  const key = JUDGE_PULL_DECISION_KEY.exec(decisionKey ?? "");
+  const judged = Date.parse(judgedAt ?? "");
+  if (key === null || !Number.isFinite(judged)) return null;
+  const prNumber = Number(key[1]);
+  const head = key[2]!.toLowerCase();
+  if (role === "refresh-value") {
+    const reviews = evidence.reviews.get(prNumber) ?? [];
+    const before = reviews.filter((review) => Date.parse(review.ts) <= judged).at(-1);
+    const after = reviews.find((review) => Date.parse(review.ts) > judged && review.head !== null && review.head.toLowerCase() !== head);
+    return before === undefined || after === undefined ? null : after.state !== before.state ? "overlap" : "independent";
+  }
+  const pull = evidence.pulls.get(prNumber);
+  if (pull === undefined) return null;
+  const merged = Date.parse(pull.mergedAt ?? "");
+  if (role === "ci-judge") {
+    const ci = Number.isFinite(merged) && pull.mergeCommitSha !== null ? evidence.mainCi.get(pull.mergeCommitSha) : undefined;
+    return ci === undefined ? null : ci === "red" ? "widen" : "no_change";
+  }
+  if (Number.isFinite(merged)) return merged - judged <= FIX_PROGRESS_SETTLE_DAYS * DAY_MS ? "progress" : "stop";
+  if (pull.state === "closed") return "stop";
+  return Date.parse(evidence.asOf) - judged >= FIX_PROGRESS_SETTLE_DAYS * DAY_MS ? "stop" : null;
+}
+
+/**
+ * W1-T15908: the class of one answer option of a settled role, or null for an option outside its classes. A ci-judge
+ * answer is read on its three options whatever arm gave it: a decision model names an option, and a cash or paired
+ * shadow, or a primary, gives its compared key `{"add":[...],"escalateFull":...}`.
+ */
+export function settledClassOf(role: LiveSettledRole, option: string | null): string | null {
+  if (option === null) return null;
+  const classes: Readonly<Record<string, string>> = LIVE_SETTLED_OUTCOME_SOURCES[role].classes;
+  const plain = option.startsWith("string:") ? option.slice("string:".length) : option;
+  if (Object.hasOwn(classes, plain)) return classes[plain]!;
+  if (role !== "ci-judge") return null;
+  let read: unknown;
+  try { read = JSON.parse(plain); } catch { return null; }
+  const add = isRecord(read) ? read.add : undefined;
+  if (!isRecord(read) || !Array.isArray(add) || typeof read.escalateFull !== "boolean") return null;
+  return classes[read.escalateFull ? "escalate_full" : add.length > 0 ? "add_suites" : "no_change"]!;
+}
+
+/** W1-T15908: the option an answer chose: a single answer's option, a distribution's most likely option (the first
+ *  declared on a tie), or null for an abstention or a rejection. */
+function chosenOption(answer: TypedAnswerRow["answer"]): string | null {
+  if (answer.kind === "single") return answer.option;
+  if (answer.kind !== "distribution") return null;
+  let best: { option: string; probability: number } | undefined;
+  for (const entry of answer.distribution) if (best === undefined || entry.probability > best.probability) best = entry;
+  return best?.option ?? null;
 }
 
 /** What {@link judgeTrialRows} reads off a snapshot row. */
@@ -135,7 +280,8 @@ export interface JudgeTrialSourceRow {
  * The judge rows of one source, each joined to its replay's corpus digest by run id, plus every
  * private key they carry (run ids, decision keys, input digests and heads).
  */
-export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRow[]): { rows: JudgeTrialRow[]; privateKeys: string[] } {
+export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRow[],
+  evidence?: JudgeSettlementEvidence): { rows: JudgeTrialRow[]; privateKeys: string[] } {
   const digestOfRun = new Map<string, string>();
   for (const row of rows) if (row.judge?.finished && row.runId !== null && row.judge.corpusDigest !== null) digestOfRun.set(row.runId, row.judge.corpusDigest);
   // W1-T14853: a decision-arm shadow request also wrote its decision.answered row; its judge_shadow row is the one read.
@@ -143,6 +289,7 @@ export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRo
   for (const row of rows) if (row.judge?.request?.side === "shadow") shadowRequests.add(row.judge.request.key);
   const out: JudgeTrialRow[] = [];
   const privateKeys = new Set<string>();
+  const primaryJudgments = new Set<string>();
   for (const row of rows) {
     const judge = row.judge;
     if (judge === undefined) continue;
@@ -166,17 +313,33 @@ export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRo
     // One ledger row is one decision. Its latency and dollars count once, with its first role, model and surface.
     [...groups.values()].forEach((answers, index) => {
       const first = answers[0]!;
+      // W1-T15908: a live answer of a settled role carries its settled class, or null while unsettled.
+      const settled = judge.basis === "live" && isLiveSettledRole(first.role)
+        ? { settledOutcome: evidence === undefined ? null : settledOutcomeOf(first.role, judge.decisionKey, row.ts, evidence) } : {};
       out.push({ source, ts: row.ts, fingerprint: row.fingerprint, basis: judge.basis, corpusDigest, role: first.role, model: first.model,
-        modelSurface: first.modelSurface, latencyMs: index === 0 ? judge.latencyMs : null, settledUsd: index === 0 ? judge.settledUsd : null, answers, refused: false });
+        modelSurface: first.modelSurface, latencyMs: index === 0 ? judge.latencyMs : null, settledUsd: index === 0 ? judge.settledUsd : null, answers, refused: false,
+        ...settled });
+      // W1-T15908: the primary's own answer, once per judgment, so the primary judge has a settled cell of its own.
+      const primary = judge.primary;
+      const judgment = JSON.stringify([first.role, judge.decisionKey]);
+      if (primary === undefined || judge.decisionKey === null || !("settledOutcome" in settled) || first.incumbent === null
+        || primaryJudgments.has(judgment)) return;
+      primaryJudgments.add(judgment);
+      out.push({ source, ts: row.ts, fingerprint: row.fingerprint, basis: judge.basis, corpusDigest, role: first.role, model: primary.model,
+        modelSurface: primary.modelSurface, latencyMs: null, settledUsd: primary.settledUsd, refused: false, side: "primary", ...settled,
+        answers: [{ ...first, model: primary.model, modelSurface: primary.modelSurface, source: primary.modelSurface === "decisions" ? "decisions" : "generative",
+          questionType: null, options: null, answer: { kind: "single", option: first.incumbent } }] });
     });
   }
   return { rows: out, privateKeys: [...privateKeys].sort() };
 }
 
 /** The one key of a judge cell: two models, two surfaces or two bases never share one. */
-export function judgeTrialCellKey(row: Pick<JudgeTrialRow, "source" | "ts" | "basis" | "role" | "model" | "modelSurface" | "corpusDigest">,
+export function judgeTrialCellKey(row: Pick<JudgeTrialRow, "source" | "ts" | "basis" | "role" | "model" | "modelSurface" | "corpusDigest" | "side">,
   periodOf: (at: string | null) => string): string {
-  return [row.source, periodOf(row.ts), row.basis, row.role, row.model, row.modelSurface, row.corpusDigest ?? "-"].join("|");
+  // W1-T15908: a primary judge's own answers never share a cell with the same model's shadow answers.
+  return [row.source, periodOf(row.ts), row.basis, row.role, row.model, row.modelSurface, row.corpusDigest ?? "-",
+    ...(row.side === "primary" ? ["primary"] : [])].join("|");
 }
 
 /** The scorer's figures the family copies, for the whole cell and for each question in it. */
@@ -202,6 +365,94 @@ export interface JudgeTrialCell extends ScoredFigures {
   newestAt: string | null;
   /** The same figures per question, because one cell can hold questions with different options. */
   questions: Array<ScoredFigures & { question: string | null }>;
+  /** W1-T15908: a live cell of a settled role: its answers scored against what really happened. Absent otherwise. */
+  settled?: JudgeSettledFigures;
+  /** W1-T15908: the cell holds the role's primary judge's own answers. */
+  side?: "primary";
+}
+
+/** W1-T15908: one live cell's answers against their settled outcomes. A record, never a decision input. */
+export interface JudgeSettledFigures {
+  /** The evidence LIVE_SETTLED_OUTCOME_SOURCES names for the role. */
+  outcomeSource: string;
+  /** Answers that chose an option of the role and whose judgment has settled. */
+  settled: number;
+  correct: number;
+  accuracy: number | null;
+  /** The 95% Wilson score interval of the accuracy. */
+  wilson95: { low: number; high: number } | null;
+  /** The mean, over the settled classes seen, of the share of that class's answers that were correct. */
+  balancedAccuracy: number | null;
+  /** Settled and correct answers per settled class, so cells can be pooled and their balanced accuracy recomputed. */
+  byClass: Record<string, { settled: number; correct: number }>;
+  /** Abstentions on settled judgments. They are not settled answers. */
+  abstained: number;
+  /** The settled dollars of the settled decisions, over the correct answers; null with no dollars or no correct answer. */
+  settledUsdPerCorrect: number | null;
+  /** The primary's own answers (each answer's incumbent) on the same settled answers. */
+  primary: { settled: number; correct: number; accuracy: number | null };
+  /** The settled answers the primary also answered, and on how many of them only this model, or only the primary, was right. */
+  paired: { answers: number; onlyModelRight: number; onlyPrimaryRight: number };
+  /** The settled dollars of the settled decisions; null when none recorded dollars. */
+  settledUsd: number | null;
+  /** Fewer than {@link JUDGE_SETTLED_THIN_ANSWERS} settled answers. */
+  thin: boolean;
+}
+
+const WILSON_Z = 1.96;
+
+/** W1-T15908: the 95% Wilson score interval of `correct` out of `n`, or null for no answers. */
+export function wilsonInterval(correct: number, n: number, z = WILSON_Z): { low: number; high: number } | null {
+  if (n <= 0) return null;
+  const p = correct / n;
+  const denominator = 1 + (z * z) / n;
+  const centre = (p + (z * z) / (2 * n)) / denominator;
+  const half = (z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / denominator;
+  return { low: Math.max(0, centre - half), high: Math.min(1, centre + half) };
+}
+
+/** W1-T15908: the settled figures of one live cell of a settled role. */
+export function judgeSettledFigures(role: LiveSettledRole, members: readonly JudgeTrialRow[]): JudgeSettledFigures {
+  let settled = 0, correct = 0, abstained = 0, dollars = 0, dollarsObserved = 0;
+  const primary = { settled: 0, correct: 0 };
+  const paired = { answers: 0, onlyModelRight: 0, onlyPrimaryRight: 0 };
+  const byClass = new Map<string, { settled: number; correct: number }>();
+  for (const member of members) {
+    const truth = member.settledOutcome;
+    if (truth === undefined || truth === null) continue;
+    let counted = false;
+    for (const answer of member.answers) {
+      if (answer.answer.kind === "abstained") { abstained += 1; continue; }
+      const chosen = settledClassOf(role, chosenOption(answer.answer));
+      if (chosen === null) continue;
+      counted = true;
+      settled += 1;
+      const right = chosen === truth;
+      if (right) correct += 1;
+      const tally = byClass.get(truth) ?? { settled: 0, correct: 0 };
+      byClass.set(truth, { settled: tally.settled + 1, correct: tally.correct + (right ? 1 : 0) });
+      const incumbent = settledClassOf(role, answer.incumbent);
+      if (incumbent !== null) {
+        primary.settled += 1;
+        if (incumbent === truth) primary.correct += 1;
+        paired.answers += 1;
+        if (right && incumbent !== truth) paired.onlyModelRight += 1;
+        if (!right && incumbent === truth) paired.onlyPrimaryRight += 1;
+      }
+    }
+    if (counted && member.settledUsd !== null) { dollars += member.settledUsd; dollarsObserved += 1; }
+  }
+  const recalls = [...byClass.values()].map((tally) => tally.correct / tally.settled);
+  return {
+    outcomeSource: LIVE_SETTLED_OUTCOME_SOURCES[role].evidence,
+    settled, correct, accuracy: settled === 0 ? null : correct / settled, wilson95: wilsonInterval(correct, settled),
+    balancedAccuracy: recalls.length === 0 ? null : recalls.reduce((sum, recall) => sum + recall, 0) / recalls.length,
+    byClass: Object.fromEntries([...byClass.entries()].sort(([a], [b]) => a.localeCompare(b))),
+    abstained, settledUsdPerCorrect: correct === 0 || dollarsObserved === 0 ? null : dollars / correct,
+    primary: { ...primary, accuracy: primary.settled === 0 ? null : primary.correct / primary.settled },
+    paired, settledUsd: dollarsObserved === 0 ? null : dollars,
+    thin: settled < JUDGE_SETTLED_THIN_ANSWERS,
+  };
 }
 
 const figuresOf = (group: ScoredFigures): ScoredFigures => ({
@@ -250,11 +501,13 @@ export function judgeTrialCells(rows: readonly JudgeTrialRow[], periodOf: (at: s
     return {
       source: first.source, period: periodOf(first.ts), basis: first.basis, corpusDigest: first.corpusDigest,
       role: first.role, model: first.model, modelSurface: first.modelSurface, decisions: members.length, refused: all.length - members.length,
+      ...(first.side === "primary" ? { side: "primary" as const } : {}),
       ...figuresOf(pooled),
       latencyMs: { observed: latencies.length, median: medianOf(latencies), p90: p90Of(latencies) },
       settledUsd: { observed: dollars.length, median: medianOf(dollars) },
       newestAt: all.reduce<string | null>((newest, member) => (member.ts !== null && (newest === null || member.ts > newest) ? member.ts : newest), null),
       questions: score(answers).groups.map((group) => ({ question: group.question, ...figuresOf(group) })),
+      ...(first.basis === "live" && isLiveSettledRole(first.role) ? { settled: judgeSettledFigures(first.role, members) } : {}),
     };
   });
 }

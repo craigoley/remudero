@@ -186,7 +186,9 @@ function projected(rows: Row[]): FieldTrialsLedgerRead {
   return { state: "observed", reason: null, forms: { gzip: 0, plain: 0, live: 1 }, malformedRows: 0, duplicateRows: 0, futureRows: 0,
     unreadSources: 0, newestTs: null, rows: rows.map((row, i) => projectFlowRow(row, `fp-${i}`)) };
 }
-const cellsOfRows = (rows: Row[]): JudgeTrialCell[] => judgeTrialCells(judgeTrialRows("core", projected(rows).rows).rows, periodOf);
+// W1-T15908: the primary judge's own cells sit beside the shadow cells; the-judge-family-scores-judges-against-settled-outcomes scores them.
+const cellsOfRows = (rows: Row[]): JudgeTrialCell[] =>
+  judgeTrialCells(judgeTrialRows("core", projected(rows).rows).rows, periodOf).filter((cell) => cell.side !== "primary");
 const CI_CELL = `core|${WEEK}|live|ci-judge|${DEEPSEEK}|text|-`;
 const FIX_CELL = `core|${WEEK}|live|fix-progress|${DEEPSEEK}|text|-`;
 
@@ -266,7 +268,10 @@ test("W1-T13365 criterion 4: the snapshot's judge family has a live cell per sur
   assert.equal(ledger.rows.filter((row) => row.judge !== undefined).length, rows.length, "the snapshot reads all three judge_shadow steps");
   const withRows = snapshotOf(ledger);
   assert.deepEqual(Object.keys(without.families.judges), []);
-  assert.deepEqual(Object.keys(withRows.families.judges).sort(), [CI_CELL, FIX_CELL].sort());
+  const keys = Object.keys(withRows.families.judges);
+  assert.deepEqual(keys.filter((key) => !key.endsWith("|primary")).sort(), [CI_CELL, FIX_CELL].sort());
+  // W1-T15908: and one cell of each judge's own primary answers.
+  assert.deepEqual(keys.filter((key) => key.endsWith("|primary")).map((key) => key.split("|")[3]).sort(), ["ci-judge", "fix-progress"]);
   const ci = withRows.families.judges[CI_CELL]!.cells;
   assert.deepEqual({ source: ci.source, period: ci.period, basis: ci.basis, role: ci.role, model: ci.model, modelSurface: ci.modelSurface, corpusDigest: ci.corpusDigest },
     { source: "core", period: WEEK, basis: "live", role: "ci-judge", model: DEEPSEEK, modelSurface: "text", corpusDigest: null });
