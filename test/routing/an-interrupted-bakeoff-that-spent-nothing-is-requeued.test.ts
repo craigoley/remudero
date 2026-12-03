@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { deploymentCandidates, readBakeoffTrialState, runDeploymentBakeoff, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
+import { assertCleanBoot, billingMode, buildWorkerEnv } from "#src/lib/env.js";
 import { loadProposalRegistry, proposalShardDir } from "#src/lib/inbox.js";
 import { BAKEOFF_CANDIDATES, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
@@ -86,6 +87,81 @@ function runReplayChild(
   `, JSON.stringify(input), phase], { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 });
   assert.equal(child.status, phase === "complete-after-refusals" ? 0 : 23, child.error?.message ?? child.stderr);
 }
+
+test("a published legacy interruption preserves Claude API overflow hidden by subscription scoring", async (t) => {
+  const scenarios = ["api-key", "api-incumbent", "subscription", "no-key", "unlinked-boot", "missing-boot", "no-subscription-arm", "completed",
+    "api-unscored", "subscription-unscored", "unrelated-subscription-card", "missing-subscription-claim", "completed-unscored"] as const;
+  for (const scenario of scenarios) await t.test(scenario, async (t) => {
+    const fixtureInput = fixture(t);
+    const subscription = { model: "claude-sonnet-5-5", billing: "subscription", efforts: ["low"], readinessDigest: "sonnet" } as const;
+    const hasSubscriptionChallenger = scenario !== "no-subscription-arm" && scenario !== "api-incumbent";
+    const input = { ...fixtureInput, deployed: hasSubscriptionChallenger ? [cash, subscription] : [cash],
+      incumbent: scenario === "no-subscription-arm" ? { ...incumbent, model: cash.model, billing: "cash" as const } : incumbent };
+    const statePath = join(input.stateDir, "bakeoff-trialed.json");
+    const path = join(input.stateDir, "ledger.ndjson");
+    const started = Date.now() - 60_000;
+    const ts = (at: number) => new Date(started + at).toISOString();
+    const daemon = { actor: () => "daemon" as const };
+    const host = "cadence-host";
+    const parentPid = 840;
+    const childPid = 841;
+    const subscriptionKey = `subscription:${subscription.model}`;
+    const claude = scenario === "api-incumbent" ? incumbent : { ...incumbent, id: `${subscriptionKey}:low`, model: subscription.model };
+    const unscored = scenario.endsWith("-unscored") || scenario === "unrelated-subscription-card" || scenario === "missing-subscription-claim";
+    const exactParentKey = !["subscription", "subscription-unscored", "no-key", "unlinked-boot", "missing-boot"].includes(scenario);
+    const protectedTrial = scenario === "api-key" || scenario === "api-incumbent" || scenario === "missing-boot" || scenario === "api-unscored";
+    const allowApiKey = scenario !== "subscription";
+    const parentEnv = exactParentKey || scenario === "subscription" ? { ANTHROPIC_API_KEY: "fixture-only" } : {};
+    const boot = (actor_pid: number, at: number, assertion: Pick<ReturnType<typeof assertCleanBoot>, "billing_mode">) =>
+      appendLedger(path, { step: "daemon.boot", task_id: "DAEMON", lane: "daemon", run_id: `DAEMON-${started + at}`,
+        host, actor_pid, ts: ts(at), ...assertion }, daemon);
+    if (scenario === "unlinked-boot") boot(parentPid + 2, 0, assertCleanBoot({ ANTHROPIC_API_KEY: "fixture-only" }, true));
+    if (scenario !== "missing-boot") boot(parentPid, 1, assertCleanBoot(parentEnv, allowApiKey));
+    appendLedger(path, { step: "measurement_cadence.child", task_id: "DAEMON", lane: "daemon",
+      run_id: `MEASUREMENT-CADENCE-CHILD-${started + 2}`, outcome: "started", pid: childPid, attempt: 1,
+      host, actor_pid: parentPid, ts: ts(2) }, daemon);
+    const replay = { run_id: `BAKEOFF-${started + 10}`, host, actor_pid: childPid, task_id: "inbox-bakeoff", lane: "inbox-bakeoff" };
+    appendLedger(path, { ...replay, step: "worktree.add", ts: ts(11) }, daemon);
+    const writeClaudeScore = (at: number): void => {
+      const childEnv = buildWorkerEnv({}, parentEnv, { allowApiKey });
+      assert.equal(billingMode(Object.keys(childEnv)), exactParentKey ? "api" : "subscription");
+      const oldScore = scoreCandidate(claude, 1, [{ step: "inbox.draft_synthesized", extra: { cost_usd: 0.02 } }], 5);
+      assert.equal(oldScore.cashUsd, 0);
+      assert.equal(oldScore.notionalUsd, 0.02);
+      appendLedger(path, { ...oldScore, ...replay, step: "inbox.bakeoff", model: claude.model, ts: ts(at) }, daemon);
+    };
+    if (scenario === "api-incumbent") writeClaudeScore(12);
+    for (const [index, candidate] of deploymentCandidates([cash], input.incumbent).slice(1).entries()) {
+      appendLedger(path, { ...scoreCandidate(candidate, 1, [], 0), ...replay, step: "inbox.bakeoff",
+        model: cash.model, status: "partial", refusal: "fleet", ts: ts(13 + index) }, daemon);
+    }
+    if (hasSubscriptionChallenger && !unscored) writeClaudeScore(20);
+    if (scenario === "completed" || scenario === "completed-unscored") appendLedger(path, { step: "knowledge.measured", task_id: "knowledge-measurement",
+      lane: "measurement-cadence", host, actor_pid: childPid, run_id: `KNOWLEDGE-MEASUREMENT-${started + 30}`, ts: ts(31) }, daemon);
+    const claimed = hasSubscriptionChallenger ? [cashKey, subscriptionKey] : [cashKey];
+    const trialed = scenario === "missing-subscription-claim" ? [cashKey] : claimed;
+    writeFileSync(statePath, JSON.stringify({ trialed, readinessDigests: { [cashKey]: cash.readinessDigest } }));
+    const report = (id: string, models: string[]) => ({ id: `bakeoff:${id}`,
+      summary: `Deployment bake-off interrupted for ${models.join(", ")}. No completed table is available. Re-run manually to measure it; routing is unchanged.`,
+      evidenceAnchors: [] });
+    const cardId = "10317720-4907-456a-b2f1-a68ae7f6378d";
+    const reports = scenario === "unrelated-subscription-card"
+      ? [report(cardId, [cashKey]), report("10317720-4907-456a-b2f1-a68ae7f6378e", [subscriptionKey])]
+      : [report(cardId, claimed)];
+    writeFileSync(join(input.stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: reports }));
+    let retried = false;
+    await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+      retried = candidates.some((candidate) => candidate.model === cash.model);
+      return candidates.map((candidate) => scoreCandidate(candidate, 1, [], 0));
+    } });
+    assert.equal(retried, !protectedTrial);
+    if (protectedTrial) {
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.ok(state.trialed.includes(cashKey));
+      assert.equal(state.readinessDigests?.[cashKey], cash.readinessDigest);
+    }
+  });
+});
 
 function proposals(stateDir: string) {
   return loadProposalRegistry(join(stateDir, "inbox-proposals.json"));
