@@ -552,15 +552,17 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     "reused-pid", "new-child-epoch", "daemon-boot", "judge-before-score", "other-worktree",
     "adopted-once", "adopted-twice", "missing-first-adoption", "wrong-parent", "wrong-attempt", "wrong-run",
     "stale-adoption", "late-adoption", "late-adoption-before-next-boot", "late-adoption-after-next-boot",
-    "late-adoption-after-replacement", "boot-reuses-child-pid", "adopted-then-replaced"] as const) {
+    "late-adoption-after-replacement", "boot-reuses-child-pid", "adopted-then-replaced", "retired-matched",
+    "retired-no-judge", "retired-hyphenated-score", "retired-wrong-lane", "retired-noncash", "retired-other-producer"] as const) {
     await t.test(`an earlier-ranked run needs a joined child completion receipt (${scenario})`, async (t) => {
-      const sol = { ...multiEffort, model: "gpt-6.2-sol", readinessDigest: "sol-digest" };
+      const retired = scenario.startsWith("retired-");
+      const refusedModel = retired ? multiEffort : { ...multiEffort, model: "gpt-6.2-sol", readinessDigest: "sol-digest" };
       const kimi = { ...multiEffort, model: "Kimi-K3.1-Pro", readinessDigest: "kimi-digest" };
-      const solKey = `cash:${sol.model}`;
+      const refusedKey = `cash:${refusedModel.model}`;
       const kimiKey = `cash:${kimi.model}`;
-      const input = { ...fixture(t), deployed: [sol, kimi] };
+      const input = { ...fixture(t), deployed: [refusedModel, kimi] };
       writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
-        trialed: [solKey, kimiKey], readinessDigests: { [solKey]: sol.readinessDigest, [kimiKey]: kimi.readinessDigest },
+        trialed: [refusedKey, kimiKey], readinessDigests: { [refusedKey]: refusedModel.readinessDigest, [kimiKey]: kimi.readinessDigest },
       }));
       const active = join(input.stateDir, "ledger.ndjson");
       const started = Date.now() - 60_000;
@@ -578,20 +580,32 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       const adopt = (at: number, parent: number, fields: Record<string, unknown> = {}) => childReceipt(at, {
         actor_pid: parent, outcome: "adopted", ...fields,
       });
-      const draftReplay = (model: DeployedModel, at: number, refused: boolean) => {
+      const retiredModel = "DeepSeek-V4.1-Flash";
+      const draftReplay = (arms: ReturnType<typeof deploymentCandidates>, at: number, refused: boolean) => {
         const run = { run_id: `BAKEOFF-${at}`, task_id: "inbox-bakeoff", lane: "inbox-bakeoff", host, actor_pid: childPid };
         appendLedger(active, { ...run, step: "worktree.add", branch: `run-${run.run_id}`, ts: ts(at + 100) }, daemon);
-        for (const [index, candidate] of deploymentCandidates([model], incumbent).entries()) {
+        for (const [index, candidate] of arms.entries()) {
+          const historicalFields = candidate.model !== retiredModel ? {} : {
+            ...(scenario === "retired-hyphenated-score" ? { candidate: candidate.id.replaceAll(":", "-") } : {}),
+            ...(scenario === "retired-wrong-lane" ? { lane: "direct" } : {}),
+            ...(scenario === "retired-noncash" ? { billing: "decisions" } : {}),
+            ...(scenario === "retired-other-producer" ? { actor_pid: childPid + 1 } : {}),
+          };
           appendLedger(active, { ...scoreCandidate(candidate, 8, [], 0), ...run, step: "inbox.bakeoff", model: candidate.model,
             ts: ts(at + 200 + index), ...(candidate.id === "incumbent" ? {}
-              : refused ? { status: "partial", refusal: "fleet" } : { cashUsd: 0.01 }),
+              : refused ? { status: "partial", refusal: "fleet" } : { cashUsd: 0.01 }), ...historicalFields,
           }, daemon);
         }
       };
-      draftReplay(sol, started - 20_000, true);
+      draftReplay(deploymentCandidates([refusedModel], incumbent), started - 20_000, true);
       if (scenario !== "no-launch") childReceipt(started);
-      draftReplay(kimi, started + 1000, false);
-      // Worktree and complete Kimi scores also describe a paid Sol send interrupted before its first score.
+      // These were the cadence arms before W1-T15593 removed the deployment from the cash catalog.
+      const retiredArms = ["off", "low", "medium", "high"].map((effort) => ({
+        id: `cash:${retiredModel}:${effort}`, billing: "cash" as const, model: retiredModel,
+        label: `cash ${retiredModel} (${effort === "off" ? "thinking off" : effort})`, tools: true,
+      }));
+      draftReplay(retired ? [incumbent, ...retiredArms] : deploymentCandidates([kimi], incumbent), started + 1000, false);
+      // An earlier score can survive an interruption during the next model's first paid send.
       if (scenario === "reused-pid" || scenario === "new-child-epoch") {
         childReceipt(started + 2000, { run_id: `MEASUREMENT-CADENCE-CHILD-${started + 2000}`, pid: scenario === "new-child-epoch" ? 842 : childPid });
       }
@@ -620,7 +634,7 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
           actor_pid: parent, outcome: "restarted", attempt: 2, previous_run_id: childRun, previous_pid: childPid,
         });
       }
-      if (scenario !== "scores-only") {
+      if (scenario !== "scores-only" && scenario !== "retired-no-judge") {
         const judgeStarted = scenario === "judge-before-score" ? started + 1150 : started + 3000;
         const answered = scenario === "matched-answered";
         appendLedger(active, { step: answered ? "judge_replay.answered" : "judge_replay.finished", task_id: "JUDGE-REPLAY", lane: "direct",
@@ -645,11 +659,11 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         return arms.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
       } });
       const retry = ["matched-finished", "matched-answered", "adopted-once", "adopted-twice",
-        "late-adoption", "late-adoption-before-next-boot"].includes(scenario);
-      assert.deepEqual(attempted, retry ? [sol.model] : []);
+        "late-adoption", "late-adoption-before-next-boot", "retired-matched"].includes(scenario);
+      assert.deepEqual(attempted, retry ? [refusedModel.model] : []);
       const state = readBakeoffTrialState(input.stateDir);
-      assert.equal(state.trialed.includes(solKey), !retry);
-      assert.equal(state.readinessDigests?.[solKey], retry ? undefined : sol.readinessDigest);
+      assert.equal(state.trialed.includes(refusedKey), !retry);
+      assert.equal(state.readinessDigests?.[refusedKey], retry ? undefined : refusedModel.readinessDigest);
       assert.ok(state.trialed.includes(kimiKey));
     });
   }

@@ -384,14 +384,18 @@ function scoredCashCadenceProgress(
     const id = `${row.billing}:${row.model}`;
     const efforts = row.billing === "cash" ? cashEfforts : cadenceEfforts;
     if (!efforts.some((effort) => row.candidate === `${id}:${effort}`)) continue;
-    const position = row.billing === "cash" ? order.get(id) : models.length;
     const producerRun = bakeoffProducerRun(row);
-    if (position === undefined || producerRun === undefined) continue;
+    if (producerRun === undefined) continue;
+    // A retired challenger can still place its child's judge after the draft.
+    if (row.actor === "daemon" && row.task_id === "inbox-bakeoff" && row.lane === "inbox-bakeoff" && row.model.trim() !== "") {
+      lastScores.set(producerRun, Math.max(lastScores.get(producerRun) ?? 0, ledgerRowTime(row)));
+    }
+    const position = row.billing === "cash" ? order.get(id) : models.length;
+    if (position === undefined) continue;
     const run = byRun.get(producerRun) ?? { lastDeployment: position, scores: new Set<string>() };
     run.lastDeployment = Math.max(run.lastDeployment, position);
     run.scores.add(row.candidate);
     byRun.set(producerRun, run);
-    if (row.actor === "daemon") lastScores.set(producerRun, Math.max(lastScores.get(producerRun) ?? 0, ledgerRowTime(row)));
   }
   const completedRuns = legacyDraftCompletionFromJudge(rows, lastScores);
   return (producerRun: string, id: string): boolean => {
