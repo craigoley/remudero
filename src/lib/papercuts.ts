@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { stagedTaskFileOrigins } from "./feedback-landing.js";
@@ -12,8 +12,9 @@ import {
 import { ledgerLineDigests, ledgerRowsFor } from "./ledger-union.js";
 import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import type { PlanOpsRead } from "./plan-gardener.js";
-import { loadPlan, newTestPath } from "./plan.js";
+import { loadPlanAtRefAsync, newTestPath } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const WORKER_PAPERCUT_STEP = "worker.papercut";
 const LANDING_CLASS = "file-root-cause";
@@ -150,7 +151,11 @@ async function readPapercutInventory(
   const stagedOrigins = stagedTaskFileOrigins(join(deps.stateDir, "..")).map((file) => file.origin);
   const ops = await ports.readOpsPlan();
   if (ops.outcome === "unavailable") throw new Error(`papercuts: the ops plan is unavailable (${ops.reason})`);
-  const plan = loadPlan(resolveRepoLayout(deps.repoRoot).planMonolith);
+  // Public spool entries can disappear as soon as the landing fetches their merged bytes.
+  // Read the fetched ref after the staged snapshot, even if this child's checkout still lags.
+  const publicMain = (await hostWorktreeGitAsync(deps.repoRoot, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])).trim();
+  const publicPlanPath = relative(deps.repoRoot, resolveRepoLayout(deps.repoRoot).planMonolith);
+  const plan = await loadPlanAtRefAsync(deps.repoRoot, publicPlanPath, publicMain);
   const tasks = ops.outcome === "ok" ? [...plan.tasks, ...ops.tasks] : plan.tasks;
   const alreadyFiled = new Set([...tasks.map((task) => task.origin), ...stagedOrigins]);
   const unfiled = recurring.filter((item) => !alreadyFiled.has(originOf(item.fingerprint)));

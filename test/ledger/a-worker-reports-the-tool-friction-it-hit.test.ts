@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
@@ -14,6 +14,7 @@ import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { parseReport } from "#src/lib/worker.js";
+import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const REPORT = "REPORT\nPR_URL: https://github.com/acme/remudero/pull/42";
@@ -25,14 +26,14 @@ async function fixture(t: TestContext) {
   const { WORKER_PAPERCUT_STEP, papercutGardenSpec, papercutToolResolver, runPapercutGarden, workerPapercutRows } =
     await import("#src/lib/papercuts.js");
   const { parseWorkerPapercuts } = await import("#src/lib/worker.js");
-  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}papercuts-`));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fixtureRoot = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}papercuts-`));
+  t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+  const root = join(fixtureRoot, "repo");
+  const { origin, clone } = originWithClone(root, { scope: t, seed: { "plan/tasks.yaml": "[]\n" } });
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
   mkdirSync(join(root, "src", "lib"), { recursive: true });
-  const planPath = join(root, "plan", "tasks.yaml");
-  writeFileSync(planPath, "[]\n");
   writeFileSync(join(root, "src", "lib", "worktree-git.ts"), "");
   writeFileSync(join(root, "src", "lib", "github-transport.ts"), "");
   const ledger = join(stateDir, LEDGER_FILENAME);
@@ -83,8 +84,17 @@ async function fixture(t: TestContext) {
       if (asOps) {
         const plan = loadPlanFromYaml(text, path);
         opsRead = { outcome: "ok", pin: "a".repeat(40), tasks: plan.tasks, shards: new Map(), sources: new Map() };
-        rmSync(join(root, path));
+      } else {
+        const publisher = gitRepo({ scope: t, cloneFrom: origin.dir });
+        const publishedPath = join(publisher.dir, path);
+        mkdirSync(dirname(publishedPath), { recursive: true });
+        writeFileSync(publishedPath, text);
+        publisher.git("add", "--", path);
+        publisher.git("commit", "--quiet", "-m", "merge the sealed task");
+        publisher.git("push", "--quiet", "origin", "main");
+        clone.git("fetch", "--quiet", "origin", "main");
       }
+      rmSync(join(root, path));
       prState = "merged";
     },
     opsUnavailable: () => { opsRead = { outcome: "unavailable", reason: "test catalog unavailable" }; },
@@ -158,6 +168,26 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
   await f.pass();
   assert.equal(f.landings.length, 1, "the ops plan's same origin suppresses another task after merge");
   assert.equal(f.mints(), 1);
+});
+
+test("a fetched public landing suppresses a duplicate with a stale checkout", async t => {
+  const f = await fixture(t);
+  await f.pass();
+  f.after(DAY);
+  f.logReport("run-one", reported("git"));
+  f.logReport("run-two", reported("git"));
+  f.after(7 * DAY);
+  await f.pass();
+  assert.equal(f.mints(), 1);
+
+  const [path] = f.landings[0]!.paths;
+  f.merge(false);
+  assert.equal(existsSync(join(f.root, path!)), false, "the local checkout and spool lack the merged task");
+  f.after(8 * DAY);
+  f.logReport("run-three", reported("git"));
+  await f.pass();
+  assert.equal(f.mints(), 1, "the merged origin is read before reserving a duplicate ID");
+  assert.equal(f.landings.length, 1);
 });
 
 test("W1-T15815: a silent report writes no papercut row", async t => {
