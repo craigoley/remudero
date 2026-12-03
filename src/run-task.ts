@@ -409,7 +409,7 @@ import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-chec
 import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
-import { papercutGardenSpec, papercutToolResolver, runPapercutGarden } from "./lib/papercuts.js";
+import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
@@ -29817,7 +29817,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       };
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
       const spec = papercutGardenSpec(d, {
-        identifyTool: productionPapercutToolResolver(repoRoot),
+        identifyTool: (withRepositoryPaths) => productionPapercutToolResolver(repoRoot, withRepositoryPaths),
         readOpsPlan: ops.read,
         prepareMinter: () => prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions),
       });
@@ -47347,10 +47347,11 @@ function isPapercutRmdVerb(name: string): boolean {
   return COMMANDS.some((command) => command.name === name);
 }
 
-function productionPapercutToolResolver(repoRoot: string) {
+async function productionPapercutToolResolver(repoRoot: string, withRepositoryPaths: boolean) {
   return papercutToolResolver(repoRoot, isPapercutRmdVerb, {
     claude: [...IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME],
     cash: OPENWEIGHT_FUNCTIONS,
+    repositoryPaths: withRepositoryPaths ? await readPapercutRepositoryPaths(repoRoot) : undefined,
   });
 }
 

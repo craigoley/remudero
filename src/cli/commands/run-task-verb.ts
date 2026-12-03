@@ -148,7 +148,7 @@ import { buildEngineAfterStore } from "../../lib/engine-tree.js";
 import { chainAbortSignal } from "../../lib/run-child.js";
 import { type RollupCheck, fetchCiFailures, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
-import { WORKER_PAPERCUT_STEP, workerPapercutRows, type PapercutToolResolver } from "../../lib/papercuts.js";
+import { isPapercutRepositoryPath, WORKER_PAPERCUT_STEP, workerPapercutRows, type PapercutToolResolver } from "../../lib/papercuts.js";
 
 export type GitRunner = (args: string[], stdin?: string) => string;
 
@@ -166,7 +166,7 @@ export interface FixRoundYield {
 }
 
 export interface RunTaskCommandHost {
-  readonly papercutTool: (repoRoot: string) => PapercutToolResolver;
+  readonly papercutTool: (repoRoot: string, withRepositoryPaths: boolean) => PapercutToolResolver | Promise<PapercutToolResolver>;
   /** W1-T15527: the review lane's reviewer spawn for the pre-open self-check; absent under the test runner. */
   readonly runImplementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   readonly syncPlanOrRefuse: (planPath: string, opts: { allowStale: boolean; log: (step: string, extra?: Record<string, unknown>) => void; say: (msg: string) => void; planSnapshot?: (o: { allowStale?: boolean }) => SyncedPlan; quarantine?: (quarantined: QuarantinedTask[]) => void }) => SyncedPlan | { error: string };
@@ -6558,12 +6558,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false,
     };
     const countedPapercuts = new Set<string>();
-    const identifyPapercutTool = host.papercutTool(resolveInstallRoot(config));
-    const accountImplement = (result: WorkerResult): WorkerResult => {
+    const installRoot = resolveInstallRoot(config);
+    let knownTools: PapercutToolResolver | Promise<PapercutToolResolver> | undefined;
+    let knownPathTools: PapercutToolResolver | Promise<PapercutToolResolver> | undefined;
+    const accountImplement = async (result: WorkerResult): Promise<WorkerResult> => {
       const worker = account(result);
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
-      const papercuts = workerPapercutRows(parseWorkerPapercuts(reportText), identifyPapercutTool, {
+      const parsed = parseWorkerPapercuts(reportText);
+      if (parsed.tools.length === 0) return worker;
+      if (!knownPathTools && parsed.tools.some(isPapercutRepositoryPath)) {
+        knownPathTools = host.papercutTool(installRoot, true);
+      }
+      const identifyTool = await (knownPathTools ?? (knownTools ??= host.papercutTool(installRoot, false)));
+      const papercuts = workerPapercutRows(parsed, identifyTool, {
         taskClass, provider: worker.provider ?? implementMount.provider ?? "claude",
       });
       for (const row of papercuts.rows) {
@@ -6606,7 +6614,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // W1-T14549: only the Luna arm's FIRST attempt asks the economy tier; every later attempt routes as on main.
       const lunaFirst = lunaCanary?.arm === "luna" && lunaCanaryAttempts++ === 0 && attemptMount === implementMount;
       let lunaStart: string | undefined;
-      impl = accountImplement(
+      impl = await accountImplement(
         // `spawn` (opts.spawn ?? the real spawnWorker, exactly like the recon dispatch
         // above) — not the raw spawnWorker import. Zero behavior change on the real path
         // (opts.spawn is omitted by every real caller, so this is the same function
@@ -6856,7 +6864,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       );
       const boundaryYield = await yieldAtWorkerBoundary("decision");
       if (boundaryYield) return boundaryYield;
-      impl = accountImplement(
+      impl = await accountImplement(
         // W1-T191: this resumed spawn used to call the real `spawnWorker` directly, bypassing
         // the injectable `spawn` (`opts.spawn ?? spawnWorker`) every OTHER spawn call site in
         // this function uses — the DECISION_REQUEST resume branch was consequently untestable
@@ -6947,7 +6955,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (judgedYield) return judgedYield;
       noteRestartPhase("implementing");
       roundHeadBefore = worktreeHeadOrUndefined(worktreePath);
-      impl = accountImplement(
+      impl = await accountImplement(
         await spawn({
           cwd: worktreePath,
           permissionMode: "bypassPermissions",
@@ -7005,7 +7013,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const preopenYield = await yieldAtWorkerBoundary("preopen_gate", "implementing");
         if (preopenYield) return preopenYield;
         noteRestartPhase("implementing");
-        impl = accountImplement(
+        impl = await accountImplement(
           await spawn({
             cwd: worktreePath,
             permissionMode: "bypassPermissions",
@@ -7057,7 +7065,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
       continueWorker: async (lines) => {
-        const next = accountImplement(await spawn({
+        const next = await accountImplement(await spawn({
           cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, resumeSessionId: impl.sessionId,
           continuation: workerContinuation(impl, prompt, worktreePath), model: implementMount.model,
           mountProvider: implementMount.provider, effort: implementMount.effort, maxTurns: implementMount.maxTurns,

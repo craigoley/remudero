@@ -12,7 +12,7 @@ import {
 import { ledgerLineDigests, ledgerRowsFor } from "./ledger-union.js";
 import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import type { PlanOpsRead } from "./plan-gardener.js";
-import { loadPlanAtRefAsync, newTestPath } from "./plan.js";
+import { isCanonicalRepoPath, loadPlanAtRefAsync, newTestPath } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
@@ -23,6 +23,7 @@ const SHADOW_MS = 7 * 24 * 60 * 60 * 1_000;
 
 type PapercutTool = { name: string; owner: string };
 export type PapercutToolResolver = (name: string, provider?: string) => PapercutTool | undefined;
+export type LoadPapercutToolResolver = (withRepositoryPaths: boolean) => PapercutToolResolver | Promise<PapercutToolResolver>;
 
 const PROVIDER_OWNER = "src/lib/worker-provider.ts";
 const TOOL_OWNERS = new Map([
@@ -35,12 +36,29 @@ const TOOL_OWNERS = new Map([
   ["rmd", "src/run-task.ts"],
 ]);
 
+export function isPapercutRepositoryPath(path: string): boolean {
+  return isCanonicalRepoPath(path) && !/\.d\.m?ts$/.test(path) &&
+    /^(?:scripts\/(?:[\w.-]+\/)*[\w.-]+\.(?:mjs|mts|ts|py|sh)|\.github\/workflows\/[\w.-]+\.ya?ml)$/.test(path);
+}
+
+/** Read tracked identities at the checkout's HEAD. Only ordinary blobs can own findings. */
+export async function readPapercutRepositoryPaths(repoRoot: string): Promise<ReadonlySet<string>> {
+  const files = await hostWorktreeGitAsync(repoRoot, ["ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", "scripts/", ".github/workflows/"])
+    .catch(() => "");
+  const paths = new Set<string>();
+  for (const file of files.split("\0")) {
+    const path = /^100(?:644|755) blob [0-9a-f]+\t(.+)$/.exec(file)?.[1];
+    if (path !== undefined && isPapercutRepositoryPath(path)) paths.add(path);
+  }
+  return paths;
+}
+
 /** Treat a tool name as evidence only when it resolves to a repository-owned identity. No
  * provider prose, arbitrary paths, arguments or hashes of them cross the ledger boundary. */
 export function papercutToolResolver(
   repoRoot: string,
   isRmdVerb: (name: string) => boolean,
-  workerTools: { claude: readonly string[]; cash: Readonly<Record<string, { name: string }>> },
+  workerTools: { claude: readonly string[]; cash: Readonly<Record<string, { name: string }>>; repositoryPaths?: ReadonlySet<string> },
 ): PapercutToolResolver {
   const claudeNames = new Set(workerTools.claude.map(name => name.toLowerCase()));
   const cashAliases = new Map(Object.entries(workerTools.cash).map(([alias, tool]) => [alias.toLowerCase(), tool.name]));
@@ -61,8 +79,7 @@ export function papercutToolResolver(
     if (cashNames.has(cashName)) return { name: cashName, owner: PROVIDER_OWNER };
     const owner = TOOL_OWNERS.get(canonical) ?? (claudeNames.has(canonical) ? "src/lib/worker.ts" : undefined);
     if (owner) return { name: canonical, owner };
-    if (/^(?:scripts\/(?:[\w-]+\/)*[\w-]+\.(?:mjs|ts|sh)|\.github\/workflows\/[\w-]+\.ya?ml)$/.test(name) &&
-      existsSync(join(repoRoot, name))) return { name, owner: name };
+    if (workerTools.repositoryPaths?.has(name) && isPapercutRepositoryPath(name)) return { name, owner: name };
     return undefined;
   };
 }
@@ -107,7 +124,7 @@ interface PapercutAction extends GardenAction<typeof LANDING_CLASS> {
   origin: string;
 }
 interface PapercutGardenPorts {
-  identifyTool: PapercutToolResolver;
+  identifyTool: LoadPapercutToolResolver;
   readOpsPlan: () => PlanOpsRead | Promise<PlanOpsRead>;
   prepareMinter: () => GardenTaskIdMinter | Promise<GardenTaskIdMinter>;
 }
@@ -187,7 +204,9 @@ async function readPapercutInventory(
   const evidence = await ledgerRowsFor(deps.stateDir, { steps }, { refuseIncomplete: true, rotationLines });
   if (!evidence.ok) throw new Error("papercuts: the worker report ledger is incomplete");
   if (previousStart === undefined) startShadow(deps.stateDir, clock);
-  const recurring = findRecurrences(evidence.rows, ports.identifyTool);
+  const withRepositoryPaths = evidence.rows.some(row =>
+    row.step === WORKER_PAPERCUT_STEP && typeof row.tool === "string" && isPapercutRepositoryPath(row.tool));
+  const recurring = findRecurrences(evidence.rows, await ports.identifyTool(withRepositoryPaths));
   if (shadow) return { shadow, recurring, unfiled: [] };
   const accepted = acceptedFilingKeys(deps.stateDir, evidence.rows);
   if (recurring.length === 0) return { shadow, recurring, unfiled: [] };

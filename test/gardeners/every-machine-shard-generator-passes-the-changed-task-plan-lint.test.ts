@@ -252,7 +252,7 @@ function papercutShards(t: TestContext): string[] {
   const spec = papercutGardenSpec({
     repoRoot: REPO_ROOT, stateDir: root, openWorkspace: () => workspace, log: () => {},
   }, {
-    identifyTool: () => undefined, readOpsPlan: () => ({ outcome: "off" }),
+    identifyTool: () => () => undefined, readOpsPlan: () => ({ outcome: "off" }),
     prepareMinter: () => () => "W1-T998348",
   });
   const finding = {

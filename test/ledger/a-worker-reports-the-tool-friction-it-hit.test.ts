@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -24,18 +24,39 @@ import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const REPORT = "REPORT\nPR_URL: https://github.com/acme/remudero/pull/42";
+const BOOT_SCRIPT = "scripts/core-boot-causes.mts";
+const KNOWN_PATHS = [
+  BOOT_SCRIPT, "scripts/host-parity.ts", "scripts/fleet-heartbeat.sh", "scripts/acceptance-author-gate.mjs",
+  "scripts/lib/evidence-fd-exchange.py", "scripts/lib/evidence-fd-snapshot.py", ".github/workflows/ci.yml",
+];
 const DAY = 24 * 60 * 60 * 1_000;
 const START = Date.now();
 
 async function fixture(t: TestContext) {
   assert.ok(existsSync(join(REPO_ROOT, "src", "lib", "papercuts.ts")), "the papercut producer and gardener must be installed");
-  const { WORKER_PAPERCUT_STEP, papercutGardenSpec, papercutToolResolver, runPapercutGarden, workerPapercutRows } =
+  const { WORKER_PAPERCUT_STEP, papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden, workerPapercutRows } =
     await import("#src/lib/papercuts.js");
   const { parseWorkerPapercuts } = await import("#src/lib/worker.js");
   const fixtureRoot = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}papercuts-`));
   t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
   const root = join(fixtureRoot, "repo");
-  const { origin, clone } = originWithClone(root, { scope: t, seed: { "plan/tasks.yaml": "[]\n" } });
+  const seed: Record<string, string> = {
+    "plan/tasks.yaml": "[]\n",
+    "docs/sample.mts": "// A script-shaped fixture outside the tool directories.\n",
+    "scripts/companion.md": "# Script maintenance notes\n",
+  };
+  for (const path of [
+    ...KNOWN_PATHS, "scripts/lib/evidence-storage.d.mts", "scripts/test-tier-manifest.json",
+    "docs/research/core-container-recycles.md",
+  ]) {
+    seed[path] = readFileSync(join(REPO_ROOT, path), "utf8");
+  }
+  const { origin, clone } = originWithClone(root, { scope: t, seed });
+  symlinkSync("core-boot-causes.mts", join(root, "scripts/linked.mts"));
+  clone.git("add", "scripts/linked.mts");
+  clone.git("commit", "--quiet", "-m", "seed a tracked symlink");
+  writeFileSync(join(root, "scripts/untracked.mts"), "");
+  mkdirSync(join(root, "scripts/subfolder.mts"));
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
@@ -55,10 +76,12 @@ async function fixture(t: TestContext) {
   const landings: GardenLandOpts[] = [];
   const scorecards: Array<Record<string, unknown>> = [];
   const clock = { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() };
-  const identifyTool = papercutToolResolver(root, () => false, {
+  const workerTools = {
     claude: [...IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME],
     cash: OPENWEIGHT_FUNCTIONS,
-  });
+  };
+  const repositoryPaths = await readPapercutRepositoryPaths(root);
+  const identifyTool = papercutToolResolver(root, () => false, { ...workerTools, repositoryPaths });
   const deps: GardenerDeps = {
     repoRoot: root, stateDir, clock, seed: 1,
     log: (step, fields) => { if (step === "papercuts.scorecard" && fields) scorecards.push(fields); },
@@ -72,7 +95,9 @@ async function fixture(t: TestContext) {
     },
   };
   const spec = () => papercutGardenSpec(deps, {
-    identifyTool, readOpsPlan: () => readOps(),
+    identifyTool: (withRepositoryPaths) =>
+      withRepositoryPaths ? identifyTool : papercutToolResolver(root, () => false, workerTools),
+    readOpsPlan: () => readOps(),
     prepareMinter: () => () => `W1-T${9000 + ++mints}`,
   });
   const logReport = (runId: string, body: string, provider = "claude") => {
@@ -84,6 +109,10 @@ async function fixture(t: TestContext) {
   };
   return {
     root, stateDir, ledger, landings, scorecards, identifyTool, logReport, spec, clock, WORKER_PAPERCUT_STEP,
+    async toolWithoutRepository(value: string) {
+      const missingPaths = await readPapercutRepositoryPaths(join(root, "missing"));
+      return papercutToolResolver(root, () => false, { ...workerTools, repositoryPaths: missingPaths })(value);
+    },
     landUsing: (publish: GardenCheckoutAsync["land"]) => { land = publish; },
     readOpsUsing: (reader: () => PlanOpsRead) => { readOps = reader; },
     pass: () => runPapercutGarden(spec(), deps),
@@ -167,6 +196,18 @@ test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
     assert.deepEqual(f.logReport("example-run", inReport(example)), { recorded: 0, refused: 0 }, example);
   }
   assert.deepEqual(f.logReport("cash-check", reported("run_check"), "cash"), { recorded: 1, refused: 0 });
+  for (const path of KNOWN_PATHS) {
+    assert.deepEqual(f.logReport("documented-script", reported(path), "codex"), { recorded: 1, refused: 0 }, path);
+  }
+  for (const unknown of [
+    "scripts/lib/evidence-storage.d.mts", "scripts/test-tier-manifest.json", "scripts/linked.mts",
+    "scripts/untracked.mts", "scripts/subfolder.mts", "./scripts/core-boot-causes.mts", "scripts/../scripts/core-boot-causes.mts",
+    "scripts/companion.md", "docs/sample.mts", "docs/research/core-container-recycles.md", join(f.root, BOOT_SCRIPT),
+  ]) {
+    assert.deepEqual(f.logReport("unregistered-path", reported(unknown), "codex"), { recorded: 0, refused: 1 }, unknown);
+  }
+  assert.deepEqual(await f.toolWithoutRepository("git"), { name: "git", owner: "src/lib/worktree-git.ts" });
+  assert.equal(await f.toolWithoutRepository(BOOT_SCRIPT), undefined);
   for (const declared of IMPLEMENT_CASH_TOOLS) {
     const wireName = OPENWEIGHT_FUNCTIONS[declared]!.name;
     const owner = { name: wireName, owner: "src/lib/worker-provider.ts" };
@@ -256,6 +297,21 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
     const [task] = loadPlanFromYaml(readFileSync(join(f.root, path), "utf8"), path).tasks;
     assert.equal(task?.files?.[0], "src/lib/worker-provider.ts");
     assert.match(task?.title ?? "", /run_check$/);
+  });
+
+  await t.test("a tracked script round-trips through the ledger to its own shard", async t => {
+    const f = await fixture(t);
+    await f.pass();
+    f.after(DAY);
+    f.logReport("codex-script", reported(BOOT_SCRIPT), "codex");
+    f.logReport("claude-script", reported(BOOT_SCRIPT));
+    f.after(7 * DAY);
+    await f.pass();
+    assert.equal(f.mints(), 1);
+    const path = f.landings[0]!.paths[0]!;
+    const [task] = loadPlanFromYaml(readFileSync(join(f.root, path), "utf8"), path).tasks;
+    assert.equal(task?.files?.[0], BOOT_SCRIPT);
+    assert.match(task?.title ?? "", /scripts\/core-boot-causes\.mts$/);
   });
 
   await t.test("a fetched public landing suppresses a duplicate with a stale checkout", async t => {

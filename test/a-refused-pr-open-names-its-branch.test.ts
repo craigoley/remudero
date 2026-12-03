@@ -733,14 +733,14 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
 
   test("W1-T15815: an implement report survives a silent self-check continuation", async () => {
     let checks = 0;
+    const report = `${privatePapercut}\nPAPERCUT: tool=scripts/core-boot-causes.mts | happened=private script cause`;
     const out = await selfCheckDrive(async () => ({
       transcript: ++checks === 1 ? "REVIEW_VERDICT 1: FAIL (a) the mark is missing" : "REVIEW_VERDICT 1: PASS",
-    }), privatePapercut);
+    }), report);
     assert.equal(checks, 2);
     assert.equal(out.rows.filter((r) => r.step === "implement.preopen_continued" && r.continued_by === "self_check").length, 1);
     const rows = out.rows.filter((r) => r.step === "worker.papercut");
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0]?.tool, "rmd preflight");
+    assert.deepEqual(rows.map(row => row.tool), ["rmd preflight", "scripts/core-boot-causes.mts"]);
     assert.equal(rows[0]?.provider, "codex");
     assert.equal(rows[0]?.task_class, "docs");
     assert.equal(rows[0]?.run_id, out.result.runId);
@@ -750,10 +750,11 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     ]);
     assert.match(out.tail, /I will verify the correction/);
     assert.doesNotMatch(out.tail, /private-dir|secret marker|private fix/);
-    assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix/);
+    assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix|private script cause/);
     assert.ok(out.transcript.includes(privatePapercut));
     assert.match(out.prompts[0]?.prompt ?? "", /Start the final report with `REPORT:`[\s\S]*PAPERCUT: tool=/);
     assert.match(out.prompts[0]?.prompt ?? "", /exact worker tool name \(for example, run_check\)/);
+    assert.match(out.prompts[0]?.prompt ?? "", /tracked repository-relative file under scripts\/ or \.github\/workflows\//);
     assert.match(String(out.rows.find(row => row.step === "anchor.built")?.anchor),
       /Start the final report with `REPORT:`[\s\S]*PAPERCUT: tool=/);
   });
