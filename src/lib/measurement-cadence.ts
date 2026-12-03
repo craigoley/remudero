@@ -4215,7 +4215,7 @@ export function recordMeasurementCadenceChildHeapRun(statePath: string): Measure
   return entry;
 }
 
-/** The limit the next launch gets: the previous run recorded first, then the derivation over the history. */
+/** Record the previous run before sizing the next child. */
 export function nextMeasurementCadenceChildHeapLimitMb(statePath: string, parentHeapLimitBytes?: number): number {
   try {
     recordMeasurementCadenceChildHeapRun(statePath);
@@ -4227,7 +4227,7 @@ export function nextMeasurementCadenceChildHeapLimitMb(statePath: string, parent
 /** BACKSTOP: a dead child's run gets this many attempts in all, then is discarded. */
 export const MEASUREMENT_CADENCE_CHILD_MAX_ATTEMPTS = 2;
 const MEASUREMENT_CADENCE_CHILD_NICENESS = 10;
-/** The child entry's first argument; without it the entry module does nothing on import. */
+/** Runs the entry as a cadence child. */
 export const MEASUREMENT_CADENCE_CHILD_FLAG = "--measurement-cadence-child";
 const MEASUREMENT_CADENCE_CHILD_POLL_MS = 5_000;
 const MEASUREMENT_CADENCE_CHILD_STDERR_TAIL_BYTES = 2_000;
@@ -4237,7 +4237,7 @@ export function measurementCadenceChildLogPath(statePath: string): string {
   return `${statePath.replace(/\.json$/, "")}.stderr.log`;
 }
 
-/** The tail of the child's stderr log, or a note saying why there is none: never empty, never throws. */
+/** Bounded stderr tail or a diagnostic when unavailable. */
 export function measurementCadenceChildDeathDetail(statePath: string): string {
   try {
     const bytes = readFileSync(measurementCadenceChildLogPath(statePath));
