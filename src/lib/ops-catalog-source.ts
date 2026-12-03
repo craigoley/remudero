@@ -272,7 +272,10 @@ export function defaultOpsCatalogApi(
       // W1-T13970: a blob takes ghJsonAsync's own transport, the in-process client, not a gh child per blob. Ref,
       // commit and tree reads keep the forced-fresh child. With a live broker a blob keeps the child too, so private
       // bytes never enter the broker's shared response cache (W1-T11768). A caller's own executor runs every read.
-      const args = ["api", path, "-i"];
+      // Keep the ordinary `gh api <path>` invocation stable for callers and test shims. GitHub CLI
+      // includes an HTTP status in its error diagnostic for failed requests, which is enough for
+      // the closed status-class field below; successful response headers are not needed here.
+      const args = ["api", path];
       if (opts.exec === undefined && BLOB_PATH.test(path) && ghBrokerRouteFor() === undefined) return await ghJsonAsync(args);
       return await ghJsonAsync(args, exec, undefined, { fresh: true });
     } catch (error) {

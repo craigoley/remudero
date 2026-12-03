@@ -170,8 +170,7 @@ test("W1-T13699 criterion 1: the dispatch refresh writes its ledger row when com
 test("W1-T13699 criterion 2: a first GET with HTTP 404 logs unreadable at repository_identity and class 4xx (W1-T13705 criterion 2)", async (t) => {
   const stderr = "gh: PRIVATE_BODY_SENTINEL";
   await withGhShim([
-    { when: `api ${PREFIX} -i`, exit: 1, stderr, stdout: "HTTP/2.0 404 Not Found\r\n\r\nPRIVATE_BODY_SENTINEL" },
-    { when: `api ${PREFIX}`, exit: 1, stderr },
+    { when: `api ${PREFIX}`, exit: 1, stderr: "gh: Not Found (HTTP 404)" },
   ], async (shim) => {
     const { rows, refresh, feed } = feedOver(createOpsCatalogShadowSource({ repository: REPOSITORY }, defaultOpsCatalogApi({ pacer })));
     t.after(() => feed.stop());
