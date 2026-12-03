@@ -61,7 +61,11 @@ export function createCycleStageCursor(): {
       const mine = { stage: { stage, stageEnteredAtMs: atMs, iterationStartedAtMs: current.iterationStartedAtMs }, token: {} };
       overlay = mine;
       const restore = (): void => { if (overlay === mine) overlay = outer; };
-      return work().finally(restore);
+      // The caller awaits the very promise it handed over, with no wrapper: an await here adds no microtask turn, so the
+      // iteration's interleaving with its concurrent ticker is exactly what it was unnamed. The restore rides beside it.
+      const pending = work();
+      pending.then(restore, restore);
+      return pending;
     },
   };
 }
