@@ -410,6 +410,7 @@ import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
+import { withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
@@ -10884,7 +10885,7 @@ export function archiveWorkerTranscript(
   log: (step: string, extra?: Record<string, unknown>) => void,
 ): { path: string; bytes: number } | undefined {
   try {
-    const capped = capStderrExcerpt(opts.text ?? "", TRANSCRIPT_EXCERPT_CAP);
+    const capped = capStderrExcerpt(withoutPapercutDeclarations(opts.text ?? ""), TRANSCRIPT_EXCERPT_CAP);
     // W1-T4615: `model` is the mount's REQUEST (often an alias); routed/served come only from the result.
     const worker = opts.worker;
     const frontMatter = [
@@ -29817,7 +29818,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       };
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
       const spec = papercutGardenSpec(d, {
-        identifyTool: (withRepositoryPaths) => productionPapercutToolResolver(repoRoot, withRepositoryPaths),
+        identifyTool: (publicCommit) => productionPapercutToolResolver(repoRoot, publicCommit !== undefined, publicCommit),
         readOpsPlan: ops.read,
         prepareMinter: () => prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions),
       });
@@ -47347,11 +47348,11 @@ function isPapercutRmdVerb(name: string): boolean {
   return COMMANDS.some((command) => command.name === name);
 }
 
-async function productionPapercutToolResolver(repoRoot: string, withRepositoryPaths: boolean) {
+async function productionPapercutToolResolver(repoRoot: string, withRepositoryPaths: boolean, revision?: string) {
   return papercutToolResolver(repoRoot, isPapercutRmdVerb, {
     claude: [...IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME],
     cash: OPENWEIGHT_FUNCTIONS,
-    repositoryPaths: withRepositoryPaths ? await readPapercutRepositoryPaths(repoRoot) : undefined,
+    repositoryPaths: withRepositoryPaths ? await readPapercutRepositoryPaths(repoRoot, revision) : undefined,
   });
 }
 

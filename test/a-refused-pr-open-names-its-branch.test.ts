@@ -148,9 +148,11 @@ const blockedReportExcerpt = "REPORT: implementation blocked\nThe checkout could
 async function blockedImplement(...impl: WorkerResult[]) {
   const fx = buildRun("grep: seed in README.md");
   let calls = 0;
-  const spawn: typeof spawnWorker = async () => {
+  const prompts: string[] = [];
+  const spawn: typeof spawnWorker = async args => {
     const index = calls++;
     if (index === 0) return workerResult({ text: "RECON REPORT\nOBSERVED: fixture\n" });
+    prompts.push(args.prompt);
     const attempt = impl[index - 1];
     assert.ok(attempt, `unexpected implement attempt ${index}`);
     return attempt;
@@ -161,7 +163,7 @@ async function blockedImplement(...impl: WorkerResult[]) {
       containmentExec: holdingContainmentExec, isolationExec: cleanIsolationExec, otherOpenPrReader: async () => [],
       prCreateExec: () => assert.fail("a blocked worker cannot open a PR"),
     }));
-    return { result, rows: readLedger(fx.root), attempts: calls - 1 };
+    return { result, rows: readLedger(fx.root), attempts: calls - 1, prompts };
   } finally {
     fx.cleanup();
   }
@@ -200,6 +202,22 @@ test("W1-T15815: a tool quota in a papercut does not shut the worker usage windo
   assert.equal(shutdown?.matched, "You've hit your session limit");
   assert.equal(shutdown?.resets_at_text, "17:25 (UTC)");
   assert.doesNotMatch(JSON.stringify(provider.rows), /you've hit your usage limit|03:17/);
+});
+
+test("W1-T15815: the diagnosis sees ordinary failure evidence without papercut declarations", async () => {
+  const failed = workerResult({
+    provider: "codex", text: blockedPapercutReport, stderr: "The worker hit its turn cap.",
+    subtype: "error_max_turns", isError: true,
+  });
+  const { prompts } = await blockedImplement(
+    failed, failed,
+    workerResult({ text: "DIAGNOSE REPORT\nEVIDENCE: The checkout could not be updated." }),
+    workerResult({ text: "REPORT: no change made" }),
+  );
+  const diagnosis = prompts.find(prompt => prompt.includes("## PRIOR FAILURE EVIDENCE"));
+  assert.ok(diagnosis, "two strikes send a real diagnose prompt");
+  assert.ok(diagnosis.includes(`${blockedReportExcerpt}\nThe worker hit its turn cap.`));
+  assert.doesNotMatch(diagnosis, /private-(?:trial|target|outcome|remedy)/);
 });
 
 test("W1-T15815: papercut prose cannot replace a separately declared operator question", async () => {
@@ -751,7 +769,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     assert.match(out.tail, /I will verify the correction/);
     assert.doesNotMatch(out.tail, /private-dir|secret marker|private fix/);
     assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix|private script cause/);
-    assert.ok(out.transcript.includes(privatePapercut));
+    assert.equal(out.transcript.split("\n---\n")[1], "**REPORT**\ncommitted, no PR opened\n\n");
     assert.match(out.prompts[0]?.prompt ?? "", /Start the final report with `REPORT:`[\s\S]*PAPERCUT: tool=/);
     assert.match(out.prompts[0]?.prompt ?? "", /exact worker tool name \(for example, run_check\)/);
     assert.match(out.prompts[0]?.prompt ?? "", /tracked repository-relative file under scripts\/ or \.github\/workflows\//);

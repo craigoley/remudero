@@ -6581,7 +6581,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
       return worker;
     };
-    // Ordinary report consumers read their fields without papercut prose. Intake and archives use the original.
+    // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
     const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn): Promise<RunResult | undefined> => {
@@ -6721,7 +6721,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           maxBudgetUsd: budgetUsd,
           settingsFile,
           config,
-          prompt: renderDiagnosePrompt(task, [workerTranscript(impl), impl.stderr].join("\n")),
+          prompt: renderDiagnosePrompt(task, withoutPapercutDeclarations(workerSignal(impl).text ?? "")),
         }, { root: config.root, taskId, excludeRunId: runId }, spawn, log),
       );
       log("diagnose.worker_done", {

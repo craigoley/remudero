@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,6 +26,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const REPORT = "REPORT\nPR_URL: https://github.com/acme/remudero/pull/42";
 const BOOT_SCRIPT = "scripts/core-boot-causes.mts";
+const REMOVED_WORKFLOW = ".github/workflows/node-pin-follows-the-image.yml";
 const trackedToolPaths = [
   BOOT_SCRIPT, "scripts/host-parity.ts", "scripts/fleet-heartbeat.sh", "scripts/acceptance-author-gate.mjs",
   "scripts/lib/evidence-fd-exchange.py", "scripts/lib/evidence-fd-snapshot.py", ".github/workflows/ci.yml",
@@ -44,6 +46,7 @@ async function fixture(t: TestContext) {
     "plan/tasks.yaml": "[]\n",
     "docs/sample.mts": "// A script-shaped fixture outside the tool directories.\n",
     "scripts/companion.md": "# Script maintenance notes\n",
+    [REMOVED_WORKFLOW]: "name: fixture workflow\njobs: {}\n",
   };
   for (const path of [
     ...trackedToolPaths, "scripts/lib/evidence-storage.d.mts", "scripts/test-tier-manifest.json",
@@ -95,8 +98,10 @@ async function fixture(t: TestContext) {
     },
   };
   const spec = () => papercutGardenSpec(deps, {
-    identifyTool: (withRepositoryPaths) =>
-      withRepositoryPaths ? identifyTool : papercutToolResolver(root, () => false, workerTools),
+    identifyTool: async (publicCommit) => papercutToolResolver(root, () => false, {
+      ...workerTools,
+      repositoryPaths: publicCommit ? await readPapercutRepositoryPaths(root, publicCommit) : undefined,
+    }),
     readOpsPlan: () => readOps(),
     prepareMinter: () => () => `W1-T${9000 + ++mints}`,
   });
@@ -117,6 +122,14 @@ async function fixture(t: TestContext) {
     readOpsUsing: (reader: () => PlanOpsRead) => { readOps = reader; },
     pass: () => runPapercutGarden(spec(), deps),
     after: (elapsed: number) => { now = START + elapsed; },
+    removeTools: (paths: readonly string[], laggingCheckout = false) => {
+      const previousHead = clone.git("rev-parse", "HEAD");
+      clone.git("rm", "--quiet", "--", ...paths);
+      clone.git("commit", "--quiet", "-m", "remove superseded tool files");
+      clone.git("push", "--quiet", "origin", "main");
+      clone.git("fetch", "--quiet", "origin", "main");
+      if (laggingCheckout) clone.git("checkout", "--quiet", "--detach", previousHead);
+    },
     mints: () => mints,
     opened: () => opened,
     merge: (asOps: boolean) => {
@@ -312,6 +325,49 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
     const [task] = loadPlanFromYaml(readFileSync(join(f.root, path), "utf8"), path).tasks;
     assert.equal(task?.files?.[0], BOOT_SCRIPT);
     assert.match(task?.title ?? "", /scripts\/core-boot-causes\.mts$/);
+  });
+
+  await t.test("removed tools retain their measured recurrence and cannot own a new filing", async t => {
+    const f = await fixture(t);
+    await f.pass();
+    f.after(DAY);
+    for (const path of [BOOT_SCRIPT, REMOVED_WORKFLOW]) {
+      assert.deepEqual(f.logReport("run-observed-one", reported(path)), { recorded: 1, refused: 0 });
+      assert.deepEqual(f.logReport("run-observed-two", reported(path), "codex"), { recorded: 1, refused: 0 });
+    }
+    f.removeTools([BOOT_SCRIPT, REMOVED_WORKFLOW]);
+    const forgedAlias = `./${REMOVED_WORKFLOW}`;
+    const baseRow = { step: f.WORKER_PAPERCUT_STEP, task_id: "W1-T1000", provider: "claude", task_class: "src" };
+    const write = (run_id: string, tool: string, tool_fingerprint: string) =>
+      appendLedger(f.ledger, { ...baseRow, run_id, tool, tool_fingerprint }, { clock: f.clock });
+    write("run-wrong-hash", REMOVED_WORKFLOW, "0".repeat(64));
+    const aliasFingerprint = createHash("sha256").update(forgedAlias).digest("hex");
+    write("run-bad-alias-one", forgedAlias, aliasFingerprint);
+    write("run-bad-alias-two", forgedAlias, aliasFingerprint);
+    f.after(7 * DAY);
+    await f.pass();
+    assert.equal(f.scorecards.at(-1)?.mode, "filing");
+    const recurring = f.scorecards.at(-1)?.recurring_tools as Array<{ tool: string; distinct_runs: number }>;
+    assert.deepEqual(recurring.map(row => [row.tool, row.distinct_runs]), [[REMOVED_WORKFLOW, 2], [BOOT_SCRIPT, 2]]);
+    assert.equal(f.opened(), 0);
+    assert.equal(f.mints(), 0);
+    assert.equal(f.landings.length, 0);
+  });
+
+  await t.test("a lagging checkout cannot file a tool that fetched main removed", async t => {
+    const f = await fixture(t);
+    await f.pass();
+    f.after(DAY);
+    f.logReport("run-one", reported(REMOVED_WORKFLOW));
+    f.logReport("run-two", reported(REMOVED_WORKFLOW));
+    f.removeTools([REMOVED_WORKFLOW], true);
+    assert.ok(existsSync(join(f.root, REMOVED_WORKFLOW)), "the install checkout still holds the removed workflow");
+    f.after(7 * DAY);
+    await f.pass();
+    const recurring = f.scorecards.at(-1)?.recurring_tools as Array<{ tool: string; distinct_runs: number }>;
+    assert.deepEqual(recurring.map(row => [row.tool, row.distinct_runs]), [[REMOVED_WORKFLOW, 2]]);
+    assert.equal(f.mints(), 0);
+    assert.equal(f.landings.length, 0);
   });
 
   await t.test("a fetched public landing suppresses a duplicate with a stale checkout", async t => {

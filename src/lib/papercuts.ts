@@ -23,7 +23,7 @@ const SHADOW_MS = 7 * 24 * 60 * 60 * 1_000;
 
 type PapercutTool = { name: string; owner: string };
 export type PapercutToolResolver = (name: string, provider?: string) => PapercutTool | undefined;
-export type LoadPapercutToolResolver = (withRepositoryPaths: boolean) => PapercutToolResolver | Promise<PapercutToolResolver>;
+export type LoadPapercutToolResolver = (publicCommit?: string) => PapercutToolResolver | Promise<PapercutToolResolver>;
 
 const PROVIDER_OWNER = "src/lib/worker-provider.ts";
 const TOOL_OWNERS = new Map([
@@ -41,10 +41,10 @@ export function isPapercutRepositoryPath(path: string): boolean {
     /^(?:scripts\/(?:[\w.-]+\/)*[\w.-]+\.(?:mjs|mts|ts|py|sh)|\.github\/workflows\/[\w.-]+\.ya?ml)$/.test(path);
 }
 
-/** Read tracked identities at the checkout's HEAD. Only ordinary blobs can own findings. */
-export async function readPapercutRepositoryPaths(repoRoot: string): Promise<ReadonlySet<string>> {
+/** Read tracked identities at the selected checkout revision. Only ordinary blobs can own findings. */
+export async function readPapercutRepositoryPaths(repoRoot: string, revision = "HEAD"): Promise<ReadonlySet<string>> {
   const files = await hostWorktreeGitAsync(
-    repoRoot, ["ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", "scripts/", ".github/workflows/"],
+    repoRoot, ["ls-tree", "-r", "-z", "--full-tree", revision, "--", "scripts/", ".github/workflows/"],
     { env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_NO_REPLACE_OBJECTS: "1" } },
   ).catch(() => {
     // An unreadable local tree leaves path claims unresolved. Known commands still resolve.
@@ -115,17 +115,20 @@ export function workerPapercutRows(
 }
 
 interface Recurrence {
-  tool: PapercutTool;
+  tool: Pick<PapercutTool, "name">;
   fingerprint: string;
   runs: Set<string>;
+}
+interface EligibleRecurrence extends Recurrence {
+  tool: PapercutTool;
 }
 interface PapercutInventory {
   shadow: boolean;
   recurring: Recurrence[];
-  unfiled: Recurrence[];
+  unfiled: EligibleRecurrence[];
 }
 interface PapercutAction extends GardenAction<typeof LANDING_CLASS> {
-  finding: Recurrence;
+  finding: EligibleRecurrence;
   origin: string;
 }
 interface PapercutGardenPorts {
@@ -154,13 +157,15 @@ function findRecurrences(rows: readonly Record<string, unknown>[], identifyTool:
   const byFingerprint = new Map<string, Recurrence>();
   for (const row of rows) {
     if (row.step !== WORKER_PAPERCUT_STEP || typeof row.tool !== "string" || typeof row.run_id !== "string" || !/^[\w.-]+$/.test(row.run_id)) continue;
-    const tool = identifyTool(row.tool);
-    if (tool === undefined) continue;
-    const fingerprint = fingerprintOf(tool.name);
+    const name = row.tool;
+    // Path receipts were checked against the install tree at intake. Their historical
+    // identity survives removal; filing checks the current owner separately.
+    if (!isPapercutRepositoryPath(name) && identifyTool(name)?.name !== name) continue;
+    const fingerprint = fingerprintOf(name);
     if (row.tool_fingerprint !== fingerprint) continue;
     let found = byFingerprint.get(fingerprint);
     if (!found) {
-      found = { tool, fingerprint, runs: new Set() };
+      found = { tool: { name }, fingerprint, runs: new Set() };
       byFingerprint.set(fingerprint, found);
     }
     found.runs.add(row.run_id);
@@ -209,23 +214,31 @@ async function readPapercutInventory(
   const evidence = await ledgerRowsFor(deps.stateDir, { steps }, { refuseIncomplete: true, rotationLines });
   if (!evidence.ok) throw new Error("papercuts: the worker report ledger is incomplete");
   if (previousStart === undefined) startShadow(deps.stateDir, clock);
-  const withRepositoryPaths = evidence.rows.some(row =>
-    row.step === WORKER_PAPERCUT_STEP && typeof row.tool === "string" && isPapercutRepositoryPath(row.tool));
-  const recurring = findRecurrences(evidence.rows, await ports.identifyTool(withRepositoryPaths));
+  const identifyCommand = await ports.identifyTool();
+  const recurring = findRecurrences(evidence.rows, identifyCommand);
   if (shadow) return { shadow, recurring, unfiled: [] };
   const accepted = acceptedFilingKeys(deps.stateDir, evidence.rows);
   if (recurring.length === 0) return { shadow, recurring, unfiled: [] };
 
-  const ops = await ports.readOpsPlan();
-  if (ops.outcome === "unavailable") throw new Error(`papercuts: the ops plan is unavailable (${ops.reason})`);
   // Public spool entries can disappear as soon as the landing fetches their merged bytes.
   // Read the fetched ref after the staged snapshot, even if this child's checkout still lags.
   const publicMain = (await hostWorktreeGitAsync(deps.repoRoot, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])).trim();
+  const resolveOwner = recurring.some(item => isPapercutRepositoryPath(item.tool.name))
+    ? await ports.identifyTool(publicMain) : identifyCommand;
+  const eligible: EligibleRecurrence[] = [];
+  for (const item of recurring) {
+    const tool = resolveOwner(item.tool.name);
+    if (tool?.name === item.tool.name) eligible.push({ ...item, tool });
+  }
+  if (eligible.length === 0) return { shadow, recurring, unfiled: [] };
+
+  const ops = await ports.readOpsPlan();
+  if (ops.outcome === "unavailable") throw new Error(`papercuts: the ops plan is unavailable (${ops.reason})`);
   const publicPlanPath = relative(deps.repoRoot, resolveRepoLayout(deps.repoRoot).planMonolith);
   const plan = await loadPlanAtRefAsync(deps.repoRoot, publicPlanPath, publicMain);
   const tasks = ops.outcome === "ok" ? [...plan.tasks, ...ops.tasks] : plan.tasks;
   const alreadyFiled = new Set([...tasks.map((task) => task.origin), ...stagedOrigins]);
-  const unfiled = recurring.filter((item) => !accepted.has(filingKey(item.fingerprint)) && !alreadyFiled.has(originOf(item.fingerprint)));
+  const unfiled = eligible.filter((item) => !accepted.has(filingKey(item.fingerprint)) && !alreadyFiled.has(originOf(item.fingerprint)));
   return { shadow, recurring, unfiled };
 }
 
