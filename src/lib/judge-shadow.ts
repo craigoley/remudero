@@ -16,7 +16,7 @@ import { promotionCeiling } from "./promotion-bars.js";
 import { harnessOwnsGitFor, JUDGE_SHADOW_TRIAL_ID, workerExecutionForProvider, type spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { withWorkspaceCleanup } from "./workspace-cleanup-contract.js";
 import {
-  cashCapacityReadiness, hydrateCashCapacity, isFoundryClaudeDeployment, learnedCashLimit, openWeightDeploymentKnownAbsent, OPENWEIGHT_PRICES, openWeightDeploymentReady, OpenWeightAllowanceExhaustedError,
+  cashCapacityReadiness, cashFirstTurnBody, hydrateCashCapacity, isFoundryClaudeDeployment, learnedCashLimit, openWeightDeploymentKnownAbsent, OPENWEIGHT_PRICES, openWeightDeploymentReady, OpenWeightAllowanceExhaustedError,
   OPENWEIGHT_BYTES_PER_TOKEN, openWeightDeploymentHolds, openWeightEffectiveWindow, openWeightEstimatedTokens, OPENWEIGHT_MAX_COMPLETION_TOKENS,
   OpenWeightRequestTooLargeError, type ModelSurface,
 } from "./worker-provider.js";
@@ -177,7 +177,8 @@ async function askShadow<T>(request: Pick<JudgeShadowRequest<T>, "spawn" | "pars
     if (result.openWeightCapacityShortfall !== undefined) {
       const shortfall = result.openWeightCapacityShortfall;
       return { kind: "refused", refusal: "capacity", spend,
-        reason: `${shortfall.deployment} needs ${shortfall.estimatedTokens} tokens; its limit is ${shortfall.limitTokens}` };
+        reason: `${shortfall.deployment} needs ${shortfall.estimatedTokens + OPENWEIGHT_MAX_COMPLETION_TOKENS} tokens (${shortfall.estimatedTokens} of request `
+          + `and a ${OPENWEIGHT_MAX_COMPLETION_TOKENS}-token reply allowance); its limit is ${shortfall.limitTokens}` };
     }
     const failed = result.isError || (result.subtype !== undefined && result.subtype !== "success");
     const verdict = failed ? undefined : request.parse(result.text);
@@ -293,6 +294,8 @@ export interface ShadowJudgeCall<T> {
   };
   /** W1-T15906: set when this call answers for another member that could not hold the request; it goes on the row. */
   reroutedFrom?: { name: string; reason: string };
+  /** W1-T15906: each later member that refused the request after the first, in order; it goes on the row. */
+  reroutedThrough?: ReadonlyArray<{ name: string; reason: string }>;
   /** W1-T15906: the members still untried when this call answers for a pool or a reroute. A capacity refusal from the
    *  member's own path (its transport measures the serialized request) hands the request to one of them. */
   fitRetry?: { others: readonly JudgeShadowPoolMember[]; refused: readonly string[] };
@@ -360,13 +363,18 @@ async function afterCapacityRefusal<T>(call: ShadowJudgeCall<T>, refusedName: st
       reason: `${refused.join("; ")}; no other member fits: ${misfitList(others, request, call.decisions)}` });
     return;
   }
-  return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm }, reroutedFrom: { name: refusedName, reason },
+  // The first member that could not hold the request stays the row's rerouted_from; each later one is listed after it.
+  const hop = { name: refusedName, reason };
+  return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm },
+    ...(call.reroutedFrom === undefined ? { reroutedFrom: hop } : { reroutedThrough: [...call.reroutedThrough ?? [], hop] }),
     fitRetry: { others: others.filter((m) => m.key !== alternative.key), refused } });
 }
 
 /** W1-T15906: the rerouted call's row fields. */
-function reroutedFields(call: Pick<ShadowJudgeCall<unknown>, "reroutedFrom">): Record<string, unknown> {
-  return call.reroutedFrom === undefined ? {} : { rerouted_from: call.reroutedFrom.name, rerouted_reason: call.reroutedFrom.reason };
+function reroutedFields(call: Pick<ShadowJudgeCall<unknown>, "reroutedFrom" | "reroutedThrough">): Record<string, unknown> {
+  return call.reroutedFrom === undefined ? {} : { rerouted_from: call.reroutedFrom.name, rerouted_reason: call.reroutedFrom.reason,
+    ...(call.reroutedThrough === undefined || call.reroutedThrough.length === 0 ? {}
+      : { rerouted_through: call.reroutedThrough.map((hop) => ({ name: hop.name, reason: hop.reason })) }) };
 }
 
 /** W1-T15906: a request's estimated tokens against a context window: the openweight estimator's bytes per token plus the
@@ -377,7 +385,11 @@ const contextNeedTokens = (input: string): number =>
 /** W1-T15906: one request as each kind of member receives it. A decision model is sent `decision`; a cash deployment
  *  is sent `cash`, the prompt the worker renders for the cash provider (with its appended instructions), and the
  *  worker measures that rendering against the deployment's window and learned limit. */
-export interface ShadowRequestText { decision: string; cash: string }
+export interface ShadowRequestText {
+  decision: string; cash: string;
+  /** The first-turn request body a cash spawn of this call sends to `arm`, the bytes its transport sizes. */
+  cashBody?: (arm: CashShadowArm) => string;
+}
 
 /** A bare string is both texts, the cash one with the instructions the worker appends to every cash prompt. */
 function requestText(request: string | ShadowRequestText): ShadowRequestText {
@@ -398,24 +410,39 @@ export function renderedCashPrompt(args: SpawnWorkerArgs): string {
   }
 }
 
+/** W1-T15906: the bytes a cash member's transport sizes: the serialized first-turn body when the call can build it, else
+ *  the rendered prompt. A body that cannot be built (an unpriced or unshaped deployment) is refused on its own path. */
+function cashRequestBody(arm: CashShadowArm, request: ShadowRequestText): string {
+  if (request.cashBody === undefined) return request.cash;
+  try {
+    return request.cashBody(arm);
+  } catch (error) {
+    // The worker refuses the same deployment before transport; the fit check still sizes the prompt it would carry.
+    process.stderr.write(`judge shadow cash body not built for ${arm.deployment}: ${error instanceof Error ? error.message : String(error)}\n`);
+    return request.cash;
+  }
+}
+
 /** W1-T15906: the call's request as each kind of member receives it: a decision model the judge's input, a cash
  *  deployment the prompt its cash spawn renders. */
 function shadowRequestText(call: Pick<ShadowJudgeCall<unknown>, "input" | "primaryArgs" | "mount" | "role">): ShadowRequestText {
-  return { decision: call.input ?? call.primaryArgs.prompt,
-    cash: renderedCashPrompt(judgeShadowSpawnArgs(call.primaryArgs, call.mount, call.role as JudgeShadowSurface, undefined)) };
+  const args = judgeShadowSpawnArgs(call.primaryArgs, call.mount, call.role as JudgeShadowSurface, undefined);
+  const cash = renderedCashPrompt(args);
+  return { decision: call.input ?? call.primaryArgs.prompt, cash,
+    cashBody: (arm) => cashFirstTurnBody(arm.deployment, arm.effort ?? "default", cash, args.tools, undefined) };
 }
 
 /** W1-T15906: why a member cannot hold `input`, or `undefined` when it can (or nothing says it cannot). A decision model
  *  is held to its declared context and its learned per-minute limit; a cash deployment to its declared context window.
  *  A config that cannot be read says nothing: the request is sent and its own path refuses it as before. */
 export function memberMisfit(arm: CashShadowArm | DecisionShadowArm, request: string | ShadowRequestText, deps: DecisionShadowHost | undefined): string | undefined {
-  const { decision: input, cash: cashInput } = requestText(request);
+  const { decision: input } = requestText(request);
   if (arm.provider === "cash") {
     // The cash path's own fit test: the declared window, lowered to the learned per-minute limit, must hold the
     // request plus the completion allowance. A deployment with no declared window is left to its own path.
     const learned = cashLearnedLimit(arm.deployment, deps);
     const window = openWeightEffectiveWindow(arm.deployment, learned);
-    const estimated = openWeightEstimatedTokens(Buffer.byteLength(cashInput, "utf8"));
+    const estimated = openWeightEstimatedTokens(Buffer.byteLength(cashRequestBody(arm, requestText(request)), "utf8"));
     if (window === undefined || openWeightDeploymentHolds(arm.deployment, estimated, learned)) return undefined;
     const limit = learned !== undefined && learned === window ? "its learned per-minute limit" : "its context window";
     return `${arm.deployment} holds ${window} tokens (${limit}); the request needs about ${estimated + OPENWEIGHT_MAX_COMPLETION_TOKENS} with its reply`;

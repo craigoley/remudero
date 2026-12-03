@@ -18,7 +18,7 @@ import { memberMisfit, renderedCashPrompt, shadowJudgeCall, shadowMountsRoot, ty
 import { loadMounts, mountsPath, MountsError, validateMounts, type DecisionCandidate, type JudgeMount } from "#src/lib/mounts.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs } from "#src/lib/worker.js";
-import { CASH_TPM_STATE_FILE, clearOpenWeightAbsence, markOpenWeightDeploymentAbsent, resetLearnedCashCapacity, openWeightEstimatedTokens, selectOpenWeightModel } from "#src/lib/worker-provider.js";
+import { CASH_TPM_STATE_FILE, cashFirstTurnBody, clearOpenWeightAbsence, markOpenWeightDeploymentAbsent, resetLearnedCashCapacity, openWeightEstimatedTokens, selectOpenWeightModel } from "#src/lib/worker-provider.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TABLE = parseYaml(readFileSync(mountsPath(REPO_ROOT), "utf8")) as Record<string, unknown>;
@@ -105,7 +105,7 @@ test("W1-T15906 criterion 2: an auto draw that cannot hold the request asks a po
   assert.equal(cash.asked.length, 24, "every call is still answered");
   const cashRerouted = cash.rows.filter((row) => row.rerouted_from === DEEPSEEK);
   assert.ok(cashRerouted.length > 0, "the draws that fell on DeepSeek are rerouted");
-  for (const row of cashRerouted) assert.match(String(row.rerouted_reason), /DeepSeek-V4-Flash holds 20000 tokens \(its learned per-minute limit\); the request needs about 33260 with its reply/);
+  for (const row of cashRerouted) assert.match(String(row.rerouted_reason), /DeepSeek-V4-Flash holds 20000 tokens \(its learned per-minute limit\); the request needs about 33461 with its reply/);
   // Without a learned limit the same request fits DeepSeek's window and goes to it whole.
   assert.equal(memberMisfit(cashMember(DEEPSEEK).arm, "x".repeat(100_000), undefined), undefined);
 });
@@ -149,7 +149,29 @@ test("W1-T15906 criterion 2: a member whose own transport refuses the request fo
   assert.equal(rerouted.length, refusedDraws);
   for (const row of rerouted) {
     assert.equal(row.shadow_model, "systemone-eastus2");
-    assert.equal(row.rerouted_reason, "DeepSeek-V4-Flash needs 12204 tokens; its limit is 20000");
+    assert.equal(row.rerouted_reason, "DeepSeek-V4-Flash needs 20204 tokens (12204 of request and a 8000-token reply allowance); its limit is 20000");
+  }
+});
+
+test("W1-T15906 criterion 2: a request refused by two members in turn keeps the first draw as rerouted_from and lists the second after it", async () => {
+  const pool = [cashMember("gpt-oss-120b"), cashMember(DEEPSEEK), decisionMember("systemone-eastus2")];
+  const seen = fresh();
+  for (let i = 0; i < 40; i += 1) {
+    await run("ci-judge", AUTO, `case ${i} `.padEnd(46_358, "x"), { pool, spawn: (args) => {
+      const model = args.routingTrial?.models?.[0] ?? "?";
+      return transportShortfall(model, 13_158, model === DEEPSEEK ? 20_000 : 16_000);
+    } }, seen);
+  }
+  assert.equal(seen.rows.length, 40);
+  assert.ok(seen.rows.every((row) => row.step === "judge_shadow.compared" && row.shadow_model === "systemone-eastus2"), "SystemOne answers every call");
+  const twice = seen.rows.filter((row) => row.rerouted_through !== undefined);
+  assert.ok(twice.length > 0, "some draws were refused by both cash members");
+  for (const row of twice) {
+    const through = row.rerouted_through as Array<{ name: string; reason: string }>;
+    assert.equal(through.length, 1);
+    assert.notEqual(row.rerouted_from, through[0]!.name, "the first refusal is kept, not overwritten by the second");
+    assert.match(String(row.rerouted_reason), /needs 21158 tokens \(13158 of request and a 8000-token reply allowance\)/);
+    assert.match(through[0]!.reason, /needs 21158 tokens \(13158 of request and a 8000-token reply allowance\)/);
   }
 });
 
@@ -312,6 +334,18 @@ test("W1-T15906 criterion 4: when no member fits, nothing is sent and one skippe
   assert.equal(cash.rows[0]!.step, "judge_shadow.skipped");
   assert.match(String(cash.rows[0]!.reason), /DeepSeek-V4-Flash holds 20000 tokens/);
   assert.match(String(cash.rows[0]!.reason), /gpt-oss-120b holds 16000 tokens \(its learned per-minute limit\)/);
+  // The reviewer's routine 46,358-byte CI diff: the prompt alone looks like it fits DeepSeek, but the first-turn body
+  // its transport sizes does not; the fit check sizes that body, so nothing is sent.
+  const diff = `case 14 `.padEnd(46_358, "x");
+  const body = cashFirstTurnBody(DEEPSEEK, "default", renderedCashPrompt({ prompt: diff, tools: [] } as unknown as SpawnWorkerArgs), [], undefined);
+  assert.ok(openWeightEstimatedTokens(Buffer.byteLength(diff, "utf8")) + 8_000 <= 20_000, "the raw prompt alone would pass");
+  assert.ok(openWeightEstimatedTokens(Buffer.byteLength(body, "utf8")) + 8_000 > 20_000, "the serialized body does not");
+  const sized = fresh();
+  await run("ci-judge", AUTO, diff, { pool: [cashMember(DEEPSEEK), cashMember("gpt-oss-120b")], learnedLimit: learned }, sized);
+  assert.deepEqual(sized.spawned, [], "nothing is sent when no member holds the serialized request");
+  assert.equal(sized.rows.length, 1);
+  assert.match(String(sized.rows[0]!.reason), new RegExp(`DeepSeek-V4-Flash holds 20000 tokens \\(its learned per-minute limit\\); the request needs about ${openWeightEstimatedTokens(Buffer.byteLength(body, "utf8")) + 8_000}`));
+  assert.match(String(sized.rows[0]!.reason), /gpt-oss-120b holds 16000 tokens/);
   // No limit learned yet: each transport refuses in turn, and the one skipped row names both refusals.
   const cold = fresh();
   await run("ci-judge", AUTO, CI_DIFF(12), { pool: [cashMember(DEEPSEEK), cashMember("gpt-oss-120b")],
@@ -320,8 +354,8 @@ test("W1-T15906 criterion 4: when no member fits, nothing is sent and one skippe
   assert.equal(cold.rows.length, 1);
   assert.equal(cold.rows[0]!.step, "judge_shadow.skipped");
   assert.equal(cold.rows[0]!.refusal, "capacity");
-  assert.match(String(cold.rows[0]!.reason), /DeepSeek-V4-Flash needs 12204 tokens; its limit is 20000/);
-  assert.match(String(cold.rows[0]!.reason), /gpt-oss-120b needs 12204 tokens; its limit is 16000/);
+  assert.match(String(cold.rows[0]!.reason), /DeepSeek-V4-Flash needs 20204 tokens \(12204 of request and a 8000-token reply allowance\); its limit is 20000/);
+  assert.match(String(cold.rows[0]!.reason), /gpt-oss-120b needs 20204 tokens \(12204 of request and a 8000-token reply allowance\); its limit is 16000/);
 });
 
 test("W1-T15906 criterion 5: invariant:no-input-cap — the member that answers gets the whole request, never a cut one", async () => {
