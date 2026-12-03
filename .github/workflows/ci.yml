@@ -2921,11 +2921,15 @@ jobs:
           key: mutation-incremental-b-${{ github.run_id }}
           restore-keys: |
             mutation-incremental-b-
+      - name: Choose where the two halves split classify.ts (W1-T15950 — follows the file, see scripts/mutation-split.mjs)
+        id: split
+        if: steps.trigger.outputs.matched == 'true'
+        run: node scripts/mutation-split.mjs src/lib/classify.ts >> "$GITHUB_OUTPUT"
       - name: Stryker mutation run (scoped target — see stryker.conf.json; this diff touches it, see trigger step)
         if: steps.trigger.outputs.matched == 'true'
         # W1-T15950: this job mutates the second half of classify.ts while mutation-ratchet-shard mutates
-        # the first; the split line closes a top-level function, so no mutant spans it.
-        run: npx stryker run --mutate 'src/lib/classify.ts:328-99999'
+        # the first; scripts/mutation-split.mjs picks a line no mutant spans, from the file as it is.
+        run: npx stryker run --mutate "src/lib/classify.ts:${{ steps.split.outputs.second }}"
       - name: Wait for the first half's shard (W1-T15950 — fails closed unless mutation-ratchet-shard succeeded)
         if: steps.trigger.outputs.matched == 'true'
         env:
@@ -2997,10 +3001,10 @@ jobs:
   mutation-ratchet-shard:
     # W1-T15950: the first half of mutation-ratchet's Stryker run, in parallel. A cold run of the whole
     # classify.ts (363 mutants) projected to 37.2m against the 32m ceiling, and a light-band job may not
-    # outgrow the 35m Playwright band, so the work is split instead: this job mutates lines 1-327 (186
-    # mutants) and uploads its report; mutation-ratchet mutates the rest (177), merges this report and
-    # fails closed if this job did not succeed or the merged count is short. Each half projects to about
-    # 19.6m cold, x1.38 = 27m, inside 32m. Measurements: test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts.
+    # outgrow the 35m Playwright band, so the work is split instead: this job mutates the first half (186
+    # mutants on 12-03) and uploads its report; mutation-ratchet mutates the rest (177), merges this report
+    # and fails closed if this job did not succeed or the merged count is short. scripts/mutation-split.mjs
+    # picks the split line from the file as it is. Each half projects to about 19.6m cold, x1.38 = 27m. Measurements: test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts.
     name: mutation-ratchet-shard
     runs-on: ubuntu-26.04
     if: github.event_name == 'pull_request'
@@ -3058,9 +3062,13 @@ jobs:
           key: mutation-incremental-a-${{ github.run_id }}
           restore-keys: |
             mutation-incremental-a-
+      - name: Choose where the two halves split classify.ts (W1-T15950 — follows the file, see scripts/mutation-split.mjs)
+        id: split
+        if: steps.trigger.outputs.matched == 'true'
+        run: node scripts/mutation-split.mjs src/lib/classify.ts >> "$GITHUB_OUTPUT"
       - name: Stryker mutation run, first half of classify.ts (W1-T15950)
         if: steps.trigger.outputs.matched == 'true'
-        run: npx stryker run --mutate 'src/lib/classify.ts:1-327'
+        run: npx stryker run --mutate "src/lib/classify.ts:${{ steps.split.outputs.first }}"
       - name: Upload the first half's report for mutation-ratchet
         if: steps.trigger.outputs.matched == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

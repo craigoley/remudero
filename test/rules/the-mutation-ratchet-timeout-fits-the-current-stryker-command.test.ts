@@ -1,4 +1,4 @@
-// @census-reads: .github/workflows/ci.yml .github/workflows/ci-gate.yml stryker.conf.json src/lib/classify.ts test/helpers/repo-root.ts test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts — the two workflows, the Stryker config, the mutated module, the root helper, itself.
+// @census-reads: .github/workflows/ci.yml .github/workflows/ci-gate.yml stryker.conf.json src/lib/classify.ts scripts/mutation-split.mjs test/helpers/repo-root.ts test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts — the two workflows, the Stryker config, the mutated module, the split script, the root helper, itself.
 /**
  * W1-T15950 — mutation-ratchet's 32-minute ceiling (W1-T10217, #13422) was sized from cold runs of an
  * older Stryker command. #14217 and #14522 then added two test files to stryker.conf.json's
@@ -7,20 +7,23 @@
  * saves no incremental cache, so each re-run started cold and was cancelled again.
  *
  * REMEDY: a light-band job may not outgrow the 35m Playwright band (test/workflow-job-timeouts.test.ts),
- * so the run is split rather than given a longer ceiling. mutation-ratchet-shard mutates lines 1-327 of
+ * so the run is split rather than given a longer ceiling. mutation-ratchet-shard mutates the first half of
  * classify.ts in parallel and uploads its report; mutation-ratchet mutates the rest, merges that report and
- * fails closed unless the shard succeeded and the merged count is the whole file's. Each half is sized by
+ * fails closed unless the shard succeeded and the merged count is the whole file's. scripts/mutation-split.mjs
+ * picks the split line from the file as it is, so an edit above the old line cannot strand a mutant. Each half is sized by
  * W1-T10217's method (projected cold job x one head's measured pace spread) at the current command. The
  * shard keeps 32m; mutation-ratchet also keeps main's 41m whole-file floor (test/gardeners/
  * ci-friction-remedy-c4185795841ed38b.test.ts), which also covers its wait for the shard. The ratchet,
  * its baseline, its mutant set and its command are untouched.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 
+import { chooseSplit, mutantSpans } from "#scripts/mutation-split.mjs";
 import { repoRoot } from "#test/helpers/repo-root.js";
 
 /** One measured cold Stryker run of the mutation-ratchet job (GitHub Actions job id), read from its log:
@@ -45,11 +48,6 @@ const COLD_RUNS: readonly ColdRun[] = [
 /** W1-T10217's measured runner-to-runner pace spread on one head. It is wider than this head's own
  *  spread (1.09x), so the wider one sizes each half. */
 const W1_T10217_PACE_SPREAD = 1.38;
-
-/** The split, as `npx stryker run --mutate <range> --dryRunOnly` counted it on 12-03: 186 mutants in
- *  lines 1-327 and 177 after, 363 in all, the same 363 the cold runs above instrumented. */
-const SPLIT_LINE = 327;
-const HALF_MUTANTS = [186, 177] as const;
 
 const STRYKER_TEST_FILES_AT_MEASUREMENT = 10;
 const MUTATED = "src/lib/classify.ts";
@@ -84,13 +82,24 @@ function ceilingSeconds(id: string): number {
   return minutes! * 60;
 }
 
-/** The `--mutate` range each job's Stryker step passes, as [first, last] lines. */
-function strykerRange(id: string): [number, number] {
-  const runs = (job(id).steps ?? []).map((s) => s.run ?? "").filter((r) => /\bnpx stryker run\b/.test(r) && !/--dryRunOnly/.test(r));
+/** The `--mutate` argument each job's Stryker step passes, and whether a split step feeds it. */
+function strykerMutate(id: string): string {
+  const steps = job(id).steps ?? [];
+  const runs = steps.map((s) => s.run ?? "").filter((r) => /\bnpx stryker run\b/.test(r) && !/--dryRunOnly/.test(r));
   assert.equal(runs.length, 1, `${id} runs Stryker exactly once`);
-  const m = new RegExp(`--mutate '${MUTATED.replace(/\./g, "\\.")}:(\\d+)-(\\d+)'`).exec(runs[0]!);
-  assert.ok(m, `${id}'s Stryker step mutates a line range of ${MUTATED}`);
-  return [Number(m[1]), Number(m[2])];
+  const m = /--mutate "([^"]+)"/.exec(runs[0]!);
+  assert.ok(m, `${id}'s Stryker step passes a --mutate range`);
+  assert.ok(
+    steps.some((s) => (s as { id?: string }).id === "split" && /node scripts\/mutation-split\.mjs src\/lib\/classify\.ts >> "\$GITHUB_OUTPUT"/.test(s.run ?? "")),
+    `${id} computes its split from the file with scripts/mutation-split.mjs`,
+  );
+  return m[1]!;
+}
+
+/** The two halves' mutant counts for `source`, as the split script chooses them. */
+async function halves(source: string): Promise<{ line: number; first: number; second: number; total: number; spans: Array<[number, number]> }> {
+  const spans = await mutantSpans(MUTATED, source);
+  return { ...chooseSplit(spans, source.split("\n").length), spans };
 }
 
 const paceSeconds = (r: ColdRun): number => r.mutationSeconds / r.tested;
@@ -109,40 +118,42 @@ function sameHeadPaceSpread(runs: readonly ColdRun[]): number {
 
 const spread = (): number => Math.max(W1_T10217_PACE_SPREAD, sameHeadPaceSpread(COLD_RUNS));
 
-test("W1-T15950 criterion 1: the mutation-ratchet ceiling fits a cold run of the current Stryker command", () => {
+test("W1-T15950 criterion 1: the mutation-ratchet ceiling fits a cold run of the current Stryker command", async () => {
   // The measurements must describe the command that runs today, or they size nothing.
   const files = strykerConf().commandRunner.command.split(/\s+/).filter((w) => w.endsWith(".test.ts"));
   assert.equal(files.length, STRYKER_TEST_FILES_AT_MEASUREMENT, "Stryker's command changed since these cold runs were measured: re-measure them");
   assert.ok(COLD_RUNS.length >= 2 && COLD_RUNS.every((r) => r.tested < r.total), "the bound needs measured cold runs, cancelled ones included");
-  assert.equal(HALF_MUTANTS[0] + HALF_MUTANTS[1], COLD_RUNS[0]!.total, "the two halves hold every mutant the cold runs instrumented");
-  const halves: Array<[string, number]> = [["mutation-ratchet-shard", HALF_MUTANTS[0]], ["mutation-ratchet", HALF_MUTANTS[1]]];
-  for (const [id, mutants] of halves) {
+  // Each half holds the mutants the split script gives it from the file as it is today.
+  const split = await halves(readFileSync(join(repoRoot(), MUTATED), "utf8"));
+  assert.equal(split.first + split.second, split.total, "the two halves hold every mutant of the file");
+  for (const [id, mutants] of [["mutation-ratchet-shard", split.first], ["mutation-ratchet", split.second]] as const) {
     const need = Math.max(...COLD_RUNS.map((r) => projectedSeconds(r, mutants))) * spread();
     assert.ok(ceilingSeconds(id) >= need, `${id}'s ${ceilingSeconds(id) / 60}m ceiling cancels a cold run of its ${mutants} mutants: it needs ${(need / 60).toFixed(1)}m`);
   }
 });
 
-test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside the ceiling", () => {
+test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside the ceiling", async () => {
   assert.deepEqual(strykerConf().mutate, [MUTATED], "classify.ts is the mutated module these runs measured");
   // The whole file in one job is what the ceiling cut off; that is why it is split.
   for (const r of COLD_RUNS) assert.ok(projectedSeconds(r, r.total) > 32 * 60, `job ${r.job} was cut off by the 32-minute ceiling`);
-  // Both halves run on every PR, and their ranges are contiguous from line 1 past the end of the file.
+  // Both halves run on every PR, each from the split the script computes on the tree it runs on.
   for (const id of ["mutation-ratchet-shard", "mutation-ratchet"]) assert.equal(job(id).if, "github.event_name == 'pull_request'");
-  const [aStart, aEnd] = strykerRange("mutation-ratchet-shard");
-  const [bStart, bEnd] = strykerRange("mutation-ratchet");
+  assert.equal(strykerMutate("mutation-ratchet-shard"), `${MUTATED}:\${{ steps.split.outputs.first }}`);
+  assert.equal(strykerMutate("mutation-ratchet"), `${MUTATED}:\${{ steps.split.outputs.second }}`);
+  // A PR that edits classify.ts still splits cleanly: insert a line at several places (the review of #21633
+  // showed one added line above a fixed split stranding a mutant) and the split still loses none.
   const source = readFileSync(join(repoRoot(), MUTATED), "utf8");
-  assert.equal(aStart, 1);
-  assert.equal(aEnd, SPLIT_LINE);
-  assert.equal(bStart, SPLIT_LINE + 1);
-  assert.ok(bEnd >= source.split("\n").length, "the second half reaches past the file's last line");
-  // Stryker keeps only mutants a range wholly contains, so the split line must close a top-level declaration:
-  // in this formatted file that is a column-0 "}" followed by a blank line, and no mutant spans it. The merge
-  // step's whole-file count is the runtime check that no mutant was lost.
   const lines = source.split("\n");
-  assert.ok(
-    lines[SPLIT_LINE - 1] === "}" && lines[SPLIT_LINE]?.trim() === "",
-    `line ${SPLIT_LINE} of ${MUTATED} must close a top-level declaration; move the split to one that does`,
-  );
+  for (const at of [0, Math.floor(lines.length / 3), Math.floor(lines.length / 2), lines.length - 1]) {
+    const edited = [...lines.slice(0, at), "// an added line", ...lines.slice(at)].join("\n");
+    const split = await halves(edited);
+    assert.equal(split.first + split.second, split.spans.length, `an edit at line ${at + 1} keeps every mutant in one half`);
+    assert.ok(split.spans.every(([start, end]) => end <= split.line || start > split.line), `no mutant spans line ${split.line}`);
+    for (const mutants of [split.first, split.second]) {
+      const need = Math.max(...COLD_RUNS.map((r) => projectedSeconds(r, mutants))) * spread();
+      assert.ok(need <= 32 * 60, `after an edit at line ${at + 1}, a half of ${mutants} mutants needs ${(need / 60).toFixed(1)}m`);
+    }
+  }
   // And the merge fails closed when the two halves do not add up to the whole file.
   const merge = (job("mutation-ratchet").steps ?? []).find((s) => s.name?.startsWith("Merge the two halves"));
   assert.match(merge?.run ?? "", /npx stryker run --dryRunOnly/, "the merge counts the whole file with Stryker itself");
@@ -167,4 +178,20 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   for (const id of ["mutation-ratchet-shard", "mutation-ratchet"]) {
     assert.ok(Number.isFinite(cap) && ceilingSeconds(id) < cap, `${id} (${ceilingSeconds(id)}s) must stay below ci-gate's WAIT_CAP_SECONDS (${cap}s)`);
   }
+});
+
+test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and refuses what it cannot split", () => {
+  const script = join(repoRoot(), "scripts", "mutation-split.mjs");
+  const ok = spawnSync(process.execPath, [script, MUTATED], { cwd: repoRoot(), encoding: "utf8" });
+  assert.equal(ok.status, 0, ok.stderr);
+  const out = Object.fromEntries(ok.stdout.trim().split("\n").map((l) => l.split("=") as [string, string]));
+  const line = Number(out.line);
+  assert.equal(out.first, `1-${line}`);
+  assert.equal(out.second, `${line + 1}-99999`);
+  assert.ok(Number(out.total) > 0);
+  const usage = spawnSync(process.execPath, [script], { cwd: repoRoot(), encoding: "utf8" });
+  assert.equal(usage.status, 1);
+  assert.match(usage.stderr, /usage: node scripts\/mutation-split\.mjs <file>/);
+  assert.throws(() => chooseSplit([[1, 1]], 3), /1 mutant\(s\) — nothing to split/);
+  assert.throws(() => chooseSplit([[1, 3], [2, 3]], 3), /no line separates the mutants/);
 });
