@@ -116,6 +116,20 @@ test("W1-T15906 criterion 3: the risk judge's named decision shadow hands a requ
   assert.equal(small.rows[0]!.rerouted_from, undefined);
 });
 
+test("W1-T15906 criterion 3: a named decision shadow hands a request no decision model holds to a ready cash deployment that can", async () => {
+  const seen = fresh();
+  const input = BIG(8);
+  await run("risk-judge", NAMED, input, { alternatives: [decisionMember("systemone-1-1-eastus2"), cashMember(DEEPSEEK)] }, seen);
+  assert.deepEqual(seen.asked, [], "no decision model that cannot hold it is asked");
+  assert.equal(seen.spawned.length, 1, "the cash deployment is asked once");
+  assert.equal(seen.spawned[0]!.model, DEEPSEEK);
+  assert.equal(seen.spawned[0]!.prompt, input, "the whole request");
+  assert.equal(seen.rows.length, 1);
+  assert.equal(seen.rows[0]!.step, "judge_shadow.compared");
+  assert.equal(seen.rows[0]!.rerouted_from, "systemone-eastus2");
+  assert.match(String(seen.rows[0]!.rerouted_reason), /holds 32768 tokens/);
+});
+
 test("W1-T15906 criterion 3: the production risk-judge path runs from a state root with no mounts table and still reroutes", async () => {
   const stateRoot = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15906-state-`));
   try {
