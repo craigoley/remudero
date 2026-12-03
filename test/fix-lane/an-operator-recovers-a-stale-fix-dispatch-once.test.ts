@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
 import {
   applyStaleFixDispatchRecovery,
   authorizeStaleFixDispatchRecovery,
@@ -13,6 +14,7 @@ import {
   PR_OWNER_RECOVERY_AUTHORIZED_STEP,
   PR_OWNER_RECOVERY_RECEIPT_STEP,
   recoveryAuthorizationId,
+  recoveryPortsForAuthorizedRepo,
   type LivePr,
   type RecoveryPorts,
   type RecoveryResult,
@@ -189,7 +191,9 @@ function deps(w: World) {
 
 const authorize = (w: World, over: Partial<RecoveryTuple & { reason: string }> = {}) =>
   authorizeStaleFixDispatchRecovery({ ...TUPLE, reason: "worker died mid-round", ...over }, deps(w));
-const apply = (w: World, id: string) => applyStaleFixDispatchRecovery({ authorizationId: id }, deps(w));
+const apply = (w: World, id: string) => applyStaleFixDispatchRecovery({ authorizationId: id }, {
+  ...deps(w), readLedger: w.ports.readLedger, portsForRepo: async () => w.ports,
+});
 const authRows = (w: World) => w.rows.filter((r) => r.step === PR_OWNER_RECOVERY_AUTHORIZED_STEP);
 const receipts = (w: World, outcome?: string) =>
   w.rows.filter((r) => r.step === PR_OWNER_RECOVERY_RECEIPT_STEP && (outcome === undefined || r.outcome === outcome));
@@ -200,6 +204,103 @@ async function authorized(w: World): Promise<string> {
   assert.equal(res.outcome, "authorized", JSON.stringify(res));
   return (res as Extract<RecoveryResult, { outcome: "authorized" }>).authorizationId;
 }
+
+async function recoveryRepositoryFixture(t: TestContext, targetName: string) {
+  const w = makeWorld();
+  t.after(w.cleanup);
+  const root = w.dir;
+  const origins = join(root, "fixture-owner");
+  const entrypoint = join(root, "entrypoint");
+  const target = targetName === "entrypoint" ? entrypoint : join(root, "repos", targetName);
+  const origin = join(origins, `${targetName}.git`);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+  mkdirSync(origins);
+  git(root, "init", "--quiet", "--bare", "--initial-branch=main", join(origins, "entrypoint.git"));
+  git(root, "clone", "--quiet", join(origins, "entrypoint.git"), entrypoint);
+  if (target !== entrypoint) {
+    git(root, "init", "--quiet", "--bare", "--initial-branch=main", origin);
+    git(root, "clone", "--quiet", origin, target);
+  }
+  git(target, "config", "user.name", "Recovery Fixture");
+  git(target, "config", "user.email", "recovery@example.invalid");
+  git(target, "commit", "--quiet", "--allow-empty", "-m", "fixture head");
+  const sha = git(target, "rev-parse", "HEAD");
+  const repo = `fixture-owner/${targetName}`;
+  Object.assign(w.pr, { repo, headSha: sha, baseSha: sha });
+  Object.assign(w.rows[0]!, { repo, head_sha: sha, base_sha: sha });
+  const claimPath = join(w.ports.inflightDir, `${claimKeyOf("fixture-owner", targetName, BRANCH)}.lock`);
+  const priorClaim = JSON.stringify({
+    pid: PRIOR_PID, run_id: fixRoundClaimId(RUN, PR, CLAIM_MS), host: HOST, startedAt: iso(CLAIM_MS + 100),
+  });
+  mkdirSync(w.ports.inflightDir, { recursive: true });
+  writeFileSync(claimPath, priorClaim);
+  const wiring = deps(w);
+  const authorization = await authorizeStaleFixDispatchRecovery({
+    ...TUPLE, repo, headSha: sha, baseSha: sha, reason: "worker died mid-round",
+  }, { ...wiring, ports: { ...w.ports, repoDir: target, git: defaultRecoveryGit(target) } });
+  assert.equal(authorization.outcome, "authorized", JSON.stringify(authorization));
+  return { root, entrypoint, target, origin, repo, git, claimPath, priorClaim, world: w,
+    apply: (repoFlag?: string) => applyStaleFixDispatchRecovery({ authorizationId: authorization.authorizationId, repo: repoFlag }, {
+      ...wiring,
+      readLedger: w.ports.readLedger,
+      portsForRepo: (authorizedRepo) => recoveryPortsForAuthorizedRepo(authorizedRepo, root, entrypoint, w.ports),
+    }) };
+}
+
+test("W1-T13373 criterion 1: apply reads the authorized clone and holds when it is absent", async (t) => {
+  const f = await recoveryRepositoryFixture(t, "target");
+  const dispatchRef = `refs/rmd-dispatch/${TASK}`;
+  f.git(f.target, "push", "--quiet", "origin", `HEAD:${dispatchRef}`);
+  assert.equal(f.git(f.entrypoint, "ls-remote", "origin", dispatchRef), "");
+  const present = await f.apply();
+  assert.equal(present.outcome, "held", JSON.stringify(present));
+  assert.equal(present.reason, "dispatch_claim_held");
+
+  rmSync(f.target, { recursive: true });
+  writeFileSync(f.claimPath, f.priorClaim);
+  const ledger = JSON.stringify(f.world.rows);
+  const unavailable = { outcome: "unknown", reason: `repository_checkout_unavailable: ${f.repo}` };
+  assert.deepEqual(await f.apply(), unavailable, "missing clone");
+  f.git(f.root, "init", "--quiet", f.target);
+  assert.deepEqual(await f.apply(), unavailable, "unreadable clone identity");
+  f.git(f.target, "remote", "add", "origin", f.git(f.entrypoint, "config", "--get", "remote.origin.url"));
+  assert.deepEqual(await f.apply(), unavailable, "another repository occupies the clone path");
+  assert.equal(JSON.stringify(f.world.rows), ledger);
+  assert.equal(readFileSync(f.claimPath, "utf8"), f.priorClaim);
+  assert.deepEqual(receiptFiles(f.world), []);
+  assert.equal(f.git(f.entrypoint, "for-each-ref", "refs/rmd-recovery"), "");
+  assert.equal(f.git(f.origin, "for-each-ref", "refs/rmd-recovery"), "");
+});
+
+test("W1-T13373 criterion 2: apply refuses a repository flag that differs from the authorization", async (t) => {
+  const f = await recoveryRepositoryFixture(t, "target");
+  const other = "other-owner/target";
+  const ledger = JSON.stringify(f.world.rows);
+  assert.deepEqual(await f.apply(other), { outcome: "refused",
+    reason: `repository_mismatch: --repo ${other} differs from authorization repository ${f.repo}` });
+  assert.equal(JSON.stringify(f.world.rows), ledger);
+  assert.deepEqual(readdirSync(dirname(f.claimPath)), []);
+  assert.deepEqual(receiptFiles(f.world), []);
+});
+
+test("W1-T13373 criterion 3: apply preserves a registered worktree and releases as before", async (t) => {
+  const f = await recoveryRepositoryFixture(t, "entrypoint");
+  const worktree = join(f.root, "fix-worktree");
+  f.git(f.entrypoint, "worktree", "add", "--quiet", "-b", BRANCH, worktree);
+  writeFileSync(join(worktree, "unpublished.txt"), "preserve this work\n");
+  const result = await f.apply(f.repo);
+  assert.equal(result.outcome, "released", JSON.stringify(result));
+  const ref = result.receipt.preservation as { state: string; recoveryRef: string };
+  assert.equal(ref.state, "published");
+  assert.equal(f.git(f.origin, "show", `${ref.recoveryRef}:unpublished.txt`), "preserve this work");
+  assert.equal(f.git(worktree, "status", "--porcelain"), "?? unpublished.txt");
+  const ledger = JSON.stringify(f.world.rows);
+  const repeat = await f.apply(f.repo);
+  assert.equal(repeat.outcome, "released");
+  assert.equal(repeat.existing, true);
+  assert.equal(repeat.receipt.recovery_id, result.receipt.recovery_id);
+  assert.equal(JSON.stringify(f.world.rows), ledger);
+});
 
 function gate(): { wait: Promise<void>; open(): void; entered: Promise<void>; enter(): void } {
   let open!: () => void;
