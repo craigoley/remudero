@@ -152,12 +152,18 @@ export function writeLedgerColdShadowCutoff(
 export const ledgerColdShadowStats = { appendFailures: 0 };
 const recordedSiteHours = new Set<string>();
 
-function callSite(stack: string | undefined): string {
+/** The union reader's own frames, by function name: in a bundled child (keepNames) every module shares one file, so
+ *  the file filter alone stops at `noteLedgerColdReach` itself (host, 2026-12-03: 96 of 627 shadow lines). */
+const UNION_FRAME_NAME = /^(?:async )?(?:Object\.)?(?:noteLedgerColdReach|openLedgerUnion|auditLedgerUnion|readLedgerUnion\w*|resolveLedgerUnion\w*|ledgerRowsFor\w*|reader|readOnce)(?:\.next)?$/;
+
+/** The first stack frame outside the union reader and this module, as `function file:line`. */
+export function ledgerColdCallSite(stack: string | undefined): string {
   for (const frame of (stack ?? "").split("\n").slice(1)) {
     const text = frame.trim().replace(/^at /, "");
     if (/ledger-union\.[cm]?[jt]s|ledger-cold-index\.[cm]?[jt]s|node:internal|^new Promise|<anonymous>\)?$/.test(text)) continue;
     const located = /^(?:(.*?) \()?(?:file:\/\/)?([^()]*?):(\d+):\d+\)?$/.exec(text);
     if (!located) return text;
+    if (located[1] !== undefined && UNION_FRAME_NAME.test(located[1])) continue;
     const fn = located[1] ? `${located[1]} ` : "";
     return `${fn}${basename(located[2]!)}:${located[3]}`;
   }
@@ -192,7 +198,7 @@ export function noteLedgerColdReach(
   // The shadow file is the host's own advisory state, read with the real file system, never a reader's fake.
   const cutoffTs = shadowCutoffTs(stateDir, (path) => nodeReadFileSync(path));
   if (cutoffTs === undefined || (minimumTs !== undefined && minimumTs > Date.parse(cutoffTs))) return undefined;
-  const site = callSite(new Error().stack);
+  const site = ledgerColdCallSite(new Error().stack);
   const hour = clock.iso().slice(0, 13);
   const key = `${stateDir}\u0000${site}\u0000${hour}`;
   if (recordedSiteHours.has(key)) return undefined;
