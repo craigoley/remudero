@@ -6,7 +6,6 @@ import { test } from "node:test";
 
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
-import type { RunResult } from "#src/run-task.js";
 
 import { CYCLE_STAGE_HELD_STEP, cycleStageHeldTick, livenessPulseTick, noteDaemonRow, type CycleStageHeldMemo,
   type LivenessPulseState } from "#src/lib/liveness-pulse.js";
@@ -57,10 +56,10 @@ test("cycle stage held criterion 3: the daemon's pulse names the stage a long di
     const merged = new Set<string>();
     await runDaemon(loadPlan(file), {
       refreshMerged: () => (id) => merged.has(id),
-      runOne: async (id): Promise<RunResult> => {
+      runOne: async (id) => {
         await new Promise((r) => setTimeout(r, 300));
         merged.add(id);
-        return { taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" };
+        return { taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" as const };
       },
       sleep: async () => {},
       log: (step, extra = {}) => void rows.push({ step, extra }),
