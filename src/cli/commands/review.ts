@@ -56,6 +56,7 @@ import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, revi
 import { isTestRunner } from "../../lib/live-write-guard.js";
 import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
+import { CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { readLedgerLines, readRequiredStatusCheckContextsAsync } from "../../lib/status.js";
 import { holdReviewOfHead, isDispatchedRunBranch } from "../../lib/sweep.js";
@@ -3513,6 +3514,8 @@ export interface ReviewCommandDeps {
   executionMode?: "deterministic" | "semantic";
   /** Providers to avoid on a re-admitted review after a reviewer-unavailable result. */
   excludeProviders?: SpawnWorkerArgs["excludeProviders"];
+  /** The pull request's own commits' `Co-authored-by` values, for the cross-lab reviewer; default {@link readPrCoAuthors}. */
+  readCoAuthors?: (repoDir: string, headSha: string) => Promise<string[]>;
   /** W1-T3115: the sweep already proved this from GitHub's complete material file list. Carry
    *  that fact across the process boundary instead of making reviewCommand reclassify with the
    *  narrower emitter-ledger evidence available here. Undefined preserves the operator CLI. */
@@ -3907,7 +3910,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     fetchHead,
     executionMode,
     planOnlyFiling,
-    excludeProviders,
+    excludeProviders: callerExcludeProviders,
+    readCoAuthors,
     readMoverRemoval: readMoverRemovalDep,
   } = {
     fetchView: ghJson,
@@ -3922,6 +3926,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     fetchHead: host.reviewWorktreeAsync?.fetch ?? realDeps().reviewWorktree.fetch,
     executionMode: "deterministic" as const,
     readMoverRemoval,
+    readCoAuthors: readPrCoAuthors,
     ...deps,
   };
 
@@ -4321,6 +4326,18 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const provenanceKey = { taskId: reviewKey, prUrl: view.url, headSha: view.headRefOid };
   const provenance = resolveReviewProviderProvenance(reviewLedger, provenanceKey);
   log("review.provider_provenance", reviewProviderProvenanceLedgerFields(provenance, provenanceKey));
+  // Operator 2026-12-03: prefer a reviewer from another lab than the pull request's writer, unless the caller chose an exclusion.
+  let coAuthors: string[] | undefined, coAuthorsError: string | undefined;
+  try { coAuthors = await readCoAuthors(subjectRepoDir, view.headRefOid); }
+  catch (e) { coAuthorsError = String((e as Error)?.message ?? e).slice(0, 300); }
+  const crossLab = crossLabReviewerPreference({ exactHead: provenance, prClaims: headProviderClaimsOf(reviewLedger, view.url),
+    coAuthors, callerExclusion: callerExcludeProviders });
+  const excludeProviders = callerExcludeProviders?.length ? callerExcludeProviders
+    : crossLab.excludeProviders.length ? crossLab.excludeProviders : callerExcludeProviders;
+  // `reviewer_exclude_providers` is the exclusion the reviewer spawn receives: the caller's, else this preference's.
+  log(CROSS_LAB_REVIEWER_STEP, { pr_url: view.url, head_sha: view.headRefOid, author_labs: crossLab.authorLabs,
+    sources: crossLab.sources, exclude_providers: crossLab.excludeProviders, reviewer_exclude_providers: excludeProviders ?? [],
+    reason: crossLab.reason, ...(coAuthorsError === undefined ? {} : { co_authors_unread: coAuthorsError }) });
 
   let spawnReviewer = false, reviewerMount: Mount | undefined;
   let settingsFile = "";
