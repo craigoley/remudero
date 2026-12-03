@@ -198,6 +198,120 @@ test("W1-T9975: a garden ages against its due interval, not its gap between comp
     "every completed pass after the first reports the interval its due period waited");
 });
 
+test("papercuts retries a deferred pass before its next hourly check", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const hour = 60 * TICK_MS;
+  const retry = 5 * TICK_MS;
+  let now = NOW;
+  const asks: GardenDeferral[] = [];
+  const events: GardenerRuntimeEvent[] = [];
+  const outcomes: GardenPassOutcome[] = [0,
+    { kind: "deferred", reason: "memory-budget-shortfall" }, { kind: "deferred", reason: "admission-rank" }, 0, 1];
+  let dueChecks = 0;
+  const loop = startGardenOffLoop("papercuts", TICK_MS, {
+    clock: clockOf(() => now), due: () => { dueChecks++; return true; }, log: () => undefined, observe: event => events.push(event),
+    spawnPass: async (_name, _args, signal) => {
+      asks.push(signal.deferral!);
+      const outcome = outcomes.shift();
+      assert.ok(outcome !== undefined);
+      if (typeof outcome === "number") signal.admitted?.();
+      return outcome;
+    },
+  });
+  t.after(() => loop.stop());
+  const advance = async (ms: number) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+
+  await advance(0); // Settle the boot pass before moving the clock.
+  await advance(hour - 1);
+  assert.equal(asks.length, 1, "healthy polling stays hourly");
+  await advance(1);
+  const memory = events.at(-1)!;
+  assert.deepEqual([memory.phase, memory.reason, memory.executionMs, memory.exit], ["idle", "memory-budget-shortfall", null, null]);
+  assert.equal(memory.nextDueAt, new Date(now + retry).toISOString());
+  await advance(retry - 1);
+  assert.equal(asks.length, 2, "defer waits before asking again");
+  await advance(1);
+  const rank = events.at(-1)!;
+  assert.deepEqual([rank.phase, rank.reason, rank.executionMs], ["idle", "admission-rank", null]);
+  assert.equal(rank.nextDueAt, new Date(now + retry).toISOString());
+  await advance(retry);
+  const recovered = events.at(-1)!;
+  assert.equal(recovered.phase, "completed");
+  assert.equal(recovered.dueIntervalMs, hour, "both retries belonged to the original hourly due period");
+  assert.equal(recovered.nextDueAt, new Date(NOW + 2 * hour).toISOString());
+  assert.deepEqual(asks.map(ask => [ask.cadenceMs, ask.firstAsk]), [[hour, true], [hour, false], [hour, false], [hour, false]]);
+
+  await advance(hour - 2 * retry);
+  assert.equal(asks.length, 5, "the regular hour gets one pass");
+  assert.equal(events.at(-1)!.phase, "failed");
+  await advance(retry);
+  assert.equal(asks.length, 5, "a child failure does not get an admission retry");
+  assert.equal(dueChecks, asks.length, "every retry used the regular due probe");
+});
+
+test("the papercuts admission retry stops with its loop and leaves other gardens hourly", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  let now = NOW;
+  const starts: string[] = [];
+  const wiring = {
+    clock: clockOf(() => now), log: () => undefined,
+    spawnPass: async (name: string): Promise<GardenPassOutcome> => {
+      starts.push(name);
+      return { kind: "deferred", reason: "memory-budget-shortfall" };
+    },
+  };
+  const papers = startGardenOffLoop("papercuts", TICK_MS, wiring);
+  const flow = startGardenOffLoop("flow", TICK_MS, wiring);
+  t.after(() => { papers.stop(); flow.stop(); });
+  await new Promise(resolve => setImmediate(resolve));
+  papers.stop();
+
+  now += 5 * TICK_MS;
+  t.mock.timers.tick(5 * TICK_MS);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, ["papercuts", "flow"]);
+  now += 55 * TICK_MS;
+  t.mock.timers.tick(55 * TICK_MS);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, ["papercuts", "flow", "flow"]);
+});
+
+test("papercuts uses the hourly check when it comes first", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  let now = NOW;
+  let starts = 0;
+  const events: GardenerRuntimeEvent[] = [];
+  let finish!: (outcome: GardenPassOutcome) => void;
+  const held = new Promise<GardenPassOutcome>(resolve => { finish = resolve; });
+  const loop = startGardenOffLoop("papercuts", TICK_MS, {
+    clock: clockOf(() => now), log: () => undefined, observe: event => events.push(event),
+    spawnPass: async (_name, _args, signal) => {
+      if (++starts === 1) return held;
+      signal.admitted?.();
+      return 0;
+    },
+  });
+  t.after(() => loop.stop());
+  now += 56 * TICK_MS;
+  t.mock.timers.tick(56 * TICK_MS);
+  finish({ kind: "deferred", reason: "admission-rank" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events.at(-1)?.nextDueAt, new Date(NOW + 60 * TICK_MS).toISOString());
+
+  now += 4 * TICK_MS;
+  t.mock.timers.tick(4 * TICK_MS);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(starts, 2);
+  now += TICK_MS;
+  t.mock.timers.tick(TICK_MS);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(starts, 2, "a late deferral does not leave a second timer behind");
+});
+
 test("W1-T9975: a restart carries the measured due interval forward", async () => {
   const root = scratchDir("garden-carried-");
   try {
