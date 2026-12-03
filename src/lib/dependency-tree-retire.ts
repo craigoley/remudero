@@ -57,8 +57,8 @@ export function linkTargetsUnder(root: string, skip: string, io: Pick<RetireIo, 
     try {
       entries = io.readdir(dir);
     } catch (e) {
-      if (errno(e) === "ENOENT") continue;
-      return undefined;
+      if (errno(e) === "ENOENT") continue; // a folder that vanished mid-walk holds no link
+      return undefined; // undefined, not an empty set: an unread folder may hold a link, so the caller keeps every tree
     }
     for (const entry of entries) {
       const path = join(dir, entry.name);
@@ -66,6 +66,7 @@ export function linkTargetsUnder(root: string, skip: string, io: Pick<RetireIo, 
         try {
           targets.add(resolve(dir, io.readlink(path)));
         } catch (e) {
+          // a link removed mid-walk names nothing; any other failure leaves the scan undecided (undefined keeps every tree)
           if (errno(e) !== "ENOENT") return undefined;
         }
       } else if (entry.isDirectory() && path !== skip && entry.name !== ".git" && entry.name !== "node_modules") {
