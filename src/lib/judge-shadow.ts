@@ -629,6 +629,13 @@ function productionPool<T>(call: ShadowJudgeCall<T>, config: () => Config): (rol
   }).members;
 }
 
+/** W1-T15904: the pool an auto arm draws from: its role's pool without the members its row's `shadow_exclude` names. A
+ *  member is named by its name (a decision_models row name or a cash deployment id). Any other arm keeps the pool whole. */
+export function withoutExcludedMembers(pool: readonly JudgeShadowPoolMember[], arm: JudgeShadowArm | undefined): JudgeShadowPoolMember[] {
+  const exclude = arm?.provider === "auto" ? arm.exclude : undefined;
+  return exclude === undefined || exclude.length === 0 ? [...pool] : pool.filter((member) => !exclude.includes(member.name));
+}
+
 /** W1-T12422, ADVISORY ONLY: draw one member of the role's pool and ask it as a named candidate is asked. An empty pool
  *  asks nothing and writes nothing; a pool that cannot be read writes one skipped row. It never throws. */
 async function poolShadow<T>(call: ShadowJudgeCall<T>): Promise<void> {
@@ -640,6 +647,7 @@ async function poolShadow<T>(call: ShadowJudgeCall<T>): Promise<void> {
       { shadow_cost_usd: 0, reason: `the shadow pool is unreadable: ${error instanceof Error ? error.message : String(error)}` });
     return;
   }
+  pool = withoutExcludedMembers(pool, call.mount.shadow);
   const input = call.input ?? call.primaryArgs.prompt;
   const member = shadowPoolMember(call.role, createHash("sha256").update(input).digest("hex"), pool);
   const fallback = call.mount.shadow?.provider === "auto" ? call.mount.shadow.fallback : undefined;
@@ -653,7 +661,7 @@ function emptyPoolFallback<T>(arm: AutoShadowArm, role: string, mount: JudgeMoun
   decisions: ShadowJudgeCall<T>["decisions"]): CashShadowArm | DecisionShadowArm | undefined {
   if (arm.fallback === undefined) return undefined;
   try {
-    const pool = (decisions?.pool ?? productionPool({ primaryArgs } as ShadowJudgeCall<T>, decisions?.config ?? loadConfig))(role);
+    const pool = withoutExcludedMembers((decisions?.pool ?? productionPool({ primaryArgs } as ShadowJudgeCall<T>, decisions?.config ?? loadConfig))(role), arm);
     return pool.length === 0 ? arm.fallback : undefined;
   } catch (error) {
     // An unreadable pool keeps the role's named fallback rather than asking nothing.

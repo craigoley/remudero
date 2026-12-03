@@ -227,6 +227,9 @@ export interface ReviewerIncident {
   /** W1-T14427: the issue that escalation landed on when it is not `issueUrl` (a first issue closed by hand makes it open
    *  another). The incident's close closes it with its own comment. */
   conflictIssueUrl?: string;
+  /** The offending sha whose healed child's death before judging was escalated for THIS incident
+   *  ({@link claimHealedDeathEscalation}): once per incident and blamed merge, across main advances and restarts. */
+  healedDeathEscalatedFor?: string;
 }
 
 /** Why an incident closed. `no-heal-not-regressed` (W1-T13393): no heal was in effect and today's reviewer did not read
@@ -2790,16 +2793,36 @@ export function healedChildDiedBeforeJudging(code: number, exit: { cause: string
   return code !== 0 && exit !== undefined && exit.cause === "not-reported" && exit.signal === undefined && !started();
 }
 
-/** W1-T14283 — the incidents and offending shas whose healed child's death was escalated, process-wide: the route is rebuilt every
- *  poll, and a main advance or a later pull request must not escalate the same death again. */
+/** W1-T14283 — the incidents and offending shas whose healed child's death was escalated in this process: the route is rebuilt
+ *  every poll, and a main advance or a later pull request must not escalate the same death again. */
 const escalatedHealedDeaths = new Set<string>();
 
-/** W1-T14283 — true once for each incident and offending sha: the caller escalates only on true. */
-export function claimHealedDeathEscalation(incident: ReviewerIncident): boolean {
-  const key = `${incident.id}:${incident.offending?.sha ?? ""}`;
+/**
+ * W1-T14283 — true once for each incident and offending sha: the caller escalates only on true. With `statePath` the claim is
+ * also recorded on the open incident (`healedDeathEscalatedFor`), as the conflict escalation's is, so a daemon restart does not
+ * escalate the same death again; the issue would otherwise take one more observation of unchanged evidence per restart. When
+ * the state file cannot be read or written, or no longer holds this incident, the claim falls back to this process.
+ */
+export function claimHealedDeathEscalation(incident: ReviewerIncident, statePath?: string): boolean {
+  const offending = incident.offending?.sha ?? "";
+  const key = `${incident.id}:${offending}`;
   if (escalatedHealedDeaths.has(key)) return false;
   escalatedHealedDeaths.add(key);
-  return true;
+  if (statePath === undefined) return true;
+  try {
+    return withReviewerHealthStateLock(statePath, () => {
+      const state = loadReviewerHealthState(statePath);
+      const open = state.incident;
+      if (open === null || open.id !== incident.id) return true;
+      if (open.healedDeathEscalatedFor === offending) return false;
+      open.healedDeathEscalatedFor = offending;
+      saveReviewerHealthState(statePath, state);
+      return true;
+    });
+  } catch {
+    // An unreadable or unwritable state file: the death still escalates, claimed by this process alone (as before).
+    return true;
+  }
 }
 
 /** W1-T14283 — the incident as an escalation when its healed child dies before it can judge: reviews then run from today's path. */
@@ -2981,8 +3004,9 @@ export async function evaluateReviewerHealthNow(
     if (prior !== undefined) {
       // W1-T13393: the healed-tree record and its escalation belong to the closed incident, never its reopening.
       const { closedAt: _closedAt, closedReason: _closedReason, revertPrUrl: _url, revertRefused: _refused,
-        offendingUnavailable: _oldUnavailable, healedTree: _healedTree, conflictEscalatedAt: _escalated, conflictIssueUrl: _conflictIssue, ...rest } = prior;
-      void [_closedAt, _closedReason, _url, _refused, _oldUnavailable, _healedTree, _escalated, _conflictIssue];
+        offendingUnavailable: _oldUnavailable, healedTree: _healedTree, conflictEscalatedAt: _escalated, conflictIssueUrl: _conflictIssue,
+        healedDeathEscalatedFor: _deathEscalated, ...rest } = prior;
+      void [_closedAt, _closedReason, _url, _refused, _oldUnavailable, _healedTree, _escalated, _conflictIssue, _deathEscalated];
       incident = { ...rest, id: `reviewer-regression-${rec.sha.slice(0, 12)}`, openedAt: clock.iso(),
         regressedSha: rec.sha, regressedSeq: rec.seq, bootHeadSha, ...attribution,
         signature: [...new Set([...rest.signature, ...signature])].sort(), evidence: judgment, reopenedFrom: prior.id };
@@ -3294,12 +3318,14 @@ export async function evaluateReviewerHealthNow(
       // W1-T13393: the review route owns the incident's healed-tree record (noteHealedTreeOutcome) and may have written
       // it since this evaluation loaded the file; the file's copy stands, so a restart still knows it escalated.
       if (state.incident !== null && disk.incident?.id === state.incident.id) {
-        const { healedTree, conflictEscalatedAt, conflictIssueUrl } = disk.incident;
+        const { healedTree, conflictEscalatedAt, conflictIssueUrl, healedDeathEscalatedFor } = disk.incident;
         delete state.incident.healedTree;
         delete state.incident.conflictEscalatedAt;
         delete state.incident.conflictIssueUrl;
+        delete state.incident.healedDeathEscalatedFor;
         Object.assign(state.incident, healedTree === undefined ? {} : { healedTree },
-          conflictEscalatedAt === undefined ? {} : { conflictEscalatedAt }, conflictIssueUrl === undefined ? {} : { conflictIssueUrl });
+          conflictEscalatedAt === undefined ? {} : { conflictEscalatedAt }, conflictIssueUrl === undefined ? {} : { conflictIssueUrl },
+          healedDeathEscalatedFor === undefined ? {} : { healedDeathEscalatedFor });
       }
     } catch (error) {
       // Keep the initially loaded incidents and save the SHA decision even if that refresh fails.
