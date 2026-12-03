@@ -156,7 +156,8 @@ const recordedSiteHours = new Set<string>();
  *  the file filter alone stops at `noteLedgerColdReach` itself (host, 2026-12-03: 96 of 627 shadow lines). */
 const UNION_FRAME_NAME = /^(?:async )?(?:Object\.)?(?:noteLedgerColdReach|openLedgerUnion|auditLedgerUnion|readLedgerUnion\w*|resolveLedgerUnion\w*|ledgerRowsFor\w*|reader|readOnce)(?:\.next)?$/;
 
-/** The first stack frame outside the union reader and this module, as `function file:line`. */
+/** The first stack frame outside the union reader and this module, as `function file:line`. An `async ` prefix is
+ *  dropped: a caller's synchronous first pass and its resumed later passes are one site. */
 export function ledgerColdCallSite(stack: string | undefined): string {
   for (const frame of (stack ?? "").split("\n").slice(1)) {
     const text = frame.trim().replace(/^at /, "");
@@ -164,7 +165,7 @@ export function ledgerColdCallSite(stack: string | undefined): string {
     const located = /^(?:(.*?) \()?(?:file:\/\/)?([^()]*?):(\d+):\d+\)?$/.exec(text);
     if (!located) return text;
     if (located[1] !== undefined && UNION_FRAME_NAME.test(located[1])) continue;
-    const fn = located[1] ? `${located[1]} ` : "";
+    const fn = located[1] ? `${located[1].replace(/^async /, "")} ` : "";
     return `${fn}${basename(located[2]!)}:${located[3]}`;
   }
   return "unknown";
