@@ -328,6 +328,7 @@ function verbScope(t: { after(fn: () => void): void }, worker: Record<string, st
       scopeAmendmentWritePorts: { repoDir: repo.dir, findShard: () => undefined, lookupIdentity: () => undefined,
         probeExisting: () => undefined } as unknown as NonNullable<Parameters<typeof runFixRung>[0]["deps"]["scopeAmendmentWritePorts"]>,
       push: () => {},
+      readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
       waitForCiGreen: async () => "green",
       runReview: async () => ({ ...review, state: "success", headSha: repo.git("rev-parse", "HEAD") }),
       issues: { create: (_title, body) => { issues.push(body); return "https://github.com/acme/remudero/issues/1"; },
@@ -348,6 +349,10 @@ test("W1-T13378 criterion 1: a fix round's NEEDS_SCOPE for its own verb's rows c
     const scope = f.rows.filter((row) => row.step === "fix.scope_amendment");
     assert.deepEqual(f.issues, [], JSON.stringify(f.rows.map((row) => [row.step, row.outcome, row.reason])));
     assert.deepEqual(scope.map((row) => row.outcome), reasked ? ["registration-admitted", "registration-admitted"] : ["registration-admitted"]);
+    // The harness committed the worker's edits, so the head is the worker's own: a provider-bearing round claims it.
+    const claims = f.rows.filter((row) => row.step === "pr.head_provider");
+    assert.deepEqual(claims.map((row) => [row.availability, row.provider ?? row.reason]),
+      reasked ? [["unavailable", "worker-provider-unavailable"]] : [["known", "codex"]]);
     assert.ok(scope.every((row) => JSON.stringify(row.paths) === JSON.stringify(verbSurfaces)), JSON.stringify(scope));
     assert.equal(f.spawns(), reasked ? 2 : 1, "positive control: the re-asked round asked once for its commit line");
     assert.deepEqual(f.committed(), [...verbSurfaces].sort(), "the round committed exactly the three registrations");
