@@ -11,10 +11,10 @@ import { CASH_RESPONSES_DEPLOYMENTS } from "./cash-responses.js";
 import { invoiceLeadEligibility, readNewestInvoiceVerdictsAsync } from "./cash-invoice-reconcile.js";
 import { ledgerLivePath, readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-grep.js";
 import { appendLedger } from "./ledger.js";
-import { isFoundryClaudeDeployment, OPENWEIGHT_REASONING_EFFORTS, withCashReservationObserver } from "./worker-provider.js";
+import { isFoundryClaudeDeployment, OPENWEIGHT_PRICES, OPENWEIGHT_REASONING_EFFORTS, withCashReservationObserver } from "./worker-provider.js";
 import { systemClock, type Clock } from "./clock.js";
 import { JUDGE_REPLAY_STALE_DAYS, judgeReplayPoolRefusal, readJudgeShadowPoolRecord, recordJudgeReplayFigures, type JudgeReplayFigures } from "./judge-shadow.js";
-import { JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP, JUDGE_REPLAY_SENDER, type JudgeReplayFinishedRow } from "./judge-replay-batch.js";
+import type { JudgeReplayFinishedRow } from "./judge-replay-batch.js";
 
 /** W1-T12422: a decision model is billed `decisions` and keyed `decisions:<candidate>`, apart from `cash:<deployment>`. */
 export interface DeployedModel {
@@ -219,7 +219,6 @@ function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refus
 }
 
 interface RecordedBakeoffReplay {
-  producerRun?: string;
   startedAt?: number;
   firstRow: number;
   zeroSpendFleetRefused: boolean;
@@ -265,9 +264,55 @@ function possibleCadenceWorktrees(rows: readonly Record<string, unknown>[]) {
   });
 }
 
+function scoredCashCadenceProgress(
+  rows: readonly Record<string, unknown>[],
+  incumbent: DeploymentBakeoffCandidate,
+) {
+  // Legacy cadence visits cash deployments in price-table order and emits each arm before the next launch.
+  const models = Object.keys(OPENWEIGHT_PRICES);
+  const order = new Map(models.map((model, index) => [`cash:${model}`, index]));
+  const expectedArms = new Map<string, string[]>();
+  const cadenceEfforts = ["low", "medium", "high"];
+  const acceptedEfforts = ["off", ...cadenceEfforts];
+  const deployed = models.map((model) => ({
+    model, billing: "cash" as const, efforts: cadenceEfforts.filter((effort) => CASH_RESPONSES_DEPLOYMENTS[model]?.includes(effort) ?? true),
+  }));
+  for (const candidate of deploymentCandidates(deployed, incumbent).slice(1)) {
+    const id = `cash:${candidate.model}`;
+    const arms = expectedArms.get(id) ?? [];
+    arms.push(candidate.id);
+    expectedArms.set(id, arms);
+  }
+  const byRun = new Map<string, { lastDeployment: number; scores: Set<string> }>();
+  for (const row of rows) {
+    if (row.step !== "inbox.bakeoff" || row.billing !== "cash" || typeof row.model !== "string"
+      || typeof row.candidate !== "string") continue;
+    const id = `cash:${row.model}`;
+    if (!acceptedEfforts.some((effort) => row.candidate === `${id}:${effort}`)) continue;
+    const position = order.get(id);
+    const producerRun = bakeoffProducerRun(row);
+    if (position === undefined || producerRun === undefined) continue;
+    const run = byRun.get(producerRun) ?? { lastDeployment: position, scores: new Set<string>() };
+    run.lastDeployment = Math.max(run.lastDeployment, position);
+    run.scores.add(row.candidate);
+    byRun.set(producerRun, run);
+  }
+  return (producerRun: string, id: string): boolean => {
+    const run = byRun.get(producerRun);
+    const position = order.get(id);
+    if (!run || position === undefined) return false;
+    const arms = expectedArms.get(id);
+    return run.lastDeployment > position || (arms !== undefined && arms.every((arm) => run.scores.has(arm)));
+  };
+}
+
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
  * still seed a measured model, but cannot tie a refusal to another arm. */
-function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], keys: readonly string[], scope: "all" | "cadence"): {
+function draftHistoryFromBakeoffRows(
+  rows: readonly Record<string, unknown>[],
+  keys: readonly string[],
+  cadenceIncumbent?: DeploymentBakeoffCandidate,
+): {
   measured: Set<string>;
   fleetRefused: Set<string>;
 } {
@@ -287,22 +332,23 @@ function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], k
         || candidate === legacy || candidate.startsWith(`${legacy}-`));
     });
     // Only cadence challenger IDs can explain the readiness claim in an existing state file.
-    if (id === undefined || (scope === "cadence" && !candidate.startsWith(`${id}:`))) continue;
+    if (id === undefined || (cadenceIncumbent !== undefined && !candidate.startsWith(`${id}:`))) continue;
     if (!refused) measured.add(id);
 
     const runId = typeof row.run_id === "string" && row.run_id.trim() !== "" ? row.run_id : undefined;
     if (runId === undefined) continue;
     const timestamp = bakeoffRunStart(row);
-    const producerRun = scope === "cadence" ? bakeoffProducerRun(row) : undefined;
+    const producerRun = cadenceIncumbent !== undefined ? bakeoffProducerRun(row) : undefined;
     const replayKey = producerRun ?? runId;
     const replays = replaysByModel.get(id) ?? new Map<string, RecordedBakeoffReplay>();
     replaysByModel.set(id, replays);
-    const replay: RecordedBakeoffReplay = replays.get(replayKey) ?? { producerRun, firstRow: index, zeroSpendFleetRefused: false };
+    const replay: RecordedBakeoffReplay = replays.get(replayKey) ?? { firstRow: index, zeroSpendFleetRefused: false };
     if (Number.isFinite(timestamp)) replay.startedAt = Math.min(replay.startedAt ?? timestamp, timestamp);
     replay.zeroSpendFleetRefused ||= refused;
     replays.set(replayKey, replay);
   }
-  const worktrees = scope === "cadence" ? possibleCadenceWorktrees(rows) : [];
+  const worktrees = cadenceIncumbent !== undefined ? possibleCadenceWorktrees(rows) : [];
+  const passedDeployment = cadenceIncumbent !== undefined ? scoredCashCadenceProgress(rows, cadenceIncumbent) : undefined;
   for (const [id, replays] of replaysByModel) {
     const recorded = [...replays.values()];
     const dated = recorded.every((replay) => replay.startedAt !== undefined);
@@ -312,9 +358,9 @@ function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], k
     });
     const latest = recorded.at(-1);
     if (latest?.zeroSpendFleetRefused !== true) continue;
-    // A newer worktree can have sent a draft before it logged any result for this model.
+    // A worktree can have sent a draft before its model's final score. Only scored progress settles it.
     const unresolved = worktrees.some(({ producerRun, startedAt }) => {
-      if (producerRun !== undefined && producerRun === latest.producerRun) return false;
+      if (producerRun !== undefined && passedDeployment?.(producerRun, id) === true) return false;
       return !Number.isFinite(startedAt) || latest.startedAt === undefined || startedAt >= latest.startedAt;
     });
     if (unresolved) continue;
@@ -334,29 +380,18 @@ async function readAuditedBakeoffLedger(stateDir: string, step: string | readonl
   return { rows, unread };
 }
 
-async function provenLegacyJudgeOnlyClaims(stateDir: string, state: TrialState, pending: PendingTrial): Promise<Set<string>> {
-  const proven = new Set<string>();
+async function legacyClaimsWithoutDraftLaunch(stateDir: string, state: TrialState, pending: PendingTrial): Promise<Set<string>> {
   const possibleJudges = pending.models.filter((id) => id.startsWith("cash:") && state.trialed.includes(id)
     && state.judgeTrialed?.includes(id) && Number.isFinite(Date.parse(state.judgeReplayedAt?.[id] ?? "")));
-  if (possibleJudges.length === 0 || state.draftFleetRefusalReconciliation === true) return proven;
-  const { rows, unread } = await readAuditedBakeoffLedger(stateDir,
-    ["inbox.bakeoff", "worktree.add", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
-  if (unread.size > 0) return proven;
-
-  // Legacy draft replay writes worktree.add before transport, even if it never writes a result row.
-  // An overlapping manual bake-off also owns such a worktree, so it cannot prove the draft lane was idle.
+  if (possibleJudges.length === 0 || state.draftFleetRefusalReconciliation === true) return new Set();
+  const { rows, unread } = await readAuditedBakeoffLedger(stateDir, ["inbox.bakeoff", "worktree.add"]);
+  if (unread.size > 0) return new Set();
+  // Legacy claims stamp the judge before any draft can launch. The draft always logs its worktree before transport.
   const draftEvidence = rows.filter((row) => row.step === "inbox.bakeoff" || isBakeoffWorktree(row)).map(ledgerRowTime);
-  const judgeEvidence = rows.filter((row) => row.task_id === JUDGE_REPLAY_SENDER && row.lane === "direct" && row.actor === "daemon");
-  for (const id of possibleJudges) {
+  return new Set(possibleJudges.filter((id) => {
     const started = Date.parse(state.judgeReplayedAt?.[id] ?? "");
-    if (draftEvidence.some((time) => !Number.isFinite(time) || time >= started)) continue;
-    if (judgeEvidence.some((row) => {
-      const model = row.step === JUDGE_REPLAY_ANSWERED_STEP ? row.model : row.candidate;
-      const runStart = typeof row.run_id === "string" ? Number(row.run_id.match(/^judge-replay-(\d+)-/)?.[1]) : Number.NaN;
-      return typeof model === "string" && `cash:${model}` === id && runStart >= started && ledgerRowTime(row) >= runStart;
-    })) proven.add(id);
-  }
-  return proven;
+    return draftEvidence.every((time) => Number.isFinite(time) && time < started);
+  }));
 }
 
 function unclaim(keys: readonly string[], trialed: readonly string[], digests?: Record<string, string>): string[] {
@@ -410,7 +445,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     const missing = !existsSync(path);
     const state = readBakeoffTrialState(input.stateDir);
     const save = () => writeAtomic(path, JSON.stringify(state));
-    const publish = (legacyJudgeOnly?: ReadonlySet<string>): Proposal => {
+    const publish = (legacyWithoutDraftLaunch?: ReadonlySet<string>): Proposal => {
       const pending = state.pending!;
       const proposal = pending.proposal ?? { id: pending.id,
         summary: `Deployment bake-off interrupted for ${pending.models.join(", ")}. No completed table is available. Re-run manually to measure it; routing is unchanged.`,
@@ -418,7 +453,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       // A protected interruption can have charged after the last recorded fleet refusal.
       const reconciliation = state.draftFleetRefusalReconciliation;
       const protectedDrafts = reconciliation === true ? [] : (pending.recovery?.inboxKeys ?? pending.models)
-        .filter((id) => id.startsWith("cash:") && state.trialed.includes(id) && legacyJudgeOnly?.has(id) !== true);
+        .filter((id) => id.startsWith("cash:") && state.trialed.includes(id) && legacyWithoutDraftLaunch?.has(id) !== true);
       if (protectedDrafts.length > 0) {
         state.draftFleetRefusalReconciliation = [...new Set([...(Array.isArray(reconciliation) ? reconciliation : []), ...protectedDrafts])];
       }
@@ -435,7 +470,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     };
     if (state.pending) {
       const { recovery, proposal, id } = state.pending;
-      if (!recovery) return [publish(await provenLegacyJudgeOnlyClaims(input.stateDir, state, state.pending))];
+      if (!recovery) return [publish(await legacyClaimsWithoutDraftLaunch(input.stateDir, state, state.pending))];
       if (proposal || recovery.cashReservationObserved) return [publish()];
       const { inboxKeys, judgeKeys, previousInbox, previousJudges } = recovery;
       // A pre-checkpoint claim can have overwritten either lane's last completed digest.
@@ -458,13 +493,13 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     if (missing) {
       const history = readLedgerUnionRecordsSync(input.stateDir, { step: "inbox.bakeoff", refuseIncomplete: true });
       if (!history.ok) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${history.unread.join(", ")}`);
-      state.trialed = [...draftHistoryFromBakeoffRows(history.rows, input.deployed.map(key), "all").measured];
+      state.trialed = [...draftHistoryFromBakeoffRows(history.rows, input.deployed.map(key)).measured];
       state.draftFleetRefusalReconciliation = true;
     } else if (input.replay && reconciliation !== true) {
       if (state.trialed.some((id) => id.startsWith("cash:"))) {
         const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir, ["inbox.bakeoff", "worktree.add"]);
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
-        const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], "cadence");
+        const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent);
         const protectedDrafts = new Set(reconciliation);
         const retry = state.trialed.filter((id) => history.fleetRefused.has(id) && !protectedDrafts.has(id));
         state.trialed = unclaim(retry, state.trialed, state.readinessDigests);

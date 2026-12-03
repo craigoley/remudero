@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "n
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
-import { readBakeoffTrialState, runDeploymentBakeoff, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
+import { deploymentCandidates, readBakeoffTrialState, runDeploymentBakeoff, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
 import { loadProposalRegistry } from "#src/lib/inbox.js";
 import { scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
@@ -509,7 +509,46 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
-  for (const scenario of ["newer", "another-model-scored", "unknown-time", "same-tick-other-process", "same-run", "older-run", "later-refusal"] as const) {
+  for (const sameProducer of [true, false]) {
+    await t.test(sameProducer ? "a later Terra score proves its run passed Sol in cadence order"
+      : "Terra scores from a different process cannot establish progress for a worktree", async (t) => {
+      const sol = { ...multiEffort, model: "gpt-6.2-sol", readinessDigest: "sol-digest" };
+      const solKey = `cash:${sol.model}`;
+      const input = { ...fixture(t), deployed: [sol, multiEffort] };
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
+        trialed: [solKey, multiKey], readinessDigests: { [solKey]: sol.readinessDigest, [multiKey]: multiEffort.readinessDigest },
+      }));
+      const active = join(input.stateDir, "ledger.ndjson");
+      const started = Date.now() - 172_800_000;
+      const daemon = { actor: () => "daemon" as const };
+      const writeCadence = (model: DeployedModel, at: number, refused: boolean, actorPid: number) => {
+        const row = { task_id: "inbox-bakeoff", lane: "inbox-bakeoff", run_id: `BAKEOFF-${at}` };
+        appendLedger(active, { ...row, step: "worktree.add", branch: `run-${row.run_id}`, actor_pid: 811,
+          ts: new Date(at + 100).toISOString() }, daemon);
+        for (const [index, candidate] of deploymentCandidates([model], incumbent).entries()) {
+          appendLedger(active, { ...scoreCandidate(candidate, 8, [], 0), ...row, step: "inbox.bakeoff",
+            actor_pid: actorPid, model: candidate.model, ts: new Date(at + 300 + index).toISOString(),
+            ...(candidate.id === "incumbent" ? {} : refused ? { status: "partial", refusal: "fleet" } : { cashUsd: 0.01 }),
+          }, daemon);
+        }
+      };
+      writeCadence(sol, started, true, 811);
+      writeCadence(multiEffort, started + 86_400_000, false, sameProducer ? 811 : 812);
+      let attempted: string[] = [];
+      const pass = () => runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+        attempted = [...new Set(candidates.slice(1).map((candidate) => candidate.model))];
+        return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
+      } });
+      await pass();
+      assert.deepEqual(attempted, sameProducer ? [sol.model] : []);
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.equal(state.trialed.includes(solKey), !sameProducer);
+      assert.equal(state.readinessDigests?.[solKey], sameProducer ? undefined : sol.readinessDigest);
+      assert.ok(state.trialed.includes(multiKey));
+    });
+  }
+
+  for (const scenario of ["newer", "earlier-model-scored", "unknown-time", "same-tick-other-process", "same-run", "incomplete-same-run", "older-run", "later-refusal"] as const) {
     await t.test(`legacy published interruption with ${scenario} evidence protects only unresolved claims`, async (t) => {
       const input = { ...fixture(t), deployed: [multiEffort] };
       const active = join(input.stateDir, "ledger.ndjson");
@@ -524,18 +563,29 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       writeFileSync(join(input.stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [legacyCard] }));
       const row = { task_id: "inbox-bakeoff", lane: "inbox-bakeoff" };
       const daemon = { actor: () => "daemon" as const };
+      const isSameRun = scenario === "same-run" || scenario === "incomplete-same-run";
+      if (isSameRun) {
+        appendLedger(active, { ...row, step: "worktree.add", run_id: refusalRun, actor_pid: 801,
+          ts: new Date(started + 100).toISOString() }, daemon);
+        appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: refusalRun, actor_pid: 801, billing: "cash",
+          model: multiEffort.model, candidate: `${multiKey}:off`, cashUsd: 0.01 }, daemon);
+      }
       appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: refusalRun, actor_pid: 801, billing: "cash",
         model: multiEffort.model, candidate: `${multiKey}:low`, status: "partial", refusal: "fleet", cashUsd: 0 }, daemon);
       writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), gzipSync(readFileSync(active)));
       unlinkSync(active);
-      const worktreeRun = scenario === "same-run" || scenario === "same-tick-other-process" ? refusalRun
+      const worktreeRun = isSameRun || scenario === "same-tick-other-process" ? refusalRun
         : scenario === "older-run" ? `BAKEOFF-${started - 1000}`
           : scenario === "unknown-time" ? "BAKEOFF-unreadable" : `BAKEOFF-${started + 1000}`;
-      appendLedger(active, { ...row, step: "worktree.add", run_id: worktreeRun,
+      if (!isSameRun) appendLedger(active, { ...row, step: "worktree.add", run_id: worktreeRun,
         actor_pid: scenario === "same-tick-other-process" ? 802 : 801,
         ...(scenario === "unknown-time" ? { ts: "unreadable" } : {}),
       }, daemon);
-      if (scenario === "another-model-scored") appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: worktreeRun,
+      if (scenario === "same-run") for (const effort of ["medium", "high"]) appendLedger(active, {
+        ...row, step: "inbox.bakeoff", run_id: worktreeRun, actor_pid: 801, billing: "cash",
+        model: multiEffort.model, candidate: `${multiKey}:${effort}`, status: "partial", refusal: "fleet", cashUsd: 0,
+      }, daemon);
+      if (scenario === "earlier-model-scored") appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: worktreeRun,
         actor_pid: 801, billing: "cash", model: cash.model, candidate: `${cashKey}:off`, cashUsd: 0.01 }, daemon);
       if (scenario === "later-refusal") appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: `BAKEOFF-${started + 2000}`,
         actor_pid: 801, billing: "cash", model: multiEffort.model, candidate: `${multiKey}:low`,
@@ -557,13 +607,13 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
-  for (const scenario of ["judge-only", "mixed", "newer-worktree", "manual-judge", "torn-history"] as const) {
+  for (const scenario of ["judge-only", "mixed", "newer-worktree", "missing-judge-stamp", "torn-history"] as const) {
     await t.test(`a legacy ${scenario} interruption reconciles only a proven unrelated draft claim`, async (t) => {
       const input = { ...fixture(t), deployed: [multiEffort] };
       const active = join(input.stateDir, "ledger.ndjson");
       const started = Date.now() - 60_000;
       const pending = { id: "bakeoff:legacy-interruption", models: [multiKey] };
-      const judgeReplayedAt = { [multiKey]: new Date(started).toISOString() };
+      const judgeReplayedAt = scenario === "missing-judge-stamp" ? {} : { [multiKey]: new Date(started).toISOString() };
       writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
         trialed: [multiKey], readinessDigests: { [multiKey]: multiEffort.readinessDigest },
         judgeTrialed: [multiKey], judgeDigests: { [multiKey]: "judge-digest" }, judgeReplayedAt, pending,
@@ -583,10 +633,7 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       }
       if (scenario === "newer-worktree") appendLedger(active, { ...row, step: "worktree.add",
         run_id: `BAKEOFF-${started}`, ts: new Date(started).toISOString() }, { actor: () => "operator_human" });
-      appendLedger(active, { step: "judge_replay.answered", task_id: "JUDGE-REPLAY", lane: "direct",
-        run_id: `judge-replay-${started + 5000}-96c7137f-4495-4bde-a92d-4f65e6b953bf`, model: multiEffort.model,
-        deployment: multiEffort.model, settled_usd: 0.01, ts: new Date(started + 7000).toISOString() },
-      scenario === "manual-judge" ? { actor: () => "operator_human" } : daemon);
+      // The restart may arrive before the direct judge produces its first result.
       const ledger = readFileSync(active, "utf8");
       if (scenario === "torn-history") writeFileSync(active, ledger + '{"step":"worktree.add",');
       const [proposal] = await runDeploymentBakeoff(input);
