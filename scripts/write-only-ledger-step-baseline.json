@@ -680,7 +680,6 @@
     "managed_checkout.refresh_skipped",
     "measurement_cadence.already_detached",
     "measurement_cadence.check_failed",
-    "measurement_cadence.child",
     "measurement_cadence.child_priority_degraded",
     "measurement_cadence.detached",
     "measurement_cadence.fired",

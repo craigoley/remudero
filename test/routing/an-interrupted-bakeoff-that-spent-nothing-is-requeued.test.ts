@@ -548,6 +548,68 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
+  for (const scenario of ["matched-finished", "matched-answered", "scores-only", "no-launch", "other-pid", "other-host",
+    "reused-pid", "new-child-epoch", "daemon-boot", "judge-before-score"] as const) {
+    await t.test(`an earlier-ranked run needs a joined child completion receipt (${scenario})`, async (t) => {
+      const sol = { ...multiEffort, model: "gpt-6.2-sol", readinessDigest: "sol-digest" };
+      const kimi = { ...multiEffort, model: "Kimi-K3.1-Pro", readinessDigest: "kimi-digest" };
+      const solKey = `cash:${sol.model}`;
+      const kimiKey = `cash:${kimi.model}`;
+      const input = { ...fixture(t), deployed: [sol, kimi] };
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
+        trialed: [solKey, kimiKey], readinessDigests: { [solKey]: sol.readinessDigest, [kimiKey]: kimi.readinessDigest },
+      }));
+      const active = join(input.stateDir, "ledger.ndjson");
+      const started = Date.now() - 60_000;
+      const daemon = { actor: () => "daemon" as const };
+      const ts = (at: number) => new Date(at).toISOString();
+      const host = "cadence-host";
+      const childPid = 841;
+      const cadenceLaunch = (at: number, pid = childPid) => appendLedger(active, { step: "measurement_cadence.child", task_id: "DAEMON",
+        lane: "daemon", outcome: "started", pid, actor_pid: 840, attempt: 1,
+        run_id: `MEASUREMENT-CADENCE-CHILD-${at}`, host, ts: ts(at) }, daemon);
+      const draftReplay = (model: DeployedModel, at: number, refused: boolean) => {
+        const run = { run_id: `BAKEOFF-${at}`, task_id: "inbox-bakeoff", lane: "inbox-bakeoff", host, actor_pid: childPid };
+        appendLedger(active, { ...run, step: "worktree.add", branch: `run-${run.run_id}`, ts: ts(at + 100) }, daemon);
+        for (const [index, candidate] of deploymentCandidates([model], incumbent).entries()) {
+          appendLedger(active, { ...scoreCandidate(candidate, 8, [], 0), ...run, step: "inbox.bakeoff", model: candidate.model,
+            ts: ts(at + 200 + index), ...(candidate.id === "incumbent" ? {}
+              : refused ? { status: "partial", refusal: "fleet" } : { cashUsd: 0.01 }),
+          }, daemon);
+        }
+      };
+      draftReplay(sol, started - 20_000, true);
+      if (scenario !== "no-launch") cadenceLaunch(started);
+      draftReplay(kimi, started + 1000, false);
+      // Worktree and complete Kimi scores also describe a paid Sol send interrupted before its first score.
+      if (scenario === "reused-pid" || scenario === "new-child-epoch") {
+        cadenceLaunch(started + 2000, scenario === "new-child-epoch" ? 842 : childPid);
+      }
+      if (scenario === "daemon-boot") appendLedger(active, { step: "daemon.boot", task_id: "DAEMON", lane: "daemon",
+        run_id: "DAEMON-REUSE", host, actor_pid: 843, ts: ts(started + 2000) }, daemon);
+      if (scenario !== "scores-only") {
+        const judgeStarted = scenario === "judge-before-score" ? started + 1150 : started + 3000;
+        const answered = scenario === "matched-answered";
+        appendLedger(active, { step: answered ? "judge_replay.answered" : "judge_replay.finished", task_id: "JUDGE-REPLAY", lane: "direct",
+          run_id: `judge-replay-${judgeStarted}-96c7137f-4495-4bde-a92d-4f65e6b953bf`, ts: ts(judgeStarted + 1),
+          host: scenario === "other-host" ? "another-host" : host, actor_pid: scenario === "other-pid" ? 842 : childPid,
+          ...(answered ? { model: kimi.model, result: "succeeded" } : { candidate: kimi.model, outcome: "finished" }),
+        }, daemon);
+      }
+      let attempted: string[] = [];
+      await runDeploymentBakeoff({ ...input, replay: async (arms) => {
+        attempted = [...new Set(arms.slice(1).map((candidate) => candidate.model))];
+        return arms.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
+      } });
+      const retry = scenario === "matched-finished" || scenario === "matched-answered";
+      assert.deepEqual(attempted, retry ? [sol.model] : []);
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.equal(state.trialed.includes(solKey), !retry);
+      assert.equal(state.readinessDigests?.[solKey], retry ? undefined : sol.readinessDigest);
+      assert.ok(state.trialed.includes(kimiKey));
+    });
+  }
+
   for (const scenario of ["subscription", "incumbent", "manual", "other-producer", "missing-producer", "unscored"] as const) {
     await t.test(`a later worktree requires its own subscription challenger score (${scenario})`, async (t) => {
       const subscription = { model: "claude-sonnet-5-5", billing: "subscription", efforts: ["low", "medium", "high"] } as const;

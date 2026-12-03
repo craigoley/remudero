@@ -14,7 +14,7 @@ import { appendLedger } from "./ledger.js";
 import { isFoundryClaudeDeployment, OPENWEIGHT_PRICES, OPENWEIGHT_REASONING_EFFORTS, withCashReservationObserver } from "./worker-provider.js";
 import { systemClock, type Clock } from "./clock.js";
 import { JUDGE_REPLAY_STALE_DAYS, judgeReplayPoolRefusal, readJudgeShadowPoolRecord, recordJudgeReplayFigures, type JudgeReplayFigures } from "./judge-shadow.js";
-import type { JudgeReplayFinishedRow } from "./judge-replay-batch.js";
+import { JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP, JUDGE_REPLAY_SENDER, type JudgeReplayFinishedRow } from "./judge-replay-batch.js";
 
 /** W1-T12422: a decision model is billed `decisions` and keyed `decisions:<candidate>`, apart from `cash:<deployment>`. */
 export interface DeployedModel {
@@ -234,13 +234,16 @@ function bakeoffRunStart(row: Record<string, unknown>): number {
   return Number.isSafeInteger(start) ? start : ledgerRowTime(row);
 }
 
+function ledgerProducer(host: unknown, pid: unknown): [string, number] | undefined {
+  return typeof host === "string" && host.trim() !== "" && typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0
+    ? [host, pid] : undefined;
+}
+
 function bakeoffProducerRun(row: Record<string, unknown>): string | undefined {
-  const { run_id, host, actor_pid } = row;
-  if (typeof run_id === "string" && run_id.trim() !== "" && typeof host === "string" && host.trim() !== ""
-    && typeof actor_pid === "number" && Number.isSafeInteger(actor_pid) && actor_pid > 0) {
-    return JSON.stringify([run_id, host, actor_pid]);
-  }
-  return undefined;
+  const { run_id } = row;
+  const producer = ledgerProducer(row.host, row.actor_pid);
+  return typeof run_id === "string" && run_id.trim() !== "" && producer !== undefined
+    ? JSON.stringify([run_id, ...producer]) : undefined;
 }
 
 function isBakeoffWorktree(row: Record<string, unknown>): boolean {
@@ -264,6 +267,69 @@ function possibleCadenceWorktrees(rows: readonly Record<string, unknown>[]) {
   });
 }
 
+function isMeasurementChildLaunch(row: Record<string, unknown>): boolean {
+  return row.step === "measurement_cadence.child" && row.task_id === "DAEMON" && row.lane === "daemon" && row.actor === "daemon"
+    && (row.outcome === "started" || row.outcome === "restarted")
+    && typeof row.run_id === "string" && /^MEASUREMENT-CADENCE-CHILD-\d+$/.test(row.run_id);
+}
+
+function legacyDraftCompletionFromJudge(
+  rows: readonly Record<string, unknown>[],
+  lastScores: ReadonlyMap<string, number>,
+): Set<string> {
+  const processHistory = new Map<string, { host: string; rows: Record<string, unknown>[] }>();
+  const hostBoundaries = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    const childBoundary = row.step === "measurement_cadence.child" && row.outcome !== "adopted";
+    if ((row.step === "daemon.boot" || childBoundary) && typeof row.host === "string") {
+      const boundaries = hostBoundaries.get(row.host) ?? [];
+      boundaries.push(row);
+      hostBoundaries.set(row.host, boundaries);
+    }
+    const producer = ledgerProducer(row.host, row.step === "measurement_cadence.child" ? row.pid : row.actor_pid);
+    if (producer === undefined) continue;
+    const key = JSON.stringify(producer);
+    const history = processHistory.get(key) ?? { host: producer[0], rows: [] };
+    history.rows.push(row);
+    processHistory.set(key, history);
+  }
+  const complete = new Set<string>();
+  for (const { host, rows: history } of processHistory.values()) {
+    const launches = history.filter(isMeasurementChildLaunch);
+    if (launches.length === 0) continue;
+    const judges = history.filter((row) => row.actor === "daemon" && row.task_id === JUDGE_REPLAY_SENDER && row.lane === "direct"
+      && ((row.step === JUDGE_REPLAY_ANSWERED_STEP && typeof row.model === "string")
+        || (row.step === JUDGE_REPLAY_FINISHED_STEP && typeof row.candidate === "string")));
+    const boundaries = [...history.filter(isBakeoffWorktree), ...(hostBoundaries.get(host) ?? [])];
+    for (const worktree of history.filter(isBakeoffWorktree)) {
+      const producerRun = bakeoffProducerRun(worktree);
+      if (producerRun === undefined || worktree.actor !== "daemon" || typeof worktree.run_id !== "string"
+        || !/^BAKEOFF-\d+$/.test(worktree.run_id)) continue;
+      const scoreAt = lastScores.get(producerRun);
+      const worktreeAt = ledgerRowTime(worktree);
+      const started = bakeoffRunStart(worktree);
+      if (!Number.isFinite(worktreeAt) || worktreeAt < started || scoreAt === undefined || !Number.isFinite(scoreAt) || scoreAt < worktreeAt) continue;
+      const launchAt = Math.max(...launches.map(ledgerRowTime).filter((at) => Number.isFinite(at) && at <= started));
+      const matchingLaunches = launches.filter((row) => ledgerRowTime(row) === launchAt);
+      if (matchingLaunches.length !== 1) continue;
+      const launch = matchingLaunches[0];
+      // Earlier-model scores also survive a crash during the next arm. Only this child's later judge proves draft completion.
+      if (judges.some((judge) => {
+        const judgeStart = typeof judge.run_id === "string"
+          ? Number(judge.run_id.match(/^judge-replay-(\d+)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i)?.[1]) : Number.NaN;
+        const judgeAt = ledgerRowTime(judge);
+        if (!(judgeStart >= scoreAt && judgeAt >= judgeStart)) return false;
+        return boundaries.every((row) => {
+          if (row === launch || (isBakeoffWorktree(row) && bakeoffProducerRun(row) === producerRun)) return true;
+          const at = ledgerRowTime(row);
+          return Number.isFinite(at) && (at < launchAt || at > judgeAt);
+        });
+      })) complete.add(producerRun);
+    }
+  }
+  return complete;
+}
+
 function scoredCashCadenceProgress(
   rows: readonly Record<string, unknown>[],
   incumbent: DeploymentBakeoffCandidate,
@@ -284,6 +350,7 @@ function scoredCashCadenceProgress(
     expectedArms.set(id, arms);
   }
   const byRun = new Map<string, { lastDeployment: number; scores: Set<string> }>();
+  const lastScores = new Map<string, number>();
   for (const row of rows) {
     if (row.step !== "inbox.bakeoff" || (row.billing !== "cash" && row.billing !== "subscription")
       || typeof row.model !== "string" || typeof row.candidate !== "string") continue;
@@ -297,8 +364,11 @@ function scoredCashCadenceProgress(
     run.lastDeployment = Math.max(run.lastDeployment, position);
     run.scores.add(row.candidate);
     byRun.set(producerRun, run);
+    if (row.actor === "daemon") lastScores.set(producerRun, Math.max(lastScores.get(producerRun) ?? 0, ledgerRowTime(row)));
   }
+  const completedRuns = legacyDraftCompletionFromJudge(rows, lastScores);
   return (producerRun: string, id: string): boolean => {
+    if (completedRuns.has(producerRun)) return true;
     const run = byRun.get(producerRun);
     const position = order.get(id);
     if (!run || position === undefined) return false;
@@ -498,7 +568,8 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       state.draftFleetRefusalReconciliation = true;
     } else if (input.replay && reconciliation !== true) {
       if (state.trialed.some((id) => id.startsWith("cash:"))) {
-        const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir, ["inbox.bakeoff", "worktree.add"]);
+        const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir,
+          ["inbox.bakeoff", "worktree.add", "measurement_cadence.child", "daemon.boot", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent);
         const protectedDrafts = new Set(reconciliation);
