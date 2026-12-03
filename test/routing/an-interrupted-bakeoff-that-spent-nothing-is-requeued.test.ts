@@ -26,39 +26,65 @@ function fixture(t: TestContext) {
   return { root, stateDir, incumbent, deployed };
 }
 
-/** The child exits without running finally handlers so the next pass sees the real claim left on disk. */
-function interrupt(
+/** Interrupted phases exit without finally handlers so the next pass sees the real claim left on disk. */
+function runReplayChild(
   input: ReturnType<typeof fixture> & { judgeReplayRoles?: readonly string[] },
-  phase: "before-send" | "draft-send" | "judge-before-send" | "judge-send" | "second-send",
+  phase: "before-send" | "draft-send" | "judge-before-send" | "judge-send" | "second-send"
+    | "later-send-after-refusals" | "complete-after-refusals",
 ) {
   const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
     import { runDeploymentBakeoff } from "#src/lib/bakeoff-trigger.js";
     import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
+    import { scoreCandidate } from "#src/lib/inbox-bakeoff.js";
     import { sendCashRequest } from "#src/lib/worker-provider.js";
     const [input, phase] = [JSON.parse(process.argv[1]), process.argv[2]];
     const stop = () => process.exit(23);
-    const send = (fetchImpl) => sendCashRequest({
+    const respond = async () => new Response(JSON.stringify({ usage: { prompt_tokens: 40, completion_tokens: 1 } }));
+    const send = (fetchImpl, deployment = input.deployed[0].model) => sendCashRequest({
       root: input.root, dailyCapUsd: 25, workerProviders: { cashEndpoint: "https://cash.example.test/" },
     }, {
-      deployment: input.deployed[0].model, path: "openai/v1/chat/completions",
+      deployment, path: "openai/v1/chat/completions",
       body: JSON.stringify({ messages: [{ role: "user", content: "fixture" }] }),
       source: "fixture", outputTokenCeiling: 16, env: { [DEFAULT_CASH_KEY_ENV]: "fixture" }, fetchImpl,
     });
     const spend = async () => {
       if (phase === "second-send") {
-        const first = await send(async () => new Response(JSON.stringify({ usage: { prompt_tokens: 40, completion_tokens: 1 } })));
+        const first = await send(respond);
         if (!first.ok) throw new Error("fixture could not buy its first request: " + first.reason);
       }
       const result = await send(stop);
       throw new Error("fixture never reached cash transport: " + result.reason);
     };
-    await runDeploymentBakeoff({
-      ...input,
-      replay: phase === "before-send" ? stop : phase.startsWith("judge-") ? undefined : spend,
-      judgeReplay: phase === "judge-before-send" ? stop : phase === "judge-send" ? spend : async () => [],
-    });
+    if (phase.endsWith("after-refusals")) {
+      const refused = input.deployed[0].model;
+      await runDeploymentBakeoff({
+        ...input,
+        replay: async (candidates) => candidates.map((candidate) => ({
+          ...scoreCandidate(candidate, 1, [], 0),
+          ...(candidate.model === refused ? { status: "partial", refusal: "fleet" } : {}),
+        })),
+        judgeReplay: async (model) => {
+          if (model.model === refused) return [{ roles: [], row: {
+            corpus: "machine-judge-probes", outcome: "stopped", reason: "rate-limited", sent: 0, rejected: 0,
+            median_case_settled_usd: null, settled_usd: 0,
+          } }];
+          const result = await send(phase === "complete-after-refusals" ? respond : stop, model.model);
+          if (!result.ok) throw new Error("fixture could not buy the later judge request: " + result.reason);
+          return [{ roles: [], row: {
+            corpus: "machine-judge-probes", outcome: "finished", sent: 1, rejected: 0,
+            median_case_settled_usd: 0.001, settled_usd: 0.001,
+          } }];
+        },
+      });
+    } else {
+      await runDeploymentBakeoff({
+        ...input,
+        replay: phase === "before-send" ? stop : phase.startsWith("judge-") ? undefined : spend,
+        judgeReplay: phase === "judge-before-send" ? stop : phase === "judge-send" ? spend : async () => [],
+      });
+    }
   `, JSON.stringify(input), phase], { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 });
-  assert.equal(child.status, 23, child.error?.message ?? child.stderr);
+  assert.equal(child.status, phase === "complete-after-refusals" ? 0 : 23, child.error?.message ?? child.stderr);
 }
 
 function proposals(stateDir: string) {
@@ -75,7 +101,7 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
     trialed: [cashKey], readinessDigests: { [cashKey]: cash.readinessDigest },
     judgeReplayedAt: { [judgeKey]: priorRefusalAt },
   }));
-  interrupt(input, "before-send");
+  runReplayChild(input, "before-send");
   // An old rotation could not contain this claim, even if unreadable. A recent row for
   // another run must not count as this claim's reservation.
   writeFileSync(join(input.stateDir, "ledger.2000-01-01T00-00-00-000Z.ndjson.gz"), "unreadable old archive");
@@ -121,7 +147,7 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
       const figures = { corpus: "machine-judge-probes", sent: 12, rejected: 0, medianCaseUsd: 0.002, finishedAt };
       recordJudgeReplayFigures(stateDir, role, cashKey, figures);
 
-      interrupt(trial, "judge-before-send");
+      runReplayChild(trial, "judge-before-send");
       const claim = readBakeoffTrialState(stateDir);
       assert.deepEqual(claim.pending?.recovery?.judgeKeys, [cashKey]);
       assert.equal(claim.judgeDigests?.[cashKey], cash.readinessDigest);
@@ -146,7 +172,7 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
     };
     writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(before));
 
-    interrupt(input, "before-send");
+    runReplayChild(input, "before-send");
     const claim = readBakeoffTrialState(input.stateDir);
     assert.deepEqual(claim.pending?.recovery?.inboxKeys, [cashKey]);
     assert.deepEqual(claim.pending?.recovery?.judgeKeys, []);
@@ -213,7 +239,7 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
   for (const phase of ["draft-send", "judge-send", "second-send"] as const) {
     await t.test(phase, async (t) => {
       const input = fixture(t);
-      interrupt(input, phase);
+      runReplayChild(input, phase);
       const before = readBakeoffTrialState(input.stateDir);
       assert.ok(before.pending);
       assert.equal(before.pending.recovery?.cashReservationObserved, true);
@@ -232,13 +258,57 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
       assert.deepEqual(recovered.judgeTrialed, before.judgeTrialed);
     });
   }
+
+  for (const interrupted of [true, false]) {
+    await t.test(interrupted ? "a later paid judge reservation retains both earlier refused claims" : "a completed replay releases both earlier refused claims", async (t) => {
+      const refused = { ...cash, model: "gpt-6.1-terra" };
+      const refusedKey = `cash:${refused.model}`;
+      const input = { ...fixture(t), deployed: [refused, cash] };
+      runReplayChild(input, interrupted ? "later-send-after-refusals" : "complete-after-refusals");
+      const before = readBakeoffTrialState(input.stateDir);
+      const expected = interrupted ? [refusedKey, cashKey] : [cashKey];
+      const digests = Object.fromEntries(expected.map((id) => [id, cash.readinessDigest]));
+      assert.deepEqual(before.trialed, expected);
+      assert.deepEqual(before.judgeTrialed, expected);
+      assert.deepEqual(before.readinessDigests, digests);
+      assert.deepEqual(before.judgeDigests, digests);
+      if (interrupted) {
+        assert.ok(before.pending);
+        assert.deepEqual(before.pending.recovery?.inboxKeys, expected);
+        assert.deepEqual(before.pending.recovery?.judgeKeys, expected);
+        assert.equal(before.pending.recovery?.cashReservationObserved, true);
+        assert.deepEqual(proposals(input.stateDir), []);
+        const [proposal] = await runDeploymentBakeoff(input);
+        assert.equal(proposal?.id, before.pending.id);
+        assert.match(proposal!.summary, /interrupted/);
+        assert.deepEqual(proposals(input.stateDir), [proposal]);
+        const recovered = readBakeoffTrialState(input.stateDir);
+        assert.equal(recovered.pending, undefined);
+        assert.deepEqual(recovered.trialed, expected);
+        assert.deepEqual(recovered.judgeTrialed, expected);
+        assert.deepEqual(recovered.readinessDigests, digests);
+        assert.deepEqual(recovered.judgeDigests, digests);
+      } else {
+        assert.equal(before.pending, undefined);
+        assert.match(proposals(input.stateDir)[0]!.summary, /Compare the new models/);
+      }
+      const drafts: string[] = [];
+      const judges: string[] = [];
+      await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+        drafts.push(...candidates.slice(1).map((candidate) => candidate.model));
+        return candidates.map((candidate) => scoreCandidate(candidate, 1, [], 0));
+      }, judgeReplay: async (model) => { judges.push(model.model); return []; } });
+      assert.deepEqual([...new Set(drafts)], interrupted ? [] : [refused.model]);
+      assert.deepEqual(judges, interrupted ? [] : [refused.model]);
+    });
+  }
 });
 
 test("recovery finds a reserved call in an archive for its own pending id", async (t) => {
   for (const name of ["ledger.1.ndjson.gz", "ledger.2026-99-03T00-00-00-000Z.ndjson.gz"]) {
     await t.test(name, async (t) => {
       const input = fixture(t);
-      interrupt(input, "before-send");
+      runReplayChild(input, "before-send");
       const before = readBakeoffTrialState(input.stateDir);
       assert.ok(before.pending);
       const row = { step: "inbox.bakeoff_cash_reserved", run_id: before.pending.id, ts: new Date().toISOString() };
@@ -253,7 +323,7 @@ test("recovery finds a reserved call in an archive for its own pending id", asyn
 
 test("the durable reservation fence survives ledger rotation", async (t) => {
   const input = fixture(t);
-  interrupt(input, "draft-send");
+  runReplayChild(input, "draft-send");
   const before = readBakeoffTrialState(input.stateDir);
   assert.ok(before.pending);
   assert.equal(before.pending.recovery?.cashReservationObserved, true);
@@ -268,7 +338,7 @@ test("the durable reservation fence survives ledger rotation", async (t) => {
 
 test("an interrupted bake-off with an unread ledger keeps its claim", async (t) => {
   const input = fixture(t);
-  interrupt(input, "before-send");
+  runReplayChild(input, "before-send");
   writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), "unreadable archive");
   const before = readBakeoffTrialState(input.stateDir);
   const [proposal] = await runDeploymentBakeoff(input);
@@ -280,7 +350,7 @@ test("an interrupted publication keeps its manual decision when the ledger becom
   for (const registryWritten of [false, true]) {
     await t.test(registryWritten ? "registry row already landed" : "registry write still pending", async (t) => {
       const input = fixture(t);
-      interrupt(input, "before-send");
+      runReplayChild(input, "before-send");
       const before = readBakeoffTrialState(input.stateDir);
       const registry = join(input.stateDir, "inbox-proposals.json");
       const archive = join(input.stateDir, "ledger.1.ndjson.gz");
@@ -312,7 +382,7 @@ test("an interrupted publication keeps its manual decision when the ledger becom
 
 test("an unreadable reservation row with no recoverable run id keeps the trial claimed", async (t) => {
   const input = fixture(t);
-  interrupt(input, "before-send");
+  runReplayChild(input, "before-send");
   writeFileSync(join(input.stateDir, "ledger.ndjson"), '{"step":"inbox.bakeoff_cash_reserved","run_id":');
   const before = readBakeoffTrialState(input.stateDir);
   const [proposal] = await runDeploymentBakeoff(input);

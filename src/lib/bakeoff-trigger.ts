@@ -441,6 +441,8 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       });
       fenceWritten = true;
     };
+    let skippedDrafts: string[] = [];
+    const skippedJudges: string[] = [];
     let summary: string;
     try {
       const candidates = deploymentCandidates(models, input.incumbent);
@@ -450,12 +452,11 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
         : [];
       // A zero-spend fleet refusal leaves that deployment eligible even if another effort ran.
       const rowsByCandidate = new Map(rows.map((row) => [row.candidate, row]));
-      const skipped = models.filter((model) => {
+      skippedDrafts = models.filter((model) => {
         const arms = candidates.filter((c) => c.id.startsWith(`${key(model)}:`)).map((c) => rowsByCandidate.get(c.id));
         return arms.some((row) => row !== undefined && zeroSpendFleetRefusal(row))
           || (arms.length > 0 && arms.every((row) => row?.status === "capacity_shortfall"));
       }).map(key);
-      state.trialed = unclaim(skipped, state.trialed, state.readinessDigests);
       // W1-T10858: an open-weight arm is marked not eligible to lead until Azure's bill reconciles with its list price.
       const eligibility = models.length === 0 ? "" : invoiceLeadEligibility(rows, await readNewestInvoiceVerdictsAsync(input.stateDir));
       // W1-T12422: one replay at a time; a 429 or a budget stop leaves the model untrialed for a later pass.
@@ -469,8 +470,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
           }
         }
         if (outcomes.some((o) => o.row.outcome === "stopped" && RETRIED_STOPS.has(o.row.reason ?? ""))) {
-          state.judgeTrialed = state.judgeTrialed.filter((trialed) => trialed !== key(model));
-          state.judgeDigests = Object.fromEntries(Object.entries(state.judgeDigests).filter(([trialed]) => trialed !== key(model)));
+          skippedJudges.push(key(model));
         }
       }
       const inbox = models.length === 0 ? "" : `${renderBakeoff(rows)}${eligibility ? `\n\n${eligibility}` : ""}`;
@@ -480,6 +480,9 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       // Preserve the provider or replay failure verbatim in the operator-facing proposal.
       summary = `Deployment bake-off failed for ${ids.join(", ")}: ${String(error)}. No completed table is available. Re-run manually to measure it; routing is unchanged.`;
     }
+    // A later reservation can save the in-progress claim. Settle skips with the terminal proposal.
+    state.trialed = unclaim(skippedDrafts, state.trialed, state.readinessDigests);
+    state.judgeTrialed = unclaim(skippedJudges, state.judgeTrialed, state.judgeDigests);
     state.pending.proposal = { id, summary, evidenceAnchors: [] };
     save();
     return [publish()];
