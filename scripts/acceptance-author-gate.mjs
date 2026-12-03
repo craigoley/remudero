@@ -1008,8 +1008,13 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
 }
 
 // Only run when executed directly (`node scripts/acceptance-author-gate.mjs ...`), never on import.
+// No top-level await: CommonJS importers (src/run-task.ts through tsx's require) cannot load an
+// async module. The pending ops lookup keeps the process alive until its verdict sets exitCode.
 if (isMainModule(import.meta.url)) {
-  await main(process.argv.slice(2));
+  Promise.resolve(main(process.argv.slice(2))).catch(error => {
+    console.error(`acceptance-author-gate: REFUSED — gate failed: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
 }
 
 /** @param {string} taskId @param {string} mergeBase @param {string} root @param {string | undefined} stateDir
