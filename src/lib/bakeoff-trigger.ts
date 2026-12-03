@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { updateProposalRegistry, type Proposal } from "./inbox.js";
+import { loadProposalRegistry, updateProposalRegistry, type Proposal } from "./inbox.js";
 import {
   BAKEOFF_CANDIDATES, BAKEOFF_CASH_RESERVED_STEP, bakeoffHasNoCashReservation, renderBakeoff, type BakeoffCandidate, type BakeoffRow,
 } from "./inbox-bakeoff.js";
@@ -219,6 +219,7 @@ function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refus
 }
 
 interface RecordedBakeoffReplay {
+  key: string;
   startedAt?: number;
   firstRow: number;
   zeroSpendFleetRefused: boolean;
@@ -251,6 +252,12 @@ function isBakeoffWorktree(row: Record<string, unknown>): boolean {
     || (typeof row.run_id === "string" && row.run_id.startsWith("BAKEOFF-")));
 }
 
+function nativeBakeoffWorktreeStart(row: Record<string, unknown>): number | undefined {
+  if (row.step !== "worktree.add" || row.task_id !== "inbox-bakeoff" || row.lane !== "inbox-bakeoff" || typeof row.run_id !== "string") return undefined;
+  const start = Number(row.run_id.match(/^BAKEOFF-(\d+)$/)?.[1]);
+  return Number.isSafeInteger(start) ? start : undefined;
+}
+
 function legacyManualBakeoffWorktree(
   worktree: Record<string, unknown>,
   startedAt: number,
@@ -270,7 +277,7 @@ function legacyManualBakeoffWorktree(
   const argv = invocation.argv_shape;
   const sampleArgs = stringArray(argv) && (argv.length === 0 || (argv.length === 2 && argv[0] === "--sample" && argv[1] === "<arg>"));
   if (invocation.task_id !== "CLI" || invocation.actor !== "unknown" || invocation.verb !== "inbox-bakeoff"
-    || !sampleArgs || !Number.isSafeInteger(cliStart) || cliStart > invokedAt || invokedAt >= startedAt) return false;
+    || !sampleArgs || !Number.isSafeInteger(cliStart) || cliStart > invokedAt || invokedAt > startedAt || invokedAt >= worktreeAt) return false;
   // The CLI opens one worktree. Producer changes and a second worktree leave the old receipt ambiguous.
   return rows.every((row) => {
     if (row === invocation || row === worktree || row.host !== worktree.host) return true;
@@ -296,10 +303,9 @@ function possibleCadenceWorktrees(rows: readonly Record<string, unknown>[]) {
   return rows.filter(isBakeoffWorktree).flatMap((row) => {
     const producerRun = bakeoffProducerRun(row);
     if (producerRun !== undefined) {
-      const nativeStart = typeof row.run_id === "string" ? Number(row.run_id.match(/^BAKEOFF-(\d+)$/)?.[1]) : Number.NaN;
-      const nativeWorktree = Number.isSafeInteger(nativeStart) && row.task_id === "inbox-bakeoff" && row.lane === "inbox-bakeoff";
-      if (nativeWorktree && row.bakeoff_mode === "manual") return [];
-      if (row.bakeoff_mode === undefined && (provenManualRuns.has(producerRun) || (nativeWorktree
+      const nativeStart = nativeBakeoffWorktreeStart(row);
+      if (nativeStart !== undefined && row.bakeoff_mode === "manual") return [];
+      if (row.bakeoff_mode === undefined && (provenManualRuns.has(producerRun) || (nativeStart !== undefined
         && (row.actor === "operator_human" || row.actor === "operator_ai" || legacyManualBakeoffWorktree(row, nativeStart, rows))))) return [];
     }
     return [{ producerRun, startedAt: bakeoffRunStart(row) }];
@@ -456,15 +462,21 @@ function draftHistoryFromBakeoffRows(
 ): {
   measured: Set<string>;
   fleetRefused: Set<string>;
+  fleetRefusedWithCashExposure: Set<string>;
 } {
   const measured = new Set<string>();
   const fleetRefused = new Set<string>();
+  const fleetRefusedWithCashExposure = new Set<string>();
+  const exposedRuns = new Set<string>();
   // Legacy candidate names use a hyphen between the deployment and the effort.
   const longestKeysFirst = [...keys].sort((a, b) => b.length - a.length);
   const replaysByModel = new Map<string, Map<string, RecordedBakeoffReplay>>();
   for (const [index, row] of rows.entries()) {
     if (row.step !== "inbox.bakeoff" || row.status === "capacity_shortfall"
       || (row.billing !== "cash" && row.billing !== "subscription")) continue;
+    const producerRun = cadenceIncumbent !== undefined ? bakeoffProducerRun(row) : undefined;
+    if (producerRun !== undefined && row.billing === "cash" && ((typeof row.cashUsd === "number" && row.cashUsd > 0)
+      || (typeof row.cashHeldUsd === "number" && row.cashHeldUsd > 0))) exposedRuns.add(producerRun);
     const refused = zeroSpendFleetRefusal(row);
     const candidate = typeof row.candidate === "string" ? row.candidate : "";
     const id = typeof row.model === "string" ? `${row.billing}:${row.model}` : longestKeysFirst.find((id) => {
@@ -479,11 +491,10 @@ function draftHistoryFromBakeoffRows(
     const runId = typeof row.run_id === "string" && row.run_id.trim() !== "" ? row.run_id : undefined;
     if (runId === undefined) continue;
     const timestamp = bakeoffRunStart(row);
-    const producerRun = cadenceIncumbent !== undefined ? bakeoffProducerRun(row) : undefined;
     const replayKey = producerRun ?? runId;
     const replays = replaysByModel.get(id) ?? new Map<string, RecordedBakeoffReplay>();
     replaysByModel.set(id, replays);
-    const replay: RecordedBakeoffReplay = replays.get(replayKey) ?? { firstRow: index, zeroSpendFleetRefused: false };
+    const replay: RecordedBakeoffReplay = replays.get(replayKey) ?? { key: replayKey, firstRow: index, zeroSpendFleetRefused: false };
     if (Number.isFinite(timestamp)) replay.startedAt = Math.min(replay.startedAt ?? timestamp, timestamp);
     replay.zeroSpendFleetRefused ||= refused;
     replays.set(replayKey, replay);
@@ -506,19 +517,53 @@ function draftHistoryFromBakeoffRows(
     });
     if (unresolved) continue;
     fleetRefused.add(id);
+    if (exposedRuns.has(latest.key)) fleetRefusedWithCashExposure.add(id);
     measured.delete(id);
   }
-  return { measured, fleetRefused };
+  return { measured, fleetRefused, fleetRefusedWithCashExposure };
 }
 
-async function readAuditedBakeoffLedger(stateDir: string, step: string | readonly string[]) {
+async function readAuditedBakeoffLedger(
+  stateDir: string,
+  step: string | readonly string[],
+  where?: (row: Record<string, unknown>) => boolean,
+) {
   const unread = new Set<string>();
   const markUnread = (path: string): void => { unread.add(path); };
   const rows = await readLedgerUnionRecords(stateDir, {
-    step, onUnreadDirectory: markUnread, onUnreadArchive: markUnread, onUnreadLive: markUnread,
+    step, where, onUnreadDirectory: markUnread, onUnreadArchive: markUnread, onUnreadLive: markUnread,
     onMalformedRow: ({ path }) => markUnread(path),
   });
   return { rows, unread };
+}
+
+async function addLegacyBakeoffInvocations(stateDir: string, rows: Record<string, unknown>[]): Promise<void> {
+  const producers = new Set<string>();
+  for (const row of rows) {
+    if (row.actor !== "unknown" || row.bakeoff_mode !== undefined || nativeBakeoffWorktreeStart(row) === undefined) continue;
+    const producer = ledgerProducer(row.host, row.actor_pid);
+    if (producer !== undefined) producers.add(JSON.stringify(producer));
+  }
+  if (producers.size === 0) return;
+  const history = await readAuditedBakeoffLedger(stateDir, "cli.invoked", (row) => {
+    const producer = ledgerProducer(row.host, row.actor_pid);
+    return producer !== undefined && producers.has(JSON.stringify(producer));
+  });
+  if (history.unread.size === 0) for (const row of history.rows) rows.push(row);
+}
+
+const INTERRUPTED_BAKEOFF_PREFIX = "Deployment bake-off interrupted for ";
+const INTERRUPTED_BAKEOFF_SUFFIX = ". No completed table is available. Re-run manually to measure it; routing is unchanged.";
+
+function publishedInterruptedBakeoffModels(stateDir: string): Set<string> {
+  const models = new Set<string>();
+  for (const { id, summary } of loadProposalRegistry(join(stateDir, "inbox-proposals.json"))) {
+    if (!/^bakeoff:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
+      || !summary.startsWith(INTERRUPTED_BAKEOFF_PREFIX) || !summary.endsWith(INTERRUPTED_BAKEOFF_SUFFIX)) continue;
+    const claims = summary.slice(INTERRUPTED_BAKEOFF_PREFIX.length, -INTERRUPTED_BAKEOFF_SUFFIX.length);
+    for (const model of claims.split(", ")) models.add(model);
+  }
+  return models;
 }
 
 function unclaim(keys: readonly string[], trialed: readonly string[], digests?: Record<string, string>): string[] {
@@ -575,7 +620,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     const publish = (): Proposal => {
       const pending = state.pending!;
       const proposal = pending.proposal ?? { id: pending.id,
-        summary: `Deployment bake-off interrupted for ${pending.models.join(", ")}. No completed table is available. Re-run manually to measure it; routing is unchanged.`,
+        summary: `${INTERRUPTED_BAKEOFF_PREFIX}${pending.models.join(", ")}${INTERRUPTED_BAKEOFF_SUFFIX}`,
         evidenceAnchors: [] };
       // An interrupted run may have spent after the last refusal. Legacy pending lists combine both lanes.
       const reconciliation = state.draftFleetRefusalReconciliation;
@@ -624,10 +669,17 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     } else if (input.replay && reconciliation !== true) {
       if (state.trialed.some((id) => id.startsWith("cash:"))) {
         const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir,
-          ["inbox.bakeoff", "worktree.add", "cli.invoked", "measurement_cadence.child", "daemon.boot", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
+          ["inbox.bakeoff", "worktree.add", "measurement_cadence.child", "daemon.boot", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
+        await addLegacyBakeoffInvocations(input.stateDir, rows);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent);
         const protectedDrafts = new Set(reconciliation);
+        if (history.fleetRefusedWithCashExposure.size > 0) {
+          // A published legacy interruption can follow fully scored arms and still leave an unfinished judge.
+          for (const id of publishedInterruptedBakeoffModels(input.stateDir)) {
+            if (history.fleetRefusedWithCashExposure.has(id)) protectedDrafts.add(id);
+          }
+        }
         const retry = state.trialed.filter((id) => history.fleetRefused.has(id) && !protectedDrafts.has(id));
         state.trialed = unclaim(retry, state.trialed, state.readinessDigests);
       }
