@@ -47,7 +47,7 @@ function cadenceFixture(refusal?: "fleet" | "foundry-claude", throws = false, re
   const selected: Array<{ model: string; effort: string; trial?: string; requestedEffort?: string }> = [];
   const config = { root: f.root, installRoot: REPO_ROOT, claudeBin: "/bin/true",
     workerHomeRoot: join(f.root, "worker-homes"), workerProviders: { enabled: ["cash", "claude"] } } as Config;
-  const repoClone = (args: string[]) => { seed.git("clone", "-q", origin.dir, args.at(-1)!); };
+  const copyOrigin = (args: string[]) => { seed.git("clone", "-q", origin.dir, args.at(-1)!); };
   const rawSpawn = async (args: SpawnWorkerArgs): Promise<WorkerResult> => {
     calls.push(args);
     const refused = refusal && args.mountProvider === "cash" &&
@@ -78,9 +78,9 @@ function cadenceFixture(refusal?: "fleet" | "foundry-claude", throws = false, re
     bakeoff: { rawSpawn: (args) => {
       const claude = args.mountProvider === "claude" ? spawnClaude?.(args) : undefined;
       return claude ?? rawSpawn(args);
-    }, repoClone },
+    }, repoClone: copyOrigin },
   });
-  return { ...f, registry, calls, selected, hooks, config, repoClone, clean: () => { f.clean(); seed.cleanup(); origin.cleanup(); } };
+  return { ...f, registry, calls, selected, hooks, config, copyOrigin, clean: () => { f.clean(); seed.cleanup(); origin.cleanup(); } };
 }
 
 test("W1-T10840: the measurement cadence runs the deployment bake-off once for an untrialed deployment", async () => {
@@ -157,7 +157,7 @@ test("the manual bake-off identifies its worktree before any candidate can score
         assert.equal(worktree?.bakeoff_mode, "manual");
         assert.ok(!ledger.some((row) => row.step === "inbox.bakeoff"));
         throw interrupted;
-      }, f.repoClone), (error) => error === interrupted);
+      }, f.copyOrigin), (error) => error === interrupted);
   } finally {
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
