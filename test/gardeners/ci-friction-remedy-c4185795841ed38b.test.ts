@@ -100,3 +100,20 @@ test("W1-T10217: every cancelled cold run was cut off by the old 10-minute ceili
     assert.ok(projectedJobSeconds(r) < 10 * 60, `job ${r.job} finished inside the old ceiling`);
   }
 });
+
+test("the mutation-ratchet ceiling holds a cold run of the expanded classifier suite", () => {
+  // PR #21617: both attempts hit the 32-minute job timeout on the same head.
+  const firstCompleted = 313;
+  const retryCompleted = 338;
+  const totalMutants = 363;
+  const oldTimeoutMinutes = 32;
+  const slowerProjection = oldTimeoutMinutes * totalMutants / firstCompleted;
+  const observedSpread = retryCompleted / firstCompleted;
+
+  const timeoutMinutes = ciJobs()["mutation-ratchet"]?.["timeout-minutes"];
+  assert.ok(typeof timeoutMinutes === "number");
+  assert.ok(
+    timeoutMinutes >= Math.ceil(slowerProjection * observedSpread),
+    "the ceiling must hold the slower cold run with room for the observed runner variation",
+  );
+});
