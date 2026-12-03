@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { recordBranchUpdate } from "#src/lib/branch-update.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { FLOW_REPORT_FILE, FLOW_STATE_FILE, FLOW_WOULD_FILE_STEP, type FlowStageStat } from "#src/lib/flow-gardener.js";
-import { flowGardenPass, registeredGardenEnabled, registeredGardenTargetArgs } from "#src/lib/garden-registry.js";
+import { flowGardenPass, MANAGED_FLOW_GARDEN_ENV, registeredGardenEnabled, registeredGardenTargetArgs } from "#src/lib/garden-registry.js";
 import { applyOperatorMergeHold } from "#src/lib/operator-merge-hold.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -47,7 +47,14 @@ function fixture(t: FixtureScope, additionalOpen: Record<string, unknown>[] = []
 }
 
 test("W1-T13592 criterion 1: flow is enabled for a managed target and its pass receives the target argv", () => {
-  assert.equal(registeredGardenEnabled("flow", false), true);
+  const optedIn = { [MANAGED_FLOW_GARDEN_ENV]: "shadow" };
+  assert.equal(registeredGardenEnabled("flow", false, optedIn), true);
+  assert.equal(registeredGardenEnabled("flow", true, optedIn), true, "self still runs flow");
+  // Without the shadow opt-in a managed target's inventory stays issue-revalidation alone; any other value is not an opt-in.
+  assert.equal(registeredGardenEnabled("flow", false, {}), false);
+  assert.equal(registeredGardenEnabled("flow", false, { [MANAGED_FLOW_GARDEN_ENV]: "act" }), false);
+  assert.equal(registeredGardenEnabled("issue-revalidation", false, {}), true);
+  assert.equal(registeredGardenEnabled("plan", false, optedIn), false, "the opt-in names flow only");
   assert.deepEqual(registeredGardenTargetArgs("flow", managed), ["--repo", "acme/consumer"]);
 });
 

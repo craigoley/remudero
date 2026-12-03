@@ -33,6 +33,8 @@ test("a managed repo runs the issue garden in shadow: only issue-revalidation is
   }
   assert.deepEqual(registeredGardenTargetArgs("issue-revalidation", consumer), [GARDEN_REPO_FLAG, "acme/consumer"]);
   assert.deepEqual(registeredGardenTargetArgs("issue-revalidation", { ...consumer, isSelf: true }), [], "a self pass's argv is unchanged");
+  assert.deepEqual(registeredGardenTargetArgs("flow", consumer), ["--repo", "acme/consumer"]);
+  assert.deepEqual(registeredGardenTargetArgs("flow", { ...consumer, isSelf: true }), [], "a self pass's argv is unchanged");
   assert.deepEqual(registeredGardenTargetArgs("plan", consumer), []);
   // No per-target block exists in policy.yaml: a non-self target is never above shadow, and off stays off.
   assert.equal(issueRevalidationPolicyForTarget(ACT, false).mode, "shadow");
