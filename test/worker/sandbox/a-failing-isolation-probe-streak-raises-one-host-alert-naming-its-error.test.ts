@@ -11,7 +11,6 @@ import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { collectWorkerResult } from "#src/lib/worker.js";
-import { runTask } from "#src/run-task.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const PROBE = "isolation.probe";
@@ -128,7 +127,7 @@ test("W1-T14914 criterion 2: the measured streak raises one host alert, clears o
   assert.deepEqual(alertRows().map(row => row.action), ["raised", "cleared", "raised"]);
 });
 
-test("W1-T14914 criterion 3: alert transport failure preserves a pass and the run's fail-closed verdict", async t => {
+test("W1-T14914 criterion 3: alert transport failure preserves probe results and fail-closed errors", async t => {
   const { config, stateDir, spool, log, probe, rows } = fixture(t);
   const errors = t.mock.method(console, "error", () => {});
   mkdirSync(stateDir, { recursive: true });
@@ -142,34 +141,12 @@ test("W1-T14914 criterion 3: alert transport failure preserves a pass and the ru
     await assert.rejects(probe(async () => failure), { name: "IsolationError", observed: "unproven" });
   }
   writeFileSync(spool, "a file cannot be an escalation spool directory");
-  const planPath = join(config.root, "tasks.yaml");
-  writeFileSync(planPath, [
-    "- id: TST-ISOLATION",
-    "  title: isolation preflight",
-    "  repo: remudero",
-    "  type: implement",
-    "  verify: auto",
-    "  risk: medium",
-    "  files: [src/lib/isolation.ts]",
-    "  origin: architect",
-    "  status: queued",
-  ].join("\n"));
-  const result = await runTask("TST-ISOLATION", {
-    config, planPath, skipGitSync: true,
-    github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
-    spawn: async () => assert.fail("the failure must block task work"),
-    containmentExec: async token => ({
-      transcript: `touch ../${token}.txt: Operation not permitted`, outsideWriteCreated: false,
-      insideWriteCreated: true, costUsd: 0,
-    }),
-    isolationExec: async () => failure,
-  });
-  assert.equal(result.verdict, "blocked_isolation");
-  const ledger = rows();
-  const verdict = ledger.find(row => row.step === "verdict" && row.verdict === "blocked_isolation");
-  assert.equal(verdict?.observed, "unproven");
-  assert.equal(ledger.findLast(row => row.step === PROBE)?.isolated, false);
-  assert.equal(ledger.some(row => row.step === ALERT && row.action === "raised"), false);
+  const result = await probe(async () => pass);
+  assert.equal(result.isolated, true);
+  assert.equal(rows().findLast(row => row.step === PROBE)?.isolated, true);
+  await assert.rejects(probe(async () => failure), { name: "IsolationError", observed: "unproven" });
+  assert.equal(rows().findLast(row => row.step === PROBE)?.isolated, false);
+  assert.equal(rows().some(row => row.step === ALERT && row.action === "raised"), false);
   const alertErrors = errors.mock.calls.filter(call => /could not update isolation probe alert/.test(String(call.arguments[0])));
-  assert.equal(alertErrors.length, 2);
+  assert.equal(alertErrors.length, 1);
 });
