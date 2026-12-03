@@ -654,7 +654,6 @@ const adoptionShipDateKey = (file: string, needle?: string) => JSON.stringify([f
 
 type AdoptionRepositoryGit = (file: string, args: string[], env: NodeJS.ProcessEnv) => string | Promise<string>;
 
-/** The leaf's own pinned config read (pinnedConfigValue or its async form) for the origin URL. */
 type AdoptionRepositoryConfig = (pin: PinnedWorktreeGit, key: string) => string | undefined | Promise<string | undefined>;
 
 function adoptionRepositoryGitSync(file: string, args: string[], env: NodeJS.ProcessEnv): string {
@@ -685,7 +684,6 @@ const adoptionRepositoryGitAsync: AdoptionRepositoryGit = async (file, args, env
 
 function* adoptionRepositoryIdentity(checkoutDir: string, capture: AdoptionRepositoryGit, config: AdoptionRepositoryConfig) {
   try {
-    // Pinned metadata reads, once per store open: the common dir, then the origin config value.
     const pin = pinWorktreeGit(checkoutDir, () => {});
     const command = { file: "git", args: ["rev-parse", "--path-format=absolute", "--git-common-dir"] };
     const commonDir = yield* step(() => capture(command.file, command.args, hostWorktreeGitEnv(pin)));
@@ -694,7 +692,6 @@ function* adoptionRepositoryIdentity(checkoutDir: string, capture: AdoptionRepos
       const configuredOrigin = yield* step(() => config(pin, "remote.origin.url"));
       origin = safeAdoptionOrigin(configuredOrigin);
     } catch {
-      // A repository without an origin still has a usable common-directory identity.
     }
     return { repository: realpathSync(commonDir.replace(/\r?\n$/, "")), origin };
   } catch (error) {
