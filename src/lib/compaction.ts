@@ -337,6 +337,7 @@ export function outputContractLines(taskId: string, harnessCommits = false): str
 
 /** The run-task implementation lane's optional report field. */
 export const PAPERCUT_REPORT_CONTRACT = [
+  "- Start the final report with `REPORT:` on its own line.",
   "- Optional: report each tool problem on its own line within the REPORT:",
   "  `PAPERCUT: tool=<tool name> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
   "  Name a known command (for example, rmd preflight), or a repository-relative script or workflow.",

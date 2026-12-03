@@ -5413,6 +5413,22 @@ export function parseReport(text: string): Report | null {
   return { raw: text, prUrl: anchoredPrUrl(text), ...(commitMessage === undefined ? {} : { commitMessage }) };
 }
 
+function isWorkerReportHeading(line: string): boolean {
+  const heading = /^ {0,3}(?:(#{1,6})[ \t]+)?(\S.*)$/.exec(line);
+  if (!heading) return false;
+  const [, atx, title] = heading;
+  const trimmed = title!.trimEnd();
+  const label = atx ? trimmed.replace(/(?<=[ \t])#+$/, "").trimEnd() : trimmed;
+  if (/^REPORT[ \t]*(?:[:—–-].*)?$/i.test(label)) return true;
+
+  const emphasis = /^(\*{1,3}|_{1,3})(REPORT(?:[ \t]*[:—–-].*?)?)\1(.*)$/i.exec(label);
+  if (!emphasis) return false;
+  const [, , marked, rest] = emphasis;
+  // The delimiter can be outside the emphasis, or inside it with plain prose after it.
+  return /^[ \t]*(?:[:—–-].*)?$/.test(rest!) ||
+    (/^REPORT[ \t]*[:—–-]/i.test(marked!) && /^[ \t]+\S/.test(rest!));
+}
+
 /** Only anchored papercut lines within an implement REPORT are evidence. The four
  * descriptive fields stay in worker output and are never returned for ledgering. */
 export function parseWorkerPapercuts(text: string): { tools: string[]; missingTool: number } {
@@ -5430,7 +5446,7 @@ export function parseWorkerPapercuts(text: string): { tools: string[]; missingTo
       fence = marker[1];
       continue;
     }
-    if (/^[ \t]*(?:#{1,6}[ \t]+)?REPORT[ \t]*(?:[:—–-].*)?$/i.test(line)) {
+    if (isWorkerReportHeading(line)) {
       inReport = true;
     } else if (/^[ \t]*PR_URL:/i.test(line)) {
       inReport = false;

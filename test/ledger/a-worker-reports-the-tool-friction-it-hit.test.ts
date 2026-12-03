@@ -133,6 +133,25 @@ test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
   assert.equal(noPrReportExcerpt({ text: `${privateLine}\r\n${explanation}`, blocks: [] }), explanation);
   assert.equal(noPrReportExcerpt({ text: explanation, blocks: [] }), explanation);
   assert.equal(workerFailureExcerpt({ isError: true, stderr: "The tool was unavailable.\n", text: privateLine }), "The tool was unavailable.\n");
+
+  const prUrl = "https://github.com/acme/remudero/pull/42";
+  const inReport = (heading: string) => `${heading}\nPAPERCUT: tool=git\nPR_URL: ${prUrl}`;
+  for (const heading of [
+    "REPORT:", "REPORT — replacement ready", "REPORT\n------", "**REPORT**\n======",
+    "### REPORT ###", "### REPORT: ready ###", "   ## REPORT — ready ##", "**REPORT**", "**REPORT**: ready",
+    "**REPORT:** ready", "**REPORT — ready**", "**REPORT: tests passed** and ready", "__REPORT:__", "*report*", "_REPORT_",
+    "***REPORT***:", "___REPORT___", "## **REPORT** ##",
+  ]) {
+    assert.equal(parseReport(inReport(heading))?.prUrl, prUrl);
+    assert.deepEqual(f.logReport("styled-run", inReport(heading)), { recorded: 1, refused: 0 }, heading);
+  }
+  for (const example of [
+    "> **REPORT**", "- **REPORT**", "`REPORT`", "    REPORT", "\t# REPORT", "####### REPORT",
+    "**REPORT_**", "**REPORT___", "*RECON REPORT*", "**REPORTING**", "**REPORT** generation started",
+    "Some prose quotes **REPORT**", "```md\n**REPORT**\n```",
+  ]) {
+    assert.deepEqual(f.logReport("example-run", inReport(example)), { recorded: 0, refused: 0 }, example);
+  }
 });
 
 test("W1-T15815: two runs reporting the same tool fingerprint file one task", async t => {

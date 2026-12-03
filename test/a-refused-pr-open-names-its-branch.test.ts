@@ -636,7 +636,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
       if (papercut !== undefined) {
         result.provider = calls === 2 ? "codex" : "claude";
         if (calls === 2) {
-          result.text = `REPORT: implementation complete\n${papercut}\ncommitted, no PR opened\n`;
+          result.text = `**REPORT**\n${papercut}\ncommitted, no PR opened\n`;
           args.streamObserver?.({ kind: "working", tsMs: Date.now(), text: papercut });
         } else {
           args.streamObserver?.({ kind: "tool-executing", tsMs: Date.now(), toolName: "Read" });
@@ -749,15 +749,15 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     assert.doesNotMatch(out.tail, /private-dir|secret marker|private fix/);
     assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix/);
     assert.ok(out.transcript.includes(privatePapercut));
-    assert.match(out.prompts[0]?.prompt ?? "", /Optional: report each tool problem[\s\S]*PAPERCUT: tool=/);
+    assert.match(out.prompts[0]?.prompt ?? "", /Start the final report with `REPORT:`[\s\S]*PAPERCUT: tool=/);
     assert.match(String(out.rows.find(row => row.step === "anchor.built")?.anchor),
-      /Optional: report each tool problem[\s\S]*PAPERCUT: tool=/);
+      /Start the final report with `REPORT:`[\s\S]*PAPERCUT: tool=/);
   });
 
   test("W1-T15815: a papercut report keeps its details out of fallback-push evidence", async () => {
     const auth = "gh: Bad credentials (HTTP 401)";
     const papercut = privatePapercut.replace("secret marker", `secret marker: git push printed "${auth}"`);
-    const report = "REPORT: implementation complete\ncommitted, no PR opened";
+    const report = "**REPORT**\ncommitted, no PR opened";
     const out = await selfCheckDrive(undefined, papercut);
     const fallback = out.rows.find(row => row.step === "fallback_push.cause");
     assert.equal(fallback?.cause, "push_not_attempted");
