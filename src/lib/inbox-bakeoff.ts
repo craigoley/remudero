@@ -1,5 +1,4 @@
 import { systemClock, type Clock } from "./clock.js";
-import { readLedgerUnionRecordsSync } from "./ledger-grep.js";
 import { inboxDraftPrompt, runDraftRung, type DraftSpawn, type Proposal } from "./inbox.js";
 import { cashDeploymentEndpoint, type Config } from "./config-schema.js";
 import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEstimatedTokens,
@@ -16,17 +15,6 @@ import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGH
  */
 
 export const BAKEOFF_CASH_RESERVED_STEP = "inbox.bakeoff_cash_reserved";
-
-/** Missing or torn evidence cannot establish that this interrupted replay reserved nothing. */
-export function bakeoffHasNoCashReservation(stateDir: string, runId: string, since: string): boolean {
-  const history = readLedgerUnionRecordsSync(stateDir, {
-    step: BAKEOFF_CASH_RESERVED_STEP,
-    since,
-    refuseIncomplete: true,
-    where: (row) => row.run_id === runId,
-  });
-  return history.ok && history.torn === 0 && history.rows.length === 0;
-}
 
 /** One lane under test. `pin` says how the spawn is pinned to it; the CLI turns that into spawn args. */
 export interface BakeoffCandidate {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -119,21 +119,26 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
   }
 });
 
-test("recovery finds a reserved call in an archive for its own pending id", async (t) => {
+test("the durable reservation fence survives ledger rotation", async (t) => {
   const input = fixture(t);
-  interrupt(input, "before-send");
+  interrupt(input, "draft-send");
   const before = readBakeoffTrialState(input.stateDir);
   assert.ok(before.pending);
+  assert.equal(before.pending.recovery?.cashReservationObserved, true);
   const row = { step: "inbox.bakeoff_cash_reserved", run_id: before.pending.id, ts: new Date().toISOString() };
   writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), gzipSync(JSON.stringify(row) + "\n"));
+  unlinkSync(join(input.stateDir, "ledger.ndjson"));
   const [proposal] = await runDeploymentBakeoff(input);
   assert.match(proposal!.summary, /interrupted/);
   assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, before.trialed);
 });
 
-test("an interrupted bake-off with an unread ledger keeps its claim", async (t) => {
+test("an older pending trial with an unread ledger keeps its claim", async (t) => {
   const input = fixture(t);
   interrupt(input, "before-send");
+  const oldState = JSON.parse(readFileSync(join(input.stateDir, "bakeoff-trialed.json"), "utf8"));
+  delete oldState.pending.recovery;
+  writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(oldState));
   writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), "unreadable archive");
   const before = readBakeoffTrialState(input.stateDir);
   const [proposal] = await runDeploymentBakeoff(input);
@@ -141,9 +146,12 @@ test("an interrupted bake-off with an unread ledger keeps its claim", async (t) 
   assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, before.trialed);
 });
 
-test("an unreadable reservation row with no recoverable run id keeps the trial claimed", async (t) => {
+test("an older pending trial with a torn reservation row keeps its claim", async (t) => {
   const input = fixture(t);
   interrupt(input, "before-send");
+  const oldState = JSON.parse(readFileSync(join(input.stateDir, "bakeoff-trialed.json"), "utf8"));
+  delete oldState.pending.recovery;
+  writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(oldState));
   writeFileSync(join(input.stateDir, "ledger.ndjson"), '{"step":"inbox.bakeoff_cash_reserved","run_id":');
   const before = readBakeoffTrialState(input.stateDir);
   const [proposal] = await runDeploymentBakeoff(input);
