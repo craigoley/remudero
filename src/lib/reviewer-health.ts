@@ -2820,6 +2820,7 @@ export function claimHealedDeathEscalation(incident: ReviewerIncident, statePath
       return true;
     });
   } catch {
+    // An unreadable or unwritable state file: the death still escalates, claimed by this process alone (as before).
     return true;
   }
 }
