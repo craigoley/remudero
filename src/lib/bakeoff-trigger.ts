@@ -226,7 +226,7 @@ interface RecordedBakeoffReplay {
 
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
  * still seed a measured model, but cannot tie a refusal to another arm. */
-function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], keys: readonly string[]): {
+function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], keys: readonly string[], scope: "all" | "cadence"): {
   measured: Set<string>;
   fleetRefused: Set<string>;
 } {
@@ -245,7 +245,8 @@ function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], k
       return id.startsWith(`${row.billing}:`) && (candidate === id || candidate.startsWith(`${id}:`)
         || candidate === legacy || candidate.startsWith(`${legacy}-`));
     });
-    if (id === undefined) continue;
+    // Only cadence challenger IDs can explain the readiness claim in an existing state file.
+    if (id === undefined || (scope === "cadence" && !candidate.startsWith(`${id}:`))) continue;
     if (!refused) measured.add(id);
 
     const runId = typeof row.run_id === "string" && row.run_id.trim() !== "" ? row.run_id : undefined;
@@ -373,7 +374,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     if (missing) {
       const history = readLedgerUnionRecordsSync(input.stateDir, { step: "inbox.bakeoff", refuseIncomplete: true });
       if (!history.ok) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${history.unread.join(", ")}`);
-      state.trialed = [...draftHistoryFromBakeoffRows(history.rows, input.deployed.map(key)).measured];
+      state.trialed = [...draftHistoryFromBakeoffRows(history.rows, input.deployed.map(key), "all").measured];
       state.draftFleetRefusalReconciliation = true;
     } else if (input.replay && reconciliation !== true) {
       if (state.trialed.some((id) => id.startsWith("cash:"))) {
@@ -385,7 +386,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
           onMalformedRow: ({ path }) => markUnread(path),
         });
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
-        const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])]);
+        const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], "cadence");
         const protectedDrafts = new Set(reconciliation);
         const retry = state.trialed.filter((id) => history.fleetRefused.has(id) && !protectedDrafts.has(id));
         state.trialed = unclaim(retry, state.trialed, state.readinessDigests);

@@ -457,9 +457,8 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       if (laterComplete) {
         for (const effort of ["off", ...multiEffort.efforts]) write(nextRunId, effort);
       }
-      // A manual replay can overlap. Its late row still belongs to the older replay.
-      write(runId, "low", { model: undefined, candidate: `cash-${multiEffort.model}-low`,
-        status: "partial", refusal: "fleet", cashUsd: 0, cashHeldUsd: 0 });
+      // An overlapping cadence replay may write an older arm after the newer run finishes.
+      write(runId, "low", { status: "partial", refusal: "fleet", cashUsd: 0, cashHeldUsd: 0 });
       let attempted = false;
       await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
         attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
@@ -476,6 +475,34 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         assert.deepEqual(state.judgeDigests, other.judgeDigests);
         assert.deepEqual(state.judgeReplayedAt, other.judgeReplayedAt);
       }
+    });
+  }
+
+  for (const cadenceRefused of [false, true]) {
+    await t.test(cadenceRefused ? "a newer manual success does not keep a refused cadence claim"
+      : "a newer manual fleet refusal does not clear a completed cadence claim", async (t) => {
+      const input = { ...fixture(t), deployed: [multiEffort] };
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
+        trialed: [multiKey], readinessDigests: { [multiKey]: multiEffort.readinessDigest },
+      }));
+      const active = join(input.stateDir, "ledger.ndjson");
+      const row = { step: "inbox.bakeoff", task_id: "inbox-bakeoff", lane: "inbox-bakeoff", billing: "cash" } as const;
+      const refused = { status: "partial", refusal: "fleet", cashUsd: 0, cashHeldUsd: 0 };
+      const started = Date.now() - 60_000;
+      appendLedger(active, { ...row, run_id: `BAKEOFF-${started}`, model: multiEffort.model,
+        candidate: `${multiKey}:low`, ...(cadenceRefused ? refused : { cashUsd: 0.01 }) });
+      // The manual command is written by the same logger, but has preset candidates and no model field.
+      appendLedger(active, { ...row, run_id: `BAKEOFF-${started + 20_000}`, candidate: `cash-${multiEffort.model}-low`,
+        ...(cadenceRefused ? { cashUsd: 0.01 } : refused) });
+      let attempted = false;
+      await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+        attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
+        return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
+      } });
+      assert.equal(attempted, cadenceRefused);
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.equal(state.trialed.includes(multiKey), !cadenceRefused);
+      assert.equal(state.readinessDigests?.[multiKey], cadenceRefused ? undefined : multiEffort.readinessDigest);
     });
   }
 
