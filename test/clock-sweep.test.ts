@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { test } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync } from "node:fs";
+import { test, type TestContext } from "node:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -299,6 +299,58 @@ test("the derived population is non-trivial and includes the suites the real out
   // The suite the 2026-08-02 outage actually broke must be swept, or this instrument would have
   // missed the one incident it exists to catch.
   assert.ok(derived.includes("post-fix-reverification"), "the #1116 suite must be in the sweep");
+});
+
+const PR_STAMP = 'const STAMP = "2026-11-14T16:41:24.000Z";\n';
+
+function candidateFixtures(t: TestContext, files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-clock-candidates-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [suite, text] of Object.entries(files)) {
+    writeFileSync(join(dir, `${suite}.test.ts`), text);
+  }
+  return dir;
+}
+
+test("W1-T15285 criterion 1: select PR fixtures with a census field and a named date literal", (t) => {
+  const dir = candidateFixtures(t, {
+    rest: PR_STAMP + "const pr = { updated_at: STAMP };",
+    graphql: PR_STAMP + "const pr = { updatedAt: STAMP };",
+    "date-binding": 'const updatedAt = "2026-11-14T16:41:24.000Z";',
+  });
+  assert.deepEqual(deriveCandidates(dir), ["date-binding", "graphql", "rest"]);
+});
+
+test("W1-T15285 criterion 2: keep legacy matches, date gating, and the six pinned suites", (t) => {
+  const dir = candidateFixtures(t, {
+    legacy: PR_STAMP + "const policy = { staleDaysOverride: 14 };",
+    "census-field": PR_STAMP + "const pr = { updated_at: STAMP };",
+    "field-only": "const pr = { updated_at: new Date().toISOString() };",
+    "date-only": PR_STAMP,
+    "import-only": PR_STAMP + 'import { fixture } from "./fixture.ts";',
+    "partial-field": PR_STAMP + "const pr = { old_updated_at: STAMP };",
+    ...Object.fromEntries([...SPAWN_REACHING.keys()].map((suite) => [suite, PR_STAMP + "const pr = { updated_at: STAMP };"])),
+  });
+  assert.deepEqual(deriveCandidates(dir), ["census-field", "legacy"]);
+});
+
+test("W1-T15285 criterion 3: a new census field joins the sweep as a literal token", async (t) => {
+  const censusModule = "#scripts/expiring-fixture-census.mjs";
+  const { AGED_FIELDS } = (await import(censusModule)) as { AGED_FIELDS: { field: string }[] };
+  const row = { ...AGED_FIELDS[0], field: "census.clock" };
+  const dir = candidateFixtures(t, {
+    literal: PR_STAMP + 'const pr = { "census.clock": STAMP };',
+    wildcard: PR_STAMP + 'const pr = { "censusXclock": STAMP };',
+  });
+  const sweepUrl = new URL(SWEEP_URL);
+  sweepUrl.searchParams.set("test", "aged-fields");
+  AGED_FIELDS.push(row);
+  try {
+    const sweep = (await import(sweepUrl.href)) as Pick<typeof mod, "deriveCandidates">;
+    assert.deepEqual(sweep.deriveCandidates(dir), ["literal"]);
+  } finally {
+    AGED_FIELDS.pop();
+  }
 });
 
 test("failingTitles extracts the failing test names a report must name", () => {
