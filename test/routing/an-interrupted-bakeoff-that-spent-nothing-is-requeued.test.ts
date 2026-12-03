@@ -337,21 +337,27 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
   });
 
   for (const scenario of ["paid-answer", "held-finish", "reserved-only", "other-process", "replacement", "before-last-score",
-    "held-before-result", "decision-preclaim", "decision-preclaim-completed", "no-preclaim", "old-preclaim", "unrelated-preclaim"] as const) {
+    "held-before-result", "decision-preclaim", "decision-preclaim-completed", "no-preclaim", "old-preclaim", "unrelated-preclaim",
+    "overwritten-preclaim", "held-without-stamp", "held-with-invalid-stamp"] as const) {
     await t.test(`a published legacy interruption preserves linked judge exposure (${scenario})`, async (t) => {
       const model = { ...cash, model: "gpt-6.1-terra", efforts: ["low", "medium", "high"] };
       const modelKey = `cash:${model.model}`;
       const input = { ...fixture(t), deployed: [model, judged] };
       const started = Date.now() - 60_000;
       const ts = (offset: number) => new Date(started + offset).toISOString();
-      const preclaim = scenario === "held-before-result" ? modelKey
-        : ["decision-preclaim", "decision-preclaim-completed", "old-preclaim", "unrelated-preclaim"].includes(scenario) ? judgeKey : undefined;
+      const judgeKeyForRun = scenario === "held-before-result" ? modelKey : judgeKey;
       const completed = scenario === "decision-preclaim-completed";
-      const beforeResult = !completed && (preclaim !== undefined || scenario === "no-preclaim");
+      const preclaimInRun = ["held-before-result", "decision-preclaim", "decision-preclaim-completed", "unrelated-preclaim"].includes(scenario);
+      const beforeResult = ["held-before-result", "decision-preclaim", "no-preclaim", "old-preclaim", "unrelated-preclaim",
+        "overwritten-preclaim", "held-without-stamp", "held-with-invalid-stamp"].includes(scenario);
+      const judgeHeld = !["no-preclaim", "overwritten-preclaim"].includes(scenario);
+      const stamp = ["no-preclaim", "held-without-stamp"].includes(scenario) ? undefined
+        : scenario === "held-with-invalid-stamp" ? "unreadable"
+          : ts(scenario === "overwritten-preclaim" ? 2000 : preclaimInRun ? -10 : -200);
       const prior = { trialed: [modelKey], readinessDigests: { [modelKey]: model.readinessDigest },
-        judgeTrialed: preclaim === modelKey ? [modelKey, judgeKey] : [judgeKey],
-        judgeDigests: { [judgeKey]: judged.readinessDigest, ...(preclaim === modelKey ? { [modelKey]: "cash-judge-digest" } : {}) },
-        judgeReplayedAt: preclaim === undefined ? {} : { [preclaim]: ts(scenario === "old-preclaim" ? -200 : -10) },
+        judgeTrialed: judgeHeld ? [judgeKeyForRun] : [],
+        judgeDigests: judgeHeld ? { [judgeKeyForRun]: judged.readinessDigest } : {},
+        judgeReplayedAt: stamp === undefined ? {} : { [judgeKeyForRun]: stamp },
       };
       writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(prior));
       const claimedModels = scenario === "unrelated-preclaim" ? modelKey : `${modelKey}, ${judgeKey}`;
@@ -412,7 +418,8 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
         attempted = candidates.some((candidate) => candidate.model === model.model);
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
       } });
-      const exposed = ["paid-answer", "held-finish", "held-before-result", "decision-preclaim"].includes(scenario);
+      const exposed = ["paid-answer", "held-finish", "held-before-result", "decision-preclaim", "overwritten-preclaim",
+        "held-without-stamp", "held-with-invalid-stamp"].includes(scenario);
       assert.equal(attempted, !exposed);
       const state = readBakeoffTrialState(input.stateDir);
       assert.equal(state.trialed.includes(modelKey), exposed);

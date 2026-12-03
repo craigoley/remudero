@@ -220,18 +220,13 @@ function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refus
     && row.cashUsd === 0 && (row.cashHeldUsd === undefined || row.cashHeldUsd === 0);
 }
 
-interface LegacyDraftClaimWindow {
-  launchedAt: number;
-  draftStartedAt: number;
-}
-
 interface RecordedBakeoffReplay {
   key: string;
   runId: string;
   startedAt?: number;
   firstRow: number;
   zeroSpendFleetRefused: boolean;
-  claimWindow?: LegacyDraftClaimWindow;
+  claimLaunchedAt?: number;
 }
 
 function ledgerRowTime(row: Record<string, unknown>): number {
@@ -382,7 +377,7 @@ function legacyCadenceReplayEvidence(
   const completedRuns = new Set<string>();
   const completedCadences = new Set<string>();
   const judgeCashExposure = new Map<string, string>();
-  const draftClaimWindows = new Map<string, LegacyDraftClaimWindow>();
+  const draftClaimLaunches = new Map<string, number>();
   for (const { host, rows: history } of processHistory.values()) {
     const launches = history.filter(isMeasurementChildLaunch);
     if (launches.length === 0) continue;
@@ -413,7 +408,7 @@ function legacyCadenceReplayEvidence(
         });
       const cadenceWorktree = nativeBakeoffWorktreeStart(worktree) !== undefined
         && (worktree.bakeoff_mode === undefined || worktree.bakeoff_mode === "cadence");
-      if (cadenceWorktree && withinReplay(scoreAt)) draftClaimWindows.set(producerRun, { launchedAt: launchAt, draftStartedAt: started });
+      if (cadenceWorktree && withinReplay(scoreAt)) draftClaimLaunches.set(producerRun, launchAt);
       const linkedJudges = judges.filter((judge) => {
         const judgeStart = typeof judge.run_id === "string"
           ? Number(judge.run_id.match(/^judge-replay-(\d+)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i)?.[1]) : Number.NaN;
@@ -438,7 +433,7 @@ function legacyCadenceReplayEvidence(
       }
     }
   }
-  return { completedRuns, completedCadences, judgeCashExposure, draftClaimWindows };
+  return { completedRuns, completedCadences, judgeCashExposure, draftClaimLaunches };
 }
 
 function scoredCashCadenceProgress(
@@ -481,7 +476,7 @@ function scoredCashCadenceProgress(
     run.scores.add(row.candidate);
     byRun.set(producerRun, run);
   }
-  const { completedRuns, completedCadences, judgeCashExposure, draftClaimWindows } = legacyCadenceReplayEvidence(rows, lastScores);
+  const { completedRuns, completedCadences, judgeCashExposure, draftClaimLaunches } = legacyCadenceReplayEvidence(rows, lastScores);
   const passedDeployment = (producerRun: string, id: string): boolean => {
     if (completedRuns.has(producerRun)) return true;
     const run = byRun.get(producerRun);
@@ -490,7 +485,7 @@ function scoredCashCadenceProgress(
     const arms = expectedArms.get(id);
     return run.lastDeployment > position || (arms !== undefined && arms.every((arm) => run.scores.has(arm)));
   };
-  return { passedDeployment, completedCadences, judgeCashExposure, draftClaimWindows };
+  return { passedDeployment, completedCadences, judgeCashExposure, draftClaimLaunches };
 }
 
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
@@ -567,7 +562,7 @@ function draftHistoryFromBakeoffRows(
     });
     if (unresolved) continue;
     const completed = progress?.completedCadences.has(latest.key) === true;
-    fleetRefused.set(id, { ...latest, claimWindow: completed ? undefined : progress?.draftClaimWindows.get(latest.key) });
+    fleetRefused.set(id, { ...latest, claimLaunchedAt: completed ? undefined : progress?.draftClaimLaunches.get(latest.key) });
     // A native ID can still match a paid row when either side lost its producer stamp.
     if (!completed && (exposedRuns.has(latest.key) || exposedRuns.has(latest.runId)
       || (latest.key === latest.runId && exposedNativeIds.has(latest.runId)))) fleetRefusedWithCashExposure.add(id);
@@ -750,14 +745,16 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
         await addLegacyBakeoffInvocations(input.stateDir, rows);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent);
         const protectedDrafts = new Set(reconciliation);
-        const judgeClaims = (state.judgeTrialed ?? []).map((id) => ({
-          id, at: Date.parse(state.judgeReplayedAt?.[id] ?? ""),
+        const heldJudges = new Set(state.judgeTrialed);
+        const judgeKeys = new Set([...heldJudges, ...Object.keys(state.judgeReplayedAt ?? {})]);
+        const judgeClaims = [...judgeKeys].map((id) => ({
+          id, held: heldJudges.has(id), at: Date.parse(state.judgeReplayedAt?.[id] ?? ""),
         }));
         const possiblyExposed = [...history.fleetRefused].flatMap(([id, replay]) => {
           const exposed = history.fleetRefusedWithCashExposure.has(id);
-          const window = replay.claimWindow;
-          // Legacy cadence stamped judge claims before draft setup. A judge could send before logging its first result.
-          const judges = window === undefined ? [] : judgeClaims.filter(({ at }) => at >= window.launchedAt && at <= window.draftStartedAt);
+          const launchedAt = replay.claimLaunchedAt;
+          // A later replay can overwrite the judge stamp or drop membership. A held key can lack a readable stamp.
+          const judges = launchedAt === undefined ? [] : judgeClaims.filter(({ at, held }) => Number.isFinite(at) ? at >= launchedAt : held);
           return exposed || judges.length > 0 ? [{ id, exposed, judges }] : [];
         });
         if (possiblyExposed.length > 0) {
