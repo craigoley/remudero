@@ -6,6 +6,7 @@ import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJ
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
 import { createHash } from "node:crypto";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
@@ -9709,12 +9710,22 @@ export function parseReviewerVerdictClauses(text: string, count: number): (strin
 
 // ── Acceptance criteria from a PR body (manual plan/doc PRs) ───────────────
 
-/** Strip a single layer of matching `"..."` or `'...'` quotes, if present. Inside double quotes, `\"` and `\\` unescape
- *  as a YAML double-quoted scalar's do (W1-T14913), so a body proof carries the same text as its plan record. */
-function stripQuotes(s: string): string {
+/** Strip matching quotes and decode a YAML double-quoted scalar copied from a plan record. */
+function stripQuotes(s: string, isProof = false): string {
   const m = s.match(/^(["'])([\s\S]*)\1$/);
   if (!m) return s;
-  return m[1] === '"' ? m[2].replace(/\\(["\\])/g, "$1") : m[2];
+  const [, quote, text] = m;
+  if (quote !== '"' || !text.includes("\\")) return text;
+  // Legacy grep proofs use a single \b as a word boundary. Keep it literal when reading the YAML scalar.
+  const yaml = isProof && DIALECT_GREP_RE.test(stripCodeSpan(text.trim()))
+    ? s.replace(/\\\\|\\b/g, (escape) => escape === "\\b" ? "\\\\b" : escape)
+    : s;
+  const { contents, errors } = parseDocument(yaml);
+  if (errors.length === 0 && isScalar(contents) && contents.range?.[1] === yaml.length && typeof contents.value === "string") {
+    return contents.value;
+  }
+  // Hand-authored bodies can contain raw regex escapes or inner quotes that YAML does not accept.
+  return text.replace(/\\(["\\])/g, "$1");
 }
 
 /** W1-T14913: a double-quoted body proof whose escapes the parser unescaped, mapped to the text between its quotes as
@@ -9749,7 +9760,7 @@ export function bodyProofSetDivergence(bodyCriteria: readonly AcceptanceCriterio
 
 /** The proof a `proof:` value reads as, remembering its as-written text when unescaping changed it. */
 function readQuotedProof(criterion: AcceptanceCriterion, value: string): string {
-  const proof = stripQuotes(value);
+  const proof = stripQuotes(value, true);
   const raw = value.match(/^"([\s\S]*)"$/)?.[1];
   if (raw !== undefined && raw !== proof) quotedProofAsWritten.set(criterion, raw);
   return proof;
