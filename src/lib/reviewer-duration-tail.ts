@@ -2,13 +2,16 @@ import { median, MIN_POINTS, SIGNAL_SIGMAS } from "./host-resource-gardener.js";
 
 export const REVIEWER_DURATION_TAIL = "reviewer-duration-tail";
 
-/** W1-T15942: 0 input and 0 output tokens mean the call served no model (a swallowed sign-in failure is logged as a
- *  "success"). Such a row never trains the bound. A row with real tokens counts, even with `served_model` null. */
+/** W1-T15942: a call that served no model (a swallowed sign-in failure logged as a "success") never trains the bound.
+ *  It is marked by all three at once: OBSERVED usage of 0 input and 0 output tokens, and no served model. A reply whose
+ *  usage was unavailable (counters default to 0), or that names its served model, or that carries real tokens with
+ *  `served_model` null (adapters that report none), still counts. */
 function servedNoModel(row: Record<string, unknown>): boolean {
   const tokens = row.tokens;
   if (typeof tokens !== "object" || tokens === null) return false;
   const { input, output } = tokens as Record<string, unknown>;
-  return input === 0 && output === 0;
+  const usageObserved = row.token_usage_state === undefined || row.token_usage_state === "observed";
+  return input === 0 && output === 0 && usageObserved && row.served_model == null;
 }
 
 /** The gardener's three-sigma noise rule for a constant fit to one model's successful durations. */
