@@ -601,12 +601,17 @@ test("W1-T15302 criterion 3: non-timeout failures and Vitest cancellations keep 
         const hosted = c.hosted ?? hostedPassed;
         const verdict = await t15302Judge(asynchronous, criteria, tapExecutor(c.tap, { vitest: c.vitest }), {
           sampleLoad: startThenEnd(c.start, c.end), hostedCiFilePassed: hosted, priorInconclusiveLoad1: prior });
-        // origin/main's rule: hosted CI passed the file, and the run did not start below the prior recorded load.
-        const mainGrade = hosted.get(PROOF_FILE) === "passed" && !(prior !== undefined && (c.start.load1 ?? Infinity) < prior)
+        // W1-T15215: a node run whose only unfinished subtest hit the per-test timeout is graded by the timeout arm,
+        // which holds it inconclusive_load (no prior start load is recorded here, so rung 3 does not fire).
+        const perTestTimeout = c.tap === CANCELLED_TAP && !c.vitest;
+        // Every other row keeps origin/main's rule: hosted CI passed the file, and the run did not start below the
+        // prior recorded load.
+        const mainGrade = perTestTimeout ||
+          (hosted.get(PROOF_FILE) === "passed" && !(prior !== undefined && (c.start.load1 ?? Infinity) < prior))
           ? "inconclusive_load" : "executed_fail";
         const label = `${c.name} / prior ${prior} / ${asynchronous ? "async" : "sync"}`;
         assert.equal(verdict.criteria[0].proof_exec, mainGrade, label);
-        if (c.tap === CANCELLED_TAP && !c.vitest) assert.match(verdict.criteria[0].reason, /test timed out after 60000ms/);
+        if (perTestTimeout) assert.match(verdict.criteria[0].reason, /test timed out after 60000ms/);
         else assert.doesNotMatch(verdict.criteria[0].reason, /timed out while host load rose/, label);
         assert.equal(verdict.state, mainGrade === "executed_fail" ? "failure" : "pending", label);
       }
