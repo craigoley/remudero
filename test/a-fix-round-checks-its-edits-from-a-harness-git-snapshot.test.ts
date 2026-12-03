@@ -210,10 +210,10 @@ test("harness writes a read-only snapshot through host git, checks before commit
   assert.ok(rows.some((r) => r.step === "fix.census_check" && r.extra.outcome === "refused"));
 });
 
-test("a refused saved edit is never committed or pushed, and the next fix round receives the census evidence", async () => {
+test("a refused saved edit gets one census retry per strike and the next fix round receives the remaining refusal", async (t) => {
   const entrypoint = new URL("../src/run-task.ts", import.meta.url);
   const harness = await import(entrypoint.href);
-  const repo = gitRepo({ kind: "census-round" });
+  const repo = gitRepo({ scope: t, kind: "census-round" });
   const f = fixture(repo.dir);
   writeFileSync(join(f.root, ".gitignore"), "state/\nsnapshot.json\nempty-path/\n");
   repo.git("add", "src", "scripts", "test", ".gitignore");
@@ -224,6 +224,7 @@ test("a refused saved edit is never committed or pushed, and the next fix round 
     reason: "red", proof_exec: "not_executable" }], testTheater: false, summary: "red", floorDegraded: false,
     capped: false, keywordOnly: false, planOnly: false, headSha: head, reviewerOutcome: "failure" };
   const prompts: string[] = [];
+  const refusals: string[] = [];
   let snapshotReady = false;
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000, provider: "claude" };
   const result = await harness.runFixRung({ taskId: "W1-T7182", runId: "snapshot-round",
@@ -256,12 +257,21 @@ test("a refused saved edit is never committed or pushed, and the next fix round 
       fetchPrBody: async () => "REPORT", push: () => { assert.fail("red edits must not be pushed"); },
       harnessCommitForShellLessWorker: () => { assert.fail("red edits must not be committed"); },
       issues: { create: () => "https://github.com/fixture/remudero/issues/1", listOpen: () => [], comment: () => {} },
-      ledgerPath: join(f.root, "state", "ledger.ndjson"), log: () => {}, say: () => {}, account: (r: WorkerResult) => r,
+      ledgerPath: join(f.root, "state", "ledger.ndjson"),
+      log: (step: string, fields?: Record<string, unknown>) => {
+        if (step === "fix.commit_refused") {
+          assert.equal(fields?.census_retry, "still-refused");
+          refusals.push(String(fields?.reason));
+        }
+      },
+      say: () => {}, account: (r: WorkerResult) => r,
     },
   });
   assert.equal(result.strikes, 2);
-  assert.equal(prompts.length, 2);
+  assert.equal(prompts.length, 4);
   assert.ok(prompts[1]!.includes("census-suite: test/the-affected-suite-reach-ratchet.test.ts fails"));
+  assert.equal(refusals.length, 2);
+  assert.ok(prompts[2]!.includes(`the harness could not commit it — ${refusals[0]}`));
   assert.equal(repo.git("rev-parse", "HEAD"), head);
 });
 
