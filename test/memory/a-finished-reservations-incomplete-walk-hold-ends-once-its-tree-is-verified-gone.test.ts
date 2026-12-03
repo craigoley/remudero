@@ -293,6 +293,28 @@ test("W1-T13658 criterion 2: an unread or partial orphan reading keeps the full 
   assert.equal(widened(unread, "uncertain-entry"), MARGIN, "an unread orphan reading: the full margin");
 });
 
+test("uncertain-entry reason criterion 1: a held entry's uncertainty names its hold reason, so a row explains its margin", () => {
+  const held = heldTestEntry();
+  const c = container([held]);
+  c.procs.set(2_600_000, { parent: 1, start: "proc:22449800", rssKb: 30 * MIB_KB });
+  const swept = sweepMemoryReservations(c.deps());
+  assert.equal(swept?.reading.entries[0]?.holdReason, "incomplete-process-walk", "the reading carries the sweep's hold reason");
+  const uncertain = verdictOf(c).uncertainty.find((u) => u.kind === "uncertain-entry");
+  assert.deepEqual(uncertain?.detail, [`${held.id} incomplete-process-walk`], "the detail says why the entry is uncertain");
+});
+
+test("uncertain-entry reason criterion 1: a foreign entry past its owner's verification is named unverified", () => {
+  // Another instance's live entry, last verified by its own daemon 20 minutes ago: uncertain with no hold reason.
+  const foreign: MemoryReservationEntry = { ...liveTestEntry(), id: "state3-77-foreign", instance: "state3",
+    generation: { containerId: "9f1c2d3e4b5a", initStart: "proc:100" }, verifiedAt: new Date(NOW - 20 * 60_000).toISOString() };
+  const c = container([foreign]);
+  const reading = readMemoryLedger(c.deps());
+  assert.equal(reading?.entries[0]?.status, "uncertain", "positive control: past UNVERIFIED_AFTER_MS it reads uncertain");
+  assert.equal(reading?.entries[0]?.holdReason, undefined, "no sweep holds it");
+  const uncertain = verdictOf(c).uncertainty.find((u) => u.kind === "uncertain-entry");
+  assert.deepEqual(uncertain?.detail, ["state3-77-foreign unverified"], "the detail says it is unverified, not held");
+});
+
 test("W1-T13658 criterion 3: each dispatch.lane_target row carries the host numbers its bound was cut from, null when unread", () => {
   const memory = {
     containerBaseMib: 9000, containerOnsetMib: 23585, containerArmCounts: true, containerBasis: "test",

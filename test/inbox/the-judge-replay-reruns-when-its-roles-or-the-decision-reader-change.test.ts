@@ -79,7 +79,8 @@ test("W1-T14841 criterion 4: stale pool figures replay the model once", async (t
 test("W1-T14841 criterion 3: the ci and fix-progress judges shadow auto", () => {
   const fallback = { provider: "cash", deployment: "DeepSeek-V4-Flash" };
   assert.deepEqual(MOUNTS.ci_judge?.shadow, { provider: "auto", deployment: "auto", fallback });
-  assert.deepEqual(MOUNTS.fix_progress_judge?.shadow, { provider: "auto", deployment: "auto", fallback });
+  // W1-T15904: the fix-progress pool leaves decision-1 out.
+  assert.deepEqual(MOUNTS.fix_progress_judge?.shadow, { provider: "auto", deployment: "auto", fallback, exclude: ["systemone-eastus2"] });
   const roles = judgeShadowAutoRoles(MOUNTS);
   assert.ok(roles.includes("ci-judge") && roles.includes("fix-progress"));
 });
