@@ -10,10 +10,9 @@
  * (the sticky reviewer W1-T15447, a re-admission, the withheld ladder) is kept as it is: this adds one only when there is
  * none. A pull request whose writers span both labs, or whose writer is unread, gets no preference.
  */
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import type { WorkerProviderId } from "./config.js";
 import type { ReviewProviderProvenance } from "./review-provider-provenance.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export type ModelLab = "anthropic" | "openai";
 
@@ -95,12 +94,12 @@ export function crossLabReviewerPreference(input: CrossLabInput): CrossLabPrefer
     reason: `${lab} wrote this pull request (${sources.join(", ")}); prefers a reviewer that is not ${provider}` };
 }
 
-const execFileAsync = promisify(execFile);
 
 /** The `Co-authored-by` values of the commits `headSha` holds that `origin/main` does not, merges left out: the pull
  *  request's own commits, never main's. Rejects when git cannot read them; the caller then names them unread. */
 export async function readPrCoAuthors(repoDir: string, headSha: string): Promise<string[]> {
-  const { stdout } = await execFileAsync("git", ["-C", repoDir, "log", "--no-merges",
+  // Through the hardened leaf (W1-T6106): the checkout's own config and hooks never run.
+  const stdout = await hostWorktreeGitAsync(repoDir, ["log", "--no-merges",
     "--format=%(trailers:key=Co-authored-by,valueonly,separator=%x0a)", headSha, "--not", "origin/main", "--"]);
   return stdout.split("\n").map((line) => line.trim()).filter((line) => line !== "");
 }
