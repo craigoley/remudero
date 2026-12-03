@@ -25,6 +25,7 @@ import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 
 import { chooseSplit, mergeHalves, mutantSpans, parseRange } from "#scripts/mutation-split.mjs";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { repoRoot } from "#test/helpers/repo-root.js";
 
 /** One measured cold Stryker run of the mutation-ratchet job (GitHub Actions job id), read from its log:
@@ -232,7 +233,7 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
   assert.throws(() => chooseSplit([[1, 3], [2, 3]], 3), /no line separates the mutants/);
 
   // The --merge mode CI runs: it writes the merged report, and exits 1 on a count that is not the whole file's.
-  const dir = mkdtempSync(join(tmpdir(), "mutation-split-"));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-split-`));
   try {
     const at = (name: string, lines: number[]) => {
       const path = join(dir, name);
