@@ -99,6 +99,8 @@ function decisions(reply: DecisionAnsweredRow | ((request: Parameters<typeof ask
     env: { RMD_FIXTURE_DECISION_KEY: "fixture-key-never-printed" },
     ask: async (_config, request) => { asked.push(request); return typeof reply === "function" ? reply(request) : reply; },
     learnedLimit: () => learned,
+    // W1-T15906: no other member to hand an oversized request to, so a learned-limit shortfall still sends nothing here.
+    alternatives: () => [],
   };
   return { asked, deps };
 }

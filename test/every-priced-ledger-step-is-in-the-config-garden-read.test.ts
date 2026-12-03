@@ -176,6 +176,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "followup_write_suppressed": AFTER_PR_OPENED,
   "review.cannot_evaluate_escalated": AFTER_PR_OPENED,
   "review.reviewer_freshness_unreadable_at_start": A_LANE_RUN_ID, // rmd review's own review-PR run id
+  "review.cross_lab_reviewer": A_LANE_RUN_ID, // rmd review's own review-PR run id: the reviewer's lab preference
   "review.skipped_closed_before_review": A_LANE_RUN_ID, // rmd review's own review-PR run id
   "review.reviewer.skipped": A_LANE_RUN_ID, // W1-T9232: the own-task-record-missing skip, under rmd review's review-PR run id
   "review.diff_local_fallback": AFTER_PR_OPENED,
