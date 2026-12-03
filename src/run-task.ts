@@ -207,7 +207,7 @@ import {
   PR_OWNER_RECOVERY_AUTHORIZED_STEP,
   PR_OWNER_RECOVERY_RECEIPT_STEP,
   splitRepo,
-  type RecoveryWiring,
+  recoveryPortsForAuthorizedRepo,
   type RecoveryPorts,
   type RecoveryResult,
 } from "./lib/stale-fix-dispatch-recovery-apply.js";
@@ -296,7 +296,9 @@ import { ledgerCompactCommand, type LedgerCompactCommandDeps } from "./lib/ledge
 import { compactLedgerInWorker } from "./lib/ledger-compact-worker.js";
 import { readModelCommand } from "./lib/read-model-cli.js";
 export { ledgerCompactCommand } from "./lib/ledger-compact.js";
+import { writeLedgerColdShadowCutoff } from "./lib/ledger-cold-index.js";
 import {
+  DEFAULT_LEDGER_COMPACTION_TRIGGER,
   decideLedgerCompaction,
   ledgerCompactionProtectedHours,
   readLedgerCorpusPressure,
@@ -2604,7 +2606,7 @@ export function buildReviewerHealthRoute(
       log("reviewer.healed_review_failed", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
         offending_sha: incident.offending!.sha, exit_code: code, exit_cause: "not-reported", failure: why });
       // tryEscalateAsync never rejects; a failed filing is ledgered as escalation.failed.
-      if (claimHealedDeathEscalation(incident)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
+      if (claimHealedDeathEscalation(incident, statePath)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
       return normal();
     }
     log("review.ran_from_healed_tree", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
@@ -3103,7 +3105,7 @@ import { dropDerivativeAggregateCiFailure } from "./lib/derivative-ci-failure.js
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
 import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
-import { healedReviewerTreeTools, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
+import { healedReviewerTreeTools, readTaskInputAnswer, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions,
   runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge,
@@ -3137,8 +3139,8 @@ import { defaultInstance, flowWorkerLaunchHold, memoryStoreReadFailure, readMemo
 import { claimDrainAdvice } from "./lib/flow-allocation.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
-import { daemonOwnedProcess, withSyncChildReservation } from "./lib/host-memory-learning.js";
-import { recordValidationShadow } from "./lib/validation-memory-shadow.js";
+import { daemonOwnedProcess } from "./lib/host-memory-learning.js";
+import { runCheckProofAdmitted } from "./lib/check-proof-admission.js";
 import { installShadowMemorySink, ownContainerWorkLive, readContainerMemoryHeadroom, type ContainerMemoryHeadroom } from "./lib/host-memory-shadow.js";
 import { installStarvationAlertSink } from "./lib/host-memory-admission.js";
 import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
@@ -3217,7 +3219,7 @@ import { branchCitationPattern, branchNamesFingerprint, decideAutomaticBranchRea
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
 import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
-import { resolveVerbTask } from "./lib/verb-task-lookup.js";
+import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, refusalExcerptFromFixReport, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
 import { fetchPrDiff, ghPrDiffAsync, prDiffSourceAsync } from "./lib/pr-diff.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GATEWAY_FETCH_TIMEOUT_MS, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
@@ -4362,24 +4364,26 @@ export function prOwnerCommand(
 
 const PR_OWNER_RECOVER_VALUE_FLAGS = ["--repo", "--task", "--run", "--round", "--head", "--base", "--branch", "--reason", "--authorization"];
 
+type PrOwnerRecoverOptions = { ledgerPath: string; root: string; gh?: (args: string[]) => Promise<unknown> };
+
 /** W1-T12114: the production ports of `rmd pr-owner-recover` — the ledger union, the gh transport,
  *  the inflight claim directory, the /proc probes and git in the repository's own clone. */
-export function prOwnerRecoverPorts(
-  repo: string,
-  opts: { ledgerPath: string; root: string; gh?: (args: string[]) => Promise<unknown> },
-): RecoveryPorts {
-  const { ledgerPath } = opts;
-  const gh = opts.gh ?? ((args: string[]) => ghJsonAsync(args));
-  const stateDir = dirname(ledgerPath);
+export function prOwnerRecoverPorts(repo: string, opts: PrOwnerRecoverOptions): RecoveryPorts {
   const name = splitRepo(repo)?.[1] ?? "";
   const clone = join(opts.root, "repos", name);
   const repoDir = name !== "" && existsSync(clone) ? clone : repoRoot;
+  return { ...prOwnerRecoverCommonPorts(opts), repoDir, git: defaultRecoveryGit(repoDir) };
+}
+
+function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPorts, "repoDir" | "git"> {
+  const { ledgerPath } = opts;
+  const gh = opts.gh ?? ((args: string[]) => ghJsonAsync(args));
+  const stateDir = dirname(ledgerPath);
   const invocation = `pr-owner-recover-${systemClock.now()}`;
   const steps = ["fix.dispatch", "fix.done", PR_OWNER_RECOVERY_AUTHORIZED_STEP, PR_OWNER_RECOVERY_RECEIPT_STEP];
   return {
     stateDir,
     inflightDir: join(stateDir, "inflight"),
-    repoDir,
     readLedger: async () => {
       const read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true, keep: (line) => steps.some((step) => line.includes(`"${step}"`)) });
       const rows: Array<Record<string, unknown>> = [];
@@ -4409,7 +4413,6 @@ export function prOwnerRecoverPorts(
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
     cwdCensus: (path) => ({ state: readProcessCwdCensus(path).state }),
-    git: defaultRecoveryGit(repoDir),
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,
@@ -4433,17 +4436,22 @@ export async function prOwnerRecoverCommand(
   }
   const flag = (name: string) => flagValue(rest, name) ?? "";
   const config = (io.config ?? (() => ({ ledgerPath: ledgerPathFor(loadConfig()), root: loadConfig().root })))();
-  const recovery: RecoveryWiring = {
-    ports: prOwnerRecoverPorts(flag("--repo"), { ...config, ...(io.gh ? { gh: io.gh } : {}) }), claimKeyOf: fixBranchClaimKey, fixRoundClaimId,
-  };
+  const opts = { ...config, gh: io.gh };
+  const claimWiring = { claimKeyOf: fixBranchClaimKey, fixRoundClaimId };
   let result: RecoveryResult;
   if (mode === "apply") {
-    result = await applyStaleFixDispatchRecovery({ authorizationId: flag("--authorization") }, recovery);
+    const common = prOwnerRecoverCommonPorts(opts);
+    const repo = rest.includes("--repo") ? flag("--repo") : undefined;
+    result = await applyStaleFixDispatchRecovery({ authorizationId: flag("--authorization"), repo }, {
+      ...claimWiring,
+      readLedger: common.readLedger,
+      portsForRepo: (authorizedRepo) => recoveryPortsForAuthorizedRepo(authorizedRepo, config.root, repoRoot, common),
+    });
   } else {
     result = await authorizeStaleFixDispatchRecovery({
       repo: flag("--repo"), prNumber, taskId: flag("--task"), runId: flag("--run"), roundId: flag("--round"),
       headSha: flag("--head"), baseSha: flag("--base"), branch: flag("--branch"), reason: flag("--reason"),
-    }, recovery);
+    }, { ...claimWiring, ports: prOwnerRecoverPorts(flag("--repo"), opts) });
   }
   (io.write ?? console.log)(JSON.stringify(result));
   return result.outcome === "authorized" || result.outcome === "released" ? 0 : 1;
@@ -14417,7 +14425,13 @@ export async function evaluateRiskJudgeDispositionCommand(rest: string[]): Promi
   }
 }
 
-export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps = {}): number {
+export function checkAcceptanceCommand(
+  rest: string[], deps: CheckAcceptanceDeps, stateDir: () => string | undefined,
+): number | Promise<number>;
+export function checkAcceptanceCommand(rest: string[], deps?: CheckAcceptanceDeps): number;
+export function checkAcceptanceCommand(
+  rest: string[], deps: CheckAcceptanceDeps = {}, stateDir?: () => string | undefined,
+): number | Promise<number> {
   // design (i): `--base <ref>`, the same spelling/semantics as `check-proof --base`. Matched and
   // its value token excluded BEFORE the body-file scan below — the identical guard
   // `checkProofCommand` uses to keep an omitted `--base` from ever eating argv[0] (baseFlagIdx is
@@ -14446,28 +14460,41 @@ export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps
   // design (i): trailer → that task's shard, exactly as `reviewCommand` resolves it — falling
   // through to the body block only when the trailer is absent or resolves zero criteria.
   const taskId = reviewTaskIdFromBody(body);
+  if (taskId && stateDir && deps.planPath === undefined) {
+    const publicPlan = (id: string) => verbTaskPlan(id, stateDir);
+    return resolveVerbTask(taskId, publicPlan, stateDir).then(located => {
+      if (!located.ok) reportUnknownAcceptanceTask(taskId, located.error);
+      return reportCheckAcceptance(file, body, baseRef, taskId, located.ok ? located.task : undefined, deps,
+        located.ok && located.catalog === "ops");
+    });
+  }
+
   // W1-T10925: the trailer's task resolves in the instance's target plan when cwd's lacks it.
   const located = deps.planPath === undefined && taskId ? verbTaskPlan(taskId) : undefined;
-  if (located && !located.ok) {
-    // The body may still supply acceptance criteria, but an unresolved trailer must remain
-    // visible: the operator needs every searched plan and the target checkout's --repo-root.
-    console.error(`rmd check-acceptance: unknown task '${taskId}' (${located.error}); checking the body Acceptance: block`);
-  }
+  if (located && !located.ok) reportUnknownAcceptanceTask(taskId!, located.error);
   const planPath = deps.planPath ?? (located?.ok ? located.planPath : join(repoRoot, "plan", "tasks.yaml"));
-  let criteria: AcceptanceCriterion[] = [];
-  let declaredFilesForTrailer: string[] = [];
+  let task: Task | undefined;
   if (taskId) {
     try {
-      const plan = loadPlan(planPath);
-      const t = plan.byId.get(taskId);
-      if (t?.acceptance?.length) criteria = t.acceptance;
-      // W1-T2669: read off the SAME task object, never a second plan load.
-      declaredFilesForTrailer = t?.files ?? [];
+      task = loadPlan(planPath).byId.get(taskId);
     } catch {
       // A bad/absent plan is not this command's concern either — fall through to the body,
       // exactly like reviewCommand's own catch does.
     }
   }
+  return reportCheckAcceptance(file, body, baseRef, taskId, task, deps, false);
+}
+
+function reportUnknownAcceptanceTask(taskId: string, error: string): void {
+  console.error(`rmd check-acceptance: unknown task '${taskId}' (${error}); checking the body Acceptance: block`);
+}
+
+function reportCheckAcceptance(
+  file: string, body: string, baseRef: string | undefined, taskId: string | undefined,
+  task: Task | undefined, deps: CheckAcceptanceDeps, ops: boolean,
+): number {
+  let criteria = task?.acceptance ?? [];
+  const declaredFilesForTrailer = task?.files ?? [];
   const trailerResolved = criteria.length > 0;
 
   const d = acceptanceBlockDiagnostics(body);
@@ -14475,7 +14502,7 @@ export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps
 
   // design (ii): name the SOURCE, not only the count.
   const source = trailerResolved
-    ? `${taskId}'s shard via the body trailer`
+    ? `${taskId}'s ${ops ? "ops catalog shard" : "shard"} via the body trailer`
     : criteria.length
       ? "the body Acceptance: block"
       : "NONE (fail closed — nothing to judge is never a pass)";
@@ -22790,10 +22817,14 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       const config = configFor();
       const ledgerPath = ledgerPathFor(config);
       const stateDir = dirname(ledgerPath);
+      const sized: Array<{ name: string; bytes: number }> = [];
       const pressure = readLedgerCorpusPressure(stateDir, {
         readdir: readdirSync,
         sizeOf: (path) => statSync(path).size,
+        onRotation: (name, bytes) => sized.push({ name, bytes }),
       });
+      writeLedgerColdShadowCutoff(stateDir, sized, DEFAULT_LEDGER_COMPACTION_TRIGGER.maxArchiveBytes, clock,
+        (path, content) => writeAtomic(path, content));
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
       return decideLedgerCompaction(pressure, lastFiredAtMs, clock.now());
     });
@@ -39227,7 +39258,12 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   const { owner, repo } = instancePlan.target ?? resolveOwnerRepo();
 
   // W1-T12715: tasks held for an operator answer come first; the console reads the same gates.
-  const held = renderHeldTaskQuestions(projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`));
+  const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath), readCatalog: deps.readInboxCatalog });
+  const held = renderHeldTaskQuestions([
+    ...projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`),
+    // An ops answer can stay in instance state without copying it to the public question store.
+    ...projectHeldTaskQuestionGates(tasks.slice(plan.tasks.length), readTaskInputAnswer(repoRoot, ledgerPath)),
+  ]);
   if (held) console.log(held);
   const registryPath = join(config.root, "state", "inbox-proposals.json");
   const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
@@ -46531,9 +46567,8 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["preflight", async (rest) => await preflightCommand(rest)],
   ["emissions", (rest) => emissionsCommand(rest)],
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
-  ["check-proof", (rest) => withSyncChildReservation("check-proof", () => checkProofCommand(rest, {}, USAGE), {
-    bindSelf: true, onOpened: reservation => recordValidationShadow("check-proof", reservation),
-  })],
+  // W1-T15792: host memory admits it before that reservation opens.
+  ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, USAGE))],
   ["reap-branches", (rest) => reapBranchesCommand(rest)],
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: USAGE, commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
@@ -46593,7 +46628,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["skill-eval", async (rest) => await skillEvalCommand(rest,
     skillEvalProductionInput(repoRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk))],
   ["procedures", (rest) => proceduresCommand(rest, proceduresProductionInput())],
-  ["check-acceptance", (rest) => checkAcceptanceCommand(rest)],
+  ["check-acceptance", (rest) => checkAcceptanceCommand(rest, {}, instanceStateDirIfConfigured)],
   ["next-task-id", async (rest) => await withGhTransportFloorMode("wait", () => nextTaskIdCommand(rest))],
   ["migration-preview", (rest) => withGhTransportFloorMode("enforce", () => previewPlanTaskMigration(rest))],
   ["move-task", (rest) => withGhTransportFloorMode("enforce", () => movePlanTask(rest, { ledger: (row) => appendLedger(ledgerPathFor(loadConfig()), row) }))],

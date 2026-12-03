@@ -83,7 +83,7 @@ export async function readCatalogStatusContext(publicPlan: Plan, stateDir: strin
   // W1-T14827: the mover's ops copy names its public record (moved_from) under the same shard file until the public
   // removal lands. That id is read once, as the ops copy; any other id both catalogs hold is still a duplicate.
   const shared = ops.tasks.filter(task => publicPlan.byId.has(task.id));
-  if (shared.some(task => !isInFlightMove(task, publicPlan.byId.get(task.id)!))) return statusCatalogContext("duplicate_task_id", publicPlan);
+  if (shared.some(task => !isInFlightCatalogMove(publicPlan.byId.get(task.id)!, task))) return statusCatalogContext("duplicate_task_id", publicPlan);
   const inFlight = new Set(shared.map(task => task.id));
   const publicView = shared.length === 0 ? publicPlan : viewWithout(publicPlan, inFlight);
   const snapshotTasks = [...publicView.tasks, ...ops.tasks], snapshotById = new Map(snapshotTasks.map(task => [task.id, task]));
@@ -115,7 +115,7 @@ function shardFileName(sourcePath: string | undefined): string | undefined {
 
 /** W1-T14827: an ops copy the mover wrote for `publicTask`: moved_from names the public repository's commit (the ops
  *  gate's shape) and the copy sits under the public record's shard file name. */
-function isInFlightMove(opsTask: Task, publicTask: Task): boolean {
+export function isInFlightCatalogMove(publicTask: Task, opsTask: Task): boolean {
   const file = shardFileName(opsTask.sourcePath);
   return opsTask.moved_from !== undefined && MOVED_FROM_VALUE.test(opsTask.moved_from) &&
     file !== undefined && file === shardFileName(publicTask.sourcePath);

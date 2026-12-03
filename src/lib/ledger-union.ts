@@ -17,6 +17,7 @@ import {
   LEDGER_STAGE_TAGS,
 } from "./ledger-path.js";
 import { NEVER_ROTATE_FILENAME } from "./log-rotation.js";
+import { LEDGER_COLD_DIRNAME, noteLedgerColdReach, readLedgerColdIndex, type LedgerColdExcluded, type LedgerColdIndexRead } from "./ledger-cold-index.js";
 import {
   LEDGER_KEY_MANIFEST_HOLDER,
   LEDGER_KEY_MANIFEST_VERSION,
@@ -159,6 +160,7 @@ export interface LedgerUnionResult {
   auxiliary?: LedgerAuxiliaryFile[];
   ok: boolean;
   matches: string[];
+  coldExcluded?: LedgerColdExcluded;
 }
 
 export interface LedgerUnionOptions {
@@ -320,7 +322,7 @@ export function listedLedgerFiles(
   stateDir: string,
   fsDeps: Pick<LedgerGrepFsDeps, "readdirSync"> & Partial<Pick<LedgerGrepFsDeps, "readFileSync">>,
   onUnreadDirectory?: (path: string, error: unknown) => void,
-): { rotations: LedgerCorpusEntry[]; unclassified: string[]; auxiliary: LedgerAuxiliaryFile[] } {
+): { rotations: LedgerCorpusEntry[]; unclassified: string[]; auxiliary: LedgerAuxiliaryFile[]; cold?: LedgerColdIndexRead } {
   let names: string[];
   try {
     names = fsDeps.readdirSync(stateDir);
@@ -347,7 +349,9 @@ export function listedLedgerFiles(
     .filter((n) => !LEDGER_OWN_SQLITE_LOCK_NAMES.has(n))
     .map((n) => join(stateDir, n))
     .filter((p) => !rotationPaths.has(p));
-  return { rotations, unclassified, auxiliary };
+  if (!names.includes(LEDGER_COLD_DIRNAME)) return { rotations, unclassified, auxiliary };
+  const cold = readLedgerColdIndex(stateDir, { readFileSync: fsDeps.readFileSync ?? ((path) => nodeReadFileSync(path)) });
+  return { rotations, unclassified, auxiliary, cold };
 }
 
 type LedgerCorpusSnapshot = ReturnType<typeof listedLedgerFiles>;
@@ -486,6 +490,7 @@ export interface OpenLedgerUnionOptions extends LedgerUnionOptions {
   onUnreadLive?: (path: string) => void;
   /** An unlisted directory cannot prove absence; a strict caller may rethrow the read error. */
   onUnreadDirectory?: (path: string, error: unknown) => void;
+  onColdExcluded?: (cold: LedgerColdExcluded) => void;
   /** Metadata only: never pass the offending NDJSON text to an audit or public projection. */
   onMalformedRow?: (finding: LedgerMalformedRowFinding) => void;
   /** Called only for a row that survived the exact replay dedupe, with its normalized raw line. Under a
@@ -615,7 +620,10 @@ export async function* openLedgerUnion(
       throw new TypeError("openLedgerUnion: rotationLines cannot serve onMalformedRow, onOversizedRow, exactDedupe or rotationStartOffset");
     }
   }
-  const rotations = opts.corpusSnapshot?.rotations ?? listedLedgerFiles(stateDir, io, opts.onUnreadDirectory).rotations;
+  const corpus = opts.corpusSnapshot ?? listedLedgerFiles(stateDir, io, opts.onUnreadDirectory);
+  const rotations = corpus.rotations;
+  const coldExcluded = noteLedgerColdReach(stateDir, corpus.cold, sinceMs(opts));
+  if (coldExcluded !== undefined) opts.onColdExcluded?.(coldExcluded);
   const livePath = ledgerLivePath(stateDir);
   const resumedRotations = opts.afterRotation === undefined
     ? rotations
@@ -816,6 +824,7 @@ export interface AuditedLedgerUnionResult {
   unclassified: string[];
   auxiliary?: LedgerAuxiliaryFile[];
   records: number;
+  coldExcluded?: LedgerColdExcluded;
   ok: boolean;
 }
 
@@ -842,6 +851,7 @@ export async function auditLedgerUnion(
   const unread: string[] = [];
   const malformedByPath = new Map<string, LedgerMalformedSource>();
   let records = 0;
+  let coldExcluded: LedgerColdExcluded | undefined;
   if (rotations.length === 0) {
     return { stateDir, archiveFiles: [], archiveCount: 0, unread, malformed: [], unclassified, auxiliary, records, ok: false };
   }
@@ -850,6 +860,7 @@ export async function auditLedgerUnion(
     {
       ...opts,
       includeLive: false,
+      onColdExcluded: (cold) => { coldExcluded = cold; },
       onUnreadArchive: (path) => unread.push(path),
       onMalformedRow: (finding) => {
         if (finding.form === "live") return;
@@ -882,7 +893,8 @@ export async function auditLedgerUnion(
     unclassified,
     auxiliary,
     records,
-    ok: unread.length === 0 && (!opts.strictMalformed || malformedByPath.size === 0),
+    ...(coldExcluded === undefined ? {} : { coldExcluded }),
+    ok: unread.length === 0 && coldExcluded === undefined && (!opts.strictMalformed || malformedByPath.size === 0),
   };
 }
 
@@ -927,6 +939,7 @@ export interface LedgerUnionRawRead {
   ok: boolean;
   rawLines: string[];
   filesRead: number;
+  coldExcluded?: LedgerColdExcluded;
 }
 
 function orderedEntries(rotations: LedgerCorpusEntry[], opts: LedgerUnionRawReadOptions): LedgerCorpusEntry[] {
@@ -1002,9 +1015,10 @@ export function readLedgerUnionRawLinesSync(
   fsDeps: LedgerGrepFsDeps = realLedgerFs,
 ): LedgerUnionRawRead {
   const unread: string[] = [];
-  const { rotations, unclassified, auxiliary } = listedLedgerFiles(stateDir, fsDeps, (path) => {
+  const { rotations, unclassified, auxiliary, cold } = listedLedgerFiles(stateDir, fsDeps, (path) => {
     if (opts.refuseIncomplete) unread.push(path);
   });
+  const coldExcluded = noteLedgerColdReach(stateDir, cold, sinceMs(opts));
   const archiveFiles = rotations.map((e) => e.path);
   const livePath = ledgerLivePath(stateDir);
   const liveFileRead = fsDeps.existsSync(livePath);
@@ -1036,7 +1050,7 @@ export function readLedgerUnionRawLinesSync(
   };
 
   if (opts.requireArchives && archiveFiles.length === 0) {
-    return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rawLines: [], filesRead };
+    return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rawLines: [], filesRead, ...(coldExcluded === undefined ? {} : { coldExcluded }) };
   }
 
   const rotationsToRead = orderedEntries(rotations, opts);
@@ -1056,6 +1070,7 @@ export function readLedgerUnionRawLinesSync(
     ok,
     rawLines: ok ? rawLines : [],
     filesRead,
+    ...(coldExcluded === undefined ? {} : { coldExcluded }),
   };
 }
 
@@ -1124,9 +1139,10 @@ export async function readLedgerUnionRawLinesAsync(
   stateDir: string, opts: LedgerUnionRawReadOptions & { untilTs?: string } = {},
 ): Promise<LedgerUnionRawRead> {
   const unread: string[] = [];
-  const { rotations, unclassified, auxiliary } = listedLedgerFiles(stateDir, realLedgerFs, (path) => {
+  const { rotations, unclassified, auxiliary, cold } = listedLedgerFiles(stateDir, realLedgerFs, (path) => {
     if (opts.refuseIncomplete) unread.push(path);
   });
+  const coldExcluded = noteLedgerColdReach(stateDir, cold, sinceMs(opts));
   const archiveFiles = rotations.map((e) => e.path);
   const livePath = ledgerLivePath(stateDir);
   const liveFileRead = nodeExistsSync(livePath);
@@ -1194,7 +1210,7 @@ export async function readLedgerUnionRawLinesAsync(
   };
 
   if (opts.requireArchives && archiveFiles.length === 0) {
-    return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rawLines: [], filesRead };
+    return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rawLines: [], filesRead, ...(coldExcluded === undefined ? {} : { coldExcluded }) };
   }
 
   const rotationsToRead = orderedEntries(rotations, opts);
@@ -1214,6 +1230,7 @@ export async function readLedgerUnionRawLinesAsync(
     ok,
     rawLines: ok ? rawLines : [],
     filesRead,
+    ...(coldExcluded === undefined ? {} : { coldExcluded }),
   };
 }
 
@@ -1845,6 +1862,7 @@ export function readLedgerUnionRecordsSync(
   const unread: string[] = [];
   const corpus = opts.corpusSnapshot ?? listedLedgerFiles(stateDir, fsDeps, (path) => { if (opts.refuseIncomplete) unread.push(path); });
   const { rotations, unclassified, auxiliary } = corpus;
+  const coldExcluded = noteLedgerColdReach(stateDir, corpus.cold, sinceMs(opts));
   const archiveFiles = rotations.map((e) => e.path);
   const livePath = ledgerLivePath(stateDir);
   const liveFileRead = opts.readLiveRecords !== undefined ? true : fsDeps.existsSync(livePath);
@@ -1936,7 +1954,7 @@ export function readLedgerUnionRecordsSync(
   };
 
   if (opts.requireArchives && archiveFiles.length === 0) {
-    return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rows: [], torn, filesRead };
+    return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rows: [], torn, filesRead, ...(coldExcluded === undefined ? {} : { coldExcluded }) };
   }
 
   const rotationsToRead = orderedEntries(rotations, opts);
@@ -1960,6 +1978,7 @@ export function readLedgerUnionRecordsSync(
     rows: ok ? rows : [],
     torn,
     filesRead,
+    ...(coldExcluded === undefined ? {} : { coldExcluded }),
   };
 }
 
@@ -1981,16 +2000,16 @@ export async function readLedgerUnionRecordsMemoized(
   // rotations, inside the 12:04-12:34Z core loop freeze.
   let stoppedEarly = false;
   const satisfied = opts.satisfied && ((stepsSeen: ReadonlySet<string>) => (stoppedEarly = opts.satisfied!(stepsSeen)));
-  const readPass = (pass: LedgerRotationMemoPass): LedgerUnionRecordRead => {
+  const readLedgerUnionMemoPass = (pass: LedgerRotationMemoPass): LedgerUnionRecordRead => {
     stoppedEarly = false;
     return readLedgerUnionRecordsSync(stateDir, { ...opts, satisfied, rotationRecords: pass.rotationRecords }, fsDeps);
   };
   let pass = memo.pass();
-  let read = readPass(pass);
+  let read = readLedgerUnionMemoPass(pass);
   while (!pass.complete(stoppedEarly ? read.archiveFiles : undefined)) {
     await memo.load(pass.missing());
     pass = memo.pass();
-    read = readPass(pass);
+    read = readLedgerUnionMemoPass(pass);
   }
   memo.reportRetention(stateDir);
   return read;
@@ -2502,6 +2521,7 @@ function ledgerUnionResultOf(read: LedgerUnionRawRead): LedgerUnionResult {
     auxiliary: read.auxiliary,
     ok: read.ok,
     matches: read.rawLines,
+    ...(read.coldExcluded === undefined ? {} : { coldExcluded: read.coldExcluded }),
   };
 }
 

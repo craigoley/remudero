@@ -103,13 +103,15 @@ function stableJson(value: unknown): string {
 
 /**
  * The one durable identity for "has this task's deterministic admission contract changed?".
- * `sourcePath` varies between the daemon's parsed plan and a temporary `runTask` copy. Every
- * other parsed field is deliberately included: even a field that looks administrative can affect
+ * `sourcePath` varies between the daemon's parsed plan and a temporary `runTask` copy, and `catalog` is the run's
+ * lookup tag (task-lookup.ts stamps `catalog: "ops"` on an ops hit; the daemon's composed plan never carries it), so
+ * hashing it made every ops task's refusal hold miss the daemon's check and re-dispatch until the breaker tripped
+ * (W1-T10232 tripped 20 times in 6 h, 2026-12-03). Every other parsed field is deliberately included: even a field that looks administrative can affect
  * selector admission today or become a deterministic-linter input later. That conservative shape
  * makes a corrected contract earn exactly one re-offer instead of silently inheriting an old hold.
  */
 export function preDispatchContractRevision(task: Task): string {
-  const { sourcePath: _sourcePath, ...contract } = task;
+  const { sourcePath: _sourcePath, catalog: _catalog, ...contract } = task as Task & { catalog?: unknown };
   return `pre-dispatch-v1:${createHash("sha256").update(stableJson(contract)).digest("hex")}`;
 }
 

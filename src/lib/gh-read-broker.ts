@@ -1627,6 +1627,7 @@ src/lib/github-installation-budget.ts
 src/lib/github-transport.ts
 src/lib/host-identity.ts
 src/lib/ledger-carry.ts
+src/lib/ledger-cold-index.ts
 src/lib/ledger-key-manifest.ts
 src/lib/ledger-path.ts
 src/lib/ledger-union.ts
