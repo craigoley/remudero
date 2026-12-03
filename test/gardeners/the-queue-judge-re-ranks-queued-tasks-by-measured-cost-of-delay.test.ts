@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,7 @@ import {
   applyQueueJudgeActions, buildQueueJudgeSources, classRecords, creditedCount, fsChurn, gitFilingDates, QUEUE_JUDGE_CLASSES, queueJudgeGardenSpec, queueJudgeInventory,
   QueueJudgeUnavailableError, rankingPath, readRanking, type QueueJudgeSources,
 } from "#src/lib/queue-judge-gardener.js";
+import { commentOnlyGrepProofRefusal, parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 import { queueJudgeRunTaskPorts } from "#src/run-task.js";
 import { OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_MAX_COMPLETION_TOKENS } from "#src/lib/worker-provider.js";
 
@@ -177,13 +179,13 @@ test("W1-T9925: a re-rank writes the priority with a one-line reason and the evi
   assert.doesNotMatch(text, /backlog gardener/);
   assert.equal(parseTasksFromYaml(text, "w1-t1")[0]!.priority, 1);
   assert.equal(w.read("W1-T2"), shardText("W1-T2", { priority: "1" }), "an unmoved task is untouched");
-  // The PR names the move, its evidence and one grep proof per moved shard on its marker.
+  // The PR names the move, its evidence and one grep proof per moved shard on its priority line.
   const pr = w.landed[0]!;
   assert.match(pr.title, /^chore\(plan\): queue judge re-ranks 1 task\(s\) by measured cost of delay$/);
   assert.ok(pr.title.length <= 100);
   assert.match(pr.body, /\*\*W1-T1\*\*: priority 2 -> 1 \(raise\)/);
   assert.match(pr.body, /Evidence: dependents/);
-  assert.match(pr.body, new RegExp(`proof: grep: # queue judge: priority=1 evidence=${marker![1]} in plan/tasks.d/W1-T1\\.yaml`));
+  assert.equal(parseAcceptanceBlock(pr.body)[0]?.proof, "grep: ^  priority: 1  # .*queue-judge-2026-10-26: in plan/tasks.d/W1-T1.yaml");
   // The prediction row is ledgered with the PR that carries it.
   const prediction = w.logs.find((l) => l.step === "queue_judge.prediction")!.extra;
   assert.equal(prediction.task_id, "W1-T1");
@@ -195,6 +197,55 @@ test("W1-T9925: a re-rank writes the priority with a one-line reason and the evi
   assert.equal(prediction.expected_cost_of_delay, 7);
   assert.deepEqual((prediction.expected_outcome as { unblocks_tasks: string[] }).unblocks_tasks, ["W1-T6"]);
   assert.equal(w.logs.filter((l) => l.step === "queue_judge.prediction").length, 1);
+});
+
+test("W1-T14482 criterion 1: a landed re-rank proves its stamped priority line", async (t) => {
+  const w = world(t, {
+    tasks: [
+      ["W1-T1", { priority: "2  # operator-2026-10-20: protective", origin: "operator session" }],
+      ["W1-T2", { priority: "1  # operator-2026-10-20: most urgent" }],
+    ],
+    answers: [answer(move("W1-T1", 1.5, ["origin"]))],
+  });
+  w.state.now += 24 * HOUR;
+  const shard = w.shards.get("W1-T1")!;
+  const beforeRoot = join(w.root, "before");
+  mkdirSync(join(beforeRoot, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(beforeRoot, shard), w.read("W1-T1"));
+
+  await runGardenAsync(queueJudgeGardenSpec(w.deps, w.sources), w.deps);
+  const [criterion] = parseAcceptanceBlock(w.landed[0]!.body);
+  assert.ok(criterion?.proof);
+  const { proof } = criterion;
+  assert.equal(commentOnlyGrepProofRefusal(proof, (path) => readFileSync(join(w.root, path), "utf8")), undefined);
+  assert.equal(proof, String.raw`grep: ^  priority: 1\.5  # .*queue-judge-2026-10-27: in ${shard}`);
+
+  const grep = parseWhitelistedProof(proof);
+  assert.ok(grep);
+  const head = spawnSync(grep.command, grep.args, { cwd: w.root, encoding: "utf8" });
+  const base = spawnSync(grep.command, grep.args, { cwd: beforeRoot, encoding: "utf8" });
+  assert.equal(head.status, 0, head.stderr);
+  assert.equal(base.status, 1, base.stderr);
+});
+
+test("W1-T14482 criterion 2: the rewrite preserves the full shard bytes including the marker", (t) => {
+  const w = world(t, {
+    tasks: [["W1-T1", {
+      priority: "2  # operator-2026-10-20: protective",
+      marker: "# queue judge: priority=2 evidence=fedcba9876543210",
+    }]],
+  });
+  const paths = applyQueueJudgeActions(w.root, w.shards, [{
+    class: "raise", target: "W1-T1", from: 2, to: 1, reason: "protective\nintent", evidence: ["origin"],
+    signature: "0123456789abcdef", expectedCostOfDelay: 1, pinned: true, heldBy: undefined,
+    expectedOutcome: { unblocks_tasks: [], ends_incidents: [], unsticks_prs: [], starts_within: 1 },
+  }], new Date(NOW), (path) => readFileSync(path, "utf8"), writeFileSync);
+
+  assert.deepEqual(paths, ["plan/tasks.d/W1-T1.yaml"]);
+  assert.deepEqual(readFileSync(join(w.root, paths[0]!)), Buffer.from(shardText("W1-T1", {
+    priority: "1  # operator-2026-10-20: protective | queue-judge-2026-10-26: protective intent",
+    marker: "# queue judge: priority=1 evidence=0123456789abcdef",
+  })));
 });
 
 test("W1-T9925: the evidence pack names dependents, incidents, stuck-PR citations, age, attempts and operator origin", async (t) => {

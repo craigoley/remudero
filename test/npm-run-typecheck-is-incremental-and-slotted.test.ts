@@ -61,7 +61,7 @@ test("the package.json typecheck script resolves to the incremental, slotted wra
 test("npm run typecheck's wrapper passes --incremental and the worktree's own buildinfo to tsc", (t) => {
   slotEnv(t);
   const tree = project(t);
-  const lane = tree.addWorktree(join(realpathSync(dirname(tree.dir)), `${RMD_TMP_PREFIX}npm-typecheck-lane-${process.pid}`), "lane");
+  const lane = tree.addWorktree(join(realpathSync(tree.dir), "lane"), "lane");
   t.after(() => rmSync(lane.dir, { recursive: true, force: true }));
   symlinkSync(join(REPO_ROOT, "node_modules"), join(lane.dir, "node_modules"));
   const seen: string[][] = [];
@@ -122,7 +122,7 @@ test("a tsc that cannot start is named and exits 127, and the cold slot is still
 test("a sandboxed worker whose git dir is read-only keeps its buildinfo in the worktree, and tsc still reports its own result", (t) => {
   slotEnv(t);
   const tree = project(t);
-  const lane = tree.addWorktree(join(realpathSync(dirname(tree.dir)), `${RMD_TMP_PREFIX}npm-typecheck-ro-${process.pid}`), "ro-lane");
+  const lane = tree.addWorktree(join(realpathSync(tree.dir), "ro-lane"), "ro-lane");
   t.after(() => rmSync(lane.dir, { recursive: true, force: true }));
   symlinkSync(join(REPO_ROOT, "node_modules"), join(lane.dir, "node_modules"));
   const laneGitDir = realpathSync(spawnSync("git", ["-C", lane.dir, "rev-parse", "--absolute-git-dir"], { encoding: "utf8" }).stdout.trim());

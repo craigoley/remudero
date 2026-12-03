@@ -1,3 +1,4 @@
+import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
 import { planDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import type { Plan, Task } from "./plan.js";
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
@@ -22,6 +23,26 @@ export type VerbTaskResolution =
   | (Extract<PublicVerbPlan, { ok: true }> & { catalog: "public"; task: Task; repo: string; owner?: string })
   | { ok: true; catalog: "ops"; task: Task; repo: string; owner?: string; target?: undefined }
   | { ok: false; error: string };
+
+/** A caller's own whole-catalog read (rmd inbox's `readInboxCatalog`): its ok plan is the ops listing's source. */
+export type VerbCatalogRead = (readPublic: () => Plan) => Promise<{ outcome: string; plan?: Plan } | undefined>;
+
+/** List records for operator verbs in public-first order, even during a catalog move.
+ *  `readCatalog`, when given, is the one ops read the listing uses, so a verb never opens a second transport. */
+export async function catalogTasksForVerb(publicPlan: Plan, sources: TaskLookupOptions & { readCatalog?: VerbCatalogRead }): Promise<Task[]> {
+  if (sources.readCatalog !== undefined) {
+    const context = await sources.readCatalog(() => publicPlan);
+    const ops = context?.outcome === "ok" ? context.plan?.tasks ?? [] : [];
+    return [...publicPlan.tasks, ...ops.filter(task => !publicPlan.byId.has(task.id))];
+  }
+  const destination = planDestinationRepository(sources.stateDir);
+  if (destination.outcome !== "named") return publicPlan.tasks;
+  const snapshot = sources.opsSnapshot ?? await readOpsCatalogSnapshotAsync(
+    { repository: `${destination.owner}/${destination.repo}` }, sources.api, sources.opsRead,
+  );
+  if (snapshot.outcome !== "ok" || snapshot.plan === undefined) return publicPlan.tasks;
+  return [...publicPlan.tasks, ...snapshot.plan.tasks.filter(task => !publicPlan.byId.has(task.id))];
+}
 
 /**
  * W1-T14828: `rmd release` and `rmd correct` found their task with the public plan alone, so an id
