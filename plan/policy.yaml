@@ -973,6 +973,10 @@ sweep:
   # approved guarded enforcement for implement (build), fix, review and advisory after W1-T8472 merged
   # in #11725. Existing workers are not stopped; test/proof and unnamed classes stay shadow. No numeric
   # threshold, resource limit, provider, credential or spending setting changes with this ruling.
+  # check-proof (proof-check children and `rmd check-proof`) enforces on operator 2026-11-30 14:31Z "Yes, shadow 24 h
+  # then enforce", after W1-T15792 (#21552) made both entries ask admission before opening a reservation and fall back
+  # to today's path on every not-started outcome. 24 h shadow: 1,228 check-proof rows, 205 would not admit (16.7%).
+  # push-gate stays shadow: its gate is synchronous inside the push and needs its own task.
   hostMemoryBudget:
     mode:
       value: "shadow"
@@ -991,6 +995,9 @@ sweep:
         value: "enforce"
         origin: "proposal"
       garden:
+        value: "enforce"
+        origin: "proposal"
+      check-proof:
         value: "enforce"
         origin: "proposal"
     # The 1.5 GiB dispatch reserve (memoryFloorMib above) rounded up: MemAvailable kept after every claim.

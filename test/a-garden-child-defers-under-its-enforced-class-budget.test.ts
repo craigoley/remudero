@@ -137,7 +137,7 @@ function scratchDir(prefix: string): string {
   return mkdtempSync(join(parent, `${RMD_TMP_PREFIX}${prefix}`));
 }
 
-test("the operator-ratified budget enforces builds fixes reviews advisory and garden without promoting other classes", () => {
+test("the operator-ratified budget enforces builds fixes reviews advisory garden and proof checks without promoting other classes", () => {
   const block = (parseYaml(readFileSync(join(REPO_ROOT, "plan", "policy.yaml"), "utf8")) as { sweep: { hostMemoryBudget: unknown } })
     .sweep.hostMemoryBudget;
   const shipped = parseHostMemoryBudgetPolicy(block);
@@ -146,7 +146,8 @@ test("the operator-ratified budget enforces builds fixes reviews advisory and ga
   for (const workerClass of ["implement", "fix", "review", "advisory"] as const) {
     assert.equal(hostMemoryBudgetModeFor(shipped, workerClass), "enforce", `${workerClass} enforces the operator's 2026-10-15 ruling`);
   }
-  for (const workerClass of ["check-proof", "test", "push-gate", "unclassified", "run-child-probe"] as const) {
+  assert.equal(hostMemoryBudgetModeFor(shipped, "check-proof"), "enforce", "operator 2026-11-30: proof checks enforce (W1-T15792)");
+  for (const workerClass of ["test", "push-gate", "unclassified", "run-child-probe"] as const) {
     assert.equal(hostMemoryBudgetModeFor(shipped, workerClass), "shadow", `${workerClass} is outside the approved promotion`);
   }
   const row = (value: unknown) => ({ value, origin: "proposal" });

@@ -83,8 +83,17 @@ export const SPAWN_REACHING = new Map([
 export const CLOCK_ARTIFACTS = new Map();
 
 /** Tokens that mark a suite as touching an age-judging surface — the population's own criterion. */
-const AGE_SURFACE_RE =
+const SWEEP_AGE_SURFACE_RE =
   /staleDays|livenessBound|MAX_AGE_MS|RETENTION_WINDOW|minIntervalMinutes|lastActivityAt|ageMs|resets_at|\bstale\b/;
+// Standalone sweep copies used by the shard CLI fixture carry only the original sweep files.
+const { AGED_FIELDS } = existsSync(new URL("./expiring-fixture-census.mjs", import.meta.url))
+  ? await import("./expiring-fixture-census.mjs")
+  : { AGED_FIELDS: [] };
+// Match keys or bindings so census fields like `from` and `ts` do not match imports or paths.
+const AGE_SURFACE_RE = new RegExp([
+  SWEEP_AGE_SURFACE_RE.source,
+  ...AGED_FIELDS.map(({ field }) => String.raw`\b${RegExp.escape(field)}\b(?:\\?["'\x60])?\s*(?::|=(?!=|>))`),
+].join("|"));
 /** A date literal: an ISO-ish date, which is what a bomb is built from. */
 const DATE_LITERAL_RE = /\d{4}-\d{2}-\d{2}/;
 
@@ -150,7 +159,9 @@ export function deriveCandidates(testDir = TEST_DIR) {
   return listSuites(testDir)
     .filter((suite) => {
       const text = readFileSync(join(testDir, `${suite}.test.ts`), "utf8");
-      return AGE_SURFACE_RE.test(text) && DATE_LITERAL_RE.test(text);
+      // Preserve the original candidate boundary for suites that can spawn real workers.
+      const ageSurface = isExcluded(SPAWN_REACHING, suite) ? SWEEP_AGE_SURFACE_RE : AGE_SURFACE_RE;
+      return ageSurface.test(text) && DATE_LITERAL_RE.test(text);
     })
     .sort();
 }

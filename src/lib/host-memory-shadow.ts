@@ -247,6 +247,8 @@ export interface ShadowEntryInput {
   ageMs?: number;
   /** Its work has ended: what its tree still holds is resident, and it can claim nothing more. */
   occupancyReleased?: boolean;
+  /** Why the sweep holds it (ReadingEntry.holdReason): named in an "uncertain-entry" detail. */
+  holdReason?: string;
   /** The class's learned median peak, at most `estimateMib`. Absent: the estimate, so the whole claim is typical. */
   typicalMib?: number;
   /** W1-T9762: the class's measured survival at `ageMs`, which scales its remaining claim. Absent: not decayed. */
@@ -606,7 +608,8 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
         chargedMib: charged, decay, ageMs: entry.ageMs ?? null });
     }
     if (entry.estimateSource.kind === "default-unmeasured" && !released) widen("unmeasured-estimate", margin, entry.id);
-    if (entry.status === "uncertain") widen("uncertain-entry", orphanCharge ?? margin, entry.id);
+    // The detail names WHY it is uncertain (a sweep hold, or a foreign owner gone unverified), so a row explains its margin.
+    if (entry.status === "uncertain") widen("uncertain-entry", orphanCharge ?? margin, `${entry.id} ${entry.holdReason ?? "unverified"}`);
     if (entry.walkComplete === false) widen("incomplete-walk", margin, entry.id);
   }
   const startSeen = inputs.start.reservationId !== undefined &&
@@ -2208,6 +2211,7 @@ export function gatherShadowInputs(start: ShadowStart, ports: ShadowMemoryPorts,
     resident: residents[i]!,
     ageMs: entry.ageMs,
     ...(entry.occupancyReleased ? { occupancyReleased: true } : {}),
+    ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
     ...(validating[i] ? { validating: true } : {}),
     ...(entry.estimateSource.kind === "measured" ? typical(entry.workerClass, entry.estimateMib) : {}),
     ...(entry.estimateSource.kind === "measured" && !entry.occupancyReleased
