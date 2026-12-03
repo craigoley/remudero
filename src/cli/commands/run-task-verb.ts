@@ -35,7 +35,7 @@ import { learningUsagePath, readLearningUsage, recordLearningUsage, seedOf, type
 import { contestedPropensities } from "../../lib/knowledge-outcome.js";
 import { buildPromptManifest } from "../../lib/prompt-manifest.js";
 import { billingMode, readBinaryPin, type BillingMode } from "../../lib/env.js";
-import { renderAnchorBlock } from "../../lib/compaction.js";
+import { PAPERCUT_REPORT_CONTRACT, renderAnchorBlock } from "../../lib/compaction.js";
 import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSubject, judgeCheckpointStop, prTitleForTask, prTitleFromBranchCommits, renderContinuationPrompt, type CheckpointStop } from "../../lib/unfinished-checkpoint.js";
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
@@ -1668,8 +1668,8 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
   // stays silent rather than guessing.
   let runawayBoundTurns: number | undefined;
   let runawaySignaled = false;
-  let lastWorkerText: string | undefined;
-  let activeTool: { name: string; startedAtMs: number; reason?: string } | undefined;
+  let lastToolReason: string | undefined;
+  let activeTool: { name: string; startedAtMs: number } | undefined;
   let lastActivityKey: string | undefined;
   let nextToolCallIndex = 0;
 
@@ -1714,13 +1714,14 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
   };
 
   const observer: WorkerStreamObserver = (event) => {
-    if (event.text) {
-      tailLines = capWorkerTailLines([...tailLines, event.text]);
+    const visibleText = event.text ? withoutPapercutDeclarations(event.text) : undefined;
+    if (visibleText) {
+      tailLines = capWorkerTailLines([...tailLines, visibleText]);
       writeWorkerTailBestEffort(tailPath, tailLines);
     }
     const toolEnded = activeTool !== undefined && event.kind !== "tool-executing";
     const eventAt = new Date(event.tsMs).toISOString();
-    const toolName = event.toolName ?? (event.kind === "tool-executing" ? boundedWorkerTelemetryText(event.text) : undefined);
+    const toolName = event.toolName ?? (event.kind === "tool-executing" ? boundedWorkerTelemetryText(visibleText) : undefined);
     const toolCallIndex = event.kind === "tool-executing" ? nextToolCallIndex++ : undefined;
     try {
       const toolSignature = event.toolName ? toolStepSignature(event.toolName, event.toolInput, event.cwd ?? "") : undefined;
@@ -1746,7 +1747,7 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
               tool_name: toolName ?? "unknown",
               tool_call_index: toolCallIndex,
               ...(toolSignature ? { tool_signature: toolSignature } : {}),
-              ...(lastWorkerText ? { tool_reason: boundedWorkerTelemetryText(lastWorkerText) } : {}),
+              ...(lastToolReason ? { tool_reason: lastToolReason } : {}),
               tool_started_at: eventAt,
             }
           : {}),
@@ -1769,12 +1770,11 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
     } catch {
       // Best-effort: telemetry must never be able to take down the worker it observes.
     }
-    if (event.kind === "working") lastWorkerText = event.text;
+    if (event.kind === "working") lastToolReason = boundedWorkerTelemetryText(visibleText);
     if (event.kind === "tool-executing") {
       activeTool = {
         name: toolName ?? "unknown",
         startedAtMs: event.tsMs,
-        reason: boundedWorkerTelemetryText(lastWorkerText),
       };
     } else {
       activeTool = undefined;
@@ -6515,7 +6515,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const publicationRestriction = task.catalog === "ops"
       ? "\nFor this ops task, copy only the title and acceptance criteria from the task contract into a commit, a pull request or a comment. Keep every other task field private and host-side."
       : "";
-    const implementContractTail = `${IMPLEMENT_REFUSAL_REPORT_CONTRACT}\n${IMPLEMENT_WAIT_TARGET_CONTRACT}\n${BRANCH_NAME_CONTRACT_PART}\n${SELF_FORECAST_REPORT_CONTRACT}`;
+    const implementContractTail = [
+      IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
+      SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
+    ].join("\n");
     const prompt = `${renderedImplementPrompt}${reconcilePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
     // W1-T12152: the assignment's prompt revision hashes this template, never the filled prompt above.
     const implementTemplate = implementPromptTemplate(harnessOwnsGit, implementContractTail);
@@ -6534,7 +6537,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
     // Reuse turn zero's ruleHeadlinesPart to avoid a different index on compaction.
     // W1-T12e owns live re-injection in the operator golden drill.
-    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit)}\n${IMPLEMENT_REFUSAL_REPORT_CONTRACT}\n${IMPLEMENT_WAIT_TARGET_CONTRACT}\n${BRANCH_NAME_CONTRACT_PART}\n${SELF_FORECAST_REPORT_CONTRACT}${publicationRestriction}`;
+    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit)}\n${implementContractTail}${publicationRestriction}`;
     log("anchor.built", { anchor });
 
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.

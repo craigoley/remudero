@@ -328,16 +328,20 @@ export function outputContractLines(taskId: string, harnessCommits = false): str
     "  one that explicitly claims none. Only cite a name that was actually shown to you as a",
     "  `## skill: <name>` section above — a name you were never shown is refused by name and never",
     "  counted as used.",
-    "- Optional: report each tool problem on its own line within the REPORT:",
-    "  `PAPERCUT: tool=<tool name> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
-    "  Name a known command (for example, rmd preflight), or a repository-relative script or workflow.",
-    "  Do not include secrets. Omit the line if you did not hit a tool problem.",
     ...(harnessCommits
       ? ["- End with a REPORT. Do NOT write a PR_URL line: you opened no pull request, and the",
          "  harness reads the url back from the one it creates."]
       : ["- End with a REPORT whose LAST line is exactly: PR_URL: <the pull request url>"]),
   ];
 }
+
+/** The run-task implementation lane's optional report field. */
+export const PAPERCUT_REPORT_CONTRACT = [
+  "- Optional: report each tool problem on its own line within the REPORT:",
+  "  `PAPERCUT: tool=<tool name> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
+  "  Name a known command (for example, rmd preflight), or a repository-relative script or workflow.",
+  "  Do not include secrets. Omit the line if you did not hit a tool problem.",
+].join("\n");
 
 /**
  * MASTER-PLAN §8B: build once per run; re-inject goal, criteria and constraints verbatim.

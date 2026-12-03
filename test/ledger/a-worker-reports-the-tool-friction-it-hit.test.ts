@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
-import { outputContractLines } from "#src/lib/compaction.js";
+import * as compaction from "#src/lib/compaction.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
 import { landTaskFilesAsync, stagedTaskFiles, type LandTaskFilesOpts } from "#src/lib/feedback-landing.js";
 import { gardenStatePath, type GardenCheckoutAsync, type GardenLandOpts, type GardenerDeps } from "#src/lib/gardener.js";
@@ -306,7 +306,7 @@ test("W1-T15815: a silent report writes no papercut row", async t => {
   assert.deepEqual(f.logReport("run-silent", REPORT), { recorded: 0, refused: 0 });
   assert.equal(readFileSync(f.ledger, "utf8"), "");
   assert.equal(parseReport(REPORT)?.prUrl, "https://github.com/acme/remudero/pull/42");
-  assert.match(outputContractLines("W1-T15815").join("\n"), /Optional:.*tool problem[\s\S]*PAPERCUT: tool=/);
+  assert.match(compaction.PAPERCUT_REPORT_CONTRACT, /Optional:.*tool problem[\s\S]*PAPERCUT: tool=/);
 });
 
 test("papercut filing waits for complete evidence and the other pass to finish", async t => {

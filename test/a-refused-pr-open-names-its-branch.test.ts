@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -626,7 +626,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
   function selfCheckSpawnRecording(papercut?: string, stderr?: string) {
     const prompts: Array<{ prompt: string; resumeSessionId?: string }> = [];
     let calls = 0;
-    const spawn = (async (args: { cwd: string; prompt: string; resumeSessionId?: string }) => {
+    const spawn: typeof spawnWorker = async (args) => {
       calls += 1;
       if (calls === 1) return selfCheckWorkerResult("RECON REPORT\nOBSERVED: fixture\n");
       prompts.push({ prompt: args.prompt, resumeSessionId: args.resumeSessionId });
@@ -635,11 +635,18 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
       const result = selfCheckWorkerResult("REPORT\ncommitted, no PR opened\n");
       if (papercut !== undefined) {
         result.provider = calls === 2 ? "codex" : "claude";
-        if (calls === 2) result.text = `REPORT: implementation complete\n${papercut}\ncommitted, no PR opened\n`;
+        if (calls === 2) {
+          result.text = `REPORT: implementation complete\n${papercut}\ncommitted, no PR opened\n`;
+          args.streamObserver?.({ kind: "working", tsMs: Date.now(), text: papercut });
+        } else {
+          args.streamObserver?.({ kind: "tool-executing", tsMs: Date.now(), toolName: "Read" });
+          args.streamObserver?.({ kind: "working", tsMs: Date.now(), text: "I will verify the correction." });
+          args.streamObserver?.({ kind: "tool-executing", tsMs: Date.now(), toolName: "Bash" });
+        }
       }
       if (calls === 2 && stderr !== undefined) result.stderr = stderr;
       return result;
-    }) as unknown as typeof spawnWorker;
+    };
     return { spawn, prompts };
   }
 
@@ -666,7 +673,12 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
         },
         prCreateExec: () => { order.push("pr-create"); return ""; },
       }));
-      return { result, rows: readLedger(fx.root), order, prompts: worker.prompts };
+      const rows = readLedger(fx.root);
+      const tailPath = join(fx.root, "state", "runs", `${result.runId}.tail`);
+      const tail = existsSync(tailPath) ? readFileSync(tailPath, "utf8") : "";
+      const archivePath = rows.find(row => row.step === "transcript.archived" && row.rung === "implement")?.path;
+      const transcript = typeof archivePath === "string" ? readFileSync(archivePath, "utf8") : "";
+      return { result, rows, order, prompts: worker.prompts, tail, transcript };
     } finally {
       fx.cleanup();
     }
@@ -729,7 +741,17 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     assert.equal(rows[0]?.provider, "codex");
     assert.equal(rows[0]?.task_class, "docs");
     assert.equal(rows[0]?.run_id, out.result.runId);
-    assert.doesNotMatch(JSON.stringify(rows[0]), /private-dir|secret marker|private fix/);
+    const activity = out.rows.filter(row => row.step === "worker.activity" && row.event_kind === "tool-executing");
+    assert.deepEqual(activity.map(row => [row.tool_name, row.tool_reason]), [
+      ["Read", undefined], ["Bash", "I will verify the correction."],
+    ]);
+    assert.match(out.tail, /I will verify the correction/);
+    assert.doesNotMatch(out.tail, /private-dir|secret marker|private fix/);
+    assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix/);
+    assert.ok(out.transcript.includes(privatePapercut));
+    assert.match(out.prompts[0]?.prompt ?? "", /Optional: report each tool problem[\s\S]*PAPERCUT: tool=/);
+    assert.match(String(out.rows.find(row => row.step === "anchor.built")?.anchor),
+      /Optional: report each tool problem[\s\S]*PAPERCUT: tool=/);
   });
 
   test("W1-T15815: a papercut report keeps its details out of fallback-push evidence", async () => {
