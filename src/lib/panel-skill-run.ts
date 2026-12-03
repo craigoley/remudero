@@ -45,7 +45,7 @@
  * every other W3-T* panel module's header draws.
  */
 
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { loadPlan, type Task } from "./plan.js";
 import { lintTask, type LintResult } from "./task-linter.js";
 import { captureFeedback, feedbackEntryRepoPath, setFeedbackStatus, type FeedbackEntry } from "./feedback.js";
@@ -53,6 +53,7 @@ import { queueFeedbackRecord } from "./feedback-landing.js";
 import { loadSkill, loadSkillRegistry, searchGroundingSources, skillsDir, type GroundingNote, type Skill } from "./skill.js";
 import type { Route } from "./service.js";
 import { appendPanelLedger, bearerTokenId, isRecord, jsonAction, sendJson } from "./panel-actions.js";
+import { resolveVerbTask } from "./verb-task-lookup.js";
 
 export interface PanelSkillRunDeps {
   /** Repo root — `.remudero/skills/`, `plan/tasks.yaml`, and `plan/feedback/` all live under here. */
@@ -124,7 +125,7 @@ export function groundClarifyRequest(root: string, task: Task, query: string = t
  * violations back too; a clean, ungrounded task still gets one task-specific question, never a
  * canned string, so "clarify" is never a no-op.
  */
-export function buildClarifyGrill(task: Task, lint: LintResult, grounding: GroundingNote[] = []): string {
+export function buildClarifyGrill(task: Task, lint: LintResult, grounding: GroundingNote[] = [], includeLintDetails = true): string {
   const header = `Refine ${task.id} ("${task.title}") — grill:`;
   const groundingLines =
     grounding.length > 0
@@ -139,7 +140,7 @@ export function buildClarifyGrill(task: Task, lint: LintResult, grounding: Groun
 
   const blocking = lint.violations.filter((v) => v.severity === "block");
   if (blocking.length > 0) {
-    const lines = blocking.map((v, i) => `  ${i + 1}. [${v.check}] ${v.message}`);
+    const lines = blocking.map((v, i) => `  ${i + 1}. [${v.check}]${includeLintDetails ? ` ${v.message}` : ""}`);
     return (
       `${header}\n` +
       `${groundingLines.join("\n")}\n` +
@@ -207,7 +208,7 @@ export function buildRunSkillRoute(deps: PanelSkillRunDeps): Route {
     scope: "write",
     // W1-T404: HIGH — executes a skill against the operator's own checkout.
     tier: "high",
-    handler: jsonAction(validateRunSkill, (input, req, res) => {
+    handler: jsonAction(validateRunSkill, async (input, req, res) => {
       const registry = loadSkillRegistry(skillsDir(deps.root));
       if (!registry.some((s) => s.name === input.skill)) {
         sendJson(res, 400, { error: "invalid_request", detail: `skill '${input.skill}' is not in the registry (.remudero/skills/)` });
@@ -230,11 +231,14 @@ export function buildRunSkillRoute(deps: PanelSkillRunDeps): Route {
       }
 
       const plan = loadPlan(deps.planPath);
-      const task = plan.byId.get(input.taskId);
-      if (!task) {
+      const resolved = await resolveVerbTask(input.taskId, id => plan.byId.has(id)
+        ? { ok: true, root: deps.root, via: "repo-root", plan, planPath: deps.planPath }
+        : { ok: false, searched: [deps.planPath], error: `no plan task '${id}'` }, () => dirname(deps.ledgerPath));
+      if (!resolved.ok) {
         sendJson(res, 404, { error: "not_found", detail: `no plan task '${input.taskId}'` });
         return;
       }
+      const { task } = resolved;
 
       // W1-T935: refactored onto the wider (root, task, query, skillName) signature explicitly —
       // Refine still asks the same question (task.id, against "plan") it always did; the point is
@@ -243,7 +247,8 @@ export function buildRunSkillRoute(deps: PanelSkillRunDeps): Route {
       // narrower duplicate to reconcile with this one.
       const grounding = groundClarifyRequest(deps.root, task, task.id, "plan");
       const lint = lintTask(task);
-      const grillText = buildClarifyGrill(task, lint, grounding);
+      // Lint messages can quote private task fields. The feedback queue can land in the public repository.
+      const grillText = buildClarifyGrill(task, lint, grounding, resolved.catalog === "public");
       const origin = bearerTokenId(req);
       const stateRoot = deps.inboxRoot ?? deps.root;
       const captured = captureFeedback(deps.root, { raw: grillText, origin: "ui", land: { stateRoot } });
