@@ -5422,7 +5422,7 @@ export function parseWorkerPapercuts(text: string): { tools: string[]; missingTo
       fence = marker[1];
       continue;
     }
-    if (/^[ \t]*(?:#{1,6}[ \t]+)?REPORT[ \t]*:?[ \t]*$/i.test(line)) {
+    if (/^[ \t]*(?:#{1,6}[ \t]+)?REPORT[ \t]*(?::.*)?$/i.test(line)) {
       inReport = true;
     } else if (/^[ \t]*PR_URL:/i.test(line)) {
       inReport = false;

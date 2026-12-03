@@ -533,7 +533,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
       const result = selfCheckWorkerResult("REPORT\ncommitted, no PR opened\n");
       if (papercut !== undefined) {
         result.provider = calls === 2 ? "codex" : "claude";
-        if (calls === 2) result.text = `REPORT\n${papercut}\ncommitted, no PR opened\n`;
+        if (calls === 2) result.text = `REPORT: implementation complete\n${papercut}\ncommitted, no PR opened\n`;
       }
       return result;
     }) as unknown as typeof spawnWorker;
