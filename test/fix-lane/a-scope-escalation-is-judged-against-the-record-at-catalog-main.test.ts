@@ -9,6 +9,7 @@ import { escalationContractRevision, escalationHeadSha, taskContractRevision, ty
 import { anchoredFixOutcome, decideFixOutcomeAction } from "#src/lib/fix-outcome.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import { priorRoundRuling } from "#src/lib/fix-progress-judge.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
@@ -188,6 +189,10 @@ test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carrie
   assert.deepEqual(moved.issues, []);
   const stopped = moved.rows.find(row => row.site === "rung.scope_contract_moved");
   assert.deepEqual([stopped?.paths, stopped?.record_commit], [[shared], moved.ops.commit]);
+  const completion = moved.rows.find(row => row.step === "fix.done");
+  assert.equal(completion?.fix_outcome, "scope-contract-moved");
+  assert.equal(priorRoundRuling([completion!], taskId, moved.remoteHead()), "scope-contract-moved",
+    "a scope question answered before the round must not become a prior-round NEEDS_SCOPE hold");
 
   const mixed = fixture(t, [kept, shared]);
   await mixed.round([kept, shared], [[shared, extra]]);
@@ -225,7 +230,7 @@ test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain 
   await unreadable.round([kept], [[shared]]);
   assert.deepEqual(unreadable.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
 
-  const f = fixture(t, [kept, shared]);
+  const f = fixture(t, [kept]);
   await f.round([kept], [[shared]], { scopeDeclaredAtCatalogMain: async () => ({ unreadable: "fixture read refused" }) });
   assert.deepEqual(f.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
   const issue = f.issues[0]!;
@@ -242,6 +247,16 @@ test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain 
     assert.deepEqual(f.closed, []);
   };
   await stillHeld([kept]);
+  const cachedTask = task([kept, shared], "ops");
+  const unreadableMain = await f.round([kept, shared], [], { opsScopeAmendment: { catalogLookup: {
+    api: async () => { throw new Error("current ops read refused"); },
+    readLastGood: async () => ({ outcome: "ok", plan: { byId: new Map([[taskId, cachedTask]]) },
+      binding: { commit: "cached-revision" }, identityDigest: "cached", acceptedAt: 1, ageMs: 1, counts: {} } as never),
+  } } });
+  assert.match(unreadableMain.reason, /ALREADY OPEN/,
+    "a cached dispatched revision cannot release an issue when the fresh catalog read is unreadable");
+  assert.equal(f.prompts.length, 1);
+  assert.deepEqual(f.closed, []);
   for (const badRow of [undefined, { ...birth, triage_subject: { recordedContractRevision: [] } }]) {
     writeLedger(badRow ? [badRow] : [], { dir: f.state });
     await stillHeld([kept, shared]);

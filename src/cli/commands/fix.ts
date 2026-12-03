@@ -953,6 +953,7 @@ async function fixRungStandDownReason(
     pendingAnswer?: { spent?: true };
     current?: { conflictEvidenceCaptured: boolean; baseSha?: string; conflictRound?: true };
     recordedRevision?: (candidate: OpenIssue) => Promise<string | undefined>;
+    currentRevision?: () => Promise<string | undefined>;
     resolve?: (candidate: OpenIssue, clearedCause: string) => void;
   },
 ): Promise<{ reason: string; foreignHead?: { headSha: string; author: string }; foreignTree?: ForeignTreeStandDown; unchangedTree?: true } | undefined> {
@@ -1040,11 +1041,15 @@ async function fixRungStandDownReason(
       const atHeldHead = escalationHeadSha(candidate.body) === openEscalation.headSha;
       const recorded = atHeldHead && escalationContractRevision(candidate.body) === undefined
         ? await openEscalation.recordedRevision?.(candidate) : undefined;
-      const current = openEscalation.key.contractRevision;
+      // For body-less ops questions, only a fresh catalog read can prove that the contract
+      // changed. The dispatched task may have been served from the ops last-good cache.
+      const current = atHeldHead && escalationContractRevision(candidate.body) === undefined && recorded !== undefined
+        ? await openEscalation.currentRevision?.()
+        : openEscalation.key.contractRevision;
       const alreadyAsked = openEscalationStandDownReason(
         openEscalation.headSha,
         candidate,
-        openEscalation.key.contractRevision,
+        current,
         openEscalation.current,
         openEscalation.redCheckNames,
         openEscalation.pendingAnswer,
@@ -2849,6 +2854,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return { unreadable: String(error) };
     }
   }
+  async function contractRevisionAtCatalogMain(taskId: string): Promise<string | undefined> {
+    try {
+      const found = await readScopeCatalog(taskId, { ...deps.opsScopeAmendment?.catalogLookup, opsSnapshot: undefined });
+      return found.outcome === "found" ? taskContractRevision(found.task) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
   const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false,
     extra: { retry?: 1; dropped_paths?: string[] } = {}, pendingCatalog?: "ops",
   ): Promise<ScopeAmendmentOutcome> => {
@@ -3317,6 +3330,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               const births = await readFixEscalationBirths(dirname(deps.ledgerPath));
               return births.ok ? recordedFixContract(births.rows, opts.taskId, candidate.url) : undefined;
             } : undefined,
+            currentRevision: opsTask ? () => contractRevisionAtCatalogMain(opts.taskId) : undefined,
             resolve: (candidate: OpenIssue, clearedCause: string) =>
               resolveClearedEscalation(deps.issues, deps.log, opts.taskId, candidate.url, clearedCause),
           }
@@ -5663,11 +5677,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     let workerProofResults: FixProgressWorkerProofResult[] = [];
     let additionalFixCostUsd = renameTurnCostUsd;
-    const logFixDoneRow = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, waitFields?: Record<string, unknown>) => deps.log("fix.done", {
+    const logFixDoneRow = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, waitFields?: Record<string, unknown>,
+      completionOutcome?: string) => deps.log("fix.done", {
       ...fixReceipt.ledgerFields(fixResult), // W1-T4613: FIRST, so every field this row already carried keeps its value
       round_id: roundId,
       ...(deps.branchClaim ? { branch_claim_run_id: deps.branchClaim.id() ?? releasedClaimId } : {}),
-      fix_outcome: fixOutcome?.kind ?? "unstated",
+      fix_outcome: completionOutcome ?? fixOutcome?.kind ?? "unstated",
       ...(harnessCommitRefused && fixOutcome?.kind === "FIXED" ? { fix_outcome: "NOT_LANDED", worker_fix_outcome: "FIXED" } : {}),
       ...fixClaimFields,
       head_sha: priorHeadSha,
@@ -5697,8 +5712,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...waitFields,
     });
     // W1-T5955: the round ends here, so its branch claim does too; the CI wait holds none.
-    const logFixDone = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding): void => {
-      logFixDoneRow(pushedHeadSha, subtype, landing);
+    const logFixDone = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, completionOutcome?: string): void => {
+      logFixDoneRow(pushedHeadSha, subtype, landing, undefined, completionOutcome);
       if (pushedHeadSha === undefined && landing !== undefined && !landing.landed && landing.outcome === "failed") {
         // W1-T14138: a failed push is no push only when the remote was read after it and does not hold the round's
         // commit; with no readable remote the round stays unresolved.
@@ -6071,7 +6086,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId };
       if (fixAction.kind === "scope-contract-moved") {
         const reason = `the task contract at catalog main ${commit} now declares ${paths.join(", ")}`;
-        logFixDone(undefined, "scope_contract_moved");
+        // This is a completed question, not an outstanding NEEDS_SCOPE request. The sweep keys
+        // its prior-round scope hold only from the latter.
+        logFixDone(undefined, "scope_contract_moved", undefined, "scope-contract-moved");
         deps.log("fix.stood_down", { ...fields, site: "rung.scope_contract_moved", reason });
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
       }
