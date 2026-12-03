@@ -29788,6 +29788,26 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.
     case "papercuts": {
       const d = deps("papercuts");
+      // A sealed landing can be in Ops and can contain records from multiple gardens.
+      // Read that repository's PR state without giving this pass authority to close it.
+      delete d.closePr;
+      const targetOf = (url: string) => {
+        const at = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/[1-9]\d*$/i.exec(url);
+        if (!at) return undefined;
+        const named = planDestinationRepository(stateDir);
+        const allowed = [{ owner, repo, checkoutDir: repoRoot }, ...(named.outcome === "named" ? [named] : [])];
+        return allowed.find((target) => target.owner.toLowerCase() === at[1]!.toLowerCase() && target.repo.toLowerCase() === at[2]!.toLowerCase());
+      };
+      d.prState = (url) => {
+        const at = targetOf(url);
+        return at ? gardenPrState(at.owner, at.repo, url, ghJson) : "unknown";
+      };
+      d.pendingSignal = (url) => {
+        const at = targetOf(url);
+        if (!at) return undefined;
+        const open = readOpenBoardSnapshot(config.root, at.owner, at.repo);
+        return gardenPendingSignal(url, open.ok ? open.snapshot.rows : undefined, readOriginMainSha(at.checkoutDir));
+      };
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
       const spec = papercutGardenSpec(d, {
         identifyTool: papercutToolResolver(repoRoot, isPapercutRmdVerb),

@@ -5411,13 +5411,23 @@ export function parseWorkerPapercuts(text: string): { tools: string[]; missingTo
   const tools: string[] = [];
   let missingTool = 0;
   let inReport = false;
+  let fence: string | undefined;
   for (const line of text.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence !== undefined) {
+      if (marker?.[1]?.startsWith(fence) && marker[2]?.trim() === "") fence = undefined;
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
     if (/^[ \t]*(?:#{1,6}[ \t]+)?REPORT[ \t]*:?[ \t]*$/i.test(line)) {
       inReport = true;
     } else if (/^[ \t]*PR_URL:/i.test(line)) {
       inReport = false;
     } else if (inReport) {
-      const papercut = /^[ \t]*PAPERCUT:[ \t]*(.*)$/i.exec(line);
+      const papercut = /^ {0,3}PAPERCUT:[ \t]*(.*)$/i.exec(line);
       if (!papercut) continue;
       const tool = /^tool[ \t]*=[ \t]*([^|]*)/i.exec(papercut[1]!)?.[1]?.trim();
       if (tool) tools.push(tool);

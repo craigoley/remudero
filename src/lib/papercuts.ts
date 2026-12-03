@@ -135,23 +135,24 @@ async function readPapercutInventory(
   ports: PapercutGardenPorts,
   clock: Clock,
 ): Promise<PapercutInventory> {
-  const startedAt = readShadowStart(deps.stateDir, clock) ?? startShadow(deps.stateDir, clock);
-  const shadow = clock.now() < startedAt + SHADOW_MS;
+  const previousStart = readShadowStart(deps.stateDir, clock);
   const steps = [WORKER_PAPERCUT_STEP];
   const rotationLines = ledgerLineDigests(deps.stateDir, { holder: "papercuts", version: "1", steps });
   const evidence = await ledgerRowsFor(deps.stateDir, { steps }, { refuseIncomplete: true, rotationLines });
   if (!evidence.ok) throw new Error("papercuts: the worker report ledger is incomplete");
+  const startedAt = previousStart ?? startShadow(deps.stateDir, clock);
+  const shadow = clock.now() < startedAt + SHADOW_MS;
   const recurring = findRecurrences(evidence.rows, ports.identifyTool);
   if (shadow || recurring.length === 0) return { shadow, recurring, unfiled: [] };
 
+  // A landing can clear its staged file as soon as the Ops merge becomes visible.
+  // Hold the spool's origins before taking the catalog snapshot across that transition.
+  const stagedOrigins = stagedTaskFileOrigins(join(deps.stateDir, "..")).map((file) => file.origin);
   const ops = await ports.readOpsPlan();
   if (ops.outcome === "unavailable") throw new Error(`papercuts: the ops plan is unavailable (${ops.reason})`);
   const plan = loadPlan(resolveRepoLayout(deps.repoRoot).planMonolith);
   const tasks = ops.outcome === "ok" ? [...plan.tasks, ...ops.tasks] : plan.tasks;
-  const alreadyFiled = new Set([
-    ...tasks.map((task) => task.origin),
-    ...stagedTaskFileOrigins(join(deps.stateDir, "..")).map((file) => file.origin),
-  ]);
+  const alreadyFiled = new Set([...tasks.map((task) => task.origin), ...stagedOrigins]);
   const unfiled = recurring.filter((item) => !alreadyFiled.has(originOf(item.fingerprint)));
   return { shadow, recurring, unfiled };
 }

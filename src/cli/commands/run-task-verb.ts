@@ -6547,6 +6547,22 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       isError: false, apiError: false, permissionDenials: [], childEnvKeys: [], model: "", effort: "",
       tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false,
     };
+    const countedPapercuts = new Set<string>();
+    const identifyPapercutTool = host.papercutTool(resolveInstallRoot(config));
+    const accountImplement = (result: WorkerResult): WorkerResult => {
+      const worker = account(result);
+      // Capture each terminal report before a repair continuation replaces it.
+      const reportText = worker.text || worker.blocks.at(-1) || "";
+      const papercuts = workerPapercutRows(parseWorkerPapercuts(reportText), identifyPapercutTool, {
+        taskClass, provider: worker.provider ?? implementMount.provider ?? "claude",
+      });
+      for (const row of papercuts.rows) {
+        if (countedPapercuts.has(row.tool_fingerprint)) continue;
+        log(WORKER_PAPERCUT_STEP, row);
+        countedPapercuts.add(row.tool_fingerprint);
+      }
+      return worker;
+    };
     const fullText = (r: WorkerResult) => workerTranscript(r);
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
     const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn): Promise<RunResult | undefined> => {
@@ -6579,7 +6595,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // W1-T14549: only the Luna arm's FIRST attempt asks the economy tier; every later attempt routes as on main.
       const lunaFirst = lunaCanary?.arm === "luna" && lunaCanaryAttempts++ === 0 && attemptMount === implementMount;
       let lunaStart: string | undefined;
-      impl = account(
+      impl = accountImplement(
         // `spawn` (opts.spawn ?? the real spawnWorker, exactly like the recon dispatch
         // above) — not the raw spawnWorker import. Zero behavior change on the real path
         // (opts.spawn is omitted by every real caller, so this is the same function
@@ -6829,7 +6845,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       );
       const boundaryYield = await yieldAtWorkerBoundary("decision");
       if (boundaryYield) return boundaryYield;
-      impl = account(
+      impl = accountImplement(
         // W1-T191: this resumed spawn used to call the real `spawnWorker` directly, bypassing
         // the injectable `spawn` (`opts.spawn ?? spawnWorker`) every OTHER spawn call site in
         // this function uses — the DECISION_REQUEST resume branch was consequently untestable
@@ -6920,7 +6936,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (judgedYield) return judgedYield;
       noteRestartPhase("implementing");
       roundHeadBefore = worktreeHeadOrUndefined(worktreePath);
-      impl = account(
+      impl = accountImplement(
         await spawn({
           cwd: worktreePath,
           permissionMode: "bypassPermissions",
@@ -6978,7 +6994,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const preopenYield = await yieldAtWorkerBoundary("preopen_gate", "implementing");
         if (preopenYield) return preopenYield;
         noteRestartPhase("implementing");
-        impl = account(
+        impl = accountImplement(
           await spawn({
             cwd: worktreePath,
             permissionMode: "bypassPermissions",
@@ -7030,7 +7046,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
       continueWorker: async (lines) => {
-        const next = account(await spawn({
+        const next = accountImplement(await spawn({
           cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, resumeSessionId: impl.sessionId,
           continuation: workerContinuation(impl, prompt, worktreePath), model: implementMount.model,
           mountProvider: implementMount.provider, effort: implementMount.effort, maxTurns: implementMount.maxTurns,
@@ -7074,13 +7090,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     logLearningsUsed(log, fullText(impl), preparedLearnings.selectedIds,
       opts.maskLearnings ? undefined : learningUsagePath(join(config.root, "state")));
     logSkillsUsed(log, fullText(impl), injectableSkills.map((s) => s.name), skillUsagePath(join(config.root, "state")));
-
-    // Use the terminal report rather than progress blocks which may contain examples.
-    const reportText = impl.text || impl.blocks.at(-1) || "";
-    const papercuts = workerPapercutRows(parseWorkerPapercuts(reportText), host.papercutTool(resolveInstallRoot(config)), {
-      taskClass, provider: impl.provider ?? implementMount.provider ?? "claude",
-    });
-    for (const row of papercuts.rows) log(WORKER_PAPERCUT_STEP, row);
 
     const workerHeadCreatedLocally = workerCreatedCurrentHead(worktreePath, workerHeadReflogBefore);
 
