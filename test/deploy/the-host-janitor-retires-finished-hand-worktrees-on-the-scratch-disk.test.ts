@@ -127,7 +127,7 @@ test("W1-T12454 criterion 1: the installed schedule names the hand root and the 
 test("W1-T12454: the installer leaves the config of a linked live checkout's main checkout alone", () => {
   const repo = gitRepo({ kind: "hand-reserve" });
   try {
-    const reserve = join(repo.dir, "..", `${repo.dir.split("/").pop()}-wt-reserve`);
+    const reserve = join(repo.dir, "wt-reserve");
     repo.addWorktree(reserve, "reserve");
     // The service user is this test's own, so the installer reads the checkout itself on any host.
     installedCronLine({ RMD_CLEANUP_LIVE_CHECKOUTS: reserve, RMD_SERVICE_USER: userInfo().username });
