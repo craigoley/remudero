@@ -14,11 +14,11 @@ import { CASH_RESPONSES_DEPLOYMENTS, CashResponsesConversation } from "#src/lib/
 import type { Config } from "#src/lib/config.js";
 import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
 import type { askDecisionModel, DecisionAnsweredRow } from "#src/lib/decision-model.js";
-import { memberMisfit, shadowJudgeCall, shadowMountsRoot, type JudgeShadowPoolMember, type ShadowJudgeCall } from "#src/lib/judge-shadow.js";
+import { memberMisfit, renderedCashPrompt, shadowJudgeCall, shadowMountsRoot, type JudgeShadowPoolMember, type ShadowJudgeCall } from "#src/lib/judge-shadow.js";
 import { loadMounts, mountsPath, MountsError, validateMounts, type DecisionCandidate, type JudgeMount } from "#src/lib/mounts.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs } from "#src/lib/worker.js";
-import { selectOpenWeightModel } from "#src/lib/worker-provider.js";
+import { clearOpenWeightAbsence, markOpenWeightDeploymentAbsent, openWeightEstimatedTokens, selectOpenWeightModel } from "#src/lib/worker-provider.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TABLE = parseYaml(readFileSync(mountsPath(REPO_ROOT), "utf8")) as Record<string, unknown>;
@@ -32,6 +32,9 @@ const cashMember = (deployment: string): JudgeShadowPoolMember => ({ key: `cash:
 /** DeepSeek-V4-Flash declares a 1,000,000-token window; Azure enforces its 20,000-token per-minute quota per request. */
 const DEEPSEEK = "DeepSeek-V4-Flash";
 const deepseekLearned = (deployment: string) => (deployment === DEEPSEEK ? 20_000 : undefined);
+/** The CI judge's routine PR-diff prompt size: 11,860 tokens raw, 20,120 with the reply allowance once the worker
+ *  appends its instructions — past DeepSeek's learned 20,000 tokens a minute, though the raw prompt is not. */
+const CI_DIFF = (i: number) => `case ${i} `.padEnd(47_440, "x");
 /** About 50,000 tokens by the openweight estimate: more than decision-1's 32,768, well inside a large cash window. */
 const BIG = (i: number) => `case ${i} `.padEnd(200_000, "x");
 const SMALL = (i: number) => `case ${i} `.padEnd(4_000, "x");
@@ -100,9 +103,26 @@ test("W1-T15906 criterion 2: an auto draw that cannot hold the request asks a po
   assert.equal(cash.asked.length, 24, "every call is still answered");
   const cashRerouted = cash.rows.filter((row) => row.rerouted_from === DEEPSEEK);
   assert.ok(cashRerouted.length > 0, "the draws that fell on DeepSeek are rerouted");
-  for (const row of cashRerouted) assert.match(String(row.rerouted_reason), /DeepSeek-V4-Flash holds 20000 tokens \(its learned per-minute limit\); the request needs about 33000 with its reply/);
+  for (const row of cashRerouted) assert.match(String(row.rerouted_reason), /DeepSeek-V4-Flash holds 20000 tokens \(its learned per-minute limit\); the request needs about 33260 with its reply/);
   // Without a learned limit the same request fits DeepSeek's window and goes to it whole.
   assert.equal(memberMisfit(cashMember(DEEPSEEK).arm, "x".repeat(100_000), undefined), undefined);
+});
+
+test("W1-T15906 criterion 2: a cash member is measured on the prompt the worker renders for it, not the raw prompt", async () => {
+  const args = { prompt: CI_DIFF(0), tools: [] } as unknown as SpawnWorkerArgs;
+  assert.equal(openWeightEstimatedTokens(Buffer.byteLength(CI_DIFF(0), "utf8")) + 8_000, 19_860, "the raw prompt alone would pass");
+  assert.equal(openWeightEstimatedTokens(Buffer.byteLength(renderedCashPrompt(args), "utf8")) + 8_000, 20_120, "the rendered prompt does not");
+  assert.match(memberMisfit(cashMember(DEEPSEEK).arm, CI_DIFF(0), { learnedLimit: deepseekLearned } as never) ?? "",
+    /DeepSeek-V4-Flash holds 20000 tokens \(its learned per-minute limit\); the request needs about 20120 with its reply/);
+  const pool = [cashMember(DEEPSEEK), decisionMember("systemone-eastus2")];
+  const seen = fresh();
+  for (let i = 0; i < 24; i += 1) await run("ci-judge", AUTO, CI_DIFF(i), { pool, learnedLimit: deepseekLearned }, seen);
+  assert.deepEqual(seen.spawned, [], "DeepSeek is never sent a prompt the worker would refuse");
+  assert.equal(seen.asked.length, 24, "the fitting SystemOne member answers every call");
+  assert.ok(seen.asked.every((a) => a.name === "systemone-eastus2"));
+  const rerouted = seen.rows.filter((row) => row.rerouted_from === DEEPSEEK);
+  assert.ok(rerouted.length > 0, "the draws that fell on DeepSeek are rerouted");
+  assert.ok(rerouted.every((row) => row.step === "judge_shadow.compared"));
 });
 
 test("W1-T15906 criterion 3: the risk judge's named decision shadow hands a request it cannot hold to a member that can", async () => {
@@ -182,6 +202,24 @@ test("W1-T15906 criterion 3: a production reroute to a Responses cash deployment
   }
 });
 
+test("W1-T15906 criterion 3: an alternative whose deployment answered 404 is passed over for one that can answer", async () => {
+  // The key sendCashRequest marks for a decision request: the decisions surface, then "<endpoint> <shape path>".
+  markOpenWeightDeploymentAbsent("gpt-6-luna", Date.now(), { surface: "decisions", route: "https://named.example.test openai/v1/decisions" });
+  try {
+    const seen = fresh();
+    await run("risk-judge", NAMED, BIG(9), { alternatives: [decisionMember("decisions-eastus"), cashMember(DEEPSEEK)] }, seen);
+    assert.deepEqual(seen.asked, [], "the absent decision model is not asked");
+    assert.deepEqual(seen.spawned.map((s) => s.model), [DEEPSEEK], "the cash deployment that can answer is");
+    assert.equal(seen.rows[0]!.rerouted_from, "systemone-eastus2");
+    const none = fresh();
+    await run("risk-judge", NAMED, BIG(10), { alternatives: [decisionMember("decisions-eastus")] }, none);
+    assert.deepEqual(none.asked, []);
+    assert.match(String(none.rows[0]!.reason), /no other member fits: decisions-eastus \(it answered 404 recently\)/);
+  } finally {
+    clearOpenWeightAbsence();
+  }
+});
+
 test("W1-T15906 criterion 4: when no member fits, nothing is sent and one skipped row names every member considered", async () => {
   const seen = fresh();
   await run("risk-judge", NAMED, BIG(2), { alternatives: [decisionMember("systemone-1-1-eastus2")] }, seen);
@@ -202,6 +240,16 @@ test("W1-T15906 criterion 4: when no member fits, nothing is sent and one skippe
   assert.deepEqual(both.spawned, []);
   assert.equal(both.rows.length, 1);
   assert.match(String(both.rows[0]!.reason), /no other member fits: systemone-1-1-eastus2 holds 32768 tokens; .*; DeepSeek-V4-Flash holds 20000 tokens \(its learned per-minute limit\)/);
+  // A CI-judge-sized diff that neither cash member holds once the worker renders it: nothing is sent, and the one
+  // skipped row names both members with their learned limits.
+  const learned = (deployment: string) => ({ [DEEPSEEK]: 20_000, "gpt-oss-120b": 16_000 } as Record<string, number>)[deployment];
+  const cash = fresh();
+  await run("ci-judge", AUTO, CI_DIFF(11), { pool: [cashMember(DEEPSEEK), cashMember("gpt-oss-120b")], learnedLimit: learned }, cash);
+  assert.deepEqual(cash.spawned, []);
+  assert.equal(cash.rows.length, 1);
+  assert.equal(cash.rows[0]!.step, "judge_shadow.skipped");
+  assert.match(String(cash.rows[0]!.reason), /DeepSeek-V4-Flash holds 20000 tokens/);
+  assert.match(String(cash.rows[0]!.reason), /gpt-oss-120b holds 16000 tokens \(its learned per-minute limit\)/);
 });
 
 test("W1-T15906 criterion 5: invariant:no-input-cap — the member that answers gets the whole request, never a cut one", async () => {
