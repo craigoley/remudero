@@ -84,6 +84,7 @@ const ONE_PASS = String.raw`  BOOT_LINE=""
       T=*) DAEMON_LAST_TS="$\{_answer#T=}" ;;
       S=*) DAEMON_LAST_STEP="$\{_answer#S=}" ;;
       B=*) BOOT_LINE="$\{_answer#B=}" ;;
+      N=*) DAEMON_NEWEST_BOOT_TS="$\{_answer#N=}" ;;
     esac
   done <<LEDGER_ANSWERS
 $(ledger_union_answers)

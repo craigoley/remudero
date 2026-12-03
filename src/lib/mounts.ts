@@ -138,6 +138,10 @@ export interface AutoShadowArm {
   /** W1-T14841: the arm asked when the role's pool has no member: the row's `shadow_fallback`, a cash deployment id or a
    *  decision_models row, beside `shadow: auto`. It keeps the row one flow map with at most one nested mapping. */
   fallback?: CashShadowArm | DecisionShadowArm;
+  /** W1-T15904: the pool members this role never draws: the row's `shadow_exclude`, a flow sequence of decision_models row names
+   *  or cash deployment ids, beside `shadow: auto`. A member the measured record shows does not fit the role is left out
+   *  of that role's draws only; every other role's pool keeps it. */
+  exclude?: readonly string[];
 }
 
 /** W1-T12417: what a role's `shadow:` names: a cash deployment, or a decision model. W1-T12422: or its pool. */
@@ -302,6 +306,9 @@ export interface DecisionCandidate {
   shape: DecisionModelShape;
   endpoint: { source: "cash-default" } | { source: "cash-entry"; entry: string };
   price: { inputUsdPerMillion: number; outputUsdPerMillion: number; readAt: string; source: string };
+  /** W1-T15906: the most input tokens the model takes, when its row declares `context_tokens`. A shadow request it
+   *  cannot hold goes to a member that can (judge-shadow.ts); nothing is ever cut to fit. */
+  contextTokens?: number;
 }
 
 function parseDecisionModels(raw: unknown): Record<string, DecisionCandidate> {
@@ -332,8 +339,13 @@ function parseDecisionModels(raw: unknown): Record<string, DecisionCandidate> {
     } else throw new MountsError(`'${where}.endpoint' must be cash-default or { cash-entry: <cashDeploymentEndpoints key> }.`);
     const readAt = text("read_at");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(readAt)) throw new MountsError(`'${where}.read_at' must be a YYYY-MM-DD date.`);
+    const context = row.context_tokens;
+    if (context !== undefined && (typeof context !== "number" || !Number.isSafeInteger(context) || context <= 0)) {
+      throw new MountsError(`'${where}.context_tokens' must be a whole number of tokens above 0.`);
+    }
     rows[name] = { name, deployment: text("deployment"), shape: shape as DecisionModelShape, endpoint: parsedEndpoint,
-      price: { inputUsdPerMillion: rate("input_usd_per_million"), outputUsdPerMillion: rate("output_usd_per_million"), readAt, source: text("source") } };
+      price: { inputUsdPerMillion: rate("input_usd_per_million"), outputUsdPerMillion: rate("output_usd_per_million"), readAt, source: text("source") },
+      ...(context === undefined ? {} : { contextTokens: context }) };
   }
   return rows;
 }
@@ -376,13 +388,21 @@ function parseThreshold(raw: unknown, where: string): JudgeThreshold {
 function parseJudgeMount(raw: unknown, where: string, tiers: Record<string, number>, efforts: Record<string, number>,
   decisionModels?: Record<string, DecisionCandidate>): JudgeMount {
   const mount: JudgeMount = parseMount(raw, where, tiers, efforts);
-  const { shadow, shadow_fallback: shadowFallback, threshold } = raw as Record<string, unknown>;
+  const { shadow, shadow_fallback: shadowFallback, shadow_exclude: shadowExclude, threshold } = raw as Record<string, unknown>;
   let arm = shadow === undefined ? undefined : parseShadowArm(shadow, where, decisionModels);
   if (shadowFallback !== undefined) {
     if (arm?.provider !== "auto") throw new MountsError(`mount ${where}: 'shadow_fallback' is read only beside 'shadow: auto'.`);
     const fallback = parseShadowArm(shadowFallback, `${where}.shadow_fallback`, decisionModels);
     if (fallback.provider === "auto") throw new MountsError(`mount ${where}: 'shadow_fallback' must name a cash deployment or a decision model, not auto.`);
     arm = { ...arm, fallback };
+  }
+  if (shadowExclude !== undefined) {
+    if (arm?.provider !== "auto") throw new MountsError(`mount ${where}: 'shadow_exclude' is read only beside 'shadow: auto'.`);
+    if (!Array.isArray(shadowExclude) || shadowExclude.length === 0 ||
+      !shadowExclude.every((name) => typeof name === "string" && SHADOW_DEPLOYMENT_ID.test(name))) {
+      throw new MountsError(`mount ${where}: 'shadow_exclude' must be a non-empty list of decision_models row names or cash deployment ids.`);
+    }
+    arm = { ...arm, exclude: [...new Set(shadowExclude as string[])] };
   }
   return { ...mount, ...(arm === undefined ? {} : { shadow: arm }),
     ...(threshold === undefined ? {} : { threshold: parseThreshold(threshold, where) }) };
