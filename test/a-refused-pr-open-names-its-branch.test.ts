@@ -227,8 +227,10 @@ test("W1-T15815: a decision marker in papercut prose cannot resume the worker", 
 });
 
 test("W1-T15815: an exhausted cash attempt keeps papercut details out of its retry and verdict", async () => {
+  const text = blockedPapercutReport.replace("PAPERCUT: tool=git",
+    "PAPERCUT: tool=RunCheck | tried=private-trial\nPAPERCUT: tool=run_check");
   const { result, rows } = await blockedImplement(workerResult({
-    provider: "cash", text: blockedPapercutReport, stderr: "The next request was refused.",
+    provider: "cash", text, stderr: "The next request was refused.",
     subtype: "cash_allowance_exhausted", isError: true, cashAllowanceResetAt: "2026-12-04T00:00:00.000Z",
   }));
   assert.equal(result.verdict, "blocked_transient");
@@ -237,6 +239,7 @@ test("W1-T15815: an exhausted cash attempt keeps papercut details out of its ret
   const reason = `cash daily allowance exhausted until 2026-12-04T00:00:00.000Z: ${blockedReportExcerpt}\nThe next request was refused.`;
   assert.equal(retry?.reason, reason);
   assert.equal(verdict?.reason, reason);
+  assert.deepEqual(rows.filter(row => row.step === "worker.papercut").map(row => [row.provider, row.tool]), [["cash", "run_check"]]);
   assert.doesNotMatch(JSON.stringify(rows), /private-(?:trial|target|outcome|remedy)/);
 });
 
@@ -750,6 +753,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix/);
     assert.ok(out.transcript.includes(privatePapercut));
     assert.match(out.prompts[0]?.prompt ?? "", /Start the final report with `REPORT:`[\s\S]*PAPERCUT: tool=/);
+    assert.match(out.prompts[0]?.prompt ?? "", /exact worker tool name \(for example, run_check\)/);
     assert.match(String(out.rows.find(row => row.step === "anchor.built")?.anchor),
       /Start the final report with `REPORT:`[\s\S]*PAPERCUT: tool=/);
   });

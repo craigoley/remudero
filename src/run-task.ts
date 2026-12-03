@@ -1720,7 +1720,7 @@ import {
 import { buildBundle, renderBundle, verifyBundlePolicyProposalsPin } from "./lib/bundle.js";
 import { parse as parseYaml, parseDocument, isSeq, isMap, isScalar, stringify as stringifyYaml } from "yaml";
 import { ContainmentError, probeContainment, type ProbeExecutor } from "./lib/containment.js";
-import { ProviderCapacityBlockedError, assertOpenWeightToolBoundary, providerEligibility, type ProviderCapacity } from "./lib/worker-provider.js";
+import { OPENWEIGHT_FUNCTIONS, ProviderCapacityBlockedError, assertOpenWeightToolBoundary, providerEligibility, type ProviderCapacity } from "./lib/worker-provider.js";
 import { IsolationError, probeIsolation, type ProbeExecutor as IsolationProbeExecutor } from "./lib/isolation.js";
 import {
   buildExportBundle,
@@ -29817,7 +29817,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       };
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
       const spec = papercutGardenSpec(d, {
-        identifyTool: papercutToolResolver(repoRoot, isPapercutRmdVerb),
+        identifyTool: productionPapercutToolResolver(repoRoot),
         readOpsPlan: ops.read,
         prepareMinter: () => prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions),
       });
@@ -47347,9 +47347,16 @@ function isPapercutRmdVerb(name: string): boolean {
   return COMMANDS.some((command) => command.name === name);
 }
 
+function productionPapercutToolResolver(repoRoot: string) {
+  return papercutToolResolver(repoRoot, isPapercutRmdVerb, {
+    claude: [...IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME],
+    cash: OPENWEIGHT_FUNCTIONS,
+  });
+}
+
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
-    papercutTool: (root) => papercutToolResolver(root, isPapercutRmdVerb),
+    papercutTool: productionPapercutToolResolver,
     // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
     get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
     BRANCH_NAME_CONTRACT_PART,

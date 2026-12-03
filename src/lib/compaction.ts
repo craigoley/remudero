@@ -340,7 +340,8 @@ export const PAPERCUT_REPORT_CONTRACT = [
   "- Start the final report with `REPORT:` on its own line.",
   "- Optional: report each tool problem on its own line within the REPORT:",
   "  `PAPERCUT: tool=<tool name> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
-  "  Name a known command (for example, rmd preflight), or a repository-relative script or workflow.",
+  "  Use the exact worker tool name (for example, run_check), a known command (for example, rmd preflight),",
+  "  or a repository-relative script or workflow.",
   "  Do not include secrets. Omit the line if you did not hit a tool problem.",
 ].join("\n");
 

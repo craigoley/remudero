@@ -22,10 +22,12 @@ const LANDING_CLASS = "file-root-cause";
 const SHADOW_MS = 7 * 24 * 60 * 60 * 1_000;
 
 type PapercutTool = { name: string; owner: string };
-export type PapercutToolResolver = (name: string) => PapercutTool | undefined;
+export type PapercutToolResolver = (name: string, provider?: string) => PapercutTool | undefined;
 
+const PROVIDER_OWNER = "src/lib/worker-provider.ts";
 const TOOL_OWNERS = new Map([
-  ["bash", "src/lib/worker-provider.ts"],
+  ["apply_patch", PROVIDER_OWNER],
+  ["bash", PROVIDER_OWNER],
   ["gh", "src/lib/github-transport.ts"],
   ["git", "src/lib/worktree-git.ts"],
   ["node", "scripts/native-test-run.mjs"],
@@ -35,16 +37,30 @@ const TOOL_OWNERS = new Map([
 
 /** Treat a tool name as evidence only when it resolves to a repository-owned identity. No
  * provider prose, arbitrary paths, arguments or hashes of them cross the ledger boundary. */
-export function papercutToolResolver(repoRoot: string, isRmdVerb: (name: string) => boolean): PapercutToolResolver {
-  return (value) => {
+export function papercutToolResolver(
+  repoRoot: string,
+  isRmdVerb: (name: string) => boolean,
+  workerTools: { claude: readonly string[]; cash: Readonly<Record<string, { name: string }>> },
+): PapercutToolResolver {
+  const claudeNames = new Set(workerTools.claude.map(name => name.toLowerCase()));
+  const cashAliases = new Map(Object.entries(workerTools.cash).map(([alias, tool]) => [alias.toLowerCase(), tool.name]));
+  const cashNames = new Set(cashAliases.values());
+  return (value, provider) => {
     const name = value.trim();
     const verb = /^rmd[ \t]+([a-z][a-z0-9-]*)$/i.exec(name)?.[1]?.toLowerCase();
     if (verb && isRmdVerb(verb)) {
       const module = `src/cli/commands/${verb === "run-task" ? "run-task-verb" : verb}.ts`;
       return { name: `rmd ${verb}`, owner: existsSync(join(repoRoot, module)) ? module : "src/run-task.ts" };
     }
-    const owner = TOOL_OWNERS.get(name.toLowerCase());
-    if (owner) return { name: name.toLowerCase(), owner };
+    const lower = name.toLowerCase();
+    // The Codex adapter reports shell calls as Bash. Cash's shared declared names
+    // refer to its separate wire tools when a Cash worker reports them.
+    const canonical = lower === "exec_command" ? "bash" : lower;
+    const alias = provider === "cash" || !claudeNames.has(canonical) ? cashAliases.get(canonical) : undefined;
+    const cashName = alias ?? canonical;
+    if (cashNames.has(cashName)) return { name: cashName, owner: PROVIDER_OWNER };
+    const owner = TOOL_OWNERS.get(canonical) ?? (claudeNames.has(canonical) ? "src/lib/worker.ts" : undefined);
+    if (owner) return { name: canonical, owner };
     if (/^(?:scripts\/(?:[\w-]+\/)*[\w-]+\.(?:mjs|ts|sh)|\.github\/workflows\/[\w-]+\.ya?ml)$/.test(name) &&
       existsSync(join(repoRoot, name))) return { name, owner: name };
     return undefined;
@@ -63,7 +79,7 @@ export function workerPapercutRows(
   const rows: Array<{ tool: string; tool_fingerprint: string; task_class: string; provider: string }> = [];
   let refused = parsed.missingTool;
   for (const name of parsed.tools) {
-    const tool = identifyTool(name);
+    const tool = identifyTool(name, context.provider);
     if (tool === undefined) {
       refused++;
       continue;

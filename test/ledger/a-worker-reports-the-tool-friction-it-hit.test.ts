@@ -15,7 +15,11 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { noPrReportExcerpt, parseReport, workerFailureExcerpt } from "#src/lib/worker.js";
+import {
+  IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME,
+  noPrReportExcerpt, parseReport, workerFailureExcerpt,
+} from "#src/lib/worker.js";
+import { OPENWEIGHT_FUNCTIONS } from "#src/lib/worker-provider.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -38,6 +42,7 @@ async function fixture(t: TestContext) {
   mkdirSync(join(root, "src", "lib"), { recursive: true });
   writeFileSync(join(root, "src", "lib", "worktree-git.ts"), "");
   writeFileSync(join(root, "src", "lib", "github-transport.ts"), "");
+  writeFileSync(join(root, "src", "lib", "worker-provider.ts"), "");
   const ledger = join(stateDir, LEDGER_FILENAME);
   writeFileSync(ledger, "");
   let now = START;
@@ -50,7 +55,10 @@ async function fixture(t: TestContext) {
   const landings: GardenLandOpts[] = [];
   const scorecards: Array<Record<string, unknown>> = [];
   const clock = { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() };
-  const identifyTool = papercutToolResolver(root, () => false);
+  const identifyTool = papercutToolResolver(root, () => false, {
+    claude: [...IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME],
+    cash: OPENWEIGHT_FUNCTIONS,
+  });
   const deps: GardenerDeps = {
     repoRoot: root, stateDir, clock, seed: 1,
     log: (step, fields) => { if (step === "papercuts.scorecard" && fields) scorecards.push(fields); },
@@ -67,15 +75,15 @@ async function fixture(t: TestContext) {
     identifyTool, readOpsPlan: () => readOps(),
     prepareMinter: () => () => `W1-T${9000 + ++mints}`,
   });
-  const logReport = (runId: string, body: string) => {
-    const { rows, refused } = workerPapercutRows(parseWorkerPapercuts(body), identifyTool, { taskClass: "src", provider: "claude" });
+  const logReport = (runId: string, body: string, provider = "claude") => {
+    const { rows, refused } = workerPapercutRows(parseWorkerPapercuts(body), identifyTool, { taskClass: "src", provider });
     for (const row of rows) appendLedger(ledger, {
       step: WORKER_PAPERCUT_STEP, run_id: runId, task_id: "W1-T1000", ...row,
     }, { clock: fixedClock(now) });
     return { recorded: rows.length, refused };
   };
   return {
-    root, stateDir, ledger, landings, scorecards, logReport, spec, clock, WORKER_PAPERCUT_STEP,
+    root, stateDir, ledger, landings, scorecards, identifyTool, logReport, spec, clock, WORKER_PAPERCUT_STEP,
     landUsing: (publish: GardenCheckoutAsync["land"]) => { land = publish; },
     readOpsUsing: (reader: () => PlanOpsRead) => { readOps = reader; },
     pass: () => runPapercutGarden(spec(), deps),
@@ -158,6 +166,29 @@ test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
   ]) {
     assert.deepEqual(f.logReport("example-run", inReport(example)), { recorded: 0, refused: 0 }, example);
   }
+  assert.deepEqual(f.logReport("cash-check", reported("run_check"), "cash"), { recorded: 1, refused: 0 });
+  for (const declared of IMPLEMENT_CASH_TOOLS) {
+    const wireName = OPENWEIGHT_FUNCTIONS[declared]!.name;
+    const owner = { name: wireName, owner: "src/lib/worker-provider.ts" };
+    assert.deepEqual(f.identifyTool(declared, "cash"), owner, declared);
+    assert.deepEqual(f.identifyTool(wireName), owner, wireName);
+  }
+  for (const declared of [...IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME]) {
+    const name = declared.toLowerCase();
+    assert.deepEqual(f.identifyTool(declared, "claude"), {
+      name, owner: name === "bash" ? "src/lib/worker-provider.ts" : "src/lib/worker.ts",
+    });
+  }
+  assert.deepEqual(f.identifyTool("exec_command", "codex"), f.identifyTool("Bash", "codex"));
+  assert.deepEqual(f.identifyTool("apply_patch", "codex"), { name: "apply_patch", owner: "src/lib/worker-provider.ts" });
+  for (const unknown of ["run_check unit_test", "apply_patch private.diff", "mcp__unrelated__rule", "web_search", "unknown_tool"]) {
+    assert.deepEqual(f.logReport("unregistered-tool", reported(unknown), "cash"), { recorded: 0, refused: 1 }, unknown);
+  }
+  const rows = readFileSync(f.ledger, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  const cash = rows.find(row => row.run_id === "cash-check");
+  assert.equal(cash?.tool, "run_check");
+  assert.equal(cash?.provider, "cash");
+  assert.doesNotMatch(JSON.stringify(cash), /private-dir|secret marker|private fix/);
 });
 
 test("W1-T15815: two runs reporting the same tool fingerprint file one task", async t => {
@@ -207,6 +238,25 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
   await f.pass();
   assert.equal(f.landings.length, 1, "the ops plan's same origin suppresses another task after merge");
   assert.equal(f.mints(), 1);
+
+  await t.test("cash aliases file at the adapter and do not combine with similarly named Claude tools", async t => {
+    const f = await fixture(t);
+    await f.pass();
+    f.after(DAY);
+    f.logReport("cash-declared", reported("RunCheck"), "cash");
+    f.logReport("cash-wire", reported("run_check"), "cash");
+    f.logReport("cash-read", reported("Read"), "cash");
+    f.logReport("claude-read", reported("Read"), "claude");
+    f.after(7 * DAY);
+    await f.pass();
+    assert.equal(f.mints(), 1);
+    assert.equal(f.landings.length, 1);
+    assert.equal(f.landings[0]?.paths.length, 1);
+    const path = f.landings[0]!.paths[0]!;
+    const [task] = loadPlanFromYaml(readFileSync(join(f.root, path), "utf8"), path).tasks;
+    assert.equal(task?.files?.[0], "src/lib/worker-provider.ts");
+    assert.match(task?.title ?? "", /run_check$/);
+  });
 
   await t.test("a fetched public landing suppresses a duplicate with a stale checkout", async t => {
     const f = await fixture(t);
