@@ -20,7 +20,7 @@ import type { ReviewFollowUp } from "./review.js";
 /** The severities a note carries. A "high" finding is a defect the verdict judged, never a note. */
 const NOTE_SEVERITIES: ReadonlySet<string> = new Set(["low", "medium"]);
 
-/** The hidden marker one inline note carries: the finding's round-independent lineage key. */
+/** The hidden marker one inline note carries: its round-independent key ({@link inlineNoteKeys}). */
 export function inlineNoteMarker(lineageKey: string): string {
   return `<!-- rmd-review-note:${lineageKey} -->`;
 }
@@ -52,22 +52,40 @@ export interface InlineNotePorts {
 
 export interface InlineNoteResult { posted: string[]; already: string[] }
 
+/**
+ * Each note's marker key. A lineage key leaves the line number out so it survives a line shift between rounds, which
+ * also gives two findings on identical added lines one key. The key is the lineage key and the note's rank among the
+ * notes sharing it, by line: distinct anchors keep distinct markers, and a shift that keeps their order keeps the keys.
+ */
+export function inlineNoteKeys(notes: readonly ReviewFinding[]): string[] {
+  const lines = new Map<string, number[]>();
+  for (const f of notes) {
+    const seen = lines.get(f.lineageKey) ?? [];
+    if (!seen.includes(f.anchor.line)) seen.push(f.anchor.line);
+    lines.set(f.lineageKey, seen);
+  }
+  for (const seen of lines.values()) seen.sort((a, b) => a - b);
+  return notes.map((f) => `${f.lineageKey}:${lines.get(f.lineageKey)!.indexOf(f.anchor.line)}`);
+}
+
 /** Post the notes not already on the PR, all in one COMMENT review. Nothing new posts nothing. */
 export async function postInlineNotes(headSha: string, notes: readonly ReviewFinding[], ports: InlineNotePorts): Promise<InlineNoteResult> {
   const result: InlineNoteResult = { posted: [], already: [] };
   if (notes.length === 0) return result;
   const bodies = await ports.existingBodies();
-  const fresh: ReviewFinding[] = [];
-  for (const note of notes) {
-    if (bodies.some((b) => b.includes(inlineNoteMarker(note.lineageKey))) || fresh.some((f) => f.lineageKey === note.lineageKey)) {
-      result.already.push(note.lineageKey);
-    } else fresh.push(note);
-  }
+  const keys = inlineNoteKeys(notes);
+  const fresh: Array<{ note: ReviewFinding; key: string }> = [];
+  notes.forEach((note, i) => {
+    const key = keys[i]!;
+    if (bodies.some((b) => b.includes(inlineNoteMarker(key))) || fresh.some((f) => f.key === key)) result.already.push(key);
+    else fresh.push({ note, key });
+  });
   if (fresh.length === 0) return result;
   await ports.postReview({ commitSha: headSha,
     body: `Review notes: ${fresh.length} non-blocking suggestion${fresh.length === 1 ? "" : "s"} from the reviewer. They do not change the verdict.`,
-    comments: fresh.map((f) => ({ path: f.anchor.path, line: f.anchor.line, side: "RIGHT" as const, body: inlineNoteBody(f) })) });
-  result.posted.push(...fresh.map((f) => f.lineageKey));
+    comments: fresh.map(({ note, key }) => ({ path: note.anchor.path, line: note.anchor.line, side: "RIGHT" as const,
+      body: inlineNoteBody({ ...note, lineageKey: key }) })) });
+  result.posted.push(...fresh.map((f) => f.key));
   return result;
 }
 

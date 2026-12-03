@@ -5,11 +5,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { defaultReviewNotePorts, deliverReviewNotesAfterPost, REVIEW_NOTES_DELIVERED_STEP, REVIEW_NOTES_FAILED_STEP } from "#src/cli/commands/review.js";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { defaultReviewNotePorts, deliverReviewNotesAfterPost, opsNotesDestination, REVIEW_NOTES_DELIVERED_STEP, REVIEW_NOTES_FAILED_STEP } from "#src/cli/commands/review.js";
 import type { ReviewFinding } from "#src/lib/review-findings.js";
 import {
-  inlineNoteBody, inlineNoteMarker, liveInlineNotePorts, noteFollowUp, postInlineNotes, reviewNoteFindings, type InlineNotePorts,
+  inlineNoteBody, inlineNoteKeys, inlineNoteMarker, liveInlineNotePorts, noteFollowUp, postInlineNotes, reviewNoteFindings, type InlineNotePorts,
 } from "#src/lib/review-inline-notes.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const HEAD = "a".repeat(40);
 
@@ -45,25 +49,35 @@ test("W1-T15992 criterion 1: each verified changed-line low or medium finding po
   await t.test("one COMMENT review at the head carries one inline comment per note, each with its marker and fix", async () => {
     const gh = notePorts();
     const result = await postInlineNotes(HEAD, [finding({ key: "k1" }), finding({ key: "k2", remedy: null, anchor: { path: "src/b.ts", line: 7, kind: "changed", status: "verified", evidenceDigest: "d" } })], gh.ports);
-    assert.deepEqual(result, { posted: ["k1", "k2"], already: [] });
+    assert.deepEqual(result, { posted: ["k1:0", "k2:0"], already: [] });
     assert.equal(gh.posted.length, 1, "one review for the round");
     const [review] = gh.posted;
     assert.equal(review!.commitSha, HEAD);
     assert.match(review!.body, /2 non-blocking suggestions .* They do not change the verdict\./);
     assert.deepEqual(review!.comments.map((c) => [c.path, c.line, c.side]), [["src/changed.ts", 3, "RIGHT"], ["src/b.ts", 7, "RIGHT"]]);
-    assert.equal(review!.comments[0]!.body, `${inlineNoteMarker("k1")}\n**Review note (not blocking, naming):** the flag name hides ` +
+    assert.equal(review!.comments[0]!.body, `${inlineNoteMarker("k1:0")}\n**Review note (not blocking, naming):** the flag name hides ` +
       "that it is a boolean\n\nSuggested fix: rename changed to isChanged");
     assert.doesNotMatch(review!.comments[1]!.body, /Suggested fix/, "a note without a remedy names none");
   });
 
   await t.test("a later round never posts a note already on the PR, and nothing new posts nothing", async () => {
-    const gh = notePorts([inlineNoteBody(finding({ key: "k1" }))]);
+    const gh = notePorts([inlineNoteBody(finding({ key: "k1:0" }))]);
     assert.deepEqual(await postInlineNotes(HEAD, [finding({ key: "k1" }), finding({ key: "k1" }), finding({ key: "k3" })], gh.ports),
-      { posted: ["k3"], already: ["k1", "k1"] });
-    assert.deepEqual(gh.posted.flatMap((r) => r.comments.map((c) => c.body.split("\n")[0])), [inlineNoteMarker("k3")]);
-    assert.deepEqual(await postInlineNotes(HEAD, [finding({ key: "k3" })], gh.ports), { posted: [], already: ["k3"] });
+      { posted: ["k3:0"], already: ["k1:0", "k1:0"] });
+    assert.deepEqual(gh.posted.flatMap((r) => r.comments.map((c) => c.body.split("\n")[0])), [inlineNoteMarker("k3:0")]);
+    assert.deepEqual(await postInlineNotes(HEAD, [finding({ key: "k3" })], gh.ports), { posted: [], already: ["k3:0"] });
     assert.deepEqual(await postInlineNotes(HEAD, [], gh.ports), { posted: [], already: [] });
     assert.equal(gh.posted.length, 1);
+  });
+
+  await t.test("two findings on identical added lines share a lineage key and still post as two notes, in any round", async () => {
+    const at = (line: number) => finding({ key: "same", anchor: { path: "test/x.test.ts", line, kind: "changed", status: "verified", evidenceDigest: `d${line}` } });
+    assert.deepEqual(inlineNoteKeys([at(125), at(117)]), ["same:1", "same:0"]);
+    const gh = notePorts();
+    assert.deepEqual(await postInlineNotes(HEAD, [at(117), at(125)], gh.ports), { posted: ["same:0", "same:1"], already: [] });
+    assert.deepEqual(gh.posted[0]!.comments.map((c) => c.line), [117, 125]);
+    assert.deepEqual(await postInlineNotes(HEAD, [at(119), at(127)], gh.ports), { posted: [], already: ["same:0", "same:1"] },
+      "a later round whose lines shifted posts neither again");
   });
 
   await t.test("the live calls page the review comments and submit the review body as JSON", async () => {
@@ -94,31 +108,56 @@ test("W1-T15992 criterion 2: an ops-catalog task's notes are filed as follow-up 
   const note = finding({ key: "k1" });
   await deliverReviewNotesAfterPost({ catalog: "ops", owner: "acme", repo: "remudero", prNumber: 41, headSha: HEAD,
     provider: "codex", model: "gpt-6.2-sol", notes: [note], ports: gh.ports,
+    opsDestination: () => ({ private: true }),
     filer: async (input) => { filed.push(input); return { filed: ["e1"], updated: [], unchanged: [], triaged: [] }; } }, log);
   assert.equal(gh.posted.length, 0, "nothing reaches the public PR");
-  assert.deepEqual(filed, [{ owner: "acme", repo: "remudero", prNumber: 41, headSha: HEAD, provider: "codex", model: "gpt-6.2-sol",
+  assert.deepEqual([...filed], [{ owner: "acme", repo: "remudero", prNumber: 41, headSha: HEAD, provider: "codex", model: "gpt-6.2-sol",
     followUps: [noteFollowUp(note)] }]);
   assert.equal(noteFollowUp(note).clause,
     "note at src/changed.ts:3 (naming): the flag name hides that it is a boolean Fix: rename changed to isChanged");
   assert.deepEqual(rows.map(([s, e]) => [s, e.where, e.notes]), [[REVIEW_NOTES_DELIVERED_STEP, "filed", 1]]);
   rows.length = 0;
   await deliverReviewNotesAfterPost({ catalog: "ops", owner: "acme", repo: "remudero", prNumber: 41, headSha: HEAD,
-    provider: "codex", model: "gpt-6.2-sol", notes: [note], ports: gh.ports, filer: null }, log);
+    provider: "codex", model: "gpt-6.2-sol", notes: [note], ports: gh.ports, filer: null, opsDestination: () => ({ private: true }) }, log);
   assert.deepEqual([gh.posted.length, rows.length], [0, 0], "no filer files nothing and posts nothing");
+
+  // Queued feedback lands in the public checkout unless a private destination takes the feedback kind: withhold then.
+  filed.length = 0;
+  await deliverReviewNotesAfterPost({ catalog: "ops", owner: "acme", repo: "remudero", prNumber: 41, headSha: HEAD,
+    provider: "codex", model: "gpt-6.2-sol", notes: [note], ports: gh.ports,
+    opsDestination: () => ({ private: false, reason: "no plan destination is configured" }),
+    filer: async (input) => { filed.push(input); return { filed: ["e1"], updated: [], unchanged: [], triaged: [] }; } }, log);
+  assert.deepEqual([filed.length, gh.posted.length], [0, 0], "a public destination receives no ops note");
+  assert.deepEqual(rows.map(([s, e]) => [s, e.where, e.reason]), [[REVIEW_NOTES_FAILED_STEP, "filed",
+    "withheld: an ops-catalog task's notes land only in a private plan destination, and no plan destination is configured"]]);
+});
+
+test("W1-T15992 criterion 2: only a plan destination that takes the feedback kind is private", (t) => {
+  const stateDir = ownedFixtureDir(t, "review-notes-destination").dir;
+  assert.deepEqual(opsNotesDestination(stateDir), { private: false, reason: "no plan destination is configured" });
+  const write = (record: unknown) => writeFileSync(join(stateDir, "plan-destination.json"), JSON.stringify(record));
+  write({ repository: "acme/remudero-ops", kinds: ["task", "decision"] });
+  assert.deepEqual(opsNotesDestination(stateDir), { private: false, reason: "the plan destination does not take the feedback kind" });
+  write({ repository: "acme/remudero-ops", kinds: ["feedback"] });
+  assert.deepEqual(opsNotesDestination(stateDir), { private: true });
+  writeFileSync(join(stateDir, "plan-destination.json"), "{");
+  const unreadable = opsNotesDestination(stateDir);
+  assert.equal(unreadable.private, false);
+  assert.match((unreadable as { reason: string }).reason, /^the plan destination is unreadable \(.*not valid JSON\)$/);
 });
 
 test("W1-T15992 criterion 3: invariant:notes-change-no-verdict — delivery runs after the post; a failure is one row, and no notes, no PR number or no ports do nothing", async (t) => {
   const rows: Array<[string, Record<string, unknown>]> = [];
   const log = (step: string, extra: Record<string, unknown> = {}) => { rows.push([step, extra]); };
   const base = { owner: "acme", repo: "remudero", prNumber: 41 as number | undefined, headSha: HEAD, provider: "codex",
-    model: "gpt-6.2-sol", filer: null };
+    model: "gpt-6.2-sol", filer: null, opsDestination: () => ({ private: true }) as const };
 
   await t.test("a public task's notes post inline and write one delivered row", async () => {
     rows.length = 0;
     const gh = notePorts();
     await deliverReviewNotesAfterPost({ ...base, catalog: "public", notes: [finding({ key: "k1" })], ports: gh.ports }, log);
     assert.equal(gh.posted.length, 1);
-    assert.deepEqual(rows.map(([s, e]) => [s, e.where, e.posted]), [[REVIEW_NOTES_DELIVERED_STEP, "inline", ["k1"]]]);
+    assert.deepEqual(rows.map(([s, e]) => [s, e.where, e.posted]), [[REVIEW_NOTES_DELIVERED_STEP, "inline", ["k1:0"]]]);
   });
 
   await t.test("a refused post writes one failed row and returns normally", async () => {

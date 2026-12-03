@@ -18,6 +18,7 @@ import * as outcomeClass from "#src/lib/review-outcome-class.js";
 import * as review from "#src/lib/review.js";
 import * as health from "#src/lib/reviewer-health.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import type { InlineNotePorts } from "#src/lib/review-inline-notes.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -84,13 +85,14 @@ const MOUNTS = {
 } as const;
 
 /** The production review command over a real checkout with observable grep proof results. */
-function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: Criterion) {
+/** `changedLine` puts CODE_DIFF's added line first in the target, so a REVIEW_FINDING anchored there verifies (W1-T15992). */
+function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: Criterion, opts: { changedLine?: boolean } = {}) {
   const repo = gitRepo({ scope: t, kind: "semantic-downgrade-review" });
   const criteria = failingCriterion ? [criterion, failingCriterion] : [criterion];
   const target = criterion.proof.replace(/^grep: .* in /, "");
   const marker = criterion.proof.replace(/^grep: (.*) in .*$/, "$1");
   mkdirSync(join(repo.dir, dirname(target)), { recursive: true });
-  writeFileSync(join(repo.dir, target), `test("${marker}", () => {});\n`);
+  writeFileSync(join(repo.dir, target), `${opts.changedLine ? "export const changed = true;\n" : ""}test("${marker}", () => {});\n`);
   if (failingCriterion) {
     const missingMarkerTarget = failingCriterion.proof.replace(/^grep: .* in /, "");
     mkdirSync(join(repo.dir, dirname(missingMarkerTarget)), { recursive: true });
@@ -117,6 +119,7 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
     mount?: keyof typeof MOUNTS; ledger?: string; headRefName?: string; shadow?: boolean; inputBody?: string;
     readReviewStatusHistory?: review.ReviewStatusHistoryReader;
     fileReviewFollowUps?: reviewCommand.ReviewFollowUpFiler;
+    reviewNotePorts?: InlineNotePorts;
   } = {}) => {
     const mount = MOUNTS[opts.mount ?? "sol"];
     const ledgerPath = join(repo.dir, opts.ledger ?? "ledger.ndjson");
@@ -133,6 +136,7 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
       say: () => {}, account: (worker: unknown) => worker, spawnReviewer: true, readReviewReuseFacts: () => undefined,
       readReviewStatusHistory: opts.readReviewStatusHistory,
       ...(opts.fileReviewFollowUps ? { fileReviewFollowUps: opts.fileReviewFollowUps } : {}),
+      ...(opts.reviewNotePorts ? { reviewNotePorts: opts.reviewNotePorts } : {}),
       runtimeImageSha: null,
       reviewerSpawnWorker: async (args: { prompt: string }) => {
         prompts.push(args.prompt);
@@ -727,4 +731,29 @@ test("W1-T13849 guard: every other withheld reason and outcome classes and count
   assert.deepEqual(health.shaCounts(opened.shas[S]!), { k: 2, n: 2 });
   assert.deepEqual(opened.incident?.signature, ["required-semantic-incomplete-verdicts"], "other-reason holds regress the sha as before");
   assert.deepEqual(h.steps.filter(step => step === "reviewer.regression_opened"), ["reviewer.regression_opened"]);
+});
+
+test("W1-T15992 criterion 3: through the production review a note posts inline only after the status, and a refused post leaves the verdict as posted", async (t) => {
+  const { drive, shim, ledgerPath } = reviewFixture(t, W1_T12176, undefined, { changedLine: true });
+  const target = W1_T12176.proof.replace(/^grep: .* in /, "");
+  const note = `REVIEW_FINDING {"criterion":1,"category":"naming","severity":"low","mechanism":"the flag name hides that it ` +
+    `is a boolean","remedy":"rename changed to isChanged","anchor":{"path":"${target}","line":1,"kind":"changed"}}`;
+  const seen: Array<{ comments: unknown; postedFirst: boolean; statusFirst: boolean }> = [];
+  const { verdict, rows } = await drive(`REVIEW_VERDICT 1: PASS\n${note}`, {
+    reviewNotePorts: {
+      existingBodies: async () => [],
+      postReview: async (review) => {
+        seen.push({ comments: review.comments.map((c) => [c.path, c.line, c.side]),
+          postedFirst: readFileSync(ledgerPath, "utf8").includes('"step":"review.posted"'),
+          statusFirst: shim.calls().some((call) => call.includes("/statuses/") && call.includes("remudero-review")) });
+        throw new Error("HTTP 422: line must be part of the diff");
+      },
+    },
+  });
+  assert.equal(verdict.state, "success", verdict.summary);
+  assert.deepEqual(seen, [{ comments: [[target, 1, "RIGHT"]], postedFirst: true, statusFirst: true }],
+    "one note, posted after the status and its review.posted row");
+  assert.equal(rows.find(row => row.step === "review.posted")?.state, "success", "a refused note changes no verdict");
+  const failed = rows.filter(row => row.step === "review.notes_failed");
+  assert.deepEqual(failed.map(row => [row.where, row.error]), [["inline", "HTTP 422: line must be part of the diff"]]);
 });
