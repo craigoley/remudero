@@ -1362,6 +1362,8 @@ import {
   VERIFY_HUMAN_JUDGED_STEP,
   judgeVerifyHumanShard,
   observedStateKey,
+  lifetimeObservationKey,
+  latestLifetimeVerdictRows,
   automationProposalFromJudgedShard,
   proposalFromJudgedShard,
   realVerifyHumanJudge,
@@ -39726,11 +39728,9 @@ export async function routeAdaptiveLifetimePressure(
       .filter((row) => streakRefusal(row) === undefined)
       .map((row) => `${String(row.verdict ?? "unavailable")}: ${String(row.reason ?? row.stage ?? "no reason recorded")}`);
     const ruling = latestLifetimeOperatorRuling(task.note);
-    const key = `${task.id}:adaptive-lifetime=${attributableDispatches}:capacity=${capacityRefusals}:` +
-      `open=${openPrEvidence}:merged=${mergeEvidence}:last=verdict:${lastVerdict}:${terminalRows.length}` +
-      (ruling ? `:ruling=${ruling.date}:${ruling.decision}` : "") +
-      // W1-T13754: an amended contract is a new observed state, so a verdict about the old one is not reused.
-      `:contract=${lifetimeContractDigest(task)}`;
+    const key = lifetimeObservationKey({ taskId: task.id, attributableDispatches, capacityRefusals,
+      openPrEvidence, mergeEvidence, lastVerdict, terminalVerdicts: terminalRows.length,
+      ruling, contractDigest: lifetimeContractDigest(task) });
     if (attributableDispatches === 0) {
       infraOnly.push(task.id);
       if (!rows.some((row) => row.step === "dispatch.lifetime_pressure.infra_only" && row.task_id === task.id && row.observed_state === key)) {
@@ -39770,9 +39770,10 @@ export async function routeAdaptiveLifetimePressure(
       log: (step, fields) => appendLedger(deps.ledgerPath, { run_id: deps.runId, step, ...fields } as LedgerLine),
       spawns: deps.shadowJudgeSpawns,
     });
+  const priorRows = await rowsWithArchivedVerifyHumanVerdictsAsync(deps.ledgerPath, rows);
   const result = await routeVerifyHumanBacklog(shards, {
     judge: async (shard) => rulings.get(observedStateKey(shard)) ?? judge(shard),
-    priorVerdicts: priorVerifyHumanVerdicts(await rowsWithArchivedVerifyHumanVerdictsAsync(deps.ledgerPath, rows)),
+    priorVerdicts: priorVerifyHumanVerdicts(latestLifetimeVerdictRows(priorRows)),
     maxJudged: tasks.length,
     stageProposal: (proposal) =>
       void stageInboxProposalOnce(join(deps.config.root, "state", "inbox-proposals.json"), proposal),
