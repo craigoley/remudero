@@ -4,7 +4,7 @@
  * cash spawn here is a fake: no network and no paid call runs.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -18,7 +18,7 @@ import { memberMisfit, renderedCashPrompt, shadowJudgeCall, shadowMountsRoot, ty
 import { loadMounts, mountsPath, MountsError, validateMounts, type DecisionCandidate, type JudgeMount } from "#src/lib/mounts.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs } from "#src/lib/worker.js";
-import { clearOpenWeightAbsence, markOpenWeightDeploymentAbsent, openWeightEstimatedTokens, selectOpenWeightModel } from "#src/lib/worker-provider.js";
+import { CASH_TPM_STATE_FILE, clearOpenWeightAbsence, markOpenWeightDeploymentAbsent, resetLearnedCashCapacity, openWeightEstimatedTokens, selectOpenWeightModel } from "#src/lib/worker-provider.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TABLE = parseYaml(readFileSync(mountsPath(REPO_ROOT), "utf8")) as Record<string, unknown>;
@@ -43,7 +43,7 @@ interface Seen { asked: Array<{ name: string; input: string }>; spawned: Array<{
 
 async function run(role: ShadowJudgeCall<string>["role"], mount: JudgeMount, input: string,
   seams: { pool?: JudgeShadowPoolMember[]; alternatives?: JudgeShadowPoolMember[] | (() => JudgeShadowPoolMember[]); learnedLimit?: (deployment: string) => number | undefined;
-    cwd?: string; spawn?: (args: SpawnWorkerArgs) => void }, seen: Seen) {
+    cwd?: string; spawn?: (args: SpawnWorkerArgs) => Record<string, unknown> | void; stateRoot?: string; env?: NodeJS.ProcessEnv }, seen: Seen) {
   const reply = (candidate: DecisionCandidate): DecisionAnsweredRow => ({ role, input_digest: "d", candidate: candidate.name, deployment: candidate.deployment,
     shape: candidate.shape, model_surface: "decisions", outcome: "answered", served_model: null, latency_ms: 300, reserved_usd: 0.001, settled_usd: 0.0002,
     held_usd: 0, usage: null, question_count: 1, answers: [{ name: "x", outcome: "distribution", confidence: null,
@@ -51,11 +51,13 @@ async function run(role: ShadowJudgeCall<string>["role"], mount: JudgeMount, inp
   await shadowJudgeCall({ role, key: "W1-T1:abcdef1", mount, input,
     primaryArgs: { cwd: seams.cwd ?? REPO_ROOT, prompt: input, tools: [] } as unknown as SpawnWorkerArgs, primary: { costUsd: 0.003 }, primaryAnswer: "low",
     parse: (text) => text.trim(), agreementKey: (v) => v,
-    spawn: async (args) => { seams.spawn?.(args); seen.spawned.push({ model: args.routingTrial?.models?.[0] ?? "?", prompt: String(args.prompt) }); return { sessionId: "s", costUsd: 0.001, numTurns: 1, text: "low", subtype: "success" } as never; },
+    spawn: async (args) => { const over = seams.spawn?.(args); seen.spawned.push({ model: args.routingTrial?.models?.[0] ?? "?", prompt: String(args.prompt) });
+      return { sessionId: "s", costUsd: 0.001, numTurns: 1, text: "low", subtype: "success", ...over } as never; },
     log: (step, fields) => seen.rows.push({ step, ...fields }),
-    decisions: { config: () => ({ claudeBin: "/unused", root: "/unused", workerProviders: { cashEndpoint: "https://default.example.test",
+    decisions: { config: () => ({ claudeBin: "/unused", root: seams.stateRoot ?? "/unused", workerProviders: { cashEndpoint: "https://default.example.test",
       cashDeploymentEndpoints: { "gpt-6.1-terra": { endpoint: "https://named.example.test", keyEnv: "NAMED_KEY" } } } }) as unknown as Config,
-      env: { [DEFAULT_CASH_KEY_ENV]: "fake", NAMED_KEY: "fake" }, learnedLimit: seams.learnedLimit ?? (() => undefined),
+      env: seams.env ?? { [DEFAULT_CASH_KEY_ENV]: "fake", NAMED_KEY: "fake" },
+      ...(seams.stateRoot === undefined ? { learnedLimit: seams.learnedLimit ?? (() => undefined) } : {}),
       ask: async (_config, request: Parameters<typeof askDecisionModel>[1]) => { seen.asked.push({ name: request.candidate.name, input: String(request.input) }); return reply(request.candidate); },
       ...(seams.pool === undefined ? {} : { pool: () => seams.pool! }), ...(seams.alternatives === undefined ? {} : { alternatives: typeof seams.alternatives === "function" ? seams.alternatives : () => seams.alternatives as JudgeShadowPoolMember[] }) } });
 }
@@ -123,6 +125,54 @@ test("W1-T15906 criterion 2: a cash member is measured on the prompt the worker 
   const rerouted = seen.rows.filter((row) => row.rerouted_from === DEEPSEEK);
   assert.ok(rerouted.length > 0, "the draws that fell on DeepSeek are rerouted");
   assert.ok(rerouted.every((row) => row.step === "judge_shadow.compared"));
+});
+
+/** What the worker returns when the transport's 429 shows the serialized request is over the deployment's limit. */
+const transportShortfall = (deployment: string, estimatedTokens: number, limitTokens: number) =>
+  ({ openWeightCapacityShortfall: { reason: "capacity_shortfall", deployment, estimatedTokens, limitTokens } });
+
+test("W1-T15906 criterion 2: a member whose own transport refuses the request for its size hands it to a pool member that holds it", async () => {
+  // The shadow cannot rebuild the worker's serialized body, so a draw that looked like a fit can still be refused by
+  // the transport's own sizing; that refusal goes back into the fit loop over the members not yet tried.
+  const pool = [cashMember(DEEPSEEK), decisionMember("systemone-eastus2")];
+  const seen = fresh();
+  for (let i = 0; i < 24; i += 1) {
+    await run("ci-judge", AUTO, `case ${i} `.padEnd(45_100, "x"), { pool,
+      spawn: (args) => (args.routingTrial?.models?.[0] === DEEPSEEK ? transportShortfall(DEEPSEEK, 12_204, 20_000) : undefined) }, seen);
+  }
+  const refusedDraws = seen.spawned.filter((s) => s.model === DEEPSEEK).length;
+  assert.ok(refusedDraws > 0, "some draws fall on DeepSeek and are refused by its transport");
+  assert.equal(seen.asked.length, 24, "every call is answered, the refused ones by SystemOne");
+  assert.equal(seen.rows.length, 24);
+  assert.ok(seen.rows.every((row) => row.step === "judge_shadow.compared"));
+  const rerouted = seen.rows.filter((row) => row.rerouted_from === DEEPSEEK);
+  assert.equal(rerouted.length, refusedDraws);
+  for (const row of rerouted) {
+    assert.equal(row.shadow_model, "systemone-eastus2");
+    assert.equal(row.rerouted_reason, "DeepSeek-V4-Flash needs 12204 tokens; its limit is 20000");
+  }
+});
+
+test("W1-T15906 criterion 2: on a cold start the fit check reads the learned limits the host persisted", async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15906-cold-`));
+  resetLearnedCashCapacity();
+  try {
+    mkdirSync(join(stateRoot, "state"), { recursive: true });
+    writeFileSync(join(stateRoot, "state", CASH_TPM_STATE_FILE), JSON.stringify({
+      [JSON.stringify(["https://default.example.test", "decision-1"])]: { limitTokens: 100, observedAt: "2026-12-03T00:00:00.000Z", renewalSeconds: 60 } }));
+    const config = () => ({ claudeBin: "/unused", root: stateRoot, workerProviders: { cashEndpoint: "https://default.example.test" } }) as unknown as Config;
+    assert.match(memberMisfit(decisionMember("systemone-eastus2").arm, SMALL(0), { config, env: { [DEFAULT_CASH_KEY_ENV]: "fake" } } as never) ?? "",
+      /decision-1 has learned a limit of 100 tokens per minute/, "the drawn member's own fit check reads the persisted limit");
+    resetLearnedCashCapacity();
+    const seen = fresh();
+    for (let i = 0; i < 12; i += 1) await run("fix-progress", AUTO, SMALL(i), { pool: [decisionMember("systemone-eastus2"), decisionMember("decisions-eastus")], stateRoot }, seen);
+    assert.ok(!seen.asked.some((a) => a.name === "systemone-eastus2"), "decision-1's persisted 100-token limit is read before the draw");
+    assert.equal(seen.asked.length, 12);
+    assert.ok(seen.rows.some((row) => /learned a limit of 100 tokens per minute/.test(String(row.rerouted_reason))));
+  } finally {
+    resetLearnedCashCapacity();
+    rmSync(stateRoot, { recursive: true, force: true });
+  }
 });
 
 test("W1-T15906 criterion 3: the risk judge's named decision shadow hands a request it cannot hold to a member that can", async () => {
@@ -220,6 +270,18 @@ test("W1-T15906 criterion 3: an alternative whose deployment answered 404 is pas
   }
 });
 
+test("W1-T15906 criterion 3: a mapped cash alternative whose key is not set is passed over, as the worker refuses it", async () => {
+  const seen = fresh();
+  await run("risk-judge", NAMED, `case 12 `.padEnd(150_884, "x"), { alternatives: [cashMember("gpt-6.1-terra"), cashMember(DEEPSEEK)],
+    env: { [DEFAULT_CASH_KEY_ENV]: "fake" } }, seen);
+  assert.deepEqual(seen.spawned.map((s) => s.model), [DEEPSEEK], "the deployment whose key resolves answers");
+  assert.equal(seen.rows[0]!.rerouted_from, "systemone-eastus2");
+  const none = fresh();
+  await run("risk-judge", NAMED, `case 13 `.padEnd(150_884, "x"), { alternatives: [cashMember("gpt-6.1-terra")], env: { [DEFAULT_CASH_KEY_ENV]: "fake" } }, none);
+  assert.deepEqual(none.spawned, []);
+  assert.match(String(none.rows[0]!.reason), /no other member fits: gpt-6\.1-terra \(NAMED_KEY is not set\)/);
+});
+
 test("W1-T15906 criterion 4: when no member fits, nothing is sent and one skipped row names every member considered", async () => {
   const seen = fresh();
   await run("risk-judge", NAMED, BIG(2), { alternatives: [decisionMember("systemone-1-1-eastus2")] }, seen);
@@ -250,6 +312,16 @@ test("W1-T15906 criterion 4: when no member fits, nothing is sent and one skippe
   assert.equal(cash.rows[0]!.step, "judge_shadow.skipped");
   assert.match(String(cash.rows[0]!.reason), /DeepSeek-V4-Flash holds 20000 tokens/);
   assert.match(String(cash.rows[0]!.reason), /gpt-oss-120b holds 16000 tokens \(its learned per-minute limit\)/);
+  // No limit learned yet: each transport refuses in turn, and the one skipped row names both refusals.
+  const cold = fresh();
+  await run("ci-judge", AUTO, CI_DIFF(12), { pool: [cashMember(DEEPSEEK), cashMember("gpt-oss-120b")],
+    spawn: (args) => { const model = args.routingTrial?.models?.[0] ?? "?"; return transportShortfall(model, 12_204, model === DEEPSEEK ? 20_000 : 16_000); } }, cold);
+  assert.equal(cold.spawned.length, 2, "each member's transport is tried once");
+  assert.equal(cold.rows.length, 1);
+  assert.equal(cold.rows[0]!.step, "judge_shadow.skipped");
+  assert.equal(cold.rows[0]!.refusal, "capacity");
+  assert.match(String(cold.rows[0]!.reason), /DeepSeek-V4-Flash needs 12204 tokens; its limit is 20000/);
+  assert.match(String(cold.rows[0]!.reason), /gpt-oss-120b needs 12204 tokens; its limit is 16000/);
 });
 
 test("W1-T15906 criterion 5: invariant:no-input-cap — the member that answers gets the whole request, never a cut one", async () => {

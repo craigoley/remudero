@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CASH_RESPONSES_DEPLOYMENTS } from "./cash-responses.js";
 import { loadConfig, type Config } from "./config.js";
-import { cashDeploymentEndpoint } from "./config-schema.js";
+import { cashDeploymentEndpoint, cashDeploymentTarget } from "./config-schema.js";
 import { askDecisionModel, DECISION_MODEL_SURFACE, DECISION_OUTPUT_MARGIN_TOKENS, DECISION_READER_REVISION, decisionAbsenceScope, resolveDecisionTarget, type DecisionAnsweredRow } from "./decision-model.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import {
@@ -293,6 +293,9 @@ export interface ShadowJudgeCall<T> {
   };
   /** W1-T15906: set when this call answers for another member that could not hold the request; it goes on the row. */
   reroutedFrom?: { name: string; reason: string };
+  /** W1-T15906: the members still untried when this call answers for a pool or a reroute. A capacity refusal from the
+   *  member's own path (its transport measures the serialized request) hands the request to one of them. */
+  fitRetry?: { others: readonly JudgeShadowPoolMember[]; refused: readonly string[] };
 }
 
 type DecisionShadowHost = NonNullable<ShadowJudgeCall<unknown>["decisions"]>;
@@ -329,6 +332,9 @@ export async function shadowJudgeCall<T>(call: ShadowJudgeCall<T>): Promise<void
   });
   const keyed = call.agreementKey;
   const ask = await askShadow<T>({ spawn: call.spawn, parse: call.parse, primaryVerdict: call.primaryAnswer, agreementKey: keyed ?? (() => "") }, args);
+  if (ask.kind === "refused" && ask.refusal === "capacity" && call.fitRetry !== undefined && arm !== undefined) {
+    return afterCapacityRefusal(call, arm.deployment, ask.reason, record);
+  }
   const shadow = { shadow_model: ask.spend?.served_model ?? null, shadow_cost_usd: ask.spend?.cost_usd ?? null };
   if (ask.kind === "answered") {
     const unanswered = ask.primaryKey === null;
@@ -340,6 +346,22 @@ export async function shadowJudgeCall<T>(call: ShadowJudgeCall<T>): Promise<void
   } else {
     record("judge_shadow.skipped", { ...shadow, reason: ask.reason, ...(ask.kind === "refused" ? { refusal: ask.refusal } : {}) });
   }
+}
+
+/** W1-T15906: a member's own path refused the request for its size, measured on what it really sends. Hand the request
+ *  to an untried member that holds it, or write one skipped row naming every untried member and why it cannot. */
+async function afterCapacityRefusal<T>(call: ShadowJudgeCall<T>, refusedName: string, reason: string, record: ShadowLog): Promise<void> {
+  const others = call.fitRetry?.others ?? [];
+  const refused = [...call.fitRetry?.refused ?? [], reason];
+  const request = shadowRequestText(call);
+  const alternative = fittingMember(call.role, request, others, call.decisions);
+  if (alternative === undefined) {
+    record("judge_shadow.skipped", { shadow_cost_usd: 0, refusal: "capacity",
+      reason: `${refused.join("; ")}; no other member fits: ${misfitList(others, request, call.decisions)}` });
+    return;
+  }
+  return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm }, reroutedFrom: { name: refusedName, reason },
+    fitRetry: { others: others.filter((m) => m.key !== alternative.key), refused } });
 }
 
 /** W1-T15906: the rerouted call's row fields. */
@@ -402,8 +424,11 @@ export function memberMisfit(arm: CashShadowArm | DecisionShadowArm, request: st
   const need = contextNeedTokens(input);
   if (context !== undefined && need > context) return `${arm.candidate.name} holds ${context} tokens; the request needs about ${need}`;
   try {
-    const target = resolveDecisionTarget((deps?.config ?? loadConfig)(), arm.candidate, deps?.env ?? process.env);
+    const config = (deps?.config ?? loadConfig)();
+    const target = resolveDecisionTarget(config, arm.candidate, deps?.env ?? process.env);
     if (!target.ok) return undefined;
+    // The in-process table starts empty; the limits the host has learned live in its state file.
+    if (deps?.learnedLimit === undefined) hydrateCashCapacity(config);
     const readiness = cashCapacityReadiness((deps?.learnedLimit ?? learnedCashLimit)(arm.deployment, target.endpoint), decisionNeedTokens(input));
     return readiness.state === "shortfall"
       ? `${arm.deployment} has learned a limit of ${readiness.limitTokens} tokens per minute; the request needs ${readiness.shortfallTokens} more` : undefined;
@@ -457,7 +482,18 @@ function canAnswer(arm: CashShadowArm | DecisionShadowArm, deps: DecisionShadowH
  *  uses inside the absence window (the record sendCashRequest marks and reads). */
 function unanswerable(arm: CashShadowArm | DecisionShadowArm, deps: DecisionShadowHost | undefined): string | undefined {
   if (arm.provider === "cash") {
-    return openWeightDeploymentKnownAbsent(arm.deployment) ? `${arm.deployment} (it answered 404 recently)` : undefined;
+    if (openWeightDeploymentKnownAbsent(arm.deployment)) return `${arm.deployment} (it answered 404 recently)`;
+    try {
+      // The worker's own resolver: a mapped deployment never borrows the default key, so an unset key refuses it.
+      const target = cashDeploymentTarget((deps?.config ?? loadConfig)(), arm.deployment, deps?.env ?? process.env);
+      if (target.ok) return undefined;
+      return target.reason === "no-endpoint" ? `${arm.deployment} (no cash endpoint is configured)` : `${arm.deployment} (${target.keyEnv} is not set)`;
+    } catch (error) {
+      // An unreadable config resolves no key, so this member cannot answer in its place.
+      const detail = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`judge shadow alternative unresolved for ${arm.deployment}: ${detail}\n`);
+      return `${arm.deployment} (its config is unreadable: ${detail})`;
+    }
   }
   try {
     const target = resolveDecisionTarget((deps?.config ?? loadConfig)(), arm.candidate, deps?.env ?? process.env);
@@ -538,12 +574,15 @@ async function decisionShadow<T>(call: ShadowJudgeCall<T>, arm: DecisionShadowAr
       record("judge_shadow.skipped", { shadow_cost_usd: 0, refusal: "capacity", reason: `${misfit}; no other member fits: ${misfitList(others, request, call.decisions)}` });
       return;
     }
-    return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm }, reroutedFrom: { name: arm.candidate.name, reason: misfit } });
+    return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm }, reroutedFrom: { name: arm.candidate.name, reason: misfit },
+      fitRetry: { others: others.filter((m) => m.key !== alternative.key), refused: [misfit] } });
   }
   const answerOf = call.decisionAnswer ?? call.agreementKey;
   const primaryAnswer = call.primaryAnswer === undefined || answerOf === undefined ? null : answerOf(call.primaryAnswer) ?? null;
-  record(...await askDecisionArm({ role: call.role, arm, question, input: call.input ?? call.primaryArgs.prompt, head: call.head,
-    cwd: call.primaryArgs.cwd, decisions: call.decisions, threshold: call.mount.threshold, primaryAnswer }));
+  const [step, fields] = await askDecisionArm({ role: call.role, arm, question, input: call.input ?? call.primaryArgs.prompt, head: call.head,
+    cwd: call.primaryArgs.cwd, decisions: call.decisions, threshold: call.mount.threshold, primaryAnswer });
+  if (fields.refusal === "capacity" && call.fitRetry !== undefined) return afterCapacityRefusal(call, arm.candidate.name, String(fields.reason), record);
+  record(step, fields);
 }
 
 /** One request to a decision model for `role`'s question, as the judge_shadow row it comes to. A config that cannot be
@@ -557,6 +596,7 @@ async function askDecisionArm(request: { role: string; arm: DecisionShadowArm; q
     const env = deps.env ?? process.env;
     const target = resolveDecisionTarget(config, arm.candidate, env);
     if (target.ok) {
+      if (deps.learnedLimit === undefined) hydrateCashCapacity(config);
       const readiness = cashCapacityReadiness((deps.learnedLimit ?? learnedCashLimit)(arm.deployment, target.endpoint), decisionNeedTokens(request.input));
       if (readiness.state === "shortfall") {
         return ["judge_shadow.skipped", { shadow_cost_usd: 0, refusal: "capacity",
@@ -847,13 +887,14 @@ async function poolShadow<T>(call: ShadowJudgeCall<T>): Promise<void> {
     const others = pool.filter((m) => m.key !== member.key);
     const alternative = fittingMember(call.role, request, others, call.decisions);
     if (alternative !== undefined) {
-      return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm }, reroutedFrom: { name: member.name, reason: misfit } });
+      return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm }, reroutedFrom: { name: member.name, reason: misfit },
+        fitRetry: { others: others.filter((m) => m.key !== alternative.key), refused: [misfit] } });
     }
     shadowRecorder(call.log, { role: call.role, decision_key: call.key, shadow_model: member.name })("judge_shadow.skipped",
       { shadow_cost_usd: 0, refusal: "capacity", reason: `${misfit}; no other member fits: ${misfitList(others, request, call.decisions)}` });
     return;
   }
-  return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: member.arm } });
+  return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: member.arm }, fitRetry: { others: pool.filter((m) => m.key !== member.key), refused: [] } });
 }
 
 /** W1-T14841: an auto arm's fallback when the role's pool has no member or cannot be read, else `undefined` (the pool
