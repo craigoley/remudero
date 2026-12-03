@@ -349,10 +349,10 @@ function measurementChildSurvived(
   });
 }
 
-function legacyDraftCompletionFromJudge(
+function legacyDraftEvidenceFromJudge(
   rows: readonly Record<string, unknown>[],
   lastScores: ReadonlyMap<string, number>,
-): Set<string> {
+) {
   const processHistory = new Map<string, { host: string; rows: Record<string, unknown>[] }>();
   const hostHistory = new Map<string, { boundaries: Record<string, unknown>[]; adoptions: Record<string, unknown>[] }>();
   for (const row of rows) {
@@ -369,7 +369,8 @@ function legacyDraftCompletionFromJudge(
     history.rows.push(row);
     processHistory.set(key, history);
   }
-  const complete = new Set<string>();
+  const completedRuns = new Set<string>();
+  const judgeCashExposure = new Map<string, string>();
   for (const { host, rows: history } of processHistory.values()) {
     const launches = history.filter(isMeasurementChildLaunch);
     if (launches.length === 0) continue;
@@ -391,7 +392,7 @@ function legacyDraftCompletionFromJudge(
       if (matchingLaunches.length !== 1) continue;
       const launch = matchingLaunches[0];
       // Earlier-model scores also survive a crash during the next arm. Only this child's later judge proves draft completion.
-      if (judges.some((judge) => {
+      const linkedJudges = judges.filter((judge) => {
         const judgeStart = typeof judge.run_id === "string"
           ? Number(judge.run_id.match(/^judge-replay-(\d+)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i)?.[1]) : Number.NaN;
         const judgeAt = ledgerRowTime(judge);
@@ -401,10 +402,17 @@ function legacyDraftCompletionFromJudge(
           const at = ledgerRowTime(row);
           return Number.isFinite(at) && (at < launchAt || at > judgeAt);
         });
-      })) complete.add(producerRun);
+      });
+      if (linkedJudges.length === 0) continue;
+      completedRuns.add(producerRun);
+      // Individual answers report settled spend. The corpus finish also reports unresolved holds.
+      if (linkedJudges.some((judge) => (typeof judge.settled_usd === "number" && judge.settled_usd > 0)
+        || (judge.step === JUDGE_REPLAY_FINISHED_STEP && typeof judge.held_usd === "number" && judge.held_usd > 0))) {
+        judgeCashExposure.set(producerRun, worktree.run_id);
+      }
     }
   }
-  return complete;
+  return { completedRuns, judgeCashExposure };
 }
 
 function scoredCashCadenceProgress(
@@ -447,8 +455,8 @@ function scoredCashCadenceProgress(
     run.scores.add(row.candidate);
     byRun.set(producerRun, run);
   }
-  const completedRuns = legacyDraftCompletionFromJudge(rows, lastScores);
-  return (producerRun: string, id: string): boolean => {
+  const { completedRuns, judgeCashExposure } = legacyDraftEvidenceFromJudge(rows, lastScores);
+  const passedDeployment = (producerRun: string, id: string): boolean => {
     if (completedRuns.has(producerRun)) return true;
     const run = byRun.get(producerRun);
     const position = order.get(id);
@@ -456,6 +464,7 @@ function scoredCashCadenceProgress(
     const arms = expectedArms.get(id);
     return run.lastDeployment > position || (arms !== undefined && arms.every((arm) => run.scores.has(arm)));
   };
+  return { passedDeployment, judgeCashExposure };
 }
 
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
@@ -511,7 +520,11 @@ function draftHistoryFromBakeoffRows(
     replays.set(replayKey, replay);
   }
   const worktrees = cadenceIncumbent !== undefined ? possibleCadenceWorktrees(rows) : [];
-  const passedDeployment = cadenceIncumbent !== undefined ? scoredCashCadenceProgress(rows, cadenceIncumbent) : undefined;
+  const progress = cadenceIncumbent !== undefined ? scoredCashCadenceProgress(rows, cadenceIncumbent) : undefined;
+  if (progress) for (const [producerRun, runId] of progress.judgeCashExposure) {
+    exposedRuns.add(producerRun);
+    exposedNativeIds.add(runId);
+  }
   for (const [id, replays] of replaysByModel) {
     const recorded = [...replays.values()];
     const dated = recorded.every((replay) => replay.startedAt !== undefined);
@@ -523,7 +536,7 @@ function draftHistoryFromBakeoffRows(
     if (latest?.zeroSpendFleetRefused !== true) continue;
     // A worktree can have sent a draft before its model's final score. Only scored progress settles it.
     const unresolved = worktrees.some(({ producerRun, startedAt }) => {
-      if (producerRun !== undefined && passedDeployment?.(producerRun, id) === true) return false;
+      if (producerRun !== undefined && progress?.passedDeployment(producerRun, id) === true) return false;
       return !Number.isFinite(startedAt) || latest.startedAt === undefined || startedAt >= latest.startedAt;
     });
     if (unresolved) continue;
