@@ -16,6 +16,7 @@ import { isFoundryClaudeDeployment, OPENWEIGHT_PRICES, OPENWEIGHT_REASONING_EFFO
 import { systemClock, type Clock } from "./clock.js";
 import { JUDGE_REPLAY_STALE_DAYS, judgeReplayPoolRefusal, readJudgeShadowPoolRecord, recordJudgeReplayFigures, type JudgeReplayFigures } from "./judge-shadow.js";
 import { JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP, JUDGE_REPLAY_SENDER, type JudgeReplayFinishedRow } from "./judge-replay-batch.js";
+import { KNOWLEDGE_MEASURED_STEP } from "./knowledge-gaps.js";
 
 /** W1-T12422: a decision model is billed `decisions` and keyed `decisions:<candidate>`, apart from `cash:<deployment>`. */
 export interface DeployedModel {
@@ -326,7 +327,7 @@ function isMeasurementChildLaunch(row: Record<string, unknown>): boolean {
 function measurementChildSurvived(
   launch: Record<string, unknown>,
   launchAt: number,
-  judgeAt: number,
+  receiptAt: number,
   boundaries: readonly Record<string, unknown>[],
   adoptions: readonly Record<string, unknown>[],
 ): boolean {
@@ -334,7 +335,7 @@ function measurementChildSurvived(
   if (transitions.some(({ at }) => !Number.isFinite(at))) return false;
   const afterLaunch = transitions.filter(({ at }) => at >= launchAt).sort((a, b) => a.at - b.at);
   return afterLaunch.every(({ row, at }, index) => {
-    if (at > judgeAt) return true;
+    if (at > receiptAt) return true;
     if (row.step !== "daemon.boot" || row.task_id !== "DAEMON" || row.lane !== "daemon" || row.actor !== "daemon"
       || ledgerProducer(row.host, row.actor_pid) === undefined || row.actor_pid === launch.pid
       || typeof launch.attempt !== "number" || !Number.isSafeInteger(launch.attempt) || launch.attempt < 1) return false;
@@ -349,7 +350,7 @@ function measurementChildSurvived(
   });
 }
 
-function legacyDraftEvidenceFromJudge(
+function legacyCadenceReplayEvidence(
   rows: readonly Record<string, unknown>[],
   lastScores: ReadonlyMap<string, number>,
 ) {
@@ -370,6 +371,7 @@ function legacyDraftEvidenceFromJudge(
     processHistory.set(key, history);
   }
   const completedRuns = new Set<string>();
+  const completedCadences = new Set<string>();
   const judgeCashExposure = new Map<string, string>();
   for (const { host, rows: history } of processHistory.values()) {
     const launches = history.filter(isMeasurementChildLaunch);
@@ -377,6 +379,8 @@ function legacyDraftEvidenceFromJudge(
     const judges = history.filter((row) => row.actor === "daemon" && row.task_id === JUDGE_REPLAY_SENDER && row.lane === "direct"
       && ((row.step === JUDGE_REPLAY_ANSWERED_STEP && typeof row.model === "string")
         || (row.step === JUDGE_REPLAY_FINISHED_STEP && typeof row.candidate === "string")));
+    const measurements = history.filter((row) => row.step === KNOWLEDGE_MEASURED_STEP && row.actor === "daemon"
+      && row.task_id === "knowledge-measurement" && row.lane === "measurement-cadence");
     const worktrees = history.filter(isBakeoffWorktree);
     const { boundaries, adoptions } = hostHistory.get(host) ?? { boundaries: [], adoptions: [] };
     for (const worktree of worktrees) {
@@ -391,19 +395,30 @@ function legacyDraftEvidenceFromJudge(
       const matchingLaunches = launches.filter((row) => ledgerRowTime(row) === launchAt);
       if (matchingLaunches.length !== 1) continue;
       const launch = matchingLaunches[0];
-      // Earlier-model scores also survive a crash during the next arm. Only this child's later judge proves draft completion.
+      const withinReplay = (receiptAt: number): boolean =>
+        measurementChildSurvived(launch, launchAt, receiptAt, boundaries, adoptions) && worktrees.every((row) => {
+          if (bakeoffProducerRun(row) === producerRun) return true;
+          const at = ledgerRowTime(row);
+          return Number.isFinite(at) && (at < launchAt || at > receiptAt);
+        });
       const linkedJudges = judges.filter((judge) => {
         const judgeStart = typeof judge.run_id === "string"
           ? Number(judge.run_id.match(/^judge-replay-(\d+)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i)?.[1]) : Number.NaN;
         const judgeAt = ledgerRowTime(judge);
-        if (!(judgeStart >= scoreAt && judgeAt >= judgeStart)) return false;
-        return measurementChildSurvived(launch, launchAt, judgeAt, boundaries, adoptions) && worktrees.every((row) => {
-          if (bakeoffProducerRun(row) === producerRun) return true;
-          const at = ledgerRowTime(row);
-          return Number.isFinite(at) && (at < launchAt || at > judgeAt);
-        });
+        return judgeStart >= scoreAt && judgeAt >= judgeStart && withinReplay(judgeAt);
       });
-      if (linkedJudges.length === 0) continue;
+      // The one-shot child writes this measurement only after the bake-off returns.
+      const latestTrialAt = Math.max(scoreAt, ...linkedJudges.map(ledgerRowTime));
+      const cadenceWorktree = nativeBakeoffWorktreeStart(worktree) !== undefined
+        && (worktree.bakeoff_mode === undefined || worktree.bakeoff_mode === "cadence");
+      const returned = cadenceWorktree && measurements.some((measurement) => {
+        const measured = typeof measurement.run_id === "string"
+          ? Number(measurement.run_id.match(/^KNOWLEDGE-MEASUREMENT-(\d+)$/)?.[1]) : Number.NaN;
+        const receiptAt = ledgerRowTime(measurement);
+        return measured >= latestTrialAt && receiptAt >= measured && withinReplay(receiptAt);
+      });
+      if (returned) completedCadences.add(producerRun);
+      if (!returned && linkedJudges.length === 0) continue;
       completedRuns.add(producerRun);
       // Individual answers report settled spend. The corpus finish also reports unresolved holds.
       if (linkedJudges.some((judge) => (typeof judge.settled_usd === "number" && judge.settled_usd > 0)
@@ -412,7 +427,7 @@ function legacyDraftEvidenceFromJudge(
       }
     }
   }
-  return { completedRuns, judgeCashExposure };
+  return { completedRuns, completedCadences, judgeCashExposure };
 }
 
 function scoredCashCadenceProgress(
@@ -455,7 +470,7 @@ function scoredCashCadenceProgress(
     run.scores.add(row.candidate);
     byRun.set(producerRun, run);
   }
-  const { completedRuns, judgeCashExposure } = legacyDraftEvidenceFromJudge(rows, lastScores);
+  const { completedRuns, completedCadences, judgeCashExposure } = legacyCadenceReplayEvidence(rows, lastScores);
   const passedDeployment = (producerRun: string, id: string): boolean => {
     if (completedRuns.has(producerRun)) return true;
     const run = byRun.get(producerRun);
@@ -464,7 +479,7 @@ function scoredCashCadenceProgress(
     const arms = expectedArms.get(id);
     return run.lastDeployment > position || (arms !== undefined && arms.every((arm) => run.scores.has(arm)));
   };
-  return { passedDeployment, judgeCashExposure };
+  return { passedDeployment, completedCadences, judgeCashExposure };
 }
 
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
@@ -542,8 +557,8 @@ function draftHistoryFromBakeoffRows(
     if (unresolved) continue;
     fleetRefused.add(id);
     // A native ID can still match a paid row when either side lost its producer stamp.
-    if (exposedRuns.has(latest.key) || exposedRuns.has(latest.runId)
-      || (latest.key === latest.runId && exposedNativeIds.has(latest.runId))) fleetRefusedWithCashExposure.add(id);
+    if (!progress?.completedCadences.has(latest.key) && (exposedRuns.has(latest.key) || exposedRuns.has(latest.runId)
+      || (latest.key === latest.runId && exposedNativeIds.has(latest.runId)))) fleetRefusedWithCashExposure.add(id);
     measured.delete(id);
   }
   return { measured, fleetRefused, fleetRefusedWithCashExposure };
@@ -718,7 +733,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     } else if (input.replay && reconciliation !== true) {
       if (state.trialed.some((id) => id.startsWith("cash:"))) {
         const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir,
-          ["inbox.bakeoff", "worktree.add", "measurement_cadence.child", "daemon.boot", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
+          ["inbox.bakeoff", "worktree.add", "measurement_cadence.child", "daemon.boot", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP, KNOWLEDGE_MEASURED_STEP]);
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
         await addLegacyBakeoffInvocations(input.stateDir, rows);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent);

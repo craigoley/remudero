@@ -898,6 +898,58 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
+  for (const scenario of ["complete", "other-process", "before-draft", "recycled-child", "before-judge", "malformed"] as const) {
+    await t.test(`legacy completed cadence releases a zero-spend refusal with an older interruption card (${scenario})`, async (t) => {
+      const input = { ...fixture(t), deployed: [multiEffort] };
+      const ledger = join(input.stateDir, "ledger.ndjson");
+      const started = Date.now() - 60_000;
+      const ts = (offset: number) => new Date(started + offset).toISOString();
+      const host = "legacy-completion-host";
+      const pid = 861;
+      const daemon = { actor: () => "daemon" as const };
+      const launch = (offset: number) => appendLedger(ledger, {
+        step: "measurement_cadence.child", task_id: "DAEMON", lane: "daemon", host, pid, actor_pid: 860, attempt: 1,
+        outcome: "started", run_id: `MEASUREMENT-CADENCE-CHILD-${started + offset}`, ts: ts(offset),
+      }, daemon);
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
+        trialed: [multiKey], readinessDigests: { [multiKey]: multiEffort.readinessDigest },
+        judgeTrialed: [multiKey], judgeDigests: { [multiKey]: multiEffort.readinessDigest }, judgeReplayedAt: { [multiKey]: ts(-50) },
+      }));
+      const card = { id: "bakeoff:96c7137f-4495-4bde-a92d-4f65e6b953bf", evidenceAnchors: [],
+        summary: `Deployment bake-off interrupted for ${multiKey}. No completed table is available. Re-run manually to measure it; routing is unchanged.` };
+      const success = { id: "bakeoff:775a137f-4495-4bde-a92d-4f65e6b953bf", evidenceAnchors: [],
+        summary: `Deployment bake-off for ${multiKey}. Compare the new models and thinking levels with the incumbent; the operator picks. Routing is unchanged.` };
+      writeFileSync(join(input.stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [card, success] }));
+      launch(-100);
+      const run = { task_id: "inbox-bakeoff", lane: "inbox-bakeoff", host, actor_pid: pid, run_id: `BAKEOFF-${started}` };
+      appendLedger(ledger, { ...run, step: "worktree.add", branch: `run-${run.run_id}`, ts: ts(100) }, daemon);
+      for (const [index, candidate] of deploymentCandidates([multiEffort], incumbent).slice(1).entries()) {
+        appendLedger(ledger, { ...scoreCandidate(candidate, 8, [], 0), ...run, step: "inbox.bakeoff",
+          model: multiEffort.model, ts: ts(200 + index), status: "partial", refusal: "fleet" }, daemon);
+      }
+      appendLedger(ledger, { step: "judge_replay.finished", task_id: "JUDGE-REPLAY", lane: "direct", host, actor_pid: pid,
+        candidate: multiEffort.model, settled_usd: 0.01, ts: ts(401),
+        run_id: `judge-replay-${started + 400}-2257137f-4495-4bde-a92d-4f65e6b953bf` }, daemon);
+      if (scenario === "recycled-child") launch(500);
+      const measured = scenario === "before-draft" ? 70 : scenario === "before-judge" ? 350 : 600;
+      appendLedger(ledger, { step: "knowledge.measured", task_id: "knowledge-measurement", lane: "measurement-cadence", host,
+        actor_pid: scenario === "other-process" ? pid + 1 : pid,
+        run_id: scenario === "malformed" ? "KNOWLEDGE-MEASUREMENT-unknown" : `KNOWLEDGE-MEASUREMENT-${started + measured}`,
+        ts: ts(measured) }, daemon);
+      let attempted = false;
+      await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+        attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
+        return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
+      } });
+      const retry = scenario === "complete";
+      assert.equal(attempted, retry);
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.equal(state.trialed.includes(multiKey), !retry);
+      assert.equal(state.readinessDigests?.[multiKey], retry ? undefined : multiEffort.readinessDigest);
+      assert.deepEqual(proposals(input.stateDir).slice(0, 2), [card, success]);
+    });
+  }
+
   for (const scenario of ["explicit-manual", "explicit-cadence", "malformed-mode", "legacy-manual", "legacy-other-producer",
     "legacy-reused-pid", "legacy-cadence-child", "legacy-child-restart", "legacy-competing-cli", "legacy-competing-worktree",
     "legacy-tied-cli", "legacy-unreadable-time", "legacy-cli-help", "legacy-equal-id", "legacy-nonprior-receipt"] as const) {
