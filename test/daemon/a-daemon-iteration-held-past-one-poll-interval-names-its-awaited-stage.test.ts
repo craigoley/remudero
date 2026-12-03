@@ -18,13 +18,21 @@ test("cycle stage held criterion 1: an iteration awaiting a stage past one poll 
   const log = (step: string, extra: Record<string, unknown> = {}) => void rows.push({ step, extra });
   const memo: CycleStageHeldMemo = {};
   const held = { stage: "tick_sweeps", stageEnteredAtMs: 10_000, iterationStartedAtMs: 9_000 };
-  cycleStageHeldTick(memo, held, 10_000 + INTERVAL, INTERVAL, log);
-  assert.equal(rows.length, 0, "a stage held exactly one interval is not yet past it");
+  cycleStageHeldTick(memo, held, 9_000 + INTERVAL, INTERVAL, log);
+  assert.equal(rows.length, 0, "an iteration exactly one interval past its tick is not yet past it");
   cycleStageHeldTick(memo, undefined, 99_000, INTERVAL, log);
   assert.equal(rows.length, 0, "no iteration under way writes nothing");
-  cycleStageHeldTick(memo, held, 10_000 + INTERVAL + 1, INTERVAL, log);
-  assert.deepEqual(rows, [{ step: CYCLE_STAGE_HELD_STEP, extra: { stage: "tick_sweeps", stage_age_ms: INTERVAL + 1,
-    iteration_age_ms: 2 * INTERVAL + 1, poll_interval_ms: INTERVAL } }]);
+  cycleStageHeldTick(memo, held, 9_000 + INTERVAL + 1, INTERVAL, log);
+  assert.deepEqual(rows, [{ step: CYCLE_STAGE_HELD_STEP, extra: { stage: "tick_sweeps", stage_age_ms: 1,
+    iteration_age_ms: INTERVAL + 1, poll_interval_ms: INTERVAL } }]);
+  // Short stages that each stay under one interval but together pass it are still named: eligibility is the time since
+  // the tick, not the stage's own age (a 60 s poll with a 45 s refresh_merged at 90 s past the tick).
+  const chained: Row[] = [];
+  const chainedMemo: CycleStageHeldMemo = {};
+  const chainLog = (step: string, extra: Record<string, unknown> = {}) => void chained.push({ step, extra });
+  cycleStageHeldTick(chainedMemo, { stage: "tick_head", stageEnteredAtMs: 0, iterationStartedAtMs: 0 }, 600, INTERVAL, chainLog);
+  cycleStageHeldTick(chainedMemo, { stage: "refresh_merged", stageEnteredAtMs: 750, iterationStartedAtMs: 0 }, 1_500, INTERVAL, chainLog);
+  assert.deepEqual(chained.map(r => [r.extra.stage, r.extra.stage_age_ms, r.extra.iteration_age_ms]), [["refresh_merged", 750, 1_500]]);
   // The row reports on the loop, not on work, so the quiet clock the pulse keeps is not reset by it.
   const pulse: LivenessPulseState = { lastWorkRowAtMs: 0, lastTickAtMs: 0 };
   noteDaemonRow(pulse, CYCLE_STAGE_HELD_STEP, 50_000);

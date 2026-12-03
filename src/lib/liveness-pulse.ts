@@ -36,21 +36,25 @@ export interface HeldCycleStage { stage: string; stageEnteredAtMs: number; itera
 export interface CycleStageHeldMemo { entry?: string; writtenAgeMs?: number }
 
 /**
- * Write the awaited stage once it has held the iteration past one poll interval, then again each time its age doubles,
- * so a stage held for hours writes a handful of rows, not one per pulse. A new stage entry starts its own series.
+ * Once the iteration has gone past one poll interval since its daemon.tick, write the stage it awaits: once per stage
+ * entry, then again each time that stage's age doubles, so a stage held for hours writes a handful of rows, not one per
+ * pulse. Eligibility reads the iteration's age, never the stage's, so short stages that together pass the interval
+ * are still named.
  */
 export function cycleStageHeldTick(
   memo: CycleStageHeldMemo, held: HeldCycleStage | undefined, nowMs: number, intervalMs: number, log: PulseLog,
 ): void {
   if (held === undefined) return;
+  const iterationAgeMs = nowMs - held.iterationStartedAtMs;
+  if (!(iterationAgeMs > intervalMs)) return;
   const stageAgeMs = nowMs - held.stageEnteredAtMs;
-  if (!(stageAgeMs > intervalMs)) return;
   const entry = `${held.iterationStartedAtMs}\u0000${held.stage}\u0000${held.stageEnteredAtMs}`;
   if (memo.entry === entry && stageAgeMs < 2 * memo.writtenAgeMs!) return;
   memo.entry = entry;
-  memo.writtenAgeMs = stageAgeMs;
+  // A stage named just after it was entered doubles from one interval, not from a near-zero age.
+  memo.writtenAgeMs = Math.max(stageAgeMs, intervalMs);
   log(CYCLE_STAGE_HELD_STEP, { stage: held.stage, stage_age_ms: Math.round(stageAgeMs),
-    iteration_age_ms: Math.round(nowMs - held.iterationStartedAtMs), poll_interval_ms: intervalMs });
+    iteration_age_ms: Math.round(iterationAgeMs), poll_interval_ms: intervalMs });
 }
 
 export type PulseLog = (step: string, extra?: Record<string, unknown>) => void;
