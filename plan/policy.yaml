@@ -687,14 +687,16 @@ sweep:
     healthyWindowSamples: { value: 3, origin: "net-new", min: 2, max: 12 }
     sampleCadenceMs: { value: 60000, origin: "net-new", min: 10000, max: 600000 }
     telemetryCadenceMs: { value: 300000, origin: "net-new", min: 60000, max: 3600000 }
-    # Operator ruling 2026-11-03: the recovery watermark is 15, not 5. Over 6 h on the Azure host, cpu
-    # `full` avg10 read <=5 in 8 of 43 review.capacity samples, 5-20 in 24 and >=20 in 11, so a width
-    # shed to 1 held there for 182 of 357 min with up to 16 green PRs queued. 15 keeps 5 points of
-    # hysteresis under the 20 shed mark. Read once per process (REVIEW_POLICY in sweep.ts), so it
-    # reaches the daemon when its install carries this commit and the daemon next starts.
+    # W1-T11274 records the 2026-11-03 operator ruling to raise the recovery watermark from 5 to 15.
+    # Over 6 h on the Azure host, CPU `full` avg10 read <=5 in 8 of 43 review.capacity samples,
+    # 5-20 in 24 and >=20 in 11. Under the old thresholds, width held at 1 for 182 of 357 min
+    # with up to 16 green PRs queued.
+    # With a known CPU weight share, W1-T11129 recovers on calm readings at full PSI <= 15 and
+    # sheds when full PSI > max(15, predicted full PSI) + 15. The prediction is (1 - share) * some.
+    # At a prediction of 15, the shed boundary is 30. A 5-point band would move that boundary to 20
+    # and lower the recovery cutoff to 5 because the governor uses this row for both.
+    # The CPU PSI decision holds when the weight share is unread or stale. REVIEW_POLICY loads at process start.
     cpuPsiLowPct: { value: 15, origin: "net-new", min: 0, max: 50 }
-    # W1-T11129: no cpuPsiHighPct. The CPU shed judges PSI full against the container's cpu.weight share and the lane
-    # governor's learned CPU verdict, and an unread or stale share holds; cpuPsiLowPct is the calm line it sheds above.
     memoryPsiLowPct: { value: 5, origin: "net-new", min: 0, max: 50 }
     memoryPsiHighPct: { value: 15, origin: "net-new", min: 1, max: 100 }
     providerAllowancePct: { value: 2, origin: "net-new", min: 0, max: 25 }
