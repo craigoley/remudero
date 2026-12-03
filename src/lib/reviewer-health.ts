@@ -820,12 +820,12 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   // exact one moves the W1-T11448 reopened incident's close from 22 clean reviews to 31, past the 30 it must close on.
   const level = regressedLevel(incident, regressed.at(-1));
   if (level.n === 0) return { returned: false, judgment };
-  if (judgment.interval.upper < wilsonInterval(level.k, level.n, judgment.z).lower) return { returned: true, judgment, test: { kind: "interval" } };
-  // The interval test is read afresh at every evaluation and at the family tail, so a PARTIAL regression measured
-  // against a steady background of by-design refusals needs tens of thousands of clean reviews, or never closes
-  // (W1-T13393's measure: 1 of 21 needs 10,063 at k=0 and never closes at 0.3% or more). The sequential test asks the
-  // one question a close asks, once per incident, and stays valid however often it is read.
-  // The sequential test's null is the rate across the WHOLE incident, the clean shas between its regressed ones included,
+  // A clean stretch shorter than the regressed level's own sample closes nothing, by either test: outcomes come in bursts,
+  // not one by one, so a lull shorter than the outage it follows is no evidence the outage ended (replayed without this,
+  // the recorded October rows close the 10-20 storm on 5 clean reviews and reopen it on the next refusals). Every
+  // extension of the incident moves `since`, so the pool, and both tests, start again.
+  if (n < level.n) return { returned: false, judgment };
+  // Both tests measure against the rate across the WHOLE incident, the clean shas between its regressed ones included,
   // when that is lower than the newest regressed level: the newest regressed sha was picked BECAUSE it read high, and a
   // storm that comes and goes is not shown fixed by a clean stretch of a length it already had while broken.
   let wk = 0, wn = 0;
@@ -835,12 +835,13 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
     wk += c.k;
     wn += c.n;
   }
-  // And it reads only a clean stretch at least as long as the regressed level's own sample: outcomes come in bursts, not
-  // one by one, so a lull shorter than the outage it follows is no evidence the outage ended (replayed without this, the
-  // recorded October rows close the 10-20 storm on 5 clean reviews and reopen it on the next refusals). Every extension
-  // of the incident moves `since`, so the pool, and the test, start again.
-  const sequential = n < level.n ? null : sequentialCloseEvidence(k, n, wn > 0 && wk * level.n < level.k * wn ? { k: wk, n: wn } : level);
-  if (sequential === null) return { returned: false, judgment };
+  const against = wn > 0 && wk * level.n < level.k * wn ? { k: wk, n: wn } : level;
+  if (judgment.interval.upper < wilsonInterval(against.k, against.n, judgment.z).lower) return { returned: true, judgment, test: { kind: "interval" } };
+  // The interval test is read afresh at every evaluation and at the family tail, so a PARTIAL regression measured
+  // against a steady background of by-design refusals needs tens of thousands of clean reviews, or never closes
+  // (W1-T13393's measure: 1 of 21 needs 10,063 at k=0 and never closes at 0.3% or more). The sequential test asks the
+  // one question a close asks, once per incident, and stays valid however often it is read.
+  const sequential = sequentialCloseEvidence(k, n, against);
   return sequential.closes
     ? { returned: true, judgment, test: { kind: "sequential", logEvidence: sequential.logEvidence, logThreshold: sequential.logThreshold, levelLower: sequential.levelLower } }
     : { returned: false, judgment };
@@ -849,6 +850,27 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
 /** The error a sequential close may make: half bounds the regressed level from below, half the post-fix evidence. One
  *  test per incident, so the family split that guards the opening of an incident among thousands of shas is not owed. */
 export const REVIEWER_CLOSE_ALPHA = REVIEWER_HEALTH_FAMILY_ALPHA;
+
+/** ln P(X >= k) for X ~ Binomial(n, p). Above the mean the tail is summed upward from k in log space, so a tail far
+ *  smaller than one is never read as one minus the rest, where it would be rounding noise; at or below the mean the tail
+ *  is not small, and the complement is exact enough. */
+function logBinomialAtLeast(k: number, n: number, p: number): number {
+  if (k <= 0) return 0;
+  if (k > n || p <= 0) return -Infinity;
+  if (p >= 1) return 0;
+  if (k <= n * p) return Math.log(binomialAtLeast(k, n, p));
+  const ratio = Math.log(p) - Math.log1p(-p);
+  let term = logChoose(n, k) + k * Math.log(p) + (n - k) * Math.log1p(-p);
+  const first = term;
+  let sum = 1; // the terms relative to the first, which is the largest past the mean
+  for (let i = k + 1; i <= n; i += 1) {
+    term += Math.log((n - i + 1) / i) + ratio;
+    const rel = Math.exp(term - first);
+    sum += rel;
+    if (rel < sum * 1e-17) break;
+  }
+  return first + Math.log(sum);
+}
 
 /** ln C(n, k), summed over the shorter side. */
 function logChoose(n: number, k: number): number {
@@ -873,7 +895,7 @@ export function sequentialCloseEvidence(k: number, n: number, level: { k: number
   const logThreshold = Math.log(2 / REVIEWER_CLOSE_ALPHA);
   const levelLower = level.k <= 0 || level.n <= 0 ? 0 : clopperPearsonInterval(level.k, level.n, REVIEWER_CLOSE_ALPHA / 2).lower;
   if (n <= 0 || k < 0 || k > n || levelLower <= 0 || levelLower >= 1) return { closes: false, logEvidence: 0, logThreshold, levelLower };
-  const logEvidence = -Math.log(n + 1) - logChoose(n, k) + Math.log(binomialAtLeast(k + 1, n + 1, levelLower))
+  const logEvidence = -Math.log(n + 1) - logChoose(n, k) + logBinomialAtLeast(k + 1, n + 1, levelLower)
     - (k + 1) * Math.log(levelLower) - (n - k) * Math.log1p(-levelLower);
   return { closes: logEvidence >= logThreshold, logEvidence, logThreshold, levelLower };
 }
@@ -3299,9 +3321,12 @@ export async function evaluateReviewerHealthNow(
       if (live) log("reviewer.regression_extended", { incident_id: state.incident.id, reviewer_code_sha: rec.sha,
         k: judgment.k, n: judgment.n, signature: state.incident.signature });
     }
+    // A sequential close waits behind W1-T13393's no-heal close, so an incident that close takes keeps its reason.
+    let sequentialClose: ReturnType<typeof returnedToBaseline> | undefined;
     if (state.incident !== null && current !== null) {
       const back = returnedToBaseline(state, state.incident, current);
-      if (back.returned) await closeIncident(back.judgment, live, undefined, undefined, back.test);
+      if (back.returned && back.test?.kind !== "sequential") await closeIncident(back.judgment, live, undefined, undefined, back.test);
+      else if (back.returned) sequentialClose = back;
     }
     // W1-T13393: an incident with no heal in effect closes once today's reviewer is not regressed on its run.
     if (state.incident !== null && current !== null && state.incident.healedTree !== undefined && state.operatorHeal === null) {
@@ -3310,6 +3335,7 @@ export async function evaluateReviewerHealthNow(
         await closeIncident(today.judgment, live, undefined, true);
       }
     }
+    if (state.incident !== null && sequentialClose !== undefined) await closeIncident(sequentialClose.judgment, live, undefined, undefined, sequentialClose.test);
     if (state.incident !== null) {
       const blame = blameCleared(state, state.incident);
       if (blame.cleared) {

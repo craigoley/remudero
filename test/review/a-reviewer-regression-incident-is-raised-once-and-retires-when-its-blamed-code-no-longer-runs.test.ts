@@ -297,6 +297,59 @@ function stormRows(): Row[] {
   return rows;
 }
 
+test("where the sequential close and the no-heal close both apply, the incident closes with the no-heal reason", async (t) => {
+  // A 6 of 6 outage whose revert conflicts and has no PR: the clean stretch after the fix carries sequential evidence
+  // past its threshold on the very evaluation where today's reviewer is not regressed and no heal is in effect. The
+  // sequential close waits behind the no-heal close, so the incident records the reason it recorded before.
+  health.resetHealedReviewerTrees();
+  t.after(() => health.resetHealedReviewerTrees());
+  const shape = (clean: number) => {
+    const state = pooledState();
+    state.pooled = { k: 16, n: 5267, shas: 1475 }; // the steady background of by-design refusals
+    const onset: ShaRecord = shaRecord(fake("outage-onset"), state.seq + 1, 0, 6, tick());
+    state.shas[onset.sha] = onset;
+    state.seq = onset.seq;
+    const current = shaRecord(fake(`outage-fixed-${clean}`), state.seq + 1, clean, 0);
+    state.shas[current.sha] = current;
+    state.seq = current.seq;
+    state.incident = {
+      id: `reviewer-regression-${onset.sha.slice(0, 12)}`, openedAt: onset.firstSeen, regressedSha: onset.sha, regressedSeq: onset.seq,
+      bootHeadSha: null, lastHealthySha: fake("outage-last-healthy"),
+      offending: { sha: offender, subject: "fix(review): a merge that refuses every review (#13000)", pr: 13000, reason: "touches src/lib/reviewer.ts" },
+      signature: ["head-task-metadata-unavailable"],
+      evidence: { sha: onset.sha, state: "regressed", reason: null, k: 6, n: 6, baseline: { k: 0, n: 5267 },
+        interval: { lower: 0.5, upper: 1 }, baselineInterval: { lower: 0, upper: 0.0036 }, z: 4.518 },
+      issueUrl: ISSUE,
+      revertRefused: { reason: "git revert did not apply cleanly on origin/main", paths: ["src/run-task.ts"] },
+    };
+    return { state, current: current.sha };
+  };
+  // The first clean stretch at which today's reviewer reads not regressed on its run: there, read on their own, both
+  // closes apply, and the interval test does not yet.
+  const clean = Array.from({ length: 400 }, (_, i) => i + 1).find((n) => { const x = shape(n); return health.todaysReviewerNotRegressed(x.state, x.current).notRegressed; })!;
+  const { state, current } = shape(clean);
+  assert.equal(health.returnedToBaseline(state, state.incident!, current).test?.kind, "sequential", `the sequential test closes it at ${clean}`);
+  state.incident!.healedTree = { ...conflictAt(current), at: tick() };
+  const h = harness(t);
+  h.save(state);
+  await h.evaluate(current);
+  const after = h.load();
+  assert.equal(after.incident, null);
+  assert.equal(after.closed.at(-1)?.closedReason, "no-heal-not-regressed");
+  const closedRow = h.steps("reviewer.regression_closed").at(-1)!;
+  assert.equal(closedRow.extra.closed_reason, "no-heal-not-regressed");
+  assert.equal(closedRow.extra.close_test, undefined, "no sequential evidence is claimed for the no-heal close");
+  // With a heal in effect (an open revert PR), the same evidence closes it on the sequential test.
+  const healing = shape(clean);
+  healing.state.incident!.revertPrUrl = `${PULL}/901`;
+  const r = harness(t, { readPr: async () => ({ state: "open" }) });
+  r.save(healing.state);
+  await r.evaluate(healing.current);
+  assert.equal(r.load().incident, null);
+  assert.equal(r.load().closed.at(-1)?.closedReason, undefined, "returned to baseline");
+  assert.equal(r.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential");
+});
+
 test("W1-T13393 criterion 3: The storm shape with a conflicting revert stays open (6 regressed, 0 closed): the close run keeps the regressed shas, and a revertable incident is untouched by this rule", async (t) => {
   const h = harness(t);
   h.save(pooledState());

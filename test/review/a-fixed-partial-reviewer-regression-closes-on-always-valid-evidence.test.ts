@@ -108,12 +108,23 @@ test("a reviewer still failing at its regressed level never closes, however long
 
 test("invariant: reading the sequential test at every review errs at most half the close alpha, computed exactly", () => {
   // The null at its hardest point: the post-fix rate equals the regressed level's exact lower bound. The test closes at
-  // n when k is at most a boundary; the chance of EVER crossing over 4000 looks is summed exactly over the paths that
-  // have not crossed yet. A test read afresh at every look, like the interval close, has no such bound.
+  // n when k is at most a boundary; the chance of EVER crossing over 4000 looks is the first-passage probability, summed
+  // over every path with none dropped: the whole distribution of the paths that have not crossed yet is carried, and the
+  // mass still alive plus the mass crossed is checked to be the whole. A test read afresh at every look, like the
+  // interval close, has no such bound.
   for (const level of [{ k: 5, n: 100 }, { k: 4, n: 30 }, { k: 3, n: 3 }, { k: 25, n: 25 }]) {
     const p0 = health.sequentialCloseEvidence(0, 1, level).levelLower;
     assert.ok(p0 > 0 && p0 < level.k / level.n);
-    let alive = [1]; // P(k failures so far, never crossed)
+    // The boundary is a prefix: more failures in the same n never carry more evidence (checked over every k at a few n).
+    for (const n of [10, 100, 1000]) {
+      let open = false;
+      for (let k = 0; k <= n; k++) {
+        const closes = health.sequentialCloseEvidence(k, n, level).closes;
+        assert.ok(!(open && closes), `${level.k} of ${level.n}: closes at k=${k} of ${n} after an open k`);
+        open ||= !closes;
+      }
+    }
+    let alive = [1]; // P(k failures so far, never crossed), every k carried
     let crossed = 0;
     for (let n = 1; n <= 4000; n++) {
       const next = new Array<number>(alive.length + 1).fill(0);
@@ -121,16 +132,27 @@ test("invariant: reading the sequential test at every review errs at most half t
         next[k]! += alive[k]! * (1 - p0);
         next[k + 1]! += alive[k]! * p0;
       }
-      for (let k = 0; k < next.length; k++) {
-        if (next[k]! === 0) continue;
-        if (!health.sequentialCloseEvidence(k, n, level).closes) break; // more failures, less evidence
+      for (let k = 0; k < next.length && health.sequentialCloseEvidence(k, n, level).closes; k++) {
         crossed += next[k]!;
         next[k] = 0;
       }
       alive = next;
-      while (alive.length > 1 && alive.at(-1)! < 1e-18) alive.pop();
     }
+    const stillAlive = alive.reduce((sum, mass) => sum + mass, 0);
+    assert.ok(Math.abs(crossed + stillAlive - 1) < 1e-9, `${level.k} of ${level.n}: no mass lost (${crossed} + ${stillAlive})`);
     assert.ok(crossed <= health.REVIEWER_CLOSE_ALPHA / 2, `${level.k} of ${level.n}: P(ever close) = ${crossed}`);
+  }
+});
+
+test("a reviewer failing at or above its regressed rate carries no evidence of a fix, however far above", () => {
+  // The evidence's tail P(Binomial(n + 1, p0) >= k + 1) is tiny far above the mean; read as one minus the rest it is
+  // rounding noise, which once read 19 of 100 refused (worse than the 5 of 100 that opened the incident) as a fix.
+  for (const level of [{ k: 5, n: 100 }, { k: 4, n: 30 }, { k: 1, n: 21 }]) {
+    for (const n of [25, 100, 400, 2_000]) {
+      for (let k = Math.ceil((n * level.k) / level.n); k <= n; k++) {
+        assert.equal(health.sequentialCloseEvidence(k, n, level).closes, false, `${k} of ${n} against ${level.k} of ${level.n}`);
+      }
+    }
   }
 });
 
@@ -146,6 +168,11 @@ test("a clean stretch shorter than the regressed sample does not close the incid
   const back = afterFix(shape, 25, 0);
   assert.equal(back.returned, true);
   assert.equal(back.test?.kind, "sequential");
+  // The floor holds for the interval test too: after 80 of 100 refused, fifteen clean reviews already clear the interval
+  // test, and still close nothing before the clean stretch is a hundred long.
+  const storm = incidentAt({ k: 80, n: 100 });
+  for (const n of [15, 50, 99]) assert.equal(afterFix(storm, n, 0).returned, false, `${n} clean reviews after 80 of 100`);
+  assert.equal(afterFix(storm, 100, 0).returned, true);
 });
 
 test("a storm that came and went is measured at the rate across the whole incident", () => {
@@ -156,10 +183,13 @@ test("a storm that came and went is measured at the rate across the whole incide
   const a = closesAt(steady, 0, 2_000, 1)!;
   assert.equal(a.test, "sequential");
   assert.equal(afterFix(comesAndGoes, a.n, 0).returned, false, "the clean stretch that closes a steady storm does not close this one");
-  const window = health.sequentialCloseEvidence(0, 1, { k: 6, n: 29 }).levelLower;
+  const window = health.sequentialCloseEvidence(0, 1, { k: 6, n: 26 }).levelLower;
   assert.ok(window < health.sequentialCloseEvidence(0, 1, { k: 3, n: 3 }).levelLower, "its null is the window's lower bound");
   const b = closesAt(comesAndGoes, 0, 2_000, 1)!;
   assert.ok(b.n > a.n, `the intermittent storm needs a longer clean stretch (${b.n} against ${a.n})`);
+  // By either test: neither closes before the whole window's rate allows, so the newest sha's 3 of 3 sets no bar.
+  const windowFirst = Array.from({ length: 2_000 }, (_, i) => i + 1).find((n) => health.sequentialCloseEvidence(0, n, { k: 6, n: 26 }).closes)!;
+  assert.ok(b.n >= windowFirst, `closed at ${b.n}, the window allows ${windowFirst}`);
 });
 
 test("a total outage still closes no later than the interval test closes it", () => {
