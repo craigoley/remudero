@@ -11,7 +11,7 @@
  * writes fix.done, a credit, or a plan or source file. Every I/O goes through {@link RecoveryPorts}.
  */
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gitClaimRunnerAsync } from "./dispatch-claim.js";
@@ -20,6 +20,7 @@ import { defaultGetProcessStartTime, reclaimStaleLock } from "./fs-race-safe.js"
 import { sameHost } from "./host-identity.js";
 import { acquireInflightLock, inflightLockPath } from "./inflight-lock.js";
 import { isFleetAutomationActor } from "./operator-interventions.js";
+import { OwnerRepoUnresolvableError, resolveOwnerRepoAtAsync } from "./owner-repo.js";
 import { publishRecoveryRefs, RECOVERY_REF_NAMESPACE, type RecoveryGitAnswer } from "./recovery-refs.js";
 import {
   decideStaleFixDispatchRecovery,
@@ -596,7 +597,7 @@ function appendReceipt(ports: RecoveryPorts, receipt: Row): void {
 
 // ── shared checks ────────────────────────────────────────────────────────────────────────────
 
-async function readLedgerSafe(ports: RecoveryPorts): Promise<RecoveryLedgerRead> {
+async function readLedgerSafe(ports: Pick<RecoveryPorts, "readLedger">): Promise<RecoveryLedgerRead> {
   try {
     const read = await ports.readLedger();
     return read.ok && read.unread.length === 0 ? read : { ...read, ok: false };
@@ -637,6 +638,32 @@ export interface RecoveryWiring {
   ports: RecoveryPorts;
   claimKeyOf: ClaimKeyOf;
   fixRoundClaimId: (runId: string, prNumber: number, nowMs: number) => string;
+}
+
+interface RecoveryApplyWiring extends Omit<RecoveryWiring, "ports"> {
+  readLedger: RecoveryPorts["readLedger"];
+  portsForRepo(repo: string): Promise<RecoveryPorts | undefined>;
+}
+
+export async function recoveryPortsForAuthorizedRepo(
+  repo: string,
+  root: string,
+  checkoutRoot: string,
+  common: Omit<RecoveryPorts, "repoDir" | "git">,
+): Promise<RecoveryPorts | undefined> {
+  const name = splitRepo(repo)?.[1];
+  if (name === undefined) return undefined;
+  const matches = ({ owner, repo: name }: { owner: string; repo: string }) => `${owner}/${name}`.toLowerCase() === repo.toLowerCase();
+  try {
+    // Like the sweep, use the entrypoint for its own repository and the instance clone for another.
+    const isLocal = matches(await resolveOwnerRepoAtAsync(checkoutRoot));
+    const repoDir = isLocal ? checkoutRoot : join(root, "repos", name);
+    if (!isLocal && (!existsSync(join(repoDir, ".git")) || !matches(await resolveOwnerRepoAtAsync(repoDir)))) return undefined;
+    return { ...common, repoDir, git: defaultRecoveryGit(repoDir) };
+  } catch (error) {
+    if (!(error instanceof OwnerRepoUnresolvableError)) throw error;
+    return undefined;
+  }
 }
 
 function validTuple(t: RecoveryTuple): string | undefined {
@@ -771,14 +798,18 @@ async function lostClaim(ports: RecoveryPorts, t: RecoveryTuple, reason: string)
   return { outcome: "held", reason, durable: false };
 }
 
-export async function applyStaleFixDispatchRecovery(args: { authorizationId: string }, wiring: RecoveryWiring): Promise<RecoveryResult> {
-  const { ports } = wiring;
-  const first = await readLedgerSafe(ports);
+export async function applyStaleFixDispatchRecovery(args: { authorizationId: string; repo?: string }, wiring: RecoveryApplyWiring): Promise<RecoveryResult> {
+  const first = await readLedgerSafe(wiring);
   if (!first.ok) return { outcome: "unknown", reason: "ledger_unreadable" };
   const candidates = first.rows.filter((row) => row.step === PR_OWNER_RECOVERY_AUTHORIZED_STEP && row.authorization_id === args.authorizationId);
   const candidate = candidates.length === 1 ? parseAuthRow(candidates[0]!) : undefined;
   if (!candidate) return { outcome: "refused", reason: candidates.length === 0 ? "authorization_missing" : "authorization_invalid" };
   const t = candidate.tuple;
+  if (args.repo !== undefined && args.repo.toLowerCase() !== t.repo.toLowerCase()) {
+    return { outcome: "refused", reason: `repository_mismatch: --repo ${args.repo} differs from authorization repository ${t.repo}` };
+  }
+  const ports = await wiring.portsForRepo(t.repo);
+  if (ports === undefined) return { outcome: "unknown", reason: `repository_checkout_unavailable: ${t.repo}` };
   const recoveryId = staleFixDispatchRecoveryId(identityOf(t, candidate.authorizationId));
   const [owner, name] = splitRepo(t.repo) ?? ["", ""];
   const ctx: ClaimContext = { tuple: t, rows: first.rows, tupleHash: recoveryTupleHash(t), recoveryId, fixRoundClaimId: wiring.fixRoundClaimId };

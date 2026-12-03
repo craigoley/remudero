@@ -200,6 +200,15 @@ export function admissionTier(verdict: Pick<ShadowVerdict, "wouldAdmit" | "reaso
   return verdict.reasons.every((reason) => reason === "uncertainty") ? "uncertain" : "shortfall";
 }
 
+/** The strict window issues a second sample cures, and the readings that are unmeasured only because of them. */
+const STRICT_WINDOW_ISSUES: ReadonlySet<string> = new Set(["strict-observation-stale", "strict-observation-crossing-stale"]);
+const STRICT_WINDOW_DERIVED: ReadonlySet<string> = new Set(["host-swap-unavailable", "container-pressure-incomplete", "swap-in-unmeasured"]);
+/** A budget-unavailable refusal whose every detail is the missing pressure window (and what follows from it). */
+function remeasurable(failure: ValidationFailure): boolean {
+  return failure.reason === "budget-unavailable" && failure.details.some(d => STRICT_WINDOW_ISSUES.has(d)) &&
+    failure.details.every(d => STRICT_WINDOW_ISSUES.has(d) || STRICT_WINDOW_DERIVED.has(d));
+}
+
 /** The k-th wait: base * 2^k, at most max, spread by +/- jitter so waiting instances do not re-read in lockstep. Pure. */
 export function backoffMs(attempt: number, random: number, schedule: typeof ADMISSION_BACKOFF = ADMISSION_BACKOFF): number {
   const raw = Math.min(schedule.maxMs, schedule.baseMs * 2 ** Math.max(0, attempt));
@@ -869,7 +878,9 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
           // ledger) never changes the evidence the decision it shadows reads.
           observeDistanceRank(ranked, now);
           if (validation && request.signal?.aborted) return abandoned();
-          if (validationFailure) return refuse(validationFailure);
+          if (validationFailure && !(attempt === 0 && remeasurable(validationFailure))) return refuse(validationFailure);
+          // Otherwise only the pressure window was missing: this evaluation just recorded the sample it lacked, so it waits
+          // one back-off and the same strict check reads a measured window. It waits for evidence; it never admits without it.
           lastKey = verdict.reasons.join("+") || tier;
           if (validation && admitAs !== undefined) {
             const psiMark = effects.psiMark;
@@ -937,6 +948,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             write({ step: ENFORCE_WAIT_STEP, worker_class: request.workerClass, tier, reasons: verdict.reasons,
               uncertainty: verdict.uncertainty, ...swapInRowFields(verdict.numbers), numbers: verdict.numbers, scenario: verdict.scenario,
               waiting: waiting.length, attempt, waited_ms: now - startedAt,
+              ...(validationFailure ? { remeasure: validationFailure.details } : {}),
               ...(ownTail ? { own_tail_blocked: ownTail.block, own_tail: ownTailRow(ownTail) } : {}), ...starvationFields(starvation, now) });
           }
         } catch (error) {
