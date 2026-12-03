@@ -7072,8 +7072,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       opts.maskLearnings ? undefined : learningUsagePath(join(config.root, "state")));
     logSkillsUsed(log, fullText(impl), injectableSkills.map((s) => s.name), skillUsagePath(join(config.root, "state")));
 
-    const workerHeadCreatedLocally = workerCreatedCurrentHead(worktreePath, workerHeadReflogBefore);
-
     // ── PR (worker REPORT or orchestrator fallback).
     let prUrl = parseReport(fullText(impl))?.prUrl;
     let stagedClosureCatalogFiles: string[] = [];
@@ -7546,7 +7544,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     ensureTaskTrailer(prUrl, taskId, log);
     recordBakedClosureCatalog(prUrl, stagedClosureCatalogFiles, log);
     recordHeadProviderAfterPush(
-      { taskId, prUrl, source: "implement", worker: impl, workerHeadCreatedLocally },
+      // Read after the harness commits a shell-less worker's edits: that commit is the worker's own work.
+      { taskId, prUrl, source: "implement", worker: impl,
+        workerHeadCreatedLocally: workerCreatedCurrentHead(worktreePath, workerHeadReflogBefore) },
       {
         readProducedHeadSha: () => hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim(),
         readHeadSha: opts.readHeadShaForProvenance ?? readHeadShaRest,

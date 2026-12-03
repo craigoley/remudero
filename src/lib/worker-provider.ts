@@ -5887,6 +5887,40 @@ export interface OpenWeightWorkerResult {
 }
 
 type OpenWeightMessage = Record<string, unknown>;
+
+/** W1-T15906: one cash turn's request body, as the transport sends and sizes it: a Responses deployment's body from its
+ *  conversation, else the chat body. The worker's turn loop builds every turn here, and the judge shadow's fit check
+ *  builds the first turn here ({@link cashFirstTurnBody}), so both measure the same bytes. */
+export function openWeightTurnBody(model: string, effort: string, messages: readonly OpenWeightMessage[], tools: Array<Record<string, unknown>>,
+  responseFormat: string | undefined, responses: CashResponsesConversation | undefined,
+  fields: { temperatureField: Record<string, unknown>; responseFormatField: Record<string, unknown> } = {
+    temperatureField: openWeightTemperatureField(model), responseFormatField: openWeightResponseFormatField(model, responseFormat) },
+): string {
+  if (responses) return responses.body(model, effort, OPENWEIGHT_MAX_COMPLETION_TOKENS, tools, responseFormat);
+  const declared = tools.length > 0;
+  return JSON.stringify({
+    model,
+    messages,
+    ...fields.temperatureField,
+    ...fields.responseFormatField,
+    // GPT-6 Chat Completions accepts function tools only at reasoning_effort=none.
+    ...(model === "gpt-6-luna" && declared ? { reasoning_effort: "none" }
+      : (OPENWEIGHT_REASONING_EFFORTS[model] ?? []).includes(effort)
+        ? { reasoning_effort: effort } : {}),
+    max_completion_tokens: OPENWEIGHT_MAX_COMPLETION_TOKENS,
+    ...(declared ? { tools, tool_choice: "auto" } : {}),
+  });
+}
+
+/** W1-T15906: the first turn's request body a cash spawn of `prompt` at `effort` on `model` sends: the output contract,
+ *  the prompt and the declared tools, built by {@link openWeightTurnBody}. */
+export function cashFirstTurnBody(model: string, effort: string, prompt: string, declaredTools: readonly string[] | undefined,
+  responseFormat: string | undefined, webSearch = false): string {
+  const tools = openWeightTools(declaredTools, webSearch);
+  const responses = CASH_RESPONSES_DEPLOYMENTS[model] !== undefined ? new CashResponsesConversation(OPENWEIGHT_OUTPUT_CONTRACT, prompt) : undefined;
+  return openWeightTurnBody(model, effort, [{ role: "system", content: OPENWEIGHT_OUTPUT_CONTRACT }, { role: "user", content: prompt }],
+    tools, responseFormat, responses);
+}
 type OpenWeightToolCall = { id?: unknown; type?: unknown; function?: { name?: unknown; arguments?: unknown } };
 
 /** The tools this adapter actually implements. EXPORTED so a lane's declared bound can be
@@ -7137,18 +7171,8 @@ export async function spawnOpenWeightWorker(
     azureOpenAi429Unbilled = unbilledAzureOpenAi429Policy(selection.model, endpoint);
     hydrateCashCapacity(config);
     for (;;) {
-      const body = responses ? responses.body(selection.model, selection.effort, OPENWEIGHT_MAX_COMPLETION_TOKENS, tools, args.responseFormat) : JSON.stringify({
-        model: selection.model,
-        messages,
-        ...temperatureField,
-        ...responseFormatField,
-        // GPT-6 Chat Completions accepts function tools only at reasoning_effort=none.
-        ...(selection.model === "gpt-6-luna" && declaredNames.size > 0 ? { reasoning_effort: "none" }
-          : (OPENWEIGHT_REASONING_EFFORTS[selection.model] ?? []).includes(selection.effort)
-            ? { reasoning_effort: selection.effort } : {}),
-        max_completion_tokens: OPENWEIGHT_MAX_COMPLETION_TOKENS,
-        ...(declaredNames.size > 0 ? { tools, tool_choice: "auto" } : {}),
-      });
+      const body = openWeightTurnBody(selection.model, selection.effort, messages, tools, args.responseFormat, responses,
+        { temperatureField, responseFormatField });
       const requestBodyBytes = Buffer.byteLength(body, "utf8");
       const { envelope, attempt: { requestId, reservation } } = await cashRequestJson<CashBudgetAttempt>({
         args, deployment: selection.model, source: "openweight", endpoint, body, refuseLaunch: launched ? undefined : () => { refuseRetiredLaunch(); launched = true; },

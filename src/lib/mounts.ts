@@ -306,6 +306,9 @@ export interface DecisionCandidate {
   shape: DecisionModelShape;
   endpoint: { source: "cash-default" } | { source: "cash-entry"; entry: string };
   price: { inputUsdPerMillion: number; outputUsdPerMillion: number; readAt: string; source: string };
+  /** W1-T15906: the most input tokens the model takes, when its row declares `context_tokens`. A shadow request it
+   *  cannot hold goes to a member that can (judge-shadow.ts); nothing is ever cut to fit. */
+  contextTokens?: number;
 }
 
 function parseDecisionModels(raw: unknown): Record<string, DecisionCandidate> {
@@ -336,8 +339,13 @@ function parseDecisionModels(raw: unknown): Record<string, DecisionCandidate> {
     } else throw new MountsError(`'${where}.endpoint' must be cash-default or { cash-entry: <cashDeploymentEndpoints key> }.`);
     const readAt = text("read_at");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(readAt)) throw new MountsError(`'${where}.read_at' must be a YYYY-MM-DD date.`);
+    const context = row.context_tokens;
+    if (context !== undefined && (typeof context !== "number" || !Number.isSafeInteger(context) || context <= 0)) {
+      throw new MountsError(`'${where}.context_tokens' must be a whole number of tokens above 0.`);
+    }
     rows[name] = { name, deployment: text("deployment"), shape: shape as DecisionModelShape, endpoint: parsedEndpoint,
-      price: { inputUsdPerMillion: rate("input_usd_per_million"), outputUsdPerMillion: rate("output_usd_per_million"), readAt, source: text("source") } };
+      price: { inputUsdPerMillion: rate("input_usd_per_million"), outputUsdPerMillion: rate("output_usd_per_million"), readAt, source: text("source") },
+      ...(context === undefined ? {} : { contextTokens: context }) };
   }
   return rows;
 }

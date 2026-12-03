@@ -312,13 +312,16 @@ else
   # ── ONE NEWEST-FIRST PASS, STOPPED WHEN EVERY ANSWER IS FINAL ───────────────────────────────
   # Three whole-union zgreps per beat read ~6 GB from a disk near its IOPS cap (#11937). This pass
   # answers T (the max leading ts over `"step":"daemon\.` lines), S (the last daemon step token on
-  # a line carrying `"ts":"<T>"`) and B (the last daemon.boot line). S and B are LAST in union
-  # order (live, plain, gzipped; glob order within each), as `tail -n 1` had them, so an archived
-  # boot still outranks a newer live one: a separate defect, kept here byte-for-byte.
+  # a line carrying `"ts":"<T>"`) and B (the daemon.boot line with the greatest ts). S is LAST in
+  # union order (live, plain, gzipped; glob order within each), as `tail -n 1` had it.
+  # B BY TS, NOT BY FILE ORDER (2026-12-03): B used to be the last boot in union order, so an
+  # archived boot outranked a newer live one and a restart 30 minutes ago read as the boot of four
+  # hours before; daemon_boot_head_sha, the stale-pin check and the boot age all inherited it. Boots
+  # with the same ts keep the last in union order.
   # THE STOP: a rotation's stamp bounds every row in it (rotateLedgerLocked; W1-T4100 heals a name
   # only down to its mtime; compactedArchiveName; the rule rotationWindowMs relies on), so one
-  # stamped a whole second before T cannot change T or S. B is final once no unread file outranks
-  # its file. An unstamped name bounds nothing and is always read; an absent answer is searched
+  # stamped a whole second before T cannot change T or S, and one stamped a whole second before B's
+  # ts cannot hold a newer boot. An unstamped name bounds nothing and is always read; an absent answer is searched
   # for to the oldest rotation, so "none" means none. LC_ALL=C makes `>` the byte order of `sort`.
   # Falsifier: test/the-beat-answers-its-ledger-questions-in-one-pass.test.ts.
   ledger_union_answers() {
@@ -359,7 +362,11 @@ else
             }
           }
         }
-        if (index(line, "daemon") && line ~ /"step":"daemon.boot"/ && r >= bootRank) { bootLine = line; bootRank = r }
+        if (index(line, "daemon") && line ~ /"step":"daemon.boot"/) {
+          ts = ""
+          if (substr(line, 1, 7) == "{\"ts\":\"") { rest = substr(line, 8); p = index(rest, "\""); if (p > 0) ts = substr(rest, 1, p - 1) }
+          if (bootLine == "" || ts > bootMax || (ts == bootMax && r >= bootRank)) { bootLine = line; bootMax = ts; bootRank = r }
+        }
       }
       function scanfile(i,   p, cmd, line, ln) {
         p = path[i]; ln = 0
@@ -380,15 +387,12 @@ else
           while (j >= 1 && (st[ord[j]] < st[k] || (st[ord[j]] == st[k] && ord[j] < k))) { ord[j + 1] = ord[j]; j-- }
           ord[j + 1] = k
         }
-        suf[n + 1] = -1
-        for (k = n; k >= 1; k--) suf[k] = (ord[k] > suf[k + 1]) ? ord[k] : suf[k + 1]
-        haveMax = 0; max = ""; bootRank = -1; bootLine = ""; wantQ = 1
+        haveMax = 0; max = ""; bootRank = -1; bootLine = ""; bootMax = ""; wantQ = 1
         if (n >= 0) scanfile(0)
         for (k = 1; k <= n; k++) {
           i = ord[k]
           if (wantQ && haveMax && st[i] != "~" && st[i] < substr(max, 1, 19)) wantQ = 0
-          if (!wantQ && suf[k] <= bootRank) break
-          if (!wantQ && i <= bootRank) continue
+          if (!wantQ && bootLine != "" && st[i] < substr(bootMax, 1, 19)) break
           scanfile(i)
         }
         print "T=" max
@@ -2013,6 +2017,54 @@ DRAFT_LAST_TS="$(printf '%s' "$DRAFT_LAST_LINE" | grep -o '"ts":"[^"]*"' | head 
 DRAFT_LAST_EPOCH="$(epoch_of "$DRAFT_LAST_TS")"
 DRAFT_LAST_AGE_S=""
 if [ -n "$DRAFT_LAST_EPOCH" ]; then DRAFT_LAST_AGE_S="$((NOW_EPOCH - DRAFT_LAST_EPOCH))"; fi
+# 2026-12-03: a gap between batches names its own cause. Each start of the draft rung that drafts nothing writes
+# inbox.draft_batch.skipped (no open proposals, nothing due, a held lock, a batch still running past the gap),
+# inbox.draft_batch.deferred (a usage window) or inbox.draft_rung.error, and rotation keeps their newest rows live.
+# Every start writes one of these or an inbox.draft_batch row, so a rung that is still being reached has a row
+# newer than DRAFT_STALL_AFTER_S (twice INBOX_DRAFT_BATCH_MIN_GAP_MS, src/cli/commands/sweep.ts). With none, full
+# passes are not reaching the rung (a pause, a stuck sweep, a dead daemon): the 12-01 18:58 to 21:32Z gap had that
+# shape, and an old "nothing due" row cannot explain it. With a recent row and an old batch, the recent row is the
+# reason: idle (nothing due, no open proposals), deferred (a usage window still open), or STALLED with that reason.
+DRAFT_STALL_AFTER_S=6000
+DRAFT_OUTCOME_LINE="$(grep -aE '"step":"inbox\.(draft_batch\.(skipped|deferred)|draft_rung\.error)"' "$LEDGER" 2>/dev/null | tail -n 1)"
+draft_outcome_field() { printf '%s' "$DRAFT_OUTCOME_LINE" | grep -o "\"$1\":\"[^\"]*\"" | head -n 1 | cut -d'"' -f4; }
+DRAFT_OUTCOME_TS="$(draft_outcome_field ts)"
+DRAFT_OUTCOME=""
+case "$(draft_outcome_field step)" in
+  inbox.draft_batch.skipped) DRAFT_OUTCOME="skipped: $(draft_outcome_field reason)" ;;
+  inbox.draft_batch.deferred) DRAFT_OUTCOME="deferred until $(draft_outcome_field until)" ;;
+  inbox.draft_rung.error) DRAFT_OUTCOME="error: $(draft_outcome_field error | cut -c1-160)" ;;
+esac
+DRAFT_NEWEST_TS="$DRAFT_LAST_TS"
+if [ -n "$DRAFT_OUTCOME_TS" ] && { [ -z "$DRAFT_NEWEST_TS" ] || [[ "$DRAFT_OUTCOME_TS" > "$DRAFT_NEWEST_TS" ]]; }; then
+  DRAFT_NEWEST_TS="$DRAFT_OUTCOME_TS"
+fi
+DRAFT_NEWEST_EPOCH="$(epoch_of "$DRAFT_NEWEST_TS")"
+DRAFT_STALL_VERDICT="ok"
+# With no rung row at all, the daemon's boot is the start: a daemon up longer than the bound (paused before its first
+# full pass, say) has not reached the rung either.
+DRAFT_BOOT_EPOCH="$(epoch_of "$DAEMON_BOOT_TS")"
+if [ -z "$DRAFT_NEWEST_EPOCH" ] && [ -n "$DRAFT_BOOT_EPOCH" ] && [ "$((NOW_EPOCH - DRAFT_BOOT_EPOCH))" -gt "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="STALLED — no draft rung row in the $((NOW_EPOCH - DRAFT_BOOT_EPOCH))s since daemon boot; full passes are not reaching the rung"
+elif [ -z "$DRAFT_NEWEST_EPOCH" ]; then
+  DRAFT_STALL_VERDICT="unknown — no draft rung row in the live ledger"
+elif [ "$((NOW_EPOCH - DRAFT_NEWEST_EPOCH))" -gt "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="STALLED — no draft rung row for $((NOW_EPOCH - DRAFT_NEWEST_EPOCH))s; full passes are not reaching the rung"
+elif [ -n "$DRAFT_LAST_AGE_S" ] && [ "$DRAFT_LAST_AGE_S" -le "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="ok"
+else
+  case "$DRAFT_OUTCOME" in
+    "skipped: no open proposals"|"skipped: nothing due") DRAFT_STALL_VERDICT="idle — ${DRAFT_OUTCOME#skipped: } at ${DRAFT_OUTCOME_TS}" ;;
+    "deferred until "*)
+      DRAFT_UNTIL_EPOCH="$(epoch_of "${DRAFT_OUTCOME#deferred until }")"
+      if [ -n "$DRAFT_UNTIL_EPOCH" ] && [ "$DRAFT_UNTIL_EPOCH" -gt "$NOW_EPOCH" ]; then
+        DRAFT_STALL_VERDICT="deferred — ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}"
+      else
+        DRAFT_STALL_VERDICT="STALLED — no batch for ${DRAFT_LAST_AGE_S:-unknown}s; newest rung outcome: ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}, now past"
+      fi ;;
+    *) DRAFT_STALL_VERDICT="STALLED — no batch for ${DRAFT_LAST_AGE_S:-unknown}s; newest rung outcome: ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}" ;;
+  esac
+fi
 DRAFT_RECALL_STATE_FILE="${RMD_ROOT}/state/heartbeat-draft-recall.txt"
 draft_recall_prev() { awk -F= -v k="$1" '$1==k {print $2; exit}' "$DRAFT_RECALL_STATE_FILE" 2>/dev/null; }
 DRAFT_RECALL_STATE="$(grep -aF '"step":"inbox.draft_shortlist_recall"' "$LEDGER" 2>/dev/null | LC_ALL=C awk \
@@ -2146,6 +2198,9 @@ escalation_spool_drain_ts=${SPOOL_DRAIN_TS:-none}${SPOOL_LINES}"
 
 PAYLOAD="${PAYLOAD}
 draft_last_batch_ts=${DRAFT_LAST_TS:-none}
+draft_last_outcome_ts=${DRAFT_OUTCOME_TS:-none}
+draft_last_outcome=${DRAFT_OUTCOME:-none}
+draft_stall_verdict=${DRAFT_STALL_VERDICT}
 draft_recall_verdict=${DRAFT_RECALL_VERDICT}
 draft_recall_since=${DRAFT_RECALL_SINCE_TS:-none}
 draft_recall_rows=${DRAFT_RECALL_ROWS:-0}

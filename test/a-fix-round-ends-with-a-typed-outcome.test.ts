@@ -57,6 +57,8 @@ function fixture(report: string, files = ["src/fix.ts"]) {
       issues: { create: () => "https://github.com/acme/remudero/issues/1", listOpen: () => [], comment: () => {} },
       ledgerPath: join(repo.dir, "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, extra) => rows.push({ step, task_id: "W1-T5532", ...extra }), say: () => {}, account: (r) => r,
+      // The pushed head's provenance is read from the worktree, never from GitHub.
+      readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
     },
   };
   return { repo, run, rows, worker, setEdit: (fn: () => void) => { edit = fn; },
