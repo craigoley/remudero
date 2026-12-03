@@ -55,7 +55,8 @@ async function decisionShadow(o: { hour: number; head: string; primary: string; 
     primaryAnswer: o.primary, parse: (text) => text.trim(), agreementKey: (v) => v, head: { sha: o.head },
     spawn: async () => assert.fail("a decision arm spawns no worker"),
     log: (step, fields) => { rows.push({ ts, step, ...fields }); },
-    decisions: { config: () => config, env: { RMD_TEST_DECISIONS_KEY: "placeholder" }, learnedLimit: () => o.learnedLimitTokens,
+    // W1-T15906: no alternative member, so a request the arm cannot hold is skipped for capacity, not rerouted.
+    decisions: { config: () => config, env: { RMD_TEST_DECISIONS_KEY: "placeholder" }, learnedLimit: () => o.learnedLimitTokens, alternatives: () => [],
       ask: async (_config, request) => {
         const refused = o.reply.kind === "budget";
         const limited = o.reply.kind === "rate-limited";

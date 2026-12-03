@@ -138,7 +138,7 @@ function harness(mainSha: string, opts: {
     regenerateConflict: opts.regenerate ?? (async (pr, main, mode, owned) => {
       calls.regenerate.push({ mode, kind: owned?.kind });
       if (!opts.repo) return { outcome: "fell-through", paths: [], reason: "no fixture repo" };
-      return sweep.regenerateConflictViaGit(opts.repo.dir, join(opts.repo.dir, "..", `resolution-${process.pid}-${resolution++}`),
+      return sweep.regenerateConflictViaGit(opts.repo.dir, join(opts.repo.dir, ".git", "resolutions", `resolution-${process.pid}-${resolution++}`),
         pr, main, { git: opts.repo.git, ...(mode ? { mode } : {}), ...(owned ? { owned } : {}), worktreeRemoveImpl: (dir, path) => {
           execFileSync("git", ["-C", dir, "worktree", "remove", "--force", path]);
         } });
@@ -248,7 +248,7 @@ test("W1-T11170 criterion 2: a path no tier resolves aborts the whole merge and 
   const branch = "backlog-garden-1793547598485";
   const r = dirtyPair(t, branch, { [SHARD]: LINES, "src/x.ts": LINES },
     { [SHARD]: redundantChange(), "src/x.ts": genuineChange() });
-  const result = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(r.repo.dir, join(r.repo.dir, "..", `res-${process.pid}-a`),
+  const result = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(r.repo.dir, join(r.repo.dir, ".git", "resolutions", `res-${process.pid}-a`),
     { prNumber: 1, headRefName: branch, headSha: r.headSha }, r.mainSha, { git: r.git, mode: "owned", owned: { kind: "fleet" } }));
   assert.equal(result.outcome, "fell-through", String(result.reason));
   assert.match(String(result.reason), /src\/x\.ts/);
@@ -258,17 +258,17 @@ test("W1-T11170 criterion 2: a path no tier resolves aborts the whole merge and 
   // A REGENERABLE_ARTIFACT_GENERATORS path is planned for its generator (mode regenerate), whatever the host sandbox does.
   const artifact = Object.keys(sweep.REGENERABLE_ARTIFACT_GENERATORS)[0]!;
   const g = dirtyPair(t, "backlog-garden-1793547598486", { [artifact]: LINES }, { [artifact]: genuineChange() });
-  const regenerated = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(g.repo.dir, join(g.repo.dir, "..", `res-${process.pid}-b`),
+  const regenerated = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(g.repo.dir, join(g.repo.dir, ".git", "resolutions", `res-${process.pid}-b`),
     { prNumber: 2, headRefName: g.branch, headSha: g.headSha }, g.mainSha, { git: g.git, mode: "owned", owned: { kind: "fleet" } }));
   assert.deepEqual(regenerated.paths.map((p) => [p.path, p.mode, p.action]),
     [[artifact, "regenerate", sweep.REGENERABLE_ARTIFACT_GENERATORS[artifact]]]);
   if (regenerated.outcome !== "pushed") assert.equal(g.remoteHead(), g.headSha, "an unfinished resolution pushes nothing");
 
   // Without an owned head kind the mode refuses a non-run head, as the run-branch modes do.
-  const refused = await sweep.regenerateConflictViaGit(r.repo.dir, join(r.repo.dir, "..", `res-${process.pid}-c`),
+  const refused = await sweep.regenerateConflictViaGit(r.repo.dir, join(r.repo.dir, ".git", "resolutions", `res-${process.pid}-c`),
     { prNumber: 1, headRefName: branch, headSha: r.headSha }, r.mainSha, { git: r.git, mode: "owned" });
   assert.equal(refused.outcome, "fell-through");
-  assert.equal(existsSync(join(r.repo.dir, "..", `res-${process.pid}-c`)), false);
+  assert.equal(existsSync(join(r.repo.dir, ".git", "resolutions", `res-${process.pid}-c`)), false);
 });
 
 test("W1-T11170 criterion 2: prChangeAlreadyOnMain compares the PR's hunks to main byte for byte", () => {
@@ -438,7 +438,7 @@ test("W1-T11170 criterion 5: an owner who pushes before the session write wins, 
   const r = dirtyPair(t, branch, { [SHARD]: LINES }, { [SHARD]: redundantChange() });
   // The owner pushes between the ls-remote re-check and the push: the plain push is refused, never forced over.
   const ownerSha = await (async () => {
-    const result = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(r.repo.dir, join(r.repo.dir, "..", `res-${process.pid}-d`),
+    const result = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(r.repo.dir, join(r.repo.dir, ".git", "resolutions", `res-${process.pid}-d`),
       { prNumber: 3, headRefName: branch, headSha: r.headSha }, r.mainSha, { git: r.git, mode: "owned", owned: { kind: "session",
         recheck: () => {
           r.repo.git("checkout", "-q", r.headSha);
@@ -455,7 +455,7 @@ test("W1-T11170 criterion 5: an owner who pushes before the session write wins, 
   assert.ok(r.pushes.flat().every((arg) => !arg.startsWith("--force")));
 
   const s = dirtyPair(t, "run-unfiled-1793649420004", { [SHARD]: LINES }, { [SHARD]: redundantChange() });
-  const stopped = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(s.repo.dir, join(s.repo.dir, "..", `res-${process.pid}-e`),
+  const stopped = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(s.repo.dir, join(s.repo.dir, ".git", "resolutions", `res-${process.pid}-e`),
     { prNumber: 4, headRefName: s.branch, headSha: s.headSha }, s.mainSha,
     { git: s.git, mode: "owned", owned: { kind: "session", recheck: () => "held: a push landed" } }));
   assert.equal(stopped.outcome, "lease-mismatch");
@@ -618,7 +618,7 @@ test("W1-T11170 criterion 5: the production effects wire the ownership reader, t
 
   // The session write through the default push path (no injected git).
   const s = dirtyPair(t, "run-unfiled-1793649420009", { [SHARD]: LINES }, { [SHARD]: redundantChange() });
-  const pushed = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(s.repo.dir, join(s.repo.dir, "..", `res-${process.pid}-f`),
+  const pushed = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(s.repo.dir, join(s.repo.dir, ".git", "resolutions", `res-${process.pid}-f`),
     { prNumber: 5, headRefName: s.branch, headSha: s.headSha }, s.mainSha, { mode: "owned", owned: { kind: "session" } }));
   assert.equal(pushed.outcome, "pushed", String(pushed.reason));
   assert.deepEqual(s.origin.git("rev-list", "--parents", "-1", s.remoteHead()).split(" "), [s.remoteHead(), s.headSha, s.mainSha]);
@@ -626,14 +626,14 @@ test("W1-T11170 criterion 5: the production effects wire the ownership reader, t
 
 test("W1-T11170 criterion 5: a throwing ownership re-read or a write that is not a merge commit pushes nothing, and a failed comment never stops the pass", async (t) => {
   const s = dirtyPair(t, "run-unfiled-1793649420010", { [SHARD]: LINES }, { [SHARD]: redundantChange() });
-  const threw = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(s.repo.dir, join(s.repo.dir, "..", `res-${process.pid}-g`),
+  const threw = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(s.repo.dir, join(s.repo.dir, ".git", "resolutions", `res-${process.pid}-g`),
     { prNumber: 6, headRefName: s.branch, headSha: s.headSha }, s.mainSha,
     { git: s.git, mode: "owned", owned: { kind: "session", recheck: () => { throw new Error("lock directory unreadable"); } } }));
   assert.equal(threw.outcome, "lease-mismatch");
   assert.match(String(threw.reason), /the ownership re-read failed: .*lock directory unreadable/);
   // A write whose commit is not a two-parent merge on the PR head is refused before any ownership read or push.
   let rechecked = false;
-  const single = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(s.repo.dir, join(s.repo.dir, "..", `res-${process.pid}-h`),
+  const single = await withLiveWritesAllowed(() => sweep.regenerateConflictViaGit(s.repo.dir, join(s.repo.dir, ".git", "resolutions", `res-${process.pid}-h`),
     { prNumber: 6, headRefName: s.branch, headSha: s.headSha }, s.mainSha, { mode: "owned",
       git: (cwd, args) => args[0] === "rev-list" && args[1] === "--parents" ? `${"f".repeat(40)} ${s.headSha}\n` : s.git(cwd, args),
       owned: { kind: "session", recheck: () => { rechecked = true; return undefined; } } }));

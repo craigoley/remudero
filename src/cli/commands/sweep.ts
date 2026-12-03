@@ -1366,7 +1366,16 @@ export function buildSweepHook(
       // 50 minutes, each across a hand-off, the shortest 19.7.
       const storedStartMs = readInboxDraftBatchStartMs(draftStartPath, passEndMs);
       const lastStartMs = Math.max(draftStartedAtMs ?? Number.NEGATIVE_INFINITY, storedStartMs ?? Number.NEGATIVE_INFINITY);
-      if (!draftRunning && passEndMs - lastStartMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS) {
+      const gapPassed = passEndMs - lastStartMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS;
+      // 2026-12-03: a pass inside the gap is the pace working, so it writes nothing. A batch still running past the gap
+      // holds every later pass off with no row of its own, so that wait is written, with how long the batch has run.
+      if (draftRunning && gapPassed) {
+        log("inbox.draft_batch.skipped", {
+          reason: "the previous draft batch is still running",
+          running_ms: passEndMs - draftStartedAtMs!, // set beside draftRunning, at this batch's start
+        });
+      }
+      if (!draftRunning && gapPassed) {
         draftStartedAtMs = passEndMs;
         try {
           writeAtomic(draftStartPath, JSON.stringify({ startedAtMs: passEndMs }) + "\n");

@@ -58,7 +58,10 @@ const ROTATIONS: Record<string, string[]> = {
   [OLDEST_GZ]: [row(iso(360 * MIN), "daemon.poll")],
 };
 
-/** The read this change replaces, verbatim in behaviour: three `zgrep` passes over the union. */
+/**
+ * The read this change replaces, verbatim in behaviour: three `zgrep` passes over the union. Since 2026-12-03 its boot
+ * is the newest by ts (a stable sort on the ts field, so equal ts keep union order), as the one pass now chooses it.
+ */
 const THREE_PASS = String.raw`  LEDGER_UNION_GLOB="$\{RMD_ROOT}/state/ledger.ndjson $\{RMD_ROOT}/state/ledger.*.ndjson $\{RMD_ROOT}/state/ledger.*.ndjson.gz"
   ledger_union_grep() {
     for ledger_file in $LEDGER_UNION_GLOB; do
@@ -75,7 +78,7 @@ const THREE_PASS = String.raw`  LEDGER_UNION_GLOB="$\{RMD_ROOT}/state/ledger.ndj
     DAEMON_LAST_STEP="$(ledger_union_grep "\"ts\":\"$\{DAEMON_LAST_TS}\"" \
       | grep -o '"step":"daemon\.[^"]*"' | tail -n 1 | cut -d'"' -f4)"
   fi
-  BOOT_LINE="$(ledger_union_grep '"step":"daemon.boot"' | tail -n 1)"`.replaceAll("$\\{", "${");
+  BOOT_LINE="$(ledger_union_grep '"step":"daemon.boot"' | LC_ALL=C sort -s -t'"' -k4,4 | tail -n 1)"`.replaceAll("$\\{", "${");
 
 /** The one-pass read's hand-off into the script, which the mutant replaces. */
 const ONE_PASS = String.raw`  BOOT_LINE=""
@@ -113,8 +116,8 @@ test("one pass publishes the SAME four ledger answers as the three-pass union re
   // Not vacuous: each answer is real, and they come from different files.
   assert.equal(field(one.published, "daemon_last_ts"), iso(30_000));
   assert.equal(field(one.published, "daemon_last_step"), "daemon.alive");
-  // The boot is the LAST one in union order, i.e. the newest archive's, exactly as `tail -n 1` had it.
-  assert.equal(field(one.published, "daemon_boot_head_sha"), "2222222222222222222222222222222222222222");
+  // The boot is the newest by ts: the live file's, though archives later in union order hold older boots.
+  assert.equal(field(one.published, "daemon_boot_head_sha"), "1111111111111111111111111111111111111111");
 });
 
 test("with nothing to find, a zero is still a zero: absent answers read `none` in both reads", () => {
@@ -151,8 +154,9 @@ test("an answer that exists only in the OLDEST archive is still found — it kee
 // rotation never writes one (an archive's stamp is at or after every row in it), so it cannot
 // change a correct early stop; it changes the published answer only if that file is READ.
 const SENTINEL = row(iso(1_000), "daemon.sentinel_read_from_an_older_rotation");
+// The live boot is left out so the boot has to come from an archive, which is what makes the stop observable.
 const STOP_FIXTURE = {
-  ledger: LIVE,
+  ledger: LIVE.filter((line) => !line.includes('"step":"daemon.boot"')),
   rotations: {
     [NEWEST_GZ]: ROTATIONS[NEWEST_GZ]!,
     [PLAIN]: [...ROTATIONS[PLAIN]!, SENTINEL],
@@ -191,4 +195,25 @@ test("MUTANT: a pass with its stop rule disabled reads the older rotations and i
   });
   assert.deepEqual(opened(beat), [NEWEST_GZ, OLDER_GZ, OLDEST_GZ]);
   assert.equal(field(beat.published, "daemon_last_ts"), iso(1_000), "the sentinel surfaces once older files are read");
+});
+
+test("2026-12-03: the boot the beat publishes is the newest by ts, wherever it is filed", () => {
+  // A restart 30 minutes ago in the live file, after a rotation archived the boot from four hours ago.
+  const restart = runBeat({
+    ledger: [row(iso(30 * MIN), "daemon.boot", { head_sha: "5555555555555555555555555555555555555555" }), row(iso(30_000), "daemon.alive")],
+    rotations: { [rotation(230 * MIN, true)]: [row(iso(240 * MIN), "daemon.boot", { head_sha: "6666666666666666666666666666666666666666" })] },
+  });
+  assert.equal(field(restart.published, "daemon_boot_ts"), iso(30 * MIN), "the live restart, not the archived boot");
+  assert.equal(field(restart.published, "daemon_boot_head_sha"), "5555555555555555555555555555555555555555");
+  assert.equal(field(restart.published, "stale_pin_verdict"), "ok");
+  // Two archives: a plain one cut later holds the newer boot; a gzipped one, later in union order, holds the older.
+  const filed = runBeat({
+    ledger: [row(iso(30_000), "daemon.alive")],
+    rotations: {
+      [rotation(20 * MIN, false)]: [row(iso(25 * MIN), "daemon.boot", { head_sha: "7777777777777777777777777777777777777777" })],
+      [rotation(200 * MIN, true)]: [row(iso(210 * MIN), "daemon.boot", { head_sha: "8888888888888888888888888888888888888888" })],
+    },
+  });
+  assert.equal(field(filed.published, "daemon_boot_head_sha"), "7777777777777777777777777777777777777777", "the newer boot, in the plain archive");
+  assert.equal(field(filed.published, "daemon_boot_ts"), iso(25 * MIN));
 });
