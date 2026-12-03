@@ -342,6 +342,17 @@ function verbScope(t: { after(fn: () => void): void }, worker: Record<string, st
   return { repo, run, rows, issues, headSha, committed, spawns: () => spawns };
 }
 
+test("a fix round whose harness committed the worker's edits claims the pushed head for the worker's provider", async (t) => {
+  for (const reasked of [false, true]) {
+    const f = verbScope(t, Object.fromEntries(verbSurfaces.map((path) => [path, withRow(path)])), { reasked });
+    await runFixRung(f.run);
+    // The worker wrote no commit of its own; the harness committed its edits, so the pushed head is still the worker's.
+    const claims = f.rows.filter((row) => row.step === "pr.head_provider");
+    assert.deepEqual(claims.map((row) => [row.availability, row.provider ?? row.reason]),
+      reasked ? [["unavailable", "worker-provider-unavailable"]] : [["known", "codex"]]);
+  }
+});
+
 test("W1-T13378 criterion 1: a fix round's NEEDS_SCOPE for its own verb's rows commits them instead of escalating", async (t) => {
   for (const reasked of [false, true]) {
     const f = verbScope(t, Object.fromEntries(verbSurfaces.map((path) => [path, withRow(path)])), { reasked });
@@ -349,10 +360,6 @@ test("W1-T13378 criterion 1: a fix round's NEEDS_SCOPE for its own verb's rows c
     const scope = f.rows.filter((row) => row.step === "fix.scope_amendment");
     assert.deepEqual(f.issues, [], JSON.stringify(f.rows.map((row) => [row.step, row.outcome, row.reason])));
     assert.deepEqual(scope.map((row) => row.outcome), reasked ? ["registration-admitted", "registration-admitted"] : ["registration-admitted"]);
-    // The harness committed the worker's edits, so the head is the worker's own: a provider-bearing round claims it.
-    const claims = f.rows.filter((row) => row.step === "pr.head_provider");
-    assert.deepEqual(claims.map((row) => [row.availability, row.provider ?? row.reason]),
-      reasked ? [["unavailable", "worker-provider-unavailable"]] : [["known", "codex"]]);
     assert.ok(scope.every((row) => JSON.stringify(row.paths) === JSON.stringify(verbSurfaces)), JSON.stringify(scope));
     assert.equal(f.spawns(), reasked ? 2 : 1, "positive control: the re-asked round asked once for its commit line");
     assert.deepEqual(f.committed(), [...verbSurfaces].sort(), "the round committed exactly the three registrations");
