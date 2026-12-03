@@ -39,8 +39,10 @@ export interface HeldCycleStage { stage: string; stageEnteredAtMs: number; itera
  */
 export function createCycleStageCursor(): {
   tick: (atMs: number) => void; enter: (stage: string, atMs: number) => void; read: () => HeldCycleStage | undefined;
-  /** Name an await the iteration makes outside its marked stages (an idle sleep, an idle light pass) for as long as
-   *  it is pending, so the pulse never reports a finished stage, aged by the wait, as the one held. */
+  /** The stage the iteration last marked, under any await named over it. */
+  marked: () => string | undefined;
+  /** Name an await the iteration makes (daemon.ts's `held` wraps every one) for as long as it is pending, so the pulse
+   *  never reports a finished stage, aged by a later wait, as the one held. */
   during: <T>(stage: string, atMs: number, work: () => Promise<T>) => Promise<T>;
 } {
   let current: HeldCycleStage | undefined;
@@ -52,6 +54,7 @@ export function createCycleStageCursor(): {
       if (current) current = { stage, stageEnteredAtMs: atMs, iterationStartedAtMs: current.iterationStartedAtMs };
     },
     read: () => overlay?.stage ?? current,
+    marked: () => current?.stage,
     during: (stage, atMs, work) => {
       if (!current) return work();
       const outer = overlay;

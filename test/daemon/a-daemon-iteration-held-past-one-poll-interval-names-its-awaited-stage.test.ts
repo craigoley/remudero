@@ -136,5 +136,46 @@ test("cycle stage held criterion 3: the daemon's pulse names the stage a long di
   assert.ok(held.length > 0, "a 300 ms dispatch at a 20 ms interval is held past one interval");
   const stages = held.filter(r => r.extra.stage === held[0].extra.stage).map(r => r.extra.stage_age_ms as number);
   assert.ok(stages.every((age, i) => i === 0 || age >= 2 * stages[i - 1]), `ages double: ${stages.join(",")}`);
-  assert.ok(held.some(r => r.extra.stage === "lanes" || r.extra.stage === "settle"), JSON.stringify(held.map(r => r.extra.stage)));
+  assert.ok(held.some(r => r.extra.stage === "lanes:admitted_work"), JSON.stringify(held.map(r => r.extra.stage)));
+});
+
+/** One daemon pass over task A whose `slow` dependency answers 300 ms late; the stages its pulse named. */
+async function heldStagesWhenSlow(slow: (late: <T>(value: T) => Promise<T>) => Partial<DaemonDeps>): Promise<string[]> {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-held-await-"));
+  const rows: Row[] = [];
+  const late = <T>(value: T): Promise<T> => new Promise((r) => setTimeout(() => r(value), 300));
+  try {
+    const file = join(dir, "tasks.yaml");
+    writeFileSync(file, "- id: A\n  title: a\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n");
+    const merged = new Set<string>();
+    await runDaemon(loadPlan(file), {
+      refreshMerged: () => (id) => merged.has(id),
+      runOne: async (id) => {
+        merged.add(id);
+        return { taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" as const };
+      },
+      sleep: async () => {},
+      log: (step, extra = {}) => void rows.push({ step, extra }),
+      livenessPulse: true,
+      ...slow(late),
+    } satisfies DaemonDeps, { max: 1, pollIntervalMs: 20 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return [...new Set(rows.filter(r => r.step === CYCLE_STAGE_HELD_STEP).map(r => String(r.extra.stage)))];
+}
+
+test("cycle stage held criterion 1: every await the iteration makes is named while pending, never the finished stage before it", async () => {
+  // Round 4 (2026-12-03): the pre-admission freshness re-check, awaited after selection had finished, read as `selection`.
+  let freshnessReads = 0;
+  const recheck = await heldStagesWhenSlow((late) => ({
+    checkFreshness: () => (++freshnessReads === 2 ? late({ stale: false }) : { stale: false }),
+  }));
+  assert.ok(recheck.includes("selection:self_freshness_read"), JSON.stringify(recheck));
+  assert.ok(!recheck.includes("selection"), `the finished selection is never named: ${JSON.stringify(recheck)}`);
+  // The same holds for an await at the top of the tick and for one in the merged-set read: each names itself.
+  const top = await heldStagesWhenSlow((late) => ({ checkFreshness: () => late({ stale: false }) }));
+  assert.ok(top.includes("tick_head:freshness_read"), JSON.stringify(top));
+  const mergedRead = await heldStagesWhenSlow((late) => ({ refreshMergedAsync: () => late(() => false) }));
+  assert.ok(mergedRead.includes("refresh_merged:refresh_merged_async"), JSON.stringify(mergedRead));
 });

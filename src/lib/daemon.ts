@@ -6084,9 +6084,14 @@ export async function runDaemon(
   // through the ordinary gated full pass (W1-T2568).
   // W1-T15983: the cursor the liveness pulse reads; every idle sleep below names itself on it while pending.
   const pulseStage = createCycleStageCursor();
-  const rawSleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
-  const sleepUntilSweepWake: typeof rawSleepUntilSweepWake = (ms) =>
-    pulseStage.during("idle_wait", daemonClock.now(), () => Promise.resolve(rawSleepUntilSweepWake(ms)));
+  // W1-T15983: EVERY await the iteration itself makes goes through `held`, so while it is pending the pulse names it as
+  // `<marked stage>:<what it awaits>`, never a finished stage aged by a later wait. A promise only: a value passes through.
+  const held = <T>(awaiting: string, value: T): T | Promise<Awaited<T>> => {
+    if (!(value instanceof Promise)) return value;
+    const within = pulseStage.marked();
+    return pulseStage.during(within === undefined ? awaiting : `${within}:${awaiting}`, daemonClock.now(), () => value as Promise<Awaited<T>>);
+  };
+  const sleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
   // Open-PR build backoff: every build-lane budget below reads the board through this one helper.
   // A throwing board read propagates exactly as `openPrCount`'s does at the same site.
   const openPrBackoff = () => ({ boardOpenPrCount: deps.boardOpenPrCount?.(), policy: opts.buildBackoff });
@@ -8991,7 +8996,7 @@ export async function runDaemon(
       }
     }
     const noStartPage = judgeNoStart();
-    if (noStartPage) await noStartPage;
+    if (noStartPage) await held("no_start_page", noStartPage);
     deps.bootPhases?.firstTick(log);
     observeRestartCycle();
     recordNearLimitHeapSample(deps, "tick");
@@ -9104,7 +9109,7 @@ export async function runDaemon(
       });
       // The same bounded drain a freshness restart takes: live fix workers and reviews finish first.
       const memoryDrainStartedAtMs = daemonClock.now();
-      await drainBeforeRestart("daemon.memory_drain");
+      await held("drain_before_restart", drainBeforeRestart("daemon.memory_drain"));
       const memoryExitAtMs = daemonClock.now();
       log("daemon.memory_exit", { phases_ms: { drain: Math.max(0, memoryExitAtMs - memoryDrainStartedAtMs),
         total: Math.max(0, memoryExitAtMs - memoryDecisionAtMs) } });
@@ -9116,7 +9121,7 @@ export async function runDaemon(
     // landing on origin/main and the daemon next booting is 106 minutes (impl-FZ). Position is the safety argument:
     // after the stop check, so a halted fleet does no I/O, and before any dispatch decision reads the plan. A throw
     // is caught and ledgered, never fatal. Forensics: docs/forensics/daemon.md.
-    if (deps.reloadPlan) await reloadPlanBinding();
+    if (deps.reloadPlan) await held("reload_plan_binding", reloadPlanBinding());
     // One snapshot per admission (W1-T340, W1-T4416; MASTER-PLAN §4B). The plan binding is mutable and reassigned by the
     // reload above, so code closing over the NAME reads whatever the most recent reload produced. That is invisible
     // at one lane and stops being invisible the moment a batch holds more than one: a lane's later reasoning would be
@@ -9171,14 +9176,14 @@ export async function runDaemon(
       if (pauseHold) {
         const holdState = pauseHoldGovernorStates.get(pauseHold.holdId) ?? { lastTier: undefined };
         pauseHoldGovernorStates.set(pauseHold.holdId, holdState);
-        await stepPauseHoldGovernor(pauseHold, holdState, deps, log);
+        await held("step_pause_hold_governor", stepPauseHoldGovernor(pauseHold, holdState, deps, log));
       }
       const pauseReviewClock = (pauseReview.clock ??= startInterphaseReviewClock(deps, pollIntervalMs, log, "pause", undefined, recycleWait));
       let slept: Awaited<ReturnType<typeof sleepUntilSweepWake>>;
       try {
-        slept = await sleepUntilSweepWake(pollIntervalMs);
+        slept = await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       } catch (e) {
-        await stopPauseReviewClock();
+        await held("stop_pause_review_clock", stopPauseReviewClock());
         throw e;
       }
       // W1-T5803: `wake()` resolves only its FIRST waiter, often this sleep — hand the event to the clock.
@@ -9188,12 +9193,12 @@ export async function runDaemon(
     }
     pauseEpisode = undefined;
     // Guarded, never a bare await: an unpaused tick must not gain a microtask turn (W1-T343 lanes).
-    if (pauseReview.clock) await stopPauseReviewClock();
+    if (pauseReview.clock) await held("stop_pause_review_clock", stopPauseReviewClock());
     // Self-freshness, checked directly after both operator holds and before headroom and dispatch, so
     // origin/main advancing past this process's boot sha is noticed on the very next tick where the
     // daemon is neither stopped nor paused. Never interrupts in-flight work (W1-T126, W1-T936).
     const freshnessRead = checkFreshness?.();
-    const freshness = isPendingFreshness(freshnessRead) ? await freshnessRead : freshnessRead;
+    const freshness = isPendingFreshness(freshnessRead) ? await held("freshness_read", freshnessRead) : freshnessRead;
     logNotStaleFreshness(freshness);
     if (freshness?.stale) {
       // FORWARD PROGRESS OUTRANKS FRESHNESS FOR THE FIRST CYCLE, AND ONLY THE FIRST (W1-T2965).
@@ -9241,7 +9246,7 @@ export async function runDaemon(
     startPlanTaskMoveTick(opsDispatchHoldReason);
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
-    let isMerged = deps.refreshMergedAsync ? await deps.refreshMergedAsync(planForBatch) : deps.refreshMerged(planForBatch);
+    let isMerged = deps.refreshMergedAsync ? await held("refresh_merged_async", deps.refreshMergedAsync(planForBatch)) : deps.refreshMerged(planForBatch);
     cycleStage("boot_review_and_gates");
     for (const taskId of pendingMergedCredit) {
       if (!isMerged(taskId)) continue;
@@ -9377,11 +9382,11 @@ export async function runDaemon(
         // Same backstop discipline as `onStarvation`'s own catch: a failed notification costs one
         // logged line, never the daemon's liveness.
         try {
-          await deps.onStaleReviewerNeedsHuman?.({
+          await held("on_stale_reviewer_needs_human", deps.onStaleReviewerNeedsHuman?.({
             codeSha: staleReviewerAction.codeSha,
             originMainSha: staleReviewerAction.originMainSha,
             reason: staleReviewerAction.reason,
-          });
+          }));
         } catch (e) {
           log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
         }
@@ -9516,14 +9521,14 @@ export async function runDaemon(
     // W1-T9321: the three per-iteration sweeps (orphan, feedback landing, GitHub posture) share one slot,
     // `tickSweeps`; a tick that skips them behind the boot gate owes them to the due timer.
     cycleStage("tick_sweeps");
-    if (cadencesThisTick) await tickSweeps.run();
+    if (cadencesThisTick) await held("tick_sweeps_run", tickSweeps.run());
     else if (tickSweepsWired) tickSweeps.owe();
     if (cadencesThisTick) startReviewReasonsMirror();
     cycleStage("read_only_rungs");
 
     if (cadencesThisTick) {
       const running = readOnlyRungs.joined();
-      if (running) await running;
+      if (running) await held("running", running);
       else {
         const release = readOnlyRungs.begin();
         let outcome: Awaited<ReturnType<typeof readOnlyRungs.start>> | undefined;
@@ -9535,7 +9540,7 @@ export async function runDaemon(
           for (;;) {
             const step = threw ? steps.throw(error) : steps.next(value);
             if (step.done) { outcome = step.value; break; }
-            try { value = await step.value; threw = false; } catch (e) { log("daemon.due_rungs.step_rejected", { error: String((e as Error)?.message ?? e) }); error = e; threw = true; }
+            try { value = await held("rung_step", step.value); threw = false; } catch (e) { log("daemon.due_rungs.step_rejected", { error: String((e as Error)?.message ?? e) }); error = e; threw = true; }
           }
         } finally {
           release(outcome);
@@ -9566,7 +9571,7 @@ export async function runDaemon(
       // the guard below because an unreadable read is still an attempt (W1-T2565).
       headroomSampler.lastSampleMs = daemonClock.now();
       cycleStage("read_usage");
-      const snap = await deps.readUsage();
+      const snap = await held("read_usage", deps.readUsage());
       cycleStage("headroom");
       if (snap) {
         // A GOOD read clears the degraded-mode counter — only CONSECUTIVE
@@ -9651,7 +9656,7 @@ export async function runDaemon(
             remedy: row.remedy,
           });
           try {
-            await deps.onFleetAccountDivergence?.(fleetDivergence);
+            await held("on_fleet_account_divergence", deps.onFleetAccountDivergence?.(fleetDivergence));
           } catch (e) {
             log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
           }
@@ -9662,18 +9667,18 @@ export async function runDaemon(
           if (!headroomReserveEscalated) {
             headroomReserveEscalated = true;
             try {
-              await deps.onHeadroomBreach?.({
+              await held("on_headroom_breach", deps.onHeadroomBreach?.({
                 window: over!.window,
                 percentUsed: over!.percentUsed,
                 limitPct: over!.limitPct,
                 resetsAt: over!.resetsAtDisplay,
-              });
+              }));
             } catch (e) {
               log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
             }
           }
-          if (await stopInterphaseReviewClock()) continue;
-          await sleepUntilSweepWake(pollIntervalMs);
+          if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue;
+          await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
           continue;
         }
         // GOVERNOR DISABLED (operator ruling fb-1784894405468-a4153e) or simply
@@ -9704,8 +9709,8 @@ export async function runDaemon(
             park_ceiling_ms: parkCeilingMs,
             note: "usage unreadable beyond the bounded allowance — idling, not dispatching",
           });
-          if (await stopInterphaseReviewClock()) continue;
-          await sleepUntilSweepWake(pollIntervalMs);
+          if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue;
+          await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
           continue;
         }
         if (parkGate.forced) {
@@ -9728,11 +9733,11 @@ export async function runDaemon(
             // Same backstop discipline as `onCircuitBreak`/`onHeadroomBreach`: a failed
             // notification costs one logged line, never the daemon's liveness.
             try {
-              await deps.onHeadroomParkCeiling?.({
+              await held("on_headroom_park_ceiling", deps.onHeadroomParkCeiling?.({
                 consecutiveUnreadable,
                 parkedMs: parkGate.waitedMs,
                 ceilingMs: parkCeilingMs,
-              });
+              }));
             } catch (e) {
               log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
             }
@@ -9784,7 +9789,7 @@ export async function runDaemon(
           quotaExhaustedEscalated[bucket] = false;
           if (recovered) {
             try {
-              await deps.onQuotaRecovered?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt });
+              await held("on_quota_recovered", deps.onQuotaRecovered?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt }));
             } catch (e) {
               log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
             }
@@ -9794,7 +9799,7 @@ export async function runDaemon(
         if (quotaExhaustedEscalated[bucket]) continue;
         quotaExhaustedEscalated[bucket] = true;
         try {
-          await deps.onQuotaExhausted?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt });
+          await held("on_quota_exhausted", deps.onQuotaExhausted?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt }));
         } catch (e) {
           log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
         }
@@ -9810,7 +9815,7 @@ export async function runDaemon(
     // W1-T15171: a WIP-only queue hold, with no admitted expedite still in flight, opens this tick to ONE expedited
     // task and nothing else, by drain.ts's own rule. Every other governor still holds it, and so does a pressure hold.
     let tickExpedite: Extract<DispatchGovernorVerdict, { kind: "queue" }> | undefined;
-    if (tickGovernor?.kind === "queue" && await canExpeditePastWip(tickGovernor.result, planForBatch, expediteDeps)) {
+    if (tickGovernor?.kind === "queue" && await held("can_expedite_past_wip", canExpeditePastWip(tickGovernor.result, planForBatch, expediteDeps))) {
       tickExpedite = tickGovernor;
       tickGovernor = checkDispatchGovernors({ ...deps, checkQueueGovernor: () => undefined }, dailyCostCeilingUsd);
     }
@@ -9821,8 +9826,8 @@ export async function runDaemon(
       logTickPhases();
       ticks++;
       logDispatchGovernorDefer(tickGovernor, ticks);
-      if (await stopInterphaseReviewClock()) continue;
-      await sleepUntilSweepWake(pollIntervalMs);
+      if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue;
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue;
     }
 
@@ -9837,7 +9842,7 @@ export async function runDaemon(
     let intakeHeld = false;
     if (spendThisTick) {
       const running = intakeRungs.joined();
-      if (running) intakeHeld = await running;
+      if (running) intakeHeld = await held("running", running);
       else {
         const release = intakeRungs.begin();
         let outcome: Awaited<ReturnType<typeof intakeRungs.start>> | undefined;
@@ -9849,7 +9854,7 @@ export async function runDaemon(
           for (;;) {
             const step = threw ? steps.throw(error) : steps.next(value);
             if (step.done) { outcome = step.value; break; }
-            try { value = await step.value; threw = false; } catch (e) { log("daemon.due_rungs.step_rejected", { error: String((e as Error)?.message ?? e) }); error = e; threw = true; }
+            try { value = await held("rung_step", step.value); threw = false; } catch (e) { log("daemon.due_rungs.step_rejected", { error: String((e as Error)?.message ?? e) }); error = e; threw = true; }
           }
         } finally {
           release(outcome);
@@ -9866,14 +9871,14 @@ export async function runDaemon(
     // W1-T9321: one slot, `retroCadence`, so the due timer can pay a gated tick's owed run; a hold still ends the tick.
     cycleStage("retro");
     if (spendThisTick && deps.checkRetroTrigger) {
-      if (await retroCadence.run()) continue;
+      if (await held("retro_cadence_run", retroCadence.run())) continue;
     } else if (deps.checkRetroTrigger && tickExpedite === undefined) retroCadence.owe();
 
     cycleStage("wipe_test");
     let wipeTestHeld = false;
     if (spendThisTick) {
       const running = wipeTestRung.joined();
-      if (running) wipeTestHeld = await running;
+      if (running) wipeTestHeld = await held("running", running);
       else {
         const release = wipeTestRung.begin();
         let outcome: Awaited<ReturnType<typeof wipeTestRung.start>> | undefined;
@@ -9885,7 +9890,7 @@ export async function runDaemon(
           for (;;) {
             const step = threw ? steps.throw(error) : steps.next(value);
             if (step.done) { outcome = step.value; break; }
-            try { value = await step.value; threw = false; } catch (e) { log("daemon.due_rungs.step_rejected", { error: String((e as Error)?.message ?? e) }); error = e; threw = true; }
+            try { value = await held("rung_step", step.value); threw = false; } catch (e) { log("daemon.due_rungs.step_rejected", { error: String((e as Error)?.message ?? e) }); error = e; threw = true; }
           }
         } finally {
           release(outcome);
@@ -9896,7 +9901,7 @@ export async function runDaemon(
     if (wipeTestHeld) continue;
 
     cycleStage("claim_sweep");
-    if (deps.claimSweepSettled) await deps.claimSweepSettled;
+    if (deps.claimSweepSettled) await held("claim_sweep_settled", deps.claimSweepSettled);
     cycleStage("selection");
     // Console "run" kick: a queued-row Run dispatches that task by id this cycle, ahead of the ordinary
     // ordering but still through the normal gate. A kicked id that is unknown, already merged, or refused
@@ -9920,7 +9925,7 @@ export async function runDaemon(
     }
     if (tickClaimEvidence?.deferrals.size) {
       const { listing, deferrals } = tickClaimEvidence;
-      const result = await listing;
+      const result = await held("listing", listing);
       if (result?.ok) {
         const heldRefs = new Set(result.claims.map(({ taskId }) => dispatchClaimRef(taskId)));
         for (const [taskId, deferral] of deferrals) {
@@ -10018,16 +10023,16 @@ export async function runDaemon(
           const reason = sharedLanes >= 1 ? "no free lane" : laneTarget < 1 ? "lane target" : "wip budget";
           // A lane core may use is never held for a job the lane target or the WIP budget defers.
           if (reason === "no free lane") reservedForTargetJob = { origin: job.origin };
-          await deferJob(job, reason);
+          await held("defer_job", deferJob(job, reason));
         } else if (enforceBuildShare(1, inFlight).flowHold) {
-          await deferJob(job, "flow allocation");
+          await held("defer_job", deferJob(job, "flow allocation"));
         } else {
-          for (const other of waiting) await deferJob(other, "lane reserved by another job");
+          for (const other of waiting) await held("defer_job", deferJob(other, "lane reserved by another job"));
           const flow = claimBuildFlow(inFlight);
-          const hold = flow.reason ?? (flow.slot === undefined ? undefined : await flow.slot.run(() => flowWorkerLaunchHold("implement")));
+          const hold = flow.reason ?? (flow.slot === undefined ? undefined : await held("slot_run", flow.slot.run(() => flowWorkerLaunchHold("implement"))));
           if (hold !== undefined) {
             flow.slot?.release();
-            await deferJob(job, "flow allocation");
+            await held("defer_job", deferJob(job, "flow allocation"));
           } else {
             targetJobDeferrals.delete(job.origin);
             targetJobStallPaged.delete(job.origin);
@@ -10047,7 +10052,7 @@ export async function runDaemon(
             // the marker at once. Held or resumed without a dispatch, it spent nothing, and core selection runs below.
             if (charged) {
               ticks++;
-              await sleepUntilSweepWake(pollIntervalMs);
+              await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
               continue;
             }
           }
@@ -10086,7 +10091,7 @@ export async function runDaemon(
           return fallback;
         });
       const tickRunBranchRead = readRunBranchesFor(tickTiming, "tick", undefined);
-      const tickRunBranchListing = tickRunBranchRead instanceof Promise ? await tickRunBranchRead : tickRunBranchRead;
+      const tickRunBranchListing = tickRunBranchRead instanceof Promise ? await held("tick_run_branch_read", tickRunBranchRead) : tickRunBranchRead;
       // W1-T4002 — the most recent completed full sweep already proved these (W1-T4998); see
       // `SweepCycleOutcome.planOnlyRunBranchReceipts`'s doc for why no second GitHub read happens.
       const planOnlyReceiptsThisTick: readonly PlanOnlyRunBranchReceipt[] = sweepCycleOutcome?.planOnlyRunBranchReceipts ?? [];
@@ -10171,13 +10176,13 @@ export async function runDaemon(
       // it is collected here per tick and the census below can name it alongside the other buckets.
       const circuitBrokenThisTick: string[] = [];
       const tickClosedRead = readClosedRowsFor(tickTiming, "tick", tickRunBranchListing, planForBatch, isMerged);
-      const tickClosedRows = tickClosedRead instanceof Promise ? await tickClosedRead : tickClosedRead;
+      const tickClosedRows = tickClosedRead instanceof Promise ? await held("tick_closed_read", tickClosedRead) : tickClosedRead;
       const runBranchStateThisTick = runBranchStateFrom(
         tickRunBranchListing, tickTiming.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
         lazyClosedUnmerged(tickClosedRows === undefined ? undefined : () => tickClosedRows),
       );
-      tickMachineShareRows = await tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines));
-      const tickLive = deps.readLiveState ? await prefetchLive(tickTiming, planForBatch, isMerged) : undefined;
+      tickMachineShareRows = await held("machine_share_rows_for", tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines)));
+      const tickLive = deps.readLiveState ? await held("prefetch_live", prefetchLive(tickTiming, planForBatch, isMerged)) : undefined;
       if (restorePublicTickCatalog()) continue;
       const dispatchOpts: NextRunnableOpts = {
       onPassedOver: (task, detail) => { tickPassedOver.add(task.id); observePassedOver("tick")(task, detail); },
@@ -10395,7 +10400,7 @@ export async function runDaemon(
       let secondaryForShadow = shadowSource === undefined ? deps.secondaryPlanForShadow : undefined;
       if (shadowSource === undefined && secondaryForShadow === undefined && deps.opsCatalogTarget !== undefined && budget > 0) {
         if (opsCatalogShadowPlan === undefined) {
-          const snapshot = await readOpsCatalogSnapshotAsync(deps.opsCatalogTarget, deps.opsCatalogApi);
+          const snapshot = await held("read_ops_catalog_snapshot_async", readOpsCatalogSnapshotAsync(deps.opsCatalogTarget, deps.opsCatalogApi));
           opsCatalogShadowPlan = snapshot.outcome === "ok" && snapshot.plan ? snapshot.plan : null;
         }
         secondaryForShadow = opsCatalogShadowPlan;
@@ -10446,15 +10451,15 @@ export async function runDaemon(
     if (tickExpedite && dispatchSet.length === 0) {
       ticks++;
       logDispatchGovernorDefer(tickExpedite, ticks);
-      if (await stopInterphaseReviewClock()) continue dispatchCycle;
-      await sleepUntilSweepWake(pollIntervalMs);
+      if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
     }
 
     if (dispatchSet.length === 0) {
       const refresh = refreshTickOpsCatalog();
       if (refresh) {
-        await refresh;
+        await held("refresh", refresh);
         continue;
       }
     }
@@ -10472,7 +10477,7 @@ export async function runDaemon(
     if (!autoTriageConsidered && deps.checkAutoTriage) {
       autoTriageConsidered = true;
       if (spendThisTick) {
-        if (await runAutoTriage(autoTriageSignals)) continue dispatchCycle;
+        if (await held("run_auto_triage", runAutoTriage(autoTriageSignals))) continue dispatchCycle;
       } else if (tickExpedite === undefined) {
         lastAutoTriageSignals = [autoTriageSignals];
         autoTriageCadence.owe(autoTriageSignals);
@@ -10485,7 +10490,7 @@ export async function runDaemon(
     if (reservedForTargetJob && dispatchSet.length === 0) {
       flushLifetimePressure();
       ticks++;
-      await sleepUntilSweepWake(pollIntervalMs);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
     }
 
@@ -10551,7 +10556,7 @@ export async function runDaemon(
           // Same backstop discipline as the other escalation hooks: a failed notification costs one logged
           // line, never the daemon's liveness.
           try {
-            await deps.onStarvation?.(starvationCensus);
+            await held("on_starvation", deps.onStarvation?.(starvationCensus));
           } catch (e) {
             log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
           }
@@ -10565,7 +10570,7 @@ export async function runDaemon(
           // Same backstop discipline as the `onStarvation` catch above: a failed notification
           // costs one logged line, never the daemon's liveness.
           try {
-            await deps.onStarvationCleared?.({ reason: "no-recoverable-blockers" });
+            await held("on_starvation_cleared", deps.onStarvationCleared?.({ reason: "no-recoverable-blockers" }));
           } catch (e) {
             log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
           }
@@ -10583,7 +10588,7 @@ export async function runDaemon(
       // any single stale reading — a first sighting is ordinary and must change nothing (design iv).
       const staleReviewerIdleFreshness = requestStaleReviewerRestart();
       if (staleReviewerIdleFreshness) {
-        await stopInterphaseReviewClock();
+        await held("stop_interphase_review_clock", stopInterphaseReviewClock());
         return stopForFreshness(staleReviewerIdleFreshness);
       }
       // The ordinary zero-dispatch state also includes queue holds, failed credit reads, released
@@ -10607,7 +10612,7 @@ export async function runDaemon(
                 throw e;
               }
             });
-            if (!hasUnblockedTask && !(await stopInterphaseReviewClock()) &&
+            if (!hasUnblockedTask && !(await held("stop_interphase_review_clock", stopInterphaseReviewClock())) &&
               !prActionPumpRef.isBusy() && !improvementActionPumpRef.isBusy() && (!plainBackfill || !plainBackfill.isBusy()) && (!recommendationBackfill || !recommendationBackfill.isBusy()) &&
               (!inboxResponder || !inboxResponder.isBusy()) &&
               !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
@@ -10619,8 +10624,8 @@ export async function runDaemon(
           log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
         }
       }
-      if (await stopInterphaseReviewClock()) continue dispatchCycle;
-      await sleepIdleWithReviewDemand();
+      if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
+      await held("sleep_idle_with_review_demand", sleepIdleWithReviewDemand());
       continue dispatchCycle;
     }
 
@@ -10631,7 +10636,7 @@ export async function runDaemon(
       // Same backstop discipline as the `onStarvation` catch above: a failed notification costs
       // one logged line, never the daemon's liveness.
       try {
-        await deps.onStarvationCleared?.({ reason: "dispatchable-task", taskId: dispatchSet[0]?.id });
+        await held("on_starvation_cleared", deps.onStarvationCleared?.({ reason: "dispatchable-task", taskId: dispatchSet[0]?.id }));
       } catch (e) {
         log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
       }
@@ -10644,16 +10649,16 @@ export async function runDaemon(
     // dispatch set and can never abort a lane already running. Forensics: docs/forensics/daemon.md.
     const workerHold = holdWorkerAdmission("dispatch");
     if (workerHold?.control === "SIGNAL") {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return summary("stopped");
     }
     if (workerHold?.control === "STOP") {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       log("daemon.stop", { detail: workerHold.detail });
       return summary("stopped", workerHold.detail);
     }
     if (workerHold?.control === "PAUSE") {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       ticks++;
       if (noStart) noStart.tick = undefined;
       logPause(workerHold.detail, {
@@ -10663,28 +10668,28 @@ export async function runDaemon(
         recheck: true,
       }, deps.checkPauseHold?.());
       sampleIdleLane(0, false);
-      await sleepUntilSweepWake(pollIntervalMs);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
     }
     // W1-T11383: a heap hold starts no batch and exits nothing; it is not a pause, so it writes no daemon.pause row.
     if (workerHold?.control === "HEAP" || workerHold?.control === "REVIEW") {
       if (workerHold.control === "REVIEW" && selectionOfferedBuildCandidate) stampBuildDemand();
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       ticks++;
       [idleLaneTickCause, idleLaneTickHold] = [workerHold.control === "HEAP" ? "memory" : "governor", { reason: workerHold.reason }];
       sampleIdleLane(0, false, dispatchSet.length);
-      await sleepUntilSweepWake(pollIntervalMs);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
     }
     const restopped = deps.checkStop?.();
     if (restopped) {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       log("daemon.stop", { detail: restopped });
       return summary("stopped", restopped);
     }
     const repaused = deps.checkPause?.();
     if (repaused) {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       ticks++;
       if (noStart) noStart.tick = undefined;
       logPause(repaused, {
@@ -10694,7 +10699,7 @@ export async function runDaemon(
         recheck: true,
       }, deps.checkPauseHold?.());
       sampleIdleLane(0, false);
-      await sleepUntilSweepWake(pollIntervalMs);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
     }
 
@@ -10719,7 +10724,7 @@ export async function runDaemon(
     // `daemon.freshness_deferred` log below, which IS reached) reads it.
     const selfFreshnessRead = checkFreshness?.();
     freshnessReadsAsync = isPendingFreshness(selfFreshnessRead);
-    selfFreshness = isPendingFreshness(selfFreshnessRead) ? await selfFreshnessRead : selfFreshnessRead;
+    selfFreshness = isPendingFreshness(selfFreshnessRead) ? await held("self_freshness_read", selfFreshnessRead) : selfFreshnessRead;
     logNotStaleFreshness(selfFreshness);
     const reviewerCodeStale = tickStaleReviewerAction.kind === "restart" ? sweepCycleOutcome?.reviewerCodeStale : undefined;
     const refetchedFreshness: DaemonFreshness | undefined =
@@ -10731,7 +10736,7 @@ export async function runDaemon(
       // admission before the shared final pass; do not move the drain into the clock itself, where W1-T2744
       // proved it can freeze ordinary phase transitions (W1-T2865). The drain runs its own review-only clock
       // beside it (W1-T4053).
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return stopForFreshness(refetchedFreshness);
     }
     if (refetchedFreshness?.stale) {
@@ -10746,7 +10751,7 @@ export async function runDaemon(
     if (restorePublicTickCatalog()) continue;
     const refresh = refreshTickOpsCatalog();
     if (refresh) {
-      await refresh;
+      await held("refresh", refresh);
       continue;
     }
     refillDispatchOpts = dispatchOpts;
@@ -10766,7 +10771,7 @@ export async function runDaemon(
     for (const t of dispatchSet) {
       if (hasChildTask(t.id)) { admitted.push(t); continue; }
       // W1-T15171: a fresh reading, as drain.ts takes it, so a pressure hold arriving since the tick gate still refuses.
-      const start = tickExpedite ? await checkExpeditedStart(planForBatch, { ...deps, ...expediteDeps }, dailyCostCeilingUsd) : undefined;
+      const start = tickExpedite ? await held("check_expedited_start", checkExpeditedStart(planForBatch, { ...deps, ...expediteDeps }, dailyCostCeilingUsd)) : undefined;
       const verdict = start ? start.verdict : checkDispatchGovernors(deps, dailyCostCeilingUsd);
       if (verdict) {
         deferredVerdict = verdict;
@@ -10799,13 +10804,13 @@ export async function runDaemon(
       noteBootFirstDispatch({ heldReason: "source_pending" });
       idleLaneTickHold = { reason: "source_pending" };
       scheduleRepositoryMaintenance(false);
-      await flushLifetimePressure();
+      await held("flush_lifetime_pressure", flushLifetimePressure());
       ticks++;
       log("daemon.idle", { tick: ticks, poll_interval_ms: pollIntervalMs });
       sampleIdleLane(0, true, dispatchSet.length);
       claimStallStreak = 0;
-      if (await stopInterphaseReviewClock()) continue dispatchCycle;
-      await sleepIdleWithReviewDemand();
+      if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
+      await held("sleep_idle_with_review_demand", sleepIdleWithReviewDemand());
       continue dispatchCycle;
     }
     if (admitted.length === 0) {
@@ -10814,8 +10819,8 @@ export async function runDaemon(
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
       sampleIdleLane(0, true, dispatchSet.length);
-      if (await stopInterphaseReviewClock()) continue dispatchCycle;
-      await sleepUntilSweepWake(pollIntervalMs);
+      if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
     }
 
@@ -10836,7 +10841,7 @@ export async function runDaemon(
         // evaluated AFTER selection, discarding the selection. The clock is still stopped — the
         // ticker below must own it — but the batch is dispatched and the wake is honoured at the
         // NEXT tick boundary. Every worker is cut a fresh worktree from origin/main HEAD anyway.
-        const interphaseWakeSeen = await stopInterphaseReviewClock();
+        const interphaseWakeSeen = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
         if (restorePublicTickCatalog()) {
           restartInterphaseReviewClock();
           continue;
@@ -11667,7 +11672,7 @@ export async function runDaemon(
         poolControl.close!(reason, phase);
       } finally {
         // Even a phase-level logging failure cannot abandon promises the pool already owns.
-        poolOutcome = await admittedWork;
+        poolOutcome = await held("admitted_work", admittedWork);
         cycleStage("settle");
         settleCursor.markMs = daemonClock.now();
         // W1-T11129: the pool's last lane, and any a fault or detach retired, never reaches refillLane: close its interval.
@@ -11685,7 +11690,7 @@ export async function runDaemon(
       catch (reason) { phaseFaults.push({ phase: "dispatch.settled_set", reason: reason }); }
     } finally {
       repositoryMaintenanceQueueBusy = false;
-      await stopTicker();
+      await held("stop_ticker", stopTicker());
       markSettle("stop_ticker");
     }
     const reporting = createSettlementReporting();
@@ -11701,12 +11706,12 @@ export async function runDaemon(
       // Persistent hold is an in-process, paced NEW-build deferral, never a failure/STOP.
       // A new tick owns a new clock. Retire this one before continuing, preserving
       // any event wake instead of leaving its runner live after the hold releases.
-      const heldClockStopped = await stopInterphaseReviewClock();
+      const heldClockStopped = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       markSettle("interphase_stop");
       if (heldClockStopped) continue;
       ticks++;
       sampleIdleLane(0, true, dispatchSet.length);
-      await sleepUntilSweepWake(pollIntervalMs);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       markSettle("new_build_hold");
       continue;
     }
@@ -11836,7 +11841,7 @@ export async function runDaemon(
       const child = batchChildren.get(t);
       if (child) children.delete(child.runId);
       if (outcome.status === "rejected") {
-        const failure = await classifyRejection(t, outcome.reason);
+        const failure = await held("classify_rejection", classifyRejection(t, outcome.reason));
         batchChildren.get(t)?.acknowledge?.(outcome);
         fatalError ??= failure;
         continue;
@@ -11852,12 +11857,12 @@ export async function runDaemon(
       try { log("dispatch.pool_failed", { task: task.id, lane, phase, error: String((reason as Error)?.message ?? reason) }); }
       catch (logReason) { phaseFaults.push({ phase: "dispatch.pool_failed", reason: logReason }); }
       // No synthetic task/settlement/attempt: only the original fault enters caller classification.
-      const failure = await classifyRejection(task, reason, phase);
+      const failure = await held("classify_rejection", classifyRejection(task, reason, phase));
       fatalError ??= failure;
     }
 
     if (fatalError && poolOutcome.fault === undefined && phaseFaults.length === 0 && reporting.faults.length === 0) {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return summary("error", `${fatalError.taskId}: ${fatalError.message}`, reporting);
     }
 
@@ -11882,7 +11887,7 @@ export async function runDaemon(
       apiWindowHoldState = apiWindowDisposition.state;
       apiWindowHoldMs = apiWindowDisposition.holdMs;
       const processStartedAtMs = settleCursor.markMs;
-      const outcome = await processDispatchResult(snapshot.plan, task, result, snapshot.isMerged, reporting.report);
+      const outcome = await held("process_dispatch_result", processDispatchResult(snapshot.plan, task, result, snapshot.isMerged, reporting.report));
       markSettle("process");
       settleProcess[task.id] = (settleProcess[task.id] ?? 0) + Math.max(0, settleCursor.markMs - processStartedAtMs);
       batchChildren.get(task)?.acknowledge?.({ status: "fulfilled", value: result });
@@ -11901,7 +11906,7 @@ export async function runDaemon(
         }
       }
     }
-    await settleClaimStall();
+    await held("settle_claim_stall", settleClaimStall());
     markSettle("claim_stall");
     reporting.faults.push(...detachedReportingFaults.splice(0));
     if (fatalError || phaseFaults.length > 0 || reporting.faults.length > 0) {
@@ -11911,20 +11916,20 @@ export async function runDaemon(
         ...(fatalError ? [`${fatalError.taskId}: ${fatalError.message}`] : []),
         ...phaseFaults.map(({ phase, reason }) => `${phase}: ${String((reason as Error)?.message ?? reason)}`),
       ].join("; ");
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return summary("error", detail, reporting);
     }
     if (blockedDetail !== undefined) {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return summary("blocked", blockedDetail, reporting);
     }
 
     if (signalStop) {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return summary("stopped", undefined, reporting);
     }
     if (restartDecided && !deps.checkStop?.() && !deps.checkPause?.()) {
-      await stopInterphaseReviewClock();
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       markSettle("interphase_stop");
       freshnessPhases.settle = { ...settleParts, process_by_task: { ...settleProcess } };
       return stopForFreshness(restartDecided, restartWait.decidedAtMs);
@@ -11946,10 +11951,10 @@ export async function runDaemon(
         reason: "consecutive blocked_transient refusals across different tasks — the API usage window looks closed; holding dispatch instead of re-discovering it per task",
         resumes_at: new Date(resumesAtMs).toISOString(),
       });
-      const apiWindowClockStopped = await stopInterphaseReviewClock();
+      const apiWindowClockStopped = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       markSettle("interphase_stop");
       if (apiWindowClockStopped) continue;
-      await sleepUntilSweepWake(apiWindowHoldMs);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(apiWindowHoldMs));
       markSettle("api_window_hold");
     }
 
@@ -11961,10 +11966,10 @@ export async function runDaemon(
       consecutiveSpawnInfraFailures++;
       const backoffMs = Math.min(pollIntervalMs * 2 ** (consecutiveSpawnInfraFailures - 1), maxSpawnInfraBackoffMs);
       log("daemon.spawn_infra_backoff", { tick: ticks, backoff_ms: backoffMs, consecutive: consecutiveSpawnInfraFailures });
-      const spawnInfraClockStopped = await stopInterphaseReviewClock();
+      const spawnInfraClockStopped = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       markSettle("interphase_stop");
       if (spawnInfraClockStopped) continue;
-      await sleepUntilSweepWake(backoffMs);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(backoffMs));
       markSettle("spawn_infra_backoff");
     }
 
@@ -11981,21 +11986,21 @@ export async function runDaemon(
         consecutive: consecutiveDispatchTransportFailures,
         reason: "transient gh transport refusal after worker dispatch — holding in process",
       });
-      const transportClockStopped = await stopInterphaseReviewClock();
+      const transportClockStopped = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       markSettle("interphase_stop");
       if (transportClockStopped) continue;
-      await sleepUntilSweepWake(backoffMs);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(backoffMs));
       markSettle("dispatch_transport_backoff");
     }
 
-    await stopInterphaseReviewClock();
+    await held("stop_interphase_review_clock", stopInterphaseReviewClock());
     markSettle("interphase_stop");
     } catch (reason) {
       // Semantic failures still propagate after independently attempting both owned finalizers.
       const cleanupFaults: unknown[] = [];
-      try { await stopInterphaseReviewClock(); }
+      try { await held("stop_interphase_review_clock", stopInterphaseReviewClock()); }
       catch (cleanupReason) { /* Caller receives the original failure plus this named cleanup failure. */ cleanupFaults.push(cleanupReason); }
-      try { await closeOwnedServices(reporting.report); }
+      try { await held("close_owned_services", closeOwnedServices(reporting.report)); }
       catch (cleanupReason) { /* Caller receives the original failure plus this named cleanup failure. */ cleanupFaults.push(cleanupReason); }
       if (cleanupFaults.length) throw new AggregateError([reason, ...cleanupFaults], "post-settlement reconciliation and cleanup failed");
       throw reason;
