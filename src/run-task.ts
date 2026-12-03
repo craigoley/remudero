@@ -1362,6 +1362,8 @@ import {
   VERIFY_HUMAN_JUDGED_STEP,
   judgeVerifyHumanShard,
   observedStateKey,
+  lifetimeObservationKey,
+  latestLifetimeVerdictRows,
   automationProposalFromJudgedShard,
   proposalFromJudgedShard,
   realVerifyHumanJudge,
@@ -38822,7 +38824,12 @@ export function buildInboxDraftHook(
         log("inbox.draft_outbox_flush_deferred", { outcome: e.outcome, error: e.message });
       }
       const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
-      if (proposals.length === 0) return; // no active proposals — no spend
+      // 2026-12-03: every start the sweep makes holds the next one off for INBOX_DRAFT_BATCH_MIN_GAP_MS, so a start that
+      // drafts nothing writes why. Without these rows the 18:58 to 21:32Z gap on 12-01 had no cause in the ledger.
+      if (proposals.length === 0) { // no active proposals — no spend
+        log("inbox.draft_batch.skipped", { reason: "no open proposals" });
+        return;
+      }
       const ledgerPath = planningStore?.ledgerPath ?? ledgerPathFor(config);
 
       const draftsPath = join(inboxRoot, "state", "inbox-drafts.json");
@@ -39024,7 +39031,10 @@ export function buildInboxDraftHook(
         return { proposal, batch: deferred && deferred.generation === inboxDraftGeneration(proposal) ? deferred.batch : 0 };
       }).sort((a, b) => a.batch - b.batch).slice(0, DAEMON_DRAFT_BATCH_CAP);
       const due = selected.map(({ proposal }) => proposal);
-      if (due.length === 0) return;
+      if (due.length === 0) {
+        log("inbox.draft_batch.skipped", { reason: "nothing due", proposals: population.length });
+        return;
+      }
 
       // W1-T2561: report how much eligible work the cap leaves for a later poll.
       log("inbox.draft_batch", {
@@ -39718,11 +39728,9 @@ export async function routeAdaptiveLifetimePressure(
       .filter((row) => streakRefusal(row) === undefined)
       .map((row) => `${String(row.verdict ?? "unavailable")}: ${String(row.reason ?? row.stage ?? "no reason recorded")}`);
     const ruling = latestLifetimeOperatorRuling(task.note);
-    const key = `${task.id}:adaptive-lifetime=${attributableDispatches}:capacity=${capacityRefusals}:` +
-      `open=${openPrEvidence}:merged=${mergeEvidence}:last=verdict:${lastVerdict}:${terminalRows.length}` +
-      (ruling ? `:ruling=${ruling.date}:${ruling.decision}` : "") +
-      // W1-T13754: an amended contract is a new observed state, so a verdict about the old one is not reused.
-      `:contract=${lifetimeContractDigest(task)}`;
+    const key = lifetimeObservationKey({ taskId: task.id, attributableDispatches, capacityRefusals,
+      openPrEvidence, mergeEvidence, lastVerdict, terminalVerdicts: terminalRows.length,
+      ruling, contractDigest: lifetimeContractDigest(task) });
     if (attributableDispatches === 0) {
       infraOnly.push(task.id);
       if (!rows.some((row) => row.step === "dispatch.lifetime_pressure.infra_only" && row.task_id === task.id && row.observed_state === key)) {
@@ -39762,9 +39770,10 @@ export async function routeAdaptiveLifetimePressure(
       log: (step, fields) => appendLedger(deps.ledgerPath, { run_id: deps.runId, step, ...fields } as LedgerLine),
       spawns: deps.shadowJudgeSpawns,
     });
+  const priorRows = await rowsWithArchivedVerifyHumanVerdictsAsync(deps.ledgerPath, rows);
   const result = await routeVerifyHumanBacklog(shards, {
     judge: async (shard) => rulings.get(observedStateKey(shard)) ?? judge(shard),
-    priorVerdicts: priorVerifyHumanVerdicts(await rowsWithArchivedVerifyHumanVerdictsAsync(deps.ledgerPath, rows)),
+    priorVerdicts: priorVerifyHumanVerdicts(latestLifetimeVerdictRows(priorRows)),
     maxJudged: tasks.length,
     stageProposal: (proposal) =>
       void stageInboxProposalOnce(join(deps.config.root, "state", "inbox-proposals.json"), proposal),
