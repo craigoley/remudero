@@ -269,6 +269,31 @@ function sweepReadsRefusalWindow(deps) {
   return !clock || isOpaqueSweepOption(clock) || isMissingOption(clock.value);
 }
 
+const TRANSPARENT_EXPRESSIONS = new Set([
+  "ParenthesisExpression", "TsAsExpression", "TsTypeAssertion", "TsSatisfiesExpression", "TsNonNullExpression",
+]);
+
+function bindingKey(identifier) {
+  return `${identifier.ctxt}:${identifier.value}`;
+}
+
+function resolveFixtureExpression(node, initializers) {
+  const seen = new Set();
+  while (node) {
+    if (TRANSPARENT_EXPRESSIONS.has(node.type)) {
+      node = node.expression;
+      continue;
+    }
+    if (node.type !== "Identifier") break;
+    const key = bindingKey(node);
+    const initializer = initializers.get(key);
+    if (!initializer || seen.has(key)) break;
+    seen.add(key);
+    node = initializer;
+  }
+  return node;
+}
+
 function readsRefusalWindowWithRealClock(text) {
   let tree;
   try {
@@ -279,8 +304,8 @@ function readsRefusalWindowWithRealClock(text) {
   }
 
   const initializers = new Map();
+  const importedNames = new Map();
   let hasDraftOption = false;
-  const bindingKey = (identifier) => `${identifier.ctxt}:${identifier.value}`;
   syntaxSome(tree, (node) => {
     if (node.type === "ObjectExpression" && node.properties.some((p) => sweepOptionName(p) === "draftRefusalAmendments")) {
       hasDraftOption = true;
@@ -290,13 +315,18 @@ function readsRefusalWindowWithRealClock(text) {
         if (id.type === "Identifier" && init) initializers.set(bindingKey(id), init);
       }
     }
+    if (node.type === "ImportSpecifier" && node.imported) {
+      importedNames.set(bindingKey(node.local), node.imported.value);
+    }
     return false;
   });
-  const resolve = (node) => node?.type === "Identifier" ? initializers.get(bindingKey(node)) ?? node : node;
+  const resolve = (node) => resolveFixtureExpression(node, initializers);
 
   return syntaxSome(tree, (node) => {
     if (node.type !== "CallExpression") return false;
-    const callee = syntaxName(node.callee);
+    const expression = resolve(node.callee);
+    const imported = expression.type === "Identifier" ? importedNames.get(bindingKey(expression)) : undefined;
+    const callee = imported ?? syntaxName(expression);
     // Drafting receives already-selected candidates. A direct caller ages ledger rows only if
     // it runs the verdict filter with the wall clock and the default three-day window.
     if (callee === "noPrVerdictRowsFromLedger") {

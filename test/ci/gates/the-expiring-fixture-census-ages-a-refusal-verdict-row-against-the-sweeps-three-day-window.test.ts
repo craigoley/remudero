@@ -13,6 +13,7 @@ const { censusExpiringFixtures } = (await import("#scripts/expiring-fixture-cens
 };
 
 const REFUSAL_SUITE = "test/fix-lane/an-ops-task-refusal-amendment-reads-the-ops-record-at-main.test.ts";
+const DIRECT_SUITE = "test/a-fix-rounds-refused-criterion-becomes-a-plan-amendment.test.ts";
 const REFUSAL_THRESHOLD = "sweep refusal-amendment window (REFUSAL_AMENDMENT_MAX_AGE_MS, 3 days)";
 const REFUSAL_CROSSING = Date.parse("2026-11-26T12:00:00Z");
 const SWEEP = `
@@ -34,6 +35,20 @@ function refusalFixture(sweep: string) {
   ].join("\n");
 }
 
+// The tracked direct-draft suite runs its three dated rows through a fixed clock, and passes
+// scope candidates straight to the draft effect.
+const FIXED_DIRECT_DRAFT = `
+  const NOW = Date.parse("2026-10-16T02:00:00.000Z");
+  const needsDesign = { step: "fix.needs_design", ts: "2026-10-16T01:42:22.977Z" };
+  const later = { step: "fix.done", ts: "2026-10-16T01:50:00.000Z" };
+  const stale = { ...needsDesign, ts: "2026-10-01T00:00:00.000Z" };
+  noPrVerdictRowsFromLedger([needsDesign, later, stale], NOW);
+  const { draftRefusalAmendments } = buildSweepEffects(deps);
+  const draft = () => withLiveWritesAllowed(() => draftRefusalAmendments!(
+    newPathScopeRefusalCandidates([pending], () => revision),
+  ));
+`;
+
 function census(fixtures: Record<string, string>) {
   return censusExpiringFixtures({
     files: Object.keys(fixtures),
@@ -44,6 +59,9 @@ function census(fixtures: Record<string, string>) {
 }
 
 test("W1-T14970 criterion 1: the real-clock refusal fixture is named before its three-day crossing", () => {
+  const direct = census({ [DIRECT_SUITE]: FIXED_DIRECT_DRAFT });
+  assert.equal(direct.population, 0, "direct drafting with fixed-clock age checks contributes no timestamps");
+
   const result = census({
     [REFUSAL_SUITE]: refusalFixture(SWEEP),
     "test/unrelated-ledger.test.ts": refusalFixture(""),
@@ -51,6 +69,18 @@ test("W1-T14970 criterion 1: the real-clock refusal fixture is named before its 
   assert.equal(result.population, 1);
   assert.deepEqual(result.reported.map(({ file, threshold, expiresAt }) => ({ file, threshold, expiresAt })), [
     { file: REFUSAL_SUITE, threshold: REFUSAL_THRESHOLD, expiresAt: REFUSAL_CROSSING },
+  ]);
+
+  const realClockDirect = `
+    const readVerdicts = nominate;
+    const clock = Date.now();
+    const now = clock;
+    const candidates = readVerdicts(rows, (now as number));
+    ${DIRECT_DRAFT}`;
+  const importReader = 'import { noPrVerdictRowsFromLedger as nominate } from "#src/lib/refusal-amendment.js";';
+  const directWithWallClock = census({ [DIRECT_SUITE]: `${importReader}\n${refusalFixture(realClockDirect)}` });
+  assert.deepEqual(directWithWallClock.reported.map(({ file, threshold, expiresAt }) => ({ file, threshold, expiresAt })), [
+    { file: DIRECT_SUITE, threshold: REFUSAL_THRESHOLD, expiresAt: REFUSAL_CROSSING },
   ]);
 });
 
@@ -75,6 +105,12 @@ test("W1-T14970 criterion 2: the injected sweep clock stays clean and dispatch k
   const mixed = census({ [REFUSAL_SUITE]: refusalFixture(pinnedSweep + SWEEP) });
   assert.equal(mixed.reported.length, 1);
   assert.equal(mixed.reported[0].expiresAt, REFUSAL_CROSSING);
+
+  const wrappedDeps = `
+    const deps = { draftRefusalAmendments: effects.draftRefusalAmendments, now: () => NOW_MS };
+    const sweepDeps = deps;
+    await runSweep([], sweepDeps satisfies SweepDeps);`;
+  assert.equal(census({ [REFUSAL_SUITE]: refusalFixture(wrappedDeps) }).population, 0);
 });
 
 test("direct drafting counts only when the verdict window is read with a real clock", () => {
