@@ -2016,9 +2016,11 @@ if [ -n "$DRAFT_LAST_EPOCH" ]; then DRAFT_LAST_AGE_S="$((NOW_EPOCH - DRAFT_LAST_
 # 2026-12-03: a gap between batches names its own cause. Each start of the draft rung that drafts nothing writes
 # inbox.draft_batch.skipped (no open proposals, nothing due, a held lock, a batch still running past the gap),
 # inbox.draft_batch.deferred (a usage window) or inbox.draft_rung.error, and rotation keeps their newest rows live.
-# A gap over DRAFT_STALL_AFTER_S (twice INBOX_DRAFT_BATCH_MIN_GAP_MS, src/cli/commands/sweep.ts) reads as idle or
-# deferred when the newest outcome since the last batch says so, and as STALLED otherwise. With no outcome row at all
-# since the last batch, the full passes are not reaching the rung: the 12-01 18:58 to 21:32Z gap had that shape.
+# Every start writes one of these or an inbox.draft_batch row, so a rung that is still being reached has a row
+# newer than DRAFT_STALL_AFTER_S (twice INBOX_DRAFT_BATCH_MIN_GAP_MS, src/cli/commands/sweep.ts). With none, full
+# passes are not reaching the rung (a pause, a stuck sweep, a dead daemon): the 12-01 18:58 to 21:32Z gap had that
+# shape, and an old "nothing due" row cannot explain it. With a recent row and an old batch, the recent row is the
+# reason: idle (nothing due, no open proposals), deferred (a usage window still open), or STALLED with that reason.
 DRAFT_STALL_AFTER_S=6000
 DRAFT_OUTCOME_LINE="$(grep -aE '"step":"inbox\.(draft_batch\.(skipped|deferred)|draft_rung\.error)"' "$LEDGER" 2>/dev/null | tail -n 1)"
 draft_outcome_field() { printf '%s' "$DRAFT_OUTCOME_LINE" | grep -o "\"$1\":\"[^\"]*\"" | head -n 1 | cut -d'"' -f4; }
@@ -2029,13 +2031,18 @@ case "$(draft_outcome_field step)" in
   inbox.draft_batch.deferred) DRAFT_OUTCOME="deferred until $(draft_outcome_field until)" ;;
   inbox.draft_rung.error) DRAFT_OUTCOME="error: $(draft_outcome_field error | cut -c1-160)" ;;
 esac
+DRAFT_NEWEST_TS="$DRAFT_LAST_TS"
+if [ -n "$DRAFT_OUTCOME_TS" ] && { [ -z "$DRAFT_NEWEST_TS" ] || [[ "$DRAFT_OUTCOME_TS" > "$DRAFT_NEWEST_TS" ]]; }; then
+  DRAFT_NEWEST_TS="$DRAFT_OUTCOME_TS"
+fi
+DRAFT_NEWEST_EPOCH="$(epoch_of "$DRAFT_NEWEST_TS")"
 DRAFT_STALL_VERDICT="ok"
-if [ -z "$DRAFT_LAST_TS" ] && [ -z "$DRAFT_OUTCOME_TS" ]; then
+if [ -z "$DRAFT_NEWEST_EPOCH" ]; then
   DRAFT_STALL_VERDICT="unknown — no draft rung row in the live ledger"
+elif [ "$((NOW_EPOCH - DRAFT_NEWEST_EPOCH))" -gt "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="STALLED — no draft rung row for $((NOW_EPOCH - DRAFT_NEWEST_EPOCH))s; full passes are not reaching the rung"
 elif [ -n "$DRAFT_LAST_AGE_S" ] && [ "$DRAFT_LAST_AGE_S" -le "$DRAFT_STALL_AFTER_S" ]; then
   DRAFT_STALL_VERDICT="ok"
-elif [ -z "$DRAFT_OUTCOME_TS" ] || [[ "$DRAFT_OUTCOME_TS" < "$DRAFT_LAST_TS" ]]; then
-  DRAFT_STALL_VERDICT="STALLED — no batch for ${DRAFT_LAST_AGE_S}s and no draft rung row since; full passes are not reaching the rung"
 else
   case "$DRAFT_OUTCOME" in
     "skipped: no open proposals"|"skipped: nothing due") DRAFT_STALL_VERDICT="idle — ${DRAFT_OUTCOME#skipped: } at ${DRAFT_OUTCOME_TS}" ;;

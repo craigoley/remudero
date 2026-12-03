@@ -118,8 +118,14 @@ test("2026-12-03: the beat names why the draft rung has gone without a batch, an
   assert.match(field(locked, "draft_stall_verdict") ?? "", /^STALLED — no batch for \d+s; newest rung outcome: skipped: another draft batch holds the lock at /);
 
   const silent = verdict([SKIP(ago(240), "nothing due"), BATCH(ago(180))]);
-  assert.match(field(silent, "draft_stall_verdict") ?? "", /^STALLED — no batch for \d+s and no draft rung row since; full passes are not reaching the rung$/,
+  assert.match(field(silent, "draft_stall_verdict") ?? "", /^STALLED — no draft rung row for \d+s; full passes are not reaching the rung$/,
     "an outcome older than the last batch explains nothing about the gap after it");
+  // Every start writes a row, so an old "nothing due" with nothing after it is a rung no pass has reached since
+  // (an operator pause, a stuck sweep), not an idle one.
+  const paused = verdict([BATCH(ago(300)), SKIP(ago(240), "nothing due")]);
+  assert.match(field(paused, "draft_stall_verdict") ?? "", /^STALLED — no draft rung row for \d+s; full passes are not reaching the rung$/,
+    "a reason older than twice the gap explains nothing about the time since it");
+  assert.equal(field(paused, "draft_last_outcome"), "skipped: nothing due", "the old reason is still published beside the verdict");
 
   const deferred = verdict([BATCH(ago(180)), DEFER(ago(15), new Date(Date.now() + 3_600_000).toISOString())]);
   assert.match(field(deferred, "draft_stall_verdict") ?? "", /^deferred — deferred until /);

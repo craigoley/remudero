@@ -264,14 +264,15 @@ test("a draft start that finds nothing due writes why it drafted nothing, and a 
     const logs: Array<{ step: string; extra: Record<string, unknown> }> = [];
     const log = (s: string, e: Record<string, unknown> = {}) => logs.push({ step: s, extra: e });
     const counter = { spawned: 0 };
-    await buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", log, countingBatch(counter),
-      undefined, undefined, undefined, undefined, "P-NOT-OPEN")();
-    assert.equal(counter.spawned, 0);
-    assert.deepEqual(logs.filter((l) => l.step === "inbox.draft_batch.skipped").map((l) => l.extra), [{ reason: "nothing due", proposals: 0 }]);
-    logs.length = 0;
-    await buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", log, countingBatch(counter))();
-    assert.equal(counter.spawned, 1, "positive control: the same root with its open proposal drafts it");
+    const hook = buildInboxDraftHook("o", "r", { root } as Config, "RUN-1", log, countingBatch(counter));
+    await hook();
+    assert.equal(counter.spawned, 1, "positive control: the open proposal is drafted");
     assert.deepEqual(logs.filter((l) => l.step === "inbox.draft_batch.skipped"), [], "a start that drafts writes no skip");
+    logs.length = 0;
+    // The ordinary full-sweep path: the only open proposal now has a clean draft, so the next start has nothing due.
+    await hook();
+    assert.equal(counter.spawned, 1, "the clean draft is not drafted again");
+    assert.deepEqual(logs.filter((l) => l.step === "inbox.draft_batch.skipped").map((l) => l.extra), [{ reason: "nothing due", proposals: 1 }]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
