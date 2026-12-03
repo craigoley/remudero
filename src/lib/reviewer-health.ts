@@ -3203,7 +3203,7 @@ function recoverSequentialHistory(state: ReviewerHealthState, legacyShas: Readon
   for (const sha of legacyShas) {
     const rec = state.shas[sha];
     if (rec === undefined || rec.healed || Object.keys(rec.units).length === 0) continue;
-    if (!first.has(rec.sha) || Object.keys(rec.units).some((unit) => !seen.get(rec.sha)?.has(unit))) rec.historyIncomplete = true;
+    if (!first.has(rec.sha) || Object.keys(rec.units).some((unit) => seen.get(rec.sha)?.has(unit) !== true)) rec.historyIncomplete = true;
   }
   state.sequentialHistory = 1;
 }
@@ -3533,9 +3533,18 @@ export async function evaluateReviewerHealthNow(
       let back = returnedToBaseline(state, state.incident, current);
       if (back.test?.kind !== "interval" && state.sequentialHistory !== 1) {
         // A saved checkpoint loses the original class when a retry posts. Only the ledger can recover those cases.
-        const history = await readRows(null).catch(() => ({ rows: [] }));
-        recoverSequentialHistory(state, legacyShas, history.rows);
-        back = returnedToBaseline(state, state.incident, current);
+        const history = await readRows(null).catch((error: unknown) => {
+          // An unreadable ledger is not a missing one: keep the checkpoint unrecovered, so this evaluation closes nothing
+          // sequentially and the next one reads the ledger again.
+          log("reviewer.sequential_history_unreadable", { error: String((error as Error)?.message ?? error) });
+          return { unreadable: true as const };
+        });
+        if ("rows" in history) {
+          recoverSequentialHistory(state, legacyShas, history.rows);
+          back = returnedToBaseline(state, state.incident, current);
+        } else {
+          back = { returned: false, judgment: back.judgment };
+        }
       }
       if (back.returned && back.test?.kind !== "sequential") await closeIncident(back.judgment, live, undefined, undefined, back.test);
       else if (back.returned) {
@@ -3543,7 +3552,10 @@ export async function evaluateReviewerHealthNow(
         const newest = incidentRegressed(state, incident).at(-1)?.sha ?? incident.regressedSha;
         // A late result can introduce its SHA after a later commit. Only descendants on the path to the current
         // reviewer can prove recovery. Other SHAs can still break the clean stretch with a refusal.
-        const ancestry = await git(["rev-list", "--ancestry-path", `${newest}..${current}`]).catch(() => "");
+        const ancestry = await git(["rev-list", "--ancestry-path", `${newest}..${current}`]).catch(() => {
+          // No ancestry read proves no descendant: nothing closes sequentially until git answers on a later evaluation.
+          return "";
+        });
         const eligible = new Set(ancestry.trim().split(/\s+/).filter((value) => SHA.test(value)));
         if (eligible.has(current)) {
           const checked = returnedToBaseline(state, incident, current, eligible);

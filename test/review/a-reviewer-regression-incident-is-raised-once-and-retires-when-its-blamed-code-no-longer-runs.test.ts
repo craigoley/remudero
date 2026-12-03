@@ -112,7 +112,9 @@ function harness(t: TestContext, lane: Partial<MainRepairLane> = {}) {
   const queue: Row[] = [];
   const archived: Row[] = [];
   let duringRead: (() => Promise<void>) | undefined;
+  let archiveFailures = 0;
   const readRows = async (cursor: health.ReviewerHealthCursor | null) => {
+    if (cursor === null && archiveFailures > 0) { archiveFailures -= 1; throw new Error("ledger unreadable"); }
     await duringRead?.();
     duringRead = undefined;
     return { rows: cursor === null && archived.length > 0 ? [...archived] : queue.splice(0), cursor: { liveOffset: 0 } };
@@ -128,6 +130,7 @@ function harness(t: TestContext, lane: Partial<MainRepairLane> = {}) {
   const save = (state: health.ReviewerHealthState) => health.saveReviewerHealthState(statePath, state);
   const escalations = () => calls.created.length + calls.comments.length;
   return { dir, statePath, calls, logs, queue, archived, evaluate, note, load, save, escalations, escalation, log,
+    failArchive: (times: number) => { archiveFailures = times; },
     readDuring: (action: () => Promise<void>) => { duringRead = action; }, steps: (step: string) => logs.filter((l) => l.step === step) };
 }
 
@@ -437,6 +440,22 @@ test("a legacy reviewer-health checkpoint recovers overwritten refusals from its
       assert.ok(h.load().incident, "the overwritten refusal still needs a successful review on newer code");
     }
   }
+  // A ledger that fails to read once is not a ledger without history: the checkpoint stays unrecovered and closes
+  // nothing that evaluation, then the next evaluation reads the ledger again and the incident closes on it.
+  const fresh = outcomes(true);
+  const flaky = harness(t);
+  flaky.archived.push(...archive, ...fresh);
+  flaky.save(state);
+  flaky.queue.push(...fresh);
+  flaky.failArchive(1);
+  await flaky.evaluate(fixed);
+  assert.ok(flaky.load().incident, "an unreadable ledger proves no early close");
+  assert.equal(flaky.load().sequentialHistory, undefined, "and leaves the checkpoint to recover later");
+  assert.equal(flaky.steps("reviewer.sequential_history_unreadable").length, 1);
+  await flaky.evaluate(fixed);
+  assert.equal(flaky.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential",
+    "the next evaluation recovers the history and closes");
+
   const incomplete = harness(t);
   incomplete.save(state);
   incomplete.queue.push(...outcomes(true));
