@@ -6,10 +6,10 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { reclaimRunWorktree, runTask, runTaskBody, type RunTaskContext } from "#src/run-task.js";
 import type { Config } from "#src/lib/config.js";
@@ -31,15 +31,24 @@ const FIXTURE_OWNER = "acme";
 
 type FixtureTaskType = "implement" | "manual";
 
-function planFor(proof: string, taskType: FixtureTaskType = "implement"): string {
+interface RunFixtureOptions {
+  taskType?: FixtureTaskType;
+  repo?: string;
+  files?: string[];
+  baseTool?: string;
+  installRoot?: string;
+  beforeReport?: (cwd: string) => void;
+}
+
+function planFor(proof: string, { taskType = "implement", repo = "remudero", files = ["README.md"] }: RunFixtureOptions = {}): string {
   return [
     `- id: ${TASK_ID}`,
     "  title: a refused pr open names its branch",
-    "  repo: remudero",
+    `  repo: ${repo}`,
     `  type: ${taskType}`,
     "  verify: auto",
     "  risk: medium",
-    "  files: [README.md]",
+    `  files: ${JSON.stringify(files)}`,
     "  origin: test",
     "  status: queued",
     "  acceptance:",
@@ -86,20 +95,24 @@ function workerResult(over: Partial<WorkerResult>): WorkerResult {
 }
 
 /** A bare origin seeded with the plan, and the clone runTask works from. */
-function buildRun(proof: string, taskType: FixtureTaskType = "implement"): { root: string; planPath: string; config: Config; origin: string; cleanup: () => void } {
+function buildRun(proof: string, options: RunFixtureOptions = {}): { root: string; planPath: string; config: Config; origin: string; cleanup: () => void } {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refused-open-root-`));
   const planPath = join(root, "tasks.yaml");
-  writeFileSync(planPath, planFor(proof, taskType));
+  writeFileSync(planPath, planFor(proof, options));
   const origin = gitRepo({ bare: true, kind: "refused-open-origin" });
   const seed = gitRepo({ cloneFrom: origin.dir, kind: "refused-open-seed" });
   writeFileSync(join(seed.dir, "README.md"), "seed\n");
+  if (options.baseTool) {
+    mkdirSync(dirname(join(seed.dir, options.baseTool)), { recursive: true });
+    writeFileSync(join(seed.dir, options.baseTool), "// Seeded main tool\n");
+  }
   mkdirSync(join(seed.dir, "plan"), { recursive: true });
-  writeFileSync(join(seed.dir, "plan", "tasks.yaml"), planFor(proof, taskType));
+  writeFileSync(join(seed.dir, "plan", "tasks.yaml"), planFor(proof, options));
   seed.git("add", "-A");
   seed.git("commit", "-q", "-m", "seed");
   seed.git("push", "-q", "origin", "main");
   mkdirSync(join(root, "repos"), { recursive: true });
-  const repoDir = join(root, "repos", "remudero");
+  const repoDir = join(root, "repos", options.repo ?? "remudero");
   execFileSync("git", ["clone", "-q", origin.dir, repoDir]);
   execFileSync("git", ["-C", repoDir, "config", "user.email", "fixture@remudero.invalid"]);
   execFileSync("git", ["-C", repoDir, "config", "user.name", "remudero test fixture"]);
@@ -107,7 +120,7 @@ function buildRun(proof: string, taskType: FixtureTaskType = "implement"): { roo
     root,
     planPath,
     origin: origin.dir,
-    config: { claudeBin: "/bin/true", root, installRoot: process.cwd() },
+    config: { claudeBin: "/bin/true", root, installRoot: options.installRoot ?? process.cwd() },
     cleanup: () => {
       origin.cleanup();
       seed.cleanup();
@@ -147,8 +160,8 @@ const blockedPapercutReport = [
 ].join("\n");
 const blockedReportExcerpt = "REPORT: implementation blocked\nThe checkout could not be updated.";
 
-async function blockedRun(taskType: FixtureTaskType, ...impl: WorkerResult[]) {
-  const fx = buildRun("grep: seed in README.md", taskType);
+async function blockedRun(options: RunFixtureOptions, ...impl: WorkerResult[]) {
+  const fx = buildRun("grep: seed in README.md", options);
   let calls = 0;
   const prompts: string[] = [];
   const toolBounds: Array<readonly string[] | undefined> = [];
@@ -159,6 +172,7 @@ async function blockedRun(taskType: FixtureTaskType, ...impl: WorkerResult[]) {
     toolBounds.push(args.tools);
     const attempt = impl[index - 1];
     assert.ok(attempt, `unexpected implement attempt ${index}`);
+    if (index === 1) options.beforeReport?.(args.cwd);
     return attempt;
   };
   try {
@@ -173,7 +187,7 @@ async function blockedRun(taskType: FixtureTaskType, ...impl: WorkerResult[]) {
   }
 }
 
-const blockedImplement = (...impl: WorkerResult[]) => blockedRun("implement", ...impl);
+const blockedImplement = (...impl: WorkerResult[]) => blockedRun({}, ...impl);
 
 test("W1-T15815: the manual implementation route records friction with its offered web tools", async () => {
   const text = [
@@ -181,7 +195,7 @@ test("W1-T15815: the manual implementation route records friction with its offer
     "PAPERCUT: tool=WebFetch | happened=private-web-fetch",
     "PAPERCUT: tool=WebSearch | happened=private-web-search",
   ].join("\n");
-  const reported = await blockedRun("manual", workerResult({ provider: "claude", text }));
+  const reported = await blockedRun({ taskType: "manual" }, workerResult({ provider: "claude", text }));
   assert.equal(reported.result.verdict, "no_pr");
   assert.ok(reported.prompts[0]?.includes("`PAPERCUT: tool=<tool name>"));
   assert.ok(reported.toolBounds[0]?.includes("WebFetch"));
@@ -190,9 +204,54 @@ test("W1-T15815: the manual implementation route records friction with its offer
     [["claude", "webfetch"], ["claude", "websearch"]]);
   assert.doesNotMatch(JSON.stringify(reported.rows), /private-web-(?:fetch|search)/);
 
-  const silent = await blockedRun("manual", workerResult({ provider: "claude", text: "REPORT: implementation blocked" }));
+  const silent = await blockedRun({ taskType: "manual" }, workerResult({ provider: "claude", text: "REPORT: implementation blocked" }));
   assert.equal(silent.result.verdict, "no_pr");
   assert.equal(silent.rows.some(row => row.step === "worker.papercut"), false);
+});
+
+function installFixture(t: TestContext, withOrigin = true): string {
+  const checkout = gitRepo({ scope: t, kind: "papercut-install" });
+  if (withOrigin) checkout.addRemote("origin", `https://github.com/${FIXTURE_OWNER}/remudero.git`);
+  symlinkSync(join(REPO_ROOT, "settings"), join(checkout.dir, "settings"));
+  symlinkSync(join(REPO_ROOT, "hooks"), join(checkout.dir, "hooks"));
+  return checkout.dir;
+}
+
+test("W1-T15815: path friction uses the task base and exact declared branch files", async t => {
+  const installRoot = installFixture(t);
+  const baseTool = "scripts/papercut-fixture/added-on-main.mts";
+  const branchTool = "scripts/papercut-fixture/declared-tool.local.mts";
+  const outsideContract = "scripts/papercut-fixture/private-branch-marker.mts";
+  const link = "scripts/papercut-fixture/declared-tool.local.py";
+  const text = ["REPORT: implementation blocked", ...[baseTool, branchTool, outsideContract, link, "git"].map(tool => `PAPERCUT: tool=${tool}`)].join("\n");
+  const result = workerResult({ provider: "claude", isError: true, subtype: "error_max_budget_usd", text });
+  const options = {
+    installRoot, baseTool, files: [branchTool, link],
+    beforeReport: (cwd: string) => {
+      writeFileSync(join(cwd, branchTool), "// Declared regular tool\n");
+      writeFileSync(join(cwd, outsideContract), "// Tool name absent from the task contract\n");
+      symlinkSync("../README.md", join(cwd, link));
+      execFileSync("git", ["-C", cwd, "add", "--", branchTool, outsideContract, link]);
+      execFileSync("git", ["-C", cwd, "commit", "-qm", "test: add branch tools"]);
+    },
+  };
+  const core = await blockedRun(options, result);
+  assert.equal(core.result.verdict, "blocked_budget");
+  assert.deepEqual(core.rows.filter(row => row.step === "worker.papercut").map(row => row.tool), [baseTool, branchTool, "git"]);
+  assert.doesNotMatch(JSON.stringify(core.rows), /private-branch-marker/);
+
+  // A task can authorize work in a whole directory without authorizing arbitrary new ledger names.
+  const directoryScope = await blockedRun({ ...options, files: ["scripts/papercut-fixture"] }, result);
+  assert.equal(directoryScope.result.verdict, "blocked_budget");
+  assert.deepEqual(directoryScope.rows.filter(row => row.step === "worker.papercut").map(row => row.tool), [baseTool, "git"]);
+
+  const foreign = await blockedRun({ ...options, repo: "satellite" }, result);
+  assert.equal(foreign.result.verdict, "blocked_budget");
+  assert.deepEqual(foreign.rows.filter(row => row.step === "worker.papercut").map(row => row.tool), ["git"]);
+
+  const unreadable = await blockedRun({ ...options, installRoot: installFixture(t, false) }, result);
+  assert.equal(unreadable.result.verdict, "blocked_budget");
+  assert.deepEqual(unreadable.rows.filter(row => row.step === "worker.papercut").map(row => row.tool), ["git"]);
 });
 
 test("W1-T15815: a worker blocked before it can commit keeps papercut details out of the run ledger", async () => {
@@ -649,13 +708,15 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
       apiError: false, permissionDenials: [], childEnvKeys: [], model: "test", effort: "test",
       tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false };
   }
-  function selfCheckBuildRun(proof: string) {
+  function selfCheckBuildRun(proof: string, installRoot = process.cwd()) {
     const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}implement-self-check-root-`));
     const planPath = join(root, "tasks.yaml");
     writeFileSync(planPath, selfCheckPlanFor(proof));
     const origin = gitRepo({ bare: true, kind: "implement-self-check-origin" });
     const seed = gitRepo({ cloneFrom: origin.dir, kind: "implement-self-check-seed" });
     writeFileSync(join(seed.dir, "README.md"), "seed\n");
+    mkdirSync(join(seed.dir, "scripts"));
+    writeFileSync(join(seed.dir, "scripts/core-boot-causes.mts"), "// Seeded main tool\n");
     mkdirSync(join(seed.dir, "plan"), { recursive: true });
     writeFileSync(join(seed.dir, "plan", "tasks.yaml"), selfCheckPlanFor(proof));
     seed.git("add", "-A");
@@ -666,7 +727,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     execFileSync("git", ["clone", "-q", origin.dir, repoDir]);
     execFileSync("git", ["-C", repoDir, "config", "user.email", "fixture@remudero.invalid"]);
     execFileSync("git", ["-C", repoDir, "config", "user.name", "remudero test fixture"]);
-    const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };
+    const config: Config = { claudeBin: "/bin/true", root, installRoot };
     return { root, planPath, config, cleanup: () => { origin.cleanup(); seed.cleanup(); rmSync(root, { recursive: true, force: true }); } };
   }
   /** Recon, then the implement worker commits; any later call is a continuation that commits again. */
@@ -701,8 +762,9 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     implementSelfCheck: ((args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>) | undefined,
     papercut?: string,
     stderr?: string,
+    installRoot?: string,
   ) {
-    const fx = selfCheckBuildRun("grep: NEVER_WRITTEN_MARK in README.md");
+    const fx = selfCheckBuildRun("grep: NEVER_WRITTEN_MARK in README.md", installRoot);
     const worker = selfCheckSpawnRecording(papercut, stderr);
     const order: string[] = [];
     let proofCalls = 0;
@@ -775,12 +837,12 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
 
   const privatePapercut = "PAPERCUT: tool=rmd preflight | tried=private-dir/token | happened=secret marker | suggested-fix=private fix";
 
-  test("W1-T15815: an implement report survives a silent self-check continuation", async () => {
+  test("W1-T15815: an implement report survives a silent self-check continuation", async t => {
     let checks = 0;
     const report = `${privatePapercut}\nPAPERCUT: tool=scripts/core-boot-causes.mts | happened=private script cause`;
     const out = await selfCheckDrive(async () => ({
       transcript: ++checks === 1 ? "REVIEW_VERDICT 1: FAIL (a) the mark is missing" : "REVIEW_VERDICT 1: PASS",
-    }), report);
+    }), report, undefined, installFixture(t));
     assert.equal(checks, 2);
     assert.equal(out.rows.filter((r) => r.step === "implement.preopen_continued" && r.continued_by === "self_check").length, 1);
     const rows = out.rows.filter((r) => r.step === "worker.papercut");

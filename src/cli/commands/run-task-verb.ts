@@ -148,7 +148,8 @@ import { buildEngineAfterStore } from "../../lib/engine-tree.js";
 import { chainAbortSignal } from "../../lib/run-child.js";
 import { type RollupCheck, fetchCiFailures, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
-import { isPapercutRepositoryPath, WORKER_PAPERCUT_STEP, workerPapercutRows, type PapercutToolResolver } from "../../lib/papercuts.js";
+import { isPapercutRepositoryPath, readPapercutRepositoryPaths, WORKER_PAPERCUT_STEP, workerPapercutRows, type PapercutToolResolver } from "../../lib/papercuts.js";
+import { readWorktreeBase } from "../../lib/worker.js";
 
 export type GitRunner = (args: string[], stdin?: string) => string;
 
@@ -166,7 +167,7 @@ export interface FixRoundYield {
 }
 
 export interface RunTaskCommandHost {
-  readonly papercutTool: (repoRoot: string, withRepositoryPaths: boolean) => PapercutToolResolver | Promise<PapercutToolResolver>;
+  readonly papercutTool: (repoRoot: string, repositoryPaths?: ReadonlySet<string>) => PapercutToolResolver;
   /** W1-T15527: the review lane's reviewer spawn for the pre-open self-check; absent under the test runner. */
   readonly runImplementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   readonly syncPlanOrRefuse: (planPath: string, opts: { allowStale: boolean; log: (step: string, extra?: Record<string, unknown>) => void; say: (msg: string) => void; planSnapshot?: (o: { allowStale?: boolean }) => SyncedPlan; quarantine?: (quarantined: QuarantinedTask[]) => void }) => SyncedPlan | { error: string };
@@ -6559,18 +6560,38 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     };
     const countedPapercuts = new Set<string>();
     const installRoot = resolveInstallRoot(config);
-    let knownTools: PapercutToolResolver | Promise<PapercutToolResolver> | undefined;
-    let knownPathTools: PapercutToolResolver | Promise<PapercutToolResolver> | undefined;
+    let knownTools: PapercutToolResolver | undefined;
+    let baseToolPaths: Promise<ReadonlySet<string> | undefined> | undefined;
+    const readBaseToolPaths = async (): Promise<ReadonlySet<string> | undefined> => {
+      const core = await resolveOwnerRepoAtAsync(installRoot).catch(() => {
+        // An unreadable install origin cannot vouch for repository-relative tool reports.
+        return undefined;
+      });
+      if (!core || `${core.owner}/${core.repo}`.toLowerCase() !== `${owner}/${task.repo}`.toLowerCase()) return undefined;
+      // The sibling receipt is written at worktree creation, before any worker can change HEAD.
+      const base = readWorktreeBase(worktreePath);
+      if (!base || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base)) return undefined;
+      return readPapercutRepositoryPaths(repoDir, base);
+    };
+    const readReportedToolPaths = async (reported: readonly string[]): Promise<ReadonlySet<string> | undefined> => {
+      const base = await (baseToolPaths ??= readBaseToolPaths());
+      if (!base) return undefined;
+      // A directory scope authorizes edits, but only a literal contract name can establish a new tool identity.
+      const declared = reported.filter(path => !base.has(path) && task.files?.includes(path));
+      if (declared.length === 0) return base;
+      const branch = await readPapercutRepositoryPaths(worktreePath, "HEAD", declared);
+      return new Set([...base, ...declared.filter(path => branch.has(path))]);
+    };
     const accountImplement = async (result: WorkerResult): Promise<WorkerResult> => {
       const worker = account(result);
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
       const parsed = parseWorkerPapercuts(reportText);
       if (parsed.tools.length === 0) return worker;
-      if (!knownPathTools && parsed.tools.some(isPapercutRepositoryPath)) {
-        knownPathTools = host.papercutTool(installRoot, true);
-      }
-      const identifyTool = await (knownPathTools ?? (knownTools ??= host.papercutTool(installRoot, false)));
+      const paths = parsed.tools.filter(isPapercutRepositoryPath);
+      const identifyTool = paths.length === 0
+        ? (knownTools ??= host.papercutTool(installRoot))
+        : host.papercutTool(installRoot, await readReportedToolPaths(paths));
       const papercuts = workerPapercutRows(parsed, identifyTool, {
         taskClass, provider: worker.provider ?? implementMount.provider ?? "claude",
       });

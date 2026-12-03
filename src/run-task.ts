@@ -29818,7 +29818,8 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       };
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
       const spec = papercutGardenSpec(d, {
-        identifyTool: (publicCommit) => productionPapercutToolResolver(repoRoot, publicCommit !== undefined, publicCommit),
+        identifyTool: async (publicCommit) => productionPapercutToolResolver(repoRoot,
+          publicCommit === undefined ? undefined : await readPapercutRepositoryPaths(repoRoot, publicCommit)),
         readOpsPlan: ops.read,
         prepareMinter: () => prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions),
       });
@@ -47348,12 +47349,12 @@ function isPapercutRmdVerb(name: string): boolean {
   return COMMANDS.some((command) => command.name === name);
 }
 
-async function productionPapercutToolResolver(repoRoot: string, withRepositoryPaths: boolean, revision?: string) {
+function productionPapercutToolResolver(repoRoot: string, repositoryPaths?: ReadonlySet<string>) {
   return papercutToolResolver(repoRoot, isPapercutRmdVerb, {
     // Generic review/manual runs use the same implementation report contract.
     claude: [...IMPLEMENT_CLAUDE_TOOLS, ...Object.values(GENERIC_ROUTE_TOOL_BOUNDS).flat(), WORKER_RULE_TOOL_NAME],
     cash: OPENWEIGHT_FUNCTIONS,
-    repositoryPaths: withRepositoryPaths ? await readPapercutRepositoryPaths(repoRoot, revision) : undefined,
+    repositoryPaths,
   });
 }
 
