@@ -2606,7 +2606,7 @@ export function buildReviewerHealthRoute(
       log("reviewer.healed_review_failed", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
         offending_sha: incident.offending!.sha, exit_code: code, exit_cause: "not-reported", failure: why });
       // tryEscalateAsync never rejects; a failed filing is ledgered as escalation.failed.
-      if (claimHealedDeathEscalation(incident)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
+      if (claimHealedDeathEscalation(incident, statePath)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
       return normal();
     }
     log("review.ran_from_healed_tree", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
