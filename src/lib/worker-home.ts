@@ -1433,7 +1433,8 @@ export interface EnsureWorkerKeychainOpts extends WorkerKeychainPaths {
   expectedRunMs?: number;
   /** W1-T15917: the long-lived setup token (`CLAUDE_CODE_OAUTH_TOKEN`), which the CLI ranks above the keychain credential.
    *  Set and non-empty, this call never reads the login keychain: a headless (ssh) session, whose login keychain is
-   *  locked, still spawns. Omitted reads `process.env.CLAUDE_CODE_OAUTH_TOKEN`. Appended LAST, so no positional caller shifts. */
+   *  locked, still spawns. Omitted, the keychain path runs as before: only the spawn path (worker.ts) passes the token, so
+   *  the boot rung, the recovery drill and the keychain suites never pick up an exported token. Appended LAST. */
   envToken?: string;
 }
 
@@ -1915,7 +1916,8 @@ function deriveProvisionGate(opts: EnsureWorkerKeychainOpts, storeExists: boolea
 export function ensureWorkerKeychain(opts: EnsureWorkerKeychainOpts): WorkerKeychainSummary {
   // W1-T15917: a set setup token is the credential, as it already is off darwin (assertWorkerCredentialFile). Nothing is
   // read from the login keychain, so a locked one (every ssh session) no longer refuses the spawn. Unset, nothing changes.
-  const envToken = "envToken" in opts ? opts.envToken : process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  // The caller passes it explicitly, never read ambiently here, so an exported token reaches only the spawn path.
+  const envToken = opts.envToken;
   if (typeof envToken === "string" && envToken.trim().length > 0) {
     return { keychainPath: opts.keychainPath, provisioned: false, unlocked: true, account_label: opts.accountId,
       reason: "skipped", credential: "oauth-token" };
