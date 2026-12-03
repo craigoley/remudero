@@ -137,7 +137,7 @@ test("W1-T10144: an unreadable diff, an empty diff, an unclassifiable diff and a
 test("W1-T10144: the real changed-path reader diffs a retro worktree against origin/main through the hardened leaf", async () => {
   const repo = gitRepo({ kind: "retro-10144" });
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
-  const worktree = repo.addWorktree(join(repo.dir, "..", `${repo.dir.split("/").at(-1)}-wt`), "run-RETRO-10144");
+  const worktree = repo.addWorktree(join(repo.dir, "wt"), "run-RETRO-10144");
   writeFileSync(join(worktree.dir, "MASTER-PLAN.md"), "# plan\n");
   mkdirSync(join(worktree.dir, "docs"));
   writeFileSync(join(worktree.dir, "docs/ORIENTATION.md"), "# orientation\n");
