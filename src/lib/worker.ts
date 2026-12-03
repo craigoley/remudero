@@ -4695,6 +4695,9 @@ function sealProviderExchange(binding: ProviderExchangeBindingV1, detail: Omit<P
   return Object.freeze({ version: "canary-provider-exchange-v1", ...binding, ...detail });
 }
 
+/** W1-T15943: the SDK's own wording when it replaces a process's exit error with the error result it already saw. */
+const SDK_ERROR_RESULT_PREFIX = "Claude Code returned an error result:";
+
 /** Reduce the SDK message stream into a {@link WorkerResult}. Split out of spawnWorker so the error-envelope behaviour is
  * unit-testable without a real worker. TRAP (SDK 0.3.209, the WS-1 root cause): the SDK YIELDS the `type:"result"` envelope
  * for an error subtype — carrying `num_turns` and `total_cost_usd` — and only THEN throws, so letting that throw escape loses
@@ -4776,6 +4779,9 @@ export async function collectWorkerResult(
   let assistantStopReason: string | undefined;
   let permissionDenials: unknown[] = [];
   let sawResult = false;
+  // W1-T15943: the call ended in an error RESULT — the envelope's own is_error, or the SDK's "returned an error result"
+  // throw (SDK 0.3.332 replaces the exit error with it once an error result was seen) — as opposed to a later exit signal.
+  let errorResult = false;
   // W1-T6027: only an SDK throw reports the process's end; a clean envelope saw none.
   let exit: WorkerExit = { kind: "unobserved" };
   let tokens: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
@@ -4932,6 +4938,7 @@ export async function collectWorkerResult(
         streamObserver?.({ kind: "message", tsMs: nowFn(), turnsSoFar });
         subtype = r.subtype;
         isError = r.is_error;
+        if (r.is_error === true) errorResult = true;
         textOutput.finish();
         textOutput = new BoundedOutput(WORKER_OUTPUT_BYTES);
         textOutput.push(r.result ?? "");
@@ -4979,6 +4986,7 @@ export async function collectWorkerResult(
     const swallowed = String((err as Error)?.message ?? err);
     stderrOutput.push(`\n[collectWorkerResult] error-result throw swallowed: ${swallowed}\n`);
     isError = true;
+    if (swallowed.startsWith(SDK_ERROR_RESULT_PREFIX)) errorResult = true;
     exit = workerExitOfError(err);
     // CLASSIFY THE REFUSAL HERE, while the message still exists. `detectUsageLimitRefusal` (lib/classify.ts) is the fleet's
     // ONE usage-limit detector, already wired into the fix-retry loop; this is a second CALLER, never a second classifier
@@ -5032,7 +5040,11 @@ export async function collectWorkerResult(
     blocks: retainedBlocks.chunks,
     stderr: retainedStderr.chunks.join(""),
     outputRetention,
-    subtype: incomplete && (!sawResult || subtype === "success") ? "error_incomplete_output" : subtype,
+    // W1-T15943: an error RESULT is never written as "success" — a swallowed "OAuth session expired" was logged as a
+    // successful call. A process signal after a clean envelope is not one, and a usage refusal keeps its subtype: its
+    // verdict names it.
+    subtype: incomplete && (!sawResult || subtype === "success") ? "error_incomplete_output"
+      : errorResult && subtype === "success" && usageRefusal === undefined ? "error_during_execution" : subtype,
     isError: isError || incomplete,
     exit,
     apiError,
