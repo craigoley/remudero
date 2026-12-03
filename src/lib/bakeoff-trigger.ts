@@ -5,7 +5,7 @@ import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { updateProposalRegistry, type Proposal } from "./inbox.js";
 import {
-  BAKEOFF_CASH_RESERVED_STEP, renderBakeoff, type BakeoffCandidate, type BakeoffRow,
+  BAKEOFF_CASH_RESERVED_STEP, bakeoffHasNoCashReservation, renderBakeoff, type BakeoffCandidate, type BakeoffRow,
 } from "./inbox-bakeoff.js";
 import { CASH_RESPONSES_DEPLOYMENTS } from "./cash-responses.js";
 import { invoiceLeadEligibility, readNewestInvoiceVerdictsAsync } from "./cash-invoice-reconcile.js";
@@ -202,15 +202,6 @@ function unclaim(keys: readonly string[], trialed: readonly string[], ...digests
   return trialed.filter((id) => !removed.has(id));
 }
 
-function canRequeueInterruptedTrial(pending: PendingTrial): boolean {
-  // Legacy claims predate the producer fence. A prepared proposal is already ready to publish.
-  const recovery = pending.recovery;
-  if (pending.proposal || !recovery || recovery.cashReservationObserved) return false;
-  // The fence is durably saved after cash admission and before transport can send. Its absence
-  // proves this replay could not have reached a paid call, independent of ledger rotation.
-  return true;
-}
-
 /** Claim first and persist possible spend before any paid request can be sent. */
 export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promise<Proposal[]> {
   let lock;
@@ -237,9 +228,11 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       return proposal;
     };
     if (state.pending) {
-      const pending = state.pending;
-      if (!canRequeueInterruptedTrial(pending)) return [publish()];
-      const { inboxKeys, judgeKeys } = pending.recovery!;
+      const { recovery, proposal, id } = state.pending;
+      // Legacy claims lack a pre-spend fence. Prepared proposals only need to finish publishing.
+      if (!recovery || proposal || recovery.cashReservationObserved ||
+        !(await bakeoffHasNoCashReservation(input.stateDir, id, recovery.since))) return [publish()];
+      const { inboxKeys, judgeKeys } = recovery;
       state.trialed = unclaim(inboxKeys, state.trialed, state.readinessDigests);
       state.judgeTrialed = unclaim(judgeKeys, state.judgeTrialed ?? [], state.judgeDigests, state.judgeReplayedAt);
       delete state.pending;

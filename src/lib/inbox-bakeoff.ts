@@ -1,4 +1,6 @@
+import { basename } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
+import { readLedgerUnionRecords, rotationStampIso } from "./ledger-grep.js";
 import { inboxDraftPrompt, runDraftRung, type DraftSpawn, type Proposal } from "./inbox.js";
 import { cashDeploymentEndpoint, type Config } from "./config-schema.js";
 import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEstimatedTokens,
@@ -15,6 +17,27 @@ import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGH
  */
 
 export const BAKEOFF_CASH_RESERVED_STEP = "inbox.bakeoff_cash_reserved";
+
+/** Missing or torn evidence cannot establish that this interrupted replay reserved nothing. */
+export async function bakeoffHasNoCashReservation(stateDir: string, runId: string, since: string): Promise<boolean> {
+  let complete = true;
+  const markIncomplete = (): void => { complete = false; };
+  const sinceMs = Date.parse(since);
+  const reservations = await readLedgerUnionRecords(stateDir, {
+    step: BAKEOFF_CASH_RESERVED_STEP,
+    since,
+    selectRotation: ({ path }) => {
+      const stamp = rotationStampIso(basename(path));
+      return stamp === undefined || Date.parse(stamp) >= sinceMs;
+    },
+    where: (row) => row.run_id === runId,
+    onUnreadDirectory: markIncomplete,
+    onUnreadArchive: markIncomplete,
+    onUnreadLive: markIncomplete,
+    onMalformedRow: markIncomplete,
+  });
+  return complete && reservations.length === 0;
+}
 
 /** One lane under test. `pin` says how the spawn is pinned to it; the CLI turns that into spawn args. */
 export interface BakeoffCandidate {

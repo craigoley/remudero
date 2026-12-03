@@ -69,6 +69,12 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
     trialed: [cashKey], readinessDigests: { [cashKey]: cash.readinessDigest },
   }));
   interrupt(input, "before-send");
+  // An old rotation could not contain this claim, even if unreadable. A recent row for
+  // another run must not count as this claim's reservation.
+  writeFileSync(join(input.stateDir, "ledger.2000-01-01T00-00-00-000Z.ndjson.gz"), "unreadable old archive");
+  writeFileSync(join(input.stateDir, "ledger.ndjson"), JSON.stringify({
+    step: "inbox.bakeoff_cash_reserved", run_id: "bakeoff:other-run", ts: new Date().toISOString(),
+  }) + "\n");
   assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, [cashKey, otherKey]);
   assert.deepEqual(readBakeoffTrialState(input.stateDir).judgeTrialed, [cashKey, judgeKey, otherKey]);
   const attempts: string[] = [];
@@ -119,26 +125,36 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
   }
 });
 
+test("recovery finds a reserved call in an archive for its own pending id", async (t) => {
+  const input = fixture(t);
+  interrupt(input, "before-send");
+  const before = readBakeoffTrialState(input.stateDir);
+  assert.ok(before.pending);
+  const row = { step: "inbox.bakeoff_cash_reserved", run_id: before.pending.id, ts: new Date().toISOString() };
+  writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), gzipSync(JSON.stringify(row) + "\n"));
+  const [proposal] = await runDeploymentBakeoff(input);
+  assert.match(proposal!.summary, /interrupted/);
+  assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, before.trialed);
+});
+
 test("the durable reservation fence survives ledger rotation", async (t) => {
   const input = fixture(t);
   interrupt(input, "draft-send");
   const before = readBakeoffTrialState(input.stateDir);
   assert.ok(before.pending);
   assert.equal(before.pending.recovery?.cashReservationObserved, true);
-  const row = { step: "inbox.bakeoff_cash_reserved", run_id: before.pending.id, ts: new Date().toISOString() };
-  writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), gzipSync(JSON.stringify(row) + "\n"));
-  unlinkSync(join(input.stateDir, "ledger.ndjson"));
+  const live = join(input.stateDir, "ledger.ndjson");
+  writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), gzipSync(readFileSync(live)));
+  unlinkSync(live);
   const [proposal] = await runDeploymentBakeoff(input);
+  assert.equal(proposal?.id, before.pending.id);
   assert.match(proposal!.summary, /interrupted/);
   assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, before.trialed);
 });
 
-test("an older pending trial with an unread ledger keeps its claim", async (t) => {
+test("an interrupted bake-off with an unread ledger keeps its claim", async (t) => {
   const input = fixture(t);
   interrupt(input, "before-send");
-  const oldState = JSON.parse(readFileSync(join(input.stateDir, "bakeoff-trialed.json"), "utf8"));
-  delete oldState.pending.recovery;
-  writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(oldState));
   writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), "unreadable archive");
   const before = readBakeoffTrialState(input.stateDir);
   const [proposal] = await runDeploymentBakeoff(input);
@@ -146,12 +162,9 @@ test("an older pending trial with an unread ledger keeps its claim", async (t) =
   assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, before.trialed);
 });
 
-test("an older pending trial with a torn reservation row keeps its claim", async (t) => {
+test("an unreadable reservation row with no recoverable run id keeps the trial claimed", async (t) => {
   const input = fixture(t);
   interrupt(input, "before-send");
-  const oldState = JSON.parse(readFileSync(join(input.stateDir, "bakeoff-trialed.json"), "utf8"));
-  delete oldState.pending.recovery;
-  writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(oldState));
   writeFileSync(join(input.stateDir, "ledger.ndjson"), '{"step":"inbox.bakeoff_cash_reserved","run_id":');
   const before = readBakeoffTrialState(input.stateDir);
   const [proposal] = await runDeploymentBakeoff(input);
