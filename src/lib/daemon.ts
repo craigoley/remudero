@@ -35,7 +35,7 @@ import { daemonSreGovernorEnforcer, receiptFromLedgerRow, type SreGovernorEnforc
 import { startGarden, type GardenerDeps, type PrState } from "./gardener.js";
 import { knowledgeGardenSpec, type GardenWorkspace } from "./knowledge-gardener.js";
 import { startInboxResponder, type InboxResponderDeps } from "./inbox-responder.js";
-import { startLivenessPulse } from "./liveness-pulse.js";
+import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js";
 import { DAEMON_LOOP_STALL_STEPS, type StallLog } from "./loop-stall-profiler.js";
 import { bootSpawnHelper, SPAWN_HELPER_SWITCH } from "./spawn-helper.js";
 
@@ -6337,12 +6337,14 @@ export async function runDaemon(
   let cycleStageName: string | undefined;
   let cycleStageAtMs = 0;
   let cycleStartedAtMs: number | undefined;
+  // W1-T15983: what the pulse reads. It restarts the moment daemon.tick is written, before any await of the new
+  // iteration, so a pulse during the tick head never names the previous iteration's last stage.
+  const pulseStage = createCycleStageCursor();
   if (deps.livenessPulse) livenessPulse = startLivenessPulse(pollIntervalMs, idleLaneClock, log,
     (sample) => reportTickLag(deps, { ...sample, lastStepBeforeBlock: deps.lastStepBeforeBlock?.(),
       ...takeSyncSpawn(deps, "pulse") }, log),
     // W1-T15983: the stage the current iteration awaits, read by the pulse's own timer while the iteration is held.
-    () => cycleStageName === undefined || cycleStartedAtMs === undefined ? undefined
-      : { stage: cycleStageName, stageEnteredAtMs: cycleStageAtMs, iterationStartedAtMs: cycleStartedAtMs });
+    pulseStage.read);
   const prActionPump = startPrActionPump(deps, pollIntervalMs, log);
   prActionPumpRef.stop = prActionPump.stop;
   prActionPumpRef.isBusy = prActionPump.isBusy;
@@ -8962,6 +8964,7 @@ export async function runDaemon(
     if (cycleStageName !== undefined) cycleStages.push({ stage: cycleStageName, ms: Math.max(0, atMs - cycleStageAtMs) });
     cycleStageName = name;
     cycleStageAtMs = atMs;
+    if (name !== undefined) pulseStage.enter(name, atMs);
   };
   dispatchCycle: for (;;) {
     tickLedgerActive = restartCyclePending;
@@ -8974,6 +8977,7 @@ export async function runDaemon(
     // no row has within one poll interval; a throwing sampler rides it as mem_telemetry, never escapes it.
     log("daemon.tick", { poll_interval_ms: pollIntervalMs, ...tickMemorySample(deps, daemonClock.now(), pollIntervalMs, tickMemory),
       ...(conflictReceipts ? { conflict_garden_stopped: [...conflictGovernorState.stopped], conflict_garden_error: conflictGovernorState.error } : {}) });
+    pulseStage.tick(daemonClock.now());
     const tickFlow = readFlowAllocation && observeFlow(readFlowAllocation);
     if (tickFlow) {
       const { allocation, reading } = tickFlow;

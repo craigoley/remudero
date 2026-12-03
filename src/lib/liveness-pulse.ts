@@ -32,6 +32,22 @@ const OBSERVABILITY_STEPS: ReadonlySet<string> = new Set([LIVENESS_PULSE_STEP, "
 /** The dispatch iteration's current stage, as the daemon's `cycleStage` cursor holds it. */
 export interface HeldCycleStage { stage: string; stageEnteredAtMs: number; iterationStartedAtMs: number }
 
+/**
+ * The cursor the pulse reads. `tick` restarts it the moment daemon.tick is written, before the new iteration awaits
+ * anything, so a pulse during the tick head never names the previous iteration's last stage; `enter` moves it to each
+ * stage the iteration then awaits. Nothing is read before the first tick.
+ */
+export function createCycleStageCursor(): {
+  tick: (atMs: number) => void; enter: (stage: string, atMs: number) => void; read: () => HeldCycleStage | undefined;
+} {
+  let current: HeldCycleStage | undefined;
+  return {
+    tick: (atMs) => { current = { stage: "tick_head", stageEnteredAtMs: atMs, iterationStartedAtMs: atMs }; },
+    enter: (stage, atMs) => { if (current) current = { stage, stageEnteredAtMs: atMs, iterationStartedAtMs: current.iterationStartedAtMs }; },
+    read: () => current,
+  };
+}
+
 /** What the held-stage report last wrote: the stage entry it named and the age it named it at. */
 export interface CycleStageHeldMemo { entry?: string; writtenAgeMs?: number }
 
@@ -51,8 +67,8 @@ export function cycleStageHeldTick(
   const entry = `${held.iterationStartedAtMs}\u0000${held.stage}\u0000${held.stageEnteredAtMs}`;
   if (memo.entry === entry && stageAgeMs < 2 * memo.writtenAgeMs!) return;
   memo.entry = entry;
-  // A stage named just after it was entered doubles from one interval, not from a near-zero age.
-  memo.writtenAgeMs = Math.max(stageAgeMs, intervalMs);
+  // The age this row names is the doubling baseline for the next, so a young stage repeats once its named age doubles.
+  memo.writtenAgeMs = Math.max(1, stageAgeMs);
   log(CYCLE_STAGE_HELD_STEP, { stage: held.stage, stage_age_ms: Math.round(stageAgeMs),
     iteration_age_ms: Math.round(iterationAgeMs), poll_interval_ms: intervalMs });
 }

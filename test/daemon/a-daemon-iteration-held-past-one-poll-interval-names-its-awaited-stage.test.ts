@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
 
-import { CYCLE_STAGE_HELD_STEP, cycleStageHeldTick, livenessPulseTick, noteDaemonRow, type CycleStageHeldMemo,
+import { createCycleStageCursor, CYCLE_STAGE_HELD_STEP, cycleStageHeldTick, livenessPulseTick, noteDaemonRow, type CycleStageHeldMemo,
   type LivenessPulseState } from "#src/lib/liveness-pulse.js";
 
 const INTERVAL = 1_000;
@@ -33,6 +33,20 @@ test("cycle stage held criterion 1: an iteration awaiting a stage past one poll 
   cycleStageHeldTick(chainedMemo, { stage: "tick_head", stageEnteredAtMs: 0, iterationStartedAtMs: 0 }, 600, INTERVAL, chainLog);
   cycleStageHeldTick(chainedMemo, { stage: "refresh_merged", stageEnteredAtMs: 750, iterationStartedAtMs: 0 }, 1_500, INTERVAL, chainLog);
   assert.deepEqual(chained.map(r => [r.extra.stage, r.extra.stage_age_ms, r.extra.iteration_age_ms]), [["refresh_merged", 750, 1_500]]);
+  // The cursor the pulse reads restarts at daemon.tick, before the new iteration awaits anything: a pulse 300 ms into
+  // the next tick head names tick_head with that iteration's age, never the previous iteration's settle stage.
+  const cursor = createCycleStageCursor();
+  assert.equal(cursor.read(), undefined, "nothing is read before the first tick");
+  cursor.enter("settle", 1);
+  assert.equal(cursor.read(), undefined, "a stage before any tick is not an iteration");
+  cursor.tick(0); cursor.enter("settle", 500);
+  cursor.tick(5_000);
+  const atTick: Row[] = [];
+  cycleStageHeldTick({}, cursor.read(), 5_300, INTERVAL, (step, extra = {}) => void atTick.push({ step, extra }));
+  assert.deepEqual(atTick, [], "300 ms after a tick nothing is held");
+  assert.deepEqual(cursor.read(), { stage: "tick_head", stageEnteredAtMs: 5_000, iterationStartedAtMs: 5_000 });
+  cursor.enter("selection", 5_400);
+  assert.deepEqual(cursor.read(), { stage: "selection", stageEnteredAtMs: 5_400, iterationStartedAtMs: 5_000 });
   // The row reports on the loop, not on work, so the quiet clock the pulse keeps is not reset by it.
   const pulse: LivenessPulseState = { lastWorkRowAtMs: 0, lastTickAtMs: 0 };
   noteDaemonRow(pulse, CYCLE_STAGE_HELD_STEP, 50_000);
@@ -53,6 +67,15 @@ test("cycle stage held criterion 2: a held stage is written again only when its 
   cycleStageHeldTick(memo, { stage: "selection", stageEnteredAtMs: 18_000, iterationStartedAtMs: 0 }, 20_000, INTERVAL, log);
   cycleStageHeldTick(memo, { stage: "settle", stageEnteredAtMs: 18_500, iterationStartedAtMs: 0 }, 20_000, INTERVAL, log);
   assert.deepEqual(rows.slice(4).map(r => [r.extra.stage, r.extra.stage_age_ms]), [["selection", 2_000], ["settle", 1_500]]);
+  // The age a row names is the next row's doubling baseline, even when the stage was young: named at 750 ms, it is
+  // named again at the first pulse past 1,500 ms, not held back to twice the poll interval.
+  const young: Row[] = [];
+  const youngMemo: CycleStageHeldMemo = {};
+  const youngLog = (step: string, extra: Record<string, unknown> = {}) => void young.push({ step, extra });
+  for (const now of [1_500, 2_000, 2_250, 2_500, 3_000]) {
+    cycleStageHeldTick(youngMemo, { stage: "lanes", stageEnteredAtMs: 750, iterationStartedAtMs: 0 }, now, INTERVAL, youngLog);
+  }
+  assert.deepEqual(young.map(r => r.extra.stage_age_ms), [750, 1_500]);
 });
 
 test("cycle stage held criterion 3: the daemon's pulse names the stage a long dispatch holds the iteration in", async () => {
