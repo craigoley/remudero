@@ -4,14 +4,16 @@
  * cash spawn here is a fake: no network and no paid call runs.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 
 import type { Config } from "#src/lib/config.js";
 import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
 import type { askDecisionModel, DecisionAnsweredRow } from "#src/lib/decision-model.js";
-import { memberMisfit, shadowJudgeCall, type JudgeShadowPoolMember, type ShadowJudgeCall } from "#src/lib/judge-shadow.js";
+import { memberMisfit, shadowJudgeCall, shadowMountsRoot, type JudgeShadowPoolMember, type ShadowJudgeCall } from "#src/lib/judge-shadow.js";
 import { loadMounts, mountsPath, MountsError, validateMounts, type DecisionCandidate, type JudgeMount } from "#src/lib/mounts.js";
 import type { SpawnWorkerArgs } from "#src/lib/worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -23,6 +25,10 @@ const decisionMember = (name: string): JudgeShadowPoolMember => {
   const candidate = DECISIONS[name]!;
   return { key: `decisions:${name}`, name, arm: { provider: "decisions", deployment: candidate.deployment, candidate } };
 };
+const cashMember = (deployment: string): JudgeShadowPoolMember => ({ key: `cash:${deployment}`, name: deployment, arm: { provider: "cash", deployment } });
+/** DeepSeek-V4-Flash declares a 1,000,000-token window; Azure enforces its 20,000-token per-minute quota per request. */
+const DEEPSEEK = "DeepSeek-V4-Flash";
+const deepseekLearned = (deployment: string) => (deployment === DEEPSEEK ? 20_000 : undefined);
 /** About 50,000 tokens by the openweight estimate: more than decision-1's 32,768, well inside a large cash window. */
 const BIG = (i: number) => `case ${i} `.padEnd(200_000, "x");
 const SMALL = (i: number) => `case ${i} `.padEnd(4_000, "x");
@@ -30,13 +36,14 @@ const SMALL = (i: number) => `case ${i} `.padEnd(4_000, "x");
 interface Seen { asked: Array<{ name: string; input: string }>; spawned: Array<{ model: string; prompt: string }>; rows: Array<Record<string, unknown>> }
 
 async function run(role: ShadowJudgeCall<string>["role"], mount: JudgeMount, input: string,
-  seams: { pool?: JudgeShadowPoolMember[]; alternatives?: JudgeShadowPoolMember[]; learnedLimit?: (deployment: string) => number | undefined }, seen: Seen) {
+  seams: { pool?: JudgeShadowPoolMember[]; alternatives?: JudgeShadowPoolMember[] | (() => JudgeShadowPoolMember[]); learnedLimit?: (deployment: string) => number | undefined;
+    cwd?: string }, seen: Seen) {
   const reply = (candidate: DecisionCandidate): DecisionAnsweredRow => ({ role, input_digest: "d", candidate: candidate.name, deployment: candidate.deployment,
     shape: candidate.shape, model_surface: "decisions", outcome: "answered", served_model: null, latency_ms: 300, reserved_usd: 0.001, settled_usd: 0.0002,
     held_usd: 0, usage: null, question_count: 1, answers: [{ name: "x", outcome: "distribution", confidence: null,
       distribution: [{ option: "low", probability: 0.9 }, { option: "high", probability: 0.1 }] }] });
   await shadowJudgeCall({ role, key: "W1-T1:abcdef1", mount, input,
-    primaryArgs: { cwd: REPO_ROOT, prompt: input, tools: [] } as unknown as SpawnWorkerArgs, primary: { costUsd: 0.003 }, primaryAnswer: "low",
+    primaryArgs: { cwd: seams.cwd ?? REPO_ROOT, prompt: input, tools: [] } as unknown as SpawnWorkerArgs, primary: { costUsd: 0.003 }, primaryAnswer: "low",
     parse: (text) => text.trim(), agreementKey: (v) => v,
     spawn: async (args) => { seen.spawned.push({ model: args.routingTrial?.models?.[0] ?? "?", prompt: String(args.prompt) }); return { sessionId: "s", costUsd: 0.001, numTurns: 1, text: "low", subtype: "success" } as never; },
     log: (step, fields) => seen.rows.push({ step, ...fields }),
@@ -44,7 +51,7 @@ async function run(role: ShadowJudgeCall<string>["role"], mount: JudgeMount, inp
       cashDeploymentEndpoints: { "gpt-6.1-terra": { endpoint: "https://named.example.test", keyEnv: "NAMED_KEY" } } } }) as unknown as Config,
       env: { [DEFAULT_CASH_KEY_ENV]: "fake", NAMED_KEY: "fake" }, learnedLimit: seams.learnedLimit ?? (() => undefined),
       ask: async (_config, request: Parameters<typeof askDecisionModel>[1]) => { seen.asked.push({ name: request.candidate.name, input: String(request.input) }); return reply(request.candidate); },
-      ...(seams.pool === undefined ? {} : { pool: () => seams.pool! }), ...(seams.alternatives === undefined ? {} : { alternatives: () => seams.alternatives! }) } });
+      ...(seams.pool === undefined ? {} : { pool: () => seams.pool! }), ...(seams.alternatives === undefined ? {} : { alternatives: typeof seams.alternatives === "function" ? seams.alternatives : () => seams.alternatives as JudgeShadowPoolMember[] }) } });
 }
 const fresh = (): Seen => ({ asked: [], spawned: [], rows: [] });
 const AUTO: JudgeMount = { ...MOUNTS.fix_progress_judge!, shadow: { provider: "auto", deployment: "auto" } };
@@ -82,6 +89,17 @@ test("W1-T15906 criterion 2: an auto draw that cannot hold the request asks a po
   for (let i = 0; i < 24; i += 1) await run("fix-progress", AUTO, SMALL(i), { pool, learnedLimit: (d) => (d === "decision-1" ? 100 : undefined) }, limited);
   assert.ok(!limited.asked.some((a) => a.name === "systemone-eastus2"));
   assert.ok(limited.rows.some((row) => /learned a limit of 100 tokens per minute/.test(String(row.rerouted_reason))));
+  // A cash member is held to its learned per-minute limit too, with the reply allowance: DeepSeek's 1,000,000-token
+  // window holds 100 KB, but its learned 20,000 tokens a minute does not, so it is never spawned for it.
+  const cash = fresh();
+  for (let i = 0; i < 24; i += 1) await run("fix-progress", AUTO, `case ${i} `.padEnd(100_000, "x"), { pool: [cashMember(DEEPSEEK), decisionMember("decisions-eastus")], learnedLimit: deepseekLearned }, cash);
+  assert.deepEqual(cash.spawned, [], "DeepSeek gets no request its learned limit cannot hold");
+  assert.equal(cash.asked.length, 24, "every call is still answered");
+  const cashRerouted = cash.rows.filter((row) => row.rerouted_from === DEEPSEEK);
+  assert.ok(cashRerouted.length > 0, "the draws that fell on DeepSeek are rerouted");
+  for (const row of cashRerouted) assert.match(String(row.rerouted_reason), /DeepSeek-V4-Flash holds 20000 tokens \(its learned per-minute limit\); the request needs about 33000 with its reply/);
+  // Without a learned limit the same request fits DeepSeek's window and goes to it whole.
+  assert.equal(memberMisfit(cashMember(DEEPSEEK).arm, "x".repeat(100_000), undefined), undefined);
 });
 
 test("W1-T15906 criterion 3: the risk judge's named decision shadow hands a request it cannot hold to a member that can", async () => {
@@ -97,6 +115,30 @@ test("W1-T15906 criterion 3: the risk judge's named decision shadow hands a requ
   assert.equal(small.rows[0]!.rerouted_from, undefined);
 });
 
+test("W1-T15906 criterion 3: the production risk-judge path runs from a state root with no mounts table and still reroutes", async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), "w1-t15906-state-"));
+  try {
+    assert.equal(shadowMountsRoot(stateRoot, REPO_ROOT), REPO_ROOT, "a root without a mounts table falls back to the install checkout");
+    assert.equal(shadowMountsRoot(REPO_ROOT, stateRoot), REPO_ROOT, "a root that holds one is read as given");
+    assert.equal(shadowMountsRoot(stateRoot), REPO_ROOT, "the default install root is this checkout");
+    // No alternatives seam: the real lookup reads the install checkout's decision models.
+    const seen = fresh();
+    await run("risk-judge", NAMED, BIG(5), { cwd: stateRoot }, seen);
+    assert.equal(seen.rows.length, 1, "one row is written");
+    assert.equal(seen.rows[0]!.rerouted_from, "systemone-eastus2");
+    assert.ok(seen.asked.length + seen.spawned.length === 1 && !seen.asked.some((a) => a.name === "systemone-eastus2"));
+    // A lookup that throws is a skipped row, never an unhandled rejection.
+    const broken = fresh();
+    await run("risk-judge", NAMED, BIG(6), { alternatives: () => { throw new Error("mounts table unreadable"); } }, broken);
+    assert.deepEqual(broken.asked, []);
+    assert.equal(broken.rows.length, 1);
+    assert.equal(broken.rows[0]!.step, "judge_shadow.skipped");
+    assert.match(String(broken.rows[0]!.reason), /holds 32768 tokens.*; the other members are unreadable: mounts table unreadable/);
+  } finally {
+    rmSync(stateRoot, { recursive: true, force: true });
+  }
+});
+
 test("W1-T15906 criterion 4: when no member fits, nothing is sent and one skipped row names every member considered", async () => {
   const seen = fresh();
   await run("risk-judge", NAMED, BIG(2), { alternatives: [decisionMember("systemone-1-1-eastus2")] }, seen);
@@ -110,6 +152,13 @@ test("W1-T15906 criterion 4: when no member fits, nothing is sent and one skippe
   await run("fix-progress", AUTO, BIG(3), { pool: [decisionMember("systemone-eastus2")] }, pooled);
   assert.deepEqual(pooled.asked, []);
   assert.match(String(pooled.rows[0]!.reason), /no other member fits: no other member/);
+  // Every member considered is named with its limit, a cash member's learned per-minute limit included.
+  const both = fresh();
+  await run("risk-judge", NAMED, `case 7 `.padEnd(200_000, "x"), { alternatives: [decisionMember("systemone-1-1-eastus2"), cashMember(DEEPSEEK)], learnedLimit: deepseekLearned }, both);
+  assert.deepEqual(both.asked, []);
+  assert.deepEqual(both.spawned, []);
+  assert.equal(both.rows.length, 1);
+  assert.match(String(both.rows[0]!.reason), /no other member fits: systemone-1-1-eastus2 holds 32768 tokens; .*; DeepSeek-V4-Flash holds 20000 tokens \(its learned per-minute limit\)/);
 });
 
 test("W1-T15906 criterion 5: invariant:no-input-cap — the member that answers gets the whole request, never a cut one", async () => {

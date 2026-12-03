@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadConfig, type Config } from "./config.js";
+import { cashDeploymentEndpoint } from "./config-schema.js";
 import { askDecisionModel, DECISION_MODEL_SURFACE, DECISION_OUTPUT_MARGIN_TOKENS, DECISION_READER_REVISION, resolveDecisionTarget, type DecisionAnsweredRow } from "./decision-model.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import {
@@ -12,7 +15,8 @@ import { promotionCeiling } from "./promotion-bars.js";
 import { JUDGE_SHADOW_TRIAL_ID, type spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import {
   cashCapacityReadiness, isFoundryClaudeDeployment, learnedCashLimit, OPENWEIGHT_PRICES, openWeightDeploymentReady, OpenWeightAllowanceExhaustedError,
-  OPENWEIGHT_BYTES_PER_TOKEN, openWeightEffectiveWindow, OpenWeightRequestTooLargeError, type ModelSurface,
+  OPENWEIGHT_BYTES_PER_TOKEN, openWeightDeploymentHolds, openWeightEffectiveWindow, openWeightEstimatedTokens, OPENWEIGHT_MAX_COMPLETION_TOKENS,
+  OpenWeightRequestTooLargeError, type ModelSurface,
 } from "./worker-provider.js";
 
 /**
@@ -351,9 +355,14 @@ const contextNeedTokens = (input: string): number =>
  *  A config that cannot be read says nothing: the request is sent and its own path refuses it as before. */
 export function memberMisfit(arm: CashShadowArm | DecisionShadowArm, input: string, deps: DecisionShadowHost | undefined): string | undefined {
   if (arm.provider === "cash") {
-    const window = openWeightEffectiveWindow(arm.deployment);
-    const need = contextNeedTokens(input);
-    return window !== undefined && need > window ? `${arm.deployment} holds ${window} tokens; the request needs about ${need}` : undefined;
+    // The cash path's own fit test: the declared window, lowered to the learned per-minute limit, must hold the
+    // request plus the completion allowance. A deployment with no declared window is left to its own path.
+    const learned = cashLearnedLimit(arm.deployment, deps);
+    const window = openWeightEffectiveWindow(arm.deployment, learned);
+    const estimated = openWeightEstimatedTokens(Buffer.byteLength(input, "utf8"));
+    if (window === undefined || openWeightDeploymentHolds(arm.deployment, estimated, learned)) return undefined;
+    const limit = learned !== undefined && learned === window ? "its learned per-minute limit" : "its context window";
+    return `${arm.deployment} holds ${window} tokens (${limit}); the request needs about ${estimated + OPENWEIGHT_MAX_COMPLETION_TOKENS} with its reply`;
   }
   const context = arm.candidate.contextTokens;
   const need = contextNeedTokens(input);
@@ -367,6 +376,19 @@ export function memberMisfit(arm: CashShadowArm | DecisionShadowArm, input: stri
   } catch (error) {
     // An unreadable config proves no misfit; the request goes to the drawn member, whose own path names the failure.
     process.stderr.write(`judge shadow fit unknown for ${arm.candidate.name}: ${error instanceof Error ? error.message : String(error)}\n`);
+    return undefined;
+  }
+}
+
+/** W1-T15906: the per-minute limit a cash deployment has learned at its own endpoint, or `undefined` when none is
+ *  learned. A config that cannot be read names no endpoint, so no limit is known. */
+function cashLearnedLimit(deployment: string, deps: DecisionShadowHost | undefined): number | undefined {
+  try {
+    return (deps?.learnedLimit ?? learnedCashLimit)(deployment, cashDeploymentEndpoint((deps?.config ?? loadConfig)(), deployment));
+  } catch (error) {
+    // No endpoint is known, so no learned limit applies; the context window still does, and the cash path's own
+    // learned-limit check stands behind it.
+    process.stderr.write(`judge shadow learned limit unknown for ${deployment}: ${error instanceof Error ? error.message : String(error)}\n`);
     return undefined;
   }
 }
@@ -399,12 +421,22 @@ function misfitList(members: readonly JudgeShadowPoolMember[], input: string, de
 /** W1-T15906: every member a named decision shadow may hand an oversized request: each decision model of the mounts
  *  table the judge runs from and each ready cash deployment, as pool members. */
 function productionAlternatives(cwd: string | undefined): JudgeShadowPoolMember[] {
-  const decisionModels = loadMounts(mountsPath(cwd ?? process.cwd())).decision_models ?? {};
+  const decisionModels = loadMounts(mountsPath(shadowMountsRoot(cwd))).decision_models ?? {};
   return [
     ...Object.values(decisionModels).map((candidate): JudgeShadowPoolMember => ({ key: `decisions:${candidate.name}`, name: candidate.name,
       arm: { provider: "decisions", deployment: candidate.deployment, candidate } })),
     ...readyCashShadowDeployments().map((deployment): JudgeShadowPoolMember => ({ key: `cash:${deployment}`, name: deployment, arm: { provider: "cash", deployment } })),
   ];
+}
+
+/** The checkout this module runs from: `<root>/src/lib` or `<root>/dist/lib`, two levels up. */
+const INSTALL_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+
+/** W1-T15906: the root whose mounts table the shadow reads: the caller's `cwd` when it holds one, else the checkout this
+ *  module runs from. The risk judge passes its state root, which holds no mounts table. */
+export function shadowMountsRoot(cwd: string | undefined, installRoot: string = INSTALL_ROOT): string {
+  const root = cwd ?? process.cwd();
+  return existsSync(mountsPath(root)) ? root : installRoot;
 }
 
 /** A request's input estimate in tokens: a byte is at most one token, plus the reply margin. */
@@ -433,7 +465,14 @@ async function decisionShadow<T>(call: ShadowJudgeCall<T>, arm: DecisionShadowAr
   const input = call.input ?? call.primaryArgs.prompt;
   const misfit = call.reroutedFrom === undefined ? memberMisfit(arm, input, call.decisions) : undefined;
   if (misfit !== undefined) {
-    const others = (call.decisions?.alternatives ?? (() => productionAlternatives(call.primaryArgs.cwd)))().filter((m) => m.name !== arm.candidate.name);
+    let others: JudgeShadowPoolMember[];
+    try {
+      others = (call.decisions?.alternatives ?? (() => productionAlternatives(call.primaryArgs.cwd)))().filter((m) => m.name !== arm.candidate.name);
+    } catch (error) {
+      record("judge_shadow.skipped", { shadow_cost_usd: 0, refusal: "capacity",
+        reason: `${misfit}; the other members are unreadable: ${error instanceof Error ? error.message : String(error)}` });
+      return;
+    }
     const alternative = fittingMember(call.role, input, others, call.decisions);
     if (alternative === undefined) {
       record("judge_shadow.skipped", { shadow_cost_usd: 0, refusal: "capacity", reason: `${misfit}; no other member fits: ${misfitList(others, input, call.decisions)}` });
@@ -713,7 +752,7 @@ export function shadowPoolMember(role: string, inputDigest: string, pool: readon
  *  replay record under the host's state directory. */
 function productionPool<T>(call: ShadowJudgeCall<T>, config: () => Config): (role: string) => JudgeShadowPoolMember[] {
   return (role) => judgeShadowPool(role, {
-    decisionModels: loadMounts(mountsPath(call.primaryArgs.cwd)).decision_models ?? {},
+    decisionModels: loadMounts(mountsPath(shadowMountsRoot(call.primaryArgs.cwd))).decision_models ?? {},
     cashDeployments: readyCashShadowDeployments(),
     record: readJudgeShadowPoolRecord(join(config().root, "state")),
   }).members;
