@@ -33,8 +33,14 @@ const TEST_DIR = join(REPO_ROOT, "test");
 
 /** A file adds a worktree: the fixture helper, both src entry points, or a raw git argv. W1-T15930 adds the
  *  copy-on-write entry point and its `rmd worktree add` command. */
-const ADDS_WORKTREE =
-  /\.addWorktree\(|\bworktreeAdd(?:Async)?\(|["']worktree["']\s*,\s*["']add["']|\baddCowWorktree\(|\bworktreeCommand\(\s*\[\s*["']add["']/;
+const ADDS_WORKTREE = new RegExp(
+  [
+    String.raw`\.addWorktree\(|\bworktreeAdd(?:Async)?\(|["']worktree["']\s*,\s*["']add["']`,
+    String.raw`\baddCowWorktree\(|\bworktreeCommand\(\s*\[\s*["']add["']`,
+    // src entry points that run `git worktree add` at a path their caller passes (WORKTREE_SITE_REGISTRY rows)
+    String.raw`\b(?:regenerateConflictViaGit|rebaseDirtyFleetBranchViaGit|addLaneWorktree|createFixRungWorktree|cutSealedAttemptTree|gitWorktreeAdd)\(`,
+  ].join("|"),
+);
 
 /** Shape (a): the fixture's own dir plus a name suffix — a sibling that shares its name. A `/` (a
  *  path inside it) or a `:` (a PATH list, a message) is not a suffix. */
@@ -48,6 +54,11 @@ const PARENT_OF_FIXTURE_DIR =
  *  every target this way and leaked seven worktrees a run. */
 const DOTDOT_OF_FIXTURE_DIR = /\b(?:join|resolve)\(\s*[A-Za-z_$][\w$.]*\.dir\s*,\s*["']\.\.["']/g;
 
+/** Shape (d), W1-T15930: the fixture's parent wrapped in another call before it is a path base —
+ *  `join(realpathSync(dirname(<x>.dir)), ...)` placed three typecheck lanes beside their fixtures. */
+const WRAPPED_PARENT_OF_FIXTURE_DIR =
+  /\b(?:join|resolve)\(\s*(?:[A-Za-z_$][\w$.]*\(\s*)+dirname\(\s*[A-Za-z_$][\w$.]*\.dir\s*\)/g;
+
 /** `file:line` for every sibling-shaped path in `text`, if the file adds a worktree at all. */
 function siblingPathSites(file: string, text: string): string[] {
   if (!ADDS_WORKTREE.test(text)) return [];
@@ -59,7 +70,7 @@ function siblingPathSites(file: string, text: string): string[] {
   ]) {
     for (const match of text.matchAll(binding)) aliases.add(match[1]);
   }
-  const shapes = [SUFFIXED_FIXTURE_DIR, PARENT_OF_FIXTURE_DIR, DOTDOT_OF_FIXTURE_DIR];
+  const shapes = [SUFFIXED_FIXTURE_DIR, PARENT_OF_FIXTURE_DIR, DOTDOT_OF_FIXTURE_DIR, WRAPPED_PARENT_OF_FIXTURE_DIR];
   for (const alias of aliases) {
     const operand = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     shapes.push(
@@ -150,6 +161,7 @@ test("W1-T5625 census: no test under test/ builds a worktree path beside its fix
     "test/helpers/git-repo.test.ts", // .addWorktree
     "test/adhoc-lane-reap.test.ts", // "worktree", "add"
     "test/worker/a-worktree-costs-almost-nothing-on-apfs.test.ts", // addCowWorktree (W1-T15930)
+    "test/sweep/a-dirty-fleet-gardener-pr-gets-a-bounded-conflict-round-on-any-path.test.ts", // regenerateConflictViaGit
   ]) {
     assert.ok(adders.includes(suite), `the scan must read ${suite}, which adds a worktree`);
   }
@@ -191,6 +203,13 @@ test("W1-T15930 criterion 1: no suite places a worktree beside its fixture", () 
     const inside = ["const wt = join(repo", DIR, ', "wt", "clone");\n', add].join("");
     assert.deepEqual(siblingPathSites("inside-dotdot.ts", inside), [], inside);
   }
+  // shape (d): the parent wrapped in a call, and an entry point that adds the worktree inside src
+  const wrapped = ["const lane = tree.addWorktree(join(realpathSync(dirname(tree", DIR, ')), "lane"), "b");'].join("");
+  assert.deepEqual(siblingPathSites("wrapped.ts", wrapped), ["wrapped.ts:1"], wrapped);
+  const viaSrc = ["await regenerateConflictViaGit(r", DIR, ", join(r", DIR, ', "..", "res"), pr);'].join("");
+  assert.deepEqual(siblingPathSites("via-src.ts", viaSrc), ["via-src.ts:1"], viaSrc);
+  const wrappedInside = ["const lane = tree.addWorktree(join(realpathSync(tree", DIR, '), "lane"), "b");'].join("");
+  assert.deepEqual(siblingPathSites("wrapped-inside.ts", wrappedInside), [], wrappedInside);
   // a "..", in a file that adds no worktree, is not a worktree path
   assert.deepEqual(siblingPathSites("noadd-dotdot.ts", ["readdirSync(join(repo", DIR, ', ".."));'].join("")), []);
   // the real tree: the copy-on-write suite is read, and no suite builds a sibling in any shape
