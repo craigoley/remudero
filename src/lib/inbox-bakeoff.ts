@@ -1,6 +1,5 @@
-import { basename } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
-import { readLedgerUnionRecords, rotationStampIso } from "./ledger-grep.js";
+import { readLedgerUnionRecords } from "./ledger-grep.js";
 import { inboxDraftPrompt, runDraftRung, type DraftSpawn, type Proposal } from "./inbox.js";
 import { cashDeploymentEndpoint, type Config } from "./config-schema.js";
 import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEstimatedTokens,
@@ -22,14 +21,9 @@ export const BAKEOFF_CASH_RESERVED_STEP = "inbox.bakeoff_cash_reserved";
 export async function bakeoffHasNoCashReservation(stateDir: string, runId: string, since: string): Promise<boolean> {
   let complete = true;
   const markIncomplete = (): void => { complete = false; };
-  const sinceMs = Date.parse(since);
   const reservations = await readLedgerUnionRecords(stateDir, {
     step: BAKEOFF_CASH_RESERVED_STEP,
     since,
-    selectRotation: ({ path }) => {
-      const stamp = rotationStampIso(basename(path));
-      return stamp === undefined || Date.parse(stamp) >= sinceMs;
-    },
     where: (row) => row.run_id === runId,
     onUnreadDirectory: markIncomplete,
     onUnreadArchive: markIncomplete,

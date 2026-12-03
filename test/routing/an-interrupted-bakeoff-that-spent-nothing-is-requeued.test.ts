@@ -126,15 +126,20 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
 });
 
 test("recovery finds a reserved call in an archive for its own pending id", async (t) => {
-  const input = fixture(t);
-  interrupt(input, "before-send");
-  const before = readBakeoffTrialState(input.stateDir);
-  assert.ok(before.pending);
-  const row = { step: "inbox.bakeoff_cash_reserved", run_id: before.pending.id, ts: new Date().toISOString() };
-  writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), gzipSync(JSON.stringify(row) + "\n"));
-  const [proposal] = await runDeploymentBakeoff(input);
-  assert.match(proposal!.summary, /interrupted/);
-  assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, before.trialed);
+  for (const name of ["ledger.1.ndjson.gz", "ledger.2026-99-03T00-00-00-000Z.ndjson.gz"]) {
+    await t.test(name, async (t) => {
+      const input = fixture(t);
+      interrupt(input, "before-send");
+      const before = readBakeoffTrialState(input.stateDir);
+      assert.ok(before.pending);
+      const row = { step: "inbox.bakeoff_cash_reserved", run_id: before.pending.id, ts: new Date().toISOString() };
+      writeFileSync(join(input.stateDir, name), gzipSync(JSON.stringify(row) + "\n"));
+      const [proposal] = await runDeploymentBakeoff(input);
+      assert.equal(proposal?.id, before.pending.id);
+      assert.match(proposal!.summary, /interrupted/);
+      assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, before.trialed);
+    });
+  }
 });
 
 test("the durable reservation fence survives ledger rotation", async (t) => {
