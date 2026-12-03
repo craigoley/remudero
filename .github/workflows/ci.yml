@@ -2862,10 +2862,11 @@ jobs:
     name: mutation-ratchet
     runs-on: ubuntu-26.04
     if: github.event_name == 'pull_request' # W1-T1033: PR-only; see the `on:` block above.
-    # W1-T10217: a PR's first Stryker run is cold and a cancelled one caches nothing; 10m cut off 5 cold runs.
-    # 32m = the slowest projected cold job (22.4m) x one head's measured pace spread (1.38x); see its test.
-    # W1-T15950: #14217 and #14522 later added two test files to stryker.conf.json's command, and a cold run
-    # of the whole file projected to 37.2m; the run is now split with mutation-ratchet-shard (see its header).
+    # A PR's first Stryker run is cold and a cancelled one caches nothing. Main's #21617 cold
+    # runs stopped at 313/363 and 338/363 mutants; the slower projects to 37.1m for the whole file.
+    # This job runs the second half only: at the measured 1.38 pace spread, its 177/363 mutants
+    # project to 24.4m. The first 186/363 mutants run in mutation-ratchet-shard; both jobs use 32m.
+    # The split keeps each cold-run ceiling below ci-gate's 75m WAIT_CAP_SECONDS.
     timeout-minutes: 32
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

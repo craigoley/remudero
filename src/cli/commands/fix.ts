@@ -5213,7 +5213,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     const censusCheck = await host.checkFixCensusSnapshotAsync(opts.worktreePath, await censusSnapshotForCheck(opts.worktreePath,
       censusSnapshotPath, currentMergeConflict !== undefined, deps.writeFixCensusSnapshot, deps.log), deps.log);
-    const workerHeadCreatedLocally = host.workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore);
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
       return base === undefined ? undefined : renameDodgeAt(base, head);
@@ -6344,7 +6343,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         prUrl: opts.prUrl,
         source: "fix",
         worker: fixResult,
-        workerHeadCreatedLocally,
+        // Read after the harness commits a shell-less worker's edits: that commit is the worker's own work.
+        workerHeadCreatedLocally: host.workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore),
         priorHeadSha,
       },
       {
