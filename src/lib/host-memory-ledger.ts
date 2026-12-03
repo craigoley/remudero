@@ -758,13 +758,22 @@ function orphansSince(entry: MemoryReservationEntry, listing: ProcessListing, li
   return [...found.values()];
 }
 
+/** The cause an entry's incomplete-walk hold carries forward: its recorded one, else the incomplete walk it was last
+ *  judged by (an entry a daemon without causes wrote still keeps that walk's time and reason), else none. */
+function carriedHoldCause(entry: MemoryReservationEntry): MemoryReservationEntry["holdCause"] {
+  if (entry.holdCause) return entry.holdCause;
+  if (entry.walk?.complete === false) return { at: entry.walk.at, reason: entry.walk.reason ?? "incomplete" };
+  return undefined;
+}
+
 /** W1-T13658: an entry held for a once-missed walk, judged against a COMPLETE listing. It is released only when its
  *  occupancy is over, every recorded identity is verified gone, and no orphan survives; otherwise it stays held. */
 function judgeAfterGap(
   ctx: Context, entry: MemoryReservationEntry, walked: MemoryReservationEntry, listing: ProcessListing,
   live: readonly MemoryReservationEntry[],
 ): Verdict {
-  const hold: MemoryReservationEntry = { ...walked, holdReason: INCOMPLETE_WALK_HOLD, ...(entry.holdCause ? { holdCause: entry.holdCause } : {}) };
+  const cause = carriedHoldCause(entry);
+  const hold: MemoryReservationEntry = { ...walked, holdReason: INCOMPLETE_WALK_HOLD, ...(cause ? { holdCause: cause } : {}) };
   const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
   if (!occupancyOver) return { keep: hold };
   if (!walked.tree.every((identity) => identityState(ctx, identity) === "gone")) return { keep: hold };
@@ -793,8 +802,8 @@ function judgeOwned(ctx: Context, entry: MemoryReservationEntry, listing: Proces
   delete walked.holdCause;
   if (entry.roots.length > 0 && !listing.complete) {
     // The first miss names the hold; a later miss while it is held keeps that first cause.
-    const holdCause = entry.holdReason === INCOMPLETE_WALK_HOLD && entry.holdCause ? entry.holdCause
-      : { at: nowIso, reason: listing.reason ?? "incomplete" };
+    const carried = entry.holdReason === INCOMPLETE_WALK_HOLD ? carriedHoldCause(entry) : undefined;
+    const holdCause = carried ?? { at: nowIso, reason: listing.reason ?? "incomplete" };
     return { keep: { ...walked, holdReason: INCOMPLETE_WALK_HOLD, holdCause } };
   }
   if (entry.roots.length > 0 && hadIncompleteWalk) return judgeAfterGap(ctx, entry, walked, listing, live);

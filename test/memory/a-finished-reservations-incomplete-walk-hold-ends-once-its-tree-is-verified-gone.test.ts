@@ -346,6 +346,26 @@ test("incomplete-walk hold cause criterion 1: a held live entry keeps the reason
   assert.equal(gone.onDisk(ended.id), undefined, "positive control: a finished entry whose tree is gone is released");
 });
 
+test("incomplete-walk hold cause criterion 2: an entry a daemon without causes held keeps its incomplete walk's time and reason as the cause", () => {
+  // The prior daemon recorded the miss only in `walk`, with no holdCause; a booting daemon adopts that entry.
+  const missAt = new Date(NOW - 5 * 60_000).toISOString();
+  const adopted: MemoryReservationEntry = { ...liveTestEntry(), holdReason: "incomplete-process-walk",
+    walk: { at: missAt, complete: false, reason: "time bound 250ms" } };
+  const c = container([adopted]);
+  // The next sweep's walk is complete: the hold continues (occupancy runs on) and names the adopted miss.
+  const later = sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 60_000) }));
+  assert.equal(c.onDisk(adopted.id)?.holdReason, "incomplete-process-walk", "positive control: the hold continues");
+  assert.deepEqual(c.onDisk(adopted.id)?.holdCause, { at: missAt, reason: "time bound 250ms" });
+  assert.ok(ledgerIncompleteCauses(later?.reading).includes(
+    `ledger-incomplete:entry ${adopted.id} uncertain incomplete-process-walk (time bound 250ms at ${missAt})`),
+  JSON.stringify(ledgerIncompleteCauses(later?.reading)));
+  // Adopted while still incomplete: a further miss keeps the adopted walk's cause, not the new one.
+  const missing = container([{ ...adopted, id: `${adopted.id}-b` }]);
+  missing.walk.complete = false;
+  sweepMemoryReservations(missing.deps({ clock: fixedClock(NOW + 60_000) }));
+  assert.deepEqual(missing.onDisk(`${adopted.id}-b`)?.holdCause, { at: missAt, reason: "time bound 250ms" });
+});
+
 test("W1-T13658 criterion 3: each dispatch.lane_target row carries the host numbers its bound was cut from, null when unread", () => {
   const memory = {
     containerBaseMib: 9000, containerOnsetMib: 23585, containerArmCounts: true, containerBasis: "test",
