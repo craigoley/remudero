@@ -14,7 +14,7 @@ import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { OPENWEIGHT_PRICES, OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_REASONING_EFFORTS, isFoundryClaudeDeployment, OpenWeightAllowanceExhaustedError, OpenWeightRequestTooLargeError, openWeightDeploymentReady, selectOpenWeightModel, markOpenWeightDeploymentAbsent, clearOpenWeightAbsence } from "#src/lib/worker-provider.js";
 import { CASH_RESPONSES_DEPLOYMENTS } from "#src/lib/cash-responses.js";
 import type { Config } from "#src/lib/config.js";
-import { spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
+import { CLAUDE_BIN_ENV_OVERRIDE, createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
 import { spawnDetachedGroup } from "#src/lib/worker-containment.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -156,6 +156,7 @@ test("a bake-off fences a metered Claude subprocess before launch and leaves a n
     t.after(() => sdkTransport.emitDestroy());
     let started = false;
     let completed = false;
+    let spawnFailure: unknown;
     const queryFn = (({ options }: { options: {
       env: Record<string, string>;
       spawnClaudeCodeProcess: (opts: unknown) => ChildProcessWithoutNullStreams;
@@ -166,7 +167,6 @@ test("a bake-off fences a metered Claude subprocess before launch and leaves a n
         command: process.execPath, cwd: f.root, env: { ...options.env, NODE_V8_COVERAGE: "" },
         args: ["--input-type=module", "-e", `
           import assert from "node:assert/strict";
-import { AsyncResource } from "node:async_hooks";
           import { readFileSync } from "node:fs";
           import { join } from "node:path";
           const [stateDir, expectApi] = process.argv.slice(1);
@@ -190,6 +190,11 @@ import { AsyncResource } from "node:async_hooks";
       return spawnWorker({
         ...args,
         queryFn,
+        // A synthetic SDK still runs the real binary preflight, even on hosts without Claude Code.
+        claudeExecutable: {
+          cache: createClaudeExecutableCache(),
+          deps: { env: { [CLAUDE_BIN_ENV_OVERRIDE]: process.execPath }, which: () => undefined, locations: [] },
+        },
         keychain: {
           platform: "linux", readCredentialFile: () => JSON.stringify({ claudeAiOauth: { accessToken: "fixture", expiresAt: 4102444800000 } }),
         },
@@ -198,9 +203,13 @@ import { AsyncResource } from "node:async_hooks";
             "the restart fence must be present before invoking the real process launcher");
           return spawnDetachedGroup(options, onStderr, onSpawnError);
         } },
+      }).catch((error: unknown) => {
+        spawnFailure = error;
+        throw error;
       });
     }).runMeasurementCadence();
 
+    assert.ifError(spawnFailure);
     assert.ok(started && completed, "the cadence reached the real non-frontier Claude spawn path");
     const ledger = readFileSync(join(f.stateDir, "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     const fences = ledger.filter(row => row.step === BAKEOFF_CASH_RESERVED_STEP);
