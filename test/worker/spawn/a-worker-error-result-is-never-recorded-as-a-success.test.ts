@@ -31,7 +31,7 @@ test("W1-T15943 criterion 1: an error result is written as a failure with its er
   assert.match(r.stderr, /OAuth session expired/, "the swallowed throw's message is kept");
   const row = workerLedgerFields(r) as Record<string, unknown>;
   assert.equal(row.verdict, "error_during_execution");
-  assert.equal(r.outputRetention.originalSubtype, "success", "the envelope's own word is still on record");
+  assert.equal(r.outputRetention?.originalSubtype, "success", "the envelope's own word is still on record");
 
   // An is_error envelope with no throw at all is the same failure.
   async function* noThrow(): AsyncGenerator<unknown> {
