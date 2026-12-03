@@ -228,14 +228,17 @@ class Refusal extends RmdError {
   }
 }
 
-/** W1-T13705: a gh status code as its class; no code at all is a transport failure (DNS, reset, timeout, spawn). */
+/** A missing HTTP status is a transport failure (DNS, reset, timeout, spawn). */
 function statusClassOf(code: string | undefined): OpsCatalogHttpStatusClass {
-  if (code === undefined) return "transport";
-  return code.startsWith("5") ? "5xx" : "4xx";
+  if (code === "401") return "auth";
+  if (code?.startsWith("4")) return "4xx";
+  return code?.startsWith("5") ? "5xx" : "transport";
 }
 
 const AUTH_DIAGNOSTIC = /^(?:gh: )?(?:To get started with GitHub CLI, please run:|To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable\.)/m;
 const HTTP_DIAGNOSTIC = /^(?:HTTP (\d{3})(?:[ \t:]|$)|gh: [^\r\n]*?\(HTTP (\d{3})\))/m;
+const HTTP_STATUS_LINE = /^HTTP\/[\d.]+ (\d{3})(?:[ \t\r\n]|$)/;
+const GH_STATUS_ONLY = /^gh: HTTP (\d{3})\r?\n?$/;
 const snapshotStore = createPlanRevisionStore({ strict: true, yamlLogLevel: "error", dependencyMode: "preserve-external" });
 
 /** Private handles remain available to the shadow composer, but ordinary logging cannot traverse them. */
@@ -269,15 +272,19 @@ export function defaultOpsCatalogApi(
       // W1-T13970: a blob takes ghJsonAsync's own transport, the in-process client, not a gh child per blob. Ref,
       // commit and tree reads keep the forced-fresh child. With a live broker a blob keeps the child too, so private
       // bytes never enter the broker's shared response cache (W1-T11768). A caller's own executor runs every read.
-      if (opts.exec === undefined && BLOB_PATH.test(path) && ghBrokerRouteFor() === undefined) return await ghJsonAsync(["api", path]);
-      return await ghJsonAsync(["api", path], exec, undefined, { fresh: true });
+      const args = ["api", path, "-i"];
+      if (opts.exec === undefined && BLOB_PATH.test(path) && ghBrokerRouteFor() === undefined) return await ghJsonAsync(args);
+      return await ghJsonAsync(args, exec, undefined, { fresh: true });
     } catch (error) {
-      // Match CLI diagnostics, not auth words in echoed request paths or response bodies.
-      const stderr = error instanceof Error ? (error as Error & { stderr?: unknown }).stderr : undefined;
+      const failure = error instanceof Error ? error as Error & { stderr?: unknown; stdout?: unknown } : undefined;
+      const { stderr, stdout } = failure ?? {};
       const diagnostic = typeof stderr === "string" && stderr ? stderr : error instanceof Error ? error.message : "";
       const status = HTTP_DIAGNOSTIC.exec(diagnostic);
       const authMissing = status ? (status[1] ?? status[2]) === "401" : AUTH_DIAGNOSTIC.test(diagnostic);
-      throw authMissing ? new OpsCatalogAuthMissingError() : new Refusal("unreadable", statusClassOf(status?.[1] ?? status?.[2]));
+      if (authMissing) throw new OpsCatalogAuthMissingError();
+      // The response status line survives even when gh prints only the API's errors array.
+      const headerStatus = typeof stdout === "string" ? HTTP_STATUS_LINE.exec(stdout)?.[1] : undefined;
+      throw new Refusal("unreadable", statusClassOf(headerStatus ?? status?.[1] ?? status?.[2] ?? GH_STATUS_ONLY.exec(diagnostic)?.[1]));
     }
   };
 }

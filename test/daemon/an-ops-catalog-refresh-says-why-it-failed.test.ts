@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 // Load the existing analytics side of the daemon's import cycle first.
 import "#src/lib/live-analytics-snapshot-cache.js";
@@ -9,13 +9,17 @@ import { OPS_CATALOG_REFRESHED_STEP, opsCatalogShadowFeed } from "#src/cli/comma
 import {
   createOpsCatalogShadowSource, defaultOpsCatalogApi, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogShadowInput,
 } from "#src/lib/ops-catalog-source.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, GIT_REPO_FIXTURE_IDENTITY, type GitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { daemonCommand } from "#test/helpers/run-task-daemon.js";
 
 type Row = { step: string; data: Record<string, unknown> };
 const REPOSITORY = "fixture-private/ops";
 const PREFIX = `repos/${REPOSITORY}`;
 const REF = `${PREFIX}/git/ref/heads/main`;
-const SENTINELS = ["PRIVATE_BODY_SENTINEL", "ghp_SECRET_TOKEN_SENTINEL", PREFIX];
+const SENTINELS = ["PRIVATE_BODY_SENTINEL", "ghp_SECRET_TOKEN_SENTINEL", PREFIX, "https://api.github.com/"];
 // W1-T14374: the fixture catalog is one 107-byte tasks.yaml and no shard files.
 const SHARDS = 0, BYTES = 107;
 const pacer = { wait() {}, recordResult() {} };
@@ -70,12 +74,12 @@ function feedOver(source: { refresh(): Promise<OpsCatalogShadowInput> }) {
   return { rows, refresh, feed };
 }
 
-function assertPrivate(rows: readonly Row[]): void {
+function assertPrivate(rows: readonly unknown[]): void {
   const text = JSON.stringify(rows);
   for (const sentinel of SENTINELS) assert.equal(text.includes(sentinel), false, `no row carries ${sentinel}`);
 }
 
-test("W1-T13705 criterion 1: every completed refresh writes one dispatch.ops_catalog_refreshed row with outcome, stage, duration, kind and status class", async (t) => {
+test("W1-T13699 criterion 1: each refresh writes one private-safe diagnostics row (W1-T13705 criterion 1)", async (t) => {
   const ops = gitRepo({ kind: "ops-refresh-why" });
   ops.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   ops.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -95,7 +99,7 @@ test("W1-T13705 criterion 1: every completed refresh writes one dispatch.ops_cat
   assert.deepEqual([again.data.outcome, again.data.kind, again.data.http_status_class], ["ok", "revalidate", null]);
 
   // A failed revalidation GET names its class: 5xx here, transport when gh gives no status at all.
-  fx.fail("gh: Server Error (HTTP 502)");
+  fx.fail("gh: HTTP 502");
   const down = await refresh();
   assert.deepEqual([down.data.outcome, down.data.refusal_stage, down.data.kind, down.data.http_status_class], ["stale", "branch_ref", "revalidate", "5xx"]);
   fx.fail("dial tcp: lookup api.github.com: no such host");
@@ -131,19 +135,60 @@ test("W1-T13705 criterion 1: every completed refresh writes one dispatch.ops_cat
   assertPrivate([...rows, ...rejecting.rows]);
 });
 
-test("W1-T13705 criterion 2: a refresh whose first GET fails with HTTP 404 writes unreadable at repository_identity with status class 4xx", async (t) => {
-  const { rows, refresh, feed } = feedOver(createOpsCatalogShadowSource({ repository: REPOSITORY }, failingGh("gh: Not Found (HTTP 404)")));
-  t.after(() => feed.stop());
-  const row = await refresh();
-  assert.deepEqual({ ...row.data, duration_ms: 0 },
-    { outcome: "unreadable", refusal_stage: "repository_identity", duration_ms: 0, kind: "full", http_status_class: "4xx", shards: 0, bytes: 0, bound: null });
+test("W1-T13699 criterion 1: the dispatch refresh writes its ledger row when comparison is also enabled", async (t) => {
+  const { dir: home } = ownedFixtureDir(t, "ops-refresh-ledger");
+  const root = join(home, "Remudero"), state = join(root, "state"), planPath = join(home, "tasks.yaml");
+  mkdirSync(state, { recursive: true });
+  mkdirSync(join(root, "repos", "ops", ".git"), { recursive: true });
+  writeFileSync(join(state, "plan-destination.json"), JSON.stringify({ repository: REPOSITORY, kinds: [], dispatch_ops_tasks: true }));
+  writeFileSync(planPath, "[]\n");
+  t.mock.property(process, "env", { ...process.env, HOME: home });
+  await withGhShim([{ when: "", exit: 1 }], async () => {
+    const code = await daemonCommand(["--allow-self-target", "--plan", planPath, "--max", "0", "--shadow-ops-catalog", REPOSITORY], {
+      config: { root, claudeBin: "/bin/false" }, repoRoot: REPO_ROOT, opsCatalogApi: failingGh("gh: Not Found (HTTP 404)"),
+      githubFactory: () => ({}) as never, startGithubAppRefresh: () => ({ armed: false }),
+      applyMemoryPolicy: () => ({ heap_growing_percent: 10 }),
+      daemonBoot: async () => ({ env_clean: true, billing_mode: "subscription", node_path: process.execPath, node_version: process.version }),
+      checkPause: () => undefined, checkStop: () => undefined, readRunChildMode: () => "off",
+      bootClaimReserver: { mintAnchor: () => "fixture", attempt: () => "unreachable", holder: () => undefined, drop: () => false, list: () => [] },
+      buildSweepHook: () => async () => {}, buildSweepLightHook: () => async () => {},
+      runDaemon: async () => {
+        await setImmediate();
+        return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
+      },
+    });
+    assert.equal(code, 0);
+  });
+  const rows = readFileSync(join(state, "ledger.ndjson"), "utf8").trimEnd().split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((row) => row.step === OPS_CATALOG_REFRESHED_STEP);
+  assert.deepEqual(rows.map((row) => [row.outcome, row.refusal_stage, row.kind, row.http_status_class]),
+    [["unreadable", "repository_identity", "full", "4xx"]]);
+  assertPrivate(rows);
+});
+
+test("W1-T13699 criterion 2: a first GET with HTTP 404 logs unreadable at repository_identity and class 4xx (W1-T13705 criterion 2)", async (t) => {
+  const stderr = "gh: PRIVATE_BODY_SENTINEL";
+  await withGhShim([
+    { when: `api ${PREFIX} -i`, exit: 1, stderr, stdout: "HTTP/2.0 404 Not Found\r\n\r\nPRIVATE_BODY_SENTINEL" },
+    { when: `api ${PREFIX}`, exit: 1, stderr },
+  ], async (shim) => {
+    const { rows, refresh, feed } = feedOver(createOpsCatalogShadowSource({ repository: REPOSITORY }, defaultOpsCatalogApi({ pacer })));
+    t.after(() => feed.stop());
+    const row = await refresh();
+    assert.equal(row.step, OPS_CATALOG_REFRESHED_STEP);
+    assert.deepEqual({ ...row.data, duration_ms: 0 },
+      { outcome: "unreadable", refusal_stage: "repository_identity", duration_ms: 0, kind: "full", http_status_class: "4xx", shards: 0, bytes: 0, bound: null });
+    assert.equal(shim.calls().length, 1, "the repository identity GET was the only request");
+    assertPrivate(rows);
+  });
   const forbidden = feedOver(createOpsCatalogShadowSource({ repository: REPOSITORY }, failingGh("HTTP 403: Resource not accessible by integration")));
   t.after(() => forbidden.feed.stop());
   assert.equal((await forbidden.refresh()).data.http_status_class, "4xx");
-  assertPrivate([...rows, ...forbidden.rows]);
+  assertPrivate(forbidden.rows);
 });
 
-test("W1-T13705 criterion 3: invariant:outcomes-unchanged — the diagnostics never change an outcome, a stage or the input's own shape", async () => {
+test("W1-T13699 criterion 3: diagnostics preserve the snapshot outcome and refusal stage (W1-T13705 criterion 3)", async () => {
   const cases: Array<[string, string, string]> = [
     ["gh: Not Found (HTTP 404)", "unreadable", "repository_identity"],
     ["HTTP 403: Resource not accessible by integration", "unreadable", "repository_identity"],
@@ -160,6 +205,8 @@ test("W1-T13705 criterion 3: invariant:outcomes-unchanged — the diagnostics ne
     assert.deepEqual(Object.keys(input), ["outcome", "refusalStage"]);
     assert.equal(JSON.stringify(input).includes("http"), false);
   }
+  const bareAuth = await readOpsCatalogSnapshotAsync({ repository: REPOSITORY }, failingGh("gh: HTTP 401"));
+  assert.deepEqual([bareAuth.outcome, bareAuth.refusalStage, bareAuth.httpStatusClass], ["unreadable", "repository_identity", "auth"]);
   // An injected api's own error has no class, and its outcome is the same unreadable as before.
   const plain: OpsCatalogApi = async () => { throw new Error("PRIVATE_BODY_SENTINEL"); };
   const input = await createOpsCatalogShadowSource({ repository: REPOSITORY }, plain).refresh();

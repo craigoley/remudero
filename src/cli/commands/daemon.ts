@@ -2697,7 +2697,7 @@ export async function daemonCommand(
     // W1-T14214: an ops task is dated from the ops checkout's history at the commit the dispatch capture is bound to.
     // W1-T14218: each ok snapshot the source settles starts that read, so the first selection after a boot is dated.
     const filingFeeds = opsCatalogFilingFeeds(undefined, opsClock, {
-      refreshEveryMs: OPS_DISPATCH_SOURCE_REFRESH_MS, ...(explicitShadow ? {} : { log }),
+      refreshEveryMs: OPS_DISPATCH_SOURCE_REFRESH_MS, log,
     }, { publicReader: dispatchFilingPrefetch, log,
       ports: { parseFilingDates: filingDatesFromPlanHistory, gitFor: planSyncGitRunnerAsync },
       ops: (latest) => opsFilingBinding(readOpsSelection(), opsSourceRepository, latest) });
