@@ -8046,6 +8046,20 @@ export function reproducedReviewFailuresFromHistory(
   return results;
 }
 
+/**
+ * W1-T15564 (Craig's 2026-12-03 ruling, R3): a later round FAILs only on what the fix round could have caused or left
+ * undone. An earlier finding this head leaves unfixed still binds, and so does a blocking defect in lines changed since
+ * the newest earlier reviewed head. Any other new finding is on code the earlier review already judged, so it becomes a
+ * PASS with a follow-up instead of another round. Without that commit in the checkout the reviewer judges as round one.
+ */
+export function laterRoundRule(newestEarlierHead: string): string {
+  return `Later round: this head follows the review of ${newestEarlierHead}. Read what changed since with ` +
+    `\`git diff ${newestEarlierHead} HEAD\`. A FAIL here binds only for (i) an earlier finding above that this head ` +
+    `leaves unfixed, or (ii) a blocking defect in lines changed since ${newestEarlierHead}. Any other new finding is on ` +
+    `code the earlier review already judged: emit PASS for that criterion and one \`REVIEW_FOLLOW_UP <criterion>: <your ` +
+    `finding>\` line. If that commit is not in this checkout, judge this head as a first review.`;
+}
+
 /** W1-T14166: a FAIL clause posted for this PR at an earlier head. */
 export interface PriorHeadFinding { headSha: string; criterion: number; claim: string; clause: string }
 
@@ -9471,7 +9485,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       ...earlierFindings,
       "The same-head reproduced-failure rule takes precedence. If resolution of a same-head finding is unverified, FAIL the affected criterion even if an earlier finding required the change.",
       "If this head changed code to satisfy an earlier finding for the same criterion and you would now FAIL that change or require its reverse, emit PASS for that criterion and one `REVIEW_FOLLOW_UP <criterion>: <the earlier finding> versus <your finding>` line naming both; the operator decides.",
-      "A FAIL on behaviour no earlier finding for that criterion required still binds.",
+      laterRoundRule(input.priorHeadFindings!.at(-1)!.headSha),
     ] : []),
     ...(narrative.design || narrative.amendment ? [
       "Honor these constraints when judging the stated criteria. A passing proof does not",
