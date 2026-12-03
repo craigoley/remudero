@@ -170,7 +170,12 @@ export interface LedgerCompactionOutcome {
  */
 export function readLedgerCorpusPressure(
   stateDir: string,
-  deps: { readdir: (dir: string) => string[]; sizeOf: (path: string) => number },
+  deps: {
+    readdir: (dir: string) => string[];
+    sizeOf: (path: string) => number;
+    /** W1-T15785: each sized rotation, by name, for the cold-storage shadow cutoff. The result is unchanged. */
+    onRotation?: (name: string, bytes: number) => void;
+  },
 ): LedgerCorpusPressure {
   let names: string[];
   try {
@@ -189,7 +194,9 @@ export function readLedgerCorpusPressure(
   let bytes = 0;
   for (const n of rotations) {
     try {
-      bytes += deps.sizeOf(`${stateDir}/${n}`);
+      const size = deps.sizeOf(`${stateDir}/${n}`);
+      bytes += size;
+      deps.onRotation?.(n, size);
     } catch {
       // An archive that cannot be stat'd still COUNTS — it is a file a union read would try to open.
     }
