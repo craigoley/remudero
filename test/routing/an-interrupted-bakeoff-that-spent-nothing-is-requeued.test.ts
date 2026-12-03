@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -271,6 +271,40 @@ test("an interrupted bake-off with an unread ledger keeps its claim", async (t) 
   const [proposal] = await runDeploymentBakeoff(input);
   assert.match(proposal!.summary, /interrupted/);
   assert.deepEqual(readBakeoffTrialState(input.stateDir).trialed, before.trialed);
+});
+
+test("an interrupted publication keeps its manual decision when the ledger becomes readable", async (t) => {
+  for (const registryWritten of [false, true]) {
+    await t.test(registryWritten ? "registry row already landed" : "registry write still pending", async (t) => {
+      const input = fixture(t);
+      interrupt(input, "before-send");
+      const before = readBakeoffTrialState(input.stateDir);
+      const registry = join(input.stateDir, "inbox-proposals.json");
+      const archive = join(input.stateDir, "ledger.1.ndjson.gz");
+      writeFileSync(archive, "temporarily unreadable archive");
+      mkdirSync(registry);
+      await assert.rejects(runDeploymentBakeoff(input), { code: "EISDIR" });
+      const pending = readBakeoffTrialState(input.stateDir).pending;
+      assert.equal(pending?.id, before.pending?.id);
+
+      rmdirSync(registry);
+      unlinkSync(archive);
+      const existing = pending!.proposal ?? {
+        id: pending!.id, summary: "Previously published manual recovery", evidenceAnchors: [],
+      };
+      if (registryWritten) writeFileSync(registry, JSON.stringify({ proposals: [existing] }));
+
+      const [finished] = await runDeploymentBakeoff(input);
+      assert.equal(finished?.id, pending?.id);
+      assert.match(finished!.summary, /interrupted/);
+      assert.deepEqual(finished, pending!.proposal, "the manual decision survived the registry failure");
+      assert.deepEqual(proposals(input.stateDir), [registryWritten ? existing : finished]);
+      const recovered = readBakeoffTrialState(input.stateDir);
+      assert.equal(recovered.pending, undefined);
+      assert.deepEqual(recovered.trialed, before.trialed);
+      assert.deepEqual(recovered.judgeTrialed, before.judgeTrialed);
+    });
+  }
 });
 
 test("an unreadable reservation row with no recoverable run id keeps the trial claimed", async (t) => {

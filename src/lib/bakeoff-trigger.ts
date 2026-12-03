@@ -270,6 +270,11 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       const proposal = pending.proposal ?? { id: pending.id,
         summary: `Deployment bake-off interrupted for ${pending.models.join(", ")}. No completed table is available. Re-run manually to measure it; routing is unchanged.`,
         evidenceAnchors: [] };
+      // Preserve the manual decision while the Inbox write can still fail or be interrupted.
+      if (!pending.proposal) {
+        pending.proposal = proposal;
+        save();
+      }
       updateProposalRegistry(join(input.stateDir, "inbox-proposals.json"), (current) =>
         current.some((p) => p.id === proposal.id) ? null : [...current, proposal]);
       delete state.pending;
