@@ -16,7 +16,7 @@
  * OPERATOR-ONLY, BY DESIGN (G-6). remudero's own public repo is deliberately excluded from the
  * issues-intake lane (lib/managed-repos.ts) — the public's issue text stays off this fleet's
  * prompts. A needs-question issue is opened on the SAME public repo, so this reader accepts only
- * an explicitly configured human login, or a non-bot `OWNER` when no login list is configured. Every other
+ * an authorized human: a configured login, the repository owner when no list is set, or a repository admin. Every other
  * comment is counted and ledgered as `escalation_answer.ignored` — its TEXT never reaches
  * {@link answerTextFor}, {@link appendQuestionAnswer}, or a prompt. Dropping this check is exactly
  * this task's own falsifier: a public commenter's text would then reach the question store.
@@ -36,16 +36,9 @@
  * OPERATOR-ONLY here too, but GitHub's reactions endpoint carries NO `author_association` field the
  * way comments do (there is no per-reaction relationship classification to read) — so this reader
  * compares a reaction's `user.login` against the repo owner login the gateway itself was built
- * with ({@link EscalationAnswerGateway.ownerLogin}, threaded straight from `ghEscalationAnswerGateway`'s
- * own `owner` argument, the same `owner/repo` REST path segment every other read here already
- * uses) when no explicit human list is configured. THE FLEET'S OWN
- * ACKNOWLEDGEMENT REACTION (design iii): accepting a reaction posts the fleet's own `+1` back on
- * the SAME issue ({@link EscalationAnswerGateway.reactPlusOneOnIssue}) so the operator sees it was
- * seen — that reaction's author is whichever account `gh` is authenticated as, never the owner
- * login, so it is excluded by the exact same login comparison and never re-read as a second
- * answer. `listReactions`/`ownerLogin`/`reactPlusOneOnIssue` are OPTIONAL on the gateway interface
- * so every W1-T4471 test double (built before reactions existed) keeps typechecking unchanged;
- * omitting any of the three just reads zero reactions, same as before this task.
+ * with, then checks repository admin permission, when no explicit human list is configured.
+ * Accepting a reaction posts a `+1` on the same issue. That acknowledgement uses the account
+ * authenticating `gh`, whose reactions can qualify if it has operator authority.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -120,8 +113,7 @@ export interface EscalationIssueReaction {
 /** What {@link readEscalationAnswers} needs from GitHub — a NARROWER surface than {@link
  *  "./escalate.js".IssueGateway}: it only ever reads (`listOpen`, `listComments`,
  *  `listReactions`) and acknowledges (`reactPlusOne`, `reactPlusOneOnIssue`), never creates,
- *  closes, or comments. `listReactions`/`ownerLogin`/`reactPlusOneOnIssue` are OPTIONAL —
- *  omitting all three (every W1-T4471 test double) just reads zero issue-level reactions. */
+ *  closes, or comments. Reactions require `listReactions` and a source of operator authority. */
 export interface EscalationAnswerGateway {
   readonly admission?: AdmissionSettings;
   readonly sourceRead?: AdmissionRead;
@@ -137,15 +129,12 @@ export interface EscalationAnswerGateway {
   /** Every reaction on the issue ITSELF, oldest first. THROWS on a `gh` read failure; the caller
    *  skips just that issue's reactions this pass. Optional — see the interface's own header. */
   listReactions?(issueNumber: number, issueUrl?: string): EscalationIssueReaction[] | Promise<EscalationIssueReaction[]>;
-  /** The repository owner's own GitHub login — the ONLY login {@link readEscalationAnswers}
-   *  ever accepts a reaction from (see this module's header on why a reaction, unlike a comment,
-   *  cannot be checked via `author_association`). Optional — see the interface's own header. */
+  /** The repository owner's GitHub login, used for reactions when no operator list is set. */
   readonly ownerLogin?: string;
   /** Explicit human principals from validated config; when present replaces owner inference on both channels. */
   readonly operatorLogins?: readonly string[];
-  /** W1-T13223: whether `login` holds admin permission on this repository. An organization's owner comments as
-   *  MEMBER, never OWNER, so the owner rule alone refused the operator (#17274). THROWS on an unreadable read; the
-   *  caller then skips that comment this pass. Comments only: never consulted for a reaction. Optional. */
+  /** Whether `login` holds admin permission on the issue's repository. Throws on an unreadable
+   *  permission, which skips the comment or, for a reaction, defers all answers on that issue. */
   isRepoAdmin?(login: string, issueUrl?: string): Promise<boolean>;
   /** Refusal alarms use the escalation writer, separate from answer acknowledgements. */
   readonly refusalIssues?: AsyncIssueGateway;
@@ -404,7 +393,7 @@ function operatorRefusal(
   operatorLogins: readonly string[] | undefined,
   legacyOwner: boolean,
 ): string | undefined {
-  if (author.authorType.toLowerCase() === "bot") return "bot";
+  if (author.authorType.toLowerCase() === "bot" || /\[bot\]$/i.test(author.authorLogin)) return "bot";
   if (operatorLogins !== undefined) {
     return operatorLogins.some(login => login.toLowerCase() === author.authorLogin.toLowerCase())
       ? undefined : "not-configured-operator";
@@ -595,6 +584,8 @@ export interface EscalationAnswerResult {
   /** Reads that FAILED this pass (the issue list, or one issue's comments) — kept apart from
    *  "nothing new", which is `accepted: 0` with this at 0. */
   unreadable: number;
+  /** Details of reaction permission failures for the sweep's unreadable-read log. */
+  reactionPermissionFailures?: Array<{ issue_url: string; author_login: string; reason: string }>;
 }
 
 interface RefusalHistory {
@@ -793,6 +784,7 @@ export async function readEscalationAnswers(
   let accepted = 0;
   let ignored = 0;
   let unreadable = 0;
+  const reactionPermissionFailures: NonNullable<EscalationAnswerResult["reactionPermissionFailures"]> = [];
   let issues: ListedIssue[];
   try {
     issues = await gateway.listOpen(NEEDS_QUESTION_LABEL);
@@ -827,6 +819,8 @@ export async function readEscalationAnswers(
     stage = "recorded_origins";
     const recordedOrigins = recordedQuestionStoreOrigins(root);
     stage = "answer_parse";
+    const reactionRefusal = (reaction: EscalationIssueReaction) => operatorRefusal(reaction, gateway.operatorLogins,
+      reaction.authorLogin.toLowerCase() === gateway.ownerLogin?.toLowerCase());
     /** Land one ACCEPTED answer (a comment or a reaction) in the shared store — design (ii)'s "one
      *  sink, whichever channel answered", now three channels deep. */
     const landAnswer = async (taskId: string, origin: string, answer: string, authorLogin: string, subject?: FeedbackAdmissionSubject,
@@ -858,7 +852,7 @@ export async function readEscalationAnswers(
       accepted++;
       recordedOrigins.add(origin);
     };
-    for (const issue of issues) {
+    issueLoop: for (const issue of issues) {
       const taskId = escalationTaskId(issue.body);
       if (!taskId) continue; // an issue with no recoverable task referent steers nothing
       let comments: EscalationIssueComment[];
@@ -876,6 +870,33 @@ export async function readEscalationAnswers(
       } catch {
         unreadable++; // counted, then just this issue is skipped this pass
         continue;
+      }
+      // Resolve reaction permissions before landing answers so an unreadable permission defers the issue.
+      let reactions: EscalationIssueReaction[] = [];
+      if (gateway.listReactions && (gateway.ownerLogin || gateway.operatorLogins !== undefined || gateway.isRepoAdmin)) {
+        try {
+          reactions = listedNone(issue.listedReactions) ? [] : await gateway.listReactions(issue.number, issue.url);
+        } catch {
+          unreadable++; // comment answers can still land when only the reaction list is unreadable
+        }
+      }
+      const adminReactions = new Set<EscalationIssueReaction>();
+      if (gateway.operatorLogins === undefined && gateway.isRepoAdmin) {
+        for (const reaction of reactions) {
+          if (reactionRefusal(reaction) !== "not-owner" || !reaction.authorLogin ||
+              !reactionAnswerText(reaction.content, issue.body ?? "")) continue;
+          try {
+            if (await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) adminReactions.add(reaction);
+          } catch (error) {
+            unreadable++;
+            reactionPermissionFailures.push({
+              issue_url: issue.url,
+              author_login: reaction.authorLogin,
+              reason: String((error as Error)?.message ?? error),
+            });
+            continue issueLoop;
+          }
+        }
       }
       // W1-T8511: every accepted operator answer on this issue, new or already stored, for the feedback record.
       const acceptedAnswers: AcceptedAnswer[] = [];
@@ -940,32 +961,24 @@ export async function readEscalationAnswers(
         }
       }
       // W1-T4676: reactions on the ISSUE itself — optional surface, see the gateway's own header.
-      if (gateway.listReactions && (gateway.ownerLogin || gateway.operatorLogins !== undefined)) {
-        let reactions: EscalationIssueReaction[] = [];
-        try {
-          reactions = listedNone(issue.listedReactions) ? [] : await gateway.listReactions(issue.number, issue.url);
-        } catch {
-          unreadable++; // counted, then just this issue's reactions are skipped this pass
-        }
-        for (const reaction of reactions) {
-          const origin = `issue#${issue.number}:reaction:${reaction.id}`;
-          if (operatorRefusal(reaction, gateway.operatorLogins,
-              reaction.authorLogin.toLowerCase() === gateway.ownerLogin?.toLowerCase()) !== undefined) continue;
-          const answer = reactionAnswerText(reaction.content, issue.body ?? "");
-          if (!answer) continue; // not a +1/-1, or no recoverable recommendation to attach it to
-          const namesOption = reaction.content === "+1";
-          if (recordedOrigins.has(origin)) { // design (ii): idempotent per reaction id
-            acceptedAnswers.push({ origin, text: answer, namesOption });
-            continue;
-          }
-          await landAnswer(taskId, origin, answer, reaction.authorLogin, reaction.sourceSubject);
-          stage = "answer_parse";
+      for (const reaction of reactions) {
+        const origin = `issue#${issue.number}:reaction:${reaction.id}`;
+        const authority = adminReactions.has(reaction) ? "repository-admin" : undefined;
+        if (authority === undefined && reactionRefusal(reaction) !== undefined) continue;
+        const answer = reactionAnswerText(reaction.content, issue.body ?? "");
+        if (!answer) continue;
+        const namesOption = reaction.content === "+1";
+        if (recordedOrigins.has(origin)) { // design (ii): idempotent per reaction id
           acceptedAnswers.push({ origin, text: answer, namesOption });
-          try {
-            gateway.reactPlusOneOnIssue?.(issue.number, issue.url);
-          } catch {
-            // best-effort acknowledgement — a failed reaction never un-lands the answer.
-          }
+          continue;
+        }
+        await landAnswer(taskId, origin, answer, reaction.authorLogin, reaction.sourceSubject, {}, authority);
+        stage = "answer_parse";
+        acceptedAnswers.push({ origin, text: answer, namesOption });
+        try {
+          gateway.reactPlusOneOnIssue?.(issue.number, issue.url);
+        } catch {
+          // best-effort acknowledgement — a failed reaction never un-lands the answer.
         }
       }
       // W1-T8511: the question-store write above is unchanged; a feedback GRILL issue ALSO answers its record.
@@ -980,7 +993,7 @@ export async function readEscalationAnswers(
     if (gateway.refusalIssues && historyReadable) {
       unreadable += await raiseRefusalAlarms(history, current, gateway.refusalIssues, deps, runId);
     }
-    return { accepted, ignored, unreadable };
+    return { accepted, ignored, unreadable, ...(reactionPermissionFailures.length > 0 ? { reactionPermissionFailures } : {}) };
   } catch (error) {
     let kind = "non-Error";
     try {
