@@ -28,8 +28,8 @@
  * A RECORD, NEVER A DECISION INPUT: no gate, route or gardener reads these cells.
  */
 import { DECISION_ANSWERED_STEP } from "./decision-model.js";
-import { decisionRequestOf, isJudgeShadowArmRefusal, JUDGE_SHADOW_ARM_STEPS, JUDGE_SHADOW_REFUSED_STEP, JUDGE_SHADOW_ROW_STEPS,
-  judgeCalibrationRow, judgeShadowArmIdentity, judgeShadowRowIdentity } from "./judge-calibration.js";
+import { decisionRequestOf, isJudgeShadowArmRefusal, JUDGE_PRIMARY_ANSWERED_STEP, JUDGE_SHADOW_ARM_STEPS, JUDGE_SHADOW_REFUSED_STEP, JUDGE_SHADOW_ROW_STEPS,
+  judgeCalibrationRow, judgePrimaryAnswerOf, judgeShadowArmIdentity, judgeShadowRowIdentity } from "./judge-calibration.js";
 import { JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP } from "./judge-replay-batch.js";
 import { FIX_PROGRESS_SETTLE_DAYS, isLiveSettledRole, LIVE_SETTLED_OUTCOME_SOURCES, type LiveSettledRole } from "./judge-replay-settled-corpus.js";
 import { scoreTypedAnswers, type TypedAnswerRow, type TypedAnswerScoreGroup } from "./typed-answer-scores.js";
@@ -38,7 +38,7 @@ import { MODEL_SURFACES, type ModelSurface } from "./worker-provider.js";
 export const SHADOW_JUDGE_PAIRED_STEP = "shadow_judge.paired";
 /** The ledger steps only the judge family reads. */
 export const JUDGE_TRIAL_STEPS = [DECISION_ANSWERED_STEP, SHADOW_JUDGE_PAIRED_STEP, JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP,
-  ...JUDGE_SHADOW_ROW_STEPS, ...JUDGE_SHADOW_ARM_STEPS] as const;
+  ...JUDGE_SHADOW_ROW_STEPS, ...JUDGE_SHADOW_ARM_STEPS, JUDGE_PRIMARY_ANSWERED_STEP] as const;
 /** W1-T14853: a decision key that is one bare lowercase word names no input: the risk judge keys a row with no task
  *  or pull request as `unknown` (lib/risk-judge.ts). Such a word is never a private join key, because the release
  *  refuses itself when a private key appears in its own text, and plain words do. */
@@ -70,8 +70,9 @@ export interface JudgeTrialProjection {
   /** W1-T14853: the decision-model request this row belongs to (judge-calibration's decisionRequestOf), private. A
    *  decision-arm judge_shadow row and the live decision.answered row of the same request share it. */
   request?: { key: string; side: "decision" | "shadow" };
-  /** W1-T15908: the primary judge that answered beside a judge_shadow row: its model, its surface and its dollars. */
-  primary?: { model: string; modelSurface: ModelSurface; settledUsd: number | null };
+  /** W1-T15908: the primary judge's own answer a judge row carries (judge-calibration's judgePrimaryAnswerOf): its role,
+   *  model, surface, answer and dollars, read whatever the shadow beside it did. */
+  primary?: { role: string; model: string; modelSurface: ModelSurface; answer: string; settledUsd: number | null };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -100,7 +101,7 @@ export function projectJudgeTrialRow(row: Record<string, unknown>): JudgeTrialPr
   const refused = row.step === JUDGE_SHADOW_REFUSED_STEP ? judgeShadowRowIdentity(row)
     : arm && isJudgeShadowArmRefusal(row) ? judgeShadowArmIdentity(row) : undefined;
   const request = decisionRequestOf(row);
-  const primaryModel = shadow || arm ? text(row.primary_model) : null;
+  const primary = judgePrimaryAnswerOf(row);
   return {
     basis: replay ? "replay" : "live", finished, corpusDigest: replay ? text(row.corpus_digest) : null,
     latencyMs: finished ? null : amount(row.latency_ms),
@@ -111,8 +112,8 @@ export function projectJudgeTrialRow(row: Record<string, unknown>): JudgeTrialPr
     answers: Array.isArray(typed) ? typed.flatMap((answer) => { const read = readTypedAnswer(answer); return read ? [read] : []; }) : [],
     ...(refused ? { refused } : {}),
     ...(request ? { request } : {}),
-    ...(primaryModel !== null ? { primary: { model: primaryModel, modelSurface: row.primary_provider === "decisions" ? "decisions" as const : "text" as const,
-      settledUsd: amount(row.primary_cost_usd) } } : {}),
+    ...(primary !== undefined ? { primary: { role: primary.role, model: primary.model, modelSurface: primary.provider === "decisions" ? "decisions" as const : "text" as const,
+      answer: primary.answer, settledUsd: primary.costUsd ?? null } } : {}),
   };
 }
 
@@ -163,17 +164,17 @@ function pullDecisionKey(row: Record<string, unknown>): string | null {
 }
 
 /**
- * W1-T15908: a `main.health.observed` row's concluded CI, green or red, keyed by the commit whose run decided it: its
- * `decided_by_sha` when main had moved on before that run was observed, else its own sha (legacy rows carry no
- * `decided_by_sha`). The deciding run's own conclusion is `decided_state`, which main's state can differ from (a newer
- * commit still running, staleness, a head re-reading); a row from before `decided_state` existed is read by its state.
- * Or a `review.posted` row's terminal review state, success or failure: the row's own `state`, which a verdict
- * recovered from its GitHub comment carries alone, else its verdict's. Any other row has no settlement fields.
+ * W1-T15908: a `main.health.observed` row's concluded CI, green or red, keyed by the commit whose required checks
+ * decided it: `ci_sha` and `ci_state`, which main's own state can differ from (a newer commit still running, staleness,
+ * a failed guard workflow, a head re-reading). A row from before they existed is read by `decided_by_sha` (else its
+ * own sha) and its state. Or a `review.posted` row's terminal review state, success or failure: the row's own `state`,
+ * which a verdict recovered from its GitHub comment carries alone, else its verdict's. Any other row has none.
  */
 export function projectJudgeSettlementRow(row: Record<string, unknown>): JudgeSettlementProjection | undefined {
   if (row.step === MAIN_HEALTH_OBSERVED_STEP) {
-    const sha = text(row.decided_by_sha) ?? text(row.sha);
-    const state = Object.hasOwn(row, "decided_state") ? row.decided_state : row.state;
+    const current = Object.hasOwn(row, "ci_state");
+    const sha = current ? text(row.ci_sha) : text(row.decided_by_sha) ?? text(row.sha);
+    const state = current ? row.ci_state : row.state;
     if (sha === null || (state !== "green" && state !== "red")) return undefined;
     return { kind: "main-ci", sha, state };
   }
@@ -307,7 +308,6 @@ export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRo
   for (const row of rows) if (row.judge?.request?.side === "shadow") shadowRequests.add(row.judge.request.key);
   const out: JudgeTrialRow[] = [];
   const privateKeys = new Set<string>();
-  const primaryJudgments = new Set<string>();
   for (const row of rows) {
     const judge = row.judge;
     if (judge === undefined) continue;
@@ -337,19 +337,20 @@ export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRo
       out.push({ source, ts: row.ts, fingerprint: row.fingerprint, basis: judge.basis, corpusDigest, role: first.role, model: first.model,
         modelSurface: first.modelSurface, latencyMs: index === 0 ? judge.latencyMs : null, settledUsd: index === 0 ? judge.settledUsd : null, answers, refused: false,
         ...settled });
-      // W1-T15908: the primary's own answer, once per judge invocation, so the primary judge has a settled cell of its
-      // own. An invocation writes one shadow row (its one arm asks one model), so a second judgment at the same head
-      // (a body edit, changed CI evidence) is a second primary answer with its own dollars, settled by the same key.
-      const primary = judge.primary;
-      const judgment = JSON.stringify([first.role, row.fingerprint]);
-      if (primary === undefined || judge.decisionKey === null || !("settledOutcome" in settled) || first.incumbent === null
-        || primaryJudgments.has(judgment)) return;
-      primaryJudgments.add(judgment);
-      out.push({ source, ts: row.ts, fingerprint: row.fingerprint, basis: judge.basis, corpusDigest, role: first.role, model: primary.model,
-        modelSurface: primary.modelSurface, latencyMs: null, settledUsd: primary.settledUsd, refused: false, side: "primary", ...settled,
-        answers: [{ ...first, model: primary.model, modelSurface: primary.modelSurface, source: primary.modelSurface === "decisions" ? "decisions" : "generative",
-          questionType: null, options: null, answer: { kind: "single", option: first.incumbent } }] });
     });
+    // W1-T15908: the primary's own answer, once per judge invocation, whatever its shadow did (answered, abstained,
+    // refused or absent), so the primary judge has a settled cell of its own. An invocation writes one judge row (a
+    // shadow row, or judge_primary.answered when the role has no shadow), so a second judgment at the same head (a body
+    // edit, changed CI evidence) is a second primary answer with its own dollars, settled by the same key.
+    const primary = judge.primary;
+    if (primary !== undefined && judge.basis === "live" && judge.decisionKey !== null && isLiveSettledRole(primary.role)) {
+      const settledOutcome = evidence === undefined ? null : settledOutcomeOf(primary.role, judge.decisionKey, row.ts, evidence);
+      out.push({ source, ts: row.ts, fingerprint: row.fingerprint, basis: judge.basis, corpusDigest, role: primary.role, model: primary.model,
+        modelSurface: primary.modelSurface, latencyMs: null, settledUsd: primary.settledUsd, refused: false, side: "primary", settledOutcome,
+        answers: [{ role: primary.role, question: null, model: primary.model, source: primary.modelSurface === "decisions" ? "decisions" : "generative",
+          modelSurface: primary.modelSurface, questionType: null, options: null, inputDigest: null, answer: { kind: "single", option: primary.answer },
+          incumbent: null, outcome: null }] });
+    }
   }
   return { rows: out, privateKeys: [...privateKeys].sort() };
 }

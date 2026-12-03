@@ -148,7 +148,7 @@ test("W1-T7757: a newer commit with required checks still running reads pending,
     assert.ok(String(observed.reason).includes(OLDER), "names the older green commit");
     assert.deepEqual(observed.pending_checks, ["test-slow"], "coverage-ratchet is a known vacuous pass, never pending evidence");
     // W1-T15908: the older commit's own run concluded green, and the row says so beside main's undetermined state.
-    assert.deepEqual([observed.decided_by_sha, observed.decided_state], [OLDER, "green"]);
+    assert.deepEqual([observed.decided_by_sha, observed.ci_sha, observed.ci_state], [OLDER, OLDER, "green"]);
   } finally {
     h.cleanup();
   }

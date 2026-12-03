@@ -7,6 +7,7 @@ import { loadConfig, type Config } from "./config.js";
 import { cashDeploymentEndpoint, cashDeploymentTarget } from "./config-schema.js";
 import { askDecisionModel, DECISION_MODEL_SURFACE, DECISION_OUTPUT_MARGIN_TOKENS, DECISION_READER_REVISION, decisionAbsenceScope, resolveDecisionTarget, type DecisionAnsweredRow } from "./decision-model.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
+import { JUDGE_PRIMARY_ANSWERED_STEP } from "./judge-primary-step.js";
 import {
   loadMounts, mountsPath, type AutoShadowArm, type CashShadowArm, type DecisionCandidate, type DecisionShadowArm, type JudgeMount, type JudgePrimary, type JudgeShadowArm,
   type JudgeShadowOnlyRole, type JudgeThreshold, type Mounts,
@@ -119,6 +120,9 @@ export interface JudgeShadowRequest<T> {
   primaryVerdict: T | undefined;
   /** W1-T15908: the primary worker's dollars for this judgement, recorded as `primary_cost_usd`; absent when unknown. */
   primaryCostUsd?: number;
+  /** W1-T15908: the model that served the primary, recorded as `primary_model` (else the mount's model), as every other
+   *  writer of a primary answer names it. */
+  primaryServedModel?: string;
   parse: (text: string) => T | undefined;
   /** Two verdicts agree when these keys are equal. */
   agreementKey: (verdict: T) => string;
@@ -210,6 +214,40 @@ function shadowRecorder(log: ShadowLog, common: Record<string, unknown>): Shadow
   };
 }
 
+/** W1-T15908: the roles whose primary answers the field-trials judge family scores against what really happened.
+ *  Every other role's primary answer meets no outcome, so none is written. This module names the roles rather than
+ *  reading the family's own table: no judge, gate or route reads a settled score. */
+const PRIMARY_RECORDED_ROLES: ReadonlySet<string> = new Set(["ci-judge", "fix-progress", "refresh-value"]);
+
+/** W1-T15908, A RECORD ONLY: a judge invocation whose role has no shadow arm writes its primary's answer and dollars
+ *  here, so the field-trials judge family can score the primary against what happened. A role with a shadow arm
+ *  writes them on its shadow row instead, once per invocation either way. It never throws. */
+export function recordJudgePrimaryAnswer(log: ShadowLog, row: { role: string; key: string; model: string; provider: string | undefined;
+  answer: string | undefined; costUsd: number | undefined; headSha?: string }): void {
+  if (row.answer === undefined || !PRIMARY_RECORDED_ROLES.has(row.role)) return;
+  shadowRecorder(log, {})(JUDGE_PRIMARY_ANSWERED_STEP, { role: row.role, decision_key: row.key, primary_model: row.model,
+    primary_provider: row.provider ?? null, primary_answer: row.answer, primary_cost_usd: row.costUsd ?? null,
+    ...(row.headSha === undefined ? {} : { head_sha: row.headSha }) });
+}
+
+/** W1-T15908: the primary's model, provider, dollars and answer, on every row a shadow call writes, so an abstaining,
+ *  refused, failed or absent shadow keeps the primary's answer for the field-trials judge family. */
+function primaryFieldsOf<T>(call: ShadowJudgeCall<T>): Record<string, unknown> {
+  const answerOf = call.decisionAnswer ?? call.agreementKey;
+  const answer = call.primaryAnswer === undefined || answerOf === undefined ? undefined : answerOf(call.primaryAnswer);
+  return { primary_model: call.primary.servedModel ?? call.primary.routedModel ?? call.mount.model,
+    primary_provider: call.mount.provider ?? null, primary_cost_usd: call.primary.costUsd ?? null,
+    ...(answer === undefined || answer === "" ? {} : { primary_answer: answer }) };
+}
+
+/** W1-T15908: a shadow call that asks no model writes no shadow row, so the primary's answer is recorded on its own. */
+function recordPrimaryOnly<T>(call: ShadowJudgeCall<T>): void {
+  const fields = primaryFieldsOf(call);
+  recordJudgePrimaryAnswer(call.log, { role: call.role, key: call.key, model: String(fields.primary_model), provider: call.mount.provider,
+    answer: typeof fields.primary_answer === "string" ? fields.primary_answer : undefined, costUsd: call.primary.costUsd,
+    ...(call.head?.sha ? { headSha: call.head.sha } : {}) });
+}
+
 /** ADVISORY ONLY: ask the row's cash shadow arm the same judgement and ledger both verdicts and whether they agree.
  *  It never throws and returns nothing the caller acts on; a refusal for capacity or budget is ledgered and changes
  *  nothing. A row with no shadow arm spends nothing. */
@@ -223,7 +261,8 @@ export async function runJudgeShadow<T>(request: JudgeShadowRequest<T>): Promise
   if (arm.provider === "decisions" || arm.provider === "auto") {
     // W1-T12417: not awaited, so the caller never waits on the decision model. W1-T12422: nor on its pool's member.
     void shadowJudgeCall({ role: request.surface as FixedOptionJudgeRole, key: request.key, mount: request.mount, primaryArgs: request.primaryArgs,
-      primary: request.primaryCostUsd === undefined ? {} : { costUsd: request.primaryCostUsd }, primaryAnswer: request.primaryVerdict, parse: request.parse, agreementKey: request.agreementKey,
+      primary: { ...(request.primaryCostUsd === undefined ? {} : { costUsd: request.primaryCostUsd }),
+        ...(request.primaryServedModel === undefined ? {} : { servedModel: request.primaryServedModel }) }, primaryAnswer: request.primaryVerdict, parse: request.parse, agreementKey: request.agreementKey,
       decisionAnswer: request.surface === "ci-judge" ? ciJudgeDecisionAnswer : request.agreementKey,
       head: headOfKey(request.key), spawn: request.spawn, log: request.log, ...(request.decisions === undefined ? {} : { decisions: request.decisions }) });
     return { kind: "deferred" };
@@ -231,7 +270,7 @@ export async function runJudgeShadow<T>(request: JudgeShadowRequest<T>): Promise
   const args = judgeShadowSpawnArgs(request.primaryArgs, request.mount, request.surface, arm);
   const record = shadowRecorder(request.log, {
     surface: request.surface, decision_key: request.key,
-    primary_model: request.mount.model, primary_provider: request.mount.provider ?? null,
+    primary_model: request.primaryServedModel ?? request.mount.model, primary_provider: request.mount.provider ?? null,
     primary_cost_usd: request.primaryCostUsd ?? null,
     primary_verdict: request.primaryVerdict ?? null,
     shadow_deployment: arm.deployment, shadow_effort: args.effort,
@@ -327,13 +366,12 @@ export async function shadowJudgeCall<T>(call: ShadowJudgeCall<T>): Promise<void
   const arm = call.mount.shadow;
   if (arm?.provider === "auto") return poolShadow(call);
   if (arm?.provider === "decisions") return decisionShadow(call, arm);
-  if (call.mount.provider === "cash" || (arm === undefined && !CASH_ROW_SHADOW_ROLES.has(call.role))) return;
+  if (call.mount.provider === "cash" || (arm === undefined && !CASH_ROW_SHADOW_ROLES.has(call.role))) return recordPrimaryOnly(call);
   await new Promise<void>((resolve) => setImmediate(resolve));
   const args = judgeShadowSpawnArgs(call.primaryArgs, call.mount, call.role, arm);
   const record = shadowRecorder(call.log, {
     role: call.role, decision_key: call.key,
-    primary_model: call.primary.servedModel ?? call.primary.routedModel ?? call.mount.model,
-    primary_provider: call.mount.provider ?? null, primary_cost_usd: call.primary.costUsd ?? null, shadow_effort: args.effort,
+    ...primaryFieldsOf(call), shadow_effort: args.effort,
     ...reroutedFields(call),
   });
   const keyed = call.agreementKey;
@@ -574,10 +612,10 @@ const decisionNeedTokens = (input: string): number => Buffer.byteLength(input, "
  *  learned per-minute limit cannot hold the request sends nothing. It never throws. */
 async function decisionShadow<T>(call: ShadowJudgeCall<T>, arm: DecisionShadowArm): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
+  const answerOf = call.decisionAnswer ?? call.agreementKey;
+  const primaryAnswer = call.primaryAnswer === undefined || answerOf === undefined ? null : answerOf(call.primaryAnswer) ?? null;
   const record = shadowRecorder(call.log, {
-    role: call.role, decision_key: call.key,
-    primary_model: call.primary.servedModel ?? call.primary.routedModel ?? call.mount.model,
-    primary_provider: call.mount.provider ?? null, primary_cost_usd: call.primary.costUsd ?? null,
+    role: call.role, decision_key: call.key, ...primaryFieldsOf(call),
     shadow_model: arm.candidate.name, shadow_deployment: arm.deployment, model_surface: DECISION_MODEL_SURFACE,
     ...(call.head?.sha ? { head_sha: call.head.sha } : {}), ...reroutedFields(call),
   });
@@ -607,8 +645,6 @@ async function decisionShadow<T>(call: ShadowJudgeCall<T>, arm: DecisionShadowAr
     return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm }, reroutedFrom: { name: arm.candidate.name, reason: misfit },
       fitRetry: { others: others.filter((m) => m.key !== alternative.key), refused: [misfit] } });
   }
-  const answerOf = call.decisionAnswer ?? call.agreementKey;
-  const primaryAnswer = call.primaryAnswer === undefined || answerOf === undefined ? null : answerOf(call.primaryAnswer) ?? null;
   const [step, fields] = await askDecisionArm({ role: call.role, arm, question, input: call.input ?? call.primaryArgs.prompt, head: call.head,
     cwd: call.primaryArgs.cwd, decisions: call.decisions, threshold: call.mount.threshold, primaryAnswer });
   if (fields.refusal === "capacity" && call.fitRetry !== undefined) return afterCapacityRefusal(call, arm.candidate.name, String(fields.reason), record);
@@ -901,7 +937,7 @@ async function poolShadow<T>(call: ShadowJudgeCall<T>): Promise<void> {
   try {
     pool = (call.decisions?.pool ?? productionPool(call, call.decisions?.config ?? loadConfig))(call.role);
   } catch (error) {
-    shadowRecorder(call.log, { role: call.role, decision_key: call.key, shadow_model: "auto" })("judge_shadow.skipped",
+    shadowRecorder(call.log, { role: call.role, decision_key: call.key, ...primaryFieldsOf(call), shadow_model: "auto" })("judge_shadow.skipped",
       { shadow_cost_usd: 0, reason: `the shadow pool is unreadable: ${error instanceof Error ? error.message : String(error)}` });
     return;
   }
@@ -909,7 +945,7 @@ async function poolShadow<T>(call: ShadowJudgeCall<T>): Promise<void> {
   const input = call.input ?? call.primaryArgs.prompt;
   const member = shadowPoolMember(call.role, createHash("sha256").update(input).digest("hex"), pool);
   const fallback = call.mount.shadow?.provider === "auto" ? call.mount.shadow.fallback : undefined;
-  if (member === undefined) return fallback === undefined ? undefined : shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: fallback } });
+  if (member === undefined) return fallback === undefined ? recordPrimaryOnly(call) : shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: fallback } });
   // W1-T15906: a drawn member that cannot hold the request hands it to a pool member that can, drawn the same way.
   const request = shadowRequestText(call);
   const misfit = memberMisfit(member.arm, request, call.decisions);
@@ -920,7 +956,7 @@ async function poolShadow<T>(call: ShadowJudgeCall<T>): Promise<void> {
       return shadowJudgeCall({ ...call, mount: { ...call.mount, shadow: alternative.arm }, reroutedFrom: { name: member.name, reason: misfit },
         fitRetry: { others: others.filter((m) => m.key !== alternative.key), refused: [misfit] } });
     }
-    shadowRecorder(call.log, { role: call.role, decision_key: call.key, shadow_model: member.name })("judge_shadow.skipped",
+    shadowRecorder(call.log, { role: call.role, decision_key: call.key, ...primaryFieldsOf(call), shadow_model: member.name })("judge_shadow.skipped",
       { shadow_cost_usd: 0, refusal: "capacity", reason: `${misfit}; no other member fits: ${misfitList(others, request, call.decisions)}` });
     return;
   }

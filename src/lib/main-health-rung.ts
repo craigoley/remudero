@@ -2615,9 +2615,11 @@ export function buildMainHealthRung(
       // pending, concluded nothing — the latest COMPLETED main run that carries required checks
       // decides instead. `decidedBySha` names which commit's evidence the verdict rests on.
       let decidedBySha = sha;
-      // W1-T15908: the deciding commit's own concluded CI, before any overlay (a newer pending commit, staleness, a
-      // head re-reading) changes main's state. A record for scoring post-merge outcomes; nothing here reads it.
-      let decidedState: "green" | "red" | undefined = observation.state === "green" || observation.state === "red" ? observation.state : undefined;
+      // W1-T15908: the commit whose required checks decided, and their own conclusion, before any overlay (a newer
+      // pending commit, staleness, a failed guard workflow, a head re-reading) changes main's state. A record for scoring
+      // post-merge outcomes; nothing here reads it.
+      let ciSha = sha;
+      let ciState: "green" | "red" | undefined = observation.state === "green" || observation.state === "red" ? observation.state : undefined;
       let evidenceRollup: readonly RollupCheckEntry[] = rollup;
       // W1-T6023: and only a run whose head is one of main's newest first-parent commits may decide.
       // A window that was not read, or a history holding only older runs, leaves main undetermined.
@@ -2721,7 +2723,8 @@ export function buildMainHealthRung(
             };
           }
           decidedBySha = run.headSha;
-          decidedState = fallback.state === "green" || fallback.state === "red" ? fallback.state : undefined;
+          ciSha = run.headSha;
+          ciState = fallback.state === "green" || fallback.state === "red" ? fallback.state : undefined;
           evidenceRollup = jobs;
           decidedBy = run;
           break;
@@ -2755,7 +2758,6 @@ export function buildMainHealthRung(
       if (guardFailures.length > 0) {
         const guardNames = guardFailures.map((run) => run.workflowName!);
         if (observation.state !== "red") decidedBySha = guardFailures[0]!.headSha;
-        decidedState = "red";
         observation = {
           ...observation,
           state: "red",
@@ -2849,7 +2851,8 @@ export function buildMainHealthRung(
         failing_checks: observation.failingChecks,
         observed_checks: observedChecks,
         decided_by_sha: decidedBySha,
-        ...(decidedState === undefined ? {} : { decided_state: decidedState }),
+        // Always written, null when no required checks concluded, so a reader tells this row from an older one.
+        ci_sha: ciState === undefined ? null : ciSha, ci_state: ciState ?? null,
         ...(evidenceAge
           ? {
               evidence_depth: evidenceAge.depth,

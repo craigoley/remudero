@@ -115,19 +115,19 @@ test("W1-T15908 criterion 2: ci-judge settles from the merged pull request's pos
   assert.deepEqual(projectJudgeSettlementRow(borrowed), { kind: "main-ci", sha: sha(99), state: "red" }, "a run settles the commit that ran it");
   assert.deepEqual(projectJudgeSettlementRow(legacy), { kind: "main-ci", sha: sha(14), state: "green" }, "a legacy row decided its own sha");
   assert.equal(projectJudgeSettlementRow(pending), undefined);
-  // The deciding run's own conclusion is decided_state: main reads undetermined while a newer commit still runs, or
-  // stale, or a red cleared at the head, yet the merge commit's CI concluded.
-  const behindPending = { step: "main.health.observed", ts: later(1), sha: sha(40), state: "undetermined", decided_by_sha: sha(41), decided_state: "green" };
-  const staleGreen = { step: "main.health.observed", ts: later(1), sha: sha(42), state: "stale", decided_by_sha: sha(43), decided_state: "green" };
-  const clearedRed = { step: "main.health.observed", ts: later(1), sha: sha(44), state: "undetermined", decided_by_sha: sha(45), decided_state: "red" };
-  const undecided = { step: "main.health.observed", ts: later(1), sha: sha(46), state: "undetermined", decided_by_sha: sha(46) };
-  assert.deepEqual([behindPending, staleGreen, clearedRed, undecided].map(projectJudgeSettlementRow), [
+  // The deciding commit's own CI is ci_sha and ci_state: main reads undetermined while a newer commit still runs, or
+  // stale, or red for a failed guard workflow, or a red cleared at the head, yet the merge commit's CI concluded.
+  const behindPending = { step: "main.health.observed", ts: later(1), sha: sha(40), state: "undetermined", decided_by_sha: sha(41), ci_sha: sha(41), ci_state: "green" };
+  const staleGreen = { step: "main.health.observed", ts: later(1), sha: sha(42), state: "stale", decided_by_sha: sha(43), ci_sha: sha(43), ci_state: "green" };
+  const guardRed = { step: "main.health.observed", ts: later(1), sha: sha(45), state: "red", decided_by_sha: sha(47), ci_sha: sha(45), ci_state: "green" };
+  const undecided = { step: "main.health.observed", ts: later(1), sha: sha(46), state: "red", decided_by_sha: sha(46), ci_sha: null, ci_state: null };
+  assert.deepEqual([behindPending, staleGreen, guardRed, undecided].map(projectJudgeSettlementRow), [
     { kind: "main-ci", sha: sha(41), state: "green" }, { kind: "main-ci", sha: sha(43), state: "green" },
-    { kind: "main-ci", sha: sha(45), state: "red" }, undefined]);
-  const deciding = evidence([41, 43, 45, 46].map((n) => settlePull({ number: n, mergedAt: later(0.5), mergeCommitSha: sha(n) })),
-    [behindPending, staleGreen, clearedRed, undecided]);
-  assert.deepEqual([41, 43, 45, 46].map((n) => settledOutcomeOf("ci-judge", `PR${n}@${head(n)}`, AT, deciding)),
-    ["no_change", "no_change", "widen", null]);
+    { kind: "main-ci", sha: sha(45), state: "green" }, undefined], "a guard's red is not the CI result; no concluded CI is no settlement");
+  const deciding = evidence([41, 43, 45, 46, 47].map((n) => settlePull({ number: n, mergedAt: later(0.5), mergeCommitSha: sha(n) })),
+    [behindPending, staleGreen, guardRed, undecided]);
+  assert.deepEqual([41, 43, 45, 46, 47].map((n) => settledOutcomeOf("ci-judge", `PR${n}@${head(n)}`, AT, deciding)),
+    ["no_change", "no_change", "no_change", null, null]);
   const pulls = [10, 11, 12, 13, 14, 99].map((n) => settlePull({ number: n, mergedAt: later(0.5), mergeCommitSha: sha(n) }));
   const ev = evidence([...pulls, settlePull({ number: 16, closedAt: later(1) })], [red, green, borrowed, legacy, pending,
     { ...green, sha: sha(10), decided_by_sha: sha(10), ts: later(2) }]);
