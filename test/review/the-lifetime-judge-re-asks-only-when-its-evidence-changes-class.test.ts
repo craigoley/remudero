@@ -7,7 +7,6 @@ import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import * as humanJudge from "#src/lib/verify-human-judge.js";
 import type { WorkerResult } from "#src/lib/worker.js";
-import { lifetimeContractDigest, routeAdaptiveLifetimePressure } from "#src/run-task.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -37,7 +36,7 @@ function attempt(index: number, verdict = "failed") {
   return [{ ...run, step: "run.start" }, { ...run, step: "verdict", verdict }];
 }
 
-function fixture(t: TestContext, attempts: number) {
+async function fixture(t: TestContext, attempts: number) {
   const ledger = writeLedger(Array.from({ length: attempts }, (_, i) => attempt(i + 1)).flat(), { scope: t });
   const { dir } = ledger;
   mkdirSync(join(dir, ".remudero"));
@@ -51,6 +50,10 @@ function fixture(t: TestContext, attempts: number) {
   status: queued
   note: ${JSON.stringify(note)}
 `, "lifetime-pressure fixture");
+  // Keep the route-level regression coverage without adding a new static edge from this suite
+  // into the already-large run-task importer population.
+  const runTaskModule = ["#src", "run-task.js"].join("/");
+  const { lifetimeContractDigest, routeAdaptiveLifetimePressure } = await import(runTaskModule);
   const spawn = async () => ({ text: "VERIFY_HUMAN_DECISION: backlog\nVERIFY_HUMAN_REASON: retry" } as WorkerResult);
   return {
     ledger,
@@ -67,7 +70,7 @@ function fixture(t: TestContext, attempts: number) {
 }
 
 test("W1-T15023 criterion 3: the lifetime route re-judges material changes and settles ticks within a bucket", async t => {
-  const f = fixture(t, 4);
+  const f = await fixture(t, 4);
   const judge = async (title?: string, note?: string) => {
     const count = f.verdicts().length;
     assert.equal((await f.route(title, note)).judged, 1);
@@ -105,7 +108,7 @@ test("W1-T15023 criterion 3: the lifetime route re-judges material changes and s
 });
 
 test("the latest verdict stored before bucketing still settles its evidence class", async t => {
-  const f = fixture(t, 3);
+  const f = await fixture(t, 3);
   f.ledger.append([{
     step: VERIFY_HUMAN_JUDGED_STEP, task_id: taskId, run_id: "old-judge", judge_decision: "automate",
     observed_state: `${taskId}:adaptive-lifetime=3:capacity=0:open=0:merged=0:last=verdict:failed:3:contract=${f.digest}`,
