@@ -39,6 +39,9 @@ test("W1-T15564 criterion 1: a later round's prompt binds a FAIL only to an unfi
 
 test("W1-T15564 criterion 2: a first round's prompt carries no later-round rule, a new finding folds to a PASS and one follow-up, and a FAIL (a) still binds", () => {
   const first = prompt([]);
+  const later = prompt([finding(NEWER, 1, "an oversized decision stays on the live lane")]);
+  assert.ok(later.includes(review.laterRoundRule(NEWER)), "the later round carries the rule");
+  assert.ok(!first.includes(review.laterRoundRule(NEWER)), "the first round does not");
   assert.doesNotMatch(first, /Later round:/);
   assert.doesNotMatch(first, /EARLIER REVIEWS OF THIS PR/);
   const transcript = "REVIEW_VERDICT 1: PASS\nREVIEW_FOLLOW_UP 1: a decision of exactly the cap size is not rerouted\n" +
