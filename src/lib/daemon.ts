@@ -6333,9 +6333,16 @@ export async function runDaemon(
     }
     return s;
   };
+  // W1-T14768's cycle-stage cursor (written by `cycleStage` in the dispatch loop), declared before the pulse that reads it.
+  let cycleStageName: string | undefined;
+  let cycleStageAtMs = 0;
+  let cycleStartedAtMs: number | undefined;
   if (deps.livenessPulse) livenessPulse = startLivenessPulse(pollIntervalMs, idleLaneClock, log,
     (sample) => reportTickLag(deps, { ...sample, lastStepBeforeBlock: deps.lastStepBeforeBlock?.(),
-      ...takeSyncSpawn(deps, "pulse") }, log));
+      ...takeSyncSpawn(deps, "pulse") }, log),
+    // W1-T15983: the stage the current iteration awaits, read by the pulse's own timer while the iteration is held.
+    () => cycleStageName === undefined || cycleStartedAtMs === undefined ? undefined
+      : { stage: cycleStageName, stageEnteredAtMs: cycleStageAtMs, iterationStartedAtMs: cycleStartedAtMs });
   const prActionPump = startPrActionPump(deps, pollIntervalMs, log);
   prActionPumpRef.stop = prActionPump.stop;
   prActionPumpRef.isBusy = prActionPump.isBusy;
@@ -8950,9 +8957,6 @@ export async function runDaemon(
   // W1-T14878: the settle stage's own parts, named on every cycle's row and not only on a decided restart's exit.
   // Its cursor outlives the iteration, so the time from the last part to the next tick's row is named too.
   let cycleSettle: { parts: Record<string, number>; markMs: number } | undefined;
-  let cycleStageName: string | undefined;
-  let cycleStageAtMs = 0;
-  let cycleStartedAtMs: number | undefined;
   const cycleStage = (name: string | undefined): void => {
     const atMs = daemonClock.now();
     if (cycleStageName !== undefined) cycleStages.push({ stage: cycleStageName, ms: Math.max(0, atMs - cycleStageAtMs) });

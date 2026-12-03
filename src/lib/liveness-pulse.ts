@@ -19,8 +19,39 @@ import type { Clock } from "./clock.js";
 /** The pulse row. It keeps the `daemon.` prefix every liveness reader selects on. */
 export const LIVENESS_PULSE_STEP = "daemon.pulse";
 
+/**
+ * W1-T15983: the stage a dispatch iteration is awaiting, written while it is held. `daemon.cycle_phases` names each
+ * stage's time only at the NEXT tick, so an iteration that never reaches one names nothing: on 2026-12-03 one held
+ * from 16:20:50Z for over 70 minutes, RESTART_REQUESTED sat unread, and a recycle would have erased the only record.
+ */
+export const CYCLE_STAGE_HELD_STEP = "daemon.cycle_stage_held";
+
 /** Rows that report on the loop rather than on work, so they never reset `quiet_ms`. */
-const OBSERVABILITY_STEPS: ReadonlySet<string> = new Set([LIVENESS_PULSE_STEP, "daemon.loop_lag"]);
+const OBSERVABILITY_STEPS: ReadonlySet<string> = new Set([LIVENESS_PULSE_STEP, "daemon.loop_lag", CYCLE_STAGE_HELD_STEP]);
+
+/** The dispatch iteration's current stage, as the daemon's `cycleStage` cursor holds it. */
+export interface HeldCycleStage { stage: string; stageEnteredAtMs: number; iterationStartedAtMs: number }
+
+/** What the held-stage report last wrote: the stage entry it named and the age it named it at. */
+export interface CycleStageHeldMemo { entry?: string; writtenAgeMs?: number }
+
+/**
+ * Write the awaited stage once it has held the iteration past one poll interval, then again each time its age doubles,
+ * so a stage held for hours writes a handful of rows, not one per pulse. A new stage entry starts its own series.
+ */
+export function cycleStageHeldTick(
+  memo: CycleStageHeldMemo, held: HeldCycleStage | undefined, nowMs: number, intervalMs: number, log: PulseLog,
+): void {
+  if (held === undefined) return;
+  const stageAgeMs = nowMs - held.stageEnteredAtMs;
+  if (!(stageAgeMs > intervalMs)) return;
+  const entry = `${held.iterationStartedAtMs}\u0000${held.stage}\u0000${held.stageEnteredAtMs}`;
+  if (memo.entry === entry && stageAgeMs < 2 * memo.writtenAgeMs!) return;
+  memo.entry = entry;
+  memo.writtenAgeMs = stageAgeMs;
+  log(CYCLE_STAGE_HELD_STEP, { stage: held.stage, stage_age_ms: Math.round(stageAgeMs),
+    iteration_age_ms: Math.round(nowMs - held.iterationStartedAtMs), poll_interval_ms: intervalMs });
+}
 
 export type PulseLog = (step: string, extra?: Record<string, unknown>) => void;
 export type PulseLagReport = (sample: { phase: string; dueAtMs: number; observedAtMs: number; intervalMs: number }) => void;
@@ -58,13 +89,16 @@ export function startLivenessPulse(
   clock: Clock,
   log: PulseLog,
   reportLag: PulseLagReport,
+  heldStage?: () => HeldCycleStage | undefined,
 ): { note: (step: string) => void; stop: () => void } {
   const startedAtMs = clock.now();
   const state: LivenessPulseState = { lastWorkRowAtMs: startedAtMs, lastTickAtMs: startedAtMs };
+  const heldMemo: CycleStageHeldMemo = {};
   const period = Math.max(1, intervalMs);
   const timer = setInterval(() => {
     try {
       livenessPulseTick(state, clock.now(), period, log, reportLag);
+      if (heldStage) cycleStageHeldTick(heldMemo, heldStage(), clock.now(), period, log);
     } catch {
       // Reason: a throwing logger must cost one pulse, never the daemon.
     }
