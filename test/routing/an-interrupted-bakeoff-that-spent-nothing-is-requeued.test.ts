@@ -808,6 +808,65 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
+  for (const scenario of ["explicit-manual", "explicit-cadence", "malformed-mode", "legacy-manual", "legacy-other-producer",
+    "legacy-reused-pid", "legacy-cadence-child", "legacy-child-restart", "legacy-competing-cli", "legacy-competing-worktree",
+    "legacy-tied-cli", "legacy-unreadable-time", "legacy-cli-help"] as const) {
+    await t.test(`an unscored bake-off needs positive manual provenance (${scenario})`, async (t) => {
+      const input = { ...fixture(t), deployed: [multiEffort] };
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
+        trialed: [multiKey], readinessDigests: { [multiKey]: multiEffort.readinessDigest },
+      }));
+      const ledger = join(input.stateDir, "ledger.ndjson");
+      const started = Date.now() - 60_000;
+      const ts = (offset: number) => new Date(started + offset).toISOString();
+      const host = "bakeoff-host";
+      const pid = 831;
+      const daemon = { actor: () => "daemon" as const };
+      const unknown = { actor: () => "unknown" as const };
+      const operator = { actor: () => "operator_human" as const };
+      const lane = { task_id: "inbox-bakeoff", lane: "inbox-bakeoff", host, actor_pid: pid };
+      appendLedger(ledger, { ...lane, step: "inbox.bakeoff", run_id: `BAKEOFF-${started}`, ts: ts(1), billing: "cash",
+        model: multiEffort.model, candidate: `${multiKey}:low`, status: "partial", refusal: "fleet", cashUsd: 0,
+      }, daemon);
+      const cli = (at: number, verb: string, fields: Record<string, unknown> = {}) => appendLedger(ledger, {
+        step: "cli.invoked", task_id: "CLI", run_id: `CLI-${started + at}`, ts: ts(at), verb, argv_shape: ["--sample", "<arg>"],
+        host, actor_pid: pid, ...fields,
+      }, unknown);
+      const worktree = (at: number, fields: Record<string, unknown> = {}, opts: { actor: () => LedgerActor } = unknown) =>
+        appendLedger(ledger, { ...lane, step: "worktree.add", run_id: `BAKEOFF-${started + at}`, branch: `run-BAKEOFF-${started + at}`,
+          ts: ts(at + 10), ...fields }, opts);
+      if (scenario === "legacy-cadence-child") appendLedger(ledger, { step: "measurement_cadence.child", outcome: "started",
+        task_id: "DAEMON", lane: "daemon", host, pid, actor_pid: 832, attempt: 1,
+        run_id: `MEASUREMENT-CADENCE-CHILD-${started + 100}`, ts: ts(100) }, daemon);
+      if (scenario.startsWith("legacy-")) cli(200, "inbox-bakeoff",
+        scenario === "legacy-other-producer" ? { actor_pid: 832 } : scenario === "legacy-unreadable-time" ? { ts: "unreadable" }
+          : scenario === "legacy-cli-help" ? { argv_shape: ["--help"] } : {});
+      if (scenario === "legacy-reused-pid") appendLedger(ledger, { step: "daemon.boot", task_id: "DAEMON", lane: "daemon",
+        run_id: `DAEMON-${started + 500}`, host, actor_pid: 833, ts: ts(500) }, daemon);
+      if (scenario === "legacy-child-restart") appendLedger(ledger, { step: "measurement_cadence.child", outcome: "restarted",
+        task_id: "DAEMON", lane: "daemon", host, pid: 834, actor_pid: 833, attempt: 2,
+        run_id: `MEASUREMENT-CADENCE-CHILD-${started + 100}`, ts: ts(600) }, daemon);
+      if (scenario === "legacy-competing-cli" || scenario === "legacy-tied-cli") {
+        cli(scenario === "legacy-tied-cli" ? 200 : 800, "daemon");
+      }
+      if (scenario === "legacy-competing-worktree") worktree(800);
+      const mode = scenario === "explicit-manual" ? "manual" : scenario === "explicit-cadence" ? "cadence"
+        : scenario === "malformed-mode" ? "unexpected" : undefined;
+      worktree(1000, { bakeoff_mode: mode }, mode === "cadence" || mode === "unexpected" ? operator : unknown);
+
+      let attempted = false;
+      await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+        attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
+        return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
+      } });
+      const retry = scenario === "explicit-manual" || scenario === "legacy-manual";
+      assert.equal(attempted, retry);
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.equal(state.trialed.includes(multiKey), !retry);
+      assert.equal(state.readinessDigests?.[multiKey], retry ? undefined : multiEffort.readinessDigest);
+    });
+  }
+
   for (const scenario of ["decision-judge-only", "mixed", "newer-worktree", "missing-judge-stamp", "torn-history"] as const) {
     await t.test(`a legacy ${scenario} interruption reconciles only a proven unrelated draft claim`, async (t) => {
       const decisionOnly = scenario === "decision-judge-only";

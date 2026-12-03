@@ -6,7 +6,7 @@ import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildMeasurementCadenceDaemonHooks, measurementBakeoffDeployments } from "#test/helpers/run-task-test.js";
+import { buildMeasurementCadenceDaemonHooks, inboxBakeoffCommand, measurementBakeoffDeployments } from "#test/helpers/run-task-test.js";
 import { runDeploymentBakeoff, readBakeoffTrialState, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
 import { BAKEOFF_CASH_RESERVED_STEP, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { loadProposalRegistry } from "#src/lib/inbox.js";
@@ -47,6 +47,7 @@ function cadenceFixture(refusal?: "fleet" | "foundry-claude", throws = false, re
   const selected: Array<{ model: string; effort: string; trial?: string; requestedEffort?: string }> = [];
   const config = { root: f.root, installRoot: REPO_ROOT, claudeBin: "/bin/true",
     workerHomeRoot: join(f.root, "worker-homes"), workerProviders: { enabled: ["cash", "claude"] } } as Config;
+  const repoClone = (args: string[]) => { seed.git("clone", "-q", origin.dir, args.at(-1)!); };
   const rawSpawn = async (args: SpawnWorkerArgs): Promise<WorkerResult> => {
     calls.push(args);
     const refused = refusal && args.mountProvider === "cash" &&
@@ -77,9 +78,9 @@ function cadenceFixture(refusal?: "fleet" | "foundry-claude", throws = false, re
     bakeoff: { rawSpawn: (args) => {
       const claude = args.mountProvider === "claude" ? spawnClaude?.(args) : undefined;
       return claude ?? rawSpawn(args);
-    }, repoClone: (args) => { seed.git("clone", "-q", origin.dir, args.at(-1)!); } },
+    }, repoClone },
   });
-  return { ...f, registry, calls, selected, hooks, config, clean: () => { f.clean(); seed.cleanup(); origin.cleanup(); } };
+  return { ...f, registry, calls, selected, hooks, config, repoClone, clean: () => { f.clean(); seed.cleanup(); origin.cleanup(); } };
 }
 
 test("W1-T10840: the measurement cadence runs the deployment bake-off once for an untrialed deployment", async () => {
@@ -90,6 +91,9 @@ test("W1-T10840: the measurement cadence runs the deployment bake-off once for a
     await f.hooks().runMeasurementCadence();
     const first = f.calls.length;
     assert.ok(first > 0);
+    const ledger = readFileSync(join(f.stateDir, "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const draftWorktree = ledger.find((row) => row.step === "worktree.add" && row.task_id === "inbox-bakeoff");
+    assert.equal(draftWorktree?.bakeoff_mode, "cadence");
     const trials = f.calls.filter((call) => call.routingTrial?.models?.includes("gpt-6.1-terra"));
     assert.deepEqual([...new Set(trials.map((call) => call.effort))], ["default", "low", "medium", "high"]);
     assert.ok(trials.every((call) => call.onSelectionAssignment === undefined && call.mountProvider === "cash"));
@@ -132,6 +136,31 @@ test("W1-T10840: the measurement cadence runs the deployment bake-off once for a
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
     f.clean();
+  }
+});
+
+test("the manual bake-off identifies its worktree before any candidate can score", async (t) => {
+  const f = cadenceFixture();
+  t.after(f.clean);
+  const configDir = join(f.root, ".config", "remudero");
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, "config.json"), JSON.stringify({ ...f.config, dailyCapUsd: 1 }));
+  const savedHome = process.env.HOME;
+  process.env.HOME = f.root;
+  const interrupted = new Error("fixture cancels the manual replay before scoring");
+  try {
+    await assert.rejects(inboxBakeoffCommand(["--sample", "1"], async () => assert.fail("manual fixture never spends"),
+      async ({ candidates }) => {
+        assert.equal(candidates, undefined);
+        const ledger = readFileSync(join(f.stateDir, "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        const worktree = ledger.find((row) => row.step === "worktree.add" && row.task_id === "inbox-bakeoff");
+        assert.equal(worktree?.bakeoff_mode, "manual");
+        assert.ok(!ledger.some((row) => row.step === "inbox.bakeoff"));
+        throw interrupted;
+      }, f.repoClone), (error) => error === interrupted);
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
   }
 });
 

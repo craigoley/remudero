@@ -38666,7 +38666,9 @@ function createInboxBakeoffReplay(
     const runId = `BAKEOFF-${Date.now()}`;
     const ledgerPath = ledgerPathFor(config);
     const log = (step: string, extra: Record<string, unknown> = {}) =>
-      appendLedger(ledgerPath, { run_id: runId, task_id: "inbox-bakeoff", step, lane: "inbox-bakeoff", ...extra });
+      appendLedger(ledgerPath, { run_id: runId, task_id: "inbox-bakeoff", step, lane: "inbox-bakeoff", ...extra,
+        ...(step === "worktree.add" ? { bakeoff_mode: candidates === undefined ? "manual" : "cadence" } : {}),
+      });
     const settingsFile = renderWorkerSettings({
       templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
       hooksDir: join(resolveInstallRoot(config), "hooks"),

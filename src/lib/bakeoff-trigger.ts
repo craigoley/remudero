@@ -251,6 +251,39 @@ function isBakeoffWorktree(row: Record<string, unknown>): boolean {
     || (typeof row.run_id === "string" && row.run_id.startsWith("BAKEOFF-")));
 }
 
+function legacyManualBakeoffWorktree(
+  worktree: Record<string, unknown>,
+  startedAt: number,
+  rows: readonly Record<string, unknown>[],
+): boolean {
+  if (worktree.actor !== "unknown") return false;
+  const worktreeAt = ledgerRowTime(worktree);
+  if (!Number.isFinite(worktreeAt) || worktreeAt < startedAt) return false;
+  const sameProducer = (row: Record<string, unknown>): boolean => row.host === worktree.host && row.actor_pid === worktree.actor_pid;
+  const invocations = rows.filter((row) => row.step === "cli.invoked" && sameProducer(row))
+    .map((row) => ({ row, at: ledgerRowTime(row) }));
+  if (invocations.some(({ at }) => !Number.isFinite(at))) return false;
+  const latest = invocations.filter(({ at }) => at <= worktreeAt).sort((a, b) => b.at - a.at)[0];
+  if (latest === undefined) return false;
+  const { row: invocation, at: invokedAt } = latest;
+  const cliStart = typeof invocation.run_id === "string" ? Number(invocation.run_id.match(/^CLI-(\d+)$/)?.[1]) : Number.NaN;
+  const argv = invocation.argv_shape;
+  const sampleArgs = stringArray(argv) && (argv.length === 0 || (argv.length === 2 && argv[0] === "--sample" && argv[1] === "<arg>"));
+  if (invocation.task_id !== "CLI" || invocation.actor !== "unknown" || invocation.verb !== "inbox-bakeoff"
+    || !sampleArgs || !Number.isSafeInteger(cliStart) || cliStart > invokedAt || invokedAt >= startedAt) return false;
+  // The CLI opens one worktree. Producer changes and a second worktree leave the old receipt ambiguous.
+  return rows.every((row) => {
+    if (row === invocation || row === worktree || row.host !== worktree.host) return true;
+    const child = row.step === "measurement_cadence.child";
+    const ownsChildPid = child && row.pid === worktree.actor_pid;
+    const boundary = row.step === "daemon.boot" || (child && row.outcome !== "adopted")
+      || (sameProducer(row) && (row.step === "cli.invoked" || isBakeoffWorktree(row)));
+    if (!ownsChildPid && !boundary) return true;
+    const at = ledgerRowTime(row);
+    return Number.isFinite(at) && (at > worktreeAt || (!ownsChildPid && at < cliStart));
+  });
+}
+
 function possibleCadenceWorktrees(rows: readonly Record<string, unknown>[]) {
   const provenManualRuns = new Set<string>();
   for (const row of rows) {
@@ -262,10 +295,13 @@ function possibleCadenceWorktrees(rows: readonly Record<string, unknown>[]) {
   }
   return rows.filter(isBakeoffWorktree).flatMap((row) => {
     const producerRun = bakeoffProducerRun(row);
-    const operatorBakeoff = (row.actor === "operator_human" || row.actor === "operator_ai")
-      && row.task_id === "inbox-bakeoff" && row.lane === "inbox-bakeoff"
-      && typeof row.run_id === "string" && /^BAKEOFF-\d+$/.test(row.run_id);
-    if (producerRun !== undefined && (operatorBakeoff || provenManualRuns.has(producerRun))) return [];
+    if (producerRun !== undefined) {
+      const nativeStart = typeof row.run_id === "string" ? Number(row.run_id.match(/^BAKEOFF-(\d+)$/)?.[1]) : Number.NaN;
+      const nativeWorktree = Number.isSafeInteger(nativeStart) && row.task_id === "inbox-bakeoff" && row.lane === "inbox-bakeoff";
+      if (nativeWorktree && row.bakeoff_mode === "manual") return [];
+      if (row.bakeoff_mode === undefined && (provenManualRuns.has(producerRun) || (nativeWorktree
+        && (row.actor === "operator_human" || row.actor === "operator_ai" || legacyManualBakeoffWorktree(row, nativeStart, rows))))) return [];
+    }
     return [{ producerRun, startedAt: bakeoffRunStart(row) }];
   });
 }
@@ -588,7 +624,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     } else if (input.replay && reconciliation !== true) {
       if (state.trialed.some((id) => id.startsWith("cash:"))) {
         const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir,
-          ["inbox.bakeoff", "worktree.add", "measurement_cadence.child", "daemon.boot", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
+          ["inbox.bakeoff", "worktree.add", "cli.invoked", "measurement_cadence.child", "daemon.boot", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent);
         const protectedDrafts = new Set(reconciliation);
