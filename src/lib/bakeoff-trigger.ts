@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { loadProposalRegistry, updateProposalRegistry, type Proposal } from "./inbox.js";
+import { createProposalShardReader, parseProposalRegistryResult, proposalShardDir, updateProposalRegistry, type Proposal } from "./inbox.js";
 import {
   BAKEOFF_CANDIDATES, BAKEOFF_CASH_RESERVED_STEP, bakeoffHasNoCashReservation, renderBakeoff, type BakeoffCandidate, type BakeoffRow,
 } from "./inbox-bakeoff.js";
@@ -220,6 +221,7 @@ function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refus
 
 interface RecordedBakeoffReplay {
   key: string;
+  runId: string;
   startedAt?: number;
   firstRow: number;
   zeroSpendFleetRefused: boolean;
@@ -229,10 +231,14 @@ function ledgerRowTime(row: Record<string, unknown>): number {
   return Date.parse(typeof row.ts === "string" ? row.ts : "");
 }
 
-function bakeoffRunStart(row: Record<string, unknown>): number {
+function nativeBakeoffRunStart(runId: unknown): number | undefined {
   // Native IDs carry the start even when an overlapping replay writes its rows late.
-  const start = typeof row.run_id === "string" ? Number(row.run_id.match(/^BAKEOFF-(\d+)$/)?.[1]) : Number.NaN;
-  return Number.isSafeInteger(start) ? start : ledgerRowTime(row);
+  const start = typeof runId === "string" ? Number(runId.match(/^BAKEOFF-(\d+)$/)?.[1]) : Number.NaN;
+  return Number.isSafeInteger(start) ? start : undefined;
+}
+
+function bakeoffRunStart(row: Record<string, unknown>): number {
+  return nativeBakeoffRunStart(row.run_id) ?? ledgerRowTime(row);
 }
 
 function ledgerProducer(host: unknown, pid: unknown): [string, number] | undefined {
@@ -253,9 +259,8 @@ function isBakeoffWorktree(row: Record<string, unknown>): boolean {
 }
 
 function nativeBakeoffWorktreeStart(row: Record<string, unknown>): number | undefined {
-  if (row.step !== "worktree.add" || row.task_id !== "inbox-bakeoff" || row.lane !== "inbox-bakeoff" || typeof row.run_id !== "string") return undefined;
-  const start = Number(row.run_id.match(/^BAKEOFF-(\d+)$/)?.[1]);
-  return Number.isSafeInteger(start) ? start : undefined;
+  if (row.step !== "worktree.add" || row.task_id !== "inbox-bakeoff" || row.lane !== "inbox-bakeoff") return undefined;
+  return nativeBakeoffRunStart(row.run_id);
 }
 
 function legacyManualBakeoffWorktree(
@@ -468,15 +473,22 @@ function draftHistoryFromBakeoffRows(
   const fleetRefused = new Set<string>();
   const fleetRefusedWithCashExposure = new Set<string>();
   const exposedRuns = new Set<string>();
+  const exposedNativeIds = new Set<string>();
   // Legacy candidate names use a hyphen between the deployment and the effort.
   const longestKeysFirst = [...keys].sort((a, b) => b.length - a.length);
   const replaysByModel = new Map<string, Map<string, RecordedBakeoffReplay>>();
   for (const [index, row] of rows.entries()) {
     if (row.step !== "inbox.bakeoff" || row.status === "capacity_shortfall"
       || (row.billing !== "cash" && row.billing !== "subscription")) continue;
+    const runId = typeof row.run_id === "string" && row.run_id.trim() !== "" ? row.run_id : undefined;
     const producerRun = cadenceIncumbent !== undefined ? bakeoffProducerRun(row) : undefined;
-    if (producerRun !== undefined && row.billing === "cash" && ((typeof row.cashUsd === "number" && row.cashUsd > 0)
-      || (typeof row.cashHeldUsd === "number" && row.cashHeldUsd > 0))) exposedRuns.add(producerRun);
+    if (cadenceIncumbent !== undefined && runId !== undefined && row.billing === "cash" && ((typeof row.cashUsd === "number" && row.cashUsd > 0)
+      || (typeof row.cashHeldUsd === "number" && row.cashHeldUsd > 0))) {
+      if (nativeBakeoffRunStart(runId) !== undefined) {
+        exposedNativeIds.add(runId);
+        exposedRuns.add(producerRun ?? runId);
+      } else if (producerRun !== undefined) exposedRuns.add(producerRun);
+    }
     const refused = zeroSpendFleetRefusal(row);
     const candidate = typeof row.candidate === "string" ? row.candidate : "";
     const id = typeof row.model === "string" ? `${row.billing}:${row.model}` : longestKeysFirst.find((id) => {
@@ -488,13 +500,12 @@ function draftHistoryFromBakeoffRows(
     if (id === undefined || (cadenceIncumbent !== undefined && !candidate.startsWith(`${id}:`))) continue;
     if (!refused) measured.add(id);
 
-    const runId = typeof row.run_id === "string" && row.run_id.trim() !== "" ? row.run_id : undefined;
     if (runId === undefined) continue;
     const timestamp = bakeoffRunStart(row);
     const replayKey = producerRun ?? runId;
     const replays = replaysByModel.get(id) ?? new Map<string, RecordedBakeoffReplay>();
     replaysByModel.set(id, replays);
-    const replay: RecordedBakeoffReplay = replays.get(replayKey) ?? { key: replayKey, firstRow: index, zeroSpendFleetRefused: false };
+    const replay: RecordedBakeoffReplay = replays.get(replayKey) ?? { key: replayKey, runId, firstRow: index, zeroSpendFleetRefused: false };
     if (Number.isFinite(timestamp)) replay.startedAt = Math.min(replay.startedAt ?? timestamp, timestamp);
     replay.zeroSpendFleetRefused ||= refused;
     replays.set(replayKey, replay);
@@ -517,7 +528,9 @@ function draftHistoryFromBakeoffRows(
     });
     if (unresolved) continue;
     fleetRefused.add(id);
-    if (exposedRuns.has(latest.key)) fleetRefusedWithCashExposure.add(id);
+    // A native ID can still match a paid row when either side lost its producer stamp.
+    if (exposedRuns.has(latest.key) || exposedRuns.has(latest.runId)
+      || (latest.key === latest.runId && exposedNativeIds.has(latest.runId))) fleetRefusedWithCashExposure.add(id);
     measured.delete(id);
   }
   return { measured, fleetRefused, fleetRefusedWithCashExposure };
@@ -555,9 +568,28 @@ async function addLegacyBakeoffInvocations(stateDir: string, rows: Record<string
 const INTERRUPTED_BAKEOFF_PREFIX = "Deployment bake-off interrupted for ";
 const INTERRUPTED_BAKEOFF_SUFFIX = ". No completed table is available. Re-run manually to measure it; routing is unchanged.";
 
-function publishedInterruptedBakeoffModels(stateDir: string): Set<string> {
+async function publishedInterruptedBakeoffModels(stateDir: string): Promise<Set<string> | undefined> {
+  const registryPath = join(stateDir, "inbox-proposals.json");
+  let raw: string | undefined;
+  try { raw = await readFile(registryPath, "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined; }
+  const blob = parseProposalRegistryResult(raw);
+  if (blob.kind === "fault" || raw === "") return undefined;
+  const byId = new Map<string, Proposal>();
+  if (blob.kind === "ok") for (const proposal of blob.proposals) {
+    if (typeof proposal?.id !== "string" || typeof proposal.summary !== "string") return undefined;
+    byId.set(proposal.id, proposal);
+  }
+  try {
+    const shards = await createProposalShardReader(proposalShardDir(registryPath)).refresh();
+    for (const { proposal } of shards.values()) byId.set(proposal.id, proposal);
+  } catch {
+    // An unreadable shard leaves mixed-spend claims protected.
+    return undefined;
+  }
   const models = new Set<string>();
-  for (const { id, summary } of loadProposalRegistry(join(stateDir, "inbox-proposals.json"))) {
+  for (const { id, summary } of byId.values()) {
+    if (typeof summary !== "string") return undefined;
     if (!/^bakeoff:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
       || !summary.startsWith(INTERRUPTED_BAKEOFF_PREFIX) || !summary.endsWith(INTERRUPTED_BAKEOFF_SUFFIX)) continue;
     const claims = summary.slice(INTERRUPTED_BAKEOFF_PREFIX.length, -INTERRUPTED_BAKEOFF_SUFFIX.length);
@@ -676,8 +708,9 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
         const protectedDrafts = new Set(reconciliation);
         if (history.fleetRefusedWithCashExposure.size > 0) {
           // A published legacy interruption can follow fully scored arms and still leave an unfinished judge.
-          for (const id of publishedInterruptedBakeoffModels(input.stateDir)) {
-            if (history.fleetRefusedWithCashExposure.has(id)) protectedDrafts.add(id);
+          const interrupted = await publishedInterruptedBakeoffModels(input.stateDir);
+          for (const id of history.fleetRefusedWithCashExposure) {
+            if (interrupted === undefined || interrupted.has(id)) protectedDrafts.add(id);
           }
         }
         const retry = state.trialed.filter((id) => history.fleetRefused.has(id) && !protectedDrafts.has(id));

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { deploymentCandidates, readBakeoffTrialState, runDeploymentBakeoff, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
-import { loadProposalRegistry } from "#src/lib/inbox.js";
+import { loadProposalRegistry, proposalShardDir } from "#src/lib/inbox.js";
 import { BAKEOFF_CANDIDATES, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
 import { appendLedger, type LedgerActor } from "#src/lib/ledger.js";
@@ -745,6 +745,8 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
 
   for (const scenario of ["newer", "earlier-model-scored", "unknown-time", "same-tick-other-process", "same-run", "incomplete-same-run",
     "same-run-no-card", "same-run-unrelated-card", "same-run-held", "same-run-other-paid", "same-run-later-zero", "same-run-judge-receipt",
+    "same-run-corrupt-registry", "same-run-shard-card", "same-run-corrupt-shard",
+    "same-run-unjoined-paid", "same-run-unjoined-refusal", "same-run-different-paid-producer",
     "older-run", "later-refusal", "cancelled-human", "cancelled-operator-ai", "unknown-actor", "legacy-actor", "operator-without-pid"] as const) {
     await t.test(`legacy published interruption with ${scenario} evidence protects only unresolved claims`, async (t) => {
       const input = { ...fixture(t), deployed: [multiEffort] };
@@ -757,11 +759,20 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
         trialed: [multiKey], readinessDigests: { [multiKey]: refreshDigest },
       }));
-      if (scenario !== "same-run-no-card") writeFileSync(join(input.stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [legacyCard] }));
+      const registry = join(input.stateDir, "inbox-proposals.json");
+      const tornRegistry = '{"proposals":[';
+      const shardDir = proposalShardDir(registry);
+      const shard = join(shardDir, `${encodeURIComponent(legacyCard.id)}.json`);
+      if (scenario === "same-run-corrupt-registry") writeFileSync(registry, tornRegistry);
+      else if (scenario === "same-run-shard-card" || scenario === "same-run-corrupt-shard") {
+        mkdirSync(shardDir);
+        writeFileSync(shard, scenario === "same-run-corrupt-shard" ? "{" : JSON.stringify(legacyCard));
+      } else if (scenario !== "same-run-no-card") writeFileSync(registry, JSON.stringify({ proposals: [legacyCard] }));
       const row = { task_id: "inbox-bakeoff", lane: "inbox-bakeoff" };
       const daemon = { actor: () => "daemon" as const };
       const isSameRun = scenario.startsWith("same-run") || scenario === "incomplete-same-run";
-      if (scenario === "same-run-judge-receipt") appendLedger(active, {
+      const judgeReceipt = scenario === "same-run-judge-receipt" || scenario === "same-run-unjoined-refusal";
+      if (judgeReceipt) appendLedger(active, {
         step: "measurement_cadence.child", task_id: "DAEMON", lane: "daemon", outcome: "started",
         run_id: `MEASUREMENT-CADENCE-CHILD-${started - 100}`, actor_pid: 800, pid: 801, attempt: 1,
         ts: new Date(started - 100).toISOString(),
@@ -769,14 +780,17 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       if (isSameRun) {
         appendLedger(active, { ...row, step: "worktree.add", run_id: refusalRun, actor_pid: 801,
           ts: new Date(started + 100).toISOString() }, daemon);
-        if (scenario === "same-run-other-paid") appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: refusalRun,
-          actor_pid: 801, billing: "cash", model: cash.model, candidate: `${cashKey}:off`, cashUsd: 0.01 }, daemon);
+        const separatePaidArm = ["same-run-other-paid", "same-run-unjoined-paid", "same-run-different-paid-producer"].includes(scenario);
+        if (separatePaidArm) appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: refusalRun,
+          actor_pid: scenario === "same-run-unjoined-paid" ? undefined : scenario === "same-run-different-paid-producer" ? 802 : 801,
+          billing: "cash", model: cash.model, candidate: `${cashKey}:off`, cashUsd: 0.01 }, daemon);
         const exposed = scenario === "same-run-held" ? { cashUsd: 0, cashHeldUsd: 0.01 }
-          : { cashUsd: scenario === "same-run-other-paid" ? 0 : 0.01 };
+          : { cashUsd: separatePaidArm ? 0 : 0.01 };
         appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: refusalRun, actor_pid: 801, billing: "cash",
           model: multiEffort.model, candidate: `${multiKey}:off`, ts: new Date(started + 200).toISOString(), ...exposed }, daemon);
       }
-      appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: refusalRun, actor_pid: 801, billing: "cash",
+      appendLedger(active, { ...row, step: "inbox.bakeoff", run_id: refusalRun,
+        actor_pid: scenario === "same-run-unjoined-refusal" ? undefined : 801, billing: "cash",
         model: multiEffort.model, candidate: `${multiKey}:low`, ts: new Date(started + 300).toISOString(),
         status: "partial", refusal: "fleet", cashUsd: 0 }, daemon);
       writeFileSync(join(input.stateDir, "ledger.1.ndjson.gz"), gzipSync(readFileSync(active)));
@@ -798,7 +812,7 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         model: multiEffort.model, candidate: `${multiKey}:${effort}`, ts: new Date(started + 400 + index).toISOString(),
         status: "partial", refusal: "fleet", cashUsd: 0,
       }, daemon);
-      if (scenario === "same-run-judge-receipt") appendLedger(active, {
+      if (judgeReceipt) appendLedger(active, {
         step: "judge_replay.finished", task_id: "JUDGE-REPLAY", lane: "direct", actor_pid: 801, candidate: multiEffort.model,
         run_id: `judge-replay-${started + 1000}-96c7137f-4495-4bde-a92d-4f65e6b953bf`, ts: new Date(started + 1001).toISOString(),
       }, daemon);
@@ -815,13 +829,15 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
       } });
       const retry = ["same-run-no-card", "same-run-unrelated-card", "same-run-later-zero", "older-run", "later-refusal",
-        "cancelled-human", "cancelled-operator-ai"].includes(scenario);
+        "same-run-different-paid-producer", "cancelled-human", "cancelled-operator-ai"].includes(scenario);
       assert.equal(attempted, retry);
       const state = readBakeoffTrialState(input.stateDir);
       assert.equal(state.trialed.includes(multiKey), !retry);
       assert.equal(state.readinessDigests?.[multiKey], retry ? undefined : refreshDigest);
       assert.equal(state.pending, undefined);
-      assert.deepEqual(proposals(input.stateDir).find(({ id }) => id === legacyCard.id), scenario === "same-run-no-card" ? undefined : legacyCard);
+      if (scenario === "same-run-corrupt-registry") assert.equal(readFileSync(registry, "utf8"), tornRegistry);
+      else if (scenario === "same-run-corrupt-shard") assert.equal(readFileSync(shard, "utf8"), "{");
+      else assert.deepEqual(proposals(input.stateDir).find(({ id }) => id === legacyCard.id), scenario === "same-run-no-card" ? undefined : legacyCard);
     });
   }
 
