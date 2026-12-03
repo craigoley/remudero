@@ -551,7 +551,8 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
   for (const scenario of ["matched-finished", "matched-answered", "scores-only", "no-launch", "other-pid", "other-host",
     "reused-pid", "new-child-epoch", "daemon-boot", "judge-before-score", "other-worktree",
     "adopted-once", "adopted-twice", "missing-first-adoption", "wrong-parent", "wrong-attempt", "wrong-run",
-    "stale-adoption", "adoption-after-judge", "boot-reuses-child-pid", "adopted-then-replaced"] as const) {
+    "stale-adoption", "late-adoption", "late-adoption-before-next-boot", "late-adoption-after-next-boot",
+    "late-adoption-after-replacement", "boot-reuses-child-pid", "adopted-then-replaced"] as const) {
     await t.test(`an earlier-ranked run needs a joined child completion receipt (${scenario})`, async (t) => {
       const sol = { ...multiEffort, model: "gpt-6.2-sol", readinessDigest: "sol-digest" };
       const kimi = { ...multiEffort, model: "Kimi-K3.1-Pro", readinessDigest: "kimi-digest" };
@@ -596,17 +597,18 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       }
       const bootAt = started + 2000;
       const parent = scenario === "boot-reuses-child-pid" ? childPid : 843;
-      if (scenario === "daemon-boot") boot(bootAt, parent);
+      const lateAdoption = scenario.startsWith("late-adoption");
+      if (scenario === "daemon-boot" || lateAdoption) boot(bootAt, parent);
       if (scenario === "other-worktree") appendLedger(active, {
         step: "worktree.add", task_id: "inbox-bakeoff", lane: "inbox-bakeoff",
         run_id: `BAKEOFF-${bootAt}`, branch: `run-BAKEOFF-${bootAt}`, host, actor_pid: childPid, ts: ts(bootAt + 10),
       }, daemon);
       if (scenario === "stale-adoption") adopt(bootAt - 1, parent);
       if (["adopted-once", "adopted-twice", "missing-first-adoption", "wrong-parent", "wrong-attempt", "wrong-run",
-        "stale-adoption", "adoption-after-judge", "boot-reuses-child-pid", "adopted-then-replaced"].includes(scenario)) {
+        "stale-adoption", "boot-reuses-child-pid", "adopted-then-replaced"].includes(scenario)) {
         boot(bootAt, parent);
         if (scenario !== "missing-first-adoption" && scenario !== "stale-adoption") adopt(
-          bootAt + (scenario === "adoption-after-judge" ? 2000 : 10),
+          bootAt + 10,
           scenario === "wrong-parent" ? 845 : parent,
           scenario === "wrong-attempt" ? { attempt: 2 } : scenario === "wrong-run" ? { run_id: `MEASUREMENT-CADENCE-CHILD-${started - 100}` } : {});
         if (scenario === "adopted-twice" || scenario === "missing-first-adoption") {
@@ -627,12 +629,23 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
           ...(answered ? { model: kimi.model, result: "succeeded" } : { candidate: kimi.model, outcome: "finished" }),
         }, daemon);
       }
+      if (lateAdoption) {
+        // A running child can emit the judge receipt during the new parent's boot sweeps.
+        const adoptionAt = started + 4000;
+        if (scenario === "late-adoption-after-next-boot") boot(adoptionAt - 10, parent);
+        if (scenario === "late-adoption-after-replacement") childReceipt(adoptionAt - 10, {
+          actor_pid: parent, outcome: "restarted", attempt: 2, previous_run_id: childRun, previous_pid: childPid,
+        });
+        adopt(adoptionAt, parent);
+        if (scenario === "late-adoption-before-next-boot") boot(adoptionAt + 10, parent);
+      }
       let attempted: string[] = [];
       await runDeploymentBakeoff({ ...input, replay: async (arms) => {
         attempted = [...new Set(arms.slice(1).map((candidate) => candidate.model))];
         return arms.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
       } });
-      const retry = ["matched-finished", "matched-answered", "adopted-once", "adopted-twice"].includes(scenario);
+      const retry = ["matched-finished", "matched-answered", "adopted-once", "adopted-twice",
+        "late-adoption", "late-adoption-before-next-boot"].includes(scenario);
       assert.deepEqual(attempted, retry ? [sol.model] : []);
       const state = readBakeoffTrialState(input.stateDir);
       assert.equal(state.trialed.includes(solKey), !retry);

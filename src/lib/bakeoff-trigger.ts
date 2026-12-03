@@ -282,13 +282,14 @@ function measurementChildSurvived(
 ): boolean {
   const transitions = boundaries.filter((row) => row !== launch).map((row) => ({ row, at: ledgerRowTime(row) }));
   if (transitions.some(({ at }) => !Number.isFinite(at))) return false;
-  const crossed = transitions.filter(({ at }) => at >= launchAt && at <= judgeAt).sort((a, b) => a.at - b.at);
-  return crossed.every(({ row, at }, index) => {
+  const afterLaunch = transitions.filter(({ at }) => at >= launchAt).sort((a, b) => a.at - b.at);
+  return afterLaunch.every(({ row, at }, index) => {
+    if (at > judgeAt) return true;
     if (row.step !== "daemon.boot" || row.task_id !== "DAEMON" || row.lane !== "daemon" || row.actor !== "daemon"
       || ledgerProducer(row.host, row.actor_pid) === undefined || row.actor_pid === launch.pid
       || typeof launch.attempt !== "number" || !Number.isSafeInteger(launch.attempt) || launch.attempt < 1) return false;
-    // The new parent must adopt the same child before another boot or the judge receipt.
-    const until = crossed[index + 1]?.at ?? judgeAt;
+    // The child may finish judging during startup sweeps, before its new parent can adopt it.
+    const until = afterLaunch[index + 1]?.at ?? Number.POSITIVE_INFINITY;
     const receipts = adoptions.filter((receipt) => {
       const adoptedAt = ledgerRowTime(receipt);
       return receipt.actor_pid === row.actor_pid && adoptedAt > at && adoptedAt < until;
