@@ -406,7 +406,7 @@ import type { SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
-import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, planGardenSpec, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
+import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
@@ -29781,8 +29781,33 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const repairs = { stateDir, repoDir: repoRoot, worktreesRoot: worktreesDir(config), owner, repo, log, taskFilesLanding: { stateRoot: config.root } };
       // W1-T14642: the pass reads the ops catalog too, and an ops edit lands through the sealed landing into the plan destination.
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
-      const planPass = gardenPass(planGardenSpec(d, ops), d);
-      const planAndOps: RegisteredGardenPass = Object.assign(async () => { await planPass(); await ops.settled(); }, { due: planPass.due });
+      let opsRead: Promise<Awaited<ReturnType<typeof ops.read>>> | undefined;
+      const readOps = () => (opsRead ??= Promise.resolve(ops.read()));
+      const planPass = gardenPass(planGardenSpec(d, { ...ops, read: readOps }), d);
+      const census = planStateAgreementGarden(d, readOps,
+        (plan) => planGardenReadinessAccessors(plan, ledgerPathFor(config), buildBatchedGithub(owner, repo, {
+          commitTrailerIndex: buildCommitTrailerIndex({ slug: `${owner}/${repo}`, cwd: repoRoot }),
+          // Keep census refreshes in memory while using the board's existing seed.
+          snapshotCache: {
+            closedSeed: () => createBoardSnapshotCache(config.root, owner, repo).closedSeed(),
+            issueSeed: () => undefined,
+            commitClosed: () => false,
+            commitIssues: () => false,
+          },
+        })),
+        (fields) => log(PLAN_STATE_AGREEMENT_STEP, fields));
+      const planAndOps = withDue(async () => {
+        try {
+          await planPass();
+          await ops.settled();
+          await census.run();
+        } finally {
+          opsRead = undefined;
+        }
+      }, () => {
+        const planDue = planPass.due!();
+        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || census.due());
+      });
       return withShardRepairs(stateDir, () => runShardRepairPass(repairs), planAndOps, log);
     }
     case "backlog": {
@@ -39160,6 +39185,17 @@ export function buildDepsReadinessAccessors(plan: Plan, deriveDeps: DeriveDeps):
     return projection.indeterminate ? (projection.unavailableReason ?? "unknown") : undefined;
   };
   return { isMerged, depsUnobservable };
+}
+
+/** The shadow census reads one indexed ledger snapshot and keeps any learned credit in memory. */
+export function planGardenReadinessAccessors(plan: Plan, ledgerPath: string, github: GitHub): ReturnType<typeof buildDepsReadinessAccessors> {
+  const { lines, index } = readLedgerSnapshot(ledgerPath);
+  let credit = loadCreditStore(defaultCreditStorePath(ledgerPath));
+  return buildDepsReadinessAccessors(plan, {
+    ledgerPath, github, ledgerIndex: index, readLedger: () => lines, skipUncreditedBuildWarning: true,
+    readCreditStore: () => credit,
+    writeCreditStore: (next) => { credit = next; },
+  });
 }
 
 /** W1-T4075: {@link buildDepsReadinessAccessors}' two answers, read from a tick-read generation's
