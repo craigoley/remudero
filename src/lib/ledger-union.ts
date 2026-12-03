@@ -2000,16 +2000,16 @@ export async function readLedgerUnionRecordsMemoized(
   // rotations, inside the 12:04-12:34Z core loop freeze.
   let stoppedEarly = false;
   const satisfied = opts.satisfied && ((stepsSeen: ReadonlySet<string>) => (stoppedEarly = opts.satisfied!(stepsSeen)));
-  const readPass = (pass: LedgerRotationMemoPass): LedgerUnionRecordRead => {
+  const readLedgerUnionMemoPass = (pass: LedgerRotationMemoPass): LedgerUnionRecordRead => {
     stoppedEarly = false;
     return readLedgerUnionRecordsSync(stateDir, { ...opts, satisfied, rotationRecords: pass.rotationRecords }, fsDeps);
   };
   let pass = memo.pass();
-  let read = readPass(pass);
+  let read = readLedgerUnionMemoPass(pass);
   while (!pass.complete(stoppedEarly ? read.archiveFiles : undefined)) {
     await memo.load(pass.missing());
     pass = memo.pass();
-    read = readPass(pass);
+    read = readLedgerUnionMemoPass(pass);
   }
   memo.reportRetention(stateDir);
   return read;
