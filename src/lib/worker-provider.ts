@@ -6808,10 +6808,18 @@ function openWeightEnvelopeUsage(envelope: unknown, usesResponses: boolean): Ope
   const usage = (envelope as { usage?: OpenWeightReceiptUsage & {
     input_tokens?: unknown; output_tokens?: unknown;
     input_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
+    prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
   } } | null)?.usage;
-  return usesResponses ? { prompt_tokens: usage?.input_tokens, completion_tokens: usage?.output_tokens,
+  if (usesResponses) return { prompt_tokens: usage?.input_tokens, completion_tokens: usage?.output_tokens,
     cached_tokens: usage?.input_tokens_details?.cached_tokens,
-    cache_creation_tokens: usage?.input_tokens_details?.cache_write_tokens } : usage;
+    cache_creation_tokens: usage?.input_tokens_details?.cache_write_tokens };
+  if (!usage) return undefined;
+  // Azure Chat Completions reports cache counters within prompt_tokens_details.
+  const { prompt_tokens_details, cached_tokens, cache_creation_tokens } = usage;
+  return { prompt_tokens: usage.prompt_tokens, completion_tokens: usage.completion_tokens,
+    cached_tokens: cached_tokens === undefined ? prompt_tokens_details?.cached_tokens : cached_tokens,
+    cache_creation_tokens: cache_creation_tokens === undefined
+      ? prompt_tokens_details?.cache_write_tokens : cache_creation_tokens };
 }
 
 function foundryClaudeReceiptUsage(envelope: unknown) {

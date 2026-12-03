@@ -57,6 +57,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { recordedWorktreeGitDir } from "./worktree-git.js";
+import { retireUnlinkedDependencyTrees, stampDependencyTreeUse } from "./dependency-tree-retire.js";
 import { engineTreesRoot, isEngineTreeEntryName } from "./engine-paths.js";
 import { readPidNamespace, resolveTestSlotDir } from "./test-slot.js";
 import { performance } from "node:perf_hooks";
@@ -1380,6 +1381,10 @@ export interface SpawnWorkerArgs {
      * and — after a re-provision attempt — refuses the spawn with `credential-too-short-for-run` when even a fresh credential
      * cannot outlast the run. Appended LAST, so no positional caller shifts (W1-T2518, W1-T2398). */
     expectedRunMs?: number;
+    /** W1-T15917: the setup token `ensureWorkerKeychain` treats as the credential. Omitted with this seam supplied means NO
+     * token, so a suite that fakes the keychain never picks up an exported `CLAUDE_CODE_OAUTH_TOKEN`; with no seam at all
+     * (every production spawn) the process environment's token is used. */
+    envToken?: string;
   };
   /** Attribution markers threaded into the child's env. Env propagates downhill through `bash -c`, so every descendant
    * inherits them and the orphan sweep attributes a stray survivor back to its run and task. Optional: omitting them still
@@ -3685,6 +3690,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         // The first forwarding of expectedRunMs; the widen-then-refuse contract lives on the option's own doc above and in
         // worker-home.ts (W1-T2518).
         expectedRunMs: args.keychain?.expectedRunMs,
+        // W1-T15917: a set setup token is the credential, so a headless (ssh) spawn skips the locked login keychain.
+        envToken: args.keychain ? args.keychain.envToken : process.env.CLAUDE_CODE_OAUTH_TOKEN,
       });
       // Surfaced on EVERY darwin call. A throw above skips this line entirely, and that is correct: the error message itself
       // names the headroom and the estimate (W1-T2518).
@@ -6281,6 +6288,7 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
   const treeNm = join(tree, "node_modules");
   const reused = (): string => {
     opts.log?.("deps.reused", { package: packageName, hash, node_modules: treeNm });
+    stampDependencyTreeUse(tree, now());
     return treeNm;
   };
   if (existsSync(treeNm)) return reused();
@@ -6309,6 +6317,10 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
       timeout_ms: DEPS_INSTALL_TIMEOUT_MS,
       tree_count: readdirSync(pkgDir).filter((n) => !n.startsWith(".") && !n.endsWith(".lock")).length,
       size_bytes: dependencyTreeBytes(treeNm),
+    });
+    // W1-T15920: a new install is when a package's older trees can go; see dependency-tree-retire.ts.
+    retireUnlinkedDependencyTrees(pkgDir, packageName, hash, {
+      clock, bytes: dependencyTreeBytes, log: (step, fields) => opts.log?.(step, fields),
     });
     return treeNm;
   } catch (e) {

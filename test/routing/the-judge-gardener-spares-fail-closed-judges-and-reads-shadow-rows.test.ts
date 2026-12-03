@@ -102,7 +102,8 @@ test("W1-T13501 criterion 3: the real ci_judge and fix_progress_judge lines get 
     const dir = root(t);
     const from = realLine(key);
     // W1-T14841: the row shadows auto with DeepSeek-V4-Flash as its flat fallback, so it stays one flow map.
-    assert.match(from, /, shadow: auto, shadow_fallback: DeepSeek-V4-Flash \}$/, `${key} carries its shadow arm`);
+    // W1-T15904: fix_progress_judge also names shadow_exclude after its fallback, still on the one flow map.
+    assert.match(from, /, shadow: auto, shadow_fallback: DeepSeek-V4-Flash(, shadow_exclude: \[systemone-eastus2\])? \}$/, `${key} carries its shadow arm`);
     const actions = configCandidates(inventory(record(role)), dir, rng);
     assert.equal(actions.length, 1, key);
     assert.equal(actions[0]!.edits.length, 1);
