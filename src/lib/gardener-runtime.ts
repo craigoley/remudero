@@ -1,8 +1,10 @@
 import { join } from "node:path";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, unlinkSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { systemClock, type Clock } from "./clock.js";
-import { writeAtomicAsync } from "./fs-race-safe.js";
+import { writeAtomic, writeAtomicAsync } from "./fs-race-safe.js";
+import { readGardenerOrigin } from "./worker-containment.js";
 
 export const GARDENER_RUNTIME_VERSION = 1;
 export const GARDENER_RUNTIME_FILE = "gardener-runtime.json";
@@ -57,6 +59,46 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
 const time = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const duration = (value: unknown) => value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+
+interface GardenLedgerRead {
+  ledger_bytes_read: number;
+  ledger_rotations_parsed: number;
+}
+
+function gardenLedgerReadPath(stateDir: string, name: string, passId: string): string {
+  const key = createHash("sha256").update(JSON.stringify([name, passId])).digest("hex");
+  return join(stateDir, "cache", "garden-ledger-reads", `${key}.json`);
+}
+
+function readGardenLedgerRead(path: string): GardenLedgerRead | undefined {
+  try {
+    const read: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (object(read) && count(read.ledger_bytes_read) && count(read.ledger_rotations_parsed)) {
+      return { ledger_bytes_read: read.ledger_bytes_read, ledger_rotations_parsed: read.ledger_rotations_parsed };
+    }
+  } catch {
+    // A missing or torn receipt supplies no measurement.
+  }
+  return undefined;
+}
+
+/** The registry gives the child its pass ID before spawning it. The parent
+ *  consumes this receipt when that pass settles, including on an inventory refusal. */
+export function reportGardenLedgerRead(stateDir: string, name: string, read: GardenLedgerRead,
+  log: (step: string, extra?: Record<string, unknown>) => void): void {
+  const origin = readGardenerOrigin();
+  if (origin?.state !== "linked" || origin.name !== name) return;
+  const path = gardenLedgerReadPath(stateDir, name, origin.passId);
+  const prior = readGardenLedgerRead(path);
+  try {
+    writeAtomic(path, JSON.stringify({
+      ledger_bytes_read: read.ledger_bytes_read + (prior?.ledger_bytes_read ?? 0),
+      ledger_rotations_parsed: read.ledger_rotations_parsed + (prior?.ledger_rotations_parsed ?? 0),
+    }), { mode: 0o600 });
+  } catch (error) {
+    log("garden.telemetry_failed", { name, reason: "ledger-read-receipt-write-failed", error: String(error) });
+  }
+}
 
 /** The median of a list of durations; undefined when it is empty. Pure. */
 export function medianMs(values: readonly number[]): number | undefined {
@@ -203,12 +245,25 @@ export function createGardenerRuntimeWriter(input: {
         if (standing) { entry.dueIntervalMedianMs = standing.interval.medianMs; entry.dueIntervalSamples = standing.interval.samples; }
       }
       if (event.phase === "queued") entry.attempts++;
-      if (["completed", "failed", "cancelled"].includes(event.phase)) { entry.completions++; entry.lastCompletedAt = event.observedAt; }
+      const finished = event.phase === "completed" || event.phase === "failed" || event.phase === "cancelled";
+      if (finished) { entry.completions++; entry.lastCompletedAt = event.observedAt; }
       if (event.phase === "completed") entry.lastSuccessAt = event.observedAt;
       if (event.phase === "failed") { entry.failures++; entry.lastFailureAt = event.observedAt; }
       snapshot.observedAt = event.observedAt;
       revision++;
-      input.log("garden.lifecycle", { ...event, repository: input.repository, daemon_run_id: input.daemonRunId });
+      let ledgerRead: GardenLedgerRead | undefined;
+      if (finished && event.passId !== null) {
+        const path = gardenLedgerReadPath(input.stateDir, event.name, event.passId);
+        ledgerRead = readGardenLedgerRead(path);
+        if (ledgerRead !== undefined) {
+          try {
+            unlinkSync(path);
+          } catch (error) {
+            input.log("garden.telemetry_failed", { name: event.name, reason: "ledger-read-receipt-cleanup-failed", error: String(error) });
+          }
+        }
+      }
+      input.log("garden.lifecycle", { ...event, ...ledgerRead, repository: input.repository, daemon_run_id: input.daemonRunId });
       void flush().catch(() => input.log("garden.telemetry_failed", { name: event.name, reason: "runtime-write-failed" }));
     },
   };
