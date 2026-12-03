@@ -395,10 +395,11 @@ function scopeGit(root) {
  * @param {string} mergeBase
  * @param {string} root
  * @param {string | undefined} [stateDir]
+ * @param {import("../src/lib/ops-catalog-source.ts").OpsCatalogApi | undefined} [api]
  * @returns {Promise<CanonicalTaskScope>}
  */
-export async function readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir) {
-  return readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir);
+export async function readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir, api) {
+  return readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api);
 }
 
 /**
@@ -1011,8 +1012,9 @@ if (isMainModule(import.meta.url)) {
   await main(process.argv.slice(2));
 }
 
-/** @param {string} taskId @param {string} mergeBase @param {string} root @param {string | undefined} stateDir */
-async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir) {
+/** @param {string} taskId @param {string} mergeBase @param {string} root @param {string | undefined} stateDir
+ * @param {import("../src/lib/ops-catalog-source.ts").OpsCatalogApi | undefined} api */
+async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api) {
   const requireFromRepo = createRequire(join(REPO_ROOT, "package.json"));
   const { instanceStateDir } = requireFromRepo("./src/lib/feedback.ts");
   const { planDestinationRepository } = requireFromRepo("./src/lib/plan-destination.ts");
@@ -1026,7 +1028,7 @@ async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir) 
   // absence. The caller must name the unenforced scope rather than silently treating it as absent.
   if (destination.outcome === "off") return { outcome: "unreadable" };
   if (destination.outcome !== "named") return { outcome: "unreadable" };
-  const rawApi = defaultOpsCatalogApi();
+  const rawApi = api ?? defaultOpsCatalogApi();
   let defaultBranch;
   let historicalCommit;
   const historicalApi = async (path) => {
