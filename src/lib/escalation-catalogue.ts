@@ -15,7 +15,7 @@ import { readFile, readlink } from "node:fs/promises";
 import { execFileRouted } from "./spawn-helper.js";
 import { readReviewHostObservation } from "./review-capacity.js";
 import { hostname } from "node:os";
-import { systemClock, type Clock } from "./clock.js";
+import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import {
   crashLoopStatusSpoolKey, deliveredEscalationUrl, spoolIssueAction, withdrawSpooledEscalation, withdrawSpooledIssueAction,
 } from "./host-escalation-spool.js";
@@ -1684,7 +1684,7 @@ export function createHostHeadroomPage(
   const loadHistory = async (now: number): Promise<void> => {
     if (history !== undefined) return;
     const read = await ledgerRowsFor(stateDir, {
-      since: new Date(now - HEADROOM_HISTORY_MS).toISOString(),
+      since: clockFromMillisFn(() => now - HEADROOM_HISTORY_MS).iso(),
       steps: [HOST_HEADROOM_RECOVERED, HOST_HEADROOM_ESCALATED, HOST_HEADROOM_CLEARED, "run.start",
         "daemon.target", "daemon.iteration", "lane.idle_changed", "dispatch.lane_target", "dispatch.lane_target_held",
         "daemon.memory_governor", "daemon.queue_governor"],

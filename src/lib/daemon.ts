@@ -9656,12 +9656,13 @@ export async function runDaemon(
         const occupied = new Set(childTaskIds());
         await observeHostHeadroom(gate, occupied.size, async () => {
           const refusals = deps.readTerminalPreDispatchRefusalRevisions?.();
+          const headroomCreditProbe = deps.isCreditIndeterminate;
           const options: NextRunnableOpts = {
             targetRepo: deps.targetRepo,
             inputAnswer: deps.taskInputAnswer,
             releasedIds: resolveReleases(deps, planForBatch).ids,
             isOpenPr: deps.isOpenPr,
-            isCreditIndeterminate: deps.isCreditIndeterminate,
+            isCreditIndeterminate: headroomCreditProbe,
             isIndeterminate: deps.isIndeterminate,
             isCircuitTripped: deps.isCircuitTripped,
             isTerminalPreDispatchRefusalHeld: task => refusals?.has(task.id) === true &&
