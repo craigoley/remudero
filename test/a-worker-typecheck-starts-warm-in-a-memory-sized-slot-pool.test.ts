@@ -70,7 +70,7 @@ function projectWithLane(t: TestContext): { dir: string; lane: string; laneGitDi
   for (const [name, text] of Object.entries(SOURCES)) writeFileSync(join(tree.dir, name), text);
   tree.git("add", ...Object.keys(SOURCES));
   tree.git("commit", "-qm", "base");
-  const lane = join(realpathSync(dirname(tree.dir)), `${RMD_TMP_PREFIX}warm-typecheck-lane-${process.pid}-${Date.now()}`);
+  const lane = join(realpathSync(tree.dir), `lane-${Date.now()}`);
   tree.addWorktree(lane, `lane-${Date.now()}`);
   t.after(() => rmSync(lane, { recursive: true, force: true }));
   symlinkSync(join(REPO_ROOT, "node_modules"), join(lane, "node_modules"));
