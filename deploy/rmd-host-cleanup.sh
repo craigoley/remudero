@@ -2776,14 +2776,12 @@ docker_mount_inside() {
   done <<< "$DOCKER_MOUNTS"
   return 1
 }
-unit_bundles() {
-  local p="$1" files f
-  scan_find "$p" \( -name node_modules -o -name .git \) -prune -o -type f -name '*.bundle' -print || return 1
-  files="$SCAN_OUT"
+unit_bundles() {   # unit_bundles <unit> <bundle files found in it>: those not inside a repository of the unit
+  local p="$1" f
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     dump_in_repo "$f" "$p" || printf '%s\n' "$f"
-  done <<< "$files"
+  done <<< "$2"
 }
 preserve_bundles() {
   local p="$1" list="$2" name final work f
@@ -2813,9 +2811,21 @@ preserve_unit() {
   local -a repos=() heads=() ref_hashes=()
   [ -d "$p" ] && [ ! -L "$p" ] || return 0
   preserve_skip "$p" && return 0
-  scan_find "$p" -name node_modules -prune -o -name .git -prune -print; status=$?
-  entries="$SCAN_OUT"; denied="$SCAN_DENIED"
-  bundles="$(unit_bundles "$p")" || status=1
+  # W1-T15896: ONE walk finds both the unit's Git entries and its loose bundles, each pruned at node_modules and .git
+  # as the two walks it replaces were; on the host each walk cost 11 to 15 ms a unit (2026-12-03 trace).
+  scan_find "$p" -name node_modules -prune -o -name .git -prune -print -o -type f -name '*.bundle' -print; status=$?
+  denied="$SCAN_DENIED"
+  entries=""; found=""
+  while IFS= read -r entry; do
+    case "$entry" in
+      "") ;;
+      */.git) entries="$entries$entry
+" ;;
+      *) found="$found$entry
+" ;;
+    esac
+  done <<< "$SCAN_OUT"
+  bundles="$(unit_bundles "$p" "$found")"
   [ -n "$entries$bundles" ] || return 0   # no repository and no bundle: the other sweeps own it
   uid="$(owner_uid "$p")"
   if [ "$uid" != "$RUN_UID" ]; then preserve_hold "$p" "foreign owner (uid ${uid:-unknown}, pass uid $RUN_UID)"; return; fi
