@@ -6082,7 +6082,11 @@ export async function runDaemon(
   // Top-level waits are interruptible, as are phase-ticker waits that own a retrigger. Light and
   // pass ticker waits stay on the plain clock, so they cannot consume an event without reconciling it
   // through the ordinary gated full pass (W1-T2568).
-  const sleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
+  // W1-T15983: the cursor the liveness pulse reads; every idle sleep below names itself on it while pending.
+  const pulseStage = createCycleStageCursor();
+  const rawSleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
+  const sleepUntilSweepWake: typeof rawSleepUntilSweepWake = (ms) =>
+    pulseStage.during("idle_wait", daemonClock.now(), () => Promise.resolve(rawSleepUntilSweepWake(ms)));
   // Open-PR build backoff: every build-lane budget below reads the board through this one helper.
   // A throwing board read propagates exactly as `openPrCount`'s does at the same site.
   const openPrBackoff = () => ({ boardOpenPrCount: deps.boardOpenPrCount?.(), policy: opts.buildBackoff });
@@ -6339,7 +6343,6 @@ export async function runDaemon(
   let cycleStartedAtMs: number | undefined;
   // W1-T15983: what the pulse reads. It restarts the moment daemon.tick is written, before any await of the new
   // iteration, so a pulse during the tick head never names the previous iteration's last stage.
-  const pulseStage = createCycleStageCursor();
   if (deps.livenessPulse) livenessPulse = startLivenessPulse(pollIntervalMs, idleLaneClock, log,
     (sample) => reportTickLag(deps, { ...sample, lastStepBeforeBlock: deps.lastStepBeforeBlock?.(),
       ...takeSyncSpawn(deps, "pulse") }, log),
@@ -9476,7 +9479,8 @@ export async function runDaemon(
           pushes_per_pr_hour: demand.pushesPerPrHour, poll_interval_ms: pollIntervalMs, pass: passes,
         });
         try {
-          await deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" }));
+          await pulseStage.during("idle_light_pass", daemonClock.now(),
+            async () => { await deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" })); });
         } catch (e) {
           log("daemon.sweep_light.failed", { phase: "idle", error: String((e as Error)?.message ?? e) });
         }

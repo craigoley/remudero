@@ -39,12 +39,27 @@ export interface HeldCycleStage { stage: string; stageEnteredAtMs: number; itera
  */
 export function createCycleStageCursor(): {
   tick: (atMs: number) => void; enter: (stage: string, atMs: number) => void; read: () => HeldCycleStage | undefined;
+  /** Name an await the iteration makes outside its marked stages (an idle sleep, an idle light pass) for as long as
+   *  it is pending, so the pulse never reports a finished stage, aged by the wait, as the one held. */
+  during: <T>(stage: string, atMs: number, work: () => Promise<T>) => Promise<T>;
 } {
   let current: HeldCycleStage | undefined;
+  let overlay: { stage: HeldCycleStage; token: object } | undefined;
   return {
-    tick: (atMs) => { current = { stage: "tick_head", stageEnteredAtMs: atMs, iterationStartedAtMs: atMs }; },
-    enter: (stage, atMs) => { if (current) current = { stage, stageEnteredAtMs: atMs, iterationStartedAtMs: current.iterationStartedAtMs }; },
-    read: () => current,
+    tick: (atMs) => { overlay = undefined; current = { stage: "tick_head", stageEnteredAtMs: atMs, iterationStartedAtMs: atMs }; },
+    enter: (stage, atMs) => {
+      overlay = undefined;
+      if (current) current = { stage, stageEnteredAtMs: atMs, iterationStartedAtMs: current.iterationStartedAtMs };
+    },
+    read: () => overlay?.stage ?? current,
+    during: (stage, atMs, work) => {
+      if (!current) return work();
+      const outer = overlay;
+      const mine = { stage: { stage, stageEnteredAtMs: atMs, iterationStartedAtMs: current.iterationStartedAtMs }, token: {} };
+      overlay = mine;
+      const restore = (): void => { if (overlay === mine) overlay = outer; };
+      return work().finally(restore);
+    },
   };
 }
 

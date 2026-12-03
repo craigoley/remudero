@@ -47,6 +47,39 @@ test("cycle stage held criterion 1: an iteration awaiting a stage past one poll 
   assert.deepEqual(cursor.read(), { stage: "tick_head", stageEnteredAtMs: 5_000, iterationStartedAtMs: 5_000 });
   cursor.enter("selection", 5_400);
   assert.deepEqual(cursor.read(), { stage: "selection", stageEnteredAtMs: 5_400, iterationStartedAtMs: 5_000 });
+});
+
+test("cycle stage held criterion 1: an idle wait the iteration makes after its last marked stage is named as itself while pending", async () => {
+  const cursor = createCycleStageCursor();
+  assert.equal(await cursor.during("idle_wait", 0, async () => "before any tick"), "before any tick");
+  assert.equal(cursor.read(), undefined);
+  cursor.tick(0); cursor.enter("selection", 10);
+  let release!: () => void;
+  const pending = cursor.during("idle_wait", 100, () => new Promise<void>((r) => { release = r; }));
+  assert.deepEqual(cursor.read(), { stage: "idle_wait", stageEnteredAtMs: 100, iterationStartedAtMs: 0 });
+  const rows: Row[] = [];
+  cycleStageHeldTick({}, cursor.read(), 1_102, INTERVAL, (step, extra = {}) => void rows.push({ step, extra }));
+  assert.deepEqual(rows.map(r => [r.extra.stage, r.extra.stage_age_ms]), [["idle_wait", 1_002]],
+    "the pulse names the wait and its own age, not the finished selection aged by it");
+  // A nested wait (an idle light pass inside the idle sleep) names itself, then gives the outer wait back.
+  let inner!: () => void;
+  const nested = cursor.during("idle_light_pass", 200, () => new Promise<void>((r) => { inner = r; }));
+  assert.equal(cursor.read()?.stage, "idle_light_pass");
+  inner(); await nested;
+  assert.equal(cursor.read()?.stage, "idle_wait");
+  release(); await pending;
+  assert.deepEqual(cursor.read(), { stage: "selection", stageEnteredAtMs: 10, iterationStartedAtMs: 0 });
+  // A wait still pending when the next tick lands never overrides that tick's stages.
+  let late!: () => void;
+  const stale = cursor.during("idle_wait", 300, () => new Promise<void>((r) => { late = r; }));
+  cursor.tick(2_000);
+  assert.equal(cursor.read()?.stage, "tick_head");
+  late(); await stale;
+  assert.deepEqual(cursor.read(), { stage: "tick_head", stageEnteredAtMs: 2_000, iterationStartedAtMs: 2_000 });
+  // A rejected wait gives the stage back too.
+  cursor.enter("lanes", 2_100);
+  await assert.rejects(cursor.during("idle_wait", 2_200, async () => { throw new Error("sleep failed"); }));
+  assert.equal(cursor.read()?.stage, "lanes");
   // The row reports on the loop, not on work, so the quiet clock the pulse keeps is not reset by it.
   const pulse: LivenessPulseState = { lastWorkRowAtMs: 0, lastTickAtMs: 0 };
   noteDaemonRow(pulse, CYCLE_STAGE_HELD_STEP, 50_000);
