@@ -1,0 +1,252 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { runFixRung, type FixRungOptions } from "#src/cli/commands/fix.js";
+import type { Config } from "#src/lib/config.js";
+import { escalationContractRevision, escalationHeadSha, taskContractRevision, type OpenIssue } from "#src/lib/escalate.js";
+import { anchoredFixOutcome, decideFixOutcomeAction } from "#src/lib/fix-outcome.js";
+import type { WorkerResult } from "#src/lib/worker.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { fixCommandHost } from "#test/helpers/run-task-test.js";
+
+const taskId = "W1-T900529";
+const kept = "src/kept.ts";
+const shared = "src/catalog/shared.ts";
+const extra = "src/extra.ts";
+const branch = `run-${taskId}-1`;
+const prUrl = "https://github.com/acme/remudero/pull/7";
+const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
+const title = "repair the fixture";
+const contract = [{ claim: "the red is repaired", proof: `grep: repaired in ${kept}` }];
+const task = (files: string[], catalog: "ops" | "public") => ({ id: taskId, title, catalog, files, acceptance: contract });
+const yaml = (files: readonly string[]) => JSON.stringify([{
+  id: taskId, title, repo: "remudero", files, acceptance: contract, depends_on: [], type: "implement", risk: "high", verify: "auto",
+}]);
+
+function opsCatalog(files: string[]) {
+  const repo = "acme/ops";
+  const base = `repos/${repo}`;
+  const text = yaml(files);
+  const sha = (value: string) => createHash("sha1").update(value).digest("hex");
+  const commit = sha(text), tree = sha(commit), plan = sha(tree);
+  const blob = sha(`blob ${Buffer.byteLength(text)}\0${text}`);
+  const ref = `${base}/git/ref/heads/main`;
+  const responses = new Map<string, unknown>([
+    [base, { id: 28, full_name: repo, default_branch: "main" }],
+    [ref, { object: { type: "commit", sha: commit } }],
+    [`${base}/git/commits/${commit}`, { sha: commit, tree: { sha: tree } }],
+    [`${base}/git/trees/${tree}`, { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] }],
+    [`${base}/git/trees/${plan}`, { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] }],
+    [`${base}/git/blobs/${blob}`, { sha: blob, encoding: "base64", size: Buffer.byteLength(text), content: Buffer.from(text).toString("base64") }],
+  ]);
+  const reads: string[] = [];
+  return { repo, commit, ref, reads, api: async (path: string) => {
+    reads.push(path);
+    assert.ok(responses.has(path), path);
+    return responses.get(path);
+  } };
+}
+
+function fixture(t: TestContext, mainFiles: string[], catalog: "ops" | "public" = "ops", sourceLabelOnly = false) {
+  const repo = gitRepo({ scope: t });
+  const remote = gitRepo({ scope: t, bare: true });
+  repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
+  repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
+  const put = (path: string, text: string) => {
+    mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
+    writeFileSync(join(repo.dir, path), text);
+  };
+  for (const path of [kept, shared, extra]) put(path, "original\n");
+  put("plan/tasks.yaml", catalog === "public" ? yaml(mainFiles) : "[]");
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", "record at main");
+  repo.addRemote("origin", remote.dir);
+  repo.git("push", "-q", "origin", "main");
+  const publicMain = repo.git("rev-parse", "refs/remotes/origin/main");
+  repo.git("checkout", "-qb", branch);
+  put(kept, "initial PR edit\n");
+  repo.git("commit", "-qam", "initial PR edit");
+  repo.git("push", "-q", "origin", branch);
+
+  const ops = opsCatalog(mainFiles);
+  const state = join(repo.dir, ".git", "state");
+  mkdirSync(state);
+  writeFileSync(join(state, "plan-destination.json"), JSON.stringify({ repository: ops.repo, kinds: [] }));
+  // Keep the rung's state beside fixture Git metadata so neither worker staging path can see it.
+  const ledgerPath = join(state, "ledger.ndjson");
+  const read = () => readLedgerLines(ledgerPath);
+  const rows: Array<Record<string, unknown>> = [];
+  const prompts: string[] = [];
+  const issues: OpenIssue[] = [];
+  const closed: Array<{ url: string; comment: string }> = [];
+  const amendmentReads: string[] = [];
+  const scopeCalls: string[][] = [];
+  const remoteHead = () => remote.git("rev-parse", `refs/heads/${branch}`);
+  const unexpectedWrite = () => assert.fail("the fixture's scope writer refuses before writes");
+
+  async function round(files: string[], reports: string[][], override: Partial<FixRungOptions["deps"]> = {}, repairPath = kept) {
+    const headSha = remoteHead();
+    const review = {
+      state: "failure", criteria: [{ ...contract[0]!, met: false, reason: "red", proof_exec: "not_executable" }],
+      summary: "red", headSha, reviewerOutcome: "failure", capped: false, floorDegraded: false,
+      keywordOnly: false, planOnly: false, testTheater: false,
+    } satisfies FixRungOptions["initialReview"];
+    const runId = "private-fix-run-marker";
+    const roundTask = { ...task(files, catalog), design: "private-task-record-marker",
+      ...(sourceLabelOnly ? { catalog: undefined, sourcePath: catalog === "ops" ? "tasks.yaml" : "plan/tasks.yaml" } : {}) };
+    let call = 0;
+    return runFixRung({
+      taskId, runId, task: roundTask,
+      prUrl, branch, worktreePath: repo.dir, initialSessionId: "initial", mount, settingsFile: join(repo.dir, "settings.json"),
+      config: { root: join(repo.dir, ".git"), workerProviders: { harnessCommitsFix: true } } as Config,
+      budgetUsd: 10, strikeCap: 1, initialReview: review, guardRoundHead: true,
+      reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
+      partialRepairTypecheck: { typecheck: async () => ({ status: 0, output: "", timedOut: false }) },
+      escalationJudge: async () => ({ decision: "deliver", reason: "fixture delivers" }),
+      deps: {
+        spawn: async ({ prompt }) => {
+          const report = reports[call++];
+          assert.ok(report, "unexpected worker round");
+          prompts.push(prompt);
+          put(report.length ? kept : repairPath, `repaired in round ${prompts.length}\n`);
+          return {
+            provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1,
+            text: report.length ? `FIX_OUTCOME: NEEDS_SCOPE ${report.join(",")}` : "FIX_OUTCOME: FIXED",
+            blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+            model: "sonnet", effort: "medium", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
+            modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+          } satisfies WorkerResult;
+        },
+        opsScopeAmendment: { catalogLookup: {
+          api: ops.api,
+          opsSnapshot: { outcome: "malformed", counts: {} as never },
+          readLastGood: async () => ({ outcome: "none", reason: "no_record" }),
+        } },
+        fetchPrBody: async () => { amendmentReads.push("read body"); return `Remudero-Task: ${taskId}`; },
+        fetchPrDiffFiles: async () => [kept],
+        readLiveState: async () => ({ ok: true, state: "OPEN" }),
+        scopeAmendmentWritePorts: {
+          repoDir: repo.dir, findShard: unexpectedWrite, lookupIdentity: unexpectedWrite, probeExisting: unexpectedWrite,
+          worktreePathFor: unexpectedWrite, worktreeAdd: unexpectedWrite, worktreeRemove: unexpectedWrite, writeFile: unexpectedWrite,
+          gitAdd: unexpectedWrite, gitCommit: unexpectedWrite, gitPush: unexpectedWrite, createPr: unexpectedWrite,
+          recordIdentity: unexpectedWrite, updateBranch: unexpectedWrite,
+        },
+        push: (_path, ref, head) => { repo.git("push", "-q", "origin", `${head}:refs/heads/${ref}`); },
+        readRemoteBranchHead: async () => remoteHead(),
+        waitForCiGreen: async () => "green",
+        runReview: async () => ({ ...review, state: "success", headSha: remoteHead() }),
+        issues: {
+          create: (issueTitle, body) => {
+            const number = issues.length + 1;
+            const url = `https://github.com/acme/remudero/issues/${number}`;
+            issues.push({ number, title: issueTitle, body, url });
+            return url;
+          },
+          listOpen: () => issues.filter(issue => !closed.some(({ url }) => url === issue.url)),
+          closeWithComment: (url, comment) => { closed.push({ url, comment }); },
+        },
+        ledgerPath, log: (step, fields) => {
+          rows.push({ step, task_id: taskId, pr_number: 7, ...fields });
+          if (step === "fix.scope_needed") scopeCalls.push(fields?.paths as string[]);
+        },
+        say: () => {}, account: result => result,
+        ...override,
+      },
+    }, fixCommandHost());
+  }
+  const scopeRows = () => rows.filter(row => row.step === "fix.scope_amendment");
+  const landedText = (path: string) => remote.git("show", `${remoteHead()}:${path}`);
+  return { repo, ops, publicMain, state, read, rows, prompts, issues, closed, amendmentReads, scopeCalls, scopeRows, remoteHead, landedText, round };
+}
+
+test("W1-T15277 criterion 1: a declaration in both contracts goes back to the worker on the same rung", async t => {
+  for (const catalog of ["ops", "public"] as const) {
+    const f = fixture(t, [kept, "src/catalog/*"], catalog, true);
+    await f.round([kept, "src/catalog/*"], [[shared], []], {}, shared);
+    const commit = catalog === "ops" ? f.ops.commit : f.publicMain;
+    assert.deepEqual(f.scopeRows().map(row => [row.outcome, row.paths, row.record_commit]), [["already-declared", [shared], commit]]);
+    assert.equal(f.issues.length, 0);
+    assert.deepEqual(f.scopeCalls, []);
+    assert.equal(f.prompts.length, 2);
+    assert.ok(f.prompts[1]!.includes(`${shared} are declared in ${taskId}'s files at ${catalog} main ${commit}`));
+    assert.match(f.prompts[1]!, /Edit them, do not report NEEDS_SCOPE for them/);
+    assert.equal(f.landedText(shared), "repaired in round 2");
+    if (catalog === "ops") assert.ok(f.ops.reads.includes(f.ops.ref), "a pinned snapshot cannot prove fresh scope");
+  }
+});
+
+test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carries only the undeclared path", async t => {
+  const moved = fixture(t, [kept, shared]);
+  const result = await moved.round([kept], [[shared]]);
+  assert.equal(result.outcome, "stood_down");
+  assert.equal(result.strikes, 0);
+  assert.equal(moved.amendmentReads.length, 0);
+  assert.deepEqual(moved.issues, []);
+  const stopped = moved.rows.find(row => row.site === "rung.scope_contract_moved");
+  assert.deepEqual([stopped?.paths, stopped?.record_commit], [[shared], moved.ops.commit]);
+
+  const mixed = fixture(t, [kept, shared]);
+  await mixed.round([kept, shared], [[shared, extra]]);
+  assert.deepEqual(mixed.scopeCalls, [[extra]]);
+  assert.deepEqual(mixed.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [extra]);
+  assert.match(mixed.issues[0]?.body ?? "", /needs a scope decision for these exact paths/);
+  assert.ok(mixed.issues[0]?.body?.includes(extra));
+  assert.ok(!mixed.issues[0]?.body?.includes(shared));
+});
+
+test("W1-T15277 criterion 3: a changed ledgered contract closes the issue and admits a round", async t => {
+  for (const rotated of [false, true]) {
+    const f = fixture(t, [kept, shared]);
+    await f.round([kept], [[extra]]);
+    const issue = f.issues[0]!;
+    assert.equal(escalationHeadSha(issue.body), f.remoteHead());
+    assert.equal(escalationContractRevision(issue.body), undefined);
+    const recorded = taskContractRevision(task([kept], "ops"));
+    const current = taskContractRevision(task([kept, shared], "ops"));
+    if (rotated) writeLedger([], { dir: f.state, rotations: [{ at: new Date().toISOString(), rows: f.read(), gz: true }] });
+    await f.round([kept, shared], [[]]);
+    assert.equal(f.prompts.length, 2);
+    assert.equal(f.closed[0]?.url, issue.url);
+    assert.ok(f.closed[0]?.comment.includes(`recorded ${recorded}, current ${current}`));
+  }
+});
+
+test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain their holds", async t => {
+  const testPath = "test/a-repaired-case.test.ts";
+  const testOnly = anchoredFixOutcome(`FIX_OUTCOME: NEEDS_SCOPE ${testPath}`);
+  assert.deepEqual(decideFixOutcomeAction(testOnly, { admitTests: true }), { kind: "commit" });
+
+  const unreadable = fixture(t, [kept, shared], "public");
+  unreadable.repo.git("update-ref", "-d", "refs/remotes/origin/main");
+  await unreadable.round([kept], [[shared]]);
+  assert.deepEqual(unreadable.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
+
+  const f = fixture(t, [kept, shared]);
+  await f.round([kept], [[shared]], { scopeDeclaredAtCatalogMain: async () => ({ unreadable: "fixture read refused" }) });
+  assert.deepEqual(f.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
+  const issue = f.issues[0]!;
+  const recorded = taskContractRevision(task([kept], "ops"));
+  const birth = f.read().find(row => row.step === "escalation.issue_opened");
+  assert.deepEqual(birth?.triage_subject && (birth.triage_subject as Record<string, unknown>).recordedContractRevision, recorded);
+  assert.doesNotMatch(issue.body ?? "", /\*\*(Contract|Run):\*\*|private-fix-run-marker|private-task-record-marker/);
+  assert.ok(!issue.body?.includes(recorded));
+
+  const stillHeld = async (files: string[]) => {
+    const held = await f.round(files, []);
+    assert.match(held.reason, /ALREADY OPEN/);
+    assert.equal(f.prompts.length, 1);
+    assert.deepEqual(f.closed, []);
+  };
+  await stillHeld([kept]);
+  for (const badRow of [undefined, { ...birth, triage_subject: { recordedContractRevision: [] } }]) {
+    writeLedger(badRow ? [badRow] : [], { dir: f.state });
+    await stillHeld([kept, shared]);
+  }
+  writeLedger([birth!], { dir: f.state });
+  issue.body += `\n**Contract:** ${taskContractRevision(task([kept, shared], "ops"))}\n`;
+  await stillHeld([kept, shared]);
+});
