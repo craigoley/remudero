@@ -200,6 +200,27 @@ export function admissionTier(verdict: Pick<ShadowVerdict, "wouldAdmit" | "reaso
   return verdict.reasons.every((reason) => reason === "uncertainty") ? "uncertain" : "shortfall";
 }
 
+/**
+ * Why a reservation ledger is not complete enough for a strict validation start, one `ledger-incomplete:` detail per
+ * cause, each entry named by id: the refusal row then says which reservation (and whether it is uncertain, its walk
+ * incomplete, or its walk never recorded) held the start, not only that one did. Empty when the ledger is complete.
+ */
+export function ledgerIncompleteCauses(ledger: HostMemoryReading | undefined): string[] {
+  if (!ledger) return ["ledger-incomplete:unread"];
+  if (ledger.state !== "present") return [`ledger-incomplete:state-${ledger.state}`];
+  const causes: string[] = [];
+  if (ledger.scope !== "host") causes.push(`ledger-incomplete:scope-${ledger.scope}`);
+  for (const key of ["uncertain", "incompleteWalk", "localScope", "unreadable"] as const) {
+    if (ledger.counts[key] !== 0) causes.push(`ledger-incomplete:count-${key}=${ledger.counts[key]}`);
+  }
+  for (const entry of ledger.entries) {
+    if (entry.status === "uncertain") causes.push(`ledger-incomplete:entry ${entry.id} uncertain${entry.holdReason ? ` ${entry.holdReason}` : ""}`);
+    else if (entry.walkComplete === false) causes.push(`ledger-incomplete:entry ${entry.id} walk-incomplete`);
+    else if (entry.walkComplete !== true) causes.push(`ledger-incomplete:entry ${entry.id} walk-unrecorded`);
+  }
+  return causes;
+}
+
 /** The strict window issues a second sample cures, and the readings that are unmeasured only because of them. */
 const STRICT_WINDOW_ISSUES: ReadonlySet<string> = new Set(["strict-observation-stale", "strict-observation-crossing-stale"]);
 const STRICT_WINDOW_DERIVED: ReadonlySet<string> = new Set(["host-swap-unavailable", "container-pressure-incomplete", "swap-in-unmeasured"]);
@@ -337,9 +358,8 @@ function validationSnapshot(request: AdmissionRequest, root: string, ports: Admi
   if (!evidence) issues.push("strict-observation-unavailable");
   else if (evidence.kind === "unavailable") issues.push(...evidence.reasons);
   const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
-  if (!ledger || ledger.state !== "present" || ledger.scope !== "host" || ledger.counts.uncertain !== 0 ||
-      ledger.counts.incompleteWalk !== 0 || ledger.counts.localScope !== 0 || ledger.counts.unreadable !== 0 ||
-      ledger.entries.some(e => e.status === "uncertain" || e.walkComplete !== true)) issues.push("ledger-incomplete");
+  const ledgerCauses = ledgerIncompleteCauses(ledger);
+  if (ledgerCauses.length > 0) issues.push("ledger-incomplete", ...ledgerCauses);
   if (basis.kind !== "measured") issues.push(basis.reason);
   else if (!finite(basis.estimateMib) || basis.estimateMib === 0 || !finite(basis.typicalMib) ||
       basis.typicalMib > basis.estimateMib || !Number.isSafeInteger(basis.samples) || basis.samples <= 0 ||
