@@ -78,11 +78,11 @@ function incidentAt(level: { k: number; n: number }, between: Array<{ clean: num
 }
 
 /** The current reviewer after the fix, its units in `pattern` order on one fresh sha. */
-function afterFixInOrder(shape: ReturnType<typeof incidentAt>, pattern: string, retested = affectedHeads(shape.state)) {
+function afterFixInOrder(shape: ReturnType<typeof incidentAt>, pattern: string, retested = affectedHeads(shape.state), ordered?: string[]) {
   const s = structuredClone(shape.state);
   const fixed = fake("fixed-pattern");
   s.shas[fixed] = patternRecord(fixed, s.seq + 1, pattern, retested);
-  return health.returnedToBaseline(s, s.incident!, fixed);
+  return health.returnedToBaseline(s, s.incident!, fixed, ordered === undefined ? undefined : [...ordered, fixed]);
 }
 
 /** The current reviewer after the fix: clean reviews, then the remaining background refusals. */
@@ -304,6 +304,17 @@ test("the sequential close requires successful reviews of the affected PR heads 
   delete incomplete.state.shas[early.sha];
   assert.equal(afterFix(incomplete, 39, 0).returned, false,
     "an older checkpoint that already pooled a contributor cannot prove recovery");
+
+  const lateIntermediate = incidentAt({ k: 3, n: 3 }, [{ clean: 0, refused: 3 }]);
+  const order = Object.keys(lateIntermediate.state.shas);
+  const intermediate = shaRecord(fake("late-intermediate-refusal"), ++lateIntermediate.state.seq, 0, 1);
+  lateIntermediate.state.shas[intermediate.sha] = intermediate;
+  order.splice(1, 1, intermediate.sha);
+  const head = Object.keys(intermediate.units)[0]!;
+  const recovered = affectedHeads(lateIntermediate.state);
+  assert.equal(afterFixInOrder(lateIntermediate, "p".repeat(39), recovered.filter((unit) => unit !== head), order).returned, false,
+    "an intermediate SHA's late refusal requires a retest");
+  assert.equal(afterFixInOrder(lateIntermediate, "p".repeat(39), recovered, order).test?.kind, "sequential");
 });
 
 test("a clean stretch shorter than the regressed sample does not close the incident", () => {
@@ -374,6 +385,20 @@ test("a clean stretch shorter than the regressed sample does not close the incid
   assert.equal(carried.shas[previous.sha]?.units[unresolved], "carried");
   assert.equal(health.returnedToBaseline(carried, carried.incident!, newer).returned, false,
     "a carried refusal still interrupted the stretch on the older code");
+
+  // A later rated refusal must not replace the first interruption on the same older SHA.
+  const twoRefusals = structuredClone(shape.state);
+  health.ingestReviewerHealthRows(twoRefusals, [
+    shadowOutcome(older, retested[0]!),
+    ...retested.slice(1, 12).map((unit) => shadowOutcome(newer, unit)),
+    shadowOutcome(older, retested[0]!, true),
+    ...retested.slice(12).map((unit) => shadowOutcome(newer, unit)),
+    ...Array.from({ length: 5 }, (_, i) => shadowOutcome(newer, fresh(i))),
+  ]);
+  assert.equal(health.returnedToBaseline(twoRefusals, twoRefusals.incident!, newer).returned, false);
+  health.ingestReviewerHealthRows(twoRefusals, [shadowOutcome(older, fresh(20), true)]);
+  assert.equal(health.returnedToBaseline(twoRefusals, twoRefusals.incident!, newer).returned, false,
+    "a second refusal does not join the two earlier clean stretches");
   const back = afterFix(shape, 25, 0);
   assert.equal(back.returned, true, "25 unbroken");
   assert.equal(back.test?.kind, "sequential");
@@ -446,6 +471,13 @@ test("a storm that came and went is measured at the rate across the whole incide
   const withoutLull = sequentialAt(partialGapless);
   const withLull = sequentialAt(partialGap);
   assert.ok(withoutLull && withLull && withLull.n > withoutLull.n);
+
+  const actualPath = Object.keys(partialGap.state.shas);
+  const lateGap = partialGap.state.shas[actualPath[1]!]!;
+  lateGap.seq = ++partialGap.state.seq;
+  assert.equal(afterFixInOrder(partialGap, "p".repeat(withoutLull.n), affectedHeads(partialGap.state), actualPath).returned, false,
+    "an intervening post belongs to the window even if it first records its SHA after the burst");
+  assert.equal(afterFixInOrder(partialGap, "p".repeat(withLull.n), affectedHeads(partialGap.state), actualPath).test?.kind, "sequential");
 
   // A post on the newest burst SHA also lengthens the clean requirement. The older burst had
   // an ordinary post too, so both cases must measure their whole windows.

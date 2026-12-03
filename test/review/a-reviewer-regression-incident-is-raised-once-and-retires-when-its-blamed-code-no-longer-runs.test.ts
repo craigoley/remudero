@@ -120,7 +120,7 @@ function harness(t: TestContext, lane: Partial<MainRepairLane> = {}) {
     return { rows: cursor === null && archived.length > 0 ? [...archived] : queue.splice(0), cursor: { liveOffset: 0 } };
   };
   const git: health.GitText = async (args) => {
-    if (args[0] === "rev-list" && args[1] === "--ancestry-path") return args[2]!.split("..")[1]!;
+    if (args[0] === "rev-list" && args[1] === "--ancestry-path") return args.at(-1)!.split("..")[1]!;
     throw new Error(`no git in this fixture: ${args[0]}`);
   };
   const evaluate = (originMainSha: string | null) =>
@@ -393,6 +393,7 @@ test("a legacy reviewer-health checkpoint recovers overwritten refusals from its
   state.pooled = { k: 16, n: 5267, shas: 1475 };
   state.seq = 1475;
   state.shas = {};
+  const before = fake("legacy-before-incident");
   const regressed = fake("legacy-regressed");
   const later = fake("legacy-background");
   const fixed = fake("legacy-fixed");
@@ -403,9 +404,12 @@ test("a legacy reviewer-health checkpoint recovers overwritten refusals from its
   });
   const affected = prior.slice(0, 20);
   const unaffected = prior.slice(20);
+  const carried = { pr_url: `${PULL}/29996`, head_sha: fake("legacy-carried-head") };
   const archive = [
+    row(before, carried, true),
     ...affected.map((unit) => row(regressed, unit, true)),
     ...unaffected.map((unit) => row(regressed, unit, false)),
+    row(regressed, carried, true),
     row(regressed, prior[0]!, false),
     row(later, prior[0]!, true),
     row(later, unaffected[0]!, true),
@@ -422,6 +426,7 @@ test("a legacy reviewer-health checkpoint recovers overwritten refusals from its
     delete rec.unitFailureAt;
     delete rec.unitFirstCounted;
     delete rec.lastRefusalAt;
+    delete rec.lastUnratedRefusalAt;
   }
   const outcomes = (complete: boolean) => [
     ...affected.slice(complete ? 0 : 1).map((unit) => row(fixed, unit, false)),
@@ -435,7 +440,7 @@ test("a legacy reviewer-health checkpoint recovers overwritten refusals from its
     await h.evaluate(fixed);
     if (complete) {
       assert.equal(h.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential",
-        "the originally unaffected legacy post can still be a background refusal");
+        "a legacy post or an already-carried refusal does not add an affected head");
     } else {
       assert.ok(h.load().incident, "the overwritten refusal still needs a successful review on newer code");
     }
