@@ -19,7 +19,8 @@
     - W1-T10878
   files: []
   status: queued
-  priority: 4
+  # queue judge: priority=6.5 evidence=1ab9e58f5e061509
+  priority: 6.5  # queue-judge-2026-12-03: Task held for human verification; priority less critical
   attempts: 0
   rationale: The operator requested durable plan custody of the remaining approved
     smart-router/automation/resource follow-ups so the long-running chat can close without losing
