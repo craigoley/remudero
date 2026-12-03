@@ -93,8 +93,9 @@ test("the machine-readable reviewer verdict contract is byte-identical to its pr
   // W1-T11428, which deliberately adds the UNABLE verdict form for a reviewer that could not inspect, and once for
   // W1-T13849, which requires tagged (a)/(c) FAILs and gives (b) its own REVIEW_FOLLOW_UP line.
   // Re-measured for W1-T14161, which adds COUNTEREXAMPLE_PRODUCER_RULE to the contract's class block, and for
-  // W1-T15490, which adds LIKELIHOOD_BAR_RULE right after it.
+  // W1-T15490, which adds LIKELIHOOD_BAR_RULE right after it, and for Craig's 2026-12-03 R1 ruling, which adds
+  // BLOCKING_DEFECT_RULE right after that.
   const sha = (n: number) => createHash("sha256").update(reviewerVerdictContract(n), "utf8").digest("hex");
-  assert.equal(sha(1), "25dcf0acefb7fe7f5627daa10fa57ac5cbb7fb3d0474240cfebd105e374918f3");
-  assert.equal(sha(3), "733f5b11e637490b99eb904c8fde21194984c476bcc4792639bfab36bff02399");
+  assert.equal(sha(1), "2c2418dd9a02568241448e4924ee62a46d7e64b0687113fb38f583f543adff91");
+  assert.equal(sha(3), "3f97a22c90b4648c35846e5f7baf85623bdcd236e46719702cf9c84ad7214909");
 });
