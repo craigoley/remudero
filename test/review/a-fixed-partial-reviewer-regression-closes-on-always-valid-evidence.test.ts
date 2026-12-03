@@ -24,6 +24,7 @@ const tick = (): string => new Date((clock += 1000)).toISOString();
 function patternRecord(sha: string, seq: number, pattern: string, retested: string[] = []): ShaRecord {
   const units: ShaRecord["units"] = {};
   const unitOutcomeAt: NonNullable<ShaRecord["unitOutcomeAt"]> = {};
+  const unitFirstCounted: NonNullable<ShaRecord["unitFirstCounted"]> = {};
   const firstSeen = tick();
   let posted = 0, refused = 0;
   for (const [i, c] of [...pattern].entries()) {
@@ -31,9 +32,10 @@ function patternRecord(sha: string, seq: number, pattern: string, retested: stri
     const unit = c === "p" ? retested[posted++] ?? fresh : fresh;
     units[unit] = c === "r" ? "setup-refused" : "posted";
     unitOutcomeAt[unit] = tick();
+    unitFirstCounted[unit] = { at: unitOutcomeAt[unit]!, failed: c === "r" };
     if (c === "r") refused += 1;
   }
-  return { sha, seq, firstSeen, healed: false, units, unitOutcomeAt, reasons: refused > 0 ? { "head-task-metadata-unavailable": refused } : {} };
+  return { sha, seq, firstSeen, healed: false, units, unitOutcomeAt, unitFirstCounted, reasons: refused > 0 ? { "head-task-metadata-unavailable": refused } : {} };
 }
 
 function shaRecord(sha: string, seq: number, posted: number, refused: number, regressedAt?: string): ShaRecord {
@@ -121,6 +123,7 @@ test("a fixed partial reviewer regression closes on the sequential test where th
   // ordering evidence doesn't invalidate the fresh outcomes recorded after the upgrade.
   const legacy = shaRecord(fake("legacy-clean-prefix"), ++shape.state.seq, 1, 0);
   delete legacy.unitOutcomeAt;
+  delete legacy.unitFirstCounted;
   shape.state.shas[legacy.sha] = legacy;
   const refused = Math.floor((closed.n * 6) / 1000);
   assert.equal(afterFix(shape, closed.n - refused, refused).test?.kind, "sequential");
@@ -131,8 +134,10 @@ test("a fixed partial reviewer regression closes on the sequential test where th
   const upgraded = incidentAt({ k: 5, n: 100 });
   const onset = upgraded.state.shas[upgraded.incident.regressedSha]!;
   delete onset.unitOutcomeAt;
+  delete onset.unitFirstCounted;
   const saved = patternRecord(fake("legacy-retests"), ++upgraded.state.seq, "ppppp", affectedHeads(upgraded.state));
   delete saved.unitOutcomeAt;
+  delete saved.unitFirstCounted;
   upgraded.state.shas[saved.sha] = saved;
   assert.equal(afterFixInOrder(upgraded, `${"p".repeat(closed.n - refused)}${"r".repeat(refused)}`, []).test?.kind, "sequential",
     `the saved retests count, and the dated outcomes close it at ${closed.n}`);
@@ -188,6 +193,25 @@ test("invariant: reading the sequential test at every review errs at most half t
     assert.ok(Math.abs(crossed + stillAlive - 1) < 1e-9, `${level.k} of ${level.n}: no mass lost (${crossed} + ${stillAlive})`);
     assert.ok(crossed <= health.REVIEWER_CLOSE_ALPHA / 2, `${level.k} of ${level.n}: P(ever close) = ${crossed}`);
   }
+
+  // Sample 800 first attempts, with nine refusals near the null rate. A successful retry on the
+  // same SHA revalidates the head, but the first refusal still belongs to the sample.
+  const level = { k: 5, n: 100 };
+  const { state, incident } = incidentAt(level);
+  const current = fake("first-attempts");
+  const retested = affectedHeads(state);
+  const rows = [];
+  for (let i = 0; i < 800; i++) {
+    const [pr_url, head_sha] = (retested[i] ?? `${PULL}/${90_000 + i}#${current}`).split("#");
+    const base = { reviewer_code_sha: current, pr_url, head_sha };
+    if (i > 0 && i <= 630 && i % 70 === 0) rows.push({ ...base, step: "review.semantic_setup_refused", ts: tick() });
+    rows.push({ ...base, step: "review.posted", ts: tick() });
+  }
+  health.ingestReviewerHealthRows(state, rows);
+  assert.deepEqual(health.shaCounts(state.shas[current]!), { k: 0, n: 800 }, "the interval path still credits retries");
+  assert.equal(health.sequentialCloseEvidence(0, 800, level).closes, true, "dropping refusals would close");
+  assert.equal(health.sequentialCloseEvidence(9, 800, level).closes, false);
+  assert.equal(health.returnedToBaseline(state, incident, current).returned, false, "retry successes do not erase trials");
 });
 
 test("a reviewer failing at or above its regressed rate carries no evidence of a fix, however far above", () => {
@@ -220,8 +244,9 @@ test("the sequential close requires successful reviews of the affected PR heads 
     "a later post on the original SHA does not erase the affected case");
   assert.equal(afterFixInOrder(shape, clean, retested).test?.kind, "sequential");
 
-  const legacy = patternRecord(fake("legacy-post"), shape.state.seq + 1, clean, retested);
+  const legacy = patternRecord(fake("legacy-post"), ++shape.state.seq, "p", retested);
   delete legacy.unitOutcomeAt;
+  delete legacy.unitFirstCounted;
   shape.state.shas[legacy.sha] = legacy;
   assert.equal(health.returnedToBaseline(shape.state, shape.incident, legacy.sha).returned, false,
     "a legacy state without completion times cannot prove an unbroken stretch");
@@ -229,10 +254,10 @@ test("the sequential close requires successful reviews of the affected PR heads 
     const [pr_url, head_sha] = unit.split("#");
     return { pr_url, head_sha, reviewer_code_sha: legacy.sha, ts: tick(), step: "review.posted" };
   }));
-  assert.equal(health.returnedToBaseline(shape.state, shape.incident, legacy.sha).test?.kind, "sequential",
-    "new terminal rows for the same PR heads establish fresh evidence");
+  assert.equal(afterFixInOrder(shape, clean, retested.slice(1)).test?.kind, "sequential",
+    "new terminal rows for the same heads revalidate them, and fresh trials establish the clean stretch");
   legacy.unitOutcomeAt![retested[0]!] = "";
-  assert.equal(health.returnedToBaseline(shape.state, shape.incident, legacy.sha).returned, false,
+  assert.equal(afterFixInOrder(shape, clean, retested.slice(1)).returned, false,
     "an invalid completion time in new data is not a trustworthy observation");
 
   const run = incidentAt({ k: 3, n: 3 });
@@ -259,9 +284,20 @@ test("the sequential close requires successful reviews of the affected PR heads 
   const refusedAt = onsetRec.unitOutcomeAt![overwritten!]!;
   onsetRec.units[overwritten!] = "posted";
   delete onsetRec.unitOutcomeAt;
+  delete onsetRec.unitFirstCounted;
   retried.state.carriedFailures = { [overwritten!]: { "head-task-metadata-unavailable": { sha: regressedSha, at: refusedAt, postedAt: tick() } } };
   assert.equal(afterFixInOrder(retried, "p".repeat(25), others).returned, false, "19 of 20 heads retested is not enough");
   assert.equal(afterFixInOrder(retried, "p".repeat(25), [...others, overwritten!]).test?.kind, "sequential");
+
+  const moved = structuredClone(retried);
+  const later = patternRecord(fake("moved-carry"), ++moved.state.seq, "");
+  const refusedAgainAt = tick();
+  later.units[overwritten!] = "setup-refused";
+  moved.state.shas[later.sha] = later;
+  moved.state.carriedFailures![overwritten!]!["head-task-metadata-unavailable"] = { sha: later.sha, at: refusedAgainAt };
+  assert.equal(afterFixInOrder(moved, "p".repeat(25), others).returned, false,
+    "the later refusal does not make the old case disappear from revalidation");
+  assert.equal(afterFixInOrder(moved, "p".repeat(25), [...others, overwritten!]).test?.kind, "sequential");
 
   const incomplete = structuredClone(run);
   delete incomplete.state.shas[early.sha];
@@ -365,7 +401,7 @@ test("a storm that came and went is measured at the rate across the whole incide
   const intermittentPartial = incidentAt(partial, [{ clean: 8, refused: 20, burstClean: 5 }]);
   // A larger comparison family delays the independent interval test in both replays.
   for (const shape of [gaplessPartial, intermittentPartial]) {
-    shape.state.pooled = { k: 1_600, n: 526_700, shas: 147_500 };
+    shape.state.pooled = { k: 160_000, n: 52_670_000, shas: 14_750_000 };
   }
   const partialClose = afterFix(gaplessPartial, 40, 0);
   assert.equal(partialClose.test?.kind, "sequential", "each affected head is verified");
@@ -374,17 +410,26 @@ test("a storm that came and went is measured at the rate across the whole incide
   assert.ok(intermittentClose && intermittentClose.n > 40);
 
   // The required look can tie after rounding even when the bounds differ. Five posts between two 3/3
-  // bursts distinguish the closes by one look.
+  // bursts still distinguish the closes.
   const twoBursts = incidentAt({ k: 3, n: 3 }, [{ clean: 0, refused: 3 }]);
   const fiveBetween = incidentAt({ k: 3, n: 3 }, [{ clean: 5, refused: 3 }]);
   const gaplessLook = sequentialAt(twoBursts)!;
   const withGap = sequentialAt(fiveBetween)!;
   assert.equal(gaplessLook.n, 39);
-  assert.equal(withGap.n, 40);
+  assert.ok(withGap.n > gaplessLook.n);
   // The same five posts on the first regressed SHA, after its own burst, lower the window's bound just as much
   // (6 of 11), so they take the extra look too.
   const postsOnFirst = incidentAt({ k: 3, n: 8 }, [{ clean: 0, refused: 3 }]);
-  assert.equal(sequentialAt(postsOnFirst)!.n, 40);
+  assert.equal(sequentialAt(postsOnFirst)!.n, withGap.n);
+
+  // Both window bounds can already be lower than the newest burst's bound. A single post
+  // between those partial bursts still has to make the recovery strictly later.
+  const partialGapless = incidentAt({ k: 4, n: 8 }, [{ clean: 0, refused: 12, burstClean: 5 }]);
+  const partialGap = incidentAt({ k: 4, n: 8 }, [{ clean: 1, refused: 12, burstClean: 5 }]);
+  const withoutLull = sequentialAt(partialGapless);
+  const withLull = sequentialAt(partialGap);
+  assert.ok(withoutLull && withLull && withLull.n > withoutLull.n);
+
 });
 
 test("a total outage still closes no later than the interval test closes it", () => {

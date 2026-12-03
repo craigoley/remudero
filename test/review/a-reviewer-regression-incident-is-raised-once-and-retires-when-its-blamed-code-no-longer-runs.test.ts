@@ -313,6 +313,7 @@ test("where the sequential close and the no-heal close both apply, the incident 
     const affected = Object.keys(onset.units);
     current.units = Object.fromEntries(Object.entries(current.units).map(([unit, cls], i) => [affected[i] ?? unit, cls]));
     current.unitOutcomeAt = Object.fromEntries(Object.keys(current.units).map((unit) => [unit, tick()]));
+    current.unitFirstCounted = Object.fromEntries(Object.entries(current.unitOutcomeAt).map(([unit, at]) => [unit, { at, failed: false }]));
     state.shas[current.sha] = current;
     state.seq = current.seq;
     state.incident = {

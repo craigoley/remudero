@@ -137,6 +137,8 @@ export interface ReviewerShaRecord {
   units: Record<string, ReviewerOutcomeClass>;
   /** Completion time of the counted outcome for each unit. Older state files lack these times. */
   unitOutcomeAt?: Record<string, string>;
+  /** First counted outcome on this SHA. Retries can establish recovery but cannot replace a rated trial. */
+  unitFirstCounted?: Record<string, { at: string; failed: boolean }>;
   /** Most recent counted failure time for each unit, retained when the same SHA later posts. */
   unitFailureAt?: Record<string, string>;
   /** Reasons of the failing units, the incident's failure signature. */
@@ -506,6 +508,10 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
     else if (first.sha !== sha || first.at !== outcome.at) cls = "withheld-success";
   }
   const prior = rec.units[outcome.unit];
+  // Freeze the trial before the health counters can carry a refusal or let a retry overwrite it.
+  if (isCountedOutcome(cls) && (prior === undefined || (!isCountedOutcome(prior) && prior !== "carried"))) {
+    (rec.unitFirstCounted ??= {})[outcome.unit] ??= { at: outcome.at, failed: isFailure(cls) };
+  }
   if (cls === "posted") {
     notePosted(state, outcome.unit, outcome.at);
     if (prior === "posted" && rec.unitOutcomeAt?.[outcome.unit] === undefined) {
@@ -885,31 +891,47 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   if (from === undefined) return { returned: false, judgment };
   const affected = new Map<string, number>();
   const carried = carriedFailuresBySha(state);
-  let wk = 0, wn = 0;
+  const legacyPosts = new Set<string>();
+  let wk = 0, wn = 0, earlierPosts = 0;
   for (const rec of Object.values(state.shas)) {
     if (rec.healed || rec.seq < from || rec.seq > since) continue;
     const c = shaCounts(rec);
     wk += c.k;
     wn += c.n;
+    if (rec.seq >= incident.regressedSeq && rec.seq < since) earlierPosts += c.n - c.k;
+    for (const [unit, cls] of Object.entries(rec.units)) {
+      if (cls === "posted" && rec.unitOutcomeAt?.[unit] === undefined) legacyPosts.add(unit);
+    }
     for (const [unit, time] of Object.entries(failureTimes(rec, carried))) {
       const at = Date.parse(time);
       affected.set(unit, Math.max(affected.get(unit) ?? -Infinity, Number.isFinite(at) ? at : -Infinity));
     }
   }
 
+  // A late refusal can move the saved carry record after a same-SHA post erased the old class. If a legacy
+  // head posted in the incident window and now has a newer refusal record, require a retest of that case too.
+  for (const [sha, units] of carried) {
+    const rec = state.shas[sha];
+    if (rec === undefined || rec.seq <= since || rec.healed) continue;
+    for (const [unit, first] of units) {
+      if (!legacyPosts.has(unit)) continue;
+      const at = Date.parse(first.at);
+      if (Number.isFinite(at)) affected.set(unit, Math.max(affected.get(unit) ?? -Infinity, at));
+    }
+  }
   const postFix = revalidatedPostFix(state, since, affected, carried);
   const minimum = Math.max(level.n, affected.size);
   if (postFix === null || postFix.stretch < minimum) return { returned: false, judgment };
 
-  // Where the window's bound is lower than the newest level's, whichever posts lowered it (on a clean sha between
-  // bursts, or on a regressed sha after its own burst), require one later look and one more clean review than the
-  // newest level's test would. The extra look also handles two bounds crossing on the same integer look.
+  // A lower window bound raises the clean floor. Also reserve one further observation for each earlier post
+  // in the incident, so an added lull still lengthens the wait when weaker bounds tie at an integer look.
   const newest = sequentialLevelLower(level);
   const lower = Math.min(newest, sequentialLevelLower({ k: wk, n: wn }));
   if (lower <= 0) return { returned: false, judgment };
   const delay = lower < newest ? 1 : 0;
-  const requiredStretch = Math.max(Math.ceil(minimum * (newest / lower)), minimum + delay);
-  const sequential = evidenceAtLowerBound(postFix.k, postFix.n - delay, lower);
+  const reserve = delay * earlierPosts;
+  const requiredStretch = Math.max(Math.ceil(minimum * (newest / lower)), minimum + delay) + reserve;
+  const sequential = evidenceAtLowerBound(postFix.k, postFix.n - delay - reserve, lower);
   return sequential.closes && postFix.stretch >= requiredStretch
     ? { returned: true, judgment, test: { kind: "sequential", logEvidence: sequential.logEvidence, logThreshold: sequential.logThreshold, levelLower: lower } }
     : { returned: false, judgment };
@@ -920,9 +942,8 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
 function revalidatedPostFix(state: ReviewerHealthState, since: number, affected: ReadonlyMap<string, number>,
   carried: CarriedFailures): { k: number; n: number; stretch: number } | null {
   if (affected.size === 0) return null;
-  const outcomes: { at: number; failed: boolean }[] = [];
+  const outcomes: { unit: string; at: number; failed: boolean }[] = [];
   const latestAffected = new Map<string, { at: number; failed: boolean }>();
-  let k = 0, n = 0;
   let startAfter = -Infinity;
   // A post on post-fix code saved before completion times were kept still retests its head: it is on later code, and
   // its head's newest failure came before it when that failure is undated too, or when its carry record shows the head
@@ -932,29 +953,29 @@ function revalidatedPostFix(state: ReviewerHealthState, since: number, affected:
     if (rec.healed) continue;
     const current = rec.seq > since && rec.regressedAt === undefined;
     if (current) {
+      for (const [unit, first] of Object.entries(rec.unitFirstCounted ?? {})) {
+        const at = Date.parse(first.at);
+        if (!Number.isFinite(at)) return null;
+        outcomes.push({ unit, at, failed: first.failed });
+      }
       for (const [unit, cls] of Object.entries(rec.units)) {
-        if (!isCountedOutcome(cls)) continue;
+        if (!affected.has(unit) || !isCountedOutcome(cls)) continue;
         const time = rec.unitOutcomeAt?.[unit];
         if (time === undefined) {
-          // Legacy checkpoint prefix. Its undated outcomes cannot form the new sample.
-          if (cls === "posted" && affected.has(unit)) legacyRetested.add(unit);
+          if (cls === "posted") legacyRetested.add(unit);
           continue;
         }
         const at = Date.parse(time);
         if (!Number.isFinite(at)) return null;
         const failed = isFailure(cls);
-        const outcome = { at, failed };
-        outcomes.push(outcome);
-        n += 1;
-        if (failed) k += 1;
-        if (!affected.has(unit)) continue;
         const latest = latestAffected.get(unit);
-        if (latest === undefined || at > latest.at || (at === latest.at && failed)) latestAffected.set(unit, outcome);
+        if (latest === undefined || at > latest.at || (at === latest.at && failed)) latestAffected.set(unit, { at, failed });
       }
     }
     for (const [unit, time] of Object.entries(failureTimes(rec, carried))) {
-      // Count each current refusal once. A later refusal or one subsequently overwritten by a post still breaks a stretch.
-      if (current && isFailure(rec.units[unit]) && rec.unitOutcomeAt?.[unit] === time) continue;
+      // A refusal outside the rated sample still breaks a stretch.
+      const first = rec.unitFirstCounted?.[unit];
+      if (current && first?.failed && first.at === time) continue;
       const at = Date.parse(time);
       if (Number.isFinite(at)) startAfter = Math.max(startAfter, at);
     }
@@ -965,21 +986,26 @@ function revalidatedPostFix(state: ReviewerHealthState, since: number, affected:
     if (latest === undefined || latest.failed || latest.at <= refusedAt) return null;
   }
 
-  outcomes.sort((a, b) => a.at - b.at);
-  let run = 0, stretch = 0;
+  // A head supplies one trial across the newer SHAs. If its post and refusal tie, count the refusal first.
+  outcomes.sort((a, b) => a.at - b.at || Number(b.failed) - Number(a.failed));
+  const rated = new Set<string>();
+  let k = 0, run = 0, stretch = 0;
   for (let i = 0; i < outcomes.length;) {
     const at = outcomes[i]!.at;
-    let count = 0, failed = false;
+    let clean = 0, failed = false;
     do {
-      failed ||= outcomes[i]!.failed;
-      count += 1;
-      i += 1;
+      const outcome = outcomes[i++]!;
+      failed ||= outcome.failed;
+      if (rated.has(outcome.unit)) continue;
+      rated.add(outcome.unit);
+      if (outcome.failed) k += 1;
+      else clean += 1;
     } while (outcomes[i]?.at === at);
     if (at <= startAfter) continue;
-    run = failed ? 0 : run + count;
+    run = failed ? 0 : run + clean;
     stretch = Math.max(stretch, run);
   }
-  return { k, n, stretch };
+  return { k, n: rated.size, stretch };
 }
 
 /** When the unit last posted after a counted failure, by its carry records; -Infinity with none. */
