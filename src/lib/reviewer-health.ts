@@ -3224,6 +3224,10 @@ function recoverSequentialHistory(state: ReviewerHealthState, legacyShas: Readon
       continue;
     }
     for (const [unit, at] of Object.entries(archived.unitFailureAt ?? {})) {
+      // The checkpoint classified this unit as carried from the carry's first SHA. Rotation can prune that row while
+      // this SHA's rows remain, and the replay then reads the repeat as a new failure. A counted failure here would
+      // have replaced the carried class, so the checkpoint's class is the better record.
+      if (rec.units[unit] === "carried") continue;
       const times = rec.unitFailureAt ??= {};
       if (at > (times[unit] ?? "")) times[unit] = at;
     }

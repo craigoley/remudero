@@ -445,6 +445,17 @@ test("a legacy reviewer-health checkpoint recovers overwritten refusals from its
       assert.ok(h.load().incident, "the overwritten refusal still needs a successful review on newer code");
     }
   }
+  // Rotation can prune the carry's first row while the incident's rows remain. The checkpoint already classified the
+  // regressed SHA's repeat as carried, with the carry's first SHA, so the replay must not make it a new affected head.
+  assert.equal(state.shas[regressed]!.units[`${carried.pr_url}#${carried.head_sha}`], "carried");
+  const pruned = harness(t);
+  pruned.archived.push(...archive.slice(1));
+  pruned.save(state);
+  pruned.queue.push(...outcomes(true));
+  await pruned.evaluate(fixed);
+  assert.equal(pruned.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential",
+    "a carry whose first row was pruned is still carried");
+
   // A ledger that fails to read once is not a ledger without history: the checkpoint stays unrecovered and closes
   // nothing that evaluation, then the next evaluation reads the ledger again and the incident closes on it.
   const fresh = outcomes(true);
