@@ -9,7 +9,7 @@ import type { Config } from "#src/lib/config.js";
 import { outputContractLines } from "#src/lib/compaction.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
 import { REGISTERED_GARDEN_NAMES, gardenSchedule } from "#src/lib/garden-registry.js";
-import type { GardenLandOpts, GardenerDeps } from "#src/lib/gardener.js";
+import { gardenLedgerBucket, gardenPendingWatchPath, type GardenLandOpts, type GardenerDeps } from "#src/lib/gardener.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
@@ -262,11 +262,15 @@ test("an unreadable ledger cannot consume any of the seven-day shadow period", a
 
 test("a shared Ops landing is read in Ops and the papercut garden cannot close it", async t => {
   const f = await fixture(t);
+  const clock = fixedClock(START);
+  t.mock.method(Date, "now", () => clock.now());
+  const prUrl = "https://github.com/acme/private-ops/pull/901";
   writeFileSync(join(f.stateDir, "plan-destination.json"), JSON.stringify({ repository: "acme/private-ops", kinds: ["task"] }));
   writeFileSync(join(f.stateDir, "papercuts-gardener.json"), JSON.stringify({
     classes: { "file-root-cause": { alpha: 3, beta: 1 } },
+    lastCheap: `${gardenLedgerBucket(clock)}:false`,
     pending: {
-      prUrl: "https://github.com/acme/private-ops/pull/901", actionClass: "file-root-cause",
+      prUrl, actionClass: "file-root-cause",
       baseline: { trials: 0, successes: 0 },
     },
     pendingRecordedAt: new Date(START - 3 * DAY).toISOString(),
@@ -276,6 +280,13 @@ test("a shared Ops landing is read in Ops and the papercut garden cannot close i
     config: { root: f.root } as Config, repoRoot: REPO_ROOT, owner: "acme", repo: "remudero",
     log: step => { steps.push(step); }, raiseDuplicate: () => "unexpected",
   });
+  const watchPath = gardenPendingWatchPath(f.stateDir, "papercuts");
+  writeFileSync(watchPath, JSON.stringify({
+    prUrl, signal: "pr:unknown main:unknown",
+    lastPassAt: clock.iso(), quietSince: new Date(START - DAY).toISOString(),
+  }));
+  assert.equal(await garden.due?.(), false, "the quiet Ops watch stays quiet even though core main is known");
+  rmSync(watchPath);
   await withGhShim([
     { when: "repos/acme/remudero/pulls/901", stdout: '{"state":"closed","merged":false}' },
     { when: "repos/acme/private-ops/pulls/901", stdout: '{"state":"open","merged":false}' },
