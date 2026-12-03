@@ -782,6 +782,8 @@ function workflowRunForClass(jobId: string, stepName: string, cls: string) {
  */
 const FAST_LANE_GUARDED_STEPS: Array<{ jobId: string; stepName: string; command: RegExp }> = [
   { jobId: "mutation-ratchet", stepName: "Install (clean, from lockfile)", command: /\/npm ci/ },
+  // W1-T15950: the shard carries the same class-gated Install step, so both arms are proven for it too.
+  { jobId: "mutation-ratchet-shard", stepName: "Install (clean, from lockfile)", command: /\/npm ci/ },
 ];
 
 test("W1-T3512 acceptance 1: the commitlint job's shared classify step is bare Node and precedes every SOURCE-only wired step", () => {

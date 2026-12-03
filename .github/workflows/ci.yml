@@ -2865,9 +2865,9 @@ jobs:
     # A PR's first Stryker run is cold and a cancelled one caches nothing. Main's #21617 cold
     # runs stopped at 313/363 and 338/363 mutants; the slower projects to 37.1m for the whole file.
     # This job runs the second half only: at the measured 1.38 pace spread, its 177/363 mutants
-    # project to 24.4m. The first 186/363 mutants run in mutation-ratchet-shard; both jobs use 32m.
-    # The split keeps each cold-run ceiling below ci-gate's 75m WAIT_CAP_SECONDS.
-    timeout-minutes: 32
+    # project to 24.4m; the first 186 run in mutation-ratchet-shard (32m). This job keeps main's 41m
+    # whole-file floor, which also covers its shard wait, below ci-gate's 75m WAIT_CAP_SECONDS.
+    timeout-minutes: 41
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

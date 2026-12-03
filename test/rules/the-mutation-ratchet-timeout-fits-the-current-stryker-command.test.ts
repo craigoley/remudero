@@ -11,7 +11,9 @@
  * classify.ts in parallel and uploads its report; mutation-ratchet mutates the rest, merges that report and
  * fails closed unless the shard succeeded and the merged count is the whole file's. Each half is sized by
  * W1-T10217's method (projected cold job x one head's measured pace spread) at the current command. The
- * ratchet, its baseline, its mutant set and its command are untouched.
+ * shard keeps 32m; mutation-ratchet also keeps main's 41m whole-file floor (test/gardeners/
+ * ci-friction-remedy-c4185795841ed38b.test.ts), which also covers its wait for the shard. The ratchet,
+ * its baseline, its mutant set and its command are untouched.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
