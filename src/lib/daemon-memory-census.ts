@@ -441,12 +441,13 @@ export function newestLiveSet(...readers: ReadonlyArray<() => LiveSetReading | u
  *  end time in epoch milliseconds, oldest first: V8 can deliver several in one batch. */
 export function observeMajorGc(onMajors: (endsAtMs: number[]) => void): () => void {
   const observer = new PerformanceObserver((list) => {
-    // On the wall clock every other reading uses (Date.now), anchored now: performance.timeOrigin drifts from it.
+    // On the wall clock every other reading uses (Date.now), anchored now: performance.timeOrigin drifts from it. Floored
+    // to that clock's whole milliseconds, so a collection that ended before a reading was stamped never reads as newer.
     const wallNow = Date.now();
     const perfNow = performance.now();
     const ends = list.getEntries()
       .filter((entry) => (entry as PerformanceEntry & { detail?: { kind?: number } }).detail?.kind === perfConstants.NODE_PERFORMANCE_GC_MAJOR)
-      .map((entry) => wallNow - (perfNow - (entry.startTime + entry.duration)));
+      .map((entry) => Math.floor(wallNow - (perfNow - (entry.startTime + entry.duration))));
     if (ends.length > 0) onMajors(ends);
   });
   observer.observe({ entryTypes: ["gc"] });
