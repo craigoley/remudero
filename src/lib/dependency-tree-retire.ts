@@ -32,6 +32,8 @@ export interface RetireIo {
   mtimeMs: (path: string) => number;
   rename: (from: string, to: string) => void;
   bytes: (dir: string) => number;
+  /** Take an install lock: create the file exclusively, failing EEXIST while an install holds it. */
+  takeLock: (path: string) => void;
 }
 
 const realIo: RetireIo = {
@@ -42,6 +44,7 @@ const realIo: RetireIo = {
   mtimeMs: (path) => statSync(path).mtimeMs,
   rename: renameSync,
   bytes: () => 0,
+  takeLock: (path) => writeFileSync(path, String(process.pid), { flag: "wx" }),
 };
 
 const errno = (e: unknown): string | undefined => (e as NodeJS.ErrnoException | null)?.code;
@@ -105,14 +108,18 @@ export function retireUnlinkedDependencyTrees(pkgDir: string, packageName: strin
       if (named(tree) || named(join(realPkgDir, hash))) continue;
       const lockPath = join(pkgDir, `${hash}.lock`);
       try {
-        writeFileSync(lockPath, String(process.pid), { flag: "wx" });
-      } catch {
-        io.log("deps.retire_deferred", { package: packageName, hash, reason: "its install lock is held" });
+        io.takeLock(lockPath);
+      } catch (e) {
+        const reason = errno(e) === "EEXIST" ? "its install lock is held" : `its install lock could not be taken (${errno(e) ?? String(e)})`;
+        io.log("deps.retire_deferred", { package: packageName, hash, reason });
         continue;
       }
       try {
         // A reuse stamps the tree before its caller links it: one that landed since the scan keeps the tree.
-        if (!idle(tree)) continue;
+        if (!idle(tree)) {
+          io.log("deps.retire_deferred", { package: packageName, hash, reason: "it was used since the scan" });
+          continue;
+        }
         const bytes = io.bytes(join(tree, "node_modules"));
         const staged = join(pkgDir, `.retired-${hash}-${process.pid}-${randomUUID()}`);
         io.rename(tree, staged);

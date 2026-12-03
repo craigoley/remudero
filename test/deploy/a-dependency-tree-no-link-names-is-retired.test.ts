@@ -104,6 +104,13 @@ test("W1-T15920 criterion 2: a held install lock, an unreadable folder or link, 
   assert.deepEqual(retireUnlinkedDependencyTrees(lockHeld.pkgDir, "pkg", hex("f"), { log: lockHeld.log }), []);
   assert.equal(existsSync(lockHeld.old), true);
   assert.equal(lockHeld.logs[0]?.reason, "its install lock is held");
+  // a lock that fails for another reason says so, rather than claiming an install holds it
+  const lockRefused = oneOld(t);
+  const refusedLock = (): void => { throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }); };
+  assert.deepEqual(retireUnlinkedDependencyTrees(lockRefused.pkgDir, "pkg", hex("f"), { log: lockRefused.log, takeLock: refusedLock }), []);
+  assert.equal(existsSync(lockRefused.old), true);
+  assert.deepEqual(lockRefused.logs.map((l) => [l.step, l.reason]),
+    [["deps.retire_deferred", "its install lock could not be taken (EACCES)"]]);
 
   const unreadable = oneOld(t);
   const denied = (dir: string): Dirent[] => {
@@ -133,6 +140,8 @@ test("W1-T15920 criterion 2: a held install lock, an unreadable folder or link, 
   const mtimeMs = (p: string) => (p.endsWith(hex("a")) && ++reads > 1 ? Date.now() : statSync(p).mtimeMs);
   assert.deepEqual(retireUnlinkedDependencyTrees(stamped.pkgDir, "pkg", hex("f"), { log: stamped.log, mtimeMs }), []);
   assert.equal(existsSync(stamped.old), true);
+  assert.deepEqual(stamped.logs.map((l) => [l.step, l.reason]), [["deps.retire_deferred", "it was used since the scan"]],
+    "a reuse that wins the race is ledgered, not silent");
 
   const vanished = oneOld(t);
   const gone = () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); };
