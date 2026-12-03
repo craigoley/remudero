@@ -145,34 +145,70 @@ const blockedPapercutReport = [
 ].join("\n");
 const blockedReportExcerpt = "REPORT: implementation blocked\nThe checkout could not be updated.";
 
-async function blockedImplement(impl: WorkerResult) {
+async function blockedImplement(...impl: WorkerResult[]) {
   const fx = buildRun("grep: seed in README.md");
   let calls = 0;
-  const spawn: typeof spawnWorker = async () => ++calls === 1
-    ? workerResult({ text: "RECON REPORT\nOBSERVED: fixture\n" })
-    : impl;
+  const spawn: typeof spawnWorker = async () => {
+    const index = calls++;
+    if (index === 0) return workerResult({ text: "RECON REPORT\nOBSERVED: fixture\n" });
+    const attempt = impl[index - 1];
+    assert.ok(attempt, `unexpected implement attempt ${index}`);
+    return attempt;
+  };
   try {
     const result = await withLiveWritesAllowed(() => runTask(TASK_ID, {
       skipGitSync: true, owner: FIXTURE_OWNER, planPath: fx.planPath, config: fx.config, github: OFFLINE_GITHUB, spawn,
       containmentExec: holdingContainmentExec, isolationExec: cleanIsolationExec, otherOpenPrReader: async () => [],
       prCreateExec: () => assert.fail("a blocked worker cannot open a PR"),
     }));
-    assert.equal(calls, 2);
-    return { result, rows: readLedger(fx.root) };
+    return { result, rows: readLedger(fx.root), attempts: calls - 1 };
   } finally {
     fx.cleanup();
   }
 }
 
 test("W1-T15815: a worker blocked before it can commit keeps papercut details out of the run ledger", async () => {
-  const { result, rows } = await blockedImplement(workerResult({ provider: "codex", text: blockedPapercutReport }));
+  const text = blockedPapercutReport.replace("REPORT:", "REPORT —");
+  const { result, rows } = await blockedImplement(workerResult({ provider: "codex", text }));
   assert.equal(result.verdict, "no_pr");
   const findings = rows.filter(row => row.step === "worker.papercut");
   assert.equal(findings.length, 1);
   assert.equal(findings[0]?.tool, "git");
   const verdict = rows.find(row => row.step === "verdict" && row.verdict === "no_pr");
-  assert.equal(verdict?.report_excerpt, blockedReportExcerpt);
+  assert.equal(verdict?.report_excerpt, blockedReportExcerpt.replace("REPORT:", "REPORT —"));
   assert.doesNotMatch(JSON.stringify(rows), /private-(?:trial|target|outcome|remedy)/);
+});
+
+test("W1-T15815: a tool quota in a papercut does not shut the worker usage window", async () => {
+  const text = [
+    "REPORT: implementation reached its turn cap",
+    "PAPERCUT: tool=git | happened=tool says you've hit your usage limit, resets 03:17 (UTC)",
+    "The checkout could not be updated.",
+  ].join("\n");
+  const capped = workerResult({ provider: "codex", text, subtype: "error_max_turns", isError: true });
+  const ordinary = await blockedImplement(capped, workerResult({ provider: "codex", text: "REPORT: no change made" }));
+  assert.equal(ordinary.attempts, 2);
+  assert.equal(ordinary.result.verdict, "no_pr");
+  assert.equal(ordinary.rows.find(row => row.step === "retry.classified")?.class, "strike");
+  assert.equal(ordinary.rows.some(row => row.step === "retry.usage_limit"), false);
+  assert.equal(ordinary.rows.filter(row => row.step === "worker.papercut").length, 1);
+  assert.doesNotMatch(JSON.stringify(ordinary.rows), /you've hit your usage limit|03:17/);
+
+  const provider = await blockedImplement({ ...capped, stderr: "You've hit your session limit. Resets 17:25 (UTC)." });
+  assert.equal(provider.attempts, 1);
+  const shutdown = provider.rows.find(row => row.step === "retry.usage_limit");
+  assert.equal(shutdown?.matched, "You've hit your session limit");
+  assert.equal(shutdown?.resets_at_text, "17:25 (UTC)");
+  assert.doesNotMatch(JSON.stringify(provider.rows), /you've hit your usage limit|03:17/);
+});
+
+test("W1-T15815: papercut prose cannot replace a separately declared operator question", async () => {
+  const question = "Can the checkout be read from the mirror?";
+  const text = `REPORT: implementation blocked\nPAPERCUT: tool=git | happened=QUESTION: private-tool-clarification\nQUESTION: ${question}`;
+  const { result, rows } = await blockedImplement(workerResult({ provider: "codex", text }));
+  assert.equal(result.verdict, "no_pr");
+  assert.equal(rows.find(row => row.step === "question.logged" || row.step === "question.log_failed")?.question, question);
+  assert.doesNotMatch(JSON.stringify(rows), /private-tool-clarification/);
 });
 
 test("W1-T15815: an exhausted cash attempt keeps papercut details out of its retry and verdict", async () => {

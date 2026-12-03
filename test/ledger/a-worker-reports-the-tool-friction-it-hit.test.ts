@@ -105,11 +105,14 @@ const reported = (tool: string) => `REPORT\nPAPERCUT: tool=${tool} | tried=priva
 
 test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
   const f = await fixture(t);
-  const result = f.logReport("run-one",
-    "REPORT: implementation complete\r\nPAPERCUT: tool= | tried=unguarded\r\nPAPERCUT: tried=ignored\r\n" +
+  const report = "```text\r\nREPORT — quoted example\r\n```\r\nPAPERCUT: tool=gh\r\n" +
+    "REPORTING — progress update\r\nPAPERCUT: tool=npm\r\n" +
+    "REPORT — implementation complete\r\nPAPERCUT: tool= | tried=unguarded\r\nPAPERCUT: tried=ignored\r\n" +
     "```text\r\nPAPERCUT: tool=gh\r\n~~~\r\nPAPERCUT: tool=git\r\n````\r\n" +
     "    PAPERCUT: tool=npm\r\nPAPERCUT: tool=gh token@example.invalid\r\nPAPERCUT: tool=GIT | happened=private\r\n" +
-    "This is not a PAPERCUT: tool=gh\r\nPR_URL: https://github.com/acme/remudero/pull/42\r\nPAPERCUT: tool=gh");
+    "This is not a PAPERCUT: tool=gh\r\nPR_URL: https://github.com/acme/remudero/pull/42\r\nPAPERCUT: tool=gh";
+  assert.equal(parseReport(report)?.prUrl, "https://github.com/acme/remudero/pull/42");
+  const result = f.logReport("run-one", report);
   assert.deepEqual(result, { recorded: 1, refused: 3 });
   const [row] = readFileSync(f.ledger, "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.equal(row.step, f.WORKER_PAPERCUT_STEP);

@@ -2563,11 +2563,11 @@ function implementAttemptOutcome(helperHost: Pick<RunTaskHelperHost, "workerSign
     if (r.subtype === "error_max_budget_usd") throw new ImplementBudgetBreach();
   }
   const evidence = workerSignal(r);
-  // The cash hold copies its reason to the ledger before retry classification.
-  if (evidence.subtype === "cash_allowance_exhausted" && evidence.text !== undefined) {
-    return { success: false, evidence: { ...evidence, text: withoutPapercutDeclarations(evidence.text) } };
-  }
-  return { success: false, evidence };
+  // Retry classification can record or act on diagnostic text, so omit papercut declarations first.
+  return {
+    success: false,
+    evidence: evidence.text === undefined ? evidence : { ...evidence, text: withoutPapercutDeclarations(evidence.text) },
+  };
 }
 
 /**
@@ -6568,7 +6568,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
       return worker;
     };
-    const fullText = (r: WorkerResult) => workerTranscript(r);
+    // Ordinary report consumers read their fields without papercut prose. Intake and archives use the original.
+    const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
     const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
