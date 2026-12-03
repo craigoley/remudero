@@ -39246,7 +39246,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   const { owner, repo } = instancePlan.target ?? resolveOwnerRepo();
 
   // W1-T12715: tasks held for an operator answer come first; the console reads the same gates.
-  const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath) });
+  const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath), readCatalog: deps.readInboxCatalog });
   const held = renderHeldTaskQuestions([
     ...projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`),
     // An ops answer can stay in instance state without copying it to the public question store.

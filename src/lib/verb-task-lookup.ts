@@ -24,8 +24,17 @@ export type VerbTaskResolution =
   | { ok: true; catalog: "ops"; task: Task; repo: string; owner?: string; target?: undefined }
   | { ok: false; error: string };
 
-/** List records for operator verbs in public-first order, even during a catalog move. */
-export async function catalogTasksForVerb(publicPlan: Plan, sources: TaskLookupOptions): Promise<Task[]> {
+/** A caller's own whole-catalog read (rmd inbox's `readInboxCatalog`): its ok plan is the ops listing's source. */
+export type VerbCatalogRead = (readPublic: () => Plan) => Promise<{ outcome: string; plan?: Plan } | undefined>;
+
+/** List records for operator verbs in public-first order, even during a catalog move.
+ *  `readCatalog`, when given, is the one ops read the listing uses, so a verb never opens a second transport. */
+export async function catalogTasksForVerb(publicPlan: Plan, sources: TaskLookupOptions & { readCatalog?: VerbCatalogRead }): Promise<Task[]> {
+  if (sources.readCatalog !== undefined) {
+    const context = await sources.readCatalog(() => publicPlan);
+    const ops = context?.outcome === "ok" ? context.plan?.tasks ?? [] : [];
+    return [...publicPlan.tasks, ...ops.filter(task => !publicPlan.byId.has(task.id))];
+  }
   const destination = planDestinationRepository(sources.stateDir);
   if (destination.outcome !== "named") return publicPlan.tasks;
   const snapshot = sources.opsSnapshot ?? await readOpsCatalogSnapshotAsync(

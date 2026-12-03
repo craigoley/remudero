@@ -88,7 +88,7 @@ function serveOpsCatalog(t: TestContext) {
   configureGithubInstallationBudget({ ...previousBudget, consumers: 1, readGapMs: () => 0 });
   installSpawnHelper({
     pid: undefined, unhealthy: () => undefined, noteDirect: () => {}, stop: () => {},
-    async run({ file, args = [] }) {
+    async run({ file, args = [] }: { file: string; args?: readonly string[] }) {
       const [verb, path] = args;
       assert.equal(file, "gh");
       assert.equal(verb, "api");
@@ -147,7 +147,7 @@ test("W1-T14831 criterion 2: list public tasks first and keep them when ops is u
   const deps = fixture(t);
   const remote = serveOpsCatalog(t);
   const plan = loadPlan(deps.planPath);
-  const listed = await catalogTasksForVerb(plan, deps);
+  const listed: Array<{ id: string }> = await catalogTasksForVerb(plan, deps);
   assert.deepEqual(listed.map(task => task.id), [publicId, opsId, answeredId]);
   assert.equal(listed[0], plan.byId.get(publicId));
   remote.refuse();
