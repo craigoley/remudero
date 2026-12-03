@@ -310,6 +310,9 @@ test("where the sequential close and the no-heal close both apply, the incident 
     state.shas[onset.sha] = onset;
     state.seq = onset.seq;
     const current = shaRecord(fake(`outage-fixed-${clean}`), state.seq + 1, clean, 0);
+    const affected = Object.keys(onset.units);
+    current.units = Object.fromEntries(Object.entries(current.units).map(([unit, cls], i) => [affected[i] ?? unit, cls]));
+    current.unitOutcomeAt = Object.fromEntries(Object.keys(current.units).map((unit) => [unit, tick()]));
     state.shas[current.sha] = current;
     state.seq = current.seq;
     state.incident = {
@@ -479,10 +482,14 @@ test("W1-T13393 criterion 4: invariant:a-healed-incident-keeps-its-route — an 
     const c0 = fake("c0-close"), m2 = fake("m2-close"), fixed = fake("fixed-close");
     r.queue.push(...baselineRows(c0));
     await r.evaluate(c0);
-    r.queue.push(...onsetRows(m2, 200));
+    const onset = onsetRows(m2, 200);
+    r.queue.push(...onset);
     await r.evaluate(m2);
     assert.equal(r.load().incident?.regressedSha, m2);
-    r.queue.push(...shadowRows(fixed, 300, clean));
+    r.queue.push(...shadowRows(fixed, 300, clean).map((row, i) => {
+      const previous = onset[i];
+      return previous === undefined ? row : { ...row, pr_url: previous.pr_url, head_sha: previous.head_sha };
+    }));
     await r.evaluate(fixed);
     const closed = r.load().closed.at(-1);
     closeTest = r.steps("reviewer.regression_closed").at(-1)?.extra.close_test as string | undefined;

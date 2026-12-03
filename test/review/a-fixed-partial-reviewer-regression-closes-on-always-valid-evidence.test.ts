@@ -5,10 +5,9 @@
  * a steady background of by-design refusals needs tens of thousands, or never clears (W1-T13393 measured 10,063 clean
  * reviews for a 1 in 21 level, and no close at all at a background of 0.3% or more), so a fixed incident stays open and
  * keeps blaming a merge. The close now also takes a one-sided sequential test of "the fix did not work" (the post-fix rate
- * is at least the regressed level's exact lower bound), mixing the alternative uniformly so the evidence is a
- * nonnegative supermartingale under that null: by Ville's inequality it may be read at every evaluation and still errs at
- * most the close alpha. The states are built in the reviewer-health file's own shape; the error bound is computed
- * exactly, not sampled.
+ * for each next outcome, conditional on the previous outcomes, is at least the regressed level's exact lower bound).
+ * The mixture is a nonnegative supermartingale under that null. The first-passage bound is computed deterministically.
+ * The production close also requires direct successful reviews of the previously failing PR heads.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -21,25 +20,29 @@ const PULL = "https://github.com/acme/remudero/pull";
 let clock = Date.parse("2026-12-03T00:00:00.000Z");
 const tick = (): string => new Date((clock += 1000)).toISOString();
 
-/** One reviewer code sha: `posted` clean units and `refused` setup refusals, each a distinct PR head. */
-function shaRecord(sha: string, seq: number, posted: number, refused: number, regressedAt?: string): ShaRecord {
+/** One reviewer code SHA whose units complete in pattern order: "p" is a post and "r" a setup refusal. */
+function patternRecord(sha: string, seq: number, pattern: string, retested: string[] = []): ShaRecord {
   const units: ShaRecord["units"] = {};
-  for (let i = 0; i < posted; i++) units[`${PULL}/${seq * 10_000 + i}#${fake(`${sha}-p${i}`)}`] = "posted";
-  for (let i = 0; i < refused; i++) units[`${PULL}/${seq * 10_000 + 5_000 + i}#${fake(`${sha}-r${i}`)}`] = "setup-refused";
-  return { sha, seq, firstSeen: tick(), healed: false, units, reasons: refused > 0 ? { "head-task-metadata-unavailable": refused } : {},
-    ...(regressedAt === undefined ? {} : { regressedAt }) };
-}
-
-/** One reviewer code sha whose units arrive in `pattern` order: "p" a clean post, "r" a setup refusal. */
-function patternRecord(sha: string, seq: number, pattern: string): ShaRecord {
-  const rec = shaRecord(sha, seq, 0, 0);
-  let refused = 0;
+  const unitOutcomeAt: NonNullable<ShaRecord["unitOutcomeAt"]> = {};
+  const firstSeen = tick();
+  let posted = 0, refused = 0;
   for (const [i, c] of [...pattern].entries()) {
-    rec.units[`${PULL}/${seq * 10_000 + i}#${fake(`${sha}-${i}`)}`] = c === "r" ? "setup-refused" : "posted";
+    const fresh = `${PULL}/${seq * 10_000 + i}#${sha}`;
+    const unit = c === "p" ? retested[posted++] ?? fresh : fresh;
+    units[unit] = c === "r" ? "setup-refused" : "posted";
+    unitOutcomeAt[unit] = tick();
     if (c === "r") refused += 1;
   }
-  if (refused > 0) rec.reasons = { "head-task-metadata-unavailable": refused };
-  return rec;
+  return { sha, seq, firstSeen, healed: false, units, unitOutcomeAt, reasons: refused > 0 ? { "head-task-metadata-unavailable": refused } : {} };
+}
+
+function shaRecord(sha: string, seq: number, posted: number, refused: number, regressedAt?: string): ShaRecord {
+  return { ...patternRecord(sha, seq, `${"p".repeat(posted)}${"r".repeat(refused)}`), regressedAt };
+}
+
+function affectedHeads(state: health.ReviewerHealthState): string[] {
+  return Object.values(state.shas).flatMap((rec) =>
+    Object.keys(rec.units).filter((unit) => rec.units[unit] === "setup-refused"));
 }
 
 /**
@@ -47,7 +50,7 @@ function patternRecord(sha: string, seq: number, pattern: string): ShaRecord {
  * background of by-design refusals (16 of 5267, 0.3%). `between` adds clean shas between further regressed shas, so the
  * incident's whole window reads a lower rate than its newest regressed sha.
  */
-function incidentAt(level: { k: number; n: number }, between: Array<{ clean: number; refused: number }> = []) {
+function incidentAt(level: { k: number; n: number }, between: Array<{ clean: number; refused: number; burstClean?: number }> = []) {
   const state = health.emptyReviewerHealthState();
   state.pooled = { k: 16, n: 5267, shas: 1475 };
   state.seq = 1475;
@@ -57,7 +60,7 @@ function incidentAt(level: { k: number; n: number }, between: Array<{ clean: num
   const onset = add(shaRecord(fake(`onset-${level.k}-${level.n}`), state.seq + 1, level.n - level.k, level.k, tick()));
   for (const [i, gap] of between.entries()) {
     add(shaRecord(fake(`between-clean-${i}`), state.seq + 1, gap.clean, 0));
-    add(shaRecord(fake(`between-regressed-${i}`), state.seq + 1, 0, gap.refused, tick()));
+    add(shaRecord(fake(`between-regressed-${i}`), state.seq + 1, gap.burstClean ?? 0, gap.refused, tick()));
   }
   const incident: health.ReviewerIncident = {
     id: `reviewer-regression-${onset.sha.slice(0, 12)}`, openedAt: onset.firstSeen, regressedSha: onset.sha, regressedSeq: onset.seq,
@@ -73,19 +76,16 @@ function incidentAt(level: { k: number; n: number }, between: Array<{ clean: num
 }
 
 /** The current reviewer after the fix, its units in `pattern` order on one fresh sha. */
-function afterFixInOrder(shape: ReturnType<typeof incidentAt>, pattern: string) {
+function afterFixInOrder(shape: ReturnType<typeof incidentAt>, pattern: string, retested = affectedHeads(shape.state)) {
   const s = structuredClone(shape.state);
-  const fixed = fake(`fixed-pattern-${pattern}`);
-  s.shas[fixed] = patternRecord(fixed, s.seq + 1, pattern);
+  const fixed = fake("fixed-pattern");
+  s.shas[fixed] = patternRecord(fixed, s.seq + 1, pattern, retested);
   return health.returnedToBaseline(s, s.incident!, fixed);
 }
 
-/** The current reviewer after the fix: `posted` clean units and `refused` refusals on one fresh sha. */
+/** The current reviewer after the fix: clean reviews, then the remaining background refusals. */
 function afterFix(shape: ReturnType<typeof incidentAt>, posted: number, refused: number) {
-  const s = structuredClone(shape.state);
-  const fixed = fake(`fixed-${posted}-${refused}`);
-  s.shas[fixed] = shaRecord(fixed, s.seq + 1, posted, refused);
-  return health.returnedToBaseline(s, s.incident!, fixed);
+  return afterFixInOrder(shape, `${"p".repeat(posted)}${"r".repeat(refused)}`);
 }
 
 /** The fewest clean reviews (with `per1000` refusals in every thousand) at which the incident closes, and by which test. */
@@ -182,6 +182,31 @@ test("a reviewer failing at or above its regressed rate carries no evidence of a
   }
 });
 
+test("the sequential close requires successful reviews of the affected PR heads on later unhealed code", () => {
+  const shape = incidentAt({ k: 20, n: 25 });
+  const retested = affectedHeads(shape.state);
+  const clean = "p".repeat(25);
+  assert.equal(afterFixInOrder(shape, clean, []).returned, false, "unaffected reviews cannot establish recovery");
+  assert.equal(afterFixInOrder(shape, clean, retested.slice(1)).returned, false, "one affected head still lacks evidence");
+  assert.equal(afterFixInOrder(shape, clean, retested).test?.kind, "sequential");
+
+  const [pr_url, head_sha] = retested[0]!.split("#");
+  const original = { pr_url, head_sha, reviewer_code_sha: shape.incident.regressedSha };
+  health.ingestReviewerHealthRows(shape.state, [
+    { ...original, ts: tick(), step: "review.semantic_setup_refused" },
+    { ...original, ts: tick(), step: "review.posted" },
+  ]);
+  assert.equal(afterFixInOrder(shape, clean, retested.slice(1)).returned, false,
+    "a later post on the original SHA does not erase the affected case");
+  assert.equal(afterFixInOrder(shape, clean, retested).test?.kind, "sequential");
+
+  const legacy = patternRecord(fake("legacy-post"), shape.state.seq + 1, clean, retested);
+  delete legacy.unitOutcomeAt;
+  shape.state.shas[legacy.sha] = legacy;
+  assert.equal(health.returnedToBaseline(shape.state, shape.incident, legacy.sha).returned, false,
+    "a legacy state without completion times cannot prove an unbroken stretch");
+});
+
 test("a clean stretch shorter than the regressed sample does not close the incident", () => {
   // A storm refusing 20 of 25: nine clean reviews in a row already carry evidence past the threshold, but outcomes come
   // in bursts, and the recorded October rows show a storm resuming after just such a lull. The sequential test closes
@@ -196,6 +221,28 @@ test("a clean stretch shorter than the regressed sample does not close the incid
   assert.ok(health.sequentialCloseEvidence(1, 25, level).closes, "its evidence crosses the threshold");
   assert.equal(afterFixInOrder(shape, broken).returned, false, "12, a refusal, 12: no stretch of 25");
   assert.equal(afterFixInOrder(shape, `${"p".repeat(5)}r${"p".repeat(19)}`).returned, false, "5, a refusal, 19: no stretch of 25");
+  // Replay a late refusal on the older reviewer SHA after a newer SHA has already posted twice.
+  const state = structuredClone(shape.state);
+  const older = fake("older-shadow");
+  const newer = fake("newer-shadow");
+  const retested = affectedHeads(state);
+  const shadowOutcome = (sha: string, unit: string, failed = false) => {
+    const [pr_url, head_sha] = unit.split("#");
+    return { ts: tick(), reviewer_code_sha: sha, pr_url, head_sha,
+      step: failed ? "shadow.review.semantic_setup_refused" : "shadow.review.shadow_verdict" };
+  };
+  const fresh = (i: number): string => `${PULL}/${80_000 + i}#${fake(`shadow-${i}`)}`;
+  health.ingestReviewerHealthRows(state, [
+    shadowOutcome(older, retested[0]!),
+    shadowOutcome(newer, retested[1]!),
+    shadowOutcome(older, fresh(0), true),
+    ...retested.slice(2).map((unit) => shadowOutcome(newer, unit)),
+    ...Array.from({ length: 6 }, (_, i) => shadowOutcome(newer, fresh(i + 1))),
+  ]);
+  assert.ok(health.sequentialCloseEvidence(1, 27, level).closes);
+  assert.equal(health.returnedToBaseline(state, state.incident!, newer).returned, false, "the late refusal leaves a clean stretch of only 24");
+  health.ingestReviewerHealthRows(state, [shadowOutcome(newer, fresh(8))]);
+  assert.equal(health.returnedToBaseline(state, state.incident!, newer).test?.kind, "sequential");
   const back = afterFix(shape, 25, 0);
   assert.equal(back.returned, true, "25 unbroken");
   assert.equal(back.test?.kind, "sequential");
@@ -235,6 +282,19 @@ test("a storm that came and went is measured at the rate across the whole incide
   const gapless = sequentialAt(noGap)!;
   assert.ok(lull.n >= gapless.n, `came and went at ${lull.n}, no gap at ${gapless.n}`);
   assert.equal(lull.back.test?.kind === "sequential" && lull.back.test.levelLower, newest);
+  // Two partial bursts: the lower window bound must still lengthen the clean stretch when the sample floor dominates.
+  const partial = { k: 20, n: 25 };
+  const gaplessPartial = incidentAt(partial, [{ clean: 0, refused: 20, burstClean: 5 }]);
+  const intermittentPartial = incidentAt(partial, [{ clean: 8, refused: 20, burstClean: 5 }]);
+  // A larger comparison family delays the independent interval test in both replays.
+  for (const shape of [gaplessPartial, intermittentPartial]) {
+    shape.state.pooled = { k: 1_600, n: 526_700, shas: 147_500 };
+  }
+  const partialClose = afterFix(gaplessPartial, 40, 0);
+  assert.equal(partialClose.test?.kind, "sequential", "each affected head is verified");
+  assert.equal(afterFix(intermittentPartial, 40, 0).returned, false, "the lower bound lengthens the required clean stretch");
+  const intermittentClose = sequentialAt(intermittentPartial);
+  assert.ok(intermittentClose && intermittentClose.n > 40);
 });
 
 test("a total outage still closes no later than the interval test closes it", () => {

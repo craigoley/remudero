@@ -135,6 +135,10 @@ export interface ReviewerShaRecord {
   healed: boolean;
   /** `<pr_url>#<head_sha>` → class. One unit per PR head, so a PR retried 146 times counts once. */
   units: Record<string, ReviewerOutcomeClass>;
+  /** Completion time of the counted outcome for each unit. Older state files lack these times. */
+  unitOutcomeAt?: Record<string, string>;
+  /** Most recent counted failure time for each unit, retained when the same SHA later posts. */
+  unitFailureAt?: Record<string, string>;
   /** Reasons of the failing units, the incident's failure signature. */
   reasons: Record<string, number>;
   /** Host of the first failing unit: whose boot head was current at onset. */
@@ -438,6 +442,7 @@ function reportModelHealthFailure(error: unknown, log?: ReviewerHealthLog): void
 }
 
 const isFailure = (cls: ReviewerOutcomeClass): boolean => cls === "withheld-success" || cls === "setup-refused";
+const isCountedOutcome = (cls: ReviewerOutcomeClass): boolean => cls === "posted" || isFailure(cls);
 
 /**
  * W1-T14321 — is this failure of `unit` for `reason` at `sha` new evidence about `sha`? One PR head refused at every
@@ -510,6 +515,13 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
   // or a carried failure never displaces a class the unit already has.
   if (prior === "posted" || ((cls === "withheld-pending" || cls === "carried") && prior !== undefined)) return;
   rec.units[outcome.unit] = cls;
+  if (isCountedOutcome(cls) && (prior === undefined || !isCountedOutcome(prior) || isFailure(prior) !== isFailure(cls))) {
+    (rec.unitOutcomeAt ??= {})[outcome.unit] = outcome.at;
+  }
+  if (isFailure(cls)) {
+    const failures = rec.unitFailureAt ??= {};
+    if (outcome.at > (failures[outcome.unit] ?? "")) failures[outcome.unit] = outcome.at;
+  }
   if (isFailure(cls) && (prior === undefined || prior === "withheld-pending" || prior === "carried")) {
     const reason = outcome.reason ?? cls;
     rec.reasons[reason] = (rec.reasons[reason] ?? 0) + 1;
@@ -622,7 +634,7 @@ export interface ReviewerShaJudgment {
 export function shaCounts(rec: ReviewerShaRecord): { k: number; n: number } {
   let k = 0, n = 0;
   for (const cls of Object.values(rec.units)) {
-    if (cls === "withheld-failure" || cls === "withheld-pending" || cls === "carried") continue;
+    if (!isCountedOutcome(cls)) continue;
     n += 1;
     if (isFailure(cls)) k += 1;
   }
@@ -821,48 +833,77 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   const level = regressedLevel(incident, regressed.at(-1));
   if (level.n === 0) return { returned: false, judgment };
   if (judgment.interval.upper < wilsonInterval(level.k, level.n, judgment.z).lower) return { returned: true, judgment, test: { kind: "interval" } };
-  // The interval test is read afresh at every evaluation and at the family tail, so a PARTIAL regression measured
-  // against a steady background of by-design refusals needs tens of thousands of clean reviews, or never closes
-  // (W1-T13393's measure: 1 of 21 needs 10,063 at k=0 and never closes at 0.3% or more). The sequential test asks the
-  // one question a close asks, once per incident, and stays valid however often it is read. It only ever closes sooner:
-  // the interval close above is origin/main's, unchanged, so nothing it closed stays open longer.
-  // It reads only an UNBROKEN clean stretch at least as long as the regressed level's own sample: outcomes come in
-  // bursts, not one by one, so a lull shorter than the outage it follows is no evidence the outage ended, and a refusal
-  // inside the stretch breaks it (replayed without this, the recorded October rows close the 10-20 storm on 5 clean
-  // reviews and reopen it on the next refusals). Every extension of the incident moves `since`, so the pool, the
-  // stretch and the test start again.
-  if (longestCleanStretch(state, since) < level.n) return { returned: false, judgment };
-  // Its null is the LOWEST failure rate the incident plausibly ran at: the newest regressed level's exact lower bound,
-  // or the whole incident window's (the clean shas between its regressed ones included) when that is lower. The newest
-  // regressed sha was picked BECAUSE it read high; a storm that came and went is never held to a higher rate than the
-  // same bursts with no gap between them, since a clean outcome added to a window only lowers its bound.
+  // Unrelated clean reviews cannot establish that the affected cases work. Require a later successful review of
+  // each affected PR head on unhealed code before applying the sequential test to the pooled counts.
+  const affected = new Map<string, number>();
   let wk = 0, wn = 0;
   for (const rec of Object.values(state.shas)) {
     if (rec.healed || rec.seq < incident.regressedSeq || rec.seq > since) continue;
     const c = shaCounts(rec);
     wk += c.k;
     wn += c.n;
+    const failures = { ...rec.unitFailureAt };
+    for (const [unit, cls] of Object.entries(rec.units)) {
+      if (isFailure(cls)) failures[unit] ??= rec.unitOutcomeAt?.[unit] ?? "";
+    }
+    for (const [unit, time] of Object.entries(failures)) {
+      const at = Date.parse(time);
+      affected.set(unit, Math.max(affected.get(unit) ?? -Infinity, Number.isFinite(at) ? at : -Infinity));
+    }
   }
+  const stretch = revalidatedCleanStretch(state, since, affected);
+  const minimum = Math.max(level.n, affected.size);
+  if (stretch < minimum) return { returned: false, judgment };
+
+  // Apply the more conservative lower bound. At a lower bound require a longer clean stretch as well, so the
+  // sample-size floor cannot mask the effect of a lull. Scale to the same expected failures at the null bound.
   const whole = sequentialCloseEvidence(k, n, { k: wk, n: wn });
   const newest = sequentialCloseEvidence(k, n, level);
   const sequential = whole.levelLower > 0 && whole.levelLower < newest.levelLower ? whole : newest;
-  return sequential.closes
+  const requiredStretch = Math.ceil(minimum * (newest.levelLower / sequential.levelLower));
+  return sequential.closes && stretch >= requiredStretch
     ? { returned: true, judgment, test: { kind: "sequential", logEvidence: sequential.logEvidence, logThreshold: sequential.logThreshold, levelLower: sequential.levelLower } }
     : { returned: false, judgment };
 }
 
-/** The longest run of counted outcomes with no failure among the non-healed, non-regressed shas after `since`, in the
- *  order they were first recorded: shas by seq, a sha's units as they were first seen. */
-function longestCleanStretch(state: ReviewerHealthState, since: number): number {
-  const shas = Object.values(state.shas).filter((rec) => rec.seq > since && !rec.healed && rec.regressedAt === undefined)
-    .sort((a, b) => a.seq - b.seq);
-  let run = 0, longest = 0;
-  for (const rec of shas) {
-    for (const cls of Object.values(rec.units)) {
-      if (cls === "withheld-failure" || cls === "withheld-pending" || cls === "carried") continue;
-      run = isFailure(cls) ? 0 : run + 1;
-      longest = Math.max(longest, run);
+/** The longest clean stretch ordered by ledger completion time across reviewer SHAs, after every affected head has
+ *  posted on newer unhealed code. A refusal at the same timestamp as a post leaves their order ambiguous. */
+function revalidatedCleanStretch(state: ReviewerHealthState, since: number, affected: ReadonlyMap<string, number>): number {
+  if (affected.size === 0) return 0;
+  const outcomes: { at: number; failed: boolean }[] = [];
+  const latestAffected = new Map<string, { at: number; failed: boolean }>();
+  for (const rec of Object.values(state.shas)) {
+    if (rec.seq <= since || rec.healed || rec.regressedAt !== undefined) continue;
+    for (const [unit, cls] of Object.entries(rec.units)) {
+      if (!isCountedOutcome(cls)) continue;
+      const at = Date.parse(rec.unitOutcomeAt?.[unit] ?? "");
+      // State from before completion times were recorded cannot prove an unbroken stretch.
+      if (!Number.isFinite(at)) return 0;
+      const failed = isFailure(cls);
+      const outcome = { at, failed };
+      outcomes.push(outcome);
+      if (!affected.has(unit)) continue;
+      const latest = latestAffected.get(unit);
+      if (latest === undefined || at > latest.at || (at === latest.at && failed)) latestAffected.set(unit, outcome);
     }
+  }
+  for (const [unit, refusedAt] of affected) {
+    const latest = latestAffected.get(unit);
+    if (latest === undefined || latest.failed || latest.at <= refusedAt) return 0;
+  }
+
+  outcomes.sort((a, b) => a.at - b.at);
+  let run = 0, longest = 0;
+  for (let i = 0; i < outcomes.length;) {
+    const at = outcomes[i]!.at;
+    let count = 0, failed = false;
+    do {
+      failed ||= outcomes[i]!.failed;
+      count += 1;
+      i += 1;
+    } while (outcomes[i]?.at === at);
+    run = failed ? 0 : run + count;
+    longest = Math.max(longest, run);
   }
   return longest;
 }
@@ -904,12 +945,13 @@ function logChoose(n: number, k: number): number {
  * Always-valid evidence that the current reviewer fails LESS often than the incident's regressed level. The null is
  * "the fix did not work": the post-fix failure rate p is at least p0, the regressed level's exact lower bound at
  * REVIEWER_CLOSE_ALPHA / 2. Against it, the likelihood ratio of k failures in n for any q < p0 is a supermartingale for
- * every p >= p0; mixing q uniformly over (0, p0) keeps it one and has the closed form
+ * every p >= p0 conditional on the previous outcomes. A marginal failure rate with clustered outcomes is insufficient.
+ * Mixing q uniformly over (0, p0) keeps it a supermartingale and has the closed form
  *   E = k! (n - k)! / (n + 1)! * P(Binomial(n + 1, p0) >= k + 1) / (p0^(k + 1) (1 - p0)^(n - k)).
  * By Ville's inequality the chance that E ever reaches 2 / REVIEWER_CLOSE_ALPHA while the fix did not work is at most
- * REVIEWER_CLOSE_ALPHA / 2, at any number of looks (Wald's SPRT, made composite by the mixture; Johari, Pekelis and
- * Walsh, "Always Valid Inference", arXiv 1512.04922). With the level's own bound the close errs at most
- * REVIEWER_CLOSE_ALPHA. A level with no failure, or no post-fix outcome, is no evidence.
+ * REVIEWER_CLOSE_ALPHA / 2 under that conditional null, at any number of looks (Wald's SPRT, made composite by the
+ * mixture; Johari, Pekelis and Walsh, "Always Valid Inference", arXiv 1512.04922). A level with no failure, or no
+ * post-fix outcome, is no evidence.
  */
 export function sequentialCloseEvidence(k: number, n: number, level: { k: number; n: number }): { closes: boolean; logEvidence: number; logThreshold: number; levelLower: number } {
   const logThreshold = Math.log(2 / REVIEWER_CLOSE_ALPHA);
