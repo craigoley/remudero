@@ -263,6 +263,7 @@ export interface MainRepairFixRequest {
   readonly testFiles: readonly string[];
   readonly logExcerpt: string;
   readonly reason: string;
+  readonly redAtParent?: boolean;
   /** W1-T9665: every first-parent merge since the last green main, so a two-PR collision is visible. */
   readonly mergesSinceGreen?: MainRepairMergesSinceGreen;
 }
@@ -294,7 +295,12 @@ const mainRepairMergeName = (merge: MainRepairMerge): string => `\`${short(merge
 
 /** W1-T9665 — the fix brief's merges-since-green lines and its "Fix EXACTLY ONE thing" line: the merges
  *  reaching the failing tests are the ones to repair, and two of them are a collision. */
-export function mainRepairMergesBrief(request: Pick<MainRepairFixRequest, "offendingSha" | "mergesSinceGreen">): { lines: string[]; fixLine: string } {
+export function mainRepairMergesBrief(request: Pick<MainRepairFixRequest, "offendingSha" | "mergesSinceGreen" | "redAtParent">): { lines: string[]; fixLine: string } {
+  if (request.redAtParent) return {
+    lines: [],
+    fixLine: "Fix EXACTLY ONE thing. The test file fails at the merge's first parent too. No merge introduced this red. " +
+      "Repair the test's dependence on the clock, fixed date or host. Keep the merge in place.",
+  };
   const reaching = (request.mergesSinceGreen?.merges ?? []).filter((merge) => merge.reachesFailingTests === true);
   const names = reaching.map(mainRepairMergeName).join(", ");
   const locatedMisses = request.mergesSinceGreen?.merges.find((merge) => merge.sha === request.offendingSha)?.reachesFailingTests === false;
@@ -520,8 +526,9 @@ async function probeVerdictForRed(
     : `this red's checks did not all pass on the probe: ${onRed.reason}` };
 }
 
-function localProbeVerdict(files: readonly string[], outcomes: BaseProbeResult): MainProbeVerdict {
-  const byFile = new Map(outcomes.map((outcome) => [outcome.file, outcome.outcome]));
+function localProbeVerdict(files: readonly string[], outcomes: BaseProbeResult, freshOnly = false): MainProbeVerdict {
+  const observed = freshOnly ? outcomes.filter((outcome) => !outcome.cached) : outcomes;
+  const byFile = new Map(observed.map((outcome) => [outcome.file, outcome.outcome]));
   if (files.some((file) => byFile.get(file) === "fails")) return "red";
   return files.length > 0 && outcomes.reason === undefined && outcomes.setup_error === undefined &&
     files.every((file) => byFile.get(file) === "passes" || byFile.get(file) === "absent") ? "green" : "inconclusive";
@@ -814,6 +821,8 @@ export interface MainRepairRecord {
   revertRefused?: string;
   /** Why the revert was withheld: the located merge was not proven to be the culprit. */
   revertWithheld?: string;
+  redAtParent?: string;
+  testFiles?: string[];
   /** W1-T7760: set when the merge was located by probing CI on the cancelled commits before it; the
    *  probe runs, not main's push run history, are then its proof. */
   bisected?: { parentSha: string; evidence: string; failingChecks: string[]; testFiles: string[]; localRuns?: Array<Record<string, unknown>> };
@@ -852,6 +861,7 @@ export function mainRepairRecordsFromLedger(lines: readonly Record<string, unkno
           offendingSha: sha,
           ...(typeof line.offending_pr === "number" ? { offendingPr: line.offending_pr } : {}),
           failingChecks: Array.isArray(line.failing_checks) ? line.failing_checks.map(String) : [],
+          ...(Array.isArray(line.test_files) ? { testFiles: line.test_files.map(String) } : {}),
           ...(red ? { red } : {}),
           ...(line.method === "bisected-first-red" && typeof line.parent_sha === "string"
             ? {
@@ -879,6 +889,7 @@ export function mainRepairRecordsFromLedger(lines: readonly Record<string, unkno
     if (line.step === "main.repair.fix_dispatched") {
       // A further attempt at the same red starts clean: the last one's PR or refusal is history.
       record.fixDispatched = true;
+      if (typeof line.red_at_parent_reason === "string") record.redAtParent = line.red_at_parent_reason;
       record.attempts.push({
         ...(typeof line.head_sha === "string" ? { headSha: line.head_sha } : {}),
         ...(typeof line.run_id === "string" ? { runId: line.run_id } : {}),
@@ -897,6 +908,8 @@ export function mainRepairRecordsFromLedger(lines: readonly Record<string, unkno
     } else if (line.step === "main.repair.progress_judged") {
       const verdict = progressVerdictOfRow(line);
       if (verdict) record.judgement = { attempt: Number(line.attempt), verdict };
+    } else if (line.step === "main.repair.rerouted" && line.cause === "red-at-first-parent" && typeof line.reason === "string") {
+      record.redAtParent = line.reason;
     } else if (line.step === "main.repair.revert_opened") record.revertPrUrl = String(line.pr_url);
     else if (line.step === "main.repair.revert_refused") record.revertRefused = String(line.reason);
     else if (line.step === "main.repair.revert_withheld") record.revertWithheld = String(line.reason);
@@ -1238,7 +1251,7 @@ interface WorkflowRunHistoryResponse {
 
 /** W1-T6023: no `status=completed` filter. With it, GitHub sometimes answered with a days-old page
  *  (2026-10-06: runs from 09-28 at 13:46Z) where the unfiltered call returned that hour's runs;
- *  completed runs are kept client-side in {@link mainPushRunHistoryFromResponse} instead. */
+ *  completed runs are kept client-side in {@link workflowRunHistoryFromResponse} instead. */
 export function mainPushRunHistoryRestArgs(owner: string, repo: string, branch: string): string[] {
   return ["api", `repos/${owner}/${repo}/actions/runs?branch=${encodeURIComponent(branch)}&event=push&per_page=100`];
 }
@@ -1249,10 +1262,10 @@ export function fetchMainPushRunHistory(
   branch: string,
   fetch: GhApiFetcher,
 ): MainHealthRunHistoryEntry[] {
-  return mainPushRunHistoryFromResponse(fetch(mainPushRunHistoryRestArgs(owner, repo, branch)) as WorkflowRunHistoryResponse);
+  return workflowRunHistoryFromResponse(fetch(mainPushRunHistoryRestArgs(owner, repo, branch)) as WorkflowRunHistoryResponse);
 }
 
-function mainPushRunHistoryFromResponse(response: WorkflowRunHistoryResponse): MainHealthRunHistoryEntry[] {
+function workflowRunHistoryFromResponse(response: WorkflowRunHistoryResponse): MainHealthRunHistoryEntry[] {
   return (response.workflow_runs ?? [])
     .map((run): MainHealthRunHistoryEntry | undefined => {
       if (typeof run.head_sha !== "string" || run.head_sha.trim() === "") return undefined;
@@ -1421,6 +1434,18 @@ interface RepairContext {
   readonly atMs: number;
   readonly red: MainRedSignature;
   readonly evidence?: RepairEvidence;
+  readonly lines: readonly Record<string, unknown>[];
+}
+
+type CulpritProof =
+  | { proven: true; detail: string; parentSha: string }
+  | { proven: false; reason: string }
+  | { unreadable: string };
+
+interface SamePassLocalRun {
+  sha: string;
+  method: "local-test";
+  outcomes: BaseProbeResult;
 }
 
 /** The flake-incident gardener's FLAKE_INCIDENT_MAIN_INHERITED_STEP, spelled here so this module (imported by
@@ -1757,6 +1782,8 @@ export function buildMainHealthRung(
       ...at,
       head_sha: request.headSha,
       failing_checks: request.failingChecks,
+      // Persist the parent failure before starting the worker, including if the reroute row is never written.
+      ...(request.redAtParent ? { red_at_parent_reason: request.reason } : {}),
       ...(red ? mainRedFields(red) : {}),
     });
     fixInFlight.add(request.offendingSha);
@@ -1781,8 +1808,8 @@ export function buildMainHealthRung(
     offendingPr: number | undefined,
     failures: readonly CiFailure[],
     reason: string,
+    testFiles = baseReproductionFiles(failures),
   ): Promise<MainRepairFixRequest> => {
-    const testFiles = baseReproductionFiles(failures);
     return {
       branch,
       headSha: sha,
@@ -1863,12 +1890,12 @@ export function buildMainHealthRung(
   /** Culprit proof: its completed run matches this red and its first parent's run is green.
    *  Location alone proves nothing (2026-10-10: seven passes named seven merges).
    *  `unreadable` decides nothing; retry next observation. */
-  const proveCulprit = async (
+  const proveCulpritFromCi = async (
     record: MainRepairRecord,
     red: MainRedSignature,
     evidence: RepairEvidence | undefined,
     testFiles: readonly string[],
-  ): Promise<{ proven: true; detail: string } | { proven: false; reason: string } | { unreadable: string }> => {
+  ): Promise<CulpritProof> => {
     const sha = record.offendingSha;
     if (record.bisected) {
       if (record.bisected.localRuns) {
@@ -1883,6 +1910,7 @@ export function buildMainHealthRung(
       }
       return {
         proven: true,
+        parentSha: record.bisected.parentSha,
         detail: `\`${sha}\` was bisected: its probe run is red and its first parent \`${record.bisected.parentSha}\` is green (${record.bisected.evidence})`,
       };
     }
@@ -1914,10 +1942,132 @@ export function buildMainHealthRung(
         return { proven: false, reason: `its first parent \`${parent}\` has no completed run carrying the required checks (cancelled, or outside the run-history window)` };
       }
       if (before.verdict.state !== "green") return { proven: false, reason: `its first parent \`${parent}\`'s completed run ${before.run.runId} is ${before.verdict.state}, not green` };
-      return { proven: true, detail: `\`${sha}\`'s run ${own.run.runId} is red on ${describeMainRed(red)} and its first parent \`${parent}\`'s run ${before.run.runId} is green` };
+      return { proven: true, parentSha: parent, detail: `\`${sha}\`'s run ${own.run.runId} is red on ${describeMainRed(red)} and its first parent \`${parent}\`'s run ${before.run.runId} is green` };
     } catch (error) {
       return { unreadable: String((error as Error)?.message ?? error) };
     }
+  };
+  const readLocalProbe = async (reproduce: NonNullable<MainRepairLane["reproduceAt"]>, sha: string, files: readonly string[]) => {
+    try {
+      return await reproduce(sha, files);
+    } catch (error) {
+      const reason = String(error);
+      return baseProbeSetupFailure(files, reason);
+    }
+  };
+  const writeLocalProbe = (at: Record<string, unknown>, sha: string, files: readonly string[], outcomes: BaseProbeResult) => {
+    repairRow("main.repair.probe_concluded", { ...at, method: "local-test", probe_sha: sha, ref: `local-test/${sha}`,
+      verdict: localProbeVerdict(files, outcomes, at.purpose === "revert-proof"), files, outcomes: [...outcomes],
+      ...(outcomes.setup_error ? { setup_error: outcomes.setup_error } : {}),
+      ...(outcomes.reason ? { reason: outcomes.reason } : {}) });
+  };
+  /** Resume only a complete pair from the latest dispatch for this repair. An interrupted pair is run together again. */
+  const compareLocalRuns = (
+    reproduce: NonNullable<MainRepairLane["reproduceAt"]>, ctx: RepairContext,
+    record: MainRepairRecord, parentSha: string, files: readonly string[],
+  ): "pending" | "unavailable" | SamePassLocalRun[] => {
+    const sha = record.offendingSha;
+    const shas = [sha, parentSha];
+    const at = { first_red_sha: sha, after_green_sha: parentSha, purpose: "revert-proof" };
+    const { lines } = ctx;
+    const resolved = lines.findLastIndex((row) => row.step === "main.repair.resolved" && row.offending_sha === sha);
+    const repairLines = lines.slice(resolved + 1);
+    const proofRows = repairLines.filter((row) => row.purpose === at.purpose && row.first_red_sha === sha && row.after_green_sha === parentSha);
+    const start = proofRows.findLastIndex((row) => row.step === "main.repair.bisecting");
+    if (start < 0 && record.bisected) {
+      const locatedAt = repairLines.findLastIndex((row) => row.step === "main.repair.located" && row.offending_sha === sha);
+      const firstRed = repairLines[locatedAt]?.bisection_of;
+      // A CI bisection can follow a local attempt that could not run. Keep that attempt's unavailability.
+      if (typeof firstRed === "string" && repairLines.slice(0, locatedAt).some((row) =>
+        row.purpose !== at.purpose && row.first_red_sha === firstRed && row.step === "main.repair.probe_concluded" && row.method === "local-test" &&
+        row.verdict === "inconclusive" && (row.probe_sha === sha || row.probe_sha === parentSha) &&
+        Array.isArray(row.files) && files.every((file) => (row.files as unknown[]).includes(file)))) return "unavailable";
+    }
+    const pass = start < 0 ? [] : proofRows.slice(start).filter((row) => row.run_id === proofRows[start]?.run_id);
+    const state = mainBisectionFromLedger(pass, sha);
+    if (shas.every((probeSha) => state.localAttempts.has(probeSha))) {
+      return shas.map((probeSha) => {
+        const row = pass.findLast((line) => line.step === "main.repair.probe_concluded" && line.probe_sha === probeSha);
+        return { sha: probeSha, method: "local-test", outcomes: Array.isArray(row?.outcomes) ? row.outcomes as BaseProbeResult : [] };
+      });
+    }
+    const key = `revert-proof:${sha}`;
+    if (localProbes.has(key)) return "pending";
+    repairRow("main.repair.bisecting", { ...at, method: "local-test", head_sha: ctx.sha, files,
+      probes: shas.map((probeSha) => ({ sha: probeSha, ref: `local-test/${probeSha}` })) });
+    if (!proofRows.some((row) => row.step === "main.repair.proof_pending")) {
+      repairRow("main.repair.proof_pending", { ...at, offending_sha: sha, head_sha: ctx.sha, files });
+    }
+    localProbes.add(key);
+    void Promise.all(shas.map((probeSha) => readLocalProbe(reproduce, probeSha, files)))
+      .then((outcomes) => shas.forEach((probeSha, i) => writeLocalProbe(at, probeSha, files, outcomes[i]!)))
+      .finally(() => localProbes.delete(key))
+      .catch((error: unknown) => deps.log("main.repair.probe_unreadable", { ...at, error: String(error) }));
+    return "pending";
+  };
+  const greenPrRunReason = async (sha: string, red: MainRedSignature, evidence: RepairEvidence | undefined): Promise<string | undefined> => {
+    try {
+      const pr = await mergeReader.prMerge(sha);
+      if (!pr) return undefined;
+      const response = await deps.fetch([
+        "api", `repos/${owner}/${repo}/actions/runs?head_sha=${encodeURIComponent(pr.headSha)}&event=pull_request&per_page=100`,
+      ]) as WorkflowRunHistoryResponse | undefined;
+      if (!response || !Array.isArray(response.workflow_runs)) throw new Error(`PR #${pr.number} run history has no workflow_runs list`);
+      const order = (run: MainHealthRunHistoryEntry) => timeMs(run.completedAt ?? run.createdAt) ?? 0;
+      const workflows = evidence?.requiredWorkflows;
+      const runs = workflowRunHistoryFromResponse(response)
+        .filter((run) => run.headSha === pr.headSha && run.runId !== undefined && run.status === "completed")
+        .filter((run) => !workflows || run.workflowName === undefined || workflows.has(run.workflowName))
+        .sort((a, b) => order(b) - order(a) || b.runId! - a.runId!);
+      const required = evidence?.required ?? new Set<string>();
+      for (const run of runs) {
+        const jobs = await jobsOf(run, required);
+        const knownWorkflow = run.workflowName !== undefined && workflows?.has(run.workflowName);
+        if (!knownWorkflow && judgedRollup(jobs, required).length === 0) continue;
+        const { verdict } = await probeVerdictForRed(pr.headSha, jobs, red,
+          async (failing) => deps.readCiFailures ? await deps.readCiFailures(failing) : undefined);
+        return verdict === "green"
+          ? `PR #${pr.number}'s pull_request run ${run.runId} (completed at ${run.completedAt ?? "an unknown time"}) passed this red's checks. The run history alone cannot attribute the red.`
+          : undefined;
+      }
+      return undefined;
+    } catch (error) {
+      deps.log("main.repair.proof_unreadable", { offending_sha: sha, source: "pull_request", error: String(error) });
+      return undefined;
+    }
+  };
+  const proveCulprit = async (
+    lane: MainRepairLane, record: MainRepairRecord, ctx: RepairContext, red: MainRedSignature,
+  ): Promise<CulpritProof | { pending: true } | {
+    redAtParent: true; reason: string; files: string[]; outcomes: Array<Pick<SamePassLocalRun, "sha" | "outcomes">>;
+  }> => {
+    const sha = record.offendingSha;
+    const files = [...new Set([...baseReproductionFiles(ctx.failures), ...(record.testFiles ?? record.bisected?.testFiles ?? [])])];
+    const proof = await proveCulpritFromCi(record, red, ctx.evidence, files);
+    if (!("proven" in proof) || !proof.proven || record.bisected?.localRuns) return proof;
+    const runs = lane.reproduceAt && files.length > 0
+      ? compareLocalRuns(lane.reproduceAt.bind(lane), ctx, record, proof.parentSha, files) : "unavailable";
+    if (runs === "pending") return { pending: true };
+    if (runs !== "unavailable") {
+      // The shared reproduction runner can supply older results for the same SHA. Only fresh outcomes compare clocks.
+      const localRuns = runs.map((run) => ({ ...run, outcomes: run.outcomes.filter((outcome) => !outcome.cached) }));
+      const firstParent = localRuns[1]!;
+      const byFile = (run: SamePassLocalRun) => new Map(run.outcomes.map(({ file, outcome }) => [file, outcome]));
+      const atCulprit = byFile(localRuns[0]!);
+      const atParent = byFile(firstParent);
+      const parentFailures = files.filter((file) => atParent.get(file) === "fails");
+      if (parentFailures.length > 0) return { redAtParent: true, files: parentFailures,
+        reason: `the first parent \`${proof.parentSha}\`'s local run reproduces the red (${parentFailures.join(", ")}: local fails)`,
+        outcomes: runs.map((run) => ({ sha: run.sha, outcomes: run.outcomes })) };
+      const ran = (outcome: BaseProbeOutcome | undefined) => outcome === "fails" || outcome === "passes";
+      const runnable = files.filter((file) => ran(atCulprit.get(file)) && ran(atParent.get(file)));
+      const contrast = sameFileContrast({ parentSha: proof.parentSha, failingChecks: [], localRuns }, sha, runnable, red);
+      if (contrast.proven) return { ...proof, detail: `${proof.detail}. The same-pass local contrast reports ` + runnable
+        .map((file) => `${file}: culprit local ${atCulprit.get(file)}, first parent local ${atParent.get(file)}`).join(". ") };
+      if (runnable.length === files.length) return contrast;
+    }
+    const reason = await greenPrRunReason(sha, red, ctx.evidence);
+    return reason === undefined ? proof : { proven: false, reason };
   };
   /** The fix-progress judge's ruling on whether another attempt at this red is warranted, recorded
    *  once per ended attempt; undefined when it could not rule this pass (asked again next pass). */
@@ -2003,6 +2153,7 @@ export function buildMainHealthRung(
     }
     if (record.revertPrUrl) return (await readRepairPr(record.revertPrUrl))?.state !== "closed";
     if (fixInFlight.has(record.offendingSha)) return true;
+    const red = record.red ?? ctx.red;
     if (record.inherited && !record.fixDispatched) {
       dispatchFix(lane, await inheritedFixRequest(record, record.inherited, sha, branch, ctx.observation.reason, ctx.observation.firstRedCommit), record.red ?? ctx.red);
       return true;
@@ -2035,7 +2186,7 @@ export function buildMainHealthRung(
           offending_sha: record.offendingSha, offending_pr: record.offendingPr, head_sha: sha, lost: true, reason,
         });
         Object.assign(last, { outcome: "lost", reason });
-        if (record.attempts.filter((a) => a.outcome === "lost").length < MAIN_REPAIR_LOST_RUN_LIMIT) {
+        if (!record.redAtParent && record.attempts.filter((a) => a.outcome === "lost").length < MAIN_REPAIR_LOST_RUN_LIMIT) {
           fixProgress.delete(record.offendingSha);
           const again =
             `${ctx.observation.reason}. Attempt ${record.attempts.length + 1} at this red repeats a lost fix run: ` +
@@ -2055,13 +2206,12 @@ export function buildMainHealthRung(
       );
     }
     if (!stalled) return true;
-    const red = record.red ?? ctx.red;
     // An attempt that ended without a fix is not re-dispatched by rote, and not reverted over by rote:
     // the fix-progress judge rules whether another attempt at this same red is warranted.
-    if (attemptEnded && deps.judgeRepairProgress) {
+    if ((attemptEnded || record.redAtParent) && deps.judgeRepairProgress) {
       const ruling = await judgeAnotherAttempt(record, red, sha, stalled);
       if (!ruling) return true;
-      if (ruling.verdict !== "escalate") {
+      if (!record.redAtParent && ruling.verdict !== "escalate") {
         fixProgress.delete(record.offendingSha);
         const approach = ruling.verdict === "change-approach" ? ` Take this approach: ${ruling.approach}` : "";
         const reason =
@@ -2070,10 +2220,19 @@ export function buildMainHealthRung(
         dispatchFix(lane, await fixRequestFor(ctx.observation, sha, branch, record.offendingSha, record.offendingPr, ctx.failures, reason), red);
         return true;
       }
-      stalled = `${stalled}; the fix-progress judge ruled no further attempt: ${ruling.reason}`;
+      if (ruling.verdict === "escalate") stalled = `${stalled}; the fix-progress judge ruled no further attempt: ${ruling.reason}`;
     }
     const at = { offending_sha: record.offendingSha, offending_pr: record.offendingPr, head_sha: sha };
-    const proof = await proveCulprit(record, red, ctx.evidence, baseReproductionFiles(ctx.failures));
+    const proof = record.redAtParent ? { proven: false as const, reason: record.redAtParent } : await proveCulprit(lane, record, ctx, red);
+    if ("pending" in proof) return true;
+    if ("redAtParent" in proof) {
+      const request = await fixRequestFor(ctx.observation, sha, branch, record.offendingSha,
+        record.offendingPr, ctx.failures, proof.reason, proof.files);
+      fixProgress.delete(record.offendingSha);
+      dispatchFix(lane, { ...request, redAtParent: true }, red);
+      repairRow("main.repair.rerouted", { ...at, cause: "red-at-first-parent", files: proof.files, outcomes: proof.outcomes, reason: proof.reason });
+      return true;
+    }
     if ("unreadable" in proof) {
       deps.log("main.repair.proof_unreadable", { ...at, error: proof.unreadable });
       return true;
@@ -2163,7 +2322,7 @@ export function buildMainHealthRung(
     const span = await spanOf(first, verdictRuns, workflows ? [...workflows].sort().join(",") : "unknown");
     if (span === undefined || span.length === 0) return asFirstRed;
     const probes = lane.probes ?? (restProbes ??= restMainProbes(owner, repo, deps.fetch));
-    const state = mainBisectionFromLedger(lines, first.headSha);
+    const state = mainBisectionFromLedger(lines.filter((row) => row.purpose !== "revert-proof"), first.headSha);
     const required = ctx.evidence?.required ?? new Set<string>();
     const at = { first_red_sha: first.headSha, after_green_sha: first.afterGreenSha };
     const testFiles = baseReproductionFiles(ctx.failures);
@@ -2172,17 +2331,9 @@ export function buildMainHealthRung(
       localProbes.add(localKey(sha));
       repairRow("main.repair.bisecting", { ...at, method: "local-test", head_sha: ctx.sha, span: [...span],
         files: testFiles, probes: [{ sha, ref: `local-test/${sha}` }] });
-      void Promise.resolve().then(() => lane.reproduceAt!(sha, testFiles))
-        .catch((error: unknown) => {
-          const reason = String(error);
-          return baseProbeSetupFailure(testFiles, reason);
-        })
-        .then((outcomes) => {
-          repairRow("main.repair.probe_concluded", { ...at, method: "local-test", probe_sha: sha, ref: `local-test/${sha}`,
-            verdict: localProbeVerdict(testFiles, outcomes), files: testFiles, outcomes: [...outcomes],
-            ...(outcomes.setup_error ? { setup_error: outcomes.setup_error } : {}),
-            ...(outcomes.reason ? { reason: outcomes.reason } : {}) });
-        }).finally(() => localProbes.delete(localKey(sha)))
+      void readLocalProbe(lane.reproduceAt!.bind(lane), sha, testFiles)
+        .then((outcomes) => writeLocalProbe(at, sha, testFiles, outcomes))
+        .finally(() => localProbes.delete(localKey(sha)))
         .catch((error: unknown) => deps.log("main.repair.probe_unreadable", { ...at, probe_sha: sha, error: String(error) }));
     };
     for (const probe of [...state.inFlight.values()]) {
@@ -2368,8 +2519,9 @@ export function buildMainHealthRung(
     atMs: number,
   ): Promise<boolean> => {
     const red = currentRed ?? mainRedSignature(observation.failingChecks, failures);
-    const ctx: RepairContext = { observation, sha, branch, failures, atMs, red, evidence: repairEvidence };
-    const records = mainRepairRecordsFromLedger(readLedgerLines(deps.ledgerPath));
+    const repairLines = readLedgerLines(deps.ledgerPath);
+    const ctx: RepairContext = { observation, sha, branch, failures, atMs, red, evidence: repairEvidence, lines: repairLines };
+    const records = mainRepairRecordsFromLedger(repairLines);
     const first = observation.firstRedCommit;
     const active = [...records.values()].filter((record) => !record.resolved);
     const owning = active.findLast((r) => r.red !== undefined && (r.inherited ? mainRedCovers(r.red, red) : mainRedSignaturesMatch(r.red, red)));
@@ -2384,7 +2536,8 @@ export function buildMainHealthRung(
     if (!first) {
       // A bisection that has not located its offender is the lane still owning this red; an observation
       // that carries no first red (the cached path reads none) must not file it as unlocated.
-      if (lines.some((line) => line.step === "main.repair.bisecting" && !lines.some((l) => l.step === "main.repair.located" && l.bisection_of === line.first_red_sha))) {
+      if (lines.some((line) => line.step === "main.repair.bisecting" && line.purpose !== "revert-proof" &&
+        !lines.some((l) => l.step === "main.repair.located" && l.bisection_of === line.first_red_sha))) {
         deps.log("main.repair.bisection_pending", { head_sha: sha });
         return false;
       }
@@ -2596,7 +2749,7 @@ export function buildMainHealthRung(
           const readMainRunHistory =
             deps.readMainRunHistory ??
             (async (branchName: string) =>
-              mainPushRunHistoryFromResponse(
+              workflowRunHistoryFromResponse(
                 (await deps.fetch(mainPushRunHistoryRestArgs(owner, repo, branchName))) as WorkflowRunHistoryResponse,
               ));
           runHistory = await readMainRunHistory(branch);
