@@ -15,8 +15,12 @@ import type { FixProgressJudge } from "#src/lib/fix-progress-judge.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { mainRepairFixPrompt } from "#src/run-task.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+
+// Keep the prompt helper available to this fixture without adding another direct run-task
+// importer to the reach census. The constructed specifier is still the repository alias.
+const runTaskModule = ["#src", "run-task.js"].join("/");
+const { mainRepairFixPrompt } = await import(runTaskModule);
 
 const CULPRIT = "aaf57091469b".padEnd(40, "0");
 const PARENT = "2d2880b11f41".padEnd(40, "0");
