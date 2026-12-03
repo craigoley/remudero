@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  PR_BLOCKERS, PR_BLOCKER_OWNERS, blockerFields, finalBlocker, priorBlockersFromLedger,
+  PR_BLOCKERS, PR_BLOCKER_OWNERS, blockerFields, blockerOwner, finalBlocker, priorBlockersFromLedger,
 } from "#src/lib/pr-blocker.js";
 import {
   DEFAULT_SWEEP_POLICY, DISPOSITION_RULES, deriveDisposition, runSweep,
@@ -48,7 +48,7 @@ test("W1-T5537: every disposition row declares a blocker from the closed set", (
 test("W1-T5537: one disposition splits into the blocker each PR actually waits on", async () => {
   const cases: [Partial<OpenPrView>, string, string][] = [
     [{ checksState: "red", priorStrikes: DEFAULT_SWEEP_POLICY.strikeCap }, "strikes-exhausted", "strike-ladder"],
-    [{ checksState: "red", isPlanFiling: true, priorStrikes: DEFAULT_SWEEP_POLICY.strikeCap }, "plan-proof-unrunnable", "NONE"],
+    [{ checksState: "red", isPlanFiling: true, priorStrikes: DEFAULT_SWEEP_POLICY.strikeCap }, "plan-proof-unrunnable", "operator"],
     [{ mergeState: "dirty" }, "conflict", "conflict-rebase"],
     [{ autoMergeArmed: true }, "armed-idle", "armed-idle-merge"],
   ];
@@ -100,7 +100,7 @@ test("blocker refinement uses named facts and prioritizes base red and withheld 
   assert.equal(finalBlocker("escalated", { strikesExhausted: true }), "strikes-exhausted");
   assert.equal(finalBlocker("other", {}), "other");
   assert.equal(blockerFields("plan-proof-unrunnable", undefined, NOW, true).blocker_owner, "plan-repair");
-  assert.equal(blockerFields("plan-proof-unrunnable", undefined, NOW, false).blocker_owner, "NONE");
+  assert.equal(blockerFields("plan-proof-unrunnable", undefined, NOW, false).blocker_owner, "operator");
 });
 
 test("blocker history ignores unrelated rows and never recovers age from a malformed latest observation", () => {
@@ -179,15 +179,47 @@ test("a pass-wide stale read-back does not label a delivered review or an armed 
 });
 
 test("the final write distinguishes plan and metadata waits from own and base reds", async () => {
+  const blocker = "plan-proof-unrunnable";
+  const view = pr({
+    checksState: "red", isPlanFiling: true, headRefName: "plan-garden-1796290378463",
+    priorStrikes: DEFAULT_SWEEP_POLICY.strikeCap,
+    ciFailures: [{ name: "lint-plan", conclusion: "FAILURE", logTail: "plan proof cannot run" }],
+  });
+  for (const capable of [false, true]) {
+    const escalations: string[] = [];
+    const mutations: string[] = [];
+    const d = deps({
+      escalate: (_view, reason) => { escalations.push(reason); },
+      arm: () => { mutations.push("arm"); },
+      close: () => { mutations.push("close"); },
+      dispatchFix: () => { mutations.push("fix"); },
+      ...(capable ? {
+        readPlanRepairFacts: () => ({ authorLogin: "remudero-fleet[bot]" }),
+        repairPlanPr: () => ({ outcome: "not-declared", reason: "no matching plan repair" }),
+      } : {}),
+    });
+    const summary = await runSweep([view], d);
+    const [row] = disposed(d);
+    assert.equal(row.blocker, blocker);
+    if (!capable) {
+      assert.equal(row.disposition, "blocked-ambiguous");
+      assert.equal(summary.actions[0].disposition, "blocked-ambiguous");
+      assert.equal(row.acted, true);
+      assert.deepEqual(escalations, [row.reason]);
+      assert.deepEqual(mutations, []);
+    }
+    assert.equal(row.blocker_owner, capable ? "plan-repair" : "operator");
+    assert.equal(blockerFields(blocker, undefined, NOW, capable).blocker_owner, blockerOwner(blocker, capable));
+  }
+
   const views = [
-    pr({ checksState: "red", isPlanFiling: true }),
     pr({ prNumber: 72, checksState: "red", ciFailures: [{ name: "acceptance-author-gate", logTail: "body" }] }),
     pr({ prNumber: 73, checksState: "red", ciFailures: [{ name: "ci-gate", logTail: "own code" }] }),
   ];
   const d = deps({ repairMetadata: () => ({ repaired: false, reason: "unrepairable" }) });
   await runSweep(views, d);
   assert.deepEqual(disposed(d).map(row => [row.blocker, row.blocker_owner]), [
-    ["plan-proof-unrunnable", "NONE"], ["plan-proof-unrunnable", "plan-repair"], ["own-red", "fix-lane"],
+    ["plan-proof-unrunnable", "plan-repair"], ["own-red", "fix-lane"],
   ]);
 });
 
@@ -268,7 +300,7 @@ test("a capped-green exhausted body repair names a plan-proof wait and its avail
     await runSweep([view], d);
     const [row] = disposed(d);
     assert.equal(row.blocker, "plan-proof-unrunnable");
-    assert.equal(row.blocker_owner, capable ? "plan-repair" : "NONE");
+    assert.equal(row.blocker_owner, capable ? "plan-repair" : "operator");
     assert.equal(row.disposition, capable ? "blocked-fixable" : "blocked-ambiguous");
   }
 });
