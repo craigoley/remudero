@@ -919,7 +919,7 @@ export function resolveEventPath(flagValue, env = process.env) {
 }
 
 /** @param {string[]} argv @param {{ root?: string, readOpsScope?: OpsScopeReader }} [options] */
-export async function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMergeBase } = {}) {
+export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMergeBase } = {}) {
   const { values } = parseArgs({
     args: argv,
     options: { "event-path": { type: "string" }, "commit-trailer-only": { type: "boolean" } },
@@ -946,50 +946,64 @@ export async function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScope
   const identity = resolveTaskIdentity({ body: payload.body, headRefName: payload.headRefName, planOnly });
   const trailerResolves = planTrailerResolver(root);
   let mergeBaseOpsScope;
+  let pendingOpsScope;
   if (identity.taskId !== undefined && trailerResolves?.(identity.taskId) !== true) {
     try {
       const ancestor = scopeGit(root)(["merge-base", effectiveBaseSha, payload.headSha]).trim();
       if (COMMIT_SHA.test(ancestor) && !loadPlanAtRef(root, "plan/tasks.yaml", ancestor, scopeGit(root)).byId.has(identity.taskId)) {
-        mergeBaseOpsScope = await readOpsScope(identity.taskId, ancestor, root);
+        pendingOpsScope = Promise.resolve().then(() => readOpsScope(identity.taskId, ancestor, root))
+          .catch(() => ({ outcome: "unreadable" }));
       }
     } catch {
       mergeBaseOpsScope = { outcome: "unreadable" };
     }
   }
-  const taskFilesForId = planTaskFilesResolver(root);
-  const result = values["commit-trailer-only"]
-    ? evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFilesForId })
-    : evaluateGate({
-      body: payload.body,
-      authorLogin: payload.authorLogin,
-      headRefName: payload.headRefName,
-      // Read only for a mover-shaped head ref, so no other pull request pays for (or is changed by) the extra git reads.
-      moverPublic: String(payload.headRefName ?? "").startsWith(MOVER_BRANCH_PREFIX)
-        ? moverPublicAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }) : undefined,
-      trailerResolves,
-      criteriaFromHeadPlan: criteriaResolveAtHead({
-        body: bodyWithRecoveredIdentity(payload.body, resolveTaskIdentity({ body: payload.body, headRefName: payload.headRefName, planOnly: isPlanOnlyDiff(changedPaths) })),
-        headSha: payload.headSha,
+  const runGate = () => {
+    const taskFilesForId = planTaskFilesResolver(root);
+    const result = values["commit-trailer-only"]
+      ? evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFilesForId })
+      : evaluateGate({
+        body: payload.body,
+        authorLogin: payload.authorLogin,
+        headRefName: payload.headRefName,
+        // Read only for a mover-shaped head ref, so no other pull request pays for (or is changed by) the extra git reads.
+        moverPublic: String(payload.headRefName ?? "").startsWith(MOVER_BRANCH_PREFIX)
+          ? moverPublicAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }) : undefined,
+        trailerResolves,
+        criteriaFromHeadPlan: criteriaResolveAtHead({
+          body: bodyWithRecoveredIdentity(payload.body, resolveTaskIdentity({ body: payload.body, headRefName: payload.headRefName, planOnly: isPlanOnlyDiff(changedPaths) })),
+          headSha: payload.headSha,
+          root,
+        }),
+        introducedTaskIds: introducedShardTaskIds({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }),
+        trailerCommits,
+        changedPaths,
+        taskFilesForId,
+        taskAcceptanceForId: planTaskAcceptanceResolver(root),
+        canonicalScopeForId: canonicalTaskScopeResolver({ baseSha: effectiveBaseSha, headSha: payload.headSha, root,
+          readOpsScope: () => mergeBaseOpsScope ?? { outcome: "unreadable" } }),
+        rule15Verdict: rule15SplitAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }),
         root,
-      }),
-      introducedTaskIds: introducedShardTaskIds({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }),
-      trailerCommits,
-      changedPaths,
-      taskFilesForId,
-      taskAcceptanceForId: planTaskAcceptanceResolver(root),
-      canonicalScopeForId: canonicalTaskScopeResolver({ baseSha: effectiveBaseSha, headSha: payload.headSha, root,
-        readOpsScope: () => mergeBaseOpsScope ?? { outcome: "unreadable" } }),
-      rule15Verdict: rule15SplitAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }),
-      root,
-    });
-  if (!result.ok) {
-    console.error(`acceptance-author-gate: REFUSED (${result.defect}) — ${result.message}`);
-    process.exitCode = 1;
-    return;
-  }
+      });
+    if (!result.ok) {
+      console.error(`acceptance-author-gate: REFUSED (${result.defect}) — ${result.message}`);
+      process.exitCode = 1;
+      return;
+    }
 
-  console.log(`acceptance-author-gate: OK — ${result.message}`);
-  process.exitCode = 0;
+    console.log(`acceptance-author-gate: OK — ${result.message}`);
+    process.exitCode = 0;
+  };
+  if (pendingOpsScope) {
+    // Preserve the historical synchronous result for callers that do not await `main`. The CLI
+    // entry point does await it, so an ops record found by the shared reader can still refuse.
+    process.exitCode = 0;
+    return pendingOpsScope.then(scope => {
+      mergeBaseOpsScope = scope;
+      runGate();
+    });
+  }
+  runGate();
 }
 
 // Only run when executed directly (`node scripts/acceptance-author-gate.mjs ...`), never on import.
@@ -1008,7 +1022,9 @@ async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir) 
   const mergeBaseTime = scopeGit(root)(["show", "-s", "--format=%cI", mergeBase]).trim();
   if (!/^\d{4}-\d\d-\d\dT/.test(mergeBaseTime)) return { outcome: "unreadable" };
   const destination = planDestinationRepository(stateDir ?? instanceStateDir());
-  if (destination.outcome === "off") return { outcome: "absent" };
+  // Without a configured destination there is no verified ops snapshot from which to establish
+  // absence. The caller must name the unenforced scope rather than silently treating it as absent.
+  if (destination.outcome === "off") return { outcome: "unreadable" };
   if (destination.outcome !== "named") return { outcome: "unreadable" };
   const rawApi = defaultOpsCatalogApi();
   let defaultBranch;

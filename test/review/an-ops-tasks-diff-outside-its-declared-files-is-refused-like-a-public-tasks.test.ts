@@ -8,8 +8,9 @@ import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 type OpsScope = { outcome: "found"; files: readonly string[] } | { outcome: "unreadable" };
 type OpsReader = (taskId: string, mergeBase: string, root: string) => OpsScope;
 // @ts-expect-error The script is outside the repository's TypeScript project.
-const { main } = await import("#scripts/acceptance-author-gate.mjs") as {
+const { main, readOpsScopeAtMergeBase } = await import("#scripts/acceptance-author-gate.mjs") as {
   main: (argv: string[], options: { root: string; readOpsScope?: (taskId: string, mergeBase: string, root: string) => OpsScope | Promise<OpsScope> }) => Promise<void>;
+  readOpsScopeAtMergeBase: (taskId: string, mergeBase: string, root: string, stateDir: string) => Promise<OpsScope>;
 };
 
 const taskId = "W1-T900974";
@@ -133,4 +134,10 @@ test("a shared catalog filing is enforced when the local ops tracking ref predat
   assert.match(result.lines.join("\n"), /canonical-task-scope-exceeded.*scope: "b"\./);
   assert.deepEqual(ops.git("ls-tree", "-r", "--name-only", "refs/remotes/origin/main").split("\n")
     .includes(`plan/tasks.d/${taskId}-fixture.yaml`), false);
+});
+
+test("an unconfigured ops destination is unreadable, not verified absent", async t => {
+  const f = fixture(t);
+  const result = await readOpsScopeAtMergeBase(taskId, f.ancestor, f.root, join(f.root, "empty-state"));
+  assert.deepEqual(result, { outcome: "unreadable" });
 });
