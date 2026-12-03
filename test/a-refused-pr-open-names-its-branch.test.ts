@@ -138,6 +138,57 @@ function originBranches(origin: string): Map<string, string> {
   return new Map(out.split("\n").filter(Boolean).map((line) => line.split(" ") as [string, string]));
 }
 
+const blockedPapercutReport = [
+  "REPORT: implementation blocked",
+  "PAPERCUT: tool=git | tried=private-trial | expected=private-target | happened=private-outcome | suggested-fix=private-remedy",
+  "The checkout could not be updated.",
+].join("\n");
+const blockedReportExcerpt = "REPORT: implementation blocked\nThe checkout could not be updated.";
+
+async function blockedImplement(impl: WorkerResult) {
+  const fx = buildRun("grep: seed in README.md");
+  let calls = 0;
+  const spawn: typeof spawnWorker = async () => ++calls === 1
+    ? workerResult({ text: "RECON REPORT\nOBSERVED: fixture\n" })
+    : impl;
+  try {
+    const result = await withLiveWritesAllowed(() => runTask(TASK_ID, {
+      skipGitSync: true, owner: FIXTURE_OWNER, planPath: fx.planPath, config: fx.config, github: OFFLINE_GITHUB, spawn,
+      containmentExec: holdingContainmentExec, isolationExec: cleanIsolationExec, otherOpenPrReader: async () => [],
+      prCreateExec: () => assert.fail("a blocked worker cannot open a PR"),
+    }));
+    assert.equal(calls, 2);
+    return { result, rows: readLedger(fx.root) };
+  } finally {
+    fx.cleanup();
+  }
+}
+
+test("W1-T15815: a worker blocked before it can commit keeps papercut details out of the run ledger", async () => {
+  const { result, rows } = await blockedImplement(workerResult({ provider: "codex", text: blockedPapercutReport }));
+  assert.equal(result.verdict, "no_pr");
+  const findings = rows.filter(row => row.step === "worker.papercut");
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0]?.tool, "git");
+  const verdict = rows.find(row => row.step === "verdict" && row.verdict === "no_pr");
+  assert.equal(verdict?.report_excerpt, blockedReportExcerpt);
+  assert.doesNotMatch(JSON.stringify(rows), /private-(?:trial|target|outcome|remedy)/);
+});
+
+test("W1-T15815: an exhausted cash attempt keeps papercut details out of its retry and verdict", async () => {
+  const { result, rows } = await blockedImplement(workerResult({
+    provider: "cash", text: blockedPapercutReport, stderr: "The next request was refused.",
+    subtype: "cash_allowance_exhausted", isError: true, cashAllowanceResetAt: "2026-12-04T00:00:00.000Z",
+  }));
+  assert.equal(result.verdict, "blocked_transient");
+  const retry = rows.find(row => row.step === "retry.cash_allowance_exhausted");
+  const verdict = rows.find(row => row.step === "verdict" && row.verdict === "blocked_transient");
+  const reason = `cash daily allowance exhausted until 2026-12-04T00:00:00.000Z: ${blockedReportExcerpt}\nThe next request was refused.`;
+  assert.equal(retry?.reason, reason);
+  assert.equal(verdict?.reason, reason);
+  assert.doesNotMatch(JSON.stringify(rows), /private-(?:trial|target|outcome|remedy)/);
+});
+
 // 2026-10-09: a branch-gap refusal still stranded the finished work — W1-T7243's build pushed, refused at open on
 // one failing proof, and sat with no PR for hours until an operator found it (#10551). It was then opened red, and
 // each such PR cost a hosted proof-discrimination round (W1-T10355). The refusal is now RECORDED instead: the row
@@ -610,11 +661,13 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
       "the continuation is priced as the pre-open continuation it is");
   });
 
+  const privatePapercut = "PAPERCUT: tool=rmd preflight | tried=private-dir/token | happened=secret marker | suggested-fix=private fix";
+
   test("W1-T15815: an implement report survives a silent self-check continuation", async () => {
     let checks = 0;
     const out = await selfCheckDrive(async () => ({
       transcript: ++checks === 1 ? "REVIEW_VERDICT 1: FAIL (a) the mark is missing" : "REVIEW_VERDICT 1: PASS",
-    }), "PAPERCUT: tool=rmd preflight | tried=private-dir/token | happened=secret marker | suggested-fix=private fix");
+    }), privatePapercut);
     assert.equal(checks, 2);
     assert.equal(out.rows.filter((r) => r.step === "implement.preopen_continued" && r.continued_by === "self_check").length, 1);
     const rows = out.rows.filter((r) => r.step === "worker.papercut");
@@ -624,5 +677,12 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     assert.equal(rows[0]?.task_class, "docs");
     assert.equal(rows[0]?.run_id, out.result.runId);
     assert.doesNotMatch(JSON.stringify(rows[0]), /private-dir|secret marker|private fix/);
+  });
+
+  test("W1-T15815: a papercut report keeps its details out of fallback-push evidence", async () => {
+    const out = await selfCheckDrive(undefined, privatePapercut);
+    const fallback = out.rows.find(row => row.step === "fallback_push.cause");
+    assert.equal(fallback?.evidence, "REPORT: implementation complete\ncommitted, no PR opened");
+    assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix/);
   });
 }

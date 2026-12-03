@@ -13,7 +13,7 @@ import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { parseReport } from "#src/lib/worker.js";
+import { noPrReportExcerpt, parseReport, workerFailureExcerpt } from "#src/lib/worker.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -119,6 +119,13 @@ test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
   assert.equal(row.tool, "git");
   assert.match(row.tool_fingerprint, /^[a-f0-9]{64}$/);
   assert.doesNotMatch(JSON.stringify(row), /unguarded|ignored|private|token@example\.invalid/);
+
+  const explanation = "REPORT: implementation blocked\r\nThe tool was unavailable.";
+  const privateLine = `PAPERCUT: tool=git | tried=${"private-action".repeat(400)}`;
+  assert.equal(noPrReportExcerpt({ text: explanation, blocks: [privateLine] }), explanation);
+  assert.equal(noPrReportExcerpt({ text: `${privateLine}\r\n${explanation}`, blocks: [] }), explanation);
+  assert.equal(noPrReportExcerpt({ text: explanation, blocks: [] }), explanation);
+  assert.equal(workerFailureExcerpt({ isError: true, stderr: "The tool was unavailable.\n", text: privateLine }), "The tool was unavailable.\n");
 });
 
 test("W1-T15815: two runs reporting the same tool fingerprint file one task", async t => {

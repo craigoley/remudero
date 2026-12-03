@@ -683,11 +683,19 @@ export function capStderrExcerpt(s: string, cap: number = STDERR_EXCERPT_CAP): s
   return s.length > cap ? `${s.slice(0, cap)}…[truncated, ${s.length - cap} more chars]` : s;
 }
 
+/** Omit papercut declarations before a worker report is copied to a ledger excerpt. */
+export function withoutPapercutDeclarations(text: string): string {
+  return text.replace(/^[ \t]*PAPERCUT:[^\r\n]*(?:\r\n?|\n|$)/gim, "");
+}
+
 /** The capped, ledger-safe excerpt of a FAILED spawn's stderr plus error-result text (W1-T238). Returns `undefined` for a
  * clean spawn, so a success line never carries an empty excerpt. */
 export function workerFailureExcerpt(r: Pick<WorkerResult, "isError" | "stderr" | "text">): string | undefined {
   if (!r.isError) return undefined;
-  const combined = [r.stderr, r.text].filter((s) => s && s.trim().length > 0).join("\n");
+  const combined = [r.stderr, r.text]
+    .map((text) => text && withoutPapercutDeclarations(text))
+    .filter((text) => text && text.trim().length > 0)
+    .join("\n");
   return combined ? capStderrExcerpt(combined) : undefined;
 }
 
@@ -708,7 +716,7 @@ export function workerTranscript(r: Pick<WorkerResult, "text" | "blocks">): stri
  * never a blank field, like {@link workerFailureExcerpt}. */
 export function noPrReportExcerpt(r: Pick<WorkerResult, "text" | "blocks">): string | undefined {
   const combined = [r.text, r.blocks.join("\n")].filter((s) => s && s.trim().length > 0).join("\n");
-  const trimmed = combined.trim();
+  const trimmed = withoutPapercutDeclarations(combined).trim();
   return trimmed ? capStderrExcerpt(trimmed, REPORT_EXCERPT_CAP) : undefined;
 }
 
