@@ -1284,7 +1284,8 @@ test("W1-T10208: strict priors survive ordinary gathers without changing legacy 
 });
 
 test("W1-T10208: tagged-window unavailable reasons distinguish reset stale malformed and generation changes", async () => {
-  for (const fault of ["untagged", "malformed", "version", "boot", "cgroup", "init", "counter", "stale", "crossing-stale", "future", "no-elapsed", "current-unread", "generation-unread", "multiline-counter", "identity-change"] as const) {
+  // "stale" and "crossing-stale" re-measure once before refusing: their contract is the strict-window re-measure test below.
+  for (const fault of ["untagged", "malformed", "version", "boot", "cgroup", "init", "counter", "future", "no-elapsed", "current-unread", "generation-unread", "multiline-counter", "identity-change"] as const) {
     const f = validationFixture(); await f.prime();
     const path = join(request.root, "state", "container-pressure.json"), store = JSON.parse(f.files.get(path)!);
     const tag = store.validationObservation;
@@ -1301,8 +1302,6 @@ test("W1-T10208: tagged-window unavailable reasons distinguish reset stale malfo
     if (fault === "cgroup") f.files.set("/proc/self/cgroup", "0::/other\n");
     if (fault === "init") f.files.set("/proc/1/stat", `1 (init) S 0 ${"0 ".repeat(17)}101 0 0`);
     if (fault === "counter") { f.files.set("/proc/vmstat", "pswpin 99\n"); reason = "strict-observation-counter-reset"; }
-    if (fault === "stale") { f.w.now.ms = tag.sampleAt + POLICY.staleReadingMs + 1; reason = "strict-observation-stale"; }
-    if (fault === "crossing-stale") { f.w.now.ms = tag.sampleAt + 60_001; reason = "strict-observation-crossing-stale"; }
     if (fault === "future" || fault === "no-elapsed") { f.w.now.ms = tag.sampleAt - (fault === "future" ? 1 : 0); reason = "strict-observation-nonpositive-window"; }
     if (fault === "current-unread") {
       over.readFile = p => { if (p === "/proc/vmstat") throw new Error("private-counter-unread"); return original(p); };
@@ -1329,6 +1328,38 @@ test("W1-T10208: tagged-window unavailable reasons distinguish reset stale malfo
       assert.equal(f.files.get(path), before, "an incomplete current observation was not persisted as a new sample");
     }
   }
+});
+
+test("strict-window re-measure criterion 1: a stale or crossing-stale window waits one back-off and admits only on a fresh paired window", async () => {
+  for (const fault of ["stale", "crossing-stale"] as const) {
+    const f = validationFixture(); await f.prime();
+    const tag = JSON.parse(f.files.get(join(request.root, "state", "container-pressure.json"))!).validationObservation;
+    f.w.now.ms = tag.sampleAt + (fault === "stale" ? POLICY.staleReadingMs + 1 : 60_001);
+    const askedAt = f.w.now.ms;
+    const ready = await f.run();
+    assert.equal(ready.kind, "ready", JSON.stringify(ready));
+    if (ready.kind !== "ready") assert.fail("a lone check must not refuse on a window only its own sample can refresh");
+    assert.equal(f.w.sleeps.length, 1, "exactly one back-off before the re-measure");
+    assert.equal(ready.attempts, 1);
+    assert.equal(ready.psiMark.at, askedAt + f.w.sleeps[0], "the admitting window ends at the re-measured sample");
+    assert.ok(ready.psiMark.at - askedAt < 60_000, "the admitting window is paired inside the crossing limit");
+    const wait = f.w.rows.find(row => row.step === "memory_budget.enforce_wait");
+    assert.ok(wait, "the re-measure wait is ledgered");
+    assert.ok((wait.remeasure as string[]).includes(`strict-observation-${fault}`), JSON.stringify(wait));
+    assert.ok(f.w.rows.some(row => row.step === "memory_budget.enforce_admit"), "the waited admission is ledgered");
+    ready.reservation.releaseOccupancy();
+  }
+});
+
+test("strict-window re-measure criterion 2: a window still unpaired after the one re-measure refuses and never admits on the stale sample", async () => {
+  const f = validationFixture(); await f.prime();
+  const tag = JSON.parse(f.files.get(join(request.root, "state", "container-pressure.json"))!).validationObservation;
+  f.w.now.ms = tag.sampleAt + 60_001;
+  f.w.onSleep = () => { f.w.now.ms += 60_001; };
+  const refused = validationRefused(await f.run(), "budget-unavailable", "strict-observation-crossing-stale");
+  assert.deepEqual(refused.psiMark, { kind: "not-attempted" });
+  assert.equal(f.w.sleeps.length, 1, "one re-measure, then a refusal rather than a second wait");
+  assert.equal(f.opens(), 0); assert.equal(f.marked(), false);
 });
 
 test("W1-T10208: observation write failures never create a ready or known persisted window", async () => {
