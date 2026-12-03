@@ -784,13 +784,20 @@ function incidentRegressed(state: ReviewerHealthState, incident: ReviewerInciden
     .sort((a, b) => a.seq - b.seq);
 }
 
+/** Which close test showed the current reviewer back below the regressed level: the fixed interval, or the always-valid
+ *  sequential test, with that test's evidence. */
+export type ReviewerCloseTest =
+  | { kind: "interval" }
+  | { kind: "sequential"; logEvidence: number; logThreshold: number; levelLower: number };
+
 /**
  * Has the CURRENT reviewer returned to baseline? Its evidence is every non-healed sha since the
  * incident's newest regressed one (none of them regressed, or that one would be newest), pooled:
  * one sha rarely gathers enough outcomes alone before main moves on. It must read healthy against
- * the pre-incident baseline AND its interval must lie wholly below the newest regressed sha's.
+ * the pre-incident baseline AND lie below the newest regressed sha's level, by either test: its interval wholly below
+ * that level's, or the always-valid sequential test ({@link sequentialCloseEvidence}).
  */
-export function returnedToBaseline(state: ReviewerHealthState, incident: ReviewerIncident, sha: string): { returned: boolean; judgment: ReviewerShaJudgment } {
+export function returnedToBaseline(state: ReviewerHealthState, incident: ReviewerIncident, sha: string): { returned: boolean; judgment: ReviewerShaJudgment; test?: ReviewerCloseTest } {
   const regressed = incidentRegressed(state, incident);
   const current = state.shas[sha];
   const since = regressed.at(-1)?.seq ?? incident.regressedSeq;
@@ -812,7 +819,63 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   // would set a bar a thin outage's fix never clears). The level keeps its Wilson interval at the family tail's z: the
   // exact one moves the W1-T11448 reopened incident's close from 22 clean reviews to 31, past the 30 it must close on.
   const level = regressedLevel(incident, regressed.at(-1));
-  return { returned: level.n > 0 && judgment.interval.upper < wilsonInterval(level.k, level.n, judgment.z).lower, judgment };
+  if (level.n === 0) return { returned: false, judgment };
+  if (judgment.interval.upper < wilsonInterval(level.k, level.n, judgment.z).lower) return { returned: true, judgment, test: { kind: "interval" } };
+  // The interval test is read afresh at every evaluation and at the family tail, so a PARTIAL regression measured
+  // against a steady background of by-design refusals needs tens of thousands of clean reviews, or never closes
+  // (W1-T13393's measure: 1 of 21 needs 10,063 at k=0 and never closes at 0.3% or more). The sequential test asks the
+  // one question a close asks, once per incident, and stays valid however often it is read.
+  // The sequential test's null is the rate across the WHOLE incident, the clean shas between its regressed ones included,
+  // when that is lower than the newest regressed level: the newest regressed sha was picked BECAUSE it read high, and a
+  // storm that comes and goes is not shown fixed by a clean stretch of a length it already had while broken.
+  let wk = 0, wn = 0;
+  for (const rec of Object.values(state.shas)) {
+    if (rec.healed || rec.seq < incident.regressedSeq || rec.seq > since) continue;
+    const c = shaCounts(rec);
+    wk += c.k;
+    wn += c.n;
+  }
+  // And it reads only a clean stretch at least as long as the regressed level's own sample: outcomes come in bursts, not
+  // one by one, so a lull shorter than the outage it follows is no evidence the outage ended (replayed without this, the
+  // recorded October rows close the 10-20 storm on 5 clean reviews and reopen it on the next refusals). Every extension
+  // of the incident moves `since`, so the pool, and the test, start again.
+  const sequential = n < level.n ? null : sequentialCloseEvidence(k, n, wn > 0 && wk * level.n < level.k * wn ? { k: wk, n: wn } : level);
+  if (sequential === null) return { returned: false, judgment };
+  return sequential.closes
+    ? { returned: true, judgment, test: { kind: "sequential", logEvidence: sequential.logEvidence, logThreshold: sequential.logThreshold, levelLower: sequential.levelLower } }
+    : { returned: false, judgment };
+}
+
+/** The error a sequential close may make: half bounds the regressed level from below, half the post-fix evidence. One
+ *  test per incident, so the family split that guards the opening of an incident among thousands of shas is not owed. */
+export const REVIEWER_CLOSE_ALPHA = REVIEWER_HEALTH_FAMILY_ALPHA;
+
+/** ln C(n, k), summed over the shorter side. */
+function logChoose(n: number, k: number): number {
+  const m = Math.min(k, n - k);
+  let sum = 0;
+  for (let i = 1; i <= m; i += 1) sum += Math.log((n - m + i) / i);
+  return sum;
+}
+
+/**
+ * Always-valid evidence that the current reviewer fails LESS often than the incident's regressed level. The null is
+ * "the fix did not work": the post-fix failure rate p is at least p0, the regressed level's exact lower bound at
+ * REVIEWER_CLOSE_ALPHA / 2. Against it, the likelihood ratio of k failures in n for any q < p0 is a supermartingale for
+ * every p >= p0; mixing q uniformly over (0, p0) keeps it one and has the closed form
+ *   E = k! (n - k)! / (n + 1)! * P(Binomial(n + 1, p0) >= k + 1) / (p0^(k + 1) (1 - p0)^(n - k)).
+ * By Ville's inequality the chance that E ever reaches 2 / REVIEWER_CLOSE_ALPHA while the fix did not work is at most
+ * REVIEWER_CLOSE_ALPHA / 2, at any number of looks (Wald's SPRT, made composite by the mixture; Johari, Pekelis and
+ * Walsh, "Always Valid Inference", arXiv 1512.04922). With the level's own bound the close errs at most
+ * REVIEWER_CLOSE_ALPHA. A level with no failure, or no post-fix outcome, is no evidence.
+ */
+export function sequentialCloseEvidence(k: number, n: number, level: { k: number; n: number }): { closes: boolean; logEvidence: number; logThreshold: number; levelLower: number } {
+  const logThreshold = Math.log(2 / REVIEWER_CLOSE_ALPHA);
+  const levelLower = level.k <= 0 || level.n <= 0 ? 0 : clopperPearsonInterval(level.k, level.n, REVIEWER_CLOSE_ALPHA / 2).lower;
+  if (n <= 0 || k < 0 || k > n || levelLower <= 0 || levelLower >= 1) return { closes: false, logEvidence: 0, logThreshold, levelLower };
+  const logEvidence = -Math.log(n + 1) - logChoose(n, k) + Math.log(binomialAtLeast(k + 1, n + 1, levelLower))
+    - (k + 1) * Math.log(levelLower) - (n - k) * Math.log1p(-levelLower);
+  return { closes: logEvidence >= logThreshold, logEvidence, logThreshold, levelLower };
 }
 
 /** W1-T13393 — the failure level a close is measured against: the newest regressed sha's run when it read regressed on
@@ -3028,7 +3091,8 @@ export async function evaluateReviewerHealthNow(
   // W1-T14427: whether this evaluation closed an incident live, and the issues its close closed.
   let closedLive = false;
   const issuesClosedHere = new Set<string>();
-  const closeIncident = async (judgment: ReviewerShaJudgment, live: boolean, cleared?: ReviewerBlameEvidence, unhealed?: true): Promise<void> => {
+  const closeIncident = async (judgment: ReviewerShaJudgment, live: boolean, cleared?: ReviewerBlameEvidence, unhealed?: true,
+    test?: ReviewerCloseTest): Promise<void> => {
     const incident = state.incident!;
     const closedReason: ReviewerIncidentCloseReason | undefined = cleared !== undefined ? "blame-cleared" : unhealed ? "no-heal-not-regressed" : undefined;
     // The closed record keeps its signature either way, so a recurrence is matched as before.
@@ -3055,7 +3119,11 @@ export async function evaluateReviewerHealthNow(
           `not posted${judgment.run === undefined ? "" : ` over its run of ${judgment.run.shas} reviewer code shas`} against ${judgment.baseline.k} of ` +
           `${judgment.baseline.n} before, so the incident closes and the detector keeps measuring (W1-T13393).`
       : `Reviewer code ${judgment.sha.slice(0, 12)} (origin/main) is back inside its baseline: ${judgment.k} of ${judgment.n} ` +
-        `not posted against ${judgment.baseline.k} of ${judgment.baseline.n} before (W1-T10269).`;
+        `not posted against ${judgment.baseline.k} of ${judgment.baseline.n} before (W1-T10269)` +
+        (test?.kind === "sequential"
+          ? `, and the always-valid sequential test shows it below the regressed level's lower bound of ${(100 * test.levelLower).toFixed(2)}% ` +
+            `(evidence e^${test.logEvidence.toFixed(1)} past e^${test.logThreshold.toFixed(1)}).`
+          : ".");
     if (incident.revertPrUrl !== undefined && revertPr === "open" && lane.closePr) {
       try {
         await lane.closePr(incident.revertPrUrl, `${comment} A fix made this revert unnecessary.`);
@@ -3075,7 +3143,9 @@ export async function evaluateReviewerHealthNow(
     }
     log("reviewer.regression_closed", { incident_id: incident.id, current_reviewer_code_sha: judgment.sha, k: judgment.k, n: judgment.n,
       baseline_k: judgment.baseline.k, baseline_n: judgment.baseline.n, revert_pr: incident.revertPrUrl ?? null, revert_pr_state: revertPr,
-      closed_reason: closedReason ?? "returned-to-baseline" });
+      closed_reason: closedReason ?? "returned-to-baseline",
+      ...(test === undefined ? {} : { close_test: test.kind }),
+      ...(test?.kind === "sequential" ? { close_log_evidence: test.logEvidence, close_log_threshold: test.logThreshold, close_level_lower: test.levelLower } : {}) });
   };
 
   /** W1-T13393 — the incident's revert PR as the no-heal close reads it: null with none; one it cannot read may be open. */
@@ -3231,7 +3301,7 @@ export async function evaluateReviewerHealthNow(
     }
     if (state.incident !== null && current !== null) {
       const back = returnedToBaseline(state, state.incident, current);
-      if (back.returned) await closeIncident(back.judgment, live);
+      if (back.returned) await closeIncident(back.judgment, live, undefined, undefined, back.test);
     }
     // W1-T13393: an incident with no heal in effect closes once today's reviewer is not regressed on its run.
     if (state.incident !== null && current !== null && state.incident.healedTree !== undefined && state.operatorHeal === null) {

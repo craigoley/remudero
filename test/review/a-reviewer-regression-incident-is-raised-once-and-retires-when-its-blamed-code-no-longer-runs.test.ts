@@ -419,10 +419,10 @@ test("W1-T13393 criterion 4: invariant:a-healed-incident-keeps-its-route — an 
   assert.equal(regressed.load().incident?.id, storm.incident.id);
   assert.equal(regressed.steps("reviewer.regression_closed").length, 0);
 
-  // returnedToBaseline exactly as on origin/main: the 10-20 incident (6 of 6, its own sample) closes on the 22nd clean
-  // review at today's reviewer, the close point origin/main measures on these rows, with the normal close's reason.
+  // returnedToBaseline: the 10-20 incident (6 of 6, its own sample) at today's reviewer, with the normal close's reason.
   const close = async (clean: number): Promise<string | undefined> => {
     const r = harness(t);
+    closeTest = undefined;
     const c0 = fake("c0-close"), m2 = fake("m2-close"), fixed = fake("fixed-close");
     r.queue.push(...baselineRows(c0));
     await r.evaluate(c0);
@@ -432,10 +432,19 @@ test("W1-T13393 criterion 4: invariant:a-healed-incident-keeps-its-route — an 
     r.queue.push(...shadowRows(fixed, 300, clean));
     await r.evaluate(fixed);
     const closed = r.load().closed.at(-1);
+    closeTest = r.steps("reviewer.regression_closed").at(-1)?.extra.close_test as string | undefined;
     return closed === undefined ? undefined : closed.closedReason ?? "returned-to-baseline";
   };
-  assert.equal(await close(21), undefined);
+  let closeTest: string | undefined;
+  // The interval test closes it on the 22nd clean review, as on origin/main; the always-valid sequential test closes it
+  // sooner, on the 14th (the sequential close for partial regressions), with the same normal close's reason.
+  assert.equal(await close(13), undefined);
+  assert.equal(await close(14), "returned-to-baseline");
+  assert.equal(closeTest, "sequential");
+  assert.equal(await close(21), "returned-to-baseline");
+  assert.equal(closeTest, "sequential");
   assert.equal(await close(22), "returned-to-baseline");
+  assert.equal(closeTest, "interval", "the interval test still closes where origin/main closed");
 });
 
 test("W1-T13393: a sha that read regressed on its run is measured at the run's level, not its own thin sample", async (t) => {
