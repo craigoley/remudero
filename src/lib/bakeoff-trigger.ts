@@ -214,6 +214,57 @@ function zeroSpendFleetRefusal(row: { billing?: unknown; status?: unknown; refus
     && row.cashUsd === 0 && (row.cashHeldUsd === undefined || row.cashHeldUsd === 0);
 }
 
+interface RecordedBakeoffReplay {
+  startedAt?: number;
+  firstRow: number;
+  zeroSpendFleetRefused: boolean;
+}
+
+/** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
+ * still seed a measured model, but cannot tie a refusal to another arm. */
+function trialedFromBakeoffRows(rows: readonly Record<string, unknown>[], deployed: readonly DeployedModel[]): string[] {
+  const measured = new Set<string>();
+  const replaysByModel = new Map<string, Map<string, RecordedBakeoffReplay>>();
+  for (const [index, row] of rows.entries()) {
+    if (row.step !== "inbox.bakeoff" || row.status === "capacity_shortfall"
+      || (row.billing !== "cash" && row.billing !== "subscription")) continue;
+    const refused = zeroSpendFleetRefusal(row);
+    const models = new Set<string>();
+    if (typeof row.model === "string") models.add(`${row.billing}:${row.model}`);
+    const candidate = typeof row.candidate === "string" ? row.candidate : "";
+    for (const model of deployed) {
+      const legacy = `${model.billing}-${model.model}`;
+      if (row.billing === model.billing && (candidate === legacy || candidate.startsWith(`${legacy}-`)
+        || candidate.startsWith(`${key(model)}:`))) models.add(key(model));
+    }
+
+    const runId = typeof row.run_id === "string" && row.run_id.trim() !== "" ? row.run_id : undefined;
+    // Cadence run IDs carry their start, even when an overlapping replay writes its rows late.
+    const runStart = Number(runId?.match(/^BAKEOFF-(\d+)$/)?.[1]);
+    const timestamp = Number.isSafeInteger(runStart) ? runStart : Date.parse(typeof row.ts === "string" ? row.ts : "");
+    for (const id of models) {
+      if (!refused) measured.add(id);
+      if (runId === undefined) continue;
+      const replays = replaysByModel.get(id) ?? new Map<string, RecordedBakeoffReplay>();
+      replaysByModel.set(id, replays);
+      const replay: RecordedBakeoffReplay = replays.get(runId) ?? { firstRow: index, zeroSpendFleetRefused: false };
+      if (Number.isFinite(timestamp)) replay.startedAt = Math.min(replay.startedAt ?? timestamp, timestamp);
+      replay.zeroSpendFleetRefused ||= refused;
+      replays.set(runId, replay);
+    }
+  }
+  for (const [id, replays] of replaysByModel) {
+    const recorded = [...replays.values()];
+    const dated = recorded.every((replay) => replay.startedAt !== undefined);
+    recorded.sort((a, b) => {
+      const startOrder = dated ? (a.startedAt ?? 0) - (b.startedAt ?? 0) : 0;
+      return startOrder || a.firstRow - b.firstRow;
+    });
+    if (recorded.at(-1)?.zeroSpendFleetRefused) measured.delete(id);
+  }
+  return [...measured];
+}
+
 function unclaim(keys: readonly string[], trialed: readonly string[], digests?: Record<string, string>): string[] {
   const removed = new Set(keys);
   if (digests !== undefined) for (const id of removed) delete digests[id];
@@ -304,18 +355,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     if (missing) {
       const history = readLedgerUnionRecordsSync(input.stateDir, { step: "inbox.bakeoff", refuseIncomplete: true });
       if (!history.ok) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${history.unread.join(", ")}`);
-      for (const record of history.rows) {
-        const row = record as { step?: string; candidate?: string; model?: string; billing?: string; status?: string;
-          refusal?: string; cashUsd?: number; cashHeldUsd?: number };
-        if (row.step !== "inbox.bakeoff" || row.status === "capacity_shortfall" || zeroSpendFleetRefusal(row)) continue;
-        if (typeof row.model === "string" && (row.billing === "cash" || row.billing === "subscription"))
-          state.trialed.push(`${row.billing}:${row.model}`);
-        for (const model of input.deployed) {
-          const legacy = `${model.billing}-${model.model}`;
-          if (row.billing === model.billing && (row.model === model.model || row.candidate === legacy ||
-            row.candidate?.startsWith(`${legacy}-`) || row.candidate?.startsWith(`${key(model)}:`))) state.trialed.push(key(model));
-        }
-      }
+      state.trialed = [...state.trialed, ...trialedFromBakeoffRows(history.rows, input.deployed)];
     }
     state.trialed = [...new Set(state.trialed)];
     state.readinessDigests ??= {};
@@ -373,11 +413,12 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       const rows = models.length > 0 && replay
         ? await withCashReservationObserver(recordReservation, () => replay(candidates))
         : [];
-      // Keep a model eligible if every arm hit a capacity or zero-spend fleet allowance refusal.
+      // A zero-spend fleet refusal leaves that deployment eligible even if another effort ran.
+      const rowsByCandidate = new Map(rows.map((row) => [row.candidate, row]));
       const skipped = models.filter((model) => {
-        const arms = candidates.filter((c) => c.id.startsWith(`${key(model)}:`));
-        return arms.length > 0 && arms.every((c) => rows.some((r) => r.candidate === c.id
-          && (r.status === "capacity_shortfall" || zeroSpendFleetRefusal(r))));
+        const arms = candidates.filter((c) => c.id.startsWith(`${key(model)}:`)).map((c) => rowsByCandidate.get(c.id));
+        return arms.some((row) => row !== undefined && zeroSpendFleetRefusal(row))
+          || (arms.length > 0 && arms.every((row) => row?.status === "capacity_shortfall"));
       }).map(key);
       state.trialed = unclaim(skipped, state.trialed, state.readinessDigests);
       // W1-T10858: an open-weight arm is marked not eligible to lead until Azure's bill reconciles with its list price.
