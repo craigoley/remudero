@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 
+import { CASH_RESPONSES_DEPLOYMENTS, CashResponsesConversation } from "#src/lib/cash-responses.js";
 import type { Config } from "#src/lib/config.js";
 import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
 import type { askDecisionModel, DecisionAnsweredRow } from "#src/lib/decision-model.js";
@@ -17,6 +18,7 @@ import { memberMisfit, shadowJudgeCall, shadowMountsRoot, type JudgeShadowPoolMe
 import { loadMounts, mountsPath, MountsError, validateMounts, type DecisionCandidate, type JudgeMount } from "#src/lib/mounts.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs } from "#src/lib/worker.js";
+import { selectOpenWeightModel } from "#src/lib/worker-provider.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TABLE = parseYaml(readFileSync(mountsPath(REPO_ROOT), "utf8")) as Record<string, unknown>;
@@ -38,7 +40,7 @@ interface Seen { asked: Array<{ name: string; input: string }>; spawned: Array<{
 
 async function run(role: ShadowJudgeCall<string>["role"], mount: JudgeMount, input: string,
   seams: { pool?: JudgeShadowPoolMember[]; alternatives?: JudgeShadowPoolMember[] | (() => JudgeShadowPoolMember[]); learnedLimit?: (deployment: string) => number | undefined;
-    cwd?: string }, seen: Seen) {
+    cwd?: string; spawn?: (args: SpawnWorkerArgs) => void }, seen: Seen) {
   const reply = (candidate: DecisionCandidate): DecisionAnsweredRow => ({ role, input_digest: "d", candidate: candidate.name, deployment: candidate.deployment,
     shape: candidate.shape, model_surface: "decisions", outcome: "answered", served_model: null, latency_ms: 300, reserved_usd: 0.001, settled_usd: 0.0002,
     held_usd: 0, usage: null, question_count: 1, answers: [{ name: "x", outcome: "distribution", confidence: null,
@@ -46,7 +48,7 @@ async function run(role: ShadowJudgeCall<string>["role"], mount: JudgeMount, inp
   await shadowJudgeCall({ role, key: "W1-T1:abcdef1", mount, input,
     primaryArgs: { cwd: seams.cwd ?? REPO_ROOT, prompt: input, tools: [] } as unknown as SpawnWorkerArgs, primary: { costUsd: 0.003 }, primaryAnswer: "low",
     parse: (text) => text.trim(), agreementKey: (v) => v,
-    spawn: async (args) => { seen.spawned.push({ model: args.routingTrial?.models?.[0] ?? "?", prompt: String(args.prompt) }); return { sessionId: "s", costUsd: 0.001, numTurns: 1, text: "low", subtype: "success" } as never; },
+    spawn: async (args) => { seams.spawn?.(args); seen.spawned.push({ model: args.routingTrial?.models?.[0] ?? "?", prompt: String(args.prompt) }); return { sessionId: "s", costUsd: 0.001, numTurns: 1, text: "low", subtype: "success" } as never; },
     log: (step, fields) => seen.rows.push({ step, ...fields }),
     decisions: { config: () => ({ claudeBin: "/unused", root: "/unused", workerProviders: { cashEndpoint: "https://default.example.test",
       cashDeploymentEndpoints: { "gpt-6.1-terra": { endpoint: "https://named.example.test", keyEnv: "NAMED_KEY" } } } }) as unknown as Config,
@@ -149,6 +151,32 @@ test("W1-T15906 criterion 3: the production risk-judge path runs from a state ro
     assert.equal(broken.rows.length, 1);
     assert.equal(broken.rows[0]!.step, "judge_shadow.skipped");
     assert.match(String(broken.rows[0]!.reason), /holds 32768 tokens.*; the other members are unreadable: mounts table unreadable/);
+  } finally {
+    rmSync(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15906 criterion 3: a production reroute to a Responses cash deployment carries an effort the real cash selection accepts", async () => {
+  // The spawn adapter runs the worker's own cash selection and request body on the args the code under test built:
+  // a pinned Responses deployment at the shadow's `default` effort is refused there, and nothing would be sent.
+  const stateRoot = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15906-cash-`));
+  try {
+    const selected: Array<{ model: string; effort: string }> = [];
+    const realCashSelection = (args: SpawnWorkerArgs) => {
+      const pinned = args.routingTrial?.models?.[0];
+      const choice = selectOpenWeightModel(MOUNTS.capabilities, args.model, args.effort, Buffer.byteLength(String(args.prompt), "utf8"),
+        { ready: () => true, ...(pinned === undefined ? {} : { bakeoffDeployment: pinned, only: [pinned] }) });
+      if (CASH_RESPONSES_DEPLOYMENTS[choice.model] !== undefined) new CashResponsesConversation("contract", String(args.prompt)).body(choice.model, choice.effort, 1000, []);
+      selected.push({ model: choice.model, effort: choice.effort });
+    };
+    const seen = fresh();
+    for (let i = 0; i < 40; i += 1) await run("risk-judge", NAMED, BIG(100 + i), { cwd: stateRoot, spawn: realCashSelection }, seen);
+    assert.equal(seen.rows.length, 40, "every call writes one row");
+    assert.deepEqual(seen.rows.filter((row) => row.step === "judge_shadow.skipped").map((row) => row.reason), [], "no reroute is refused for its effort");
+    const responses = selected.filter((s) => CASH_RESPONSES_DEPLOYMENTS[s.model] !== undefined);
+    assert.ok(responses.length > 0, "the draw reaches a Responses deployment");
+    for (const s of responses) assert.equal(s.effort, "low");
+    assert.equal(selected.length, seen.spawned.length);
   } finally {
     rmSync(stateRoot, { recursive: true, force: true });
   }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CASH_RESPONSES_DEPLOYMENTS } from "./cash-responses.js";
 import { loadConfig, type Config } from "./config.js";
 import { cashDeploymentEndpoint } from "./config-schema.js";
 import { askDecisionModel, DECISION_MODEL_SURFACE, DECISION_OUTPUT_MARGIN_TOKENS, DECISION_READER_REVISION, resolveDecisionTarget, type DecisionAnsweredRow } from "./decision-model.js";
@@ -14,7 +15,7 @@ import { resolveOwnerRepoAtAsync } from "./owner-repo.js";
 import { promotionCeiling } from "./promotion-bars.js";
 import { JUDGE_SHADOW_TRIAL_ID, type spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import {
-  cashCapacityReadiness, isFoundryClaudeDeployment, learnedCashLimit, OPENWEIGHT_PRICES, openWeightDeploymentReady, OpenWeightAllowanceExhaustedError,
+  cashCapacityReadiness, hydrateCashCapacity, isFoundryClaudeDeployment, learnedCashLimit, OPENWEIGHT_PRICES, openWeightDeploymentReady, OpenWeightAllowanceExhaustedError,
   OPENWEIGHT_BYTES_PER_TOKEN, openWeightDeploymentHolds, openWeightEffectiveWindow, openWeightEstimatedTokens, OPENWEIGHT_MAX_COMPLETION_TOKENS,
   OpenWeightRequestTooLargeError, type ModelSurface,
 } from "./worker-provider.js";
@@ -380,11 +381,23 @@ export function memberMisfit(arm: CashShadowArm | DecisionShadowArm, input: stri
   }
 }
 
+/** W1-T15906: a ready cash deployment as a pool member the shadow can ask. A Responses deployment takes only the
+ *  reasoning efforts it lists, and cash selection refuses the shadow's `default` for it, so the arm carries `low` (the
+ *  cash row's shadow effort) or the deployment's first listed effort. Any other deployment keeps `default`. */
+export function cashShadowMember(deployment: string): JudgeShadowPoolMember {
+  const efforts = CASH_RESPONSES_DEPLOYMENTS[deployment];
+  const effort = efforts === undefined ? undefined : efforts.includes("low") ? "low" : efforts[0];
+  return { key: `cash:${deployment}`, name: deployment, arm: { provider: "cash", deployment, ...(effort === undefined ? {} : { effort }) } };
+}
+
 /** W1-T15906: the per-minute limit a cash deployment has learned at its own endpoint, or `undefined` when none is
  *  learned. A config that cannot be read names no endpoint, so no limit is known. */
 function cashLearnedLimit(deployment: string, deps: DecisionShadowHost | undefined): number | undefined {
   try {
-    return (deps?.learnedLimit ?? learnedCashLimit)(deployment, cashDeploymentEndpoint((deps?.config ?? loadConfig)(), deployment));
+    const config = (deps?.config ?? loadConfig)();
+    // The in-process table starts empty; the limits the host has learned live in its state file.
+    if (deps?.learnedLimit === undefined) hydrateCashCapacity(config);
+    return (deps?.learnedLimit ?? learnedCashLimit)(deployment, cashDeploymentEndpoint(config, deployment));
   } catch (error) {
     // No endpoint is known, so no learned limit applies; the context window still does, and the cash path's own
     // learned-limit check stands behind it.
@@ -425,7 +438,7 @@ function productionAlternatives(cwd: string | undefined): JudgeShadowPoolMember[
   return [
     ...Object.values(decisionModels).map((candidate): JudgeShadowPoolMember => ({ key: `decisions:${candidate.name}`, name: candidate.name,
       arm: { provider: "decisions", deployment: candidate.deployment, candidate } })),
-    ...readyCashShadowDeployments().map((deployment): JudgeShadowPoolMember => ({ key: `cash:${deployment}`, name: deployment, arm: { provider: "cash", deployment } })),
+    ...readyCashShadowDeployments().map(cashShadowMember),
   ];
 }
 
@@ -725,8 +738,7 @@ export function judgeShadowPool(role: string, input: {
   const candidates: JudgeShadowPoolMember[] = [
     ...Object.values(input.decisionModels).map((candidate): JudgeShadowPoolMember => ({ key: `decisions:${candidate.name}`, name: candidate.name,
       arm: { provider: "decisions", deployment: candidate.deployment, candidate } })),
-    ...input.cashDeployments.filter((deployment) => !isFoundryClaudeDeployment(deployment)).map((deployment): JudgeShadowPoolMember => ({
-      key: `cash:${deployment}`, name: deployment, arm: { provider: "cash", deployment } })),
+    ...input.cashDeployments.filter((deployment) => !isFoundryClaudeDeployment(deployment)).map(cashShadowMember),
   ];
   const members: JudgeShadowPoolMember[] = [];
   const excluded: Array<{ key: string; reason: string }> = [];
