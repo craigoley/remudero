@@ -192,6 +192,8 @@ export interface ReadingEntry {
   /** The work it reserved for has ended; only processes it left behind still hold memory, and they cannot grow into the
    *  estimate. Absent on a reading built before this field existed. */
   occupancyReleased?: boolean;
+  /** Why the sweep keeps this entry held (e.g. identity-unreadable), when it does: the cause of an "uncertain" status. */
+  holdReason?: string;
 }
 
 export interface HostMemoryReading {
@@ -830,6 +832,7 @@ function readingOf(
       path,
       rootPids: entry.roots.map((root) => root.pid),
       occupancyReleased: entry.occupancyReleasedAt !== undefined,
+      ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
     };
   });
   return {
