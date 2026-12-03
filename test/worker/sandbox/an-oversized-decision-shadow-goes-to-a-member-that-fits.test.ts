@@ -15,6 +15,7 @@ import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
 import type { askDecisionModel, DecisionAnsweredRow } from "#src/lib/decision-model.js";
 import { memberMisfit, shadowJudgeCall, shadowMountsRoot, type JudgeShadowPoolMember, type ShadowJudgeCall } from "#src/lib/judge-shadow.js";
 import { loadMounts, mountsPath, MountsError, validateMounts, type DecisionCandidate, type JudgeMount } from "#src/lib/mounts.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs } from "#src/lib/worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -116,7 +117,7 @@ test("W1-T15906 criterion 3: the risk judge's named decision shadow hands a requ
 });
 
 test("W1-T15906 criterion 3: the production risk-judge path runs from a state root with no mounts table and still reroutes", async () => {
-  const stateRoot = mkdtempSync(join(tmpdir(), "w1-t15906-state-"));
+  const stateRoot = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15906-state-`));
   try {
     assert.equal(shadowMountsRoot(stateRoot, REPO_ROOT), REPO_ROOT, "a root without a mounts table falls back to the install checkout");
     assert.equal(shadowMountsRoot(REPO_ROOT, stateRoot), REPO_ROOT, "a root that holds one is read as given");
