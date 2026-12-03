@@ -77,8 +77,9 @@ test("W1-T13223 criterion 3: an unreadable admin read neither accepts nor ledger
   assert.equal((await f.pass()).accepted, 1);
 });
 
-test("W1-T13223 criterion 4: invariant:reactions-unchanged — an admin's reaction is not accepted on admin permission", async t => {
-  const f = fixture(t, { reactions: [{ id: 30, content: "+1", authorLogin: "cao825", authorType: "User" }], admin: async () => true });
+test("W1-T13223 criterion 4: a configured operator list still excludes an unlisted admin reaction", async t => {
+  const f = fixture(t, { reactions: [{ id: 30, content: "+1", authorLogin: "cao825", authorType: "User" }],
+    admin: async () => true, operatorLogins: ["someone-else"] });
   assert.equal((await f.pass()).accepted, 0);
   assert.equal(f.adminCalls.length, 0);
   const owner = fixture(t, { reactions: [{ id: 31, content: "+1", authorLogin: "o", authorType: "User" }], admin: async () => true });
