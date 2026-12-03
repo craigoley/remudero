@@ -31,8 +31,10 @@ import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TEST_DIR = join(REPO_ROOT, "test");
 
-/** A file adds a worktree: the fixture helper, both src entry points, or a raw git argv. */
-const ADDS_WORKTREE = /\.addWorktree\(|\bworktreeAdd(?:Async)?\(|["']worktree["']\s*,\s*["']add["']/;
+/** A file adds a worktree: the fixture helper, both src entry points, or a raw git argv. W1-T15930 adds the
+ *  copy-on-write entry point and its `rmd worktree add` command. */
+const ADDS_WORKTREE =
+  /\.addWorktree\(|\bworktreeAdd(?:Async)?\(|["']worktree["']\s*,\s*["']add["']|\baddCowWorktree\(|\bworktreeCommand\(\s*\[\s*["']add["']/;
 
 /** Shape (a): the fixture's own dir plus a name suffix — a sibling that shares its name. A `/` (a
  *  path inside it) or a `:` (a PATH list, a message) is not a suffix. */
@@ -41,6 +43,10 @@ const SUFFIXED_FIXTURE_DIR = /\$\{\s*[A-Za-z_$][\w$.]*\.dir\s*\}[-\w.]|\b[A-Za-z
 /** Shape (b): the fixture's PARENT dir used as the base of another path. */
 const PARENT_OF_FIXTURE_DIR =
   /\b(?:join|resolve)\(\s*dirname\(\s*[A-Za-z_$][\w$.]*\.dir\s*\)\s*,|\$\{\s*dirname\(\s*[A-Za-z_$][\w$.]*\.dir\s*\)\s*\}\//g;
+
+/** Shape (c), W1-T15930: the fixture's PARENT reached as `join(<x>.dir, "..", ...)`. The copy-on-write suite built
+ *  every target this way and leaked seven worktrees a run. */
+const DOTDOT_OF_FIXTURE_DIR = /\b(?:join|resolve)\(\s*[A-Za-z_$][\w$.]*\.dir\s*,\s*["']\.\.["']/g;
 
 /** `file:line` for every sibling-shaped path in `text`, if the file adds a worktree at all. */
 function siblingPathSites(file: string, text: string): string[] {
@@ -53,12 +59,13 @@ function siblingPathSites(file: string, text: string): string[] {
   ]) {
     for (const match of text.matchAll(binding)) aliases.add(match[1]);
   }
-  const shapes = [SUFFIXED_FIXTURE_DIR, PARENT_OF_FIXTURE_DIR];
+  const shapes = [SUFFIXED_FIXTURE_DIR, PARENT_OF_FIXTURE_DIR, DOTDOT_OF_FIXTURE_DIR];
   for (const alias of aliases) {
     const operand = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     shapes.push(
       new RegExp(`\\$\\{\\s*${operand}\\s*\\}[-\\w.]|(?<![\\w$.])${operand}\\s*\\+\\s*["'\u0060][-\\w.]`, "g"),
       new RegExp(`\\b(?:join|resolve)\\(\\s*dirname\\(\\s*${operand}\\s*\\)\\s*,|\\$\\{\\s*dirname\\(\\s*${operand}\\s*\\)\\s*\\}\\/`, "g"),
+      new RegExp(`\\b(?:join|resolve)\\(\\s*${operand}\\s*,\\s*["']\\.\\.["']`, "g"),
     );
   }
   for (const shape of shapes) {
@@ -142,6 +149,7 @@ test("W1-T5625 census: no test under test/ builds a worktree path beside its fix
     "test/worktree-add-async.test.ts", // worktreeAddAsync
     "test/helpers/git-repo.test.ts", // .addWorktree
     "test/adhoc-lane-reap.test.ts", // "worktree", "add"
+    "test/worker/a-worktree-costs-almost-nothing-on-apfs.test.ts", // addCowWorktree (W1-T15930)
   ]) {
     assert.ok(adders.includes(suite), `the scan must read ${suite}, which adds a worktree`);
   }
@@ -171,4 +179,42 @@ test("W1-T5625: a clean run of the healthy-path worktree suite leaves its TMPDIR
   // tsx keeps its transform cache at `<TMPDIR>/tsx-<uid>`: the loader's, not anything the suite made.
   const left = readdirSync(root).filter((name) => !/^tsx-\d+$/.test(name));
   assert.deepEqual(left.sort(), [], "a clean exit removes every worktree, sidecar and fixture it made");
+});
+
+test("W1-T15930 criterion 1: no suite places a worktree beside its fixture", () => {
+  // shape (c): the fixture's parent reached through "..", direct and through an alias, for each entry point
+  for (const add of ["addCowWorktree({ repoDir: r, dir: wt });", 'worktreeCommand(["add", wt, "-b", "x", "next"], {});']) {
+    const direct = ["const wt = join(repo", DIR, ', "..", `x-clone`);\n', add].join("");
+    assert.deepEqual(siblingPathSites("dotdot.ts", direct), ["dotdot.ts:1"], direct);
+    const aliased = ["const r = repo", DIR, ';\nconst wt = resolve(r, "..", "x");\n', add].join("");
+    assert.deepEqual(siblingPathSites("alias-dotdot.ts", aliased), ["alias-dotdot.ts:2"], aliased);
+    const inside = ["const wt = join(repo", DIR, ', "wt", "clone");\n', add].join("");
+    assert.deepEqual(siblingPathSites("inside-dotdot.ts", inside), [], inside);
+  }
+  // a "..", in a file that adds no worktree, is not a worktree path
+  assert.deepEqual(siblingPathSites("noadd-dotdot.ts", ["readdirSync(join(repo", DIR, ', ".."));'].join("")), []);
+  // the real tree: the copy-on-write suite is read, and no suite builds a sibling in any shape
+  const sources = testSources();
+  const cow = sources.find((s) => s.file === "test/worker/a-worktree-costs-almost-nothing-on-apfs.test.ts");
+  assert.ok(cow && ADDS_WORKTREE.test(cow.text), "control: the scan reads the copy-on-write suite as a worktree adder");
+  assert.deepEqual(sources.flatMap((s) => siblingPathSites(s.file, s.text)), []);
+});
+
+test("W1-T15930 criterion 2: the copy-on-write suite leaves nothing beside its fixture", { timeout: 120_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15930-root-`));
+  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: root };
+  delete env.NODE_TEST_CONTEXT;
+  env.NODE_V8_COVERAGE = ""; // a nested runner under a coverage session must not enrol in it
+  delete env.RMD_ALLOW_LIVE_WRITES;
+  delete env.RMD_SELF_SYNC_DONE;
+  const suite = "test/worker/a-worktree-costs-almost-nothing-on-apfs.test.ts";
+  const run = spawnSync(
+    process.execPath,
+    ["--test", "--test-reporter=tap", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", suite],
+    { cwd: REPO_ROOT, env, encoding: "utf8" },
+  );
+  assert.equal(run.status, 0, `the suite must pass for its leftovers to mean anything:\n${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /# pass 7\b/, "control: all seven tests ran");
+  const left = readdirSync(root).filter((name) => !/^tsx-\d+$/.test(name));
+  assert.deepEqual(left.sort(), [], "a clean exit removes every copy-on-write worktree with its fixture");
 });
