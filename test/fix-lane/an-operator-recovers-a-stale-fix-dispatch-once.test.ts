@@ -205,7 +205,7 @@ async function authorized(w: World): Promise<string> {
   return (res as Extract<RecoveryResult, { outcome: "authorized" }>).authorizationId;
 }
 
-async function recoveryRepositoryFixture(t: TestContext, targetName: string) {
+async function recoveryFixture(t: TestContext, targetName: string) {
   const w = makeWorld();
   t.after(w.cleanup);
   const root = w.dir;
@@ -248,7 +248,7 @@ async function recoveryRepositoryFixture(t: TestContext, targetName: string) {
 }
 
 test("W1-T13373 criterion 1: apply reads the authorized clone and holds when it is absent", async (t) => {
-  const f = await recoveryRepositoryFixture(t, "target");
+  const f = await recoveryFixture(t, "target");
   const dispatchRef = `refs/rmd-dispatch/${TASK}`;
   f.git(f.target, "push", "--quiet", "origin", `HEAD:${dispatchRef}`);
   assert.equal(f.git(f.entrypoint, "ls-remote", "origin", dispatchRef), "");
@@ -273,7 +273,7 @@ test("W1-T13373 criterion 1: apply reads the authorized clone and holds when it 
 });
 
 test("W1-T13373 criterion 2: apply refuses a repository flag that differs from the authorization", async (t) => {
-  const f = await recoveryRepositoryFixture(t, "target");
+  const f = await recoveryFixture(t, "target");
   const other = "other-owner/target";
   const ledger = JSON.stringify(f.world.rows);
   assert.deepEqual(await f.apply(other), { outcome: "refused",
@@ -284,7 +284,7 @@ test("W1-T13373 criterion 2: apply refuses a repository flag that differs from t
 });
 
 test("W1-T13373 criterion 3: apply preserves a registered worktree and releases as before", async (t) => {
-  const f = await recoveryRepositoryFixture(t, "entrypoint");
+  const f = await recoveryFixture(t, "entrypoint");
   const worktree = join(f.root, "fix-worktree");
   f.git(f.entrypoint, "worktree", "add", "--quiet", "-b", BRANCH, worktree);
   writeFileSync(join(worktree, "unpublished.txt"), "preserve this work\n");
