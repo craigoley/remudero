@@ -34,7 +34,7 @@ import { conflictedFilePaths } from "../../lib/hot-file-gardener.js";
 import { billingMode } from "../../lib/env.js";
 import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
-import { escalateWithJudge, escalationCause, escalationContractRevision, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
+import { escalateWithJudge, escalationCause, escalationContractRevision, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, recordedEscalationContractRevision, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
@@ -2345,11 +2345,7 @@ async function refreshTaskAfterMovedScope(opts: FixRungOptions, host: FixCommand
 
 let readFixEscalationBirths: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
 
-function recordedFixContract(rows: readonly Record<string, unknown>[], taskId: string, issueUrl: string): string | undefined {
-  const birth = rows.findLast(row => row.step === "escalation.issue_opened" && row.task_id === taskId && row.issue_url === issueUrl);
-  const revision = (birth?.triage_subject as Partial<Escalation> | undefined)?.recordedContractRevision;
-  return typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision) ? revision : undefined;
-}
+const recordedFixContract = recordedEscalationContractRevision;
 
 function fixRoundRoutingLedger(persisted: readonly Record<string, unknown>[], local: readonly Record<string, unknown>[],
   taskId: string, prNumber: number | undefined, prUrl: string): Record<string, unknown>[] {
@@ -2901,7 +2897,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     try {
       const found = await readScopeCatalog(taskId, { ...deps.opsScopeAmendment?.catalogLookup, opsSnapshot: undefined });
       return found.outcome === "found" ? taskContractRevision(found.task) : undefined;
-    } catch {
+    } catch (error) {
+      // An unhashable record is an unread one: it releases no recorded-revision hold.
+      deps.log("fix.gate_read_error", { site: "rung.strike", read: "contract_at_catalog_main", error: String(error) });
       return undefined;
     }
   }

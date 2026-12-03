@@ -1700,6 +1700,22 @@ export function openEscalationStandDownReason(
   };
 }
 
+/** W1-T15277: the ledger step whose triage subject keeps the contract revision an issue was asked under. */
+export const ESCALATION_BIRTH_STEP = "escalation.issue_opened";
+
+/** W1-T15277: the revision this task's issue recorded at birth, from its {@link ESCALATION_BIRTH_STEP} row. An ops
+ *  escalation's body carries no Contract line, so this row is the only place the question's revision lives.
+ *  A missing row or a malformed value is `undefined`, which releases nothing (invariant unanswered-questions-still-hold). */
+export function recordedEscalationContractRevision(
+  rows: readonly Record<string, unknown>[], taskId: string, issueUrl: string,
+): string | undefined {
+  const birth = rows.findLast(row => row.step === ESCALATION_BIRTH_STEP && row.task_id === taskId && row.issue_url === issueUrl);
+  const subject = birth?.triage_subject;
+  const revision = typeof subject === "object" && subject !== null
+    ? (subject as Partial<Escalation>).recordedContractRevision : undefined;
+  return typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision) ? revision : undefined;
+}
+
 /** W1-T974: normalize bare CR/U+2028/U+2029 to spaces ONLY on candidate-body readback.
  * TRAP: JS multiline regexes treat them as line starts, allowing log-tail text to forge Head/Cause.
  * Preserve `\n` so honest metadata still parses (criterion 2); never normalize renderIssueBody,

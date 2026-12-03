@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { runFixRung, type FixRungOptions } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
-import { escalationContractRevision, escalationHeadSha, taskContractRevision, type OpenIssue } from "#src/lib/escalate.js";
+import { escalationContractRevision, escalationHeadSha, taskContractRevision, type IssueGateway, type OpenIssue } from "#src/lib/escalate.js";
+import type { Plan } from "#src/lib/plan.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { buildSweepEffects, HELD_ESCALATION_SLO_MS, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 import { anchoredFixOutcome, decideFixOutcomeAction } from "#src/lib/fix-outcome.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { readLedgerLines } from "#src/lib/status.js";
@@ -165,6 +169,73 @@ function fixture(t: TestContext, mainFiles: string[], catalog: "ops" | "public" 
   return { repo, ops, publicMain, state, read, rows, prompts, issues, closed, amendmentReads, scopeCalls, scopeRows, remoteHead, landedText, round };
 }
 
+const RECORDED = "a".repeat(64);
+const AMENDED = "b".repeat(64);
+
+/** #21217's shape at the sweep: the fix rung stood down on an open ops escalation (no Contract line; its birth row
+ *  recorded RECORDED) more than HELD_ESCALATION_SLO_MS ago, and the record at main may since have moved. */
+function heldPastDeadline(t: TestContext, current: { cached?: string; atMain?: string }, contractLine = false) {
+  const minute = 60_000;
+  const now = Date.parse("2026-12-01T12:00:00.000Z");
+  const at = (offset: number) => new Date(now + offset).toISOString();
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}scope-contract-deadline-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "state"));
+  const pr = 21217, head = "fe8d030".padEnd(40, "0"), run = "held-escalation-run";
+  const prUrl = `https://github.com/acme/remudero/pull/${pr}`;
+  const issueUrl = "https://github.com/acme/remudero/issues/21218";
+  const heldAt = at(-HELD_ESCALATION_SLO_MS - minute);
+  const rows: Record<string, unknown>[] = [
+    { step: "sweep.disposed", pr_number: pr, head_sha: head, task_id: taskId, run_id: run, disposition: "blocked-fixable",
+      acted: true, ts: at(-HELD_ESCALATION_SLO_MS - 30 * minute) },
+    { step: "fix.dispatch", task_id: taskId, head_sha: head, run_id: run, mode: "reviewer-unmet", strike: 1,
+      ts: at(-HELD_ESCALATION_SLO_MS - 29 * minute) },
+    { step: "escalation.issue_opened", task_id: taskId, issue_url: issueUrl,
+      triage_subject: { recordedContractRevision: RECORDED }, ts: at(-HELD_ESCALATION_SLO_MS - 20 * minute) },
+    { step: "fix.stood_down", task_id: taskId, head_sha: head, run_id: run, site: "rung.strike", read_head_sha: head,
+      reason: `a needs-human escalation for this exact (task, PR, head ${head}, cause) is ALREADY OPEN and awaiting a human ` +
+        `(${issueUrl}) — standing down`, read_contract_revision: RECORDED, ts: heldAt },
+  ];
+  const calls: string[] = [];
+  const open: OpenIssue[] = [{ number: 21218, url: issueUrl, title: "[BLOCKED] review false-block",
+    body: `**Task:** ${taskId}\n**Class:** BLOCKED\n${prUrl}\n**Head:** ${head}\n**Cause:** review\n` +
+      (contractLine ? `**Contract:** ${RECORDED}\n` : "") }];
+  const closed = new Set<number>();
+  const issues: IssueGateway = { ensureLabel: () => true, listOpen: () => open,
+    create: () => { calls.push("create"); return issueUrl; }, comment: () => { calls.push("comment"); } };
+  const ledgerPath = join(root, "ledger.ndjson");
+  const effects = buildSweepEffects({ owner: "acme", repo: "remudero", repoRoot: root,
+    config: { root, claudeBin: "/bin/true" } as Config, plan: { tasks: [], byId: new Map() } as unknown as Plan,
+    ledgerPath, runId: run, log: () => undefined, issuesImpl: issues, ghRunImpl: () => undefined, nowMsImpl: () => now,
+    readJsonImpl: async () => ({ user: { login: "remudero-fleet[bot]" } }) });
+  const deps = {
+    strikeLadder: effects.strikeLadder,
+    fixProgressJudge: async () => ({ verdict: "change-approach", reason: "held twice", approach: "rebuild" }),
+    readTaskContractRevision: () => current.cached,
+    readTaskContractRevisionAtMain: () => current.atMain,
+    readOpenEscalations: () => open,
+    arm: () => { calls.push("arm"); },
+    close: (candidate: OpenPrView) => { calls.push("close"); closed.add(candidate.prNumber); },
+    updateBranch: () => { calls.push("refresh"); return "updated"; },
+    dispatchFix: () => { calls.push("fix"); },
+    escalate: () => { calls.push("escalate"); },
+    claimFixAdmission: () => ({ admitted: true }),
+    readLiveState: (candidate: OpenPrView) => ({ ok: true, state: closed.has(candidate.prNumber) ? "CLOSED" : "OPEN",
+      headSha: candidate.headSha }),
+    ledgerPath, runId: run,
+    readLedger: () => rows, appendLine: (_path: string, row: Record<string, unknown>) => { rows.push({ ts: at(0), ...row }); },
+    now: () => now, log: () => undefined,
+  } as unknown as SweepDeps;
+  const view: OpenPrView = {
+    prNumber: pr, prUrl, taskId, headSha: head, headRefName: `run-${taskId}-1796290377167`, checksState: "green",
+    reviewState: "failure", priorStrikes: 1, autoMergeArmed: false, lastActivityAt: heldAt,
+    unmetCriteria: [{ claim: "the run-task path is repaired", proof: "unit test: run-task", met: false,
+      reason: "src/run-task.ts was outside the files", proof_exec: "executed_pass" }],
+    body: `Repairs the run-task path.\n\nRemudero-Task: ${taskId}\n`,
+  };
+  return { rows, calls, sweep: () => runSweep([view], deps) };
+}
+
 test("W1-T15277 criterion 1: a declaration in both contracts goes back to the worker on the same rung", async t => {
   for (const catalog of ["ops", "public"] as const) {
     const f = fixture(t, [kept, "src/catalog/*"], catalog, true);
@@ -228,6 +299,14 @@ test("W1-T15277 criterion 3: a changed ledgered contract closes the issue and ad
     assert.equal(f.closed[0]?.url, issue.url);
     assert.ok(f.closed[0]?.comment.includes(`recorded ${recorded}, current ${current}`));
   }
+
+  // Production reaches the rung only through the sweep. A same-head hold that aged past the held-escalation deadline
+  // before ops amended the record must dispatch the round whose probe closes the issue, not close and rebuild the PR.
+  const held = heldPastDeadline(t, { cached: AMENDED, atMain: AMENDED });
+  await held.sweep();
+  assert.ok(held.calls.includes("fix"), `the amended record admits the fix round (calls: ${held.calls.join(", ")})`);
+  assert.equal(held.calls.includes("close"), false, "an answered question never closes and rebuilds the pull request");
+  assert.equal(held.rows.some(row => row.step === "sweep.strike_ladder.requeued"), false);
 });
 
 test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain their holds", async t => {
@@ -274,4 +353,13 @@ test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain 
   writeLedger([birth!], { dir: f.state });
   issue.body += `\n**Contract:** ${taskContractRevision(task([kept, shared], "ops"))}\n`;
   await stillHeld([kept, shared]);
+
+  // The sweep's held-escalation deadline keeps every unanswered hold: a move only a cached (last-good) ops read reports,
+  // an unchanged record, and an issue whose own Contract line governs it are each still in front of a person.
+  for (const [current, contractLine] of [[{ cached: AMENDED }, false], [{ cached: RECORDED, atMain: RECORDED }, false],
+    [{ cached: RECORDED, atMain: AMENDED }, true]] as const) {
+    const held = heldPastDeadline(t, current, contractLine);
+    await held.sweep();
+    assert.equal(held.calls.includes("fix"), false, `the hold stands (${JSON.stringify(current)}, contract line ${contractLine})`);
+  }
 });
