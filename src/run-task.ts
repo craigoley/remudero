@@ -38822,7 +38822,12 @@ export function buildInboxDraftHook(
         log("inbox.draft_outbox_flush_deferred", { outcome: e.outcome, error: e.message });
       }
       const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
-      if (proposals.length === 0) return; // no active proposals — no spend
+      // 2026-12-03: every start the sweep makes holds the next one off for INBOX_DRAFT_BATCH_MIN_GAP_MS, so a start that
+      // drafts nothing writes why. Without these rows the 18:58 to 21:32Z gap on 12-01 had no cause in the ledger.
+      if (proposals.length === 0) { // no active proposals — no spend
+        log("inbox.draft_batch.skipped", { reason: "no open proposals" });
+        return;
+      }
       const ledgerPath = planningStore?.ledgerPath ?? ledgerPathFor(config);
 
       const draftsPath = join(inboxRoot, "state", "inbox-drafts.json");
@@ -39024,7 +39029,10 @@ export function buildInboxDraftHook(
         return { proposal, batch: deferred && deferred.generation === inboxDraftGeneration(proposal) ? deferred.batch : 0 };
       }).sort((a, b) => a.batch - b.batch).slice(0, DAEMON_DRAFT_BATCH_CAP);
       const due = selected.map(({ proposal }) => proposal);
-      if (due.length === 0) return;
+      if (due.length === 0) {
+        log("inbox.draft_batch.skipped", { reason: "nothing due", proposals: population.length });
+        return;
+      }
 
       // W1-T2561: report how much eligible work the cap leaves for a later poll.
       log("inbox.draft_batch", {
