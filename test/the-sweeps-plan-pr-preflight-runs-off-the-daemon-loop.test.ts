@@ -64,7 +64,7 @@ function rows(path: string): Row[] {
 /** A repo whose committed tree carries the task shard and a lint-plan script that is slow, then red. */
 function slowTree(checkMs = SLOW_CHECK_MS): { repo: GitRepo; marks: string } {
   const repo = gitRepo();
-  const marks = join(repo.dir, "..", `${repo.dir.split("/").pop()}-check-marks`);
+  const marks = join(repo.dir, ".git", "check-marks");
   mkdirSync(join(repo.dir, "plan", "tasks.d"), { recursive: true });
   mkdirSync(join(repo.dir, "scripts"), { recursive: true });
   writeFileSync(join(repo.dir, "plan", "tasks.d", `${TASK}-fixture.yaml`), SHARD);
