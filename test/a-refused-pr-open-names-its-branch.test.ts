@@ -29,12 +29,14 @@ const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TASK_ID = "W1-T990071";
 const FIXTURE_OWNER = "acme";
 
-function planFor(proof: string): string {
+type FixtureTaskType = "implement" | "manual";
+
+function planFor(proof: string, taskType: FixtureTaskType = "implement"): string {
   return [
     `- id: ${TASK_ID}`,
     "  title: a refused pr open names its branch",
     "  repo: remudero",
-    "  type: implement",
+    `  type: ${taskType}`,
     "  verify: auto",
     "  risk: medium",
     "  files: [README.md]",
@@ -84,15 +86,15 @@ function workerResult(over: Partial<WorkerResult>): WorkerResult {
 }
 
 /** A bare origin seeded with the plan, and the clone runTask works from. */
-function buildRun(proof: string): { root: string; planPath: string; config: Config; origin: string; cleanup: () => void } {
+function buildRun(proof: string, taskType: FixtureTaskType = "implement"): { root: string; planPath: string; config: Config; origin: string; cleanup: () => void } {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refused-open-root-`));
   const planPath = join(root, "tasks.yaml");
-  writeFileSync(planPath, planFor(proof));
+  writeFileSync(planPath, planFor(proof, taskType));
   const origin = gitRepo({ bare: true, kind: "refused-open-origin" });
   const seed = gitRepo({ cloneFrom: origin.dir, kind: "refused-open-seed" });
   writeFileSync(join(seed.dir, "README.md"), "seed\n");
   mkdirSync(join(seed.dir, "plan"), { recursive: true });
-  writeFileSync(join(seed.dir, "plan", "tasks.yaml"), planFor(proof));
+  writeFileSync(join(seed.dir, "plan", "tasks.yaml"), planFor(proof, taskType));
   seed.git("add", "-A");
   seed.git("commit", "-q", "-m", "seed");
   seed.git("push", "-q", "origin", "main");
@@ -145,14 +147,16 @@ const blockedPapercutReport = [
 ].join("\n");
 const blockedReportExcerpt = "REPORT: implementation blocked\nThe checkout could not be updated.";
 
-async function blockedImplement(...impl: WorkerResult[]) {
-  const fx = buildRun("grep: seed in README.md");
+async function blockedRun(taskType: FixtureTaskType, ...impl: WorkerResult[]) {
+  const fx = buildRun("grep: seed in README.md", taskType);
   let calls = 0;
   const prompts: string[] = [];
+  const toolBounds: Array<readonly string[] | undefined> = [];
   const spawn: typeof spawnWorker = async args => {
     const index = calls++;
     if (index === 0) return workerResult({ text: "RECON REPORT\nOBSERVED: fixture\n" });
     prompts.push(args.prompt);
+    toolBounds.push(args.tools);
     const attempt = impl[index - 1];
     assert.ok(attempt, `unexpected implement attempt ${index}`);
     return attempt;
@@ -163,11 +167,33 @@ async function blockedImplement(...impl: WorkerResult[]) {
       containmentExec: holdingContainmentExec, isolationExec: cleanIsolationExec, otherOpenPrReader: async () => [],
       prCreateExec: () => assert.fail("a blocked worker cannot open a PR"),
     }));
-    return { result, rows: readLedger(fx.root), attempts: calls - 1, prompts };
+    return { result, rows: readLedger(fx.root), attempts: calls - 1, prompts, toolBounds };
   } finally {
     fx.cleanup();
   }
 }
+
+const blockedImplement = (...impl: WorkerResult[]) => blockedRun("implement", ...impl);
+
+test("W1-T15815: the manual implementation route records friction with its offered web tools", async () => {
+  const text = [
+    "REPORT: implementation blocked",
+    "PAPERCUT: tool=WebFetch | happened=private-web-fetch",
+    "PAPERCUT: tool=WebSearch | happened=private-web-search",
+  ].join("\n");
+  const reported = await blockedRun("manual", workerResult({ provider: "claude", text }));
+  assert.equal(reported.result.verdict, "no_pr");
+  assert.ok(reported.prompts[0]?.includes("`PAPERCUT: tool=<tool name>"));
+  assert.ok(reported.toolBounds[0]?.includes("WebFetch"));
+  assert.ok(reported.toolBounds[0]?.includes("WebSearch"));
+  assert.deepEqual(reported.rows.filter(row => row.step === "worker.papercut").map(row => [row.provider, row.tool]),
+    [["claude", "webfetch"], ["claude", "websearch"]]);
+  assert.doesNotMatch(JSON.stringify(reported.rows), /private-web-(?:fetch|search)/);
+
+  const silent = await blockedRun("manual", workerResult({ provider: "claude", text: "REPORT: implementation blocked" }));
+  assert.equal(silent.result.verdict, "no_pr");
+  assert.equal(silent.rows.some(row => row.step === "worker.papercut"), false);
+});
 
 test("W1-T15815: a worker blocked before it can commit keeps papercut details out of the run ledger", async () => {
   const text = blockedPapercutReport.replace("REPORT:", "REPORT —");

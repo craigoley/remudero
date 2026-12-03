@@ -17,7 +17,7 @@ import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
-  IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME,
+  GENERIC_ROUTE_TOOL_BOUNDS, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME,
   noPrReportExcerpt, parseReport, workerFailureExcerpt,
 } from "#src/lib/worker.js";
 import { OPENWEIGHT_FUNCTIONS } from "#src/lib/worker-provider.js";
@@ -80,7 +80,7 @@ async function fixture(t: TestContext) {
   const scorecards: Array<Record<string, unknown>> = [];
   const clock = { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() };
   const workerTools = {
-    claude: [...IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME],
+    claude: [...IMPLEMENT_CLAUDE_TOOLS, ...Object.values(GENERIC_ROUTE_TOOL_BOUNDS).flat(), WORKER_RULE_TOOL_NAME],
     cash: OPENWEIGHT_FUNCTIONS,
   };
   const repositoryPaths = await readPapercutRepositoryPaths(root);
@@ -232,6 +232,9 @@ test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
     assert.deepEqual(f.identifyTool(declared, "claude"), {
       name, owner: name === "bash" ? "src/lib/worker-provider.ts" : "src/lib/worker.ts",
     });
+  }
+  for (const name of ["webfetch", "websearch"]) {
+    assert.deepEqual(f.identifyTool(name), { name, owner: "src/lib/worker.ts" });
   }
   assert.deepEqual(f.identifyTool("exec_command", "codex"), f.identifyTool("Bash", "codex"));
   assert.deepEqual(f.identifyTool("apply_patch", "codex"), { name: "apply_patch", owner: "src/lib/worker-provider.ts" });

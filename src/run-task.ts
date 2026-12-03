@@ -410,7 +410,7 @@ import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
-import { withoutPapercutDeclarations } from "./lib/worker.js";
+import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
@@ -47350,7 +47350,8 @@ function isPapercutRmdVerb(name: string): boolean {
 
 async function productionPapercutToolResolver(repoRoot: string, withRepositoryPaths: boolean, revision?: string) {
   return papercutToolResolver(repoRoot, isPapercutRmdVerb, {
-    claude: [...IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME],
+    // Generic review/manual runs use the same implementation report contract.
+    claude: [...IMPLEMENT_CLAUDE_TOOLS, ...Object.values(GENERIC_ROUTE_TOOL_BOUNDS).flat(), WORKER_RULE_TOOL_NAME],
     cash: OPENWEIGHT_FUNCTIONS,
     repositoryPaths: withRepositoryPaths ? await readPapercutRepositoryPaths(repoRoot, revision) : undefined,
   });
