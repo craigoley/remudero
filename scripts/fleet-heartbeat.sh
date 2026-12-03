@@ -270,6 +270,7 @@ fi
 DAEMON_LAST_TS=""
 DAEMON_LAST_STEP=""
 DAEMON_BOOT_TS=""
+DAEMON_NEWEST_BOOT_TS=""
 DAEMON_BOOT_SHA=""
 # W1-T494: initialised HERE, above the readability guard, so an unreadable ledger publishes
 # "unknown" rather than leaving the field unset — the same law the restart/build-sha probes state:
@@ -318,7 +319,9 @@ else
   # THE STOP: a rotation's stamp bounds every row in it (rotateLedgerLocked; W1-T4100 heals a name
   # only down to its mtime; compactedArchiveName; the rule rotationWindowMs relies on), so one
   # stamped a whole second before T cannot change T or S. B is final once no unread file outranks
-  # its file. An unstamped name bounds nothing and is always read; an absent answer is searched
+  # its file. N (the newest daemon.boot ts, 2026-12-03) is final once no unread file is stamped at or after it, since a
+  # stamp bounds its rows; the draft stall clock reads N because B can name an archived boot older than the live one.
+  # An unstamped name bounds nothing and is always read; an absent answer is searched
   # for to the oldest rotation, so "none" means none. LC_ALL=C makes `>` the byte order of `sort`.
   # Falsifier: test/the-beat-answers-its-ledger-questions-in-one-pass.test.ts.
   ledger_union_answers() {
@@ -359,7 +362,13 @@ else
             }
           }
         }
-        if (index(line, "daemon") && line ~ /"step":"daemon.boot"/ && r >= bootRank) { bootLine = line; bootRank = r }
+        if (index(line, "daemon") && line ~ /"step":"daemon.boot"/) {
+          if (r >= bootRank) { bootLine = line; bootRank = r }
+          if (substr(line, 1, 7) == "{\"ts\":\"") {
+            rest = substr(line, 8); p = index(rest, "\"")
+            if (p > 0 && substr(rest, 1, p - 1) > bootMax) bootMax = substr(rest, 1, p - 1)
+          }
+        }
       }
       function scanfile(i,   p, cmd, line, ln) {
         p = path[i]; ln = 0
@@ -382,18 +391,19 @@ else
         }
         suf[n + 1] = -1
         for (k = n; k >= 1; k--) suf[k] = (ord[k] > suf[k + 1]) ? ord[k] : suf[k + 1]
-        haveMax = 0; max = ""; bootRank = -1; bootLine = ""; wantQ = 1
+        haveMax = 0; max = ""; bootRank = -1; bootLine = ""; bootMax = ""; wantQ = 1
         if (n >= 0) scanfile(0)
         for (k = 1; k <= n; k++) {
           i = ord[k]
           if (wantQ && haveMax && st[i] != "~" && st[i] < substr(max, 1, 19)) wantQ = 0
-          if (!wantQ && suf[k] <= bootRank) break
-          if (!wantQ && i <= bootRank) continue
+          if (!wantQ && suf[k] <= bootRank && st[i] < substr(bootMax, 1, 19)) break
+          if (!wantQ && i <= bootRank && st[i] < substr(bootMax, 1, 19)) continue
           scanfile(i)
         }
         print "T=" max
         print "S=" ((max != "" && (max in candTok)) ? candTok[max] : "")
         print "B=" bootLine
+        print "N=" bootMax
       }' 2>/dev/null
   }
   BOOT_LINE=""
@@ -402,6 +412,7 @@ else
       T=*) DAEMON_LAST_TS="${_answer#T=}" ;;
       S=*) DAEMON_LAST_STEP="${_answer#S=}" ;;
       B=*) BOOT_LINE="${_answer#B=}" ;;
+      N=*) DAEMON_NEWEST_BOOT_TS="${_answer#N=}" ;;
     esac
   done <<LEDGER_ANSWERS
 $(ledger_union_answers)
@@ -2038,8 +2049,9 @@ fi
 DRAFT_NEWEST_EPOCH="$(epoch_of "$DRAFT_NEWEST_TS")"
 DRAFT_STALL_VERDICT="ok"
 # With no rung row at all, the daemon's boot is the start: a daemon up longer than the bound (paused before its first
-# full pass, say) has not reached the rung either.
-DRAFT_BOOT_EPOCH="$(epoch_of "$DAEMON_BOOT_TS")"
+# full pass, say) has not reached the rung either. The clock runs from the newest boot, not daemon_boot_ts, which can
+# name an archived boot older than a restart in the live file.
+DRAFT_BOOT_EPOCH="$(epoch_of "$DAEMON_NEWEST_BOOT_TS")"
 if [ -z "$DRAFT_NEWEST_EPOCH" ] && [ -n "$DRAFT_BOOT_EPOCH" ] && [ "$((NOW_EPOCH - DRAFT_BOOT_EPOCH))" -gt "$DRAFT_STALL_AFTER_S" ]; then
   DRAFT_STALL_VERDICT="STALLED — no draft rung row in the $((NOW_EPOCH - DRAFT_BOOT_EPOCH))s since daemon boot; full passes are not reaching the rung"
 elif [ -z "$DRAFT_NEWEST_EPOCH" ]; then

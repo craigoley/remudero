@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { test } from "node:test";
 
 import { rotateLedger } from "#src/lib/ledger.js";
@@ -146,6 +147,20 @@ test("2026-12-03: the beat names why the draft rung has gone without a batch, an
     /^STALLED — no draft rung row in the \d+s since daemon boot; full passes are not reaching the rung$/);
   assert.equal(field(verdict([BOOT(ago(30))]), "draft_stall_verdict"), "unknown — no draft rung row in the live ledger",
     "a daemon booted inside the bound has not yet had time to reach the rung");
+  // A restart 30 minutes ago, after a rotation archived the boot from four hours ago: the clock runs from the restart.
+  const root = mkdtempSync(join(tmpdir(), "rmd-beat-draft-boot-"));
+  try {
+    mkdirSync(join(root, "state"), { recursive: true });
+    const earlier = ago(240);
+    writeFileSync(join(root, "state", `ledger.${earlier.replace(/[:.]/g, "-")}.ndjson.gz`), gzipSync(BOOT(earlier) + "\n"));
+    writeFileSync(join(root, "state", "ledger.ndjson"), BOOT(ago(30)) + "\n");
+    const restarted = runBeat({ env: { RMD_ROOT: root } }).published;
+    assert.equal(field(restarted, "daemon_boot_ts"), earlier, "setup: the beat's boot field still takes the archived boot");
+    assert.equal(field(restarted, "draft_stall_verdict"), "unknown — no draft rung row in the live ledger",
+      "the draft clock runs from the newest boot, not the archived one");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("2026-12-03: a real ledger rotation keeps the newest draft rung outcomes live for the beat", () => {
