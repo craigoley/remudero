@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { systemClock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { createIncrementalLedgerUnion, ledgerRotationEntries, realLedgerFs, type readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { reportGardenLedgerRead } from "./gardener-runtime.js";
 import { loadReviewerHealthState, reviewerHealthStatePath } from "./reviewer-health.js";
 import { classifyReviewOutcome, reviewReplayInputDigest, type ReviewOutcomeClass,
   type ReviewOutcomeDecision, type ReviewReplayInput } from "./review-outcome-class.js";
@@ -228,10 +229,33 @@ function reviewerRegressionExclusions(stateDir: string): string[] {
   return [...shas];
 }
 
-function readReviewReplaySample(options: { stateDir: string; generatorRevision: string;
-  since?: string; readLedger?: typeof readLedgerUnionRecordsSync }): ReviewReplaySample {
-  const ledger = (options.readLedger ?? readLedgerUnionRecordsSync)(options.stateDir,
-    { step: REVIEW_REPLAY_READ_STEPS, requireArchives: true, refuseIncomplete: true });
+let rotationsParsed = 0;
+const readReviewReplayUnion = createIncrementalLedgerUnion({
+  holder: "review-replay", reducerVersion: "1", strictFileIdentity: true,
+  // Replay refuses even a torn line outside its steps. Keep the whole reader's parse coverage.
+  rawPattern: /./s,
+}, {
+  ...realLedgerFs,
+  readFileSync(path) {
+    const bytes = realLedgerFs.readFileSync(path);
+    if (ledgerRotationEntries([basename(path)], dirname(path))[0]?.form === "plain") rotationsParsed += 1;
+    return bytes;
+  },
+  gunzipSync(bytes) {
+    const decoded = realLedgerFs.gunzipSync(bytes);
+    rotationsParsed += 1;
+    return decoded;
+  },
+});
+
+function readReviewReplaySample(options: { stateDir: string; generatorRevision: string; since?: string;
+  readLedger?: typeof readLedgerUnionRecordsSync; log?: GardenerDeps["log"] }): ReviewReplaySample {
+  const readOptions = { step: REVIEW_REPLAY_READ_STEPS, requireArchives: true, refuseIncomplete: true };
+  rotationsParsed = 0;
+  const ledger = (options.readLedger ?? readReviewReplayUnion)(options.stateDir, readOptions);
+  if (options.log && !options.readLedger) reportGardenLedgerRead(options.stateDir, "review-replay", {
+    ledger_bytes_read: readReviewReplayUnion.lastPass().readBytes, ledger_rotations_parsed: rotationsParsed,
+  }, options.log);
   if (!ledger.ok || ledger.torn > 0) throw new Error("review replay refuses an incomplete ledger union");
   return deriveReviewReplaySample(ledger.rows, { ...options,
     regressedReviewerShas: reviewerRegressionExclusions(options.stateDir) });
@@ -248,7 +272,7 @@ export function reviewReplayGardenSpec(deps: GardenerDeps, generatorRevision: ()
   options: { readLedger?: typeof readLedgerUnionRecordsSync } = {}):
   GardenSpec<"refresh", string, GardenAction<"refresh"> & { content: string }, GardenCheckout> {
   const inventory = (): string => serializeReviewReplaySample(readReviewReplaySample({
-    stateDir: deps.stateDir, generatorRevision: generatorRevision(), readLedger: options.readLedger,
+    stateDir: deps.stateDir, generatorRevision: generatorRevision(), readLedger: options.readLedger, log: deps.log,
   }));
   return { name: "review-replay", classes: ["refresh"], decision: ["refresh"],
     cheapFingerprint: () => `${generatorRevision()}:${gardenLedgerBucket(deps.clock ?? systemClock)}`,

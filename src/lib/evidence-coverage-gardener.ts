@@ -16,7 +16,8 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { feedbackEntryPath, feedbackEntryRepoPath, readFeedbackEntry, stageFeedbackCapture, type FeedbackEntry } from "./feedback.js";
 import { landFeedbackStatusContent, readQueuedFeedbackRecords, type LandFeedbackOpts } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { reportGardenLedgerRead } from "./gardener-runtime.js";
+import { ledgerRotationDigests, readLedgerUnionRecordsSync, realLedgerFs, rotationStatKey } from "./ledger-union.js";
 
 /**
  * lib/evidence-coverage-gardener.ts (W1-T4622) — an evidence gap becomes work.
@@ -82,6 +83,7 @@ export const EVIDENCE_COVERAGE_POLICY_VERSION = "evidence-coverage-v1";
 
 const SOURCE_FOLLOWUP_ID = "evidence-coverage-gardener-source";
 const EVIDENCE_STEPS = ["run.start", "worker.assignment", "worker.attempt", "verdict"] as const;
+const evidenceSteps = new Set<string>(EVIDENCE_STEPS);
 const FIELD_SLUG: Record<EvidenceCoverageField, string> = {
   assignment: "assignment",
   outcome: "outcome",
@@ -617,7 +619,21 @@ export function daemonEvidenceCoverageInput(input: { stateDir: string; root: str
   return {
     stateDir: input.stateDir,
     readRows: (sinceTs) => {
-      const read = readLedgerUnionRecordsSync(input.stateDir, { sinceTs, step: EVIDENCE_STEPS, refuseIncomplete: true });
+      let bytesRead = 0;
+      const fs = { ...realLedgerFs, readFileSync(path: string) {
+        const bytes = realLedgerFs.readFileSync(path);
+        bytesRead += bytes.length;
+        return bytes;
+      } };
+      const digests = ledgerRotationDigests(input.stateDir,
+        rows => rows.filter(row => typeof row.step === "string" && evidenceSteps.has(row.step)),
+        { holder: "evidence-coverage", reducerVersion: "1", statKey: path => rotationStatKey(fs.statSync(path), true) }, fs);
+      const read = readLedgerUnionRecordsSync(input.stateDir, {
+        sinceTs, step: EVIDENCE_STEPS, refuseIncomplete: true, rotationRecords: digests.rotationRecords,
+      }, fs);
+      reportGardenLedgerRead(input.stateDir, "evidence-coverage", {
+        ledger_bytes_read: bytesRead, ledger_rotations_parsed: digests.counts().parsed,
+      }, input.log);
       return read.ok ? { ok: true, rows: read.rows } : { ok: false, reason: `ledger union incomplete: ${read.unread.length} unread` };
     },
     file: feedbackEvidenceCoverageFiler(input.root, input.landingStateRoot === undefined ? {} : { stateRoot: input.landingStateRoot }, input.contextPorts),

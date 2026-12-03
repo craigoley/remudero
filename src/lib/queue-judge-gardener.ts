@@ -11,13 +11,13 @@ import {
   gardenEffectsPath, gardenStatePath, initialGardenState, readGardenEffects, readGardenState, writeGardenEffects,
   type GardenAction, type GardenCheckout, type GardenEffect, type GardenerDeps, type GardenSpec,
 } from "./gardener.js";
-import { medianMs } from "./gardener-runtime.js";
+import { medianMs, reportGardenLedgerRead } from "./gardener-runtime.js";
 import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
 import { readIncidentLifecycleStore, type IncidentLifecycleRecord } from "./incident-lifecycle.js";
 import { JudgeWorkerFailedError } from "./issue-revalidation-garden.js";
 import type { CapabilityLadder, Mount } from "./mounts.js";
 import { OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEffectiveWindow, selectOpenWeightModel } from "./worker-provider.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { ledgerRotationDigests, readLedgerUnionRecordsSync, realLedgerFs, rotationStatKey } from "./ledger-union.js";
 import { reparkStaleRuling } from "./machine-filing.js";
 import { backlogCitedSteps, backlogLandingGuard } from "./backlog-gardener.js";
 import { streakRefusal } from "./non-worker-verdict.js";
@@ -1015,7 +1015,26 @@ export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<Qu
     plan: () => planInventory(deps.repoRoot, deps.stateDir),
     readShard: (rel) => readFileSync(join(deps.repoRoot, rel), "utf8"),
     ledger: (steps, sinceIso) => {
-      const read = readLedgerUnionRecordsSync(deps.stateDir, { step: steps, refuseIncomplete: true, ...(sinceIso ? { sinceTs: sinceIso } : {}) });
+      // The two unbounded queries share their small receipt digest. Keep the denser evidence
+      // digest separate so the whole-history queries never materialize the window's rows.
+      const retained = [...new Set(sinceIso ? steps : [...OWN_STEPS, PACKS_LEFT_OUT_STEP, ...steps])].sort();
+      const wanted = new Set(retained);
+      const holder = `queue-judge.${createHash("sha256").update(JSON.stringify(retained)).digest("hex").slice(0, 16)}`;
+      let bytesRead = 0;
+      const fs = { ...realLedgerFs, readFileSync(path: string) {
+        const bytes = realLedgerFs.readFileSync(path);
+        bytesRead += bytes.length;
+        return bytes;
+      } };
+      const digests = ledgerRotationDigests(deps.stateDir, rows => rows.filter(row => typeof row.step === "string" && wanted.has(row.step)),
+        { holder, reducerVersion: "1", statKey: path => rotationStatKey(fs.statSync(path), true) }, fs);
+      // Leave the window on the union so an old rotation outside it cannot cause a refusal.
+      const read = readLedgerUnionRecordsSync(deps.stateDir, {
+        step: steps, sinceTs: sinceIso || undefined, refuseIncomplete: true, rotationRecords: digests.rotationRecords,
+      }, fs);
+      reportGardenLedgerRead(deps.stateDir, QUEUE_JUDGE_NAME, {
+        ledger_bytes_read: bytesRead, ledger_rotations_parsed: digests.counts().parsed,
+      }, deps.log);
       if (!read.ok) throw new Error(`queue judge: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },
