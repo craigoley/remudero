@@ -14,7 +14,7 @@ import { appendLedger } from "./ledger.js";
 import { isFoundryClaudeDeployment, OPENWEIGHT_REASONING_EFFORTS, withCashReservationObserver } from "./worker-provider.js";
 import { systemClock, type Clock } from "./clock.js";
 import { JUDGE_REPLAY_STALE_DAYS, judgeReplayPoolRefusal, readJudgeShadowPoolRecord, recordJudgeReplayFigures, type JudgeReplayFigures } from "./judge-shadow.js";
-import type { JudgeReplayFinishedRow } from "./judge-replay-batch.js";
+import { JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP, JUDGE_REPLAY_SENDER, type JudgeReplayFinishedRow } from "./judge-replay-batch.js";
 
 /** W1-T12422: a decision model is billed `decisions` and keyed `decisions:<candidate>`, apart from `cash:<deployment>`. */
 export interface DeployedModel {
@@ -276,6 +276,44 @@ function draftHistoryFromBakeoffRows(rows: readonly Record<string, unknown>[], k
   return { measured, fleetRefused };
 }
 
+async function readAuditedBakeoffLedger(stateDir: string, step: string | readonly string[]) {
+  const unread = new Set<string>();
+  const markUnread = (path: string): void => { unread.add(path); };
+  const rows = await readLedgerUnionRecords(stateDir, {
+    step, onUnreadDirectory: markUnread, onUnreadArchive: markUnread, onUnreadLive: markUnread,
+    onMalformedRow: ({ path }) => markUnread(path),
+  });
+  return { rows, unread };
+}
+
+async function provenLegacyJudgeOnlyClaims(stateDir: string, state: TrialState, pending: PendingTrial): Promise<Set<string>> {
+  const proven = new Set<string>();
+  const possibleJudges = pending.models.filter((id) => id.startsWith("cash:") && state.trialed.includes(id)
+    && state.judgeTrialed?.includes(id) && Number.isFinite(Date.parse(state.judgeReplayedAt?.[id] ?? "")));
+  if (possibleJudges.length === 0 || state.draftFleetRefusalReconciliation === true) return proven;
+  const { rows, unread } = await readAuditedBakeoffLedger(stateDir,
+    ["inbox.bakeoff", "worktree.add", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP]);
+  if (unread.size > 0) return proven;
+
+  const rowTime = (row: Record<string, unknown>): number => Date.parse(typeof row.ts === "string" ? row.ts : "");
+  // Legacy draft replay writes worktree.add before transport, even if it never writes a result row.
+  // An overlapping manual bake-off also owns such a worktree, so it cannot prove the draft lane was idle.
+  const draftEvidence = rows.filter((row) => row.step === "inbox.bakeoff" || (row.step === "worktree.add"
+    && (row.task_id === "inbox-bakeoff" || row.lane === "inbox-bakeoff"
+      || (typeof row.run_id === "string" && row.run_id.startsWith("BAKEOFF-"))))).map(rowTime);
+  const judgeEvidence = rows.filter((row) => row.task_id === JUDGE_REPLAY_SENDER && row.lane === "direct" && row.actor === "daemon");
+  for (const id of possibleJudges) {
+    const started = Date.parse(state.judgeReplayedAt?.[id] ?? "");
+    if (draftEvidence.some((time) => !Number.isFinite(time) || time >= started)) continue;
+    if (judgeEvidence.some((row) => {
+      const model = row.step === JUDGE_REPLAY_ANSWERED_STEP ? row.model : row.candidate;
+      const runStart = typeof row.run_id === "string" ? Number(row.run_id.match(/^judge-replay-(\d+)-/)?.[1]) : Number.NaN;
+      return typeof model === "string" && `cash:${model}` === id && runStart >= started && rowTime(row) >= runStart;
+    })) proven.add(id);
+  }
+  return proven;
+}
+
 function unclaim(keys: readonly string[], trialed: readonly string[], digests?: Record<string, string>): string[] {
   const removed = new Set(keys);
   if (digests !== undefined) for (const id of removed) delete digests[id];
@@ -327,7 +365,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     const missing = !existsSync(path);
     const state = readBakeoffTrialState(input.stateDir);
     const save = () => writeAtomic(path, JSON.stringify(state));
-    const publish = (): Proposal => {
+    const publish = (legacyJudgeOnly?: ReadonlySet<string>): Proposal => {
       const pending = state.pending!;
       const proposal = pending.proposal ?? { id: pending.id,
         summary: `Deployment bake-off interrupted for ${pending.models.join(", ")}. No completed table is available. Re-run manually to measure it; routing is unchanged.`,
@@ -335,7 +373,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       // A protected interruption can have charged after the last recorded fleet refusal.
       const reconciliation = state.draftFleetRefusalReconciliation;
       const protectedDrafts = reconciliation === true ? [] : (pending.recovery?.inboxKeys ?? pending.models)
-        .filter((id) => id.startsWith("cash:") && state.trialed.includes(id));
+        .filter((id) => id.startsWith("cash:") && state.trialed.includes(id) && legacyJudgeOnly?.has(id) !== true);
       if (protectedDrafts.length > 0) {
         state.draftFleetRefusalReconciliation = [...new Set([...(Array.isArray(reconciliation) ? reconciliation : []), ...protectedDrafts])];
       }
@@ -352,7 +390,8 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     };
     if (state.pending) {
       const { recovery, proposal, id } = state.pending;
-      if (!recovery || proposal || recovery.cashReservationObserved) return [publish()];
+      if (!recovery) return [publish(await provenLegacyJudgeOnlyClaims(input.stateDir, state, state.pending))];
+      if (proposal || recovery.cashReservationObserved) return [publish()];
       const { inboxKeys, judgeKeys, previousInbox, previousJudges } = recovery;
       // A pre-checkpoint claim can have overwritten either lane's last completed digest.
       if ((inboxKeys.length > 0 && previousInbox === undefined) ||
@@ -378,13 +417,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
       state.draftFleetRefusalReconciliation = true;
     } else if (input.replay && reconciliation !== true) {
       if (state.trialed.some((id) => id.startsWith("cash:"))) {
-        const unread = new Set<string>();
-        const markUnread = (path: string): void => { unread.add(path); };
-        const rows = await readLedgerUnionRecords(input.stateDir, {
-          step: "inbox.bakeoff",
-          onUnreadDirectory: markUnread, onUnreadArchive: markUnread, onUnreadLive: markUnread,
-          onMalformedRow: ({ path }) => markUnread(path),
-        });
+        const { rows, unread } = await readAuditedBakeoffLedger(input.stateDir, "inbox.bakeoff");
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], "cadence");
         const protectedDrafts = new Set(reconciliation);

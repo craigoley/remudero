@@ -506,6 +506,59 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
+  for (const scenario of ["judge-only", "mixed", "newer-worktree", "manual-judge", "torn-history"] as const) {
+    await t.test(`a legacy ${scenario} interruption reconciles only a proven unrelated draft claim`, async (t) => {
+      const input = { ...fixture(t), deployed: [multiEffort] };
+      const active = join(input.stateDir, "ledger.ndjson");
+      const started = Date.now() - 60_000;
+      const pending = { id: "bakeoff:legacy-interruption", models: [multiKey] };
+      const judgeReplayedAt = { [multiKey]: new Date(started).toISOString() };
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
+        trialed: [multiKey], readinessDigests: { [multiKey]: multiEffort.readinessDigest },
+        judgeTrialed: [multiKey], judgeDigests: { [multiKey]: "judge-digest" }, judgeReplayedAt, pending,
+      }));
+      const row = { task_id: "inbox-bakeoff", lane: "inbox-bakeoff" };
+      const daemon = { actor: () => "daemon" as const };
+      const refusal = { ...row, step: "inbox.bakeoff", billing: "cash", model: multiEffort.model,
+        candidate: `${multiKey}:low`, status: "partial", refusal: "fleet", cashUsd: 0 };
+      appendLedger(active, { ...refusal, run_id: `BAKEOFF-${started - 20_000}`,
+        ts: new Date(started - 18_000).toISOString() }, daemon);
+      if (scenario === "mixed") {
+        const run_id = `BAKEOFF-${started + 1000}`;
+        appendLedger(active, { ...row, step: "worktree.add", run_id, ts: new Date(started + 2000).toISOString() }, daemon);
+        appendLedger(active, { ...refusal, run_id, candidate: `${multiKey}:off`, status: undefined, refusal: undefined,
+          cashUsd: 0.01, ts: new Date(started + 3000).toISOString() }, daemon);
+        appendLedger(active, { ...refusal, run_id, ts: new Date(started + 4000).toISOString() }, daemon);
+      }
+      if (scenario === "newer-worktree") appendLedger(active, { ...row, step: "worktree.add",
+        run_id: `BAKEOFF-${started}`, ts: new Date(started).toISOString() }, { actor: () => "operator_human" });
+      appendLedger(active, { step: "judge_replay.answered", task_id: "JUDGE-REPLAY", lane: "direct",
+        run_id: `judge-replay-${started + 5000}-96c7137f-4495-4bde-a92d-4f65e6b953bf`, model: multiEffort.model,
+        deployment: multiEffort.model, settled_usd: 0.01, ts: new Date(started + 7000).toISOString() },
+      scenario === "manual-judge" ? { actor: () => "operator_human" } : daemon);
+      const ledger = readFileSync(active, "utf8");
+      if (scenario === "torn-history") writeFileSync(active, ledger + '{"step":"worktree.add",');
+      const [proposal] = await runDeploymentBakeoff(input);
+      assert.equal(proposal?.id, pending.id);
+      assert.match(proposal!.summary, /interrupted/);
+      assert.deepEqual(proposals(input.stateDir), [proposal]);
+      assert.equal(readBakeoffTrialState(input.stateDir).pending, undefined);
+      if (scenario === "torn-history") writeFileSync(active, ledger);
+      let attempted = false;
+      await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+        attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
+        return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
+      } });
+      assert.equal(attempted, scenario === "judge-only");
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.equal(state.trialed.includes(multiKey), scenario !== "judge-only");
+      assert.equal(state.readinessDigests?.[multiKey], scenario === "judge-only" ? undefined : multiEffort.readinessDigest);
+      assert.deepEqual(state.judgeTrialed, [multiKey]);
+      assert.deepEqual(state.judgeDigests, { [multiKey]: "judge-digest" });
+      assert.deepEqual(state.judgeReplayedAt, judgeReplayedAt);
+    });
+  }
+
   for (const cashReservationObserved of [false, true]) {
     await t.test(`publishing an interrupted ${cashReservationObserved ? "paid" : "uncertain"} claim protects it during the later upgrade`, async (t) => {
       const input = { ...fixture(t), deployed: [cash, multiEffort] };
