@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { deploymentCandidates, readBakeoffTrialState, runDeploymentBakeoff, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
+import { fixedClock } from "#src/lib/clock.js";
 import { assertCleanBoot, billingMode, buildWorkerEnv } from "#src/lib/env.js";
 import { loadProposalRegistry, proposalShardDir } from "#src/lib/inbox.js";
 import { BAKEOFF_CANDIDATES, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
 import { appendLedger, type LedgerActor } from "#src/lib/ledger.js";
+import {
+  measurementCadenceChildMain, measurementCadenceChildRunner, noteMeasurementCadencePhase, type MeasurementCadenceRunResult,
+  readMeasurementCadenceCompletions,
+} from "#src/lib/measurement-cadence.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -1014,15 +1020,21 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
-  for (const scenario of ["complete", "other-process", "before-draft", "recycled-child", "before-judge", "malformed"] as const) {
+  for (const scenario of ["complete", "other-process", "before-draft", "recycled-child", "before-judge", "malformed",
+    "terminal-current", "terminal-next-launch", "terminal-missing", "terminal-overwritten", "terminal-stale-phase", "terminal-wrong-start",
+    "terminal-wrong-attempt", "terminal-wrong-pid", "terminal-foreign-host", "terminal-wrong-adoption",
+    "terminal-replacement", "terminal-no-measurement",
+  ] as const) {
     await t.test(`legacy completed cadence releases a zero-spend refusal with an older interruption card (${scenario})`, async (t) => {
       const input = { ...fixture(t), deployed: [multiEffort] };
       const ledger = join(input.stateDir, "ledger.ndjson");
       const started = Date.now() - 60_000;
       const ts = (offset: number) => new Date(started + offset).toISOString();
-      const host = "legacy-completion-host";
+      const afterBoot = scenario.startsWith("terminal-");
+      const host = afterBoot && scenario !== "terminal-foreign-host" ? hostname() : "legacy-completion-host";
       const pid = 861;
       const daemon = { actor: () => "daemon" as const };
+      const childRun = `MEASUREMENT-CADENCE-CHILD-${started - 100}`;
       const launch = (offset: number) => appendLedger(ledger, {
         step: "measurement_cadence.child", task_id: "DAEMON", lane: "daemon", host, pid, actor_pid: 860, attempt: 1,
         outcome: "started", run_id: `MEASUREMENT-CADENCE-CHILD-${started + offset}`, ts: ts(offset),
@@ -1043,26 +1055,72 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         appendLedger(ledger, { ...scoreCandidate(candidate, 8, [], 0), ...run, step: "inbox.bakeoff",
           model: multiEffort.model, ts: ts(200 + index), status: "partial", refusal: "fleet" }, daemon);
       }
+      if (afterBoot) appendLedger(ledger, {
+        step: "daemon.boot", task_id: "DAEMON", lane: "daemon", host, actor_pid: 862,
+        run_id: `DAEMON-${started + 300}`, ts: ts(300),
+      }, daemon);
+      if (scenario === "terminal-wrong-adoption") appendLedger(ledger, {
+        step: "measurement_cadence.child", task_id: "DAEMON", lane: "daemon", host, pid, actor_pid: 862,
+        attempt: 2, outcome: "adopted", run_id: childRun, ts: ts(350),
+      }, daemon);
       appendLedger(ledger, { step: "judge_replay.finished", task_id: "JUDGE-REPLAY", lane: "direct", host, actor_pid: pid,
         candidate: multiEffort.model, settled_usd: 0.01, ts: ts(401),
         run_id: `judge-replay-${started + 400}-2257137f-4495-4bde-a92d-4f65e6b953bf` }, daemon);
       if (scenario === "recycled-child") launch(500);
       const measured = scenario === "before-draft" ? 70 : scenario === "before-judge" ? 350 : 600;
-      appendLedger(ledger, { step: "knowledge.measured", task_id: "knowledge-measurement", lane: "measurement-cadence", host,
+      if (scenario !== "terminal-no-measurement") appendLedger(ledger, {
+        step: "knowledge.measured", task_id: "knowledge-measurement", lane: "measurement-cadence", host,
         actor_pid: scenario === "other-process" ? pid + 1 : pid,
         run_id: scenario === "malformed" ? "KNOWLEDGE-MEASUREMENT-unknown" : `KNOWLEDGE-MEASUREMENT-${started + measured}`,
         ts: ts(measured) }, daemon);
+      if (scenario === "terminal-replacement") launch(625);
+      let completeReplacement: (() => Promise<void>) | undefined;
+      if (afterBoot && scenario !== "terminal-missing") {
+        const statePath = join(input.stateDir, "measurement-cadence-child.json");
+        const result = { knowledge: { status: "measured", archiveCount: 0, unread: 0, window: { from: ts(-86_400_000), to: ts(500) } } };
+        writeFileSync(statePath, JSON.stringify({
+          runId: childRun, pid: scenario === "terminal-wrong-pid" ? pid + 2 : pid,
+          attempt: scenario === "terminal-wrong-attempt" ? 2 : 1,
+          startedAt: ts(scenario === "terminal-wrong-start" ? 1 : -100), status: "done",
+          phase: { verb: "spend_per_merged", at: ts(scenario === "terminal-stale-phase" ? 250 : 650), heapUsedMb: 25, heapLimitMb: 1024 },
+          result,
+        }));
+        if (scenario === "terminal-overwritten") writeFileSync(statePath, JSON.stringify({
+          runId: `MEASUREMENT-CADENCE-CHILD-${started + 700}`, pid: 863, attempt: 1, startedAt: ts(700), status: "running",
+        }));
+        if (scenario === "terminal-next-launch") {
+          const runner = measurementCadenceChildRunner({ statePath, spawn: () => 863, isAlive: () => true, clock: fixedClock(started + 700) });
+          const replacement = runner.start({ fire: true });
+          assert.equal(replacement.kind, "started");
+          assert.equal(JSON.parse(readFileSync(statePath, "utf8")).status, "running");
+          void replacement.settled?.catch(() => {});
+          appendLedger(ledger, {
+            step: "measurement_cadence.child", task_id: "DAEMON", lane: "daemon", host, pid: 863, actor_pid: 862,
+            attempt: 1, outcome: "started", run_id: `MEASUREMENT-CADENCE-CHILD-${started + 700}`, ts: ts(700),
+          }, daemon);
+          completeReplacement = async () => {
+            assert.equal(await measurementCadenceChildMain(statePath, replacement.runId, async () => {
+              noteMeasurementCadencePhase("spend_per_merged");
+              return result as MeasurementCadenceRunResult;
+            }), 0);
+            const recorded = JSON.parse(readFileSync(statePath, "utf8"));
+            assert.equal(recorded.status, "done");
+            assert.equal(recorded.previousMeasurementCompletion?.runId, childRun);
+          };
+        }
+      }
       let attempted = false;
-      await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+      await runDeploymentBakeoff({ ...input, readCadenceCompletions: readMeasurementCadenceCompletions, replay: async (candidates) => {
         attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
       } });
-      const retry = scenario === "complete";
+      const retry = scenario === "complete" || scenario === "terminal-current" || scenario === "terminal-next-launch";
       assert.equal(attempted, retry);
       const state = readBakeoffTrialState(input.stateDir);
       assert.equal(state.trialed.includes(multiKey), !retry);
       assert.equal(state.readinessDigests?.[multiKey], retry ? undefined : multiEffort.readinessDigest);
       assert.deepEqual(proposals(input.stateDir).slice(0, 2), [card, success]);
+      await completeReplacement?.();
     });
   }
 

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -145,11 +146,20 @@ export function readBakeoffTrialState(stateDir: string): TrialState {
   return state;
 }
 
+export interface MeasurementCadenceCompletion {
+  runId: string;
+  pid: number;
+  attempt: number;
+  startedAt: string;
+  reportedAt: string;
+}
+
 export interface DeploymentBakeoffInput {
   stateDir: string;
   deployed: readonly DeployedModel[];
   incumbent: DeploymentBakeoffCandidate;
   replay?: (candidates: readonly DeploymentBakeoffCandidate[]) => Promise<BakeoffRow[]>;
+  readCadenceCompletions?: (stateDir: string) => Promise<readonly MeasurementCadenceCompletion[]>;
   /** W1-T12422: the direct judge replay of one cash deployment or decision model, for each `shadow: auto` role. */
   judgeReplay?: (model: DeployedModel) => Promise<JudgeReplayOutcome[]>;
   /** W1-T14841: what the judge replay is keyed on beside each model's readiness digest (judge-shadow.ts judgeReplayKey):
@@ -335,10 +345,14 @@ function measurementChildSurvived(
   receiptAt: number,
   boundaries: readonly Record<string, unknown>[],
   adoptions: readonly Record<string, unknown>[],
+  reportedAt?: number,
 ): boolean {
   const transitions = boundaries.filter((row) => row !== launch).map((row) => ({ row, at: ledgerRowTime(row) }));
   if (transitions.some(({ at }) => !Number.isFinite(at))) return false;
   const afterLaunch = transitions.filter(({ at }) => at >= launchAt).sort((a, b) => a.at - b.at);
+  // A post-report phase can bridge parent boots while the original child epoch remains uninterrupted.
+  const finishedInEpoch = reportedAt !== undefined && reportedAt >= receiptAt
+    && !afterLaunch.some(({ row, at }) => at <= reportedAt && row.step !== "daemon.boot");
   return afterLaunch.every(({ row, at }, index) => {
     if (at > receiptAt) return true;
     if (row.step !== "daemon.boot" || row.task_id !== "DAEMON" || row.lane !== "daemon" || row.actor !== "daemon"
@@ -350,7 +364,8 @@ function measurementChildSurvived(
       const adoptedAt = ledgerRowTime(receipt);
       return receipt.actor_pid === row.actor_pid && adoptedAt > at && adoptedAt < until;
     });
-    return receipts.length > 0 && receipts.every((receipt) => receipt.task_id === "DAEMON" && receipt.lane === "daemon"
+    if (receipts.length === 0) return finishedInEpoch;
+    return receipts.every((receipt) => receipt.task_id === "DAEMON" && receipt.lane === "daemon"
       && receipt.actor === "daemon" && receipt.run_id === launch.run_id && receipt.pid === launch.pid && receipt.attempt === launch.attempt);
   });
 }
@@ -374,6 +389,7 @@ function legacyCadenceBootBilling(
 function legacyCadenceReplayEvidence(
   rows: readonly Record<string, unknown>[],
   lastScores: ReadonlyMap<string, number>,
+  completions: readonly MeasurementCadenceCompletion[],
 ) {
   const processHistory = new Map<string, { host: string; rows: Record<string, unknown>[] }>();
   const hostHistory = new Map<string, { boundaries: Record<string, unknown>[]; adoptions: Record<string, unknown>[] }>();
@@ -410,6 +426,7 @@ function legacyCadenceReplayEvidence(
       && typeof row.candidate === "string" && (row.candidate === "incumbent" || row.candidate.startsWith("subscription:")));
     const worktrees = history.filter(isBakeoffWorktree);
     const { boundaries, adoptions } = hostHistory.get(host) ?? { boundaries: [], adoptions: [] };
+    const localCompletions = host === hostname() ? completions : [];
     for (const worktree of worktrees) {
       const producerRun = bakeoffProducerRun(worktree);
       if (producerRun === undefined || worktree.actor !== "daemon" || typeof worktree.run_id !== "string"
@@ -422,8 +439,11 @@ function legacyCadenceReplayEvidence(
       const matchingLaunches = launches.filter((row) => ledgerRowTime(row) === launchAt);
       if (matchingLaunches.length !== 1) continue;
       const launch = matchingLaunches[0];
+      const completion = localCompletions.find(({ runId, pid, attempt, startedAt }) => runId === launch.run_id
+        && pid === launch.pid && attempt === launch.attempt && Date.parse(startedAt) <= launchAt);
+      const reportedAt = completion && Date.parse(completion.reportedAt);
       const withinReplay = (receiptAt: number): boolean =>
-        measurementChildSurvived(launch, launchAt, receiptAt, boundaries, adoptions) && worktrees.every((row) => {
+        measurementChildSurvived(launch, launchAt, receiptAt, boundaries, adoptions, reportedAt) && worktrees.every((row) => {
           if (bakeoffProducerRun(row) === producerRun) return true;
           const at = ledgerRowTime(row);
           return Number.isFinite(at) && (at < launchAt || at > receiptAt);
@@ -473,6 +493,7 @@ function legacyCadenceReplayEvidence(
 function scoredCashCadenceProgress(
   rows: readonly Record<string, unknown>[],
   incumbent: DeploymentBakeoffCandidate,
+  completions: readonly MeasurementCadenceCompletion[],
 ) {
   // Cadence scores cash challengers in price-table order, then subscription challengers, one arm at a time.
   const models = Object.keys(OPENWEIGHT_PRICES);
@@ -510,7 +531,8 @@ function scoredCashCadenceProgress(
     run.scores.add(row.candidate);
     byRun.set(producerRun, run);
   }
-  const { completedRuns, completedCadences, cashExposure, draftClaimLaunches, claudeApiEnabled } = legacyCadenceReplayEvidence(rows, lastScores);
+  const { completedRuns, completedCadences, cashExposure, draftClaimLaunches, claudeApiEnabled } =
+    legacyCadenceReplayEvidence(rows, lastScores, completions);
   const passedDeployment = (producerRun: string, id: string): boolean => {
     if (completedRuns.has(producerRun)) return true;
     const run = byRun.get(producerRun);
@@ -528,6 +550,7 @@ function draftHistoryFromBakeoffRows(
   rows: readonly Record<string, unknown>[],
   keys: readonly string[],
   cadenceIncumbent?: DeploymentBakeoffCandidate,
+  completions: readonly MeasurementCadenceCompletion[] = [],
 ): {
   measured: Set<string>;
   fleetRefused: Map<string, RecordedBakeoffReplay>;
@@ -575,7 +598,7 @@ function draftHistoryFromBakeoffRows(
     replays.set(replayKey, replay);
   }
   const worktrees = cadenceIncumbent !== undefined ? possibleCadenceWorktrees(rows) : [];
-  const progress = cadenceIncumbent !== undefined ? scoredCashCadenceProgress(rows, cadenceIncumbent) : undefined;
+  const progress = cadenceIncumbent !== undefined ? scoredCashCadenceProgress(rows, cadenceIncumbent, completions) : undefined;
   if (progress) for (const [producerRun, runId] of progress.cashExposure) {
     exposedRuns.add(producerRun);
     exposedNativeIds.add(runId);
@@ -778,7 +801,8 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
           ["inbox.bakeoff", "worktree.add", "measurement_cadence.child", "daemon.boot", JUDGE_REPLAY_ANSWERED_STEP, JUDGE_REPLAY_FINISHED_STEP, KNOWLEDGE_MEASURED_STEP]);
         if (unread.size > 0) throw new Error(`bake-off ledger history is unreadable; refusing to spend: ${[...unread].join(", ")}`);
         await addLegacyBakeoffInvocations(input.stateDir, rows);
-        const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent);
+        const completions = await input.readCadenceCompletions?.(input.stateDir);
+        const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent, completions);
         const protectedDrafts = new Set(reconciliation);
         const subscriptionClaims = new Set(state.trialed.filter((id) => id.startsWith("subscription:")));
         const heldJudges = new Set(state.judgeTrialed);

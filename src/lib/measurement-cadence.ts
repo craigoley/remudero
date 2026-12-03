@@ -5,8 +5,10 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { setPriority as osSetPriority } from "node:os";
 import { promisify } from "node:util";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { getHeapStatistics } from "node:v8";
 import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { daemonGitCredentialSocketPath } from "./secret-boundary.js";
 import { socketHelperCommand } from "./worktree-git.js";
@@ -4256,6 +4258,7 @@ interface CadenceChildState<Result, Input = undefined> {
   input?: Input;
   error?: string;
   phase?: MeasurementCadencePhase;
+  previousMeasurementCompletion?: MeasurementCadenceCompletion;
   /** W1-T14713: the largest committed heap (heapTotal, MB) the child sampled, read into the heap history after the run. */
   peakHeapCommittedMb?: number;
 }
@@ -4324,6 +4327,10 @@ function readChildState<Result = MeasurementCadenceRunResult, Input = undefined>
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent" };
     return { kind: "unreadable", error: String((e as Error)?.message ?? e) };
   }
+  return parseChildState<Result, Input>(text);
+}
+
+function parseChildState<Result, Input>(text: string): ChildStateRead<Result, Input> {
   try {
     const state = JSON.parse(text) as CadenceChildState<Result, Input>;
     if (typeof state?.runId !== "string" || typeof state.pid !== "number") return { kind: "unreadable", error: "malformed state" };
@@ -4331,6 +4338,47 @@ function readChildState<Result = MeasurementCadenceRunResult, Input = undefined>
   } catch (e) {
     return { kind: "unreadable", error: String((e as Error)?.message ?? e) };
   }
+}
+
+function parseMeasurementCompletion(value: unknown): MeasurementCadenceCompletion | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const { runId, pid, attempt, startedAt, reportedAt } = value as Partial<MeasurementCadenceCompletion>;
+  if (typeof runId !== "string" || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1
+    || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
+    || typeof startedAt !== "string" || typeof reportedAt !== "string") return undefined;
+  const runStart = Number(runId.match(/^MEASUREMENT-CADENCE-CHILD-(\d+)$/)?.[1]);
+  const started = Date.parse(startedAt);
+  const reported = Date.parse(reportedAt);
+  if (!Number.isSafeInteger(runStart) || !Number.isFinite(started) || !Number.isFinite(reported)
+    || started < runStart || reported < started) return undefined;
+  return { runId, pid, attempt, startedAt, reportedAt };
+}
+
+function doneMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
+  const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
+  if (state.status !== "done" || state.phase?.verb !== "spend_per_merged"
+    || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
+  // The report reaches spend_per_merged after writing its knowledge result.
+  return parseMeasurementCompletion({ ...state, reportedAt: state.phase.at });
+}
+
+function previousMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
+  const previous = parseMeasurementCompletion(state.previousMeasurementCompletion);
+  if (previous && previous.runId !== state.runId && Date.parse(previous.reportedAt) <= Date.parse(state.startedAt)) return previous;
+  return undefined;
+}
+
+export async function readMeasurementCadenceCompletions(stateDir: string): Promise<MeasurementCadenceCompletion[]> {
+  try {
+    const read = parseChildState<MeasurementCadenceRunResult, undefined>(
+      await readFile(join(stateDir, "measurement-cadence-child.json"), "utf8"),
+    );
+    if (read.kind === "ok") return [doneMeasurementCompletion(read.state), previousMeasurementCompletion(read.state)]
+      .filter((completion) => completion !== undefined);
+  } catch {
+    // Completion evidence is optional. An unreadable file leaves the old claim ambiguous.
+  }
+  return [];
 }
 
 function writeChildState<Result, Input>(path: string, state: CadenceChildState<Result, Input>): void {
@@ -4406,15 +4454,17 @@ function cadenceChildRunner<Result, Input = undefined>(
       look();
     });
 
-  const launch = (runId: string, attempt: number, input: Input | undefined): { pid: number; settled: Promise<Result> } => {
+  const launch = (runId: string, attempt: number, input: Input | undefined, previousCompletion?: MeasurementCadenceCompletion): { pid: number; settled: Promise<Result> } => {
     const pid = opts.spawn(runId, opts.statePath, input, attempt);
-    writeChildState(opts.statePath, { runId, pid, attempt, startedAt: clock.iso(), status: "running", input });
+    writeChildState(opts.statePath, { runId, pid, attempt, startedAt: clock.iso(), status: "running", input,
+      previousMeasurementCompletion: previousCompletion });
     return { pid, settled: settle(runId, pid) };
   };
 
-  const startFresh = (input: Input | undefined, previous?: NonNullable<Extract<CadenceChildOutcome<Result>, { runId: string }>["previous"]>): CadenceChildOutcome<Result> => {
+  const startFresh = (input: Input | undefined, previous?: NonNullable<Extract<CadenceChildOutcome<Result>, { runId: string }>["previous"]>,
+    previousCompletion?: MeasurementCadenceCompletion): CadenceChildOutcome<Result> => {
     const runId = newRunId();
-    const { pid, settled } = launch(runId, 1, input);
+    const { pid, settled } = launch(runId, 1, input, previousCompletion);
     return { kind: "started", runId, pid, attempt: 1, previous, settled };
   };
 
@@ -4430,14 +4480,17 @@ function cadenceChildRunner<Result, Input = undefined>(
         return fire ? startFresh(input, previous) : { kind: "discarded", runId: "unknown", pid: -1, attempt: 0, previous };
       }
       const state = read.kind === "ok" && read.state.status === "running" ? read.state : undefined;
-      if (!state) return fire ? startFresh(input) : { kind: "none" };
+      if (!state) {
+        const completed = label === "measurement cadence" && read.kind === "ok" ? doneMeasurementCompletion(read.state) : undefined;
+        return fire ? startFresh(input, undefined, completed) : { kind: "none" };
+      }
       if (isAlive(state.pid)) {
         return { kind: "adopted", runId: state.runId, pid: state.pid, attempt: state.attempt, settled: settle(state.runId, state.pid) };
       }
       const { cause, detail } = childDeathCause(opts.statePath, state);
       if (state.attempt < MEASUREMENT_CADENCE_CHILD_MAX_ATTEMPTS) {
         const attempt = state.attempt + 1;
-        const { pid, settled } = launch(state.runId, attempt, state.input);
+        const { pid, settled } = launch(state.runId, attempt, state.input, previousMeasurementCompletion(state));
         return { kind: "restarted", runId: state.runId, pid, attempt, settled, previous: { runId: state.runId, pid: state.pid, rule: "restart_once", cause, detail } };
       }
       writeChildState(opts.statePath, { ...state, status: "discarded", error: `child ${state.pid} died on attempt ${state.attempt}: ${detail}` });
