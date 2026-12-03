@@ -2197,14 +2197,14 @@ function disposeDisarm(
 
 function fallbackPushEvidence(helperHost: Pick<RunTaskHelperHost, "scrubGitCredentialText">, text: string): string {
   const { scrubGitCredentialText } = helperHost;
-  const trimmed = withoutPapercutDeclarations(text).trim();
+  const trimmed = text.trim();
   if (trimmed === "") return FALLBACK_PUSH_EVIDENCE_ABSENT;
   return capStderrExcerpt(scrubGitCredentialText(trimmed), STDERR_EXCERPT_CAP);
 }
 
 function fallbackPushCause(
   helperHost: Pick<RunTaskHelperHost, "scrubGitCredentialText">, probe: RemotePresenceProbeFailure | undefined,
-  workerEvidence: string,
+  workerOutput: string,
 ): FallbackPushCause {
   const { scrubGitCredentialText } = helperHost;
   if (!probe || probe.status !== 2) {
@@ -2220,9 +2220,11 @@ function fallbackPushCause(
       detail:
         `git ls-remote could not confirm the branch is absent (status ${probe?.status ?? "none"}, ` +
         `classified ${reason})${scrubbedStderr ? `: ${scrubbedStderr}` : ""}`,
-      evidence: fallbackPushEvidence(helperHost, probe?.stderr ?? ""),
+      evidence: fallbackPushEvidence(helperHost, withoutPapercutDeclarations(probe?.stderr ?? "")),
     };
   }
+  const workerEvidence = withoutPapercutDeclarations(workerOutput);
+  const evidence = fallbackPushEvidence(helperHost, workerEvidence);
   if (classifyGhFailure(null, workerEvidence) === "auth") {
     return {
       cause: "credential_expired",
@@ -2230,14 +2232,14 @@ function fallbackPushCause(
       // THE FIX: `credential_expired`'s `detail` above stayed a fixed sentence on all 15 incidents
       // to date — this is the text the classifier just read to reach that verdict, carried instead
       // of discarded (W1-T2522).
-      evidence: fallbackPushEvidence(helperHost, workerEvidence),
+      evidence,
     };
   }
   if (!/\bgit\s+push\b/i.test(workerEvidence)) {
     return {
       cause: "push_not_attempted",
       detail: "no \"git push\" invocation appears anywhere in the worker's own transcript",
-      evidence: fallbackPushEvidence(helperHost, workerEvidence),
+      evidence,
     };
   }
   return {
@@ -2245,7 +2247,7 @@ function fallbackPushCause(
     detail:
       "the branch is confirmed absent from origin but neither a credential failure nor a missing " +
       "push attempt is evident in the worker's own transcript",
-    evidence: fallbackPushEvidence(helperHost, workerEvidence),
+    evidence,
   };
 }
 
@@ -4224,7 +4226,7 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     lostRaceEscalation: lostRaceEscalation.bind(undefined),
     riskJudgeDisarm: riskJudgeDisarm.bind(undefined, helperHost),
     disposeDisarm: disposeDisarm.bind(undefined, helperHost),
-    fallbackPushEvidence: fallbackPushEvidence.bind(undefined, helperHost),
+    fallbackPushEvidence: (text: string) => fallbackPushEvidence(helperHost, withoutPapercutDeclarations(text)),
     fallbackPushCause: fallbackPushCause.bind(undefined, helperHost),
     rollupCheckSummary: rollupCheckSummary.bind(undefined),
     prOpenHandoffDecline: prOpenHandoffDecline.bind(undefined),
@@ -6653,7 +6655,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         // W1-T6: every worker call ledgers the standard telemetry shape.
         ...workerLedgerFields(impl),
         ...implHead,
-        self_forecast: parseSelfForecast(workerTranscript(impl)),
+        self_forecast: parseSelfForecast(fullText(impl)),
       });
       // W1-T3079: archive this worker's transcript — see the "Worker transcript archive" section
       // above `runTask`. Best-effort and keyed on `runId` alone (not per-attempt), so a
@@ -6790,7 +6792,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ledgerPath,
           runId,
           sourceTask: taskId,
-          sourcePr: parseReport(workerTranscript(impl))?.prUrl,
+          sourcePr: parseReport(fullText(impl))?.prUrl,
           sourceBranch: branch,
         },
         log,
@@ -7317,11 +7319,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (!branchOnOrigin) {
       // W1-T2267: WHY the fallback fired, not only that it did (design (i)). Computed and
       // ledgered BEFORE the push below, from evidence already in hand — the probe's own
-      // status/stderr and the implement worker's own transcript+stderr (identical evidence
-      // `workerSignal` already builds for the retry classifier, just reused for a different
-      // question). This does not gate or delay the push itself (design note: "a run that cannot
+      // status/stderr and the implement worker's transcript+stderr from `workerSignal`.
+      // This does not gate or delay the push itself (design note: "a run that cannot
       // determine WHY still pushes" — acceptance #4).
-      const pushCause = fallbackPushCause(probeFailure, [workerTranscript(impl), impl.stderr].join("\n"));
+      const pushCause = fallbackPushCause(probeFailure, workerSignal(impl).text ?? "");
       // `evidence` (W1-T2522) rides the SAME line as `cause`/`detail`, never a second ledger step —
       // one row per fallback push, now carrying the scrubbed/bounded text that class was read from
       // instead of losing it, exactly what left all 15 `credential_expired` rows to date

@@ -623,7 +623,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     return { root, planPath, config, cleanup: () => { origin.cleanup(); seed.cleanup(); rmSync(root, { recursive: true, force: true }); } };
   }
   /** Recon, then the implement worker commits; any later call is a continuation that commits again. */
-  function selfCheckSpawnRecording(papercut?: string) {
+  function selfCheckSpawnRecording(papercut?: string, stderr?: string) {
     const prompts: Array<{ prompt: string; resumeSessionId?: string }> = [];
     let calls = 0;
     const spawn = (async (args: { cwd: string; prompt: string; resumeSessionId?: string }) => {
@@ -637,6 +637,7 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
         result.provider = calls === 2 ? "codex" : "claude";
         if (calls === 2) result.text = `REPORT: implementation complete\n${papercut}\ncommitted, no PR opened\n`;
       }
+      if (calls === 2 && stderr !== undefined) result.stderr = stderr;
       return result;
     }) as unknown as typeof spawnWorker;
     return { spawn, prompts };
@@ -645,9 +646,10 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
   async function selfCheckDrive(
     implementSelfCheck: ((args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>) | undefined,
     papercut?: string,
+    stderr?: string,
   ) {
     const fx = selfCheckBuildRun("grep: NEVER_WRITTEN_MARK in README.md");
-    const worker = selfCheckSpawnRecording(papercut);
+    const worker = selfCheckSpawnRecording(papercut, stderr);
     const order: string[] = [];
     let proofCalls = 0;
     try {
@@ -731,9 +733,19 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
   });
 
   test("W1-T15815: a papercut report keeps its details out of fallback-push evidence", async () => {
-    const out = await selfCheckDrive(undefined, privatePapercut);
+    const auth = "gh: Bad credentials (HTTP 401)";
+    const papercut = privatePapercut.replace("secret marker", `secret marker: git push printed "${auth}"`);
+    const report = "REPORT: implementation complete\ncommitted, no PR opened";
+    const out = await selfCheckDrive(undefined, papercut);
     const fallback = out.rows.find(row => row.step === "fallback_push.cause");
-    assert.equal(fallback?.evidence, "REPORT: implementation complete\ncommitted, no PR opened");
-    assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix/);
+    assert.equal(fallback?.cause, "push_not_attempted");
+    assert.equal(fallback?.evidence, report);
+    assert.doesNotMatch(JSON.stringify(out.rows), /private-dir|secret marker|private fix|Bad credentials/);
+
+    const genuine = await selfCheckDrive(undefined, papercut, auth);
+    const authFallback = genuine.rows.find(row => row.step === "fallback_push.cause");
+    assert.equal(authFallback?.cause, "credential_expired");
+    assert.equal(authFallback?.evidence, `${report}\n\n${auth}`);
+    assert.doesNotMatch(JSON.stringify(genuine.rows), /private-dir|secret marker|private fix/);
   });
 }
