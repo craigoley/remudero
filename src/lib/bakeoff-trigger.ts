@@ -572,7 +572,10 @@ async function publishedInterruptedBakeoffModels(stateDir: string): Promise<Set<
   const registryPath = join(stateDir, "inbox-proposals.json");
   let raw: string | undefined;
   try { raw = await readFile(registryPath, "utf8"); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined; }
+  catch (error) {
+    // A shard-only registry can lack its blob. Other read faults keep mixed-spend claims protected.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+  }
   const blob = parseProposalRegistryResult(raw);
   if (blob.kind === "fault" || raw === "") return undefined;
   const byId = new Map<string, Proposal>();
@@ -583,8 +586,9 @@ async function publishedInterruptedBakeoffModels(stateDir: string): Promise<Set<
   try {
     const shards = await createProposalShardReader(proposalShardDir(registryPath)).refresh();
     for (const { proposal } of shards.values()) byId.set(proposal.id, proposal);
-  } catch {
-    // An unreadable shard leaves mixed-spend claims protected.
+  } catch (error) {
+    const kind = error instanceof Error ? error.name : "unknown error";
+    process.stderr.write(`bake-off: proposal shards are unreadable (${kind}). Keeping cash-exposed claims.\n`);
     return undefined;
   }
   const models = new Set<string>();
