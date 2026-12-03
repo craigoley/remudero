@@ -409,6 +409,7 @@ import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-chec
 import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
+import { papercutGardenSpec, papercutToolResolver, runPapercutGarden } from "./lib/papercuts.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
@@ -517,7 +518,7 @@ export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
  *  schedule and builds no filed task, and it is not a fleet run either — so it has its own form rather
  *  than borrowing {@link RUN_BRANCH_UNFILED_FORM}, which the sweep treats as a fleet worker's. Only the
  *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
-export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign"] as const;
+export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign", "papercuts"] as const;
 export type GardenName = (typeof GARDEN_NAMES)[number];
 export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
 export const GARDEN_BRANCH_RE = new RegExp(`^(?:${GARDEN_NAMES.join("|")})-garden-\\d+$`);
@@ -29532,7 +29533,7 @@ function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string
  *  the selector-shadow checkout. Not listed: `gate` (it also lands .github/workflows/ci-gate.yml), and the gardens that
  *  edit task files they do not file, reserve no id, or land other files: plan, backlog, redesign, queue-judge, test,
  *  config, export, knowledge, machine-judge, review-replay, fix-lane. */
-const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource"]);
+const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"]);
 
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
@@ -29785,6 +29786,16 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     }
     // W1-T5454: the scout looks for work nobody asked for -- a recurring failure-shaped ledger step no task
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.
+    case "papercuts": {
+      const d = deps("papercuts");
+      const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
+      const spec = papercutGardenSpec(d, {
+        identifyTool: papercutToolResolver(repoRoot, isPapercutRmdVerb),
+        readOpsPlan: ops.read,
+        prepareMinter: () => prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions),
+      });
+      return withDue(() => runPapercutGarden(spec, d), () => gardenPassDue(spec, d));
+    }
     case "scout": {
       const d = deps("scout");
       return gardenPass(scoutGardenSpec(d, { mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions) }), d);
@@ -47305,8 +47316,13 @@ export {
   type StrikeRegime,
 } from "./lib/tick-read-worker.js";
 
+function isPapercutRmdVerb(name: string): boolean {
+  return COMMANDS.some((command) => command.name === name);
+}
+
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    papercutTool: (root) => papercutToolResolver(root, isPapercutRmdVerb),
     // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
     get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
     BRANCH_NAME_CONTRACT_PART,

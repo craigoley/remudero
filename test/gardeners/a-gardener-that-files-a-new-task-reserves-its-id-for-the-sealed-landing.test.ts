@@ -360,10 +360,10 @@ test("W1-T12222 criterion 8: `daemonGardenWorkspace` declares the route for the 
     log: (step: string, extra: Record<string, unknown> = {}) => void w.rows.push({ ...extra, step }) };
   const landingBranch = await taskFilesLandingBranchAsync({ owner: "acme", repo: "remudero" });
   // Listed from the code: every gardener that reserves a task id and whose every land is a new file under plan/tasks.d.
-  // ci-friction, hot-file, flow-remedy and scout hold a wait in their state (`runGardenAsync`); flow, selector-shadow and
+  // ci-friction, hot-file, flow-remedy, scout and papercuts hold a wait in their state; flow, selector-shadow and
   // host-resource read a land through `landedPrUrl`, which returns the reference of a waiting filing. The flake-incident
   // gardener files through the selector-shadow checkout.
-  const declared: GardenName[] = ["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource"];
+  const declared: GardenName[] = ["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"];
   // Every other gardener keeps its own branch: gate also lands .github/workflows/ci-gate.yml, and the rest edit task files
   // they do not file, reserve no id, or land other files (knowledge, test, config, export, plan, machine-judge ...).
   const own = GARDEN_NAMES.filter((name) => !declared.includes(name));

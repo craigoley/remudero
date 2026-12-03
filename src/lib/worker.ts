@@ -5405,6 +5405,28 @@ export function parseReport(text: string): Report | null {
   return { raw: text, prUrl: anchoredPrUrl(text), ...(commitMessage === undefined ? {} : { commitMessage }) };
 }
 
+/** Only anchored papercut lines within an implement REPORT are evidence. The four
+ * descriptive fields stay in worker output and are never returned for ledgering. */
+export function parseWorkerPapercuts(text: string): { tools: string[]; missingTool: number } {
+  const tools: string[] = [];
+  let missingTool = 0;
+  let inReport = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^[ \t]*(?:#{1,6}[ \t]+)?REPORT[ \t]*:?[ \t]*$/i.test(line)) {
+      inReport = true;
+    } else if (/^[ \t]*PR_URL:/i.test(line)) {
+      inReport = false;
+    } else if (inReport) {
+      const papercut = /^[ \t]*PAPERCUT:[ \t]*(.*)$/i.exec(line);
+      if (!papercut) continue;
+      const tool = /^tool[ \t]*=[ \t]*([^|]*)/i.exec(papercut[1]!)?.[1]?.trim();
+      if (tool) tools.push(tool);
+      else missingTool++;
+    }
+  }
+  return { tools, missingTool };
+}
+
 /** One id a worker's `LEARNINGS_USED` line named that was never injected into ITS run — refused
  *  by name, never stamped as used. `reason` is carried per-entry (design ii), not merely a bare
  *  id list, so a ledger row built from this stays legible without re-deriving why each one failed. */

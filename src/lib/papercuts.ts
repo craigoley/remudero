@@ -1,0 +1,262 @@
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { systemClock, type Clock } from "./clock.js";
+import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
+import { stagedTaskFileOrigins } from "./feedback-landing.js";
+import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
+import {
+  gardenLedgerBucket, prepareGardenTaskIds, runGardenAsync,
+  type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter,
+} from "./gardener.js";
+import { ledgerLineDigests, ledgerRowsFor } from "./ledger-union.js";
+import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
+import type { PlanOpsRead } from "./plan-gardener.js";
+import { loadPlan, newTestPath } from "./plan.js";
+import { resolveRepoLayout } from "./repo-layout.js";
+
+export const WORKER_PAPERCUT_STEP = "worker.papercut";
+const LANDING_CLASS = "file-root-cause";
+const SHADOW_MS = 7 * 24 * 60 * 60 * 1_000;
+
+type PapercutTool = { name: string; owner: string };
+export type PapercutToolResolver = (name: string) => PapercutTool | undefined;
+
+const TOOL_OWNERS = new Map([
+  ["bash", "src/lib/worker-provider.ts"],
+  ["gh", "src/lib/github-transport.ts"],
+  ["git", "src/lib/worktree-git.ts"],
+  ["node", "scripts/native-test-run.mjs"],
+  ["npm", "scripts/test-run.mjs"],
+  ["rmd", "src/run-task.ts"],
+]);
+
+/** Treat a tool name as evidence only when it resolves to a repository-owned identity. No
+ * provider prose, arbitrary paths, arguments or hashes of them cross the ledger boundary. */
+export function papercutToolResolver(repoRoot: string, isRmdVerb: (name: string) => boolean): PapercutToolResolver {
+  return (value) => {
+    const name = value.trim();
+    const verb = /^rmd[ \t]+([a-z][a-z0-9-]*)$/i.exec(name)?.[1]?.toLowerCase();
+    if (verb && isRmdVerb(verb)) {
+      const module = `src/cli/commands/${verb === "run-task" ? "run-task-verb" : verb}.ts`;
+      return { name: `rmd ${verb}`, owner: existsSync(join(repoRoot, module)) ? module : "src/run-task.ts" };
+    }
+    const owner = TOOL_OWNERS.get(name.toLowerCase());
+    if (owner) return { name: name.toLowerCase(), owner };
+    if (/^(?:scripts\/(?:[\w-]+\/)*[\w-]+\.(?:mjs|ts|sh)|\.github\/workflows\/[\w-]+\.ya?ml)$/.test(name) &&
+      existsSync(join(repoRoot, name))) return { name, owner: name };
+    return undefined;
+  };
+}
+
+const fingerprintOf = (name: string): string => createHash("sha256").update(name).digest("hex");
+const originOf = (fingerprint: string): string => `papercut:${fingerprint}`;
+
+export function workerPapercutRows(
+  parsed: { tools: readonly string[]; missingTool: number },
+  identifyTool: PapercutToolResolver,
+  context: { taskClass: string; provider: string },
+): { rows: Array<{ tool: string; tool_fingerprint: string; task_class: string; provider: string }>; refused: number } {
+  const rows: Array<{ tool: string; tool_fingerprint: string; task_class: string; provider: string }> = [];
+  let refused = parsed.missingTool;
+  for (const name of parsed.tools) {
+    const tool = identifyTool(name);
+    if (tool === undefined) {
+      refused++;
+      continue;
+    }
+    rows.push({
+      tool: tool.name, tool_fingerprint: fingerprintOf(tool.name),
+      task_class: context.taskClass, provider: context.provider,
+    });
+  }
+  return { rows, refused };
+}
+
+interface Recurrence {
+  tool: PapercutTool;
+  fingerprint: string;
+  runs: Set<string>;
+}
+interface PapercutInventory {
+  shadow: boolean;
+  recurring: Recurrence[];
+  unfiled: Recurrence[];
+}
+interface PapercutAction extends GardenAction<typeof LANDING_CLASS> {
+  finding: Recurrence;
+  origin: string;
+}
+interface PapercutGardenPorts {
+  identifyTool: PapercutToolResolver;
+  readOpsPlan: () => PlanOpsRead | Promise<PlanOpsRead>;
+  prepareMinter: () => GardenTaskIdMinter | Promise<GardenTaskIdMinter>;
+}
+
+const shadowStartPath = (stateDir: string): string => join(stateDir, "papercuts-shadow-started-at");
+
+function readShadowStart(stateDir: string, clock: Clock): number | undefined {
+  const saved = readFileIfExists(shadowStartPath(stateDir));
+  if (saved === undefined) return undefined;
+  const startedAt = Date.parse(saved.trim());
+  if (!Number.isFinite(startedAt) || startedAt > clock.now()) {
+    throw new Error("papercuts: shadow start timestamp is unreadable");
+  }
+  return startedAt;
+}
+
+function startShadow(stateDir: string, clock: Clock): number {
+  const started = clock.iso();
+  writeAtomic(shadowStartPath(stateDir), started + "\n");
+  return Date.parse(started);
+}
+
+function findRecurrences(rows: readonly Record<string, unknown>[], identifyTool: PapercutToolResolver): Recurrence[] {
+  const byFingerprint = new Map<string, Recurrence>();
+  for (const row of rows) {
+    if (typeof row.tool !== "string" || typeof row.run_id !== "string" || !/^[\w.-]+$/.test(row.run_id)) continue;
+    const tool = identifyTool(row.tool);
+    if (tool === undefined) continue;
+    const fingerprint = fingerprintOf(tool.name);
+    if (row.tool_fingerprint !== fingerprint) continue;
+    let found = byFingerprint.get(fingerprint);
+    if (!found) {
+      found = { tool, fingerprint, runs: new Set() };
+      byFingerprint.set(fingerprint, found);
+    }
+    found.runs.add(row.run_id);
+  }
+  return [...byFingerprint.values()].filter((item) => item.runs.size >= 2)
+    .sort((a, b) => a.tool.name.localeCompare(b.tool.name));
+}
+
+async function readPapercutInventory(
+  deps: GardenerDeps,
+  ports: PapercutGardenPorts,
+  clock: Clock,
+): Promise<PapercutInventory> {
+  const startedAt = readShadowStart(deps.stateDir, clock) ?? startShadow(deps.stateDir, clock);
+  const shadow = clock.now() < startedAt + SHADOW_MS;
+  const steps = [WORKER_PAPERCUT_STEP];
+  const rotationLines = ledgerLineDigests(deps.stateDir, { holder: "papercuts", version: "1", steps });
+  const evidence = await ledgerRowsFor(deps.stateDir, { steps }, { refuseIncomplete: true, rotationLines });
+  if (!evidence.ok) throw new Error("papercuts: the worker report ledger is incomplete");
+  const recurring = findRecurrences(evidence.rows, ports.identifyTool);
+  if (shadow || recurring.length === 0) return { shadow, recurring, unfiled: [] };
+
+  const ops = await ports.readOpsPlan();
+  if (ops.outcome === "unavailable") throw new Error(`papercuts: the ops plan is unavailable (${ops.reason})`);
+  const plan = loadPlan(resolveRepoLayout(deps.repoRoot).planMonolith);
+  const tasks = ops.outcome === "ok" ? [...plan.tasks, ...ops.tasks] : plan.tasks;
+  const alreadyFiled = new Set([
+    ...tasks.map((task) => task.origin),
+    ...stagedTaskFileOrigins(join(deps.stateDir, "..")).map((file) => file.origin),
+  ]);
+  const unfiled = recurring.filter((item) => !alreadyFiled.has(originOf(item.fingerprint)));
+  return { shadow, recurring, unfiled };
+}
+
+function renderFiling(state: PapercutAction, taskId: string): string {
+  const { tool, runs, fingerprint } = state.finding;
+  const regressionTitle = `${taskId}: reproduces and resolves the recurring ${tool.name} failure`;
+  const preservationTitle = `${taskId}: existing successful use of ${tool.name} is preserved`;
+  const regressionFile = newTestPath(`papercut-${fingerprint.slice(0, 16)}`, [tool.owner], "papercuts");
+  const rendered = renderMachineShard({
+    taskId,
+    title: `Fix the recurring worker tool problem with ${tool.name}`,
+    origin: state.origin,
+    files: [tool.owner, regressionFile],
+    cost: runs.size,
+    design: "Find the original reports through the run IDs, reproduce the shared cause with an isolated regression test, and fix that cause. Return to the plan for rescoping if the observations prove distinct causes or a different owner.",
+    rationale: [
+      `Independent implement runs reporting friction with ${tool.name}: ${[...runs].sort().join(", ")}.`,
+      "The reports establish recurrence; inspect their evidence before choosing a repair.",
+    ],
+    acceptance: [{ claim: "The common tool failure in the cited runs is reproduced and repaired", proof: `unit test: ${regressionTitle}` }],
+    invariants: { declared: [{
+      slug: "successful-tool-use", statement: "The tool still works for its already-supported successful uses.",
+      claim: "Existing successful use of the tool is preserved", proof: `unit test: ${preservationTitle}`, guard: true,
+    }] },
+  });
+  if (rendered.refused) throw new Error(`papercuts: drafted task failed lint: ${rendered.refused}`);
+  return rendered.text;
+}
+
+type PapercutGarden = GardenSpec<typeof LANDING_CLASS, PapercutInventory, PapercutAction, GardenCheckout>;
+
+export function papercutGardenSpec(deps: GardenerDeps, ports: PapercutGardenPorts): PapercutGarden {
+  const clock = deps.clock ?? systemClock;
+  return {
+    name: "papercuts",
+    classes: [LANDING_CLASS],
+    decision: [LANDING_CLASS],
+    cheapFingerprint: () => {
+      const start = readShadowStart(deps.stateDir, clock);
+      const filing = start !== undefined && clock.now() >= start + SHADOW_MS;
+      return `${gardenLedgerBucket(clock)}:${filing}`;
+    },
+    inventory: () => { throw new Error("papercuts: inventory requires the async ledger reader"); },
+    inventoryAsync: () => readPapercutInventory(deps, ports, clock),
+    fingerprint: (inventory) => JSON.stringify([
+      inventory.shadow,
+      inventory.recurring.map((item) => [item.fingerprint, [...item.runs].sort()]),
+      inventory.unfiled.map((item) => item.fingerprint),
+    ]),
+    unfinished: (inventory) => inventory.unfiled.length > 0,
+    candidates: (inventory, _rng, declined = []) => {
+      const refused = new Set(declined.map((target) => target.target));
+      return inventory.unfiled.filter((item) => !refused.has(item.fingerprint)).map((finding) => ({
+        class: LANDING_CLASS, target: finding.fingerprint, origin: originOf(finding.fingerprint), finding,
+        reason: `${finding.runs.size} independent worker reports named ${finding.tool.name}`,
+      }));
+    },
+    pendingTargets: (plan) => plan.actions.map((action) => ({ class: action.class, target: action.target })),
+    scorecard: (inventory) => ({
+      mode: inventory.shadow ? "shadow" : "filing",
+      recurring_tools: inventory.recurring.map((item) => ({
+        tool: item.tool.name, tool_fingerprint: item.fingerprint, distinct_runs: item.runs.size,
+      })),
+    }),
+    landingRefusal: machineShardLandingGuard(deps),
+    prepare: async (workspace, plan, async) =>
+      prepareGardenTaskIds(workspace, plan.actions.length, await ports.prepareMinter(), async),
+    apply: (workspace, plan, _scorecard, heldIds) => {
+      if (plan.actions.length === 0) return undefined;
+      const files = plan.actions.map((action, index) => {
+        const taskId = heldIds?.[index];
+        if (!taskId) throw new Error("papercuts: task ID was not reserved");
+        const path = join("plan", "tasks.d", `${taskId}-papercut-${action.finding.fingerprint.slice(0, 16)}.yaml`);
+        writeAtomic(join(workspace.root, path), renderFiling(action, taskId));
+        return { path, origin: action.origin };
+      });
+      return {
+        paths: files.map((file) => file.path),
+        title: "chore(plan): file recurring worker tool problems",
+        body: [
+          "Independent worker reports establish one recurring problem per tool.",
+          "", "## Acceptance", "",
+          ...files.flatMap((file) => [
+            `- claim: ${file.origin} has one task for the shared root cause`,
+            `  proof: grep: ${file.origin} in ${file.path}`,
+          ]),
+        ].join("\n"),
+      };
+    },
+  };
+}
+
+/** A manually started pass and the scheduled pass share the same filing state and lock. */
+export async function runPapercutGarden(spec: PapercutGarden, deps: GardenerDeps): Promise<void> {
+  let lock;
+  try {
+    lock = acquireDrainLock(join(deps.stateDir, "papercuts-garden.lock"));
+  } catch (error) {
+    if (error instanceof DrainLockError) return;
+    throw error;
+  }
+  try {
+    await runGardenAsync(spec, deps);
+  } finally {
+    lock.release();
+  }
+}
