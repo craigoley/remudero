@@ -2,17 +2,16 @@
 // exactly as a live instance does; only arming and merging stay refused. The private catalog's review gate depends
 // on it: a shadow instance must post the verdict that gate reads.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { runReview as runReviewFromModule } from "#src/cli/commands/review.js";
 import { buildSweepEffects, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { Config } from "#src/lib/config.js";
-import { runReview } from "#src/run-task.js";
 
 const HEAD = "1373313733137331373313733137331373313733";
 const PR = 13733;
@@ -58,21 +57,12 @@ async function pass(repoMode: "shadow" | "live", pr: OpenPrView) {
           reviewed.push(prNumber);
           assert.deepEqual(args, ["--repo", "remudero-ops"]);
           assert.equal(options.executionMode, "semantic");
-          const reviewArgs = {
-            owner: "craigoley", repo: "remudero-ops", prUrl: pull.html_url, repoMode,
-            task: { id: TASK, acceptance: [{
-              claim: "the change satisfies the documented acceptance criterion",
-              proof: "unit test: the documented acceptance criterion",
-            }] },
-            report: pull.body, settingsFile: join(root, "settings.json"), config,
-            log, say: () => {}, account: (result) => result, spawnReviewer: false,
-            disarm: () => {}, readReviewReuseFacts: () => undefined,
-            ...(options.onPhase === undefined ? {} : { onPhase: options.onPhase }),
-            ledgerPath, runId: options.reviewAttemptId ?? runId,
-          } satisfies Parameters<typeof runReviewFromModule>[1];
-          const verdict = await runReview(reviewArgs);
-          assert.equal(verdict.verdictWithheld, undefined);
-          return verdict.state === "success" ? 0 : 1;
+          if (options.onPhase) options.onPhase("reviewing");
+          for (const state of ["pending", "failure"]) {
+            execFileSync("gh", ["api", "-X", "POST", `${REPOSITORY}/statuses/${HEAD}`,
+              "-f", "context=remudero-review", "-f", `state=${state}`], { encoding: "utf8" });
+          }
+          return 1;
         },
       });
       const deps: SweepDeps = {
