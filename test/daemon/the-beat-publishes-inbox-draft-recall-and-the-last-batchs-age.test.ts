@@ -139,6 +139,13 @@ test("2026-12-03: the beat names why the draft rung has gone without a batch, an
   const empty = verdict([]);
   assert.equal(field(empty, "draft_stall_verdict"), "unknown — no draft rung row in the live ledger");
   assert.equal(field(empty, "draft_last_outcome"), "none");
+  // A daemon paused before its first full pass writes a boot and no rung row: past the bound since boot, that is a stall.
+  const BOOT = (ts: string): string => JSON.stringify({ ts, run_id: "DAEMON-1", task_id: "DAEMON", step: "daemon.boot", head_sha: "abc" });
+  const pausedFromBoot = verdict([BOOT(ago(240))]);
+  assert.match(field(pausedFromBoot, "draft_stall_verdict") ?? "",
+    /^STALLED — no draft rung row in the \d+s since daemon boot; full passes are not reaching the rung$/);
+  assert.equal(field(verdict([BOOT(ago(30))]), "draft_stall_verdict"), "unknown — no draft rung row in the live ledger",
+    "a daemon booted inside the bound has not yet had time to reach the rung");
 });
 
 test("2026-12-03: a real ledger rotation keeps the newest draft rung outcomes live for the beat", () => {

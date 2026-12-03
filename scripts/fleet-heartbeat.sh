@@ -2037,7 +2037,12 @@ if [ -n "$DRAFT_OUTCOME_TS" ] && { [ -z "$DRAFT_NEWEST_TS" ] || [[ "$DRAFT_OUTCO
 fi
 DRAFT_NEWEST_EPOCH="$(epoch_of "$DRAFT_NEWEST_TS")"
 DRAFT_STALL_VERDICT="ok"
-if [ -z "$DRAFT_NEWEST_EPOCH" ]; then
+# With no rung row at all, the daemon's boot is the start: a daemon up longer than the bound (paused before its first
+# full pass, say) has not reached the rung either.
+DRAFT_BOOT_EPOCH="$(epoch_of "$DAEMON_BOOT_TS")"
+if [ -z "$DRAFT_NEWEST_EPOCH" ] && [ -n "$DRAFT_BOOT_EPOCH" ] && [ "$((NOW_EPOCH - DRAFT_BOOT_EPOCH))" -gt "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="STALLED — no draft rung row in the $((NOW_EPOCH - DRAFT_BOOT_EPOCH))s since daemon boot; full passes are not reaching the rung"
+elif [ -z "$DRAFT_NEWEST_EPOCH" ]; then
   DRAFT_STALL_VERDICT="unknown — no draft rung row in the live ledger"
 elif [ "$((NOW_EPOCH - DRAFT_NEWEST_EPOCH))" -gt "$DRAFT_STALL_AFTER_S" ]; then
   DRAFT_STALL_VERDICT="STALLED — no draft rung row for $((NOW_EPOCH - DRAFT_NEWEST_EPOCH))s; full passes are not reaching the rung"
