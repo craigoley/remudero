@@ -106,7 +106,7 @@ const reported = (tool: string) => `REPORT\nPAPERCUT: tool=${tool} | tried=priva
 test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
   const f = await fixture(t);
   const result = f.logReport("run-one",
-    "REPORT\r\nPAPERCUT: tool= | tried=unguarded\r\nPAPERCUT: tried=ignored\r\n" +
+    "REPORT: implementation complete\r\nPAPERCUT: tool= | tried=unguarded\r\nPAPERCUT: tried=ignored\r\n" +
     "```text\r\nPAPERCUT: tool=gh\r\n~~~\r\nPAPERCUT: tool=git\r\n````\r\n" +
     "    PAPERCUT: tool=npm\r\nPAPERCUT: tool=gh token@example.invalid\r\nPAPERCUT: tool=GIT | happened=private\r\n" +
     "This is not a PAPERCUT: tool=gh\r\nPR_URL: https://github.com/acme/remudero/pull/42\r\nPAPERCUT: tool=gh");
@@ -168,26 +168,26 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
   await f.pass();
   assert.equal(f.landings.length, 1, "the ops plan's same origin suppresses another task after merge");
   assert.equal(f.mints(), 1);
-});
 
-test("a fetched public landing suppresses a duplicate with a stale checkout", async t => {
-  const f = await fixture(t);
-  await f.pass();
-  f.after(DAY);
-  f.logReport("run-one", reported("git"));
-  f.logReport("run-two", reported("git"));
-  f.after(7 * DAY);
-  await f.pass();
-  assert.equal(f.mints(), 1);
+  await t.test("a fetched public landing suppresses a duplicate with a stale checkout", async t => {
+    const f = await fixture(t);
+    await f.pass();
+    f.after(DAY);
+    f.logReport("run-one", reported("git"));
+    f.logReport("run-two", reported("git"));
+    f.after(7 * DAY);
+    await f.pass();
+    assert.equal(f.mints(), 1);
 
-  const [path] = f.landings[0]!.paths;
-  f.merge(false);
-  assert.equal(existsSync(join(f.root, path!)), false, "the local checkout and spool lack the merged task");
-  f.after(8 * DAY);
-  f.logReport("run-three", reported("git"));
-  await f.pass();
-  assert.equal(f.mints(), 1, "the merged origin is read before reserving a duplicate ID");
-  assert.equal(f.landings.length, 1);
+    const [path] = f.landings[0]!.paths;
+    f.merge(false);
+    assert.equal(existsSync(join(f.root, path!)), false, "the local checkout and spool lack the merged task");
+    f.after(8 * DAY);
+    f.logReport("run-three", reported("git"));
+    await f.pass();
+    assert.equal(f.mints(), 1, "the merged origin is read before reserving a duplicate ID");
+    assert.equal(f.landings.length, 1);
+  });
 });
 
 test("W1-T15815: a silent report writes no papercut row", async t => {
