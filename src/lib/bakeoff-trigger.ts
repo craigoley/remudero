@@ -262,7 +262,10 @@ function possibleCadenceWorktrees(rows: readonly Record<string, unknown>[]) {
   }
   return rows.filter(isBakeoffWorktree).flatMap((row) => {
     const producerRun = bakeoffProducerRun(row);
-    if (producerRun !== undefined && provenManualRuns.has(producerRun)) return [];
+    const operatorBakeoff = (row.actor === "operator_human" || row.actor === "operator_ai")
+      && row.task_id === "inbox-bakeoff" && row.lane === "inbox-bakeoff"
+      && typeof row.run_id === "string" && /^BAKEOFF-\d+$/.test(row.run_id);
+    if (producerRun !== undefined && (operatorBakeoff || provenManualRuns.has(producerRun))) return [];
     return [{ producerRun, startedAt: bakeoffRunStart(row) }];
   });
 }
@@ -482,20 +485,6 @@ async function readAuditedBakeoffLedger(stateDir: string, step: string | readonl
   return { rows, unread };
 }
 
-async function legacyClaimsWithoutDraftLaunch(stateDir: string, state: TrialState, pending: PendingTrial): Promise<Set<string>> {
-  const possibleJudges = pending.models.filter((id) => id.startsWith("cash:") && state.trialed.includes(id)
-    && state.judgeTrialed?.includes(id) && Number.isFinite(Date.parse(state.judgeReplayedAt?.[id] ?? "")));
-  if (possibleJudges.length === 0 || state.draftFleetRefusalReconciliation === true) return new Set();
-  const { rows, unread } = await readAuditedBakeoffLedger(stateDir, ["inbox.bakeoff", "worktree.add"]);
-  if (unread.size > 0) return new Set();
-  // Legacy claims stamp the judge before any draft can launch. The draft always logs its worktree before transport.
-  const draftEvidence = rows.filter((row) => row.step === "inbox.bakeoff" || isBakeoffWorktree(row)).map(ledgerRowTime);
-  return new Set(possibleJudges.filter((id) => {
-    const started = Date.parse(state.judgeReplayedAt?.[id] ?? "");
-    return draftEvidence.every((time) => Number.isFinite(time) && time < started);
-  }));
-}
-
 function unclaim(keys: readonly string[], trialed: readonly string[], digests?: Record<string, string>): string[] {
   const removed = new Set(keys);
   if (digests !== undefined) for (const id of removed) delete digests[id];
@@ -547,15 +536,15 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     const missing = !existsSync(path);
     const state = readBakeoffTrialState(input.stateDir);
     const save = () => writeAtomic(path, JSON.stringify(state));
-    const publish = (legacyWithoutDraftLaunch?: ReadonlySet<string>): Proposal => {
+    const publish = (): Proposal => {
       const pending = state.pending!;
       const proposal = pending.proposal ?? { id: pending.id,
         summary: `Deployment bake-off interrupted for ${pending.models.join(", ")}. No completed table is available. Re-run manually to measure it; routing is unchanged.`,
         evidenceAnchors: [] };
-      // A protected interruption can have charged after the last recorded fleet refusal.
+      // An interrupted run may have spent after the last refusal. Legacy pending lists combine both lanes.
       const reconciliation = state.draftFleetRefusalReconciliation;
       const protectedDrafts = reconciliation === true ? [] : (pending.recovery?.inboxKeys ?? pending.models)
-        .filter((id) => id.startsWith("cash:") && state.trialed.includes(id) && legacyWithoutDraftLaunch?.has(id) !== true);
+        .filter((id) => id.startsWith("cash:") && state.trialed.includes(id));
       if (protectedDrafts.length > 0) {
         state.draftFleetRefusalReconciliation = [...new Set([...(Array.isArray(reconciliation) ? reconciliation : []), ...protectedDrafts])];
       }
@@ -572,8 +561,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
     };
     if (state.pending) {
       const { recovery, proposal, id } = state.pending;
-      if (!recovery) return [publish(await legacyClaimsWithoutDraftLaunch(input.stateDir, state, state.pending))];
-      if (proposal || recovery.cashReservationObserved) return [publish()];
+      if (!recovery || proposal || recovery.cashReservationObserved) return [publish()];
       const { inboxKeys, judgeKeys, previousInbox, previousJudges } = recovery;
       // A pre-checkpoint claim can have overwritten either lane's last completed digest.
       if ((inboxKeys.length > 0 && previousInbox === undefined) ||

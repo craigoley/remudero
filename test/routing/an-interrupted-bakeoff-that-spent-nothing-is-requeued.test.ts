@@ -8,7 +8,7 @@ import { deploymentCandidates, readBakeoffTrialState, runDeploymentBakeoff, type
 import { loadProposalRegistry } from "#src/lib/inbox.js";
 import { BAKEOFF_CANDIDATES, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
-import { appendLedger } from "#src/lib/ledger.js";
+import { appendLedger, type LedgerActor } from "#src/lib/ledger.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -302,6 +302,39 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
       assert.deepEqual(judges, interrupted ? [] : [refused.model]);
     });
   }
+
+  await t.test("a legacy cash claim with an ambiguous judge stamp survives publication and reconciliation", async (t) => {
+    const input = { ...fixture(t), deployed: [cash] };
+    const pending = { id: "bakeoff:legacy-before-first-result", models: [cashKey] };
+    const now = Date.now();
+    const prior = {
+      trialed: [cashKey], readinessDigests: { [cashKey]: cash.readinessDigest },
+      judgeTrialed: [cashKey], judgeDigests: { [cashKey]: "legacy-judge-digest" },
+      judgeReplayedAt: { [cashKey]: new Date(now).toISOString() },
+    };
+    // Old mixed claims interrupted before setup and judge-only claims interrupted before a result look identical.
+    writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({ ...prior, pending }));
+    appendLedger(join(input.stateDir, "ledger.ndjson"), {
+      step: "inbox.bakeoff", task_id: "inbox-bakeoff", lane: "inbox-bakeoff",
+      run_id: `BAKEOFF-${now - 60_000}`, ts: new Date(now - 59_000).toISOString(),
+      candidate: `${cashKey}:off`, model: cash.model, billing: "cash", status: "partial", refusal: "fleet", cashUsd: 0,
+    }, { actor: () => "daemon" });
+    const [proposal] = await runDeploymentBakeoff(input);
+    assert.equal(proposal?.id, pending.id);
+    assert.match(proposal!.summary, /interrupted/);
+    assert.deepEqual(proposals(input.stateDir), [proposal]);
+    assert.equal(readBakeoffTrialState(input.stateDir).pending, undefined);
+    let attempted = false;
+    await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+      attempted = true;
+      return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
+    } });
+    assert.equal(attempted, false);
+    assert.deepEqual(proposals(input.stateDir), [proposal]);
+    const { draftFleetRefusalReconciliation, ...after } = readBakeoffTrialState(input.stateDir);
+    assert.equal(draftFleetRefusalReconciliation, true);
+    assert.deepEqual(after, prior);
+  });
 });
 
 test("recovery finds a reserved call in an archive for its own pending id", async (t) => {
@@ -710,7 +743,8 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
-  for (const scenario of ["newer", "earlier-model-scored", "unknown-time", "same-tick-other-process", "same-run", "incomplete-same-run", "older-run", "later-refusal"] as const) {
+  for (const scenario of ["newer", "earlier-model-scored", "unknown-time", "same-tick-other-process", "same-run", "incomplete-same-run",
+    "older-run", "later-refusal", "cancelled-human", "cancelled-operator-ai", "unknown-actor", "legacy-actor", "operator-without-pid"] as const) {
     await t.test(`legacy published interruption with ${scenario} evidence protects only unresolved claims`, async (t) => {
       const input = { ...fixture(t), deployed: [multiEffort] };
       const active = join(input.stateDir, "ledger.ndjson");
@@ -739,10 +773,15 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       const worktreeRun = isSameRun || scenario === "same-tick-other-process" ? refusalRun
         : scenario === "older-run" ? `BAKEOFF-${started - 1000}`
           : scenario === "unknown-time" ? "BAKEOFF-unreadable" : `BAKEOFF-${started + 1000}`;
+      const actors: Partial<Record<typeof scenario, LedgerActor>> = {
+        "cancelled-human": "operator_human", "cancelled-operator-ai": "operator_ai", "operator-without-pid": "operator_human",
+        "unknown-actor": "unknown", "legacy-actor": "operator",
+      };
       if (!isSameRun) appendLedger(active, { ...row, step: "worktree.add", run_id: worktreeRun,
-        actor_pid: scenario === "same-tick-other-process" ? 802 : 801,
+        branch: `run-${worktreeRun}`,
+        actor_pid: scenario === "operator-without-pid" ? undefined : scenario === "same-tick-other-process" ? 802 : 801,
         ...(scenario === "unknown-time" ? { ts: "unreadable" } : {}),
-      }, daemon);
+      }, { actor: () => actors[scenario] ?? "daemon" });
       if (scenario === "same-run") for (const effort of ["medium", "high"]) appendLedger(active, {
         ...row, step: "inbox.bakeoff", run_id: worktreeRun, actor_pid: 801, billing: "cash",
         model: multiEffort.model, candidate: `${multiKey}:${effort}`, status: "partial", refusal: "fleet", cashUsd: 0,
@@ -759,7 +798,7 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
       } });
-      const retry = scenario === "same-run" || scenario === "older-run" || scenario === "later-refusal";
+      const retry = ["same-run", "older-run", "later-refusal", "cancelled-human", "cancelled-operator-ai"].includes(scenario);
       assert.equal(attempted, retry);
       const state = readBakeoffTrialState(input.stateDir);
       assert.equal(state.trialed.includes(multiKey), !retry);
@@ -769,16 +808,18 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
     });
   }
 
-  for (const scenario of ["judge-only", "mixed", "newer-worktree", "missing-judge-stamp", "torn-history"] as const) {
+  for (const scenario of ["decision-judge-only", "mixed", "newer-worktree", "missing-judge-stamp", "torn-history"] as const) {
     await t.test(`a legacy ${scenario} interruption reconciles only a proven unrelated draft claim`, async (t) => {
-      const input = { ...fixture(t), deployed: [multiEffort] };
+      const decisionOnly = scenario === "decision-judge-only";
+      const input = { ...fixture(t), deployed: [multiEffort, judged] };
       const active = join(input.stateDir, "ledger.ndjson");
       const started = Date.now() - 60_000;
-      const pending = { id: "bakeoff:legacy-interruption", models: [multiKey] };
-      const judgeReplayedAt = scenario === "missing-judge-stamp" ? {} : { [multiKey]: new Date(started).toISOString() };
+      const pendingKey = decisionOnly ? judgeKey : multiKey;
+      const pending = { id: "bakeoff:legacy-interruption", models: [pendingKey] };
+      const judgeReplayedAt = scenario === "missing-judge-stamp" ? {} : { [pendingKey]: new Date(started).toISOString() };
       writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
         trialed: [multiKey], readinessDigests: { [multiKey]: multiEffort.readinessDigest },
-        judgeTrialed: [multiKey], judgeDigests: { [multiKey]: "judge-digest" }, judgeReplayedAt, pending,
+        judgeTrialed: [pendingKey], judgeDigests: { [pendingKey]: "judge-digest" }, judgeReplayedAt, pending,
       }));
       const row = { task_id: "inbox-bakeoff", lane: "inbox-bakeoff" };
       const daemon = { actor: () => "daemon" as const };
@@ -809,12 +850,12 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
       } });
-      assert.equal(attempted, scenario === "judge-only");
+      assert.equal(attempted, decisionOnly);
       const state = readBakeoffTrialState(input.stateDir);
-      assert.equal(state.trialed.includes(multiKey), scenario !== "judge-only");
-      assert.equal(state.readinessDigests?.[multiKey], scenario === "judge-only" ? undefined : multiEffort.readinessDigest);
-      assert.deepEqual(state.judgeTrialed, [multiKey]);
-      assert.deepEqual(state.judgeDigests, { [multiKey]: "judge-digest" });
+      assert.equal(state.trialed.includes(multiKey), !decisionOnly);
+      assert.equal(state.readinessDigests?.[multiKey], decisionOnly ? undefined : multiEffort.readinessDigest);
+      assert.deepEqual(state.judgeTrialed, [pendingKey]);
+      assert.deepEqual(state.judgeDigests, { [pendingKey]: "judge-digest" });
       assert.deepEqual(state.judgeReplayedAt, judgeReplayedAt);
     });
   }
