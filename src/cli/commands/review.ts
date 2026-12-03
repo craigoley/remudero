@@ -11,6 +11,8 @@ import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheld
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading } from "../../lib/review.js";
 import { extractReviewFindings, recordReviewFindings, type FindingCapture } from "../../lib/review-findings.js";
 import { fileReviewFollowUps, liveReviewFollowUpFilingPorts, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult } from "../../lib/review-follow-up-filing.js";
+import { liveInlineNotePorts, noteFollowUp, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
+import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1439,6 +1441,48 @@ export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, 
   }
 }
 
+/** W1-T15992: the live inline-note calls over `gh api`. Under test (deriveLedgerActor() === "test") it is `null`, so a
+ *  test that injects no ports posts nothing. */
+export function defaultReviewNotePorts(owner: string, repo: string, prNumber: number): InlineNotePorts | null {
+  if (deriveLedgerActor() === "test") return null;
+  return liveInlineNotePorts(owner, repo, prNumber, ghMirrorApi((args) => ghJsonAsync(args)));
+}
+
+/** W1-T15992 (Craig's 2026-12-03 ruling, R2): after the post, a review's notes (verified, changed-line, low or medium
+ *  REVIEW_FINDING records) reach the author. Where the task's reasons may be published they post inline on the PR;
+ *  an ops-catalog task's stay off the public PR (W1-T12207) and are filed as follow-up clauses into the private plan.
+ *  Runs after the status and comment post, so it changes no verdict; a failure is one row, never thrown. */
+export async function deliverReviewNotesAfterPost(input: {
+  catalog: "public" | "ops" | undefined; owner: string; repo: string; prNumber: number | undefined; headSha: string;
+  provider: string; model: string; notes: ReturnType<typeof reviewNoteFindings>;
+  ports: InlineNotePorts | null | undefined; filer: ReviewFollowUpFiler | null;
+}, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
+  const { prNumber, notes } = input;
+  if (notes.length === 0 || prNumber === undefined) return;
+  const where = input.catalog === "ops" ? "filed" : "inline";
+  try {
+    if (where === "filed") {
+      if (input.filer === null) return;
+      const result = await input.filer({ owner: input.owner, repo: input.repo, prNumber, headSha: input.headSha,
+        provider: input.provider, model: input.model, followUps: notes.map(noteFollowUp) });
+      log(REVIEW_NOTES_DELIVERED_STEP, { pr_number: prNumber, head_sha: input.headSha, where, notes: notes.length, ...result });
+      return;
+    }
+    const ports = input.ports === undefined ? defaultReviewNotePorts(input.owner, input.repo, prNumber) : input.ports;
+    if (ports === null) return;
+    const result = await postInlineNotes(input.headSha, notes, ports);
+    log(REVIEW_NOTES_DELIVERED_STEP, { pr_number: prNumber, head_sha: input.headSha, where, notes: notes.length, ...result });
+  } catch (error) {
+    log(REVIEW_NOTES_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, where, notes: notes.length,
+      reason: "the notes stay in their review findings rows; the verdict is already posted",
+      error: String((error as Error)?.message ?? error) });
+  }
+}
+
+/** W1-T15992: one row per delivered set of review notes, and one per failed delivery. */
+export const REVIEW_NOTES_DELIVERED_STEP = "review.notes_delivered";
+export const REVIEW_NOTES_FAILED_STEP = "review.notes_failed";
+
 /** W1-T15491: one row per filing pass, and one per failed pass. */
 export const REVIEW_FOLLOW_UP_FILED_STEP = "review.follow_up_filed";
 export const REVIEW_FOLLOW_UP_FILING_FAILED_STEP = "review.follow_up_filing_failed";
@@ -1687,6 +1731,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   /** W1-T15491: files the posted review's follow-up findings as feedback entries. Default
    *  {@link defaultReviewFollowUpFiler}; `null` files nothing. */
   fileReviewFollowUps?: ReviewFollowUpFiler | null;
+  /** W1-T15992: the GitHub calls that post review notes inline; `null` posts none. Omitted takes the live calls. */
+  reviewNotePorts?: InlineNotePorts | null;
   /** W1-T13698: the repository's instance mode. Absent ⇒ read from the instance registry (unknown ⇒ live). */
   repoMode?: "shadow" | "live";
   /**
@@ -3187,6 +3233,13 @@ export async function runReview(host: ReviewCommandHost, args: {
     owner, repo, prNumber: reviewPrNumber(prUrl), headSha, provider: evaluatorProvenance.provider ?? "unknown",
     model: evaluatorProvenance.servedModel ?? evaluatorProvenance.routedModel ?? evaluatorProvenance.requestedModel ?? "unknown",
     followUps: followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true) }, log);
+  await deliverReviewNotesAfterPost({
+    catalog: task.catalog, owner, repo, prNumber: reviewPrNumber(prUrl), headSha,
+    provider: evaluatorProvenance.provider ?? "unknown",
+    model: evaluatorProvenance.servedModel ?? evaluatorProvenance.routedModel ?? evaluatorProvenance.requestedModel ?? "unknown",
+    notes: reviewNoteFindings(findingCapture.findings, (n) => verdict.criteria[n - 1]?.holdout === true),
+    ports: args.reviewNotePorts, filer: args.fileReviewFollowUps ?? defaultReviewFollowUpFiler(args.ledgerPath),
+  }, log);
   if (verdict.capped) {
     // W1-T1085: the annotation gets the SAME `planOnly` fact the status three-ways on, so one run
     // stops emitting two contradictory sentences about one verdict. No decision changes here.
