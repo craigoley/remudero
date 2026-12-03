@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { deploymentCandidates, readBakeoffTrialState, runDeploymentBakeoff, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
 import { loadProposalRegistry } from "#src/lib/inbox.js";
-import { scoreCandidate } from "#src/lib/inbox-bakeoff.js";
+import { BAKEOFF_CANDIDATES, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -545,6 +545,48 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       assert.equal(state.trialed.includes(solKey), !sameProducer);
       assert.equal(state.readinessDigests?.[solKey], sameProducer ? undefined : sol.readinessDigest);
       assert.ok(state.trialed.includes(multiKey));
+    });
+  }
+
+  for (const scenario of ["subscription", "incumbent", "manual", "other-producer", "missing-producer", "unscored"] as const) {
+    await t.test(`a later worktree requires its own subscription challenger score (${scenario})`, async (t) => {
+      const subscription = { model: "claude-sonnet-5-5", billing: "subscription", efforts: ["low", "medium", "high"] } as const;
+      const subscriptionKey = `subscription:${subscription.model}`;
+      const input = { ...fixture(t), deployed: [multiEffort, subscription] };
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({
+        trialed: [multiKey, subscriptionKey], readinessDigests: { [multiKey]: multiEffort.readinessDigest },
+      }));
+      const path = join(input.stateDir, "ledger.ndjson");
+      const started = Date.now() - 60_000;
+      const worktree = (at: number) => ({ task_id: "inbox-bakeoff", lane: "inbox-bakeoff", run_id: `BAKEOFF-${at}`, actor_pid: 821 });
+      const daemon = { actor: () => "daemon" as const };
+      const prior = worktree(started);
+      appendLedger(path, { ...prior, step: "worktree.add", branch: `run-${prior.run_id}` }, daemon);
+      for (const arm of deploymentCandidates([multiEffort], incumbent).slice(1)) appendLedger(path, {
+        ...scoreCandidate(arm, 8, [], 0), ...prior, step: "inbox.bakeoff", model: arm.model, status: "partial", refusal: "fleet",
+      }, daemon);
+      const later = worktree(started + 20_000);
+      appendLedger(path, { ...later, step: "worktree.add", branch: `run-${later.run_id}` }, daemon);
+      if (scenario !== "unscored") {
+        const manual = BAKEOFF_CANDIDATES.find((candidate) => candidate.id === `subscription-${subscription.model}`)!;
+        const challenger = deploymentCandidates([subscription], incumbent)[1];
+        const candidate = scenario === "incumbent" ? incumbent : scenario === "manual" ? manual : challenger;
+        appendLedger(path, { ...scoreCandidate(candidate, 8, [], 0), ...later, step: "inbox.bakeoff",
+          ...(scenario === "manual" ? {} : { model: candidate.model }),
+          actor_pid: scenario === "missing-producer" ? undefined : scenario === "other-producer" || scenario === "manual" ? 822 : 821,
+        }, scenario === "manual" ? { actor: () => "operator_human" } : daemon);
+      }
+      let attempted: string[] = [];
+      await runDeploymentBakeoff({ ...input, replay: async (arms) => {
+        attempted = [...new Set(arms.slice(1).map((candidate) => candidate.model))];
+        return arms.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
+      } });
+      const retry = scenario === "subscription";
+      assert.deepEqual(attempted, retry ? [multiEffort.model] : []);
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.equal(state.trialed.includes(multiKey), !retry);
+      assert.equal(state.readinessDigests?.[multiKey], retry ? undefined : multiEffort.readinessDigest);
+      assert.ok(state.trialed.includes(subscriptionKey));
     });
   }
 

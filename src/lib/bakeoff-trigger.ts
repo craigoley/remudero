@@ -268,12 +268,12 @@ function scoredCashCadenceProgress(
   rows: readonly Record<string, unknown>[],
   incumbent: DeploymentBakeoffCandidate,
 ) {
-  // Legacy cadence visits cash deployments in price-table order and emits each arm before the next launch.
+  // Cadence scores cash challengers in price-table order, then subscription challengers, one arm at a time.
   const models = Object.keys(OPENWEIGHT_PRICES);
   const order = new Map(models.map((model, index) => [`cash:${model}`, index]));
   const expectedArms = new Map<string, string[]>();
   const cadenceEfforts = ["low", "medium", "high"];
-  const acceptedEfforts = ["off", ...cadenceEfforts];
+  const cashEfforts = ["off", ...cadenceEfforts];
   const deployed = models.map((model) => ({
     model, billing: "cash" as const, efforts: cadenceEfforts.filter((effort) => CASH_RESPONSES_DEPLOYMENTS[model]?.includes(effort) ?? true),
   }));
@@ -285,11 +285,12 @@ function scoredCashCadenceProgress(
   }
   const byRun = new Map<string, { lastDeployment: number; scores: Set<string> }>();
   for (const row of rows) {
-    if (row.step !== "inbox.bakeoff" || row.billing !== "cash" || typeof row.model !== "string"
-      || typeof row.candidate !== "string") continue;
-    const id = `cash:${row.model}`;
-    if (!acceptedEfforts.some((effort) => row.candidate === `${id}:${effort}`)) continue;
-    const position = order.get(id);
+    if (row.step !== "inbox.bakeoff" || (row.billing !== "cash" && row.billing !== "subscription")
+      || typeof row.model !== "string" || typeof row.candidate !== "string") continue;
+    const id = `${row.billing}:${row.model}`;
+    const efforts = row.billing === "cash" ? cashEfforts : cadenceEfforts;
+    if (!efforts.some((effort) => row.candidate === `${id}:${effort}`)) continue;
+    const position = row.billing === "cash" ? order.get(id) : models.length;
     const producerRun = bakeoffProducerRun(row);
     if (position === undefined || producerRun === undefined) continue;
     const run = byRun.get(producerRun) ?? { lastDeployment: position, scores: new Set<string>() };
