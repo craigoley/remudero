@@ -12,9 +12,7 @@
  * fails closed unless the shard succeeded and the merged count is the whole file's. scripts/mutation-split.mjs
  * picks the split line from the file as it is, so an edit above the old line cannot strand a mutant. Each half is sized by
  * W1-T10217's method (projected cold job x one head's measured pace spread) at the current command. The
- * shard keeps 32m; mutation-ratchet also keeps main's 41m whole-file floor (test/gardeners/
- * ci-friction-remedy-c4185795841ed38b.test.ts), which also covers its wait for the shard. The ratchet,
- * its baseline, its mutant set and its command are untouched.
+ * ratchet, its baseline, its mutant set and its command are untouched; both jobs keep 32m.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
