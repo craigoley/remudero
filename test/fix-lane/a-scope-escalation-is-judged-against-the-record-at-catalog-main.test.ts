@@ -154,6 +154,7 @@ function fixture(t: TestContext, mainFiles: string[], catalog: "ops" | "public" 
           rows.push({ step, task_id: taskId, pr_number: 7, ...fields });
           if (step === "fix.scope_needed") scopeCalls.push(fields?.paths as string[]);
         },
+        ledgerLines: () => rows,
         say: () => {}, account: result => result,
         ...override,
       },
@@ -181,18 +182,27 @@ test("W1-T15277 criterion 1: a declaration in both contracts goes back to the wo
 });
 
 test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carries only the undeclared path", async t => {
-  const moved = fixture(t, [kept, shared]);
-  const result = await moved.round([kept], [[shared]]);
-  assert.equal(result.outcome, "stood_down");
-  assert.equal(result.strikes, 0);
-  assert.equal(moved.amendmentReads.length, 0);
-  assert.deepEqual(moved.issues, []);
-  const stopped = moved.rows.find(row => row.site === "rung.scope_contract_moved");
-  assert.deepEqual([stopped?.paths, stopped?.record_commit], [[shared], moved.ops.commit]);
-  const completion = moved.rows.find(row => row.step === "fix.done");
-  assert.equal(completion?.fix_outcome, "scope-contract-moved");
-  assert.equal(priorRoundRuling([completion!], taskId, moved.remoteHead()), "scope-contract-moved",
-    "a scope question answered before the round must not become a prior-round NEEDS_SCOPE hold");
+  for (const catalog of ["ops", "public"] as const) {
+    const moved = fixture(t, [kept, shared], catalog);
+    const result = await moved.round([kept], [[shared]]);
+    assert.equal(result.outcome, "stood_down");
+    assert.equal(result.strikes, 0);
+    assert.equal(moved.amendmentReads.length, 0);
+    assert.deepEqual(moved.issues, []);
+    const stopped = moved.rows.find(row => row.site === "rung.scope_contract_moved");
+    assert.deepEqual([stopped?.paths, stopped?.record_commit], [[shared], catalog === "ops" ? moved.ops.commit : moved.publicMain]);
+    const completion = moved.rows.find(row => row.step === "fix.done");
+    assert.equal(completion?.fix_outcome, "scope-contract-moved");
+    assert.equal(priorRoundRuling([completion!], taskId, moved.remoteHead()), "scope-contract-moved",
+      "a scope question answered before the round must not become a prior-round NEEDS_SCOPE hold");
+
+    // A fresh sweep call can still supply its older PR-head task. The completion receipt causes this
+    // invocation to rebuild its contract from catalog main, so the already-answered path is editable.
+    await moved.round([kept], [[]]);
+    assert.equal(moved.prompts.length, 2);
+    assert.deepEqual(moved.rows.find(row => row.step === "fix.scope_contract_refresh")?.files, [kept, shared]);
+    assert.equal(moved.issues.length, 0);
+  }
 
   const mixed = fixture(t, [kept, shared]);
   await mixed.round([kept, shared], [[shared, extra]]);

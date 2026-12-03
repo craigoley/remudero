@@ -13,14 +13,14 @@ export type FixOutcome =
 export type ScopeReroute = { paths: string[]; attribution: RedAttribution };
 
 export type ScopeAtCatalogMain =
-  | { declared: string[]; undeclared: string[]; commit: string }
+  | { declared: string[]; undeclared: string[]; commit: string; files?: string[] }
   | { unreadable: string };
 
 export type FixOutcomeAction =
   | { kind: "legacy" | "commit" | "verify-base" }
   | { kind: "rerun-once"; rerouted?: ScopeReroute }
   | { kind: "scope-needed"; testPaths: string[]; paths: string[]; attribution?: RedAttribution }
-  | { kind: "scope-declared" | "scope-contract-moved"; paths: string[]; commit: string }
+  | { kind: "scope-declared" | "scope-contract-moved"; paths: string[]; commit: string; files?: string[] }
   | { kind: "hand-off"; reason: string };
 
 // The prompt lists each outcome as "FIX_OUTCOME: FLAKE — <what it means>", and workers echo that shape back.
@@ -70,8 +70,8 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
       if (atMain && "declared" in atMain && outsideRound !== undefined) {
         const declared = paths.filter(path => atMain.declared.includes(path));
         const moved = declared.filter(path => outsideRound.includes(path));
-        if (moved.length > 0) return { kind: "scope-contract-moved", paths: moved, commit: atMain.commit };
-        if (declared.length === paths.length) return { kind: "scope-declared", paths, commit: atMain.commit };
+        if (moved.length > 0) return { kind: "scope-contract-moved", paths: moved, commit: atMain.commit, files: atMain.files };
+        if (declared.length === paths.length) return { kind: "scope-declared", paths, commit: atMain.commit, files: atMain.files };
         paths = paths.filter(path => !declared.includes(path));
       }
       // W1-T9561: only evidence the diff cannot reach the red reroutes; `diff-reaches` and `unknown` keep the amendment.

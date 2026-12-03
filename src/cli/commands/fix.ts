@@ -2302,6 +2302,47 @@ export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
   ) => ReturnType<Parameters<RunTaskCommandHost["runFixRung"]>[0]["deps"]["waitForCiGreen"]>;
 };
 
+/** A moved public contract is discovered by the fix rung, while sweep's task may still come from the PR head.
+ *  On the next invocation, rebase that task's files on a fresh catalog-main read before building the new rung.
+ *  A missing receipt, unreadable current record, or last-good ops value never grants the old round's request. */
+async function refreshTaskAfterMovedScope(opts: FixRungOptions, host: FixCommandHost): Promise<void> {
+  let rows: readonly Record<string, unknown>[];
+  try {
+    rows = (opts.deps.ledgerLines ?? (() => readLedgerLines(opts.deps.ledgerPath)))();
+  } catch (error) {
+    opts.deps.log("fix.scope_contract_refresh", { outcome: "history-unreadable", reason: String(error) });
+    return;
+  }
+  const prior = rows.findLast(row => row.step === "fix.done" && row.task_id === opts.taskId &&
+    row.head_sha === opts.initialReview.headSha && row.fix_outcome === "scope-contract-moved");
+  if (!prior) return;
+
+  try {
+    let task: { files?: string[] } | undefined;
+    if (isOpsCatalogTask(opts.task)) {
+      const found = await findTaskInCatalogs(opts.taskId, {
+        ...opts.deps.opsScopeAmendment?.catalogLookup,
+        opsSnapshot: undefined,
+        stateDir: join(opts.config.root, "state"),
+        byId: new Map(),
+      });
+      if (found.outcome !== "found" || found.lastGood) return;
+      task = found.task;
+    } else {
+      const git = (args: string[], input?: string) =>
+        hostWorktreeGitAsync(opts.worktreePath, args, { input, maxBuffer: 1 << 26 });
+      const commit = (await git(["rev-parse", "--verify", "refs/remotes/origin/main"])).trim();
+      task = (await loadPlanAtRefAsync(opts.worktreePath, "plan/tasks.yaml", commit, git)).byId.get(opts.taskId);
+    }
+    if (!task || !Array.isArray(task.files)) return;
+    opts.task = { ...opts.task, files: [...task.files] };
+    opts.deps.log("fix.scope_contract_refresh", { outcome: "refreshed", files: [...task.files], head_sha: opts.initialReview.headSha });
+  } catch (error) {
+    opts.deps.log("fix.scope_contract_refresh", { outcome: "current-record-unreadable", reason: String(error),
+      head_sha: opts.initialReview.headSha });
+  }
+}
+
 let readFixEscalationBirths: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
 
 function recordedFixContract(rows: readonly Record<string, unknown>[], taskId: string, issueUrl: string): string | undefined {
@@ -2497,6 +2538,7 @@ function changeRefusalInstruction(reason: string): string | undefined {
 
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
+  await refreshTaskAfterMovedScope(opts, host);
   const opsTask = isOpsCatalogTask(opts.task);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
   const finish = (outcome: FixRungOutcome): FixRungOutcome => {
@@ -2849,7 +2891,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       if (!task || !commit) return { unreadable: "record or commit absent" };
       const undeclared = task.files?.length ? changedPathsOutsideDeclaredFiles(paths, task.files) : [...paths];
-      return { declared: paths.filter(path => !undeclared.includes(path)), undeclared, commit };
+      return { declared: paths.filter(path => !undeclared.includes(path)), undeclared, commit,
+        files: [...(task.files ?? [])] };
     } catch (error) {
       return { unreadable: String(error) };
     }
@@ -5678,7 +5721,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let workerProofResults: FixProgressWorkerProofResult[] = [];
     let additionalFixCostUsd = renameTurnCostUsd;
     const logFixDoneRow = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, waitFields?: Record<string, unknown>,
-      completionOutcome?: string) => deps.log("fix.done", {
+      completionOutcome?: string, scopeContractFiles?: readonly string[]) => deps.log("fix.done", {
       ...fixReceipt.ledgerFields(fixResult), // W1-T4613: FIRST, so every field this row already carried keeps its value
       round_id: roundId,
       ...(deps.branchClaim ? { branch_claim_run_id: deps.branchClaim.id() ?? releasedClaimId } : {}),
@@ -5710,10 +5753,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // rather than `undefined` when the spawn configured no cap.
       ...(fixResult.maxTurns === undefined ? {} : { max_turns: fixResult.maxTurns }),
       ...waitFields,
+      ...(completionOutcome === "scope-contract-moved" && scopeContractFiles !== undefined
+        ? { scope_contract_files: [...scopeContractFiles] } : {}),
     });
     // W1-T5955: the round ends here, so its branch claim does too; the CI wait holds none.
-    const logFixDone = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, completionOutcome?: string): void => {
-      logFixDoneRow(pushedHeadSha, subtype, landing, undefined, completionOutcome);
+    const logFixDone = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, completionOutcome?: string,
+      scopeContractFiles?: readonly string[]): void => {
+      logFixDoneRow(pushedHeadSha, subtype, landing, undefined, completionOutcome, scopeContractFiles);
       if (pushedHeadSha === undefined && landing !== undefined && !landing.landed && landing.outcome === "failed") {
         // W1-T14138: a failed push is no push only when the remote was read after it and does not hold the round's
         // commit; with no readable remote the round stays unresolved.
@@ -6088,7 +6134,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const reason = `the task contract at catalog main ${commit} now declares ${paths.join(", ")}`;
         // This is a completed question, not an outstanding NEEDS_SCOPE request. The sweep keys
         // its prior-round scope hold only from the latter.
-        logFixDone(undefined, "scope_contract_moved", undefined, "scope-contract-moved");
+        logFixDone(undefined, "scope_contract_moved", undefined, "scope-contract-moved", fixAction.files);
         deps.log("fix.stood_down", { ...fields, site: "rung.scope_contract_moved", reason });
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
       }
