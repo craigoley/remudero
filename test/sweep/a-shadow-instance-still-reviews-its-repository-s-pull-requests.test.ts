@@ -5,18 +5,21 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
+import type { runReview as runReviewFromModule } from "#src/cli/commands/review.js";
 import { buildSweepEffects, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
-import { ghShim } from "#test/helpers/gh-shim.js";
-import { readLedgerLines } from "#src/lib/status.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { Config } from "#src/lib/config.js";
+import { runReview } from "#src/run-task.js";
 
 const HEAD = "1373313733137331373313733137331373313733";
 const PR = 13733;
 const TASK = "W1-T13733";
 const PR_URL = `https://github.com/craigoley/remudero-ops/pull/${PR}`;
+const REPOSITORY = "repos/craigoley/remudero-ops";
+const BODY = `Remudero-Task: ${TASK}`;
 
 function view(overrides: Partial<OpenPrView> = {}): OpenPrView {
   return {
@@ -28,54 +31,88 @@ function view(overrides: Partial<OpenPrView> = {}): OpenPrView {
   };
 }
 
-/** One sweep pass through the production effects for `repoMode`, with a recording reviewer and a recording `gh`. */
-async function pass(t: TestContext, repoMode: "shadow" | "live", pr: OpenPrView) {
+async function pass(repoMode: "shadow" | "live", pr: OpenPrView) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t13733-${repoMode}-`));
   const ledgerPath = join(root, "state", "ledger.ndjson");
-  const shim = ghShim([{ when: "", stdout: "{}" }], { kind: `t13733-${repoMode}-gh` });
-  const previousPath = process.env.PATH;
-  process.env.PATH = `${shim.dir}:${previousPath}`;
-  t.after(() => {
-    process.env.PATH = previousPath;
-    rmSync(root, { recursive: true, force: true });
-    rmSync(shim.dir, { recursive: true, force: true });
-  });
-  const reviewed: number[] = [];
-  const logs: Array<{ step: string; fields: Record<string, unknown> }> = [];
-  const effects = buildSweepEffects({
-    owner: "craigoley", repo: "remudero-ops", repoMode,
-    config: { root, claudeBin: "/bin/true" } as Config,
-    ledgerPath, runId: `t13733-${repoMode}`, plan: { tasks: [], byId: new Map() },
-    log: (step, fields = {}) => { logs.push({ step, fields }); },
-    reviewRunner: async (prNumber) => { reviewed.push(prNumber); return 0; },
-  });
-  const deps: SweepDeps = {
-    arm: effects.arm, postReview: effects.postReview, close: () => {}, dispatchFix: () => {}, escalate: () => {},
-    ledgerPath, runId: `t13733-${repoMode}`, readLedgerUnion: () => ({ complete: false, lines: [] }),
+  const config = { root, claudeBin: "/bin/true" } as Config;
+  const runId = `t13733-${repoMode}`;
+  const pull = {
+    number: PR, state: "open", html_url: PR_URL, body: BODY, updated_at: pr.lastActivityAt,
+    head: { ref: pr.headRefName, sha: HEAD }, base: { ref: "main" },
   };
-  await withLiveWritesAllowed(() => runSweep([pr], deps));
-  const attempts = logs.filter((row) => row.step === "sweep.post_review.attempt").map((row) => row.fields);
-  const merges = shim.calls().filter((call) => /\/merge\b|pr merge/.test(call));
-  return { reviewed, attempts, logs, merges, effects, rows: () => readLedgerLines(ledgerPath) };
+  try {
+    return await withGhShim([
+      { when: `${REPOSITORY}/pulls/${PR}`, stdout: JSON.stringify(pull) },
+      { when: `/commits/${HEAD}/statuses?`, stdout: "[]" },
+      { when: `/commits/${HEAD}/status`, stdout: '{"statuses":[]}' },
+      { when: "pr diff", stdout: "" },
+      { when: "", stdout: "{}" },
+    ], async (shim) => {
+      const reviewed: string[] = [];
+      const logs: Array<{ step: string; fields: Record<string, unknown> }> = [];
+      const log = (step: string, fields: Record<string, unknown> = {}) => { logs.push({ step, fields }); };
+      const effects = buildSweepEffects({
+        owner: "craigoley", repo: "remudero-ops", repoMode, config,
+        ledgerPath, runId, plan: { tasks: [], byId: new Map() }, log,
+        reviewCommandImpl: async (prNumber, args, options) => {
+          reviewed.push(prNumber);
+          assert.deepEqual(args, ["--repo", "remudero-ops"]);
+          assert.equal(options.executionMode, "semantic");
+          const reviewArgs = {
+            owner: "craigoley", repo: "remudero-ops", prUrl: pull.html_url, repoMode,
+            task: { id: TASK, acceptance: [{
+              claim: "the change satisfies the documented acceptance criterion",
+              proof: "unit test: the documented acceptance criterion",
+            }] },
+            report: pull.body, settingsFile: join(root, "settings.json"), config,
+            log, say: () => {}, account: (result) => result, spawnReviewer: false,
+            disarm: () => {}, readReviewReuseFacts: () => undefined,
+            ...(options.onPhase === undefined ? {} : { onPhase: options.onPhase }),
+            ledgerPath, runId: options.reviewAttemptId ?? runId,
+          } satisfies Parameters<typeof runReviewFromModule>[1];
+          const verdict = await runReview(reviewArgs);
+          assert.equal(verdict.verdictWithheld, undefined);
+          return verdict.state === "success" ? 0 : 1;
+        },
+      });
+      const deps: SweepDeps = {
+        arm: effects.arm, postReview: effects.postReview, close: () => {}, dispatchFix: () => {}, escalate: () => {},
+        ledgerPath, runId, readLedgerUnion: () => ({ complete: false, lines: [] }),
+      };
+      const arm = await withLiveWritesAllowed(async () => {
+        await runSweep([pr], deps);
+        if (pr.reviewState === "success") return effects.arm(pr);
+      });
+      return { reviewed, logs, arm, calls: shim.calls() };
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
-test("W1-T13733 criterion 1: with repoMode shadow a reviewable open pull request is reviewed on its exact head, as with repoMode live", async (t) => {
-  const live = await pass(t, "live", view());
-  assert.deepEqual(live.reviewed, [PR], "positive control: the live instance reviews the pull request");
-  const shadow = await pass(t, "shadow", view());
+function reviewStatusWrites(calls: string[]): string[] {
+  return calls.filter((call) => call.startsWith("api -X POST ") && call.includes(" -f context=remudero-review "))
+    .map((call) => call.split(" -f description=")[0]!);
+}
+
+test("W1-T13598 criterion 1: shadow and live sweeps publish the same review statuses on the exact head (W1-T13733 criterion 1)", async () => {
+  const pr = view();
+  const live = await pass("live", pr);
+  assert.deepEqual(live.reviewed, [String(PR)]);
+  const expected = ["pending", "failure"].map((state) =>
+    `api -X POST ${REPOSITORY}/statuses/${HEAD} -f context=remudero-review -f state=${state}`);
+  assert.deepEqual(reviewStatusWrites(live.calls), expected,
+    JSON.stringify(live.logs.filter(({ step }) => /failed|refused|stood_down/.test(step))));
+  const shadow = await pass("shadow", pr);
   assert.deepEqual(shadow.reviewed, live.reviewed, "the shadow instance runs the same review");
-  assert.equal(shadow.attempts.length, 1);
-  assert.equal(shadow.attempts[0].head_sha, HEAD, "the review is posted against the pull request's exact head");
-  assert.equal(shadow.attempts[0].pr_number, PR);
-  assert.deepEqual(shadow.attempts.map((row) => [row.pr_number, row.head_sha, row.review_mode]),
-    live.attempts.map((row) => [row.pr_number, row.head_sha, row.review_mode]));
+  assert.deepEqual(reviewStatusWrites(shadow.calls), expected,
+    JSON.stringify(shadow.logs.filter(({ step }) => /failed|refused|stood_down/.test(step))));
 });
 
-test("W1-T13733 criterion 2: invariant:shadow-never-merges — with repoMode shadow arm still returns shadow-refused and no merge is attempted", async (t) => {
-  const reviewed = view({ reviewState: "success" });
-  const shadow = await pass(t, "shadow", reviewed);
-  assert.equal(await shadow.effects.arm(reviewed), "shadow-refused");
+test("W1-T13598 criterion 2: shadow arm returns shadow-refused without a merge attempt (W1-T13733 criterion 2)", async () => {
+  const shadow = await pass("shadow", view({ reviewState: "success" }));
+  assert.equal(shadow.arm, "shadow-refused");
   assert.ok(shadow.logs.some((row) => row.step === "automerge.shadow_refused" && row.fields.pr_url === PR_URL));
-  assert.deepEqual(shadow.merges, [], "a shadow instance never asks GitHub to merge");
+  assert.deepEqual(shadow.calls.filter((call) => /\/merge\b|pr merge/.test(call)), []);
   assert.deepEqual(shadow.reviewed, [], "an already-reviewed head is not reviewed again");
 });
