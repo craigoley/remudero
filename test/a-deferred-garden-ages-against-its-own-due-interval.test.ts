@@ -257,8 +257,10 @@ test("the papercuts admission retry stops with its loop and leaves other gardens
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   let now = NOW;
   const starts: string[] = [];
+  const events: GardenerRuntimeEvent[] = [];
   const wiring = {
     clock: clockOf(() => now), log: () => undefined,
+    observe: (event: GardenerRuntimeEvent) => events.push(event),
     spawnPass: async (name: string): Promise<GardenPassOutcome> => {
       starts.push(name);
       return { kind: "deferred", reason: "memory-budget-shortfall" };
@@ -268,6 +270,11 @@ test("the papercuts admission retry stops with its loop and leaves other gardens
   const flow = startGardenOffLoop("flow", TICK_MS, wiring);
   t.after(() => { papers.stop(); flow.stop(); });
   await new Promise(resolve => setImmediate(resolve));
+  const dueChecks = Object.fromEntries(events.filter(event => event.phase === "idle").map(event => [event.name, event.nextDueAt]));
+  assert.deepEqual(dueChecks, {
+    papercuts: new Date(NOW + 5 * TICK_MS).toISOString(),
+    flow: new Date(NOW + 60 * TICK_MS).toISOString(),
+  }, "papercuts must have a pending short retry to cancel");
   papers.stop();
 
   now += 5 * TICK_MS;
