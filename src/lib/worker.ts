@@ -5041,10 +5041,10 @@ export async function collectWorkerResult(
     stderr: retainedStderr.chunks.join(""),
     outputRetention,
     // W1-T15943: an error RESULT is never written as "success" — a swallowed "OAuth session expired" was logged as a
-    // successful call. A process signal after a clean envelope is not one, and a usage refusal keeps its subtype: its
-    // verdict names it.
+    // successful call, and so was a usage refusal (its verdict says usage_refused). A process signal after a clean
+    // envelope is not an error result.
     subtype: incomplete && (!sawResult || subtype === "success") ? "error_incomplete_output"
-      : errorResult && subtype === "success" && usageRefusal === undefined ? "error_during_execution" : subtype,
+      : errorResult && subtype === "success" ? "error_during_execution" : subtype,
     isError: isError || incomplete,
     exit,
     apiError,

@@ -45,6 +45,15 @@ test("W1-T15943 criterion 1: an error result is written as a failure with its er
     throw new Error(`Claude Code returned an error result: ${EXPIRED}`);
   }
   assert.equal((await collectWorkerResult(throwOnly(), { childEnvKeys: [] })).subtype, "error_during_execution");
+
+  // A usage refusal is an error result too: its subtype is non-success, its verdict still names the refusal.
+  async function* refused(): AsyncGenerator<unknown> {
+    yield { type: "result", subtype: "success", is_error: false, result: "", session_id: "s4", total_cost_usd: 0, num_turns: 0 };
+    throw new Error("Claude Code returned an error result: You've hit your session limit · resets 11:50am (UTC)");
+  }
+  const q = await collectWorkerResult(refused(), { childEnvKeys: [] });
+  assert.equal(q.subtype, "error_during_execution");
+  assert.equal((workerLedgerFields(q) as Record<string, unknown>).verdict, "usage_refused");
 });
 
 test("W1-T15943 criterion 2: a successful result still writes success with its model and tokens", async () => {
