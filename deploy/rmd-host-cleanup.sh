@@ -2006,6 +2006,54 @@ normalize_path() {
     print (out == "" ? "/" : out)
   }'
 }
+# W1-T15891: scan_links <find args before the action> leaves SCAN_OUT as "<link><TAB><normalized absolute target>"
+# lines. A find with -printf names each target itself; any other find gets readlink per link. Either way ONE awk
+# normalizes them all: a fork per link cost the host about 60 s a pass (2,078 links, 2026-12-03 trace).
+FIND_PRINTF=""
+scan_links() {
+  local link target pairs=""
+  if [ -z "$FIND_PRINTF" ]; then
+    if $FIND_CMD / -maxdepth 0 -printf '' >/dev/null 2>&1 </dev/null; then FIND_PRINTF=1; else FIND_PRINTF=0; fi
+  fi
+  if [ "$FIND_PRINTF" = 1 ]; then
+    scan_find "$@" -printf '%p\t%l\n' || return 1
+    pairs="$SCAN_OUT"
+  else
+    scan_find "$@" -print || return 1
+    while IFS= read -r link; do
+      [ -n "$link" ] || continue
+      target="$(readlink -- "$link" 2>/dev/null)" || continue
+      pairs="$pairs$link	$target
+"
+    done <<< "$SCAN_OUT"
+  fi
+  SCAN_OUT="$(printf '%s' "$pairs" | awk '{
+    i = index($0, "\t"); if (i == 0) next
+    link = substr($0, 1, i - 1); t = substr($0, i + 1)
+    if (link == "") next
+    if (substr(t, 1, 1) != "/") { d = link; sub(/\/[^\/]*$/, "", d); t = d "/" t }
+    m = split(t, part, "/"); n = 0
+    for (j = 1; j <= m; j++) {
+      if (part[j] == "" || part[j] == ".") continue
+      if (part[j] == "..") { if (n > 0) n--; continue }
+      s[++n] = part[j]
+    }
+    out = ""; for (j = 1; j <= n; j++) out = out "/" s[j]
+    print link "\t" (out == "" ? "/" : out)
+  }')"
+  [ -z "$SCAN_OUT" ] || SCAN_OUT="$SCAN_OUT
+"
+}
+# links_into <link list> <unit> <unit's physical path>: each listed link outside the unit whose target is inside it,
+# in one awk pass rather than a shell loop over every link for every unit.
+links_into() {
+  printf '%s' "$1" | LINKS_P="$2" LINKS_PP="$3" awk 'BEGIN { p = ENVIRON["LINKS_P"]; pp = ENVIRON["LINKS_PP"] } {
+    i = index($0, "\t"); if (i == 0) next
+    link = substr($0, 1, i - 1); t = substr($0, i + 1)
+    if (link == "" || index(link, p "/") == 1 || index(link, pp "/") == 1) next
+    if (t == p || index(t, p "/") == 1 || t == pp || index(t, pp "/") == 1) print link
+  }'
+}
 # find into SCAN_OUT, each refused folder into SCAN_DENIED; only a non-refusal error fails (one foreign folder must not fail all).
 scan_find() {
   local out line rc other=0
@@ -2154,45 +2202,32 @@ held_gitdir_unreferenced() {
 # which snapshot_links prunes. One extra walk of every janitor root, node_modules included, collects those links.
 HELD_SEED_LINKS=""; HELD_SEED_LINKS_DENIED=""; HELD_SEED_LINKS_OK=1
 held_seed_links() {
-  local root link target out
+  local root
   HELD_SEED_LINKS=""; HELD_SEED_LINKS_DENIED=""; HELD_SEED_LINKS_OK=1
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
-    if ! scan_find "$root" -xdev -name .git -prune -o -type l -print; then
+    if ! scan_links "$root" -xdev -name .git -prune -o -type l; then
       HELD_SEED_LINKS_OK=0; return
     fi
-    out="$SCAN_OUT"
+    HELD_SEED_LINKS="$HELD_SEED_LINKS$SCAN_OUT"
     HELD_SEED_LINKS_DENIED="$HELD_SEED_LINKS_DENIED$SCAN_DENIED"
-    while IFS= read -r link; do
-      [ -n "$link" ] || continue
-      target="$(readlink -- "$link" 2>/dev/null)" || continue
-      case "$target" in /*) ;; *) target="${link%/*}/$target" ;; esac
-      HELD_SEED_LINKS="$HELD_SEED_LINKS$link	$(normalize_path "$target")
-"
-    done <<< "$out"
   done < <({ printf '%s\n' "$SCRATCH_ROOTS" "$SCRATCH_PARENTS" "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PRESERVE_ROOTS" \
                      "$AGENT_SCRATCH" "$PROTECTED_WORKTREE_ROOTS" "$STATE_PARENTS" | tr ':' '\n'
              for root in "$CLEAN_HOME"/*/.claude/worktrees; do [ -d "$root" ] && printf '%s\n' "$root"; done; } | awk 'NF && !seen[$0]++')
 }
 held_unit_unreferenced() {   # fails with SCRATCH_REASON when a link outside unit $1 points into it, or the walk failed
-  local p="$1" kind="$2" pp link target file
+  local p="$1" kind="$2" pp link file
   [ "$HELD_SEED_LINKS_OK" = 1 ] || { SCRATCH_REASON="linked consumer scan failed (unknown)"; return 1; }
   pp="$(cd -P -- "$p" 2>/dev/null && pwd -P)" || pp="$p"
   if file="$(denied_inside "$HELD_SEED_LINKS_DENIED" "$p")" || file="$(denied_inside "$HELD_SEED_LINKS_DENIED" "$pp")"; then
     SCRATCH_REASON="linked consumer scan refused inside seed store at $file (unknown)"; return 1
   fi
-  while IFS='	' read -r link target; do
-    [ -n "$link" ] || continue
-    case "$link" in "$p"/*|"$pp"/*) continue ;; esac
-    case "$target" in
-      "$p"|"$p"/*|"$pp"|"$pp"/*)
-        if [ "$kind" = seed ]; then SCRATCH_REASON="seed store used by $link"
-        else SCRATCH_REASON="held unit linked from $link"; fi
-        return 1 ;;
-    esac
-  done <<< "$HELD_SEED_LINKS"
-  return 0
+  link="$(links_into "$HELD_SEED_LINKS" "$p" "$pp" | head -n 1)"
+  [ -n "$link" ] || return 0
+  if [ "$kind" = seed ]; then SCRATCH_REASON="seed store used by $link"
+  else SCRATCH_REASON="held unit linked from $link"; fi
+  return 1
 }
 retire_held_scratch_unit() {
   local summary_class=hold-expired summary_path="$1"
@@ -2958,32 +2993,23 @@ preserve_unit() {
 # A unit a symlink outside it points into (a linked-to node_modules) is a lender; links are never followed.
 LINKS=""; LINKS_OK=1; LINK_LENDERS=(); LINKS_DENIED=""
 snapshot_links() {
-  local root link target out
+  local root
   LINKS=""; LINKS_OK=1; LINKS_DENIED=""
   while IFS= read -r root; do
     root="${root%/}"
     [ -n "$root" ] && [ -d "$root" ] && [ ! -L "$root" ] || continue
-    scan_find "$root" -xdev \( -name .git -o \( -name node_modules -type d \) \) -prune -o -type l -print || { LINKS_OK=0; return; }
-    out="$SCAN_OUT"; LINKS_DENIED="$LINKS_DENIED$SCAN_DENIED"
-    while IFS= read -r link; do
-      [ -n "$link" ] || continue
-      target="$(readlink -- "$link" 2>/dev/null)" || continue
-      case "$target" in /*) ;; *) target="${link%/*}/$target" ;; esac
-      LINKS="$LINKS$link	$(normalize_path "$target")
-"
-    done <<< "$out"
+    scan_links "$root" -xdev \( -name .git -o \( -name node_modules -type d \) \) -prune -o -type l || { LINKS_OK=0; return; }
+    LINKS="$LINKS$SCAN_OUT"; LINKS_DENIED="$LINKS_DENIED$SCAN_DENIED"
   done < <(printf '%s\n%s\n' "$PRESERVE_ROOTS" "$LIVE_CHECKOUTS" | tr ':' '\n' | awk 'NF && !seen[$0]++')
 }
 link_lender_check() {   # fails with SCRATCH_REASON when a live link outside unit $1 points into it
-  local p="$1" pp link target borrowers=""
+  local p="$1" pp link borrowers=""
   if [ "$LINKS_OK" != 1 ]; then SCRATCH_REASON="symlink scan failed (unknown)"; return 1; fi
   if link="$(denied_inside "$LINKS_DENIED" "$p")"; then SCRATCH_REASON="symlink scan refused at $link (unknown)"; return 1; fi
   pp="$(cd -P -- "$p" 2>/dev/null && pwd -P)" || pp="$p"
-  while IFS='	' read -r link target; do
-    [ -n "$link" ] || continue
-    case "$link" in "$p"/*|"$pp"/*) continue ;; esac
-    case "$target" in "$p"|"$p"/*|"$pp"|"$pp"/*) [ -L "$link" ] && borrowers="$borrowers${borrowers:+, }$link" ;; esac
-  done <<< "$LINKS"
+  while IFS= read -r link; do
+    [ -n "$link" ] && [ -L "$link" ] && borrowers="$borrowers${borrowers:+, }$link"
+  done < <(links_into "$LINKS" "$p" "$pp")
   [ -z "$borrowers" ] || { SCRATCH_REASON="lends files to symlinks $borrowers"; return 1; }
 }
 ruling_remove_plain() {
