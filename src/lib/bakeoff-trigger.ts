@@ -273,18 +273,43 @@ function isMeasurementChildLaunch(row: Record<string, unknown>): boolean {
     && typeof row.run_id === "string" && /^MEASUREMENT-CADENCE-CHILD-\d+$/.test(row.run_id);
 }
 
+function measurementChildSurvived(
+  launch: Record<string, unknown>,
+  launchAt: number,
+  judgeAt: number,
+  boundaries: readonly Record<string, unknown>[],
+  adoptions: readonly Record<string, unknown>[],
+): boolean {
+  const transitions = boundaries.filter((row) => row !== launch).map((row) => ({ row, at: ledgerRowTime(row) }));
+  if (transitions.some(({ at }) => !Number.isFinite(at))) return false;
+  const crossed = transitions.filter(({ at }) => at >= launchAt && at <= judgeAt).sort((a, b) => a.at - b.at);
+  return crossed.every(({ row, at }, index) => {
+    if (row.step !== "daemon.boot" || row.task_id !== "DAEMON" || row.lane !== "daemon" || row.actor !== "daemon"
+      || ledgerProducer(row.host, row.actor_pid) === undefined || row.actor_pid === launch.pid
+      || typeof launch.attempt !== "number" || !Number.isSafeInteger(launch.attempt) || launch.attempt < 1) return false;
+    // The new parent must adopt the same child before another boot or the judge receipt.
+    const until = crossed[index + 1]?.at ?? judgeAt;
+    const receipts = adoptions.filter((receipt) => {
+      const adoptedAt = ledgerRowTime(receipt);
+      return receipt.actor_pid === row.actor_pid && adoptedAt > at && adoptedAt < until;
+    });
+    return receipts.length > 0 && receipts.every((receipt) => receipt.task_id === "DAEMON" && receipt.lane === "daemon"
+      && receipt.actor === "daemon" && receipt.run_id === launch.run_id && receipt.pid === launch.pid && receipt.attempt === launch.attempt);
+  });
+}
+
 function legacyDraftCompletionFromJudge(
   rows: readonly Record<string, unknown>[],
   lastScores: ReadonlyMap<string, number>,
 ): Set<string> {
   const processHistory = new Map<string, { host: string; rows: Record<string, unknown>[] }>();
-  const hostBoundaries = new Map<string, Record<string, unknown>[]>();
+  const hostHistory = new Map<string, { boundaries: Record<string, unknown>[]; adoptions: Record<string, unknown>[] }>();
   for (const row of rows) {
-    const childBoundary = row.step === "measurement_cadence.child" && row.outcome !== "adopted";
-    if ((row.step === "daemon.boot" || childBoundary) && typeof row.host === "string") {
-      const boundaries = hostBoundaries.get(row.host) ?? [];
-      boundaries.push(row);
-      hostBoundaries.set(row.host, boundaries);
+    if ((row.step === "daemon.boot" || row.step === "measurement_cadence.child") && typeof row.host === "string") {
+      const evidence = hostHistory.get(row.host) ?? { boundaries: [], adoptions: [] };
+      if (row.step === "measurement_cadence.child" && row.outcome === "adopted") evidence.adoptions.push(row);
+      else evidence.boundaries.push(row);
+      hostHistory.set(row.host, evidence);
     }
     const producer = ledgerProducer(row.host, row.step === "measurement_cadence.child" ? row.pid : row.actor_pid);
     if (producer === undefined) continue;
@@ -300,8 +325,9 @@ function legacyDraftCompletionFromJudge(
     const judges = history.filter((row) => row.actor === "daemon" && row.task_id === JUDGE_REPLAY_SENDER && row.lane === "direct"
       && ((row.step === JUDGE_REPLAY_ANSWERED_STEP && typeof row.model === "string")
         || (row.step === JUDGE_REPLAY_FINISHED_STEP && typeof row.candidate === "string")));
-    const boundaries = [...history.filter(isBakeoffWorktree), ...(hostBoundaries.get(host) ?? [])];
-    for (const worktree of history.filter(isBakeoffWorktree)) {
+    const worktrees = history.filter(isBakeoffWorktree);
+    const { boundaries, adoptions } = hostHistory.get(host) ?? { boundaries: [], adoptions: [] };
+    for (const worktree of worktrees) {
       const producerRun = bakeoffProducerRun(worktree);
       if (producerRun === undefined || worktree.actor !== "daemon" || typeof worktree.run_id !== "string"
         || !/^BAKEOFF-\d+$/.test(worktree.run_id)) continue;
@@ -319,8 +345,8 @@ function legacyDraftCompletionFromJudge(
           ? Number(judge.run_id.match(/^judge-replay-(\d+)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i)?.[1]) : Number.NaN;
         const judgeAt = ledgerRowTime(judge);
         if (!(judgeStart >= scoreAt && judgeAt >= judgeStart)) return false;
-        return boundaries.every((row) => {
-          if (row === launch || (isBakeoffWorktree(row) && bakeoffProducerRun(row) === producerRun)) return true;
+        return measurementChildSurvived(launch, launchAt, judgeAt, boundaries, adoptions) && worktrees.every((row) => {
+          if (bakeoffProducerRun(row) === producerRun) return true;
           const at = ledgerRowTime(row);
           return Number.isFinite(at) && (at < launchAt || at > judgeAt);
         });

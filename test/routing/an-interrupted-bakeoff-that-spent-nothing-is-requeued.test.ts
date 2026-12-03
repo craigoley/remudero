@@ -549,7 +549,9 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
   }
 
   for (const scenario of ["matched-finished", "matched-answered", "scores-only", "no-launch", "other-pid", "other-host",
-    "reused-pid", "new-child-epoch", "daemon-boot", "judge-before-score"] as const) {
+    "reused-pid", "new-child-epoch", "daemon-boot", "judge-before-score", "other-worktree",
+    "adopted-once", "adopted-twice", "missing-first-adoption", "wrong-parent", "wrong-attempt", "wrong-run",
+    "stale-adoption", "adoption-after-judge", "boot-reuses-child-pid", "adopted-then-replaced"] as const) {
     await t.test(`an earlier-ranked run needs a joined child completion receipt (${scenario})`, async (t) => {
       const sol = { ...multiEffort, model: "gpt-6.2-sol", readinessDigest: "sol-digest" };
       const kimi = { ...multiEffort, model: "Kimi-K3.1-Pro", readinessDigest: "kimi-digest" };
@@ -565,9 +567,16 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
       const ts = (at: number) => new Date(at).toISOString();
       const host = "cadence-host";
       const childPid = 841;
-      const cadenceLaunch = (at: number, pid = childPid) => appendLedger(active, { step: "measurement_cadence.child", task_id: "DAEMON",
-        lane: "daemon", outcome: "started", pid, actor_pid: 840, attempt: 1,
-        run_id: `MEASUREMENT-CADENCE-CHILD-${at}`, host, ts: ts(at) }, daemon);
+      const childRun = `MEASUREMENT-CADENCE-CHILD-${started}`;
+      const childReceipt = (at: number, fields: Record<string, unknown> = {}) => appendLedger(active, {
+        step: "measurement_cadence.child", task_id: "DAEMON", lane: "daemon", outcome: "started", pid: childPid,
+        actor_pid: 840, attempt: 1, run_id: childRun, host, ts: ts(at), ...fields,
+      }, daemon);
+      const boot = (at: number, parent: number) => appendLedger(active, { step: "daemon.boot", task_id: "DAEMON", lane: "daemon",
+        run_id: `DAEMON-${at}`, host, actor_pid: parent, ts: ts(at) }, daemon);
+      const adopt = (at: number, parent: number, fields: Record<string, unknown> = {}) => childReceipt(at, {
+        actor_pid: parent, outcome: "adopted", ...fields,
+      });
       const draftReplay = (model: DeployedModel, at: number, refused: boolean) => {
         const run = { run_id: `BAKEOFF-${at}`, task_id: "inbox-bakeoff", lane: "inbox-bakeoff", host, actor_pid: childPid };
         appendLedger(active, { ...run, step: "worktree.add", branch: `run-${run.run_id}`, ts: ts(at + 100) }, daemon);
@@ -579,14 +588,36 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         }
       };
       draftReplay(sol, started - 20_000, true);
-      if (scenario !== "no-launch") cadenceLaunch(started);
+      if (scenario !== "no-launch") childReceipt(started);
       draftReplay(kimi, started + 1000, false);
       // Worktree and complete Kimi scores also describe a paid Sol send interrupted before its first score.
       if (scenario === "reused-pid" || scenario === "new-child-epoch") {
-        cadenceLaunch(started + 2000, scenario === "new-child-epoch" ? 842 : childPid);
+        childReceipt(started + 2000, { run_id: `MEASUREMENT-CADENCE-CHILD-${started + 2000}`, pid: scenario === "new-child-epoch" ? 842 : childPid });
       }
-      if (scenario === "daemon-boot") appendLedger(active, { step: "daemon.boot", task_id: "DAEMON", lane: "daemon",
-        run_id: "DAEMON-REUSE", host, actor_pid: 843, ts: ts(started + 2000) }, daemon);
+      const bootAt = started + 2000;
+      const parent = scenario === "boot-reuses-child-pid" ? childPid : 843;
+      if (scenario === "daemon-boot") boot(bootAt, parent);
+      if (scenario === "other-worktree") appendLedger(active, {
+        step: "worktree.add", task_id: "inbox-bakeoff", lane: "inbox-bakeoff",
+        run_id: `BAKEOFF-${bootAt}`, branch: `run-BAKEOFF-${bootAt}`, host, actor_pid: childPid, ts: ts(bootAt + 10),
+      }, daemon);
+      if (scenario === "stale-adoption") adopt(bootAt - 1, parent);
+      if (["adopted-once", "adopted-twice", "missing-first-adoption", "wrong-parent", "wrong-attempt", "wrong-run",
+        "stale-adoption", "adoption-after-judge", "boot-reuses-child-pid", "adopted-then-replaced"].includes(scenario)) {
+        boot(bootAt, parent);
+        if (scenario !== "missing-first-adoption" && scenario !== "stale-adoption") adopt(
+          bootAt + (scenario === "adoption-after-judge" ? 2000 : 10),
+          scenario === "wrong-parent" ? 845 : parent,
+          scenario === "wrong-attempt" ? { attempt: 2 } : scenario === "wrong-run" ? { run_id: `MEASUREMENT-CADENCE-CHILD-${started - 100}` } : {});
+        if (scenario === "adopted-twice" || scenario === "missing-first-adoption") {
+          const secondParent = scenario === "missing-first-adoption" ? parent : 844;
+          boot(bootAt + 50, secondParent);
+          adopt(bootAt + 60, secondParent);
+        }
+        if (scenario === "adopted-then-replaced") childReceipt(bootAt + 20, {
+          actor_pid: parent, outcome: "restarted", attempt: 2, previous_run_id: childRun, previous_pid: childPid,
+        });
+      }
       if (scenario !== "scores-only") {
         const judgeStarted = scenario === "judge-before-score" ? started + 1150 : started + 3000;
         const answered = scenario === "matched-answered";
@@ -601,7 +632,7 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         attempted = [...new Set(arms.slice(1).map((candidate) => candidate.model))];
         return arms.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
       } });
-      const retry = scenario === "matched-finished" || scenario === "matched-answered";
+      const retry = ["matched-finished", "matched-answered", "adopted-once", "adopted-twice"].includes(scenario);
       assert.deepEqual(attempted, retry ? [sol.model] : []);
       const state = readBakeoffTrialState(input.stateDir);
       assert.equal(state.trialed.includes(solKey), !retry);
