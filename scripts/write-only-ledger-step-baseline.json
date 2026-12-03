@@ -1369,7 +1369,6 @@
     "workstreams.built",
     "workstreams.instance_unavailable",
     "workstreams.reuse_audit",
-    "worktree.add",
     "worktree.add_failed",
     "worktree.base_caught_up",
     "worktree.base_check_degraded",
