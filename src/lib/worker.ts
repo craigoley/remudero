@@ -1379,6 +1379,10 @@ export interface SpawnWorkerArgs {
      * and — after a re-provision attempt — refuses the spawn with `credential-too-short-for-run` when even a fresh credential
      * cannot outlast the run. Appended LAST, so no positional caller shifts (W1-T2518, W1-T2398). */
     expectedRunMs?: number;
+    /** W1-T15917: the setup token `ensureWorkerKeychain` treats as the credential. Omitted with this seam supplied means NO
+     * token, so a suite that fakes the keychain never picks up an exported `CLAUDE_CODE_OAUTH_TOKEN`; with no seam at all
+     * (every production spawn) the process environment's token is used. */
+    envToken?: string;
   };
   /** Attribution markers threaded into the child's env. Env propagates downhill through `bash -c`, so every descendant
    * inherits them and the orphan sweep attributes a stray survivor back to its run and task. Optional: omitting them still
@@ -3684,6 +3688,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         // The first forwarding of expectedRunMs; the widen-then-refuse contract lives on the option's own doc above and in
         // worker-home.ts (W1-T2518).
         expectedRunMs: args.keychain?.expectedRunMs,
+        // W1-T15917: a set setup token is the credential, so a headless (ssh) spawn skips the locked login keychain.
+        envToken: args.keychain ? args.keychain.envToken : process.env.CLAUDE_CODE_OAUTH_TOKEN,
       });
       // Surfaced on EVERY darwin call. A throw above skips this line entirely, and that is correct: the error message itself
       // names the headroom and the estimate (W1-T2518).

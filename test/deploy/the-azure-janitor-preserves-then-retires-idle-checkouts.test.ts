@@ -502,3 +502,30 @@ test("W1-T15892 criterion 1: the open-file check matches in the shell against a 
   const searches = readFileSync(calls, "utf8").split("\n").filter(l => l.includes(`-v p=${root}/`));
   assert.deepEqual(searches, [], "no awk is handed a unit to search the open-file snapshot for");
 });
+test("W1-T15896 criterion 1: one walk of a unit finds both its repositories and its loose bundles", () => {
+  const fx = phaseFixture();
+  const root = units(fx);
+  const unit = join(root, "mixed-unit");
+  const repo = cloneAt(fx, join(unit, "repo"));
+  work(repo);
+  // a loose bundle beside the repository, and one inside it that the repository's own copy carries
+  writeFileSync(join(unit, "saved.bundle"), "loose bundle\n");
+  writeFileSync(join(repo, "inner.bundle"), "inside the repository\n");
+  age(root, 13);
+
+  const calls = join(fx.root, "find-calls.txt");
+  const logFind = join(fx.root, "bin", "find-logged");
+  writeFileSync(logFind, [
+    "#!/usr/bin/env bash",
+    `printf '%s\\n' "$*" >> ${JSON.stringify(calls)}`,
+    `exec ${JSON.stringify(fx.env.RMD_CLEANUP_FIND)} "$@"`,
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const r = pass(fx, root, { RMD_CLEANUP_DRY_RUN: "1", RMD_CLEANUP_FIND: logFind });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, new RegExp(`DRYRUN would: preserve ${repo} to `), r.stdout);
+  assert.match(r.stdout, new RegExp(`DRYRUN would: copy the loose bundles of ${unit} to `), r.stdout);
+  const prunedWalks = readFileSync(calls, "utf8").split("\n").filter(l => l.startsWith(`${unit} `) && l.includes("-prune"));
+  assert.equal(prunedWalks.filter(l => l.includes("*.bundle") || l.includes(".git -prune -print")).length, 1,
+    `one pruned walk of the unit lists both:\n${prunedWalks.join("\n")}`);
+});

@@ -76,7 +76,7 @@ test("W1-T12422 criterion 1: `shadow: auto` pools every decision model and every
   const pool = judgeShadowPool("verify-human", { decisionModels: DECISIONS, cashDeployments: cash, record: replayed });
   assert.deepEqual(pool.members.map((m) => m.key), ["decisions:decisions-eastus", "cash:gpt-oss-120b"]);
   assert.deepEqual(pool.excluded.map((e) => [e.key, e.reason]), [["decisions:systemone-eastus2", "no judge replay for this role"],
-    ["cash:Kimi-K2.6", "no judge replay for this role"]], "a member with no replay row stays out; a Foundry Claude deployment is never a candidate");
+    ["decisions:systemone-1-1-eastus2", "no judge replay for this role"], ["cash:Kimi-K2.6", "no judge replay for this role"]], "a member with no replay row stays out; a Foundry Claude deployment is never a candidate");
   assert.deepEqual(judgeShadowPool("refresh-value", { decisionModels: DECISIONS, cashDeployments: cash, record: replayed }).members, [],
     "a replay for one role admits nobody to another role's pool");
 
@@ -225,5 +225,5 @@ test("W1-T12422 criterion 6: with today's price rows and both decision models, a
   const names = pool.members.map((m) => m.name);
   for (const name of [...Object.keys(DECISIONS), "gpt-oss-120b", "DeepSeek-V4-Flash", "Kimi-K2.6"]) assert.ok(names.includes(name), name);
   assert.ok(!names.some(isFoundryClaudeDeployment), "no Foundry Claude deployment");
-  assert.ok(Object.keys(DECISIONS).length === 2);
+  assert.ok(Object.keys(DECISIONS).length === 3, "decision-1, decision-1-1 (W1-T14520) and the Luna decisions surface");
 });

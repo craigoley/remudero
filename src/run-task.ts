@@ -207,7 +207,7 @@ import {
   PR_OWNER_RECOVERY_AUTHORIZED_STEP,
   PR_OWNER_RECOVERY_RECEIPT_STEP,
   splitRepo,
-  type RecoveryWiring,
+  recoveryPortsForAuthorizedRepo,
   type RecoveryPorts,
   type RecoveryResult,
 } from "./lib/stale-fix-dispatch-recovery-apply.js";
@@ -2606,7 +2606,7 @@ export function buildReviewerHealthRoute(
       log("reviewer.healed_review_failed", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
         offending_sha: incident.offending!.sha, exit_code: code, exit_cause: "not-reported", failure: why });
       // tryEscalateAsync never rejects; a failed filing is ledgered as escalation.failed.
-      if (claimHealedDeathEscalation(incident)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
+      if (claimHealedDeathEscalation(incident, statePath)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
       return normal();
     }
     log("review.ran_from_healed_tree", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
@@ -4364,24 +4364,26 @@ export function prOwnerCommand(
 
 const PR_OWNER_RECOVER_VALUE_FLAGS = ["--repo", "--task", "--run", "--round", "--head", "--base", "--branch", "--reason", "--authorization"];
 
+type PrOwnerRecoverOptions = { ledgerPath: string; root: string; gh?: (args: string[]) => Promise<unknown> };
+
 /** W1-T12114: the production ports of `rmd pr-owner-recover` — the ledger union, the gh transport,
  *  the inflight claim directory, the /proc probes and git in the repository's own clone. */
-export function prOwnerRecoverPorts(
-  repo: string,
-  opts: { ledgerPath: string; root: string; gh?: (args: string[]) => Promise<unknown> },
-): RecoveryPorts {
-  const { ledgerPath } = opts;
-  const gh = opts.gh ?? ((args: string[]) => ghJsonAsync(args));
-  const stateDir = dirname(ledgerPath);
+export function prOwnerRecoverPorts(repo: string, opts: PrOwnerRecoverOptions): RecoveryPorts {
   const name = splitRepo(repo)?.[1] ?? "";
   const clone = join(opts.root, "repos", name);
   const repoDir = name !== "" && existsSync(clone) ? clone : repoRoot;
+  return { ...prOwnerRecoverCommonPorts(opts), repoDir, git: defaultRecoveryGit(repoDir) };
+}
+
+function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPorts, "repoDir" | "git"> {
+  const { ledgerPath } = opts;
+  const gh = opts.gh ?? ((args: string[]) => ghJsonAsync(args));
+  const stateDir = dirname(ledgerPath);
   const invocation = `pr-owner-recover-${systemClock.now()}`;
   const steps = ["fix.dispatch", "fix.done", PR_OWNER_RECOVERY_AUTHORIZED_STEP, PR_OWNER_RECOVERY_RECEIPT_STEP];
   return {
     stateDir,
     inflightDir: join(stateDir, "inflight"),
-    repoDir,
     readLedger: async () => {
       const read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true, keep: (line) => steps.some((step) => line.includes(`"${step}"`)) });
       const rows: Array<Record<string, unknown>> = [];
@@ -4411,7 +4413,6 @@ export function prOwnerRecoverPorts(
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
     cwdCensus: (path) => ({ state: readProcessCwdCensus(path).state }),
-    git: defaultRecoveryGit(repoDir),
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,
@@ -4435,17 +4436,22 @@ export async function prOwnerRecoverCommand(
   }
   const flag = (name: string) => flagValue(rest, name) ?? "";
   const config = (io.config ?? (() => ({ ledgerPath: ledgerPathFor(loadConfig()), root: loadConfig().root })))();
-  const recovery: RecoveryWiring = {
-    ports: prOwnerRecoverPorts(flag("--repo"), { ...config, ...(io.gh ? { gh: io.gh } : {}) }), claimKeyOf: fixBranchClaimKey, fixRoundClaimId,
-  };
+  const opts = { ...config, gh: io.gh };
+  const claimWiring = { claimKeyOf: fixBranchClaimKey, fixRoundClaimId };
   let result: RecoveryResult;
   if (mode === "apply") {
-    result = await applyStaleFixDispatchRecovery({ authorizationId: flag("--authorization") }, recovery);
+    const common = prOwnerRecoverCommonPorts(opts);
+    const repo = rest.includes("--repo") ? flag("--repo") : undefined;
+    result = await applyStaleFixDispatchRecovery({ authorizationId: flag("--authorization"), repo }, {
+      ...claimWiring,
+      readLedger: common.readLedger,
+      portsForRepo: (authorizedRepo) => recoveryPortsForAuthorizedRepo(authorizedRepo, config.root, repoRoot, common),
+    });
   } else {
     result = await authorizeStaleFixDispatchRecovery({
       repo: flag("--repo"), prNumber, taskId: flag("--task"), runId: flag("--run"), roundId: flag("--round"),
       headSha: flag("--head"), baseSha: flag("--base"), branch: flag("--branch"), reason: flag("--reason"),
-    }, recovery);
+    }, { ...claimWiring, ports: prOwnerRecoverPorts(flag("--repo"), opts) });
   }
   (io.write ?? console.log)(JSON.stringify(result));
   return result.outcome === "authorized" || result.outcome === "released" ? 0 : 1;

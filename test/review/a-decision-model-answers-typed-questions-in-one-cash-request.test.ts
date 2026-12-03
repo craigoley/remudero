@@ -361,8 +361,9 @@ test("W1-T12416 criterion 5: a candidate reads its endpoint source from the deci
 
 test("W1-T12416 criterion 9: both declared candidates resolve from today's config keys, and a missing entry or key is unavailable and sends nothing", async (t) => {
   const declared = Object.values(loadMounts(mountsPath(REPO_ROOT)).decision_models ?? {});
-  assert.equal(declared.length, 2);
-  assert.deepEqual(declared.map((c) => c.shape).sort(), [...DECISION_MODEL_SHAPES].sort());
+  // W1-T14520: Microsoft-Decision-1.1 (decision-1-1) joins decision-1 on the same shape and endpoint.
+  assert.deepEqual(declared.map((c) => c.name).sort(), ["decisions-eastus", "systemone-1-1-eastus2", "systemone-eastus2"]);
+  assert.deepEqual([...new Set(declared.map((c) => c.shape))].sort(), [...DECISION_MODEL_SHAPES].sort());
   for (const candidate of declared) {
     assert.match(candidate.price.readAt, /^\d{4}-\d{2}-\d{2}$/);
     assert.ok(candidate.price.source.length > 20);
