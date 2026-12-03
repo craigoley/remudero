@@ -37,6 +37,7 @@ import {
 import {
   ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, type CiLearningShardDraft,
 } from "#src/lib/measurement-cadence.js";
+import { papercutGardenSpec } from "#src/lib/papercuts.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { scoutShard } from "#src/lib/scout-gardener.js";
@@ -241,6 +242,30 @@ function hotFileShards(): string[] {
   return files.map((file) => hotFileShardYaml({ file, minutes: 40, rounds: 3, prs: 5, inferredMinutes: 0, recordedMinutes: 40 } as HotFilePrice, "W1-T998342"));
 }
 
+function papercutShards(t: TestContext): string[] {
+  const root = tempRoot(t, "census-papercuts");
+  const workspace = {
+    root,
+    land: () => { throw new Error("the census renders a shard without landing it"); },
+    dispose: () => {},
+  };
+  const spec = papercutGardenSpec({
+    repoRoot: REPO_ROOT, stateDir: root, openWorkspace: () => workspace, log: () => {},
+  }, {
+    identifyTool: () => undefined, readOpsPlan: () => ({ outcome: "off" }),
+    prepareMinter: () => () => "W1-T998348",
+  });
+  const finding = {
+    tool: { name: "git", owner: "src/lib/worktree-git.ts" },
+    fingerprint: "a".repeat(64),
+    runs: new Set(["implement-one", "implement-two"]),
+  };
+  const actions = spec.candidates({ shadow: false, recurring: [finding], unfiled: [finding] }, () => 0);
+  const drafted = spec.apply(workspace, { actions, acting: ["file-root-cause"] }, {}, ["W1-T998348"]);
+  assert.equal(drafted?.paths.length, 1);
+  return drafted!.paths.map(path => readFileSync(join(root, path), "utf8"));
+}
+
 function scoutShards(): string[] {
   const symptom = (files: string[]) => ({ step: "review.parse_failed", older: 2, newer: 3, total: 5, files });
   return [symptom(["src/lib/review.ts"]), symptom([])].map((s) => checked("scout", scoutShard(s, "W1-T998343", [1, 5])));
@@ -283,6 +308,7 @@ export const CENSUS: readonly CensusMember[] = [
   { name: "gate defuse", module: "src/lib/gate-gardener.ts", writer: "renderMachineShard", render: gateDefuseShards },
   { name: "host-resource", module: "src/lib/host-resource-gardener.ts", writer: "renderMachineShard", render: hostResourceShards },
   { name: "hot-file", module: "src/lib/hot-file-gardener.ts", writer: "renderMachineShard", render: hotFileShards },
+  { name: "papercuts", module: "src/lib/papercuts.ts", writer: "renderMachineShard", render: papercutShards },
   { name: "scout", module: "src/lib/scout-gardener.ts", writer: "renderMachineShard", render: scoutShards },
   { name: "selector-shadow miss", module: "src/lib/selector-shadow-gardener.ts", writer: "machineShardHeaderLines", render: () =>
     [selectorShadowMissTask(MISS, "W1-T998344", ["src/run-task.ts"]), selectorShadowMissTask(MISS, "W1-T998344")] },
@@ -330,7 +356,7 @@ export function writerCallSites(): Record<string, number> {
 test("W1-T12833 criterion 3: one record from every machine generator passes the changed-task lint, and every writer call site is a named member", async (t) => {
   assert.deepEqual(CENSUS.map((m) => m.name), [
     "ci-friction", "flake-incident", "flow stage", "flow follow-up", "flow-remedy", "gate false-positive", "gate headroom",
-    "gate comment-compression", "gate defuse", "host-resource", "hot-file", "scout", "selector-shadow miss",
+    "gate comment-compression", "gate defuse", "host-resource", "hot-file", "papercuts", "scout", "selector-shadow miss",
     "selector-shadow structural", "CI-learning draft",
   ]);
   const refused: string[] = [];
@@ -363,7 +389,7 @@ test("W1-T12833 criterion 3: one record from every machine generator passes the 
   const expected: Record<string, number> = {};
   for (const member of CENSUS) expected[`${member.module}:${member.writer}`] = (expected[`${member.module}:${member.writer}`] ?? 0) + 1;
   const found = writerCallSites();
-  assert.equal(Object.values(found).reduce((a, b) => a + b, 0), 15, "positive control: the scan saw the fifteen call sites this census names");
+  assert.equal(Object.values(found).reduce((a, b) => a + b, 0), 16, "positive control: the scan saw the sixteen call sites this census names");
   assert.deepEqual(found, expected, "a module that calls the shared writer has one census member per call site: add the member and its declaration together");
 });
 
