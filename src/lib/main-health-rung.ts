@@ -2576,6 +2576,8 @@ export function buildMainHealthRung(
       const judgedAgainst = required.size > 0 ? required : undefined;
       const judging = { cancelledIsPending: true } as const;
       let observation = mainHealthFromRollup(sha, rollup, judgedAgainst, undefined, judging);
+      // W1-T15908: the head's required checks' own conclusion, before the tripwire (a separate workflow) can turn it red.
+      const headCiState = observation.state === "green" || observation.state === "red" ? observation.state : undefined;
       // W1-T4472 (ii): apply before `advisoryFailing` so red tripwire counts once, as genuine red,
       // rather than also as advisory (it is never in `required`).
       observation = withTripwireOverride(observation, rollup);
@@ -2619,7 +2621,7 @@ export function buildMainHealthRung(
       // pending commit, staleness, a failed guard workflow, a head re-reading) changes main's state. A record for scoring
       // post-merge outcomes; nothing here reads it.
       let ciSha = sha;
-      let ciState: "green" | "red" | undefined = observation.state === "green" || observation.state === "red" ? observation.state : undefined;
+      let ciState: "green" | "red" | undefined = headCiState;
       let evidenceRollup: readonly RollupCheckEntry[] = rollup;
       // W1-T6023: and only a run whose head is one of main's newest first-parent commits may decide.
       // A window that was not read, or a history holding only older runs, leaves main undetermined.

@@ -152,9 +152,11 @@ export const JUDGE_PULL_DECISION_KEY = /^(?:PR)?(\d+)@([0-9a-f]{7,64})$/i;
 /** W1-T15908: the settlement fields of one ledger row. Private: it holds a sha, a head and a pull request number. */
 export type JudgeSettlementProjection =
   | { kind: "main-ci"; sha: string; state: "green" | "red" }
-  | { kind: "review"; prNumber: number; head: string | null; state: string };
+  | { kind: "review"; repo: string | null; prNumber: number; head: string | null; state: string };
 
 const PULL_URL_NUMBER = /\/pull\/(\d+)(?:[/?#]|$)/;
+/** The `<owner>/<repo>` a pull request URL names. */
+const PULL_URL_REPO = /([^/\s]+\/[^/\s]+)\/pull\/\d+(?:[/?#]|$)/;
 
 /** W1-T15908: the `<n>@<head>` key of a row that names its pull request's URL and the head judged, or null. */
 function pullDecisionKey(row: Record<string, unknown>): string | null {
@@ -181,10 +183,12 @@ export function projectJudgeSettlementRow(row: Record<string, unknown>): JudgeSe
   if (row.step !== REVIEW_POSTED_STEP) return undefined;
   const state = [text(row.state), isRecord(row.decision_verdict) ? text(row.decision_verdict.state) : null]
     .find((candidate) => candidate === "success" || candidate === "failure") ?? null;
-  const fromUrl = PULL_URL_NUMBER.exec(typeof row.pr_url === "string" ? row.pr_url : "")?.[1];
+  const url = typeof row.pr_url === "string" ? row.pr_url : "";
+  const fromUrl = PULL_URL_NUMBER.exec(url)?.[1];
   const prNumber = fromUrl !== undefined ? Number(fromUrl) : Number.isSafeInteger(row.pr_number) ? row.pr_number as number : null;
   if (state === null || prNumber === null) return undefined;
-  return { kind: "review", prNumber, head: text(row.head_sha), state };
+  const repo = PULL_URL_REPO.exec(url)?.[1] ?? text(row.repo);
+  return { kind: "review", repo: repo === null ? null : repo.toLowerCase(), prNumber, head: text(row.head_sha), state };
 }
 
 /** W1-T15908: the fields of a pull request that settle a judgment: the refresh's GitHub store already keeps them. */
@@ -206,16 +210,22 @@ export interface JudgeSettlementEvidence {
   reviews: ReadonlyMap<number, ReadonlyArray<{ ts: string; head: string | null; state: string }>>;
 }
 
-/** W1-T15908: gather one source's settlement evidence from its GitHub store pulls and its projected ledger rows. */
+/**
+ * W1-T15908: gather one source's settlement evidence from its GitHub store pulls and its projected ledger rows. A
+ * review that names another repository than `repo` is not this source's pull request's review: one ledger can hold
+ * reviews of several repositories (`rmd review --repo`), and a pull request number is only unique within one.
+ */
 export function judgeSettlementEvidence(asOf: string, pulls: Iterable<JudgeSettlementPull>,
-  rows: Iterable<{ ts: string | null; settlement?: JudgeSettlementProjection }>): JudgeSettlementEvidence {
+  rows: Iterable<{ ts: string | null; settlement?: JudgeSettlementProjection }>, repo?: string): JudgeSettlementEvidence {
+  const ownRepo = repo?.toLowerCase();
   const mainCi = new Map<string, "green" | "red">();
   const reviews = new Map<number, Array<{ ts: string; head: string | null; state: string }>>();
   for (const row of rows) {
     const settlement = row.settlement;
     if (settlement?.kind === "main-ci") {
       if (mainCi.get(settlement.sha) !== "red") mainCi.set(settlement.sha, settlement.state);
-    } else if (settlement?.kind === "review" && row.ts !== null) {
+    } else if (settlement?.kind === "review" && row.ts !== null
+      && (ownRepo === undefined || settlement.repo === null || settlement.repo === ownRepo)) {
       reviews.set(settlement.prNumber, [...(reviews.get(settlement.prNumber) ?? []), { ts: row.ts, head: settlement.head, state: settlement.state }]);
     }
   }
@@ -443,6 +453,13 @@ export function judgeSettledFigures(role: LiveSettledRole, members: readonly Jud
     if (truth === undefined || truth === null) continue;
     let counted = false;
     for (const answer of member.answers) {
+      // The primary's own answer counts on every judgment it answered, whatever the model beside it did: an abstention
+      // or an answer outside the role's classes leaves the primary's comparison standing.
+      const incumbent = settledClassOf(role, answer.incumbent);
+      if (incumbent !== null) {
+        primary.settled += 1;
+        if (incumbent === truth) primary.correct += 1;
+      }
       if (answer.answer.kind === "abstained") { abstained += 1; continue; }
       const chosen = settledClassOf(role, chosenOption(answer.answer));
       if (chosen === null) continue;
@@ -452,10 +469,7 @@ export function judgeSettledFigures(role: LiveSettledRole, members: readonly Jud
       if (right) correct += 1;
       const tally = byClass.get(truth) ?? { settled: 0, correct: 0 };
       byClass.set(truth, { settled: tally.settled + 1, correct: tally.correct + (right ? 1 : 0) });
-      const incumbent = settledClassOf(role, answer.incumbent);
       if (incumbent !== null) {
-        primary.settled += 1;
-        if (incumbent === truth) primary.correct += 1;
         paired.answers += 1;
         if (right && incumbent !== truth) paired.onlyModelRight += 1;
         if (!right && incumbent === truth) paired.onlyPrimaryRight += 1;

@@ -177,7 +177,15 @@ test("W1-T15908 criterion 3: refresh-value settles from the next review at a new
   assert.deepEqual([20, 21, 22, 23, 25].map(settle), ["overlap", "independent", null, null, "overlap"],
     "a review at the judged head is not the next review; no later review, or none before, is unsettled; a recovered verdict counts");
   assert.deepEqual(projectJudgeSettlementRow({ step: "review.posted", ts: AT, pr_number: 24, head_sha: null, decision_verdict: { state: "failure" } }),
-    { kind: "review", prNumber: 24, head: null, state: "failure" }, "a row with its verdict's state alone");
+    { kind: "review", repo: null, prNumber: 24, head: null, state: "failure" }, "a row with its verdict's state alone");
+  // `rmd review --repo` writes another repository's reviews to the same ledger: the same number there is another pull
+  // request, so its review never settles this source's judgment.
+  const elsewhere: Row = { ...review(21, 2, head(211), "failure"), pr_url: "https://github.com/someone/else/pull/21" };
+  assert.deepEqual(projectJudgeSettlementRow(elsewhere), { kind: "review", repo: "someone/else", prNumber: 21, head: head(211), state: "failure" });
+  const mixed = judgeSettlementEvidence(AS_OF, [], [...rows, elsewhere].map((row) => ({ ts: String(row.ts), settlement: projectJudgeSettlementRow(row) })), REPO);
+  assert.equal(settledOutcomeOf("refresh-value", `21@${head(21)}`, AT, mixed), "independent", "another repository's review is not the next review");
+  const cellRows = [...rows, elsewhere, compared("refresh-value", `21@${head(21)}`, "overlap", "independent")];
+  assert.deepEqual(cellOf(cellsOf(cellRows, []), "refresh-value").settled?.correct, 0, "the snapshot reads its source's repository's reviews");
   assert.equal(projectJudgeSettlementRow({ step: "review.posted", ts: AT, pr_number: 24, state: "pending", decision_verdict: {} }), undefined,
     "a held review is no verdict");
   assert.equal(projectJudgeSettlementRow({ step: "review.posted", ts: AT, state: "success" }), undefined);
@@ -225,7 +233,9 @@ test("W1-T15908 criterion 4: each live cell carries settled and correct answers,
   assert.equal(figures.abstained, 1);
   // The unsettled judgment's $0.50 and the abstention's dollars stay out: $0.03 over 2 correct answers.
   assert.ok(Math.abs(figures.settledUsdPerCorrect! - 0.015) < 1e-12, String(figures.settledUsdPerCorrect));
-  assert.deepEqual(figures.primary, { settled: 3, correct: 1, accuracy: 1 / 3 });
+  // The primary answered the abstained judgment too (continue, and PR5 merged: right): an abstention beside it leaves
+  // the primary's comparison standing, so its accuracy here matches its own cell's.
+  assert.deepEqual(figures.primary, { settled: 4, correct: 2, accuracy: 0.5 });
   // PR1: only the model right; PR2: only the primary right; PR3: only the model right.
   assert.deepEqual(figures.paired, { answers: 3, onlyModelRight: 2, onlyPrimaryRight: 1 });
   assert.ok(Math.abs(figures.settledUsd! - 0.03) < 1e-12);

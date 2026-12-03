@@ -1048,7 +1048,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     const ledgerRows = readRows.filter((row) => !JUDGE_STEPS.has(row.step) && row.step !== LEARNING_CHECKS_STEP
       && (row.step !== OPERATOR_INTERVENTION_STEP || row.actor === "operator"));
     // W1-T15908: live answers settle against this source's pulls, post-merge main CI and reviews.
-    const judged = judgeTrialRows(source.label, judgeRows, judgeSettlementEvidence(input.asOf, Object.values(store?.pulls ?? {}), readRows));
+    const judged = judgeTrialRows(source.label, judgeRows, judgeSettlementEvidence(input.asOf, Object.values(store?.pulls ?? {}), readRows, source.repo));
     for (const key of judged.privateKeys) privateKeys.add(key);
     for (const { settlement } of readRows) if (settlement !== undefined)
       for (const key of settlement.kind === "main-ci" ? [settlement.sha] : [settlement.head]) if (key !== null) privateKeys.add(key);
