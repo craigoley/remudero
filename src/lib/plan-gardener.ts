@@ -6,7 +6,7 @@ import { systemClock } from "./clock.js";
 import { landingIdentity, landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { bestNearDuplicate } from "./knowledge-dedup.js";
-import { openLedgerUnion } from "./ledger-union.js";
+import { listedLedgerFiles, openLedgerUnion, realLedgerFs } from "./ledger-union.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
 import { loadPlan, loadPlanAtRefAsync, type MergedResolver, type Plan, type RetirementReason, type Task } from "./plan.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
@@ -380,16 +380,16 @@ export function planStateAgreementGarden(
   const clock = deps.clock ?? systemClock;
   let recordedDay: string | undefined;
   let running = false;
+  /** Due while today's row is absent from a wholly readable corpus; an unreadable source holds the census. */
   const due = async (day: string): Promise<boolean> => {
     if (recordedDay === day) return false;
     let unreadable = false;
-    const markUnreadable = () => { unreadable = true; };
+    const hold = () => { unreadable = true; };
+    const corpus = listedLedgerFiles(deps.stateDir, realLedgerFs, hold);
+    if (corpus.unclassified.length > 0) return false;
     for await (const row of openLedgerUnion(deps.stateDir, {
-      since: `${day}T00:00:00.000Z`, step: PLAN_STATE_AGREEMENT_STEP,
-      onUnreadArchive: markUnreadable, onUnreadLive: markUnreadable, onColdExcluded: markUnreadable,
-      onUnreadDirectory: (_path, error) => {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") markUnreadable();
-      },
+      since: `${day}T00:00:00.000Z`, step: PLAN_STATE_AGREEMENT_STEP, dedupe: false, corpusSnapshot: corpus,
+      onUnreadArchive: hold, onUnreadLive: hold, onUnreadDirectory: hold, onColdExcluded: hold,
     })) {
       if (row.day !== day) continue;
       recordedDay = day;
@@ -405,7 +405,7 @@ export function planStateAgreementGarden(
       if (running) return;
       running = true;
       try {
-        if (!await due(day)) return;
+        if (!(await due(day))) return;
         let planSha: string | null = null;
         let ops: PlanOpsRead | undefined;
         let measurement: PlanStateAgreement | { status: "UNKNOWN"; reason: string };
@@ -423,7 +423,7 @@ export function planStateAgreementGarden(
         } catch (error) {
           measurement = { status: "UNKNOWN", reason: error instanceof Error ? error.message : String(error) };
         }
-        if (!await due(day)) return;
+        if (!(await due(day))) return;
         record({
           day, mode: "shadow", plan_sha: planSha, ops_catalog: ops?.outcome ?? "unavailable",
           ...(ops?.outcome === "ok" ? { ops_plan_sha: ops.pin } : {}),

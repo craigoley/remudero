@@ -29802,7 +29802,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         } finally {
           opsRead = undefined;
         }
-      }, async () => await census.due() || planPass.due!());
+      }, () => {
+        const planDue = planPass.due!();
+        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || census.due());
+      });
       return withShardRepairs(stateDir, () => runShardRepairPass(repairs), planAndOps, log);
     }
     case "backlog": {
