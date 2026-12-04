@@ -1522,6 +1522,8 @@ export interface HostHeadroomPagePorts {
   issues?: AsyncIssueGateway;
   readHost?: typeof readReviewHostObservation;
   readProcesses?: () => Promise<readonly CpuConsumer[]>;
+  /** The 30-day history read, once per process; a slow one is how a pass can outrun an observation. */
+  readHistory?: typeof ledgerRowsFor;
 }
 
 /** One snapshot, using comm rather than args. Cwd may disappear or be private by the time it is read. */
@@ -1683,7 +1685,7 @@ export function createHostHeadroomPage(
 
   const loadHistory = async (now: number): Promise<void> => {
     if (history !== undefined) return;
-    const read = await ledgerRowsFor(stateDir, {
+    const read = await (ports.readHistory ?? ledgerRowsFor)(stateDir, {
       since: clockFromMillisFn(() => now - HEADROOM_HISTORY_MS).iso(),
       steps: [HOST_HEADROOM_RECOVERED, HOST_HEADROOM_ESCALATED, HOST_HEADROOM_CLEARED, "run.start",
         "daemon.target", "daemon.iteration", "lane.idle_changed", "dispatch.lane_target", "dispatch.lane_target_held",
@@ -1712,7 +1714,8 @@ export function createHostHeadroomPage(
 
   return {
     restore,
-    interrupt: () => { episode = undefined; },
+    /** Ends the current hold. Given the time the hold was found interrupted, a hold that began after it survives. */
+    interrupt: (at?: number) => { if (episode !== undefined && (at === undefined || episode.since <= at)) episode = undefined; },
     armed: () => episode !== undefined || pending !== undefined,
     recover,
     async observe(at: number, observation: HostHeadroomObservation): Promise<void> {

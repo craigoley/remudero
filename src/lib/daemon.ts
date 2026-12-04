@@ -5152,11 +5152,18 @@ export async function runDaemon(
     return headroomObservation;
   };
   // W1-T13354: a decision that holds a free lane for anything but headroom ends the hold, so two short dips around
-  // another hold in one pool are two holds. A build start since the hold began is read first, as its recovery.
+  // another hold in one pool are two holds. A build start since the hold began is read first, as its recovery. The
+  // scan skips while an observation or recovery is in flight, so the end waits for it: ending at once lost the start.
   const interruptHostHeadroom = (): void => {
-    if (hostHeadroom === undefined || !hostHeadroom.armed()) return;
-    scanHeadroomRecovery();
-    hostHeadroom.interrupt();
+    if (hostHeadroom === undefined) return;
+    const at = idleLaneClock.now();
+    const end = (): void => {
+      const busy = headroomObservation ?? headroomRecovery;
+      if (busy) { void busy.then(end); return; }
+      scanHeadroomRecovery();
+      hostHeadroom.interrupt(at);
+    };
+    end();
   };
   // W1-T14608: the no-start watch. Unwired, it does not exist: no ledger read, no predicate, no row.
   const noStart = deps.onNoTaskStarted === undefined ? undefined : {
@@ -11282,7 +11289,7 @@ export async function runDaemon(
       growNext(0);
     };
     const tickReloads = Boolean(checkFreshness || restartCyclePending || (deps.reloadPlan && deps.sweepLight));
-    const onDispatchTick = tickReloads || growsOnTick ? (): void | Promise<void> => {
+    const decideOnDispatchTick = (): void | Promise<void> => {
       tickLedgerActive = restartCyclePending;
       tickLedger = undefined;
       observeRestartCycle();
@@ -11313,7 +11320,11 @@ export async function runDaemon(
       return read.then((freshness) => {
         if (!restartDecided && inFlightTasks.size > 0) actOnDispatchFreshness(freshness);
       }).then(reload);
-    } : undefined;
+    };
+    // W1-T13354: a previous tick's headroom observation settles before this tick decides again. Unsettled, a slow
+    // history read skipped every later observation of the hold, and the pass outran it (#21613 flake screen).
+    const onDispatchTick = tickReloads || growsOnTick ? (): void | Promise<void> =>
+      headroomObservation ? headroomObservation.then(decideOnDispatchTick) : decideOnDispatchTick() : undefined;
     sweepRetrigger.onDispatchTick = onDispatchTick;
     const lanes = { inFlight: 0 };
     sweepRetrigger.lanesInFlight = () => lanes.inFlight;

@@ -3,10 +3,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { runDaemon } from "#src/lib/daemon.js";
 import { createHostHeadroomPage, readHeadroomCpuConsumers } from "#src/lib/escalation-catalogue.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
+import { ledgerRowsFor } from "#src/lib/ledger-union.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -194,6 +196,23 @@ for (const restart of [false, true]) {
   });
 }
 
+test("W1-T13354 criterion 3: an interruption ends only a hold that began at or before it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rmd-headroom-interrupt-"));
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    await writeFile(ledgerPath, "");
+    const page = createHostHeadroomPage({ repository: "test/remudero", ledgerPath },
+      { issues: { listOpen: async () => [], create: async () => "https://github.com/test/remudero/issues/9" }, readHost: () => ({}), readProcesses: async () => [] });
+    await page.observe(now, { reason: "daemon.memory_governor", freeLanes: 1, dispatchable: 1, evidence: {} });
+    page.interrupt(now - MIN);
+    assert.equal(page.armed(), true, "a decision found before the hold began does not end it");
+    page.interrupt(now);
+    assert.equal(page.armed(), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("CPU evidence excludes fleet descendants and worktrees, and preserves the process order", async () => {
   let reads = 0;
   const top = await readHeadroomCpuConsumers("/fleet/state", async () => {
@@ -305,6 +324,11 @@ async function inFlightPool(opts: {
         },
         readHost: () => ({ hostLoad1: 18.5, hostCpuCount: 8 }),
         readProcesses: async () => [],
+        // A loaded host's history read outlasts many test ticks (the #21613 flake screen): every run takes the slow path.
+        readHistory: async (...args) => {
+          await delay(20);
+          return ledgerRowsFor(...args);
+        },
       },
       readLedgerLines: () => rows.map(row => JSON.stringify(row)),
       runOne: (id) => {
