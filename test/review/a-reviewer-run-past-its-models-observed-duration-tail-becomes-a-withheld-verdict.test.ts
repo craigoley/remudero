@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { appendLedger } from "#src/lib/ledger.js";
+import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { reviewerShadowStep } from "#src/lib/reviewer-health.js";
 import { escalatedReviewerTailBound, onlyDurationTailStops, reviewerDurationTail } from "#src/lib/reviewer-duration-tail.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
+import { readLedgerLines } from "#src/lib/status.js";
 import { withheldEvaluatorsForInput, reviewWithheldLadder } from "#src/lib/sweep.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -248,4 +250,25 @@ test("an input withheld only by duration-tail stops on every eligible provider r
   // Before every eligible provider has tried, a tail-only input still reroutes as before.
   assert.equal(reviewWithheldLadder(view, [...withheld("r1", "codex", REASON), ...withheld("r2", "codex", REASON)])?.rung, 2);
   assert.equal(onlyDurationTailStops([]), false);
+});
+
+test("a record-only judge's withheld duration-tail stop survives ledger rotation", () => {
+  const shadowStep = reviewerShadowStep("review.semantic_incomplete", true);
+  assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(shadowStep), true);
+  const dir = mkdtempSync(join(tmpdir(), "rmd-tail-rotation-"));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  try {
+    appendLedger(ledgerPath, { run_id: "judge-run", task_id: "PR-21708", step: shadowStep, pr_url: PR_URL,
+      head_sha: "b".repeat(40), review_input_digest: "v1:input", reason: REASON } as LedgerLine,
+    { ceilingBytes: Number.MAX_SAFE_INTEGER });
+    for (let i = 0; i < 100; i++) {
+      writeFileSync(ledgerPath, `${JSON.stringify({ run_id: `noise-${i}`, task_id: "NOISE", step: "ci.polling", detail: "x".repeat(80) })}\n`,
+        { flag: "a" });
+    }
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 1024 }).rotated, true);
+    const kept = readLedgerLines(ledgerPath).filter((row) => row.step === shadowStep);
+    assert.deepEqual(kept.map((row) => [row.run_id, row.reason]), [["judge-run", REASON]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

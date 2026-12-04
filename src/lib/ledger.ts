@@ -1067,6 +1067,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "review.semantic_setup_refused",
   // W1-T13380: the sweep retries a reviewer start failure once and holds a repeated one (sweep.ts reviewStartFailures).
   "review.semantic_incomplete",
+  // PR-21708: a record-only judge writes its withheld verdict under the shadow name (W1-T15438); runReview counts the
+  // duration-tail stops among them to widen the next bound at the same input, so rotation must not forget them.
+  "shadow.review.semantic_incomplete",
   "review.ran_from_healed_tree",
   // W1-T1017: W1-T322's ships-unwired advisory floor line. The deciding reader is not code — it is
   // the operator adjudicating W1-T323's advisory-versus-blocking flip against this exact corpus.
