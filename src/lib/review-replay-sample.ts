@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { systemClock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import type { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { createStrictGardenLedgerReader } from "./gardener-runtime.js";
 import { loadReviewerHealthState, reviewerHealthStatePath } from "./reviewer-health.js";
 import { classifyReviewOutcome, reviewReplayInputDigest, type ReviewOutcomeClass,
   type ReviewOutcomeDecision, type ReviewReplayInput } from "./review-outcome-class.js";
@@ -12,6 +13,7 @@ import { gardenLedgerBucket, type GardenAction, type GardenCheckout, type Garden
 export const REVIEW_REPLAY_SAMPLE_PATH = "test/fixtures/review-replay/sample.ndjson";
 export const REVIEW_REPLAY_READ_STEPS = ["review.replay_input", "review.posted", "review.reviewer.skipped",
   "review.reviewer.untasked_defaults", "reviewer.regression_opened", "reviewer.regression_extended"];
+let reviewReplayLedgerReader: ReturnType<typeof createStrictGardenLedgerReader> | undefined;
 export interface ReviewReplayRow {
   ts: string;
   pr_url: string;
@@ -230,8 +232,9 @@ function reviewerRegressionExclusions(stateDir: string): string[] {
 
 function readReviewReplaySample(options: { stateDir: string; generatorRevision: string;
   since?: string; readLedger?: typeof readLedgerUnionRecordsSync }): ReviewReplaySample {
-  const ledger = (options.readLedger ?? readLedgerUnionRecordsSync)(options.stateDir,
-    { step: REVIEW_REPLAY_READ_STEPS, requireArchives: true, refuseIncomplete: true });
+  const ledger = options.readLedger
+    ? options.readLedger(options.stateDir, { step: REVIEW_REPLAY_READ_STEPS, requireArchives: true, refuseIncomplete: true })
+    : (reviewReplayLedgerReader ??= createStrictGardenLedgerReader("review-replay", REVIEW_REPLAY_READ_STEPS))(options.stateDir);
   if (!ledger.ok || ledger.torn > 0) throw new Error("review replay refuses an incomplete ledger union");
   return deriveReviewReplaySample(ledger.rows, { ...options,
     regressedReviewerShas: reviewerRegressionExclusions(options.stateDir) });

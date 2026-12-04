@@ -17,6 +17,7 @@ import { readIncidentLifecycleStore, type IncidentLifecycleRecord } from "./inci
 import { JudgeWorkerFailedError } from "./issue-revalidation-garden.js";
 import type { CapabilityLadder, Mount } from "./mounts.js";
 import { OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEffectiveWindow, selectOpenWeightModel } from "./worker-provider.js";
+import { createGardenLedgerReader } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { reparkStaleRuling } from "./machine-filing.js";
 import { backlogCitedSteps, backlogLandingGuard } from "./backlog-gardener.js";
@@ -1008,6 +1009,7 @@ const fmt = (n: number | null): string => (n === null ? "none" : String(n));
 /** The spec's sources: production readers over `deps`, each replaceable by `overrides`. */
 export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<QueueJudgeSources> = {}): QueueJudgeSources {
   const clock = overrides.clock ?? deps.clock ?? systemClock;
+  const readGardenLedger = createGardenLedgerReader(deps.stateDir, QUEUE_JUDGE_NAME, [...OWN_STEPS, ...EVIDENCE_STEPS, PACKS_LEFT_OUT_STEP]);
   const sources: QueueJudgeSources = {
     repoRoot: deps.repoRoot,
     stateDir: deps.stateDir,
@@ -1015,7 +1017,9 @@ export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<Qu
     plan: () => planInventory(deps.repoRoot, deps.stateDir),
     readShard: (rel) => readFileSync(join(deps.repoRoot, rel), "utf8"),
     ledger: (steps, sinceIso) => {
-      const read = readLedgerUnionRecordsSync(deps.stateDir, { step: steps, refuseIncomplete: true, ...(sinceIso ? { sinceTs: sinceIso } : {}) });
+      const read = readGardenLedger(steps, (rotationRecords, fs) => readLedgerUnionRecordsSync(deps.stateDir, {
+        step: steps, refuseIncomplete: true, ...(sinceIso ? { sinceTs: sinceIso } : {}), rotationRecords,
+      }, fs));
       if (!read.ok) throw new Error(`queue judge: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },

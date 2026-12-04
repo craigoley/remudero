@@ -1,8 +1,12 @@
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { systemClock, type Clock } from "./clock.js";
-import { writeAtomicAsync } from "./fs-race-safe.js";
+import { writeAtomic, writeAtomicAsync } from "./fs-race-safe.js";
+import { createIncrementalLedgerUnion, ledgerRotationDigests, ledgerRotationEntries, realLedgerFs, rotationStatKey, type LedgerGrepFsDeps,
+  type LedgerRotationHook, type LedgerUnionRecordRead } from "./ledger-union.js";
+import { readGardenerOrigin } from "./worker-containment.js";
 
 export const GARDENER_RUNTIME_VERSION = 1;
 export const GARDENER_RUNTIME_FILE = "gardener-runtime.json";
@@ -57,6 +61,99 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
 const time = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const duration = (value: unknown) => value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+
+export interface GardenLedgerReadMetrics {
+  ledger_bytes_read: number;
+  ledger_rotations_parsed: number;
+}
+
+const gardenReadPath = (stateDir: string, name: string): string => join(stateDir, "cache", "garden-ledger-reads", `${name}.json`);
+
+function createGardenLedgerReadReporter(name: string) {
+  let previous: (GardenLedgerReadMetrics & { stateDir: string; passId: string }) | undefined;
+  return (stateDir: string, metrics: GardenLedgerReadMetrics): void => {
+    const origin = readGardenerOrigin();
+    if (origin?.state !== "linked" || origin.name !== name) return;
+    const { passId } = origin;
+    const samePass = previous?.passId === passId && previous.stateDir === stateDir ? previous : undefined;
+    const receipt = { passId, ledger_bytes_read: metrics.ledger_bytes_read + (samePass?.ledger_bytes_read ?? 0),
+      ledger_rotations_parsed: metrics.ledger_rotations_parsed + (samePass?.ledger_rotations_parsed ?? 0) };
+    previous = { ...receipt, stateDir };
+    try {
+      writeAtomic(gardenReadPath(stateDir, name), JSON.stringify(receipt));
+    } catch {
+      // A telemetry write failure leaves the ledger answer and the pass's refusal decision intact.
+    }
+  };
+}
+
+/** Reuse per-step rotation digests while checking every source for torn lines. */
+export function createStrictGardenLedgerReader(name: string, steps: readonly string[]) {
+  let rotationsParsed = 0;
+  const report = createGardenLedgerReadReporter(name);
+  const read = createIncrementalLedgerUnion({ holder: name, reducerVersion: "1", strictFileIdentity: true,
+    // Parse even a malformed line framed as an object that contains no requested step.
+    rawPattern: /(?:)/,
+  }, { ...realLedgerFs,
+    readFileSync(path) {
+      const bytes = realLedgerFs.readFileSync(path);
+      if (ledgerRotationEntries([basename(path)], dirname(path))[0]?.form === "plain") rotationsParsed += 1;
+      return bytes;
+    },
+    gunzipSync(bytes) {
+      const decoded = realLedgerFs.gunzipSync(bytes);
+      rotationsParsed += 1;
+      return decoded;
+    },
+  });
+  return (stateDir: string): LedgerUnionRecordRead => {
+    rotationsParsed = 0;
+    const ledger = read(stateDir, { step: steps, refuseIncomplete: true, requireArchives: true });
+    report(stateDir, { ledger_bytes_read: read.lastPass().readBytes, ledger_rotations_parsed: rotationsParsed });
+    return ledger;
+  };
+}
+
+/** Supply durable rotation digests and record the bytes read by the garden's own strict union call. */
+export function createGardenLedgerReader(stateDir: string, name: string, gardenSteps: readonly string[]) {
+  const report = createGardenLedgerReadReporter(name);
+  const covered = new Set(gardenSteps);
+  return function readGardenLedger(querySteps: readonly string[],
+    readUnion: (rotationRecords: LedgerRotationHook, fs: LedgerGrepFsDeps) => LedgerUnionRecordRead) {
+    let bytesRead = 0;
+    const fs = { ...realLedgerFs, readFileSync: (path: string): Buffer => {
+      const buf = realLedgerFs.readFileSync(path);
+      bytesRead += buf.length;
+      return buf;
+    } };
+    // A digest can answer every slice of its step set. The union still applies each query's own window and refusal rules.
+    const wanted = querySteps.every((step) => covered.has(step)) ? covered : new Set(querySteps);
+    const steps = [...wanted].sort();
+    const key = JSON.stringify(steps);
+    const holder = `${name}.${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+    const digests = ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => typeof row.step === "string" && wanted.has(row.step)), {
+      holder, reducerVersion: `1:${key}`, statKey: (path) => rotationStatKey(fs.statSync(path), true),
+    }, fs);
+    const ledger = readUnion(digests.rotationRecords, fs);
+    const metrics = { ledger_bytes_read: bytesRead, ledger_rotations_parsed: digests.counts().parsed };
+    report(stateDir, metrics);
+    return { ...ledger, metrics };
+  };
+}
+
+/** The child publishes cumulative counters under its scheduler-supplied pass id. One slot per garden. */
+function gardenLedgerReadMetrics(stateDir: string, event: GardenerRuntimeEvent): GardenLedgerReadMetrics | undefined {
+  if (event.passId === null || !["completed", "failed", "cancelled"].includes(event.phase)) return undefined;
+  try {
+    const receipt: unknown = JSON.parse(readFileSync(gardenReadPath(stateDir, event.name), "utf8"));
+    if (object(receipt) && receipt.passId === event.passId && count(receipt.ledger_bytes_read) && count(receipt.ledger_rotations_parsed)) {
+      return { ledger_bytes_read: receipt.ledger_bytes_read, ledger_rotations_parsed: receipt.ledger_rotations_parsed };
+    }
+  } catch {
+    // A pass with no readable receipt has no counter evidence to attach.
+  }
+  return undefined;
+}
 
 /** The median of a list of durations; undefined when it is empty. Pure. */
 export function medianMs(values: readonly number[]): number | undefined {
@@ -208,7 +305,8 @@ export function createGardenerRuntimeWriter(input: {
       if (event.phase === "failed") { entry.failures++; entry.lastFailureAt = event.observedAt; }
       snapshot.observedAt = event.observedAt;
       revision++;
-      input.log("garden.lifecycle", { ...event, repository: input.repository, daemon_run_id: input.daemonRunId });
+      input.log("garden.lifecycle", { ...event, ...gardenLedgerReadMetrics(input.stateDir, event),
+        repository: input.repository, daemon_run_id: input.daemonRunId });
       void flush().catch(() => input.log("garden.telemetry_failed", { name: event.name, reason: "runtime-write-failed" }));
     },
   };

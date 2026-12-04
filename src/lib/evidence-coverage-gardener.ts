@@ -16,6 +16,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { feedbackEntryPath, feedbackEntryRepoPath, readFeedbackEntry, stageFeedbackCapture, type FeedbackEntry } from "./feedback.js";
 import { landFeedbackStatusContent, readQueuedFeedbackRecords, type LandFeedbackOpts } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { createGardenLedgerReader, type GardenLedgerReadMetrics } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 
 /**
@@ -352,7 +353,9 @@ export type EvidenceCoverageFiler = ((followup: EvidenceCoverageFollowup) => voi
   beginPass?: () => void;
 };
 
-export type EvidenceRowsRead = { ok: true; rows: readonly Row[] } | { ok: false; reason: string };
+export type EvidenceRowsRead = ({ ok: true; rows: readonly Row[] } | { ok: false; reason: string }) & {
+  metrics?: GardenLedgerReadMetrics;
+};
 
 export interface EvidenceCoverageInput {
   stateDir: string;
@@ -541,6 +544,7 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
     failed: result.failed.length,
     deferred: result.deferred,
     source_unavailable: result.sourceUnavailable ?? null,
+    ...read.metrics,
   });
   return result;
 }
@@ -614,11 +618,15 @@ export function feedbackEvidenceCoverageFiler(root: string, land: LandFeedbackOp
  *  window is unreadable, and feedback filed into the daemon's own checkout. W1-T9695: a status update
  *  queues under `landingStateRoot` for the per-poll async sweep, so no plan-PR preflight runs on the loop. */
 export function daemonEvidenceCoverageInput(input: { stateDir: string; root: string; log: EvidenceCoverageInput["log"]; landingStateRoot?: string; contextPorts?: EvidenceContextPorts }): EvidenceCoverageInput {
+  const readGardenLedger = createGardenLedgerReader(input.stateDir, "evidence-coverage", EVIDENCE_STEPS);
   return {
     stateDir: input.stateDir,
     readRows: (sinceTs) => {
-      const read = readLedgerUnionRecordsSync(input.stateDir, { sinceTs, step: EVIDENCE_STEPS, refuseIncomplete: true });
-      return read.ok ? { ok: true, rows: read.rows } : { ok: false, reason: `ledger union incomplete: ${read.unread.length} unread` };
+      const read = readGardenLedger(EVIDENCE_STEPS, (rotationRecords, fs) => readLedgerUnionRecordsSync(input.stateDir, {
+        sinceTs, step: EVIDENCE_STEPS, refuseIncomplete: true, rotationRecords,
+      }, fs));
+      return read.ok ? { ok: true, rows: read.rows, metrics: read.metrics }
+        : { ok: false, reason: `ledger union incomplete: ${read.unread.length} unread`, metrics: read.metrics };
     },
     file: feedbackEvidenceCoverageFiler(input.root, input.landingStateRoot === undefined ? {} : { stateRoot: input.landingStateRoot }, input.contextPorts),
     log: input.log,
