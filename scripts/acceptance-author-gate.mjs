@@ -436,13 +436,10 @@ function canonicalTaskScopeResolver({ baseSha, headSha, root, readOpsScope }) {
       return { outcome: "unreadable" };
     }
     if (knownAtHead) return { outcome: "absent" };
-    try {
-      const opsScope = readOpsScope(taskId, ancestor, root);
-      return opsScope.outcome === "unreadable" ? { outcome: "ops-unreadable" } : opsScope;
-    } catch (error) {
-      void error; // Git and parser errors can contain private catalog details.
-      return { outcome: "ops-unreadable" };
-    }
+    // `main` reads the ops record before the verdict and hands the settled scope here: a failed read is already
+    // `unreadable` (its git and parser errors, which can carry private catalog details, never reach this point).
+    const opsScope = readOpsScope(taskId, ancestor, root);
+    return opsScope.outcome === "unreadable" ? { outcome: "ops-unreadable" } : opsScope;
   };
 }
 
@@ -1011,10 +1008,8 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
 // No top-level await: CommonJS importers (src/run-task.ts through tsx's require) cannot load an
 // async module. The pending ops lookup keeps the process alive until its verdict sets exitCode.
 if (isMainModule(import.meta.url)) {
-  Promise.resolve(main(process.argv.slice(2))).catch(error => {
-    console.error(`acceptance-author-gate: REFUSED — gate failed: ${error instanceof Error ? error.message : String(error)}`);
-    process.exitCode = 1;
-  });
+  // A rejected lookup or verdict is an unhandled rejection: the process exits 1, as a thrown synchronous gate did.
+  main(process.argv.slice(2));
 }
 
 /** @param {string} taskId @param {string} mergeBase @param {string} root @param {string | undefined} stateDir

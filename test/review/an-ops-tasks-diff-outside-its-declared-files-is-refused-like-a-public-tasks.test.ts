@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { reviewCommand, runReview, opsReviewRecordForHead, type OpsReviewRecord, type ReviewCommandHost } from "#src/cli/commands/review.js";
+import { judgeReview } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -209,31 +210,42 @@ const reviewedRecord = `- id: ${taskId}
       proof: "grep: READY in src/a.ts"
 `;
 
-function opsCatalogApi(text: string | undefined) {
+/** The ops catalog api: `text` is ops main now; `atMergeBase` is ops main as of the PR merge base (null: no history). */
+function opsCatalogApi(text: string | undefined, atMergeBase: string | null = text ?? null) {
   // A refused read has its own repository: a readable fixture's snapshot is this process's last good one for its name.
   const repository = text === undefined ? "fixture-private/ops-refused" : "fixture-private/ops", base = `repos/${repository}`;
   const hash = (value: string) => createHash("sha1").update(value).digest("hex");
-  const catalog = text ?? "";
-  const commit = hash(`commit ${catalog}`), tree = hash("root"), plan = hash("plan");
-  const blob = hash(`blob ${Buffer.byteLength(catalog)}\0${catalog}`);
+  const catalogs = new Map<string, string>();
+  const commitOf = (catalog: string) => { const commit = hash(`commit ${catalog}`); catalogs.set(commit, catalog); return commit; };
+  const head = commitOf(text ?? ""), historical = atMergeBase === null ? undefined : commitOf(atMergeBase);
+  const historyQueries: URLSearchParams[] = [];
   const api = async (path: string): Promise<unknown> => {
     if (text === undefined) throw new Error("ops catalog read refused");
     if (path === base) return { id: 42, full_name: repository, default_branch: "main" };
-    if (path === `${base}/git/ref/heads/main`) return { object: { type: "commit", sha: commit } };
-    if (path === `${base}/git/commits/${commit}`) return { sha: commit, tree: { sha: tree } };
-    if (path === `${base}/git/trees/${tree}`) return { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] };
-    if (path === `${base}/git/trees/${plan}`) return { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] };
-    assert.equal(path, `${base}/git/blobs/${blob}`);
-    return { sha: blob, encoding: "base64", size: Buffer.byteLength(catalog), content: Buffer.from(catalog).toString("base64") };
+    if (path === `${base}/git/ref/heads/main`) return { object: { type: "commit", sha: head } };
+    if (path.startsWith(`${base}/commits?`)) {
+      historyQueries.push(new URLSearchParams(path.slice(path.indexOf("?") + 1)));
+      return historical === undefined ? [] : [{ sha: historical }];
+    }
+    for (const [commit, catalog] of catalogs) {
+      const tree = hash(`root ${catalog}`), plan = hash(`plan ${catalog}`);
+      const blob = hash(`blob ${Buffer.byteLength(catalog)}\0${catalog}`);
+      if (path === `${base}/git/commits/${commit}`) return { sha: commit, tree: { sha: tree } };
+      if (path === `${base}/git/trees/${tree}`) return { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] };
+      if (path === `${base}/git/trees/${plan}`) return { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] };
+      if (path === `${base}/git/blobs/${blob}`) return { sha: blob, encoding: "base64", size: Buffer.byteLength(catalog), content: Buffer.from(catalog).toString("base64") };
+    }
+    assert.fail(`unexpected ops catalog read: ${path}`);
   };
-  return { repository, api };
+  return { repository, api, historyQueries };
 }
 
 const modified = (path: string, line: string) =>
   `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${line}\n`;
 
 /** One real `rmd review` of an ops task's head whose PR diff names `changed`, with the catalog record `text` (null: refused). */
-async function reviewOpsHead(t: TestContext, changed: string[], text: string | null = reviewedRecord) {
+async function reviewOpsHead(t: TestContext, changed: string[], text: string | null = reviewedRecord,
+  atMergeBase: string | null = text) {
   const root = mkdtempSync(join(tmpdir(), "rmd-ops-scope-review-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "repos"));
@@ -241,7 +253,7 @@ async function reviewOpsHead(t: TestContext, changed: string[], text: string | n
     "plan/tasks.yaml": "[]\n", "src/a.ts": "READY\n", "src/b.ts": "extra\n",
   } }).clone;
   const head = subject.git("rev-parse", "HEAD"), prUrl = "https://github.com/fixture/subject/pull/42";
-  const ops = opsCatalogApi(text ?? undefined);
+  const ops = opsCatalogApi(text ?? undefined, atMergeBase);
   mkdirSync(join(root, "state"));
   writeFileSync(join(root, "state", "plan-destination.json"), JSON.stringify({ repository: ops.repository, kinds: [] }));
   const view = { number: 42, state: "open", merged: false, html_url: prUrl, body: `Remudero-Task: ${taskId}`,
@@ -291,7 +303,8 @@ async function reviewOpsHead(t: TestContext, changed: string[], text: string | n
   const rows = readLedgerLines(join(root, "state", "ledger.ndjson"));
   const read = opsReviewRecordForHead(rows, prUrl, head);
   const record = read.status === "found" ? (read as { record: OpsReviewRecord }).record : undefined;
-  return { code, lines, rows, record, published: readFileSync(join(shim.dir, "calls.log"), "utf8") };
+  return { code, lines, rows, record, published: readFileSync(join(shim.dir, "calls.log"), "utf8"), ops,
+    headCommitTime: subject.git("show", "-s", "--format=%cI", head) };
 }
 
 test("W1-T14974 criterion 1: the review lane refuses an ops task's diff outside its catalog files:", async t => {
@@ -322,4 +335,41 @@ test("W1-T14974 criterion 2: an ops record the review lane cannot read keeps the
   assert.ok(run.rows.some(row => row.step === "review.catalog.unreadable"), "the unread catalog is ledgered");
   assert.equal(run.record, undefined, "no verdict record is written");
   assert.doesNotMatch(`${run.lines.join("\n")}\n${run.published}`, /canonical-task-scope|remudero-review=(failure|success)/);
+});
+
+test("W1-T14974 criterion 1: the review lane judges the ops record at the merge base, not a later amendment", async t => {
+  // The ops record at the PR merge base declares [src/a.ts]; an amendment since then widened ops main to both paths.
+  const amended = reviewedRecord.replace("files: [src/a.ts]", "files: [src/a.ts, src/b.ts]");
+  const run = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"], amended, reviewedRecord);
+  assert.equal(run.code, 1, run.lines.join("\n"));
+  assert.equal(run.record?.state, "failure", run.lines.join("\n"));
+  const scope = run.record!.criteria.filter(criterion => !criterion.met);
+  assert.equal(scope.length, 1, JSON.stringify(run.record!.criteria));
+  assert.match(scope[0]!.reason, new RegExp(`canonical-task-scope-exceeded.*${taskId} changes paths outside .*"src/b\\.ts"`));
+  // The shared reader selected ops history at the merge base's commit time (here the head is the merge base).
+  assert.deepEqual(run.ops.historyQueries.map(query => [query.get("sha"), query.get("until")]), [["main", run.headCommitTime]]);
+});
+
+test("W1-T14974 criterion 2: an ops record the review lane cannot read at the merge base is named, never a refusal", async t => {
+  const run = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"], reviewedRecord, null);
+  assert.equal(run.code, 0, run.lines.join("\n"));
+  assert.equal(run.record?.state, "success", run.lines.join("\n"));
+  assert.ok(run.lines.some(line => line === `rmd review: ${taskId} scope unenforced: ops record unreadable at the merge base`),
+    run.lines.join("\n"));
+  assert.doesNotMatch(`${run.lines.join("\n")}\n${run.published}`, /canonical-task-scope/);
+});
+
+test("W1-T14974 criterion 1: a canonical scope refusal in the evidence is one unmet criterion of the verdict", () => {
+  const criteria = [{ claim: "the threshold is corrected", proof: "policy threshold corrected and verified" }];
+  const evidence = { diff: modified("src/a.ts", "READY") + modified("src/b.ts", "extra"),
+    report: "REPORT\n- policy threshold corrected and verified.\nPR_URL: https://github.com/o/r/pull/7",
+    planLint: { ran: true as const, label: "fixture", checked: 1, violations: [] } };
+  const inScope = judgeReview(criteria, evidence);
+  assert.equal(inScope.state, "success", "the control: the same evidence without a refusal passes");
+  const refused = judgeReview(criteria, { ...evidence, canonicalScopeRefusal: {
+    defect: "canonical-task-scope-exceeded", message: `${taskId} changes paths outside its declared scope: "src/b.ts".` } });
+  assert.equal(refused.state, "failure");
+  const unmet = refused.criteria.filter(criterion => !criterion.met);
+  assert.deepEqual(unmet.map(criterion => [criterion.claim, criterion.reason]), [["the diff stays inside the task's declared files",
+    `canonical-task-scope-exceeded: ${taskId} changes paths outside its declared scope: "src/b.ts".`]]);
 });
