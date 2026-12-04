@@ -954,12 +954,13 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
     : { returned: false, judgment };
 }
 
-/** Whether `rec` had a counted outcome (a post or a counted failure) by `at`, when a run that pooled it was judged. An
- *  outcome without a completion time, or a run without a judgment time, is taken as counted. */
+/** Whether `rec` had a counted outcome (a post or a counted failure) by `at`, when a run that pooled it was judged. Only
+ *  the unit's frozen first trial dates it: a later retry on the same SHA moves its completion and failure times. An
+ *  outcome with no first trial (an older checkpoint), or a run without a judgment time, is taken as counted. */
 function countedBy(rec: ReviewerShaRecord, at: string | undefined): boolean {
   return Object.entries(rec.units).some(([unit, cls]) => {
     if (!isCountedOutcome(cls)) return false;
-    const completed = rec.unitOutcomeAt?.[unit];
+    const completed = rec.unitFirstCounted?.[unit]?.at;
     return at === undefined || completed === undefined || completed <= at;
   });
 }

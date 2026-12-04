@@ -134,15 +134,23 @@ function parentAndDescendant(parentLate: boolean, parent = { posted: 0, refused:
 
 /** A 4 of 8 opening, a lull, and a second burst whose 4 of 5 run pools an older SHA's late refusals. The older SHA is a
  *  code ancestor of the opening SHA and its own 2 of 2 never read regressed, but it first records between the bursts. */
-function pooledAncestor() {
+function pooledAncestor(retried = false) {
   const shape = incidentAt({ k: 4, n: 8 });
   const state = shape.state;
   const opening = state.shas[shape.incident.regressedSha]!;
   const lull = shaRecord(fake("pooled-lull"), ++state.seq, 1, 0);
   const older = shaRecord(fake("pooled-older"), ++state.seq, 0, 2);
+  older.unitFailureAt = { ...older.unitOutcomeAt }; // As ingestion records each refusal's time.
   const burst = shaRecord(fake("pooled-burst"), ++state.seq, 1, 2, tick());
   burst.regressedRun = { k: 4, n: 5, shas: 2, since: lull.sha };
   for (const rec of [lull, older, burst]) state.shas[rec.sha] = rec;
+  if (retried) {
+    // A routine retry posts both of the older SHA's refused heads again on that same SHA after the burst was judged.
+    health.ingestReviewerHealthRows(state, Object.keys(older.units).map((unit) => {
+      const [pr_url, head_sha] = unit.split("#");
+      return { pr_url, head_sha, reviewer_code_sha: older.sha, ts: tick(), step: "review.posted" };
+    }));
+  }
   return { shape, opening, lull, older, burst, chain: [fake("before-pooled"), older.sha, opening.sha, lull.sha, burst.sha] };
 }
 
@@ -415,10 +423,12 @@ test("the sequential close requires successful reviews of the affected PR heads 
 
   // The second burst's 4 of 5 run pools an older SHA's two late refusals, though that SHA's own sample never read regressed.
   // It is a code ancestor of the opening SHA, so the window starts there and its heads need a retest too.
-  {
-    const { shape: pooledShape, older, opening, lull, burst, chain } = pooledAncestor();
+  // A retry that posts the older SHA's heads again on that same SHA moves their completion times past the burst, but
+  // their first trials still pooled into the run, and a post on the original SHA is no retest on later code.
+  for (const retried of [false, true]) {
+    const { shape: pooledShape, older, opening, lull, burst, chain } = pooledAncestor(retried);
     const state = structuredClone(pooledShape.state);
-    const fixed = fake("fixed-after-pooled-ancestor");
+    const fixed = fake(`fixed-after-pooled-ancestor-${retried}`);
     state.shas[fixed] = patternRecord(fixed, ++state.seq, "p", []);
     const ordered = await health.sequentialCodeOrder(state, state.incident!, fixed, chainGit([...chain, fixed]));
     assert.deepEqual(ordered, [older.sha, opening.sha, lull.sha, burst.sha, fixed], "the pooled ancestor starts the window");
@@ -431,7 +441,7 @@ test("the sequential close requires successful reviews of the affected PR heads 
     const n = Array.from({ length: 400 }, (_, i) => i + 1).find((m) => closesWith([...olderHeads, ...otherHeads], m) === "sequential");
     assert.ok(n !== undefined, "it closes once every head is retested");
     for (const m of [n, n * 4]) {
-      assert.notEqual(closesWith(otherHeads, m), "sequential", `the pooled ancestor's untested heads keep it open at ${m}`);
+      assert.notEqual(closesWith(otherHeads, m), "sequential", `the pooled ancestor's untested heads keep it open at ${m} (retried: ${retried})`);
     }
   }
 
@@ -725,6 +735,38 @@ test("a storm that came and went is measured at the rate across the whole incide
     if (back.test?.kind === "sequential") carriedClose = { n, levelLower: back.test.levelLower };
   }
   assert.equal(carriedClose?.levelLower, wholeWindow, "the healthy pre-incident posts stay out of the window's 8 of 14");
+
+  // A routine retry posts the older SHA's refused heads again on that same SHA after the burst was judged. Their first
+  // trials pooled into the burst's run, so the older SHA still starts the window and its sample stays in the bound.
+  const retriedShape = pooledAncestor(true);
+  const retriedState = structuredClone(retriedShape.shape.state);
+  const fixedAfterRetry = fake("fixed-after-pooled-retry");
+  retriedState.shas[fixedAfterRetry] = patternRecord(fixedAfterRetry, ++retriedState.seq, "p", []);
+  const retriedPath = (await health.sequentialCodeOrder(retriedState, retriedState.incident!, fixedAfterRetry,
+    chainGit([...retriedShape.chain, fixedAfterRetry])))!;
+  assert.deepEqual(retriedPath, [retriedShape.older.sha, retriedShape.opening.sha, retriedShape.lull.sha, retriedShape.burst.sha,
+    fixedAfterRetry], "a retry on the same SHA does not drop a SHA whose first trials pooled into the run");
+  const retriedWindow = [retriedShape.older, retriedShape.opening, retriedShape.lull, retriedShape.burst]
+    .map((rec) => health.shaCounts(retriedState.shas[rec.sha]!))
+    .reduce((sum, c) => ({ k: sum.k + c.k, n: sum.n + c.n }), { k: 0, n: 0 });
+  const retriedHeads = [...affectedHeads(retriedState), ...Object.keys(retriedShape.older.units)];
+  let retriedClose: number | undefined;
+  for (let n = 1; n <= 2_000 && retriedClose === undefined; n++) {
+    retriedState.shas[fixedAfterRetry] = patternRecord(fixedAfterRetry, retriedState.shas[fixedAfterRetry]!.seq, "p".repeat(n), retriedHeads);
+    const back = health.returnedToBaseline(retriedState, retriedState.incident!, fixedAfterRetry, retriedPath);
+    if (back.test?.kind === "sequential") {
+      retriedClose = n;
+      assert.equal(back.test.levelLower, Math.min(health.sequentialCloseEvidence(0, 1, retriedWindow).levelLower,
+        health.sequentialCloseEvidence(0, 1, { k: 4, n: 5 }).levelLower), `the window's ${retriedWindow.k} of ${retriedWindow.n}`);
+    }
+  }
+  assert.ok(retriedClose !== undefined, "it closes once every head is retested");
+  // An older checkpoint kept no first trials. The retry's completion and failure times are not the run's, so such a SHA
+  // still counts as pooled rather than being dropped on a moved time.
+  const legacyRetried = structuredClone(retriedState);
+  delete legacyRetried.shas[retriedShape.older.sha]!.unitFirstCounted;
+  assert.deepEqual(await health.sequentialCodeOrder(legacyRetried, legacyRetried.incident!, fixedAfterRetry,
+    chainGit([...retriedShape.chain, fixedAfterRetry])), retriedPath, "a checkpoint without first trials keeps the pooled SHA");
 
 });
 
