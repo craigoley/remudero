@@ -11,6 +11,21 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // @census-reads: src/ scripts/plan-reader-catalog-baseline.json
 const baselinePath = "scripts/plan-reader-catalog-baseline.json";
 const planPath = /(?:^|[\\/])tasks\.yaml$/;
+const planModule = "src/lib/plan.ts";
+/** Every call that reads a checkout's task plan without naming its path: plan.ts's checkout and ref loaders, the
+ *  gardener inventory, and the wrappers other modules export so their callers never name a plan.ts loader. */
+const planLoaders = new Set([
+  // src/lib/plan.ts: each exported loadPlan* except loadPlanFromYaml, which parses text its caller already holds.
+  "loadPlan", "loadPlanAtRef", "loadPlanAtRefAsync", "loadPlanForLayout", "loadPlanKeepingUnseenDependencies",
+  "loadPlanQuarantiningDuplicates", "loadPlanReusingParses",
+  "planInventory",
+  "loadTargetPlanForReload", "loadTargetPlanOrEmptyWhenAbsent", "loadTargetPlanQuarantiningDuplicates",
+  "loadDaemonPlan", "daemonPlanReaders", "syncPlanFromOrigin", "syncPlanFromOriginAsync", "syncPlanOrRefuse",
+  "syncPlanOrRefuseAsync",
+  "loadLocalReleasePlan", "loadPublicPlanWithDeferredDependencies", "readReleasePublicPlan",
+  "readServePlanAtRef", "readServePlanOffLoop", "threadPlanLoad", "readLadderPlan", "readPlanBase",
+]);
+const planLoaderText = new RegExp(`${[...planLoaders].join("|")}|tasks\\.yaml`);
 
 function isPlanReaderCallee(callee: CallExpression["callee"]): boolean {
   switch (callee.type) {
@@ -22,7 +37,7 @@ function isPlanReaderCallee(callee: CallExpression["callee"]): boolean {
       return callee.operator === "??" && (isPlanReaderCallee(callee.left) || isPlanReaderCallee(callee.right));
   }
   const name = callee.type === "MemberExpression" ? callee.property : callee;
-  return name.type === "Identifier" && (name.value === "loadPlan" || name.value === "planInventory");
+  return name.type === "Identifier" && planLoaders.has(name.value);
 }
 
 function containsPlanReader(node: unknown): boolean {
@@ -40,7 +55,7 @@ function planReaders(root: string): string[] {
     .map(file => relative(root, join(file.parentPath, file.name)).split(sep).join("/"))
     .filter(file => {
       const source = readFileSync(join(root, file), "utf8");
-      if (!/loadPlan|planInventory|tasks\.yaml/.test(source)) return false;
+      if (!planLoaderText.test(source)) return false;
       return containsPlanReader(parseSync(source, { syntax: "typescript" }));
     })
     .sort();
@@ -92,11 +107,14 @@ test("W1-T14832 criterion 1: names every unlisted source file that calls a plan 
       "src/nested/fallback.ts": "(deps.plan ?? loadPlan)(path);",
       "src/nested/inventory.ts": "planInventory\n  (root, state);",
       "src/nested/joined-path.ts": 'const planFile = join(root, "plan", "tasks.yaml");',
+      "src/nested/layout.ts": "loadPlanForLayout(resolveRepoLayout(root));",
       "src/nested/optional-call.ts": "deps.planInventory?.(root, state);",
       "src/nested/optional-member.ts": "deps?.loadPlan(path);",
       "src/nested/override.ts": "(deps.loadPlan ?? instancePlanLoader(root))(path);",
       "src/nested/relative-path.ts": 'const planFile = "plan/tasks.yaml";',
       "src/nested/template-path.ts": 'const planFile = `${root}/plan/tasks.yaml`;',
+      "src/nested/wrapper.ts": "const plan = loadTargetPlanForReload(path, repo);",
+      "src/nested/yaml-text.ts": "loadPlanFromYaml(text, label);",
       "src/nested/comment.ts": '// loadPlan(path) reads "plan/tasks.yaml"',
       "src/nested/declaration.ts": "function loadPlan() {}",
       "src/nested/reference.ts": "register(deps?.loadPlan);",
@@ -109,11 +127,13 @@ test("W1-T14832 criterion 1: names every unlisted source file that calls a plan 
       "src/nested/fallback.ts",
       "src/nested/inventory.ts",
       "src/nested/joined-path.ts",
+      "src/nested/layout.ts",
       "src/nested/optional-call.ts",
       "src/nested/optional-member.ts",
       "src/nested/override.ts",
       "src/nested/relative-path.ts",
       "src/nested/template-path.ts",
+      "src/nested/wrapper.ts",
     ]);
     assert.throws(() => assertCatalogCensus(readers, []), {
       message: readers.map(file => `${file}: plan reader missing from ${baselinePath}`).join("\n"),
@@ -146,6 +166,19 @@ test("W1-T14832 criterion 2: requires valid catalog entries and rejects stale fi
 test("W1-T14832 criterion 3: the committed baseline covers the current plan readers", () => {
   const readers = planReaders(REPO_ROOT);
   assert.ok(readers.includes("src/lib/plan.ts"), "the census must find the checkout's plan loader");
+  const exported = new Map<string, string>();
+  for (const file of globSync("src/**/*.ts", { cwd: REPO_ROOT })) {
+    for (const match of readFileSync(join(REPO_ROOT, file), "utf8").matchAll(/^export (?:async )?function (\w+)/gm)) {
+      exported.set(match[1]!, file.split(sep).join("/"));
+    }
+  }
+  const planModuleLoaders = [...exported].filter(([name, file]) =>
+    file === planModule && name.startsWith("loadPlan") && name !== "loadPlanFromYaml").map(([name]) => name);
+  assert.ok(planModuleLoaders.includes("loadPlanForLayout"), `the census must read ${planModule}'s exports`);
+  assert.deepEqual(planModuleLoaders.filter(name => !planLoaders.has(name)), [],
+    `every ${planModule} loader must be a recognised plan reader`);
+  assert.deepEqual([...planLoaders].filter(name => !exported.has(name)), [],
+    "every recognised plan reader must still be an exported src function");
   const baseline: unknown = JSON.parse(readFileSync(join(REPO_ROOT, baselinePath), "utf8"));
   assertCatalogCensus(readers, baseline);
 });
