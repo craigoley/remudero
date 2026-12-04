@@ -15,6 +15,7 @@ import type { WorkflowRunJobObservation, WorkflowRunObservation } from "./workfl
 // W1-T2384: import from the leaf; even a type import from sweep.js closes a cycle. See supersession.ts.
 import type { SupersessionVerdict } from "./supersession.js";
 import { withGhBudgetReading, type GhBudgetReading } from "./github-transport.js";
+import { INLINE_NOTE_MARKER_PREFIX } from "./review-inline-notes.js";
 export {
   createGhCallPacer,
   DEFAULT_GH_PACE_FLOOR_FRACTION,
@@ -1134,7 +1135,10 @@ export function classifyScannerBlocker(
     return ambiguousScanner("unreadable", "review comment listing was not a complete page");
   }
   const threads = comments as RestReviewComment[];
-  const foreign = threads.filter((c) => (c.user ? c.user.login : undefined) !== CODE_SCANNING_BOT_LOGIN);
+  // W1-T15992: a bot's inline review note (it opens with the note marker) is advice on the diff, never a scanner thread.
+  const reviewNote = (c: RestReviewComment) => (c.user ? c.user.type : undefined) === "Bot" &&
+    typeof c.body === "string" && c.body.startsWith(INLINE_NOTE_MARKER_PREFIX);
+  const foreign = threads.filter((c) => (c.user ? c.user.login : undefined) !== CODE_SCANNING_BOT_LOGIN && !reviewNote(c));
   const humans = foreign.filter((c) => (c.user ? c.user.type : undefined) !== "Bot");
   if (humans.length > 0) {
     return ambiguousScanner("human-thread", `${humans.length} review comment(s) not authored by a bot`);
@@ -1179,7 +1183,9 @@ export function classifyScannerBlocker(
     return ambiguousScanner("stale", `the PR head moved between the listing and the merge-fact read`);
   }
   const alertNumber = alert.number;
-  if (!threads.some((c) => threadCitesAlert(c, alertNumber))) {
+  // Only the code-scanning bot's own unmarked thread is evidence: a review note may quote the alert URL.
+  const scannerThreads = threads.filter((c) => (c.user ? c.user.login : undefined) === CODE_SCANNING_BOT_LOGIN && !reviewNote(c));
+  if (!scannerThreads.some((c) => threadCitesAlert(c, alertNumber))) {
     return ambiguousScanner("unthreaded", `no code-scanning review thread cites alert #${alertNumber}`);
   }
   return {
