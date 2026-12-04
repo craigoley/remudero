@@ -1,4 +1,4 @@
-// @census-reads: .github/workflows/ci.yml .github/workflows/ci-gate.yml stryker.conf.json src/lib/classify.ts scripts/mutation-split.mjs test/helpers/repo-root.ts test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts — the two workflows, the Stryker config, the mutated module, the split script, the root helper, itself.
+// @census-reads: .github/workflows/ci.yml .github/workflows/ci-gate.yml stryker.conf.json src/lib/classify.ts scripts/mutation-split.mjs test/helpers/repo-root.ts test/helpers/gh-stub.ts test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts — the two workflows, the Stryker config, the mutated module, the split script, the root helper, itself.
 /**
  * W1-T15950 — mutation-ratchet's 32-minute ceiling (W1-T10217, #13422) was sized from cold runs of an
  * older Stryker command. #14217 and #14522 then added two test files to stryker.conf.json's
@@ -18,12 +18,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 
 import { chooseSplit, mergeHalves, mutantSpans, mutatedFile, parseRange } from "#scripts/mutation-split.mjs";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { ghStubPath, pathWith } from "#test/helpers/gh-stub.js";
 import { repoRoot } from "#test/helpers/repo-root.js";
 
 /** One measured cold Stryker run of the mutation-ratchet job (GitHub Actions job id), read from its log:
@@ -241,22 +242,23 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   // Run the real step with a stubbed gh and sleep: a failed read (the HTTP 502 that ended the first measured run of
   // this job on 12-04) polls again, a successful shard ends the wait, and any other ending fails closed.
   const runWait = (answers: string[]) => {
-    const bin = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-wait-`));
+    const state = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-wait-`));
+    const calls = join(state, "calls");
+    writeFileSync(calls, "0");
+    const replies = answers
+      .map((a, i) => (a === "502" ? `[ "$n" = ${i} ] && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }` : `[ "$n" = ${i} ] && { echo "${a}"; exit 0; }`))
+      .join("\n");
+    const bin = ghStubPath(`#!/usr/bin/env bash\nn=$(cat "${calls}"); echo $((n + 1)) > "${calls}"\n${replies}\nexit 1\n`);
     try {
-      const calls = join(bin, "calls");
-      writeFileSync(calls, "0");
-      const gh = answers
-        .map((a, i) => (a === "502" ? `[ "$n" = ${i} ] && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }` : `[ "$n" = ${i} ] && { echo "${a}"; exit 0; }`))
-        .join("\n");
-      writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash\nn=$(cat "${calls}"); echo $((n + 1)) > "${calls}"\n${gh}\nexit 1\n`, { mode: 0o755 });
       writeFileSync(join(bin, "sleep"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
       const res = spawnSync("bash", ["-e", "-c", wait!.run!], {
         encoding: "utf8",
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "1" },
+        env: { ...process.env, PATH: pathWith(bin), GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "1" },
       });
       return { status: res.status, out: res.stdout + res.stderr, calls: Number(readFileSync(calls, "utf8")) };
     } finally {
-      rmSync(bin, { recursive: true, force: true });
+      rmSync(state, { recursive: true, force: true });
+      rmSync(dirname(bin), { recursive: true, force: true });
     }
   };
   const retried = runWait(["502", "in_progress null", "completed success"]);
