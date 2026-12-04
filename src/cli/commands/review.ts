@@ -2189,7 +2189,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         const reviewerClockBoundMs =
           host.reviewerClockBoundMs(args.reviewerClockBoundMs);
         const reviewerClockBound = { clockBound: { boundMs: reviewerClockBoundMs } };
-        // PR-21709: each duration-tail stop already withheld at this PR, head and input doubles the tail bound (none is armed
+        // PR-21708: each duration-tail stop already withheld at this PR, head and input doubles the tail bound (none is armed
         // once it reaches the clock bound), so a large change's repeat review gets room to finish instead of holding.
         const priorTailStops = withheldEvaluatorsForInput({ prUrl, headSha, reviewInputDigest: inputDigest }, reviewerHistory)
           .attempts.filter((attempt) => attempt.cause === REVIEWER_DURATION_TAIL).length;

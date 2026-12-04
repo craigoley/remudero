@@ -20061,7 +20061,7 @@ export function reviewWithheldLadder(
   const exhausted = withheld.exclusionUnhonoured ||
     (withheld.eligible !== undefined && withheld.eligible.every((provider) => tried.includes(provider)));
   if (!exhausted && tried.length === 0) return undefined;
-  // PR-21709: an input whose every withheld attempt was a duration-tail stop never holds. The next review of the same
+  // PR-21708: an input whose every withheld attempt was a duration-tail stop never holds. The next review of the same
   // input doubles its own tail bound (and arms none at the clock bound), so re-admitting it converges on a verdict.
   if (exhausted && onlyDurationTailStops(withheld.attempts)) return undefined;
   const named = withheld.attempts.map((attempt, i) => withheldAttemptText(attempt, i + 1)).join("; ");

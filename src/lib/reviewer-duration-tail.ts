@@ -28,7 +28,7 @@ export function reviewerDurationTail(rows: readonly Record<string, unknown>[], m
   return center + SIGNAL_SIGMAS * noise;
 }
 
-/** PR-21709: the tail is blind to how large the reviewed change is, so a large PR overran it on every provider and held
+/** PR-21708: the tail is blind to how large the reviewed change is, so a large PR overran it on every provider and held
  *  until a new head was pushed (remudero-ops #2668, #2669, #2702, #2784). Each duration-tail stop already withheld at
  *  this input doubles the bound. Once the doubled bound reaches the reviewer's own clock bound, no tail stop is armed
  *  and the clock bound alone governs, so a repeat review of the same input always gets the room to finish. */
