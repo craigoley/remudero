@@ -86,6 +86,7 @@ export const REGISTERED_GARDEN_NAMES = [
   // W1-T13750: work held by a known transient refusal is re-probed on the events that can clear it, then re-run
   // through its own path (the operator's own refused `rmd approve`, or the action's own next pass).
   "stuck-state",
+  "papercuts",
 ] as const;
 
 export type RegisteredGardenName = (typeof REGISTERED_GARDEN_NAMES)[number];
@@ -307,6 +308,7 @@ const sameInterval = (intervalMs: number) => intervalMs;
 
 /** The flow garden reports once a UTC day; an hourly due probe finds the new day without a child per poll. */
 const FLOW_DUE_PROBE_INTERVAL_MS = 60 * 60 * 1000;
+const PAPERCUTS_DEFERRAL_RETRY_MS = 5 * 60_000;
 
 export function gardenSchedule(name: RegisteredGardenName): GardenSchedule {
   if (name === "inbox") return { intervalFor: i => Math.max(i, 15 * 60_000), minIntervalMs: 15 * 60_000, hourly: false };
@@ -316,7 +318,7 @@ export function gardenSchedule(name: RegisteredGardenName): GardenSchedule {
   if (name === "flow-remedy") return { intervalFor: sameInterval, minIntervalMs: HOST_RESOURCE_MIN_INTERVAL_MS, hourly: false };
   if (name === "overseer") return { intervalFor: (i) => Math.max(i, OVERSEER_MIN_INTERVAL_MS), minIntervalMs: 0, hourly: false };
   if (name === "scout") return { intervalFor: (i) => Math.max(i, SCOUT_MIN_INTERVAL_MS), minIntervalMs: 0, hourly: false };
-  if (name === "flow" || name === "fix-lane") return { intervalFor: (i) => Math.max(i, FLOW_DUE_PROBE_INTERVAL_MS), minIntervalMs: 0, hourly: false };
+  if (name === "flow" || name === "fix-lane" || name === "papercuts") return { intervalFor: (i) => Math.max(i, FLOW_DUE_PROBE_INTERVAL_MS), minIntervalMs: 0, hourly: false };
   if (name === "issue-revalidation") {
     return { intervalFor: (i) => Math.max(i, ISSUE_REVALIDATION_MIN_INTERVAL_MS), minIntervalMs: ISSUE_REVALIDATION_MIN_INTERVAL_MS, hourly: false };
   }
@@ -475,6 +477,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
   let lastStartMs = -Infinity;
   let reportedBucket: number | undefined;
   let idleBucket: number | undefined;
+  let deferredRetry: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
   // W1-T9975: each completed pass's due interval, and the open due period's first ask.
   const dueIntervalsMs: number[] = [];
   let lastCompletionMs: number | undefined;
@@ -484,16 +487,20 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     try { wiring.observe?.(event); }
     catch { wiring.log("garden.telemetry_failed", { name, reason: "observer-failed" }); }
   };
-  const nextEligibleCheck = (): string => {
-    const now = clock.now();
+  const nextRegularCheck = (now: number): number => {
     const earliest = Math.max(now, lastStartMs + schedule.minIntervalMs);
     const ticks = Math.max(1, Math.ceil((earliest - timerAnchorMs) / timerIntervalMs));
     const next = timerAnchorMs + ticks * timerIntervalMs;
-    return fixedClock(next <= now ? next + timerIntervalMs : next).iso();
+    return next <= now ? next + timerIntervalMs : next;
+  };
+  const clearDeferredRetry = (): void => {
+    if (deferredRetry === undefined) return;
+    clearTimeout(deferredRetry.timer);
+    deferredRetry = undefined;
   };
   const event = (phase: GardenerRuntimeEvent["phase"], fields: Partial<GardenerRuntimeEvent> = {}): GardenerRuntimeEvent => ({
     name, phase, observedAt: clock.iso(), passId: null,
-    nextDueAt: nextEligibleCheck(),
+    nextDueAt: fixedClock(Math.min(nextRegularCheck(clock.now()), deferredRetry?.at ?? Infinity)).iso(),
     queueMs: null, executionMs: null, exit: null, reason: null, ...fields,
   });
   const idle = (bucket: number): void => {
@@ -543,7 +550,9 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       // is not child execution, and the persisted card can correlate this row.
       const finishedMs = clock.now();
       let dueIntervalMs: number | undefined;
-      if (!deferred) {
+      if (deferred) {
+        scheduleDeferredRetry(finishedMs);
+      } else {
         if (lastCompletionMs !== undefined && periodFirstAskMs !== undefined) {
           dueIntervalMs = Math.max(0, periodFirstAskMs - lastCompletionMs);
           dueIntervalsMs.push(dueIntervalMs);
@@ -578,6 +587,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
   };
   const tick = (): void => {
     if (running || signal.stopped || clock.now() - lastStartMs < schedule.minIntervalMs) return;
+    clearDeferredRetry();
     const bucket = gardenLedgerBucket(clock);
     const hourly = schedule.hourly && bucket !== reportedBucket;
     if (!hourly && wiring.due) {
@@ -604,12 +614,25 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     }
     runPass(bucket, hourly);
   };
+  const scheduleDeferredRetry = (finishedMs: number): void => {
+    if (name !== "papercuts" || signal.stopped) return;
+    // Re-ask for the same due period after boot pressure eases, without moving the hourly timer.
+    const at = finishedMs + PAPERCUTS_DEFERRAL_RETRY_MS;
+    if (at >= nextRegularCheck(finishedMs)) return;
+    const timer = setTimeout(() => {
+      deferredRetry = undefined;
+      tick();
+    }, PAPERCUTS_DEFERRAL_RETRY_MS);
+    timer.unref?.();
+    deferredRetry = { at, timer };
+  };
   tick();
   const timer = setInterval(tick, timerIntervalMs);
   timer.unref?.();
   return {
     stop: () => {
       signal.stopped = true;
+      clearDeferredRetry();
       clearInterval(timer);
     },
   };

@@ -111,7 +111,7 @@ import {
   type DisarmOutcome,
   type StackPrerequisiteCheck,
 } from "./arm-auto-merge.js";
-import { diagnoseBodyDefects, type BodyRepairDeps } from "./body-repair.js";
+import { diagnoseBodyDefects, planFilingAcceptanceCure, type BodyCriterion, type BodyRepairDeps, type PlanFilingDiffAtHead } from "./body-repair.js";
 import { RATCHET_JUDGE_DECIDED_STEP, armedRejudgeHold, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetReadsAnyPath, withheldRatchetFixRoute, type MergedRatchetJudgement, type SweepFixRoute } from "./merged-ratchet-verdict.js";
 import { MAX_PLAN_REPAIR_STRIKES, planCappedRepair, judgeCappedRepair } from "./classify.js";
 import { DEFAULT_ESTIMATE_MIB, defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, defaultProbe as probeProcess,
@@ -256,6 +256,7 @@ import {
   cappedOverrideFromLedger,
   decideAutoMergeArm,
   extractTaskTrailerId,
+  acceptanceAuthorTimeCheck,
   isCriterionRefusal,
   judgeReview,
   judgeReviewAsync,
@@ -1776,6 +1777,7 @@ export interface BuildSweepEffectsDeps {
    *  wrapper around one network call, so without a seam the only way to cover it is to make a real
    *  one. Production supplies the entrypoint's GitHub body writer. */
   updatePrBodyImpl?: (prUrl: string, body: string) => Promise<void>;
+  readPlanFilingDiffAtHead?: SweepDeps["readPlanFilingDiffAtHead"];
   repairMetadataImpl?: (pr: OpenPrView, checks: readonly string[]) => Promise<MetadataRepairResult>;
   registeredWorktreeOwnerImpl?: (repoDir: string, branchRef: string) => string | undefined;
   registeredOwnerRecovery?: RegisteredFixOwnerRecoveryDeps;
@@ -1876,6 +1878,8 @@ export interface BuildSweepEffectsDeps {
   /** W1-T5405 — the filer preflight both plan-PR rungs here run on their commit before the push; W1-T5521 awaits it. */
   planPrPreflightImpl?: (...args: Parameters<typeof planPrPreflightAtCommitAsync>) => PlanPrPreflightResult | Promise<PlanPrPreflightResult>;
 }
+
+export const FULL_REVIEW_FALLBACK_PHASE = "full-review-fallback";
 
 export type ReviewDispatchMode =
   | { kind: "full-review" }
@@ -2658,6 +2662,7 @@ export const SWEEP_EFFECT_SURFACE = [
   // W1-T3283: the sweep's trailer-repair effect. The assertion sorts both sides, so this entry's
   // position is free — it is listed last because it is the newest, not because order matters.
   "repairMissingTaskTrailer",
+  "readPlanFilingDiffAtHead",
   "repairMetadata",
   "rebaseDirtyFleetBranch",
   "regenerateConflict",
@@ -3146,6 +3151,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "selectAdaptiveReviewWidth"
   | "repairRecordableRatchet"
   | "repairMissingTaskTrailer"
+  | "readPlanFilingDiffAtHead"
   | "repairMetadata"
   | "readPlanRepairFacts"
   | "readPrFileStatuses"
@@ -3893,26 +3899,34 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     (deps.planRepairGitImpl ?? defaultGitCaptureAsync)("git", ["-C", dir, ...args]);
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
-  const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => ({
-    stateRoot: config.root,
-    targetRepository: { owner: target.owner, repo: target.repo },
-    log,
-    planPrPreflight: (sha, pr) => planPrPreflightImpl(target.checkoutDir, sha, {
-      ...pr, ...(target.checkoutDir === repoDir ? {} : { codeRoot: repoDir, bodyProofRoot: "plan" as const }),
-    }, { log }),
-    ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
-    // W1-T13169: task ids are reserved in the public repository, so a landing into any other checkout releases one there.
-    // W1-T15157: that is the id authority's checkout, not repoDir: an ops instance's own landing reserved its id publicly.
-    ...(target.checkoutDir === taskIdAuthority.checkoutDir ? {} : {
-      reservationGitAsync: planRepairGitAsync(taskIdAuthority.checkoutDir),
-    }),
-    // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
-    escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
-    ...(deps.ghJsonImpl ? { gh: (args: string[]) => {
-      const out = ghJsonForBuild(args);
-      return typeof out === "string" ? out : JSON.stringify(out);
-    } } : {}),
-  });
+  const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
+    const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo;
+    const publicCheckout = taskIdAuthority.checkoutDir;
+    const hasReservationCheckout = !ownPlanDestination || existsSync(join(publicCheckout, ".git"));
+    const codeRoot = ownPlanDestination
+      ? (hasReservationCheckout ? publicCheckout : undefined)
+      : (target.checkoutDir === repoDir ? undefined : repoDir);
+    return {
+      stateRoot: config.root,
+      targetRepository: { owner: target.owner, repo: target.repo },
+      ...(ownPlanDestination ? { targetIsPlanDestination: true } : {}),
+      log,
+      planPrPreflight: (sha, pr) => planPrPreflightImpl(target.checkoutDir, sha, {
+        ...pr, ...(codeRoot === undefined ? {} : { codeRoot, bodyProofRoot: "plan" as const }),
+      }, { log }),
+      ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
+      // A destination releases ids through the public authority's checkout when it is available.
+      ...(hasReservationCheckout && target.checkoutDir !== publicCheckout ? {
+        reservationGitAsync: planRepairGitAsync(publicCheckout),
+      } : {}),
+      // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
+      escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
+      ...(deps.ghJsonImpl ? { gh: (args: string[]) => {
+        const out = ghJsonForBuild(args);
+        return typeof out === "string" ? out : JSON.stringify(out);
+      } } : {}),
+    };
+  };
   return {
     fixAdmissionLockDir: join(config.root, "state", "fix-admission"),
     // W1-T13991: a caller that wires no branch-claim key takes no branch claims, so it has no live round to defer to.
@@ -4186,7 +4200,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     stackPrerequisite: (pr) => stackPrerequisiteFromRest(pr.prUrl, ghJsonForBuild, pr.body),
     withdrawStackAutoMerge: (pr) => disarmImpl(pr.prUrl),
 
+    readPlanFilingDiffAtHead: deps.readPlanFilingDiffAtHead,
     repairMissingTaskTrailer: async (pr, repair) => {
+      if (repair.filingCriteria !== undefined) {
+        const live = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
+          { state?: string; head?: { sha?: string }; body?: string | null } | null;
+        if (live?.state !== "open" || live.head?.sha !== pr.headSha || live.body === undefined || (live.body ?? "") !== pr.body) return false;
+      }
       await updatePrBodyImpl(pr.prUrl, repair.repairedBody);
       log("sweep.missing_task_trailer_body_write", {
         pr_number: pr.prNumber,
@@ -4355,7 +4375,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, exit: "retired", review_mode: mode.kind });
           return;
         }
-        // W1-T11729: a restore never falls back to a full review; without its runner it does nothing.
+        // W1-T11729: restoring a delivered verdict requires the reuse runner.
         if (mode.kind === "restore" && !deps.reviewReuseRunner) {
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
           return;
@@ -11698,15 +11718,14 @@ export function readBaselineRatchetWorktreeState(worktreePath: string): Baseline
 
 export const MISSING_TASK_TRAILER_REPAIR_STEP = "sweep.missing_task_trailer_repaired" as const;
 
-export interface MissingTaskTrailerRepair {
+export type MissingTaskTrailerRepair = {
   taskId: string;
-  trailer: string;
   repairedBody: string;
   reason: string;
   scopeOverrunPaths: string[];
   refireEvent: "pull_request.edited";
   rerunFailedJobs: false;
-}
+} & ({ trailer: string; filingCriteria?: never } | { trailer?: never; filingCriteria: BodyCriterion[] });
 
 export type MissingTaskTrailerRepairDecision =
   | { action: "ignore"; reason: string }
@@ -11775,12 +11794,22 @@ export function missingTaskTrailerRepairDecision(
     | "taskDeclaredFiles"
     | "taskExistsOnMain"
   >,
+  filingDiff?: PlanFilingDiffAtHead,
 ): MissingTaskTrailerRepairDecision {
   if (pr.body === undefined) return { action: "ignore", reason: "body was not observed by this sweep input" };
   if (bodyAlreadyCarriesGateInput(pr.body)) {
     return { action: "ignore", reason: "body already carries an accepted gate input" };
   }
   const taskId = taskIdFromRunBranch(pr.headRefName);
+  if (filingDiff?.kind === "read" && (taskId === undefined || filingDiff.files.some(({ added, path }) =>
+    added && posix.dirname(path) === filingDiff.shardDir && path.endsWith(".yaml") && isTaskShardName(posix.basename(path), taskId)))) {
+    const cure = planFilingAcceptanceCure(pr.body, filingDiff.files, filingDiff.shardDir, acceptanceAuthorTimeCheck);
+    if (cure !== undefined) return { action: "repair", repair: {
+      taskId: reviewLedgerKeyFor(undefined, pr.prNumber), filingCriteria: cure.criteria, repairedBody: cure.repairedBody,
+      reason: "body had neither accepted gate input; the Acceptance block is derived from the added plan shards",
+      scopeOverrunPaths: [], refireEvent: "pull_request.edited", rerunFailedJobs: false,
+    } };
+  }
   if (taskId === undefined) {
     return {
       action: "stand-down",
@@ -19430,12 +19459,14 @@ export interface SweepDeps {
     pr: OpenPrView,
     scripts: readonly string[],
   ) => boolean | void | Promise<boolean | void>;
-  /** W1-T3283 — body-only missing-trailer repair. The write itself is the `pull_request.edited`
+  /** Body-only missing gate input repair. The write itself is the `pull_request.edited`
    *  refire; this seam must never re-run a failed Actions job with its stale pre-edit payload. */
   repairMissingTaskTrailer?: (
     pr: OpenPrView,
     repair: MissingTaskTrailerRepair,
   ) => boolean | void | Promise<boolean | void>;
+  /** The whole diff at the observed head, including the text of its added task shards. */
+  readPlanFilingDiffAtHead?: (pr: OpenPrView) => PlanFilingDiffAtHead | Promise<PlanFilingDiffAtHead>;
   /** Repair title/body-only required reds through a pull-request metadata edit. */
   repairMetadata?: (pr: OpenPrView, checks: readonly string[]) => MetadataRepairResult | Promise<MetadataRepairResult>;
   /** Escalate a BLOCKED-AMBIGUOUS PR. `question` is the rung's rendered
@@ -20362,7 +20393,8 @@ export async function postReviewPastPacerGaps(
 ): Promise<void> {
   let phaseSeen = false;
   const notePhase = (phase: string): void => {
-    phaseSeen = true;
+    // The fallback charge starts before the runner, which can still meet a pacing gap before doing any work.
+    if (phase !== FULL_REVIEW_FALLBACK_PHASE) phaseSeen = true;
     opts.onPhase?.(phase);
   };
   for (let waited = 0; ; waited += 1) {
@@ -21936,7 +21968,7 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
     } else if (line.step === "fix.stood_down") {
       stalled = line.outcome !== "handed_off"; // a stand-down ENDS the rung; a hand-off to the sweep is a live wait
       standDown = stalled ? line : undefined;
-    } else if (line.step === "fix.done" && line.subtype === "admission_abandoned") {
+    } else if (line.step === "fix.done" && (line.subtype === "admission_abandoned" || line.subtype === "spawn_withheld")) {
       stalled = true;
     } else if (line.step === "fix.done" && line.worker_exit === "unobserved") {
       stalled = true; // #10555: the worker threw with no process end — no review or push will follow
@@ -23012,7 +23044,8 @@ export function fixRoundTally(
       repeatedNoCommit = count > 1;
     }
     if (isRealStrike({
-      workerRan: round.done !== undefined && round.done.worker_exit !== "not_spawned" && round.done.subtype !== "admission_abandoned",
+      workerRan: round.done !== undefined && round.done.worker_exit !== "not_spawned" &&
+        round.done.subtype !== "admission_abandoned" && round.done.subtype !== "spawn_withheld",
       judgmentPosted: round.reviewed === true || (typeof pushedHead === "string" && pushedHead !== round.dispatch.head_sha) ||
         repeatedNoCommit,
     })) tally.strikes++;
@@ -23337,6 +23370,8 @@ export function restartInterruptibleDetachedActionCount(): number {
 interface ReviewRegistration {
   taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string;
   latePlanClassification?: true;
+  // The runner can change cost without changing the lane that owns the review.
+  memoryHighKind?: "restore" | "full-review";
 }
 const inFlightReviewRuns = new Map<Promise<void>, ReviewRegistration>();
 let reviewLaneSeq = 0;
@@ -23420,15 +23455,17 @@ export function restartDrainInventory(opts: { children?: boolean } = {}): Restar
 }
 
 /** Hand one review attempt to {@link inFlightReviewRuns}; returns `work` unchanged for the caller to await. */
-export function trackInFlightReview(start: Promise<void> | (() => Promise<void>), review?: Omit<ReviewRegistration, "admittedAtMs"> & { admittedAtMs?: number }): Promise<void> {
+export function trackInFlightReview(start: Promise<void> | ((registration: ReviewRegistration) => Promise<void>),
+  review?: Omit<ReviewRegistration, "admittedAtMs"> & { admittedAtMs?: number }): Promise<void> {
+  const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now() };
   const stop = new AbortController();
-  const work = typeof start === "function" ? reviewCancellation.run(stop.signal, async () => start()) : start;
+  const work = typeof start === "function" ? reviewCancellation.run(stop.signal, async () => start(registration)) : start;
   const held: Promise<void> = work.then(
     () => undefined,
     () => undefined,
   );
-  const laneId = `review-${++reviewLaneSeq}`;
-  reviewLaneTransition(() => inFlightReviewRuns.set(held, { ...review, laneId, admittedAtMs: review?.admittedAtMs ?? systemClock.now() }));
+  registration.laneId = `review-${++reviewLaneSeq}`;
+  reviewLaneTransition(() => inFlightReviewRuns.set(held, registration));
   inFlightReviewStops.set(held, stop);
   void held.finally(() => {
     if (inFlightReviewRuns.has(held)) reviewLaneTransition(() => inFlightReviewRuns.delete(held));
@@ -23482,25 +23519,11 @@ export async function drainInboxDraftBatches(boundMs: number, onWait: (item: Res
 /** W1-T15116: this process's admitted full reviews still running, from every pass and surface (a light pass's
  *  per-PR runSweep included), each of which the memory.high admission charges until it settles. */
 export function inFlightFullReviewCount(): number {
-  // A child-hosted full review is adopted into childWork and then postReview returns, settling its
-  // in-process wrapper while the child continues to consume memory. Count it until child settlement.
-  // During the brief handoff both registries can contain the same review, so deduplicate by PR/head.
-  const running = new Set<string>();
-  let anonymous = 0;
-  const add = (prNumber: number | undefined, headSha: string | undefined): void => {
-    if (prNumber === undefined || headSha === undefined) anonymous++;
-    else running.add(`${prNumber}@${headSha}`);
-  };
-  for (const review of inFlightReviewRuns.values()) {
-    if (review.kind === "full-review") add(review.prNumber, review.headSha);
-  }
-  for (const work of childWork.values()) {
-    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha);
-  }
-  return running.size + anonymous;
+  return inFlightFullReviewPids().length;
 }
 
-/** W1-T15116: the same deduplicated full-review population, with a process pid only for hosted children. */
+/** W1-T15116: deduplicate by PR/head across the in-process registry and the hosted child registry.
+ * After the in-process wrapper settles, the child remains charged until its own settlement. */
 function inFlightFullReviewPids(): Array<number | undefined> {
   const running = new Map<string, number | undefined>();
   let anonymous = 0;
@@ -23513,7 +23536,7 @@ function inFlightFullReviewPids(): Array<number | undefined> {
     if (!running.has(key) || (running.get(key) === undefined && pid !== undefined)) running.set(key, pid);
   };
   for (const review of inFlightReviewRuns.values()) {
-    if (review.kind === "full-review") add(review.prNumber, review.headSha);
+    if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha);
   }
   for (const work of childWork.values()) {
     if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha, work.pid);
@@ -28404,7 +28427,7 @@ async function runSweepPinned(
    *  for minutes with no review in flight. The fresh read is the other half: reading synchronously
    *  after `add` makes the mutex and the durable outcome one atomic decision boundary. */
   async function claimReview(
-    reviewKey: string, pr: OpenPrView,
+    reviewKey: string, pr: OpenPrView, registration: ReviewRegistration,
   ): Promise<{ ok: true; release: () => void; restore?: { judgedHeadSha: string; regressionKey: string } } |
     { ok: false; deduped: boolean; reason: string; cause?: ReviewDedupCause; wait?: true }> {
     // The claim runs before this attempt is registered. A filing already running for this head keeps it.
@@ -28434,11 +28457,13 @@ async function runSweepPinned(
       const pendingClaimDedup = !delivered && (pendingReviewClaimDedups(pr, freshLines) ||
         (pr.reviewState === "pending" && fresh.reviewPendingProofHolds.has(reviewKey)));
       const durableRefusal = fresh.reviewRefused.has(reviewKey);
+      // A restore was queued as a full review. Classify its memory charge before the registry can see it.
+      const restore = deliveredRule.dedups ? undefined : deliveredRule.restore;
+      if (restore !== undefined) registration.memoryHighKind = "restore";
       const retryBackoff =
         retryableReviewThrowBackoffReason(fresh.reviewRetryableThrows, reviewKey, policy, now, fresh.reviewRetryableThrowCounts) ??
         await freshnessBackoff(fresh.reviewFreshnessRefusals, pr);
       // W1-T11729: a delivered verdict GitHub's pending status contradicts is restored, not re-reviewed and not deduped silently.
-      const restore = deliveredRule.dedups ? undefined : deliveredRule.restore;
       if (restore !== undefined && !durableRefusal && retryBackoff === undefined) {
         return { ok: true, release: () => claimedReviewKeys.delete(reviewKey),
           restore: { judgedHeadSha: pr.headSha, regressionKey: restore.regressionKey } };
@@ -28845,14 +28870,43 @@ async function runSweepPinned(
       reason: seedRead.orphanReason ?? "earlier-run-without-rung" });
   }
 
-  async function applyMissingTaskTrailerRepair(pr: OpenPrView): Promise<
+  async function applyMissingTaskTrailerRepair(pr: OpenPrView, filingOnly?: { canWrite: boolean }): Promise<
     | { handled: false }
     | { handled: true; standDownReason: string }
   > {
-    const decision = missingTaskTrailerRepairDecision(pr);
+    let filingDiff: PlanFilingDiffAtHead | undefined;
+    if (filingOnly) {
+      if (!deps.readPlanFilingDiffAtHead || pr.body === undefined) return { handled: false };
+      const bodyHasGateInput = bodyAlreadyCarriesGateInput(pr.body);
+      const filingIdentity = reviewLedgerKeyFor(undefined, pr.prNumber);
+      if (prior.missingTaskTrailerRepairs.has(`${pr.prNumber}@${pr.headSha}@${filingIdentity}`)) {
+        // The edit refires the body gate and its aggregate. Independent CI reds keep their plan remedy.
+        const redChecks = redCheckNames(pr).filter(name => name !== CI_GATE_CHECK_NAME && name !== REVIEW_CONTEXT);
+        const waitingForBodyGate = redChecks.length === 1 && redChecks[0] === "acceptance-author-gate" &&
+          gateRefusalClass(pr) === "no-header";
+        if (pr.requiredContextsUnreadable === true || pr.checksState === "none" ||
+            (isBlockedCi(pr) && !waitingForBodyGate)) return { handled: false };
+        if (!bodyHasGateInput || (pr.priorReviewAttemptsForInput === 0 && pr.reviewPostRefused !== true && ledgerLines.some(row =>
+          row.step === MISSING_TASK_TRAILER_REPAIR_STEP && row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
+          row.filing_body_digest === prBodyDigest(pr.body)))) {
+          return { handled: true, standDownReason: "plan filing Acceptance block already repaired on this head — awaiting the review of the edited body" };
+        }
+        return { handled: false };
+      }
+      if (bodyHasGateInput) return { handled: false };
+      filingDiff = await deps.readPlanFilingDiffAtHead(pr);
+    }
+    const decision = missingTaskTrailerRepairDecision(pr, filingDiff);
+    if (filingOnly) {
+      if (decision.action !== "repair" || decision.repair.filingCriteria === undefined) return { handled: false };
+      if (!filingOnly.canWrite) {
+        return { handled: true, standDownReason: "derived the plan filing Acceptance block — awaiting a full sweep to edit the body" };
+      }
+    }
     if (decision.action === "ignore") return { handled: false };
     if (decision.action === "stand-down") return { handled: true, standDownReason: decision.reason };
     const repair = decision.repair;
+    const gateInput = repair.trailer ?? "the derived plan-filing Acceptance block";
     const key = `${pr.prNumber}@${pr.headSha}@${repair.taskId}`;
     if (prior.missingTaskTrailerRepairs.has(key)) {
       return {
@@ -28865,14 +28919,14 @@ async function runSweepPinned(
     if (!deps.repairMissingTaskTrailer) {
       return {
         handled: true,
-        standDownReason: `missing trailer repair not wired — derived ${repair.trailer} but left the PR body unchanged`,
+        standDownReason: `missing trailer repair not wired — derived ${gateInput} but left the PR body unchanged`,
       };
     }
     const written = await deps.repairMissingTaskTrailer(pr, repair);
     if (written === false) {
       return {
         handled: true,
-        standDownReason: `missing trailer repair declined while writing ${repair.trailer} — re-derived next pass`,
+        standDownReason: `missing trailer repair declined while writing ${gateInput} — re-derived next pass`,
       };
     }
     prior.missingTaskTrailerRepairs.add(key);
@@ -28883,7 +28937,10 @@ async function runSweepPinned(
       pr_number: pr.prNumber,
       pr_url: pr.prUrl,
       head_sha: pr.headSha,
-      trailer: repair.trailer,
+      ...(repair.filingCriteria === undefined ? { trailer: repair.trailer } : {
+        filing_criteria: repair.filingCriteria,
+        filing_body_digest: prBodyDigest(repair.repairedBody),
+      }),
       refire_event: repair.refireEvent,
       rerun_failed_jobs: repair.rerunFailedJobs,
       scope_overrun_paths: repair.scopeOverrunPaths,
@@ -28892,7 +28949,7 @@ async function runSweepPinned(
     return {
       handled: true,
       standDownReason:
-        `missing trailer repaired by editing the PR body with ${repair.trailer}; GitHub will emit ` +
+        `${repair.trailer === undefined ? "missing Acceptance block" : "missing trailer"} repaired by editing the PR body with ${gateInput}; GitHub will emit ` +
         `pull_request.edited for the fresh body, and no failed job was rerun` +
         (repair.scopeOverrunPaths.length > 0
           ? `; scope overrun reported: ${repair.scopeOverrunPaths.join(", ")}`
@@ -29935,6 +29992,26 @@ async function runSweepPinned(
       }
     }
     let refusedFixHolder: FixDispatchHolder | undefined;
+    if ((disposition === "blocked-fixable" || disposition === "blocked-ambiguous") &&
+        pr.isPlanFiling === true && pr.reviewState === "failure" && pr.criteriaRecoverable === false &&
+        pr.unmetCriteria.length === 0 && !deps.dryRun &&
+        (pr.reviewSummary === undefined || pr.reviewSummary.includes("no acceptance criteria to judge"))) {
+      let filingWait: string | undefined;
+      try {
+        const filingRepair = await applyMissingTaskTrailerRepair(pr, {
+          canWrite: deps.repairAdmissionSurface !== "light" && (deps.actionable?.(disposition) ?? true),
+        });
+        if (filingRepair.handled) filingWait = filingRepair.standDownReason;
+      } catch (error) {
+        const reason = String(error);
+        filingWait = `plan filing body repair failed and will be retried: ${reason}`;
+      }
+      if (filingWait !== undefined) {
+        disposition = "wait";
+        reason = filingWait;
+        ruleBlockerByIndex.set(prIndex, "awaiting-review");
+      }
+    }
     // W1-T5543: fleet filings have their own plan surface; the code rung still never owns one.
     if (planConflictRound || (disposition === "blocked-fixable" && isBlockedCi(pr) && pr.isPlanFiling === true)) {
       const pendingJudgment = judgedUnavailable.get(pr.prNumber);
@@ -33549,11 +33626,11 @@ async function runSweepPinned(
     return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
   };
 
-  const runReview = async (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
+  const runReview = async (job: (typeof orderedReviews)[number], registration: ReviewRegistration, onPhase?: (phase: string) => void,
     beforeStart = deps.beforeLightReviewStart): Promise<void> => {
     const jobDisposition: Disposition =
       job.mode.kind === "full-review" ? "post-review" : job.mode.kind === "reuse" ? "review-reused" : "discriminate-only";
-    const claim = await claimReview(job.reviewKey, job.pr);
+    const claim = await claimReview(job.reviewKey, job.pr, registration);
     const reviewMode: ReviewDispatchMode = claim.ok && claim.restore !== undefined ? { kind: "restore", ...claim.restore } : job.mode;
     if (!claim.ok) {
       await finalizeDisposition(
@@ -33678,6 +33755,10 @@ async function runSweepPinned(
           const reviewStartedAtMs = performance.now();
           const post = () => postReviewPastPacerGaps((phase) => postReview(job.pr, reviewMode, reviewAttemptId, phase), {
             onPhase: (phase) => {
+              if (phase === FULL_REVIEW_FALLBACK_PHASE) {
+                registration.memoryHighKind = "full-review";
+                return;
+              }
               if (phase === "posted") {
                 if (slotId !== undefined) localFlowReviewClaims.delete(slotId);
                 slot?.release();
@@ -33821,7 +33902,8 @@ async function runSweepPinned(
       onPhase?.(value.slice(prefix.length));
     };
     return trackInFlightReview(
-      () => reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt }, () => runReview(job, phase, beforeStart)), {
+      (registration) => reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt },
+        () => runReview(job, registration, phase, beforeStart)), {
       taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
     });

@@ -30,7 +30,7 @@ test("dependency groups 16733 and 16734 preserve their requested versions and ev
   assert.equal(requested.length, 4, "all four original dependency requests resolve");
   for (const [name, declared, packages] of [
     ["@anthropic-ai/claude-agent-sdk", root.dependencies["@anthropic-ai/claude-agent-sdk"], lock.packages],
-    ["@swc/core", root.devDependencies["@swc/core"], lock.packages],
+    ["@swc/core", root.dependencies["@swc/core"], lock.packages],
     ["@anthropic-ai/claude-code", image.dependencies["@anthropic-ai/claude-code"], imageLock.packages],
     ["@openai/codex", image.dependencies["@openai/codex"], imageLock.packages],
   ] as const) {

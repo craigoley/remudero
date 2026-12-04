@@ -982,7 +982,7 @@ type FixRoundCapabilityDecision = { start: "economy-first" } | {
   escalation?: { failedRoundId: string; fromModel: string; cause: FixEconomyFailure };
 };
 
-const NON_MODEL_FIX_ENDS = new Set(["round_yielded", "admission_abandoned", "scope_amendment_pending", "push_failed"]);
+const NON_MODEL_FIX_ENDS = new Set(["round_yielded", "admission_abandoned", "spawn_withheld", "scope_amendment_pending", "push_failed"]);
 
 /** Follow this PR's head through its completed rounds, keeping routing metadata out of the judge's input. */
 export function fixRoundCapabilityFor({ rounds, ledger, currentHead }: {

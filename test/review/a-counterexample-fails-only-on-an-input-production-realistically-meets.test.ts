@@ -35,13 +35,14 @@ test("W1-T15490 criterion 1: step 4 and the verdict contract each render the lik
   for (const input of [PROMPT_INPUT, { ...PROMPT_INPUT, evidencePath: "/x/input.json", proofEvidencePath: "/x/proofs.json" }]) {
     const prompt = review.buildReviewPrompt(input as never);
     assert.equal(count(prompt, text), 1, "the prompt carries the bar once");
-    assert.ok(prompt.includes(`   ${review.COUNTEREXAMPLE_PRODUCER_RULE}\n   ${text}\n5. `), "in step 4, right after the producer rule");
+    assert.ok(prompt.includes(`   ${review.COUNTEREXAMPLE_PRODUCER_RULE}\n   ${text}\n   ${review.BLOCKING_DEFECT_RULE}\n5. `),
+      "in step 4, right after the producer rule and before the blocking-defect rule");
   }
   for (const n of [1, 4]) {
     const contract = review.reviewerVerdictContract(n);
     assert.equal(count(contract, text), 1, "the contract carries the bar once");
-    assert.ok(contract.includes(`\n${review.COUNTEREXAMPLE_PRODUCER_RULE}\n${text}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`),
-      "in the class block, right after the producer rule and before the clause guidance");
+    assert.ok(contract.includes(`\n${review.COUNTEREXAMPLE_PRODUCER_RULE}\n${text}\n${review.BLOCKING_DEFECT_RULE}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`),
+      "in the class block, right after the producer rule and before the blocking-defect rule");
   }
 });
 
@@ -61,9 +62,9 @@ test("W1-T15490 criterion 2: removing the bar leaves the contract and prompt as 
   // With the bar's one line removed, each surface is what it was before it: the producer rule is followed by what
   // followed it on origin/main (a blank line in the contract, step 5 in the prompt).
   const contract = review.reviewerVerdictContract(2);
-  assert.ok(contract.replace(`${text}\n`, "").includes(`\n${review.COUNTEREXAMPLE_PRODUCER_RULE}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`));
+  assert.ok(contract.replace(`${text}\n`, "").includes(`\n${review.COUNTEREXAMPLE_PRODUCER_RULE}\n${review.BLOCKING_DEFECT_RULE}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`));
   const prompt = review.buildReviewPrompt(PROMPT_INPUT as never);
-  assert.ok(prompt.replace(`   ${text}\n`, "").includes(`   ${review.COUNTEREXAMPLE_PRODUCER_RULE}\n5. `));
+  assert.ok(prompt.replace(`   ${text}\n`, "").includes(`   ${review.COUNTEREXAMPLE_PRODUCER_RULE}\n   ${review.BLOCKING_DEFECT_RULE}\n5. `));
   assert.equal(review.DOWNGRADE_TAG_RE.source, String.raw`^\s*\(\s*([abc])\s*\)[\s:]*`);
 
   const ordinary = "a PR GitHub reports closed (state=closed on every close) is refreshed at src/lib/sweep.ts:40 on the next pass";

@@ -222,7 +222,10 @@ export function isQuietHours(root: string): boolean {
 /** Human-readable ledger/summary detail when STOPPED; `undefined` when not. */
 export function stopDetail(root: string): string | undefined {
   if (!isStopped(root)) return undefined;
-  const info = readFlag(stopFilePath(root));
+  return describeStopFlag(readFlag(stopFilePath(root)));
+}
+
+function describeStopFlag(info: FleetControlInfo | null): string {
   return info?.reason ? `STOP requested: ${info.reason}` : "STOP file present — run `rmd resume` to clear";
 }
 
@@ -244,11 +247,24 @@ export function pauseActor(root: string): string | undefined {
 
 export function pauseDetail(root: string): string | undefined {
   if (!isPaused(root)) return undefined;
-  const info = readFlag(pauseFilePath(root));
+  return describePauseFlag(readFlag(pauseFilePath(root)));
+}
+
+function describePauseFlag(info: FleetControlInfo | null): string {
   const detail = info?.reason ? `PAUSE requested: ${info.reason}` : "PAUSE file present — run `rmd resume` to clear";
   // Legacy recycle scripts write a machine-consumed sentinel; pauseActor and the board still expose its missing actor.
   if (detail === RECYCLE_PAUSE_DETAIL && info?.actor_evidence === undefined) return detail;
   return `${detail}; actor: ${describeActorEvidence(info?.actor_evidence)}`;
+}
+
+/** Capture the active hold, including changes to its request time or expiry. */
+export function fleetAdmissionHold(root: string): { control: "STOP" | "PAUSE"; detail: string; revision: string } | undefined {
+  const control = isStopped(root) ? "STOP" : isPaused(root) ? "PAUSE" : undefined;
+  if (control === undefined) return undefined;
+  const info = readFlag(control === "STOP" ? stopFilePath(root) : pauseFilePath(root));
+  const detail = control === "STOP" ? describeStopFlag(info) : describePauseFlag(info);
+  const revision = JSON.stringify([control, detail, info?.requestedAt, info?.expiresAt, info?.indefinite]);
+  return { control, detail, revision };
 }
 
 /** W1-T12457: the reason, actor and expiry `rmd pause` prints for one held instance; `undefined` when not PAUSED. */

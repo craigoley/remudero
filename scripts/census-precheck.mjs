@@ -71,6 +71,7 @@ import {
 } from "./fixture-copy-census.mjs";
 
 export const FIXTURE_COPY_BASELINE = "scripts/fixture-copy-baseline.json";
+const FIXTURE_BUILDER_FORMS_SUITE = "test/rules/a-generic-or-async-fixture-builder-is-counted-by-the-fixture-copy-census.test.ts";
 export const CENSUS_SNAPSHOT_ENV = "RMD_CENSUS_SNAPSHOT";
 export const CENSUS_SNAPSHOT_ROOTS = [...MEASURED_ROOTS, "test", "plan"];
 
@@ -1647,6 +1648,10 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  { testFile: "test/rules/a-generic-or-async-fixture-builder-is-counted-by-the-fixture-copy-census.test.ts", gitFree: true,
+    trigger: ({ changed }) => changed.some((p) =>
+      [FIXTURE_BUILDER_FORMS_SUITE, FIXTURE_COPY_BASELINE, "scripts/fixture-copy-census.mjs"].includes(p)),
+    remedy: "count generic and async fixture builder declarations and remeasure the fixture-copy baseline" },
   { testFile: "test/ci/gates/ci-friction-remedy-f8ac7f1fb15abc0b.test.ts",
     // Minimal fixture trees may have a package.json without ever having this suite.
     trigger: (input) => censusFixtureSmokeTrigger(input) &&

@@ -3,25 +3,29 @@
 // `gardenCheckoutAsync` (or `daemonGardenWorkspace`) over real git against a bare origin, with fakes only for
 // GitHub and for the plan preflight verdict. The preflight fake runs the gate's own holder check.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 
-import { clockFromMillisFn } from "#src/lib/clock.js";
+import { CHECK_PROOF_CHILD_ENTRY } from "#src/lib/check-proof.js";
+import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { isLandingRef, landTaskFilesAsync, stagedTaskFileOrigins, stagedTaskFiles, taskFilesLandingBranchAsync } from "#src/lib/feedback-landing.js";
 import {
-  gardenStatePath, GARDEN_WAITING_FILING_PREFIX, initialGardenState, isGardenLandWaiting, landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, runGardenAsync,
+  gardenLedgerBucket, gardenPendingWatchPath, gardenStatePath, GARDEN_WAITING_FILING_PREFIX, initialGardenState, isGardenLandWaiting, landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, runGardenAsync,
   type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter,
 } from "#src/lib/gardener.js";
+import { REGISTERED_GARDEN_NAMES, gardenSchedule } from "#src/lib/garden-registry.js";
+import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
 import {
   formatReservationHolderLine, parseReservationHolderLine, RESERVATION_PUSH_GRACE_MS, reservationHolderDrift,
 } from "#src/lib/task-id-reservation.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { daemonGardenWorkspace, GARDEN_NAMES, gardenCheckoutAsync, type GardenCheckoutOpts, type GardenName } from "#test/helpers/run-task-test.js";
+import { buildRegisteredGarden, daemonGardenWorkspace, GARDEN_BRANCH_RE, GARDEN_NAMES, gardenCheckoutAsync, type GardenCheckoutOpts, type GardenName } from "#test/helpers/run-task-test.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -360,14 +364,16 @@ test("W1-T12222 criterion 8: `daemonGardenWorkspace` declares the route for the 
     log: (step: string, extra: Record<string, unknown> = {}) => void w.rows.push({ ...extra, step }) };
   const landingBranch = await taskFilesLandingBranchAsync({ owner: "acme", repo: "remudero" });
   // Listed from the code: every gardener that reserves a task id and whose every land is a new file under plan/tasks.d.
-  // ci-friction, hot-file, flow-remedy and scout hold a wait in their state (`runGardenAsync`); flow, selector-shadow and
+  // ci-friction, hot-file, flow-remedy, scout and papercuts hold a wait in their state; flow, selector-shadow and
   // host-resource read a land through `landedPrUrl`, which returns the reference of a waiting filing. The flake-incident
   // gardener files through the selector-shadow checkout.
-  const declared: GardenName[] = ["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource"];
+  const declared: GardenName[] = ["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"];
   // Every other gardener keeps its own branch: gate also lands .github/workflows/ci-gate.yml, and the rest edit task files
   // they do not file, reserve no id, or land other files (knowledge, test, config, export, plan, machine-judge ...).
   const own = GARDEN_NAMES.filter((name) => !declared.includes(name));
-  assert.equal(declared.length + own.length, GARDEN_NAMES.length);
+  const directPublishers: readonly GardenName[] = GARDEN_NAMES;
+  assert.deepEqual(declared.filter((name) => !directPublishers.includes(name)), ["papercuts"],
+    "papercuts uses the shared task-file landing without its own published branch");
   for (const name of [...declared, ...own]) {
     const ws = await daemonGardenWorkspace(ctx, name)();
     try {
@@ -386,4 +392,146 @@ test("W1-T12222 criterion 8: `daemonGardenWorkspace` declares the route for the 
   assert.deepEqual(w.heads(), ["main"], "no refused land pushed anything");
   for (const name of declared) assert.deepEqual(w.steps(`${name}.garden_sealed_landing`).map((r) => r.outcome), ["refused"], `${name} logged its refusal`);
   for (const name of own) assert.deepEqual(w.steps(`${name}.garden_sealed_landing`), [], `${name} landed nothing through the sealed landing`);
+});
+
+
+test("papercuts cannot publish a scratch branch in Ops if the sealed proof is missing", async t => {
+  const core = world(t);
+  const ops = world(t);
+  const ws = await gardenCheckoutAsync({
+    ...core.checkoutOpts("papercuts", true),
+    taskDestination: { outcome: "destination", owner: "acme", repo: "remudero-ops", checkoutDir: ops.repo.dir },
+  });
+  try {
+    const path = pathOf("W1-T95007");
+    writeFileSync(join(ws.root, path), shard("W1-T95007", "papercut:fixture"));
+    const result = await withLiveWritesAllowed(() => ws.land({
+      paths: [path], title: "chore(plan): file a papercut", body: "The draft has no sealed acceptance proof.",
+    }));
+    assert.equal(result, undefined);
+    assert.deepEqual(core.steps("papercuts.garden_sealed_landing").map(row => row.outcome), ["refused"]);
+    assert.deepEqual(core.gh.own, []);
+    assert.deepEqual(core.staged(), []);
+    assert.deepEqual(ops.heads(), ["main"], "the temporary papercuts branch was never pushed to Ops");
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("the named Ops papercut landing runs its body proof against the candidate shard", async t => {
+  const core = world(t);
+  const ops = world(t);
+  mkdirSync(core.stateDir, { recursive: true });
+  writeFileSync(join(core.stateDir, "plan-destination.json"), JSON.stringify({ repository: "acme/remudero-ops", kinds: ["task"] }));
+  const trace = join(core.root, "proof-calls.ndjson");
+  const entry = join(core.repo.dir, CHECK_PROOF_CHILD_ENTRY);
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, `
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+const [proof] = process.argv.slice(2);
+const [, needle, path] = /^grep: (.+) in (.+)$/.exec(proof);
+const candidate = existsSync(path);
+const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" }).trim();
+appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ proof, candidate, common, entry: fileURLToPath(import.meta.url) }) + "\\n");
+process.exitCode = !candidate ? 4 : readFileSync(path, "utf8").includes(needle) ? 0 : 1;
+`);
+  const url = "https://github.com/acme/remudero-ops/pull/9500";
+  const ghCalls: string[][] = [];
+  const ws = await gardenCheckoutAsync({
+    ...core.checkoutOpts("papercuts", true),
+    taskDestination: { outcome: "destination", owner: "acme", repo: "remudero-ops", checkoutDir: ops.repo.dir },
+    taskFilesLanding: { stateRoot: core.root, gh: args => {
+      ghCalls.push(args);
+      return args[0] === "pr" && args[1] === "create" ? url : "[]";
+    } },
+  });
+  try {
+    const land = async (id: string, expectedOrigin: string) => {
+      const path = pathOf(id);
+      writeFileSync(join(ws.root, path), shard(id, `papercut:${id}`));
+      const proof = `grep: ${expectedOrigin} in ${path}`;
+      const result = await withLiveWritesAllowed(() => ws.land({ paths: [path], title: "chore(plan): file a papercut",
+        body: `## Acceptance\n- claim: the papercut task is filed\n  proof: ${proof}` }));
+      return { path, proof, result };
+    };
+    const refused = await land("W1-T95007", "papercut:wrong");
+    assert.deepEqual(ops.heads(), ["main"], "a false body proof refuses before any push to Ops");
+    assert.ok(typeof refused.result === "object" && refused.result?.refused?.some(row => row.path === refused.path));
+    const valid = await land("W1-T95008", "papercut:W1-T95008");
+    assert.equal(valid.result, url);
+    assert.ok(ghCalls.some(args => args[0] === "pr" && args[1] === "create" && args.includes("acme/remudero-ops")));
+    assert.ok(ops.heads().some(isLandingRef));
+    assert.equal(existsSync(join(core.repo.dir, valid.path)), false);
+    assert.equal(existsSync(join(ops.repo.dir, valid.path)), false);
+    const checks = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const expected = { candidate: true, common: realpathSync(join(ops.repo.dir, ".git")), entry: realpathSync(entry) };
+    assert.deepEqual(checks, [{ ...expected, proof: refused.proof }, { ...expected, proof: valid.proof }]);
+  } finally {
+    await ws.dispose();
+  }
+});
+
+test("papercuts runs off-loop without direct plan publication authority", async t => {
+  const w = world(t);
+  mkdirSync(w.stateDir, { recursive: true });
+  writeFileSync(join(w.stateDir, LEDGER_FILENAME), "");
+  assert.ok(REGISTERED_GARDEN_NAMES.includes("papercuts"));
+  assert.ok(gardenSchedule("papercuts").intervalFor(1) > 1);
+  assert.equal(GARDEN_BRANCH_RE.test("papercuts-garden-123"), false);
+  const logs: string[] = [];
+  const garden = await buildRegisteredGarden("papercuts", {
+    config: { root: w.root } as Parameters<typeof buildRegisteredGarden>[1]["config"], repoRoot: w.repo.dir,
+    owner: "acme", repo: "remudero", log: (step) => { logs.push(step); }, raiseDuplicate: () => "unexpected",
+  });
+  assert.equal(await garden.due?.(), true);
+  await garden();
+  assert.ok(logs.includes("papercuts.scorecard"));
+  assert.equal(await garden.due?.(), false);
+});
+
+test("a shared Ops landing is read in Ops and the papercut garden cannot close it", async t => {
+  const w = world(t);
+  mkdirSync(w.stateDir, { recursive: true });
+  writeFileSync(join(w.stateDir, LEDGER_FILENAME), "");
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1_000;
+  const clock = fixedClock(now);
+  t.mock.method(Date, "now", () => clock.now());
+  const prUrl = "https://github.com/acme/private-ops/pull/901";
+  writeFileSync(join(w.stateDir, "plan-destination.json"), JSON.stringify({ repository: "acme/private-ops", kinds: ["task"] }));
+  writeFileSync(join(w.stateDir, "papercuts-gardener.json"), JSON.stringify({
+    classes: { "file-root-cause": { alpha: 3, beta: 1 } },
+    lastCheap: `${gardenLedgerBucket(clock)}:false`,
+    pending: {
+      prUrl, actionClass: "file-root-cause",
+      baseline: { trials: 0, successes: 0 },
+    },
+    pendingRecordedAt: new Date(now - 3 * day).toISOString(),
+  }));
+  const steps: string[] = [];
+  const garden = await buildRegisteredGarden("papercuts", {
+    config: { root: w.root } as Parameters<typeof buildRegisteredGarden>[1]["config"], repoRoot: w.repo.dir, owner: "acme", repo: "remudero",
+    log: step => { steps.push(step); }, raiseDuplicate: () => "unexpected",
+  });
+  const watchPath = gardenPendingWatchPath(w.stateDir, "papercuts");
+  writeFileSync(watchPath, JSON.stringify({
+    prUrl, signal: "pr:unknown main:unknown",
+    lastPassAt: clock.iso(), quietSince: new Date(now - day).toISOString(),
+  }));
+  assert.equal(await garden.due?.(), false, "the quiet Ops watch stays quiet even though core main is known");
+  rmSync(watchPath);
+  await withGhShim([
+    { when: "repos/acme/remudero/pulls/901", stdout: '{"state":"closed","merged":false}' },
+    { when: "repos/acme/private-ops/pulls/901", stdout: '{"state":"open","merged":false}' },
+  ], async shim => {
+    await garden();
+    const calls = shim.calls();
+    assert.ok(calls.some(call => call.includes("repos/acme/private-ops/pulls/901")));
+    assert.ok(calls.every(call => !call.includes("repos/acme/remudero/pulls/901")));
+    assert.ok(calls.every(call => !/close|PATCH|POST/.test(call)), "no write against the shared plan PR");
+  }, { kind: "papercuts-ops", parent: w.root });
+  assert.ok(steps.includes("papercuts.pending_released"), "the shared PR exceeded the decision wait");
+  assert.ok(!steps.includes("papercuts.pending_closed"));
 });
