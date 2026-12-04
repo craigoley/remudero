@@ -19,7 +19,7 @@
  * yields to its review lane alone.
  * Falsifier: test/routing/a-field-note-candidate-opens-one-reviewed-site-pr.test.ts.
  */
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PreflightFastDeps } from "./ci-parity.js";
@@ -184,15 +184,25 @@ function siteClone(spawn: NonNullable<PreflightFastDeps["spawn"]>, cwd: string, 
 }
 
 /** The App installation's write capability on the site, proven by a token scoped to it alone. */
-export type SiteWriteProof = (ownerRepo: string) => Promise<{ ok: true } | { ok: false; reason: string; missing: string[] }>;
+export type SiteWriteProof = (ownerRepo: string) => Promise<{ ok: true; token?: string } | { ok: false; reason: string; missing: string[] }>;
 
 /** The production proof: the daemon's SERVICE App identity (GH_APP_*), minted for remudero-site only. */
 export function appWriteProof(env: NodeJS.ProcessEnv = process.env, mint: typeof mintScopedToken = mintScopedToken): SiteWriteProof {
   return async (ownerRepo) => {
     const proof = await plannerPrWriteToken({ appId: env[GH_APP_ID_ENV] ?? "", installationId: env[GH_APP_INSTALLATION_ID_ENV] ?? "",
       keyPath: env[GH_APP_PRIVATE_KEY_PATH_ENV] ?? "" }, ownerRepo, { mint });
-    return proof.ok ? { ok: true } : { ok: false, reason: proof.reason, missing: proof.missing };
+    return proof.ok ? { ok: true, token: proof.token } : { ok: false, reason: proof.reason, missing: proof.missing };
   };
+}
+
+/**
+ * W1-T16015: the publish runs on the token the proof just minted, scoped to the site alone. The pass's
+ * ambient GH_TOKEN was minted when its GitHub pass renewed it last; on 2026-12-04 the pass ran 04:17Z to
+ * 06:05Z, its renewal stopped with the GitHub pass, and the push at 06:05Z failed "Bad credentials (HTTP 401)".
+ */
+export function siteTokenFetch(token: string | undefined, json: typeof ghJson = ghJson): GhApiFetcher {
+  if (token === undefined) return json;
+  return (args, onRateLimit) => json(args, onRateLimit, execFileSync, { ...process.env, GH_TOKEN: token });
 }
 
 async function runGit(args: string[], cwd: string): Promise<SiteImportRun> {
@@ -350,7 +360,7 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
     const summary = verifiedOutcome === undefined ? staged : `${staged.replace(/\n*$/, "\n")}${verifiedOutcomeLine(verifiedOutcome)}`;
     const proof = await (deps.writeProof ?? appWriteProof())(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
     if (!proof.ok) return { state: "site-grant-missing", releaseId, reason: proof.reason, missing: proof.missing, grant: SITE_IMPORT_GRANT };
-    try { return { ...await publish(deps.fetch ?? ghJson, siteDir, workDir, releaseId, files, summary), ...outcomeFields }; }
+    try { return { ...await publish(deps.fetch ?? siteTokenFetch(proof.token), siteDir, workDir, releaseId, files, summary), ...outcomeFields }; }
     catch (error) {
       const reason = String(error instanceof Error ? error.message : error);
       return { state: "publish-failed", releaseId, reason, grant: SITE_IMPORT_GRANT };

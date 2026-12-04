@@ -110,16 +110,28 @@ function harness(t: TestContext, lane: Partial<MainRepairLane> = {}) {
   const logs: Array<{ step: string; extra: Row }> = [];
   const log = (step: string, extra: Row = {}) => { logs.push({ step, extra }); };
   const queue: Row[] = [];
+  const archived: Row[] = [];
   let duringRead: (() => Promise<void>) | undefined;
-  const readRows = async () => { await duringRead?.(); duringRead = undefined; return { rows: queue.splice(0), cursor: { liveOffset: 0 } }; };
-  const git: health.GitText = async (args) => { throw new Error(`no git in this fixture: ${args[0]}`); };
+  let archiveFailures = 0;
+  const readRows = async (cursor: health.ReviewerHealthCursor | null) => {
+    if (cursor === null && archiveFailures > 0) { archiveFailures -= 1; throw new Error("ledger unreadable"); }
+    await duringRead?.();
+    duringRead = undefined;
+    return { rows: cursor === null && archived.length > 0 ? [...archived] : queue.splice(0), cursor: { liveOffset: 0 } };
+  };
+  const git: health.GitText = async (args) => {
+    if (args[0] === "merge-base" && args[1] === "--octopus") return args[2]!; // the fixture's SHAs are recorded in code order
+    if (args[0] === "rev-list" && args[1] === "--ancestry-path") return args.at(-1)!.split("..")[1]!;
+    throw new Error(`no git in this fixture: ${args[0]}`);
+  };
   const evaluate = (originMainSha: string | null) =>
     health.evaluateReviewerHealthNow({ originMainSha, readEvidenceJson: async () => [] }, statePath, readRows, git, escalation, repair, log, iso);
   const note = (incident: health.ReviewerIncident, healed: health.HealedTree) => health.noteHealedTreeOutcome(statePath, incident, healed, escalation, log, iso);
   const load = () => health.loadReviewerHealthState(statePath);
   const save = (state: health.ReviewerHealthState) => health.saveReviewerHealthState(statePath, state);
   const escalations = () => calls.created.length + calls.comments.length;
-  return { dir, statePath, calls, logs, queue, evaluate, note, load, save, escalations, escalation, log,
+  return { dir, statePath, calls, logs, queue, archived, evaluate, note, load, save, escalations, escalation, log,
+    failArchive: (times: number) => { archiveFailures = times; },
     readDuring: (action: () => Promise<void>) => { duringRead = action; }, steps: (step: string) => logs.filter((l) => l.step === step) };
 }
 
@@ -297,6 +309,177 @@ function stormRows(): Row[] {
   return rows;
 }
 
+test("where the sequential close and the no-heal close both apply, the incident closes with the no-heal reason", async (t) => {
+  // A 6 of 6 outage whose revert conflicts and has no PR: the clean stretch after the fix carries sequential evidence
+  // past its threshold on the very evaluation where today's reviewer is not regressed and no heal is in effect. The
+  // sequential close waits behind the no-heal close, so the incident records the reason it recorded before.
+  health.resetHealedReviewerTrees();
+  t.after(() => health.resetHealedReviewerTrees());
+  const shape = (clean: number) => {
+    const state = pooledState();
+    state.pooled = { k: 16, n: 5267, shas: 1475 }; // the steady background of by-design refusals
+    const onset: ShaRecord = shaRecord(fake("outage-onset"), state.seq + 1, 0, 6, tick());
+    state.shas[onset.sha] = onset;
+    state.seq = onset.seq;
+    const current = shaRecord(fake(`outage-fixed-${clean}`), state.seq + 1, clean, 0);
+    const affected = Object.keys(onset.units);
+    current.units = Object.fromEntries(Object.entries(current.units).map(([unit, cls], i) => [affected[i] ?? unit, cls]));
+    current.unitOutcomeAt = Object.fromEntries(Object.keys(current.units).map((unit) => [unit, tick()]));
+    current.unitFirstCounted = Object.fromEntries(Object.entries(current.unitOutcomeAt).map(([unit, at]) => [unit, { at, failed: false }]));
+    state.shas[current.sha] = current;
+    state.seq = current.seq;
+    state.incident = {
+      id: `reviewer-regression-${onset.sha.slice(0, 12)}`, openedAt: onset.firstSeen, regressedSha: onset.sha, regressedSeq: onset.seq,
+      bootHeadSha: null, lastHealthySha: fake("outage-last-healthy"),
+      offending: { sha: offender, subject: "fix(review): a merge that refuses every review (#13000)", pr: 13000, reason: "touches src/lib/reviewer.ts" },
+      signature: ["head-task-metadata-unavailable"],
+      evidence: { sha: onset.sha, state: "regressed", reason: null, k: 6, n: 6, baseline: { k: 0, n: 5267 },
+        interval: { lower: 0.5, upper: 1 }, baselineInterval: { lower: 0, upper: 0.0036 }, z: 4.518 },
+      issueUrl: ISSUE,
+      revertRefused: { reason: "git revert did not apply cleanly on origin/main", paths: ["src/run-task.ts"] },
+    };
+    return { state, current: current.sha };
+  };
+  // The first clean stretch at which today's reviewer reads not regressed on its run: there, read on their own, both
+  // closes apply, and the interval test does not yet.
+  const clean = Array.from({ length: 400 }, (_, i) => i + 1).find((n) => { const x = shape(n); return health.todaysReviewerNotRegressed(x.state, x.current).notRegressed; })!;
+  const { state, current } = shape(clean);
+  assert.equal(health.returnedToBaseline(state, state.incident!, current).test?.kind, "sequential", `the sequential test closes it at ${clean}`);
+  state.incident!.healedTree = { ...conflictAt(current), at: tick() };
+  const h = harness(t);
+  h.save(state);
+  await h.evaluate(current);
+  const after = h.load();
+  assert.equal(after.incident, null);
+  assert.equal(after.closed.at(-1)?.closedReason, "no-heal-not-regressed");
+  const closedRow = h.steps("reviewer.regression_closed").at(-1)!;
+  assert.equal(closedRow.extra.closed_reason, "no-heal-not-regressed");
+  assert.equal(closedRow.extra.close_test, undefined, "no sequential evidence is claimed for the no-heal close");
+  // With a heal in effect (an open revert PR), the same evidence closes it on the sequential test.
+  const healing = shape(clean);
+  healing.state.incident!.revertPrUrl = `${PULL}/901`;
+  const r = harness(t, { readPr: async () => ({ state: "open" }) });
+  r.save(healing.state);
+  await r.evaluate(healing.current);
+  assert.equal(r.load().incident, null);
+  assert.equal(r.load().closed.at(-1)?.closedReason, undefined, "returned to baseline");
+  assert.equal(r.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential");
+
+  const late = shape(clean);
+  const regressedSha = late.state.incident!.regressedSha;
+  const currentRecord = late.state.shas[late.current]!;
+  const unit = Object.keys(late.state.shas[regressedSha]!.units)[0]!;
+  const parent = shaRecord(fake("late-parent"), currentRecord.seq, 0, 0);
+  const completed = currentRecord.unitOutcomeAt![unit]!;
+  parent.units[unit] = "posted";
+  parent.unitOutcomeAt = { [unit]: completed };
+  parent.unitFirstCounted = { [unit]: { at: completed, failed: false } };
+  late.state.shas[parent.sha] = parent;
+  delete currentRecord.units[unit];
+  delete currentRecord.unitOutcomeAt![unit];
+  delete currentRecord.unitFirstCounted![unit];
+  const extra = `${PULL}/29999#${fake("extra-clean")}`;
+  currentRecord.units[extra] = "posted";
+  currentRecord.unitOutcomeAt![extra] = tick();
+  currentRecord.unitFirstCounted![extra] = { at: currentRecord.unitOutcomeAt![extra]!, failed: false };
+  const ancestry = harness(t);
+  ancestry.save(late.state);
+  await ancestry.evaluate(late.current);
+  assert.ok(ancestry.load().incident, "first-seen sequence cannot let a post on the regressed commit's parent prove recovery");
+});
+
+test("a legacy reviewer-health checkpoint recovers overwritten refusals from its retained ledger", async (t) => {
+  const { state, incident } = liveShape();
+  delete state.sequentialHistory;
+  state.pooled = { k: 16, n: 5267, shas: 1475 };
+  state.seq = 1475;
+  state.shas = {};
+  const before = fake("legacy-before-incident");
+  const regressed = fake("legacy-regressed");
+  const later = fake("legacy-background");
+  const fixed = fake("legacy-fixed");
+  const prior = Array.from({ length: 25 }, (_, i) => ({ pr_url: `${PULL}/${29500 + i}`, head_sha: fake(`legacy-head-${i}`) }));
+  const row = (sha: string, unit: { pr_url: string; head_sha: string }, refused: boolean) => ({
+    ...unit, ts: tick(), reviewer_code_sha: sha,
+    ...(refused ? { step: "review.semantic_setup_refused", reason: "head-task-metadata-unavailable" } : { step: "review.posted" }),
+  });
+  const affected = prior.slice(0, 20);
+  const unaffected = prior.slice(20);
+  const carried = { pr_url: `${PULL}/29996`, head_sha: fake("legacy-carried-head") };
+  const archive = [
+    row(before, carried, true),
+    ...affected.map((unit) => row(regressed, unit, true)),
+    ...unaffected.map((unit) => row(regressed, unit, false)),
+    row(regressed, carried, true),
+    row(regressed, prior[0]!, false),
+    row(later, prior[0]!, true),
+    row(later, unaffected[0]!, true),
+  ];
+  health.ingestReviewerHealthRows(state, archive);
+  const onset = state.shas[regressed]!;
+  onset.regressedAt = tick();
+  const level = { k: 20, n: 25, shas: 1, since: null };
+  onset.regressedRun = level;
+  state.incident = { ...incident, regressedSha: regressed, regressedSeq: onset.seq,
+    evidence: { ...incident.evidence, ...level, sha: regressed, run: level } };
+  for (const rec of Object.values(state.shas)) {
+    delete rec.unitOutcomeAt;
+    delete rec.unitFailureAt;
+    delete rec.unitFirstCounted;
+    delete rec.lastRefusalAt;
+    delete rec.lastUnratedRefusalAt;
+  }
+  const outcomes = (complete: boolean) => [
+    ...affected.slice(complete ? 0 : 1).map((unit) => row(fixed, unit, false)),
+    ...Array.from({ length: complete ? 5 : 6 }, (_, i) => row(fixed, { pr_url: `${PULL}/${29600 + i}`, head_sha: fake(`legacy-fresh-${i}`) }, false)),
+  ];
+  for (const complete of [false, true]) {
+    const h = harness(t);
+    h.archived.push(...archive);
+    h.save(state);
+    h.queue.push(...outcomes(complete));
+    await h.evaluate(fixed);
+    if (complete) {
+      assert.equal(h.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential",
+        "a legacy post or an already-carried refusal does not add an affected head");
+    } else {
+      assert.ok(h.load().incident, "the overwritten refusal still needs a successful review on newer code");
+    }
+  }
+  // Rotation can prune the carry's first row while the incident's rows remain. The checkpoint already classified the
+  // regressed SHA's repeat as carried, with the carry's first SHA, so the replay must not make it a new affected head.
+  assert.equal(state.shas[regressed]!.units[`${carried.pr_url}#${carried.head_sha}`], "carried");
+  const pruned = harness(t);
+  pruned.archived.push(...archive.slice(1));
+  pruned.save(state);
+  pruned.queue.push(...outcomes(true));
+  await pruned.evaluate(fixed);
+  assert.equal(pruned.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential",
+    "a carry whose first row was pruned is still carried");
+
+  // A ledger that fails to read once is not a ledger without history: the checkpoint stays unrecovered and closes
+  // nothing that evaluation, then the next evaluation reads the ledger again and the incident closes on it.
+  const fresh = outcomes(true);
+  const flaky = harness(t);
+  flaky.archived.push(...archive, ...fresh);
+  flaky.save(state);
+  flaky.queue.push(...fresh);
+  flaky.failArchive(1);
+  await flaky.evaluate(fixed);
+  assert.ok(flaky.load().incident, "an unreadable ledger proves no early close");
+  assert.equal(flaky.load().sequentialHistory, undefined, "and leaves the checkpoint to recover later");
+  assert.equal(flaky.steps("reviewer.sequential_history_unreadable").length, 1);
+  await flaky.evaluate(fixed);
+  assert.equal(flaky.steps("reviewer.regression_closed").at(-1)?.extra.close_test, "sequential",
+    "the next evaluation recovers the history and closes");
+
+  const incomplete = harness(t);
+  incomplete.save(state);
+  incomplete.queue.push(...outcomes(true));
+  await incomplete.evaluate(fixed);
+  assert.ok(incomplete.load().incident, "a checkpoint without its historical rows cannot prove an early close");
+});
+
 test("W1-T13393 criterion 3: The storm shape with a conflicting revert stays open (6 regressed, 0 closed): the close run keeps the regressed shas, and a revertable incident is untouched by this rule", async (t) => {
   const h = harness(t);
   h.save(pooledState());
@@ -419,23 +602,68 @@ test("W1-T13393 criterion 4: invariant:a-healed-incident-keeps-its-route — an 
   assert.equal(regressed.load().incident?.id, storm.incident.id);
   assert.equal(regressed.steps("reviewer.regression_closed").length, 0);
 
-  // returnedToBaseline exactly as on origin/main: the 10-20 incident (6 of 6, its own sample) closes on the 22nd clean
-  // review at today's reviewer, the close point origin/main measures on these rows, with the normal close's reason.
+  // returnedToBaseline: the 10-20 incident (6 of 6, its own sample) at today's reviewer, with the normal close's reason.
   const close = async (clean: number): Promise<string | undefined> => {
     const r = harness(t);
+    closeTest = undefined;
     const c0 = fake("c0-close"), m2 = fake("m2-close"), fixed = fake("fixed-close");
     r.queue.push(...baselineRows(c0));
     await r.evaluate(c0);
-    r.queue.push(...onsetRows(m2, 200));
+    const onset = onsetRows(m2, 200);
+    r.queue.push(...onset);
     await r.evaluate(m2);
     assert.equal(r.load().incident?.regressedSha, m2);
-    r.queue.push(...shadowRows(fixed, 300, clean));
+    r.queue.push(...shadowRows(fixed, 300, clean).map((row, i) => {
+      const previous = onset[i];
+      return previous === undefined ? row : { ...row, pr_url: previous.pr_url, head_sha: previous.head_sha };
+    }));
     await r.evaluate(fixed);
     const closed = r.load().closed.at(-1);
+    closeTest = r.steps("reviewer.regression_closed").at(-1)?.extra.close_test as string | undefined;
     return closed === undefined ? undefined : closed.closedReason ?? "returned-to-baseline";
   };
-  assert.equal(await close(21), undefined);
+  let closeTest: string | undefined;
+  // The interval test closes it on the 22nd clean review, as on origin/main; the always-valid sequential test closes it
+  // sooner, on the 14th (the sequential close for partial regressions), with the same normal close's reason.
+  assert.equal(await close(13), undefined);
+  assert.equal(await close(14), "returned-to-baseline");
+  assert.equal(closeTest, "sequential");
+  assert.equal(await close(21), "returned-to-baseline");
+  assert.equal(closeTest, "sequential");
   assert.equal(await close(22), "returned-to-baseline");
+  assert.equal(closeTest, "interval", "the interval test still closes where origin/main closed");
+});
+
+test("a run judgment names the shas whose counted outcomes it pooled", async (t) => {
+  // A thin total outage while main moves: each run that opens or extends the incident pools earlier shas. The judgment
+  // names them, so no later retry or post on those shas can change which shas fed it.
+  const h = harness(t);
+  h.save(pooledState());
+  const outage = [0, 1, 2].map((i) => fake(`named-thin-${i}`));
+  let pr = 700;
+  for (const sha of outage) {
+    for (let u = 0; u < 2; u++) {
+      h.queue.push({ ts: tick(), host: "h", step: "review.semantic_setup_refused", reason: "head-task-metadata-unavailable",
+        reviewer_code_sha: sha, pr_url: `${PULL}/${pr}`, head_sha: fake(`named-thin-head-${pr++}`) });
+      await h.evaluate(sha);
+    }
+  }
+  const state = h.load();
+  const incident = state.incident!;
+  assert.ok(incident.evidence.run, "a run opened the incident");
+  const runs = [incident.evidence.run, ...Object.values(state.shas).flatMap((rec) => rec.regressedRun ?? [])];
+  for (const run of runs) {
+    assert.ok(run.pooled, "the judgment names its contributors");
+    assert.equal(run.pooled.length, run.shas - 1, "every other sha the run counted, and only those");
+    assert.ok(run.pooled.every((sha) => outage.includes(sha) && health.shaCounts(state.shas[sha]!).n > 0));
+  }
+  // Exactly: the second sha's run opens the incident on the first sha's refusals; the third sha's run skips the regressed
+  // second sha and pools the first again. The sha being judged is never its own contributor.
+  assert.equal(incident.evidence.sha, outage[1]);
+  assert.deepEqual(incident.evidence.run.pooled, [outage[0]]);
+  assert.equal(state.shas[outage[0]!]!.regressedAt, undefined);
+  assert.deepEqual(state.shas[outage[1]!]!.regressedRun?.pooled, [outage[0]]);
+  assert.deepEqual(state.shas[outage[2]!]!.regressedRun?.pooled, [outage[0]]);
 });
 
 test("W1-T13393: a sha that read regressed on its run is measured at the run's level, not its own thin sample", async (t) => {
@@ -454,6 +682,8 @@ test("W1-T13393: a sha that read regressed on its run is measured at the run's l
   const state = h.load();
   const incident = state.incident!;
   assert.ok(incident, "the run opens the thin outage");
+  assert.equal(incident.openingRunFrom, state.shas[outage[0]!]!.seq,
+    "the persisted incident includes the first SHA that contributed to its opening judgment");
   const newest = Object.values(state.shas).filter((rec) => rec.regressedAt !== undefined).sort((a, b) => b.seq - a.seq)[0]!;
   assert.ok(newest.regressedRun, "the newest regressed sha read regressed on its run");
   assert.ok(newest.regressedRun.n > health.shaCounts(newest).n, "its run is wider than its own sample");
