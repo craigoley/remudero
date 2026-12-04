@@ -1,4 +1,5 @@
 import { CI_RISK_MODEL } from "./ci-risk-model.js";
+import { localPrDiffAsync } from "./pr-diff.js";
 import { changedFileLines } from "./review-triage.js";
 
 /**
@@ -25,6 +26,8 @@ export interface CiRiskScore {
   /** The path keys and branch word the history table did not hold, which fell back to the prior. */
   unknownPaths: string[];
   unknownBranch: boolean;
+  /** The head branch's history key, or null when no branch was supplied (also read as the prior). */
+  branchKey: string | null;
 }
 
 /** A path's history key: its first two segments, or the file name for a root file. */
@@ -70,14 +73,36 @@ export function scoreCiRisk(diff: string, headRefName: string | undefined): CiRi
     features,
     unknownPaths: keys.filter((key) => paths[key] === undefined),
     unknownBranch: branchCounts === undefined,
+    branchKey: branchKey ?? null,
   };
 }
 
-/** The `ci_risk.scored` row fields for one reviewed head. */
+/** The `ci_risk.scored` row fields for one reviewed head, scored from a diff bound to that head. */
 export function ciRiskScoredRow(input: { prUrl: string; headSha: string; diff: string; headRefName?: string }): Record<string, unknown> {
   const scored = scoreCiRisk(input.diff, input.headRefName);
   return {
-    pr_url: input.prUrl, head_sha: input.headSha, model: scored.model, score: scored.score, features: scored.features,
-    unknown_paths: scored.unknownPaths, unknown_branch: scored.unknownBranch,
+    outcome: "scored", pr_url: input.prUrl, head_sha: input.headSha, model: scored.model, score: scored.score,
+    features: scored.features, unknown_paths: scored.unknownPaths, unknown_branch: scored.unknownBranch,
+    branch_key: scored.branchKey,
   };
+}
+
+/** Reads the diff of exactly `headSha` (`origin/main...<headSha>` in the review's checkout), never the pull
+ *  request's current diff, which a push during the review can move past the head being recorded. */
+export type CiRiskDiffReader = (checkoutDir: string, headSha: string) => Promise<string>;
+export const readCiRiskDiff: CiRiskDiffReader = (checkoutDir, headSha) => localPrDiffAsync(checkoutDir, headSha);
+
+/** The row for one reviewed head. A head whose own diff cannot be read is recorded as `diff_unreadable` with the
+ *  reason, never scored from another diff; this never rejects, so the review never waits on or fails for it. */
+export async function ciRiskRowForHead(input: { prUrl: string; headSha: string; headRefName?: string; checkoutDir?: string },
+  readDiff: CiRiskDiffReader = readCiRiskDiff): Promise<Record<string, unknown>> {
+  const unreadable = (reason: string) => ({ outcome: "diff_unreadable", pr_url: input.prUrl, head_sha: input.headSha,
+    model: CI_RISK_MODEL.version, reason });
+  if (input.checkoutDir === undefined) return unreadable("no checkout of the reviewed head");
+  try {
+    const diff = await readDiff(input.checkoutDir, input.headSha);
+    return ciRiskScoredRow({ prUrl: input.prUrl, headSha: input.headSha, diff, headRefName: input.headRefName });
+  } catch (error) {
+    return unreadable(String((error as Error)?.message ?? error).slice(0, 300));
+  }
 }

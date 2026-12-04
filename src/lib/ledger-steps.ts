@@ -394,9 +394,11 @@ const SEED_ROWS: readonly SeedRow[] = [
     meaning:
       "One advisory estimate, written as a review starts on a head, that the head's CI run fails: the pull " +
       "request, the head, the fixed history model's version, the score from 0 to 1, the diff and branch features it " +
-      "read, and the path keys and branch word its public history table did not hold. A shadow review writes none.",
+      "read, the head branch's history key (null when no branch was given) and the path keys and branch word its " +
+      "public history table did not hold. The diff is the reviewed head's own (origin/main...head in the review's " +
+      "checkout); a head whose diff cannot be read is a diff_unreadable row with the reason. A shadow review writes none.",
     writer: ["runReview"],
-    outcomes: ["scored"],
+    outcomes: ["scored", "diff_unreadable"],
   },
   {
     // W1-T12418: offline only; no live judge, gate or route reads this row.
