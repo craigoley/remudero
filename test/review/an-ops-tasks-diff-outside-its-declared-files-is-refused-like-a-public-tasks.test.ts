@@ -153,13 +153,20 @@ test("W1-T14974 criterion 2: public scope wins and unreadable ops scope is named
   }
 });
 
-// The gate's own merge-base read failing (here: a base sha the checkout does not hold) is caught as an unreadable scope:
-// the gate neither throws nor reads an ops record against no merge base, and judges the rest of the PR as before.
-test("a merge base the gate cannot compute reads no ops record and is never a throw or a refusal of its own", async t => {
-  const f = fixture(t);
+// The gate's merge-base read failing (here: a base sha the checkout does not hold, as on a shallow clone) leaves an ops
+// task's scope unread: the gate neither throws nor reads an ops record against no merge base, and names the scope as
+// unenforced while the PR passes — never a silent pass and never a refusal of its own.
+/** A fixture whose payload names a base sha the repository does not hold: git merge-base fails. */
+function fixtureWithoutMergeBase(t: TestContext, publicRecord = false) {
+  const f = fixture(t, publicRecord);
   const event = JSON.parse(readFileSync(f.event, "utf8")) as { pull_request: { base: { sha: string } } };
-  event.pull_request.base.sha = "f".repeat(40); // not an object in the repository: git merge-base fails
+  event.pull_request.base.sha = "f".repeat(40);
   writeFileSync(f.event, JSON.stringify(event));
+  return f;
+}
+
+test("W1-T14974 criterion 2: a merge base the gate cannot compute is named as an unenforced scope, never a throw, a refusal or a silent pass", async t => {
+  const f = fixtureWithoutMergeBase(t);
   let opsReads = 0;
   const result = await check(t, f, () => {
     opsReads++;
@@ -168,7 +175,20 @@ test("a merge base the gate cannot compute reads no ops record and is never a th
   assert.equal(opsReads, 0, "no merge base, no ops record to read");
   assert.equal(result.code, 0, result.lines.join("\n"));
   assert.deepEqual(result.lines.filter(line => /REFUSED|canonical-task-scope/.test(line)), []);
-  assert.match(result.lines.join("\n"), /acceptance-author-gate: OK/);
+  assert.equal(result.lines.length, 1, result.lines.join("\n"));
+  assert.match(result.lines[0], new RegExp(`^acceptance-author-gate: OK .*\\b${taskId}\\b.*scope unenforced: ops record unreadable`));
+});
+
+test("W1-T14974 criterion 2: a public task with no computable merge base keeps origin/main's unreadable-scope refusal", async t => {
+  let opsReads = 0;
+  const result = await check(t, fixtureWithoutMergeBase(t, true), () => {
+    opsReads++;
+    return { outcome: "found", files: ["a", "b"] };
+  });
+  assert.equal(opsReads, 0);
+  assert.equal(result.code, 1, result.lines.join("\n"));
+  assert.match(result.lines.join("\n"), /REFUSED \(canonical-task-scope-unreadable\)/);
+  assert.doesNotMatch(result.lines.join("\n"), /scope unenforced/);
 });
 
 test("W1-T14974 criterion 1: a shared catalog filing is enforced when the local ops tracking ref predates it", async t => {

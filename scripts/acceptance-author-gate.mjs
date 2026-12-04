@@ -429,10 +429,18 @@ function canonicalTaskScopeResolver({ baseSha, headSha, root, readOpsScope }) {
         throw error;
       }
     };
+    // With no merge base (a shallow checkout, a base sha the clone lacks) there is no scope to judge. A task the head
+    // plan names keeps its unreadable refusal; any other task's record is out of reach here, so it is named as an
+    // unenforced scope and passes, never silently (W1-T14974).
+    const noMergeBase = () => (knownAtHead ? { outcome: "unreadable" } : { outcome: "ops-unreadable" });
     let ancestor;
     try {
       ancestor = git(["merge-base", "--all", baseSha, headSha]).trim();
-      if (!COMMIT_SHA.test(ancestor)) return { outcome: "unreadable" };
+    } catch {
+      return noMergeBase();
+    }
+    if (!COMMIT_SHA.test(ancestor)) return noMergeBase();
+    try {
       const task = loadPlanAtRef(root, "plan/tasks.yaml", ancestor, git).byId.get(taskId);
       if (!complete) return { outcome: "unreadable" };
       if (task !== undefined) return { outcome: "found", files: task.files };
