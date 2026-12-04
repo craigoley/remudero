@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -112,6 +112,8 @@ export interface JudgeShadowRequest<T> {
   surface: JudgeShadowSurface;
   /** The judgement's identity (a PR and head), so primary and shadow rows join. */
   key: string;
+  /** One opaque identity shared by all shadow rows for this primary invocation. */
+  invocationId?: string;
   mount: JudgeMount;
   /** The primary judge's spawn args; the shadow sends the same prompt to its own deployment. */
   primaryArgs: SpawnWorkerArgs;
@@ -214,6 +216,8 @@ function shadowRecorder(log: ShadowLog, common: Record<string, unknown>): Shadow
  *  It never throws and returns nothing the caller acts on; a refusal for capacity or budget is ledgered and changes
  *  nothing. A row with no shadow arm spends nothing. */
 export async function runJudgeShadow<T>(request: JudgeShadowRequest<T>): Promise<JudgeShadowOutcome> {
+  const invocationId = request.invocationId ?? randomUUID();
+  request = { ...request, invocationId };
   const named = request.mount.shadow;
   if (named === undefined) return { kind: "skipped" };
   // W1-T14841: an auto arm whose role pool is empty asks its fallback, on that arm's own path.
@@ -222,7 +226,7 @@ export async function runJudgeShadow<T>(request: JudgeShadowRequest<T>): Promise
   const arm = named;
   if (arm.provider === "decisions" || arm.provider === "auto") {
     // W1-T12417: not awaited, so the caller never waits on the decision model. W1-T12422: nor on its pool's member.
-    void shadowJudgeCall({ role: request.surface as FixedOptionJudgeRole, key: request.key, mount: request.mount, primaryArgs: request.primaryArgs,
+    void shadowJudgeCall({ role: request.surface as FixedOptionJudgeRole, key: request.key, primaryInvocationId: invocationId, mount: request.mount, primaryArgs: request.primaryArgs,
       primary: request.primaryCostUsd === undefined ? {} : { costUsd: request.primaryCostUsd }, primaryAnswer: request.primaryVerdict, parse: request.parse, agreementKey: request.agreementKey,
       decisionAnswer: request.surface === "ci-judge" ? ciJudgeDecisionAnswer : request.agreementKey,
       head: headOfKey(request.key), spawn: request.spawn, log: request.log, ...(request.decisions === undefined ? {} : { decisions: request.decisions }) });
@@ -231,6 +235,7 @@ export async function runJudgeShadow<T>(request: JudgeShadowRequest<T>): Promise
   const args = judgeShadowSpawnArgs(request.primaryArgs, request.mount, request.surface, arm);
   const record = shadowRecorder(request.log, {
     surface: request.surface, decision_key: request.key,
+    primary_invocation_id: invocationId,
     primary_model: request.mount.model, primary_provider: request.mount.provider ?? null,
     primary_cost_usd: request.primaryCostUsd ?? null,
     primary_verdict: request.primaryVerdict ?? null,
@@ -257,6 +262,8 @@ export interface ShadowJudgeCall<T> {
   role: JudgeShadowRole;
   /** The judgement's identity, so the rows of one judgement join. */
   key: string;
+  /** One opaque identity shared by every shadow row for this primary invocation. */
+  primaryInvocationId?: string;
   /** The role's current mount. A role that already runs on cash is not shadowed. */
   mount: JudgeMount;
   /** The primary's spawn args; the shadow sends the same prompt. */
@@ -324,6 +331,7 @@ async function pullRequestUrl(root: string | undefined, number: number, ownerRep
  *  refusal or a failure. It starts on a later turn of the event loop, so a caller that does not await it holds its
  *  own answer before any shadow request is made. It never throws. */
 export async function shadowJudgeCall<T>(call: ShadowJudgeCall<T>): Promise<void> {
+  call = { ...call, primaryInvocationId: call.primaryInvocationId ?? randomUUID() };
   const arm = call.mount.shadow;
   if (arm?.provider === "auto") return poolShadow(call);
   if (arm?.provider === "decisions") return decisionShadow(call, arm);
@@ -332,6 +340,7 @@ export async function shadowJudgeCall<T>(call: ShadowJudgeCall<T>): Promise<void
   const args = judgeShadowSpawnArgs(call.primaryArgs, call.mount, call.role, arm);
   const record = shadowRecorder(call.log, {
     role: call.role, decision_key: call.key,
+    primary_invocation_id: call.primaryInvocationId,
     primary_model: call.primary.servedModel ?? call.primary.routedModel ?? call.mount.model,
     primary_provider: call.mount.provider ?? null, primary_cost_usd: call.primary.costUsd ?? null, shadow_effort: args.effort,
     ...reroutedFields(call),
@@ -576,6 +585,7 @@ async function decisionShadow<T>(call: ShadowJudgeCall<T>, arm: DecisionShadowAr
   await new Promise<void>((resolve) => setImmediate(resolve));
   const record = shadowRecorder(call.log, {
     role: call.role, decision_key: call.key,
+    primary_invocation_id: call.primaryInvocationId,
     primary_model: call.primary.servedModel ?? call.primary.routedModel ?? call.mount.model,
     primary_provider: call.mount.provider ?? null, primary_cost_usd: call.primary.costUsd ?? null,
     shadow_model: arm.candidate.name, shadow_deployment: arm.deployment, model_surface: DECISION_MODEL_SURFACE,

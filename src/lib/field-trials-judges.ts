@@ -72,6 +72,8 @@ export interface JudgeTrialProjection {
   request?: { key: string; side: "decision" | "shadow" };
   /** W1-T15908: the primary judge that answered beside a judge_shadow row: its model, its surface and its dollars. */
   primary?: { model: string; modelSurface: ModelSurface; settledUsd: number | null };
+  /** Opaque invocation identity shared by the rows emitted for one primary judgment. */
+  primaryInvocation: string | null;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -113,6 +115,7 @@ export function projectJudgeTrialRow(row: Record<string, unknown>): JudgeTrialPr
     ...(request ? { request } : {}),
     ...(primaryModel !== null ? { primary: { model: primaryModel, modelSurface: row.primary_provider === "decisions" ? "decisions" as const : "text" as const,
       settledUsd: amount(row.primary_cost_usd) } } : {}),
+    primaryInvocation: text(row.primary_invocation_id),
   };
 }
 
@@ -170,11 +173,20 @@ function pullDecisionKey(row: Record<string, unknown>): string | null {
 export function projectJudgeSettlementRow(row: Record<string, unknown>): JudgeSettlementProjection | undefined {
   if (row.step === MAIN_HEALTH_OBSERVED_STEP) {
     const sha = text(row.decided_by_sha) ?? text(row.sha);
-    if (sha === null || (row.state !== "green" && row.state !== "red")) return undefined;
-    return { kind: "main-ci", sha, state: row.state };
+    let state = row.deciding_state === "green" || row.deciding_state === "red" ? row.deciding_state
+      : row.state === "green" || row.state === "red" ? row.state : undefined;
+    // Overall main health can be undetermined while a newer commit is pending even though the
+    // deciding commit's completed checks were green. Recover that conclusion from the separately
+    // projected evidence fields; never turn an unsubstantiated undetermined observation green.
+    if (state === undefined && row.state === "undetermined" && sha !== null && text(row.sha) !== sha
+      && Array.isArray(row.pending_checks) && row.pending_checks.length > 0
+      && Array.isArray(row.observed_checks) && row.observed_checks.length > 0
+      && (!Array.isArray(row.failing_checks) || row.failing_checks.length === 0)) state = "green";
+    if (sha === null || state === undefined) return undefined;
+    return { kind: "main-ci", sha, state };
   }
-  if (row.step !== REVIEW_POSTED_STEP || !isRecord(row.decision_verdict)) return undefined;
-  const state = text(row.decision_verdict.state);
+  if (row.step !== REVIEW_POSTED_STEP) return undefined;
+  const state = text(isRecord(row.decision_verdict) ? row.decision_verdict.state : undefined) ?? text(row.state);
   const fromUrl = PULL_URL_NUMBER.exec(typeof row.pr_url === "string" ? row.pr_url : "")?.[1];
   const prNumber = fromUrl !== undefined ? Number(fromUrl) : Number.isSafeInteger(row.pr_number) ? row.pr_number as number : null;
   if (state === null || prNumber === null) return undefined;
@@ -334,7 +346,9 @@ export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRo
         ...settled });
       // W1-T15908: the primary's own answer, once per judgment, so the primary judge has a settled cell of its own.
       const primary = judge.primary;
-      const judgment = JSON.stringify([first.role, judge.decisionKey]);
+      // Distinct invocations at the same PR head are distinct judgments. Shadow arms for one
+      // invocation share primaryInvocation; legacy rows without it are not collapsed by head.
+      const judgment = JSON.stringify([first.role, judge.primaryInvocation ?? row.fingerprint]);
       if (primary === undefined || judge.decisionKey === null || !("settledOutcome" in settled) || first.incumbent === null
         || primaryJudgments.has(judgment)) return;
       primaryJudgments.add(judgment);
