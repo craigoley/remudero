@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { runFixRung } from "#src/cli/commands/fix.js";
+import { runFixRung, worktreeContentTree } from "#src/cli/commands/fix.js";
 import type { CensusPushRefusal, ReviewRunResult } from "#src/cli/commands/run-task-verb.js";
 import type { Config } from "#src/lib/config.js";
 import { censusRefusalRepairable } from "#src/lib/fix-census-retry.js";
@@ -50,6 +50,7 @@ async function fixRound(t: TestContext, options: {
   mount?: typeof MOUNT | typeof CODEX_MOUNT;
   firstProvider?: WorkerResult["provider"];
   retryWorker?: (args: SpawnWorkerArgs, editsPath: string) => Promise<WorkerResult>;
+  nextStrikeSavesNothing?: boolean;
 }) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "census-retry" });
@@ -100,6 +101,7 @@ async function fixRound(t: TestContext, options: {
           writeFileSync(path, "second edits");
           return answer;
         }
+        if (options.nextStrikeSavesNothing) return worker(`REPORT\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: ${COMMIT}`, 1);
         return worker("REPORT\nFIX_OUTCOME: BASE_RED", 1);
       },
       account: (result) => { accountedCosts.push(result.costUsd); return result; },
@@ -341,4 +343,20 @@ test("W1-T15270 criterion 2: an operator pause between turns leaves the first re
   assert.ok(run.attempts.at(-1)!.prompt.includes(`the harness could not commit it — ${FIXTURE_COPY.text}`));
   assert.deepEqual(run.reports, []);
   assert.deepEqual(run.pushes, []);
+});
+
+test("W1-T15270 criterion 3: edits an earlier strike left buy no census turn when this strike's worker saved nothing", async (t) => {
+  const run = await fixRound(t, { firstCheck: { refusal: FIXTURE_COPY }, secondCheck: { refusal: SECOND }, nextStrike: true,
+    nextStrikeSavesNothing: true });
+  const censusTurns = run.attempts.filter(args => args.prompt.includes("The harness measured your saved edits"));
+  assert.equal(censusTurns.length, 1, "strike 1's worker saved edits and bought the one census turn");
+  assert.equal(run.attempts.length, 3, "strike 2's worker saved nothing new, so no census turn follows it");
+  const refusals = run.rows.filter(row => row.step === "fix.commit_refused").map(row => row.fields);
+  assert.deepEqual(refusals.map(row => [row.strike, row.census_retry, row.reason]),
+    [[1, "still-refused", SECOND.text], [2, undefined, SECOND.text]]);
+  assert.equal(run.result.strikes, 2);
+  assert.deepEqual(run.pushes, []);
+  const said: string[] = [];
+  assert.equal(await worktreeContentTree(ownedFixtureDir(t, "not-a-worktree").dir, line => said.push(line)), undefined);
+  assert.match(said.join("\n"), /saved edits could not be read/);
 });

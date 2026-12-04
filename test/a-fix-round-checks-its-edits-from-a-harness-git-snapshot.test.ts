@@ -225,6 +225,7 @@ test("a refused saved edit gets one census retry per strike and the next fix rou
     capped: false, keywordOnly: false, planOnly: false, headSha: head, reviewerOutcome: "failure" };
   const prompts: string[] = [];
   const refusals: string[] = [];
+  const retries: unknown[] = [];
   let snapshotReady = false;
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000, provider: "claude" };
   const result = await harness.runFixRung({ taskId: "W1-T7182", runId: "snapshot-round",
@@ -260,7 +261,7 @@ test("a refused saved edit gets one census retry per strike and the next fix rou
       ledgerPath: join(f.root, "state", "ledger.ndjson"),
       log: (step: string, fields?: Record<string, unknown>) => {
         if (step === "fix.commit_refused") {
-          assert.equal(fields?.census_retry, "still-refused");
+          retries.push(fields?.census_retry);
           refusals.push(String(fields?.reason));
         }
       },
@@ -268,7 +269,10 @@ test("a refused saved edit gets one census retry per strike and the next fix rou
     },
   });
   assert.equal(result.strikes, 2);
-  assert.equal(prompts.length, 4);
+  // W1-T15270 c3: strike 1 saved edits, so its counted refusal earns one census turn, still refused. Strike 2's
+  // worker re-saved the same bytes, saved nothing new, so no census turn runs and its refusal carries no retry.
+  assert.deepEqual(retries, ["still-refused", undefined]);
+  assert.equal(prompts.length, 3);
   assert.ok(prompts[1]!.includes("census-suite: test/the-affected-suite-reach-ratchet.test.ts fails"));
   assert.equal(refusals.length, 2);
   assert.ok(prompts[2]!.includes(`the harness could not commit it — ${refusals[0]}`));

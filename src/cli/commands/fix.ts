@@ -2647,6 +2647,23 @@ async function readProofAssertionRemovals(
   return removed;
 }
 
+/** W1-T15270: the worktree's whole content as one tree, written through a private copy of its index. Read before and
+ *  after a strike's worker, it tells edits that worker saved from edits an earlier strike left. Undefined when unreadable. */
+export async function worktreeContentTree(worktree: string, say: (line: string) => void): Promise<string | undefined> {
+  const scratch = await mkdtemp(join(tmpdir(), "rmd-saved-edits-"));
+  try {
+    const index = join(scratch, "index");
+    await copyFile((await hostWorktreeGitAsync(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index"])).trim(), index);
+    const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26,
+      env: { GIT_OPTIONAL_LOCKS: "0", GIT_INDEX_FILE: index } });
+    await git(["add", "-A"]);
+    return (await git(["write-tree"])).trim();
+  } catch (error) {
+    say(`fix rung: the worktree's saved edits could not be read: ${String(error)}`);
+    return undefined;
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
@@ -5312,6 +5329,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T1219: the spawn's elapsed ms on the SUCCESS path, the field `fix.spawn_abandoned` carries
     // on failure, folded into `fix.dispatch` so a completed spawn's duration is measurable at all.
     let spawnElapsedMs: number | undefined;
+    // W1-T15270: only edits THIS worker saved can buy a census retry, never edits an earlier strike left behind.
+    const editsBeforeWorker = censusSnapshotPath === undefined ? undefined : await worktreeContentTree(opts.worktreePath, deps.say);
     try {
       // W1-T1044: bounds this ONE spawn by wall-clock time (spawnFixWorkerBounded's doc: why).
       const spawnOutcome = await host.withPredecessorTranscriptCopies(fixArgs, {
@@ -5420,6 +5439,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // A spawn that never returned a result names no serving arm; a settled decision is not written twice.
       learnedArms?.settle?.(undefined);
     }
+    const editsAfterWorker = editsBeforeWorker === undefined ? undefined : await worktreeContentTree(opts.worktreePath, deps.say);
+    const workerSavedEdits = editsAfterWorker !== undefined && editsAfterWorker !== editsBeforeWorker;
 
     // W1-T5999: a worker KILLED BY A SIGNAL that left NO work (no edits, no commits) is not a refusal: no
     // `fix.dispatch`/`fix.commit_refused`, so `fixRoundTally` counts neither strike nor "refused twice", as
@@ -5573,7 +5594,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let retryRefusal: CensusPushRefusal | undefined;
     const savedEditsRefusal = censusCheck?.refusal;
     if (savedEditsRefusal && censusRefusalRepairable(savedEditsRefusal, {
-      harnessCommits: fixHarnessOwnsGit, leftEdits: fixHarnessOwnsGit && fixLeftEdits(),
+      harnessCommits: fixHarnessOwnsGit, leftEdits: fixHarnessOwnsGit && workerSavedEdits && fixLeftEdits(),
       action: fixOutcome?.kind === "NEEDS_SCOPE" ? "scope-needed" : fixAction.kind,
     })) {
       censusRetry = "not-spawned";
