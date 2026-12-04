@@ -7,10 +7,9 @@
  * offered to that round, the fix prompt states the rule, and the push carries only an edit that tightens.
  */
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { promisify } from "node:util";
 
 import {
   SELF_SERVE_BASELINES,
@@ -97,8 +96,8 @@ test("the fix prompt states the rule beside the offered ledger, and a plan-only 
 const twoCommitPr = (t: TestContext) => prBranchRepo(t, { kind: "self-serve-ledger", branch: "run-W1-T1-1",
   main: { [BASELINE_PATH]: before, "src/lib/main.ts": 'log("c.main_row", {});\n' }, pr: { "src/lib/new.ts": 'log("d.new_step", {});\n' } });
 
-const execGit = promisify(execFile);
-const gitIn = (dir: string) => async (args: string[]) => (await execGit("git", ["-C", dir, ...args], { encoding: "utf8" })).stdout;
+const gitIn = (dir: string) => async (args: string[], input?: string) =>
+  execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", input, maxBuffer: 1 << 26, stdio: ["pipe", "pipe", "pipe"] });
 
 test("the round judge reads the edit, and which steps are new, from git", async (t) => {
   const { repo, head, write } = twoCommitPr(t);
@@ -127,6 +126,37 @@ test("the round judge reads the edit, and which steps are new, from git", async 
   assert.match(unreadable.kind === "refused" ? unreadable.reasons[0]! : "", /could not read the edit/);
   assert.deepEqual(await judgeSelfServeRound(async () => { throw new Error("no git"); }, { priorHead: head, nextHead: loosened, declaredFiles: [] }),
     { kind: "untouched" }, "an unreadable diff fails open; CI's ratchet still judges the head");
+});
+
+test("a step whose name the PR builds from a template is read as the gate reads it", async (t) => {
+  const { repo, head, write } = twoCommitPr(t);
+  write("src/lib/finding.ts", 'const PREFIX = "cfg";\nlog(`${PREFIX}.new_finding`, {});\n');
+  write(BASELINE_PATH, ledger(["a.gone", "b.kept"], { "c.main_row": "nothing reads it", "cfg.new_finding": "an audit row" }));
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", "templated step");
+  assert.deepEqual(await judgeSelfServeRound(gitIn(repo.dir), { priorHead: head, nextHead: repo.git("rev-parse", "HEAD"), declaredFiles: [] }), {
+    kind: "admitted", path: BASELINE_PATH, removedDebt: [], removedRecordOnly: [], recordedSteps: ["cfg.new_finding"],
+  });
+});
+
+test("a round that merges main brings main's own ledger rows without being refused them", async (t) => {
+  const { repo, head, write } = twoCommitPr(t);
+  repo.git("checkout", "-q", "-b", "main-moves", "refs/remotes/origin/main");
+  write("src/lib/later.ts", 'log("e.main_later", {});\n');
+  write(BASELINE_PATH, ledger(["a.gone", "b.kept", "f.main_debt"], { "c.main_row": "reworded on main", "e.main_later": "main's row" }, "main's note"));
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", "main moves");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  repo.git("checkout", "-q", "run-W1-T1-1");
+  repo.git("merge", "-q", "--no-edit", "main-moves");
+  const merged = repo.git("rev-parse", "HEAD");
+  assert.deepEqual(await judgeSelfServeRound(gitIn(repo.dir), { priorHead: head, nextHead: merged, declaredFiles: [] }), { kind: "untouched" },
+    "a merge that only brings main's ledger is main's change, not this round's");
+  write(BASELINE_PATH, ledger(["b.kept", "f.main_debt"], { "c.main_row": "reworded on main", "e.main_later": "main's row", "d.new_step": "an audit row" }, "main's note"));
+  repo.git("commit", "-qam", "tighten on top of main");
+  assert.deepEqual(await judgeSelfServeRound(gitIn(repo.dir), { priorHead: head, nextHead: repo.git("rev-parse", "HEAD"), declaredFiles: [] }), {
+    kind: "admitted", path: BASELINE_PATH, removedDebt: ["a.gone"], removedRecordOnly: [], recordedSteps: ["d.new_step"],
+  });
 });
 
 function worker(text: string): WorkerResult {

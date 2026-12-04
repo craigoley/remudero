@@ -12,8 +12,11 @@
  * admitted only when every change is one of these:
  *  - a `writeOnly` debt entry removed (the debt list only shrinks);
  *  - a `recordOnly` row removed;
- *  - a `recordOnly` row added or reworded for a step this PR introduces (named in src/ at the head,
- *    absent from src/ at the merge base), with a non-empty reason.
+ *  - a `recordOnly` row added or reworded for a step this PR introduces (emitted in src/ at the head,
+ *    not emitted at the merge base, both read by the ratchet's own scanLedgerSteps, so a templated
+ *    name resolves as the gate resolves it), with a non-empty reason;
+ *  - any value the round's head now shares with main's ledger at the merge base: a merge of
+ *    origin/main into the PR brings main's own rows, and those are main's, not this round's.
  * Anything else (new debt, a row for a step main already had, a debt entry relabelled record-only,
  * an edit outside those two lists) is refused back to the next strike with the reason, and stays
  * the operator's. Floors and ceilings that grade falsifiers are never listed here. CI's own ratchet
@@ -92,51 +95,67 @@ function parseLedger(text: string, label: string): WriteOnlyLedger | string {
 
 /** What the judge needs to know about one step a round adds or rewords a `recordOnly` row for. */
 export interface StepPresence {
-  /** The step's name appears in src/ at the round's head. */
+  /** The ratchet's scan finds the step emitted in src/ at the round's head. */
   atHead: boolean;
-  /** The step's name appears anywhere in src/ at the merge base with main. */
+  /** The ratchet's scan finds the step emitted in src/ at the merge base with main. */
   atBase: boolean;
 }
+
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 export type SelfServeEditVerdict =
   | { kind: "unchanged" }
   | { kind: "admitted"; removedDebt: string[]; removedRecordOnly: string[]; recordedSteps: string[] }
   | { kind: "refused"; reasons: string[] };
 
-/** The `recordOnly` steps a round adds or rewords: the only ones whose presence the judge must read. */
-export function recordOnlyStepsToCheck(beforeText: string, afterText: string): string[] | undefined {
+/** The `recordOnly` steps a round adds or rewords, less the rows main's ledger already holds word for word: the only
+ *  ones whose presence the judge must read. */
+export function recordOnlyStepsToCheck(beforeText: string, afterText: string, mainText?: string): string[] | undefined {
   const before = parseLedger(beforeText, "before");
   const after = parseLedger(afterText, "after");
   if (typeof before === "string" || typeof after === "string") return undefined;
-  return Object.keys(after.recordOnly).filter((step) => before.recordOnly[step] !== after.recordOnly[step]).sort();
+  const main = mainText === undefined ? undefined : parseLedger(mainText, "main");
+  const inherited = (step: string) => main !== undefined && typeof main !== "string" && main.recordOnly[step] === after.recordOnly[step];
+  return Object.keys(after.recordOnly).filter((step) => before.recordOnly[step] !== after.recordOnly[step] && !inherited(step)).sort();
 }
 
 /**
  * PURE: judge one round's edit of the write-only ledger, `before` (the PR head the round started from) to `after`
- * (the head it would push). `presence` answers for every step {@link recordOnlyStepsToCheck} names; a step it does
- * not answer for is refused, so an unread presence never admits a row.
+ * (the head it would push). `main` is the ledger at the merge base with main: a value `after` shares with it is
+ * main's and is admitted unjudged, so a round that merges origin/main is not refused main's own rows. `presence`
+ * answers for every step {@link recordOnlyStepsToCheck} names; a step it does not answer for is refused, so an
+ * unread presence never admits a row.
  */
 export function judgeWriteOnlyBaselineEdit(input: {
   before: string;
   after: string;
+  main?: string;
   presence: ReadonlyMap<string, StepPresence>;
 }): SelfServeEditVerdict {
   const before = parseLedger(input.before, `${WRITE_ONLY_LEDGER_BASELINE} at the PR head`);
   const after = parseLedger(input.after, `${WRITE_ONLY_LEDGER_BASELINE} at this round's head`);
+  const main = input.main === undefined ? undefined : parseLedger(input.main, `${WRITE_ONLY_LEDGER_BASELINE} at the merge base`);
   if (typeof before === "string") return { kind: "refused", reasons: [before] };
   if (typeof after === "string") return { kind: "refused", reasons: [after] };
+  if (typeof main === "string") return { kind: "refused", reasons: [main] };
   const reasons: string[] = [];
   const restKeys = [...new Set([...Object.keys(before.rest), ...Object.keys(after.rest)])].sort();
   for (const key of restKeys) {
-    if (JSON.stringify(before.rest[key]) !== JSON.stringify(after.rest[key])) reasons.push(`changes "${key}", which only the operator edits`);
+    if (!sameValue(before.rest[key], after.rest[key]) && !(main !== undefined && sameValue(main.rest[key], after.rest[key]))) {
+      reasons.push(`changes "${key}", which only the operator edits`);
+    }
   }
   const debtBefore = new Set(before.writeOnly);
   const debtAfter = new Set(after.writeOnly);
-  const addedDebt = after.writeOnly.filter((step) => !debtBefore.has(step)).sort();
+  const mainDebt = new Set(main?.writeOnly ?? []);
+  const addedDebt = after.writeOnly.filter((step) => !debtBefore.has(step) && !mainDebt.has(step)).sort();
   if (addedDebt.length > 0) reasons.push(`adds ${addedDebt.join(", ")} to "writeOnly"; the debt list only shrinks`);
-  const removedDebt = before.writeOnly.filter((step) => !debtAfter.has(step)).sort();
-  const removedRecordOnly = Object.keys(before.recordOnly).filter((step) => !Object.hasOwn(after.recordOnly, step)).sort();
-  const recordedSteps = Object.keys(after.recordOnly).filter((step) => before.recordOnly[step] !== after.recordOnly[step]).sort();
+  // A removal main already made reaches the round by merge, so it is main's, not a tightening this round served.
+  const removedDebt = before.writeOnly.filter((step) => !debtAfter.has(step) && (main === undefined || mainDebt.has(step))).sort();
+  const removedRecordOnly = Object.keys(before.recordOnly).filter((step) => !Object.hasOwn(after.recordOnly, step) &&
+    (main === undefined || Object.hasOwn(main.recordOnly, step))).sort();
+  const recordedSteps = Object.keys(after.recordOnly).filter((step) => before.recordOnly[step] !== after.recordOnly[step] &&
+    main?.recordOnly[step] !== after.recordOnly[step]).sort();
   for (const step of recordedSteps) {
     const presence = input.presence.get(step);
     if (after.recordOnly[step]!.trim() === "") reasons.push(`"recordOnly" row ${step} has an empty reason`);
@@ -150,8 +169,16 @@ export function judgeWriteOnlyBaselineEdit(input: {
   return { kind: "admitted", removedDebt, removedRecordOnly, recordedSteps };
 }
 
-/** A git runner over the fix worktree: stdout on exit 0, a throw otherwise (`code` 1 is git grep's "no match"). */
-export type SelfServeGit = (args: string[]) => Promise<string>;
+/** A git runner over the fix worktree: stdout on exit 0, a throw otherwise. `input` is written to git's stdin. */
+export type SelfServeGit = (args: string[], input?: string) => Promise<string>;
+
+
+/** The gate's own scanner, loaded only when a round adds a row: it pulls in a parser the fix loop otherwise never needs. */
+export async function ratchetEmittedSteps(sources: { path: string; text: string }[]): Promise<ReadonlyMap<string, unknown>> {
+  // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
+  const ratchet = await import("../../scripts/write-only-ledger-step-ratchet.mjs");
+  return (ratchet.scanLedgerSteps as (s: { path: string; text: string }[]) => { emitted: ReadonlyMap<string, unknown> })(sources).emitted;
+}
 
 /** The push refusal a refused edit becomes, in the census-refusal shape: the ledger stays offered to the next strike. */
 export interface SelfServeRefusal {
@@ -165,14 +192,22 @@ export type SelfServeRoundOutcome =
   | { kind: "admitted"; path: string; removedDebt: string[]; removedRecordOnly: string[]; recordedSteps: string[] }
   | { kind: "refused"; path: string; reasons: string[]; refusal: SelfServeRefusal };
 
-async function stepInSrc(git: SelfServeGit, rev: string, step: string): Promise<boolean> {
-  try {
-    return (await git(["grep", "-F", "-l", "-e", step, rev, "--", "src"])).trim() !== "";
-  } catch (error) {
-    const failure = error as { code?: unknown; status?: unknown; stderr?: unknown };
-    if ((failure.code === 1 || failure.status === 1) && String(failure.stderr ?? "").trim() === "") return false;
-    throw error;
-  }
+/** The ratchet's own source population: every tracked src/ module it scans. */
+const RATCHET_SOURCE_RE = /^src\/.+\.(?:ts|mts|mjs)$/;
+
+/** Every src/ source at `rev`, read through one `git cat-file --batch`, as the ratchet reads the merge base. */
+export async function readSrcAt(git: SelfServeGit, rev: string): Promise<{ path: string; text: string }[]> {
+  const paths = (await git(["ls-tree", "-r", "-z", "--name-only", rev, "--", "src"])).split("\0").filter((p) => RATCHET_SOURCE_RE.test(p));
+  if (paths.length === 0) throw new Error(`no src/ module at ${rev}`);
+  const out = Buffer.from(await git(["cat-file", "--batch"], paths.map((path) => `${rev}:${path}\n`).join("")), "utf8");
+  let at = 0;
+  return paths.map((path) => {
+    const eol = out.indexOf(10, at);
+    const [, type, size] = out.toString("utf8", at, eol).split(" ");
+    if (eol < 0 || type !== "blob") throw new Error(`cannot read ${rev}:${path}`);
+    at = eol + 1 + Number(size) + 1;
+    return { path, text: out.toString("utf8", eol + 1, at - 1) };
+  });
 }
 
 function refusalFor(path: string, reasons: readonly string[]): SelfServeRefusal {
@@ -194,6 +229,7 @@ export async function judgeSelfServeRound(git: SelfServeGit, input: {
   nextHead: string;
   declaredFiles: readonly string[];
   baseRef?: string;
+  scan?: (sources: { path: string; text: string }[]) => Promise<ReadonlySet<string> | ReadonlyMap<string, unknown>>;
 }): Promise<SelfServeRoundOutcome> {
   const watched = SELF_SERVE_BASELINES.map((row) => row.path).filter((path) => !input.declaredFiles.includes(path));
   if (watched.length === 0 || input.priorHead === input.nextHead) return { kind: "untouched" };
@@ -211,13 +247,17 @@ export async function judgeSelfServeRound(git: SelfServeGit, input: {
   try {
     const before = await git(["show", `${input.priorHead}:${path}`]);
     const after = await git(["show", `${input.nextHead}:${path}`]);
-    const steps = recordOnlyStepsToCheck(before, after) ?? [];
+    const base = (await git(["merge-base", input.baseRef ?? "refs/remotes/origin/main", input.nextHead])).trim();
+    const main = await git(["show", `${base}:${path}`]);
+    const steps = recordOnlyStepsToCheck(before, after, main) ?? [];
     const presence = new Map<string, StepPresence>();
     if (steps.length > 0) {
-      const base = (await git(["merge-base", input.baseRef ?? "refs/remotes/origin/main", input.nextHead])).trim();
-      for (const step of steps) presence.set(step, { atHead: await stepInSrc(git, input.nextHead, step), atBase: await stepInSrc(git, base, step) });
+      const scan = input.scan ?? ratchetEmittedSteps;
+      const atHead = await scan(await readSrcAt(git, input.nextHead));
+      const atBase = await scan(await readSrcAt(git, base));
+      for (const step of steps) presence.set(step, { atHead: atHead.has(step), atBase: atBase.has(step) });
     }
-    verdict = judgeWriteOnlyBaselineEdit({ before, after, presence });
+    verdict = judgeWriteOnlyBaselineEdit({ before, after, main, presence });
   } catch (error) {
     verdict = { kind: "refused", reasons: [`could not read the edit to judge it: ${String((error as Error)?.message ?? error).slice(0, 300)}`] };
   }

@@ -3152,7 +3152,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const scope = [...selfServeOffered, ...(baselineDiffFiles ?? []).filter(isSelfServeBaseline)];
     if (headSha === undefined || scope.length === 0) return { kind: "untouched" as const };
     return await judgeSelfServeRound(
-      (args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
+      (args, input) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { input, maxBuffer: 1 << 26 }),
       { priorHead: review.headSha, nextHead: headSha, declaredFiles: opts.task.files ?? [] });
   };
   const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string): Promise<FixRungOutcome | "refused" | undefined> => {
