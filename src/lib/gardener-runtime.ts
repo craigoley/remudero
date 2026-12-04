@@ -3,6 +3,38 @@ import { readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { systemClock, type Clock } from "./clock.js";
 import { writeAtomicAsync } from "./fs-race-safe.js";
+import { incrementalLedgerDigestVersion, ledgerRotationDigests, realLedgerFs, rotationStatKey } from "./ledger-union.js";
+
+export interface GardenLedgerReadStats {
+  ledger_bytes_read: number;
+  ledger_rotations_parsed: number;
+}
+
+/** A garden child uses the same durable rotation digests as the incremental union. Its union call still
+ * owns window selection, torn-line reporting and refusal. */
+export function gardenLedgerDigests(
+  stateDir: string,
+  { holder, reducerVersion, steps }: { holder: string; reducerVersion: string; steps: readonly string[] },
+) {
+  let bytes = 0;
+  const fs = {
+    ...realLedgerFs,
+    readFileSync(path: string): Buffer {
+      const content = realLedgerFs.readFileSync(path);
+      bytes += content.length;
+      return content;
+    },
+  };
+  const wanted = new Set(steps);
+  const digests = ledgerRotationDigests(stateDir, rows => rows.filter(row => typeof row.step === "string" && wanted.has(row.step)), {
+    holder, reducerVersion: incrementalLedgerDigestVersion(reducerVersion, steps),
+    statKey: path => rotationStatKey(fs.statSync(path), true),
+  }, fs);
+  return {
+    fs, rotationRecords: digests.rotationRecords,
+    stats: (): GardenLedgerReadStats => ({ ledger_bytes_read: bytes, ledger_rotations_parsed: digests.counts().parsed }),
+  };
+}
 
 export const GARDENER_RUNTIME_VERSION = 1;
 export const GARDENER_RUNTIME_FILE = "gardener-runtime.json";

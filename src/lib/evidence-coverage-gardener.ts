@@ -16,6 +16,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { feedbackEntryPath, feedbackEntryRepoPath, readFeedbackEntry, stageFeedbackCapture, type FeedbackEntry } from "./feedback.js";
 import { landFeedbackStatusContent, readQueuedFeedbackRecords, type LandFeedbackOpts } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { gardenLedgerDigests, type GardenLedgerReadStats } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 
 /**
@@ -352,7 +353,9 @@ export type EvidenceCoverageFiler = ((followup: EvidenceCoverageFollowup) => voi
   beginPass?: () => void;
 };
 
-export type EvidenceRowsRead = { ok: true; rows: readonly Row[] } | { ok: false; reason: string };
+export type EvidenceRowsRead = ({ ok: true; rows: readonly Row[] } | { ok: false; reason: string }) & {
+  ledgerRead?: GardenLedgerReadStats;
+};
 
 export interface EvidenceCoverageInput {
   stateDir: string;
@@ -541,6 +544,7 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
     failed: result.failed.length,
     deferred: result.deferred,
     source_unavailable: result.sourceUnavailable ?? null,
+    ...read.ledgerRead,
   });
   return result;
 }
@@ -617,8 +621,15 @@ export function daemonEvidenceCoverageInput(input: { stateDir: string; root: str
   return {
     stateDir: input.stateDir,
     readRows: (sinceTs) => {
-      const read = readLedgerUnionRecordsSync(input.stateDir, { sinceTs, step: EVIDENCE_STEPS, refuseIncomplete: true });
-      return read.ok ? { ok: true, rows: read.rows } : { ok: false, reason: `ledger union incomplete: ${read.unread.length} unread` };
+      const digests = gardenLedgerDigests(input.stateDir, {
+        steps: EVIDENCE_STEPS, holder: "evidence-coverage", reducerVersion: "1",
+      });
+      const read = readLedgerUnionRecordsSync(input.stateDir, {
+        sinceTs, step: EVIDENCE_STEPS, refuseIncomplete: true, rotationRecords: digests.rotationRecords,
+      }, digests.fs);
+      const ledgerRead = digests.stats();
+      return read.ok ? { ok: true, rows: read.rows, ledgerRead }
+        : { ok: false, reason: `ledger union incomplete: ${read.unread.length} unread`, ledgerRead };
     },
     file: feedbackEvidenceCoverageFiler(input.root, input.landingStateRoot === undefined ? {} : { stateRoot: input.landingStateRoot }, input.contextPorts),
     log: input.log,

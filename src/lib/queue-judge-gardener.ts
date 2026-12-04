@@ -11,7 +11,7 @@ import {
   gardenEffectsPath, gardenStatePath, initialGardenState, readGardenEffects, readGardenState, writeGardenEffects,
   type GardenAction, type GardenCheckout, type GardenEffect, type GardenerDeps, type GardenSpec,
 } from "./gardener.js";
-import { medianMs } from "./gardener-runtime.js";
+import { gardenLedgerDigests, medianMs, type GardenLedgerReadStats } from "./gardener-runtime.js";
 import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
 import { readIncidentLifecycleStore, type IncidentLifecycleRecord } from "./incident-lifecycle.js";
 import { JudgeWorkerFailedError } from "./issue-revalidation-garden.js";
@@ -120,6 +120,7 @@ const EVIDENCE_STEPS = [
   "run.start", "verdict", "verdict.merged", "review.posted", "backlog.scorecard", "sweep.disposed",
   "escalation.issue_opened", "escalation.auto_resolved", "escalation.superseded", "dispatch.cost_of_delay.ready",
 ] as const;
+const QUEUE_JUDGE_LEDGER_STEPS: readonly string[] = [...OWN_STEPS, ...EVIDENCE_STEPS, PACKS_LEFT_OUT_STEP];
 /** A read window, not a policy bound: how far back evidence rows are read. */
 const EVIDENCE_WINDOW_MS = 30 * 24 * 3_600_000;
 const HOUR_MS = 3_600_000;
@@ -1006,7 +1007,11 @@ export function applyQueueJudgeActions(
 const fmt = (n: number | null): string => (n === null ? "none" : String(n));
 
 /** The spec's sources: production readers over `deps`, each replaceable by `overrides`. */
-export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<QueueJudgeSources> = {}): QueueJudgeSources {
+export function buildQueueJudgeSources(
+  deps: GardenerDeps,
+  overrides: Partial<QueueJudgeSources> = {},
+  observeLedgerRead?: (stats: GardenLedgerReadStats) => void,
+): QueueJudgeSources {
   const clock = overrides.clock ?? deps.clock ?? systemClock;
   const sources: QueueJudgeSources = {
     repoRoot: deps.repoRoot,
@@ -1015,7 +1020,16 @@ export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<Qu
     plan: () => planInventory(deps.repoRoot, deps.stateDir),
     readShard: (rel) => readFileSync(join(deps.repoRoot, rel), "utf8"),
     ledger: (steps, sinceIso) => {
-      const read = readLedgerUnionRecordsSync(deps.stateDir, { step: steps, refuseIncomplete: true, ...(sinceIso ? { sinceTs: sinceIso } : {}) });
+      // The pass's three queries share one digest per rotation; each still applies its own window.
+      const known = steps.every(step => QUEUE_JUDGE_LEDGER_STEPS.includes(step));
+      const digests = gardenLedgerDigests(deps.stateDir, {
+        reducerVersion: "1", holder: known ? "queue-judge" : "queue-judge-other",
+        steps: known ? QUEUE_JUDGE_LEDGER_STEPS : steps,
+      });
+      const read = readLedgerUnionRecordsSync(deps.stateDir, {
+        step: steps, sinceTs: sinceIso, refuseIncomplete: true, rotationRecords: digests.rotationRecords,
+      }, digests.fs);
+      observeLedgerRead?.(digests.stats());
       if (!read.ok) throw new Error(`queue judge: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },
@@ -1048,7 +1062,13 @@ export function queueJudgeGardenSpec(
   deps: GardenerDeps,
   overrides: Partial<QueueJudgeSources> = {},
 ): GardenSpec<QueueJudgeClass, QueueJudgeInventory, QueueJudgeAction, GardenCheckout> {
-  const sources = buildQueueJudgeSources(deps, overrides);
+  let ledgerRead: GardenLedgerReadStats | undefined;
+  const sources = buildQueueJudgeSources(deps, overrides, stats => {
+    ledgerRead = {
+      ledger_bytes_read: (ledgerRead?.ledger_bytes_read ?? 0) + stats.ledger_bytes_read,
+      ledger_rotations_parsed: (ledgerRead?.ledger_rotations_parsed ?? 0) + stats.ledger_rotations_parsed,
+    };
+  });
   const clock = sources.clock;
   return {
     name: QUEUE_JUDGE_NAME,
@@ -1063,7 +1083,10 @@ export function queueJudgeGardenSpec(
       return changed >= ranking.threshold ? `due:${changed}` : `quiet:${ranking.at}`;
     },
     inventory: () => { throw new Error("the queue judge asks its judge asynchronously: drive it with runGardenAsync"); },
-    inventoryAsync: () => queueJudgeInventory(sources, deps),
+    inventoryAsync: () => {
+      ledgerRead = undefined;
+      return queueJudgeInventory(sources, deps);
+    },
     fingerprint: (i) => `${i.signature}:${i.moves.length}`,
     unfinished: (i) => i.moves.length > 0,
     candidates: (i) => i.moves,
@@ -1072,7 +1095,7 @@ export function queueJudgeGardenSpec(
         open: i.open, asked: i.asked, skipped: i.skipped ?? null, moves: i.moves.length, shadowed: i.shadowed.map((a) => a.target), escalated: i.escalated,
         refused: i.refused.length, scored: i.scored.map((o) => `${o.task_id}:${o.verdict}`), acting: plan.acting,
         deferred: i.deferred.map((a) => ({ task_id: a.target, class: a.class, expected_cost_of_delay: a.expectedCostOfDelay })),
-        bound: i.bound ?? null, records: i.records,
+        bound: i.bound ?? null, records: i.records, ...ledgerRead,
       };
       if (i.asked) deps.log(QUEUE_JUDGE_SCORECARD_STEP, card);
       return card;
