@@ -7,8 +7,12 @@ import { decideFixReproduction, measureFixReproduction, reproductionCriteria, ty
 import { buildFixProgressInput as buildShadowFixProgressInput, FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
 import { buildFixProgressInputWithHostedProofs, conflictRoundHeldHead, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
-import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
+import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, proofChildEnv, proofSandboxArgv, proofSandboxStatus, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
+import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
+import { authorTestRunnerArgs } from "../../lib/test-run-timeout.js";
+import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
+import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
@@ -22,11 +26,13 @@ import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
-import { stripTypeScriptTypes } from "node:module";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { copyFile, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
@@ -194,6 +200,160 @@ const workerProofIo = {
     dirty: (await hostWorktreeGitAsync(cwd, ["status", "--porcelain"])).trim() !== "" }),
   spawn: workerAcceptanceProofSpawner,
 };
+
+type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
+type FixPreflightResult = { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
+  | ({ outcome: "refused" } & FixPreflightRefusal);
+
+/** The import graph used by author preflight, restricted to readers of the round's diff. */
+function fixAffectedSuites(root: string, tracked: string, changed: string[]): string[] {
+  const files = new Map<string, string>();
+  for (const path of tracked.split("\0")) {
+    const file = join(root, path);
+    if (/\.(?:ts|mts|mjs|js|cjs)$/.test(path) && lstatSync(file).isFile()) files.set(path, readFileSync(file, "utf8"));
+  }
+  const { importers } = buildAffectedSuitesGraph(files, changed, { root });
+  const reached = new Set(changed);
+  for (const path of reached) {
+    for (const importer of importers.get(path) ?? []) reached.add(importer);
+  }
+  return [...reached].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path)).sort();
+}
+
+function passedFixTests(tap: string): Set<string> {
+  const stack: string[] = [];
+  const passed = new Set<string>();
+  for (const line of tap.split("\n")) {
+    const header = /^( *)# Subtest: (.*)$/.exec(line);
+    if (header) stack.splice(header[1].length / 4, stack.length, header[2]);
+    const pass = /^( *)ok \d+ - (.*)$/.exec(line);
+    if (pass && !/ # (?:SKIP|TODO)(?: |$)/.test(pass[2])) {
+      passed.add([...stack.slice(0, pass[1].length / 4), pass[2]].join(" > "));
+    }
+  }
+  return passed;
+}
+
+async function fixSuiteTap(root: string, suite: string, remaining: () => number, signal: AbortSignal): Promise<string> {
+  const setup = "./test/setup/tmp-hygiene.ts";
+  const args = authorTestRunnerArgs(["--test", "--test-reporter=tap", "--import", "tsx",
+    ...(existsSync(join(root, setup)) ? ["--import", setup] : []), "./" + suite], [suite], undefined);
+  const home = await mkdtemp(join(dirname(root), "proof-home-"));
+  try {
+    const sandbox = proofSandboxStatus();
+    if (sandbox.mode === "unavailable") throw new Error(sandbox.reason);
+    const child = proofChildCommand(process.execPath, args);
+    const command = sandbox.mode === "bwrap"
+      ? { file: sandbox.binary, args: [...proofSandboxArgv({ cwd: root, home }), child.file, ...child.args] }
+      : child;
+    const admission = await acquireProofCpuAdmission({ sleep: async ms => {
+      await delay(Math.min(ms, remaining()), undefined, { signal });
+    } });
+    try {
+      const result = await execFileRouted(command.file, command.args, { cwd: root, encoding: "utf8",
+        env: { ...proofChildEnv(home), NODE_V8_COVERAGE: undefined }, timeout: remaining(), killSignal: "SIGKILL" });
+      return result.stdout;
+    } catch (error) {
+      const child = error as { code?: unknown; stdout?: string };
+      if (child.code === 1 && child.stdout !== undefined) return child.stdout;
+      throw error;
+    } finally {
+      admission.release();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+/** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
+async function checkFixRoundPreflight(worktree: string, start: string, head: string, budgetMs?: number,
+  scopeTypecheck?: PartialRepairTypecheck, testSlot?: MergedTypecheckPorts["testSlot"]): Promise<FixPreflightResult> {
+  // A stripped scope repair already compares the publishable tree with the worker's full candidate.
+  const typecheck = scopeTypecheck ?? await typecheckPartialRepair(worktree, head, { testSlot });
+  if (typecheck.outcome === "fails") return { outcome: "refused", reason: "typecheck-red", detail: typecheck.text };
+  const typecheckSkip = typecheck.outcome === "skipped" ? { outcome: "skipped" as const, reason: typecheck.reason } : undefined;
+  if (typecheckSkip && scopeTypecheck === undefined) return typecheckSkip;
+
+  const require = createRequire(import.meta.url);
+  // @ts-ignore The author capture module has no declaration file.
+  const { AUTHOR_STEP_RUNTIME_MS } = await import("../../../scripts/lib/author-step-capture.mjs") as { AUTHOR_STEP_RUNTIME_MS: number };
+  const { failingTestsFromTap } = require("../../../scripts/lib/author-push-eligibility.mjs") as {
+    failingTestsFromTap: (tap: string, root: string) => Array<{ title: string; fileLevel: boolean }>;
+  };
+  const budget = budgetMs ?? AUTHOR_STEP_RUNTIME_MS;
+  const budgetReason = `affected-suite budget exhausted (${budget}ms)`;
+  const deadline = performance.now() + budget;
+  const signal = AbortSignal.timeout(budget);
+  const remaining = () => {
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0) throw new Error(budgetReason);
+    return ms;
+  };
+  const git = (cwd: string, args: string[]) => hostWorktreeGitAsync(cwd, args, {
+    timeout: remaining(), killSignal: "SIGKILL", processGroup: true, signal, maxBuffer: 1 << 26,
+  });
+  let scratch: string | undefined;
+  const trees: string[] = [];
+  try {
+    const changed = (await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head, "--", "src", "scripts", "bin", "test"]))
+      .split("\0").filter(path => /\.(?:ts|mts|mjs|js|cjs)$/.test(path));
+    if (changed.length === 0) return typecheckSkip ?? { outcome: "passed", suites: 0 };
+    const root = scratch = await mkdtemp(join(tmpdir(), "rmd-fix-preflight-"));
+    const modules = await realpath(join(worktree, "node_modules"));
+    const checkout = async (name: string, sha: string) => {
+      const dir = join(root, name);
+      trees.push(dir);
+      await buildBaseProofDir([], worktree, { detachedAsync: {
+        path: dir, revision: sha, run: async args => { await git(worktree, args); },
+      } }).pendingCheckout;
+      await symlink(modules, join(dir, "node_modules"), "dir");
+      return dir;
+    };
+    const candidate = await checkout("head", head);
+    const tracked = await git(candidate, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]);
+    const suites = fixAffectedSuites(candidate, tracked, changed);
+    let baseline: string | undefined;
+    let unmeasured: string | undefined;
+    for (const suite of suites) {
+      const tap = await fixSuiteTap(candidate, suite, remaining, signal);
+      if (!/^# tests [1-9]\d*$/m.test(tap) || !/^# cancelled 0$/m.test(tap)) {
+        unmeasured ??= `${suite} did not report a completed test run`;
+        continue;
+      }
+      if (/^# fail 0$/m.test(tap)) continue;
+      const failures = failingTestsFromTap(tap, candidate);
+      if (failures.length === 0) {
+        unmeasured ??= `${suite} reported no attributable test failure`;
+        continue;
+      }
+      baseline ??= await checkout("start", start);
+      if (!existsSync(join(baseline, suite))) continue;
+      const baseTap = await fixSuiteTap(baseline, suite, remaining, signal);
+      if (!/^# tests [1-9]\d*$/m.test(baseTap) || !/^# cancelled 0$/m.test(baseTap)) {
+        unmeasured ??= `${suite} did not report a completed test run at the round start`;
+        continue;
+      }
+      const passed = passedFixTests(baseTap);
+      for (const failing of failingTestsFromTap(baseTap, baseline)) passed.delete(failing.title);
+      const regressed = failures.find(test => test.fileLevel
+        ? /^# fail 0$/m.test(baseTap) && /^# pass [1-9]\d*$/m.test(baseTap)
+        : passed.has(test.title));
+      if (regressed) return { outcome: "refused", reason: "affected-suite-red", detail: `${suite} :: ${regressed.title}` };
+    }
+    if (unmeasured !== undefined) return { outcome: "skipped", reason: unmeasured };
+    return typecheckSkip ?? { outcome: "passed", suites: suites.length };
+  } catch (error) {
+    return { outcome: "skipped", reason: signal.aborted || error instanceof LoopBoundedChildTimeout || performance.now() >= deadline
+      ? budgetReason : `affected-suite check failed: ${String(error).slice(0, 500)}` };
+  } finally {
+    for (const dir of trees) {
+      if (existsSync(join(dir, ".git"))) await hostWorktreeGitAsync(worktree, ["worktree", "remove", "--force", dir], {
+        timeout: 30_000, killSignal: "SIGKILL", processGroup: true,
+      }).catch((error: unknown) => console.error(`fix preflight worktree cleanup failed for ${dir}: ${String(error)}`));
+    }
+    if (scratch !== undefined) await rm(scratch, { recursive: true, force: true });
+  }
+}
 
 export async function runWorkerAcceptanceProofs(
   input: { worktreePath: string; headSha: string; criteria: readonly { proof: string; met: boolean; proof_exec: string }[] },
@@ -1877,6 +2037,9 @@ function lastCommitRefusalPromptLines(
   }
   const paths = Array.isArray(last?.undeclared) ? last.undeclared.map(String) : [];
   if (!last) return [];
+  if (last.reason === "typecheck-red" || last.reason === "affected-suite-red") {
+    return ["", `LAST ROUND'S COMMIT WAS REFUSED — ${last.reason}\n${String(last.detail)}`];
+  }
   const instruction = typeof last.reason === "string" ? changeRefusalInstruction(last.reason) : undefined;
   if (instruction !== undefined) return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${String(last.reason)}`, instruction];
   const omitted = typeof last?.undeclared_omitted === "number" ? ` (and ${last.undeclared_omitted} more)` : "";
@@ -2272,8 +2435,9 @@ export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
   resumeCi?: FixDispatchEvidence["resumeCi"];
   /** Verify and consume the handoff under the branch claim, after the rung's preflight. */
   beginCiWaitResume?: () => Promise<string | undefined>;
-  /** Test seam for the stripped-tree typecheck; production uses the shared harness implementation. */
+  /** Test seam for the stripped-tree typecheck and both checks' admission. */
   partialRepairTypecheck?: MergedTypecheckPorts;
+  fixPreflightBudgetMs?: number;
   workerProofIo?: Parameters<typeof runWorkerAcceptanceProofs>[1];
   buildReproductionTree?: typeof buildBaseProofDirAsync;
   hostedProofReader?: HostedFixProofReader;
@@ -2756,6 +2920,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   } = fixCommandHelpers(host);
   const roundRows: Record<string, unknown>[] = [];
   let renameDodgeBaseSha: string | undefined;
+  let preflightRefusedBaseSha: string | undefined;
   const renameDodgeAt = async (base: string, head?: "HEAD") => {
     const input = await readRenameDodgeRound(opts.worktreePath, base, head);
     // W1-T15553: a round that removes or changes a main-held assertion is refused by the same commit and push hook.
@@ -5340,7 +5505,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
     // Local reproduction commits and scope merges can advance the commit base before the remote moves.
     const roundPushBaseSha = scopeMergeStartSha ??
-      (priorReproduction && publishedHead === priorHeadSha ? priorHeadSha : roundBase.baseSha);
+      ((priorReproduction || preflightRefusedBaseSha !== undefined) && publishedHead === priorHeadSha ? priorHeadSha : roundBase.baseSha);
     const roundStartHeadSha = roundBase.advanced && publishedHead === priorHeadSha ? priorHeadSha // proven unpublished
       : scopeMergeStartSha ?? roundBase.baseSha; // W1-T14138: may already be on the PR, so re-pushing it is no push
     const pushedByThisRound = (sha: string | undefined): boolean => sha !== undefined && sha !== roundStartHeadSha;
@@ -5884,6 +6049,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
     sessionToResume = fixResult.sessionId;
     previousForResume = fixResult;
+    let preflightRefusal: FixPreflightRefusal | undefined;
+    let commitPreflight: (FixPreflightResult & { start_head_sha: string; head_sha: string }) | undefined;
     const logCommitRefusal = () => {
       const scopeAmendment = scopeAmendmentFromFixReport(fixReport);
       deps.log("fix.commit_refused", {
@@ -5893,6 +6060,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         mode: fixMode,
         head_sha: priorHeadSha,
         reason: harnessCommitRefusalReason,
+        ...(preflightRefusal ? { detail: preflightRefusal.detail, candidate_head_sha: expectedHeadShaForPush } : {}),
         ...censusRetryFields,
         ...(mergeCommitRefused ? { merge_commit_refused: true } : {}),
         fix_outcome: fixOutcome?.kind ?? "unstated",
@@ -5920,6 +6088,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(deps.branchClaim ? { branch_claim_run_id: deps.branchClaim.id() ?? releasedClaimId } : {}),
       fix_outcome: fixOutcome?.kind ?? "unstated",
       ...censusRetryFields,
+      ...(commitPreflight ? { commit_preflight: commitPreflight } : {}),
       ...(harnessCommitRefused && fixOutcome?.kind === "FIXED" ? { fix_outcome: "NOT_LANDED", worker_fix_outcome: "FIXED" } : {}),
       ...fixClaimFields,
       head_sha: priorHeadSha,
@@ -5989,6 +6158,27 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       holdRenameRefusal(reason);
       strikes = attempt;
       logFixDone(undefined, "commit_refused");
+    };
+    const refuseRedCandidate = async (head: string | undefined, scopeTypecheck?: PartialRepairTypecheck): Promise<boolean> => {
+      // A refused, unpublished commit stays in the checkout for the next worker to repair. Keep comparing
+      // against the start before that commit so its newly red tests cannot become the retry's baseline.
+      const start = preflightRefusedBaseSha ?? roundStartHeadSha;
+      if (!head || head === start) return false;
+      const result = await checkFixRoundPreflight(opts.worktreePath, start, head, opts.fixPreflightBudgetMs,
+        scopeTypecheck, opts.partialRepairTypecheck?.testSlot);
+      commitPreflight = { ...result, start_head_sha: start, head_sha: head };
+      if (result.outcome === "skipped") deps.say(`fix rung: commit preflight skipped — ${result.reason}`);
+      if (result.outcome !== "refused") return false;
+      preflightRefusal = result;
+      preflightRefusedBaseSha = start;
+      harnessCommitRefusalReason = result.reason;
+      harnessCommitRefused = true;
+      strikes = attempt;
+      baseRefreshChecked = true;
+      logCommitRefusal();
+      logFixDone();
+      deps.say(`fix rung: strike ${attempt}/${opts.strikeCap} commit refused (${result.reason}) — ${result.detail}`);
+      return true;
     };
     const logPushedRoundDone = (landing: FixRoundLanding, waitsNext: boolean): void => { // W1-T9618: only a landed round is FIXED; one that did not land spends no strike
       const pushedHeadSha = landing.landed ? landing.remoteHead ?? expectedHeadShaForPush : undefined;
@@ -6316,6 +6506,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (rename !== undefined) return refused(rename);
           const assertionRefusal = await refuseRemovedProofAssertions(candidate);
           if (assertionRefusal) return { assertionRefusal };
+          if (await refuseRedCandidate(candidate)) return {};
           const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
             candidate, "rung.needs_design");
@@ -6331,6 +6522,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       };
       const kept = await keepDesignDiff();
       if (kept.assertionRefusal) return kept.assertionRefusal;
+      if (preflightRefusal) continue;
       // W1-T13046: the hold names what it covers, so the sweep splits those criteria out or rebuilds, never all of them.
       deps.log("fix.needs_design", { reason: fixAction.reason, head_sha: priorHeadSha, contract_revision: currentContractRevision,
         covers_criteria: (evidence.review?.unmetCriteria ?? []).map((criterion) => criterion.claim),
@@ -6404,6 +6596,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             deps.say(`fix rung: scope repair ${candidate.slice(0, 12)} not pushed: its proof-named tests did not reproduce the review`);
             return undefined;
           }
+          if (await refuseRedCandidate(candidate, repair?.typecheck)) return undefined;
           const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
             partialHead, "rung.strike");
@@ -6546,6 +6739,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const repairedHead = await pushScopeRepair();
       if (typeof repairedHead === "object") return repairedHead;
+      if (preflightRefusal) continue;
       if (renameRefusal) {
         refuseRename(renameRefusal);
         continue;
@@ -6709,6 +6903,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
     const assertionRefusal = await refuseRemovedProofAssertions(expectedHeadShaForPush);
     if (assertionRefusal) return assertionRefusal;
+    if (await refuseRedCandidate(expectedHeadShaForPush)) continue;
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
       const priorHeadSha = opts.guardRoundHead && fixHarnessOwnsGit && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
@@ -6724,6 +6919,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (roundPush) return finish({ ...roundPush, strikes: unlandedStrikes() });
     if (!landing.landed) return finish(notLandedOutcome(landing));
     renameDodgeBaseSha = undefined;
+    preflightRefusedBaseSha = undefined;
     const pushedHeadSha = landing.remoteHead ?? expectedHeadShaForPush;
 
     recordHeadProviderAfterPush(

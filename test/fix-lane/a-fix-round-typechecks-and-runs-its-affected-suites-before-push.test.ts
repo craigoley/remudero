@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { runFixRung } from "#src/cli/commands/fix.js";
+import type { Config } from "#src/lib/config.js";
+import type { WorkerResult } from "#src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { fixCommandHost } from "#test/helpers/run-task-test.js";
+
+const taskId = "W1-T16035";
+const branch = `run-${taskId}-1796405286467`;
+const prUrl = "https://github.com/acme/remudero/pull/7";
+const source = "src/cli/commands/fix.ts";
+const sibling = "test/fix-lane/a-fix-sibling.test.ts";
+const typedTest = "test/fix-lane/fix-types.test.ts";
+const passingTitle = "preserves the stored ship date";
+const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
+
+function fixture(t: TestContext, redAtStart = false) {
+  const repo = gitRepo({ scope: t, branch });
+  const remote = gitRepo({ scope: t, bare: true });
+  repo.git("config", "user.name", "Fixture");
+  repo.git("config", "user.email", "fixture@example.invalid");
+  const write = (file: string, content: string) => {
+    mkdirSync(dirname(join(repo.dir, file)), { recursive: true });
+    writeFileSync(join(repo.dir, file), content);
+  };
+  const writeSource = (stamp: string, revision: number) =>
+    write(source, `export const stamp: string = ${JSON.stringify(stamp)};\nexport const revision = ${revision};\n`);
+  write(".gitignore", "node_modules\nstate/\n");
+  write("package.json", JSON.stringify({ type: "module", imports: { "#src/*": "./src/*" } }));
+  write("tsconfig.json", JSON.stringify({ compilerOptions: { target: "ES2022", module: "nodenext", strict: true, skipLibCheck: true, types: ["node"] },
+    include: ["src/**/*.ts", "test/**/*.ts"] }));
+  writeSource("stored", 0);
+  write(typedTest, `export const reviewed: string = "good";\n`);
+  write(sibling, `import { strictEqual } from "node:assert";
+import { describe, test } from "node:test";
+import { stamp } from "#src/cli/commands/fix.js";
+describe("adoption scan", () => {
+  test(${JSON.stringify(passingTitle)}, () => strictEqual(stamp, "stored"));
+  test("unrelated assertion", () => strictEqual(${redAtStart}, false));
+});\n`);
+  symlinkSync(join(REPO_ROOT, "node_modules"), join(repo.dir, "node_modules"), "dir");
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", "test(fix): seed the sibling suite");
+  repo.addRemote("origin", remote.dir);
+  repo.git("push", "-q", "origin", branch, "HEAD:refs/heads/main");
+  const start = repo.git("rev-parse", "HEAD");
+  const remoteHead = () => remote.git("rev-parse", `refs/heads/${branch}`);
+  return { repo, start, remoteHead, write, writeSource };
+}
+
+async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fixture>) => void>,
+  options: { redAtStart?: boolean; budgetMs?: number } = {}) {
+  const fx = fixture(t, options.redAtStart);
+  const rows: Array<Record<string, unknown> & { step: string }> = [];
+  const pushes: string[] = [];
+  const prompts: string[] = [];
+  const review = { state: "failure" as const, criteria: [], testTheater: false, summary: "initial failure",
+    floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha: fx.start, reviewerOutcome: "ci-log" };
+  const host = { ...fixCommandHost(), checkFixCensusSnapshotAsync: async () => {
+    rows.push({ step: "fix.census_check", outcome: "passed" });
+    return {};
+  } };
+  const result = await runFixRung({
+    taskId, runId: "fix-preflight-fixture", task: { id: taskId, title: "repair the original check", files: [source, typedTest] },
+    prUrl, branch, worktreePath: fx.repo.dir, initialSessionId: "initial", mount, settingsFile: join(fx.repo.dir, "settings.json"),
+    config: { root: fx.repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
+    budgetUsd: 10, strikeCap: edits.length, guardRoundHead: true, initialReview: review, fixPreflightBudgetMs: options.budgetMs,
+    partialRepairTypecheck: { testSlot: { dir: join(fx.repo.dir, "state", "slots"), slots: 1, waitBoundMs: 1000,
+      load: () => ({ cores: 4, load1: 0 }), memoryHeadroom: () => undefined } },
+    ciFailures: [{ name: "initial-check", logTail: "Error: earlier failure" }],
+    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: fx.repo.dir, reviewerMount: mount },
+    deps: {
+      spawn: async ({ prompt }) => {
+        const edit = edits[prompts.length];
+        assert.ok(edit, "unexpected worker turn");
+        prompts.push(String(prompt));
+        edit(fx);
+        return {
+          provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1, subtype: "success", isError: false, apiError: false,
+          text: "REPORT:\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(ci): repair the original check", blocks: [], stderr: "",
+          permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "medium", qualitySuspect: false,
+          tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [],
+        } satisfies WorkerResult;
+      },
+      readLiveState: async () => ({ ok: true, state: "OPEN" }),
+      fetchPrBody: async () => `Remudero-Task: ${taskId}`,
+      readRemoteBranchHead: async () => fx.remoteHead(),
+      push: (_dir, ref, sha, lease) => {
+        assert.equal(lease, fx.start);
+        assert.equal(sha, fx.repo.git("rev-parse", "HEAD"));
+        fx.repo.git("push", "-q", `--force-with-lease=refs/heads/${ref}:${lease}`, "origin", `${sha}:refs/heads/${ref}`);
+        pushes.push(sha!);
+        rows.push({ step: "fixture.push" });
+      },
+      waitForCiGreen: async () => "green",
+      runReview: async () => ({ ...review, state: "success", headSha: fx.remoteHead() }),
+      issues: { create: () => "https://github.com/acme/remudero/issues/1", listOpen: () => [], comment: () => {} },
+      ledgerPath: join(fx.repo.dir, "state", "ledger.ndjson"), ledgerLines: () => rows,
+      log: (step, fields) => rows.push({ step, task_id: taskId, ...fields }), say: () => {}, account: worker => worker,
+    },
+  }, host);
+  assert.equal(fx.repo.git("worktree", "list", "--porcelain").match(/^worktree /gm)?.length, 1);
+  const preflightRows = rows.filter(row => row.step === "fix.done").map(row => row.commit_preflight as Record<string, unknown> | undefined);
+  return { ...fx, rows, pushes, prompts, result, preflightRows };
+}
+
+test("W1-T16035 criterion 1: a worker commit with a test-file type error is refused before the push", async t => {
+  const run = await runRound(t, [fx => fx.write(typedTest, "export const reviewed: string = 42;\n")]);
+  assert.deepEqual(run.pushes, [], JSON.stringify(run.preflightRows));
+  assert.equal(run.remoteHead(), run.start);
+  const refusal = run.rows.find(row => row.step === "fix.commit_refused");
+  assert.equal(refusal?.reason, "typecheck-red");
+  assert.match(String(refusal.detail), /test\/fix-lane\/fix-types\.test\.ts.*TS2322/);
+  assert.equal(refusal.candidate_head_sha, run.repo.git("rev-parse", "HEAD"));
+  assert.equal(run.result.strikes, 1);
+  assert.ok(run.rows.findIndex(row => row.step === "fix.census_check") < run.rows.indexOf(refusal));
+});
+
+test("W1-T16035 criterion 2: a green sibling test regresses and the next strike sees the refusal", async t => {
+  const run = await runRound(t, [fx => fx.writeSource("lost", 1), fx => fx.writeSource("lost", 2)], { redAtStart: true });
+  assert.deepEqual(run.pushes, [], JSON.stringify(run.preflightRows));
+  assert.equal(run.remoteHead(), run.start);
+  assert.equal(run.result.strikes, 2);
+  const refusals = run.rows.filter(row => row.step === "fix.commit_refused");
+  assert.deepEqual(refusals.map(row => [row.reason, row.detail]), Array.from({ length: 2 }, () =>
+    ["affected-suite-red", `${sibling} :: adoption scan > ${passingTitle}`]));
+  assert.ok(run.prompts[1]?.includes(`${sibling} :: adoption scan > ${passingTitle}`));
+});
+
+test("W1-T16035 criterion 3: a green round pushes with both green and already-red sibling suites", async t => {
+  for (const redAtStart of [false, true]) {
+    const run = await runRound(t, [fx => fx.writeSource("stored", 1)], { redAtStart });
+    assert.deepEqual(run.pushes, [run.remoteHead()]);
+    assert.notEqual(run.remoteHead(), run.start);
+    assert.equal(run.repo.git("rev-parse", `${run.remoteHead()}^`), run.start);
+    assert.deepEqual(run.rows.filter(row => row.step === "fix.commit_refused"), []);
+    const [preflight] = run.preflightRows;
+    assert.deepEqual([preflight?.outcome, preflight?.suites], ["passed", 1], JSON.stringify(preflight));
+  }
+});
+
+test("an exhausted affected-suite budget is logged before the original push proceeds", async t => {
+  const run = await runRound(t, [fx => fx.writeSource("stored", 1)], { budgetMs: 0 });
+  assert.deepEqual(run.pushes, [run.remoteHead()]);
+  const [preflight] = run.preflightRows;
+  assert.deepEqual([preflight?.outcome, preflight?.reason], ["skipped", "affected-suite budget exhausted (0ms)"]);
+});
