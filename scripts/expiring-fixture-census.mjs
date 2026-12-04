@@ -365,6 +365,20 @@ function fileClockConstants(text) {
       const prefixBytes = offset < legacy.start ? 0 : legacy.prefixBytes;
       return propertyInstant(legacy.properties.get(offset + prefixBytes + 1), legacy.bindings);
     },
+    resolveLedgerComment(line, offset) {
+      const stamp = /^[\t ]*\/\/.*?\bts[\"'\x60]?\s*:\s*(new Date\([^()]+\)\.toISOString\(\))/.exec(line);
+      if (!stamp) return undefined;
+      // The dispatch census historically reads derived ts examples in comments. Parse the expression
+      // in the comment's own lexical scope so a shadowing binding still prevents a fixed instant.
+      const source = Buffer.from(text);
+      const prefix = "void ({";
+      const before = source.subarray(0, offset).toString();
+      const after = source.subarray(offset + Buffer.byteLength(line)).toString();
+      const parsedComment = parseClockBindings(`${before}${prefix}ts: ${stamp[1]}});${after}`);
+      if (!parsedComment) return undefined;
+      const key = offset + Buffer.byteLength(prefix) + 1;
+      return propertyInstant(parsedComment.properties.get(key), parsedComment.bindings);
+    },
   };
 }
 
@@ -507,7 +521,8 @@ function stampOnLine(line, row, constants, offset) {
   const candidate = new RegExp(String.raw`(?:^|[^\w$])(["']?${row.field}["']?)\s*:\s*(?:[A-Za-z_$]|\x60)`, "dg");
   for (const match of line.matchAll(candidate)) {
     const keyStart = offset + Buffer.byteLength(line.slice(0, match.indices[1][0]));
-    const result = constants.resolve(keyStart, row);
+    const result = constants.resolve(keyStart, row)
+      ?? (row.legacyLedgerFragment ? constants.resolveLedgerComment(line, offset) : undefined);
     if (!result?.instant) continue;
     const date = new Date(result.value);
     if (!Number.isNaN(date.getTime())) return { stampText: date.toISOString(), named: true };

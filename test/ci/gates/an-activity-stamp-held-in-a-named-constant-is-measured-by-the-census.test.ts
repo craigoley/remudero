@@ -306,9 +306,25 @@ test("W1-T15284 criterion 3: malformed ledger fragments with no recoverable bind
   for (const suffix of [
     "const row = { ts: new Date(FIXED).toISOString() };",
     "  ts: new Date(FIXED).toISOString(),",
+    "// Ledger example: `ts: new Date(FIXED).toISOString()`",
   ]) {
     assert.equal(scan(`${prefix}\n${suffix}`).population, 0);
   }
+});
+
+test("W1-T15284 criterion 3: legacy dispatch comments still measure the timestamp in their actual scope", () => {
+  const text = [
+    'const NOW = Date.parse("2026-11-24T12:00:00Z");',
+    "const DAY = 86_400_000;",
+    "dispatchValueContextForSelection(rows);",
+    "// Ledger example: `ts: new Date(NOW - DAY).toISOString()`",
+    "function live(NOW: number) {",
+    "  // Shadowed example: `ts: new Date(NOW - DAY).toISOString()`",
+    "}",
+  ].join("\n");
+  const result = scan(text);
+  assert.equal(result.population, 1);
+  assert.deepEqual(locations(result.reported), [[FILE, 4, "ts", Date.parse("2026-11-30T12:00:00Z")]]);
 });
 
 test("W1-T15284 criterion 4: the near-crossing verdict controls charging a named sweep stamp, inherited or not", () => {
