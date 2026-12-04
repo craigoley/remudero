@@ -34,9 +34,10 @@ const escalation = (taskId: string): Escalation => ({
   class: "BLOCKED", taskId, summary: "Build stalled", detail: "The build has stopped.",
   options: [{ label: "Retry", detail: "Retry the task once." }], recommendation: "Retry",
 });
+const openedAt = new Date().toISOString();
 const issue = (taskId: string, number: number) => ({
   number, url: `${codeRepository}/issues/${number}`, title: "Build stalled", body: renderIssueBody(escalation(taskId)),
-  state: "open", labels: ["needs-human"], createdAt: "2026-11-25T00:00:00Z", updatedAt: "2026-11-25T00:00:00Z",
+  state: "open", labels: ["needs-human"], createdAt: openedAt, updatedAt: openedAt,
 });
 const publicIssue = issue(publicId, 1), opsIssue = issue(opsId, 2);
 const github: GitHub = {
@@ -121,7 +122,7 @@ test("production escalation reads use the configured ops catalog for reconcile, 
   ].map(([when, value]) => ({ when: String(when), stdout: JSON.stringify(value) }));
 
   await withGhShim(routes, async shim => {
-    const config = { root } as Parameters<typeof buildEscalationTriageRuntime>[0]["config"];
+    const config = { root } as Parameters<typeof createTickReadProducer>[0]["config"];
     const rows = [publicIssue];
     const issues = { ...needsHumanIssues(), listOpen: (label: string) => label === "needs-human" ? rows : [] };
     const read = createTickReadProducer({ owner, repo, config, ledgerPath, checkoutRoot: root }, {
