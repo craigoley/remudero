@@ -2601,16 +2601,27 @@ async function readProofAssertionRemovals(
       if (before.size === 0) continue;
       const after = status === "D" || !ASSERTION_TEST_FILE.test(destination) ? new Map<string, ProofTestAssertions>()
         : proofTestAssertions(await git(["show", `${head}:${destination}`]), destination, names);
+      let mainTests: Map<string, ProofTestAssertions> | undefined;
       for (const [key, test] of before) {
         const now = after.get(key)?.assertions ?? [];
         const kept = new Set(now.map(({ text }) => text));
         const held = new Set(test.assertions.map(({ text }) => text));
-        // W1-T15206: a new statement on the same callee and subject (expected values dropped) sharpens one, not removes it.
-        const sharpened = now.filter(({ text }) => !held.has(text)).map(({ subject }) => subject);
+        const replacements = now.filter(({ text }) => !held.has(text)).map(({ subject }) => subject);
+        let mainHeld = new Set<string>();
+        if (replacements.length > 0 && test.assertions.some(({ text, subject }) => !kept.has(text) && replacements.includes(subject))) {
+          mainTests ??= await git(["show", `refs/remotes/origin/main:${file}`])
+            .then(source => proofTestAssertions(source, file, names))
+            // A missing or unreadable main copy cannot establish the existing sharpening exception.
+            .catch(() => new Map<string, ProofTestAssertions>());
+          mainHeld = new Set(mainTests.get(key)?.assertions.map(({ text }) => text));
+        }
+        // Preserve the main-held assertion guard's exception for sharpening the PR's own proof.
+        // A replacement in a PR-added proof must not erase a check the round started with.
         const count = test.assertions.filter(({ text, subject }) => {
           if (kept.has(text)) return false;
-          const at = sharpened.indexOf(subject);
-          if (at >= 0) sharpened.splice(at, 1);
+          if (!mainHeld.has(text)) return true;
+          const at = replacements.indexOf(subject);
+          if (at >= 0) replacements.splice(at, 1);
           return at < 0;
         }).length;
         if (count > 0) removed.push({ file, test_title: test.title, count });

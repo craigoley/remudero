@@ -37,7 +37,7 @@ const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 
 
 async function round(
   t: TestContext, after: string, kind: "worker" | "scope",
-  criteria: typeof acceptance | null = acceptance, destination = path,
+  criteria: typeof acceptance | null = acceptance, destination = path, mainHoldsProof = false,
 ) {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ bare: true, scope: t });
@@ -49,14 +49,17 @@ async function round(
   };
   write(".gitignore", "state/\n");
   write(outsideScope, "export const original = true;\n");
+  if (mainHoldsProof) write(path, before);
   repo.git("add", "-A");
   repo.git("commit", "-qm", "main");
   repo.addRemote("origin", remote.dir);
   repo.git("push", "-q", "origin", "main");
   repo.git("checkout", "-qb", branch);
-  write(path, before);
-  repo.git("add", "--", path);
-  repo.git("commit", "-qm", "add the dispatch proof");
+  if (!mainHoldsProof) {
+    write(path, before);
+    repo.git("add", "--", path);
+    repo.git("commit", "-qm", "add the dispatch proof");
+  }
   repo.git("push", "-q", "origin", branch);
   const start = repo.git("rev-parse", "HEAD");
   const remoteHead = () => remote.git("rev-parse", `refs/heads/${branch}`);
@@ -154,9 +157,6 @@ test("W1-T15332 criterion 2: adding, moving, rewording messages, and editing an 
       .replace("check rejects the bad input", "expected TypeError")
       .replace("valid input passes the check", "expected no error with valid input")],
     ["unproven", before.slice(0, unproven) + before.slice(unproven + `  ${assertion}\n`.length)],
-    // W1-T15206: the PR's own proof may be sharpened; the same subject is still asserted.
-    ["sharpen the expected value", before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,")
-      .replace('not.toBe("pending")', 'not.toBe("queued")')],
   ] as const) {
     const result = await round(t, after, "worker");
     assert.deepEqual(result.pushed, [result.local], label);
@@ -168,11 +168,27 @@ test("W1-T15332 criterion 2: adding, moving, rewording messages, and editing an 
   assert.equal(partial.remote, partial.local);
 });
 
-test("a sharpened assertion keeps its subject; one whose subject changes is a removal", async (t) => {
-  const result = await round(t, before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,")
-    .replace("assert.ok(dispatched);", "assert.ok(true);"), "worker");
+test("replacing a PR-added proof expectation removes the original assertion", async (t) => {
+  const changed = before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, deferrals(rows).length,");
+  const result = await round(t, changed, "worker");
   assert.deepEqual(result.pushed, []);
+  assert.equal(result.remote, result.start);
   const refusal = result.rows.find((row) => row.step === "fix.commit_refused");
+  assert.deepEqual([refusal?.reason, refusal?.file, refusal?.test_title, refusal?.count],
+    ["assertion-removed", path, title, 1]);
+});
+
+test("a main-held proof assertion may still be sharpened without changing its subject", async (t) => {
+  const sharpened = before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,")
+    .replace('not.toBe("pending")', 'not.toBe("queued")');
+  const kept = await round(t, sharpened, "worker", acceptance, path, true);
+  assert.deepEqual(kept.pushed, [kept.local]);
+  assert.equal(kept.remote, kept.local);
+
+  const changed = await round(t, sharpened.replace("assert.ok(dispatched);", "assert.ok(true);"),
+    "worker", acceptance, path, true);
+  assert.deepEqual(changed.pushed, []);
+  const refusal = changed.rows.find((row) => row.step === "fix.commit_refused");
   assert.deepEqual([refusal?.reason, refusal?.test_title, refusal?.count], ["assertion-removed", title, 1]);
 });
 
