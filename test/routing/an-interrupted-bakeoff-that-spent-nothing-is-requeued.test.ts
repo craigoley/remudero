@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { deploymentCandidates, readBakeoffTrialState, runDeploymentBakeoff, type DeployedModel } from "#src/lib/bakeoff-trigger.js";
 import { fixedClock } from "#src/lib/clock.js";
+import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
 import { assertCleanBoot, billingMode, buildWorkerEnv } from "#src/lib/env.js";
 import { loadProposalRegistry, proposalShardDir } from "#src/lib/inbox.js";
 import { BAKEOFF_CANDIDATES, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
+import { replayJudgeCorpus } from "#src/lib/judge-replay-batch.js";
 import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
 import { appendLedger, type LedgerActor, type LedgerLine } from "#src/lib/ledger.js";
 import {
   measurementCadenceChildMain, measurementCadenceChildRunner, noteMeasurementCadencePhase, type MeasurementCadenceRunResult,
 } from "#src/lib/measurement-cadence.js";
+import { OpenWeightAllowanceExhaustedError, sendCashRequest } from "#src/lib/worker-provider.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -32,65 +36,126 @@ function fixture(t: TestContext) {
   return { root, stateDir, incumbent, deployed };
 }
 
-/** Interrupted phases exit without finally handlers so the next pass sees the real claim left on disk. */
-function runReplayChild(
-  input: ReturnType<typeof fixture> & { judgeReplayRoles?: readonly string[] },
-  phase: "before-send" | "draft-send" | "judge-before-send" | "judge-send" | "second-send"
-    | "later-send-after-refusals" | "complete-after-refusals",
-) {
-  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
-    import { runDeploymentBakeoff } from "#src/lib/bakeoff-trigger.js";
-    import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
-    import { scoreCandidate } from "#src/lib/inbox-bakeoff.js";
-    import { sendCashRequest } from "#src/lib/worker-provider.js";
-    const [input, phase] = [JSON.parse(process.argv[1]), process.argv[2]];
-    const stop = () => process.exit(23);
-    const respond = async () => new Response(JSON.stringify({ usage: { prompt_tokens: 40, completion_tokens: 1 } }));
-    const send = (fetchImpl, deployment = input.deployed[0].model) => sendCashRequest({
-      root: input.root, dailyCapUsd: 25, workerProviders: { cashEndpoint: "https://cash.example.test/" },
-    }, {
-      deployment, path: "openai/v1/chat/completions",
-      body: JSON.stringify({ messages: [{ role: "user", content: "fixture" }] }),
-      source: "fixture", outputTokenCeiling: 16, env: { [DEFAULT_CASH_KEY_ENV]: "fixture" }, fetchImpl,
-    });
-    const spend = async () => {
-      if (phase === "second-send") {
-        const first = await send(respond);
-        if (!first.ok) throw new Error("fixture could not buy its first request: " + first.reason);
-      }
-      const result = await send(stop);
-      throw new Error("fixture never reached cash transport: " + result.reason);
-    };
-    if (phase.endsWith("after-refusals")) {
-      const refused = input.deployed[0].model;
-      await runDeploymentBakeoff({
-        ...input,
-        replay: async (candidates) => candidates.map((candidate) => ({
-          ...scoreCandidate(candidate, 1, [], 0),
-          ...(candidate.model === refused ? { status: "partial", refusal: "fleet" } : {}),
-        })),
-        judgeReplay: async (model) => {
-          if (model.model === refused) return [{ roles: [], row: {
-            corpus: "machine-judge-probes", outcome: "stopped", reason: "rate-limited", sent: 0, rejected: 0,
-            median_case_settled_usd: null, settled_usd: 0,
-          } }];
-          const result = await send(phase === "complete-after-refusals" ? respond : stop, model.model);
-          if (!result.ok) throw new Error("fixture could not buy the later judge request: " + result.reason);
-          return [{ roles: [], row: {
-            corpus: "machine-judge-probes", outcome: "finished", sent: 1, rejected: 0,
-            median_case_settled_usd: 0.001, settled_usd: 0.001,
-          } }];
-        },
-      });
-    } else {
-      await runDeploymentBakeoff({
-        ...input,
-        replay: phase === "before-send" ? stop : phase.startsWith("judge-") ? undefined : spend,
-        judgeReplay: phase === "judge-before-send" ? stop : phase === "judge-send" ? spend : async () => [],
-      });
+type ReplayInput = ReturnType<typeof fixture> & { judgeReplayRoles?: readonly string[] };
+type ReplayPhase = "before-send" | "draft-send" | "judge-before-send" | "judge-send" | "second-send"
+  | "later-send-after-refusals" | "complete-after-refusals";
+type ReplayDriver = (input: ReplayInput, phase: ReplayPhase) => void | Promise<void>;
+type Stop = () => never;
+
+function fixtureCashConfig(root: string) {
+  return { root, claudeBin: "/bin/true", dailyCapUsd: 25, workerProviders: { cashEndpoint: "https://cash.example.test/" } };
+}
+
+function sendFixtureCash(root: string, deployment: string, fetchImpl: typeof fetch, source = "fixture") {
+  return sendCashRequest(fixtureCashConfig(root), {
+    deployment, path: "openai/v1/chat/completions",
+    body: JSON.stringify({ messages: [{ role: "user", content: "fixture" }] }),
+    source, outputTokenCeiling: 16, env: { [DEFAULT_CASH_KEY_ENV]: "fixture" }, fetchImpl,
+  });
+}
+
+async function runReplayPhase(input: ReplayInput, phase: ReplayPhase, stop: Stop): Promise<void> {
+  const respond = async () => new Response(JSON.stringify({ usage: { prompt_tokens: 40, completion_tokens: 1 } }));
+  const stopAtTransport = async () => stop();
+  const spend = async () => {
+    if (phase === "second-send") {
+      const first = await sendFixtureCash(input.root, input.deployed[0].model, respond);
+      if (!first.ok) throw new Error("fixture could not buy its first request: " + first.reason);
     }
-  `, JSON.stringify(input), phase], { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 });
-  assert.equal(child.status, phase === "complete-after-refusals" ? 0 : 23, child.error?.message ?? child.stderr);
+    const result = await sendFixtureCash(input.root, input.deployed[0].model, stopAtTransport);
+    throw new Error("fixture never reached cash transport: " + (result.ok ? "succeeded" : result.reason));
+  };
+  if (phase === "later-send-after-refusals" || phase === "complete-after-refusals") {
+    const refused = input.deployed[0].model;
+    await runDeploymentBakeoff({
+      ...input,
+      replay: async (candidates) => candidates.map((candidate) => ({
+        ...scoreCandidate(candidate, 1, [], 0),
+        ...(candidate.model === refused ? { status: "partial", refusal: "fleet" } : {}),
+      })),
+      judgeReplay: async (model) => {
+        if (model.model === refused) return [{ roles: [], row: {
+          corpus: "machine-judge-probes", outcome: "stopped", reason: "rate-limited", sent: 0, rejected: 0,
+          median_case_settled_usd: null, settled_usd: 0,
+        } }];
+        const result = await sendFixtureCash(input.root, model.model,
+          phase === "complete-after-refusals" ? respond : stopAtTransport);
+        if (!result.ok) throw new Error("fixture could not buy the later judge request: " + result.reason);
+        return [{ roles: [], row: {
+          corpus: "machine-judge-probes", outcome: "finished", sent: 1, rejected: 0,
+          median_case_settled_usd: 0.001, settled_usd: 0.001,
+        } }];
+      },
+    });
+  } else {
+    await runDeploymentBakeoff({
+      ...input,
+      replay: phase === "before-send" ? async () => stop() : phase.startsWith("judge-") ? undefined : spend,
+      judgeReplay: phase === "judge-before-send" ? async () => stop() : phase === "judge-send" ? spend : async () => [],
+    });
+  }
+}
+
+/** Replay the durable bytes from the interruption boundary after the fixture's live locks unwind. */
+async function captureCheckpoint(input: Pick<ReplayInput, "root" | "stateDir">, run: (stop: Stop) => Promise<unknown>): Promise<void> {
+  const captured = mkdtempSync(join(input.root, "checkpoint-"));
+  const durable = join(captured, "state");
+  let reached = false;
+  const stop = () => {
+    cpSync(input.stateDir, durable, { recursive: true, filter: (path) => !path.endsWith(".lock") });
+    reached = true;
+    // Give the direct judge loop a refusal that ends the live replay after the snapshot.
+    throw new OpenWeightAllowanceExhaustedError({ limit: "fleet", committedUsd: 25, capUsd: 25, wantUsd: 0.01,
+      utcDay: new Date().toISOString().slice(0, 10) });
+  };
+  await run(stop);
+  assert.ok(reached, "the fixture must reach the interruption boundary");
+  renameSync(input.stateDir, join(captured, "after-unwind"));
+  renameSync(durable, input.stateDir);
+}
+
+const runReplayCheckpoint: ReplayDriver = (input, phase) => phase === "complete-after-refusals"
+  ? runReplayPhase(input, phase, () => assert.fail("a completed replay must never stop"))
+  : captureCheckpoint(input, (stop) => runReplayPhase(input, phase, stop));
+
+type AbruptFixture =
+  | { kind: "replay"; input: ReplayInput; phase: ReplayPhase }
+  | { kind: "legacy-draft"; input: ReplayInput; model: string; rows: LedgerLine[] }
+  | { kind: "legacy-judge"; input: ReplayInput; model: string };
+
+async function runLegacyDraftBeforeScore(input: ReplayInput, model: string, rows: LedgerLine[], stop: Stop) {
+  for (const row of rows) appendLedger(join(input.stateDir, "ledger.ndjson"),
+    row.step === "measurement_cadence.child" ? { ...row, pid: process.pid } : row, { actor: () => "daemon" });
+  await sendFixtureCash(input.root, model, async () => stop(), "inbox-bakeoff");
+}
+
+function runLegacyJudgeBeforeScore(input: ReplayInput, model: string, stop: Stop) {
+  return replayJudgeCorpus(fixtureCashConfig(input.root), {
+    lane: "direct", model, repoRoot: REPO_ROOT, corpus: "machine-judge-probes",
+    env: { [DEFAULT_CASH_KEY_ENV]: "fixture" }, upstreamFetch: async () => stop(),
+  });
+}
+
+const abruptFixtureArg = "--bakeoff-interruption-fixture";
+if (process.argv[2] === abruptFixtureArg) {
+  const command = JSON.parse(process.argv[3]) as AbruptFixture;
+  const stop = () => process.exit(23);
+  if (command.kind === "replay") await runReplayPhase(command.input, command.phase, stop);
+  else if (command.kind === "legacy-draft") await runLegacyDraftBeforeScore(command.input, command.model, command.rows, stop);
+  else await runLegacyJudgeBeforeScore(command.input, command.model, stop);
+  process.exit(0);
+}
+
+function runAbruptFixture(command: AbruptFixture): number {
+  const child = spawnSync(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), abruptFixtureArg, JSON.stringify(command)],
+    { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 });
+  const expectedStatus = command.kind === "replay" && command.phase === "complete-after-refusals" ? 0 : 23;
+  assert.equal(child.status, expectedStatus, child.error?.message ?? child.stderr);
+  return child.pid;
+}
+
+function runReplayChild(input: ReplayInput, phase: ReplayPhase): void {
+  runAbruptFixture({ kind: "replay", input, phase });
 }
 
 test("a published legacy interruption preserves Claude API overflow hidden by subscription scoring", async (t) => {
@@ -172,7 +237,7 @@ function proposals(stateDir: string) {
   return loadProposalRegistry(join(stateDir, "inbox-proposals.json"));
 }
 
-test("an interrupted bake-off that spent nothing puts its models back in the untrialed set", async (t) => {
+async function assertUnpaidRecovery(t: TestContext, replay: ReplayDriver) {
   const input = fixture(t);
   const other = { ...cash, model: "gpt-6.1-terra" };
   const otherKey = `cash:${other.model}`;
@@ -182,7 +247,7 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
     trialed: [cashKey], readinessDigests: { [cashKey]: cash.readinessDigest },
     judgeReplayedAt: { [judgeKey]: priorRefusalAt },
   }));
-  runReplayChild(input, "before-send");
+  await replay(input, "before-send");
   // An old rotation could not contain this claim, even if unreadable. A recent row for
   // another run must not count as this claim's reservation.
   writeFileSync(join(input.stateDir, "ledger.2000-01-01T00-00-00-000Z.ndjson.gz"), "unreadable old archive");
@@ -228,7 +293,7 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
       const figures = { corpus: "machine-judge-probes", sent: 12, rejected: 0, medianCaseUsd: 0.002, finishedAt };
       recordJudgeReplayFigures(stateDir, role, cashKey, figures);
 
-      runReplayChild(trial, "judge-before-send");
+      await replay(trial, "judge-before-send");
       const claim = readBakeoffTrialState(stateDir);
       assert.deepEqual(claim.pending?.recovery?.judgeKeys, [cashKey]);
       assert.equal(claim.judgeDigests?.[cashKey], cash.readinessDigest);
@@ -253,7 +318,7 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
     };
     writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify(before));
 
-    runReplayChild(input, "before-send");
+    await replay(input, "before-send");
     const claim = readBakeoffTrialState(input.stateDir);
     assert.deepEqual(claim.pending?.recovery?.inboxKeys, [cashKey]);
     assert.deepEqual(claim.pending?.recovery?.judgeKeys, []);
@@ -272,7 +337,12 @@ test("an interrupted bake-off that spent nothing puts its models back in the unt
     assert.equal(replays, 1);
   });
   assert.deepEqual(recovered.judgeReplayedAt, { [judgeKey]: priorRefusalAt });
-});
+}
+
+test("an interrupted bake-off that spent nothing puts its models back in the untrialed set",
+  (t) => assertUnpaidRecovery(t, runReplayCheckpoint));
+test("unpaid draft and judge claims recover after actual child exits",
+  (t) => assertUnpaidRecovery(t, runReplayChild));
 
 test("legacy pending trials keep their claims when the prior judge or draft state is unknown", async (t) => {
   for (const lane of ["draft", "judge"]) {
@@ -316,11 +386,12 @@ test("a pending trial cannot restore a checkpoint for a different model key", as
   assert.deepEqual(proposals(input.stateDir), []);
 });
 
-test("an interrupted bake-off that spent something stays trialed and is published as interrupted", async (t) => {
+async function assertPaidRecovery(t: TestContext, abruptExit: boolean) {
+  const replay = abruptExit ? runReplayChild : runReplayCheckpoint;
   for (const phase of ["draft-send", "judge-send", "second-send"] as const) {
     await t.test(phase, async (t) => {
       const input = fixture(t);
-      runReplayChild(input, phase);
+      await replay(input, phase);
       const before = readBakeoffTrialState(input.stateDir);
       assert.ok(before.pending);
       assert.equal(before.pending.recovery?.cashReservationObserved, true);
@@ -345,7 +416,7 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
       const refused = { ...cash, model: "gpt-6.1-terra" };
       const refusedKey = `cash:${refused.model}`;
       const input = { ...fixture(t), deployed: [refused, cash] };
-      runReplayChild(input, interrupted ? "later-send-after-refusals" : "complete-after-refusals");
+      await replay(input, interrupted ? "later-send-after-refusals" : "complete-after-refusals");
       const before = readBakeoffTrialState(input.stateDir);
       const expected = interrupted ? [refusedKey, cashKey] : [cashKey];
       const digests = Object.fromEntries(expected.map((id) => [id, cash.readinessDigest]));
@@ -419,6 +490,7 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
 
   for (const scenario of ["paid-before-score", "partial-sibling", "other-producer-score", "all-scored", "returned-draft",
     "completed-cadence", "split-card", "unrelated-card", "earlier-claim", "sibling-unclaimed"] as const) {
+    if (abruptExit && scenario !== "paid-before-score") continue;
     await t.test(`a published legacy interruption preserves unscored cash siblings (${scenario})`, async (t) => {
       const sol = { ...cash, model: "gpt-6.2-sol", efforts: ["low", "medium", "high"] };
       const sibling = scenario === "earlier-claim" ? cash : { ...sol, model: "gpt-6.1-terra" };
@@ -473,21 +545,8 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
         run_id: `KNOWLEDGE-MEASUREMENT-${started + 500}`, ts: ts(501),
       });
       if (scenario === "paid-before-score") {
-        const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
-          import { appendLedger } from "#src/lib/ledger.js";
-          import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
-          import { sendCashRequest } from "#src/lib/worker-provider.js";
-          const [root, ledger, deployment, rows] = process.argv.slice(1);
-          for (const row of JSON.parse(rows)) appendLedger(ledger, row.step === "measurement_cadence.child"
-            ? { ...row, pid: process.pid } : row, { actor: () => "daemon" });
-          await sendCashRequest({ root, dailyCapUsd: 25, workerProviders: { cashEndpoint: "https://cash.example.test/" } }, {
-            deployment, path: "openai/v1/chat/completions",
-            body: JSON.stringify({ messages: [{ role: "user", content: "fixture" }] }),
-            source: "inbox-bakeoff", outputTokenCeiling: 16, env: { [DEFAULT_CASH_KEY_ENV]: "fixture" },
-            fetchImpl: async () => process.exit(23),
-          });
-        `, input.root, ledger, sibling.model, JSON.stringify(rows)], { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 });
-        assert.equal(child.status, 23, child.error?.message ?? child.stderr);
+        if (abruptExit) runAbruptFixture({ kind: "legacy-draft", input, model: sibling.model, rows });
+        else await captureCheckpoint(input, (stop) => runLegacyDraftBeforeScore(input, sibling.model, rows, stop));
         const allowance = JSON.parse(readFileSync(join(input.stateDir, "openweight-allowance.json"), "utf8"));
         const [held] = Object.values(allowance.reservations) as { settledUsd: number | null; heldUsd: number }[];
         assert.equal(held?.settledUsd, null);
@@ -518,6 +577,7 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
   for (const scenario of ["paid-answer", "held-finish", "reserved-only", "other-process", "replacement", "before-last-score",
     "held-before-result", "decision-preclaim", "decision-preclaim-completed", "no-preclaim", "old-preclaim", "unrelated-preclaim",
     "overwritten-preclaim", "held-without-stamp", "held-with-invalid-stamp"] as const) {
+    if (abruptExit && scenario !== "held-before-result") continue;
     await t.test(`a published legacy interruption preserves linked judge exposure (${scenario})`, async (t) => {
       const model = { ...cash, model: "gpt-6.1-terra", efforts: ["low", "medium", "high"] };
       const modelKey = `cash:${model.model}`;
@@ -549,17 +609,11 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
       let pid = 901;
       if (scenario === "held-before-result") {
         // The old judge path reached fetch with only the shared cash reservation persisted.
-        const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
-          import { replayJudgeCorpus } from "#src/lib/judge-replay-batch.js";
-          import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
-          const [root, model, repoRoot] = process.argv.slice(1);
-          await replayJudgeCorpus({ root, dailyCapUsd: 25, workerProviders: { cashEndpoint: "https://cash.example.test/" } }, {
-            lane: "direct", model, repoRoot, corpus: "machine-judge-probes",
-            env: { [DEFAULT_CASH_KEY_ENV]: "fixture" }, upstreamFetch: async () => process.exit(23),
-          });
-        `, input.root, model.model, REPO_ROOT], { encoding: "utf8" });
-        assert.equal(child.status, 23, child.stderr);
-        pid = child.pid;
+        if (abruptExit) pid = runAbruptFixture({ kind: "legacy-judge", input, model: model.model });
+        else {
+          await captureCheckpoint(input, (stop) => runLegacyJudgeBeforeScore(input, model.model, stop));
+          pid = process.pid;
+        }
         const allowance = JSON.parse(readFileSync(join(input.stateDir, "openweight-allowance.json"), "utf8"));
         const reservations = Object.values(allowance.reservations) as { source: string; settledUsd: number | null; heldUsd: number }[];
         assert.equal(reservations.length, 1);
@@ -611,7 +665,12 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
       if (exposed) assert.equal(registry.length, 1);
     });
   }
-});
+}
+
+test("an interrupted bake-off that spent something stays trialed and is published as interrupted",
+  (t) => assertPaidRecovery(t, false));
+test("modern and legacy paid claims recover after actual child exits",
+  (t) => assertPaidRecovery(t, true));
 
 test("recovery finds a reserved call in an archive for its own pending id", async (t) => {
   for (const name of ["ledger.1.ndjson.gz", "ledger.2026-99-03T00-00-00-000Z.ndjson.gz"]) {
