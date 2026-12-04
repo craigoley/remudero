@@ -10,7 +10,12 @@ import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading } from "../../lib/review.js";
 import { extractReviewFindings, recordReviewFindings, type FindingCapture } from "../../lib/review-findings.js";
-import { fileReviewFollowUps, liveReviewFollowUpFilingPorts, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult } from "../../lib/review-follow-up-filing.js";
+import {
+  fileReviewFollowUps, liveReviewFollowUpFilingPorts, reviewFollowUpEntryId, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult,
+} from "../../lib/review-follow-up-filing.js";
+import { feedbackEntryRepoPath } from "../../lib/feedback.js";
+import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
+import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -45,7 +50,9 @@ import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
 import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
-import { landReviewFindingsAsync, reviewFindingsRelPath, type LandFeedbackResult } from "../../lib/feedback-landing.js";
+import {
+  landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
+} from "../../lib/feedback-landing.js";
 import { defaultOpsCatalogApi, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { loadMounts, mountsPath, resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
@@ -1349,14 +1356,54 @@ export function defaultReviewFollowUpFiler(ledgerPath: string): ReviewFollowUpFi
   return (input) => fileReviewFollowUps(input, ports);
 }
 
+/** W1-T15995: why an ops-catalog task's follow-ups would not stay private on this host, or undefined when they would.
+ *  It asks the landing sweep's own rule (sweepWithPlanDestination, queuedRecordHome), so the two cannot disagree:
+ *  feedback routes to the destination only while it is named, takes the feedback kind and has a checkout, and an
+ *  entry the public checkout or its origin/main already holds keeps landing there. */
+export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: string, entryIds: readonly string[]): Promise<string | undefined> {
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome === "off") return "the plan destination is off, so queued feedback lands in the public repository";
+  if (destination.outcome === "unreadable" || !planDestinationCheckoutPresent(destination.checkoutDir)) {
+    return "the plan destination could not be determined, so where the feedback would land is unknown";
+  }
+  if (!destination.kinds.includes("feedback")) {
+    return "the plan destination does not take the feedback kind, so queued feedback lands in the public repository";
+  }
+  for (const id of entryIds) {
+    if (await queuedRecordHome(publicRoot, destination.checkoutDir, feedbackEntryRepoPath(id), true) === "public") {
+      return "an entry for this pull request is already held by the public repository, so an update would land there";
+    }
+  }
+  return undefined;
+}
+
 /** W1-T15491: runs after the status and comment post, so it can change no verdict. A review without follow-ups, or
  *  without a pull request number, files nothing; a failure is one row, never thrown. */
-export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, input: Omit<ReviewFollowUpFilingInput, "prNumber"> &
-  { prNumber: number | undefined }, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
-  const { prNumber } = input;
+export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, input: Omit<ReviewFollowUpFilingInput, "prNumber"> & {
+  prNumber: number | undefined;
+  /** W1-T15995: an ops-catalog task's follow-ups file only where `opsWithheld` finds a private destination. */
+  catalog?: "public" | "ops";
+  opsWithheld?: (entryIds: readonly string[]) => Promise<string | undefined>;
+}, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
+  const { prNumber, catalog, opsWithheld, ...filing } = input;
   if (filer === null || input.followUps.length === 0 || prNumber === undefined) return;
+  if (catalog === "ops") {
+    const ids = [...new Set(input.followUps.map((f) => reviewFollowUpEntryId(input.owner, input.repo, prNumber, f.criterion)))];
+    let withheld: string | undefined;
+    try {
+      withheld = opsWithheld === undefined ? "no private plan destination check was given" : await opsWithheld(ids);
+    } catch (error) {
+      // A check that cannot answer withholds: the follow-ups stay private, and the reason carries the error.
+      withheld = `the plan destination check failed (${String((error as Error)?.message ?? error)})`;
+    }
+    if (withheld !== undefined) {
+      log(REVIEW_FOLLOW_UP_FILING_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, follow_ups: input.followUps.length,
+        withheld: true, reason: `withheld: ${withheld}; an ops-catalog task's follow-ups stay in their private review.follow_up_finding rows` });
+      return;
+    }
+  }
   try {
-    const result = await filer({ ...input, prNumber });
+    const result = await filer({ ...filing, prNumber });
     log(REVIEW_FOLLOW_UP_FILED_STEP, { pr_number: prNumber, head_sha: input.headSha, ...result });
   } catch (error) {
     log(REVIEW_FOLLOW_UP_FILING_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, follow_ups: input.followUps.length,
@@ -1364,6 +1411,45 @@ export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, 
       error: String((error as Error)?.message ?? error) });
   }
 }
+
+/** W1-T15992: the live inline-note calls over `gh api`. Under test (deriveLedgerActor() === "test") it is `null`, so a
+ *  test that injects no ports posts nothing. */
+export function defaultReviewNotePorts(owner: string, repo: string, prNumber: number): InlineNotePorts | null {
+  if (deriveLedgerActor() === "test") return null;
+  return liveInlineNotePorts(owner, repo, prNumber, ghMirrorApi((args) => ghJsonAsync(args)));
+}
+
+/** W1-T15992 (Craig's 2026-12-03 ruling, R2): after the post, a review's notes (verified, changed-line, low or medium
+ *  REVIEW_FINDING records) reach the author as inline comments on the PR. An ops-catalog task's review text stays off
+ *  the public PR (W1-T12207), so its notes are never posted or filed: they stay in the private review.finding rows this
+ *  review already wrote, and one row says so. Runs after the status and comment post, so it changes no verdict; a
+ *  failure is one row, never thrown. */
+export async function deliverReviewNotesAfterPost(input: {
+  catalog: "public" | "ops" | undefined; prNumber: number | undefined; owner: string; repo: string; headSha: string;
+  notes: ReturnType<typeof reviewNoteFindings>; ports: InlineNotePorts | null | undefined;
+}, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
+  const { prNumber, notes } = input;
+  if (notes.length === 0 || prNumber === undefined) return;
+  if (input.catalog === "ops") {
+    log(REVIEW_NOTES_DELIVERED_STEP, { pr_number: prNumber, head_sha: input.headSha, where: "private-findings",
+      notes: notes.length, reason: "an ops-catalog task's review text stays off the public PR; its notes stay in its review.finding rows" });
+    return;
+  }
+  try {
+    const ports = input.ports === undefined ? defaultReviewNotePorts(input.owner, input.repo, prNumber) : input.ports;
+    if (ports === null) return;
+    const result = await postInlineNotes(input.headSha, notes, ports);
+    log(REVIEW_NOTES_DELIVERED_STEP, { pr_number: prNumber, head_sha: input.headSha, where: "inline", notes: notes.length, ...result });
+  } catch (error) {
+    log(REVIEW_NOTES_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, where: "inline", notes: notes.length,
+      reason: "the notes stay in their review findings rows; the verdict is already posted",
+      error: String((error as Error)?.message ?? error) });
+  }
+}
+
+/** W1-T15992: one row per delivered set of review notes, and one per failed delivery. */
+export const REVIEW_NOTES_DELIVERED_STEP = "review.notes_delivered";
+export const REVIEW_NOTES_FAILED_STEP = "review.notes_failed";
 
 /** W1-T15491: one row per filing pass, and one per failed pass. */
 export const REVIEW_FOLLOW_UP_FILED_STEP = "review.follow_up_filed";
@@ -1576,6 +1662,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   /** W1-T15491: files the posted review's follow-up findings as feedback entries. Default
    *  {@link defaultReviewFollowUpFiler}; `null` files nothing. */
   fileReviewFollowUps?: ReviewFollowUpFiler | null;
+  /** W1-T15992: the GitHub calls that post review notes inline; `null` posts none. Omitted takes the live calls. */
+  reviewNotePorts?: InlineNotePorts | null;
   /** W1-T13698: the repository's instance mode. Absent ⇒ read from the instance registry (unknown ⇒ live). */
   repoMode?: "shadow" | "live";
   /** W1-T178: {@link applyVerdictStability} reads the last verdict for semantic downgrades on an
@@ -2910,7 +2998,13 @@ export async function runReview(host: ReviewCommandHost, args: {
   await fileFollowUpsAfterPost(args.fileReviewFollowUps ?? defaultReviewFollowUpFiler(args.ledgerPath), {
     owner, repo, prNumber: reviewPrNumber(prUrl), headSha, provider: evaluatorProvenance.provider ?? "unknown",
     model: evaluatorProvenance.servedModel ?? evaluatorProvenance.routedModel ?? evaluatorProvenance.requestedModel ?? "unknown",
-    followUps: followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true) }, log);
+    followUps: followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true), catalog: task.catalog,
+    opsWithheld: (ids) => opsFollowUpsWithheldReason(dirname(args.ledgerPath), repoRoot, ids) }, log);
+  await deliverReviewNotesAfterPost({
+    catalog: task.catalog, owner, repo, prNumber: reviewPrNumber(prUrl), headSha,
+    notes: reviewNoteFindings(findingCapture.findings, (n) => verdict.criteria[n - 1]?.holdout === true),
+    ports: args.reviewNotePorts,
+  }, log);
   if (verdict.capped) {
     // W1-T1085: the annotation gets the SAME `planOnly` fact the status three-ways on, so one run
     // stops emitting two contradictory sentences about one verdict. No decision changes here.

@@ -30,6 +30,7 @@ import { loopAvailableDeadline, systemClock } from "./clock.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { loadMounts, mountsPath } from "./mounts.js";
 import { isDiffTooLarge, PR_DIFF_READ_TIMEOUT_MS } from "./pr-diff.js";
+import { recordJudgePrimaryAnswer } from "./judge-shadow.js";
 import { JUDGE_SHADOW_COMPARED_KEY, resolveCiJudgeMount, runJudgeShadow } from "./risk-judge.js";
 import { spawnWorker } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -512,12 +513,26 @@ export function productionCiJudgePorts(opts: {
           const parse = (text: string) => { const parsed = parseCiJudgeOutput(text, suites); return parsed.kind === "parsed" ? parsed.output : undefined; };
           await runJudgeShadow({
             surface: "ci-judge", key: pr ? `PR${pr.number}@${pr.headSha}` : "unknown", mount, primaryArgs: args,
-            primaryVerdict: parse(result.text), parse,
+            primaryVerdict: parse(result.text), primaryCostUsd: result.costUsd,
+            primaryServedModel: result.servedModel ?? result.routedModel ?? undefined, parse,
             // W1-T13365: the shared table's key; a parsed verdict always has one.
             agreementKey: (output) => JUDGE_SHADOW_COMPARED_KEY["ci-judge"](output) ?? "",
             spawn, log: opts.log,
           });
         }
+      } else if (pr) {
+        // W1-T15908: with no shadow row to carry it, the verdict is recorded on its own for the field-trials judge family.
+        let known: readonly string[] | undefined;
+        try {
+          known = await suiteIds();
+        } catch (error) {
+          // A record only: with no suite list the verdict cannot be read on its three options, so none is written, and
+          // the pass posts the primary's text exactly as before.
+          void error;
+        }
+        const parsed = known === undefined ? undefined : parseCiJudgeOutput(result.text, known);
+        recordJudgePrimaryAnswer(opts.log, { role: "ci-judge", key: `PR${pr.number}@${pr.headSha}`, model: result.servedModel ?? result.routedModel ?? mount.model, provider: mount.provider,
+          answer: parsed?.kind === "parsed" ? JUDGE_SHADOW_COMPARED_KEY["ci-judge"](parsed.output) : undefined, costUsd: result.costUsd, headSha: pr.headSha });
       }
       return result.text;
     },

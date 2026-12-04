@@ -183,6 +183,7 @@ test("W1-T4032: a review-reuse fallback forwards the plan-only flag", async () =
   try {
     const calls: Array<{ pr: string; args: string[]; opts: Record<string, unknown> }> = [];
     const phases: string[] = [];
+    const fallbackPhases: string[] = [];
     const effects = buildSweepEffects({
       owner: "craigoley",
       repo: "remudero",
@@ -206,10 +207,11 @@ test("W1-T4032: a review-reuse fallback forwards the plan-only flag", async () =
       { prNumber: 807, headSha: "head", isPlanFiling: true } as never,
       { kind: "discriminate-only", judgedHeadSha: "old" },
       undefined,
-      (phase) => phases.push(phase),
+      (phase) => phase === "full-review-fallback" ? fallbackPhases.push(phase) : phases.push(phase),
     );
 
     assert.deepEqual(phases, ["posted"]);
+    assert.deepEqual(fallbackPhases, ["full-review-fallback"]);
     // W1-T15111: the minted attempt id rides along; the filing flag is what this test pins.
     assert.match(String((calls[0]?.opts as { reviewAttemptId?: unknown } | undefined)?.reviewAttemptId), /^review-PR807-/);
     assert.deepEqual(calls.map(({ opts, ...call }) => ({ ...call,
@@ -230,6 +232,7 @@ test("W1-T4032: an implementation fallback forwards false", async () => {
   try {
     const calls: Array<Record<string, unknown>> = [];
     const phases: string[] = [];
+    const fallbackPhases: string[] = [];
     const effects = buildSweepEffects({
       owner: "craigoley",
       repo: "remudero",
@@ -253,10 +256,11 @@ test("W1-T4032: an implementation fallback forwards false", async () => {
       { prNumber: 808, headSha: "head", isPlanFiling: false } as never,
       { kind: "discriminate-only", judgedHeadSha: "old" },
       undefined,
-      (phase) => phases.push(phase),
+      (phase) => phase === "full-review-fallback" ? fallbackPhases.push(phase) : phases.push(phase),
     );
 
     assert.deepEqual(phases, ["posted"]);
+    assert.deepEqual(fallbackPhases, ["full-review-fallback"]);
     assert.match(String(calls[0]?.reviewAttemptId), /^review-PR808-/, "W1-T15111: the minted attempt id rides along");
     assert.deepEqual(calls.map(({ reviewAttemptId: _attempt, ...named }) => named), [{ executionMode: "semantic", planOnlyFiling: false }]);
   } finally {
