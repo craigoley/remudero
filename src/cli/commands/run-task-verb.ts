@@ -35,7 +35,7 @@ import { learningUsagePath, readLearningUsage, recordLearningUsage, seedOf, type
 import { contestedPropensities } from "../../lib/knowledge-outcome.js";
 import { buildPromptManifest } from "../../lib/prompt-manifest.js";
 import { billingMode, readBinaryPin, type BillingMode } from "../../lib/env.js";
-import { renderAnchorBlock } from "../../lib/compaction.js";
+import { PAPERCUT_REPORT_CONTRACT, renderAnchorBlock } from "../../lib/compaction.js";
 import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSubject, judgeCheckpointStop, prTitleForTask, prTitleFromBranchCommits, renderContinuationPrompt, type CheckpointStop } from "../../lib/unfinished-checkpoint.js";
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
@@ -117,7 +117,7 @@ import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { buildBatchedGithub, classifyGhFailure, deriveStatus, dispatchesWithoutNewOwnedPr, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
 import { dedupeRollupByLatestAttempt, buildFixProgressInput, terminalStateReason, type ActionableGateFailure, type CiFailure, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MergeConflictEvidence, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type RedBaseRefreshFacts, type SweepDeps, type RegistrationChange, trackRepairLadder, type FixRoundBranchClaim } from "../../lib/sweep.js";
 import { classifyNoPrShape } from "../../lib/fix-rung-classify.js";
-import { DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
+import { DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
 import { QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions, runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge } from "../../lib/quiet-worker-watchdog.js";
 import { isCodexWorkerOutputLimitError } from "../../lib/worker-provider.js";
 import { type AddedTestAliasRewrite, type TestAliasRewriter } from "../../lib/added-test-alias-rewrite.js";
@@ -148,6 +148,9 @@ import { buildEngineAfterStore } from "../../lib/engine-tree.js";
 import { chainAbortSignal } from "../../lib/run-child.js";
 import { type RollupCheck, fetchCiFailures, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
+import { isPapercutRepositoryPath, readPapercutRepositoryPaths, WORKER_PAPERCUT_STEP, workerPapercutRows, type PapercutToolResolver } from "../../lib/papercuts.js";
+import { readWorktreeBase } from "../../lib/worker.js";
+
 export type GitRunner = (args: string[], stdin?: string) => string;
 
 /** W1-T8141: a fix round its spawn ended for a pending recycle. `recoveryRef` holds the whole worktree, and
@@ -164,6 +167,7 @@ export interface FixRoundYield {
 }
 
 export interface RunTaskCommandHost {
+  readonly papercutTool: (repoRoot: string, repositoryPaths?: ReadonlySet<string>) => PapercutToolResolver;
   /** W1-T15527: the review lane's reviewer spawn for the pre-open self-check; absent under the test runner. */
   readonly runImplementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   readonly syncPlanOrRefuse: (planPath: string, opts: { allowStale: boolean; log: (step: string, extra?: Record<string, unknown>) => void; say: (msg: string) => void; planSnapshot?: (o: { allowStale?: boolean }) => SyncedPlan; quarantine?: (quarantined: QuarantinedTask[]) => void }) => SyncedPlan | { error: string };
@@ -1665,8 +1669,8 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
   // stays silent rather than guessing.
   let runawayBoundTurns: number | undefined;
   let runawaySignaled = false;
-  let lastWorkerText: string | undefined;
-  let activeTool: { name: string; startedAtMs: number; reason?: string } | undefined;
+  let lastToolReason: string | undefined;
+  let activeTool: { name: string; startedAtMs: number } | undefined;
   let lastActivityKey: string | undefined;
   let nextToolCallIndex = 0;
 
@@ -1711,13 +1715,14 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
   };
 
   const observer: WorkerStreamObserver = (event) => {
-    if (event.text) {
-      tailLines = capWorkerTailLines([...tailLines, event.text]);
+    const visibleText = event.text ? withoutPapercutDeclarations(event.text) : undefined;
+    if (visibleText) {
+      tailLines = capWorkerTailLines([...tailLines, visibleText]);
       writeWorkerTailBestEffort(tailPath, tailLines);
     }
     const toolEnded = activeTool !== undefined && event.kind !== "tool-executing";
     const eventAt = new Date(event.tsMs).toISOString();
-    const toolName = event.toolName ?? (event.kind === "tool-executing" ? boundedWorkerTelemetryText(event.text) : undefined);
+    const toolName = event.toolName ?? (event.kind === "tool-executing" ? boundedWorkerTelemetryText(visibleText) : undefined);
     const toolCallIndex = event.kind === "tool-executing" ? nextToolCallIndex++ : undefined;
     try {
       const toolSignature = event.toolName ? toolStepSignature(event.toolName, event.toolInput, event.cwd ?? "") : undefined;
@@ -1743,7 +1748,7 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
               tool_name: toolName ?? "unknown",
               tool_call_index: toolCallIndex,
               ...(toolSignature ? { tool_signature: toolSignature } : {}),
-              ...(lastWorkerText ? { tool_reason: boundedWorkerTelemetryText(lastWorkerText) } : {}),
+              ...(lastToolReason ? { tool_reason: lastToolReason } : {}),
               tool_started_at: eventAt,
             }
           : {}),
@@ -1766,12 +1771,11 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
     } catch {
       // Best-effort: telemetry must never be able to take down the worker it observes.
     }
-    if (event.kind === "working") lastWorkerText = event.text;
+    if (event.kind === "working") lastToolReason = boundedWorkerTelemetryText(visibleText);
     if (event.kind === "tool-executing") {
       activeTool = {
         name: toolName ?? "unknown",
         startedAtMs: event.tsMs,
-        reason: boundedWorkerTelemetryText(lastWorkerText),
       };
     } else {
       activeTool = undefined;
@@ -2201,7 +2205,7 @@ function fallbackPushEvidence(helperHost: Pick<RunTaskHelperHost, "scrubGitCrede
 
 function fallbackPushCause(
   helperHost: Pick<RunTaskHelperHost, "scrubGitCredentialText">, probe: RemotePresenceProbeFailure | undefined,
-  workerEvidence: string,
+  workerOutput: string,
 ): FallbackPushCause {
   const { scrubGitCredentialText } = helperHost;
   if (!probe || probe.status !== 2) {
@@ -2217,9 +2221,11 @@ function fallbackPushCause(
       detail:
         `git ls-remote could not confirm the branch is absent (status ${probe?.status ?? "none"}, ` +
         `classified ${reason})${scrubbedStderr ? `: ${scrubbedStderr}` : ""}`,
-      evidence: fallbackPushEvidence(helperHost, probe?.stderr ?? ""),
+      evidence: fallbackPushEvidence(helperHost, withoutPapercutDeclarations(probe?.stderr ?? "")),
     };
   }
+  const workerEvidence = withoutPapercutDeclarations(workerOutput);
+  const evidence = fallbackPushEvidence(helperHost, workerEvidence);
   if (classifyGhFailure(null, workerEvidence) === "auth") {
     return {
       cause: "credential_expired",
@@ -2227,14 +2233,14 @@ function fallbackPushCause(
       // THE FIX: `credential_expired`'s `detail` above stayed a fixed sentence on all 15 incidents
       // to date — this is the text the classifier just read to reach that verdict, carried instead
       // of discarded (W1-T2522).
-      evidence: fallbackPushEvidence(helperHost, workerEvidence),
+      evidence,
     };
   }
   if (!/\bgit\s+push\b/i.test(workerEvidence)) {
     return {
       cause: "push_not_attempted",
       detail: "no \"git push\" invocation appears anywhere in the worker's own transcript",
-      evidence: fallbackPushEvidence(helperHost, workerEvidence),
+      evidence,
     };
   }
   return {
@@ -2242,7 +2248,7 @@ function fallbackPushCause(
     detail:
       "the branch is confirmed absent from origin but neither a credential failure nor a missing " +
       "push attempt is evident in the worker's own transcript",
-    evidence: fallbackPushEvidence(helperHost, workerEvidence),
+    evidence,
   };
 }
 
@@ -2555,11 +2561,16 @@ function alreadySatisfiedVerdict(
 
 function implementAttemptOutcome(helperHost: Pick<RunTaskHelperHost, "workerSignal">, r: WorkerResult): AttemptOutcome {
   const { workerSignal } = helperHost;
-  if (r.apiError) return { success: false, evidence: workerSignal(r) };
-  if (r.isError && r.subtype === "error_max_budget_usd") throw new ImplementBudgetBreach();
-  if (r.isError && r.subtype === "success") return { success: true };
-  if (r.isError) return { success: false, evidence: workerSignal(r) };
-  return { success: true };
+  if (!r.apiError) {
+    if (!r.isError || r.subtype === "success") return { success: true };
+    if (r.subtype === "error_max_budget_usd") throw new ImplementBudgetBreach();
+  }
+  const evidence = workerSignal(r);
+  // Retry classification can record or act on diagnostic text, so omit papercut declarations first.
+  return {
+    success: false,
+    evidence: evidence.text === undefined ? evidence : { ...evidence, text: withoutPapercutDeclarations(evidence.text) },
+  };
 }
 
 /**
@@ -4216,7 +4227,7 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     lostRaceEscalation: lostRaceEscalation.bind(undefined),
     riskJudgeDisarm: riskJudgeDisarm.bind(undefined, helperHost),
     disposeDisarm: disposeDisarm.bind(undefined, helperHost),
-    fallbackPushEvidence: fallbackPushEvidence.bind(undefined, helperHost),
+    fallbackPushEvidence: (text: string) => fallbackPushEvidence(helperHost, withoutPapercutDeclarations(text)),
     fallbackPushCause: fallbackPushCause.bind(undefined, helperHost),
     rollupCheckSummary: rollupCheckSummary.bind(undefined),
     prOpenHandoffDecline: prOpenHandoffDecline.bind(undefined),
@@ -6505,7 +6516,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const publicationRestriction = task.catalog === "ops"
       ? "\nFor this ops task, copy only the title and acceptance criteria from the task contract into a commit, a pull request or a comment. Keep every other task field private and host-side."
       : "";
-    const implementContractTail = `${IMPLEMENT_REFUSAL_REPORT_CONTRACT}\n${IMPLEMENT_WAIT_TARGET_CONTRACT}\n${BRANCH_NAME_CONTRACT_PART}\n${SELF_FORECAST_REPORT_CONTRACT}`;
+    const implementContractTail = [
+      IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
+      SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
+    ].join("\n");
     const prompt = `${renderedImplementPrompt}${reconcilePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
     // W1-T12152: the assignment's prompt revision hashes this template, never the filled prompt above.
     const implementTemplate = implementPromptTemplate(harnessOwnsGit, implementContractTail);
@@ -6524,7 +6538,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
     // Reuse turn zero's ruleHeadlinesPart to avoid a different index on compaction.
     // W1-T12e owns live re-injection in the operator golden drill.
-    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit)}\n${IMPLEMENT_REFUSAL_REPORT_CONTRACT}\n${IMPLEMENT_WAIT_TARGET_CONTRACT}\n${BRANCH_NAME_CONTRACT_PART}\n${SELF_FORECAST_REPORT_CONTRACT}${publicationRestriction}`;
+    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit)}\n${implementContractTail}${publicationRestriction}`;
     log("anchor.built", { anchor });
 
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.
@@ -6544,7 +6558,52 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       isError: false, apiError: false, permissionDenials: [], childEnvKeys: [], model: "", effort: "",
       tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false,
     };
-    const fullText = (r: WorkerResult) => workerTranscript(r);
+    const countedPapercuts = new Set<string>();
+    const installRoot = resolveInstallRoot(config);
+    let knownTools: PapercutToolResolver | undefined;
+    let baseToolPaths: Promise<ReadonlySet<string> | undefined> | undefined;
+    const readBaseToolPaths = async (): Promise<ReadonlySet<string> | undefined> => {
+      const core = await resolveOwnerRepoAtAsync(installRoot).catch(() => {
+        // An unreadable install origin cannot vouch for repository-relative tool reports.
+        return undefined;
+      });
+      if (!core || `${core.owner}/${core.repo}`.toLowerCase() !== `${owner}/${task.repo}`.toLowerCase()) return undefined;
+      // The sibling receipt is written at worktree creation, before any worker can change HEAD.
+      const base = readWorktreeBase(worktreePath);
+      if (!base || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base)) return undefined;
+      return readPapercutRepositoryPaths(repoDir, base);
+    };
+    const readReportedToolPaths = async (reported: readonly string[]): Promise<ReadonlySet<string> | undefined> => {
+      const base = await (baseToolPaths ??= readBaseToolPaths());
+      if (!base) return undefined;
+      // A directory scope authorizes edits, but only a literal contract name can establish a new tool identity.
+      const declared = reported.filter(path => !base.has(path) && task.files?.includes(path));
+      if (declared.length === 0) return base;
+      const branch = await readPapercutRepositoryPaths(worktreePath, "HEAD", declared);
+      return new Set([...base, ...declared.filter(path => branch.has(path))]);
+    };
+    const accountImplement = async (result: WorkerResult): Promise<WorkerResult> => {
+      const worker = account(result);
+      // Capture each terminal report before a repair continuation replaces it.
+      const reportText = worker.text || worker.blocks.at(-1) || "";
+      const parsed = parseWorkerPapercuts(reportText);
+      if (parsed.tools.length === 0) return worker;
+      const paths = parsed.tools.filter(isPapercutRepositoryPath);
+      const identifyTool = paths.length === 0
+        ? (knownTools ??= host.papercutTool(installRoot))
+        : host.papercutTool(installRoot, await readReportedToolPaths(paths));
+      const papercuts = workerPapercutRows(parsed, identifyTool, {
+        taskClass, provider: worker.provider ?? implementMount.provider ?? "claude",
+      });
+      for (const row of papercuts.rows) {
+        if (countedPapercuts.has(row.tool_fingerprint)) continue;
+        log(WORKER_PAPERCUT_STEP, row);
+        countedPapercuts.add(row.tool_fingerprint);
+      }
+      return worker;
+    };
+    // Intake reads the original report. Diagnostic views omit papercut prose.
+    const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
     const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
@@ -6576,7 +6635,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // W1-T14549: only the Luna arm's FIRST attempt asks the economy tier; every later attempt routes as on main.
       const lunaFirst = lunaCanary?.arm === "luna" && lunaCanaryAttempts++ === 0 && attemptMount === implementMount;
       let lunaStart: string | undefined;
-      impl = account(
+      impl = await accountImplement(
         // `spawn` (opts.spawn ?? the real spawnWorker, exactly like the recon dispatch
         // above) — not the raw spawnWorker import. Zero behavior change on the real path
         // (opts.spawn is omitted by every real caller, so this is the same function
@@ -6628,7 +6687,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         // W1-T6: every worker call ledgers the standard telemetry shape.
         ...workerLedgerFields(impl),
         ...implHead,
-        self_forecast: parseSelfForecast(workerTranscript(impl)),
+        self_forecast: parseSelfForecast(fullText(impl)),
       });
       // W1-T3079: archive this worker's transcript — see the "Worker transcript archive" section
       // above `runTask`. Best-effort and keyed on `runId` alone (not per-attempt), so a
@@ -6683,7 +6742,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           maxBudgetUsd: budgetUsd,
           settingsFile,
           config,
-          prompt: renderDiagnosePrompt(task, [workerTranscript(impl), impl.stderr].join("\n")),
+          prompt: renderDiagnosePrompt(task, withoutPapercutDeclarations(workerSignal(impl).text ?? "")),
         }, { root: config.root, taskId, excludeRunId: runId }, spawn, log),
       );
       log("diagnose.worker_done", {
@@ -6765,7 +6824,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ledgerPath,
           runId,
           sourceTask: taskId,
-          sourcePr: parseReport(workerTranscript(impl))?.prUrl,
+          sourcePr: parseReport(fullText(impl))?.prUrl,
           sourceBranch: branch,
         },
         log,
@@ -6826,7 +6885,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       );
       const boundaryYield = await yieldAtWorkerBoundary("decision");
       if (boundaryYield) return boundaryYield;
-      impl = account(
+      impl = await accountImplement(
         // W1-T191: this resumed spawn used to call the real `spawnWorker` directly, bypassing
         // the injectable `spawn` (`opts.spawn ?? spawnWorker`) every OTHER spawn call site in
         // this function uses — the DECISION_REQUEST resume branch was consequently untestable
@@ -6917,7 +6976,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (judgedYield) return judgedYield;
       noteRestartPhase("implementing");
       roundHeadBefore = worktreeHeadOrUndefined(worktreePath);
-      impl = account(
+      impl = await accountImplement(
         await spawn({
           cwd: worktreePath,
           permissionMode: "bypassPermissions",
@@ -6975,7 +7034,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const preopenYield = await yieldAtWorkerBoundary("preopen_gate", "implementing");
         if (preopenYield) return preopenYield;
         noteRestartPhase("implementing");
-        impl = account(
+        impl = await accountImplement(
           await spawn({
             cwd: worktreePath,
             permissionMode: "bypassPermissions",
@@ -7027,7 +7086,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
       continueWorker: async (lines) => {
-        const next = account(await spawn({
+        const next = await accountImplement(await spawn({
           cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, resumeSessionId: impl.sessionId,
           continuation: workerContinuation(impl, prompt, worktreePath), model: implementMount.model,
           mountProvider: implementMount.provider, effort: implementMount.effort, maxTurns: implementMount.maxTurns,
@@ -7071,8 +7130,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     logLearningsUsed(log, fullText(impl), preparedLearnings.selectedIds,
       opts.maskLearnings ? undefined : learningUsagePath(join(config.root, "state")));
     logSkillsUsed(log, fullText(impl), injectableSkills.map((s) => s.name), skillUsagePath(join(config.root, "state")));
-
-    const workerHeadCreatedLocally = workerCreatedCurrentHead(worktreePath, workerHeadReflogBefore);
 
     // ── PR (worker REPORT or orchestrator fallback).
     let prUrl = parseReport(fullText(impl))?.prUrl;
@@ -7292,11 +7349,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (!branchOnOrigin) {
       // W1-T2267: WHY the fallback fired, not only that it did (design (i)). Computed and
       // ledgered BEFORE the push below, from evidence already in hand — the probe's own
-      // status/stderr and the implement worker's own transcript+stderr (identical evidence
-      // `workerSignal` already builds for the retry classifier, just reused for a different
-      // question). This does not gate or delay the push itself (design note: "a run that cannot
+      // status/stderr and the implement worker's transcript+stderr from `workerSignal`.
+      // This does not gate or delay the push itself (design note: "a run that cannot
       // determine WHY still pushes" — acceptance #4).
-      const pushCause = fallbackPushCause(probeFailure, [workerTranscript(impl), impl.stderr].join("\n"));
+      const pushCause = fallbackPushCause(probeFailure, workerSignal(impl).text ?? "");
       // `evidence` (W1-T2522) rides the SAME line as `cause`/`detail`, never a second ledger step —
       // one row per fallback push, now carrying the scrubbed/bounded text that class was read from
       // instead of losing it, exactly what left all 15 `credential_expired` rows to date
@@ -7546,7 +7602,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     ensureTaskTrailer(prUrl, taskId, log);
     recordBakedClosureCatalog(prUrl, stagedClosureCatalogFiles, log);
     recordHeadProviderAfterPush(
-      { taskId, prUrl, source: "implement", worker: impl, workerHeadCreatedLocally },
+      // Read after the harness commits a shell-less worker's edits: that commit is the worker's own work.
+      { taskId, prUrl, source: "implement", worker: impl,
+        workerHeadCreatedLocally: workerCreatedCurrentHead(worktreePath, workerHeadReflogBefore) },
       {
         readProducedHeadSha: () => hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim(),
         readHeadSha: opts.readHeadShaForProvenance ?? readHeadShaRest,

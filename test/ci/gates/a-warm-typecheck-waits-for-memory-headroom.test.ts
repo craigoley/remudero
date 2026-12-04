@@ -80,7 +80,7 @@ function warmProbeLane(t: TestContext, rows: Array<Record<string, unknown>>): { 
   writeFileSync(join(repo.dir, "a.ts"), "export const a = 1;\n");
   repo.git("add", ".");
   repo.git("commit", "-qm", "base");
-  const lane = repo.addWorktree(join(repo.dir, "..", `${RMD_TMP_PREFIX}t14145-lane-${process.pid}-${Date.now()}`), "lane", "main");
+  const lane = repo.addWorktree(join(repo.dir, "lane"), "lane", "main");
   t.after(() => rmSync(lane.dir, { recursive: true, force: true }));
   // Model a worktree whose dependencies come from its managed checkout, including per-package seed links.
   symlinkSync(join(REPO_ROOT, "node_modules"), join(repo.dir, "node_modules"));

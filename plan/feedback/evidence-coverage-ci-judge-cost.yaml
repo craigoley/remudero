@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `ci-judge`, field `cost`.
 
-  Coverage: 226/341 joined worker calls (66.3%) in the trailing 7-day window;
+  Coverage: 168/276 joined worker calls (60.9%) in the trailing 7-day window;
   trailing baseline 92.6% — below it by more than 10.0%.
 
   First seen: 2026-10-08T16:51:25.889Z.
@@ -46,7 +46,7 @@ thread_id: null
 answered_by: null
 evidence_coverage_revision:
   version: 1
-  mainSha: ee79b3e4d1108d97f21c2b8f0a3930cc2d043def
+  mainSha: 953be2b0aec001769356a4811d6e038c796f3813
   expectedRecord: >
     id: evidence-coverage-ci-judge-cost
 
@@ -56,7 +56,7 @@ evidence_coverage_revision:
       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
       `ci-judge`, field `cost`.
 
-      Coverage: 293/404 joined worker calls (72.5%) in the trailing 7-day window;
+      Coverage: 200/301 joined worker calls (66.4%) in the trailing 7-day window;
       trailing baseline 92.6% — below it by more than 10.0%.
 
       First seen: 2026-10-08T16:51:25.889Z.
@@ -107,7 +107,7 @@ evidence_coverage_revision:
 
     evidence_coverage_revision:
       version: 1
-      mainSha: 188bd02c26d5a9bc390cf4a8df1284a5b18b100a
+      mainSha: 741614e3f3fc04c4971a89ad18c391e7aa6cd4e9
       expectedRecord: >
         id: evidence-coverage-ci-judge-cost
 
@@ -117,7 +117,7 @@ evidence_coverage_revision:
           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
           `ci-judge`, field `cost`.
 
-          Coverage: 370/472 joined worker calls (78.4%) in the trailing 7-day window;
+          Coverage: 213/318 joined worker calls (67.0%) in the trailing 7-day window;
           trailing baseline 92.6% — below it by more than 10.0%.
 
           First seen: 2026-10-08T16:51:25.889Z.
@@ -168,7 +168,7 @@ evidence_coverage_revision:
 
         evidence_coverage_revision:
           version: 1
-          mainSha: 2d9bdd15fc4cc636c564f4949305e2f6de556d9f
+          mainSha: 874fad5cdf08a0db25eea4525207de71fcb4c141
           expectedRecord: >
             id: evidence-coverage-ci-judge-cost
 
@@ -178,7 +178,7 @@ evidence_coverage_revision:
               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
               `ci-judge`, field `cost`.
 
-              Coverage: 410/500 joined worker calls (82.0%) in the trailing 7-day window;
+              Coverage: 226/341 joined worker calls (66.3%) in the trailing 7-day window;
               trailing baseline 92.6% — below it by more than 10.0%.
 
               First seen: 2026-10-08T16:51:25.889Z.
@@ -229,7 +229,7 @@ evidence_coverage_revision:
 
             evidence_coverage_revision:
               version: 1
-              mainSha: a55f7602d8cb3bbf998c419670c92ace83f4bb66
+              mainSha: ee79b3e4d1108d97f21c2b8f0a3930cc2d043def
               expectedRecord: >
                 id: evidence-coverage-ci-judge-cost
 
@@ -239,8 +239,8 @@ evidence_coverage_revision:
                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                   `ci-judge`, field `cost`.
 
-                  Coverage: 468/558 joined worker calls (83.9%) in the trailing 7-day window;
-                  below the field's 90.0% floor — a chronic gap no baseline excuses.
+                  Coverage: 293/404 joined worker calls (72.5%) in the trailing 7-day window;
+                  trailing baseline 92.6% — below it by more than 10.0%.
 
                   First seen: 2026-10-08T16:51:25.889Z.
 
@@ -290,7 +290,7 @@ evidence_coverage_revision:
 
                 evidence_coverage_revision:
                   version: 1
-                  mainSha: 67b86b353bde2fdefd39f2f0d2a954024161b08c
+                  mainSha: 188bd02c26d5a9bc390cf4a8df1284a5b18b100a
                   expectedRecord: >
                     id: evidence-coverage-ci-judge-cost
 
@@ -300,8 +300,8 @@ evidence_coverage_revision:
                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                       `ci-judge`, field `cost`.
 
-                      Coverage: 549/639 joined worker calls (85.9%) in the trailing 7-day window;
-                      below the field's 90.0% floor — a chronic gap no baseline excuses.
+                      Coverage: 370/472 joined worker calls (78.4%) in the trailing 7-day window;
+                      trailing baseline 92.6% — below it by more than 10.0%.
 
                       First seen: 2026-10-08T16:51:25.889Z.
 
@@ -351,7 +351,7 @@ evidence_coverage_revision:
 
                     evidence_coverage_revision:
                       version: 1
-                      mainSha: 83606ee49be1210cf73d0c097226ca246cad3e32
+                      mainSha: 2d9bdd15fc4cc636c564f4949305e2f6de556d9f
                       expectedRecord: >
                         id: evidence-coverage-ci-judge-cost
 
@@ -361,8 +361,8 @@ evidence_coverage_revision:
                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                           `ci-judge`, field `cost`.
 
-                          Coverage: 665/747 joined worker calls (89.0%) in the trailing 7-day window;
-                          below the field's 90.0% floor — a chronic gap no baseline excuses.
+                          Coverage: 410/500 joined worker calls (82.0%) in the trailing 7-day window;
+                          trailing baseline 92.6% — below it by more than 10.0%.
 
                           First seen: 2026-10-08T16:51:25.889Z.
 
@@ -412,7 +412,7 @@ evidence_coverage_revision:
 
                         evidence_coverage_revision:
                           version: 1
-                          mainSha: a0366d420e480c7400c91637179c35a73fe5eb12
+                          mainSha: a55f7602d8cb3bbf998c419670c92ace83f4bb66
                           expectedRecord: >
                             id: evidence-coverage-ci-judge-cost
 
@@ -422,7 +422,7 @@ evidence_coverage_revision:
                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                               `ci-judge`, field `cost`.
 
-                              Coverage: 1680/1902 joined worker calls (88.3%) in the trailing 7-day window;
+                              Coverage: 468/558 joined worker calls (83.9%) in the trailing 7-day window;
                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                               First seen: 2026-10-08T16:51:25.889Z.
@@ -473,7 +473,7 @@ evidence_coverage_revision:
 
                             evidence_coverage_revision:
                               version: 1
-                              mainSha: 1af66a91b9221d685f2e3061cbe91e18576e31f1
+                              mainSha: 67b86b353bde2fdefd39f2f0d2a954024161b08c
                               expectedRecord: >
                                 id: evidence-coverage-ci-judge-cost
 
@@ -483,7 +483,7 @@ evidence_coverage_revision:
                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                   `ci-judge`, field `cost`.
 
-                                  Coverage: 1728/1992 joined worker calls (86.7%) in the trailing 7-day window;
+                                  Coverage: 549/639 joined worker calls (85.9%) in the trailing 7-day window;
                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                   First seen: 2026-10-08T16:51:25.889Z.
@@ -534,7 +534,7 @@ evidence_coverage_revision:
 
                                 evidence_coverage_revision:
                                   version: 1
-                                  mainSha: bbfaa33819f2bee80097d0e7178ed1f1c6043eba
+                                  mainSha: 83606ee49be1210cf73d0c097226ca246cad3e32
                                   expectedRecord: >
                                     id: evidence-coverage-ci-judge-cost
 
@@ -544,7 +544,7 @@ evidence_coverage_revision:
                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                       `ci-judge`, field `cost`.
 
-                                      Coverage: 1659/1943 joined worker calls (85.4%) in the trailing 7-day window;
+                                      Coverage: 665/747 joined worker calls (89.0%) in the trailing 7-day window;
                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                       First seen: 2026-10-08T16:51:25.889Z.
@@ -595,7 +595,7 @@ evidence_coverage_revision:
 
                                     evidence_coverage_revision:
                                       version: 1
-                                      mainSha: 6ac1583d17a3ec3c13a35d719160b62d595768b9
+                                      mainSha: a0366d420e480c7400c91637179c35a73fe5eb12
                                       expectedRecord: >
                                         id: evidence-coverage-ci-judge-cost
 
@@ -605,7 +605,7 @@ evidence_coverage_revision:
                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                           `ci-judge`, field `cost`.
 
-                                          Coverage: 890/1231 joined worker calls (72.3%) in the trailing 7-day window;
+                                          Coverage: 1680/1902 joined worker calls (88.3%) in the trailing 7-day window;
                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                           First seen: 2026-10-08T16:51:25.889Z.
@@ -615,11 +615,15 @@ evidence_coverage_revision:
                                           lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
                                           reads), or record why this lane legitimately lacks it. The evidence-coverage
                                           gardener updates this entry in place while the gap persists.
+
+                                          Evidence coverage reopened 2026-11-24T21:53:07.150Z: 85.4% (1659/1943); window
+                                          2026-11-17T21:53:07.150Z through 2026-11-24T21:53:07.150Z; overrides accepted
+                                          closed by https://github.com/craigoley/remudero/pull/11344.
                                         attachments: []
 
                                         origin: cli
 
-                                        status: accepted
+                                        status: grilling
 
                                         reply_to: null
 
@@ -652,7 +656,7 @@ evidence_coverage_revision:
 
                                         evidence_coverage_revision:
                                           version: 1
-                                          mainSha: b82cd411946585c6a11d8ff1c34e73796848f433
+                                          mainSha: 1af66a91b9221d685f2e3061cbe91e18576e31f1
                                           expectedRecord: >
                                             id: evidence-coverage-ci-judge-cost
 
@@ -662,7 +666,7 @@ evidence_coverage_revision:
                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                               `ci-judge`, field `cost`.
 
-                                              Coverage: 615/1031 joined worker calls (59.7%) in the trailing 7-day window;
+                                              Coverage: 1728/1992 joined worker calls (86.7%) in the trailing 7-day window;
                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                               First seen: 2026-10-08T16:51:25.889Z.
@@ -672,11 +676,15 @@ evidence_coverage_revision:
                                               lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
                                               reads), or record why this lane legitimately lacks it. The evidence-coverage
                                               gardener updates this entry in place while the gap persists.
+
+                                              Evidence coverage reopened 2026-11-24T21:53:07.150Z: 85.4% (1659/1943); window
+                                              2026-11-17T21:53:07.150Z through 2026-11-24T21:53:07.150Z; overrides accepted
+                                              closed by https://github.com/craigoley/remudero/pull/11344.
                                             attachments: []
 
                                             origin: cli
 
-                                            status: accepted
+                                            status: grilling
 
                                             reply_to: null
 
@@ -709,7 +717,7 @@ evidence_coverage_revision:
 
                                             evidence_coverage_revision:
                                               version: 1
-                                              mainSha: c7f43c157ff3804771de5f9960584ab8ecb7c837
+                                              mainSha: bbfaa33819f2bee80097d0e7178ed1f1c6043eba
                                               expectedRecord: >
                                                 id: evidence-coverage-ci-judge-cost
 
@@ -719,7 +727,7 @@ evidence_coverage_revision:
                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                   `ci-judge`, field `cost`.
 
-                                                  Coverage: 509/965 joined worker calls (52.7%) in the trailing 7-day window;
+                                                  Coverage: 1659/1943 joined worker calls (85.4%) in the trailing 7-day window;
                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                   First seen: 2026-10-08T16:51:25.889Z.
@@ -729,11 +737,15 @@ evidence_coverage_revision:
                                                   lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
                                                   reads), or record why this lane legitimately lacks it. The evidence-coverage
                                                   gardener updates this entry in place while the gap persists.
+
+                                                  Evidence coverage reopened 2026-11-24T21:53:07.150Z: 85.4% (1659/1943); window
+                                                  2026-11-17T21:53:07.150Z through 2026-11-24T21:53:07.150Z; overrides accepted
+                                                  closed by https://github.com/craigoley/remudero/pull/11344.
                                                 attachments: []
 
                                                 origin: cli
 
-                                                status: accepted
+                                                status: grilling
 
                                                 reply_to: null
 
@@ -766,7 +778,7 @@ evidence_coverage_revision:
 
                                                 evidence_coverage_revision:
                                                   version: 1
-                                                  mainSha: 6886c58df8ad4484c0a4dd1b0e61acd16dd1fc7d
+                                                  mainSha: 6ac1583d17a3ec3c13a35d719160b62d595768b9
                                                   expectedRecord: >
                                                     id: evidence-coverage-ci-judge-cost
 
@@ -776,7 +788,7 @@ evidence_coverage_revision:
                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                       `ci-judge`, field `cost`.
 
-                                                      Coverage: 462/815 joined worker calls (56.7%) in the trailing 7-day window;
+                                                      Coverage: 890/1231 joined worker calls (72.3%) in the trailing 7-day window;
                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                       First seen: 2026-10-08T16:51:25.889Z.
@@ -823,7 +835,7 @@ evidence_coverage_revision:
 
                                                     evidence_coverage_revision:
                                                       version: 1
-                                                      mainSha: ba5bd4f639a1011d035063b42f6a0d390ceaa016
+                                                      mainSha: b82cd411946585c6a11d8ff1c34e73796848f433
                                                       expectedRecord: >
                                                         id: evidence-coverage-ci-judge-cost
 
@@ -833,7 +845,7 @@ evidence_coverage_revision:
                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                           `ci-judge`, field `cost`.
 
-                                                          Coverage: 449/776 joined worker calls (57.9%) in the trailing 7-day window;
+                                                          Coverage: 615/1031 joined worker calls (59.7%) in the trailing 7-day window;
                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                           First seen: 2026-10-08T16:51:25.889Z.
@@ -880,7 +892,7 @@ evidence_coverage_revision:
 
                                                         evidence_coverage_revision:
                                                           version: 1
-                                                          mainSha: 59923bb4f7037bdf74cbf8a746f9a4f12b1d3876
+                                                          mainSha: c7f43c157ff3804771de5f9960584ab8ecb7c837
                                                           expectedRecord: >
                                                             id: evidence-coverage-ci-judge-cost
 
@@ -890,7 +902,7 @@ evidence_coverage_revision:
                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                               `ci-judge`, field `cost`.
 
-                                                              Coverage: 465/777 joined worker calls (59.8%) in the trailing 7-day window;
+                                                              Coverage: 509/965 joined worker calls (52.7%) in the trailing 7-day window;
                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                               First seen: 2026-10-08T16:51:25.889Z.
@@ -937,7 +949,7 @@ evidence_coverage_revision:
 
                                                             evidence_coverage_revision:
                                                               version: 1
-                                                              mainSha: c1030e0d477b97322558d4d4d484d03b299d7e93
+                                                              mainSha: 6886c58df8ad4484c0a4dd1b0e61acd16dd1fc7d
                                                               expectedRecord: >
                                                                 id: evidence-coverage-ci-judge-cost
 
@@ -947,7 +959,7 @@ evidence_coverage_revision:
                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                   `ci-judge`, field `cost`.
 
-                                                                  Coverage: 454/757 joined worker calls (60.0%) in the trailing 7-day window;
+                                                                  Coverage: 462/815 joined worker calls (56.7%) in the trailing 7-day window;
                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                   First seen: 2026-10-08T16:51:25.889Z.
@@ -994,7 +1006,7 @@ evidence_coverage_revision:
 
                                                                 evidence_coverage_revision:
                                                                   version: 1
-                                                                  mainSha: 8840b91c2ebf90cdd6f479611070bfebf1c541a5
+                                                                  mainSha: ba5bd4f639a1011d035063b42f6a0d390ceaa016
                                                                   expectedRecord: >
                                                                     id: evidence-coverage-ci-judge-cost
 
@@ -1004,7 +1016,7 @@ evidence_coverage_revision:
                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                       `ci-judge`, field `cost`.
 
-                                                                      Coverage: 454/720 joined worker calls (63.1%) in the trailing 7-day window;
+                                                                      Coverage: 449/776 joined worker calls (57.9%) in the trailing 7-day window;
                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                       First seen: 2026-10-08T16:51:25.889Z.
@@ -1051,7 +1063,7 @@ evidence_coverage_revision:
 
                                                                     evidence_coverage_revision:
                                                                       version: 1
-                                                                      mainSha: 64e89ff8e75f3b974ccaf7806dd58d2bfdfe5158
+                                                                      mainSha: 59923bb4f7037bdf74cbf8a746f9a4f12b1d3876
                                                                       expectedRecord: >
                                                                         id: evidence-coverage-ci-judge-cost
 
@@ -1061,7 +1073,7 @@ evidence_coverage_revision:
                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                           `ci-judge`, field `cost`.
 
-                                                                          Coverage: 420/640 joined worker calls (65.6%) in the trailing 7-day window;
+                                                                          Coverage: 465/777 joined worker calls (59.8%) in the trailing 7-day window;
                                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                           First seen: 2026-10-08T16:51:25.889Z.
@@ -1108,7 +1120,7 @@ evidence_coverage_revision:
 
                                                                         evidence_coverage_revision:
                                                                           version: 1
-                                                                          mainSha: f93618eab1625d23b19d8672a958646a1f3de3c4
+                                                                          mainSha: c1030e0d477b97322558d4d4d484d03b299d7e93
                                                                           expectedRecord: >
                                                                             id: evidence-coverage-ci-judge-cost
 
@@ -1118,7 +1130,7 @@ evidence_coverage_revision:
                                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                               `ci-judge`, field `cost`.
 
-                                                                              Coverage: 180/443 joined worker calls (40.6%) in the trailing 7-day window;
+                                                                              Coverage: 454/757 joined worker calls (60.0%) in the trailing 7-day window;
                                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                               First seen: 2026-10-08T16:51:25.889Z.
@@ -1165,7 +1177,7 @@ evidence_coverage_revision:
 
                                                                             evidence_coverage_revision:
                                                                               version: 1
-                                                                              mainSha: 7fbfd3ae80fe3d192cf38d5e5efc8fd46cee717b
+                                                                              mainSha: 8840b91c2ebf90cdd6f479611070bfebf1c541a5
                                                                               expectedRecord: >
                                                                                 id: evidence-coverage-ci-judge-cost
 
@@ -1175,7 +1187,7 @@ evidence_coverage_revision:
                                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                   `ci-judge`, field `cost`.
 
-                                                                                  Coverage: 36/284 joined worker calls (12.7%) in the trailing 7-day window;
+                                                                                  Coverage: 454/720 joined worker calls (63.1%) in the trailing 7-day window;
                                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                   First seen: 2026-10-08T16:51:25.889Z.
@@ -1222,7 +1234,7 @@ evidence_coverage_revision:
 
                                                                                 evidence_coverage_revision:
                                                                                   version: 1
-                                                                                  mainSha: 0ea4d3fe2d57a897a42c34bb7ff08829f09dd2bf
+                                                                                  mainSha: 64e89ff8e75f3b974ccaf7806dd58d2bfdfe5158
                                                                                   expectedRecord: >
                                                                                     id: evidence-coverage-ci-judge-cost
 
@@ -1232,7 +1244,7 @@ evidence_coverage_revision:
                                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                       `ci-judge`, field `cost`.
 
-                                                                                      Coverage: 36/294 joined worker calls (12.2%) in the trailing 7-day window;
+                                                                                      Coverage: 420/640 joined worker calls (65.6%) in the trailing 7-day window;
                                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                       First seen: 2026-10-08T16:51:25.889Z.
@@ -1279,7 +1291,7 @@ evidence_coverage_revision:
 
                                                                                     evidence_coverage_revision:
                                                                                       version: 1
-                                                                                      mainSha: 15e26bb965c42530215254ba80439493830deb45
+                                                                                      mainSha: f93618eab1625d23b19d8672a958646a1f3de3c4
                                                                                       expectedRecord: >
                                                                                         id: evidence-coverage-ci-judge-cost
 
@@ -1289,7 +1301,7 @@ evidence_coverage_revision:
                                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                           `ci-judge`, field `cost`.
 
-                                                                                          Coverage: 36/266 joined worker calls (13.5%) in the trailing 7-day window;
+                                                                                          Coverage: 180/443 joined worker calls (40.6%) in the trailing 7-day window;
                                                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                           First seen: 2026-10-08T16:51:25.889Z.
@@ -1336,7 +1348,7 @@ evidence_coverage_revision:
 
                                                                                         evidence_coverage_revision:
                                                                                           version: 1
-                                                                                          mainSha: 02104c2005bf5154c14daaad5b77e386ffa0149e
+                                                                                          mainSha: 7fbfd3ae80fe3d192cf38d5e5efc8fd46cee717b
                                                                                           expectedRecord: >
                                                                                             id: evidence-coverage-ci-judge-cost
 
@@ -1346,7 +1358,7 @@ evidence_coverage_revision:
                                                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                               `ci-judge`, field `cost`.
 
-                                                                                              Coverage: 26/289 joined worker calls (9.0%) in the trailing 7-day window;
+                                                                                              Coverage: 36/284 joined worker calls (12.7%) in the trailing 7-day window;
                                                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                               First seen: 2026-10-08T16:51:25.889Z.
@@ -1393,7 +1405,7 @@ evidence_coverage_revision:
 
                                                                                             evidence_coverage_revision:
                                                                                               version: 1
-                                                                                              mainSha: ed891be856eda042208e38f621e56ef0971c5dca
+                                                                                              mainSha: 0ea4d3fe2d57a897a42c34bb7ff08829f09dd2bf
                                                                                               expectedRecord: >
                                                                                                 id: evidence-coverage-ci-judge-cost
 
@@ -1403,7 +1415,7 @@ evidence_coverage_revision:
                                                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                   `ci-judge`, field `cost`.
 
-                                                                                                  Coverage: 72/336 joined worker calls (21.4%) in the trailing 7-day window;
+                                                                                                  Coverage: 36/294 joined worker calls (12.2%) in the trailing 7-day window;
                                                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                   First seen: 2026-10-08T16:51:25.889Z.
@@ -1450,7 +1462,7 @@ evidence_coverage_revision:
 
                                                                                                 evidence_coverage_revision:
                                                                                                   version: 1
-                                                                                                  mainSha: 4edd4e93757d2cc3ab53143c6bccdb21ba5fdf84
+                                                                                                  mainSha: 15e26bb965c42530215254ba80439493830deb45
                                                                                                   expectedRecord: >
                                                                                                     id: evidence-coverage-ci-judge-cost
 
@@ -1460,7 +1472,7 @@ evidence_coverage_revision:
                                                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                       `ci-judge`, field `cost`.
 
-                                                                                                      Coverage: 76/347 joined worker calls (21.9%) in the trailing 7-day window;
+                                                                                                      Coverage: 36/266 joined worker calls (13.5%) in the trailing 7-day window;
                                                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                       First seen: 2026-10-08T16:51:25.889Z.
@@ -1507,7 +1519,7 @@ evidence_coverage_revision:
 
                                                                                                     evidence_coverage_revision:
                                                                                                       version: 1
-                                                                                                      mainSha: a83d8acb75d195a3008e690f423ebbe04015ad48
+                                                                                                      mainSha: 02104c2005bf5154c14daaad5b77e386ffa0149e
                                                                                                       expectedRecord: >
                                                                                                         id: evidence-coverage-ci-judge-cost
 
@@ -1517,7 +1529,7 @@ evidence_coverage_revision:
                                                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                           `ci-judge`, field `cost`.
 
-                                                                                                          Coverage: 96/377 joined worker calls (25.5%) in the trailing 7-day window;
+                                                                                                          Coverage: 26/289 joined worker calls (9.0%) in the trailing 7-day window;
                                                                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                           First seen: 2026-10-08T16:51:25.889Z.
@@ -1564,7 +1576,7 @@ evidence_coverage_revision:
 
                                                                                                         evidence_coverage_revision:
                                                                                                           version: 1
-                                                                                                          mainSha: 648b3a6030b468e42ee875bce17a60281cc1a368
+                                                                                                          mainSha: ed891be856eda042208e38f621e56ef0971c5dca
                                                                                                           expectedRecord: >
                                                                                                             id: evidence-coverage-ci-judge-cost
 
@@ -1574,7 +1586,7 @@ evidence_coverage_revision:
                                                                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                               `ci-judge`, field `cost`.
 
-                                                                                                              Coverage: 96/354 joined worker calls (27.1%) in the trailing 7-day window;
+                                                                                                              Coverage: 72/336 joined worker calls (21.4%) in the trailing 7-day window;
                                                                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                               First seen: 2026-10-08T16:51:25.889Z.
@@ -1621,7 +1633,7 @@ evidence_coverage_revision:
 
                                                                                                             evidence_coverage_revision:
                                                                                                               version: 1
-                                                                                                              mainSha: 693cc1991c68d3339d88f613958e4e869b1f7d53
+                                                                                                              mainSha: 4edd4e93757d2cc3ab53143c6bccdb21ba5fdf84
                                                                                                               expectedRecord: >
                                                                                                                 id: evidence-coverage-ci-judge-cost
 
@@ -1631,7 +1643,7 @@ evidence_coverage_revision:
                                                                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                   `ci-judge`, field `cost`.
 
-                                                                                                                  Coverage: 99/405 joined worker calls (24.4%) in the trailing 7-day window;
+                                                                                                                  Coverage: 76/347 joined worker calls (21.9%) in the trailing 7-day window;
                                                                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                   First seen: 2026-10-08T16:51:25.889Z.
@@ -1678,7 +1690,7 @@ evidence_coverage_revision:
 
                                                                                                                 evidence_coverage_revision:
                                                                                                                   version: 1
-                                                                                                                  mainSha: e90d4b09f15ddeaa740249e249461a0a5c4cda13
+                                                                                                                  mainSha: a83d8acb75d195a3008e690f423ebbe04015ad48
                                                                                                                   expectedRecord: >
                                                                                                                     id: evidence-coverage-ci-judge-cost
 
@@ -1688,7 +1700,7 @@ evidence_coverage_revision:
                                                                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                       `ci-judge`, field `cost`.
 
-                                                                                                                      Coverage: 107/478 joined worker calls (22.4%) in the trailing 7-day window;
+                                                                                                                      Coverage: 96/377 joined worker calls (25.5%) in the trailing 7-day window;
                                                                                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                       First seen: 2026-10-08T16:51:25.889Z.
@@ -1735,7 +1747,7 @@ evidence_coverage_revision:
 
                                                                                                                     evidence_coverage_revision:
                                                                                                                       version: 1
-                                                                                                                      mainSha: cfa32ee06fa43b109da3f8e49f5de664990a38c5
+                                                                                                                      mainSha: 648b3a6030b468e42ee875bce17a60281cc1a368
                                                                                                                       expectedRecord: >
                                                                                                                         id: evidence-coverage-ci-judge-cost
 
@@ -1745,8 +1757,8 @@ evidence_coverage_revision:
                                                                                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                                                                           `ci-judge`, field `cost`.
 
-                                                                                                                          Coverage: 7/37 joined worker calls (18.9%) in the trailing 7-day window; below
-                                                                                                                          the field's 90.0% floor — a chronic gap no baseline excuses.
+                                                                                                                          Coverage: 96/354 joined worker calls (27.1%) in the trailing 7-day window;
+                                                                                                                          below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                                                                           First seen: 2026-10-08T16:51:25.889Z.
 
@@ -1789,18 +1801,240 @@ evidence_coverage_revision:
                                                                                                                         thread_id: null
 
                                                                                                                         answered_by: null
+
+                                                                                                                        evidence_coverage_revision:
+                                                                                                                          version: 1
+                                                                                                                          mainSha: 693cc1991c68d3339d88f613958e4e869b1f7d53
+                                                                                                                          expectedRecord: >
+                                                                                                                            id: evidence-coverage-ci-judge-cost
+
+                                                                                                                            ts: 2026-10-08T16:52:14.613Z
+
+                                                                                                                            raw: >-
+                                                                                                                              Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                                                                              `ci-judge`, field `cost`.
+
+                                                                                                                              Coverage: 99/405 joined worker calls (24.4%) in the trailing 7-day window;
+                                                                                                                              below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                                                                              First seen: 2026-10-08T16:51:25.889Z.
+
+
+                                                                                                                              This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                                                                              lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                                                                              reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                                                                              gardener updates this entry in place while the gap persists.
+                                                                                                                            attachments: []
+
+                                                                                                                            origin: cli
+
+                                                                                                                            status: accepted
+
+                                                                                                                            reply_to: null
+
+                                                                                                                            proposal_pr: https://github.com/craigoley/remudero/pull/11344
+
+                                                                                                                            summary:
+                                                                                                                              headline: CI-judge lane is missing cost data on 81% of worker calls
+                                                                                                                              what_happened: Only 7 of 37 worker calls in the last 7 days recorded the cost
+                                                                                                                                field, at 18.9% against a 90% floor. The gap has persisted and no baseline
+                                                                                                                                explains it. This follow-up does not block any PR.
+                                                                                                                              decision: Restore the cost field at the ci-judge ledger write site, or record a
+                                                                                                                                reason this lane legitimately lacks it.
+                                                                                                                              options:
+                                                                                                                                - label: Restore the cost field
+                                                                                                                                  consequence: The ci-judge lane writes cost again, and coverage should recover
+                                                                                                                                    toward the 90% floor.
+                                                                                                                                - label: Record a legitimate exemption
+                                                                                                                                  consequence: The lane is documented as not needing cost, and this gap entry
+                                                                                                                                    stops being flagged.
+                                                                                                                                - label: Leave the gap open for now
+                                                                                                                                  consequence: The gardener keeps updating this entry in place, and the chronic
+                                                                                                                                    gap stays visible.
+                                                                                                                            expansion: null
+
+                                                                                                                            submission_key: null
+
+                                                                                                                            thread_id: null
+
+                                                                                                                            answered_by: null
+
+                                                                                                                            evidence_coverage_revision:
+                                                                                                                              version: 1
+                                                                                                                              mainSha: e90d4b09f15ddeaa740249e249461a0a5c4cda13
+                                                                                                                              expectedRecord: >
+                                                                                                                                id: evidence-coverage-ci-judge-cost
+
+                                                                                                                                ts: 2026-10-08T16:52:14.613Z
+
+                                                                                                                                raw: >-
+                                                                                                                                  Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                                                                                  `ci-judge`, field `cost`.
+
+                                                                                                                                  Coverage: 107/478 joined worker calls (22.4%) in the trailing 7-day window;
+                                                                                                                                  below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                                                                                  First seen: 2026-10-08T16:51:25.889Z.
+
+
+                                                                                                                                  This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                                                                                  lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                                                                                  reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                                                                                  gardener updates this entry in place while the gap persists.
+                                                                                                                                attachments: []
+
+                                                                                                                                origin: cli
+
+                                                                                                                                status: accepted
+
+                                                                                                                                reply_to: null
+
+                                                                                                                                proposal_pr: https://github.com/craigoley/remudero/pull/11344
+
+                                                                                                                                summary:
+                                                                                                                                  headline: CI-judge lane is missing cost data on 81% of worker calls
+                                                                                                                                  what_happened: Only 7 of 37 worker calls in the last 7 days recorded the cost
+                                                                                                                                    field, at 18.9% against a 90% floor. The gap has persisted and no baseline
+                                                                                                                                    explains it. This follow-up does not block any PR.
+                                                                                                                                  decision: Restore the cost field at the ci-judge ledger write site, or record a
+                                                                                                                                    reason this lane legitimately lacks it.
+                                                                                                                                  options:
+                                                                                                                                    - label: Restore the cost field
+                                                                                                                                      consequence: The ci-judge lane writes cost again, and coverage should recover
+                                                                                                                                        toward the 90% floor.
+                                                                                                                                    - label: Record a legitimate exemption
+                                                                                                                                      consequence: The lane is documented as not needing cost, and this gap entry
+                                                                                                                                        stops being flagged.
+                                                                                                                                    - label: Leave the gap open for now
+                                                                                                                                      consequence: The gardener keeps updating this entry in place, and the chronic
+                                                                                                                                        gap stays visible.
+                                                                                                                                expansion: null
+
+                                                                                                                                submission_key: null
+
+                                                                                                                                thread_id: null
+
+                                                                                                                                answered_by: null
+
+                                                                                                                                evidence_coverage_revision:
+                                                                                                                                  version: 1
+                                                                                                                                  mainSha: cfa32ee06fa43b109da3f8e49f5de664990a38c5
+                                                                                                                                  expectedRecord: >
+                                                                                                                                    id: evidence-coverage-ci-judge-cost
+
+                                                                                                                                    ts: 2026-10-08T16:52:14.613Z
+
+                                                                                                                                    raw: >-
+                                                                                                                                      Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                                                                                      `ci-judge`, field `cost`.
+
+                                                                                                                                      Coverage: 7/37 joined worker calls (18.9%) in the trailing 7-day window; below
+                                                                                                                                      the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                                                                                      First seen: 2026-10-08T16:51:25.889Z.
+
+
+                                                                                                                                      This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                                                                                      lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                                                                                      reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                                                                                      gardener updates this entry in place while the gap persists.
+                                                                                                                                    attachments: []
+
+                                                                                                                                    origin: cli
+
+                                                                                                                                    status: accepted
+
+                                                                                                                                    reply_to: null
+
+                                                                                                                                    proposal_pr: https://github.com/craigoley/remudero/pull/11344
+
+                                                                                                                                    summary:
+                                                                                                                                      headline: CI-judge lane is missing cost data on 81% of worker calls
+                                                                                                                                      what_happened: Only 7 of 37 worker calls in the last 7 days recorded the cost
+                                                                                                                                        field, at 18.9% against a 90% floor. The gap has persisted and no baseline
+                                                                                                                                        explains it. This follow-up does not block any PR.
+                                                                                                                                      decision: Restore the cost field at the ci-judge ledger write site, or record a
+                                                                                                                                        reason this lane legitimately lacks it.
+                                                                                                                                      options:
+                                                                                                                                        - label: Restore the cost field
+                                                                                                                                          consequence: The ci-judge lane writes cost again, and coverage should recover
+                                                                                                                                            toward the 90% floor.
+                                                                                                                                        - label: Record a legitimate exemption
+                                                                                                                                          consequence: The lane is documented as not needing cost, and this gap entry
+                                                                                                                                            stops being flagged.
+                                                                                                                                        - label: Leave the gap open for now
+                                                                                                                                          consequence: The gardener keeps updating this entry in place, and the chronic
+                                                                                                                                            gap stays visible.
+                                                                                                                                    expansion: null
+
+                                                                                                                                    submission_key: null
+
+                                                                                                                                    thread_id: null
+
+                                                                                                                                    answered_by: null
+                                                                                                                                  expectedPlan:
+                                                                                                                                    plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                                                                                    plan/tasks.d: e3c8eaa6813cf0e890d1f94323ce0d0b87be8a05
+                                                                                                                                  measurement:
+                                                                                                                                    lane: ci-judge
+                                                                                                                                    field: cost
+                                                                                                                                    observed: 107
+                                                                                                                                    denominator: 478
+                                                                                                                                    floor: 0.9
+                                                                                                                                    at: 2026-10-29T17:59:07.863Z
+                                                                                                                                    since: 2026-10-22T17:59:07.863Z
+                                                                                                                                    line: "Coverage: 107/478 joined worker calls (22.4%) in the trailing 7-day
+                                                                                                                                      window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                                                      excuses."
+                                                                                                                                  closure:
+                                                                                                                                    eligible: false
+                                                                                                                                    reason: task W1-T9109 is unknown
+                                                                                                                              expectedPlan:
+                                                                                                                                plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                                                                                plan/tasks.d: 391aef7817cbca835d4bde7824a85e4f2e36ee08
+                                                                                                                              measurement:
+                                                                                                                                lane: ci-judge
+                                                                                                                                field: cost
+                                                                                                                                observed: 99
+                                                                                                                                denominator: 405
+                                                                                                                                floor: 0.9
+                                                                                                                                at: 2026-10-30T07:35:31.215Z
+                                                                                                                                since: 2026-10-23T07:35:31.215Z
+                                                                                                                                line: "Coverage: 99/405 joined worker calls (24.4%) in the trailing 7-day
+                                                                                                                                  window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                                                  excuses."
+                                                                                                                              closure:
+                                                                                                                                eligible: false
+                                                                                                                                reason: task W1-T9109 is unknown
+                                                                                                                          expectedPlan:
+                                                                                                                            plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                                                                            plan/tasks.d: aca553155ad25a92ff5c4c44170ca314c305b8ea
+                                                                                                                          measurement:
+                                                                                                                            lane: ci-judge
+                                                                                                                            field: cost
+                                                                                                                            observed: 96
+                                                                                                                            denominator: 354
+                                                                                                                            floor: 0.9
+                                                                                                                            at: 2026-10-31T04:44:46.001Z
+                                                                                                                            since: 2026-10-24T04:44:46.001Z
+                                                                                                                            line: "Coverage: 96/354 joined worker calls (27.1%) in the trailing 7-day
+                                                                                                                              window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                                              excuses."
+                                                                                                                          closure:
+                                                                                                                            eligible: false
+                                                                                                                            reason: task W1-T9109 is unknown
                                                                                                                       expectedPlan:
                                                                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                        plan/tasks.d: e3c8eaa6813cf0e890d1f94323ce0d0b87be8a05
+                                                                                                                        plan/tasks.d: dfa3d2d48298daddc5077700195fef9420ffc109
                                                                                                                       measurement:
                                                                                                                         lane: ci-judge
                                                                                                                         field: cost
-                                                                                                                        observed: 107
-                                                                                                                        denominator: 478
+                                                                                                                        observed: 96
+                                                                                                                        denominator: 377
                                                                                                                         floor: 0.9
-                                                                                                                        at: 2026-10-29T17:59:07.863Z
-                                                                                                                        since: 2026-10-22T17:59:07.863Z
-                                                                                                                        line: "Coverage: 107/478 joined worker calls (22.4%) in the trailing 7-day
+                                                                                                                        at: 2026-10-31T11:12:26.962Z
+                                                                                                                        since: 2026-10-24T11:12:26.962Z
+                                                                                                                        line: "Coverage: 96/377 joined worker calls (25.5%) in the trailing 7-day
                                                                                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                                           excuses."
                                                                                                                       closure:
@@ -1808,16 +2042,16 @@ evidence_coverage_revision:
                                                                                                                         reason: task W1-T9109 is unknown
                                                                                                                   expectedPlan:
                                                                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                    plan/tasks.d: 391aef7817cbca835d4bde7824a85e4f2e36ee08
+                                                                                                                    plan/tasks.d: 0fa93a69660b55ce08511aee469d7087b9d119de
                                                                                                                   measurement:
                                                                                                                     lane: ci-judge
                                                                                                                     field: cost
-                                                                                                                    observed: 99
-                                                                                                                    denominator: 405
+                                                                                                                    observed: 76
+                                                                                                                    denominator: 347
                                                                                                                     floor: 0.9
-                                                                                                                    at: 2026-10-30T07:35:31.215Z
-                                                                                                                    since: 2026-10-23T07:35:31.215Z
-                                                                                                                    line: "Coverage: 99/405 joined worker calls (24.4%) in the trailing 7-day
+                                                                                                                    at: 2026-11-02T07:24:22.683Z
+                                                                                                                    since: 2026-10-26T07:24:22.683Z
+                                                                                                                    line: "Coverage: 76/347 joined worker calls (21.9%) in the trailing 7-day
                                                                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                                       excuses."
                                                                                                                   closure:
@@ -1825,16 +2059,16 @@ evidence_coverage_revision:
                                                                                                                     reason: task W1-T9109 is unknown
                                                                                                               expectedPlan:
                                                                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                                plan/tasks.d: aca553155ad25a92ff5c4c44170ca314c305b8ea
+                                                                                                                plan/tasks.d: e8a21f4c24e90469bb3292ed2765b40762e07d78
                                                                                                               measurement:
                                                                                                                 lane: ci-judge
                                                                                                                 field: cost
-                                                                                                                observed: 96
-                                                                                                                denominator: 354
+                                                                                                                observed: 72
+                                                                                                                denominator: 336
                                                                                                                 floor: 0.9
-                                                                                                                at: 2026-10-31T04:44:46.001Z
-                                                                                                                since: 2026-10-24T04:44:46.001Z
-                                                                                                                line: "Coverage: 96/354 joined worker calls (27.1%) in the trailing 7-day
+                                                                                                                at: 2026-11-02T14:35:23.804Z
+                                                                                                                since: 2026-10-26T14:35:23.804Z
+                                                                                                                line: "Coverage: 72/336 joined worker calls (21.4%) in the trailing 7-day
                                                                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                                   excuses."
                                                                                                               closure:
@@ -1842,33 +2076,32 @@ evidence_coverage_revision:
                                                                                                                 reason: task W1-T9109 is unknown
                                                                                                           expectedPlan:
                                                                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                            plan/tasks.d: dfa3d2d48298daddc5077700195fef9420ffc109
+                                                                                                            plan/tasks.d: 7ba9e997aed4efb7e7835fc86ce46579e3b749e8
                                                                                                           measurement:
                                                                                                             lane: ci-judge
                                                                                                             field: cost
-                                                                                                            observed: 96
-                                                                                                            denominator: 377
+                                                                                                            observed: 26
+                                                                                                            denominator: 289
                                                                                                             floor: 0.9
-                                                                                                            at: 2026-10-31T11:12:26.962Z
-                                                                                                            since: 2026-10-24T11:12:26.962Z
-                                                                                                            line: "Coverage: 96/377 joined worker calls (25.5%) in the trailing 7-day
-                                                                                                              window; below the field's 90.0% floor — a chronic gap no baseline
-                                                                                                              excuses."
+                                                                                                            at: 2026-11-04T06:10:33.408Z
+                                                                                                            since: 2026-10-28T06:10:33.408Z
+                                                                                                            line: "Coverage: 26/289 joined worker calls (9.0%) in the trailing 7-day window;
+                                                                                                              below the field's 90.0% floor — a chronic gap no baseline excuses."
                                                                                                           closure:
                                                                                                             eligible: false
                                                                                                             reason: task W1-T9109 is unknown
                                                                                                       expectedPlan:
                                                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                        plan/tasks.d: 0fa93a69660b55ce08511aee469d7087b9d119de
+                                                                                                        plan/tasks.d: 2239627b1dd86605f1e1d4e08f3e5283bb2ccec5
                                                                                                       measurement:
                                                                                                         lane: ci-judge
                                                                                                         field: cost
-                                                                                                        observed: 76
-                                                                                                        denominator: 347
+                                                                                                        observed: 36
+                                                                                                        denominator: 266
                                                                                                         floor: 0.9
-                                                                                                        at: 2026-11-02T07:24:22.683Z
-                                                                                                        since: 2026-10-26T07:24:22.683Z
-                                                                                                        line: "Coverage: 76/347 joined worker calls (21.9%) in the trailing 7-day
+                                                                                                        at: 2026-11-06T08:46:53.885Z
+                                                                                                        since: 2026-10-30T08:46:53.885Z
+                                                                                                        line: "Coverage: 36/266 joined worker calls (13.5%) in the trailing 7-day
                                                                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                           excuses."
                                                                                                       closure:
@@ -1876,16 +2109,16 @@ evidence_coverage_revision:
                                                                                                         reason: task W1-T9109 is unknown
                                                                                                   expectedPlan:
                                                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                    plan/tasks.d: e8a21f4c24e90469bb3292ed2765b40762e07d78
+                                                                                                    plan/tasks.d: 999fe5226704a6099311f7dbd67d397ed2e13f3f
                                                                                                   measurement:
                                                                                                     lane: ci-judge
                                                                                                     field: cost
-                                                                                                    observed: 72
-                                                                                                    denominator: 336
+                                                                                                    observed: 36
+                                                                                                    denominator: 294
                                                                                                     floor: 0.9
-                                                                                                    at: 2026-11-02T14:35:23.804Z
-                                                                                                    since: 2026-10-26T14:35:23.804Z
-                                                                                                    line: "Coverage: 72/336 joined worker calls (21.4%) in the trailing 7-day
+                                                                                                    at: 2026-11-07T06:10:59.966Z
+                                                                                                    since: 2026-10-31T06:10:59.966Z
+                                                                                                    line: "Coverage: 36/294 joined worker calls (12.2%) in the trailing 7-day
                                                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                                       excuses."
                                                                                                   closure:
@@ -1893,32 +2126,33 @@ evidence_coverage_revision:
                                                                                                     reason: task W1-T9109 is unknown
                                                                                               expectedPlan:
                                                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                                plan/tasks.d: 7ba9e997aed4efb7e7835fc86ce46579e3b749e8
+                                                                                                plan/tasks.d: 8414346dcfa3464c122d7cec7688b74ec2b1d516
                                                                                               measurement:
                                                                                                 lane: ci-judge
                                                                                                 field: cost
-                                                                                                observed: 26
-                                                                                                denominator: 289
+                                                                                                observed: 36
+                                                                                                denominator: 284
                                                                                                 floor: 0.9
-                                                                                                at: 2026-11-04T06:10:33.408Z
-                                                                                                since: 2026-10-28T06:10:33.408Z
-                                                                                                line: "Coverage: 26/289 joined worker calls (9.0%) in the trailing 7-day window;
-                                                                                                  below the field's 90.0% floor — a chronic gap no baseline excuses."
+                                                                                                at: 2026-11-07T12:25:59.947Z
+                                                                                                since: 2026-10-31T12:25:59.947Z
+                                                                                                line: "Coverage: 36/284 joined worker calls (12.7%) in the trailing 7-day
+                                                                                                  window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                                  excuses."
                                                                                               closure:
                                                                                                 eligible: false
                                                                                                 reason: task W1-T9109 is unknown
                                                                                           expectedPlan:
                                                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                            plan/tasks.d: 2239627b1dd86605f1e1d4e08f3e5283bb2ccec5
+                                                                                            plan/tasks.d: 8f2c78d44495f455711c601d52b000be4f70b7f1
                                                                                           measurement:
                                                                                             lane: ci-judge
                                                                                             field: cost
-                                                                                            observed: 36
-                                                                                            denominator: 266
+                                                                                            observed: 180
+                                                                                            denominator: 443
                                                                                             floor: 0.9
-                                                                                            at: 2026-11-06T08:46:53.885Z
-                                                                                            since: 2026-10-30T08:46:53.885Z
-                                                                                            line: "Coverage: 36/266 joined worker calls (13.5%) in the trailing 7-day
+                                                                                            at: 2026-11-10T21:09:01.108Z
+                                                                                            since: 2026-11-03T21:09:01.108Z
+                                                                                            line: "Coverage: 180/443 joined worker calls (40.6%) in the trailing 7-day
                                                                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                               excuses."
                                                                                           closure:
@@ -1926,16 +2160,16 @@ evidence_coverage_revision:
                                                                                             reason: task W1-T9109 is unknown
                                                                                       expectedPlan:
                                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                        plan/tasks.d: 999fe5226704a6099311f7dbd67d397ed2e13f3f
+                                                                                        plan/tasks.d: 9f889e3a6759f0ee1e70a898197f15bcd1103d77
                                                                                       measurement:
                                                                                         lane: ci-judge
                                                                                         field: cost
-                                                                                        observed: 36
-                                                                                        denominator: 294
+                                                                                        observed: 420
+                                                                                        denominator: 640
                                                                                         floor: 0.9
-                                                                                        at: 2026-11-07T06:10:59.966Z
-                                                                                        since: 2026-10-31T06:10:59.966Z
-                                                                                        line: "Coverage: 36/294 joined worker calls (12.2%) in the trailing 7-day
+                                                                                        at: 2026-11-12T14:10:35.081Z
+                                                                                        since: 2026-11-05T14:10:35.081Z
+                                                                                        line: "Coverage: 420/640 joined worker calls (65.6%) in the trailing 7-day
                                                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                           excuses."
                                                                                       closure:
@@ -1943,16 +2177,16 @@ evidence_coverage_revision:
                                                                                         reason: task W1-T9109 is unknown
                                                                                   expectedPlan:
                                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                    plan/tasks.d: 8414346dcfa3464c122d7cec7688b74ec2b1d516
+                                                                                    plan/tasks.d: 5a24cf9db945ffa98083612b8448505fe74259c0
                                                                                   measurement:
                                                                                     lane: ci-judge
                                                                                     field: cost
-                                                                                    observed: 36
-                                                                                    denominator: 284
+                                                                                    observed: 454
+                                                                                    denominator: 720
                                                                                     floor: 0.9
-                                                                                    at: 2026-11-07T12:25:59.947Z
-                                                                                    since: 2026-10-31T12:25:59.947Z
-                                                                                    line: "Coverage: 36/284 joined worker calls (12.7%) in the trailing 7-day
+                                                                                    at: 2026-11-14T10:59:21.278Z
+                                                                                    since: 2026-11-07T10:59:21.278Z
+                                                                                    line: "Coverage: 454/720 joined worker calls (63.1%) in the trailing 7-day
                                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                       excuses."
                                                                                   closure:
@@ -1960,16 +2194,16 @@ evidence_coverage_revision:
                                                                                     reason: task W1-T9109 is unknown
                                                                               expectedPlan:
                                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                                plan/tasks.d: 8f2c78d44495f455711c601d52b000be4f70b7f1
+                                                                                plan/tasks.d: 4eb612098e36942ad303105c0a12f2bc73ede9fc
                                                                               measurement:
                                                                                 lane: ci-judge
                                                                                 field: cost
-                                                                                observed: 180
-                                                                                denominator: 443
+                                                                                observed: 454
+                                                                                denominator: 757
                                                                                 floor: 0.9
-                                                                                at: 2026-11-10T21:09:01.108Z
-                                                                                since: 2026-11-03T21:09:01.108Z
-                                                                                line: "Coverage: 180/443 joined worker calls (40.6%) in the trailing 7-day
+                                                                                at: 2026-11-14T23:52:58.348Z
+                                                                                since: 2026-11-07T23:52:58.348Z
+                                                                                line: "Coverage: 454/757 joined worker calls (60.0%) in the trailing 7-day
                                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                                   excuses."
                                                                               closure:
@@ -1977,16 +2211,16 @@ evidence_coverage_revision:
                                                                                 reason: task W1-T9109 is unknown
                                                                           expectedPlan:
                                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                            plan/tasks.d: 9f889e3a6759f0ee1e70a898197f15bcd1103d77
+                                                                            plan/tasks.d: be3bf22a44aa36f148f91137d2ed351acfb2bb75
                                                                           measurement:
                                                                             lane: ci-judge
                                                                             field: cost
-                                                                            observed: 420
-                                                                            denominator: 640
+                                                                            observed: 465
+                                                                            denominator: 777
                                                                             floor: 0.9
-                                                                            at: 2026-11-12T14:10:35.081Z
-                                                                            since: 2026-11-05T14:10:35.081Z
-                                                                            line: "Coverage: 420/640 joined worker calls (65.6%) in the trailing 7-day
+                                                                            at: 2026-11-15T12:22:06.571Z
+                                                                            since: 2026-11-08T12:22:06.571Z
+                                                                            line: "Coverage: 465/777 joined worker calls (59.8%) in the trailing 7-day
                                                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                                                               excuses."
                                                                           closure:
@@ -1994,16 +2228,16 @@ evidence_coverage_revision:
                                                                             reason: task W1-T9109 is unknown
                                                                       expectedPlan:
                                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                        plan/tasks.d: 5a24cf9db945ffa98083612b8448505fe74259c0
+                                                                        plan/tasks.d: 70ee01fb4624b7bef5094232f01c86ffee8824df
                                                                       measurement:
                                                                         lane: ci-judge
                                                                         field: cost
-                                                                        observed: 454
-                                                                        denominator: 720
+                                                                        observed: 449
+                                                                        denominator: 776
                                                                         floor: 0.9
-                                                                        at: 2026-11-14T10:59:21.278Z
-                                                                        since: 2026-11-07T10:59:21.278Z
-                                                                        line: "Coverage: 454/720 joined worker calls (63.1%) in the trailing 7-day
+                                                                        at: 2026-11-16T12:27:43.330Z
+                                                                        since: 2026-11-09T12:27:43.330Z
+                                                                        line: "Coverage: 449/776 joined worker calls (57.9%) in the trailing 7-day
                                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                                           excuses."
                                                                       closure:
@@ -2011,16 +2245,16 @@ evidence_coverage_revision:
                                                                         reason: task W1-T9109 is unknown
                                                                   expectedPlan:
                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                    plan/tasks.d: 4eb612098e36942ad303105c0a12f2bc73ede9fc
+                                                                    plan/tasks.d: b3e0437299ae72b33d5843c52ac676c32cee24c2
                                                                   measurement:
                                                                     lane: ci-judge
                                                                     field: cost
-                                                                    observed: 454
-                                                                    denominator: 757
+                                                                    observed: 462
+                                                                    denominator: 815
                                                                     floor: 0.9
-                                                                    at: 2026-11-14T23:52:58.348Z
-                                                                    since: 2026-11-07T23:52:58.348Z
-                                                                    line: "Coverage: 454/757 joined worker calls (60.0%) in the trailing 7-day
+                                                                    at: 2026-11-17T09:35:10.871Z
+                                                                    since: 2026-11-10T09:35:10.871Z
+                                                                    line: "Coverage: 462/815 joined worker calls (56.7%) in the trailing 7-day
                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                       excuses."
                                                                   closure:
@@ -2028,16 +2262,16 @@ evidence_coverage_revision:
                                                                     reason: task W1-T9109 is unknown
                                                               expectedPlan:
                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                plan/tasks.d: be3bf22a44aa36f148f91137d2ed351acfb2bb75
+                                                                plan/tasks.d: 86b4199647db308bf5057ddc507686f979344b7e
                                                               measurement:
                                                                 lane: ci-judge
                                                                 field: cost
-                                                                observed: 465
-                                                                denominator: 777
+                                                                observed: 509
+                                                                denominator: 965
                                                                 floor: 0.9
-                                                                at: 2026-11-15T12:22:06.571Z
-                                                                since: 2026-11-08T12:22:06.571Z
-                                                                line: "Coverage: 465/777 joined worker calls (59.8%) in the trailing 7-day
+                                                                at: 2026-11-20T04:28:27.876Z
+                                                                since: 2026-11-13T04:28:27.876Z
+                                                                line: "Coverage: 509/965 joined worker calls (52.7%) in the trailing 7-day
                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                   excuses."
                                                               closure:
@@ -2045,16 +2279,16 @@ evidence_coverage_revision:
                                                                 reason: task W1-T9109 is unknown
                                                           expectedPlan:
                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                            plan/tasks.d: 70ee01fb4624b7bef5094232f01c86ffee8824df
+                                                            plan/tasks.d: 3d4ebb2ea3e096baf3d44dbd4fe0b714895ca105
                                                           measurement:
                                                             lane: ci-judge
                                                             field: cost
-                                                            observed: 449
-                                                            denominator: 776
+                                                            observed: 615
+                                                            denominator: 1031
                                                             floor: 0.9
-                                                            at: 2026-11-16T12:27:43.330Z
-                                                            since: 2026-11-09T12:27:43.330Z
-                                                            line: "Coverage: 449/776 joined worker calls (57.9%) in the trailing 7-day
+                                                            at: 2026-11-21T08:48:11.171Z
+                                                            since: 2026-11-14T08:48:11.171Z
+                                                            line: "Coverage: 615/1031 joined worker calls (59.7%) in the trailing 7-day
                                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                                               excuses."
                                                           closure:
@@ -2062,16 +2296,16 @@ evidence_coverage_revision:
                                                             reason: task W1-T9109 is unknown
                                                       expectedPlan:
                                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                        plan/tasks.d: b3e0437299ae72b33d5843c52ac676c32cee24c2
+                                                        plan/tasks.d: f674dac17e7f102872ecbd0c1b1ed513e3fa721b
                                                       measurement:
                                                         lane: ci-judge
                                                         field: cost
-                                                        observed: 462
-                                                        denominator: 815
+                                                        observed: 890
+                                                        denominator: 1231
                                                         floor: 0.9
-                                                        at: 2026-11-17T09:35:10.871Z
-                                                        since: 2026-11-10T09:35:10.871Z
-                                                        line: "Coverage: 462/815 joined worker calls (56.7%) in the trailing 7-day
+                                                        at: 2026-11-22T19:29:10.142Z
+                                                        since: 2026-11-15T19:29:10.142Z
+                                                        line: "Coverage: 890/1231 joined worker calls (72.3%) in the trailing 7-day
                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                           excuses."
                                                       closure:
@@ -2079,88 +2313,93 @@ evidence_coverage_revision:
                                                         reason: task W1-T9109 is unknown
                                                   expectedPlan:
                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                    plan/tasks.d: 86b4199647db308bf5057ddc507686f979344b7e
+                                                    plan/tasks.d: 0cbfce743242697b15eed6887025a2c6ff82c297
                                                   measurement:
                                                     lane: ci-judge
                                                     field: cost
-                                                    observed: 509
-                                                    denominator: 965
+                                                    observed: 1659
+                                                    denominator: 1943
                                                     floor: 0.9
-                                                    at: 2026-11-20T04:28:27.876Z
-                                                    since: 2026-11-13T04:28:27.876Z
-                                                    line: "Coverage: 509/965 joined worker calls (52.7%) in the trailing 7-day
+                                                    at: 2026-11-24T21:53:07.150Z
+                                                    since: 2026-11-17T21:53:07.150Z
+                                                    line: "Coverage: 1659/1943 joined worker calls (85.4%) in the trailing 7-day
                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                       excuses."
                                                   closure:
-                                                    eligible: false
-                                                    reason: task W1-T9109 is unknown
+                                                    eligible: true
+                                                    reason: complete plan has no referenced tasks
+                                                    completePlan: true
+                                                    tasks: []
+                                                    pr: https://github.com/craigoley/remudero/pull/11344
+                                                evidence_coverage_last_reopened: "85.4"
                                               expectedPlan:
                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                plan/tasks.d: 3d4ebb2ea3e096baf3d44dbd4fe0b714895ca105
+                                                plan/tasks.d: 9eed10e7e3123114ef897dec9acd5cea99ed9b34
                                               measurement:
                                                 lane: ci-judge
                                                 field: cost
-                                                observed: 615
-                                                denominator: 1031
+                                                observed: 1728
+                                                denominator: 1992
                                                 floor: 0.9
-                                                at: 2026-11-21T08:48:11.171Z
-                                                since: 2026-11-14T08:48:11.171Z
-                                                line: "Coverage: 615/1031 joined worker calls (59.7%) in the trailing 7-day
+                                                at: 2026-11-25T19:43:22.109Z
+                                                since: 2026-11-18T19:43:22.109Z
+                                                line: "Coverage: 1728/1992 joined worker calls (86.7%) in the trailing 7-day
                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                   excuses."
                                               closure:
                                                 eligible: false
-                                                reason: task W1-T9109 is unknown
+                                                reason: record is open
+                                            evidence_coverage_last_reopened: "85.4"
                                           expectedPlan:
                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                            plan/tasks.d: f674dac17e7f102872ecbd0c1b1ed513e3fa721b
+                                            plan/tasks.d: 858f5ad6a343c228d126e7488483c71fb801bbee
                                           measurement:
                                             lane: ci-judge
                                             field: cost
-                                            observed: 890
-                                            denominator: 1231
+                                            observed: 1680
+                                            denominator: 1902
                                             floor: 0.9
-                                            at: 2026-11-22T19:29:10.142Z
-                                            since: 2026-11-15T19:29:10.142Z
-                                            line: "Coverage: 890/1231 joined worker calls (72.3%) in the trailing 7-day
+                                            at: 2026-11-26T11:10:46.166Z
+                                            since: 2026-11-19T11:10:46.166Z
+                                            line: "Coverage: 1680/1902 joined worker calls (88.3%) in the trailing 7-day
                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                               excuses."
                                           closure:
                                             eligible: false
-                                            reason: task W1-T9109 is unknown
+                                            reason: record is open
+                                        evidence_coverage_last_reopened: "85.4"
                                       expectedPlan:
                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                        plan/tasks.d: 0cbfce743242697b15eed6887025a2c6ff82c297
+                                        plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                       measurement:
                                         lane: ci-judge
                                         field: cost
-                                        observed: 1659
-                                        denominator: 1943
+                                        observed: 665
+                                        denominator: 747
                                         floor: 0.9
-                                        at: 2026-11-24T21:53:07.150Z
-                                        since: 2026-11-17T21:53:07.150Z
-                                        line: "Coverage: 1659/1943 joined worker calls (85.4%) in the trailing 7-day
+                                        baseline: 0.9255765199161425
+                                        at: 2026-12-01T06:27:17.257Z
+                                        since: 2026-11-24T06:27:17.257Z
+                                        line: "Coverage: 665/747 joined worker calls (89.0%) in the trailing 7-day
                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                           excuses."
                                       closure:
-                                        eligible: true
-                                        reason: complete plan has no referenced tasks
-                                        completePlan: true
-                                        tasks: []
-                                        pr: https://github.com/craigoley/remudero/pull/11344
+                                        eligible: false
+                                        reason: record is open
                                     evidence_coverage_last_reopened: "85.4"
                                   expectedPlan:
                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                    plan/tasks.d: 9eed10e7e3123114ef897dec9acd5cea99ed9b34
+                                    plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                   measurement:
                                     lane: ci-judge
                                     field: cost
-                                    observed: 1728
-                                    denominator: 1992
+                                    observed: 549
+                                    denominator: 639
                                     floor: 0.9
-                                    at: 2026-11-25T19:43:22.109Z
-                                    since: 2026-11-18T19:43:22.109Z
-                                    line: "Coverage: 1728/1992 joined worker calls (86.7%) in the trailing 7-day
+                                    baseline: 0.9255765199161425
+                                    at: 2026-12-01T13:14:06.423Z
+                                    since: 2026-11-24T13:14:06.423Z
+                                    line: "Coverage: 549/639 joined worker calls (85.9%) in the trailing 7-day
                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                       excuses."
                                   closure:
@@ -2169,16 +2408,17 @@ evidence_coverage_revision:
                                 evidence_coverage_last_reopened: "85.4"
                               expectedPlan:
                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                plan/tasks.d: 858f5ad6a343c228d126e7488483c71fb801bbee
+                                plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                               measurement:
                                 lane: ci-judge
                                 field: cost
-                                observed: 1680
-                                denominator: 1902
+                                observed: 468
+                                denominator: 558
                                 floor: 0.9
-                                at: 2026-11-26T11:10:46.166Z
-                                since: 2026-11-19T11:10:46.166Z
-                                line: "Coverage: 1680/1902 joined worker calls (88.3%) in the trailing 7-day
+                                baseline: 0.9255765199161425
+                                at: 2026-12-01T19:56:47.357Z
+                                since: 2026-11-24T19:56:47.357Z
+                                line: "Coverage: 468/558 joined worker calls (83.9%) in the trailing 7-day
                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                   excuses."
                               closure:
@@ -2191,15 +2431,14 @@ evidence_coverage_revision:
                           measurement:
                             lane: ci-judge
                             field: cost
-                            observed: 665
-                            denominator: 747
+                            observed: 410
+                            denominator: 500
                             floor: 0.9
                             baseline: 0.9255765199161425
-                            at: 2026-12-01T06:27:17.257Z
-                            since: 2026-11-24T06:27:17.257Z
-                            line: "Coverage: 665/747 joined worker calls (89.0%) in the trailing 7-day
-                              window; below the field's 90.0% floor — a chronic gap no baseline
-                              excuses."
+                            at: 2026-12-02T02:59:37.882Z
+                            since: 2026-11-25T02:59:37.882Z
+                            line: "Coverage: 410/500 joined worker calls (82.0%) in the trailing 7-day
+                              window; trailing baseline 92.6% — below it by more than 10.0%."
                           closure:
                             eligible: false
                             reason: record is open
@@ -2210,51 +2449,49 @@ evidence_coverage_revision:
                       measurement:
                         lane: ci-judge
                         field: cost
-                        observed: 549
-                        denominator: 639
+                        observed: 370
+                        denominator: 472
                         floor: 0.9
                         baseline: 0.9255765199161425
-                        at: 2026-12-01T13:14:06.423Z
-                        since: 2026-11-24T13:14:06.423Z
-                        line: "Coverage: 549/639 joined worker calls (85.9%) in the trailing 7-day
-                          window; below the field's 90.0% floor — a chronic gap no baseline
-                          excuses."
+                        at: 2026-12-02T10:23:31.658Z
+                        since: 2026-11-25T10:23:31.658Z
+                        line: "Coverage: 370/472 joined worker calls (78.4%) in the trailing 7-day
+                          window; trailing baseline 92.6% — below it by more than 10.0%."
                       closure:
                         eligible: false
                         reason: record is open
                     evidence_coverage_last_reopened: "85.4"
                   expectedPlan:
                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                    plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+                    plan/tasks.d: 412ab832a651b8c2fefe066b5960518a3c4be457
                   measurement:
                     lane: ci-judge
                     field: cost
-                    observed: 468
-                    denominator: 558
+                    observed: 293
+                    denominator: 404
                     floor: 0.9
                     baseline: 0.9255765199161425
-                    at: 2026-12-01T19:56:47.357Z
-                    since: 2026-11-24T19:56:47.357Z
-                    line: "Coverage: 468/558 joined worker calls (83.9%) in the trailing 7-day
-                      window; below the field's 90.0% floor — a chronic gap no baseline
-                      excuses."
+                    at: 2026-12-02T17:36:13.247Z
+                    since: 2026-11-25T17:36:13.247Z
+                    line: "Coverage: 293/404 joined worker calls (72.5%) in the trailing 7-day
+                      window; trailing baseline 92.6% — below it by more than 10.0%."
                   closure:
                     eligible: false
                     reason: record is open
                 evidence_coverage_last_reopened: "85.4"
               expectedPlan:
                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+                plan/tasks.d: 412ab832a651b8c2fefe066b5960518a3c4be457
               measurement:
                 lane: ci-judge
                 field: cost
-                observed: 410
-                denominator: 500
+                observed: 226
+                denominator: 341
                 floor: 0.9
                 baseline: 0.9255765199161425
-                at: 2026-12-02T02:59:37.882Z
-                since: 2026-11-25T02:59:37.882Z
-                line: "Coverage: 410/500 joined worker calls (82.0%) in the trailing 7-day
+                at: 2026-12-03T00:58:51.454Z
+                since: 2026-11-26T00:58:51.454Z
+                line: "Coverage: 226/341 joined worker calls (66.3%) in the trailing 7-day
                   window; trailing baseline 92.6% — below it by more than 10.0%."
               closure:
                 eligible: false
@@ -2262,17 +2499,17 @@ evidence_coverage_revision:
             evidence_coverage_last_reopened: "85.4"
           expectedPlan:
             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-            plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+            plan/tasks.d: b27708e6ebf8f4fa7e3995bdd17953eb4ca37414
           measurement:
             lane: ci-judge
             field: cost
-            observed: 370
-            denominator: 472
+            observed: 213
+            denominator: 318
             floor: 0.9
             baseline: 0.9255765199161425
-            at: 2026-12-02T10:23:31.658Z
-            since: 2026-11-25T10:23:31.658Z
-            line: "Coverage: 370/472 joined worker calls (78.4%) in the trailing 7-day
+            at: 2026-12-03T10:31:18.169Z
+            since: 2026-11-26T10:31:18.169Z
+            line: "Coverage: 213/318 joined worker calls (67.0%) in the trailing 7-day
               window; trailing baseline 92.6% — below it by more than 10.0%."
           closure:
             eligible: false
@@ -2280,17 +2517,17 @@ evidence_coverage_revision:
         evidence_coverage_last_reopened: "85.4"
       expectedPlan:
         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-        plan/tasks.d: 412ab832a651b8c2fefe066b5960518a3c4be457
+        plan/tasks.d: 69c1a920a144fcaf3bdb7d5ba11581e27b2550cb
       measurement:
         lane: ci-judge
         field: cost
-        observed: 293
-        denominator: 404
+        observed: 200
+        denominator: 301
         floor: 0.9
         baseline: 0.9255765199161425
-        at: 2026-12-02T17:36:13.247Z
-        since: 2026-11-25T17:36:13.247Z
-        line: "Coverage: 293/404 joined worker calls (72.5%) in the trailing 7-day
+        at: 2026-12-03T17:52:01.827Z
+        since: 2026-11-26T17:52:01.827Z
+        line: "Coverage: 200/301 joined worker calls (66.4%) in the trailing 7-day
           window; trailing baseline 92.6% — below it by more than 10.0%."
       closure:
         eligible: false
@@ -2298,17 +2535,17 @@ evidence_coverage_revision:
     evidence_coverage_last_reopened: "85.4"
   expectedPlan:
     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-    plan/tasks.d: 412ab832a651b8c2fefe066b5960518a3c4be457
+    plan/tasks.d: 69c1a920a144fcaf3bdb7d5ba11581e27b2550cb
   measurement:
     lane: ci-judge
     field: cost
-    observed: 226
-    denominator: 341
+    observed: 168
+    denominator: 276
     floor: 0.9
     baseline: 0.9255765199161425
-    at: 2026-12-03T00:58:51.454Z
-    since: 2026-11-26T00:58:51.454Z
-    line: "Coverage: 226/341 joined worker calls (66.3%) in the trailing 7-day
+    at: 2026-12-04T00:48:57.268Z
+    since: 2026-11-27T00:48:57.268Z
+    line: "Coverage: 168/276 joined worker calls (60.9%) in the trailing 7-day
       window; trailing baseline 92.6% — below it by more than 10.0%."
   closure:
     eligible: false
