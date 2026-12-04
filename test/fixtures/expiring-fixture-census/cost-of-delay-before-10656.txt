@@ -19,6 +19,3 @@ for (let i = 0; i < 20; i++) {
   history.push({ step: "run.start", task_id: id, run_id: id, task_class: "src", ts: new Date(NOW - DAY).toISOString() });
   history.push({ step: "verdict", task_id: id, run_id: id, verdict: i < 10 ? "merged" : "already_satisfied", cost_usd: 2, ts: new Date(NOW - DAY).toISOString() });
 }
-        context = deps.buildDispatchValueContext?.(daemonPlan, () => false);
-        return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
-      },

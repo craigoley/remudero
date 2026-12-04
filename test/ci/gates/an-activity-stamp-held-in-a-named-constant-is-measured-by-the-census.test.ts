@@ -236,6 +236,26 @@ test("W1-T15284 criterion 3: a parameter, let, loop, catch or closed-block bindi
   assert.deepEqual(locations(result.reported), [[FILE, 36, "updated_at", CROSSING]]);
 });
 
+test("W1-T15284 criteria 2 and 3: a read resolves the preceding binding at its exact source position", () => {
+  const result = scan([
+    'const STAMP = "2026-11-14T16:41:24.000Z";',
+    'const café = 0; const SAME_LINE = STAMP; const row = { updated_at: SAME_LINE };',
+    'if (café) { const STAMP = Date.now(); } const outside = { updated_at: STAMP };',
+    'if (café) {',
+    '  const beforeShadow = { updated_at: STAMP };',
+    '  const STAMP = Date.now();',
+    '}',
+    'function fakeDate(Date: typeof globalThis.Date) {',
+    '  const dynamic = Date.parse("2026-11-14T16:41:24.000Z");',
+    '  return { updated_at: dynamic };',
+    '}',
+  ].join("\n"));
+  assert.deepEqual(locations(result.reported), [
+    [FILE, 2, "updated_at", CROSSING],
+    [FILE, 3, "updated_at", CROSSING],
+  ]);
+});
+
 test("W1-T15284 criterion 4: the near-crossing verdict controls charging a named sweep stamp, inherited or not", () => {
   // The literal base is the same instant spelled inline: the stamp is the base's, so only the shifted run may charge it.
   for (const [label, base] of [["no base", undefined], ["identical base", BEFORE_21233], ["literal base", LITERAL_BASE]] as const) {
@@ -255,6 +275,20 @@ test("W1-T15284 criterion 4: the near-crossing verdict controls charging a named
       assert.deepEqual(result.reported.map((row) => [row.line, row.verification?.verdict]),
         [[3, survivesShift ? "shifted_passed" : "confirmed"]], label);
       assert.equal(isBlocked(result), !survivesShift, label);
+    }
+  }
+});
+
+test("W1-T15284 criterion 4: a failed control or absent shifted result cannot confirm a named crossing", () => {
+  for (const base of [undefined, BEFORE_21233]) {
+    for (const failedControl of [true, false]) {
+      const result = scan(BEFORE_21233, { now: CROSSING - 0.5 * DAY, base });
+      proveNearCrossings(result.reported, (files, days) => {
+        if (days !== DEFUSE_CONTROL_SHIFT_DAYS) return new Map();
+        return new Map(files.map((file) => [file, { passed: !failedControl, pass: Number(!failedControl), tests: 1 }]));
+      }, DEFUSE_CONTROL_SHIFT_DAYS);
+      assert.equal(result.reported[0]?.verification?.verdict, failedControl ? "control_failed" : "run_error");
+      assert.equal(isBlocked(result), false);
     }
   }
 });

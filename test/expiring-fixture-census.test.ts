@@ -786,10 +786,12 @@ test("anchor arithmetic resolves units, products and getTime anchors, and skips 
   const text = [
     'const T0 = new Date("2026-10-04T00:00:00Z").getTime();',
     "const HOUR = 60 * 60 * 1000;",
-    "  ts: new Date(T0 - 2 * HOUR + 30_000).toISOString(),",
-    "  ts: new Date(T0 - MYSTERY).toISOString(),",
-    "  ts: new Date(other(T0)).toISOString(),",
-    '  ts: new Date(Date.parse("2026-10-04T00:00:00Z")).toISOString(),',
+    "const fixtures = [",
+    "  { ts: new Date(T0 - 2 * HOUR + 30_000).toISOString() },",
+    "  { ts: new Date(T0 - MYSTERY).toISOString() },",
+    "  { ts: new Date(other(T0)).toISOString() },",
+    '  { ts: new Date(Date.parse("2026-10-04T00:00:00Z")).toISOString() },',
+    "];",
   ].join("\n");
   const r = censusOf(consumer + text, Date.parse("2026-10-04T00:00:00Z"));
   assert.equal(r.population, 1, "only the evaluable offset is measured -- an unknown unit or a call is skipped, never guessed");
@@ -802,7 +804,7 @@ test("anchor arithmetic resolves units, products and getTime anchors, and skips 
 // stamp is kept from charging by its shifted run (shifted_passed), not by going unmeasured.
 test("a sweep field derived from a fixed anchor is measured at its policy crossing", () => {
   const r = censusExpiringFixtures(
-    tree({ "test/a.test.ts": `const T0 = Date.parse("${at(-13 * DAY)}");\n  lastActivityAt: new Date(T0).toISOString(),\n` }),
+    tree({ "test/a.test.ts": `const T0 = Date.parse("${at(-13 * DAY)}");\nconst row = { lastActivityAt: new Date(T0).toISOString() };\n` }),
   );
   assert.equal(r.population, 1);
   assert.deepEqual(r.reported.map(({ line, daysLeft }) => [line, daysLeft]), [[2, 1]]);

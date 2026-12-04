@@ -28,6 +28,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { tsImport } from "tsx/esm/api";
+import { parseSync } from "@swc/core";
 
 /** Days of warning before a fixture actually expires. One CI-week: long enough that the failure
  *  lands as a named warning someone can act on, short enough not to flag half the corpus. */
@@ -220,334 +221,99 @@ function stampRe(field) {
 }
 
 const IDENTIFIER = String.raw`[A-Za-z_$][\w$]*`;
-const ISO_LITERAL = String.raw`["'\x60](\d{4}-\d{2}-\d{2}T[^"'\x60]*)["'\x60]`;
-const ANCHOR_RE = new RegExp(
-  String.raw`^(?:${ISO_LITERAL}|Date\.parse\(\s*${ISO_LITERAL}\s*\)|new Date\(\s*${ISO_LITERAL}\s*\)(?:\.getTime\(\))?)\s*;?\s*(?://.*)?$`,
-);
-/** An initializer of names, digits and `+ - *` only: a unit, an alias or anchor arithmetic. */
-const EXPR_RE = /^[\w$]+(?:\s*[-+*]\s*[\w$]+)*$/;
 const MAX_ALIAS_HOPS = 8;
-const OPENERS = "([{";
-const CLOSERS = ")]}";
-/** A `(…) {` after one of these words is a statement head, not a function binding parameters. */
-const STATEMENT_HEADS = new Set(["if", "for", "while", "switch", "with", "return", "typeof", "await", "yield", "new", "in", "of", "else", "do", "void", "delete", "throw", "case"]);
 
-/** Blank string contents and escaped characters, keeping offsets, so only code shapes are parsed. */
-function maskStrings(line) {
-  let quote = "";
-  let escaped = false;
-  return line.split("").map((char) => {
-    if (escaped || char === "\\") {
-      escaped = !escaped;
-      return " ";
-    }
-    if (quote) return char === quote ? ((quote = ""), char) : " ";
-    return "\"'`".includes(char) ? ((quote = char), char) : char;
-  }).join("");
-}
-
-const braceStep = (depth, char) => (char === "{" ? depth + 1 : char === "}" ? Math.max(0, depth - 1) : depth);
-
-/** Brace depth at each line's start, and the lowest depth each line reaches (a block closing). */
-function braceDepthAt(lines) {
-  const depths = [];
-  const minDepths = Array.from(lines, () => 0);
-  let depth = 0;
-  for (const line of lines) {
-    let lowest = depth;
-    depths.push(depth);
-    for (const char of line) {
-      depth = braceStep(depth, char);
-      lowest = Math.min(lowest, depth);
-    }
-    minDepths[depths.length - 1] = lowest;
-  }
-  return { depths, minDepths };
-}
-
-/** The depth at `col`, and whether the rest of the line closes that block. */
-function scopeAt(masked, startDepth, col) {
-  let depth = startDepth;
-  for (let i = 0; i < col; i += 1) depth = braceStep(depth, masked[i]);
-  let lowest = depth;
-  for (let i = col, d = depth; i < masked.length; i += 1) {
-    d = braceStep(d, masked[i]);
-    lowest = Math.min(lowest, d);
-  }
-  return { depth, closes: lowest < depth };
-}
-
-function closingIndex(masked, open) {
-  for (let i = open, nesting = 0; i < masked.length; i += 1) {
-    if (OPENERS.includes(masked[i])) nesting += 1;
-    else if (CLOSERS.includes(masked[i]) && --nesting === 0) return i;
-  }
-  return masked.length;
-}
-
-/** Where an initializer starting at `start` ends: a top-level `,`/`;`, an unmatched closer, or EOL. */
-function expressionEnd(masked, start) {
-  for (let i = start, nesting = 0; i < masked.length; i += 1) {
-    const char = masked[i];
-    if (OPENERS.includes(char)) nesting += 1;
-    else if (CLOSERS.includes(char)) { if (--nesting < 0) return i; }
-    else if (nesting === 0 && (char === "," || char === ";")) return i;
-  }
-  return masked.length;
-}
-
-/** Every `const`/`let`/`var` declarator on a line; only an initialized `const` can be fixed. */
-function* declarationsOn(line, masked) {
-  for (const keyword of masked.matchAll(/\b(const|let|var)\s+/g)) {
-    // A `for (` head's declaration is scoped to its loop: parameterBindings records it.
-    if (/\bfor(?:\s+await)?\s*\(\s*$/.test(masked.slice(0, keyword.index))) continue;
-    const kind = keyword[1] === "const" ? "const" : "let";
-    let at = keyword.index + keyword[0].length;
-    while (at < masked.length) {
-      const rest = masked.slice(at);
-      let end;
-      const pattern = /^\s*[{[]/.exec(rest);
-      if (pattern !== null) {
-        const open = at + pattern[0].length - 1;
-        const close = closingIndex(masked, open);
-        for (const name of masked.slice(open, close).matchAll(/[A-Za-z_$][\w$]*/g)) yield { name: name[0], col: open, kind: "let" };
-        end = expressionEnd(masked, close + 1);
-      } else {
-        const assigned = /^\s*([A-Za-z_$][\w$]*)\s*(?::[^=;,()]+?)?=(?![=>])\s*/.exec(rest);
-        const declarator = assigned ?? /^\s*([A-Za-z_$][\w$]*)/.exec(rest);
-        if (!declarator) break;
-        const start = at + declarator[0].length;
-        end = expressionEnd(masked, start);
-        yield {
-          name: declarator[1],
-          col: at + declarator[0].indexOf(declarator[1]),
-          kind: assigned ? kind : "let",
-          initializer: assigned ? line.slice(start, end).trim() : undefined,
-        };
-      }
-      if (masked[end] !== ",") break;
-      at = end + 1;
-    }
-  }
-}
-
-function* splitTopLevel(text) {
-  let nesting = 0, from = 0;
-  for (const [i, char] of text.split("").entries()) {
-    if (OPENERS.includes(char) || char === "<") nesting += 1;
-    else if (CLOSERS.includes(char) || (char === ">" && text[i - 1] !== "=")) nesting -= 1;
-    else if (char === "," && nesting === 0) {
-      yield text.slice(from, i);
-      from = i + 1;
-    }
-  }
-  yield text.slice(from);
-}
-
-/** The names a parameter list binds; a destructured one over-collects, which only skips reads. */
-function parameterNames(params) {
-  return [...splitTopLevel(params)].flatMap((part) => {
-    const head = part.trim().replace(/^\.\.\./, "");
-    if (/^[{[]/.test(head)) return [...head.matchAll(/[A-Za-z_$][\w$]*/g)].map((match) => match[0]);
-    const name = /^(?:(?:public|private|protected|readonly|override)\s+)*([A-Za-z_$][\w$]*)/.exec(head)?.[1];
-    return name ? [name] : [];
-  });
-}
-
-/** The last line of a body starting at (line, col): a `{…}` block, or an expression body that ends
- *  at a `,`/`;` or closer at its own level, or at the end of a line it has content on. */
-function bodyEndLine(maskedLines, line, col) {
-  let nesting = 0, seen = false;
-  for (let l = line; l < maskedLines.length; l += 1) {
-    const text = maskedLines[l];
-    for (let i = l === line ? col : 0; i < text.length; i += 1) {
-      const char = text[i];
-      if (OPENERS.includes(char)) nesting += 1;
-      else if (CLOSERS.includes(char)) { if (--nesting <= 0) return l; }
-      else if (nesting === 0 && (char === "," || char === ";")) return l;
-      if (!/\s/.test(char)) seen = true;
-    }
-    if (nesting === 0 && seen) return l;
-  }
-  return maskedLines.length - 1;
-}
-
-/** Function, method, catch and loop-head bindings with the lines they cover, across lines. */
-function* parameterBindings(maskedLines) {
-  const code = maskedLines.join("\n");
-  // Offsets of each line's first character in `code`; the trailing entry is past the end.
-  const starts = [0];
-  for (const line of maskedLines) starts.push(starts.at(-1) + line.length + 1);
-  const lineOf = (pos) => starts.findLastIndex((start) => start <= pos);
-  const bind = (names, headPos, bodyPos) => {
-    if (names.length === 0) return [];
-    const bodyLine = lineOf(bodyPos);
-    const end = bodyEndLine(maskedLines, bodyLine, bodyPos - starts[bodyLine]);
-    return names.map((name) => ({ name, index: lineOf(headPos), end }));
-  };
-  for (let i = 0, opens = []; i < code.length; i += 1) {
-    if (code[i] === "(") opens.push(i);
-    if (code[i] !== ")" || opens.length === 0) continue;
-    const open = opens.pop();
-    let next = i + 1;
-    while (next < code.length && /\s/.test(code[next])) next += 1;
-    const prefix = code.slice(Math.max(0, open - 80), open);
-    if (/\bfor(?:\s+await)?\s*$/.test(prefix)) {
-      const loop = /^\s*(?:const|let|var)\s+([\s\S]*?)(?:\s+(?:of|in)\b|=|;)/.exec(code.slice(open + 1, i));
-      if (loop) yield* bind(parameterNames(loop[1]), open, next);
-      continue;
-    }
-    if (code[next] !== ":" && code[next] !== "=" && code[next] !== "{") continue;
-    const after = /^\s*(?::[^=;{}()]*?)?(=>|\{)\s*/.exec(code.slice(i + 1, i + 241));
-    if (after === null) continue;
-    if (after[1] === "{") {
-      const head = /([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\s*$/.exec(prefix)?.[1];
-      if (!head || STATEMENT_HEADS.has(head)) continue;
-    }
-    const bodyPos = i + 1 + (after[1] === "{" ? after[0].lastIndexOf("{") : after[0].length);
-    yield* bind(parameterNames(code.slice(open + 1, i)), open, bodyPos);
-  }
-  for (const arrow of code.matchAll(/(?<![\w$.:]\s*)\b([A-Za-z_$][\w$]*)\s*=>\s*/g)) {
-    yield* bind([arrow[1]], arrow.index, arrow.index + arrow[0].length);
-  }
-}
-
-/** Remove JavaScript comments without changing offsets, so comment text cannot invent bindings. */
-function codeWithoutComments(lines) {
-  let inBlockComment = false;
-  return lines.map((line) => {
-    let result = "";
-    let quote = "";
-    let escaped = false;
-    for (let i = 0; i < line.length; i += 1) {
-      const char = line[i];
-      const next = line[i + 1];
-      if (inBlockComment) {
-        if (char === "*" && next === "/") {
-          result += "  ";
-          i += 1;
-          inBlockComment = false;
-        } else result += " ";
-        continue;
-      }
-      if (escaped) {
-        result += char;
-        escaped = false;
-        continue;
-      }
-      if (quote && char === "\\") {
-        result += char;
-        escaped = true;
-        continue;
-      }
-      if (quote) {
-        result += char;
-        if (char === quote) quote = "";
-        continue;
-      }
-      if (char === "\"" || char === "'" || char === "`") {
-        quote = char;
-        result += char;
-      } else if (char === "/" && next === "*") {
-        result += "  ";
-        i += 1;
-        inBlockComment = true;
-      } else if (char === "/" && next === "/") {
-        result += " ".repeat(line.length - i);
-        break;
-      } else result += char;
-    }
-    return result;
-  });
-}
-
-/** Every binding in the file with the lines it is visible on. A name resolves to its nearest binding
- *  visible at the read; a parameter, `let`, loop or destructured binding is never a fixed instant. */
-export function fileClockConstants(text) {
-  let built;
-  // Parsed on the first named read only: most fixture files never make one.
+/** Index the parser's resolved identifier contexts, including block and parameter shadowing. */
+function fileClockConstants(text) {
+  let parsed;
   return {
-    get anchors() { return (built ??= parseBindings(text)).anchors; },
-    get minDepths() { return (built ??= parseBindings(text)).minDepths; },
+    resolve(expression, offset) {
+      parsed ??= parseClockBindings(text);
+      const start = offset + 1;
+      const end = start + Buffer.byteLength(expression);
+      const node = parsed.expressions.get(`${start}:${end}`);
+      return evaluate(node, parsed.bindings);
+    },
   };
 }
 
-function parseBindings(text) {
-  const codeLines = codeWithoutComments(text.split("\n"));
-  const masked = codeLines.map(maskStrings);
-  const { depths, minDepths } = braceDepthAt(masked);
-  // Every binding of each name, in source order; `visibleBinding` picks the one a read sees.
-  const anchors = new Map();
-  const add = (binding) => anchors.set(binding.name, [...(anchors.get(binding.name) ?? []), binding]);
-  for (const [index, line] of codeLines.entries()) {
-    for (const { name, col, kind, initializer } of declarationsOn(line, masked[index])) {
-      const binding = { name, index, kind, ...scopeAt(masked[index], depths[index], col) };
-      const anchor = kind === "const" && initializer !== undefined ? ANCHOR_RE.exec(initializer) : null;
-      const ms = anchor ? Date.parse(anchor[1] ?? anchor[2] ?? anchor[3]) : NaN;
-      if (Number.isFinite(ms)) binding.ms = ms;
-      else if (!anchor && kind === "const" && EXPR_RE.test(initializer ?? "")) binding.expr = initializer.replace(/\s+/g, "");
-      add(binding);
+function parseClockBindings(text) {
+  const bindings = new Map();
+  const expressions = new Map();
+  let tree;
+  try {
+    tree = parseSync(text, { syntax: "typescript", target: "es2022", decorators: true });
+  } catch {
+    // Literal reads still work for fixture fragments. An unparsed binding cannot establish a fixed instant.
+    return { bindings, expressions };
+  }
+  function visit(node) {
+    if ((node.type === "Identifier" && node.ctxt !== undefined) || node.type === "BinaryExpression" || node.type === "ParenthesisExpression") {
+      expressions.set(`${node.span.start}:${node.span.end}`, node);
+    }
+    if (node.type === "VariableDeclaration" && node.kind === "const") {
+      for (const { id, init } of node.declarations) {
+        if (id.type === "Identifier" && init) bindings.set(bindingKey(id), init);
+      }
+    }
+    for (const child of Object.values(node)) {
+      if (child && typeof child === "object") visit(child);
     }
   }
-  for (const param of parameterBindings(masked)) add({ ...param, kind: "param" });
-  return { anchors, depths, minDepths };
+  visit(tree);
+  return { bindings, expressions };
 }
 
-function bindingVisible(binding, index, minDepths) {
-  if (binding.kind === "param") return binding.index <= index && index <= binding.end;
-  if (binding.index >= index) return false;
-  if (binding.closeLine === undefined) {
-    binding.closeLine = binding.closes ? binding.index : Infinity;
-    for (let k = binding.index + 1; binding.closeLine === Infinity && k < minDepths.length; k += 1) {
-      if (minDepths[k] < binding.depth) binding.closeLine = k;
-    }
+function bindingKey(identifier) {
+  return `${identifier.ctxt}:${identifier.value}`;
+}
+
+function isGlobalDate(node) {
+  // SWC gives unresolved globals context 1 and local or imported bindings their own contexts.
+  return node.type === "Identifier" && node.value === "Date" && node.ctxt === 1;
+}
+
+function dateArgument(node) {
+  if (node.type === "CallExpression" && node.callee.type === "MemberExpression"
+      && node.callee.property.value === "parse" && isGlobalDate(node.callee.object)) {
+    return singleArgument(node);
   }
-  return index <= binding.closeLine;
+  let date = node;
+  if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && node.callee.property.value === "getTime"
+      && node.arguments.length === 0) date = node.callee.object;
+  return date.type === "NewExpression" && isGlobalDate(date.callee) ? singleArgument(date) : undefined;
 }
 
-/** The nearest binding of `name` visible at line `index`; on one line a non-`const` binding wins. */
-function visibleBinding(constants, name, index) {
-  return (constants.anchors.get(name) ?? [])
-    .filter((binding) => bindingVisible(binding, index, constants.minDepths))
-    .reduce((nearest, binding) => (!nearest || binding.index > nearest.index ||
-      (binding.index === nearest.index && binding.kind !== "const") ? binding : nearest), undefined);
+function singleArgument(node) {
+  const [arg] = node.arguments ?? [];
+  return node.arguments?.length === 1 && !arg.spread ? arg.expression : undefined;
 }
 
-function anchorValue(name, index, constants, hops) {
-  const binding = visibleBinding(constants, name, index);
-  if (binding?.kind !== "const") return undefined;
-  if (binding.ms !== undefined) return binding.ms;
-  return binding.expr !== undefined && hops < MAX_ALIAS_HOPS ? evaluate(binding.expr, constants, binding.index, hops + 1) : undefined;
+function literalInstant(node) {
+  const source = dateArgument(node) ?? node;
+  const stamp = source.type === "StringLiteral" ? source.value
+    : source.type === "TemplateLiteral" && source.expressions.length === 0 ? source.quasis[0].cooked : undefined;
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(stamp ?? "")) return undefined;
+  const ms = Date.parse(stamp);
+  return Number.isFinite(ms) ? { value: ms, instant: true } : undefined;
 }
 
-function unitValue(name, index, constants, hops) {
-  const binding = visibleBinding(constants, name, index);
-  if (binding?.kind !== "const" || binding.expr === undefined || hops >= MAX_ALIAS_HOPS) return undefined;
-  return product(binding.expr, constants, binding.index, hops + 1);
-}
-
-function product(term, constants, index, hops) {
-  const factors = term.split("*").map((factor) =>
-    /^\d[\d_]*$/.test(factor) ? Number(factor.replace(/_/g, "")) : unitValue(factor, index, constants, hops));
-  return factors.includes(undefined) ? undefined : factors.reduce((acc, factor) => acc * factor, 1);
-}
-
-function evaluate(expr, constants, index, hops) {
-  const tokens = expr.replace(/\s+/g, "").match(/^([A-Za-z_$][\w$]*)((?:[+-][\w$*]+)*)$/);
-  let total = tokens ? anchorValue(tokens[1], index, constants, hops) : undefined;
-  if (total === undefined) return undefined;
-  for (const [, sign, term] of tokens[2].matchAll(/([+-])([\w$*]+)/g)) {
-    const value = product(term, constants, index, hops);
-    if (value === undefined) return undefined;
-    total += sign === "-" ? -value : value;
+function evaluate(node, bindings, hops = 0) {
+  if (!node || hops > MAX_ALIAS_HOPS) return undefined;
+  if (node.type === "Identifier") {
+    const init = bindings.get(bindingKey(node));
+    return init && init.span.end <= node.span.start ? evaluate(init, bindings, hops + 1) : undefined;
   }
-  return Number.isFinite(total) ? total : undefined;
-}
-
-/** `ANCHOR`, `ANCHOR - DAY`, `ANCHOR - 30 * DAY + 2 * HOUR`, `ANCHOR - 60_000`: the ms value, or
- *  undefined for anything else (a call, a dynamic binding, an unknown unit). */
-export function resolveAnchorExpr(expr, constants, index) {
-  return evaluate(expr, constants, index, 0);
+  if (node.type === "NumericLiteral") return { value: node.value, instant: false };
+  if (node.type === "ParenthesisExpression") return evaluate(node.expression, bindings, hops);
+  if (node.type !== "BinaryExpression") return literalInstant(node);
+  const left = evaluate(node.left, bindings, hops + 1);
+  const right = evaluate(node.right, bindings, hops + 1);
+  if (!left || !right || right.instant) return undefined;
+  if (node.operator === "+") return { value: left.value + right.value, instant: left.instant };
+  if (node.operator === "-") return { value: left.value - right.value, instant: left.instant };
+  if (node.operator === "*" && !left.instant) return { value: left.value * right.value, instant: false };
+  return undefined;
 }
 
 function namedStampRe(field) {
@@ -557,7 +323,7 @@ function namedStampRe(field) {
   const direct = String.raw`(${IDENTIFIER})(?:\.toISOString\(\))?`;
   const template = String.raw`\x60\$\{\s*(${IDENTIFIER})\s*\}\x60`;
   const end = String.raw`(?=\s*(?:[,;)}\]]|//|$))`;
-  return new RegExp(`${key}(?:${derived}|${direct}|${template})${end}`);
+  return new RegExp(`${key}(?:${derived}|${direct}|${template})${end}`, "d");
 }
 
 function inheritanceStampKey(stampText) {
@@ -566,14 +332,26 @@ function inheritanceStampKey(stampText) {
 }
 
 /** A literal stamp or a supported expression based on a preceding clock binding. */
-export function stampsOnLine(line, row, constants, index) {
+function stampOnLine(line, row, constants, offset) {
   const literal = stampRe(row.field).exec(line);
-  if (literal) return [literal[1]];
-  const value = namedStampRe(row.field).exec(line);
-  if (!value || !constants) return [];
-  const ms = resolveAnchorExpr(value[1] ?? value[2] ?? value[3], constants, index);
-  const date = new Date(ms);
-  return Number.isNaN(date.getTime()) ? [] : [date.toISOString()];
+  if (literal) return { stampText: literal[1], named: false };
+  const match = namedStampRe(row.field).exec(line);
+  if (!match || !constants) return undefined;
+  const [start, end] = match.indices.slice(1).find(Boolean);
+  const expression = line.slice(start, end).trimStart();
+  const valueStart = offset + Buffer.byteLength(line.slice(0, end - expression.length));
+  const result = constants.resolve(expression.trimEnd(), valueStart);
+  if (!result?.instant) return undefined;
+  const date = new Date(result.value);
+  return Number.isNaN(date.getTime()) ? undefined : { stampText: date.toISOString(), named: true };
+}
+
+function* fixtureLines(text) {
+  let offset = 0;
+  for (const [index, line] of text.split("\n").entries()) {
+    yield { index, line, offset };
+    offset += Buffer.byteLength(line) + 1;
+  }
 }
 
 /** The population ratchet: each file's measured fixture count as captured on W1-T3334.
@@ -808,12 +586,13 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
     const rows = AGED_FIELDS.filter((row) => rowAppliesTo(row, text));
-    for (const [index, line] of lines.entries()) {
+    for (const { index, line, offset } of fixtureLines(text)) {
       for (const row of rows) {
         // The stamp as it is actually written in a fixture: `field: "2026-08-26T18:15:00Z"`, or
         // derived from a fixed anchor: `field: new Date(NOW - DAY).toISOString()`.
-        const [stampText] = stampsOnLine(line, row, constants, index);
-        if (stampText === undefined) continue;
+        const match = stampOnLine(line, row, constants, offset);
+        if (!match) continue;
+        const { stampText, named } = match;
         population += 1;
         populationByFile[file] = (populationByFile[file] ?? 0) + 1;
 
@@ -823,6 +602,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
         const daysLeft = (expiresAt - now) / MS_PER_DAY;
 
         const record = { file, line: index + 1, field: row.field, threshold: row.threshold, stamp: stampText, expiresAt, daysLeft };
+        if (named && row.offsetDays === STALE_DAYS_OFFSET) record.namedSweep = true;
 
         // The marker may sit on the line itself or on the comment line directly above it.
         const nearby = `${line}\n${index > 0 ? lines[index - 1] : ""}`;
@@ -852,9 +632,10 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       const baseText = readBaseFile(file);
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
-      for (const [index, line] of baseText.split("\n").entries()) {
+      for (const { line, offset } of fixtureLines(baseText)) {
         for (const row of AGED_FIELDS) {
-          for (const stampText of stampsOnLine(line, row, baseConstants, index)) inheritedKeys.add(`${file}\u0000${row.field}\u0000${inheritanceStampKey(stampText)}`);
+          const match = stampOnLine(line, row, baseConstants, offset);
+          if (match) inheritedKeys.add(`${file}\u0000${row.field}\u0000${inheritanceStampKey(match.stampText)}`);
         }
       }
     }
@@ -937,9 +718,11 @@ export function perFileRunSuites(runSuite) {
 
 /** Headline and exit share this decision: near crossings need verdicts; further crossings keep attribution. */
 export function isBlocked({ reported, populationDrop = [] }) {
-  const introduced = reported.filter((r) => r.verification
-    ? r.verification.verdict !== "shifted_passed"
-    : r.inherited !== true);
+  const introduced = reported.filter((r) => {
+    if (!r.verification) return r.inherited !== true;
+    if (r.namedSweep) return r.verification.verdict === "confirmed";
+    return r.verification.verdict !== "shifted_passed";
+  });
   return introduced.length > 0 || populationDrop.length > 0;
 }
 
@@ -971,7 +754,7 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
           `by the base and warned ahead of its red date on the push-to-main lane (${CENSUS_MAIN_BRANCH_RUN}):`,
       );
     } else {
-      out.push(`expiring-fixture-census: CLEAR -- near crossings stayed green in their shifted re-runs; ${reported.length} crossing(s) reported below:`);
+      out.push(`expiring-fixture-census: CLEAR -- no crossing met its blocking rule; ${reported.length} crossing(s) reported below:`);
     }
     for (const r of [...reported].sort((a, b) => a.daysLeft - b.daysLeft)) {
       const owner = r.inherited === true ? "  [inherited from the base -- NOT this diff]" : "";
