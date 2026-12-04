@@ -21,6 +21,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import {
   readMemoryLedger,
   sweepMemoryReservations,
+  UNRECORDED_HOLD_CAUSE,
   type HostMemoryLedgerOptions,
   type MemoryReservationEntry,
   type ProbeResult,
@@ -33,6 +34,7 @@ import {
   type ShadowMemoryPorts,
   type ShadowVerdict,
 } from "#src/lib/host-memory-shadow.js";
+import { ledgerIncompleteCauses } from "#src/lib/host-memory-admission.js";
 import { laneTarget, laneTargetPayload, readLaneMemory } from "#src/lib/lane-governor.js";
 
 const GENERATION = { containerId: "38061d49497d", initStart: "proc:22123231" };
@@ -313,6 +315,81 @@ test("uncertain-entry reason criterion 1: a foreign entry past its owner's verif
   assert.equal(reading?.entries[0]?.holdReason, undefined, "no sweep holds it");
   const uncertain = verdictOf(c).uncertainty.find((u) => u.kind === "uncertain-entry");
   assert.deepEqual(uncertain?.detail, ["state3-77-foreign unverified"], "the detail says it is unverified, not held");
+});
+
+test("incomplete-walk hold cause criterion 1: a held live entry keeps the reason and time of the walk that first missed, and a strict refusal names it", () => {
+  const live = liveTestEntry();
+  const c = container([live]);
+  c.walk.complete = false;
+  sweepMemoryReservations(c.deps());
+  const firstMiss = { at: new Date(NOW).toISOString(), reason: "time bound 250ms" };
+  assert.equal(c.onDisk(live.id)?.holdReason, "incomplete-process-walk");
+  assert.deepEqual(c.onDisk(live.id)?.holdCause, firstMiss, "the miss that began the hold is recorded");
+  // Later walks are complete and overwrite `walk`; the entry stays held (its occupancy runs on), and so does its cause.
+  c.walk.complete = true;
+  const later = sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 60_000) }));
+  assert.deepEqual(c.onDisk(live.id)?.walk, { at: new Date(NOW + 60_000).toISOString(), complete: true });
+  assert.equal(c.onDisk(live.id)?.holdReason, "incomplete-process-walk");
+  assert.deepEqual(c.onDisk(live.id)?.holdCause, firstMiss, "a complete walk keeps the cause of a hold it does not end");
+  // A second miss while held keeps the first cause, not the newest.
+  c.walk.complete = false;
+  sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 120_000) }));
+  assert.deepEqual(c.onDisk(live.id)?.holdCause, firstMiss);
+  const entry = later?.reading.entries.find(e => e.id === live.id);
+  assert.deepEqual(entry?.holdCause, firstMiss, "the reading carries the cause");
+  assert.ok(ledgerIncompleteCauses(later?.reading).includes(
+    `ledger-incomplete:entry ${live.id} uncertain incomplete-process-walk (time bound 250ms at ${firstMiss.at})`),
+  JSON.stringify(ledgerIncompleteCauses(later?.reading)));
+  // A hold that ends drops its cause with it.
+  const ended = heldTestEntry();
+  const gone = container([{ ...ended, holdCause: firstMiss }]);
+  sweepMemoryReservations(gone.deps());
+  assert.equal(gone.onDisk(ended.id), undefined, "positive control: a finished entry whose tree is gone is released");
+});
+
+test("incomplete-walk hold cause criterion 2: an entry a daemon without causes held keeps its incomplete walk's time and reason as the cause", () => {
+  // The prior daemon recorded the miss only in `walk`, with no holdCause; a booting daemon adopts that entry.
+  const missAt = new Date(NOW - 5 * 60_000).toISOString();
+  const adopted: MemoryReservationEntry = { ...liveTestEntry(), holdReason: "incomplete-process-walk",
+    walk: { at: missAt, complete: false, reason: "time bound 250ms" } };
+  const c = container([adopted]);
+  // Before any sweep of this daemon (an older peer's entry, left unswept in a staggered rollout), the reading names it.
+  assert.deepEqual(readMemoryLedger(c.deps())?.entries[0]?.holdCause, { at: missAt, reason: "time bound 250ms" });
+  // The next sweep's walk is complete: the hold continues (occupancy runs on) and names the adopted miss.
+  const later = sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 60_000) }));
+  assert.equal(c.onDisk(adopted.id)?.holdReason, "incomplete-process-walk", "positive control: the hold continues");
+  assert.deepEqual(c.onDisk(adopted.id)?.holdCause, { at: missAt, reason: "time bound 250ms" });
+  assert.ok(ledgerIncompleteCauses(later?.reading).includes(
+    `ledger-incomplete:entry ${adopted.id} uncertain incomplete-process-walk (time bound 250ms at ${missAt})`),
+  JSON.stringify(ledgerIncompleteCauses(later?.reading)));
+  // Adopted while still incomplete: a further miss keeps the adopted walk's cause, not the new one.
+  const missing = container([{ ...adopted, id: `${adopted.id}-b` }]);
+  missing.walk.complete = false;
+  sweepMemoryReservations(missing.deps({ clock: fixedClock(NOW + 60_000) }));
+  assert.deepEqual(missing.onDisk(`${adopted.id}-b`)?.holdCause, { at: missAt, reason: "time bound 250ms" });
+});
+
+test("incomplete-walk hold cause criterion 3: a hold whose miss a complete walk overwrote before causes were kept names its cause unrecorded, at the earliest time it shows", () => {
+  // The prior daemon missed a walk, then walked completely and kept the hold with no cause: no record of the miss survives.
+  const heldAt = new Date(NOW - 5 * 60_000).toISOString();
+  const adopted: MemoryReservationEntry = { ...liveTestEntry(), holdReason: "incomplete-process-walk", walk: { at: heldAt, complete: true } };
+  const c = container([adopted]);
+  const unrecorded = { at: heldAt, reason: UNRECORDED_HOLD_CAUSE };
+  assert.deepEqual(readMemoryLedger(c.deps())?.entries[0]?.holdCause, unrecorded, "the reading names it before any sweep");
+  const later = sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 60_000) }));
+  assert.equal(c.onDisk(adopted.id)?.holdReason, "incomplete-process-walk", "positive control: the hold continues");
+  assert.deepEqual(c.onDisk(adopted.id)?.holdCause, unrecorded, "the complete sweep records it, at the earlier time");
+  assert.ok(ledgerIncompleteCauses(later?.reading).includes(
+    `ledger-incomplete:entry ${adopted.id} uncertain incomplete-process-walk (${UNRECORDED_HOLD_CAUSE} at ${heldAt})`),
+  JSON.stringify(ledgerIncompleteCauses(later?.reading)));
+  // A later sweep keeps that time rather than its own.
+  sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 120_000) }));
+  assert.deepEqual(c.onDisk(adopted.id)?.holdCause, unrecorded);
+  // The same adopted hold meeting a missed walk first never stamps that retry as the hold's beginning.
+  const missed = container([{ ...adopted, id: `${adopted.id}-m` }]);
+  missed.walk.complete = false;
+  sweepMemoryReservations(missed.deps({ clock: fixedClock(NOW + 60_000) }));
+  assert.deepEqual(missed.onDisk(`${adopted.id}-m`)?.holdCause, unrecorded, "a later miss is not the cause");
 });
 
 test("W1-T13658 criterion 3: each dispatch.lane_target row carries the host numbers its bound was cut from, null when unread", () => {
