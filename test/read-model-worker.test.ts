@@ -1462,11 +1462,12 @@ async function restartedInboxPublisher(t: TestContext, sourceOnly = false) {
   const inbox = await classifiedInbox(root, 180);
   const initialTime = Date.now(), { clock, advance } = steppedClock(initialTime);
   assert.ok(inbox.first.length > inbox.replacement.length, "positive control: the real classification shrinks its page population");
-  const fixture = join(stateDir, "inbox-populations.json"), counter = join(stateDir, "spawns"), file = join(stateDir, "restarted-publisher.mjs");
+  const fixture = join(stateDir, "inbox-populations.json"), counter = join(stateDir, "spawns");
   writeFileSync(fixture, JSON.stringify({ version: INBOX_VIEW_VERSION, first: inbox.first, replacement: inbox.replacement, sourceOnly, initialTime, refreshAfter: INBOX_STALE_AFTER_MS + 1 }));
   // The real ticker in a real worker thread, over the real SQLite store. The first thread commits the shrink and dies before
   // posting any of it (a commit-to-IPC interruption); the respawned one finds nothing left to retire in the store.
-  writeFileSync(file, `import { parentPort, workerData } from "node:worker_threads";
+  // Keep the worker source available to V8 after teardown removes the fixture data.
+  const workerSource = `import { parentPort, workerData } from "node:worker_threads";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 // This thread drives the real ticker itself, so the imported module's own worker entry stays dormant.
 const { stateDir, instances } = workerData;
@@ -1503,9 +1504,10 @@ parentPort.on("message", message => {
     parentPort.postMessage({ type: "log", step: "fixture.refreshed", extra: { bodyPosts: inboxPosts - before } });
   }
 });
-`);
+`;
+  const workerUrl = new URL("data:text/javascript;base64," + Buffer.from(workerSource).toString("base64"));
   const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  worker = createReadModelWorker({ stateDir, instances: [{ name: "core", ledgerDir: stateDir, repo: repository }], clock, workerUrl: pathToFileURL(file), tickMs: 5, stopWaitMs: 200,
+  worker = createReadModelWorker({ stateDir, instances: [{ name: "core", ledgerDir: stateDir, repo: repository }], clock, workerUrl, tickMs: 5, stopWaitMs: 200,
     every: () => () => {}, log: (step, extra) => { logs.push({ step, extra }); } });
   const until = async (what: string, done: () => boolean) => { const deadline = Date.now() + 30000; while (!done() && Date.now() < deadline) await sleep(20); assert.ok(done(), what); };
   const committed = () => loadCommittedViewBodies(stateDir, "core").bodies.filter(entry => entry.view === INBOX_VIEW_NAME).map(entry => entry.key).sort();
