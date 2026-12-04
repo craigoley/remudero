@@ -3899,26 +3899,34 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     (deps.planRepairGitImpl ?? defaultGitCaptureAsync)("git", ["-C", dir, ...args]);
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
-  const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => ({
-    stateRoot: config.root,
-    targetRepository: { owner: target.owner, repo: target.repo },
-    log,
-    planPrPreflight: (sha, pr) => planPrPreflightImpl(target.checkoutDir, sha, {
-      ...pr, ...(target.checkoutDir === repoDir ? {} : { codeRoot: repoDir, bodyProofRoot: "plan" as const }),
-    }, { log }),
-    ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
-    // W1-T13169: task ids are reserved in the public repository, so a landing into any other checkout releases one there.
-    // W1-T15157: that is the id authority's checkout, not repoDir: an ops instance's own landing reserved its id publicly.
-    ...(target.checkoutDir === taskIdAuthority.checkoutDir ? {} : {
-      reservationGitAsync: planRepairGitAsync(taskIdAuthority.checkoutDir),
-    }),
-    // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
-    escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
-    ...(deps.ghJsonImpl ? { gh: (args: string[]) => {
-      const out = ghJsonForBuild(args);
-      return typeof out === "string" ? out : JSON.stringify(out);
-    } } : {}),
-  });
+  const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
+    const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo;
+    const publicCheckout = taskIdAuthority.checkoutDir;
+    const hasReservationCheckout = !ownPlanDestination || existsSync(join(publicCheckout, ".git"));
+    const codeRoot = ownPlanDestination
+      ? (hasReservationCheckout ? publicCheckout : undefined)
+      : (target.checkoutDir === repoDir ? undefined : repoDir);
+    return {
+      stateRoot: config.root,
+      targetRepository: { owner: target.owner, repo: target.repo },
+      ...(ownPlanDestination ? { targetIsPlanDestination: true } : {}),
+      log,
+      planPrPreflight: (sha, pr) => planPrPreflightImpl(target.checkoutDir, sha, {
+        ...pr, ...(codeRoot === undefined ? {} : { codeRoot, bodyProofRoot: "plan" as const }),
+      }, { log }),
+      ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
+      // A destination releases ids through the public authority's checkout when it is available.
+      ...(hasReservationCheckout && target.checkoutDir !== publicCheckout ? {
+        reservationGitAsync: planRepairGitAsync(publicCheckout),
+      } : {}),
+      // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
+      escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
+      ...(deps.ghJsonImpl ? { gh: (args: string[]) => {
+        const out = ghJsonForBuild(args);
+        return typeof out === "string" ? out : JSON.stringify(out);
+      } } : {}),
+    };
+  };
   return {
     fixAdmissionLockDir: join(config.root, "state", "fix-admission"),
     // W1-T13991: a caller that wires no branch-claim key takes no branch claims, so it has no live round to defer to.
