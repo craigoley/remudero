@@ -52,7 +52,7 @@ test("configured operator reactions work for an organization without trusting th
     return JSON.stringify([issue]);
   }, ["operator"]);
   let acks = 0;
-  gateway.reactPlusOneOnIssue = () => { acks++; };
+  gateway.acknowledgeIssueReaction = () => { acks++; };
   try {
     assert.deepEqual(await readEscalationAnswers(root, "RUN", gateway, { ledgerPath: join(root, "ledger.ndjson") }), { accepted: 1, ignored: 0, unreadable: 0 });
     assert.equal(stored(root)[0].origin, "issue#42:reaction:10");
