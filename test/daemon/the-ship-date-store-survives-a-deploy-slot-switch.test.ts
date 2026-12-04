@@ -76,12 +76,13 @@ test("W1-T14793 criterion 2: foreign and stale stores are rebuilt and absent fil
 
   current();
   const sameRepositoryStore = f.read();
+  assert.equal(sameRepositoryStore.origin, "https://example.invalid/owner/repo");
   f.repo.git("remote", "set-url", "origin", "https://example.invalid/owner/another-repo.git");
   current();
-  assert.equal(f.metrics().store_read_error, undefined);
-  assert.equal(f.metrics().kept_dates_read, files.length);
-  assert.equal(f.metrics().git_lookups, 0);
-  assert.deepEqual(f.read(), sameRepositoryStore);
+  assert.match(String(f.metrics().store_read_error), /another repository/);
+  assert.equal(f.metrics().kept_dates_read, 0);
+  assert.equal(f.metrics().git_lookups, files.length);
+  assert.equal(f.read().origin, "https://example.invalid/owner/another-repo");
   rebuilt = f.read();
 
   f.repo.git("worktree", "remove", f.slotA.dir);
@@ -118,6 +119,28 @@ test("W1-T14793 criterion 3: a version-1 sibling store is read and rewritten as 
   assert.equal(f.metrics().store_read_error, undefined);
   assert.equal(f.metrics().kept_dates_read, dates.length);
   assert.equal(f.metrics().git_lookups, 0);
+});
+
+test("W1-T14793 criterion 3: a version-1 store naming its origin migrates only while that origin matches", async (t) => {
+  const f = fixture(t);
+  f.repo.addRemote("origin", origin);
+  runMeasurementCadenceReport(f.options(f.slotA.dir));
+  const { dates } = f.read();
+  const v1 = { version: 1, repository: "https://example.invalid/owner/repo", checkoutDir: f.slotA.dir, dates };
+  f.write(v1);
+  await runMeasurementCadenceReportAsync(f.options(f.slotB.dir));
+  assert.equal(f.metrics().store_read_error, undefined);
+  assert.equal(f.metrics().kept_dates_read, dates.length);
+  assert.equal(f.metrics().git_lookups, 0);
+  assert.deepEqual(f.read(), {
+    version: 2, repository: f.commonDir, origin: v1.repository, checkoutDir: f.slotB.dir, dates,
+  });
+
+  f.write({ ...v1, repository: "https://example.invalid/owner/another-repo" });
+  await runMeasurementCadenceReportAsync(f.options(f.slotB.dir));
+  assert.match(String(f.metrics().store_read_error), /another repository/);
+  assert.equal(f.metrics().kept_dates_read, 0);
+  assert.equal(f.metrics().git_lookups, dates.length);
 });
 
 test("an unreadable git common directory preserves same-checkout hits and records a reason", (t) => {
