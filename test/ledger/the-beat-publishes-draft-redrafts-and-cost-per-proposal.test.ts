@@ -96,6 +96,21 @@ test("the beat measures only the newest 100 drafted proposals", () => {
   assert.equal(field(distinct, "draft_quality_top_checks"), "sizing:1");
 });
 
+test("the beat compares complete draft input keys containing escaped quotes", () => {
+  const oldInput = 'operator-note:"quoted"-draft';
+  const newestInput = `${oldInput}-reframed`;
+  const published = runBeat({ ledger: [
+    ACCOUNT("2026-12-03T00:00:00.000Z", { proposal_id: "quoted-reframe", draft_input_key: oldInput,
+      outcome: "dirty", attempts: 2, first_try_clean: false }),
+    ACCOUNT("2026-12-04T00:00:00.000Z", { proposal_id: "quoted-reframe", draft_input_key: newestInput,
+      outcome: "clean", attempts: 1, first_try_clean: true }),
+  ] }).published;
+  assert.equal(field(published, "draft_quality_proposals"), "1");
+  assert.equal(field(published, "draft_quality_first_try_clean_pct"), "100.0",
+    "the older dirty draft has a different full input key and cannot override the newest clean draft");
+  assert.equal(field(published, "draft_quality_clean_pct"), "100.0");
+});
+
 test("a real ledger rotation keeps the draft account rows live for the beat", () => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-beat-draft-account-"));
   try {

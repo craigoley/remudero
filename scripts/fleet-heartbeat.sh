@@ -1818,9 +1818,16 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
     if (!match(row, "\"" key "\":-?[0-9.eE+-]+")) return 0
     m = substr(row, RSTART, RLENGTH); sub(/^[^:]*:/, "", m); return m + 0
   }
-  function str(row, key,   m) {
-    if (!match(row, "\"" key "\":\"[^\"]*\"")) return ""
-    m = substr(row, RSTART, RLENGTH); sub(/^"[^"]*":"/, "", m); sub(/"$/, "", m); return m
+  function str(row, key,   m,i,start,c,escaped) {
+    if (!match(row, "\"" key "\":\"")) return ""
+    start = RSTART + RLENGTH; escaped = 0
+    for (i = start; i <= length(row); i++) {
+      c = substr(row, i, 1)
+      if (escaped) escaped = 0
+      else if (c == "\\") escaped = 1
+      else if (c == "\"") return substr(row, start, i - start)
+    }
+    return ""
   }
   { rows[NR] = $0 }
   END {

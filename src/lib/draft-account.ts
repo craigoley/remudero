@@ -17,6 +17,8 @@ export const DRAFT_ACCOUNT_STEPS = ["inbox.draft_relint", "inbox.draft_autofixed
 /** The parts of a worker result's receipt the account reads; a `WorkerResult` satisfies it. */
 interface DraftWorkerReceipt {
   isError: boolean;
+  provider?: string;
+  requestEfforts?: readonly { requests: number }[];
   budgetRefused?: boolean;
   budgetReservedUsd?: number;
   budgetSettledUsd?: number;
@@ -36,6 +38,10 @@ interface DraftWorkerReceipt {
  * went unreported, still spent an attempt.
  */
 export function draftWorkerRanNoRequest(result: DraftWorkerReceipt): boolean {
+  // Cash receipts record each actual transport call. An empty, present list proves a pre-transport refusal.
+  if (result.provider === "cash" && Array.isArray(result.requestEfforts)) {
+    return result.requestEfforts.reduce((total, row) => total + row.requests, 0) === 0;
+  }
   return result.isError && result.budgetRefused === true &&
     result.budgetReservedUsd === 0 && result.budgetSettledUsd === 0 && result.costUsd === 0 &&
     result.tokens.input === 0 && result.tokens.output === 0 && result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0 &&

@@ -47,7 +47,7 @@ const accountOf = (events: Events) => events.find((e) => e.step === "inbox.draft
 /** The cash adapter's receipt for a budget refusal before its first request: no reservation, cost, token or session. */
 function refusedBeforeAnyRequest(): WorkerResult {
   return { ...worker("", 0), provider: "cash", isError: true, subtype: "error_during_execution", budgetRefused: true,
-    budgetReservedUsd: 0, budgetSettledUsd: 0, sessionId: "", servedModel: null };
+    budgetReservedUsd: 0, budgetSettledUsd: 0, sessionId: "", servedModel: null, requestEfforts: [] };
 }
 
 const UNFIXABLE = BASE.replace("type: implement", "type: manual");
@@ -134,7 +134,7 @@ test("a budget refusal before the first request writes no account, but one after
   assert.equal(accountOf(uninvoked), undefined, "a provider that ran no request spent no attempt");
 
   const afterPaidTurns = await rung({ spawn: async () => ({ ...refusedBeforeAnyRequest(), costUsd: 0.125, sessionId: "S-paid",
-    tokens: { input: 900, output: 40, cacheRead: 0, cacheCreation: 0 } }) });
+    requestEfforts: [{ requests: 1 }], tokens: { input: 900, output: 40, cacheRead: 0, cacheCreation: 0 } }) });
   assert.equal(accountOf(afterPaidTurns)?.attempts, 1, "a refusal after paid turns is an attempt");
   assert.equal(accountOf(afterPaidTurns)?.cost_usd, 0.125);
 
@@ -150,6 +150,22 @@ test("a budget refusal before the first request writes no account, but one after
 
   const unreported = await rung({ spawn: async () => worker(answer(BASE), 0) });
   assert.equal(accountOf(unreported)?.attempts, 1, "an answer whose usage went unreported still ran a request");
+});
+
+test("cash transport evidence controls attempts and rescue redraft attribution", async () => {
+  const events = await rung({
+    spawn: async () => refusedBeforeAnyRequest(),
+    escalate: async () => ({ ...worker(answer(BASE), 0.5), provider: "subscription" }),
+  });
+  const escalation = events.find((e) => e.step === "inbox.draft_escalated")?.extra;
+  assert.equal(escalation?.checks, undefined, "a rescue after a cash pre-transport refusal is the first request, not a redraft");
+  assert.deepEqual(accountOf(events), { proposal_id: "P9", draft_input_key: accountOf(events)?.draft_input_key, outcome: "clean",
+    attempts: 1, relints: 0, autofixed: 0, escalated: true, first_try_clean: true, cost_usd: 0.5, relint_checks: {},
+    unresolved_checks: [] });
+
+  const cashAnswer = await rung({ spawn: async () => ({ ...worker(answer(BASE), 0), provider: "cash",
+    requestEfforts: [{ requests: 1 }] }) });
+  assert.equal(accountOf(cashAnswer)?.attempts, 1, "one observed transport request is an attempt even when usage is zero");
 });
 
 test("a clean answer to a resumed cash relint at attempt two is not clean on the first try", async () => {
