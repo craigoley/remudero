@@ -4,7 +4,7 @@ import { citation } from "./provenance.js";
 import { BoundedOutput, readBoundedFileTail, type FileTail } from "./bounded-file-tail.js";
 import type { CashRequestEffortCount } from "./cash-request-effort.js";
 import { workerExecutionEvidence, sdkRequestedEffort, sdkRequestedModel, type SdkRequestEvidence,
-  type WorkerExecutionEvidenceV1 } from "./worker-execution-evidence.js";
+  type WorkerExecutionEvidenceV1, type WorkerExecutionInput } from "./worker-execution-evidence.js";
 import { applyWorkerMcpBoundary, applyWorkerMcpIsolation, denyMcpSuccessCredit, validateWorkerMcpIsolation,
   workerMcpExposure, workerMcpIsolationEvidence, workerMcpProbeBoundary, workerPluginInventory, WORKER_MCP_STRICT,
   type WorkerPluginInventory, type WorkerMcpExposure, type WorkerMcpIsolation,
@@ -319,8 +319,8 @@ export interface WorkerResult {
   };
   /** Provider-safe continuation disposition; never contains a session id or prompt. */
   continuation?: WorkerContinuationReceipt;
-  notStarted?: "admission-abandoned";
-  /** Fleet refusal detail alongside the legacy never-started marker consumed by other worker lanes. */
+  notStarted?: WorkerExecutionInput["notStarted"];
+  /** The STOP or PAUSE that withheld a fix worker. */
   spawnWithheld?: WorkerAdmissionHold;
   admissionSinceMs?: number;
   /** Opt-in policy configuration and bounded inventory; not effective permission or execution proof. */
@@ -2701,12 +2701,7 @@ async function spawnWorkerUnobserved(args: SpawnWorkerArgs): Promise<WorkerResul
     },
   } : args;
   const result = await spawnWorkerImpl({ ...spawnArgs, workerSpawnAttemptId: attemptId });
-  const evidence = workerExecutionEvidence(attemptId, result, assignment);
-  result.executionEvidence = result.spawnWithheld === undefined ? evidence : {
-    ...evidence,
-    providerInvoked: { state: "observed", value: false },
-    execution: { ...evidence.execution, terminal: { state: "unavailable", reason: "worker-not-started-after-fleet-hold" } },
-  };
+  result.executionEvidence = workerExecutionEvidence(attemptId, result, assignment);
   return result;
 }
 
@@ -2769,9 +2764,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }, args.memoryShadow);
   args.onMemoryAdmissionEnd?.();
   const notStartedResult = (hold?: WorkerAdmissionHold): WorkerResult => ({
-      notStarted: "admission-abandoned",
-      ...(hold ? { subtype: "spawn_withheld", spawnWithheld: hold }
-        : { subtype: "admission_abandoned",
+      ...(hold ? { notStarted: "fleet-hold", subtype: "spawn_withheld", spawnWithheld: hold }
+        : { notStarted: "admission-abandoned", subtype: "admission_abandoned",
           admissionSinceMs: Math.min(admissionStartedAtMs, args.memoryAdmissionSinceMs ?? admissionStartedAtMs) }),
       sessionId: "", costUsd: 0, numTurns: 0,
       text: "", blocks: [], stderr: "", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],

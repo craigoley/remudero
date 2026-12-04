@@ -74,7 +74,7 @@ test("W1-T11336 criterion 1: an in-process fix releases its reservation and stan
 
   assert.equal(f.reads(), 1);
   assert.equal(f.spawns(), 0, "a held fix start never invokes the provider spawn");
-  assert.equal(result.notStarted, "admission-abandoned");
+  assert.equal(result.notStarted, "fleet-hold");
   assert.equal(result.subtype, "spawn_withheld");
   assert.deepEqual(result.spawnWithheld, { control: "PAUSE", detail: "recycle requested" });
   assert.equal(result.admissionSinceMs, undefined);

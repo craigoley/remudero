@@ -153,7 +153,7 @@ test("W1-T12497 criterion 4: a fix start inside a run child reads the real PAUSE
   requestPause(f.root, "recycle requested");
   const result = await withRunChildReservation(runChildSpec(), () => spawnWorker(f.args));
   assert.equal(f.spawns(), 0, "the held fix start never invokes the provider spawn");
-  assert.equal(result.notStarted, "admission-abandoned");
+  assert.equal(result.notStarted, "fleet-hold");
   assert.equal(result.subtype, "spawn_withheld");
   assert.equal(result.spawnWithheld?.control, "PAUSE");
   assert.equal(f.rows[0]?.step, "worker.spawn_withheld");

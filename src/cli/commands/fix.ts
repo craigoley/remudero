@@ -4937,6 +4937,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...fixRedKindOf({ mode: fixMode, ci_failures: priorCiFailures?.map(f => f.name),
         unmet_claims: unmet.map(criterion => criterion.claim), reviewer_proof_failures: reviewerProofFailures(unmet) }),
     }) : undefined;
+    const heldAfterRouting = checkPreparationHold("routing-evidence", priorHeadSha);
+    if (heldAfterRouting) return heldAfterRouting;
     const fixArgs: SpawnWorkerArgs = {
       cwd: opts.worktreePath,
       permissionMode: "bypassPermissions",

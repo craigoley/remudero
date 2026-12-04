@@ -23,7 +23,7 @@ const check = "Build";
 type HoldPhase = "base-refresh" | "census-snapshot" | "routing-evidence" | "worker-start";
 type Row = Record<string, unknown>;
 
-async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry") {
+async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "during-routing") {
   const repo = gitRepo({ scope: t, branch });
   const headSha = repo.git("rev-parse", "HEAD");
   const config = { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config;
@@ -73,6 +73,7 @@ async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry") {
       },
       readFixRoutingRows: async () => {
         phases.push("routing-evidence");
+        if (holdAt === "during-routing") pause();
         return [];
       },
       commitsAhead: () => 0,
@@ -117,6 +118,7 @@ function assertWithheld(round: Awaited<ReturnType<typeof runRound>>, phase: Hold
 
 test("W1-T15201 criterion 1: a fix withheld at worker start records the hold and ledgers the worker refusal", async t => {
   const round = await runRound(t, "worker-start");
+  assert.equal(round.worker?.notStarted, "fleet-hold");
   assert.equal(round.worker?.subtype, "spawn_withheld");
   assert.deepEqual(round.worker?.spawnWithheld, { control: "PAUSE", detail: round.pause });
   assert.deepEqual(round.worker?.executionEvidence?.providerInvoked, { state: "observed", value: false });
@@ -139,13 +141,14 @@ test("W1-T15201 criterion 2: adaptive WIP counts a fleet hold without increasing
 
 test("W1-T15201 criterion 4: each preparation boundary re-reads PAUSE before the next phase", async t => {
   const cases = [
-    { phase: "base-refresh", reached: ["base-refresh"] },
-    { phase: "census-snapshot", reached: ["base-refresh", "census-snapshot"] },
-    { phase: "routing-evidence", reached: ["base-refresh", "census-snapshot"] },
+    { holdAt: "base-refresh", phase: "base-refresh", reached: ["base-refresh"] },
+    { holdAt: "census-snapshot", phase: "census-snapshot", reached: ["base-refresh", "census-snapshot"] },
+    { holdAt: "routing-evidence", phase: "routing-evidence", reached: ["base-refresh", "census-snapshot"] },
+    { holdAt: "during-routing", phase: "routing-evidence", reached: ["base-refresh", "census-snapshot", "routing-evidence"] },
   ] as const;
-  for (const { phase, reached } of cases) {
-    await t.test(phase, async inner => {
-      const round = await runRound(inner, phase);
+  for (const { holdAt, phase, reached } of cases) {
+    await t.test(holdAt, async inner => {
+      const round = await runRound(inner, holdAt);
       assertWithheld(round, phase);
       assert.deepEqual(round.phases, reached);
     });
