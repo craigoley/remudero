@@ -258,6 +258,9 @@ async function inFlightPool(opts: {
   laneTarget?: boolean;
   memoryHeld?: (tick: number) => boolean;
   costHeld?: (tick: number) => boolean;
+  paused?: (tick: number) => boolean;
+  files?: Record<string, string>;
+  laneCount?: number;
   stopAfter: number;
 }) {
   const dir = await mkdtemp(join(tmpdir(), "rmd-host-headroom-pool-"));
@@ -266,6 +269,7 @@ async function inFlightPool(opts: {
   const closed: string[] = [];
   const started: Array<{ id: string; at: number }> = [];
   const faults: string[] = [];
+  const holds: string[] = [];
   const settles = new Map<string, () => void>();
   const merged = new Set<string>();
   let tick = 0;
@@ -276,7 +280,7 @@ async function inFlightPool(opts: {
       duration_ms: (i === 9 ? 40 : i + 1) * MIN };
   });
   await writeFile(ledgerPath, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
-  const tasks = Object.keys(opts.finishAt).map(id => ({ ...task, id, files: [`src/${id}.ts`] }));
+  const tasks = Object.keys(opts.finishAt).map(id => ({ ...task, id, files: [opts.files?.[id] ?? `src/${id}.ts`] }));
   const plan = { tasks, byId: new Map(tasks.map(t => [t.id, t])) } as Plan;
   const settleDue = (): void => {
     for (const [id, settle] of settles) {
@@ -292,11 +296,13 @@ async function inFlightPool(opts: {
       now: () => new Date(now + tick * MIN),
       sleep: async () => { tick++; settleDue(); },
       checkStop: () => tick > opts.stopAfter ? "test complete" : undefined,
+      checkPause: () => opts.paused?.(tick) ? "operator pause" : undefined,
       checkFreshness: () => ({ stale: false }),
       refreshMerged: () => id => merged.has(id),
       refreshMergedAsync: async () => id => merged.has(id),
       log: (step, fields) => {
         if (step === "daemon.escalation.failed") faults.push(String(fields?.error));
+        if (step === "dispatch.lane_refill_held") holds.push(String(fields?.reason));
       },
       checkMemoryGovernor: () => opts.memoryHeld?.(tick)
         ? { deferred: true, observedAvailableMib: 55, floorMib: 100, tier: "host-short" }
@@ -341,10 +347,10 @@ async function inFlightPool(opts: {
           settleDue();
         });
       },
-    }, { laneCount: 2, max: tasks.length, pollIntervalMs: MIN });
+    }, { laneCount: opts.laneCount ?? 2, max: tasks.length, pollIntervalMs: MIN });
     assert.deepEqual(faults, []);
     const written = (await readFile(ledgerPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-    return { opened, closed, started, written };
+    return { opened, closed, started, written, holds };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -380,4 +386,27 @@ test("W1-T13354 criterion 3: two short memory dips split by another hold in one 
   // governor interrupted at tick 5 is not carried into it.
   const recovered = written.filter(row => row.step === "dispatch.host_headroom.recovered" && row.at_ms > now);
   assert.deepEqual(recovered.map(row => row.duration_ms), [5 * MIN]);
+});
+
+test("W1-T13354 criterion 3: a refill that finds no disjoint task ends the hold, so a later short dip is its own", async () => {
+  // Lane 3 finishes in a dip (tick 2) and parks; after it, W1-T4 overlaps W1-T1, so the refill holds on selection.
+  const dip = (tick: number) => (tick >= 2 && tick < 4) || (tick >= 20 && tick < 22);
+  const { opened, started, holds } = await inFlightPool({
+    finishAt: { "W1-T1": 30, "W1-T2": 20, "W1-T3": 2, "W1-T4": 0 },
+    files: { "W1-T4": "src/W1-T1.ts" },
+    memoryHeld: dip,
+    laneCount: 3,
+    stopAfter: 33,
+  });
+  assert.deepEqual(opened, [], "the dip at tick 20 is not measured from tick 2");
+  assert.ok(holds.includes("no disjoint runnable task within the lane budget"), holds.join("; "));
+  assert.ok(started.some(run => run.id === "W1-T4" && run.at >= 30));
+});
+
+test("W1-T13354 criterion 1: a paused pass ends the lane target's hold instead of paging it", async () => {
+  const { opened, started } = await inFlightPool({
+    finishAt: { "W1-T1": 15, "W1-T2": 0 }, laneTarget: true, paused: tick => tick >= 1, stopAfter: 18,
+  });
+  assert.deepEqual(started.map(run => run.id), ["W1-T1"]);
+  assert.deepEqual(opened, [], "an operator pause holds the lane, not the host target");
 });

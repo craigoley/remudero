@@ -11023,6 +11023,8 @@ export async function runDaemon(
         // W1-T15171: an expedite refill held before its reads holds as origin/main does; one held after it began reading
         // (a failed read, a latched stop, no expedited task) was a WIP-held refill on origin/main, which never read.
         const expediteSelecting = expediteRefill !== undefined && reason === undefined;
+        // W1-T13354: a selection that starts nothing held the lane for something other than headroom, so it ends the hold.
+        const selecting = reason === undefined;
         const decide = (snapshot: { plan: Plan; isMerged: MergedSet }, live: Awaited<ReturnType<typeof prefetchLive>> | undefined,
           closedRows: string | undefined): void => {
           if (revalidateRefillCatalog && readRevokedOpsCatalog(snapshot.plan)) {
@@ -11129,6 +11131,7 @@ export async function runDaemon(
           // represents the WIP-held path and must not erase ordinary build demand.
           if (expediteSelecting && !next) offered = undefined;
           if (!review && boardUnreadable && inFlightTasks.size > 0) {
+            if (selecting) interruptHostHeadroom();
             timing.write();
             return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);
           }
@@ -11152,6 +11155,7 @@ export async function runDaemon(
             reason = "governor: queue";
             heldForRestart = false;
             if (inFlightTasks.size > 0) {
+              interruptHostHeadroom();
               timing.write();
               return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);
             }
@@ -11164,6 +11168,7 @@ export async function runDaemon(
           if (offered === false && !expediteSelecting) noteBuildDemandSince(undefined);
           timing.write();
           if (!next) {
+            if (selecting) interruptHostHeadroom();
             const heldReason = reason ?? (heldForRestart ? "stale code: no candidate runs as a child" : refillDeferrals.length > 0
               ? `priority reservation: ${refillDeferrals.map((d) => `${d.task.id} deferred for waiting ${d.waiting.id}`).join(", ")}`
               : "no disjoint runnable task within the lane budget");
@@ -11267,8 +11272,10 @@ export async function runDaemon(
       // This tick observes the target's headroom hold for it, or ends the hold when the target binds on anything else.
       if (hostHeadroom && idle.length > 0 && target <= inFlightTasks.size) {
         const gate = laneTargetHeadroom(target, inFlightTasks.size);
-        if (gate === undefined) interruptHostHeadroom();
-        else if ([...laneParkedFor.values()].every(hold => hold === "lane target")) {
+        // A pass that is paused, stopping or restarting holds the lane for that, not for the target.
+        if (gate === undefined || refillClosed || restartDecided || signalHoldReason() || deps.checkStop?.() || deps.checkPause?.()) {
+          interruptHostHeadroom();
+        } else if ([...laneParkedFor.values()].every(hold => hold === "lane target")) {
           void observeHostHeadroom(gate, inFlightTasks.size, refillHeadroomWaiting);
         }
       }
