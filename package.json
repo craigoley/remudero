@@ -138,7 +138,7 @@
     "@swc/core": "^1.16.22",
     "@types/node": "^24.19.1",
     "commit-and-tag-version": "^13.5.0",
-    "dependency-cruiser": "18.9.0",
+    "dependency-cruiser": "18.8.0",
     "fast-check": "^4.11.0",
     "jscpd": "^5.4.3"
   },
