@@ -218,5 +218,5 @@ test("W1-T11060: fix-lane-commit-refused-non-test-paths-need-scope-path-not-chan
   ]);
   assert.deepEqual(h.amendments, [`scope-amendment/${taskId}-${prNumber}`]);
   assert.deepEqual(h.pushes, []);
-  assert.equal(h.rows.some(row => row.step.includes("escalat")), false);
+  assert.equal(h.rows.some(row => typeof row.step === "string" && row.step.includes("escalat")), false);
 });
