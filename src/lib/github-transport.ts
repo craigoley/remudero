@@ -382,7 +382,7 @@ export function ghJson(
   let spawned = { file: "gh", args: execArgs };
   if (exec === execFileSync) {
     refuseSentinelGhToken("gh", args, env);
-    const socket = ghBrokerSocketFor(execArgs, env);
+    const socket = env === undefined ? ghBrokerSocketFor(execArgs, env) : undefined;
     if (socket === undefined) applyGhReadCadence(args);
     else spawned = ghBrokerClientSpawn(socket, execArgs, ghBrokerClassOf(env));
   }
@@ -393,7 +393,7 @@ export function ghJson(
   presentUnexpiredTokenSync(args, env);
   let out: string;
   try {
-    out = exec(spawned.file, spawned.args, exec === execFileSync ? withGhCredentialEnv(spawned.file, spawned.args, execOpts) : execOpts);
+    out = exec(spawned.file, spawned.args, exec === execFileSync && env === undefined ? withGhCredentialEnv(spawned.file, spawned.args, execOpts) : execOpts);
   } catch (err) {
     noteInstallationRefusal(err);
     throw err;

@@ -87,9 +87,15 @@ test("W1-T16015 criterion 1: a staged daily import pushes every site write on th
     + `  *pulls\\?head=*) ${ok("[]")} ;;\n`
     + `  *"--method POST"*pulls*) ${ok('{"number":901,"html_url":"https://github.com/craigoley/remudero-site/pull/901"}')} ;;\n`
     + `  *) ${ok("{}")} ;;\nesac\n`);
-  const saved = { PATH: process.env.PATH, GH_TOKEN: process.env.GH_TOKEN };
+  // The operator's credential references name a token of their own for every repository; the proof's token still wins.
+  mkdirSync(join(dir, "Remudero", "state"), { recursive: true });
+  writeFileSync(join(dir, "referenced-token"), "ghs_operator_referenced\n");
+  writeFileSync(join(dir, "Remudero", "state", "github-credential-references.json"),
+    JSON.stringify({ references: [{ scope: "*", kind: "file", name: join(dir, "referenced-token") }] }));
+  const saved = { PATH: process.env.PATH, GH_TOKEN: process.env.GH_TOKEN, HOME: process.env.HOME };
   process.env.PATH = pathWith(bin);
   process.env.GH_TOKEN = "ghs_ambient_expired_at_0549";
+  process.env.HOME = dir;
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
