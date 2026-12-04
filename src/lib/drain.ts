@@ -667,6 +667,7 @@ export function nextRunnable(plan: Plan, isMerged: MergedSet, opts: NextRunnable
  *  test/queue-head-names-a-circuit-broken-refusal.test.ts and test/status-board.test.ts. */
 export type DispatchFilterReason =
   | "already-merged"
+  | "status-done-without-credit"
   | "verify-not-auto"
   | "blocked"
   | "retired"
@@ -706,6 +707,7 @@ export function tallyDispatchFilters(): {
 } {
   const seen: Record<DispatchFilterReason, string[]> = {
     "already-merged": [],
+    "status-done-without-credit": [],
     "verify-not-auto": [],
     blocked: [],
     retired: [],
@@ -815,8 +817,7 @@ function hasClosedRecordStatus(task: Task): boolean {
 
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
  *  Solo-ineligible tasks must never become concurrent candidates; guard order is load-bearing. */
-function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
-  const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
+function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts, keepClosedForPacking = false): boolean {
   // `opts.onFiltered` reports the first refusal.
   if (isMerged(t.id)) {
     // W1-T951: fires BEFORE `onFiltered`, like every other paired observation on this chain.
@@ -836,7 +837,21 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
     opts.onFiltered?.(t, "credit-indeterminate");
     return false;
   }
-  if (hasClosedRecordStatus(t)) return false;
+  // W1-T16030: a record whose own status says done (or merged) while its id carries no merged credit
+  // is refused by name. Status never admits work here, it only holds it. The multi-lane selector still
+  // walks the rest of the chain for it, with `onFiltered` muted so the refusal stays first-match, and
+  // keeps it as a SHADOW in the overlap pack only when the old selector would have admitted it. The
+  // shadow is stripped after packing, so every queued record packs exactly as before.
+  if (hasClosedRecordStatus(t)) {
+    opts.onFiltered?.(t, "status-done-without-credit");
+    return keepClosedForPacking && isOpenRecordEligible(plan, t, isMerged, { ...opts, onFiltered: undefined });
+  }
+  return isOpenRecordEligible(plan, t, isMerged, opts);
+}
+
+/** The remainder of {@link isDispatchEligible}'s ordered chain, after the credit and closed-status arms. */
+function isOpenRecordEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
+  const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
   // CONTINUED THIS PASS (NON_HALTING_VERDICTS): a continued task is unmerged with an open PR, so
   // every later selection would offer it again — an unbounded re-dispatch inside one drain.
   // `isOpenPr` usually catches it but is optional; this guard needs no reads and cannot be omitted.
@@ -967,8 +982,10 @@ function taskPreconditionHolds(task: Task, opts: NextRunnableOpts): boolean {
 export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: number, opts: NextRunnableOpts = {}): Task[] {
   if (limit <= 0) return [];
   const inFlight = opts.inFlight ?? [];
-  const expedite = applyExpediteLane(dispatchEligibleCandidates(plan, isMerged, opts), limit, inFlight, opts);
-  const collected = packDisjointFirst(expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts);
+  const expedite = applyExpediteLane(dispatchEligibleCandidates(plan, isMerged, opts, false, true), limit, inFlight, opts);
+  // W1-T16030: closed-status shadows hold their pack slot, then leave the batch — see isDispatchEligible.
+  const collected = packDisjointFirst(expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts)
+    .filter((task) => !hasClosedRecordStatus(task));
   // W1-T2397: observe, then dispatch anyway — the same placement `nextRunnable` uses, one level over,
   // so it cannot alter the batch. This is the DAEMON's selector: `runDaemon` calls this one.
   for (const t of collected) observeOpenSibling(t, opts);
@@ -984,7 +1001,7 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
 
 /** The dispatcher's exact eligibility pass, before its disjoint lane packing. A read-only
  *  frontier needs membership for every task, not an N-lane pack of all N candidates. */
-function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts, headOnly = false): Task[] {
+function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts, headOnly = false, keepClosedForPacking = false): Task[] {
   opts.beginSelectionPass?.();
   // W1-T10028: eligibility is walked ONCE (its callbacks write rows and tallies, and the live read is not free),
   // in the pre-pass order; the fan-out slots are then dealt over the eligible set only and that set is re-sorted.
@@ -995,7 +1012,7 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
   const eligible: Task[] = [];
   for (const t of dispatchOrder(plan.tasks, opts.dispatchValueContext, opts.resumableTaskIds)) {
     if (opts.expeditesOnly && declaredExpediteReason(t) === "") continue;
-    if (isDispatchEligible(plan, t, isMerged, opts)) {
+    if (isDispatchEligible(plan, t, isMerged, opts, keepClosedForPacking)) {
       eligible.push(t);
       if (stopAtFirst) break;
     }
@@ -1494,9 +1511,20 @@ function nextCurated(
  *  merged / unknown-id checks: closed status, failure block, precondition, indeterminate read, circuit breaker,
  *  open-PR in-flight guard and the pushed-run-branch backstop. Shared by {@link nextCurated}
  *  (single lane) and {@link curatedCandidates} (lanes) so the two paths cannot drift. */
-function curatedTaskSelectable(t: Task, opts: NextRunnableOpts): boolean {
-  if (hasClosedRecordStatus(t)) return false;
+function curatedTaskSelectable(t: Task, opts: NextRunnableOpts, keepClosedForSlot = false): boolean {
   if (opts.expeditesOnly && declaredExpediteReason(t) === "") return false;
+  // W1-T16030: the curated twin of isDispatchEligible's closed-status arm. The multi-lane caller keeps
+  // the record as a slot-holding shadow when the old rules would have selected it, so a later curated
+  // id never takes a slot it did not take before.
+  if (hasClosedRecordStatus(t)) {
+    opts.onFiltered?.(t, "status-done-without-credit");
+    return keepClosedForSlot && openCuratedTaskSelectable(t, { ...opts, onFiltered: undefined });
+  }
+  return openCuratedTaskSelectable(t, opts);
+}
+
+/** {@link curatedTaskSelectable}'s rules after the expedite and closed-status arms. */
+function openCuratedTaskSelectable(t: Task, opts: NextRunnableOpts): boolean {
   const id = t.id;
   if (opts.isIndependentFailureBlocked?.(id)) {
     opts.onFiltered?.(t, "blocked");
@@ -1567,9 +1595,10 @@ export function curatedCandidates(
       opts.onFiltered?.(t, "continued-this-pass");
       continue;
     }
-    if (curatedTaskSelectable(t, opts)) out.push(t);
+    if (curatedTaskSelectable(t, opts, true)) out.push(t);
   }
-  return out;
+  // W1-T16030: a closed-status shadow held its slot above and is never returned.
+  return out.filter((t) => !hasClosedRecordStatus(t));
 }
 
 /** W1-T5719 — a live-state reader may be synchronous (CLI callers, tests) or return a promise (the

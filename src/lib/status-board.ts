@@ -2795,7 +2795,8 @@ function renderBlockersBlock(b: BlockersSection): string[] {
 
 /** W1-T2637: a label table, exhaustive BY CONSTRUCTION — one wording per {@link QueueHeadRefusedRow.reason} member, keyed as a `Record` so the type-checker names any arm left without a sentence. Replaces a two-way ternary; only run-branch and breaker rows reach it today, both byte-identical to before. */ const QUEUE_HEAD_REFUSAL_WORDING: Record<QueueHeadRefusedRow["reason"], (r: QueueHeadRefusedRow) => string> = {
   "circuit-broken": (r) => `dispatch circuit breaker tripped — ${r.resetNote ?? `${r.dispatchCount}/${r.maxDispatches} dispatches with no new owned PR`}`,
-  "run-branch-already-pushed": () => "run branch already pushed to origin", "already-merged": () => "already merged", "verify-not-auto": () => "verify is not auto",
+  "run-branch-already-pushed": () => "run branch already pushed to origin", "already-merged": () => "already merged",
+  "status-done-without-credit": () => "status says done but no merged PR credits it", "verify-not-auto": () => "verify is not auto",
   blocked: () => "blocked", retired: () => "retired", "unmet-deps": () => "dependencies not yet met", "continued-this-pass": () => "continued this pass",
   // W1-T988: this table is exhaustive BY CONSTRUCTION, so a new DispatchFilterReason must carry a wording here or the
   // type-checker refuses. Names the daemon's target so the row says WHY.

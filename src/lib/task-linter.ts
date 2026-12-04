@@ -4071,11 +4071,11 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...humanOnlyReportViolations(task, opts));
   violations.push(...postMergeAmendmentViolations(task, opts));
   violations.push(...blockedDispositionViolations(task, opts));
-  if (task.status === "done" && task.pr === undefined && task.retirement === undefined) {
+  if (task.status === "done" && task.retirement === undefined) {
     violations.push({
       check: "status-done-without-retirement",
       severity: "warn",
-      message: `task ${task.id} is status: done and names neither a PR nor a retirement. ` +
+      message: `task ${task.id} is status: done without a retirement. ` +
         "To close without a merge, use status: blocked with a retirement.",
     });
   }
