@@ -105,7 +105,7 @@ function fixture(t: TestContext, harnessCommitsFix = true) {
   return { repo, headSha, rows, spawns, amendments, amendedShards, pushes, newPr, runRound, sweep, scopeRows };
 }
 
-test("W1-T16026 criterion 1: a refused scope request tells the next worker exactly what to save", async (t) => {
+test("W1-T16026 criterion 1: renderFixPrompt tells the next worker exactly what a refused scope request must save", async (t) => {
   for (const paths of [[outside], [outside, otherOutside]]) {
     await t.test(`retry ${paths.join(", ")}`, async (t) => {
       const h = fixture(t, false);
@@ -130,6 +130,10 @@ test("W1-T16026 criterion 1: a refused scope request tells the next worker exact
         ["refused", "path-not-changed", paths], ["created", undefined, paths],
       ], "the amendment must carry every path from the refused ask");
       assert.ok(h.spawns[1]!.prompt.includes(`Scope amendment refused (path-not-changed): ${paths.join(", ")};`));
+      assert.ok(h.spawns[1]!.prompt.includes(
+        `For this scope amendment retry, save edits to ${paths.join(", ")} in the worktree. ` +
+          `The declared scope above governs commits. Leave the edits uncommitted and report FIX_OUTCOME: NEEDS_SCOPE ${paths.join(",")}.`,
+      ));
       assert.ok(h.spawns[0]!.tools?.includes("Bash"));
       assert.deepEqual(h.spawns[1]!.tools, h.spawns[0]!.tools!.filter(tool => tool !== "Bash"));
       assert.deepEqual(h.spawns[1]!.cashTools, FIX_CASH_TOOLS);
