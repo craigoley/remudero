@@ -443,6 +443,7 @@ export function renderFixPrompt(opts: {
   // enforcement can never name a different set. Omitted (or empty) renders no GATE REMEDY line —
   // never a guessed remedy.
   reachableRemedyFiles?: readonly RemedyFileForGate[];
+  scopeRetryPaths?: readonly string[];
   /** `renderSkillsPart` of the fix lane's selected skills; "", omitted, or a plan-gate round renders nothing. */
   skillsPart?: string;
 }): string {
@@ -583,6 +584,11 @@ export function renderFixPrompt(opts: {
   // Approved procedures for fix rounds, after the scope they work within and before the evidence.
   const skillsBlock = opts.skillsPart ? ["", opts.skillsPart, ""] : [];
   const footer = [
+    ...(opts.scopeRetryPaths === undefined ? [] : [
+      "",
+      `For this scope amendment retry, save edits to ${opts.scopeRetryPaths.join(", ")} in the worktree. ` +
+        `The declared scope above governs commits. Leave the edits uncommitted and report FIX_OUTCOME: NEEDS_SCOPE ${opts.scopeRetryPaths.join(",")}.`,
+    ]),
     "",
     "Report exactly one anchored `FIX_OUTCOME:` line before COMMIT_MESSAGE/PR_URL, choosing one outcome:",
     "FIX_OUTCOME: FIXED — the saved edits fix this head; name COMMIT_MESSAGE if you can.",
