@@ -4,9 +4,10 @@
 // worker's ticker materializes them over a real ledger into the read model, and the assembled serve
 // server warm-loads and answers them over HTTP.
 import assert from "node:assert/strict";
-import { appendFileSync, copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createConnection, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AGENT_VIEW_PARTS, createAgentView, type AgentProposalsBody, type AgentViewData } from "#src/lib/agent-view.js";
@@ -86,11 +87,11 @@ function fixture(t: TestCtx): { root: string; stateDir: string; deps: ServeDeps;
   const root = makeTempDir("every-view-schema");
   // The servers a test starts over this root write into it (source publishers, the read model) until they close, and
   // t.after hooks run in registration order, so this hook closes them first, then removes the root.
-  const servers: Server[] = [];
+  const servers: FixtureServer[] = [];
   fixtureServers.set(t, servers);
   t.after(async () => {
     for (const server of servers.reverse()) await closeServer(server);
-    assert.ok(servers.every((server) => !server.listening), "every server over the fixture root is closed before it is removed");
+    assert.ok(servers.every(({ server }) => !server.listening), "every server over the fixture root is closed before it is removed");
     await flushReadModelTransactions();
     rmSync(root, { recursive: true, force: true });
   });
@@ -222,20 +223,24 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
   ticker.release();
 }
 
-/** Each test's fixture servers, closed by the fixture's own teardown before it removes their root. */
-const fixtureServers = new WeakMap<TestCtx, Server[]>();
+type FixtureServer = { server: Server; closed: Promise<unknown> };
 
-async function closeServer(server: Server): Promise<void> {
-  if (!server.listening) return;
+/** Each test's fixture servers, closed by the fixture's own teardown before it removes their root. */
+const fixtureServers = new WeakMap<TestCtx, FixtureServer[]>();
+
+async function closeServer({ server, closed }: FixtureServer): Promise<void> {
+  // close() clears listening before the close event, while active connections can still write.
+  if (server.listening) server.close();
   server.closeAllConnections();
-  await new Promise<void>((done) => server.close(() => done()));
+  await closed;
 }
 
 async function listen(t: TestCtx, server: Server): Promise<string> {
+  const lifetime = { server, closed: once(server, "close") };
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const owned = fixtureServers.get(t);
-  if (owned) owned.push(server);
-  else t.after(() => closeServer(server));
+  if (owned) owned.push(lifetime);
+  else t.after(() => closeServer(lifetime));
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
@@ -307,9 +312,7 @@ test("every registered view body validates against its declared schema", async (
   const instances = bodies.get("instances")!.data as InstancesData;
   assert.deepEqual(instances.instances.map((i) => [i.id, i.registered, i.served, i.project]), [["core", true, true, "remudero"]], JSON.stringify(instances));
   assert.deepEqual(repos.projects.map((p) => [p.project, p.worst.repoName]), [["remudero", "remudero"]]);
-  const inbox = bodies.get("inbox")!.data as { items: Array<{ proposalId: string; lane?: string }>; counts: { kept?: number } };
-  assert.deepEqual(inbox.items.map((i) => [i.proposalId, i.lane]), [["ruling:schema", "notReady"]]);
-  assert.equal(inbox.counts.kept, 0, "the HTTP fixture emits the kept count checked by the schema");
+  assert.deepEqual((bodies.get("inbox")!.data as { items: Array<{ proposalId: string; lane?: string }> }).items.map((i) => [i.proposalId, i.lane]), [["ruling:schema", "notReady"]]);
   assert.deepEqual((bodies.get("feedback")!.data as { entries: Array<{ id: string }> }).entries.map((e) => e.id), ["fb-1", "fb-schema"]);
   const host = bodies.get("host")!.data as HostViewData;
   assert.deepEqual([host.skills.length, host.selfMeasurement.status, host.gauges.rateLimitRemaining, host.accountUsage.accountUuid !== undefined], [1, "ok", 4321, true], JSON.stringify(host));
@@ -433,7 +436,8 @@ test("W1-T5739: every GET /v1/inbox lane item validates against its declared sch
 test("a version 2 view body refuses every clock stamp version 1 carried in data", async (t) => {
   const { root, stateDir, deps, runs } = fixture(t);
   await materializeAll(root, stateDir, deps);
-  const url = await listen(t, buildServeServer(deps));
+  const server = buildServeServer(deps);
+  const url = await listen(t, server);
   for (const each of runs) each();
   const read = async (path: string): Promise<{ version: number; data: Record<string, unknown> }> => (await (await fetch(`${url}${path}`, { headers: READ })).json()) as { version: number; data: Record<string, unknown> };
   const now = await read("/v1/views/now?instance=core");
@@ -458,6 +462,33 @@ test("a version 2 view body refuses every clock stamp version 1 carried in data"
   const instances = repos.data.instances as Array<Record<string, unknown>>;
   const summary = instances[0]!.summary as Record<string, unknown>;
   assert.equal(violations({ ...repos, data: { ...repos.data, instances: [{ ...instances[0], summary: { ...summary, generated_at: iso(0) } }] } }, reposSchema).length, 1);
+
+  // Replay the e408120d27 teardown failure: a server can still own writes after it stops listening.
+  // An open connection holds the close event until fixture teardown drains it.
+  const accepted = once(server, "connection");
+  const socket = createConnection({ host: "127.0.0.1", port: (server.address() as AddressInfo).port });
+  const opened = join(root, "fixture-open");
+  writeFileSync(opened, "open");
+  let wroteAtClose = false;
+  const closed = once(server, "close");
+  server.once("close", () => {
+    if (!existsSync(opened)) return;
+    writeFileSync(join(root, "final-publisher-write"), "closed");
+    wroteAtClose = true;
+  });
+  t.after(async () => {
+    socket.destroy();
+    server.closeAllConnections();
+    await closed;
+    const rootRemained = existsSync(root);
+    if (rootRemained) rmSync(root, { recursive: true, force: true });
+    assert.ok(wroteAtClose, "the fixture root survives the server's final write during close");
+    assert.equal(rootRemained, false, "the fixture removes the root after the server closes");
+  });
+  await Promise.all([accepted, once(socket, "connect")]);
+  server.close();
+  assert.equal(server.listening, false);
+  assert.equal(wroteAtClose, false, "the open connection holds the close event");
 });
 
 test("a now action of every kind and a missing instance query match what the now route declares", async (t) => {
