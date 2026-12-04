@@ -392,7 +392,7 @@ export interface CodexModelDecisionOption {
 /** Which lane started a spawn on the tier below its mount: a first fix round (W1-T13967) or a canary build (W1-T14549). */
 export type EconomyFirstReason = "fix-economy-first" | "build-economy-first";
 
-/** Who set a Codex model preference: the operator's console policy, or the fix learner's re-read (W1-T13447). */
+/** Source of a Codex model preference (W1-T13447). */
 export type CodexPreferenceSource = "operator" | "fix-learner";
 
 export interface CodexModelDecision {
@@ -404,7 +404,7 @@ export interface CodexModelDecision {
   selectedModel?: string;
   selectedEffort?: string;
   preferredModel?: string;
-  /** Present with {@link preferredModel} when the caller said where the preference came from. */
+  /** Where preferredModel came from, when known. */
   preferenceSource?: CodexPreferenceSource;
   preferenceBypass?: CodexModelPreferenceBypassReason;
   /** Task-stable overlap assignment, attached only when both versions were eligible. */
@@ -418,7 +418,7 @@ export interface CodexModelDecision {
   capabilityFallbackReason?: CodexCapabilityFallbackReason;
   /** W1-T3958: the routing-pool-v1 receipt, present only when the read was given a pool. */
   routingPool?: RoutingPoolDecision;
-  /** W1-T13447: the Sol trial's assignment or exclusion, decided by this selection; present only while it is registered. */
+  /** W1-T13447: the Sol trial's assignment or exclusion, while registered. */
   solModelTrial?: SolModelTrialDecision;
 }
 
@@ -1621,10 +1621,7 @@ export function codexCapacityFromRateLimits(result: unknown): ProviderCapacity {
   return resetCredits ? { ...capacity, resetCredits } : capacity;
 }
 
-/**
- * W1-T13447: the Sol trial's decision for one Codex selection, or undefined while the trial is not registered or not
- * running today. Exclusions come from registration state and the selection's own inputs, never from outcomes.
- */
+/** W1-T13447: the Sol trial's decision for one Codex selection; exclusions never read outcomes. */
 function solModelTrialFor(config: Config, input: {
   taskId?: string; capability: CodexModelTier; effort: string; mappedCandidates: readonly string[];
   preference?: CodexPreferenceSource; switchback: boolean;
@@ -1646,7 +1643,6 @@ function solModelTrialFor(config: Config, input: {
   const currentSol = capability === "balanced" && (effort === "low" || effort === "medium")
     ? balancedTrialControl(resolveCapabilityLadder(config, {}), effort) : undefined;
   const pair: readonly string[] = Object.values(SOL_MODEL_ARMS).map((arm) => arm.modelId);
-  // The fix learner's re-read is told apart from the operator's console preference (W1-T13447 review, finding c3-low).
   const preferred: SolModelExclusion | undefined = input.preference === "fix-learner" ? "fixLearnerReread"
     : input.preference === "operator" ? "operatorPreference" : input.switchback ? "switchback" : undefined;
   const excluded = solModelSeatExclusion({ stateDir, taskId, capability, effort, currentSol, nowMs: now }) ?? preferred
@@ -1760,8 +1756,7 @@ export function selectCodexModel(
     : null;
   if (switchback) selected = eligible.find((candidate) => candidate.option?.id === switchback.model);
   selected ??= eligible[0];
-  // W1-T13447: the task's Sol arm is applied HERE, inside the Codex model selection and before the considered list, so
-  // the capacity this read returns, and with it the worker.assignment row and routedModel, names the model launched.
+  // W1-T13447: the Sol arm applies here, so the returned capacity names the launched model.
   const resolvedEffort = (candidate: NonNullable<typeof selected>) =>
     requestedEffort ?? candidate.model.defaultReasoningEffort ?? candidate.option?.supportedEfforts[0] ?? "default";
   const trialEffort = selected ? resolvedEffort(selected) : undefined;
@@ -1774,7 +1769,7 @@ export function selectCodexModel(
     const assigned = trial.assignment.assignedModel;
     const solOrder = [assigned, ...Object.values(SOL_MODEL_ARMS).map((arm) => arm.modelId as string).filter((id) => id !== assigned)];
     considered = [...solOrder.filter((id) => mappedCandidates.includes(id)), ...mappedCandidates.filter((id) => !solOrder.includes(id))];
-    // The assigned Sol leads, the other Sol follows; when neither is offered at this effort the row's own pick serves.
+    // The assigned Sol, then the other; else the row's own pick.
     selected = solOrder.map((id) => eligible.find((candidate) => candidate.option?.id === id
       && candidate.option.supportedEfforts.includes(trialEffort))).find((candidate) => candidate !== undefined) ?? selected;
     solModelTrial = { ...trial, considered,
@@ -1902,33 +1897,24 @@ export interface CodexCapacityDeps {
   preferredModel?: CodexModelPreference;
   reservePercent?: number;
   headroomTiming?: ProviderHeadroomTiming;
-  /** W1-T13447: the task this read selects for, so the Sol trial's arm is applied inside the selection. */
+  /** W1-T13447: the task, for the Sol trial's arm. */
   taskId?: string;
-  /** Where {@link preferredModel} came from; the fix learner's re-read is not the operator's console preference. */
+  /** Where preferredModel came from. */
   preferenceSource?: CodexPreferenceSource;
   /** Explicit task context for an operator-registered version overlap. */
   switchback?: { window: VersionSwitchbackWindow; taskId: string; at: string };
-  /**
-   * Injected capability ladder (W1-T2573), bypassing the `loadMounts` disk read below — for a
-   * caller that already holds a validated Mounts table, and for tests. When omitted,
-   * `readCodexCapacity` loads `.remudero/mounts.yaml` itself via `config.root`.
-   */
+  /** Injected capability ladder (W1-T2573); omitted, `.remudero/mounts.yaml` is loaded. */
   capabilities?: CapabilityLadder;
   /**
-   * W1-T3958: a routing-pool-v1 snapshot and the session's request. A Codex route chosen from
-   * the pool becomes the model-plus-effort preference unless the provider policy already set one.
-   * {@link selectCodexModel} still checks that preference against this read. The receipt is
-   * attached as `modelDecision.routingPool` whatever the outcome.
+   * W1-T3958: a routing-pool-v1 snapshot and request. Its Codex route becomes the preference unless the policy set
+   * one; the receipt is attached as `modelDecision.routingPool`.
    */
   routingPool?: { snapshot: RoutingPoolSnapshot; request: RoutingPoolRequest };
 }
 
 /**
- * Resolve the capability ladder `readCodexCapacity` routes through (W1-T2573): the caller's
- * injected `deps.capabilities` when supplied, else `.remudero/mounts.yaml`'s own `capabilities`
- * block via `config.root`. A missing/malformed routing table degrades to `undefined` — the same
- * documented fallback {@link codexCapabilityForRequestedModel} / {@link codexCandidatesForCapability}
- * already define — rather than blocking a capacity read on a routing-table hiccup.
+ * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's. A missing or malformed table
+ * degrades to `undefined`, the documented fallback, rather than blocking a capacity read.
  */
 function resolveCapabilityLadder(config: Config, deps: CodexCapacityDeps): CapabilityLadder | undefined {
   if (deps.capabilities) return deps.capabilities;
@@ -1936,9 +1922,7 @@ function resolveCapabilityLadder(config: Config, deps: CodexCapacityDeps): Capab
   try {
     return loadMounts(path).capabilities;
   } catch (error) {
-    // Deliberate compatibility fallback: a missing/malformed optional table preserves the
-    // pre-capability balanced routing path; callers already treat `undefined` as that state.
-    // W1-T14880: the fallback says why, so the path and error that forced it can be read from the log.
+    // Compatibility fallback to the pre-capability path; W1-T14880 logs the path and error.
     console.error(JSON.stringify({ event: "worker.provider.capability_table_unloadable", path,
       reason: String((error as Error)?.message ?? error) }));
     return undefined;
@@ -4371,7 +4355,7 @@ async function spawnCodexModelTrial(args: CodexSpawnArgs, config: Config, select
     assignment_id: randomUUID(), reason });
   const trial = selection?.modelDecision?.solModelTrial;
   if (trial === undefined) {
-    // A spawn whose selection never reached the trial (a mount-affinity spawn has none) is counted outside the Sol seat.
+    // No trial decision (a mount-affinity spawn): counted outside the Sol seat.
     const now = systemClock.now();
     const day = fixedClock(now).iso().slice(0, 10);
     let experiment: ReturnType<typeof readSolModelExperiment>;
@@ -4388,7 +4372,7 @@ async function spawnCodexModelTrial(args: CodexSpawnArgs, config: Config, select
     excluded(trial.experimentId, trial.excluded);
     return ordinary();
   }
-  // The selection already serves the task's Sol (W1-T13447): the spawn launches exactly the model it names.
+  // The selection already names the task's Sol.
   const route = selection!;
   const { assignment } = trial;
   const identity = { runId: args.runId, taskId: trial.taskId, assignmentId: randomUUID(), requestedModel: route.model };
@@ -4454,17 +4438,12 @@ async function spawnCodexBalancedSelection(args: CodexSpawnArgs, config: Config,
   return result;
 }
 
-/**
- * Native-cache eligibility: the trusted (pinned, config-vetted) Git adapter must answer
- * `rev-parse --is-inside-work-tree` with `true`. A missing `git`, a refused pointer, a non-repository
- * or a timed-out probe is NOT an answer, so eligibility stays closed (fail closed on every doubt).
- */
+/** Native-cache eligibility: the trusted Git adapter answers `rev-parse --is-inside-work-tree` with `true`; any doubt fails closed. */
 async function verifiedGitWorktree(cwd: string): Promise<boolean> {
   try {
     return (await hostWorktreeGitAsync(cwd, ["rev-parse", "--is-inside-work-tree"])).trim() === "true";
   } catch {
-    // The probe is unavailable or refused (git absent, pointer refused, not a repository, timeout): the
-    // repository is unverified, so no cache grant or namespace is created.
+    // An unavailable or refused probe leaves the repository unverified: no cache grant or namespace.
     return false;
   }
 }
