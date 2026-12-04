@@ -35,6 +35,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
   FIXTURE_COPY_CENSUS_FILENAME,
+  builderDeclarationRe,
   codeOnlyText,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopies as countFixtureCopiesFromRoot,
@@ -360,10 +361,6 @@ test("W1-T14303 criterion 3: git init call sites and gh PATH shims are still rea
 });
 
 test("W1-T14303 criterion 4: on the real tree the new rule counts no more builders, and each dropped name is only literal text", () => {
-  const oldDeclarationRe = (word: string): RegExp => new RegExp(
-    `function\\s+([a-zA-Z]*(?:${word})[A-Za-z]*)\\s*\\(` + `|const\\s+([a-zA-Z]*(?:${word})[A-Za-z]*)\\s*(?::[^=\\n]+)?=\\s*\\([^)]*\\)\\s*(?::[^=\\n]+)?=>`,
-    "g",
-  );
   const words = { repoBuilderFunctionNames: "Repo(?!rt)|Checkout|Clone|Worktree|Bare", fakeGithubBuilderNames: "[Gg]it[Hh]ub",
     ledgerHelperNames: "[Ll]edger" } as const;
   const texts = (listFixtureCopyFiles(REPO_ROOT) as string[]).map((name) => [name, readFileSync(join(REPO_ROOT, "test", name), "utf8")] as const);
@@ -373,11 +370,11 @@ test("W1-T14303 criterion 4: on the real tree the new rule counts no more builde
     const before = new Map<string, { name: string; text: string; at: number }[]>();
     const after = new Set<string>();
     for (const [name, text] of texts) {
-      for (const m of text.matchAll(oldDeclarationRe(word))) {
+      for (const m of text.matchAll(builderDeclarationRe(word))) {
         const id = m[1] ?? m[2];
         before.set(id, [...(before.get(id) ?? []), { name, text, at: m.index }]);
       }
-      for (const m of codeOf.get(name)!.matchAll(oldDeclarationRe(word))) after.add(m[1] ?? m[2]);
+      for (const m of codeOf.get(name)!.matchAll(builderDeclarationRe(word))) after.add(m[1] ?? m[2]);
     }
     assert.ok(before.size > 0, `${signature}: the old rule counts real names on this tree`);
     assert.equal(live[signature], after.size);
@@ -400,9 +397,9 @@ test("W1-T14303 criterion 4: on the real tree the new rule counts no more builde
     old.gitInitFiles += sites > 0 ? 1 : 0;
     const withoutDirNames = text.replace(/ownedFixtureDir\(\s*[^,()]+,\s*["']gh["']/g, "ownedFixtureDir(scope, name");
     if (/["']gh["']/.test(withoutDirNames) && /(chmod|writeFileSync)/.test(text) && /PATH/.test(text)) old.ghPathShimFiles += 1;
-    if (oldDeclarationRe(words.fakeGithubBuilderNames).test(text)) {
+    if (builderDeclarationRe(words.fakeGithubBuilderNames).test(text)) {
       old.fakeGithubBuilderFiles += 1;
-      if (!oldDeclarationRe(words.fakeGithubBuilderNames).test(codeOf.get(name)!)) droppedGithubFiles.push(name);
+      if (!builderDeclarationRe(words.fakeGithubBuilderNames).test(codeOf.get(name)!)) droppedGithubFiles.push(name);
     }
   }
   assert.equal(live.gitInitSites, old.gitInitSites, "git init call sites are counted as before");
