@@ -20,6 +20,8 @@ export interface DraftAccount {
   autofixed: number;
   escalated: boolean;
   costUsd: number;
+  /** The first attempt happened in an earlier rung before a saved cash retry resumed. */
+  resumed: boolean;
   /** Per lint check, how many redrafts it caused (a check counts once per relint). */
   relintChecks: Record<string, number>;
   /** The checks still failing on the draft that was kept; undefined until the rung settles it. */
@@ -31,7 +33,7 @@ export type DraftAccounts = Map<string, DraftAccount>;
 function account(accounts: DraftAccounts, proposalId: string): DraftAccount {
   let found = accounts.get(proposalId);
   if (!found) {
-    found = { attempts: 0, relints: 0, autofixed: 0, escalated: false, costUsd: 0, relintChecks: {} };
+    found = { attempts: 0, relints: 0, autofixed: 0, escalated: false, costUsd: 0, resumed: false, relintChecks: {} };
     accounts.set(proposalId, found);
   }
   return found;
@@ -43,6 +45,7 @@ export function observeDraftAccount(accounts: DraftAccounts, step: string, extra
   if (typeof proposalId !== "string" || !proposalId) return;
   switch (step) {
     case "inbox.draft_synthesized": {
+      if (extra?.account_attempted === false) return;
       const found = account(accounts, proposalId);
       found.attempts++;
       if (typeof extra?.cost_usd === "number" && Number.isFinite(extra.cost_usd)) found.costUsd += extra.cost_usd;
@@ -64,6 +67,11 @@ export function observeDraftAccount(accounts: DraftAccounts, step: string, extra
   }
 }
 
+/** A saved retry began after an earlier rung's attempt, so a clean answer is not first-try clean. */
+export function markDraftAccountResumed(accounts: DraftAccounts, proposalId: string): void {
+  account(accounts, proposalId).resumed = true;
+}
+
 /** Records the checks still failing on the draft the rung keeps. */
 export function settleDraftAccount(accounts: DraftAccounts, proposalId: string, checks: readonly string[]): void {
   account(accounts, proposalId).unresolved = [...new Set(checks)];
@@ -83,7 +91,7 @@ export function draftAccountRow(found: DraftAccount | undefined, proposalId: str
     relints: found.relints,
     autofixed: found.autofixed,
     escalated: found.escalated,
-    first_try_clean: result === "clean" && found.relints === 0 && !found.escalated,
+    first_try_clean: result === "clean" && found.relints === 0 && !found.escalated && !found.resumed,
     cost_usd: Math.round(found.costUsd * 1e6) / 1e6,
     relint_checks: found.relintChecks,
     unresolved_checks: unresolved,

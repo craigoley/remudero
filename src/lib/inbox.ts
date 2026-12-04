@@ -23,7 +23,7 @@ import { isGhRateLimitError } from "./status.js";
 /** Structurally includes `LintViolation` and `draft-parse` without widening the linter's union. */
 export type DraftLintViolation = RelintViolation;
 import { callSiteCandidates, MAX_RELINT_ATTEMPTS, relintGuidanceLines, type RelintViolation } from "./relint.js";
-import { draftAccountRow, observeDraftAccount, settleDraftAccount, type DraftAccounts } from "./draft-account.js";
+import { draftAccountRow, markDraftAccountResumed, observeDraftAccount, settleDraftAccount, type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
 import { inboxKind, isAgeOnlyInboxInformation } from "./inbox-owner.js";
@@ -2997,6 +2997,14 @@ function draftHasPaidCashWork(result: WorkerResult): boolean {
   return result.provider === "cash" && (result.costUsd > 0 || (result.budgetHeldUsd ?? 0) > 0);
 }
 
+/** Match the routing quality-sample predicate: a first reservation refusal with a complete zero-work receipt. */
+function draftWasZeroWorkBudgetRefusal(result: WorkerResult): boolean {
+  return result.isError && result.budgetRefused === true && result.budgetReservedUsd === 0 &&
+    result.budgetSettledUsd === 0 && result.costUsd === 0 && result.tokens.input === 0 && result.tokens.output === 0 &&
+    result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0 && result.servedModel === null &&
+    result.sessionId === "" && result.text === "" && result.blocks.length === 0;
+}
+
 /** Independent proposals run concurrently up to {@link DAEMON_DRAFT_BATCH_CAP}. Each proposal's
  *  projection, spawn and parse failures are caught within that proposal. */
 export async function runDraftRung(toDraft: Proposal[], currentPlanText: string, deps: DraftRungDeps, runId: string): Promise<DraftRungOutcome[]> {
@@ -3082,6 +3090,11 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
                 onCashFallback: (deployment, result) => {
                   if (result.provider === "cash") observeCashDraftRequests(requestHistory, result);
                   if (draftHasPaidCashWork(result) && !paidDeployments.includes(deployment)) paidDeployments.push(deployment);
+                  if (draftHasPaidCashWork(result)) log("inbox.draft_synthesized", {
+                    proposal_id: proposal.id, draft_input_key: draftInputKey(proposal), attempt: cashAttempt,
+                    session_id: result.sessionId, cost_usd: result.costUsd, fallback_deployment: deployment,
+                    ...workerLedgerFields(result),
+                  });
                 } } : {}),
               ...(retry ? { cashRetry: { prompt: cashPrompt, avoidModels: cashAvoidModels } } : {}) }));
         } catch (error) {
@@ -3106,6 +3119,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         // W1-T14916: a withheld start (a retired daemon, an abandoned admission) never ran, so it keys no attempt.
         if (worker.notStarted) return { proposalId: proposal.id, ok: false, error: `draft worker not started: ${worker.notStarted}`,
           refused: { matched: `worker.not_started:${worker.notStarted}` } };
+        if (retry) markDraftAccountResumed(accounts, proposal.id);
         if (retry && worker.provider === "cash") {
           attempt = cashAttempt;
           dirty = cashDirty;
@@ -3144,6 +3158,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           // A "full" retry repeats the first prompt, so it carries the shortlist whenever the first prompt did.
           ...(planIndex.shortlist && promptIndex?.index !== "cited" ? { plan_index_mode: "topk" } : {}),
           num_turns: worker.numTurns,
+          ...(draftWasZeroWorkBudgetRefusal(worker) ? { account_attempted: false } : {}),
           ...workerLedgerFields(worker),
         });
         parsed = parseDraftedCandidate(workerTranscript(worker), proposal, currentPlanText);
@@ -3164,6 +3179,10 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
       }
       if (deps.escalate && (unreadableCash || (lastWorker && !lastWorker.usageRefusal && (!parsed || violations.length > 0)))) {
         const reason = unreadableCash ? "allowance-unreadable" : parsed ? "dirty-lint" : "fragment-contract";
+        if (reason === "dirty-lint" && violations.length > 0) {
+          log("inbox.draft_relint", { proposal_id: proposal.id, attempt: attempts, checks: violations.map(v => v.check),
+            violations: violations.map(v => v.message), corrective_rescue: true });
+        }
         // With no failed fragment there is nothing cited: the escalation keeps the prompt as it stands.
         const tailFragment = relintPromptFragment(promptTail);
         const escalationIndex = parsed ? retryBase([...(tailFragment === undefined ? [] : [tailFragment]), parsed.fragmentYaml]) : promptIndex;

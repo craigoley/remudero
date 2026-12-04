@@ -13,8 +13,8 @@ import { runBeat } from "#test/helpers/fleet-heartbeat-harness.js";
 
 type Account = { outcome?: string; attempts?: number; relints?: number; autofixed?: number; escalated?: boolean;
   first_try_clean?: boolean; cost_usd?: number; relint_checks?: Record<string, number> };
-const ACCOUNT = (ts: string, account: Account): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_account",
-  proposal_id: `p-${ts}`, draft_input_key: "k", outcome: "clean", attempts: 1, relints: 0, autofixed: 0, escalated: false,
+const ACCOUNT = (ts: string, account: Account & { proposal_id?: string; draft_input_key?: string }): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_account",
+  proposal_id: account.proposal_id ?? `p-${ts}`, draft_input_key: account.draft_input_key ?? "k", outcome: "clean", attempts: 1, relints: 0, autofixed: 0, escalated: false,
   first_try_clean: true, cost_usd: 0, relint_checks: {}, unresolved_checks: [], ...account });
 
 function field(published: string, key: string): string | undefined {
@@ -58,6 +58,22 @@ test("the beat measures only the newest 100 drafted proposals", () => {
   assert.equal(field(published, "draft_quality_since"), "2026-12-02T00:00:00.000Z");
   assert.equal(field(published, "draft_quality_attempts_per_proposal"), "1.00", "the oldest, 101st row is out of the window");
   assert.equal(field(published, "draft_quality_top_checks"), "none");
+});
+
+test("the newest-100 window deduplicates deferred and resumed accounts by proposal input", () => {
+  const ordinary = Array.from({ length: 98 }, (_, i) => ACCOUNT(
+    new Date(Date.parse("2026-12-02T00:00:00.000Z") + i * 60_000).toISOString(), {}));
+  const deferred = ACCOUNT("2026-12-03T00:00:00.000Z", { proposal_id: "resumed", draft_input_key: "same-input",
+    outcome: "deferred", attempts: 1, relints: 1, first_try_clean: false, cost_usd: 0.1, relint_checks: { sizing: 1 } });
+  const resumed = ACCOUNT("2026-12-03T00:02:00.000Z", { proposal_id: "resumed", draft_input_key: "same-input",
+    outcome: "clean", attempts: 1, first_try_clean: false, cost_usd: 0.2 });
+  const newest = ACCOUNT("2026-12-03T00:03:00.000Z", {});
+  const published = runBeat({ ledger: [...ordinary, deferred, resumed, newest] }).published;
+  assert.equal(field(published, "draft_quality_proposals"), "100", "one resumed input occupies one window slot");
+  assert.equal(field(published, "draft_quality_since"), "2026-12-02T00:00:00.000Z", "the oldest distinct input remains in the window");
+  assert.equal(field(published, "draft_quality_attempts_per_proposal"), "1.01", "both partial account attempts are combined");
+  assert.equal(field(published, "draft_quality_redrafts_per_proposal"), "0.01");
+  assert.equal(field(published, "draft_quality_top_checks"), "sizing:1", "redraft checks survive account merging");
 });
 
 test("a real ledger rotation keeps the draft account rows live for the beat", () => {

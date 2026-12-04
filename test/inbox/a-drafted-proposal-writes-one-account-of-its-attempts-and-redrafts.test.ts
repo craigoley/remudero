@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { inboxDraftExampleFragmentYaml, runDraftRung, type Proposal } from "#src/lib/inbox.js";
+import { captureInboxDraftSnapshot, inboxDraftExampleFragmentYaml, runDraftRung, type Proposal } from "#src/lib/inbox.js";
 import { draftAccountRow, observeDraftAccount, type DraftAccounts } from "#src/lib/draft-account.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 
@@ -43,17 +43,28 @@ test("a draft that is clean on its first attempt writes an account of one attemp
 });
 
 test("a redrafted proposal's account counts its attempts, its cost and the checks that caused each redraft", async () => {
-  const events = await draft([UNFIXABLE, BASE]);
-  const relint = events.find((e) => e.step === "inbox.draft_relint");
-  assert.ok(Array.isArray(relint?.extra?.checks) && (relint.extra.checks as string[]).length > 0, "the relint row names its checks");
-  const checks = [...new Set(relint.extra.checks as string[])];
+  const events: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  let spawns = 0;
+  await runDraftRung([proposal], "- id: W1-T1\n", {
+    cashFit: () => ({ fits: true } as never),
+    spawn: async (_proposal, _prompt, context) => {
+      spawns++;
+      if (spawns === 1) context?.onCashFallback?.("cash-alt", { ...worker(answer(UNFIXABLE), 0.25), provider: "cash" });
+      return worker(answer(UNFIXABLE), 0.25);
+    },
+    escalate: async () => worker(answer(BASE), 0.25),
+    log: (step, extra) => events.push({ step, extra }),
+  }, "run-account");
+  const relints = events.filter((e) => e.step === "inbox.draft_relint");
+  assert.equal(relints.length, 3, "the corrective subscription rescue is counted as a redraft");
+  const checks = [...new Set(relints.flatMap((row) => Array.isArray(row.extra?.checks) ? row.extra.checks as string[] : []))];
   const account = events.find((e) => e.step === "inbox.draft_account")?.extra;
   assert.equal(account?.outcome, "clean");
-  assert.equal(account?.attempts, 2);
-  assert.equal(account?.relints, 1);
+  assert.equal(account?.attempts, 5, "paid fallback, three cash answers and corrective rescue are attempts");
+  assert.equal(account?.relints, 3);
   assert.equal(account?.first_try_clean, false, "a clean draft that took a redraft is not clean on the first try");
-  assert.equal(account?.cost_usd, 0.5);
-  assert.deepEqual(account?.relint_checks, Object.fromEntries(checks.map((c) => [c, 1])));
+  assert.equal(account?.cost_usd, 1.25);
+  assert.deepEqual(account?.relint_checks, Object.fromEntries(checks.map((c) => [c, 3])));
 
   const dirty = (await draft([UNFIXABLE])).find((e) => e.step === "inbox.draft_account")?.extra;
   assert.equal(dirty?.outcome, "dirty", "a draft still failing after the bounded redrafts is kept dirty");
@@ -62,7 +73,19 @@ test("a redrafted proposal's account counts its attempts, its cost and the check
   assert.deepEqual(dirty?.unresolved_checks, checks);
 });
 
-test("a draft account folds only the rung's own rows and writes nothing for a proposal that spent no attempt", () => {
+test("an uninvoked first-request budget refusal writes no attempted draft account", async () => {
+  const refusal = { ...worker("", 0), sessionId: "", text: "", blocks: [], provider: "cash" as const, isError: true,
+    budgetRefused: true, budgetReservedUsd: 0, budgetSettledUsd: 0, servedModel: null,
+    tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 } };
+  const events: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  await runDraftRung([proposal], "- id: W1-T1\n", { spawn: async () => refusal,
+    log: (step, extra) => events.push({ step, extra }) }, "run-refused");
+  assert.equal(events.some((e) => e.step === "inbox.draft_synthesized" && e.extra?.account_attempted === false), true,
+    "the ledger retains the zero-work refusal evidence");
+  assert.equal(events.some((e) => e.step === "inbox.draft_account"), false, "a refusal before transport spent no attempt");
+});
+
+test("a draft account folds only the rung's own rows and writes nothing for a proposal that spent no attempt", async () => {
   const accounts: DraftAccounts = new Map();
   observeDraftAccount(accounts, "inbox.draft_synthesized", { proposal_id: "P1", cost_usd: 0.1 });
   observeDraftAccount(accounts, "inbox.draft_relint", { proposal_id: "P1", checks: ["sizing", "sizing", 7] });
@@ -78,4 +101,18 @@ test("a draft account folds only the rung's own rows and writes nothing for a pr
   observeDraftAccount(accounts, "inbox.draft_relint", { proposal_id: "P2" });
   assert.equal(draftAccountRow(accounts.get("P2"), "P2", "k", { ok: true }), undefined, "no attempt, no account");
   assert.equal(draftAccountRow(undefined, "P3", "k", { ok: true }), undefined);
+  const scope = { repository: "acme/remudero" };
+  const generation = captureInboxDraftSnapshot(proposal, scope).generation;
+  const resumedEvents: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  await runDraftRung([proposal], "- id: W1-T1\n", {
+    causalScope: scope,
+    cashFit: () => ({ fits: true } as never),
+    cashResumes: { [proposal.id]: { generation, attempt: 2, paidDeployments: [], avoidModels: [],
+      relint: { from: "gpt-6-luna", violations: [], prompt: "repair the dirty draft" } } },
+    spawn: async () => ({ ...worker(answer(BASE), 0.2), provider: "cash" }),
+    log: (step, extra) => resumedEvents.push({ step, extra }),
+  }, "run-resumed-account");
+  const resumed = resumedEvents.find((e) => e.step === "inbox.draft_account")?.extra;
+  assert.equal(resumed?.attempts, 1);
+  assert.equal(resumed?.first_try_clean, false, "a clean completion resumed from attempt two is not first-try clean");
 });

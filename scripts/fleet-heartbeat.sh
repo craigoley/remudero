@@ -1807,37 +1807,56 @@ if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
     mv -f "${DRAFT_RECALL_STATE_FILE}.tmp.$$" "$DRAFT_RECALL_STATE_FILE" 2>/dev/null
 fi
 
-# Draft quality (2026-12-04): attempts, redrafts and cost per proposal over the newest 100
-# inbox.draft_account rows (one per drafted proposal, retained live), and the lint checks that
-# caused the most redrafts. Before this, judging a redraft fix took a hand read of the host ledger.
-DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 100 | LC_ALL=C awk '
+# Draft quality combines partial accounts for one proposal input, then measures the newest 100
+# distinct inputs. Cash deferrals can write an account before their resumed completion; counting
+# those rows separately double counts one proposal and evicts a newer one.
+DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | LC_ALL=C awk '
   function num(key,   m) {
-    if (!match($0, "\"" key "\":-?[0-9.eE+-]+")) return 0
+    if (!match($0, "\\\"" key "\\\":-?[0-9.eE+-]+")) return 0
     m = substr($0, RSTART, RLENGTH); sub(/^[^:]*:/, "", m); return m + 0
   }
+  function str(key,   m, v) {
+    if (!match($0, "\"" key "\":\"[^\"]*\"")) return ""
+    v = substr($0, RSTART, RLENGTH); sub(/^[^:]*:"/, "", v); sub(/"$/, "", v); return v
+  }
   {
-    if (!match($0, /"ts":"[^"]*"/)) next
-    ts = substr($0, RSTART + 6, RLENGTH - 7)
-    if (since == "") since = ts
-    n++; attempts += num("attempts"); relints += num("relints"); cost += num("cost_usd")
-    if ($0 ~ /"first_try_clean":true/) first++
-    if ($0 ~ /"outcome":"clean"/) clean++
-    if (num("autofixed") > 0) fixed++
-    if ($0 ~ /"escalated":true/) escalated++
+    ts = str("ts"); proposal = str("proposal_id"); input = str("draft_input_key")
+    if (ts == "") next
+    key = proposal != "" && input != "" ? proposal SUBSEP input : "row" SUBSEP NR
+    if (!(key in seen)) { seen[key] = 1; latest[key] = ts; latestClean[key] = 0; firstClean[key] = 1 }
+    if (ts >= latest[key]) { latest[key] = ts; latestClean[key] = ($0 ~ /"outcome":"clean"/) }
+    attempts[key] += num("attempts"); relints[key] += num("relints"); cost[key] += num("cost_usd")
+    if ($0 !~ /"first_try_clean":true/) firstClean[key] = 0
+    if (num("autofixed") > 0) fixed[key] = 1
+    if ($0 ~ /"escalated":true/) escalated[key] = 1
     if (match($0, /"relint_checks":\{[^}]*\}/)) {
       body = substr($0, RSTART + 17, RLENGTH - 18); k = split(body, parts, ",")
-      for (i = 1; i <= k; i++) if (match(parts[i], /^"[a-z0-9-]+":[0-9]+$/)) {
+      for (i = 1; i <= k; i++) if (match(parts[i], /^"[a-z0-9-]+":-?[0-9]+$/)) {
         name = parts[i]; sub(/^"/, "", name); sub(/".*/, "", name)
-        c = parts[i]; sub(/.*:/, "", c); checks[name] += c
+        c = parts[i]; sub(/.*:/, "", c); groupChecks[key SUBSEP name] += c
       }
     }
   }
   END {
+    for (key in seen) remaining[key] = 1
+    for (slot = 0; slot < 100; slot++) {
+      best = ""
+      for (key in remaining) if (best == "" || latest[key] > latest[best]) best = key
+      if (best == "") break
+      delete remaining[best]; n++
+      if (since == "" || latest[best] < since) since = latest[best]
+      attemptsTotal += attempts[best]; relintsTotal += relints[best]; costTotal += cost[best]
+      first += firstClean[best]; clean += latestClean[best]; fixedTotal += fixed[best]; escalatedTotal += escalated[best]
+      for (checkKey in groupChecks) {
+        prefix = best SUBSEP
+        if (index(checkKey, prefix) == 1) checks[substr(checkKey, length(prefix) + 1)] += groupChecks[checkKey]
+      }
+    }
     printf "proposals=%d\nsince=%s\n", n, since
     if (n == 0) exit
-    printf "attempts_per_proposal=%.2f\nredrafts_per_proposal=%.2f\n", attempts / n, relints / n
-    printf "first_try_clean_pct=%.1f\nclean_pct=%.1f\nautofix_pct=%.1f\nescalated_pct=%.1f\n", 100 * first / n, 100 * clean / n, 100 * fixed / n, 100 * escalated / n
-    printf "cost_per_proposal_usd=%.4f\n", cost / n
+    printf "attempts_per_proposal=%.2f\nredrafts_per_proposal=%.2f\n", attemptsTotal / n, relintsTotal / n
+    printf "first_try_clean_pct=%.1f\nclean_pct=%.1f\nautofix_pct=%.1f\nescalated_pct=%.1f\n", 100 * first / n, 100 * clean / n, 100 * fixedTotal / n, 100 * escalatedTotal / n
+    printf "cost_per_proposal_usd=%.4f\n", costTotal / n
     top = ""
     for (j = 0; j < 5; j++) {
       best = ""; bestc = 0
