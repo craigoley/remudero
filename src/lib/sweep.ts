@@ -111,7 +111,7 @@ import {
   type DisarmOutcome,
   type StackPrerequisiteCheck,
 } from "./arm-auto-merge.js";
-import { diagnoseBodyDefects, type BodyRepairDeps } from "./body-repair.js";
+import { diagnoseBodyDefects, planFilingAcceptanceCure, type BodyCriterion, type BodyRepairDeps, type PlanFilingDiffAtHead } from "./body-repair.js";
 import { RATCHET_JUDGE_DECIDED_STEP, armedRejudgeHold, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetReadsAnyPath, withheldRatchetFixRoute, type MergedRatchetJudgement, type SweepFixRoute } from "./merged-ratchet-verdict.js";
 import { MAX_PLAN_REPAIR_STRIKES, planCappedRepair, judgeCappedRepair } from "./classify.js";
 import { DEFAULT_ESTIMATE_MIB, defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, defaultProbe as probeProcess,
@@ -256,6 +256,7 @@ import {
   cappedOverrideFromLedger,
   decideAutoMergeArm,
   extractTaskTrailerId,
+  acceptanceAuthorTimeCheck,
   isCriterionRefusal,
   judgeReview,
   judgeReviewAsync,
@@ -1776,6 +1777,7 @@ export interface BuildSweepEffectsDeps {
    *  wrapper around one network call, so without a seam the only way to cover it is to make a real
    *  one. Production supplies the entrypoint's GitHub body writer. */
   updatePrBodyImpl?: (prUrl: string, body: string) => Promise<void>;
+  readPlanFilingDiffAtHead?: SweepDeps["readPlanFilingDiffAtHead"];
   repairMetadataImpl?: (pr: OpenPrView, checks: readonly string[]) => Promise<MetadataRepairResult>;
   registeredWorktreeOwnerImpl?: (repoDir: string, branchRef: string) => string | undefined;
   registeredOwnerRecovery?: RegisteredFixOwnerRecoveryDeps;
@@ -2658,6 +2660,7 @@ export const SWEEP_EFFECT_SURFACE = [
   // W1-T3283: the sweep's trailer-repair effect. The assertion sorts both sides, so this entry's
   // position is free — it is listed last because it is the newest, not because order matters.
   "repairMissingTaskTrailer",
+  "readPlanFilingDiffAtHead",
   "repairMetadata",
   "rebaseDirtyFleetBranch",
   "regenerateConflict",
@@ -3146,6 +3149,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "selectAdaptiveReviewWidth"
   | "repairRecordableRatchet"
   | "repairMissingTaskTrailer"
+  | "readPlanFilingDiffAtHead"
   | "repairMetadata"
   | "readPlanRepairFacts"
   | "readPrFileStatuses"
@@ -4186,7 +4190,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     stackPrerequisite: (pr) => stackPrerequisiteFromRest(pr.prUrl, ghJsonForBuild, pr.body),
     withdrawStackAutoMerge: (pr) => disarmImpl(pr.prUrl),
 
+    readPlanFilingDiffAtHead: deps.readPlanFilingDiffAtHead,
     repairMissingTaskTrailer: async (pr, repair) => {
+      if (repair.filingCriteria !== undefined) {
+        const live = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
+          { state?: string; head?: { sha?: string }; body?: string | null } | null;
+        if (live?.state !== "open" || live.head?.sha !== pr.headSha || live.body === undefined || (live.body ?? "") !== pr.body) return false;
+      }
       await updatePrBodyImpl(pr.prUrl, repair.repairedBody);
       log("sweep.missing_task_trailer_body_write", {
         pr_number: pr.prNumber,
@@ -11698,15 +11708,14 @@ export function readBaselineRatchetWorktreeState(worktreePath: string): Baseline
 
 export const MISSING_TASK_TRAILER_REPAIR_STEP = "sweep.missing_task_trailer_repaired" as const;
 
-export interface MissingTaskTrailerRepair {
+export type MissingTaskTrailerRepair = {
   taskId: string;
-  trailer: string;
   repairedBody: string;
   reason: string;
   scopeOverrunPaths: string[];
   refireEvent: "pull_request.edited";
   rerunFailedJobs: false;
-}
+} & ({ trailer: string; filingCriteria?: never } | { trailer?: never; filingCriteria: BodyCriterion[] });
 
 export type MissingTaskTrailerRepairDecision =
   | { action: "ignore"; reason: string }
@@ -11775,12 +11784,22 @@ export function missingTaskTrailerRepairDecision(
     | "taskDeclaredFiles"
     | "taskExistsOnMain"
   >,
+  filingDiff?: PlanFilingDiffAtHead,
 ): MissingTaskTrailerRepairDecision {
   if (pr.body === undefined) return { action: "ignore", reason: "body was not observed by this sweep input" };
   if (bodyAlreadyCarriesGateInput(pr.body)) {
     return { action: "ignore", reason: "body already carries an accepted gate input" };
   }
   const taskId = taskIdFromRunBranch(pr.headRefName);
+  if (filingDiff?.kind === "read" && (taskId === undefined || filingDiff.files.some(({ added, path }) =>
+    added && posix.dirname(path) === filingDiff.shardDir && path.endsWith(".yaml") && isTaskShardName(posix.basename(path), taskId)))) {
+    const cure = planFilingAcceptanceCure(pr.body, filingDiff.files, filingDiff.shardDir, acceptanceAuthorTimeCheck);
+    if (cure !== undefined) return { action: "repair", repair: {
+      taskId: reviewLedgerKeyFor(undefined, pr.prNumber), filingCriteria: cure.criteria, repairedBody: cure.repairedBody,
+      reason: "body had neither accepted gate input; the Acceptance block is derived from the added plan shards",
+      scopeOverrunPaths: [], refireEvent: "pull_request.edited", rerunFailedJobs: false,
+    } };
+  }
   if (taskId === undefined) {
     return {
       action: "stand-down",
@@ -19430,12 +19449,14 @@ export interface SweepDeps {
     pr: OpenPrView,
     scripts: readonly string[],
   ) => boolean | void | Promise<boolean | void>;
-  /** W1-T3283 — body-only missing-trailer repair. The write itself is the `pull_request.edited`
+  /** Body-only missing gate input repair. The write itself is the `pull_request.edited`
    *  refire; this seam must never re-run a failed Actions job with its stale pre-edit payload. */
   repairMissingTaskTrailer?: (
     pr: OpenPrView,
     repair: MissingTaskTrailerRepair,
   ) => boolean | void | Promise<boolean | void>;
+  /** The whole diff at the observed head, including the text of its added task shards. */
+  readPlanFilingDiffAtHead?: (pr: OpenPrView) => PlanFilingDiffAtHead | Promise<PlanFilingDiffAtHead>;
   /** Repair title/body-only required reds through a pull-request metadata edit. */
   repairMetadata?: (pr: OpenPrView, checks: readonly string[]) => MetadataRepairResult | Promise<MetadataRepairResult>;
   /** Escalate a BLOCKED-AMBIGUOUS PR. `question` is the rung's rendered
@@ -28845,14 +28866,43 @@ async function runSweepPinned(
       reason: seedRead.orphanReason ?? "earlier-run-without-rung" });
   }
 
-  async function applyMissingTaskTrailerRepair(pr: OpenPrView): Promise<
+  async function applyMissingTaskTrailerRepair(pr: OpenPrView, filingOnly?: { canWrite: boolean }): Promise<
     | { handled: false }
     | { handled: true; standDownReason: string }
   > {
-    const decision = missingTaskTrailerRepairDecision(pr);
+    let filingDiff: PlanFilingDiffAtHead | undefined;
+    if (filingOnly) {
+      if (!deps.readPlanFilingDiffAtHead || pr.body === undefined) return { handled: false };
+      const bodyHasGateInput = bodyAlreadyCarriesGateInput(pr.body);
+      const filingIdentity = reviewLedgerKeyFor(undefined, pr.prNumber);
+      if (prior.missingTaskTrailerRepairs.has(`${pr.prNumber}@${pr.headSha}@${filingIdentity}`)) {
+        // The edit refires the body gate and its aggregate. Independent CI reds keep their plan remedy.
+        const redChecks = redCheckNames(pr).filter(name => name !== CI_GATE_CHECK_NAME && name !== REVIEW_CONTEXT);
+        const waitingForBodyGate = redChecks.length === 1 && redChecks[0] === "acceptance-author-gate" &&
+          gateRefusalClass(pr) === "no-header";
+        if (pr.requiredContextsUnreadable === true || pr.checksState === "none" ||
+            (isBlockedCi(pr) && !waitingForBodyGate)) return { handled: false };
+        if (!bodyHasGateInput || (pr.priorReviewAttemptsForInput === 0 && pr.reviewPostRefused !== true && ledgerLines.some(row =>
+          row.step === MISSING_TASK_TRAILER_REPAIR_STEP && row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
+          row.filing_body_digest === prBodyDigest(pr.body)))) {
+          return { handled: true, standDownReason: "plan filing Acceptance block already repaired on this head — awaiting the review of the edited body" };
+        }
+        return { handled: false };
+      }
+      if (bodyHasGateInput) return { handled: false };
+      filingDiff = await deps.readPlanFilingDiffAtHead(pr);
+    }
+    const decision = missingTaskTrailerRepairDecision(pr, filingDiff);
+    if (filingOnly) {
+      if (decision.action !== "repair" || decision.repair.filingCriteria === undefined) return { handled: false };
+      if (!filingOnly.canWrite) {
+        return { handled: true, standDownReason: "derived the plan filing Acceptance block — awaiting a full sweep to edit the body" };
+      }
+    }
     if (decision.action === "ignore") return { handled: false };
     if (decision.action === "stand-down") return { handled: true, standDownReason: decision.reason };
     const repair = decision.repair;
+    const gateInput = repair.trailer ?? "the derived plan-filing Acceptance block";
     const key = `${pr.prNumber}@${pr.headSha}@${repair.taskId}`;
     if (prior.missingTaskTrailerRepairs.has(key)) {
       return {
@@ -28865,14 +28915,14 @@ async function runSweepPinned(
     if (!deps.repairMissingTaskTrailer) {
       return {
         handled: true,
-        standDownReason: `missing trailer repair not wired — derived ${repair.trailer} but left the PR body unchanged`,
+        standDownReason: `missing trailer repair not wired — derived ${gateInput} but left the PR body unchanged`,
       };
     }
     const written = await deps.repairMissingTaskTrailer(pr, repair);
     if (written === false) {
       return {
         handled: true,
-        standDownReason: `missing trailer repair declined while writing ${repair.trailer} — re-derived next pass`,
+        standDownReason: `missing trailer repair declined while writing ${gateInput} — re-derived next pass`,
       };
     }
     prior.missingTaskTrailerRepairs.add(key);
@@ -28883,7 +28933,10 @@ async function runSweepPinned(
       pr_number: pr.prNumber,
       pr_url: pr.prUrl,
       head_sha: pr.headSha,
-      trailer: repair.trailer,
+      ...(repair.filingCriteria === undefined ? { trailer: repair.trailer } : {
+        filing_criteria: repair.filingCriteria,
+        filing_body_digest: prBodyDigest(repair.repairedBody),
+      }),
       refire_event: repair.refireEvent,
       rerun_failed_jobs: repair.rerunFailedJobs,
       scope_overrun_paths: repair.scopeOverrunPaths,
@@ -28892,7 +28945,7 @@ async function runSweepPinned(
     return {
       handled: true,
       standDownReason:
-        `missing trailer repaired by editing the PR body with ${repair.trailer}; GitHub will emit ` +
+        `${repair.trailer === undefined ? "missing Acceptance block" : "missing trailer"} repaired by editing the PR body with ${gateInput}; GitHub will emit ` +
         `pull_request.edited for the fresh body, and no failed job was rerun` +
         (repair.scopeOverrunPaths.length > 0
           ? `; scope overrun reported: ${repair.scopeOverrunPaths.join(", ")}`
@@ -29935,6 +29988,26 @@ async function runSweepPinned(
       }
     }
     let refusedFixHolder: FixDispatchHolder | undefined;
+    if ((disposition === "blocked-fixable" || disposition === "blocked-ambiguous") &&
+        pr.isPlanFiling === true && pr.reviewState === "failure" && pr.criteriaRecoverable === false &&
+        pr.unmetCriteria.length === 0 && !deps.dryRun &&
+        (pr.reviewSummary === undefined || pr.reviewSummary.includes("no acceptance criteria to judge"))) {
+      let filingWait: string | undefined;
+      try {
+        const filingRepair = await applyMissingTaskTrailerRepair(pr, {
+          canWrite: deps.repairAdmissionSurface !== "light" && (deps.actionable?.(disposition) ?? true),
+        });
+        if (filingRepair.handled) filingWait = filingRepair.standDownReason;
+      } catch (error) {
+        const reason = String(error);
+        filingWait = `plan filing body repair failed and will be retried: ${reason}`;
+      }
+      if (filingWait !== undefined) {
+        disposition = "wait";
+        reason = filingWait;
+        ruleBlockerByIndex.set(prIndex, "awaiting-review");
+      }
+    }
     // W1-T5543: fleet filings have their own plan surface; the code rung still never owns one.
     if (planConflictRound || (disposition === "blocked-fixable" && isBlockedCi(pr) && pr.isPlanFiling === true)) {
       const pendingJudgment = judgedUnavailable.get(pr.prNumber);
