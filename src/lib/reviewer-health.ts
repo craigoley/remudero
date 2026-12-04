@@ -527,7 +527,8 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
   }
   if (cls === "posted") {
     notePosted(state, outcome.unit, outcome.at);
-    if (prior === "posted" && rec.unitOutcomeAt?.[outcome.unit] === undefined) {
+    // Keep the newest post: a retest that follows a later refusal elsewhere must not be judged by an earlier post.
+    if (prior === "posted" && outcome.at > (rec.unitOutcomeAt?.[outcome.unit] ?? "")) {
       (rec.unitOutcomeAt ??= {})[outcome.unit] = outcome.at;
     }
   } else if (isFailure(cls) && prior !== "posted") {
@@ -951,6 +952,39 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   return sequential.closes && postFix.stretch >= requiredStretch
     ? { returned: true, judgment: sequentialJudgment, test: { kind: "sequential", logEvidence: sequential.logEvidence, logThreshold: sequential.logThreshold, levelLower: lower } }
     : { returned: false, judgment };
+}
+
+/**
+ * The incident's reviewer SHAs in code order, ending at `current`, for {@link returnedToBaseline}'s sequential close; undefined
+ * when Git cannot prove that order. First results can finish out of code order (a parent's refusals can arrive after its
+ * descendant's), so the path starts at the oldest common ancestor of every incident SHA, not at the first one recorded.
+ * Only incident SHAs on the first-parent ancestry path are kept.
+ */
+export async function sequentialCodeOrder(state: ReviewerHealthState, incident: ReviewerIncident, current: string, git: GitText,
+  cache: Map<string, string> = new Map()): Promise<string[] | undefined> {
+  const from = incident.openingRunFrom ?? openingRunFrom(state, incident.regressedSeq, incident.evidence.run);
+  if (from === undefined) return undefined;
+  const incidentShas = Object.values(state.shas).filter((rec) => !rec.healed && rec.seq >= from)
+    .sort((a, b) => a.seq - b.seq).map((rec) => rec.sha);
+  if (incidentShas.length === 0) return undefined;
+  const start = (await git(["merge-base", "--octopus", ...incidentShas]).catch(() => {
+    // An unreadable ancestry proves no order; a later evaluation can try again.
+    return "";
+  })).trim();
+  if (!SHA.test(start)) return undefined;
+  // Read the whole path. Using only the descendants of the last burst could lose an intermediate SHA.
+  const range = `${start}..${current}`;
+  let ancestry = cache.get(range);
+  if (ancestry === undefined) {
+    ancestry = await git(["rev-list", "--ancestry-path", "--first-parent", "--reverse", range]).catch(() => {
+      // A failed ancestry read confirms no path; a later evaluation can try again.
+      return "";
+    });
+    if (ancestry.length > 0) cache.set(range, ancestry);
+  }
+  const inIncident = new Set(incidentShas);
+  const ordered = [start, ...ancestry.trim().split(/\s+/).filter((value) => SHA.test(value))].filter((sha) => inIncident.has(sha));
+  return ordered.at(-1) === current ? ordered : undefined;
 }
 
 /** Use the timestamped outcomes recorded since upgrade. Known failures across older SHAs can interrupt the clean
@@ -3584,24 +3618,10 @@ export async function evaluateReviewerHealthNow(
       if (back.returned && back.test?.kind !== "sequential") await closeIncident(back.judgment, live, undefined, undefined, back.test);
       else if (back.judgment.state === "healthy" && state.sequentialHistory === 1) {
         const incident = state.incident;
-        const from = incident.openingRunFrom ?? openingRunFrom(state, incident.regressedSeq, incident.evidence.run);
-        const start = from === undefined ? undefined : Object.values(state.shas).find((rec) => rec.seq === from)?.sha;
-        if (start !== undefined) {
-          // Read the whole path. Using only the descendants of the last burst could lose an intermediate SHA.
-          const range = `${start}..${current}`;
-          let ancestry = ancestryPaths.get(range);
-          if (ancestry === undefined) {
-            ancestry = await git(["rev-list", "--ancestry-path", "--first-parent", "--reverse", range]).catch(() => {
-              // A failed ancestry read confirms no path; later evaluations can try again.
-              return "";
-            });
-            if (ancestry.length > 0) ancestryPaths.set(range, ancestry);
-          }
-          const ordered = [start, ...ancestry.trim().split(/\s+/).filter((value) => SHA.test(value))];
-          if (ordered.at(-1) === current) {
-            const checked = returnedToBaseline(state, incident, current, ordered);
-            if (checked.test?.kind === "sequential") sequentialClose = checked;
-          }
+        const ordered = await sequentialCodeOrder(state, incident, current, git, ancestryPaths);
+        if (ordered !== undefined) {
+          const checked = returnedToBaseline(state, incident, current, ordered);
+          if (checked.test?.kind === "sequential") sequentialClose = checked;
         }
       }
     }

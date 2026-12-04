@@ -90,6 +90,48 @@ function afterFix(shape: ReturnType<typeof incidentAt>, posted: number, refused:
   return afterFixInOrder(shape, `${"p".repeat(posted)}${"r".repeat(refused)}`);
 }
 
+/** Git over one first-parent chain of reviewer code, oldest first. */
+function chainGit(chain: string[]): health.GitText {
+  return async (args) => {
+    if (args[0] === "merge-base" && args[1] === "--octopus") {
+      const at = args.slice(2).map((sha) => chain.indexOf(sha));
+      if (at.some((i) => i < 0)) throw new Error("unknown commit");
+      return chain[Math.min(...at)]!;
+    }
+    if (args[0] === "rev-list" && args[1] === "--ancestry-path") {
+      const [from, to] = args.at(-1)!.split("..");
+      return chain.slice(chain.indexOf(from!) + 1, chain.indexOf(to!) + 1).join("\n");
+    }
+    throw new Error(`no git in this fixture: ${args[0]}`);
+  };
+}
+
+/** A two-SHA opening: a parent and its descendant both regressed. `parentLate` records the descendant's first result
+ *  first, as a shadow that spans a main advance can. Returns the state and the code chain through a fixed SHA. */
+function parentAndDescendant(parentLate: boolean, parent = { posted: 0, refused: 2 }, descendant = { posted: 0, refused: 2 }) {
+  const shape = incidentAt({ k: parent.refused, n: parent.posted + parent.refused });
+  const state = shape.state;
+  const p = state.shas[shape.incident.regressedSha]!;
+  const d = shaRecord(fake(`descendant-${parentLate}-${descendant.refused}`), 0, descendant.posted, descendant.refused, tick());
+  // Record order: the descendant first when the parent's results finish late.
+  const first = parentLate ? d : p, second = parentLate ? p : d;
+  first.seq = state.seq;
+  second.seq = state.seq + 1;
+  state.seq += 1;
+  state.shas[d.sha] = d;
+  // Each SHA keeps the level it regressed at, whichever recorded first.
+  for (const [rec, own] of [[p, parent], [d, descendant]] as const) {
+    rec.regressedRun = { k: own.refused, n: own.posted + own.refused, shas: 1, since: null };
+  }
+  const k = parent.refused + descendant.refused, n = k + parent.posted + descendant.posted;
+  const incident = state.incident!;
+  incident.regressedSeq = first.seq;
+  incident.regressedSha = first.sha;
+  incident.openingRunFrom = first.seq;
+  incident.evidence = { ...incident.evidence, sha: second.sha, k, n, run: { shas: 2, since: null } };
+  return { shape, parent: p, descendant: d, chain: [fake("before-incident"), p.sha, d.sha] };
+}
+
 /** The fewest clean reviews (with `per1000` refusals in every thousand) at which the incident closes, and by which test. */
 function closesAt(shape: ReturnType<typeof incidentAt>, per1000: number, max: number, step = 10): { n: number; test: string } | null {
   for (let n = step; n <= max; n += step) {
@@ -141,6 +183,26 @@ test("a fixed partial reviewer regression closes on the sequential test where th
   upgraded.state.shas[saved.sha] = saved;
   assert.equal(afterFixInOrder(upgraded, `${"p".repeat(closed.n - refused)}${"r".repeat(refused)}`, []).test?.kind, "sequential",
     `the saved retests count, and the dated outcomes close it at ${closed.n}`);
+
+  // A shadow that spans a main advance can refuse an affected head on the regressed SHA after that head already posted on
+  // the fixed SHA. The head's next post on the fixed SHA retests it again; its first post must not stand in for it.
+  const replay = structuredClone(shape.state);
+  delete replay.shas[legacy.sha];
+  const fixedSha = fake("fixed-retried");
+  const heads = affectedHeads(replay);
+  const row = (sha: string, unit: string, failed = false) => {
+    const [pr_url, head_sha] = unit.split("#");
+    return { ts: tick(), reviewer_code_sha: sha, pr_url, head_sha,
+      step: failed ? "shadow.review.semantic_setup_refused" : "shadow.review.shadow_verdict" };
+  };
+  health.ingestReviewerHealthRows(replay, [
+    ...heads.map((unit) => row(fixedSha, unit)),
+    row(replay.incident!.regressedSha, heads[0]!, true),
+    row(fixedSha, heads[0]!),
+    ...Array.from({ length: clean.n }, (_, i) => row(fixedSha, `${PULL}/${90_000 + i}#${fake(`retried-${i}`)}`)),
+  ]);
+  assert.equal(health.returnedToBaseline(replay, replay.incident!, fixedSha).test?.kind, "sequential",
+    "the newest post on the fixed SHA retests the head after its late refusal");
 });
 
 test("a reviewer still failing at its regressed level never closes, however long it runs", () => {
@@ -226,7 +288,7 @@ test("a reviewer failing at or above its regressed rate carries no evidence of a
   }
 });
 
-test("the sequential close requires successful reviews of the affected PR heads on later unhealed code", () => {
+test("the sequential close requires successful reviews of the affected PR heads on later unhealed code", async () => {
   const shape = incidentAt({ k: 20, n: 25 });
   const retested = affectedHeads(shape.state);
   const clean = "p".repeat(25);
@@ -315,6 +377,27 @@ test("the sequential close requires successful reviews of the affected PR heads 
   assert.equal(afterFixInOrder(lateIntermediate, "p".repeat(39), recovered.filter((unit) => unit !== head), order).returned, false,
     "an intermediate SHA's late refusal requires a retest");
   assert.equal(afterFixInOrder(lateIntermediate, "p".repeat(39), recovered, order).test?.kind, "sequential");
+
+  // The parent that opened the incident can finish its refusals after its descendant's first refusal. Code order starts at
+  // their common ancestor, so the parent's heads still need a retest whichever result was recorded first.
+  for (const parentLate of [false, true]) {
+    const { shape: pair, parent, descendant, chain } = parentAndDescendant(parentLate);
+    const state = structuredClone(pair.state);
+    const fixed = fake(`fixed-after-pair-${parentLate}`);
+    state.shas[fixed] = patternRecord(fixed, ++state.seq, "p", []);
+    const ordered = await health.sequentialCodeOrder(state, state.incident!, fixed, chainGit([...chain, fixed]));
+    assert.deepEqual(ordered, [parent.sha, descendant.sha, fixed], "the parent stays in the window");
+    const parentHeads = Object.keys(parent.units), descendantHeads = Object.keys(descendant.units);
+    const closesWith = (retested: string[], n: number) => {
+      state.shas[fixed] = patternRecord(fixed, state.shas[fixed]!.seq, "p".repeat(n), retested);
+      return health.returnedToBaseline(state, state.incident!, fixed, ordered).test?.kind;
+    };
+    const n = Array.from({ length: 400 }, (_, i) => i + 1).find((m) => closesWith([...parentHeads, ...descendantHeads], m) === "sequential");
+    assert.ok(n !== undefined, "it closes once every head is retested");
+    for (const m of [n, n * 4]) {
+      assert.notEqual(closesWith(descendantHeads, m), "sequential", `the parent's untested heads keep it open at ${m} (parent late: ${parentLate})`);
+    }
+  }
 });
 
 test("a clean stretch shorter than the regressed sample does not close the incident", () => {
@@ -404,7 +487,7 @@ test("a clean stretch shorter than the regressed sample does not close the incid
   assert.equal(back.test?.kind, "sequential");
 });
 
-test("a storm that came and went is measured at the rate across the whole incident", () => {
+test("a storm that came and went is measured at the rate across the whole incident", async () => {
   // The sequential test's null is the lower of the newest regressed level's exact lower bound and the whole window's:
   // the newest regressed sha refused 3 of 3, but clean shas sat between the regressed ones, so the clean stretch must
   // beat the window's lower rate.
@@ -486,6 +569,30 @@ test("a storm that came and went is measured at the rate across the whole incide
   const withoutNewestLull = sequentialAt(newerWithout);
   const withNewestLull = sequentialAt(newerWith);
   assert.ok(withoutNewestLull && withNewestLull && withNewestLull.n > withoutNewestLull.n);
+
+  // The opening SHA's 2 of 2 can finish after its descendant's first refusal. Measured in code order from their common
+  // ancestor, the window and its bound are the same as when the results arrive in code order.
+  const measured = await Promise.all([false, true].map(async (parentLate) => {
+    const { shape: pair, parent, descendant, chain } = parentAndDescendant(parentLate, { posted: 0, refused: 2 }, { posted: 4, refused: 4 });
+    const state = structuredClone(pair.state);
+    const fixed = fake(`fixed-after-storm-${parentLate}`);
+    state.shas[fixed] = patternRecord(fixed, ++state.seq, "p", []);
+    const ordered = (await health.sequentialCodeOrder(state, state.incident!, fixed, chainGit([...chain, fixed])))!;
+    assert.deepEqual(ordered, [parent.sha, descendant.sha, fixed]);
+    const heads = affectedHeads(state);
+    const at = (path: string[]) => {
+      for (let n = 1; n <= 2_000; n++) {
+        state.shas[fixed] = patternRecord(fixed, state.shas[fixed]!.seq, "p".repeat(n), heads);
+        const back = health.returnedToBaseline(state, state.incident!, fixed, path);
+        if (back.test?.kind === "sequential") return { n, levelLower: back.test.levelLower };
+      }
+      return null;
+    };
+    return { inOrder: at(ordered), withoutParent: at([descendant.sha, fixed]) };
+  }));
+  assert.ok(measured[0]!.inOrder !== null);
+  assert.deepEqual(measured[1]!.inOrder, measured[0]!.inOrder, "a late parent is measured as if it had arrived in code order");
+  assert.notDeepEqual(measured[1]!.withoutParent, measured[0]!.inOrder, "dropping the parent would measure a different window");
 
 });
 

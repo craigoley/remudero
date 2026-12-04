@@ -120,6 +120,7 @@ function harness(t: TestContext, lane: Partial<MainRepairLane> = {}) {
     return { rows: cursor === null && archived.length > 0 ? [...archived] : queue.splice(0), cursor: { liveOffset: 0 } };
   };
   const git: health.GitText = async (args) => {
+    if (args[0] === "merge-base" && args[1] === "--octopus") return args[2]!; // the fixture's SHAs are recorded in code order
     if (args[0] === "rev-list" && args[1] === "--ancestry-path") return args.at(-1)!.split("..")[1]!;
     throw new Error(`no git in this fixture: ${args[0]}`);
   };
