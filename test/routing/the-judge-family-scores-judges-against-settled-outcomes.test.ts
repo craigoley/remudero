@@ -90,17 +90,21 @@ test("W1-T15908 criterion 1: fix-progress settles from the pull request's termin
   assert.equal(settledOutcomeOf("fix-progress", key, AT, { ...evidence([settlePull({ state: "open" })]), asOf: later(8), pullsReadAt: null }), null,
     "a store GitHub never read settles no open pull");
   const openPull = { ...pull(6, {}), state: "open" as const, mergedAt: null, closedAt: null };
-  const storeRead = (asOf: string | null, state: "complete" | "partial" = "complete") => {
+  const storeRead = (asOf: string | null, state: "complete" | "partial" = "complete", unboundedReadAt: string | null = asOf) => {
     const cursors = { ...emptyRepoStore().cursors, pulls: { ...emptyRepoStore().cursors.pulls,
       state: asOf === null ? "never-read" as const : state, asOf,
       ...(state === "partial" ? { resumePage: 2, head: { state: "observed" as const, asOf: later(8), reason: null } } : {}) } };
     const snapshot = buildFieldTrialsFlowSnapshot({ asOf: later(8), sources: [{ label: "core", repo: REPO, ledger: ledger([compared("fix-progress", `PR6@${head(6)}`, "continue", "escalate")]) }],
-      github: { version: "field-trials-github-v1", repos: { [REPO]: { ...emptyRepoStore(), pulls: { [openPull.nodeId]: openPull }, cursors } } } });
+      github: { version: "field-trials-github-v1", repos: { [REPO]: { ...emptyRepoStore(), pulls: { [openPull.nodeId]: openPull }, cursors } } },
+      ...(unboundedReadAt === null ? {} : { githubUnboundedReadAt: unboundedReadAt }) });
     return Object.values(snapshot.families.judges).flatMap((partition) => partition.cells)
       .find((cell) => cell.role === "fix-progress" && cell.model === MODEL && cell.basis === "live")?.settled?.settled;
   };
   assert.deepEqual([storeRead(later(1)), storeRead(later(7.5)), storeRead(later(8), "partial"), storeRead(null)], [0, 1, 0, 0],
     "through the snapshot, only a completed sweep can settle a cached-open pull; page-one and bounded-read timestamps are not per-pull evidence");
+  // A sweep a bounded (`--max-pages`) or offline run left complete is not this run's own unbounded read: unsettled.
+  assert.deepEqual([storeRead(later(7.5), "complete", null), storeRead(later(7.5), "complete", later(8))], [0, 0],
+    "only a sweep this run's own unbounded pass completed settles a cached-open pull; a bounded or offline run's is W1-T15996's");
   assert.equal(settledOutcomeOf("fix-progress", `PR2@${head(2)}`, AT, evidence([settlePull({ mergedAt: later(1) })])), null, "an unknown pull request");
   assert.equal(settledOutcomeOf("fix-progress", "unknown", AT, evidence([settlePull({ mergedAt: later(1) })])), null, "a key with no pull request");
   assert.equal(settledOutcomeOf("fix-progress", key, null, evidence([settlePull({ mergedAt: later(1) })])), null, "a judgment with no time");
@@ -122,15 +126,26 @@ test("W1-T15908 criterion 1: fix-progress settles from the pull request's termin
 });
 
 test("W1-T15908 criterion 2: ci-judge settles from the merged pull request's post-merge CI on main, every arm read on three options", () => {
-  const red = { step: "main.health.observed", ts: later(1), branch: "main", sha: sha(10), state: "red", decided_by_sha: sha(10) };
+  const red = { step: "main.health.observed", ts: later(1), branch: "main", sha: sha(10), state: "red", decided_by_sha: sha(10), failing_checks: ["ci"] };
   const green = { step: "main.health.observed", ts: later(1), branch: "main", sha: sha(11), state: "green", decided_by_sha: sha(11) };
-  const borrowed = { step: "main.health.observed", ts: later(1), branch: "main", sha: sha(13), state: "red", decided_by_sha: sha(99) };
+  const borrowed = { step: "main.health.observed", ts: later(1), branch: "main", sha: sha(13), state: "red", decided_by_sha: sha(99), failing_checks: ["test-slow"] };
   const legacy = { step: "main.health.observed", ts: later(1), sha: sha(14), state: "green" };
   const pending = { step: "main.health.observed", ts: later(1), sha: sha(15), state: "pending" };
   assert.deepEqual(projectJudgeSettlementRow(red), { kind: "main-ci", sha: sha(10), state: "red" });
   // Main moved on before CI was observed: the row names the newer tip in sha and the merge commit whose run decided it.
   assert.deepEqual(projectJudgeSettlementRow(borrowed), { kind: "main-ci", sha: sha(99), state: "red" }, "a run settles the commit that ran it");
   assert.deepEqual(projectJudgeSettlementRow(legacy), { kind: "main-ci", sha: sha(14), state: "green" }, "a legacy row decided its own sha");
+  // A legacy red that only a separate workflow made (a guard workflow, the per-commit tripwire) is not CI's red.
+  const legacyGuardRed = { step: "main.health.observed", ts: later(1), sha: sha(48), state: "red", decided_by_sha: sha(48),
+    failing_checks: ["main-plan-guard"], reason: "main guard workflow(s) failed on main: main-plan-guard" };
+  const legacyTripwireRed = { step: "main.health.observed", ts: later(1), sha: sha(49), state: "red", decided_by_sha: sha(49), failing_checks: ["main-tripwire"] };
+  const legacyGuardAndCi = { ...legacyGuardRed, sha: sha(50), decided_by_sha: sha(50), failing_checks: ["ci", "main-plan-guard"],
+    reason: "main guard workflow(s) failed on main: main-plan-guard; ci failed" };
+  assert.deepEqual([legacyGuardRed, legacyTripwireRed, { ...legacyTripwireRed, failing_checks: undefined }].map(projectJudgeSettlementRow),
+    [undefined, undefined, undefined], "a legacy red names no failing CI check: it settles nothing");
+  assert.deepEqual(projectJudgeSettlementRow(legacyGuardAndCi), { kind: "main-ci", sha: sha(50), state: "red" }, "a legacy red that names CI is CI's");
+  const guardBeside = evidence([], [{ step: "main.health.observed", ts: later(1), sha: sha(48), state: "green", decided_by_sha: sha(48) }, legacyGuardRed]);
+  assert.equal(guardBeside.mainCi.get(sha(48)), "green", "a guard-only legacy red never overrides green CI on the same commit");
   assert.equal(projectJudgeSettlementRow(pending), undefined);
   // The deciding commit's own CI is ci_sha and ci_state: main reads undetermined while a newer commit still runs, or
   // stale, or red for a failed guard workflow, or a red cleared at the head, yet the merge commit's CI concluded.
@@ -292,7 +307,7 @@ test("W1-T15908 criterion 4: each live cell carries settled and correct answers,
   assert.deepEqual(noEvidence.map((row) => [row.side ?? "shadow", row.settledOutcome]), [["shadow", null], ["primary", null]]);
   // Private by construction: no pull request number, head or sha enters a cell, and the snapshot names them as private keys.
   const snapshot = buildFieldTrialsFlowSnapshot({ asOf: AS_OF, sources: [{ label: "core", repo: REPO, ledger: ledger([...rows,
-    { step: "main.health.observed", ts: later(1), sha: sha(10), state: "red", decided_by_sha: sha(10) },
+    { step: "main.health.observed", ts: later(1), sha: sha(10), state: "red", decided_by_sha: sha(10), failing_checks: ["ci"] },
     { step: "review.posted", ts: later(1), pr_number: 20, head_sha: head(200), state: "success" }]) }],
   github: { version: "field-trials-github-v1", repos: { [REPO]: { ...emptyRepoStore(), pulls: Object.fromEntries(pulls.map((p) => [p.nodeId, p])) } } } });
   const text = JSON.stringify(snapshot.families.judges);

@@ -165,6 +165,16 @@ function pullDecisionKey(row: Record<string, unknown>): string | null {
   return prNumber === undefined || head === null ? null : `${prNumber}@${head}`;
 }
 
+const LEGACY_GUARD_REASON = /^main guard workflow\(s\) failed on main: ([^;]+)/;
+
+/** W1-T15908: whether a legacy `main.health.observed` red names a failing check that is neither the main-tripwire nor
+ *  a guard workflow its reason names. */
+function legacyRedNamesCi(row: Record<string, unknown>): boolean {
+  const failing = Array.isArray(row.failing_checks) ? row.failing_checks.map(String) : [];
+  const guards = new Set((LEGACY_GUARD_REASON.exec(typeof row.reason === "string" ? row.reason : "")?.[1] ?? "").split(", "));
+  return failing.some((name) => name !== "main-tripwire" && !guards.has(name));
+}
+
 /**
  * W1-T15908: a `main.health.observed` row's concluded CI, green or red, keyed by the commit whose required checks
  * decided it: `ci_sha` and `ci_state`, which main's own state can differ from (a newer commit still running, staleness,
@@ -178,6 +188,9 @@ export function projectJudgeSettlementRow(row: Record<string, unknown>): JudgeSe
     const sha = current ? text(row.ci_sha) : text(row.decided_by_sha) ?? text(row.sha);
     const state = current ? row.ci_state : row.state;
     if (sha === null || (state !== "green" && state !== "red")) return undefined;
+    // A row from before `ci_state` carries main's state, which a separate workflow (the per-commit tripwire, a failed
+    // guard workflow) can turn red beside passing CI: its red is CI's only when a failing check other than those is named.
+    if (!current && state === "red" && !legacyRedNamesCi(row)) return undefined;
     return { kind: "main-ci", sha, state };
   }
   if (row.step !== REVIEW_POSTED_STEP) return undefined;
