@@ -518,4 +518,8 @@ test("W1-T15992 criterion 1: a bot's non-blocking review note beside the CodeQL 
   const otherBot = { body: "Consider a guard.", user: { login: "remudero-fleet[bot]", type: "Bot" } };
   assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [botThread(), otherBot])), "non-codeql",
     "a bot comment without the marker still refuses the route");
+  const citing = { ...note("Bot"), body: `${note("Bot").body} — see https://github.com/${OWNER}/${REPO}/security/code-scanning/${ALERT}` };
+  assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [citing])), "unthreaded",
+    "a note quoting the alert URL is not the scanner's thread");
+  assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [botThread(), citing])), "codeql-singleton");
 });

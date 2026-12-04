@@ -1183,7 +1183,9 @@ export function classifyScannerBlocker(
     return ambiguousScanner("stale", `the PR head moved between the listing and the merge-fact read`);
   }
   const alertNumber = alert.number;
-  if (!threads.some((c) => threadCitesAlert(c, alertNumber))) {
+  // Only the code-scanning bot's own unmarked thread is evidence: a review note may quote the alert URL.
+  const scannerThreads = threads.filter((c) => (c.user ? c.user.login : undefined) === CODE_SCANNING_BOT_LOGIN && !reviewNote(c));
+  if (!scannerThreads.some((c) => threadCitesAlert(c, alertNumber))) {
     return ambiguousScanner("unthreaded", `no code-scanning review thread cites alert #${alertNumber}`);
   }
   return {
