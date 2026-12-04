@@ -11,6 +11,10 @@ function criterion(pattern: string, claim = "The replay sample uses the ledger r
   return { claim, proof: `grep: ${pattern} in ${target}` };
 }
 
+function guardCriterion(pattern: string): AcceptanceCriterion {
+  return { ...criterion(pattern), kind: "guard" };
+}
+
 function task(acceptance: AcceptanceCriterion[]): Task {
   return {
     id: "W1-T16037", title: "Use the ledger reader in replay sampling", repo: "remudero", depends_on: [],
@@ -47,4 +51,9 @@ test("W1-T16037 criterion 2: lint preserves other grep patterns and unchanged pr
 
   assert.equal(lintTask(task([...otherProofs, inherited]), { baseAcceptance }).ok, true);
   assert.equal(lintTask(task([inherited])).ok, true);
+});
+
+test("W1-T16037 criterion 3: guard grep criteria are outside this proof check", () => {
+  const result = lintTask(task([guardCriterion("relint_real_child_fixture_discriminates_head")]), { baseAcceptance: [] });
+  assert.equal(result.violations.some((finding) => finding.check === check), false);
 });

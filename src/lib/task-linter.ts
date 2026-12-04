@@ -1261,7 +1261,7 @@ function proofGrepBareIdentifierViolations(task: Task, opts: LintOpts): LintViol
   ]);
   const violations: LintViolation[] = [];
   for (const [i, criterion] of current.entries()) {
-    if (!judged.has(criterion) || criterion.satisfied_by) continue;
+    if (!judged.has(criterion) || criterion.satisfied_by || (criterion as { kind?: unknown }).kind === "guard") continue;
     const proof = parseWhitelistedProof(criterion.proof ?? "");
     if (!proof || proof.authorSelectedArgv) continue;
     const target = proofGrepPatternAndPath(proof);
