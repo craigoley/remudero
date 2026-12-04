@@ -14,7 +14,7 @@ import { deriveAnalyticsSnapshot } from "#src/lib/analytics-route.js";
 import { analyticsSourceBodies, type AnalyticsViewData } from "#src/lib/analytics-view.js";
 import { systemClock, type Clock } from "#src/lib/clock.js";
 import { buildAttentionCensus, listThreadViews } from "#src/lib/inbox-responder.js";
-import { plainInboxMessage } from "#src/lib/inbox-plain.js";
+import { plainInboxMessage, plainSourceFingerprint, plainStorePath, plainTemplate } from "#src/lib/inbox-plain.js";
 import { daemonInstanceRegistryPath } from "#src/lib/deployer.js";
 import { createHostView, type HostViewData } from "#src/lib/host-view.js";
 import { writePersistedInbox } from "#src/lib/fleet-lane.js";
@@ -160,7 +160,12 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
       issuedBy: "operator", issuedAt: iso(100_000), clearPolicy: "explicit-clear-required", affectedCapabilities: "*", affectedDelegationClasses: "*", incidentReceiptId: "incident-1" } },
   ].map((row) => `${JSON.stringify(row)}\n`).join(""));
   // One operator proposal and one feedback entry, so the slow lane's two views carry items to validate.
-  writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [{ id: "ruling:schema", summary: "a ruling", evidenceAnchors: [] }] }));
+  const proposal = { id: "ruling:schema", summary: "a ruling", evidenceAnchors: [] };
+  writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [proposal] }));
+  writeFileSync(plainStorePath(stateDir), JSON.stringify({ [proposal.id]: {
+    ...plainTemplate(proposal), source: "writer", sourceFingerprint: plainSourceFingerprint(proposal),
+    host_note: "internal writer metadata",
+  } }));
   mkdirSync(join(root, "plan", "feedback"), { recursive: true });
   writeFileSync(join(root, "plan", "feedback", "fb-schema.yaml"), ["id: fb-schema", `ts: '${iso(60_000)}'`, "raw: a fixture note", "attachments: []", "origin: cli", "status: new", "proposal_pr: null", ""].join("\n"));
   createRepositoriesSourcePublisher({ stateDir, instances: () => repositoriesSources(deps) })();
@@ -310,7 +315,9 @@ test("every registered view body validates against its declared schema", async (
   const instances = bodies.get("instances")!.data as InstancesData;
   assert.deepEqual(instances.instances.map((i) => [i.id, i.registered, i.served, i.project]), [["core", true, true, "remudero"]], JSON.stringify(instances));
   assert.deepEqual(repos.projects.map((p) => [p.project, p.worst.repoName]), [["remudero", "remudero"]]);
-  assert.deepEqual((bodies.get("inbox")!.data as { items: Array<{ proposalId: string; lane?: string }> }).items.map((i) => [i.proposalId, i.lane]), [["ruling:schema", "notReady"]]);
+  const inbox = bodies.get("inbox")!.data as { items: Array<{ proposalId: string; lane?: string; plain: { source: string } }> };
+  assert.deepEqual(inbox.items.map((i) => [i.proposalId, i.lane, i.plain.source]), [["ruling:schema", "notReady", "writer"]],
+    "the schema check exercises a cached writer card");
   assert.deepEqual((bodies.get("feedback")!.data as { entries: Array<{ id: string }> }).entries.map((e) => e.id), ["fb-1", "fb-schema"]);
   const host = bodies.get("host")!.data as HostViewData;
   assert.deepEqual([host.skills.length, host.selfMeasurement.status, host.gauges.rateLimitRemaining, host.accountUsage.accountUuid !== undefined], [1, "ok", 4321, true], JSON.stringify(host));

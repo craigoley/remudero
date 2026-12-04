@@ -82,8 +82,14 @@ export function optionAction(intent: OptionIntent, lane: InboxOptionLane, propos
 /** Serve a plain message with each option's intent and, where a route is valid, its action. An option
  *  stored without an intent is served as "reply" with no action until the backfill re-writes it. */
 export function servePlainOptions(plain: PlainInboxMessage, lane: InboxOptionLane, proposalId: string, informational = false): ServedPlainInboxMessage {
+  // Cached cards can contain disk fields outside the public inbox schema.
   return {
-    ...plain,
+    headline: plain.headline,
+    whatHappened: plain.whatHappened,
+    whatWeNeed: plain.whatWeNeed,
+    ifNothingHappens: plain.ifNothingHappens,
+    source: plain.source,
+    ...(plain.sourceFingerprint === undefined ? {} : { sourceFingerprint: plain.sourceFingerprint }),
     options: plain.options.map((o): ServedPlainOption => {
       const option: ServedPlainOption = { label: o.label, consequence: o.consequence, intent: o.intent ?? "reply" };
       if (o.intent === undefined) return option;

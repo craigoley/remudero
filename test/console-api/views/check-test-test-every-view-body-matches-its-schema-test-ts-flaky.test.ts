@@ -3,6 +3,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
+import { plainSourceFingerprint, plainStorePath, plainTemplate } from "#src/lib/inbox-plain.js";
 import { INBOX_VIEW_NAME, INBOX_VIEW_VERSION, refreshInboxClassification, type InboxViewData } from "#src/lib/inbox-view.js";
 import type { InboxNotReadyItem } from "#src/lib/panel-graph.js";
 import { flushReadModelTransactions } from "#src/lib/read-model-db.js";
@@ -26,6 +27,12 @@ test("W1-T10249: check:test:test/every-view-body-matches-its-schema.test.ts:flak
   writeFileSync(ledgerPath, "");
   const proposal = { id: "verify-human:W3-T7", summary: "A proposed change needs a decision.", evidenceAnchors: [] };
   writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [proposal] }));
+  const plain = plainTemplate(proposal);
+  writeFileSync(plainStorePath(stateDir), JSON.stringify({ [proposal.id]: {
+    ...plain, source: "writer", sourceFingerprint: plainSourceFingerprint(proposal),
+    host_note: "internal writer metadata",
+    options: plain.options.map((option) => ({ ...option, host_note: "internal option metadata" })),
+  } }));
 
   const { bodies } = await refreshInboxClassification({
     root, inboxRoot: root, planPath, ledgerPath,
@@ -55,6 +62,7 @@ test("W1-T10249: check:test:test/every-view-body-matches-its-schema.test.ts:flak
   const data = decisionPage.body.data as Omit<InboxViewData, "items"> & { items: Array<InboxNotReadyItem & { lane: string }> };
   assert.deepEqual(data.items.map(({ proposalId, lane }) => [proposalId, lane]), [[proposal.id, "notReady"]]);
   const [item] = data.items;
+  assert.equal(item?.plain.source, "writer", "the stored card is served");
   assert.deepEqual(item?.plain.options.find(({ intent }) => intent === "keep")?.action, {
     method: "POST", path: "/v1/inbox/keep", fields: { proposalId: proposal.id }, input: "reason",
   });
