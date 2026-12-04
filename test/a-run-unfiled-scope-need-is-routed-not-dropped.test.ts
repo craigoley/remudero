@@ -76,6 +76,8 @@ function fixture(paths: string[]) {
       ledgerPath: join(repo.dir, "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, extra) => rows.push({ step, task_id: "PR-10852", pr_number: 10852, ...extra }),
       say: () => {}, account: (r) => r,
+      // The pushed head's provenance is read from the worktree, never from GitHub.
+      readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
     },
   };
   return { repo, run, rows, issues, headSha, put, counts: () => ({ pushes, amendments }),

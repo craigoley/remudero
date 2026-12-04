@@ -119,6 +119,50 @@ export const FAIL_OPEN_VERIFY_HUMAN_VERDICT: VerifyHumanVerdict = {
 
 const VALID_DECISIONS = new Set<VerifyHumanDecision>(["needs_operator", "automate", "backlog"]);
 
+interface LifetimeObservation {
+  taskId: string;
+  attributableDispatches: number;
+  capacityRefusals: number;
+  openPrEvidence: number;
+  mergeEvidence: number;
+  lastVerdict: string;
+  terminalVerdicts: number;
+  contractDigest: string;
+  ruling?: { date: string; decision: "automate" | "needs_operator" };
+}
+
+function doublingBucket(count: number): number {
+  return count === 0 ? 0 : 2 ** Math.floor(Math.log2(count));
+}
+
+export function lifetimeObservationKey(evidence: LifetimeObservation): string {
+  const { taskId, attributableDispatches, capacityRefusals, openPrEvidence, mergeEvidence,
+    lastVerdict, terminalVerdicts, ruling, contractDigest } = evidence;
+  return `${taskId}:adaptive-lifetime=${doublingBucket(attributableDispatches)}:capacity=${doublingBucket(capacityRefusals)}:` +
+    `open=${doublingBucket(openPrEvidence)}:merged=${doublingBucket(mergeEvidence)}:` +
+    `last=verdict:${lastVerdict}:${doublingBucket(terminalVerdicts)}` +
+    (ruling ? `:ruling=${ruling.date}:${ruling.decision}` : "") +
+    `:contract=${contractDigest}`;
+}
+
+const STORED_LIFETIME_KEY = /^[^:]+:adaptive-lifetime=\d+:capacity=\d+:open=\d+:merged=\d+:last=verdict:[^:]*:\d+(?::ruling=\d{4}-\d{2}-\d{2}:(?:automate|needs_operator))?:contract=[a-f0-9]{12}$/;
+const STORED_LIFETIME_COUNTS = /(:adaptive-lifetime=|:capacity=|:open=|:merged=|:last=verdict:[^:]*:)(\d+)(?=:)/g;
+
+/** Use the latest lifetime verdict per task. A verdict kind can recur within a bucket after an
+ * intervening change, and only the intervening verdict represents the last observed state. */
+export function latestLifetimeVerdictRows(rows: readonly Record<string, unknown>[]): Record<string, unknown>[] {
+  const latest = new Map<string, Record<string, unknown>>();
+  for (const row of rows) {
+    if (row.step !== VERIFY_HUMAN_JUDGED_STEP || typeof row.task_id !== "string" ||
+        typeof row.observed_state !== "string" || !STORED_LIFETIME_KEY.test(row.observed_state)) continue;
+    // Rebucketing is idempotent and keeps a pre-upgrade verdict settled at non-edge counts.
+    const observed_state = row.observed_state.replace(STORED_LIFETIME_COUNTS,
+      (_, prefix: string, count: string) => `${prefix}${doublingBucket(Number(count))}`);
+    latest.set(row.task_id, { ...row, observed_state });
+  }
+  return [...latest.values()];
+}
+
 /**
  * DESIGN (iv): judge once per OBSERVED STATE, never once per poll. 56 shards times every refresh
  * is a token event, not a sweep.
