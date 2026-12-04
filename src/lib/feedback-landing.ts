@@ -139,7 +139,8 @@ const LANDING_AUTHOR_EMAIL = "318611788+remudero-fleet[bot]@users.noreply.github
 type GitExec = (args: string[], opts?: { env?: NodeJS.ProcessEnv }) => string;
 type GhExec = (args: string[]) => string;
 type GitExecAsync = (args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<string>;
-type GhExecAsync = (args: string[]) => Promise<string>;
+/** `fresh` asks the read broker to revalidate rather than answer from its cache. */
+type GhExecAsync = (args: string[], read?: { fresh?: true }) => Promise<string>;
 export type LandingReviewRequest = (prUrl: string) => void | Promise<void>;
 
 export interface LandingRepository {
@@ -253,7 +254,7 @@ const isNetAsk = (ask: LandingAsk): ask is NetAsk => "runAsync" in ask;
 /** Every git and gh verb as a yieldable ask (W1-T5672 network, W1-T9638 local): awaited per poll, inline at boot. */
 interface LandingNet {
   git(args: string[], opts?: { env?: NodeJS.ProcessEnv }): NetSteps;
-  gh(args: string[]): NetSteps;
+  gh(args: string[], read?: { fresh?: true }): NetSteps;
 }
 
 function landingNet(git: GitExec, gh: GhExec, seam: { gitAsync?: GitExecAsync; ghAsync?: GhExecAsync } = {}): LandingNet {
@@ -265,11 +266,11 @@ function landingNet(git: GitExec, gh: GhExec, seam: { gitAsync?: GitExecAsync; g
         runAsync: () => (seam.gitAsync ? seam.gitAsync(args, opts) : Promise.resolve().then(() => git(args, opts))),
       }) as string;
     },
-    *gh(args) {
+    *gh(args, read) {
       return (yield {
         verb: "gh",
         run: () => gh(args),
-        runAsync: () => (seam.ghAsync ? seam.ghAsync(args) : Promise.resolve().then(() => gh(args))),
+        runAsync: () => (seam.ghAsync ? seam.ghAsync(args, read) : Promise.resolve().then(() => gh(args))),
       }) as string;
     },
   };
@@ -385,7 +386,7 @@ function defaultGitAsync(root: string): GitExecAsync {
 
 /** {@link defaultGh} through the paced, timeout-bound async transport (W1-T5672). */
 function defaultGhAsync(): GhExecAsync {
-  return (args) => ghTextAsync(args);
+  return (args, read) => ghTextAsync(args, read?.fresh === true ? { fresh: true } : {});
 }
 
 /** Remove only redundant untracked queue copies whose exact bytes are already readable from
@@ -2924,11 +2925,12 @@ function* landingCheckTiming(
     }
     if (checks !== "none") {
       if (history.head === pr.headRefOid) return undefined; // Later attempts do not time the first check.
-      const times = pr.statusCheckRollup!.filter((check) => (check.name ?? check.context) !== "remudero-review")
+      // A check registers no later than this first read sees it, nor than a start or creation time it reports.
+      // A queued check reports neither, and a start can trail registration by the runner queue.
+      const reported = pr.statusCheckRollup!.filter((check) => (check.name ?? check.context) !== "remudero-review")
         .map((check) => Date.parse(check.startedAt ?? check.createdAt ?? ""))
         .filter((at) => at >= headMs && at <= now);
-      if (times.length === 0) return undefined;
-      const slowestMs = Math.max(slowest ?? 0, Math.min(...times) - headMs);
+      const slowestMs = Math.max(slowest ?? 0, Math.min(now, ...reported) - headMs);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(`${path}.${process.pid}.tmp`, `${JSON.stringify({ head: pr.headRefOid, slowestMs })}\n`, "utf8");
       renameSync(`${path}.${process.pid}.tmp`, path);
@@ -3516,7 +3518,9 @@ function* taskFilesLandingSteps(
     const sealed = function* (): Generator<LandingAsk, TaskFilesLandingResult | undefined, AskReply> {
       let open: OpenLandingPr[];
       try {
-        open = JSON.parse(yield* net.gh(sealListingArgs(kind.prHead, landingRepoArgs(kind)))) as OpenLandingPr[];
+        // A cached listing could still show no checks, so the read that authorizes replacing that head is fresh.
+        const fresh = rebuilding?.missingChecksReason === undefined ? undefined : { fresh: true as const };
+        open = JSON.parse(yield* net.gh(sealListingArgs(kind.prHead, landingRepoArgs(kind)), fresh)) as OpenLandingPr[];
       } catch (e) {
         const reason = `the open pull requests of ${kind.branch} cannot be read, so the landing waits: ${String((e as Error)?.message ?? e)}`;
         return wait(reason);

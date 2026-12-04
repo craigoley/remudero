@@ -37,6 +37,9 @@ function landing(t: TestContext) {
   let closed = false;
   let listedHead: string | undefined;
   let readChecks: () => unknown = () => [];
+  /** The Mac read broker's opaque cache: an unfresh listing returns the last one it stored. */
+  let brokerCache: Map<string, string> | undefined;
+  const listingReads: Array<"fresh" | "cached" | "live"> = [];
   const head = () => origin.git("rev-parse", `refs/heads/${branch}`);
   const gh = (args: string[]): string => {
     if (args[0] === "pr" && args[1] === "list") {
@@ -59,8 +62,22 @@ function landing(t: TestContext) {
     assert.deepEqual(args.slice(0, 3), ["api", "-X", "PATCH"]);
     return "{}";
   };
+  const ghAsync = async (args: string[], read: { fresh?: true } = {}): Promise<string> => {
+    if (brokerCache === undefined || args[0] !== "pr" || args[1] !== "list") return gh(args);
+    const key = JSON.stringify(args);
+    const cached = brokerCache.get(key);
+    if (read.fresh !== true && cached !== undefined) {
+      listingReads.push("cached");
+      return cached;
+    }
+    listingReads.push(read.fresh === true ? "fresh" : "live");
+    const listed = gh(args);
+    brokerCache.set(key, listed);
+    return listed;
+  };
   return {
-    dir, origin, clone, head, rows,
+    dir, origin, clone, head, rows, listingReads,
+    broker: () => { brokerCache = new Map(); },
     checks: (reader: () => unknown) => { readChecks = reader; },
     conflict: () => { mergeable = "CONFLICTING"; },
     reportHead: (sha: string | undefined) => { listedHead = sha; },
@@ -77,7 +94,7 @@ function landing(t: TestContext) {
       process.env.GIT_COMMITTER_DATE = iso(at);
       try {
         return await withLiveWritesAllowed(() => landTaskFilesAsync(clone.dir, edits.map(input), {
-          stateRoot: dir, gh, clock: fixedClock(at), targetRepository: repo, sourceRepository: repo,
+          stateRoot: dir, gh, ghAsync, clock: fixedClock(at), targetRepository: repo, sourceRepository: repo,
           planPrPreflight: () => ({ ok: true, failures: [], unreadable: [] }),
           log: (step, fields) => rows.push({ step, ...fields }),
         }));
@@ -137,15 +154,6 @@ test("W1-T16049 criterion 2: a fresh head waits, other check states keep their d
   assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
   const original = f.head();
   assert.equal((await f.land(epoch + 10 * minute, [paths[1]])).pushed, false, "no history uses the sweep's missing-check bound");
-  for (const state of [[check("")], [check("SUCCESS")], undefined]) {
-    f.checks(() => state);
-    assert.equal((await f.land(epoch + 11 * minute)).pushed, false);
-    assert.equal(f.head(), original);
-  }
-  f.checks(() => { throw new Error("GitHub listing unavailable"); });
-  assert.match((await f.land(epoch + 11 * minute)).error ?? "", /landing waits/);
-  assert.equal(f.head(), original);
-
   f.checks(() => []);
   f.reportHead("a".repeat(40));
   assert.equal((await f.land(epoch + 11 * minute)).pushed, false, "an unread head age cannot establish a stall");
@@ -162,6 +170,18 @@ test("W1-T16049 criterion 2: a fresh head waits, other check states keep their d
 
   f.checks(() => []);
   assert.equal((await f.land(epoch + 12 * minute)).pushed, false, "the late check extends the learned bound");
+  // Past that bound, because the first read that sees a registered check times this head.
+  const pastBound = epoch + 22 * minute + 1;
+  for (const state of [[check("")], [check("SUCCESS")], undefined]) {
+    f.checks(() => state);
+    assert.equal((await f.land(pastBound)).pushed, false);
+    assert.equal(f.head(), original);
+  }
+  f.checks(() => { throw new Error("GitHub listing unavailable"); });
+  assert.match((await f.land(pastBound)).error ?? "", /landing waits/);
+  assert.equal(f.head(), original);
+
+  f.checks(() => []);
   assert.equal((await f.land(epoch + 23 * minute)).pushed, true);
   const rebuilt = f.head();
   const tree = f.origin.git("rev-parse", `${rebuilt}^{tree}`);
@@ -195,4 +215,53 @@ test("a stale landing closes with its reason once main already carries every que
   assert.equal(f.head(), oldHead);
   const closed = f.rows.findLast(({ step }) => step === "task_files_landing.closed");
   assert.match(String(closed?.rebuild_reason), /registered no checks.*sweep fallback/);
+});
+
+test("W1-T16049 criterion 1: the first read that sees a registered check times it, before the check starts on a runner", async (t) => {
+  const f = landing(t);
+  assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
+  f.checks(() => [check("")]);
+  assert.equal((await f.land(epoch + 12 * minute)).pushed, false, "a queued check reports no start time and is still registered");
+  f.checks(() => [check("", iso(epoch + 13 * minute))]);
+  assert.equal((await f.land(epoch + 13 * minute)).pushed, false, "its later start adds the runner queue, not the registration");
+  f.checks(() => [check("FAILURE", iso(epoch + 13 * minute))]);
+  const secondPush = epoch + 14 * minute;
+  assert.equal((await f.land(secondPush, [paths[1]])).pushed, true);
+  const stuck = f.head();
+
+  f.checks(() => []);
+  assert.equal((await f.land(secondPush + 11 * minute)).pushed, false, "the observed registration replaces the sweep fallback");
+  assert.equal((await f.land(secondPush + 24 * minute)).pushed, false, "twelve observed minutes plus margin");
+  assert.equal((await f.land(secondPush + 24 * minute + 1)).pushed, true);
+  const row = f.rows.findLast(({ step }) => step === "task_files_landing.opened");
+  assert.deepEqual(row?.rebuilt, {
+    head_sha: stuck, checks: "none", failing_checks: [],
+    reason: "the head registered no checks after 1440001 ms (bound 1440000 ms from landing history)",
+  });
+});
+
+test("W1-T16049 criterion 2: the final seal reads past the broker cache before it replaces or closes a head with no checks", async (t) => {
+  const f = landing(t);
+  assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
+  const original = f.head();
+  f.broker();
+  let listings = 0;
+  f.checks(() => ++listings === 1 ? [] : [check("", iso(epoch + 11 * minute))]);
+  assert.equal((await f.land(epoch + 11 * minute)).pushed, false, "a check that registered after the first read stops the replacement");
+  assert.deepEqual(f.listingReads, ["live", "fresh"]);
+  assert.equal(f.head(), original);
+
+  const g = landing(t);
+  assert.equal((await g.land(epoch, [paths[0]])).pushed, true);
+  const held = g.head();
+  g.clone.git("cherry-pick", held);
+  g.clone.git("push", "origin", "HEAD:main");
+  g.broker();
+  let reads = 0;
+  g.checks(() => ++reads === 1 ? [] : [check("", iso(epoch + 11 * minute))]);
+  const kept = await g.land(epoch + 11 * minute);
+  assert.equal(g.rows.some(({ step }) => step === "task_files_landing.closed"), false, "a check that registered after the first read keeps it open");
+  assert.equal(kept.prUrl, "https://github.com/example/landing/pull/1");
+  assert.equal(g.head(), held);
+  assert.deepEqual(g.listingReads, ["live", "fresh"]);
 });
