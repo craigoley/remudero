@@ -45,9 +45,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
-import { ghExec, ghTextAsync } from "./github-transport.js";
+import { ghExec, ghTextAsync, ghWriteActorLogin } from "./github-transport.js";
 import { appendLedger, type LedgerWriterDeps } from "./ledger.js";
-import { appendQuestionAnswer } from "./worker.js";
+import { appendQuestionAnswer, type QuestionAnswerEntry } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { contributionOriginFromRest, feedbackContentDigest, observeFeedbackSource, readAdmissionRestAsync,
   type AdmissionRead, type AdmissionSettings, type FeedbackAdmissionSubject } from "./contributor-admission.js";
@@ -103,10 +103,9 @@ export interface EscalationIssueReaction {
    *  `rocket`, `eyes`) — only `+1`/`-1` are ever acted on; every other content is skipped. */
   content: string;
   authorLogin: string;
-  /** `"User"` or `"Bot"` (GitHub's `user.type`) — same defense-in-depth as {@link
-   *  EscalationIssueComment.authorType}, though a login mismatch alone already excludes the
-   *  fleet's own account (see this module's header). */
+  /** `"User"` or `"Bot"` (GitHub's `user.type`). */
   authorType: string;
+  createdAt?: string;
   sourceSubject?: FeedbackAdmissionSubject;
 }
 
@@ -133,6 +132,8 @@ export interface EscalationAnswerGateway {
   readonly ownerLogin?: string;
   /** In a routed pool, use the owner of the repository that holds this issue. */
   ownerLoginForIssue?(issueUrl: string): string | undefined;
+  /** Login whose credential the fleet uses to acknowledge issue reactions. */
+  acknowledgementLogin?(issueUrl?: string): Promise<string>;
   /** Explicit human principals from validated config; when present replaces owner inference on both channels. */
   readonly operatorLogins?: readonly string[];
   /** Whether `login` holds admin permission on the issue's repository. Throws on an unreadable
@@ -143,9 +144,7 @@ export interface EscalationAnswerGateway {
   /** Acknowledge an ACCEPTED reply with a `+1` reaction — never a posted comment (design iv).
    *  Best-effort: a failed reaction never blocks the answer from landing. */
   reactPlusOne(commentId: number, issueUrl?: string): void;
-  /** Acknowledge an ACCEPTED issue-level reaction with the fleet's OWN `+1` on the SAME issue —
-   *  mirrors {@link reactPlusOne} for a channel with no comment id to react to. Best-effort, and
-   *  optional — see the interface's own header. */
+  /** Acknowledge an accepted issue-level vote with `eyes` on the issue itself. Best-effort. */
   acknowledgeIssueReaction?(issueNumber: number, issueUrl?: string): void;
 }
 
@@ -197,7 +196,8 @@ export function ghEscalationAnswerGateway(
   repo: string,
   // W1-T6248: reads go through the async transport, which awaits the same cadence gap and lock
   // the synchronous one slept through on the daemon loop (a 20.3 s block, live profile 2026-10-07).
-  readText: (args: string[]) => Promise<string> = (args) => ghTextAsync(args),
+  readText: (args: string[], writeActorRepository?: string) => Promise<string> = (args, writeActorRepository) =>
+    writeActorRepository === undefined ? ghTextAsync(args) : ghWriteActorLogin(writeActorRepository),
   operatorLogins?: readonly string[],
   feedback?: { settings: AdmissionSettings; read?: AdmissionRead },
   // W1-T14998: the code repository whose replies this reader lands; `owner/repo` is where its escalation issues live.
@@ -247,6 +247,7 @@ export function ghEscalationAnswerGateway(
           : { issueNumbers: [...issueNumbers], newestUpdatedAt };
       },
       ownerLoginForIssue(issueUrl) { return byUrl(issueUrl).ownerLogin; },
+      acknowledgementLogin(issueUrl) { return byUrl(issueUrl).acknowledgementLogin!(issueUrl); },
       listReactions(issueNumber, issueUrl) { return byUrl(issueUrl).listReactions?.(issueNumber, issueUrl) ?? []; },
       isRepoAdmin(login, issueUrl) { return byUrl(issueUrl).isRepoAdmin?.(login, issueUrl) ?? Promise.resolve(false); },
       reactPlusOne(commentId, issueUrl) { byUrl(issueUrl).reactPlusOne(commentId, issueUrl); },
@@ -265,6 +266,7 @@ export function ghEscalationAnswerGateway(
   const run = (args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const parents = new Map<number, FeedbackAdmissionSubject>();
   const adminReads = new Map<string, Promise<boolean>>();
+  let acknowledgementLogin: Promise<string> | undefined;
   let repository: FeedbackAdmissionSubject["repository"];
   const subject = (kind: FeedbackAdmissionSubject["kind"], sourceRef: string, issueNumber: number,
     item: RestCommentRow | RestReactionRow, parent?: FeedbackAdmissionSubject): FeedbackAdmissionSubject => ({
@@ -280,6 +282,13 @@ export function ghEscalationAnswerGateway(
     sourceRead: feedback?.read,
     ownerLogin: owner,
     operatorLogins,
+    acknowledgementLogin() {
+      return acknowledgementLogin ??= readText(["api", "user", "--jq", ".login"], repoArg).then(raw => {
+        const login = raw.trim().toLowerCase();
+        if (!login) throw new Error("unreadable reaction acknowledgement login");
+        return login;
+      });
+    },
     isRepoAdmin(login) {
       const key = login.toLowerCase();
       let read = adminReads.get(key);
@@ -306,6 +315,7 @@ export function ghEscalationAnswerGateway(
     refusalIssues: scopedToCodeRepository(refusalRaw, repoArg, codeRepository, routed),
     async listOpen(label) {
       adminReads.clear(); // Share permission reads within a walk and recheck authority on the next one.
+      acknowledgementLogin = undefined;
       const raw = await readText(labelledIssuesRestArgs(repoArg, label, "open"));
       const listed = parseLabelledIssuesRest(raw);
       const rows = splitConcatenatedJsonPages(raw).flatMap(chunk => JSON.parse(chunk)) as Array<RestCommentRow & {
@@ -386,6 +396,7 @@ export function ghEscalationAnswerGateway(
         content: r.content ?? "",
         authorLogin: r.user?.login ?? "",
         authorType: r.user?.type ?? "User",
+        ...(r.created_at === undefined ? {} : { createdAt: r.created_at }),
         ...(feedback === undefined ? {} : { sourceSubject: subject("issue-reaction", `${repoArg}#${issueNumber}/reaction/${r.id}`, issueNumber, r, parents.get(issueNumber)) }),
       }));
     },
@@ -494,24 +505,31 @@ export function reactionAnswerText(content: string, issueBody: string): string |
   return undefined;
 }
 
-/** Every `origin` already recorded in `plan/questions.ndjson` — the idempotency check (design
- *  ii). Tolerant of an absent or torn file, same discipline as every other reader of this store
- *  (run-task.ts's `readQuestionsNdjson`, worker.ts's `appendQuestion`). */
-function recordedQuestionStoreOrigins(root: string): Set<string> {
+/** Recorded origins deduplicate answers. Legacy reaction answers also bound when the old thumbs-up
+ * acknowledgement could have been posted. Keep the earliest such answer for each task and issue. */
+function readRecordedQuestionOrigins(root: string) {
   const path = join(root, "plan", "questions.ndjson");
   const origins = new Set<string>();
-  if (!existsSync(path)) return origins;
+  const legacyReactionAnswers = new Map<string, number>();
+  if (!existsSync(path)) return { origins, legacyReactionAnswers };
   for (const raw of readFileSync(path, "utf8").split("\n")) {
     const line = raw.trim();
     if (!line) continue;
     try {
-      const parsed = JSON.parse(line) as Record<string, unknown>;
-      if (typeof parsed.origin === "string") origins.add(parsed.origin);
+      const parsed = JSON.parse(line) as Partial<QuestionAnswerEntry>;
+      if (typeof parsed.origin !== "string") continue;
+      origins.add(parsed.origin);
+      const issue = /^issue#(\d+):reaction:\d+$/.exec(parsed.origin)?.[1];
+      if (issue === undefined || parsed.reaction_acknowledgement === "eyes" || typeof parsed.task !== "string") continue;
+      const key = `${parsed.task}:${issue}`;
+      const ms = Date.parse(parsed.ts ?? "");
+      const earliest = Number.isFinite(ms) ? Math.floor(ms / 1000) * 1000 : Number.NEGATIVE_INFINITY;
+      legacyReactionAnswers.set(key, Math.min(legacyReactionAnswers.get(key) ?? Number.POSITIVE_INFINITY, earliest));
     } catch {
-      // torn/malformed line — skipped, never taking out the whole read.
+      // A torn or malformed line leaves the remaining answers readable.
     }
   }
-  return origins;
+  return { origins, legacyReactionAnswers };
 }
 
 /** W1-T8511: the feedback record a `TRIAGE-<feedback id>` escalation grills — any id shape (an `fb-*` capture or a
@@ -827,12 +845,12 @@ export async function readEscalationAnswers(
       }
     }
     stage = "recorded_origins";
-    const recordedOrigins = recordedQuestionStoreOrigins(root);
+    const { origins: recordedOrigins, legacyReactionAnswers } = readRecordedQuestionOrigins(root);
     stage = "answer_parse";
     /** Land one ACCEPTED answer (a comment or a reaction) in the shared store — design (ii)'s "one
      *  sink, whichever channel answered", now three channels deep. */
     const landAnswer = async (taskId: string, origin: string, answer: string, authorLogin: string, subject?: FeedbackAdmissionSubject,
-      replyFields: { bare_option?: boolean } = {}, authority?: "repository-admin") => {
+      replyFields: { bare_option?: boolean } = {}, authority?: "repository-admin", reactionAcknowledgement?: "eyes") => {
       stage = "answer_landing";
       const observation = gateway.admission === undefined || subject === undefined ? undefined
         : await observeFeedbackSource(gateway.admission, subject, "question-answer", (step, fields) =>
@@ -843,6 +861,7 @@ export async function readEscalationAnswers(
         admission: observation?.decision ?? { outcome: "unknown", reason: "lineage-unreadable" },
       };
       const recordedToQuestionStore = appendQuestionAnswer(root, { ts: clock.iso(), task: taskId, answer, origin,
+        ...(reactionAcknowledgement === undefined ? {} : { reaction_acknowledgement: reactionAcknowledgement }),
         ...(contribution === undefined ? {} : { contribution }) });
       writeLedger(deps.ledgerPath, {
         run_id: runId,
@@ -894,12 +913,20 @@ export async function readEscalationAnswers(
         }
       }
       const adminReactions = new Set<EscalationIssueReaction>();
+      const legacyAnswerAt = legacyReactionAnswers.get(`${taskId}:${issue.number}`);
       if (gateway.operatorLogins === undefined && gateway.isRepoAdmin) {
         for (const reaction of reactions) {
           if (reactionRefusal(reaction) !== "not-owner" || !reaction.authorLogin ||
               !reactionAnswerText(reaction.content, issue.body ?? "")) continue;
           try {
-            if ((await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) === true) adminReactions.add(reaction);
+            if ((await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) !== true) continue;
+            const createdAt = Date.parse(reaction.createdAt ?? "");
+            // The old writer posted +1 after landing a reaction. A later +1 under its own
+            // credential is ambiguous, so it cannot acquire new authority from the admin fallback.
+            if (reaction.content === "+1" && legacyAnswerAt !== undefined &&
+                (!Number.isFinite(createdAt) || createdAt >= legacyAnswerAt) &&
+                reaction.authorLogin.toLowerCase() === await gateway.acknowledgementLogin?.(issue.url)) continue;
+            adminReactions.add(reaction);
           } catch (error) {
             unreadable++;
             reactionPermissionFailures.push({
@@ -985,7 +1012,7 @@ export async function readEscalationAnswers(
           acceptedAnswers.push({ origin, text: answer, namesOption });
           continue;
         }
-        await landAnswer(taskId, origin, answer, reaction.authorLogin, reaction.sourceSubject, {}, authority);
+        await landAnswer(taskId, origin, answer, reaction.authorLogin, reaction.sourceSubject, {}, authority, "eyes");
         stage = "answer_parse";
         acceptedAnswers.push({ origin, text: answer, namesOption });
         try {

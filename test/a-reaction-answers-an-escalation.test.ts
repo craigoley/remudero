@@ -280,13 +280,17 @@ test("W1-T4676: ghEscalationAnswerGateway reads issue reactions over REST and ac
     { id: 7001, content: "+1", user: { login: "craigoley", type: "User" } },
     { id: 7002, user: null },
   ]);
-  await withShim([{ when: "issues/31/reactions", stdout: reactions }], async (calls) => {
+  await withShim([
+    { when: "issues/31/reactions", stdout: reactions },
+    { when: "api user", stdout: "fleet-admin\n" },
+  ], async (calls) => {
     const gateway = ghEscalationAnswerGateway("o", "r");
     assert.equal(gateway.ownerLogin, "o");
     assert.deepEqual(await gateway.listReactions!(31), [
       { id: 7001, content: "+1", authorLogin: "craigoley", authorType: "User" },
       { id: 7002, content: "", authorLogin: "", authorType: "User" },
     ]);
+    assert.equal(await gateway.acknowledgementLogin!(), "fleet-admin");
     gateway.acknowledgeIssueReaction!(31);
     assert.ok(calls().some((c) => c.includes("repos/o/r/issues/31/reactions") && c.includes("content=eyes")));
     assert.ok(!calls().some((c) => c.includes("body=")), "never posts a comment");

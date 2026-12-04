@@ -663,6 +663,28 @@ export async function ghTextAsync(
   }
 }
 
+/** Resolve the login using the same repository credential as a direct write. The read
+ * broker may use a different account, which cannot identify the author of an acknowledgement. */
+export async function ghWriteActorLogin(repo: string): Promise<string> {
+  const args = ["api", "user", "--jq", ".login"];
+  const env = process.env;
+  refuseSentinelGhToken("gh", args, env);
+  const credential = resolveGithubCredential({ repo, env, operation: "gh api user" });
+  const childEnv = credential.childEnv(env);
+  await admitInstallationReadAsync(args);
+  await applyGhReadCadenceAsync(args);
+  await presentUnexpiredTokenAsync(args, childEnv);
+  try {
+    const { stdout } = await withGhKillEscalation(execFileRouted("gh", args, {
+      env: childEnv, encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS,
+    }), args, DEFAULT_GH_CALL_TIMEOUT_MS);
+    return stdout;
+  } catch (error) {
+    noteInstallationRefusal(error);
+    throw error;
+  }
+}
+
 /**
  * W1-T5836: a plain-text `gh` response handed to `onLine` one line at a time, never held whole —
  * the Actions job log, whose coverage-shard body outgrew every `maxBuffer` it was given (ENOBUFS).
