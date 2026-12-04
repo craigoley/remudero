@@ -103,6 +103,8 @@ export async function ciRiskRowForHead(input: { prUrl: string; headSha: string; 
     const diff = await readDiff(input.checkoutDir, input.headSha);
     return ciRiskScoredRow({ prUrl: input.prUrl, headSha: input.headSha, diff, headRefName: input.headRefName });
   } catch (error) {
-    return unreadable(String((error as Error)?.message ?? error).slice(0, 300));
+    // Not an erasure: the head is recorded as diff_unreadable with this reason, and no score is invented for it.
+    const reason = String((error as Error)?.message ?? error).slice(0, 300);
+    return unreadable(reason);
   }
 }

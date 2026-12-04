@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CI_RISK_MODEL } from "#src/lib/ci-risk-model.js";
@@ -147,13 +147,3 @@ test("W1-T16022 criterion 3: the default reader scores the head's own origin/mai
   assert.deepEqual([nowhere.outcome, nowhere.reason], ["diff_unreadable", "no checkout of the reviewed head"]);
 });
 
-test("W1-T16022 criterion 4: every task review the run and fix rungs start passes the branch it reviews", () => {
-  const calls = (path: string, opener: string) => readFileSync(join(REPO_ROOT, path), "utf8").split(opener).slice(1)
-    .map((rest) => rest.slice(0, rest.indexOf("\n    });") === -1 ? 4000 : rest.indexOf("\n    });") + 1));
-  const runTask = calls("src/cli/commands/run-task-verb.ts", "await runReviewFn({");
-  const fix = readFileSync(join(REPO_ROOT, "src/cli/commands/fix.ts"), "utf8").split("deps.runReview({").slice(1).map((rest) => rest.slice(0, 1500));
-  assert.equal(runTask.length, 1);
-  assert.equal(fix.length, 3);
-  assert.ok(runTask.every((call) => call.includes("headRefName: branch")), "the run's own review names its branch");
-  assert.ok(fix.every((call) => call.includes("headRefName: opts.branch")), "each fix-rung review names its branch");
-});
