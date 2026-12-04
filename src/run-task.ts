@@ -19644,6 +19644,14 @@ function mergedCatalogStatusBytes(text: string, taskIds: ReadonlySet<string>, mo
   return text;
 }
 
+/** Match ops core-lint on the pinned record after applying its status flip. */
+function opsPlanReconcileCandidateLintRules(task: Task): string[] {
+  if (task.repo !== "remudero" || !/^tasks\.d\/[^/]+\.yaml$/.test(task.sourcePath ?? "")) return [];
+  return lintTask({ ...task, status: "merged" }, { proofResolvability: "warn" }).violations
+    .filter(violation => violation.severity === "block")
+    .map(violation => violation.check);
+}
+
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
@@ -19722,8 +19730,11 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
           const after = lint({ tasks: changed, byId: new Map(changed.map(task => [task.id, task])) }, only, deps.checkoutRoot);
           const rules = (results: ReturnType<typeof lint>, id: string) => new Set((results.get(id)?.violations ?? []).filter(v => v.severity === "block").map(v => v.check));
           const landable = selected.filter(write => {
-            const prior = rules(before, write.taskId), gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
-            for (const rule of gained) held.push({ taskId: write.taskId, rule }); return gained.length === 0;
+            const prior = rules(before, write.taskId);
+            const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(opsById.get(write.taskId)!), ...gained]);
+            for (const rule of blocks) held.push({ taskId: write.taskId, rule });
+            return blocks.size === 0;
           });
           // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into the landing.
           const batch = takePlanReconcileBatch(landable, write => taskPaths.get(write.taskId)!,
