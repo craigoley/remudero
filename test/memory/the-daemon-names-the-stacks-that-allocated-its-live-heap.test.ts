@@ -114,6 +114,16 @@ test("heap profile criterion 4: any inspector failure writes its reason and stop
   const rows: Array<[string, Record<string, unknown>]> = [];
   startDaemonHeapProfiler({ log: (step, row) => { rows.push([step, row]); }, openSession: () => { throw new Error("no inspector"); } });
   assert.deepEqual(rows, [[DAEMON_HEAP_PROFILE_FAILED_STEP, { stage: "open", reason: "no inspector" }]]);
+  // A refused stop is written too, and the session still closes.
+  const refusing = fakeSession([], "HeapProfiler.stopSampling");
+  const stopRows: Array<[string, Record<string, unknown>]> = [];
+  const stop = startDaemonHeapProfiler({ log: (step, row) => { stopRows.push([step, row]); }, openSession: () => refusing.session,
+    setTimer: () => ({}), clearTimer: () => {} });
+  await settle();
+  stop();
+  await settle();
+  assert.deepEqual(stopRows, [[DAEMON_HEAP_PROFILE_FAILED_STEP, { stage: "stop", reason: "HeapProfiler.stopSampling refused" }]]);
+  assert.equal(refusing.closed(), 1);
 });
 
 const retained: object[][] = [];

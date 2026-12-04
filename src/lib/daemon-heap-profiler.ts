@@ -172,9 +172,13 @@ export function startDaemonHeapProfiler(opts: DaemonHeapProfilerOptions): () => 
     if (timer) clearTimer(timer);
     const open = session;
     session = undefined;
-    if (open) void open.post("HeapProfiler.stopSampling").catch(() => undefined).finally(() => open.close());
+    // A refused stop is written, then the session closes either way: closing it ends the sampling with it.
+    if (open) void open.post("HeapProfiler.stopSampling").then(() => open.close(), (error: unknown) => {
+      opts.log(DAEMON_HEAP_PROFILE_FAILED_STEP, { stage: "stop", reason: reasonOf(error) });
+      open.close();
+    });
   };
-  const fail = (stage: string, error: unknown): void => {
+  const recordError = (stage: string, error: unknown): void => {
     if (stopped) return;
     opts.log(DAEMON_HEAP_PROFILE_FAILED_STEP, { stage, reason: reasonOf(error) });
     stop();
@@ -195,7 +199,7 @@ export function startDaemonHeapProfiler(opts: DaemonHeapProfilerOptions): () => 
       opts.log(DAEMON_HEAP_PROFILE_STEP, { ...rankHeapProfile(current, previous), read_ms });
       previous = current;
     } catch (error) {
-      fail("read", error);
+      recordError("read", error);
       return;
     }
     schedule();
@@ -203,9 +207,9 @@ export function startDaemonHeapProfiler(opts: DaemonHeapProfilerOptions): () => 
   try {
     session = (opts.openSession ?? openInspectorSession)();
   } catch (error) {
-    fail("open", error);
+    recordError("open", error);
     return stop;
   }
-  session.post("HeapProfiler.startSampling").then(schedule, (error) => fail("start", error));
+  session.post("HeapProfiler.startSampling").then(schedule, (error) => recordError("start", error));
   return stop;
 }
