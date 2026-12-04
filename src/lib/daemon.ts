@@ -10610,6 +10610,31 @@ export async function runDaemon(
       // below requires a complete PR observation and no structurally unblocked task.
       // Only a supervised dedicated instance takes this exit: the self-hosting daemon's other
       // cadences can generate work without a plan edit or a new PR.
+      // Ops recon: the memory queue governor skipped quiet-mode assessment on observed ticks.
+      // Query ops.v1.sqlite fact by step, with ts_ms in [2026-11-18 04:42Z, 2026-11-25 04:42Z).
+      // All 336 daemon.queue_governor rows have held_by=memory and measured_bound=0. In the
+      // Nov 19 12:41:48.996Z row, tick 60 has both PR counts zero and pressure_tier=host-short.
+      // That run's daemon.boot identifies 19b11d5e207f. At that revision the tick-wide hold
+      // logs the deferral then continues above this gate. The later deferral site requires a
+      // selected batch and also bypasses the gate. Another 326 daemon.summary rows report
+      // an unknown plan dependency at zero ticks, before this decision could run.
+      // Gate checks and evidence, in evaluation order:
+      // - "deps.idleStarvedSupervised && !sweepLiveness.inFlight": 4,380 full sweep.pass rows
+      //   enumerated zero, including Nov 19 12:41:22.652Z in the tick 60 run. A pass reports
+      //   enumeration, so the supervisor flag and the later inFlight read are unobserved.
+      // - "openCount === 0": 292 governor rows have zero owned and foreign PRs, and 44 have
+      //   foreign PRs. The governor can use a projected count. The gate reads the confirmed batch.
+      // - "!deps.pendingKicks?.().length && !deps.pendingPrActions?.().length" runs twice.
+      //   Three dispatch.claim rows show work started during the week. The projection has no
+      //   queue snapshots for either marker read.
+      // - "!hasUnblockedTask": all 342 daemon.idle_reasons rows report foreign tasks (133 at
+      //   Nov 19 12:29:11.885Z). Dispatch applies taskTargetsRepo; this assertRunnable scan
+      //   can accept an uncredited foreign task. The census gives no result for that scan.
+      // - The review clock must settle, followed by "!prActionPumpRef.isBusy() &&
+      //   !improvementActionPumpRef.isBusy()", both backfill checks and the inbox check.
+      //   The projection has no liveness reads. The memory-deferred ticks skipped these checks.
+      // The retained facts show an upstream bypass and a separate task-scope mismatch. They
+      // cannot establish which predicate rejected ticks that reached the quiet-mode gate.
       if (deps.idleStarvedSupervised && !sweepLiveness.inFlight && deps.confirmedOpenPrCount && deps.isCreditIndeterminate && deps.readLedgerLines) {
         try {
           const openCount = deps.confirmedOpenPrCount();
