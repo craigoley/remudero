@@ -153,6 +153,24 @@ test("W1-T14974 criterion 2: public scope wins and unreadable ops scope is named
   }
 });
 
+// The gate's own merge-base read failing (here: a base sha the checkout does not hold) is caught as an unreadable scope:
+// the gate neither throws nor reads an ops record against no merge base, and judges the rest of the PR as before.
+test("a merge base the gate cannot compute reads no ops record and is never a throw or a refusal of its own", async t => {
+  const f = fixture(t);
+  const event = JSON.parse(readFileSync(f.event, "utf8")) as { pull_request: { base: { sha: string } } };
+  event.pull_request.base.sha = "f".repeat(40); // not an object in the repository: git merge-base fails
+  writeFileSync(f.event, JSON.stringify(event));
+  let opsReads = 0;
+  const result = await check(t, f, () => {
+    opsReads++;
+    return { outcome: "found", files: ["a"] };
+  });
+  assert.equal(opsReads, 0, "no merge base, no ops record to read");
+  assert.equal(result.code, 0, result.lines.join("\n"));
+  assert.deepEqual(result.lines.filter(line => /REFUSED|canonical-task-scope/.test(line)), []);
+  assert.match(result.lines.join("\n"), /acceptance-author-gate: OK/);
+});
+
 test("W1-T14974 criterion 1: a shared catalog filing is enforced when the local ops tracking ref predates it", async t => {
   const f = fixture(t);
   const ops = gitRepo({ scope: t, seedCommit: false });
