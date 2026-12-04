@@ -103,6 +103,7 @@ import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit,
 import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
+import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
 import { createEscalationTriageHistoryReader, expeditePastWipHistoryReader, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
 import { createDaemonFootprint, daemonFootprintPath, installDaemonFootprint } from "../../lib/daemon-footprint.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
@@ -1324,6 +1325,8 @@ export async function daemonCommand(
     startReadPlane?: typeof startReadPlane;
     startLoopTelemetry?: typeof startReadPlaneTelemetry;
     startMemoryCensus?: typeof startDaemonMemoryCensus;
+    /** The live heap's allocating stacks (`daemon.heap_profile`); production samples on the daemon's own thread. */
+    startHeapProfiler?: typeof startDaemonHeapProfiler;
     processKill?: (pid: number, signal: NodeJS.Signals) => boolean;
     /** Best-effort boot projection for provider routing; production writes one bounded state file. */
     writeProviderRoutingStatus?: (root: string, input: ProviderRoutingWriteInput) => void;
@@ -2473,6 +2476,9 @@ export async function daemonCommand(
     log, liveSet: daemonLiveSet.read, bootHeadSha: daemonLoadedCodeSha,
   });
   cleanup.push({ resource: "memory_census", close: stopMemoryCensus });
+  // What the census cannot name: the stacks that allocated what the heap still holds, sampled by V8 (operator, 2026-12-04).
+  const stopHeapProfiler = (deps.startHeapProfiler ?? startDaemonHeapProfiler)({ log });
+  cleanup.push({ resource: "heap_profiler", close: stopHeapProfiler });
   log("daemon.heap_ceiling_shadow", { basis: "boot", ...slackReclaimer.derivedCeiling() });
     try { await gardenerRuntime.flush(); } catch { log("garden.telemetry_failed", { reason: "runtime-inventory-write-failed" }); }
     // W1-T7744: the filing read is awaited here, before the loop, and behind each selection after — never on the loop.
