@@ -377,6 +377,22 @@ test("W1-T15908: every primary judge answer reaches the judge family, whatever i
   }));
   const ciPrimary = await untilRow(ci.rows, "judge_primary.answered");
   assert.deepEqual([ciPrimary.role, ciPrimary.decision_key, ciPrimary.primary_answer, ciPrimary.primary_cost_usd], ["ci-judge", "PR31@a1b2c3d4", CI_KEY, 0.01]);
+  // An unreadable suite list leaves the verdict unread on its three options: no answer is recorded, and the pass goes on
+  // to judge the pull request exactly as before.
+  const unread = stampedRowsAt(10.5);
+  rmSync(join(root, "state", CI_JUDGE_HEADS_FILE), { force: true });
+  let suiteReads = 0;
+  await judgeCiEscalation(productionCiJudgePorts({
+    owner: "o", repo: "r", repoRoot: root, stateDir: join(root, "state"), log: unread.log,
+    ghJson: async () => [{ number: 34, head: { sha: "d4e5f6a7" } }],
+    ghText: async (args) => (args.includes("--name-only") ? "src/a.ts\n" : "diff text"),
+    suiteIds: async () => { if (++suiteReads === 1) throw new Error("git ls-files exploded"); return KNOWN; },
+    floor: () => ({ suites: ["test/a.test.ts"], fullRun: false }),
+    spawn: async () => worker(CI_PRIMARY, 0.01),
+  }));
+  await untilRow(unread.rows, "ci_judge.judged");
+  assert.equal(suiteReads, 2, "the judge's own read threw; the pass read the suites again");
+  assert.deepEqual(unread.rows.filter((row) => row.step === "judge_primary.answered"), [], "an unread verdict records no answer");
   const fix = stampedRowsAt(11);
   await productionFixProgressJudge({ cwd: root, settingsFile: join(root, "settings", "worker.json"), log: fix.log,
     spawn: async () => worker(FIX_PRIMARY, 0.02) })(buildFixProgressInput({ taskId: "W1-T1", prNumber: 32, headSha: "b2c3d4e5", currentRed: ["ci"], ledger: [] }));
