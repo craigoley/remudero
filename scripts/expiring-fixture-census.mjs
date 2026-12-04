@@ -365,8 +365,10 @@ function parseClockBindings(text) {
   const bindings = new Map();
   const properties = new Map();
   let tree;
+  // A truncated final declaration still shadows earlier reads. Its missing initializer has no instant.
+  const source = /\b(?:const|let|var)\s+[$\w]+\s*=\s*$/.test(text) ? `${text}\nvoid 0` : text;
   try {
-    tree = parseSync(text, { syntax: "typescript", target: "es2022", decorators: true });
+    tree = parseSync(source, { syntax: "typescript", target: "es2022", decorators: true });
   } catch (error) {
     if (error.code !== "GenericFailure") throw error;
     // Literal reads still work for fixture fragments. An unparsed binding cannot establish a fixed instant.
@@ -772,16 +774,17 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       const baseText = readBaseFile(file);
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
+      const baseRows = AGED_FIELDS.filter(row => rowAppliesTo(row, baseText));
       for (const { line, offset } of fixtureLines(baseText)) {
-        for (const row of AGED_FIELDS) {
+        for (const row of baseRows) {
           const match = stampOnLine(line, row, baseConstants, offset);
-          if (match) inheritedKeys.add(`${file}\u0000${row.field}\u0000${inheritanceStampKey(match.stampText)}`);
+          if (match) inheritedKeys.add(`${file}\u0000${row.field}\u0000${row.threshold}\u0000${inheritanceStampKey(match.stampText)}`);
         }
       }
     }
   }
   for (const r of reported) {
-    r.inherited = readBaseFile ? inheritedKeys.has(`${r.file}\u0000${r.field}\u0000${inheritanceStampKey(r.stamp)}`) : undefined;
+    r.inherited = readBaseFile ? inheritedKeys.has(`${r.file}\u0000${r.field}\u0000${r.threshold}\u0000${inheritanceStampKey(r.stamp)}`) : undefined;
   }
   return { population, populationByFile, reported, exempt, alreadyExpired };
 }

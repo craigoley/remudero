@@ -21,7 +21,7 @@ type Measurement = { passed: boolean; pass: number; tests: number };
 type CensusResult = { population: number; reported: Crossing[]; alreadyExpired: Crossing[]; exempt: Crossing[] };
 // @ts-expect-error The JavaScript gate is outside the TypeScript project.
 const { AGED_FIELDS, STALE_DAYS_OFFSET, censusExpiringFixtures, isBlocked, proveNearCrossings } = await import("#scripts/expiring-fixture-census.mjs") as {
-  AGED_FIELDS: ReadonlyArray<{ field: string; offsetDays: number | string; consumers?: readonly string[] }>;
+  AGED_FIELDS: ReadonlyArray<{ field: string; offsetDays: number | string; consumers?: readonly string[]; readsWithRealClock?: (text: string) => boolean }>;
   STALE_DAYS_OFFSET: string;
   censusExpiringFixtures: (opts: {
     files: string[]; readFile: (file: string) => string; now: number; thresholdDays: number;
@@ -104,7 +104,7 @@ test("W1-T15284 criterion 2: every aged field resolves named stamps with the nea
   const third = "2026-11-16T04:00:00.000Z";
   for (const row of AGED_FIELDS) {
     const text = [
-      `// ${row.consumers?.[0] ?? "unscoped field"}`,
+      row.readsWithRealClock ? "noPrVerdictRowsFromLedger([], Date.now());" : `// ${row.consumers?.[0] ?? "unscoped field"}`,
       "const firstCase = () => {",
       `  const at = "${first}";`,
       `  const viaTemplate = { ${row.field}: \`\${at}\` };`,
@@ -130,6 +130,20 @@ test("W1-T15284 criterion 2: every aged field resolves named stamps with the nea
       [14, row.field, Date.parse(second) + offset - 2 * 3_600_000, true],
     ], row.field);
   }
+});
+
+test("W1-T15284 criterion 2: attribution tracks each consumer of the same named ledger timestamp", () => {
+  const base = [
+    'const NOW = Date.parse("2026-11-24T12:00:00Z");',
+    "const rows = [{ ts: new Date(NOW).toISOString() }];",
+    "dispatchValueContextForSelection(rows);",
+  ].join("\n");
+  const text = `${base}\nnoPrVerdictRowsFromLedger(rows, Date.now());`;
+  const result = scan(text, { base });
+  assert.deepEqual(result.reported.map(row => [row.expiresAt, row.inherited]), [
+    [Date.parse("2026-12-01T12:00:00Z"), true],
+    [Date.parse("2026-11-27T12:00:00Z"), false],
+  ]);
 });
 
 test("W1-T15284 criterion 2: a local unit built from another unit, and an anchor derived from an anchor, resolve", () => {
