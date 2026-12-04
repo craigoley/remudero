@@ -233,6 +233,8 @@ function rungFixture(seed: (headSha: string) => Row[], worker: WorkerMode = "ask
       ledgerPath: join(repo.dir, "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, extra) => rows.push({ step, task_id: KEY, pr_number: PR, ...extra }),
       say: () => {}, account: (r) => r,
+      // The pushed head's provenance is read from the worktree, never from GitHub.
+      readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
     },
   };
   const refresh = () => {

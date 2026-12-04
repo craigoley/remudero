@@ -153,9 +153,10 @@ test("2026-12-03: the beat names why the draft rung has gone without a batch, an
     mkdirSync(join(root, "state"), { recursive: true });
     const earlier = ago(240);
     writeFileSync(join(root, "state", `ledger.${earlier.replace(/[:.]/g, "-")}.ndjson.gz`), gzipSync(BOOT(earlier) + "\n"));
-    writeFileSync(join(root, "state", "ledger.ndjson"), BOOT(ago(30)) + "\n");
+    const restart = ago(30);
+    writeFileSync(join(root, "state", "ledger.ndjson"), BOOT(restart) + "\n");
     const restarted = runBeat({ env: { RMD_ROOT: root } }).published;
-    assert.equal(field(restarted, "daemon_boot_ts"), earlier, "setup: the beat's boot field still takes the archived boot");
+    assert.equal(field(restarted, "daemon_boot_ts"), restart, "the beat's boot is the restart, not the archived boot");
     assert.equal(field(restarted, "draft_stall_verdict"), "unknown — no draft rung row in the live ledger",
       "the draft clock runs from the newest boot, not the archived one");
   } finally {

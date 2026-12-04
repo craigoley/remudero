@@ -44,3 +44,15 @@ export function fixRoundBaseHead(input: FixRoundBaseInput): FixRoundBase {
   return { baseSha: startedFromSha, advanced: true,
     reason: `the branch advanced ${snapshotHeadSha.slice(0, 7)} -> ${startedFromSha.slice(0, 7)} before the worker started` };
 }
+
+export function publishedAdvanceDecision({ publishedHead, roundBaseSha, handed }: {
+  snapshotHeadSha: string;
+  publishedHead: string;
+  roundBaseSha: string;
+  handed?: { headSha: string; failureCount: number };
+}): { kind: "continue_on_handed_head"; headSha: string } | { kind: "reread" } {
+  if (handed?.headSha === publishedHead && roundBaseSha === publishedHead && handed.failureCount > 0) {
+    return { kind: "continue_on_handed_head", headSha: publishedHead };
+  }
+  return { kind: "reread" };
+}

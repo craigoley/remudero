@@ -631,6 +631,15 @@ function isHotFileRemedyProposal(task: Task): boolean {
  *  gardener's blocker remedies and, W1-T7421, the fix-lane gardener's defect-class remedies share one admitted shape. */
 const LADDER_REMEDY_ORIGINS = ["flow-blocker:", "fix-lane:"] as const;
 
+/** W1-T15815: one existing tool owner and the placed regression suite for its measured friction. */
+function isPapercutRemedyShape(task: Task): boolean {
+  const files = task.files ?? [];
+  const fingerprint = /^papercut:([a-f0-9]{64})$/.exec(task.origin ?? "")?.[1];
+  return fingerprint !== undefined && files.length === 2 && isCanonicalRepoPath(files[0]!) &&
+    CI_FRICTION_OWNER.test(files[0]!) &&
+    newTestPath(`papercut-${fingerprint.slice(0, 16)}`, [files[0]!], "papercuts") === files[1];
+}
+
 function isFlowBlockerRemedyShape(task: Task): boolean {
   const files = task.files ?? [];
   return (
@@ -700,7 +709,7 @@ function isParkedMachineProposal(task: Task): boolean {
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
       (task.depends_on ?? []).length === 0 && (isExpiringFixtureDefuseShape(task) || isScoutDraftShape(task) || isCommentCompressionShape(task) || isRatchetHeadroomShape(task))) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
-      (task.depends_on ?? []).length === 0 && (isCiFrictionRemedyProposal(task) || isHotFileRemedyProposal(task))) return true;
+      (task.depends_on ?? []).length === 0 && (isCiFrictionRemedyProposal(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task))) return true;
   return (
     task.author_class === "machine" &&
     task.verify === "human" &&
@@ -2035,7 +2044,7 @@ export function machineFilingAdmissionViolations(
   }
 
   const newTestAllowed = isCommentCompressionShape(task) || isCiFrictionRemedyProposal(task) || isFlowBlockerRemedyProposal(task) || isJudgeReleasedFlowBlockerRemedy(task) ||
-    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
+    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
   // A merge-driver remedy creates the repository's .gitattributes; no other declared non-test file may be new.
   const created = (path: string) => NEW_TEST_FILE.test(path) || (path === ".gitattributes" && isHotFileRemedyProposal(task));
   const declared = task.files ?? [];
