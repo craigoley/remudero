@@ -363,7 +363,7 @@ if (isMainThread) installLinuxCommandContract();
  * A child inherits NODE_V8_COVERAGE and wrote its report into the same flat directory as every test
  * process, so the impact map (src/lib/test-impact-map.ts) could credit it to nobody. Here, in a test
  * process under coverage, the value CHILDREN inherit points at a per-suite directory
- * `<prefix><owner>-<random>/<repo-relative suite path>/`. The test process's own report is
+ * `<prefix><owner>-<random>/active/<repo-relative suite path>/`. The test process's own report is
  * unaffected: Node fixes a process's coverage directory at startup, and child_process copies
  * `process.env.NODE_V8_COVERAGE` into a child's env at spawn time (W1-T6108's PR records the proof).
  *
@@ -394,6 +394,8 @@ export interface ChildCoverageRedirect {
   /** The minted directory, and its per-suite subdirectory children write into. */
   root: string;
   childDir: string;
+  /** The actual directory that receives reports before the handoff. */
+  collectionDir: string;
 }
 
 /** Point the NODE_V8_COVERAGE children inherit at a per-suite directory, or return undefined when
@@ -410,59 +412,43 @@ export function redirectChildCoverage(
   const suite = relative(opts.cwd ?? process.cwd(), resolve(script)).split(sep).join("/");
   if (!SUITE_PATH.test(suite)) return undefined;
   reapDeadOwnerDirs(CHILD_COVERAGE_DIR_PREFIX);
-  // NOT the wrapped mkdtempSync: the exit sweep must leave the dir, whose suite path becomes a link
-  // for late writers (see flattenChildCoverage); a later test process reaps it (reapDeadOwnerDirs).
+  // The path children inherit must survive the exit sweep. A later test process reaps the root.
   const root = originalMkdtempSync(join(tmpdir(), `rmd-test-v8-children-${setupDirOwnerTag()}`)) as string;
-  const childDir = join(root, ...suite.split("/"));
-  fs.mkdirSync(childDir, { recursive: true });
+  const collecting = join(root, "collecting");
+  const collectionDir = join(collecting, suite);
+  fs.mkdirSync(collectionDir, { recursive: true });
+  fs.symlinkSync(collecting, join(root, "active"), "dir");
+  const childDir = join(root, "active", suite);
   env.NODE_V8_COVERAGE = childDir;
-  return { suite, coverageDir: resolve(coverageDir), root, childDir };
+  return { suite, coverageDir: resolve(coverageDir), root, childDir, collectionDir };
 }
 
-/** Move the children's reports into `coverageDir` under their own names and record which suite
- *  spawned them, then leave the suite's directory a LINK to `coverageDir`: a thread that copied the
- *  redirected value (tsx's module-hooks thread) writes its report after every exit handler, and it
- *  must land flat, as it did before (MEASURED: without the link, one report per suite was lost).
- *  Returns the moved names; a report that cannot be moved throws, naming it. */
-export function flattenChildCoverage(
-  redirect: ChildCoverageRedirect,
-  now: () => number = Date.now,
-  removeChildDir: (path: string) => void = (path) => fs.rmdirSync(path),
-  createChildDirLink: (target: string, path: string) => void = (target, path) => fs.symlinkSync(target, path, "dir"),
-): string[] {
+/** Switch the inherited path to the flat coverage directory, then drain the old collection.
+ *  Late writers such as tsx's module-hooks thread resolve the same path after the exit hooks.
+ *  Renaming the parent symlink keeps that path continuously valid, so V8 cannot recreate it
+ *  between directory removal and symlink creation. */
+export function flattenChildCoverage(redirect: ChildCoverageRedirect, now: () => number = Date.now): string[] {
+  const forwarding = join(redirect.root, "forwarding");
+  const destination = join(forwarding, redirect.suite);
+  fs.mkdirSync(dirname(destination), { recursive: true });
+  fs.symlinkSync(redirect.coverageDir, destination, "dir");
+  const next = join(redirect.root, "active.next");
+  fs.symlinkSync(forwarding, next, "dir");
+  fs.renameSync(next, join(redirect.root, "active"));
+
   const moved: string[] = [];
-  const moveReports = (): void => {
-    for (const name of fs.readdirSync(redirect.childDir).sort()) {
-      const from = join(redirect.childDir, name);
-      if (!V8_REPORT.test(name)) {
-        fs.rmSync(from, { recursive: true, force: true });
-        continue;
-      }
-      const to = join(redirect.coverageDir, name);
-      try {
-        fs.renameSync(from, to);
-      } catch (error) {
-        // Another filesystem: copy, then remove. Any other failure is the caller's to report.
-        if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-        fs.copyFileSync(from, to);
-        fs.rmSync(from);
-      }
-      moved.push(name);
-    }
-  };
-  moveReports();
-  // rmdir leaves reports that arrive after the scan intact. A writer can also recreate the path
-  // before symlink installation. Drain these arrivals on ENOTEMPTY or EEXIST and finish the handoff.
-  for (let attempt = 0; ; attempt += 1) {
+  for (const name of fs.readdirSync(redirect.collectionDir).filter((name) => V8_REPORT.test(name)).sort()) {
+    const from = join(redirect.collectionDir, name);
+    const to = join(redirect.coverageDir, name);
     try {
-      removeChildDir(redirect.childDir);
-      createChildDirLink(redirect.coverageDir, redirect.childDir);
-      break;
+      fs.renameSync(from, to);
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if ((code !== "ENOTEMPTY" && code !== "EEXIST") || attempt >= 4) throw error;
-      moveReports();
+      // Another filesystem: copy, then remove. Any other failure is the caller's to report.
+      if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+      fs.copyFileSync(from, to);
+      fs.rmSync(from);
     }
+    moved.push(name);
   }
   if (moved.length > 0) {
     const record = join(redirect.coverageDir, `rmd-v8-children-${process.pid}-${now()}.json`);
