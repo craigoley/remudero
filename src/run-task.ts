@@ -12849,11 +12849,10 @@ export { feedbackLandingSweepRungs };
  * Builds the {@link LandingReviewRequest} callback `daemonBoot` wires into `sweepFeedbackLanding`
  * (W1-T3990) — exported so its parse/dispatch/log behaviour is unit-testable without booting the
  * full daemon. Parses the PR number out of `prUrl`; an unparseable URL logs and returns without
- * calling `runReviewCommand` at all. Otherwise starts `runReviewCommand` (the SAME review command
- * the board sweep uses) and NEVER awaits it here — a non-zero exit code or a rejection each log
- * `feedback.landing_review.failed` on `log`, a settled zero exit code is silent (matching the
- * board sweep's own logging), and this function itself always returns synchronously, so a slow or
- * hung review can never block the landing/sweep loop that called it.
+ * calling `runReviewCommand` at all. Reusing an open landing PR can request review every poll.
+ * Keep one request per PR in flight so a repeated poll does not contend with its own review claim.
+ * The callback returns synchronously and releases the PR after settlement so later sweeps can retry.
+ * A non-zero exit code or a rejection logs `feedback.landing_review.failed`.
  * Falsifier: test/feedback-landing.test.ts's `makeLandingReviewRequest` cases.
  */
 export function makeLandingReviewRequest(
@@ -12861,18 +12860,21 @@ export function makeLandingReviewRequest(
   runReviewCommand: (prArg: string, rest: string[], deps: ReviewCommandDeps) => Promise<number>,
   repoSlug: string,
 ): LandingReviewRequest {
+  const reviewing = new Set<string>();
   return (prUrl) => {
-    const match = /\/pull\/(\d+)(?:[/?#].*)?$/.exec(prUrl.trim());
-    if (!match) {
+    const prNumber = /\/pull\/(\d+)(?:[/?#].*)?$/.exec(prUrl.trim())?.[1];
+    if (!prNumber) {
       log("feedback.landing_review.failed", { pr_url: prUrl, reason: "unparseable pull-request URL" });
       return;
     }
-    void runReviewCommand(match[1]!, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
+    if (reviewing.has(prNumber)) return;
+    reviewing.add(prNumber);
+    void runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
       (code) => {
         if (code !== 0) log("feedback.landing_review.failed", { pr_url: prUrl, exit_code: code });
       },
       (error) => log("feedback.landing_review.failed", { pr_url: prUrl, error: String((error as Error)?.message ?? error) }),
-    );
+    ).finally(() => reviewing.delete(prNumber));
   };
 }
 
