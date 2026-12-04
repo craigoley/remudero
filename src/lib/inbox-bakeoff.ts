@@ -1,4 +1,5 @@
 import { systemClock, type Clock } from "./clock.js";
+import { readLedgerUnionRecords } from "./ledger-grep.js";
 import { inboxDraftPrompt, runDraftRung, type DraftSpawn, type Proposal } from "./inbox.js";
 import { cashDeploymentEndpoint, type Config } from "./config-schema.js";
 import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEstimatedTokens,
@@ -13,6 +14,24 @@ import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGH
  *
  * Only the model-facing spawn is injected, so the counting is unit-testable with no paid call.
  */
+
+export const BAKEOFF_CASH_RESERVED_STEP = "inbox.bakeoff_cash_reserved";
+
+/** Missing or torn evidence cannot establish that this interrupted replay reserved nothing. */
+export async function bakeoffHasNoCashReservation(stateDir: string, runId: string, since: string): Promise<boolean> {
+  let complete = true;
+  const markIncomplete = (): void => { complete = false; };
+  const reservations = await readLedgerUnionRecords(stateDir, {
+    step: BAKEOFF_CASH_RESERVED_STEP,
+    since,
+    where: (row) => row.run_id === runId,
+    onUnreadDirectory: markIncomplete,
+    onUnreadArchive: markIncomplete,
+    onUnreadLive: markIncomplete,
+    onMalformedRow: markIncomplete,
+  });
+  return complete && reservations.length === 0;
+}
 
 /** One lane under test. `pin` says how the spawn is pinned to it; the CLI turns that into spawn args. */
 export interface BakeoffCandidate {
@@ -57,7 +76,9 @@ export interface BakeoffRow {
   /** Proposals whose output missed the fragment contract (no markers, half a marker pair, or no output). */
   contractErrors: number;
   truncated: number;
-  status?: "capacity_shortfall";
+  status?: "capacity_shortfall" | "partial";
+  /** The allowance that stopped a partial run, emitted by the production spawn wrapper. */
+  refusal?: string;
   needTokens?: number;
   limitTokens?: number;
   /** Proposals that failed some other way (a spawn that threw, an account refusal). */

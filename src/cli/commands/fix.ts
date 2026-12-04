@@ -12,9 +12,9 @@ import { execFileRouted } from "../../lib/spawn-helper.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
-import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
+import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
-import { ASSERTION_DROP, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
+import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
@@ -24,8 +24,10 @@ import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
@@ -35,7 +37,7 @@ import { billingMode } from "../../lib/env.js";
 import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
-import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher } from "../../lib/open-prs-rest.js";
+import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, rollupForAsync, type GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
@@ -71,7 +73,8 @@ import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNoth
 import { readCiGateRequiredNames, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
 import { FIX_CI_WAIT_HANDOFF_STEP, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation } from "../../lib/worker.js";
+import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
@@ -85,7 +88,7 @@ import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/r
 import type { CriterionRefusalClass } from "../../lib/review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
-import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, deriveStrikeHistory, fetchCiFailures, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
+import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
 
 // Functions kept in the entrypoint arrive through this seam, as in DaemonCommandHost.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -254,25 +257,10 @@ export interface GeneratorFixResult {
 }
 
 /**
- * W1-T138 (the #303/#305/#292/#315 fix), reworked by W1-T1279 (the #2624 fix): render ONE
- * ci-log failure as a single, specific line — the check NAME plus its DIAGNOSTIC line, e.g.
- * `CodeQL — js/incomplete-url-substring-sanitization @ test/worker.test.ts:318 — Incomplete URL
- * substring sanitization`. An escalation that names only the bare check ("CodeQL") leaves the
- * operator to go re-fetch the log by hand; this line is what a `gh run view --log-failed` tail
- * (or an injected test fixture) already carries, verbatim, never re-derived or guessed.
- *
- * W1-T1279's OWN FIX. `f.logTail` is a `gh run view --log-failed` extract: lines shaped
- * `<job>\t<step>\t<timestamp> <content>`, and the FIRST such line is, BY CONSTRUCTION, the
- * failing step's own `##[group]Run <cmd>` invocation banner for every `run:` step GitHub
- * Actions executes — `.find((l) => l.length > 0)` (the old selection) therefore returned the
- * COMMAND that ran, never the failure it produced (issues/2624's "Failing check(s):" section,
- * verbatim). This selects the first line, after stripping that prefix, that LOOKS LIKE A
- * COMPILER/TEST-RUNNER DIAGNOSTIC instead — skipping `##[group]`/`##[endgroup]`/`---`-banner/
- * bare-timestamp lines along the way. WHEN NOTHING MATCHES that shape, this falls back to
- * exactly the OLD selection (today's first non-empty line) rather than to nothing — a banner is
- * a poor summary but an empty one is worse, and the W1-T487 empty-evidence wording
- * (`renderEscalationEvidence`, below) must keep meaning "there was truly nothing", never
- * "nothing looked like a diagnostic".
+ * Render the check name and its first recognizable diagnostic from `gh run view --log-failed`.
+ * The first non-empty line is often a `##[group]Run` banner (#2624, W1-T1279). Strip the Actions
+ * prefix and skip banners when looking for a diagnostic. Fall back to the first non-empty line
+ * so W1-T487's empty-evidence message still means the log was empty (W1-T138, #303/#305/#292/#315).
  */
 export const CI_LOG_LINE_PREFIX_RE = /^[^\t\n]*\t[^\t\n]*\t\S+ ?/;
 
@@ -325,18 +313,9 @@ export interface FixRebaseDecision {
 }
 
 /**
- * BACKSTOP (W1-T1266's declared-kind convention): under HEALTHY operation this never fires — a
- * genuine fix resolves the review and the loop exits via `review.state === "success"` long before
- * any cap is reached. This bound only bites once the ordinary path has ALREADY failed to happen
- * across multiple rounds (a check stays red no matter how many retrigger-shaped rounds run), the
- * same "fires only once something else has already failed" shape CLAUDE.md names.
- *
- * The per-head bound on retrigger-shaped rounds ONE `runFixRung` invocation spends before it
- * stops retriggering and escalates naming the check(s) that stayed red — see the exhaustion
- * branch near this function's own `retriggerCap` read. A SEPARATE, SMALL cap, never
- * `fixStrikeCap` (config.ts) — that value is unchanged by this task in either direction — and
- * never a timer: a permanently failing check stops after this many retriggers on the SAME rung
- * dispatch, not after an elapsed duration.
+ * BACKSTOP for repeated retriggers on one head in one `runFixRung` invocation (W1-T1266, W1-T2403).
+ * A real fix exits on a successful review. Persistent red checks exhaust this round counter,
+ * separately from `fixStrikeCap`, and the escalation names the checks that stayed red.
  */
 export const DEFAULT_FIX_RETRIGGER_CAP = 2;
 
@@ -392,15 +371,9 @@ const NEEDS_DESIGN_COMMIT_NOTE = "Needs-design route (W1-T12714): the harness ma
   "line and never rewrites an earlier commit. Put the corrected commit message on your COMMIT line and make the change.";
 
 /**
- * W1-T5544 — THE PROOF-REPAIR FIX MODE. A fleet PR red ONLY on `proof-discrimination` (a trailered PR whose named plan
- * proofs pass at both head and merge base) was escalated as "scope or proof amendment is required", 32 times in a week,
- * though the operator's two hand repairs (#8866, #8861) were both TEST-FILE edits inside the PR's own scope: make a test
- * assert the state the PR newly records, or rename a test so its title carries the claim. This mode lets the fix lane make
- * that edit — and ONLY that edit.
- *
- * The mode is declared HERE and composed ahead of {@link FIX_MODE_RULES}, never edited into it: the table's own
- * `proof-discrimination` row (a capped GREEN review) keeps its meaning, and `source: "gate-log"` — evidence read from the
- * red check's own job log at this head, with no posted review behind it — is what selects this one.
+ * W1-T5544 repairs in-scope proof tests when a fleet PR is red only on `proof-discrimination`
+ * (#8866, #8861). This rule precedes {@link FIX_MODE_RULES} on gate-log evidence for the current
+ * head. The existing capped-review rule for the same check still handles posted reviews.
  */
 export const PROOF_REPAIR_FIX_MODE = "proof-repair";
 
@@ -512,28 +485,10 @@ function deriveChangesetClaimUpdate(body: string, diffFiles: string[]): string |
   // on the wrong occurrence (or both), which is exactly the "wrong edit" design point 4 forbids.
   if (firstIdx === -1 || body.indexOf(claim, firstIdx + 1) !== -1) return undefined;
 
-  // REFUSE WHEN THE ENUMERATION CONTINUES PAST THE CLAIM THE DETECTOR HANDED US.
-  //
-  // `recognizeChangesetClaims`' own `countRe` (lib/review.ts) captures an enumeration as
-  // `[^\s,]+(?:\s*,\s*[^\s,]+)*` — COMMA-SEPARATED ONLY. An author who writes the last item with
-  // "and" therefore gets a claim that STOPS EARLY: MEASURED, `exactly two files: src/x.ts and
-  // src/y.ts` recognises as the claim `exactly two files: src/x.ts`, leaving ` and src/y.ts`
-  // outside it. The splice below replaces only the recognised span, so the orphan survives and the
-  // repaired body reads `exactly 3 files: a.ts, b.ts, c.ts and src/y.ts` — a body that now names
-  // FOUR paths while claiming three, which is a WORSE claim than the stale one it replaced.
-  //
-  // THIS IS AN EDIT, NOT A MISS, WHICH IS WHY IT MATTERS: every other refusal in this function
-  // guards against changing the wrong text, and this one guards against changing the right text
-  // INCOMPLETELY. A false-positive auto-edit is strictly worse than leaving the claim stale for a
-  // human, because the stale claim is at least self-consistent.
-  //
-  // The guard is deliberately NARROW: it fires only when the text immediately after the claim
-  // continues the list with a PATH-SHAPED token (one containing `.` or `/` — the same shape test
-  // this file's own changeset checks use to stay silent on prose). `exactly 3 files. And the
-  // rationale...` does not match (the period ends the clause), and `exactly 3 files and 2
-  // directories` does not match (`2` and `directories` are not path-shaped), so ordinary prose is
-  // untouched. Fixing the recognition regex to span `and` is a DIFFERENT change to a detector this
-  // task does not own; refusing is the correct action for a repairer that cannot see the whole claim.
+  // The detector recognizes comma-separated paths. In `exactly two files: src/x.ts and src/y.ts`,
+  // it stops before `and`, so replacing the recognized span would leave a fourth path after a
+  // three-file update. Refuse the splice when `and` introduces a path-shaped token (`.` or `/`).
+  // Ordinary prose such as `exactly 3 files and 2 directories` falls outside that guard.
   const afterClaim = body.slice(firstIdx + claim.length);
   if (/^\s*(?:,\s*)?and\s+\S*[./]\S*/i.test(afterClaim)) return undefined;
 
@@ -688,19 +643,10 @@ function ciGateSha(r: CiGateOutcome | "green" | "red" | "timeout"): string | und
   return typeof r === "string" ? undefined : r.sha;
 }
 
-// ── THE blocked_review FIX RUNG (W1-T76, absorbs P21; MASTER-PLAN §3's fixing
-// state — "red CI/changes-requested → fixing: resume round 1, fresh round 2").
-//
-// GROUND TRUTH this rung fixes: a mounted reviewer posts FAILURE with specific
-// unmet_criteria + reasons (W1-T63, sharpened by W1-T65's observed verdicts),
-// and `runReview`'s failing verdict used to be a DEAD END — the PR sat OPEN,
-// the criteria/reasons were dropped, and re-running the task from scratch
-// spawned a fresh worker with the identical spec, which patched WHICHEVER
-// criterion the LAST block happened to name and dropped the other → an
-// infinite ping-pong across two criteria (#111/#113). The hand-fix that broke
-// that loop (#115) was ONE worker told to resolve ALL unmet criteria on a
-// single branch — exactly what this rung automates.
-// ────────────────────────────────────────────────────────────────────────────
+// Blocked-review fix rung (W1-T76, P21, MASTER-PLAN §3).
+// One worker sees all unmet criteria. Fresh workers fixing only the last criterion caused
+// alternating regressions in #111/#113. The combined repair in #115 broke that loop
+// (W1-T63, W1-T65).
 
 function reportSubstituteStandDownReason(
   unmet: readonly CriterionVerdict[],
@@ -725,43 +671,14 @@ function reportSubstituteStandDownReason(
   );
 }
 
-// ── GENERATOR-BACKED GATE FIX (W1-T2551) ──────────────────────────────────────────────────────
-//
-// GROUND TRUTH this closes: every `<name>:check` npm script paired with a bare `<name>` script is
-// a GENERATOR run in verify mode (docs-index/docs-index:check,
-// learnings-index/learnings-index:check, cli-reference/cli-reference:check, capability-snapshot/
-// capability-snapshot:check, learnings-assert/learnings-assert:check, as of this writing — NEVER
-// hand-listed here, see {@link declaredGeneratorScriptFor}). Every one of those generators fails
-// `--check` with the IDENTICAL sentence, `Run 'npm run <name>' and commit the result.` (grepped
-// across scripts/generate-*.mjs and scripts/learnings-assert-check.mjs, not assumed) — a ci-log
-// fix-rung dispatch whose failing check(s) print that sentence is handed to a full worker anyway
-// today, which reaches the SAME command the gate already named at the cost of a whole worker spawn
-// and a strike against `strikeCap` for work that is entirely deterministic (this task's rationale
-// (3)). This section closes that gap with a SEPARATE mechanism from {@link FIX_MODE_RULES} — no
-// worker is spawned for the class this covers at all, so there is no prompt-rendering mode to add;
-// {@link runFixRung} short-circuits BEFORE a worker would ever be dispatched (see its own `W1-T2551
-// SITE`, before `strikes++`).
-//
-// OUT OF SCOPE, NAMED (this task's rationale (5), unchanged here): (a) any gate whose fix is not a
-// generator run — {@link generatorFixFor} returns `undefined` for it and it reaches the ordinary
-// rung exactly as before; (b) the merge-conflict rung's OWN regenerable-artifact admission
-// (`REGENERABLE_ARTIFACT_GENERATORS`, lib/sweep.ts, W1-T2548) — a hand-maintained PATH→generator
-// table for a DIFFERENT rung (the conflict rung, not this one), deliberately NOT reused or kept in
-// sync here: this class derives its pairing from package.json's own declared scripts instead (see
-// below), and the two tables answering the same question two different ways is this task's own
-// acceptance criterion, not an oversight.
+// Generator-backed gate fixes (W1-T2551).
+// The check log names the generator command and package.json confirms the pairing. Running it
+// before worker dispatch saves a strike. The conflict rung uses its own path-to-generator table
+// (`REGENERABLE_ARTIFACT_GENERATORS`, W1-T2548).
 
 /**
- * Read the generator/`:check` pairing OFF package.json's own declared `scripts` map — NEVER a
- * hand-maintained table like {@link REGENERABLE_ARTIFACT_GENERATORS} (lib/sweep.ts, a DIFFERENT
- * rung's admission list, out of scope here per this task's rationale (5b)). `checkOrGeneratorName`
- * may be given either shape (`"docs-index:check"` or bare `"docs-index"`); the BASE name is
- * returned only when BOTH the bare name and its `:check` counterpart are declared scripts — that
- * shared declaration IS the pairing itself, not an inference drawn from it. `undefined` for any
- * name package.json does not declare BOTH halves of, including a `:check` script with no bare
- * counterpart at all (`api-client:check`, `task-id-existence:check`, `no-hand-rolled-fetch:check`,
- * `worker-branch-shape:check` — measured on this repo's own package.json, 2026-08 — each of those
- * is fixed by something other than "run the paired generator", so none belongs in this class).
+ * Resolve a bare script or its `:check` alias when package.json declares both. A check-only
+ * script such as `api-client:check` falls through to ordinary repair (W1-T2551).
  */
 function declaredGeneratorScriptFor(
   scripts: Readonly<Record<string, string>>,
@@ -776,14 +693,8 @@ function declaredGeneratorScriptFor(
 }
 
 /**
- * ONE failing check's declared generator fix, or `undefined` when this check is OUT of the class
- * this task targets (acceptance criterion 3: a check with no generator counterpart still reaches
- * the ordinary rung unchanged). Requires BOTH: the check's own log names a remedy generator (the
- * sentence {@link remedyGeneratorNamedInLog} matches), AND that name is a REAL package.json-
- * declared pairing ({@link declaredGeneratorScriptFor}) — never trusting the log's naming alone.
- * The log is attacker-influenceable CI output (the SAME threat model W1-T210 fenced ci-log content
- * for elsewhere in this rung); bounding to a script package.json itself already declares is what
- * stops a crafted log from naming an arbitrary command and having it run.
+ * Resolve a generator only when the failing check names it and package.json declares the pair.
+ * CI logs may contain untrusted text (W1-T210). The script declaration limits what can run.
  */
 function generatorFixFor(failure: Pick<CiFailure, "logTail">, scripts: Readonly<Record<string, string>>): string | undefined {
   const named = remedyGeneratorNamedInLog(failure.logTail);
@@ -805,22 +716,9 @@ function allCiFailuresAreGeneratorFixable(
 }
 
 /**
- * Resolve a ci-log fix-rung round WITHOUT spawning a worker — the mechanism this whole section
- * exists to add (acceptance criterion 1). Every external interaction is injected (mirrors
- * {@link runFixRung}'s own discipline) so this is unit-testable with fakes: no real spawn, git,
- * or npm invocation in the test suite.
- *
- * SAFETY (rationale (4), acceptance criterion 4): each generator's OWN `<name>:check` is re-run
- * AFTER regenerating and BEFORE any commit — a generator that runs clean but still leaves its
- * check red is a real defect the next fix worker must look at, never papered over by committing a
- * non-fix. Nothing here ever hand-composes file content (acceptance criterion 5): the only writes
- * this function can produce are (1) whatever `deps.runScript` itself writes to the worktree by
- * running the repo's OWN generator command, and (2) `deps.commit`, which is expected to `git add
- * -A && git commit` whatever that generator left behind — never a diff this function authors.
- *
- * Returns `{ applied: false, generators: [] }` immediately, calling NOTHING, when `failures` is
- * not entirely generator-fixable ({@link allCiFailuresAreGeneratorFixable}) — the caller's own
- * gate before calling this, restated here so this function is safe to call unconditionally too.
+ * Repair a fully generator-fixable CI batch without a worker (W1-T2551). Each generator must
+ * pass its own check after running and before commit. Only the injected generator and commit
+ * effects write. A mixed, empty, or unrelated failure batch returns without running any effect.
  */
 async function runGeneratorFixForCiFailures(opts: {
   failures: readonly CiFailure[];
@@ -902,14 +800,8 @@ function summarizeCiFailure(f: CiFailure): string {
 }
 
 /**
- * W1-T1279 (design note (iii)/(v)) — the exhaustion escalation's TRAJECTORY line: which check
- * name(s) were red at SOME point during this rung but are absent from the checks still red at
- * exhaustion. Named explicitly so the escalation can say what earlier strikes REPAIRED, not only
- * the final outcome — issues/2642 read "checks did not go green" across every strike even though
- * the branch behind it shows two different real defects, each fixed, before a THIRD, unrelated
- * check failed. `undefined` when nothing was ever red besides what still is (the ordinary
- * single-strike exhaustion) — no line renders for that case, so this never lengthens the common
- * escalation.
+ * Name previously red checks that are absent at exhaustion (W1-T1279, issues/2642).
+ * Omit the trajectory line when no earlier check cleared.
  */
 function renderCiTrajectoryLine(everRedNames: ReadonlySet<string>, stillRedNames: readonly string[]): string | undefined {
   const stillRed = new Set(stillRedNames);
@@ -919,17 +811,8 @@ function renderCiTrajectoryLine(everRedNames: ReadonlySet<string>, stillRedNames
 }
 
 /**
- * W1-T487: render one of `runFixRung`'s three exhaustion-escalation evidence
- * blocks (conflicting files / failing checks / unmet criteria). Each was a
- * bare `.map().join("\n")` — silent on an empty list, so the heading above it
- * (`Conflicting file(s):`, `Failing check(s):`, `Unmet criteria:`) rendered
- * with nothing after it: a report that names a cause and supplies no
- * instance. `collected` tells the reader WHICH kind of empty this is — the
- * two are different and indistinguishable from a bare heading alone:
- * evidence that was never gathered for this rung at all (`false`), versus
- * evidence that WAS checked and came back with nothing outstanding
- * (`true`). Either way the escalation still fires (design note iii) — this
- * only changes what the body says, never whether it is sent.
+ * Render evidence for an exhaustion escalation (W1-T487). On an empty list, `collected`
+ * distinguishes evidence that was never gathered from a check that found nothing outstanding.
  */
 function renderEscalationEvidence<T>(items: readonly T[], format: (item: T) => string, collected: boolean): string {
   if (items.length > 0) return items.map(format).join("\n");
@@ -937,23 +820,9 @@ function renderEscalationEvidence<T>(items: readonly T[], format: (item: T) => s
 }
 
 /**
- * W1-T296 (the fix-rung pre-strike gate's second reason source): is a
- * freshly-observed live head one the fix rung did NOT itself produce?
- *
- * `rungOwnHeadSha` is `undefined` on a FIRST round — this invocation has not
- * pushed anything yet, so there is no reference to compare against, and a
- * first round must never be read as foreign (standing down on it would
- * disable the fix rung entirely; see runFixRung's own doc). From the second
- * round on, `rungOwnHeadSha` is the head this invocation's OWN most recent
- * strike produced (the SHA-LINEAGE signal the design prefers over a
- * committer-identity check — it is exact, and needs no threshold). A live
- * head equal to it is the rung's own work, not foreign, even across a CI
- * wait. Any OTHER live head means something else moved the branch since.
- *
- * PURE and exported so the boundary is unit-testable independent of the
- * rung's `gh`/spawn/push plumbing. The caller is responsible for its own
- * fail-open direction on an unreadable `liveHead` (`ok:false` here always
- * returns `undefined` — never foreign).
+ * Identify a live head moved by another actor (W1-T296). Compare against the last SHA this
+ * invocation pushed, which remains ours across CI waits. The first round lacks a reference.
+ * An unreadable live head abstains and leaves the caller's fail-open policy in effect.
  */
 function branchAuthorshipStandDownReason(
   rungOwnHeadSha: string | undefined,
@@ -973,16 +842,10 @@ function branchAuthorshipStandDownReason(
 }
 
 /**
- * W1-T1284: a CONTENT snapshot of the local worktree {@link runFixRung} dispatches its strikes
- * into — never a pointer (a tree sha two different commits could share) and never anything about
- * `origin/main` (the base must never enter this identity — see {@link unchangedTreeStandDownReason}'s
- * own doc for why). Three fields, re-derived from PrimeIntellect-ai/prime-agent's
- * `captureGitWorktreeSnapshot` (`e319a66d`, packages/coding-agent/src/core/autonomous.ts): `status`
- * (tracked modifications, staged or not — `git status --porcelain`), `diff` (the SAME uncommitted
- * content against `HEAD`, not just a path list — a byte changed with no path added must still
- * register), and `untrackedHash` (a hash of every untracked file's own bytes — an untracked ADD
- * changes neither of the other two fields). NOT PROPOSED: prime-agent's IPython-kernel substrate,
- * which this repo has no equivalent of.
+ * Snapshot staged, unstaged, and untracked worktree content (W1-T1284). A path list misses edits
+ * to an already-dirty file, so include the diff and hash the untracked bytes. Base movement
+ * stays out of the identity. Adapted from PrimeIntellect-ai/prime-agent's
+ * `captureGitWorktreeSnapshot` at `e319a66d`.
  */
 
 /**
@@ -1080,22 +943,10 @@ async function fixRungStandDownReason(
   },
   foreignTree?: { round: number; branch: string; currentWorktreePath: string; birthSnapshot: WorktreeSnapshot | undefined; currentSnapshot: WorktreeSnapshot | undefined; registeredWorktrees?: readonly RegisteredWorktree[] },
   /**
-   * W1-T2799 — the escalation THIS round's strike would eventually re-file if it changed nothing
-   * (`key`), the head it would be filed against (`headSha`), and the finder that answers whether
-   * such an issue is already open. `find` is INJECTED rather than called here so this function
-   * stays free of the issue gateway, the same seam `readRollup`/`readMergeFacts` above already
-   * use; the caller wires it to {@link findDuplicateEscalations} itself, never a second matcher.
-   * Omitted (a gateway with no `listOpen`, or any site other than `rung.strike`) skips this check
-   * entirely — fail open, exactly like every other optional reason source here.
-   *
-   * CHECKED LAST of the six, deliberately: it is the only source that costs an issue-list read
-   * this round would not otherwise perform, so the five cheaper answers — all of them either
-   * already-fetched facts or reads the rung needs regardless — get to answer first.
-   *
-   * W1-T3579 — `key.contractRevision` (set by the caller from {@link taskContractRevision}) is
-   * read straight off THIS `key`, never a second parameter here: it is both the 4th dedup
-   * dimension `find` searches with and the CURRENT revision {@link openEscalationStandDownReason}
-   * compares a head-qualified candidate against, so the two can never drift apart.
+   * W1-T2799 checks for an open duplicate escalation for this strike's key and head.
+   * The caller injects {@link findDuplicateEscalations}. Omission skips the check, which runs
+   * last because it alone needs an extra issue-list read. W1-T3579 shares `key.contractRevision`
+   * between the dedup query and {@link openEscalationStandDownReason}'s revision comparison.
    */
   openEscalation?: {
     headSha: string;
@@ -1212,18 +1063,8 @@ async function fixRungStandDownReason(
 }
 
 /**
- * W1-T1095 (capability 1 of 3, RECORD-AND-RESUME — design note (i)): recognizes the "blocked
- * on #N" idiom in a review's own summary or an UNMET criterion's own reason — the phrase a
- * reviewer already writes when a criterion cannot be satisfied from INSIDE this diff because it
- * depends on another, not-yet-merged pull request. This is the gap rationale (3) measured:
- * `blocked_on`/`waiting_on_pr`/`depends_on_pr` all read ZERO across `src/` before this — there
- * was no way for the rung to even RECORD that the remedy lives elsewhere, so it spent strikes
- * (and eventually escalated) on work no fix worker could ever complete from inside the PR.
- *
- * Deliberately narrow: this matches ONE literal idiom, never infers a prerequisite from prose
- * shape or from a bare PR-number mention — a review that happens to REFERENCE a PR number in
- * passing (e.g. "see #40 for prior art") is never mistaken for a park-worthy blocker. Met
- * criteria are never consulted — only what's still failing can name what's still blocking.
+ * Find an explicit `blocked on #N` in the review summary or an unmet criterion (W1-T1095).
+ * Bare PR references and met criteria provide no evidence that another strike must wait.
  */
 function outOfDiffBlockerFor(review: { summary: string; criteria: CriterionVerdict[] }): number | undefined {
   const texts = [review.summary, ...review.criteria.filter((c) => !c.met).map((c) => c.reason)];
@@ -1247,17 +1088,8 @@ function prerequisiteMerged(liveState: LiveStateResult | undefined): boolean {
 }
 
 /**
- * W1-T2436 (capability 2 of 3 — THE MISSING PRODUCER): has THIS pull request already had a
- * prerequisite PR opened for its instrument entanglement? A pure "last one wins" fold over
- * `fix.prerequisite_opened` ledger rows, keyed by `pr_url` — mirrors {@link fixRebaseAlreadySpent}'s
- * own idiom (a ledger fold, never a second state file) so a re-invoked rung never dispatches a
- * SECOND worker to open a SECOND prerequisite for a split it has already produced.
- *
- * `undefined` means no prerequisite has been opened yet for this exact PR — the caller must
- * dispatch one. This is deliberately never keyed on the ENTANGLED PR's own review text: rationale
- * (2) — `detectInstrumentEntanglement` (lib/review.ts) is purely diff-derived, so a fresh review
- * of an UNCHANGED entangled diff reports `instrumentEntangled: true` forever, regardless of
- * anything this rung does. The ledger, not the review, is this capability's own memory.
+ * Recover the latest `fix.prerequisite_opened` row for this PR (W1-T2436). The ledger prevents
+ * a second split dispatch because a fresh review of the unchanged diff still reports entanglement.
  */
 function priorPrerequisitePrFor(lines: ReadonlyArray<Record<string, unknown>>, prUrl: string): number | undefined {
   let found: number | undefined;
@@ -1311,6 +1143,7 @@ function buildPrerequisitePrDispatchArgs(args: {
       prerequisiteBranch: args.prerequisiteBranch,
     }),
     tools: FIX_WORKER_TOOLS,
+    checkFixFleetHold: true,
     runId: args.runId,
     taskId: args.taskId,
   };
@@ -1335,23 +1168,10 @@ async function prerequisitePrAdmissionRefusal(
 }
 
 /**
- * W1-T1095 (capability 3): should this resumed pull request take its base before the next strike?
- *
- * WHY "BEHIND MAIN" IS NOT ITSELF THE JUSTIFICATION, MEASURED. This repository's `main`
- * protection reads `strict: false`, so GitHub does NOT refuse to merge a pull request merely
- * because its base moved — and with strict off it never even reports the `BEHIND` merge state
- * (the live board reads `BLOCKED`/`DIRTY` only). An arm gated on "behind" alone would therefore
- * be permanently inert here, which is the unwired-arm shape this fleet keeps filing.
- *
- * THE FIELD THAT DOES JUSTIFY IT IS `behind_by`, READ ONLY ON THE RESUME PATH, AND IT MEANS
- * SOMETHING SPECIFIC THERE: the review itself said this pull request is `blocked on #N`,
- * `prerequisiteMerged` has just read #N as MERGED, and a non-zero `behind_by` proves #N's merge
- * commit is NOT in this head's tree. So the next strike would re-run a fix worker against a
- * checkout that still lacks the remedy the review named, and fail for exactly the reason it
- * already failed. That is why the rebase is the remedy rather than a tidy-up.
- *
- * ORDER IS LOAD-BEARING — the two REFUSALS THAT PROTECT SOMETHING come first, so a passing
- * review or a spent bound can never be overridden by a later arm.
+ * Decide whether to update a resumed PR with its base (W1-T1095). Non-strict branch protection
+ * allows an ordinary behind head to merge. On resume, the review identified a prerequisite and
+ * GitHub observed it merged. Positive `behind_by` warrants updating before another strike sees
+ * stale base content. Check the passing-review and spent-rebase refusals first.
  */
 function decideFixRebase(facts: FixRebaseFacts): FixRebaseDecision {
   if (facts.reviewPassed) {
@@ -1412,14 +1232,8 @@ function fixRebaseAlreadySpent(lines: ReadonlyArray<Record<string, unknown>>, pr
  *  same quota split W1-T511 measured and this file already follows everywhere else. */
 
 /**
- * W1-T1095 (capability 3): the I/O half — gather the two observations, ask {@link decideFixRebase},
- * and WRITE A ROW EITHER WAY. There is no silent exit from this function: every return has
- * ledgered a `fix.rebased`, `fix.rebase_refused` or `fix.rebase_failed` row naming its reason
- * first (design note ii — "every termination ... must write a row carrying its reason", and a
- * refusal to rebase is a termination like any other).
- *
- * ALL THE JUDGEMENT LIVES IN {@link decideFixRebase}; this function decides nothing except what
- * cannot be decided without I/O — whether the URL parses and whether the write dep is wired.
+ * Gather the rebase inputs and apply {@link decideFixRebase} (W1-T1095).
+ * Every exit records `fix.rebased`, `fix.rebase_refused`, or `fix.rebase_failed` with its reason.
  */
 async function runFixRebase(
   args: { prUrl: string; prerequisitePr: number; reviewPassed: boolean; strikes: number },
@@ -1495,20 +1309,9 @@ async function runFixRebase(
 }
 
 /**
- * W1-T1095 (capability 1 park / capability 3 rebase), W1-T2436 (capability 2 — THE MISSING
- * PRODUCER): the ONE park-or-resume-and-rebase orchestration this rung runs once a prerequisite
- * PR NUMBER is known — shared by BOTH producers of that number: the review-text-derived one
- * ({@link outOfDiffBlockerFor}, capability 1's own idiom) and the ledger-derived one
- * ({@link priorPrerequisitePrFor}, this task's own idiom). Extracted so "capabilities 1 and 3 are
- * consumed, never re-implemented" (this task's rationale (11)) is true of the ORCHESTRATION
- * around `prerequisiteMerged`/`runFixRebase`, not only of those two leaf functions — a single
- * call site owns the park/resume/rebase shape, so a future change to it (a new ledger field, a
- * different resume message) cannot drift between two independently-maintained copies.
- *
- * Returns a terminal {@link FixRungOutcome} (`"parked"` or `"rebased"`) for the caller to return
- * immediately, or `undefined` to mean "the prerequisite is merged but no rebase happened (already
- * contains the base, or refused) — fall through and proceed as an ordinary strike", exactly as
- * both call sites already did inline before this extraction.
+ * Share one park/resume/rebase path for review blockers and ledger-recorded prerequisites
+ * (W1-T1095, W1-T2436). Return `parked` or `rebased` to end this invocation. A merged
+ * prerequisite with no rebase returns `undefined` so the caller can spend an ordinary strike.
  */
 async function parkOrResumeOnPrerequisite(
   prerequisitePr: number,
@@ -1565,32 +1368,17 @@ async function parkOrResumeOnPrerequisite(
     },
   );
   if (rebase.rebased) {
-    // THE HEAD MOVED, SO THIS RUNG IS OVER — and this return is the whole reason the rebase is
-    // safe. `update-branch` merges the base into the REMOTE head branch, so the local worktree
-    // this rung would hand the next fix worker is now behind origin; that worker's
-    // `gitPushRunBranch` is a plain (non-force) push and would be rejected as non-fast-forward,
-    // and the sweep's push dep SWALLOWS failures ("the worker may already have pushed"), so the
-    // strike would be spent and land nothing, silently. Returning here spends NO strike and lets
-    // the next poll materialise a fresh worktree at the new head — the same re-invoked-later
-    // shape parking already uses, never a local fetch/reset (which would take `.git/config.lock`
-    // on a repo the fleet runs six lanes against).
+    // update-branch moved the remote head. End before dispatch so the next poll starts from it.
+    // A worker in this stale checkout would lose its non-force push as non-fast-forward, and
+    // the sweep push dep could swallow that rejection. Local fetch/reset would contend for git config.
     return { outcome: "rebased", review, strikes, retriggers, reason: rebase.reason, blockedOnPr: prerequisitePr };
   }
   return undefined;
 }
 
-// ── W1-T2403 — THE RETRIGGER-SHAPED FIX OUTCOME, ACCOUNTED SEPARATELY FROM A STRIKE ────────────
-//
-// MEASURED (this task's own rationale): 11 of 72 commits on fix-touched PRs are RETRIGGER-SHAPED
-// — an empty commit, or a subject naming a known-flaky re-trigger — and 4 of 10 strike-exhausted
-// PRs in that sample carried one before escalating with NO defect fixed. `fixStrikeCap` (below,
-// UNTOUCHED in either direction) exists to stop a rung chasing a real defect forever; a retrigger
-// for a check that is KNOWN flaky is a different thing, and spending a strike on it burns the
-// cap on infrastructure noise, not on the diff. This section classifies a round's own commit(s)
-// and, when EVERY new commit is retrigger-shaped, spends a SEPARATE, capped `retriggers` count
-// instead of `strikes` — bounded by its OWN counter (never a timer: nothing here paces,
-// throttles, or sleeps a call, W1-T1066), the same "bound the REPETITION, not the decision" shape
-// W1-T2345's per-head disposition counter already uses.
+// Retriggers have a separate per-head round cap (W1-T2403).
+// Charge it only when all new commits are retrigger-shaped. W1-T1066 and W1-T2345 bound
+// repetition without pacing the decision. W1-T2403 records the 11-of-72 commit sample.
 
 /** One round's own new commit — only what {@link isRetriggerShapedCommit} needs. `changedFiles`
  *  is the number of files that commit touched (0 for an empty commit, `git commit --allow-empty`
@@ -1598,21 +1386,9 @@ async function parkOrResumeOnPrerequisite(
  *  doc for why body-matching was tried and dropped). */
 
 /**
- * A commit is RETRIGGER-SHAPED if EITHER (a) it changed ZERO files — an empty commit — OR (b)
- * its SUBJECT LINE matches `re-?trigger`, or matches `flake|flaky|infra` together with
- * `ci|check|coverage|run|rerun` — the exact two-arm classifier this task's own rationale states
- * ("THE CLASSIFIER, STATED BEFORE THE NUMBER"), measured a LOWER BOUND by construction: a fix
- * that changed one real line for the wrong reason is invisible to it, and so is a retrigger whose
- * subject says nothing.
- *
- * SUBJECT-ONLY, deliberately never the commit body — matching the whole body swept up genuine
- * fixes whose bodies merely DISCUSS a flake (measured: 3 false positives, narrowed to 1 on the
- * subject alone — `852b5c3a`, the one named false positive this classifier accepts).
- *
- * The three word-match regexes are declared HERE, inside the function body, rather than at
- * module scope — a plain implementation detail of the one function that owns them (this
- * codebase's own idiom for a validator regex, e.g. the trailer regex inside
- * `extractTaskTrailerId` in lib/review.ts), never a shared or exported surface.
+ * Classify empty commits and subjects naming a CI retrigger (W1-T2403). Matching the body
+ * swept in genuine fixes that merely discussed flakes. The subject-only rule still counts
+ * `852b5c3a` as a known false positive and misses retriggers with uninformative subjects.
  */
 function isRetriggerShapedCommit(commit: FixRoundCommit): boolean {
   if (commit.changedFiles === 0) return true;
@@ -1728,20 +1504,10 @@ function proofRepairPromptLines(input: {
 }
 
 /**
- * W1-T3434 (coverage-ratchet): THE PARENT-OWNED CAPPED-PROOF-AMENDMENT EFFECT, extracted whole out
- * of `runFixRung`'s proof-discrimination arm. That arm's body — proposal parsing, the ledger-key
- * lookup, the base-proof worktree build, and the `requestProofAmendment` dispatch itself — closed
- * directly over real process/network I/O with no seam a test could reach; a `diff-cov:` directive
- * cannot exempt a live worktree/GitHub write, and running it for real just to cover these lines
- * would spend an actual amendment PR on a test run. `io` mirrors {@link buildProofAmendmentWritePorts}'s
- * override surface (every field defaults to the real implementation, so production is unchanged)
- * plus the boundaries (proposal parsing, the merge-base proof directory build and its teardown) this
- * function itself calls around the ports. `requestProofAmendment` ITSELF stays a direct, literal
- * call — never behind its own override — because this task's own acceptance criteria grep for
- * that exact call site in this file's source text; every write it makes still goes through the
- * injected ports above, so nothing it does escapes this function's own fakes. Best-effort: any
- * throw here only logs `proof_amendment.error` — the caller's ordinary re-review proceeds
- * unaffected either way, exactly as before this extraction.
+ * Own the capped-proof amendment in the parent (W1-T3434). Inject I/O and worktree lifecycle
+ * ports so tests exercise the effect without opening an amendment PR. Keep the literal
+ * `requestProofAmendment` call for the source proof. Throws log `proof_amendment.error` and
+ * leave the ordinary re-review in place.
  */
 function dispatchProofAmendmentWrite(
   params: {
@@ -2022,20 +1788,10 @@ function verifiedReviewFindingsForFix(
 }
 
 /**
- * W1-T4033 — THE REGIME A STRIKE IS SPENT UNDER, DERIVED FROM THE EVIDENCE IT WAS DISPATCHED
- * AGAINST. `criteria.some(...)` asks "did any proof execute", which is the right question ONLY
- * when there are criteria to ask it of. A ci-log or merge-conflict round has NONE by construction
- * — the reviewer runs only once CI is green — so `[].some(...)` returned `false` and every such
- * strike was tagged `keyword_only`, then amnestied by {@link priorStrikesFor} under the
- * `"executed"` regime. MEASURED 2026-09-22 on the live ledger: 200 of 200 `fix.dispatch` rows read
- * `keyword_only`, 190 of them ci-log or merge-conflict, and 153 dispatches printed `strike 1/2` —
- * `priorStrikes` read ZERO every time, so the cap never advanced and a futile loop never ended.
- *
- * THE EMPTY CASE IS THE WHOLE FIX: an empty criteria array is not evidence of keyword noise, it is
- * the absence of a reviewer verdict. What such a round WAS dispatched against — a named failing
- * check, a real conflicting file list — is executed evidence, so its strike must count. Every round
- * that HAS criteria is byte-for-byte unchanged, so W1-T199's amnesty keeps working for the case it
- * was built for: a judged round whose every proof was `not_executable`.
+ * Classify strikes by the evidence at dispatch (W1-T4033). CI-log and merge-conflict rounds
+ * have no criteria because review waits for green CI. Treating their empty arrays as
+ * `keyword_only` gave them amnesty and kept resetting the strike count. W1-T199's amnesty
+ * still applies to judged rounds whose proofs are all non-executable.
  */
 function strikeRegimeForDispatch(criteria: ReadonlyArray<{ proof_exec?: unknown }>): StrikeRegime {
   if (criteria.length === 0) return "executed";
@@ -2160,32 +1916,16 @@ function fixDispatchResult(result: Awaited<ReturnType<FixDeps["dispatchFix"]>>, 
     : "fix dispatch was not accepted; no worker dispatched" };
 }
 
-/**
- * The PURE decision core of `rmd fix <pr-number>` (W1-T95) — injectable so the
- * routing is a unit fixture, independent of any live `gh`/spawn call. Given the
- * PR's raw GitHub state and its sweep-shaped view, this reuses the SAME
- * disposition rules `rmd sweep` derives from (`deriveDisposition` + `policy`)
- * and fires the SAME injected effects sweep wires (`dispatchFix`/`escalate`) —
- * never a reimplementation of the rung's dispatch:
- *   - not OPEN (merged/closed)                       -> refused, naming the state.
- *   - OPEN, disposition="blocked-fixable"             -> dispatchFix (fixed).
- *   - OPEN, disposition="conflicted" (W1-T106)         -> dispatchFix with
- *     merge-conflict evidence (fixed) — the SAME dispatch shape runSweep uses.
- *   - OPEN, rounds already spent                      -> the progress judge decides
- *     (W1-T7096): escalate names the judged loop; continue dispatches.
- *   - anything else (no block evidence: mergeable,
- *     stale, contradictory-failure)                   -> refused, naming the reason.
- */
-/**
- * W1-T4077 — THE CONSOLE'S "FIX NOW". The operator asking for a fix IS the decision to try again, so the strike
- * count does not turn the request into an escalation: the PR routes as a fresh attempt. Nothing else is relaxed —
- * {@link routeFix} still refuses a merged or closed PR and a PR with no failure evidence, and the dispatched round
- * keeps the fix rung's own branch claim and cost ceiling. The strike ledger itself is not touched.
- */
+/** An operator request starts a fresh attempt while keeping the branch claim, cost ceiling, and strike ledger (W1-T4077). */
 function requestedFixView(pr: OpenPrView): OpenPrView {
   return { ...pr, priorStrikes: 0 };
 }
 
+/**
+ * Route `rmd fix` through sweep's disposition rules and injected dispatch/escalation effects
+ * (W1-T95, W1-T106). Reject terminal PRs and PRs without actionable evidence. For an open PR
+ * with rounds already spent, the progress judge decides whether to continue (W1-T7096).
+ */
 async function routeFix(
   prState: string | undefined,
   pr: OpenPrView,
@@ -2488,20 +2228,24 @@ export async function refreshInheritedCensusRefusal(input: InheritedCensusRefres
   }
 }
 
-/** W1-T12546: red failures read at a published head this rung's worktree already holds, or undefined. */
+/** W1-T12546: red failures read at a published head this rung's worktree already holds. */
 async function adoptableEvidenceHead(prUrl: string, head: string, readHead: () => Promise<string | undefined>,
   requiredContexts: Iterable<string> | undefined,
   deps: Pick<Parameters<RunTaskCommandHost["runFixRung"]>[0]["deps"], "readCiRollup" | "fetchCiFailures" | "log">,
-): Promise<CiFailure[] | undefined> {
-  if (!deps.readCiRollup || !deps.fetchCiFailures) return undefined;
+): Promise<{ failures: CiFailure[] } | { declined: "readers_missing" | "rollup_not_red" | "no_failures_at_head" | "head_moved_during_read" }> {
+  if (!deps.readCiRollup || !deps.fetchCiFailures) return { declined: "readers_missing" };
+  let declined: "rollup_not_red" | "no_failures_at_head" | "head_moved_during_read" = "rollup_not_red";
   try {
-    if (checksStateFromRollup(await deps.readCiRollup(prUrl), requiredContexts) !== "red") return undefined;
+    if (checksStateFromRollup(await deps.readCiRollup(prUrl), requiredContexts) !== "red") return { declined };
+    declined = "no_failures_at_head";
     const failures = await deps.fetchCiFailures(prUrl, head);
+    declined = "head_moved_during_read";
     const after = await readHead();
-    return failures.length > 0 && after === head ? failures : undefined;
+    if (failures.length === 0) return { declined: "no_failures_at_head" };
+    return after === head ? { failures } : { declined };
   } catch (e) {
     deps.log("fix.evidence_head_unread", { head_sha: head, reason: `published head checks unreadable: ${String((e as Error)?.message ?? e)}` });
-    return undefined;
+    return { declined };
   }
 }
 
@@ -2733,6 +2477,175 @@ function changeRefusalInstruction(reason: string): string | undefined {
   return undefined;
 }
 
+const ASSERT_MESSAGE_POSITION: Readonly<Record<string, number>> = {
+  ok: 1, fail: 0, equal: 2, notEqual: 2, strictEqual: 2, notStrictEqual: 2,
+  deepEqual: 2, notDeepEqual: 2, deepStrictEqual: 2, notDeepStrictEqual: 2,
+  match: 2, doesNotMatch: 2, partialDeepStrictEqual: 2,
+};
+
+function memberName(node: Expression | Super): string | undefined {
+  if (node.type !== "MemberExpression") return undefined;
+  if (!node.computed && node.property.type === "Identifier") return node.property.name;
+  if (node.computed && node.property.type === "Literal" && typeof node.property.value === "string") return node.property.value;
+  return undefined;
+}
+
+function expectRoot(node: Expression | Super): CallExpression | undefined {
+  if (node.type === "MemberExpression") return expectRoot(node.object);
+  if (node.type !== "CallExpression") return undefined;
+  return node.callee.type === "Identifier" && node.callee.name === "expect" ? node : expectRoot(node.callee);
+}
+
+function assertionMessagePosition(call: CallExpression): number | undefined {
+  const { callee, arguments: args } = call;
+  if (callee.type === "Identifier") return callee.name === "assert" ? 1 : undefined;
+  if (callee.type !== "MemberExpression") return undefined;
+  const receiver = callee.object;
+  if (!(receiver.type === "Identifier" && receiver.name === "assert") && memberName(receiver) !== "assert") return undefined;
+  const method = memberName(callee);
+  if (method === undefined) return undefined;
+  if (Object.hasOwn(ASSERT_MESSAGE_POSITION, method)) return ASSERT_MESSAGE_POSITION[method];
+  if (["throws", "doesNotThrow", "rejects", "doesNotReject"].includes(method)) {
+    const second = args[1];
+    return second?.type === "TemplateLiteral" || (second?.type === "Literal" && typeof second.value === "string") ? 1 : 2;
+  }
+  return args.length; // Includes ifError and registered t.assert methods with no known message position.
+}
+
+function assertionStatement(node: AnyNode, parent?: AnyNode): string | undefined {
+  if (node.type !== "CallExpression" && node.type !== "MemberExpression") return undefined;
+  const expect = expectRoot(node);
+  if (expect && ((parent?.type === "MemberExpression" && parent.object === node) ||
+    (parent?.type === "CallExpression" && parent.callee === node))) return undefined;
+  const call = expect ?? (node.type === "CallExpression" ? node : undefined);
+  if (!call) return undefined;
+  const message = expect ? 1 : assertionMessagePosition(call);
+  if (message === undefined) return undefined;
+  // Normalize formatting without discarding the expected value or the matcher arguments.
+  return JSON.stringify(node, (key, value) => {
+    if (["start", "end", "loc", "raw"].includes(key)) return undefined;
+    if (key === "arguments" && value === call.arguments) {
+      return call.arguments.filter((_, index) => index !== message);
+    }
+    return typeof value === "bigint" ? String(value) : value;
+  });
+}
+
+type ProofTestAssertions = { title: string; assertions: string[] };
+
+function proofTestAssertions(source: string, path: string, names: readonly string[]): Map<string, ProofTestAssertions> {
+  const js = /\.[cm]?ts$/.test(path) ? stripTypeScriptTypes(source, { mode: "strip" }) : source;
+  const tests = new Map<string, ProofTestAssertions>();
+  const occurrences = new Map<string, number>();
+  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: string[]): void => {
+    const statement = active && assertionStatement(node, parent);
+    if (statement) active.push(statement);
+    let context: { callback: AnyNode; title: string; assertions?: string[] } | undefined;
+    if (node.type === "CallExpression") {
+      const { callee, arguments: [label] } = node;
+      const testVerb = callee.type === "Identifier" ? callee.name
+        : callee.type === "MemberExpression" && callee.object.type === "Identifier" &&
+            ["only", "skip", "todo", "concurrent"].includes(memberName(callee) ?? "") ? callee.object.name
+        : memberName(callee);
+      const callback = node.arguments.findLast(arg => arg.type === "ArrowFunctionExpression" || arg.type === "FunctionExpression");
+      const name = label?.type === "Literal" && typeof label.value === "string" ? label.value
+        : label?.type === "TemplateLiteral" && label.expressions.length === 0 ? label.quasis[0]?.value.cooked ?? undefined : undefined;
+      if (callback && ["test", "it", "describe", "suite"].includes(testVerb ?? "")) {
+        const title = name === undefined ? prefix : prefix ? `${prefix} ${name}` : name;
+        context = { callback, title };
+        if (name !== undefined && (testVerb === "test" || testVerb === "it") && names.some(proof => title.includes(proof))) {
+          const occurrence = (occurrences.get(title) ?? 0) + 1;
+          occurrences.set(title, occurrence);
+          const assertions: string[] = [];
+          tests.set(JSON.stringify([title, occurrence]), { title, assertions });
+          context.assertions = assertions;
+        }
+      }
+    }
+    for (const value of Object.values(node)) {
+      for (const child of Array.isArray(value) ? value : [value]) {
+        if (child === null || typeof child?.type !== "string") continue;
+        if (context && context.callback === child) walk(child, node, context.title, context.assertions);
+        else walk(child, node, prefix, active);
+      }
+    }
+  };
+  walk(parse(js, { ecmaVersion: "latest", sourceType: "module" }), undefined, "");
+  return tests;
+}
+
+type ProofAssertionRemoval = { file: string; test_title: string; count: number };
+
+async function readProofAssertionRemovals(
+  worktree: string, base: string, head: string, names: readonly string[], unread: (detail: { error: string; file?: string }) => void,
+): Promise<ProofAssertionRemoval[]> {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
+  const readFailed = (error: unknown) => {
+    unread({ error: String(error) });
+    return undefined;
+  };
+  const diff = await git(["diff", "--name-status", "--find-renames", "--diff-filter=DMRT", "-z", base, head, "--"])
+    .catch(readFailed);
+  if (diff === undefined) return [];
+  // Compare with the main history actually incorporated by each head. The live main tree may
+  // include edits neither head merged, and the fix round must still answer for its own edits.
+  const mainTip = await git(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    .then(sha => sha.trim(), () => undefined);
+  const mainRange = mainTip === undefined ? undefined : await Promise.all([
+    git(["merge-base", base, mainTip]),
+    git(["merge-base", head, mainTip]),
+  ]).then(([start, end]) => [start.trim(), end.trim()] as const, readFailed);
+  const mainAdvanced = mainRange !== undefined && mainRange[0] !== mainRange[1];
+  const readMainProofs = async (ref: string, path: string) => {
+    if (!(await git(["ls-tree", ref, "--", path])).trim()) return undefined;
+    return proofTestAssertions(await git(["show", `${ref}:${path}`]), path, names);
+  };
+  const fields = diff.split("\0");
+  const removed: ProofAssertionRemoval[] = [];
+  for (let i = 0; i < fields.length - 1;) {
+    const status = fields[i++]!;
+    const file = fields[i++]!;
+    const destination = status.startsWith("R") ? fields[i++]! : file;
+    if (!ASSERTION_TEST_FILE.test(file)) continue;
+    try {
+      const before = proofTestAssertions(await git(["show", `${base}:${file}`]), file, names);
+      if (before.size === 0) continue;
+      const after = status === "D" || !ASSERTION_TEST_FILE.test(destination) ? new Map<string, ProofTestAssertions>()
+        : proofTestAssertions(await git(["show", `${head}:${destination}`]), destination, names);
+      let mainBefore: Map<string, ProofTestAssertions> | undefined;
+      let mainAfter: Map<string, ProofTestAssertions> | undefined;
+      if (mainAdvanced) {
+        try {
+          const [prior, current] = await Promise.all([
+            readMainProofs(mainRange[0], file), readMainProofs(mainRange[1], file),
+          ]);
+          mainAfter = current ?? (destination !== file ? await readMainProofs(mainRange[1], destination) : undefined);
+          mainBefore = prior;
+        } catch (error) {
+          unread({ file, error: String(error) });
+        }
+      }
+      for (const [key, test] of before) {
+        const kept = new Set(after.get(key)?.assertions);
+        const oldMain = new Set(mainBefore?.get(key)?.assertions);
+        const newMain = new Set(mainAfter?.get(key)?.assertions);
+        const expected = test.assertions.filter(assertion => !oldMain.has(assertion) || newMain.has(assertion));
+        // A merge can replace an old main assertion. The round must keep the replacement, too.
+        if (mainBefore?.has(key)) {
+          for (const assertion of newMain) {
+            if (!oldMain.has(assertion) && !expected.includes(assertion)) expected.push(assertion);
+          }
+        }
+        const count = expected.filter(assertion => !kept.has(assertion)).length;
+        if (count > 0) removed.push({ file, test_title: test.title, count });
+      }
+    } catch (error) {
+      unread({ file, error: String(error) });
+    }
+  }
+  return removed;
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
@@ -2914,6 +2827,30 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     proofDiscriminationEvidenceFromCriteria(review.criteria) !== undefined;
   let strikes = 0;
   let retriggers = 0;
+  type FixPreparationPhase = "base-refresh" | "census-snapshot" | "routing-evidence";
+  const logWorkerSpawnWithheld = (row: Record<string, unknown>) => deps.log("worker.spawn_withheld", row);
+  const finishWithheldSpawn = (hold: WorkerAdmissionHold, phase: FixPreparationPhase | "worker-start",
+    headSha: string, roundId = `${opts.runId}:${strikes + retriggers + 1}:${systemClock.now()}`,
+    joinFields: Record<string, unknown> = {}): FixRungOutcome => {
+    const detail = describeWorkerAdmissionHold(hold);
+    deps.log("fix.done", { ...joinFields, task_id: opts.taskId, run_id: opts.runId,
+      pr_number: prNumber, pr_url: opts.prUrl, round_id: roundId, head_sha: headSha,
+      ...(deps.branchClaim ? { branch_claim_run_id: deps.branchClaim.id() } : {}),
+      strike: strikes + 1, round: strikes === 0 ? "resume" : "fresh", subtype: "spawn_withheld",
+      hold: detail, phase, worker_exit: "not_spawned", cost_usd: 0, num_turns: 0 });
+    deps.branchClaim?.release();
+    return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "spawn-withheld",
+      standDownReason: `${detail} (${phase})` });
+  };
+  const readFleetHold = () => opts.config.root === undefined ? undefined : fleetAdmissionHold(opts.config.root);
+  // A hold standing when the round began was weighed by the admission that started it, and the spawn boundary re-reads
+  // it (W1-T8141: an operator PAUSE does not end a running round). A preparation boundary ends on a hold since then.
+  const entryHold = readFleetHold();
+  const checkPreparationHold = (phase: FixPreparationPhase, headSha: string): FixRungOutcome | undefined => {
+    const hold = readFleetHold();
+    return hold === undefined || hold.revision === entryHold?.revision ? undefined
+      : finishWithheldSpawn(hold, phase, headSha);
+  };
   let needsDesignRefunds = 0;
   let needsDesignNote: string | undefined;
   const branchClaimLost = (): FixRungOutcome | undefined => {
@@ -2936,23 +2873,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let previousForResume: Pick<WorkerResult, "provider" | "text" | "blocks"> = {
     provider: opts.initialSessionProvider, text: "", blocks: [],
   };
-  // W1-T100: true until a REAL review has run FOR THE CURRENT head. A
-  // blocked_ci dispatch (opts.ciFailures set) has no reviewer verdict at all
-  // yet, so its evidence is ci-log-shaped rather than review-shaped. Flips
-  // false the moment deps.runReview actually executes (only reached once CI
-  // is green) — from then on a real verdict exists, so every later strike is
-  // review-mode again, even if that review itself still fails. W1-T138 (the
-  // #303/#305/#292/#315 fix): it flips back to TRUE whenever a LATER strike's
-  // push leaves CI non-green again — that push means NO review ran for ITS
-  // head either (review only ever runs once CI is green), so the invariant
-  // this variable's name states must keep holding across every strike, not
-  // just the first one. Before this fix it only ever went false→never-true-
-  // again, so a strike that regressed CI (or a mode that started
-  // reviewer-unmet and only THEN broke a required check) kept re-dispatching
-  // stale/irrelevant review-mode evidence for every remaining strike instead
-  // of targeting the check that is actually still red.
+  // Track whether a real review ran for the current head (W1-T100, W1-T138, #303/#305/#292/#315).
+  // Each non-green push resets this to true so the next strike uses current CI evidence.
+  // A successful CI wait allows review, which switches the rung back to review evidence.
   let noReviewYet = opts.ciFailures !== undefined;
   let currentCiFailures = opts.ciFailures;
+  let handedCheckEvidence: Parameters<typeof publishedAdvanceDecision>[0]["handed"];
   let partialFixCi = false;
   const routingCapabilities = opts.stepUpMount ? loadMounts(mountsPath(repoRoot)).capabilities : undefined;
   // W1-T2804: the head sha THIS rung's most recent gate read judged. Seeded from the dispatching
@@ -2964,6 +2890,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let checksRead: { state?: string; redChecks?: readonly string[]; waited: boolean } = { waited: false,
     state: opts.ciEvidenceDisagreement?.rollup.checks_state, redChecks: opts.ciEvidenceDisagreement?.rollup.red_checks };
   const noteCiWait = (ci: CiGateOutcome | "green" | "red" | "timeout"): void => {
+    handedCheckEvidence = undefined;
     const state = host.ciGateState(ci);
     checksRead = { state: state === "timeout" ? "pending" : state, waited: true };
   };
@@ -3206,6 +3133,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return { outcome: "stood_down", review, strikes, retriggers, reason: prePushStandDown.reason, standDownReason: prePushStandDown.reason };
     }
     try {
+      handedCheckEvidence = undefined;
       const pushed = await push();
       if (isFixRoundPushReceipt(pushed)) roundPushReceipt = pushed;
       return undefined;
@@ -3439,22 +3367,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     roundModelFields = undefined;
     const claimLost = branchClaimLost();
     if (claimLost) return claimLost;
-    // W1-T177 SITE (i) — TERMINAL-STATE CHECK before `strikes++`: the ONLY
-    // point that stops a strike being SPENT on a PR that went terminal
-    // (merged/closed) since the previous round. Read FRESH every round —
-    // never the caller's snapshot. W1-T296 composes a SECOND reason source
-    // into this SAME check (never a parallel early-return): a live head
-    // this invocation did not itself produce, which escalates rather than
-    // ledgering silently — see the `foreignHead` branch below. W1-T1278 composes TWO more —
-    // condition A (a red required check's later attempt already in flight) and condition B (a
-    // dirty merge state) — see `fixRungStandDownReason`'s own doc for both. W1-T1284 composes a
-    // FOURTH — the worktree byte-identical to the last time THIS SAME gate was about to be spent
-    // against — see `unchangedTreeStandDownReason`'s own doc.
-    //
-    // `gateKey` mirrors the SAME mode precedence `evidence` below derives from (merge-conflict,
-    // then ci-log, then review) — content only, never the base and never the check rollup (Q2's
-    // own constraint) — so a rung that fixed check A and moved on to a newly-red check B, or one
-    // whose base moved and flipped WHICH check is red, is never told "nothing changed".
+    // Read stand-down facts fresh before spending a strike. Terminal state (W1-T177), a foreign
+    // head (W1-T296), a superseded check or dirty merge state (W1-T1278), and an unchanged tree
+    // (W1-T1284) share this decision. A foreign head escalates.
+    // The gate key follows evidence precedence (conflict, CI log, review). Keep base and
+    // rollup out of the key so a change in the failing check remains distinguishable.
     const gateKey =
       currentMergeConflict !== undefined
         ? `merge-conflict:${JSON.stringify((conflictedFilePaths(currentMergeConflict) ?? []).sort())}`
@@ -3730,19 +3647,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
 
-    // W1-T2671 SITE — BASE-GAP REFRESH, BEFORE `strikes++` and before every deterministic/worker
-    // repair below. This is deliberately restricted to a ci-log round with a non-empty failure
-    // set: only that shape supplies the failing test or diff-coverage source path needed to prove
-    // that the base changed the same file. `decideRedBaseRefresh` requires BOTH a positive behind
-    // count and an exact repository-path/suffix match; current branches and unrelated base
-    // movement fall through.
-    //
-    // A successful update returns immediately with ZERO strikes. GitHub documents this endpoint
-    // as asynchronous (202) and as MERGING base HEAD into the PR branch, so polling CI immediately
-    // could still observe the OLD red head, while continuing in this invocation would hand a
-    // stale checkout to the worker. The next sweep is the safe continuation: if the merge clears
-    // CI, normal review proceeds; if CI remains red, `behindBy` is then zero and this same gate
-    // falls through to the ordinary strike. That is one level-triggered flow, not credit for a fix.
+    // Refresh the base before repair or strike (W1-T2671). Require CI-log evidence with a
+    // failing test or coverage path, a positive behind count, and a matching base change.
+    // GitHub's update-branch is asynchronous. Return without a strike so the next sweep sees
+    // the new head. A check still red after the refresh can take the ordinary strike.
     if (
       !baseRefreshChecked &&
       currentMergeConflict === undefined &&
@@ -3821,7 +3729,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               reason,
             });
             deps.say(`fix rung: BASE REFRESH requested with no strike spent — ${reason}: ${opts.prUrl}`);
-            return { outcome: "base_refreshed", review, strikes, retriggers, reason };
+            return checkPreparationHold("base-refresh", review.headSha) ??
+              { outcome: "base_refreshed", review, strikes, retriggers, reason };
           }
           deps.log("fix.base_refresh_failed", {
             strike: strikes + 1,
@@ -3839,6 +3748,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         });
       }
     }
+    const heldAfterRefresh = checkPreparationHold("base-refresh",
+      currentMergeConflict === undefined ? review.headSha : currentPinnedSha ?? review.headSha);
+    if (heldAfterRefresh) return heldAfterRefresh;
 
     if (!consultedThisRound && (roundRows.some(row => row.step === "fix.dispatch" || row.step === "fix.retrigger") || !opts.progressDecision)) {
       const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
@@ -3937,27 +3849,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       progressApproach = decision.verdict === "change-approach" ? decision.approach : undefined;
     }
 
-    // W1-T2272 SITE — ACCEPTANCE-AUTHOR-GATE BODY REPAIR, BEFORE `strikes++`/any commit (design
-    // note ii — "a body-only defect needs no commit"). SCOPED TO A CI-LOG ROUND WHOSE OWN EVIDENCE
-    // NAMES THE GATE (`currentCiFailures` contains `ACCEPTANCE_AUTHOR_GATE_CHECK_NAME`) — never
-    // "any ci-log round": a PR failing for an UNRELATED reason (a real test failure, a lint error)
-    // must still reach the ordinary strike below, and short-circuiting on some incidental body
-    // defect of its own would spend the round on a check that was never what's blocking it
-    // (MEASURED regression while building this: `test/fix-dedup-seed.test.ts`'s own header-less
-    // fixture body, dispatched for an unrelated `ci` check failure, was "repaired" and consumed
-    // the only strike before the real fix worker ever ran). This also keeps this SITE from ever
-    // touching `body-coverage`'s own `fetchPrBody`/`deriveChangesetClaimUpdate` arm (W1-T307/
-    // W1-T1254) below, a different concern this task's design note (iv) leaves untouched. It is a
-    // structural no-op for any plan-tracked task's PR either way: `ensureTaskTrailer` stamps a
-    // real `Remudero-Task:` trailer unconditionally, which short-circuits `acceptanceAuthorTimeCheck`
-    // to `ok: true` before it ever inspects the body's own Acceptance block. It only ever fires for
-    // the untracked/synthetic PRs `fixRungTaskFor` (W1-T923) already made this rung eligible to
-    // touch — never a widening of WHICH PRs the rung may act on (this task's note, Q1/Q2).
-    //
-    // `acceptanceGateBodyRepair` (pure, above) is `undefined` for a healthy body, for `no-trailer`/
-    // `unparseable` (design note i — not deterministically repairable, so left for the ordinary
-    // strike below), and whenever the live fetch itself fails (fail OPEN, same discipline as every
-    // other best-effort read in this rung).
+    // Repair acceptance-author-gate metadata before any commit or strike (W1-T2272). The
+    // current CI evidence must name that exact gate. An unrelated red with a headerless body
+    // consumed the only strike in test/fix-dedup-seed.test.ts when this check was broader.
+    // Body-coverage runs separately (W1-T307, W1-T1254). Tracked tasks carry the trailer that
+    // bypasses this check. Healthy, unreadable, and nonrepairable bodies fall through.
     if (
       currentMergeConflict === undefined &&
       noReviewYet &&
@@ -4062,25 +3958,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
 
-    // W1-T1282 SITE — THE ZERO-ENUMERABLE-FAILURES GUARD, BEFORE `strikes++`: dispatch's own
-    // `checksState` (the check-run/status rollup) and this rung's ci-log EVIDENCE (`ciFailures`,
-    // a separate miner keyed off `detailsUrl`) are two independent readers — see this shard's own
-    // rationale for why they can disagree. A ci-log round (`noReviewYet`, never a merge-conflict
-    // round, which carries its own evidence shape) whose evidence miner enumerated ZERO failing
-    // checks has nothing to hand a fix worker: dispatching it anyway burns a strike and, at the
-    // strike cap, escalates an issue whose own "Failing check(s)" section prints its own emptiness
-    // — measured verbatim on #2641/issues/2653: "(no evidence — this was checked and is empty)".
-    // `currentCiFailures` must be a REAL (defined) empty array here, never `undefined` —
-    // `undefined` means "no `deps.fetchCiFailures` dep, or one that threw", i.e. failing-check
-    // DETAIL is simply UNKNOWN, not zero (see the `?? []` comment further down); standing down on
-    // an unknown would be fail-CLOSED, exactly what this rung's fail-open discipline forbids
-    // everywhere else. Checked every round, not just the first — a later strike's own push can
-    // leave CI non-green while the refreshed miner still enumerates nothing (the SAME split,
-    // recurring mid-rung). Mirrors the shape `fixRungStandDownReason`'s three ledger-only reasons
-    // (terminal state / redCheckSupersession / mergeConflictCheck) and the W1-T1223 cancelled-
-    // check arm (`runSweep`, sweep.ts) already use: never fall through to a strike, never log
-    // `fix.dispatch` (the one ledger step a strike is counted from) — ledger the reason and stand
-    // down, exactly as those sites do.
+    // A defined empty CI failure list stands down before the next strike (W1-T1282,
+    // #2641/issues/2653). The red rollup and failure miner read different inputs. An absent
+    // or throwing miner leaves detail unknown, so leave the fail-open path in place.
+    // Recheck every CI-log round and record the reason without logging `fix.dispatch`.
     if (noReviewYet && currentCiFailures !== undefined) currentCiFailures = dropDerivativeAggregateCiFailure(currentCiFailures);
     if (currentMergeConflict === undefined && noReviewYet && currentCiFailures !== undefined && currentCiFailures.length === 0 &&
         !checksRead.waited && checksRead.state === "pending") {
@@ -4135,18 +4016,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
     }
 
-    // W1-T2551 SITE — GENERATOR-BACKED GATE FIX, BEFORE `strikes++`/any worker spawn: a ci-log
-    // round whose EVERY failing check's own log names a declared generator fix
-    // ({@link allCiFailuresAreGeneratorFixable}) is resolved by running that generator directly —
-    // never by spawning a worker (acceptance criterion 1), and never counted as a strike (this
-    // task's rationale (3): the CURRENT behavior spends a strike reaching a command the gate
-    // already named, which is exactly the defect this site closes). Gated on BOTH
-    // `runGeneratorScript`/`commitGeneratorOutput` being wired — absent either, this whole site is
-    // a structural no-op, fail OPEN exactly like every other optional dep in this rung, so every
-    // pre-existing caller (none of which wires these) is byte-for-byte unaffected. A MIXED or
-    // unrelated failure set still reaches the ordinary strike below completely unchanged
-    // (acceptance criterion 3) — {@link allCiFailuresAreGeneratorFixable} itself is what enforces
-    // "every failure or none", never a partial run.
+    // Run confirmed generator remedies before spending a strike or spawning a worker (W1-T2551).
+    // Both effects must be wired and every failing check must qualify. Mixed batches and missing
+    // effects fall through to ordinary repair.
     if (
       currentMergeConflict === undefined &&
       noReviewYet &&
@@ -4209,18 +4081,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               priorHeadSha: currentPrHeadSha, strikes, retriggers, generatorAttempts: generatorFixAttempts,
               mode: "ci-log", priorCiFailures: currentCiFailures });
           }
-          // A commit landed — wait for CI to react to this push, same as an ordinary strike's own
-          // push. `noReviewYet` stays TRUE regardless of the wait's own outcome: this rung never
-          // ran a worker this round, so there is no fresh review report to hand `deps.runReview`
-          // the way the ordinary strike path below does — flipping to review-mode here would
-          // dispatch the NEXT round against the stale placeholder `review` this rung started with
-          // (empty `criteria`), exactly the "empty reviewer-unmet dispatch" defect W1-T2236 (the
-          // `gate-fix` mode's own rationale) measured and closed elsewhere. Refresh the ci-log
-          // evidence instead (mirrors the ordinary strike's own post-push refresh, below): if
-          // nothing is red anymore, the NEXT iteration's `rung.empty_ci_failures` guard (W1-T1282,
-          // above) stands this down cleanly with no strike spent; if something else is still red,
-          // the next iteration re-derives from THAT — either another generator-fixable round, or a
-          // real fall-through to the ordinary worker dispatch.
+          // Wait for CI and refresh its evidence. A generator round has no worker report for
+          // re-review, so switching modes would reuse the empty placeholder verdict (W1-T2236).
+          // The next iteration stands down on an empty failure list (W1-T1282) or handles the
+          // refreshed red checks.
           const gated = await deps.waitForCiGreen(opts.prUrl, deps.log);
           const handoff = ciHandoff(gated);
           if (handoff) return handoff;
@@ -4256,25 +4120,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
 
-    // W1-T1227 SITE — SCOPE GATE, BEFORE `strikes++`: a prior strike (this invocation's own, the
-    // only kind reachable here — round 1 has strikes===0 and an unchanged baseline, so this is a
-    // structural no-op on the very first pass) may have pushed a path outside the task's declared
-    // scope. Dispatching ANOTHER strike on top of that would compound on a PR the next round's
-    // rule-15/rule-25 refusal already cannot recover from (the verdict is write-once per sha, W1-T297)
-    // — this rationale's whole complaint is that today's ONLY catch for that (`review.criteriaTampered`
-    // / `review.instrumentEntangled`, below) fires a whole round later, only after CI has gone green
-    // and a full review has run. This check needs neither: it reads the live changed-file list
-    // directly, so it fires as soon as the offending push is visible on GitHub, escalating instead of
-    // spending another strike. An omitted reader skips the check; an unreadable diff stands down.
-    // This never writes the PR body or the task record — it only
-    // ledgers, says, and (like the rule-15/rule-25 refusals beside it) escalates.
-    //
-    // W1-T2653: this round's own declared remedy file(s) — the failing check(s) THIS strike is
-    // actually addressing, per `currentCiFailures`' own names, may each declare a remedy in
-    // FAST_GATE_STEPS (lib/ci-parity.ts). Computed here (rather than read from a module-scope
-    // global) so the coupling is visible at this call site and the scope gate stays PURE — this
-    // is the ONLY caller-side state it needs. Reused, unchanged, by the prompt render below so the
-    // gate and the instruction it dispatches can never name a different set (design note iii).
+    // Check for scope overrun after an earlier strike pushes (W1-T1227). GitHub's live diff can
+    // show the overrun before green CI and review. An unwired reader skips the check. An unreadable
+    // diff stands down. A confirmed overrun escalates before another strike.
+    // Derive this round's remedy paths from its CI failures (W1-T2653). The scope check and prompt
+    // share the set computed from FAST_GATE_STEPS.
     const logNamedPaths = ciLogNamedSourcePaths(currentCiFailures ?? [], opts.worktreePath);
     const logNamedMain = mainOwnedPaths(opts.worktreePath, logNamedPaths.map((file) => file.path));
     if (logNamedMain.owned.length > 0 || logNamedMain.outcome === "unreadable") {
@@ -4388,21 +4238,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
 
-    // W1-T1095 (capability 1 — RECORD-AND-RESUME): a review naming an OUT-OF-DIFF blocker
-    // ("blocked on #N") cannot be resolved by dispatching more code inside THIS diff — see this
-    // task's rationale (3): the rung previously had no way to even RECORD that the remedy lives
-    // elsewhere, so it kept striking (and eventually escalating) against work no fix worker
-    // could ever complete from inside the PR. PARK instead: write a `fix.parked` row naming the
-    // prerequisite and return WITHOUT spending a strike (design note iv — parking is not
-    // retrying; `strikes` is read, never incremented, on this path). Checked every round, not
-    // just the first, so a strike that itself regresses into naming a fresh prerequisite still
-    // parks rather than grinding toward exhaustion.
-    //
-    // The prerequisite's OWN live state is re-read FIRST: a MERGED prerequisite means the
-    // blocker is already gone, so this round falls through and proceeds as an ordinary strike
-    // instead — this is capability 3, "a parked pull request resumes when its prerequisite
-    // merges": nothing else on this rung treats a parked PR specially, it is simply re-invoked
-    // (the same way every other dispatch already is) and this check now reads differently.
+    // A review naming `blocked on #N` identifies work this diff cannot do (W1-T1095). Read
+    // the prerequisite's live state each round. Park with `fix.parked` and no strike until it
+    // merges, then use the same resume and rebase path on a later invocation.
     const outOfDiffBlocker = outOfDiffBlockerFor(review);
     if (outOfDiffBlocker !== undefined) {
       // W1-T2436: the park/resume/rebase orchestration itself now lives in ONE shared place
@@ -4597,13 +4435,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const prerequisiteWorkerId = host.fixWorkerRunId(opts.runId, "prerequisite", systemClock.now());
         const prerequisiteReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, prerequisiteWorkerId, fixLaneBenchmarkWork(opts.task, deps.ledgerPath),
           { prUrl: opts.prUrl, roundId: prerequisiteWorkerId });
-        const spawnOutcome = await host.withPredecessorTranscriptCopies(dispatchArgs, {
+        const spawnOutcome = await host.withPredecessorTranscriptCopies({ ...dispatchArgs, logWorkerSpawnWithheld }, {
           root: opts.config.root, taskId: opts.taskId, excludeRunId: prerequisiteWorkerId,
         }, (args) => host.spawnFixWorkerBounded({ ...deps, spawn: prerequisiteReceipt.spawn }, args, {
           runId: opts.runId, taskId: opts.taskId,
         }), deps.log);
         // W1-T14916: a prerequisite worker that never started opened no PR and was refused nothing: no escalation,
         // no exhausted rung and no "completed-no-pr" outcome, so a later round dispatches it again.
+        if (spawnOutcome.kind === "spawned" && spawnOutcome.result.spawnWithheld) {
+          return finishWithheldSpawn(spawnOutcome.result.spawnWithheld, "worker-start", review.headSha,
+            prerequisiteWorkerId, prerequisiteReceipt.joinFields());
+        }
         if (spawnOutcome.kind === "spawned" && spawnOutcome.result.notStarted !== undefined) {
           deps.branchClaim?.release();
           return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "admission-abandoned",
@@ -4714,27 +4556,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { ...proofDiscriminationFromReview, bodyRepair: true as const }
         : proofDiscriminationFromReview;
     const proofRepairRound = proofDiscriminationNow?.source === "gate-log";
-    // W1-T2236: this round's structured gate-failure remedy (the `gate-fix` mode's ONLY input —
-    // see {@link FixEvidence.actionableGateFailures}'s own doc). Review-mode rounds only (never
-    // ci-log/merge-conflict, which carry their own evidence shape). ROUND 1 (`strikes === 0`)
-    // prefers the sweep's own already-computed seed (`opts.actionableGateFailures`, W1-T923's
-    // producer) — `review` this early is still `buildFixRungDispatchArgs`'s lossy ledger
-    // reconstruction (no `testTheater`/`changesetContradictions`), so deriving from it directly
-    // would read `[]` even for the exact shape this field exists to carry. Every LATER round
-    // re-derives FRESH off that round's own live re-review instead — never this stale seed — via
-    // the SAME `reviewLedgerReasons`/`actionableGateFailuresFromReasons` pair the ledger's own
-    // `review.posted` line uses, mirroring `currentCiFailures`' own per-round refresh via
-    // `deps.fetchCiFailures`. GATED ON `unmet.length === 0` — the SAME precondition
-    // `actionableGateFailuresFromLedger` (run-task.ts) enforces before ever calling
-    // `actionableGateFailuresFromReasons` — because `reviewLedgerReasons` returns ONE entry per
-    // VISIBLE unmet criterion too; without this guard a single genuine unmet criterion
-    // (`reasons.length === 1`, the ordinary case) would be misread as a single-form gate-failure
-    // remedy and wrongly derive `gate-fix` mode instead of `reviewer-unmet` (design note i is
-    // additive, never a widening of when a gate failure is claimed). An evidence shape with
-    // neither a real unmet set nor a named gate failure still dispatches ONCE, as
-    // `reviewer-unmet` off the review's own `summary` (see the guard immediately below for
-    // what happens if it recurs) — see `test/escalation-evidence-floor.test.ts`, W1-T487,
-    // protected and out of this task's scope.
+    // Derive gate remedies in review mode when visible unmet criteria are empty (W1-T2236).
+    // An ordinary unmet reason could look like a gate remedy. Round one uses the sweep seed
+    // (W1-T923) because its reconstructed verdict omits test-theater and changeset details.
+    // Later rounds derive from live review with the same reason extractors as `review.posted`.
+    // With neither kind of evidence, dispatch once on the summary (W1-T487,
+    // test/escalation-evidence-floor.test.ts).
     const gateFailureSeed = handedReview?.review === review ? handedReview?.actionableGateFailures
       : strikes === 0 ? opts.actionableGateFailures : undefined;
     const gateFailuresNow: ActionableGateFailure[] | undefined =
@@ -4746,27 +4573,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           : actionableGateFailuresFromReasons(reviewLedgerReasons(review))
         : undefined;
 
-    // W1-T2236 SITE — THE EMPTY-REVIEW-EVIDENCE GUARD, BEFORE `strikes++`: a review-mode round
-    // (merge-conflict/ci-log rounds carry their own evidence shape and their own guards above)
-    // whose review is FAILING with `rawUnmet` empty (design note i: NOT ONLY the worker-visible
-    // `unmet` — a review can fail on a holdout criterion ALONE (W1-T166), which empties the
-    // visible `unmet` set while `rawUnmet` still carries the real, hidden reason; that shape
-    // must keep dispatching exactly as before, via the review's own redacted summary, never
-    // stand down) AND no structured gate-failure remedy either has NOTHING to hand a fix worker.
-    //
-    // Round 1 of THIS rung (`strikes === 0`) ALWAYS dispatches on that shape regardless of this
-    // guard — see `test/escalation-evidence-floor.test.ts` (W1-T487, protected, out of this
-    // task's scope): every one of its blocked_review fixtures runs `strikeCap: 1` and pins this
-    // EXACT evidence shape (empty criteria, no gate failure) to dispatch-then-escalate on that
-    // single round; a pre-strike stand-down that ALSO fired on round 1 (this task's own first
-    // attempt) broke that pinned invariant and was reverted (see git history on this file). This
-    // guard only fires once that same nothing-to-act-on shape has ALREADY consumed one honest
-    // strike (`strikes > 0`) and then recurs UNCHANGED on a later round: spending a second,
-    // third, ... strike on literally the same empty evidence is exactly the waste W1-T1282's
-    // sibling ci-log guard (`rung.empty_ci_failures`, above) already refuses for the analogous
-    // shape. Never falls through to a strike, never logs `fix.dispatch` — ledgers the reason and
-    // stands down instead, exactly as `rung.empty_ci_failures` does. The review itself is left
-    // UNTOUCHED and still FAILING, so nothing here arms a merge (design note iv).
+    // Stand down after a strike if the failed review still lacks raw unmet criteria and a gate
+    // remedy (W1-T2236, sibling of W1-T1282's CI guard). A holdout-only failure can hide all
+    // visible criteria while leaving raw unmet criteria present (W1-T166).
+    // The first empty-evidence round still dispatches (W1-T487, test/escalation-evidence-floor.test.ts).
+    // A later stand-down records its reason without spending a strike or changing the review.
     if (
       currentMergeConflict === undefined &&
       !noReviewYet &&
@@ -4931,16 +4742,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
 
-    // W1-T127 (the #212 fixture — PR #212/#213, a spawn-ENOENT/autoupdater-race
-    // binary crash that debited a fix-rung strike, and escalated, on a worker that
-    // never ran): `attempt` is only a CANDIDATE strike number until `deps.spawn`
-    // demonstrably returns, below. `strikes` itself — and every ledger line that
-    // counts toward it (`fix.dispatch`) — is committed strictly AFTER that point.
-    // Pre-W1-T127 this incremented `strikes` and logged `fix.dispatch` HERE, before
-    // dispatch even happened, so a spawn-infra throw left a strike on the books
-    // for a worker that never existed — see ledger.ts's `isRealStrike` for the
-    // conjunction (worker ran AND a judgment is posted for it) this restructuring
-    // enforces.
+    // Hold a candidate strike number until spawn returns (W1-T127, #212/#213).
+    // Charging it or logging `fix.dispatch` earlier could debit a worker that never ran
+    // after a spawn ENOENT. See `isRealStrike` in ledger.ts.
     const attempt = strikes + 1;
     const round: "resume" | "fresh" = attempt === 1 ? "resume" : "fresh";
     // W1-T168: snapshot THIS round's dispatch target — the head sha + unmet claim set the fix worker below is
@@ -5183,6 +4987,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const { harnessCommits: fixHarnessOwnsGit, cashTools: fixCashTools } = host.fixRoundGitOwnership(opts.config);
     const fixCensusApplies = host.fixCensusAppliesToRepo(opts.reviewBase.repo, deps.log);
     const censusSnapshotPath = fixHarnessOwnsGit && fixCensusApplies ? await deps.writeFixCensusSnapshot?.(opts.worktreePath, deps.log) : undefined;
+    const heldAfterCensus = checkPreparationHold("census-snapshot", priorHeadSha);
+    if (heldAfterCensus) return heldAfterCensus;
     if (fixHarnessOwnsGit && fixCensusApplies && !deps.writeFixCensusSnapshot) {
       deps.log("fix.census_snapshot", { outcome: "unavailable", reason: "snapshot producer is not wired" });
     }
@@ -5303,11 +5109,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     // W1-T5535: a mount that names its provider bypasses the auction, so there is nothing to learn for.
     // W1-T15387: the learner weighs each arm on this kind of red, at this round, on this PR, over its lane-wide record.
+    const heldBeforeRouting = checkPreparationHold("routing-evidence", priorHeadSha);
+    if (heldBeforeRouting) return heldBeforeRouting;
     const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }, {
       taskId: opts.taskId, prUrl: opts.prUrl,
       ...fixRedKindOf({ mode: fixMode, ci_failures: priorCiFailures?.map(f => f.name),
         unmet_claims: unmet.map(criterion => criterion.claim), reviewer_proof_failures: reviewerProofFailures(unmet) }),
     }) : undefined;
+    const heldAfterRouting = checkPreparationHold("routing-evidence", priorHeadSha);
+    if (heldAfterRouting) return heldAfterRouting;
     const fixArgs: SpawnWorkerArgs = {
       cwd: opts.worktreePath,
       permissionMode: "bypassPermissions",
@@ -5338,6 +5148,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // candidate read `undefined` and the reclaim kill never fired on the process it exists to stop.
       runId: opts.runId,
       taskId: opts.taskId,
+      checkFixFleetHold: true,
+      logWorkerSpawnWithheld,
       ...(learnedArms ? { providerRouting: { learnedArms } } : {}),
       ...(lowerTier !== undefined && startReason === undefined ? { economyFirst: {
         codexCapability: lowerTier, onDecision: (reason) => { startReason = reason; },
@@ -5452,22 +5264,35 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         reason: "remote branch head read failed; no published advance was established" }); }
       // A retained unpublished commit is still this round's existing recovery input, not proof the PR moved.
       if (publishedHead !== undefined && publishedHead !== priorHeadSha) {
-        const adopted = !evidenceHeadAdopted && priorCiFailures !== undefined && publishedHead === roundBase.baseSha
-          ? await adoptableEvidenceHead(opts.prUrl, publishedHead,
+        const advance = publishedAdvanceDecision({ snapshotHeadSha: priorHeadSha, publishedHead,
+          roundBaseSha: roundBase.baseSha, handed: handedCheckEvidence });
+        handedCheckEvidence = undefined;
+        if (advance.kind === "continue_on_handed_head") {
+          deps.log("fix.evidence_head_adopted", { head_sha: priorHeadSha, current_head_sha: advance.headSha,
+            red_checks: [...new Set((currentCiFailures ?? []).map((f) => f.name))], source: "live_round_handoff" });
+          review = { ...review, headSha: advance.headSha };
+          currentPrHeadSha = advance.headSha;
+          continue;
+        }
+        const adoption = evidenceHeadAdopted ? { declined: "adoption_spent" }
+          : priorCiFailures === undefined || publishedHead !== roundBase.baseSha ? { declined: "not_ci_evidence" }
+          : await adoptableEvidenceHead(opts.prUrl, publishedHead,
             () => (deps.readRemoteBranchHead ?? lsRemoteBranchHead)(opts.worktreePath, opts.branch),
-            opts.requiredContexts ?? ghRequiredStatusCheckContexts(opts.reviewBase.owner, opts.reviewBase.repo), deps) : undefined;
-        if (adopted) {
+            opts.requiredContexts ?? ghRequiredStatusCheckContexts(opts.reviewBase.owner, opts.reviewBase.repo), deps);
+        if ("failures" in adoption) {
+          const { failures } = adoption;
           evidenceHeadAdopted = true;
           deps.log("fix.evidence_head_adopted", { head_sha: priorHeadSha, current_head_sha: publishedHead,
-            red_checks: [...new Set(adopted.map((f) => f.name))] });
-          currentCiFailures = adopted;
-          for (const f of adopted) everRedCiCheckNames.add(f.name);
+            red_checks: [...new Set(failures.map((f) => f.name))] });
+          currentCiFailures = failures;
+          for (const f of failures) everRedCiCheckNames.add(f.name);
           review = { ...review, headSha: publishedHead };
           currentPrHeadSha = publishedHead;
           continue;
         }
         const reason = `published branch advanced from ${priorHeadSha} to ${publishedHead} before the worker started; the ordinary sweep must read fresh exact-head failure evidence`;
-        deps.log("fix.evidence_head_superseded", { head_sha: priorHeadSha, current_head_sha: publishedHead, worktree_head_sha: roundBase.baseSha, reason });
+        deps.log("fix.evidence_head_superseded", { head_sha: priorHeadSha, current_head_sha: publishedHead,
+          worktree_head_sha: roundBase.baseSha, reason, adoption_declined: adoption.declined });
         deps.log("fix.stood_down", { head_sha: priorHeadSha, current_head_sha: publishedHead, site: "rung.evidence_head", reason });
         return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
       }
@@ -5501,7 +5326,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         deps.log("fix.economy_escalated", { strike: attempt, round_id: roundId, pr_number: prNumber,
           repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha,
           from: lowerTier, to: mountTier, from_model: escalation.fromModel, to_model: result?.servedModel ?? null,
-          ...(result?.servedModel == null ? { to_model_reason: result?.servedModelReason ?? result?.notStarted ??
+          ...(result?.servedModel == null ? { to_model_reason: result?.servedModelReason ??
+            (result?.spawnWithheld ? result.subtype : result?.notStarted) ??
             (result ? "the provider reported no served model" : spawnOutcome.kind) } : {}),
           failed_round_id: escalation.failedRoundId, cause: escalation.cause });
       }
@@ -5548,6 +5374,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       fixResult = deps.account(spawnOutcome.result);
       const servedFields = fixReceipt.ledgerFields(fixResult);
       learnedArms?.settle?.(fixServedArm(servedFields, fixResult));
+      if (fixResult.spawnWithheld) {
+        const withheld = finishWithheldSpawn(fixResult.spawnWithheld, "worker-start", priorHeadSha, roundId, fixReceipt.joinFields());
+        recordFixLearningsOutcome("no_push");
+        return withheld;
+      }
       if (fixResult.notStarted === "admission-abandoned") {
         if (recheck) await recheck.refresh(roundId);
         deps.log("fix.done", { ...fixReceipt.joinFields(), round_id: roundId, head_sha: priorHeadSha,
@@ -5621,7 +5452,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     const censusCheck = await host.checkFixCensusSnapshotAsync(opts.worktreePath, await censusSnapshotForCheck(opts.worktreePath,
       censusSnapshotPath, currentMergeConflict !== undefined, deps.writeFixCensusSnapshot, deps.log), deps.log);
-    const workerHeadCreatedLocally = host.workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore);
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
       return base === undefined ? undefined : renameDodgeAt(base, head);
@@ -5878,19 +5708,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return finish({ outcome: "stood_down", review, strikes, retriggers, reason: filingRefusal, standDownReason: filingRefusal });
     }
 
-    // A worker DEMONSTRABLY ran (spawn returned rather than throwing) — only now is this round
-    // even CANDIDATE for a real strike.
-    //
-    // W1-T2403 SITE — THE RETRIGGER-SHAPED COMMIT CHECK, BEFORE `strikes` IS COMMITTED: mirrors
-    // the W1-T127 discipline immediately above (a candidate round only becomes real once a fact
-    // about it is known) — here the fact is whether the round's OWN new commit(s) are all
-    // retrigger-shaped (see `isRetriggerShapedCommit`'s own doc). Read via `deps.readRoundCommits`
-    // against `priorHeadSha` (this round's own dispatch target, snapshotted above BEFORE the
-    // spawn ran) — local worktree state, already reflects whatever the worker just committed,
-    // never waits on `deps.push` below. Optional + fail open: an omitted or throwing reader
-    // leaves `roundCommits` empty, which classifies as an ORDINARY repair, never a retrigger — an
-    // unreadable signal can only ever cause a strike to spend, exactly like every other optional
-    // read this rung takes.
+    // Now that spawn returned, classify this round's commits before charging a strike
+    // (W1-T127, W1-T2403). Read local work relative to the pre-spawn head. Missing or
+    // unreadable commit evidence falls through to ordinary repair.
     let roundCommits: FixRoundCommit[] = [];
     if (deps.readRoundCommits) {
       try {
@@ -6098,6 +5918,30 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     const pushThrew = (error: unknown): Extract<FixRoundLanding, { landed: false }> => ({ landed: false, outcome: "failed", reason: String((error as Error)?.message ?? error).slice(0, 500) });
     const unlandedStrikes = () => (strikes === attempt ? attempt - 1 : strikes);
+    const refuseRemovedProofAssertions = async (head: string | undefined): Promise<FixRungOutcome | undefined> => {
+      if (!roundStartSha || !head || roundStartSha === head) return undefined;
+      const fields = { round_id: roundId, head_sha: priorHeadSha, strike: attempt, round, mode: fixMode };
+      const unread = ({ error, file }: { error: string; file?: string }) => deps.log("fix.round_commits_read_error", {
+        ...fields, site: "rung.proof_assertions", file, error: error.slice(0, 500),
+      });
+      if (opts.task.acceptance === undefined) {
+        unread({ error: "resolved task acceptance is unavailable" });
+        return undefined;
+      }
+      const names = opts.task.acceptance.flatMap(({ proof }) => {
+        const parsed = proof && parseWhitelistedProof(proof, opts.reviewBase);
+        return parsed && parsed.kind === "test" && parsed.nameFiltered ? [parsed.label] : [];
+      });
+      if (names.length === 0) return undefined;
+      const removed = await readProofAssertionRemovals(opts.worktreePath, roundStartSha, head, names, unread);
+      if (removed.length === 0) return undefined;
+      const reason = "assertion-removed";
+      for (const removal of removed) deps.log("fix.commit_refused", { ...fields, ...removal, reason });
+      deps.log("fix.stood_down", { ...fields, reason });
+      harnessCommitRefused = true;
+      logFixDone(undefined, "commit_refused");
+      return finish({ outcome: "stood_down", review, strikes: unlandedStrikes(), retriggers, reason, standDownReason: reason });
+    };
     const notLandedOutcome = (landing: Extract<FixRoundLanding, { landed: false }>): FixRungOutcome => ({ outcome: "stood_down", review,
       strikes: unlandedStrikes(), retriggers, reason: `fix round push did not land (${landing.outcome})`, standDownReason: `fix round push did not land (${landing.outcome}): ${landing.reason}` });
     const selfCheckBeforePush = async (): Promise<void> => {
@@ -6277,6 +6121,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let green = false;
       if (requeued) {
         try {
+          handedCheckEvidence = undefined;
           const ci = await deps.waitForCiGreen(opts.prUrl, deps.log);
           const handoff = ciHandoff(ci);
           if (handoff) { logFixDone(); return finish(handoff); }
@@ -6335,7 +6180,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const refusalExcerpt = refusalExcerptFromFixReport(fixReport) ?? (remedy === "amendment-proposed"
         ? refusalExcerptForNeedsDesign(fixAction.reason, NEEDS_DESIGN_AMENDMENT_CLASS[sorted.kind]) : undefined);
-      const keepDesignDiff = async (): Promise<{ fields?: Record<string, unknown>; landing?: Extract<FixRoundLanding, { landed: true }> }> => {
+      const keepDesignDiff = async (): Promise<{
+        fields?: Record<string, unknown>;
+        landing?: Extract<FixRoundLanding, { landed: true }>;
+        assertionRefusal?: FixRungOutcome;
+      }> => {
         if (roundStartSha === undefined || currentMergeConflict !== undefined) return {};
         const base = roundStartSha;
         const refused = (reason: string) => ({ fields: { kept_diff_outcome: "refused", kept_diff_reason: reason } });
@@ -6363,6 +6212,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           await selfCheckBeforePush();
           const rename = await checkRoundRename("HEAD");
           if (rename !== undefined) return refused(rename);
+          const assertionRefusal = await refuseRemovedProofAssertions(candidate);
+          if (assertionRefusal) return { assertionRefusal };
           const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
             candidate, "rung.needs_design");
@@ -6377,6 +6228,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       };
       const kept = await keepDesignDiff();
+      if (kept.assertionRefusal) return kept.assertionRefusal;
       // W1-T13046: the hold names what it covers, so the sweep splits those criteria out or rebuilds, never all of them.
       deps.log("fix.needs_design", { reason: fixAction.reason, head_sha: priorHeadSha, contract_revision: currentContractRevision,
         covers_criteria: (evidence.review?.unmetCriteria ?? []).map((criterion) => criterion.claim),
@@ -6417,7 +6269,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const paths = [...new Set(fixAction.paths)].sort();
       let landing: FixRoundLanding | undefined;
       let heldPaths: string[] = [];
-      const pushScopeRepair = async (): Promise<string | undefined> => {
+      const pushScopeRepair = async (): Promise<string | FixRungOutcome | undefined> => {
         if (roundStartSha === undefined || currentMergeConflict !== undefined || harnessCommitRefused || !fixLeftEdits()) return undefined;
         const base = roundStartSha;
         let partialHead: string | undefined;
@@ -6440,6 +6292,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           expectedHeadShaForPush = partialHead;
           renameRefusal = await checkRoundRename("HEAD");
           if (renameRefusal) return undefined;
+          const assertionRefusal = await refuseRemovedProofAssertions(partialHead);
+          if (assertionRefusal) return assertionRefusal;
           // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
           // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
           const candidate: string = partialHead;
@@ -6521,6 +6375,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (workflowPaths.length > 0 || instrumentPaths.length > 0 || unfiledScope) {
         const scopeKind = workflowPaths.length > 0 ? "workflow" : instrumentPaths.length > 0 ? "instrument" : "unfiled";
         const repairedHead = await pushScopeRepair();
+        if (typeof repairedHead === "object") return repairedHead;
         if (renameRefusal) {
           refuseRename(renameRefusal);
           continue;
@@ -6588,6 +6443,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       }
       const repairedHead = await pushScopeRepair();
+      if (typeof repairedHead === "object") return repairedHead;
       if (renameRefusal) {
         refuseRename(renameRefusal);
         continue;
@@ -6739,6 +6595,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       refuseRename(renameRefusal);
       continue;
     }
+    const assertionRefusal = await refuseRemovedProofAssertions(expectedHeadShaForPush);
+    if (assertionRefusal) return assertionRefusal;
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
       const priorHeadSha = opts.guardRoundHead && fixHarnessOwnsGit && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
@@ -6762,7 +6620,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         prUrl: opts.prUrl,
         source: "fix",
         worker: fixResult,
-        workerHeadCreatedLocally,
+        // Read after the harness commits a shell-less worker's edits: that commit is the worker's own work.
+        workerHeadCreatedLocally: host.workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore),
         priorHeadSha,
       },
       {
@@ -6858,10 +6717,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // blocker). Refresh the failing-check content best-effort; a missing/
       // throwing fetchCiFailures still corrects the MODE via `noReviewYet`.
       noReviewYet = true;
-      if (resumed?.failure === "check" && (resumed.ciFailures?.length ?? 0) > 0) {
-        // W1-T13991: the red the sweep handed this round, read on this head; a lagging rollup cannot drop it.
-        currentCiFailures = resumed.ciFailures;
-        for (const f of currentCiFailures ?? []) everRedCiCheckNames.add(f.name);
+      if (resumed?.failure === "check") {
+        try {
+          const { owner, repo } = opts.reviewBase;
+          // The sweep's ordinary failure reader can use the PR's current rollup even when given a SHA.
+          const failures = resumed.ciFailures?.length ? resumed.ciFailures : await fetchCiFailuresAsync(owner, repo,
+            await rollupForAsync(owner, repo, resumed.headSha, args => ghJsonAsync(args, undefined, undefined, { fresh: true })));
+          handedCheckEvidence = { headSha: resumed.headSha, failureCount: failures.length };
+          currentCiFailures = failures;
+          for (const f of failures) everRedCiCheckNames.add(f.name);
+        } catch (error) {
+          deps.log("fix.ci_failures_fetch_error", { strike: strikes, error: String(error) });
+        }
       } else if (deps.fetchCiFailures) {
         try {
           currentCiFailures = await deps.fetchCiFailures(opts.prUrl, ciGateSha(ci));
@@ -6981,20 +6848,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
 
-    // W1-T3501: judge the CURRENT PR BODY — the artifact the authoritative
-    // reviewCommand/post-review path judges — not the fix worker's chat text. The
-    // worker transcript remains available to the prompt and diagnostics, including
-    // proof-discrimination's proposal parser below. Best-effort: an absent/throwing
-    // fetchPrBody falls back to the worker-text report and marks it as a substitute,
-    // so a transport failure cannot be certified as the PR's own claim.
-    // W1-T186 round-2 note (the OBSERVED-not-inferred discipline applied to the gate
-    // itself): a body-coverage fix worker that edits the PR body as its LAST action of
-    // an exhausted strike (no strike budget left to re-verify) leaves the NEXT strike's
-    // `remudero-review=failure` comment describing that PRIOR, already-superseded body
-    // snapshot — the fetch below always reads whatever is live NOW, so a stale-looking
-    // failure reason in a later round can be the gate reporting an OLD observation, not
-    // a live one; re-check the CURRENT body/criteria coverage directly before assuming
-    // the reported reason still holds.
+    // Review the current PR body (W1-T3501). If its fetch is unavailable, mark worker text
+    // as a substitute. The transcript remains available to the proof-amendment parser.
+    // A W1-T186 body edit can land after the last review budget is spent. Recheck the live
+    // body's coverage before acting on a failure comment based on the older snapshot.
     let reviewReport = transcript;
     let reviewInputBody: string | undefined;
     // W1-T1254/W1-T3501: the worker transcript starts as a substitute. Only a
@@ -7506,18 +7363,9 @@ export function noEditRecoveryOptions(opts: Parameters<RunTaskCommandHost["runFi
 }
 
 /**
- * `rmd fix <pr-number> [--repo <name>]` — the operator verb for the W1-T76 fix
- * rung (W1-T95). The rung is drive-only: drain invokes it live (a blocked_review
- * verdict inside a running task) and sweep invokes it cold (a PR discovered on a
- * poll). Neither helps when the BLOCKED PR *is* the sweep/drain delivery itself —
- * #160's shape — so this is the bootstrap/manual-override third caller: it
- * builds the single PR's observed state, then hands off to {@link routeFix}
- * wired with `buildSweepEffects`'s `dispatchFix`/`escalate` closures VERBATIM
- * (the exact functions `rmd sweep` wires) rather than adding a third direct call
- * into the rung itself — grep-provable: the rung dispatch call-site count is
- * unchanged.
- *
- * FAIL LOUD on junk args BEFORE any `gh` lookup/spawn (Standing rule).
+ * `rmd fix <pr-number> [--repo <name>]` exposes the fix rung when drain and sweep cannot
+ * handle their own blocked PR (W1-T76, W1-T95, #160). Reject invalid arguments before GitHub
+ * reads or spawns, then route the live PR through sweep's existing effects.
  */
 export async function fixCatalogTask(taskId: string, plan: Plan, options: TaskLookupOptions = {}): Promise<TaskLookupResult> {
   return findTaskInCatalogs(taskId, { ...options, byId: plan.byId });

@@ -2,8 +2,8 @@
 // Every fixture is a real throwaway git repo; the clone seam is injected (this host's volume cannot clone),
 // except where a test says it shells out for real.
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
   addCowWorktree,
@@ -44,6 +44,10 @@ function fixture(): Fixture {
   // the donor's uncommitted edit and an untracked file: neither may reach the new worktree
   writeFileSync(join(repo.dir, "a.txt"), "a DONOR EDIT\n");
   writeFileSync(join(repo.dir, "untracked.txt"), "never copied\n");
+  // W1-T15930: every worktree lives under the fixture's own wt/, so removing the fixture removes it with its gitdir;
+  // excluded so the donor's status never sees it.
+  mkdirSync(join(repo.dir, WORKTREE_DIR));
+  appendFileSync(join(repo.dir, ".git", "info", "exclude"), `/${WORKTREE_DIR}/\n`);
   return { repo, base };
 }
 
@@ -70,8 +74,11 @@ const unsupportedPort: CowWorktreePort = {
   cloneFiles: () => ({ ok: false, detail: "Operation not supported" }),
 };
 
+/** The fixture-owned folder every worktree goes under (W1-T15930): never beside the fixture, where it outlived it. */
+const WORKTREE_DIR = "wt";
+
 function target(repo: GitRepo, name: string): string {
-  return join(repo.dir, "..", `${repo.dir.split("/").pop()}-${name}`);
+  return join(repo.dir, WORKTREE_DIR, name);
 }
 
 function treeOf(repo: GitRepo, dir: string): string {
@@ -100,7 +107,7 @@ test("W1-T10257: a worktree clones unchanged checkout files and falls back off A
   assert.equal(repo.git("-C", cloneDir, "rev-parse", "HEAD"), base);
   assert.equal(repo.git("-C", cloneDir, "rev-parse", "--abbrev-ref", "HEAD"), "cow-clone");
   assert.equal(treeOf(repo, cloneDir), baseTree);
-  assert.deepEqual(readdirSync(join(repo.dir, "..")).filter((n) => n.startsWith(".rmd-cow-probe-")), [], "the clone probe directory is removed");
+  assert.deepEqual(readdirSync(dirname(cloneDir)).filter((n) => n.startsWith(".rmd-cow-probe-")), [], "the clone probe directory is removed");
 
   // WITHOUT clone support: a normal checkout with the same tree, and the reason is reported
   const plainDir = target(repo, "plain");
@@ -182,7 +189,7 @@ test("W1-T10257: mainWorktreeOf names the operator checkout and linkDonorNodeMod
   assert.equal(linkDonorNodeModules(repo.dir, dir), true);
   assert.equal(readlinkSync(join(dir, "node_modules")), join(repo.dir, "node_modules"));
   assert.equal(linkDonorNodeModules(repo.dir, dir), false, "an existing link is left alone");
-  assert.throws(() => mainWorktreeOf(join(repo.dir, "..")), /git worktree list failed/);
+  assert.throws(() => mainWorktreeOf(dirname(repo.dir)), /git worktree list failed/);
 });
 
 test("W1-T10257: rmd worktree add makes the worktree, and refuses bad usage with exit 2", () => {

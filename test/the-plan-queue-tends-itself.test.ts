@@ -16,6 +16,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import { runDaemon, type DaemonDeps, type DaemonSummary } from "#src/lib/daemon.js";
 import { gardenStatePath, readGardenState, runGarden, startGarden, type GardenCheckout } from "#src/lib/gardener.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { loadPlan } from "#src/lib/plan.js";
 import {
   ABANDONED_RETIREMENTS,
@@ -28,6 +29,7 @@ import {
   planInventory,
   planShards,
   PLAN_GARDEN_CLASSES,
+  PLAN_STATE_AGREEMENT_STEP,
   retirementCandidates,
 } from "#src/lib/plan-gardener.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -35,6 +37,7 @@ import { armAutoMergeDetailed } from "#src/lib/arm-auto-merge.js";
 import { loadDefaultPolicy } from "#src/lib/policy.js";
 import { decideSweepArm, DEFAULT_SWEEP_POLICY, deriveDisposition, sweepArmTaskId, type OpenPrView } from "#src/lib/sweep.js";
 import { daemonCommand, GARDEN_BRANCH_RE, gardenCheckout, type RunResult } from "#src/run-task.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 interface ShardSpec {
@@ -292,26 +295,41 @@ test("W1-T4111: a self-hosting daemon wires the plan gardener", async () => {
   const oldHome = process.env.HOME;
   process.env.HOME = home;
   let captured: DaemonDeps | undefined;
+  const ledgerPath = join(root, "state", LEDGER_FILENAME);
+  const censusRows = () => existsSync(ledgerPath) ? readFileSync(ledgerPath, "utf8").split("\n").slice(0, -1).filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.step === PLAN_STATE_AGREEMENT_STEP) : [];
   try {
-    await daemonCommand(["--allow-self-target", "--plan", planPath, "--max", "0"], {
-      gardenPassesInProcess: true,
-      runDaemon: async (_plan, d): Promise<DaemonSummary> => {
-        captured = d;
-        return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
-      },
+    // W1-T13593: the wired pass ends with the daily merge-credit census, whose resolver reads closed PRs through gh.
+    // The shim answers it offline, and the test waits for the census row so no gh call outlives the shim.
+    await withGhShim([
+      { when: "pulls?state=open", stdout: "[]" },
+      { when: "pulls?state=closed", stdout: "[]" },
+      { when: "", exit: 1, stderr: "w1t4111 offline gh" },
+    ], async (shim) => {
+      await daemonCommand(["--allow-self-target", "--plan", planPath, "--max", "0"], {
+        gardenPassesInProcess: true,
+        runDaemon: async (_plan, d): Promise<DaemonSummary> => {
+          captured = d;
+          return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
+        },
+      });
+      assert.ok((captured?.gardens?.length ?? 0) >= 1, "the plan gardener is the first wired garden");
+      const garden = captured!.gardens![0]!(60_000);
+      const statePath = gardenStatePath(join(root, "state"), "plan");
+      const deadline = Date.now() + 60_000;
+      try {
+        while ((!readGardenState(statePath, PLAN_GARDEN_CLASSES).lastPass || censusRows().length === 0) && Date.now() < deadline) await wait(10);
+      } finally {
+        garden.stop();
+      }
+      const state = readGardenState(statePath, PLAN_GARDEN_CLASSES);
+      assert.ok(state.lastPass, "the wired garden ran a pass over this repo's plan");
+      assert.equal(state.pending, undefined, "with every class off, nothing was proposed");
+      const census = censusRows();
+      assert.equal(census.length, 1, "the wired pass logged one shadow census row");
+      assert.equal(census[0]!.mode, "shadow");
+      assert.ok(shim.calls().some((call) => call.includes("pulls?state=closed")), "the census's closed-PR read was answered by the shim");
     });
-    assert.ok((captured?.gardens?.length ?? 0) >= 1, "the plan gardener is the first wired garden");
-    const garden = captured!.gardens![0]!(60_000);
-    const statePath = gardenStatePath(join(root, "state"), "plan");
-    const deadline = Date.now() + 5_000;
-    try {
-      while (!readGardenState(statePath, PLAN_GARDEN_CLASSES).lastPass && Date.now() < deadline) await wait(10);
-    } finally {
-      garden.stop();
-    }
-    const state = readGardenState(statePath, PLAN_GARDEN_CLASSES);
-    assert.ok(state.lastPass, "the wired garden ran a pass over this repo's plan");
-    assert.equal(state.pending, undefined, "with every class off, nothing was proposed");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
