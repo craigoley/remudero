@@ -8,7 +8,9 @@
  * (entries × {@link DAEMON_MEMORY_CALIBRATION}'s measured figure) or "walked" (sliced so no turn spends more than
  * {@link DAEMON_MEMORY_TURN_BUDGET_MS}). `unattributed_live_bytes` is the newest live set less the holders: the reclaimer's
  * collection or a major collection V8 ran on its own ({@link createMajorGcLiveSet}), named in `live_after_gc_basis`.
- * INVARIANT: no heap snapshot, no forced collection, no inspector session in the live process.
+ * INVARIANT: no heap snapshot or forced collection in the live process. This module opens no inspector session; the live
+ * process's one heap inspector session is lib/daemon-heap-profiler.ts's sampling profiler, which the operator allowed on
+ * 2026-12-04.
  *
  * OFFLINE: {@link measureHeapHolders} / {@link rankHeapCensus}, driven by scripts/daemon-heap-census.mts in a private
  * --expose-gc process, measure what each holder RETAINS (build, settle, drop, settle) and rank them.
