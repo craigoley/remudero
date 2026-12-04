@@ -942,6 +942,28 @@ test("W1-T10208: new validation refuses an unsupported worker class before any p
   assert.ok(stderr.some(line => line.includes("unsupported-validation-class")), stderr.join("\n"));
 });
 
+test("ledger-incomplete causes criterion 1: a strict refusal names each reservation that left the ledger incomplete and why", async () => {
+  assert.deepEqual(memoryAdmission.ledgerIncompleteCauses(reading([{}, {}])), [], "a complete ledger has no cause");
+  assert.deepEqual(memoryAdmission.ledgerIncompleteCauses(undefined), ["ledger-incomplete:unread"]);
+  assert.deepEqual(memoryAdmission.ledgerIncompleteCauses({ ...reading([]), state: "reset" }), ["ledger-incomplete:state-reset"]);
+  const mixed = { ...reading([{ id: "held", status: "uncertain", holdReason: "identity-unreadable" }, { id: "partial", walkComplete: false },
+    { id: "peer", owner: "other@c2", status: "uncertain", sinceVerifiedMs: 20 * 60_000 },
+    { id: "fresh", walkComplete: null }, { id: "fine" }]), scope: "local" as const };
+  mixed.counts = { ...mixed.counts, uncertain: 2, incompleteWalk: 1 };
+  assert.deepEqual(memoryAdmission.ledgerIncompleteCauses(mixed), [
+    "ledger-incomplete:scope-local", "ledger-incomplete:count-uncertain=2", "ledger-incomplete:count-incompleteWalk=1",
+    "ledger-incomplete:entry held uncertain identity-unreadable", "ledger-incomplete:entry partial walk-incomplete",
+    "ledger-incomplete:entry peer uncertain unverified",
+    "ledger-incomplete:entry fresh walk-unrecorded",
+  ]);
+  // Through the strict admission: the refusal still reads ledger-incomplete, and its details now name the entry.
+  const f = validationFixture(); await f.prime();
+  const refused = validationRefused(await f.run({ readLedger: () => reading([{ id: "unwalked", walkComplete: null }]) }),
+    "budget-unavailable", "ledger-incomplete");
+  assert.ok(refused.details.includes("ledger-incomplete:entry unwalked walk-unrecorded"), JSON.stringify(refused.details));
+  assert.equal(f.opens(), 0); assert.equal(f.marked(), false);
+});
+
 test("W1-T10208: an incomplete fit has no validation admission effects", async () => {
   const cases: Array<[Partial<memoryAdmission.ValidationAdmissionPorts>, string]> = [
     [{ validationEstimate: () => ({ kind: "unavailable", reason: "no-measured-samples" }) }, "no-measured-samples"],
