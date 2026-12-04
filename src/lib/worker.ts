@@ -4,7 +4,7 @@ import { citation } from "./provenance.js";
 import { BoundedOutput, readBoundedFileTail, type FileTail } from "./bounded-file-tail.js";
 import type { CashRequestEffortCount } from "./cash-request-effort.js";
 import { workerExecutionEvidence, sdkRequestedEffort, sdkRequestedModel, type SdkRequestEvidence,
-  type WorkerExecutionEvidenceV1 } from "./worker-execution-evidence.js";
+  type WorkerExecutionEvidenceV1, type WorkerExecutionInput } from "./worker-execution-evidence.js";
 import { applyWorkerMcpBoundary, applyWorkerMcpIsolation, denyMcpSuccessCredit, validateWorkerMcpIsolation,
   workerMcpExposure, workerMcpIsolationEvidence, workerMcpProbeBoundary, workerPluginInventory, WORKER_MCP_STRICT,
   type WorkerPluginInventory, type WorkerMcpExposure, type WorkerMcpIsolation,
@@ -164,7 +164,7 @@ import {
 } from "./worker-home.js";
 import { awaitMemoryAdmission, type AdmissionPorts } from "./host-memory-admission.js";
 import { currentRunChildReservationId, liveRunChildCount } from "./run-child-reservation.js";
-import { pauseDetail, stopDetail } from "./fleet-control.js";
+import { fleetAdmissionHold } from "./fleet-control.js";
 import type { RunChildProbe } from "./run-child-contract.js";
 import { feedbackLineagePayload, feedbackLineageSnapshot } from "./contributor-admission.js";
 import { envelope as feedbackLineageEnvelope } from "./untrusted-envelope.js";
@@ -213,6 +213,7 @@ import {
   codexHarnessCommits,
   codexReadOnly,
   spawnOpenWeightWorker,
+  captureClaudeApiLaunchObserver,
   FOUNDRY_CLAUDE_API_KEY_ENV,
   FOUNDRY_CLAUDE_ENDPOINT_ENV,
   type CodexCapacityDeps,
@@ -319,7 +320,9 @@ export interface WorkerResult {
   };
   /** Provider-safe continuation disposition; never contains a session id or prompt. */
   continuation?: WorkerContinuationReceipt;
-  notStarted?: "admission-abandoned";
+  notStarted?: WorkerExecutionInput["notStarted"];
+  /** The STOP or PAUSE that withheld a fix worker. */
+  spawnWithheld?: WorkerAdmissionHold;
   admissionSinceMs?: number;
   /** Opt-in policy configuration and bounded inventory; not effective permission or execution proof. */
   mcpIsolation?: WorkerMcpIsolationEvidence;
@@ -684,11 +687,19 @@ export function capStderrExcerpt(s: string, cap: number = STDERR_EXCERPT_CAP): s
   return s.length > cap ? `${s.slice(0, cap)}…[truncated, ${s.length - cap} more chars]` : s;
 }
 
+/** Omit papercut declarations before a worker report is copied to a ledger excerpt. */
+export function withoutPapercutDeclarations(text: string): string {
+  return text.replace(/^[ \t]*PAPERCUT:[^\r\n]*(?:\r\n?|\n|$)/gim, "");
+}
+
 /** The capped, ledger-safe excerpt of a FAILED spawn's stderr plus error-result text (W1-T238). Returns `undefined` for a
  * clean spawn, so a success line never carries an empty excerpt. */
 export function workerFailureExcerpt(r: Pick<WorkerResult, "isError" | "stderr" | "text">): string | undefined {
   if (!r.isError) return undefined;
-  const combined = [r.stderr, r.text].filter((s) => s && s.trim().length > 0).join("\n");
+  const combined = [r.stderr, r.text]
+    .map((text) => text && withoutPapercutDeclarations(text))
+    .filter((text) => text && text.trim().length > 0)
+    .join("\n");
   return combined ? capStderrExcerpt(combined) : undefined;
 }
 
@@ -709,7 +720,7 @@ export function workerTranscript(r: Pick<WorkerResult, "text" | "blocks">): stri
  * never a blank field, like {@link workerFailureExcerpt}. */
 export function noPrReportExcerpt(r: Pick<WorkerResult, "text" | "blocks">): string | undefined {
   const combined = [r.text, r.blocks.join("\n")].filter((s) => s && s.trim().length > 0).join("\n");
-  const trimmed = combined.trim();
+  const trimmed = withoutPapercutDeclarations(combined).trim();
   return trimmed ? capStderrExcerpt(trimmed, REPORT_EXCERPT_CAP) : undefined;
 }
 
@@ -1230,8 +1241,10 @@ export interface SpawnWorkerArgs {
   memoryShadow?: Partial<AdmissionPorts>;
   /** W1-T11336: admission seam for proving a newly held start releases its reservation. */
   admitWorkerMemory?: typeof awaitMemoryAdmission;
+  /** Apply fix-lane STOP/PAUSE admission when a dispatch wrapper supplies the worker's memory class. */
+  checkFixFleetHold?: boolean;
   /** W1-T11336: read the STOP/PAUSE hold at the in-process fix spawn boundary. Production reads fleet-control state. */
-  readWorkerAdmissionHold?: (root: string) => { control: "STOP" | "PAUSE"; detail: string } | undefined;
+  readWorkerAdmissionHold?: typeof workerAdmissionHold;
   /** Observe a fix spawn withheld by a fresh fleet hold; omitted, the row is written to stderr. */
   logWorkerSpawnWithheld?: (row: Record<string, unknown>) => void;
   /** Enables the implement lane's read-only rule lookup, with a ledger sink for every call. */
@@ -2392,12 +2405,19 @@ function workerClassOf(args: Pick<SpawnWorkerArgs, "workerClass" | "sandboxInten
   return args.ruleLookup ? "implement" : "unclassified";
 }
 
-/** Read the fleet hold at a worker's final in-process start boundary, matching run-child admission. */
-function workerAdmissionHold(root: string): { control: "STOP" | "PAUSE"; detail: string } | undefined {
-  const stop = stopDetail(root);
-  if (stop !== undefined) return { control: "STOP", detail: stop };
-  const pause = pauseDetail(root);
-  return pause === undefined ? undefined : { control: "PAUSE", detail: pause };
+export interface WorkerAdmissionHold {
+  control: "STOP" | "PAUSE";
+  detail: string;
+}
+
+/** Read the fleet hold at worker admission, matching run-child admission. */
+function workerAdmissionHold(root: string): WorkerAdmissionHold | undefined {
+  const hold = fleetAdmissionHold(root);
+  return hold === undefined ? undefined : { control: hold.control, detail: hold.detail };
+}
+
+export function describeWorkerAdmissionHold(hold: WorkerAdmissionHold): string {
+  return `fleet ${hold.control} hold: ${hold.detail}`;
 }
 
 /** The contained spawn, wrapped so each process it starts is bound to the claim's reservation as (pid, start time). */
@@ -2752,15 +2772,20 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     ...(args.taskId ? { taskId: args.taskId } : {}),
   }, args.memoryShadow);
   args.onMemoryAdmissionEnd?.();
-  const notStartedResult = (): WorkerResult => ({ notStarted: "admission-abandoned", subtype: "admission_abandoned",
-      admissionSinceMs: Math.min(admissionStartedAtMs, args.memoryAdmissionSinceMs ?? admissionStartedAtMs),
+  const notStartedResult = (hold?: WorkerAdmissionHold): WorkerResult => ({
+      ...(hold ? { notStarted: "fleet-hold", subtype: "spawn_withheld", spawnWithheld: hold }
+        : { notStarted: "admission-abandoned", subtype: "admission_abandoned",
+          admissionSinceMs: Math.min(admissionStartedAtMs, args.memoryAdmissionSinceMs ?? admissionStartedAtMs) }),
       sessionId: "", costUsd: 0, numTurns: 0,
       text: "", blocks: [], stderr: "", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
       model: args.model ?? "", effort: args.effort ?? "", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
       modelUsage: {}, compactionEvents: [], qualitySuspect: false });
-  const admissionAbandoned = (): WorkerResult => {
+  const releaseUnusedAdmission = (): void => {
     if (admission && "reservation" in admission) admission.reservation?.releaseOccupancy();
     if (admission?.kind === "admitted") admission.endAged?.();
+  };
+  const admissionAbandoned = (): WorkerResult => {
+    releaseUnusedAdmission();
     return notStartedResult();
   };
   if (admission?.kind === "abandoned" || args.signal?.aborted) return admissionAbandoned();
@@ -2774,16 +2799,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       try { process.stderr.write(`${JSON.stringify(row)}\n`); } catch { /* diagnostics cannot reopen a refused start */ }
     }
   };
-  const spawnWithheld = (hold: string): WorkerResult => {
-    const abandoned = admissionAbandoned();
-    logSpawnWithheld(hold);
-    return abandoned;
-  };
   // W1-T14916: once a daemon releases its drain lock, the successor owns new work. A pass already running in the
   // retired process reaches this boundary from many rungs (fix, review, triage, inbox drafts), so it is refused here,
   // read again now because memory admission can outlast the release.
   const retiredAfterAdmission = retiredBy ?? workerSpawnRetiredBy();
-  if (retiredAfterAdmission) return spawnWithheld(`retired: ${retiredAfterAdmission}`);
+  if (retiredAfterAdmission) {
+    const abandoned = admissionAbandoned();
+    logSpawnWithheld(`retired: ${retiredAfterAdmission}`);
+    return abandoned;
+  }
   // Provider preparation awaits too, so each provider launch reads the mark once more. The outer finally releases the
   // occupancy and reservation there, so this path only ledgers and returns not-started.
   const retiredAtLaunch = (): WorkerResult | undefined => {
@@ -2801,12 +2825,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       return notStartedResult();
     }
   };
-  // W1-T11336, W1-T12497: the sweep's admission may precede a fleet PAUSE by tens of minutes. Every fix start,
-  // in process or in a run child, re-reads the hold here; reviews and other classes retain their existing path.
-  if (workerClassOf(args) === "fix") {
+  // A fix start re-reads the hold here, including inline repairs admitted under their parent run's memory class.
+  if (args.checkFixFleetHold || workerClassOf(args) === "fix") {
     const root = (args.config ?? loadConfig()).root;
     const hold = (args.readWorkerAdmissionHold ?? workerAdmissionHold)(root);
-    if (hold) return spawnWithheld(`fleet ${hold.control} hold: ${hold.detail}`);
+    if (hold) {
+      releaseUnusedAdmission();
+      logSpawnWithheld(describeWorkerAdmissionHold(hold));
+      return notStartedResult(hold);
+    }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
   const memoryReservation = childReservationId ? undefined :
@@ -3789,6 +3816,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // sandbox config therefore lives inside the settings file, and the probe (verdict 7) confirms empirically that it engaged
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
+    const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -3802,7 +3830,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       // `stderrOutput` is fed from THIS closure rather than an `Options.stderr` callback, which the SDK never invokes for a
       // custom spawn (W1-T117).
       spawnClaudeCodeProcess: buildContainedSpawnFn(
-        spawnContained,
+        (spawnOpts, onStderr, onSpawnError) => {
+          observeClaudeApiLaunch?.(spawnOpts.env);
+          return spawnContained(spawnOpts, onStderr, onSpawnError);
+        },
         (chunk, failure) => {
           stderrOutput.push(chunk);
           if (failure) stderrFailure = failure;
@@ -5422,6 +5453,60 @@ export function parseReport(text: string): Report | null {
   }
   const commitMessage = anchoredCommitMessage(text);
   return { raw: text, prUrl: anchoredPrUrl(text), ...(commitMessage === undefined ? {} : { commitMessage }) };
+}
+
+const WORKER_REPORT_LABEL_SOURCE = String.raw`REPORT(?:[ \t]*(?:\([^()]+\)|\[[^[\]]+\]))?[ \t]*(?:([:—–-]).*)?`;
+const WORKER_REPORT_LABEL = new RegExp(`^${WORKER_REPORT_LABEL_SOURCE}$`, "i");
+const EMPHASIZED_WORKER_REPORT_LABEL = new RegExp(`^(\\*{1,3}|_{1,3})(${WORKER_REPORT_LABEL_SOURCE})\\1(.*)$`, "i");
+
+function isWorkerReportHeading(line: string): boolean {
+  const heading = /^ {0,3}(?:(#{1,6})[ \t]+)?(\S.*)$/.exec(line);
+  if (!heading) return false;
+  const [, atx, title] = heading;
+  const trimmed = title!.trimEnd();
+  const label = atx ? trimmed.replace(/(?<=[ \t])#+$/, "").trimEnd() : trimmed;
+  if (WORKER_REPORT_LABEL.test(label)) return true;
+
+  const emphasis = EMPHASIZED_WORKER_REPORT_LABEL.exec(label);
+  if (!emphasis) return false;
+  const [, , marked, delimiter, rest] = emphasis;
+  // Status qualifiers and delimiters may follow the emphasis. An internal delimiter
+  // also makes plain text after the marker part of the heading.
+  return delimiter === undefined
+    ? WORKER_REPORT_LABEL.test(marked! + rest!)
+    : /^[ \t]*(?:[:—–-].*)?$|^[ \t]+\S/.test(rest!);
+}
+
+/** Only anchored papercut lines within an implement REPORT are evidence. The four
+ * descriptive fields stay in worker output and are never returned for ledgering. */
+export function parseWorkerPapercuts(text: string): { tools: string[]; missingTool: number } {
+  const tools: string[] = [];
+  let missingTool = 0;
+  let inReport = false;
+  let fence: string | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence !== undefined) {
+      if (marker?.[1]?.startsWith(fence) && marker[2]?.trim() === "") fence = undefined;
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
+    if (isWorkerReportHeading(line)) {
+      inReport = true;
+    } else if (/^[ \t]*PR_URL:/i.test(line)) {
+      inReport = false;
+    } else if (inReport) {
+      const papercut = /^ {0,3}PAPERCUT:[ \t]*(.*)$/i.exec(line);
+      if (!papercut) continue;
+      const tool = /^tool[ \t]*=[ \t]*([^|]*)/i.exec(papercut[1]!)?.[1]?.trim();
+      if (tool) tools.push(tool);
+      else missingTool++;
+    }
+  }
+  return { tools, missingTool };
 }
 
 /** One id a worker's `LEARNINGS_USED` line named that was never injected into ITS run — refused

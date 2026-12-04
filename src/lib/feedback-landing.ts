@@ -1602,8 +1602,9 @@ export function planDestinationLandingOpts<O extends LandFeedbackOpts | LandFeed
   };
 }
 
-/** W1-T12203: a queued record lands where a checkout or its origin/main holds it. A new record follows the switch. */
-async function queuedRecordHome(root: string, checkoutDir: string, rel: string, kindOn: boolean): Promise<"public" | "destination"> {
+/** W1-T12203: a queued record lands where a checkout or its origin/main holds it. A new record follows the switch.
+ *  W1-T15995: exported so a review's ops follow-up guard reads the very rule this sweep routes by. */
+export async function queuedRecordHome(root: string, checkoutDir: string, rel: string, kindOn: boolean): Promise<"public" | "destination"> {
   const onMain = async (dir: string): Promise<boolean> => {
     try {
       await defaultGitAsync(dir)(["cat-file", "-e", `origin/main:${rel}`]);
@@ -1621,6 +1622,12 @@ async function queuedRecordHome(root: string, checkoutDir: string, rel: string, 
   return kindOn ? "destination" : "public";
 }
 
+/** W1-T15995: whether the plan destination's checkout exists. The sweep holds queued feedback while it does not, and a
+ *  review's ops follow-up guard asks the same predicate, so the two read one rule. */
+export function planDestinationCheckoutPresent(checkoutDir: string): boolean {
+  return existsSync(join(checkoutDir, ".git"));
+}
+
 async function sweepWithPlanDestination(
   root: string,
   opts: Omit<SweepFeedbackLandingAsyncOpts, "planPrPreflight">,
@@ -1632,7 +1639,7 @@ async function sweepWithPlanDestination(
   // With `feedback` out of the kinds and nothing queued, the kind is off: the pass is today's pass, with no added row.
   const kindOn = named.outcome === "named" && named.kinds.includes("feedback");
   if (named.outcome === "named" && !kindOn && queued.length === 0) return sweepFeedbackLandingAsync(root, opts);
-  if (named.outcome === "unreadable" || !existsSync(join(named.checkoutDir, ".git"))) {
+  if (named.outcome === "unreadable" || !planDestinationCheckoutPresent(named.checkoutDir)) {
     // A queued record has no known repository while the switch cannot be read: it waits in the queue.
     const reason = named.outcome === "unreadable" ? named.reason : "the plan destination checkout is not a git checkout";
     const log = opts.log;
@@ -2724,6 +2731,8 @@ export interface LandTaskFilesOpts extends LandFeedbackAsyncOpts {
   stageOnly?: boolean;
   /** The lane the preflight rows name; defaults to the landing's own. */
   lane?: string;
+  /** The target is a plan destination even when the host switch does not name it. */
+  targetIsPlanDestination?: boolean;
   /**
    * W1-T13169: git in the repository that holds `refs/rmd-id`, the public repository. A set-aside or a staging
    * refusal reads and releases a reservation only there. Absent, the landing uses its own git, which holds the
@@ -3091,11 +3100,12 @@ function* taskFilesLandingSteps(
     const repository = kind.targetRepository === undefined ? undefined : repoKey(kind.targetRepository);
     const named = planDestinationRepository(join(stateRoot, "state"));
     const destinationKey = named.outcome === "named" ? `${named.owner}/${named.repo}` : undefined;
+    const isPlanDestination = opts.targetIsPlanDestination === true || (repository !== undefined && repository === destinationKey);
     queued = () => readStagedTaskFiles(stateRoot).filter((f) =>
-      f.repository === undefined ? repository === undefined || repository !== destinationKey : f.repository === repository);
+      f.repository === undefined ? !isPlanDestination : f.repository === repository);
     // W1-T13169: the reservations are in the public repository. A landing into the plan destination reads them
     // only through the git its caller gives for that repository; its own git would ask the destination.
-    const reservationGit = opts.reservationGitAsync ?? (repository !== undefined && repository === destinationKey ? undefined : opts.gitAsync!);
+    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : opts.gitAsync!);
     scratchDir = mkdtempSync(join(tmpdir(), `rmd-${kind.branch}-`));
     const scratch = scratchDir;
     const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
@@ -3416,7 +3426,7 @@ function* taskFilesLandingSteps(
       rebuilding ? waitBehind(rebuilding, rebuilding, reason === undefined ? {} : { reason }) : wait(reason);
     type GateFindings = { runId: string; findings: Array<{ path: string; finding: string }> } | { unread: string };
     const destinationGateFailed = (pr: LandingPrChecks): boolean =>
-      pr.checks === "red" && pr.failing.includes(DESTINATION_GATE_CHECK) && repository !== undefined && repository === destinationKey;
+      pr.checks === "red" && pr.failing.includes(DESTINATION_GATE_CHECK) && repository !== undefined && isPlanDestination;
     const gateFindingsOf = function* (pr: LandingPrChecks & { paths: ReadonlySet<string> }): Generator<LandingAsk, GateFindings, AskReply> {
       const job = /\/actions\/runs\/(\d+)\/job\/(\d+)/.exec(pr.failingDetailsUrl?.[DESTINATION_GATE_CHECK] ?? "");
       if (job === null) return { unread: `the failing ${DESTINATION_GATE_CHECK} check names no job` };

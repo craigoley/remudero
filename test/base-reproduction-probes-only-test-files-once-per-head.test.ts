@@ -30,7 +30,8 @@ function harness(t: TestContext, overrides: ProbeDeps = {}) {
     timeout: () => 60_000,
     ...overrides,
   };
-  const build = () => buildBaseReproductionProbe({ root } as Config, join(root, "repo"), "unused", () => {}, deps);
+  const build = (options?: Pick<ProbeDeps, "fresh">) =>
+    buildBaseReproductionProbe({ root } as Config, join(root, "repo"), "unused", () => {}, { ...deps, ...options });
   return { build, reads, executions, checkouts };
 }
 
@@ -77,6 +78,20 @@ test("W1-T6354: a base sha is probed once per file", async (t) => {
     [{ file: FILE, outcome: "passes", cached: true }]);
   assert.deepEqual(restarted.checkouts, []);
   assert.deepEqual(restarted.executions, []);
+});
+
+test("a fresh revert probe executes despite matching host and ledger cache entries", async (t) => {
+  const parent = { file: FILE, outcome: "fails", duration_ms: 1, cached: false };
+  const h = harness(t, { readLedger: () => [{ step: "sweep.base_reproduction", main_sha: NEXT, files: [parent] }] });
+  await h.build()(PR, [FILE], MAIN);
+  assert.equal((await h.build()(PR, [FILE], MAIN))[0]?.cached, true);
+  assert.equal((await h.build()(PR, [FILE], NEXT))[0]?.outcome, "fails");
+  for (const sha of [MAIN, NEXT]) {
+    const [outcome] = await h.build({ fresh: true })(PR, [FILE], sha);
+    assert.equal(outcome?.cached, false);
+    assert.equal(outcome?.outcome, "passes");
+  }
+  assert.deepEqual(h.executions, [FILE, FILE, FILE]);
 });
 
 test("W1-T6354: missing and unreadable test files retain their outcomes", async (t) => {

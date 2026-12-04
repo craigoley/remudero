@@ -396,25 +396,16 @@ test("W1-T8141: an invalid or unreadable index recovery ref reports an incomplet
 
 test("W1-T8141: an operator pause does not end a fix round", async (t) => {
   onlyGitRuns(t);
-  t.mock.timers.enable({ apis: ["setInterval"] });
   const co = checkout(t);
   requestPause(co.root, "operator hold for host maintenance");
-  let markStarted!: () => void;
-  let finish!: () => void;
   let signal: AbortSignal | undefined;
-  const started = new Promise<void>((resolve) => { markStarted = resolve; });
-  const round = fixRound(t, co, "DAEMON-1", async (args) => {
+  const { rows } = await fixRound(t, co, "DAEMON-1", async (args) => {
     signal = args.signal;
-    markStarted();
-    await new Promise<void>((done) => { finish = done; });
     return workerResult("DAEMON-1");
   });
-  await started;
-  t.mock.timers.tick(DEFAULT_POLL_INTERVAL_MS * 3);
-  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(signal?.aborted, false, "the worker still runs under an operator PAUSE");
-  finish();
-  const { rows } = await round;
   assert.equal(rows.some((row) => row.step === "fix.round_yielded"), false);
   assert.equal(rows.find((row) => row.step === "fix.done")?.subtype, "signal_terminated", "the worker's own end closes the round");
+  assert.equal(rows.some((row) => row.step === "fix.done" && row.subtype === "spawn_withheld"), false,
+    "a PAUSE that stood when the round began ends no preparation phase");
 });

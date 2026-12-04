@@ -411,6 +411,8 @@ import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-chec
 import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
+import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
+import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
@@ -520,7 +522,8 @@ export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
  *  than borrowing {@link RUN_BRANCH_UNFILED_FORM}, which the sweep treats as a fleet worker's. Only the
  *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
 export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign"] as const;
-export type GardenName = (typeof GARDEN_NAMES)[number];
+// Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
+export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts";
 export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
 export const GARDEN_BRANCH_RE = new RegExp(`^(?:${GARDEN_NAMES.join("|")})-garden-\\d+$`);
 
@@ -1487,7 +1490,7 @@ import {
 import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import {
   routedModelIdsFromCheckout,
   watchSuccessorModels,
@@ -1722,7 +1725,7 @@ import {
 import { buildBundle, renderBundle, verifyBundlePolicyProposalsPin } from "./lib/bundle.js";
 import { parse as parseYaml, parseDocument, isSeq, isMap, isScalar, stringify as stringifyYaml } from "yaml";
 import { ContainmentError, probeContainment, type ProbeExecutor } from "./lib/containment.js";
-import { ProviderCapacityBlockedError, assertOpenWeightToolBoundary, providerEligibility, type ProviderCapacity } from "./lib/worker-provider.js";
+import { OPENWEIGHT_FUNCTIONS, ProviderCapacityBlockedError, assertOpenWeightToolBoundary, providerEligibility, type ProviderCapacity } from "./lib/worker-provider.js";
 import { IsolationError, probeIsolation, type ProbeExecutor as IsolationProbeExecutor } from "./lib/isolation.js";
 import {
   buildExportBundle,
@@ -2649,6 +2652,8 @@ export function buildBaseReproductionProbe(
     execute?: typeof execWhitelistedProofAsync;
     timeout?: () => number;
     clock?: Clock;
+    /** Revert proof must observe both commits under the current test conditions. */
+    fresh?: boolean;
     /** W1-T8396: probe a trial merge of the PR's head into `mainSha` instead of `mainSha` alone. Its
      *  outcomes are cached per head and main, never read from or mixed with main's own probe rows. */
     merge?: boolean;
@@ -2662,10 +2667,12 @@ export function buildBaseReproductionProbe(
       if (files.length > BASE_REPRODUCTION_MAX_FILES) return Object.assign([], { reason: "too many test files" });
       const results = new Map<string, BaseProbeFile>();
       const key = (file: string) => `${repoDir}:${deps.merge ? `merge:${pr.headSha}:` : ""}${probeCacheKey(mainSha, file)}`;
-      const cache = deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath));
-      for (const file of files) {
-        const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
-        if (cached) results.set(file, { ...cached, cached: true });
+      if (!deps.fresh) {
+        const cache = deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath));
+        for (const file of files) {
+          const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
+          if (cached) results.set(file, { ...cached, cached: true });
+        }
       }
       const missing = files.filter((file) => !results.has(file));
       if (missing.length === 0) return files.map((file) => results.get(file)!);
@@ -10892,7 +10899,7 @@ export function archiveWorkerTranscript(
   log: (step: string, extra?: Record<string, unknown>) => void,
 ): { path: string; bytes: number } | undefined {
   try {
-    const capped = capStderrExcerpt(opts.text ?? "", TRANSCRIPT_EXCERPT_CAP);
+    const capped = capStderrExcerpt(withoutPapercutDeclarations(opts.text ?? ""), TRANSCRIPT_EXCERPT_CAP);
     // W1-T4615: `model` is the mount's REQUEST (often an alias); routed/served come only from the result.
     const worker = opts.worker;
     const frontMatter = [
@@ -19637,6 +19644,14 @@ function mergedCatalogStatusBytes(text: string, taskIds: ReadonlySet<string>, mo
   return text;
 }
 
+/** Match ops core-lint on the pinned record after applying its status flip. */
+function opsPlanReconcileCandidateLintRules(task: Task): string[] {
+  if (task.repo !== "remudero" || !/^tasks\.d\/[^/]+\.yaml$/.test(task.sourcePath ?? "")) return [];
+  return lintTask({ ...task, status: "merged" }, { proofResolvability: "warn" }).violations
+    .filter(violation => violation.severity === "block")
+    .map(violation => violation.check);
+}
+
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
@@ -19715,8 +19730,11 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
           const after = lint({ tasks: changed, byId: new Map(changed.map(task => [task.id, task])) }, only, deps.checkoutRoot);
           const rules = (results: ReturnType<typeof lint>, id: string) => new Set((results.get(id)?.violations ?? []).filter(v => v.severity === "block").map(v => v.check));
           const landable = selected.filter(write => {
-            const prior = rules(before, write.taskId), gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
-            for (const rule of gained) held.push({ taskId: write.taskId, rule }); return gained.length === 0;
+            const prior = rules(before, write.taskId);
+            const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(opsById.get(write.taskId)!), ...gained]);
+            for (const rule of blocks) held.push({ taskId: write.taskId, rule });
+            return blocks.size === 0;
           });
           // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into the landing.
           const batch = takePlanReconcileBatch(landable, write => taskPaths.get(write.taskId)!,
@@ -23427,6 +23445,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
           model: baseMount.model, billing: baseMount.provider === "cash" ? "cash" : "subscription",
           effort: baseMount.effort, tools: true },
         replay,
+        readCadenceCompletions: readMeasurementCadenceCompletions,
       });
       // W1-T3970: the pure plan reconciler is only useful when this production hook supplies the
       // same shard bytes and credit projection as `rmd plan-reconcile`. Build the map once per
@@ -29263,6 +29282,12 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
     // W1-T12221: the seal is async only, as the landing of W1-T12199 is.
     ...(opts.taskFilesLanding ? { landTaskFiles: (inputs: TaskFileInput[], at?: PlanDestinationRepository) => landTaskFilesAsync(at?.checkoutDir ?? opts.repoDir, inputs, {
       ...opts.taskFilesLanding!, targetRepository: at ? { owner: at.owner, repo: at.repo } : { owner: opts.owner, repo: opts.repo }, log: opts.log, lane: opts.name,
+      // Papercut body proofs assert the new shard's contents in the destination candidate.
+      planPrPreflight: opts.taskFilesLanding!.planPrPreflight ?? (at && opts.name === "papercuts"
+        ? (sha, pr) => planPrPreflightAtCommitAsync(at.checkoutDir, sha, {
+          ...pr, codeRoot: opts.repoDir, bodyProofRoot: "plan",
+        }, { log: opts.log })
+        : undefined),
       // W1-T13169: the id was reserved in the public repository, so a destination landing releases it there.
       ...(at ? { reservationGitAsync: (args: string[]) => gitAt(opts.repoDir)(...args) } : {}),
     }) } : {}),
@@ -29439,11 +29464,11 @@ function* gardenLandSteps(
     const at = target === "own" ? undefined : target;
     return yield* landSealedTaskFiles(opts, paths, sealed, (inputs) => io.landTaskFiles!(inputs, at));
   }
-  if (target !== "own") return yield* gardenLandInDestination(opts, root, branch, landing, io, target);
-  if (only) {
+  if (opts.name === "papercuts" || (only && target === "own")) {
     opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: "a checkout that files only task files lands each path under plan/tasks.d with its criterion" });
     return undefined;
   }
+  if (target !== "own") return yield* gardenLandInDestination(opts, root, branch, landing, io, target);
   return yield* gardenCommitAndOpen(opts, root, branch, landing, io, { owner: opts.owner, repo: opts.repo });
 }
 
@@ -29565,7 +29590,7 @@ function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string
  *  the selector-shadow checkout. Not listed: `gate` (it also lands .github/workflows/ci-gate.yml), and the gardens that
  *  edit task files they do not file, reserve no id, or land other files: plan, backlog, redesign, queue-judge, test,
  *  config, export, knowledge, machine-judge, review-replay, fix-lane. */
-const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource"]);
+const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"]);
 
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
@@ -29843,6 +29868,37 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     }
     // W1-T5454: the scout looks for work nobody asked for -- a recurring failure-shaped ledger step no task
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.
+    case "papercuts": {
+      const d: GardenerDeps<GardenCheckout, PrState | Promise<PrState>> = deps("papercuts");
+      // A sealed landing can be in Ops and can contain records from multiple gardens.
+      // Read that repository's PR state without giving this pass authority to close it.
+      delete d.closePr;
+      const targetOf = (url: string) => {
+        const at = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/[1-9]\d*$/i.exec(url);
+        if (!at) return undefined;
+        const named = planDestinationRepository(stateDir);
+        const allowed = [{ owner, repo, checkoutDir: repoRoot }, ...(named.outcome === "named" ? [named] : [])];
+        return allowed.find((target) => target.owner.toLowerCase() === at[1]!.toLowerCase() && target.repo.toLowerCase() === at[2]!.toLowerCase());
+      };
+      d.prState = (url) => {
+        const at = targetOf(url);
+        return at ? gardenPrState(at.owner, at.repo, url, ghJsonAsync) : "unknown";
+      };
+      d.pendingSignal = (url) => {
+        const at = targetOf(url);
+        if (!at) return undefined;
+        const open = readOpenBoardSnapshot(config.root, at.owner, at.repo);
+        return gardenPendingSignal(url, open.ok ? open.snapshot.rows : undefined, readOriginMainSha(at.checkoutDir));
+      };
+      const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
+      const spec = papercutGardenSpec(d, {
+        identifyTool: async (publicCommit) => productionPapercutToolResolver(repoRoot,
+          publicCommit === undefined ? undefined : await readPapercutRepositoryPaths(repoRoot, publicCommit)),
+        readOpsPlan: ops.read,
+        prepareMinter: () => prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions),
+      });
+      return withDue(() => runPapercutGarden(spec, d), () => gardenPassDue(spec, d));
+    }
     case "scout": {
       const d = deps("scout");
       return gardenPass(scoutGardenSpec(d, { mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions) }), d);
@@ -38693,7 +38749,9 @@ function createInboxBakeoffReplay(
     const runId = `BAKEOFF-${Date.now()}`;
     const ledgerPath = ledgerPathFor(config);
     const log = (step: string, extra: Record<string, unknown> = {}) =>
-      appendLedger(ledgerPath, { run_id: runId, task_id: "inbox-bakeoff", step, lane: "inbox-bakeoff", ...extra });
+      appendLedger(ledgerPath, { run_id: runId, task_id: "inbox-bakeoff", step, lane: "inbox-bakeoff", ...extra,
+        ...(step === "worktree.add" ? { bakeoff_mode: candidates === undefined ? "manual" : "cadence" } : {}),
+      });
     const settingsFile = renderWorkerSettings({
       templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
       hooksDir: join(resolveInstallRoot(config), "hooks"),
@@ -38764,7 +38822,11 @@ function createInboxBakeoffReplay(
       }, runId });
       for (const row of rows) {
         const refusal = refusals.get(row.candidate);
-        if (refusal) row.label += ` PARTIAL (${refusal})`;
+        if (refusal) {
+          row.label += ` PARTIAL (${refusal})`;
+          row.status = "partial";
+          row.refusal = refusal;
+        }
       }
       console.log(`inbox-bakeoff: ${proposals.length} proposals (${proposals.map((p) => p.id).join(", ")}) on branch ${branch}\n`);
       return rows;
@@ -43326,11 +43388,11 @@ export function mainRepairLaneFor(
   // W1-T8572: the failing test files each fix request carried, so the revert of the same merge proves itself with them.
   const testFilesBySha = new Map<string, readonly string[]>();
   return {
-    reproduceAt: async (sha, files) => {
+    reproduceAt: async (sha, files, options) => {
       const repoDir = repo === resolveOwnerRepo().repo ? repoRoot : join(config.root, "repos", repo);
       const log = (step: string, extra: Record<string, unknown> = {}) =>
         appendLedger(ledgerPath, { run_id: runId, task_id: mainRepairTaskId(sha), step, ...extra });
-      const outcomes = await buildBaseReproductionProbe(config, repoDir, ledgerPath, log)({ prNumber: 0, headSha: sha } as OpenPrView, files, sha);
+      const outcomes = await buildBaseReproductionProbe(config, repoDir, ledgerPath, log, options)({ prNumber: 0, headSha: sha } as OpenPrView, files, sha);
       log("sweep.base_reproduction", { main_sha: sha, files: [...outcomes], verdict: decideBaseReproduction(files, outcomes),
         ...(outcomes.setup_error === undefined ? {} : { setup_error: outcomes.setup_error }),
         ...(outcomes.reason === undefined ? {} : { reason: outcomes.reason }) });
@@ -47386,8 +47448,22 @@ export {
   type StrikeRegime,
 } from "./lib/tick-read-worker.js";
 
+function isPapercutRmdVerb(name: string): boolean {
+  return COMMANDS.some((command) => command.name === name);
+}
+
+function productionPapercutToolResolver(repoRoot: string, repositoryPaths?: ReadonlySet<string>) {
+  return papercutToolResolver(repoRoot, isPapercutRmdVerb, {
+    // Generic review/manual runs use the same implementation report contract.
+    claude: [...IMPLEMENT_CLAUDE_TOOLS, ...Object.values(GENERIC_ROUTE_TOOL_BOUNDS).flat(), WORKER_RULE_TOOL_NAME],
+    cash: OPENWEIGHT_FUNCTIONS,
+    repositoryPaths,
+  });
+}
+
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    papercutTool: productionPapercutToolResolver,
     // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
     get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
     BRANCH_NAME_CONTRACT_PART,

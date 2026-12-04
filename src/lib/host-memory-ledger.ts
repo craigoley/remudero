@@ -95,6 +95,9 @@ export interface MemoryReservationEntry {
   walk?: { at: string; complete: boolean; reason?: string };
   /** Set when the owner could not read a recorded identity, so the entry is held as uncertain. */
   holdReason?: string;
+  /** Why and when the incomplete-walk hold began: the listing's reason from the walk that first missed. `walk` is
+   *  overwritten by every later walk, so without this the cause of a hold that lasts for hours is lost. */
+  holdCause?: { at: string; reason: string };
   /** W1-T13658: on a finished entry held for an incomplete walk whose recorded tree is gone, the orphans (and their
    *  descendants) that may be its escaped processes. Absent: the entry reads exactly as before this field existed. */
   orphans?: ProcessIdentity[];
@@ -194,6 +197,8 @@ export interface ReadingEntry {
   occupancyReleased?: boolean;
   /** Why the sweep keeps this entry held (e.g. identity-unreadable), when it does: the cause of an "uncertain" status. */
   holdReason?: string;
+  /** For an incomplete-walk hold: the reason and time of the walk that first missed. */
+  holdCause?: { at: string; reason: string };
 }
 
 export interface HostMemoryReading {
@@ -542,7 +547,8 @@ function mergeAndPersist(ctx: Context, entry: MemoryReservationEntry, deps: Host
     tree: union(onDisk.tree, entry.tree),
     walk: onDisk.walk,
     verifiedAt: onDisk.verifiedAt > entry.verifiedAt ? onDisk.verifiedAt : entry.verifiedAt,
-    ...(onDisk.holdReason ? { holdReason: onDisk.holdReason, ...(onDisk.orphans ? { orphans: onDisk.orphans } : {}) } : {}),
+    ...(onDisk.holdReason ? { holdReason: onDisk.holdReason, ...(onDisk.orphans ? { orphans: onDisk.orphans } : {}),
+      ...(onDisk.holdCause ? { holdCause: onDisk.holdCause } : {}) } : {}),
   } : entry);
 }
 
@@ -752,13 +758,28 @@ function orphansSince(entry: MemoryReservationEntry, listing: ProcessListing, li
   return [...found.values()];
 }
 
+/** Names an incomplete-walk hold whose first miss no record keeps: a daemon without causes held it, and a complete walk
+ *  since overwrote the miss. Its time is the earliest this entry shows it held, so the hold began no later. */
+export const UNRECORDED_HOLD_CAUSE = "cause unrecorded, held by a daemon that kept none";
+
+/** The cause an entry's incomplete-walk hold carries forward: its recorded one, else the incomplete walk it was last
+ *  judged by (an entry a daemon without causes wrote still keeps that walk's time and reason), else, for an entry still
+ *  held, the unrecorded cause at the earliest time it shows. */
+function carriedHoldCause(entry: MemoryReservationEntry): MemoryReservationEntry["holdCause"] {
+  if (entry.holdCause) return entry.holdCause;
+  if (entry.walk?.complete === false) return { at: entry.walk.at, reason: entry.walk.reason ?? "incomplete" };
+  if (entry.holdReason === INCOMPLETE_WALK_HOLD) return { at: entry.walk?.at ?? entry.verifiedAt, reason: UNRECORDED_HOLD_CAUSE };
+  return undefined;
+}
+
 /** W1-T13658: an entry held for a once-missed walk, judged against a COMPLETE listing. It is released only when its
  *  occupancy is over, every recorded identity is verified gone, and no orphan survives; otherwise it stays held. */
 function judgeAfterGap(
   ctx: Context, entry: MemoryReservationEntry, walked: MemoryReservationEntry, listing: ProcessListing,
   live: readonly MemoryReservationEntry[],
 ): Verdict {
-  const hold: MemoryReservationEntry = { ...walked, holdReason: INCOMPLETE_WALK_HOLD };
+  const cause = carriedHoldCause(entry);
+  const hold: MemoryReservationEntry = { ...walked, holdReason: INCOMPLETE_WALK_HOLD, ...(cause ? { holdCause: cause } : {}) };
   const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
   if (!occupancyOver) return { keep: hold };
   if (!walked.tree.every((identity) => identityState(ctx, identity) === "gone")) return { keep: hold };
@@ -784,7 +805,13 @@ function judgeOwned(ctx: Context, entry: MemoryReservationEntry, listing: Proces
   };
   delete walked.holdReason;
   delete walked.orphans;
-  if (entry.roots.length > 0 && !listing.complete) return { keep: { ...walked, holdReason: INCOMPLETE_WALK_HOLD } };
+  delete walked.holdCause;
+  if (entry.roots.length > 0 && !listing.complete) {
+    // The first miss names the hold; a later miss while it is held keeps that first cause.
+    const carried = entry.holdReason === INCOMPLETE_WALK_HOLD ? carriedHoldCause(entry) : undefined;
+    const holdCause = carried ?? { at: nowIso, reason: listing.reason ?? "incomplete" };
+    return { keep: { ...walked, holdReason: INCOMPLETE_WALK_HOLD, holdCause } };
+  }
   if (entry.roots.length > 0 && hadIncompleteWalk) return judgeAfterGap(ctx, entry, walked, listing, live);
   const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
   if (!occupancyOver) return { keep: walked };
@@ -833,6 +860,8 @@ function readingOf(
       rootPids: entry.roots.map((root) => root.pid),
       occupancyReleased: entry.occupancyReleasedAt !== undefined,
       ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
+      ...(entry.holdReason && entry.holdCause ? { holdCause: entry.holdCause } : {}),
+      ...(entry.holdReason === INCOMPLETE_WALK_HOLD && !entry.holdCause ? { holdCause: carriedHoldCause(entry) } : {}),
     };
   });
   return {

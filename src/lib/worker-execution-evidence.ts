@@ -32,7 +32,7 @@ export interface WorkerExecutionInput {
   readonly servedModel?: string | null;
   readonly servedModelReason?: string;
   readonly sdkRequest?: SdkRequestEvidence;
-  readonly notStarted?: "admission-abandoned";
+  readonly notStarted?: "admission-abandoned" | "fleet-hold";
   readonly usageRefusal?: unknown;
   readonly budgetRefused?: boolean;
   readonly isError?: boolean;
@@ -157,7 +157,7 @@ export function workerExecutionEvidence<Assignment = unknown>(
     unit: "worker-spawn",
     measurementScope: "returned-terminal-result",
     assignment: assigned,
-    providerInvoked: result.notStarted === "admission-abandoned"
+    providerInvoked: result.notStarted !== undefined
       ? { state: "observed", value: false }
       : unavailable("provider-invocation-not-individually-observed"),
     identity: {
@@ -169,7 +169,9 @@ export function workerExecutionEvidence<Assignment = unknown>(
       servedModel: observedString(result.servedModel, result.servedModelReason ?? "served-model-not-recorded"),
     },
     execution: {
-      terminal: result.notStarted === "admission-abandoned"
+      terminal: result.notStarted === "fleet-hold"
+        ? unavailable("worker-not-started-after-fleet-hold")
+        : result.notStarted === "admission-abandoned"
         ? unavailable("worker-not-started-after-admission-refusal")
         : result.usageRefusal || result.budgetRefused
         ? { state: "observed", value: "refused" }

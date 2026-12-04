@@ -19,7 +19,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
-import { askPrimaryCandidate, JUDGE_SHADOW_QUESTIONS, judgeShadowOnlyArm, judgeShadowOnlyPrimary, shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
+import { askPrimaryCandidate, JUDGE_SHADOW_QUESTIONS, judgeShadowOnlyArm, judgeShadowOnlyPrimary, recordJudgePrimaryAnswer, shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
 import { loadMounts, mountsPath } from "./mounts.js";
 import { resolveRiskJudgeMount } from "./risk-judge.js";
 import { spawnWorker } from "./worker.js";
@@ -374,6 +374,10 @@ export function productionRefreshJudge(opts: {
         void shadowJudgeCall({ role: "refresh-value", key, mount: { ...mount, shadow: arm }, primaryArgs: args, primary: result,
           primaryAnswer: verdict, parse: parseRefreshJudgeReply, agreementKey: (v) => v,
           head: { sha: question.headSha, prNumber: question.prNumber }, spawn, log: opts.log, ...(opts.shadowDecisions === undefined ? {} : { decisions: opts.shadowDecisions }) });
+      } else if (opts.log !== undefined) {
+        // W1-T15908: with no shadow row to carry it, the ruling is recorded on its own for the field-trials judge family.
+        recordJudgePrimaryAnswer(opts.log, { role: "refresh-value", key, model: result.servedModel ?? result.routedModel ?? mount.model,
+          provider: mount.provider, answer: verdict, costUsd: result.costUsd, headSha: question.headSha });
       }
       return verdict;
     } finally {

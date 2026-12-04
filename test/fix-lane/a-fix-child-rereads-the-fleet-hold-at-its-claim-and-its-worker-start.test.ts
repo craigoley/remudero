@@ -153,8 +153,9 @@ test("W1-T12497 criterion 4: a fix start inside a run child reads the real PAUSE
   requestPause(f.root, "recycle requested");
   const result = await withRunChildReservation(runChildSpec(), () => spawnWorker(f.args));
   assert.equal(f.spawns(), 0, "the held fix start never invokes the provider spawn");
-  assert.equal(result.notStarted, "admission-abandoned");
-  assert.equal(result.subtype, "admission_abandoned");
+  assert.equal(result.notStarted, "fleet-hold");
+  assert.equal(result.subtype, "spawn_withheld");
+  assert.equal(result.spawnWithheld?.control, "PAUSE");
   assert.equal(f.rows[0]?.step, "worker.spawn_withheld");
   assert.match(String(f.rows[0]?.hold), /^fleet PAUSE hold: PAUSE requested: recycle requested/);
 });
@@ -195,7 +196,8 @@ test("W1-T12497 criterion 6: a fix child never passes a STOP or PAUSE at the rea
   requestStop(f.root, "operator stop");
   const result = await withRunChildReservation(runChildSpec(), () => spawnWorker(f.args));
   assert.equal(f.spawns(), 0, "a fix worker never starts past a STOP in a run child");
-  assert.equal(result.notStarted, "admission-abandoned");
+  assert.equal(result.subtype, "spawn_withheld");
+  assert.deepEqual(result.spawnWithheld, { control: "STOP", detail: "STOP requested: operator stop" });
   const clear = workerStart(t, "fix");
   const started = await withRunChildReservation(runChildSpec(), () => spawnWorker(clear.args));
   assert.equal(clear.spawns(), 1, "a clear hold starts the run-child fix worker as before");
