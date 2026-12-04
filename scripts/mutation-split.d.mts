@@ -4,7 +4,7 @@ export declare function chooseSplit(
   spans: ReadonlyArray<readonly [number, number]>,
   lineCount: number,
 ): { line: number; first: number; second: number; total: number };
-export declare function mutatedFiles(config: unknown, cwd?: string): string[];
+export declare function mutatedFiles(config: unknown): Promise<string[]>;
 export interface SplitTarget { file: string; spans: ReadonlyArray<readonly [number, number]>; lineCount: number }
 export declare function planSplit(targets: readonly SplitTarget[]): {
   first: string;

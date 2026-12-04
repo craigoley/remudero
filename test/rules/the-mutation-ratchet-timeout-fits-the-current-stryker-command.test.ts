@@ -70,7 +70,13 @@ const SPLIT_COLD_RUNS: readonly SplitColdRun[] = [
  *  spread (1.09x), so the wider one sizes each half. */
 const W1_T10217_PACE_SPREAD = 1.38;
 
-const STRYKER_TEST_FILES_AT_MEASUREMENT = 10;
+/** stryker.conf.json's commandRunner command when every cold run above was measured (unchanged since #14522, 10-26). */
+const STRYKER_COMMAND_AT_MEASUREMENT =
+  "node --test --import tsx --import ./test/setup/tmp-hygiene.ts test/classify.test.ts test/fix-rung-classify.test.ts " +
+  "test/block-reason.test.ts test/three-retries-in-three-seconds-against-a-lockout.test.ts " +
+  "test/session-limit-is-a-refusal-not-a-success.test.ts test/codex-quota-window-refusal.test.ts " +
+  "test/a-capped-pr-exhausts-repair-before-it-reaches-a-human.test.ts test/cash-fallback-reads-the-remaining-allowance.test.ts " +
+  "test/the-fix-progress-judge-sees-the-red-it-rules-on.test.ts test/inflight-contention-does-not-durably-block.test.ts";
 const MUTATED = "src/lib/classify.ts";
 
 type Step = { name?: string; run?: string; uses?: string; if?: string; with?: Record<string, unknown> };
@@ -141,8 +147,7 @@ const spread = (): number => Math.max(W1_T10217_PACE_SPREAD, sameHeadPaceSpread(
 
 test("W1-T15950 criterion 1: the mutation-ratchet ceiling fits a cold run of the current Stryker command", async () => {
   // The measurements must describe the command that runs today, or they size nothing.
-  const files = strykerConf().commandRunner.command.split(/\s+/).filter((w) => w.endsWith(".test.ts"));
-  assert.equal(files.length, STRYKER_TEST_FILES_AT_MEASUREMENT, "Stryker's command changed since these cold runs were measured: re-measure them");
+  assert.equal(strykerConf().commandRunner.command, STRYKER_COMMAND_AT_MEASUREMENT, "Stryker's command changed since these cold runs were measured: re-measure them");
   assert.ok(COLD_RUNS.length >= 2 && COLD_RUNS.every((r) => r.tested < r.total), "the bound needs measured cold runs, cancelled ones included");
   // Each half holds the mutants the split script gives it from the file as it is today.
   const split = await halves(readFileSync(join(repoRoot(), MUTATED), "utf8"));
@@ -377,18 +382,35 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
   assert.equal(fromConfig.status, 0, fromConfig.stderr);
   assert.equal(fromConfig.stdout, ok.stdout, "the configured one-file set splits exactly as the file does");
   const OTHER = "src/lib/block-reason.ts";
-  assert.deepEqual(mutatedFiles({ mutate: [MUTATED] }, repoRoot()), [MUTATED]);
-  assert.deepEqual(mutatedFiles({ mutate: [OTHER, MUTATED] }, repoRoot()), [OTHER, MUTATED].sort());
-  assert.deepEqual(mutatedFiles({ mutate: ["src/lib/classif*.ts"] }, repoRoot()), [MUTATED]);
-  assert.deepEqual(mutatedFiles({ mutate: ["src/lib/{classify,block-reason}.ts", `!${OTHER}`] }, repoRoot()), [MUTATED]);
+  // mutatedFiles asks Stryker's own ProjectReader, which reads from the current directory.
+  const selected = async (mutate: unknown) => {
+    const previous = process.cwd();
+    process.chdir(repoRoot());
+    try {
+      return await mutatedFiles({ mutate });
+    } finally {
+      process.chdir(previous);
+    }
+  };
+  assert.deepEqual(await selected([MUTATED]), [MUTATED]);
+  assert.deepEqual(await selected([OTHER, MUTATED]), [OTHER, MUTATED].sort());
+  assert.deepEqual(await selected(["src/lib/classif*.ts"]), [MUTATED]);
+  assert.deepEqual(await selected(["src/lib/{classify,block-reason}.ts", `!${OTHER}`]), [MUTATED]);
+  // Order matters as Stryker reads it (review of #21633): an exclusion removes only what came before it, and a later
+  // entry adds a file back.
+  const reAdded = await selected(["src/lib/block-*.ts", "!src/lib/block-*.ts", OTHER, MUTATED]);
+  assert.deepEqual(reAdded, [OTHER, MUTATED].sort(), "a file excluded and then named again is mutated");
+  const wideThenNarrow = await selected(["src/lib/b*.ts", "!src/lib/block-*.ts", OTHER, MUTATED]);
+  assert.ok(wideThenNarrow.includes(OTHER) && wideThenNarrow.includes(MUTATED), "the re-added file and the later file are both selected");
+  assert.ok(wideThenNarrow.filter((f) => f.startsWith("src/lib/block-")).length === 1, "the other excluded files stay excluded");
   for (const [mutate, why] of [
     [[], /non-empty list of paths or globs/],
     [undefined, /non-empty list of paths or globs/],
     [[`${MUTATED}:1-10`], /carries a range of its own/],
-    [["src/lib/no-such-module.ts"], /matches no file/],
-    [[MUTATED, `!${MUTATED}`], /leaves no file to mutate/],
+    [["src/lib/no-such-module.ts"], /selects no file to mutate/],
+    [[MUTATED, `!${MUTATED}`], /selects no file to mutate/],
   ] as const) {
-    assert.throws(() => mutatedFiles({ mutate }, repoRoot()), why, JSON.stringify(mutate));
+    await assert.rejects(() => selected(mutate), why, JSON.stringify(mutate));
   }
 
   // The scope-widening path the mutation baseline documents (review of #21633): a second file in mutate is split
@@ -396,7 +418,7 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
   const configDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-split-config-`));
   try {
     const wide = join(configDir, "stryker.conf.json");
-    writeFileSync(wide, JSON.stringify({ mutate: [MUTATED, OTHER] }));
+    writeFileSync(wide, JSON.stringify({ mutate: ["src/lib/block-*.ts", "!src/lib/block-*.ts", OTHER, MUTATED] }));
     const split = spawnSync(process.execPath, [script, "--config", wide], { cwd: repoRoot(), encoding: "utf8" });
     assert.equal(split.status, 0, split.stderr);
     const halvesOut = outputs(split.stdout);

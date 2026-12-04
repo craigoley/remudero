@@ -14,7 +14,10 @@
 // CLI: node scripts/mutation-split.mjs <file>...  ->  GitHub output lines `first=`, `second=` (--mutate specs), `total=`.
 //      node scripts/mutation-split.mjs --config stryker.conf.json  ->  the same, for every file the config mutates.
 //      node scripts/mutation-split.mjs --merge <first.json> <second.json> <first-spec> <second-spec> <total> <out.json>
-import { globSync, readFileSync, writeFileSync } from "node:fs";
+import { promises as fsPromises, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createInstrumenter } from "@stryker-mutator/instrumenter";
 import { commonTokens } from "@stryker-mutator/api/plugin";
 import { createInjector } from "typed-inject";
@@ -55,33 +58,45 @@ export function chooseSplit(spans, lineCount) {
 }
 
 /**
- * Every file a Stryker config mutates, resolved the way Stryker reads `mutate`: each entry is a path or a glob, and
- * an entry starting with `!` removes what it matches. An entry with a range of its own (`file:1-20`) already names
- * part of a file, and an entry that matches nothing is a typo; both are refused, so the job fails closed rather than
- * mutating something other than the configured set.
+ * Every file a Stryker config mutates, as Stryker itself selects them: this asks Stryker's own ProjectReader (the
+ * code `npx stryker run` uses), from the current directory, so pattern order, `!` exclusions, a later entry adding a
+ * file back, and ignorePatterns all resolve exactly as in the real run (review of #21633: resolving exclusions last
+ * dropped a file that a later entry re-added). An entry with a range of its own (`file:1-20`) already names part of
+ * a file, and a set that selects nothing would mutate nothing; both are refused, so the job fails closed.
  */
-export function mutatedFiles(config, cwd = ".") {
+export async function mutatedFiles(config) {
   const mutate = config?.mutate;
   if (!Array.isArray(mutate) || mutate.length === 0 || mutate.some((e) => typeof e !== "string" || e.length === 0)) {
     throw new Error(`mutation-split: stryker.conf.json's mutate must be a non-empty list of paths or globs, got ${JSON.stringify(mutate)}`);
   }
-  const posix = (f) => f.split("\\").join("/");
-  const files = new Set();
-  for (const entry of mutate.filter((e) => !e.startsWith("!"))) {
-    if (entry.includes(":")) throw new Error(`mutation-split: mutate entry ${JSON.stringify(entry)} carries a range of its own, which a split cannot keep whole`);
-    const matched = globSync(entry, { cwd });
-    if (matched.length === 0) throw new Error(`mutation-split: mutate entry ${JSON.stringify(entry)} matches no file`);
-    for (const f of matched) {
-      // A --mutate spec is comma-separated, so a path holding a comma cannot be named in one.
-      if (f.includes(",")) throw new Error(`mutation-split: mutated file ${JSON.stringify(f)} has a comma in its path, which a --mutate spec cannot carry`);
-      files.add(posix(f));
-    }
-  }
-  for (const entry of mutate.filter((e) => e.startsWith("!"))) {
-    for (const f of globSync(entry.slice(1), { cwd })) files.delete(posix(f));
-  }
-  if (files.size === 0) throw new Error(`mutation-split: stryker.conf.json's mutate ${JSON.stringify(mutate)} leaves no file to mutate`);
-  return [...files].sort();
+  const ranged = mutate.find((e) => !e.startsWith("!") && /:\d+(?::\d+)?-\d+(?::\d+)?$/.test(e));
+  if (ranged) throw new Error(`mutation-split: mutate entry ${JSON.stringify(ranged)} carries a range of its own, which a split cannot keep whole`);
+  // Stryker's package exports only its CLI, so its ProjectReader is loaded from the installed package by path. If a
+  // Stryker upgrade moves it, this import fails and the job fails closed rather than guessing at Stryker's rules.
+  // Its modules import each other in a cycle, so the package entry loads first to initialize them in Stryker's order.
+  await import("@stryker-mutator/core");
+  const core = dirname(createRequire(import.meta.url).resolve("@stryker-mutator/core/package.json"));
+  const { ProjectReader } = await import(pathToFileURL(join(core, "dist", "src", "fs", "project-reader.js")).href);
+  const reader = new ProjectReader({ readdir: (...args) => fsPromises.readdir(...args) }, SILENT, {
+    mutate,
+    tempDirName: config.tempDirName ?? ".stryker-tmp",
+    ignorePatterns: config.ignorePatterns ?? [],
+    incremental: false,
+    incrementalFile: config.incrementalFile ?? "reports/stryker-incremental.json",
+    force: false,
+    htmlReporter: { fileName: config.htmlReporter?.fileName ?? "reports/mutation/mutation.html" },
+    jsonReporter: { fileName: config.jsonReporter?.fileName ?? "reports/mutation/mutation.json" },
+    testFiles: [],
+  });
+  const descriptions = reader.resolveFileDescriptions(await reader.resolveInputFileNames());
+  const files = Object.entries(descriptions)
+    .filter(([, d]) => d.mutate === true)
+    .map(([abs]) => relative(process.cwd(), abs).split(sep).join("/"))
+    .sort();
+  if (files.length === 0) throw new Error(`mutation-split: stryker.conf.json's mutate ${JSON.stringify(mutate)} selects no file to mutate`);
+  const comma = files.find((f) => f.includes(","));
+  if (comma) throw new Error(`mutation-split: mutated file ${JSON.stringify(comma)} has a comma in its path, which a --mutate spec cannot carry`);
+  return files;
 }
 
 /**
@@ -172,7 +187,7 @@ async function main(argv) {
   }
   const fromConfig = argv[0] === "--config";
   const config = fromConfig ? JSON.parse(readFileSync(argv[1] ?? "", "utf8")) : undefined;
-  const files = fromConfig ? mutatedFiles(config) : argv;
+  const files = fromConfig ? await mutatedFiles(config) : argv;
   if (files.length === 0) throw new Error("usage: node scripts/mutation-split.mjs <file>... | --config <stryker.conf.json>");
   const targets = [];
   for (const file of files) {
