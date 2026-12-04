@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { fixedClock } from "#src/lib/clock.js";
+import { landTaskFilesAsync } from "#src/lib/feedback-landing.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { originWithClone } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+
+const epoch = Date.parse("2026-12-01T12:00:00Z");
+const minute = 60_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+const paths = ["plan/tasks.d/first.yaml", "plan/tasks.d/second.yaml", "plan/tasks.d/third.yaml"] as const;
+const input = (relPath: string) => ({
+  relPath, content: "- id: W1-T97530\n  note: queued edit\n",
+  claim: `apply the queued edit to ${relPath}`, proof: `grep: queued edit in ${relPath}`,
+});
+const check = (conclusion: string, startedAt?: string) => ({
+  name: "acceptance-author-gate", status: conclusion ? "COMPLETED" : startedAt ? "IN_PROGRESS" : "QUEUED", conclusion, startedAt,
+});
+
+function landing(t: TestContext) {
+  const { dir } = ownedFixtureDir(t, "task-files-check-timing");
+  const { origin, clone } = originWithClone(join(dir, "checkout"), {
+    scope: t, seed: Object.fromEntries(paths.map((path) => [path, "- id: W1-T97530\n  note: on main\n"])),
+  });
+  const repo = { owner: "example", repo: "landing" };
+  const url = `https://github.com/${repo.owner}/${repo.repo}/pull/1`;
+  const rows: Array<{ step: string } & Record<string, unknown>> = [];
+  let branch: string;
+  let openedAt: string;
+  let now = epoch;
+  let mainEdits = 0;
+  let mergeable = "MERGEABLE";
+  let closed = false;
+  let listedHead: string | undefined;
+  let readChecks: () => unknown = () => [];
+  const head = () => origin.git("rev-parse", `refs/heads/${branch}`);
+  const gh = (args: string[]): string => {
+    if (args[0] === "pr" && args[1] === "list") {
+      if (!branch || closed) return "[]";
+      const fields = args[args.indexOf("--json") + 1]!.split(",");
+      const pr = { url, headRefOid: listedHead ?? head(), createdAt: openedAt, mergeable,
+        statusCheckRollup: fields.includes("statusCheckRollup") ? readChecks() : undefined };
+      return JSON.stringify([Object.fromEntries(Object.entries(pr).filter(([key]) => fields.includes(key)))]);
+    }
+    if (args[0] === "pr" && args[1] === "create") {
+      branch = args[args.indexOf("--head") + 1]!;
+      openedAt = iso(now);
+      return url;
+    }
+    if (args[0] === "pr" && args[1] === "close") {
+      assert.equal(args[2], url);
+      closed = true;
+      return "";
+    }
+    assert.deepEqual(args.slice(0, 3), ["api", "-X", "PATCH"]);
+    return "{}";
+  };
+  return {
+    dir, origin, clone, head, rows,
+    checks: (reader: () => unknown) => { readChecks = reader; },
+    conflict: () => { mergeable = "CONFLICTING"; },
+    reportHead: (sha: string | undefined) => { listedHead = sha; },
+    moveMain: () => {
+      writeFileSync(join(clone.dir, "README.md"), `main edit ${++mainEdits}\n`);
+      clone.git("add", "README.md");
+      clone.git("commit", "-m", "main advances");
+      clone.git("push", "origin", "HEAD:main");
+      return origin.git("rev-parse", "main");
+    },
+    land: async (at: number, edits: string[] = []) => {
+      now = at;
+      const date = process.env.GIT_COMMITTER_DATE;
+      process.env.GIT_COMMITTER_DATE = iso(at);
+      try {
+        return await withLiveWritesAllowed(() => landTaskFilesAsync(clone.dir, edits.map(input), {
+          stateRoot: dir, gh, clock: fixedClock(at), targetRepository: repo, sourceRepository: repo,
+          planPrPreflight: () => ({ ok: true, failures: [], unreadable: [] }),
+          log: (step, fields) => rows.push({ step, ...fields }),
+        }));
+      } finally {
+        if (date === undefined) delete process.env.GIT_COMMITTER_DATE;
+        else process.env.GIT_COMMITTER_DATE = date;
+      }
+    },
+  };
+}
+
+test("W1-T16049 criterion 1: a missing check trigger rebuilds the waiting edits on current main and records why", async (t) => {
+  const f = landing(t);
+  const [first, second, third] = paths;
+  const opened = await f.land(epoch, [first]);
+  assert.equal(opened.pushed, true);
+
+  const secondPush = epoch + 10 * minute;
+  f.checks(() => [check("", iso(epoch + 9 * minute)), { ...check("", iso(epoch + 8 * minute)), name: "lint" }]);
+  assert.equal((await f.land(epoch + 9 * minute)).pushed, false, "the first registered checks are observed while CI is pending");
+  f.checks(() => [check("FAILURE", iso(epoch + 9 * minute))]);
+  assert.equal((await f.land(secondPush, [second])).pushed, true, "the slow landing was observed before its red head was replaced");
+
+  const thirdPush = secondPush + 3 * minute;
+  f.checks(() => [{ context: "acceptance-author-gate", state: "FAILURE", createdAt: iso(secondPush + minute) }]);
+  assert.equal((await f.land(thirdPush, [third])).pushed, true, "a faster landing contributes another sample");
+  const stuck = f.head();
+
+  f.checks(() => []);
+  const main = f.moveMain();
+  assert.equal((await f.land(thirdPush + 16 * minute)).pushed, false, "the slowest first check plus margin still allows waiting at the bound");
+  const timingPath = join(f.dir, "state", "task-files-landing-check-timing", "task-files-landing.json");
+  const saved = readFileSync(timingPath, "utf8");
+  writeFileSync(timingPath, JSON.stringify({ slowestMs: -1 }));
+  const expired = thirdPush + 16 * minute + 1;
+  assert.equal((await f.land(expired)).pushed, false, "invalid timing history cannot authorize replacing a head");
+  const unread = f.rows.findLast(({ step }) => step === "task_files_landing.waiting_on_pr");
+  assert.match(String(unread?.reason), /latency stored on disk is invalid/);
+  writeFileSync(timingPath, saved);
+  const rebuilt = await f.land(expired);
+  assert.equal(rebuilt.pushed, true);
+  assert.equal(rebuilt.prUrl, opened.prUrl);
+  assert.deepEqual(rebuilt.landed, paths);
+  assert.deepEqual(rebuilt.waiting, []);
+  assert.equal(f.origin.git("rev-parse", `${f.head()}^`), main);
+  assert.deepEqual(f.origin.git("diff", "--name-only", main, f.head()).split("\n"), paths);
+  const row = f.rows.findLast(({ step }) => step === "task_files_landing.opened");
+  assert.deepEqual(row?.rebuilt, {
+    head_sha: stuck, checks: "none", failing_checks: [],
+    reason: "the head registered no checks after 960001 ms (bound 960000 ms from landing history)",
+  });
+  assert.equal((await f.land(thirdPush + 17 * minute)).pushed, false, "the replacement head gets its own wait window");
+});
+
+test("W1-T16049 criterion 2: a fresh head waits, other check states keep their disposition, and a late check stops recovery", async (t) => {
+  const f = landing(t);
+  assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
+  const original = f.head();
+  assert.equal((await f.land(epoch + 10 * minute, [paths[1]])).pushed, false, "no history uses the sweep's missing-check bound");
+  for (const state of [[check("")], [check("SUCCESS")], undefined]) {
+    f.checks(() => state);
+    assert.equal((await f.land(epoch + 11 * minute)).pushed, false);
+    assert.equal(f.head(), original);
+  }
+  f.checks(() => { throw new Error("GitHub listing unavailable"); });
+  assert.match((await f.land(epoch + 11 * minute)).error ?? "", /landing waits/);
+  assert.equal(f.head(), original);
+
+  f.checks(() => []);
+  f.reportHead("a".repeat(40));
+  assert.equal((await f.land(epoch + 11 * minute)).pushed, false, "an unread head age cannot establish a stall");
+  const unread = f.rows.findLast(({ step }) => step === "task_files_landing.waiting_on_pr");
+  assert.match(String(unread?.reason), /cannot time the landing head/);
+  assert.equal(f.head(), original);
+  f.reportHead(undefined);
+
+  let listings = 0;
+  f.checks(() => ++listings === 1 ? [] : [check("", iso(epoch + 11 * minute))]);
+  assert.equal((await f.land(epoch + 11 * minute)).pushed, false);
+  assert.equal(listings, 2, "the recovery rechecks the original head before pushing");
+  assert.equal(f.head(), original);
+
+  f.checks(() => []);
+  assert.equal((await f.land(epoch + 12 * minute)).pushed, false, "the late check extends the learned bound");
+  assert.equal((await f.land(epoch + 23 * minute)).pushed, true);
+  const rebuilt = f.head();
+  const tree = f.origin.git("rev-parse", `${rebuilt}^{tree}`);
+  assert.equal((await f.land(epoch + 46 * minute)).pushed, true, "a dropped trigger needs a new sha even when the batch tree is unchanged");
+  assert.notEqual(f.head(), rebuilt);
+  assert.equal(f.origin.git("rev-parse", `${f.head()}^{tree}`), tree);
+
+  f.checks(() => [check("FAILURE")]);
+  assert.equal((await f.land(epoch + 47 * minute)).pushed, false, "a red head still waits on an unchanged tree");
+  const redBase = f.moveMain();
+  assert.equal((await f.land(epoch + 48 * minute)).pushed, true);
+  assert.equal(f.origin.git("rev-parse", `${f.head()}^`), redBase);
+  f.checks(() => []);
+  f.conflict();
+  const conflictBase = f.moveMain();
+  assert.equal((await f.land(epoch + 48 * minute + 2000)).pushed, true, "a fresh conflicting head still rebuilds");
+  assert.equal(f.origin.git("rev-parse", `${f.head()}^`), conflictBase);
+});
+
+test("a stale landing closes with its reason once main already carries every queued edit", async (t) => {
+  const f = landing(t);
+  assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
+  const oldHead = f.head();
+  f.clone.git("cherry-pick", oldHead);
+  f.clone.git("push", "origin", "HEAD:main");
+
+  const result = await f.land(epoch + 11 * minute);
+  assert.equal(result.pushed, false);
+  assert.equal(result.prUrl, undefined);
+  assert.deepEqual(result.waiting, []);
+  assert.equal(f.head(), oldHead);
+  const closed = f.rows.findLast(({ step }) => step === "task_files_landing.closed");
+  assert.match(String(closed?.rebuild_reason), /registered no checks.*sweep fallback/);
+});
