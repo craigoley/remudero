@@ -14,7 +14,6 @@ import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/ju
 import { appendLedger, type LedgerActor, type LedgerLine } from "#src/lib/ledger.js";
 import {
   measurementCadenceChildMain, measurementCadenceChildRunner, noteMeasurementCadencePhase, type MeasurementCadenceRunResult,
-  readMeasurementCadenceCompletions,
 } from "#src/lib/measurement-cadence.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -1208,6 +1207,7 @@ test("a bake-off arm refused by the fleet allowance at zero spend leaves its mod
         }
       }
       let attempted = false;
+      const { readMeasurementCadenceCompletions } = await import("#src/lib/measurement-cadence.js");
       await runDeploymentBakeoff({ ...input, readCadenceCompletions: readMeasurementCadenceCompletions, replay: async (candidates) => {
         attempted = candidates.some((candidate) => candidate.model === multiEffort.model);
         return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 1, [], 0), status: "capacity_shortfall" }));
