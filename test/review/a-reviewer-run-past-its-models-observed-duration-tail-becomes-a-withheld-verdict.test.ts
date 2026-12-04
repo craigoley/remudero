@@ -8,6 +8,7 @@ import { reviewDecisionDigest } from "#src/lib/review.js";
 import { reviewerShadowStep } from "#src/lib/reviewer-health.js";
 import { escalatedReviewerTailBound, onlyDurationTailStops, reviewerDurationTail } from "#src/lib/reviewer-duration-tail.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
+import { REVIEW_RECORDED_STEP } from "#src/lib/review-record.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { withheldEvaluatorsForInput, reviewWithheldLadder } from "#src/lib/sweep.js";
@@ -45,7 +46,7 @@ test("W1-T14038 criterion 1: the routed model's successful durations set its own
 type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean };
 
 async function review(t: TestContext, samples: Sample[],
-  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsShadow = undefined as "record-only" | "comparison" | undefined } = {}) {
+  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsShadow = undefined as "record-only" | "legacy-record-only" | "comparison" | undefined } = {}) {
   const repo = gitRepo({ scope: t, kind: "reviewer-duration-tail" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
@@ -120,13 +121,18 @@ async function review(t: TestContext, samples: Sample[],
       readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused",
     }));
     // A record-only judge's withheld row carries the shadow step name and `record_only` (W1-T15438); a comparison shadow's
-    // carries the name alone. Rename the earlier passes' rows to the chosen kind.
+    // carries the name alone. A judge's row written before that mark existed has only its run's `review.recorded` row
+    // to tell it apart. Rename the earlier passes' rows to the chosen kind.
     if (priorAsShadow !== undefined) {
-      const renamed = readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean).map((line) => {
+      const renamed = readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean).flatMap((line) => {
         const row = JSON.parse(line) as Record<string, unknown>;
-        return JSON.stringify(row.step === "review.semantic_incomplete"
-          ? { ...row, step: reviewerShadowStep("review.semantic_incomplete", true),
-            ...(priorAsShadow === "record-only" ? { record_only: true } : {}) } : row);
+        if (row.step !== "review.semantic_incomplete") return [line];
+        const shadowRow = { ...row, step: reviewerShadowStep("review.semantic_incomplete", true),
+          ...(priorAsShadow === "record-only" ? { record_only: true } : {}) };
+        return priorAsShadow === "legacy-record-only"
+          ? [JSON.stringify(shadowRow), JSON.stringify({ run_id: row.run_id, task_id: row.task_id, step: REVIEW_RECORDED_STEP,
+            pr_url: row.pr_url, head_sha: row.head_sha, written: true })]
+          : [JSON.stringify(shadowRow)];
       });
       writeFileSync(ledgerPath, renamed.join("\n") + "\n");
     }
@@ -219,6 +225,10 @@ test("each duration-tail stop already withheld at an input doubles the next revi
   const recordOnly = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "record-only" });
   assert.deepEqual(recordOnly.aborted, [0]);
   assert.equal(recordOnly.verdict.state, "success");
+  // A judge's row written before the `record_only` mark existed still counts, known by its run's `review.recorded` row.
+  const legacy = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "legacy-record-only" });
+  assert.deepEqual(legacy.aborted, [0]);
+  assert.equal(legacy.verdict.state, "success");
   // A comparison shadow's tail stop is a diagnostic: the real review keeps its first bound and stops at 100 again.
   const comparison = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "comparison" });
   assert.deepEqual(comparison.aborted, [0, 1]);
