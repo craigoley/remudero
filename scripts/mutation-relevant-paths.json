@@ -12,5 +12,6 @@
   "test/inflight-contention-does-not-durably-block.test.ts",
   "stryker.conf.json",
   "scripts/mutation-ratchet.mjs",
-  "scripts/mutation-baseline.json"
+  "scripts/mutation-baseline.json",
+  "scripts/mutation-split.mjs"
 ]

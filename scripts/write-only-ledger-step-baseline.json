@@ -1400,6 +1400,7 @@
     "ci_judge.reused": "PR-unfiled ci-judge reuse: an audit row that a prior verdict was reposted for an unchanged patch id; the verdicts file carries the state, and nothing decides on the row.",
     "ci_judge.skipped": "PR-unfiled ci-judge reuse: an audit row that a full floor was posted without a model call; the posted status carries the verdict, and nothing decides on the row.",
     "ci_judge.verdicts_unreadable": "PR-unfiled ci-judge reuse: a diagnostic that the verdicts file could not be read, so the pass judged afresh; it is rewritten on the same pass, and nothing re-reads the row.",
+    "ci_risk.scored": "W1-T16022: an advisory first-CI risk score per reviewed head, shadow only; a later readout compares it with each head's CI conclusion, and nothing decides on it.",
     "config.randomised_finding": "An operator-facing finding naming the routing setting that can carry a randomised winner the mounts table cannot express; the config gardener re-reads it only to write each finding once per evidence day.",
     "config.randomised_recommendations_unread": "A diagnostic for a failed read of the randomised evidence; it records the error and changes no candidate.",
     "coverage_nightly.impact_map": "Observability for W1-T14530: one row per impact-map refresh; the map file and its run record carry the state lint-plan reads, and no decision reads the row.",

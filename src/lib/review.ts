@@ -11576,6 +11576,9 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/[^/]*-baseline\\.json$",
   "^scripts/mutation-relevant-paths\\.json$",
   "^stryker\\.conf\\.json$",
+  // W1-T15950: picks the classify.ts line ranges mutation-ratchet's two Stryker halves mutate, so a
+  // change to it changes what the mutation gate measures.
+  "^scripts/mutation-split\\.mjs$",
   // W1-T1048: the task-id existence gate's rule logic, behind a required, unconditional ci.yml job.
   "^scripts/task-id-existence-check\\.mjs$",
   // W1-T1051: the assertion-discrimination gate's rule logic, behind a required, unconditional

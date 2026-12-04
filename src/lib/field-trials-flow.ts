@@ -38,7 +38,10 @@ import { quarantinedLedgerFingerprints } from "./field-trials-ledger-quarantine.
 import { loadConfig } from "./config.js";
 import { ghInteractiveRead } from "./github-transport.js";
 import { startInstallationTokenRefresh } from "./github-app.js";
-import { coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, type FieldNoteExport, type SiteImportOutcome, type SiteRelease } from "./field-trials-site-import.js";
+import { coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, type FieldNoteExport, type SiteDecisionModelsSource, type SiteImportOutcome,
+  type SiteRelease } from "./field-trials-site-import.js";
+import { decisionModelsTriageRequests, deriveDecisionModelsInput } from "./field-trials-decision-models.js";
+import { readReviewTriageLines, REVIEW_TRIAGE_ROLE, reviewTriageScores } from "./review-triage.js";
 import { BENCHMARK_PAID_PILOT_VERSION, loadPaidPilotProtocol } from "./benchmark-paid-pilot.js";
 import { parseRefreshSteps, recordFieldTrialsRefresh, refreshSection, type FieldTrialsRefresh, type RefreshStep } from "./field-trials-refresh.js";
 import type { IssueGateway } from "./escalate.js";
@@ -1786,19 +1789,41 @@ function fieldNoteMode(args: { outDir: string; out: string; nowIso: string; json
  * the pass's field-trials.refresh row; it never changes the refresh's exit code.
  */
 async function siteImportPass(args: { outDir: string; nowIso: string; consent: FieldTrialsConsent | string | null; offline: boolean;
-  cohortIndexPath: string; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
+  cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
   const outcome: SiteImportOutcome = args.consent === null ? { state: "withheld", reason: "no-consent-receipt" }
     : typeof args.consent === "string" ? { state: "withheld", reason: args.consent }
     : args.offline ? { state: "withheld", reason: "offline-pass" }
     : await syncFieldNoteSiteImport({ workRoot: join(args.outDir, "site-import"), nowIso: args.nowIso,
       // W1-T14985: the core ledger's cohort index, authorised only by core's own live aggregate receipt.
       verifiedOutcome: { cohortIndexPath: args.cohortIndexPath, receipts: coreVerifiedOutcomeReceipts(args.consent.repos) },
+      // W1-T15907: the Decision models aggregate, from the consenting sources only.
+      ...(args.decisionModels === undefined ? {} : { decisionModels: await args.decisionModels(args.consent) }),
       exportCandidate: (released): FieldNoteExport => {
         const result = exportFieldNoteCandidate({ outDir: args.outDir, out: join(args.outDir, "field-note-candidate-latest.json"),
           nowIso: args.nowIso, consent: args.consent, registryPath: undefined, released });
         return result.state === "candidate" ? { state: "candidate", note: result.candidate.note } : { state: result.state, reason: result.reason };
       } }, args.deps);
   return outcome;
+}
+
+/**
+ * W1-T15907: the Decision models source of one pass: the judge family's cells and the review-triage answers of the
+ * sources whose repository gave a live aggregate consent, and those repositories' receipts. A source without consent
+ * contributes nothing, and with no consenting source the derivation is withheld.
+ */
+export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlowSnapshot, "asOf" | "families">;
+  sources: readonly { label: string; repo: string; dir: string | undefined }[]; consent: FieldTrialsConsent;
+  readTriageLines?: (dir: string) => Promise<Record<string, unknown>[]> }): Promise<SiteDecisionModelsSource> {
+  const granted = args.consent.repos.filter((entry) => entry.rights === "aggregate-opt-in" && entry.revoked !== true);
+  const consenting = args.sources.filter((source) => granted.some((entry) => entry.repo.toLowerCase() === source.repo.toLowerCase()));
+  const labels = new Set(consenting.map((source) => source.label));
+  const receipts = granted.filter((entry) => consenting.some((source) => source.repo.toLowerCase() === entry.repo.toLowerCase()))
+    .map((entry) => entry.receipt);
+  const cells = Object.values(args.snapshot.families.judges).map((partition) => partition.cells).filter((cell) => labels.has(cell.source));
+  const lines: Record<string, unknown>[] = [];
+  for (const source of consenting) if (source.dir !== undefined) lines.push(...await (args.readTriageLines ?? readReviewTriageLines)(source.dir));
+  return { receipts, derivation: deriveDecisionModelsInput({ asOf: args.snapshot.asOf, cells, triage: reviewTriageScores(lines).groups,
+    triageRequests: decisionModelsTriageRequests(lines, REVIEW_TRIAGE_ROLE) }) };
 }
 
 function labelOf(repo: string): string {
@@ -2038,7 +2063,9 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   }
   if (refreshSteps && snapshot.state !== "unavailable") {
     const siteImport = await siteImportPass({ outDir, nowIso, consent, offline: values.offline === true, deps: input.siteImport,
-      cohortIndexPath: join(defaultLedgers.get("core") ?? join(config.root, "state"), "benchmark-cohort-index.json") });
+      cohortIndexPath: join(defaultLedgers.get("core") ?? join(config.root, "state"), "benchmark-cohort-index.json"),
+      decisionModels: (granted) => decisionModelsSource({ snapshot, consent: granted,
+        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }) });
     if (values.json !== true) print(`  site import: ${siteImport.state}${"reason" in siteImport ? ` (${siteImport.reason})` : ""}`
       + `${"prUrl" in siteImport ? ` ${siteImport.pr} ${siteImport.prUrl}` : ""}`);
     recordFieldTrialsRefresh({ ...refreshInput, steps: refreshSteps, snapshotAsOf: snapshot.asOf, siteImport });

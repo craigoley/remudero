@@ -863,12 +863,14 @@ export class ProductPlanOperationService {
 
   private briefArgument(product: StoredProduct, planEvidenceId: string, operationId: string, targetHead: string): string {
     const envelope = product.brief.resourceEnvelope!;
-    const constraints = (product.brief.constraints ?? []).map((item) => `- ${item}`).join("\n");
+    // Keep operator prose inside its list item, so only harness-authored brief and origin headings start at column one.
+    const listItem = (text: string) => `- ${text.replaceAll("\n", "\n  ")}`;
+    const constraints = (product.brief.constraints ?? []).map(listItem).join("\n");
     const steer = unansweredSteerNotes(product);
     // W1-T14675: the operator's newest direction leads, so a create run plans THAT against the existing plan.
     const direction = steer.length === 0 ? "" : ["New operator direction to plan now. The target already has a plan: add the tasks this needs,",
       "rewrite existing tasks it changes, and name in your PROPOSED summary any task it makes obsolete (never delete one):",
-      ...steer.map((note) => `- ${note.value} (${note.at})`)].join("\n");
+      ...steer.map((note) => listItem(`${note.value} (${note.at})`))].join("\n");
     const parts = [direction, productCasePlanText(product.brief), constraints ? `Constraints:\n${constraints}` : "",
       `Resource envelope: budgetUsd=${envelope.budgetUsd} maxConcurrentBuilds=${envelope.maxConcurrentBuilds} existingSetupOnly=${envelope.existingSetupOnly}`,
       `Task origin: ${productPlanOrigin(product.id, planEvidenceId)}`, `Operation: ${operationId}`].filter(Boolean);
