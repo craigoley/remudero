@@ -369,24 +369,34 @@ export interface PriorVerdict {
 const OPERATOR_OWNED_CLASSES = new Set(["MANUAL", "GRILL"]);
 const BOT_SUFFIX = /\[bot\]$/i;
 
-/** Whether a comment's author is a human operator: a configured operator login when a list is set,
- *  else the repository OWNER; never a bot. */
-export function isOperatorComment(c: RevalidationComment, operatorLogins: readonly string[] | undefined): boolean {
-  if (c.authorType.toLowerCase() === "bot" || BOT_SUFFIX.test(c.authorLogin)) return false;
-  if (operatorLogins !== undefined) return operatorLogins.some((l) => l.toLowerCase() === c.authorLogin.toLowerCase());
-  return c.authorAssociation === "OWNER";
+function isBotComment(c: RevalidationComment): boolean {
+  return c.authorType.toLowerCase() === "bot" || BOT_SUFFIX.test(c.authorLogin);
+}
+
+function isHumanSpeech(c: RevalidationComment): boolean {
+  return !isBotComment(c) && !FLEET_COMMENT_RE.test((c.body ?? "").trimStart());
+}
+
+/** Human speech from a configured operator, or from the repository owner or an admin when no list is set. */
+export function isOperatorComment(c: RevalidationComment, operatorLogins: readonly string[] | undefined,
+  admins?: ReadonlySet<string>): boolean {
+  if (!isHumanSpeech(c)) return false;
+  const login = c.authorLogin.toLowerCase();
+  if (operatorLogins !== undefined) return operatorLogins.some((l) => l.toLowerCase() === login);
+  return c.authorAssociation === "OWNER" || (ANSWER_AUTHOR_ASSOCIATIONS.has(c.authorAssociation) && admins?.has(login) === true);
 }
 
 /** The operator's newest comment is newer than the fleet's newest one (or the fleet never commented):
  *  the operator is mid-conversation on this issue, so the garden stays out of it. */
-export function operatorSpokeLast(comments: readonly RevalidationComment[], operatorLogins: readonly string[] | undefined): boolean {
+export function operatorSpokeLast(comments: readonly RevalidationComment[], operatorLogins: readonly string[] | undefined,
+  admins?: ReadonlySet<string>): boolean {
   let operator = -Infinity;
   let bot = -Infinity;
   for (const c of comments) {
     const at = Date.parse(c.createdAt);
     if (!Number.isFinite(at)) continue;
-    if (isOperatorComment(c, operatorLogins)) operator = Math.max(operator, at);
-    else if (c.authorType.toLowerCase() === "bot" || BOT_SUFFIX.test(c.authorLogin)) bot = Math.max(bot, at);
+    if (isOperatorComment(c, operatorLogins, admins)) operator = Math.max(operator, at);
+    else if (isBotComment(c)) bot = Math.max(bot, at);
   }
   return operator > bot;
 }
@@ -647,8 +657,7 @@ export function answeredEscalationResolution(issue: Pick<RevalidationIssue, "num
   answered: ReadonlySet<string>): RevalidationVerdict | undefined {
   let newest: RevalidationComment | undefined;
   for (const c of comments) {
-    if (c.authorType.toLowerCase() === "bot" || BOT_SUFFIX.test(c.authorLogin) || !ANSWER_AUTHOR_ASSOCIATIONS.has(c.authorAssociation)) continue;
-    if (FLEET_COMMENT_RE.test((c.body ?? "").trimStart())) continue;
+    if (!ANSWER_AUTHOR_ASSOCIATIONS.has(c.authorAssociation) || !isHumanSpeech(c)) continue;
     if (!Number.isFinite(Date.parse(c.createdAt))) continue;
     if (newest === undefined || Date.parse(c.createdAt) >= Date.parse(newest.createdAt)) newest = c;
   }
@@ -700,6 +709,8 @@ export interface IssueRevalidationPorts {
   listOpenIssues: () => Promise<RevalidationIssue[]>;
   listComments: (issueNumber: number) => Promise<RevalidationComment[]>;
   operatorLogins?: readonly string[];
+  /** Admin permission on the repository that houses the issue. Throws on an unreadable permission. */
+  isRepoAdmin?: (login: string) => Promise<boolean>;
   /** The reconciler's referent derivation for the given issues: a verdict per issue number it could
    *  derive. Issues it cannot derive are absent (unknown). */
   referentVerdicts: (issues: readonly RevalidationIssue[]) => Promise<ReadonlyMap<number, RevalidationVerdict>>;
@@ -971,7 +982,15 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     if (verdict.verdict !== "unknown") {
       try {
         const comments = commentsByIssue.get(issue.number) ?? await ports.listComments(issue.number);
-        spokeLast = operatorSpokeLast(comments, ports.operatorLogins);
+        let admins: Set<string> | undefined;
+        if (ports.operatorLogins === undefined && ports.isRepoAdmin) {
+          admins = new Set();
+          for (const c of comments) {
+            if (!ANSWER_AUTHOR_ASSOCIATIONS.has(c.authorAssociation) || !isHumanSpeech(c) || !c.authorLogin) continue;
+            if (await ports.isRepoAdmin(c.authorLogin)) admins.add(c.authorLogin.toLowerCase());
+          }
+        }
+        spokeLast = operatorSpokeLast(comments, ports.operatorLogins, admins);
         reobserved = escalationClass !== undefined && conditionReobserved(issue, comments, nowMs);
       } catch (e) {
         ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "comments", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
@@ -1285,6 +1304,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
   // W1-T14998: escalation issues are listed and read where they are filed; pull requests stay on the code repository.
   const destination = hostEscalationDestination();
   const [issueOwner, issueRepo] = escalationIssueRepository(opts.owner, opts.repo, () => destination);
+  const adminReads = new Map<string, Promise<boolean>>();
   // A configured escalation repository is a pool other code repositories file in, even when it is this one.
   const pooled = destination.outcome === "named";
   const sinceIso = () => fixedClock(clock.now() - ISSUE_REVALIDATION_LEDGER_WINDOW_MS).iso();
@@ -1300,6 +1320,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     clock,
     log: opts.log,
     listOpenIssues: async () => {
+      adminReads.clear();
       // W1-T14998: from a pool this garden judges (and closes) only the issues that record this code repository, or
       // record none and live in it; unrouted, its own repository's issues as before, less another's recorded ones.
       listed = parseOpenIssuesRest(await readText(openIssuesRestArgs(issueOwner, issueRepo)))
@@ -1311,6 +1332,20 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       return listed;
     },
     listComments: async (n) => parseIssueCommentsRest(await readText(["api", `repos/${issueOwner}/${issueRepo}/issues/${n}/comments?per_page=100`, "--paginate"])),
+    isRepoAdmin(login) {
+      const key = login.toLowerCase();
+      let read = adminReads.get(key);
+      if (read === undefined) {
+        read = readText(["api", `repos/${issueOwner}/${issueRepo}/collaborators/${encodeURIComponent(login)}/permission`]).then(raw => {
+          const permission = (JSON.parse(raw) as { permission?: unknown } | null)?.permission;
+          if (permission === "admin") return true;
+          if (permission === "write" || permission === "read" || permission === "none") return false;
+          throw new Error("unreadable repository permission");
+        });
+        adminReads.set(key, read);
+      }
+      return read;
+    },
     answeredOrigins: () => readAnsweredCommentOrigins(opts.repoRoot),
     codeRepository: repoArg,
     pullState: async (n) => pullStateFromRest(await readText(["api", `repos/${repoArg}/pulls/${n}`, "--jq", "{state: .state, merged_at: .merged_at, closed_at: .closed_at}"])),

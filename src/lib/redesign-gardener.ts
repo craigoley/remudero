@@ -49,8 +49,8 @@ export const REDESIGN_OPS_LANDING_LOST_MS = 2 * 60 * 60_000;
 const UNJUDGED_REFUSAL = /^(?:another edit of .+ waits for its landing|another member of the atomic landing was removed or changed|origin\/main (?:does not hold|changed) )/;
 /** A hold younger than this is left to the fix lane's own next pass; an hour also bounds re-asking on a flapping hold. */
 export const REDESIGN_AFTER_MS = 60 * 60_000;
-/** BACKSTOP on spend: how many tasks one pass asks about. Each answer is one Architect spawn, and each landing is one
- *  plan PR to review; the signature dedup is the primary control on re-asking. */
+/** BACKSTOP on spend: how many tasks one pass asks about. A pass can also ask for one amendment repair.
+ *  Each landing is one plan PR to review; the signature dedup is the primary control on re-asking. */
 export const REDESIGN_MAX_PER_PASS = 2;
 /** A held PR the sweep has not disposed for this long is no longer being swept (merged, closed or rebuilt). */
 const SWEPT_RECENTLY_MS = 2 * 60 * 60_000;
@@ -749,8 +749,11 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
   const plan = sources.plan();
   const actions: RedesignAction[] = [];
   const outcomes: RedesignInventory["outcomes"] = [];
+  let repairUsed = false;
   for (const candidate of candidates.slice(0, REDESIGN_MAX_PER_PASS)) {
-    const parsed = parseRedesignAnswer(await sources.judgeText(redesignPrompt(candidate)));
+    const prompt = redesignPrompt(candidate);
+    const answer = await sources.judgeText(prompt);
+    const parsed = parseRedesignAnswer(answer);
     const action = { target: candidate.id, shard: candidate.shard, signature: candidate.signature, keys: candidate.keys };
     const pinnedBase = plan.ops?.shards.has(candidate.id) ? candidate.text : undefined;
     let outcome: RedesignInventory["outcomes"][number];
@@ -760,13 +763,38 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         reason: `a trailerless PR has no task record to ${parsed.verdict}: ${parsed.edit.reason}` };
     } else if (parsed.verdict === "amend") {
       const task = plan.open.find((t) => t.id === candidate.id)!;
-      const dryRun = applyRedesignEdit(candidate.text, candidate.shard, parsed.edit, candidate.signature, "0000-00-00");
-      const refused = redesignEditRefusal(task, parsed.edit, sources.pathKind, sources.readTarget) ??
-        ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
+      const lint = (edit: RedesignEdit) => {
+        const dryRun = applyRedesignEdit(candidate.text, candidate.shard, edit, candidate.signature, "0000-00-00");
+        return redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget) ??
+          ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
+      };
+      let edit = parsed.edit;
+      let refused = lint(edit);
+      if (refused !== undefined) {
+        if (repairUsed) continue; // Leave this evidence eligible for a later pass.
+        repairUsed = true;
+        const repair = parseRedesignAnswer(await sources.judgeText([
+          prompt,
+          "",
+          "Your amendment draft was refused. Return one corrected REDESIGN amendment, preserving every claim.",
+          "Use distinct per-criterion test titles or greps on those titles for proofs.",
+          "files_add may name only existing files or new tests. All earlier path restrictions still apply.",
+          "",
+          "REFUSED DRAFT",
+          answer,
+          "",
+          "PLAN LINT REFUSAL",
+          refused,
+        ].join("\n")));
+        if (repair.verdict === "amend") edit = repair.edit;
+        const repairRefusal = repair.verdict === "amend" ? lint(edit)
+          : `repair returned ${repair.verdict} (${"reason" in repair ? repair.reason : repair.edit.reason})`;
+        refused = repairRefusal === undefined ? undefined : `Initial draft refused\n${refused}\nRepair refused\n${repairRefusal}`;
+      }
       outcome = refused === undefined
-        ? { task_id: candidate.id, outcome: "amend", reason: parsed.edit.reason }
+        ? { task_id: candidate.id, outcome: "amend", reason: edit.reason }
         : { task_id: candidate.id, outcome: "refused", reason: refused };
-      if (refused === undefined) actions.push({ ...action, class: "amend", reason: parsed.edit.reason, edit: parsed.edit });
+      if (refused === undefined) actions.push({ ...action, class: "amend", reason: edit.reason, edit });
     } else if (parsed.verdict === "split") {
       const task = plan.open.find((t) => t.id === candidate.id)!;
       const placeholders = parsed.edit.children.map((_, i) => `${candidate.id}-S${i + 1}`);

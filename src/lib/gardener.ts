@@ -1156,8 +1156,10 @@ export function planGarden<C extends string, A extends GardenAction<C>>(opts: {
   candidates: () => A[];
   switchedOff?: (c: C) => boolean;
   preempt?: (action: A) => boolean;
-  /** Of one class's candidates, those on offer to the pass's draft; absent, all of them. */
+  /** Of one class's candidates, those that can preempt the draw; absent, all of them. */
   offered?: (classActions: A[]) => A[];
+  /** Whether a class with candidates can act on its draw. */
+  canAct?: (classActions: A[]) => boolean;
 }): GardenPlan<C, A> {
   const draws = opts.classes.map((c) => ({ c, draw: opts.switchedOff?.(c) ? -1 : sampleBeta({ ...opts.state.classes[c], mean: 0 }, opts.rng) }));
   const eligible = draws.filter((d) => d.draw >= 0.5).sort((a, b) => b.draw - a.draw).map((d) => d.c);
@@ -1167,7 +1169,10 @@ export function planGarden<C extends string, A extends GardenAction<C>>(opts: {
   const urgent = opts.preempt
     ? all.find((a) => opts.preempt!(a) && !opts.switchedOff?.(a.class) && onOffer(a))
     : undefined;
-  const chosen = urgent ? urgent.class : eligible.find((c) => all.some((a) => a.class === c));
+  const chosen = urgent ? urgent.class : eligible.find((c) => {
+    const actions = all.filter((a) => a.class === c);
+    return actions.length > 0 && (opts.canAct?.(actions) ?? true);
+  });
   return { actions: chosen ? all.filter((a) => a.class === chosen) : [], acting: chosen ? [chosen] : [] };
 }
 
@@ -1614,6 +1619,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   const rng = seededRandom(deps.seed ?? clock.now());
   let seen = undefined as A[] | undefined;
+  const skippedRefusals: string[] = [];
   const plan: GardenPlan<C, A> = state.pending || state.waiting
     ? { actions: [], acting: [] }
     : planGarden({
@@ -1624,6 +1630,13 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
         switchedOff: (c) => existsSync(join(deps.stateDir, `${spec.name.toUpperCase()}_OFF-${c}`)),
         preempt: spec.preempt,
         offered: (actions) => gardenOffered(actions, state, deps.repoRoot).offered,
+        canAct: (actions) => {
+          if (state.refusedActions === undefined) return true;
+          const { offered, dropped } = gardenOffered(actions, state, deps.repoRoot);
+          if (offered.length > 0) return true;
+          skippedRefusals.push(...dropped);
+          return false;
+        },
       });
   // W1-T12834: a refused finding no candidate names any longer has left the inventory, and its id goes back.
   const findingIds = state.refusedFindingIds ?? {};
@@ -1650,7 +1663,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   // W1-T14640: one refused action no longer wedges the class: it is left out, and a refused batch is bisected.
   const draft = gardenDraft(plan, state, deps.repoRoot);
   const drafted = draft.plan;
-  if (draft.dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: draft.dropped });
+  const dropped = [...skippedRefusals, ...draft.dropped];
+  if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
   if (draft.bisecting) deps.log(`${spec.name}.garden_refusal_bisected`, { suspects: state.refusedSuspects!.keys, drafted: drafted.actions.map(gardenActionKey) });
   const scorecard = spec.scorecard(inventory, drafted);
   const acting = drafted.acting[0];
@@ -1792,7 +1806,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const pending = prUrl && acting !== undefined ? { prUrl, actionClass: acting, baseline: baseline(acting), ...(targets.length ? { targets } : {}) } : state.pending;
   const pendingRecordedAt = prUrl && acting !== undefined ? (judgedByDecision(spec, acting) ? clock.iso() : undefined) : state.pendingRecordedAt;
   // W1-T14640: a pass that left a refused action out has not done its work: a change to that shard is read again.
-  const lastPass = prUrl ? { fingerprint, landed: prUrl } : draft.dropped.length > 0 || preflightRefused.length > 0 ? undefined : { fingerprint };
+  const lastPass = prUrl ? { fingerprint, landed: prUrl } : dropped.length > 0 || preflightRefused.length > 0 ? undefined : { fingerprint };
   writeAtomic(statePath, JSON.stringify({ ...state, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
   return { ran: true, plan: drafted, prUrl, scorecard };
 }

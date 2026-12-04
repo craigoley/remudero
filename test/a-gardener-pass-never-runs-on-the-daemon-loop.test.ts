@@ -37,6 +37,8 @@ import {
   registeredGardenDueProbe, runRegisteredGardenPass, type GardenBuildContext,
 } from "#src/run-task.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { declaredBody, SPEC, violations } from "#test/helpers/openapi-strict.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -683,9 +685,9 @@ test("a managed repo runs the issue garden in shadow: the daemon on a non-self t
     },
   });
   assert.equal(code, 0);
-  assert.deepEqual(spawned, [{ name: "issue-revalidation", args: [GARDEN_REPO_FLAG, "acme/consumer", GARDEN_PLAN_FLAG, planPath] }]);
+  assert.deepEqual(spawned, ["flow", "issue-revalidation"].map((name) => ({ name, args: [GARDEN_REPO_FLAG, "acme/consumer", GARDEN_PLAN_FLAG, planPath] })));
   const inventory = JSON.parse(readFileSync(join(root, "state", "gardener-runtime.json"), "utf8")) as { gardens: Array<{ name: string; enabled: boolean }> };
-  assert.deepEqual(inventory.gardens.filter((g) => g.enabled).map((g) => g.name), ["issue-revalidation"]);
+  assert.deepEqual(inventory.gardens.filter((g) => g.enabled).map((g) => g.name), ["flow", "issue-revalidation"]);
 });
 
 // The reviewer's counterexample (#16084): `rmd daemon --repo acme/consumer --plan <file>` reads <file> and never clones,
@@ -714,8 +716,8 @@ test("a managed repo runs the issue garden in shadow: the daemon's garden child 
     },
   });
   assert.equal(code, 0);
-  assert.equal(spawned.length, 1);
-  const { name, args } = spawned[0]!;
+  assert.equal(spawned.length, 2);
+  const { name, args } = spawned.find((pass) => pass.name === "issue-revalidation")!;
   const entry = "/opt/rmd/run-task.js";
   const argv = gardenChildNodeArgv(name, args, 512, { execArgv: [], entry }, false, () => {});
   const childRest = argv.slice(argv.indexOf(entry) + 2);
@@ -732,6 +734,53 @@ test("a managed repo runs the issue garden in shadow: the daemon's garden child 
   assert.equal(ports.hasReferent({ ...issue, body: "**Task:** W9-T2\n" } as never), false);
   assert.deepEqual(parseGardenRunArgs(["run", "issue-revalidation", GARDEN_PLAN_FLAG, planPath]),
     { error: `rmd garden: ${GARDEN_PLAN_FLAG} names a managed target's plan and needs ${GARDEN_REPO_FLAG}` });
+});
+
+// W1-T13592 review (07:10Z): an env gate no deploy file set made gardenTargetContext("flow", <managed repo>) return
+// {}, so the garden child read self and wrote no tagged row. These run the child's own entry with no env injected.
+test("W1-T13592 criterion 2: the flow garden child's --repo builds over the managed target with no env opt-in", () => {
+  const self = { owner: "craigoley", repo: "remudero" };
+  assert.deepEqual(gardenTargetContext("flow", "acme/consumer", self, "/cfg"),
+    { owner: "acme", repo: "consumer", isSelf: false, targetRoot: join("/cfg", "repos", "consumer") });
+  assert.deepEqual(gardenTargetContext("flow", "CraigOley/Remudero", self, "/cfg"), {}, "naming self is self");
+});
+
+test("W1-T13592 criterion 2: the managed flow child pass reads the target and ledgers tagged rows, filing nothing", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}managed-flow-child-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const mergedPr = (repo: string, head: string) => [
+    { step: "pr.opened", ts: ago(210), pr_url: `https://github.com/acme/${repo}/pull/101`, head_sha: head },
+    { step: "pr.terminal", ts: ago(30), pr_url: `https://github.com/acme/${repo}/pull/101`, pr_number: 101, state: "merged", merged_at: ago(30) },
+  ];
+  writeLedger([...mergedPr("consumer", "consumer-head"), ...mergedPr("other", "other-head")], { dir: join(root, "state") });
+  const runs = { workflow_runs: [{ status: "completed", conclusion: "success", run_started_at: ago(60), updated_at: ago(55) }] };
+  const empty = { issueCount: 0, pageInfo: { hasNextPage: false }, nodes: [] };
+  const queue = { data: { repository: { pullRequests: { totalCount: 0, pageInfo: { hasNextPage: false }, nodes: [] } }, created: empty, closed: empty } };
+  const shim = ghShim([{ when: "actions/workflows", stdout: JSON.stringify(runs) }, { when: "api graphql", stdout: JSON.stringify(queue) }]);
+  t.after(() => rmSync(shim.dir, { recursive: true, force: true }));
+  const priorPath = process.env.PATH;
+  t.after(() => { process.env.PATH = priorPath; });
+  process.env.PATH = `${shim.dir}:${priorPath}`;
+  const rows: Array<{ step: string; fields: Record<string, unknown> }> = [];
+  const parsed = parseGardenRunArgs(["run", "flow", GARDEN_REPO_FLAG, "acme/consumer"]);
+  assert.ok(!("error" in parsed), JSON.stringify(parsed));
+  const self = { owner: "craigoley", repo: "remudero" };
+  const ctx: GardenBuildContext = { config: { root } as Config, repoRoot: root, owner: self.owner, repo: self.repo,
+    log: (step, fields = {}) => { rows.push({ step, fields }); }, raiseDuplicate: () => { throw new Error("shadow escalated"); } };
+
+  const code = await runRegisteredGardenPass(parsed.name, [], { ...ctx, ...gardenTargetContext(parsed.name, parsed.repoFlag, self, root) });
+
+  assert.equal(code, 0, JSON.stringify(rows));
+  const report = rows.filter((row) => row.step === "flow.report");
+  assert.equal(report.length, 1, JSON.stringify(rows));
+  assert.equal(report[0]!.fields.repository, "acme/consumer");
+  assert.equal(report[0]!.fields.prs_current, 1, "only the target's merged PR is read");
+  assert.ok(rows.length > 0 && rows.every(({ fields }) => fields.repository === "acme/consumer"), JSON.stringify(rows));
+  assert.equal(rows.filter((row) => row.step === "flow.regression_filed").length, 0);
+  const calls = shim.calls();
+  assert.ok(calls.some((call) => call.includes("repos/acme/consumer/actions/workflows/ci.yml/runs?head_sha=consumer-head")), calls.join("\n"));
+  assert.ok(calls.every((call) => !/craigoley|remudero|acme\/other|head_sha=other-head/i.test(call)), calls.join("\n"));
 });
 
 test("a managed repo runs the issue garden in shadow: two targets never share one pacing record", async (t) => {

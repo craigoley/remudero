@@ -536,6 +536,7 @@ export const GATE_POSTURE_DECLARATIONS: Readonly<Record<string, GatePostureDecla
   "ci:learnings-budget-ratchet": repair(true, "learning-budget pressure is repaired by compression or split records"),
   "ci:lint-plan": route(true, "plan semantics can require author judgement even when syntax is computable"),
   "ci:mutation-ratchet": repair(true, "mutation failures are repaired by behavior tests or reviewed baseline movement"),
+  "ci:mutation-ratchet-shard": repair(true, "the first half of the mutation run is repaired like mutation-ratchet itself (W1-T15950)"),
   "ci:no-hand-rolled-fetch": repair(true, "raw network callsites move to the transport seam"),
   "ci:prompt-surface-gate": repair(true, "prompt surface drift names the prompt or baseline to repair"),
   "ci:source-size": repair(true, "source-size is a review signal; measurement failures are computable"),

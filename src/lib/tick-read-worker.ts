@@ -52,6 +52,7 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { repoRoot, resolveOwnerRepo } from "./repo-location.js";
 import { OwnerRepoUnresolvableError } from "./owner-repo.js";
 import { isFleetAuthoredText } from "./escalation-answers.js";
+import { catalogReferentPlan, readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { isPlanOnlyFilingPr, PR_PENDING_PLACEHOLDER, resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
 
 /** REST rollups preserve check-run order: retain external_id and the exact head/constituent
@@ -428,7 +429,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     lap("credit_settled");
     let escalationIntake: EscalationIntake | undefined;
     const escalationCandidates = await attachEscalationConditions(owner, repo, await buildEscalationReconcileCandidatesAsync(owner, repo, plan, ledgerPath, log, {
-      github, issues: io.issues, evidenceRootFor, creditIo,
+      github, issues: io.issues, evidenceRootFor, creditIo, opsStateDir: join(config.root, "state"),
       onIntake: (intake) => { escalationIntake = intake; },
     }), openPrRows, fetchAsync);
     lap("escalation_reads");
@@ -3643,6 +3644,7 @@ export async function buildEscalationReconcileCandidatesAsync(
   log?: (step: string, extra?: Record<string, unknown>) => void,
   injected: Omit<NonNullable<Parameters<typeof buildEscalationReconcileCandidates>[5]>, "issues"> & {
     issues?: AsyncIssueGateway;
+    opsStateDir?: string;
   } = {},
 ): Promise<EscalationReconcileCandidate[]> {
   let open: OpenIssue[];
@@ -3658,9 +3660,17 @@ export async function buildEscalationReconcileCandidatesAsync(
     log?.("sweep.escalation_reconcile.list_failed", { error: String((error as Error)?.message ?? error) });
     return [];
   }
-  return buildEscalationReconcileCandidates(owner, repo, plan, ledgerPath, log, {
-    ...injected, issues: { listOpen: () => open }, routed: injected.routed ?? escalationListingIsRouted(owner, repo, source),
-    listedFrom: injected.listedFrom ?? issueGatewayRepository(source),
+  const routed = injected.routed ?? escalationListingIsRouted(owner, repo, source);
+  const listedFrom = injected.listedFrom ?? issueGatewayRepository(source);
+  const { opsStateDir } = injected;
+  const codeRepository = `${owner}/${repo}`;
+  const opsSnapshot = opsStateDir !== undefined && open.some(issue => {
+    if (routed && !pooledIssueIsCodeRepositorys(issue, codeRepository, listedFrom)) return false;
+    const taskId = escalationTaskId(issue.body);
+    return taskId !== undefined && !plan.byId.has(taskId);
+  }) ? await readEscalationOpsSnapshot(opsStateDir) : undefined;
+  return buildEscalationReconcileCandidates(owner, repo, catalogReferentPlan(plan, opsSnapshot), ledgerPath, log, {
+    ...injected, issues: { listOpen: () => open }, routed, listedFrom,
   });
 }
 

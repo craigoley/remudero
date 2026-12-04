@@ -16,6 +16,7 @@ import { parse as parseYaml } from "yaml";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
+import type { PlanShardRecord } from "./plan-reconcile.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome } from "./ops-catalog-source.js";
 import { findTaskInCatalogs } from "./task-lookup.js";
@@ -58,14 +59,17 @@ import { taskIdFromRunBranch } from "./untasked-review.js";
 export interface CatalogStatusContext {
   outcome: OpsCatalogOutcome | "off" | "invalid_cross_catalog_dependency";
   plan: Plan;
+  inFlightMovedIds: ReadonlySet<string>;
   opsPlan?: Plan;
   destination?: PlanDestinationRepository;
   commit?: string;
 }
 function statusCatalogContext(outcome: CatalogStatusContext["outcome"], plan: Plan,
-  opsPlan?: Plan, destination?: PlanDestinationRepository, commit?: string): CatalogStatusContext {
+  opsPlan?: Plan, destination?: PlanDestinationRepository, commit?: string,
+  inFlightMovedIds: ReadonlySet<string> = new Set()): CatalogStatusContext {
   return Object.freeze(Object.defineProperties({ outcome }, {
     plan: { value: plan }, opsPlan: { value: opsPlan }, destination: { value: destination }, commit: { value: commit },
+    inFlightMovedIds: { value: inFlightMovedIds },
   })) as CatalogStatusContext;
 }
 
@@ -100,11 +104,33 @@ export async function readCatalogStatusContext(publicPlan: Plan, stateDir: strin
     tasks.push(found.task);
   }
   const plan: Plan = { tasks, byId: new Map(tasks.map(task => [task.id, task])) };
-  // opsPlan is what an ops landing may write. An in-flight id stays out, so its status writes go to the public shard:
-  // an edited ops copy no longer matches the bytes the mover removes on (ops_copy_differs).
+  // The mover needs both copies' bytes to stay fixed until the public removal lands.
   const opsTasks = tasks.filter(task => !publicView.byId.has(task.id) && !inFlight.has(task.id));
   const resolvedOps: Plan = { tasks: opsTasks, byId: new Map(opsTasks.map(task => [task.id, task])) };
-  return statusCatalogContext("ok", plan, resolvedOps, destination, snapshot.binding.commit);
+  return statusCatalogContext("ok", plan, resolvedOps, destination, snapshot.binding.commit, inFlight);
+}
+
+export function catalogStatusReconcileRow(task: Task): { taskId: string; text: string } {
+  return { taskId: task.id, text: `- id: ${task.id}\n  status: ${task.status}\n${task.retirement ? "  retirement: retained\n" : ""}` };
+}
+
+interface CatalogReconcileRows {
+  shards: readonly (Omit<PlanShardRecord, "path"> & { readonly path?: string })[];
+  requeue?: readonly Omit<PlanShardRecord, "path">[];
+  isCreditedMerged: (taskId: string) => boolean | undefined;
+}
+
+/** Replace moving public rows with read-only ops rows and discard any public requeue for those ids. */
+export function protectInFlightCatalogMoves(input: CatalogReconcileRows, plan: Plan,
+  inFlightMovedIds: ReadonlySet<string>): CatalogReconcileRows {
+  if (inFlightMovedIds.size === 0) return input;
+  const movingOpsRows = plan.tasks.filter(task => inFlightMovedIds.has(task.id)).map(catalogStatusReconcileRow);
+  return {
+    ...input,
+    shards: [...input.shards.filter(row => !inFlightMovedIds.has(row.taskId)), ...movingOpsRows],
+    requeue: input.requeue?.filter(row => !inFlightMovedIds.has(row.taskId)),
+    isCreditedMerged: id => inFlightMovedIds.has(id) ? undefined : input.isCreditedMerged(id),
+  };
 }
 
 /** A shard's file name, or undefined for a record not read from a `tasks.d/` shard (the monolith, a hand-built task). */
