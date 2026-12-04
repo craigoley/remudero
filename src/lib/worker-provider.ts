@@ -5664,7 +5664,7 @@ export function reserveOpenWeightBudget(
   const utcDay = openWeightUtcDay(input.atIso);
   const wantUsd = openWeightReservationUsd(input.deployment, input.requestBodyBytes, input.extraInputTokens ?? 0,
     input.outputTokenCeiling ?? OPENWEIGHT_MAX_COMPLETION_TOKENS, input.price ?? openWeightPriceFor(input.deployment));
-  return mutateOpenWeightAllowance(openWeightAllowancePath(config), utcDay, (state) => {
+  const result = mutateOpenWeightAllowance(openWeightAllowancePath(config), utcDay, (state) => {
     if (Object.hasOwn(state.reservations, input.requestId)) {
       throw new Error(`cash allowance request identity already reserved: ${input.requestId}`);
     }
@@ -5679,6 +5679,24 @@ export function reserveOpenWeightBudget(
       result: { reservedUsd: wantUsd, committedUsd: committedUsd + wantUsd, capUsd },
     };
   }, input.beforeCommit, sharedCashAllowancePath(config) !== undefined);
+  // Fence admitted cash before transport.
+  cashReservationObserver.getStore()?.(input.requestId);
+  return result;
+}
+
+const cashReservationObserver = new AsyncLocalStorage<(requestId: string) => void>();
+
+export function withCashReservationObserver<T>(observer: (requestId: string) => void, replay: () => T): T {
+  return cashReservationObserver.run(observer, replay);
+}
+
+/** Capture the API-key Claude fence before the SDK changes async scope. */
+export function captureClaudeApiLaunchObserver(): ((env: NodeJS.ProcessEnv) => void) | undefined {
+  const observe = cashReservationObserver.getStore();
+  if (!observe) return undefined;
+  return (env) => {
+    if (env.ANTHROPIC_API_KEY) observe(`claude-api-launch-${randomUUID()}`);
+  };
 }
 
 /** W1-T14846: when a decision-model request settles, the day's settled decision dollars are written
