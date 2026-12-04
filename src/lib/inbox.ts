@@ -3179,6 +3179,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               from: unreadableCash?.deployment ?? (lastWorker ? draftWorkerModel(lastWorker) : null),
               to: escalated.servedModel ?? draftWorkerModel(escalated),
               reason,
+              ...(reason === "dirty-lint" ? { checks: violations.map((v) => v.check) } : reason === "fragment-contract" ? { checks: ["fragment-contract"] } : {}),
             });
             log("inbox.draft_synthesized", {
               proposal_id: proposal.id,

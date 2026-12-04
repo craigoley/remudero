@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { rotateLedger } from "#src/lib/ledger.js";
 import { runBeat } from "#test/helpers/fleet-heartbeat-harness.js";
 
-type Account = { outcome?: string; attempts?: number; relints?: number; autofixed?: number; escalated?: boolean;
+type Account = { proposal_id?: string; outcome?: string; attempts?: number; relints?: number; autofixed?: number; escalated?: boolean;
   first_try_clean?: boolean; cost_usd?: number; relint_checks?: Record<string, number> };
 const ACCOUNT = (ts: string, account: Account): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_account",
   proposal_id: `p-${ts}`, draft_input_key: "k", outcome: "clean", attempts: 1, relints: 0, autofixed: 0, escalated: false,
@@ -58,6 +58,21 @@ test("the beat measures only the newest 100 drafted proposals", () => {
   assert.equal(field(published, "draft_quality_since"), "2026-12-02T00:00:00.000Z");
   assert.equal(field(published, "draft_quality_attempts_per_proposal"), "1.00", "the oldest, 101st row is out of the window");
   assert.equal(field(published, "draft_quality_top_checks"), "none");
+
+  // A proposal deferred for cash and resumed on a later poll writes a row per pass: one proposal, its passes summed.
+  const passes = [ACCOUNT("2026-12-03T00:00:00.000Z", { proposal_id: "resumed", outcome: "deferred", attempts: 2, relints: 1,
+      first_try_clean: false, cost_usd: 0.2, relint_checks: { sizing: 1 } }),
+    ...Array.from({ length: 99 }, (_, i) => ACCOUNT(new Date(Date.parse("2026-12-03T01:00:00.000Z") + i * 60_000).toISOString(), {})),
+    ACCOUNT("2026-12-04T00:00:00.000Z", { proposal_id: "resumed", attempts: 1, relints: 0, first_try_clean: true, cost_usd: 0.1 })];
+  const grouped = runBeat({ ledger: [rows[0], ...passes] }).published;
+  assert.equal(field(grouped, "draft_quality_verdict"), "measured — newest 100 drafted proposals", "100 distinct proposals, not 101 rows");
+  assert.equal(field(grouped, "draft_quality_since"), "2026-12-03T00:00:00.000Z", "the resumed proposal's first pass counts, the oldest row does not");
+  assert.equal(field(grouped, "draft_quality_attempts_per_proposal"), "1.02");
+  assert.equal(field(grouped, "draft_quality_redrafts_per_proposal"), "0.01");
+  assert.equal(field(grouped, "draft_quality_first_try_clean_pct"), "99.0", "the first pass decides whether the first attempt was clean");
+  assert.equal(field(grouped, "draft_quality_clean_pct"), "100.0", "the newest pass decides the outcome");
+  assert.equal(field(grouped, "draft_quality_cost_per_proposal_usd"), "0.0030");
+  assert.equal(field(grouped, "draft_quality_top_checks"), "sizing:1");
 });
 
 test("a real ledger rotation keeps the draft account rows live for the beat", () => {

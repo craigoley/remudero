@@ -21,12 +21,13 @@ function worker(text: string, costUsd: number): WorkerResult {
     tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false };
 }
 
-async function draft(answers: string[]) {
+async function draft(answers: string[], rescue?: string) {
   const events: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   let spawns = 0;
   await runDraftRung([proposal], "- id: W1-T1\n", {
     spawn: async () => worker(answer(answers[Math.min(spawns++, answers.length - 1)]), 0.25),
     log: (step, extra) => events.push({ step, extra }),
+    ...(rescue === undefined ? {} : { escalate: async () => worker(answer(rescue), 0.5) }),
   }, "run-account");
   return events;
 }
@@ -60,6 +61,17 @@ test("a redrafted proposal's account counts its attempts, its cost and the check
   assert.equal(dirty?.attempts, 3);
   assert.equal(dirty?.relints, 2);
   assert.deepEqual(dirty?.unresolved_checks, checks);
+
+  // A rescue of a draft still dirty after the bounded attempts is a redraft too, caused by the checks that failed last.
+  const rescued = await draft([UNFIXABLE], BASE);
+  const escalated = rescued.find((e) => e.step === "inbox.draft_escalated")?.extra;
+  assert.deepEqual(escalated?.checks, relint.extra.checks, "the rescue row names the checks that triggered it");
+  const account4 = rescued.find((e) => e.step === "inbox.draft_account")?.extra;
+  assert.equal(account4?.outcome, "clean");
+  assert.equal(account4?.attempts, 4);
+  assert.equal(account4?.relints, 3, "every attempt after the first is a redraft");
+  assert.equal(account4?.cost_usd, 1.25);
+  assert.deepEqual(account4?.relint_checks, Object.fromEntries(checks.map((c) => [c, 3])));
 });
 
 test("a draft account folds only the rung's own rows and writes nothing for a proposal that spent no attempt", () => {
@@ -68,6 +80,9 @@ test("a draft account folds only the rung's own rows and writes nothing for a pr
   observeDraftAccount(accounts, "inbox.draft_relint", { proposal_id: "P1", checks: ["sizing", "sizing", 7] });
   observeDraftAccount(accounts, "inbox.draft_autofixed", { proposal_id: "P1" });
   observeDraftAccount(accounts, "inbox.draft_escalated", { proposal_id: "P1" });
+  observeDraftAccount(accounts, "inbox.draft_synthesized", { proposal_id: "P1", cost_usd: 0, tokens: { input: 900, output: 40 } });
+  // A cash request refused at its budget reservation writes a synthesized row that reached no model and spent nothing.
+  observeDraftAccount(accounts, "inbox.draft_synthesized", { proposal_id: "P1", cost_usd: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 } });
   observeDraftAccount(accounts, "inbox.draft_synthesized", { proposal_id: "P1", cost_usd: "free" });
   observeDraftAccount(accounts, "inbox.draft_error", { proposal_id: "P1" });
   observeDraftAccount(accounts, "inbox.draft_synthesized", {});
@@ -76,6 +91,7 @@ test("a draft account folds only the rung's own rows and writes nothing for a pr
     escalated: true, first_try_clean: false, cost_usd: 0.1, relint_checks: { sizing: 1 }, unresolved_checks: [] });
   assert.equal(draftAccountRow(accounts.get("P1"), "P1", "k", { ok: false, cashDeferred: true })?.outcome, "deferred");
   observeDraftAccount(accounts, "inbox.draft_relint", { proposal_id: "P2" });
-  assert.equal(draftAccountRow(accounts.get("P2"), "P2", "k", { ok: true }), undefined, "no attempt, no account");
+  observeDraftAccount(accounts, "inbox.draft_synthesized", { proposal_id: "P2", cost_usd: 0, tokens: { input: 0, output: 0 } });
+  assert.equal(draftAccountRow(accounts.get("P2"), "P2", "k", { ok: true }), undefined, "no attempt that reached a model, no account");
   assert.equal(draftAccountRow(undefined, "P3", "k", { ok: true }), undefined);
 });
