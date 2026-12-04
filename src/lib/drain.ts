@@ -820,7 +820,9 @@ function hasClosedRecordStatus(task: Task): boolean {
 
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
  *  Solo-ineligible tasks must never become concurrent candidates; guard order is load-bearing. */
-function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
+function isDispatchEligible(
+  plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts, onClosedRecord?: () => void,
+): boolean {
   const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
   // THE FORMERLY-SILENT DECLINES. `opts.onFiltered` is observation ONLY — every `return false`
   // below is byte-identical to before, in the same order, so no task's dispatchability changes.
@@ -839,6 +841,7 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
   // precondition guards so gardener-closed records cannot disappear under a different reason.
   if (hasClosedRecordStatus(t)) {
     opts.onFiltered?.(t, "status-done-without-credit");
+    onClosedRecord?.();
     return false;
   }
   // W1-T2675: THE CREDIT READ FAILED — refuse rather than guess. Placed immediately after the
@@ -1014,20 +1017,18 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
   const closed = new Set<string>();
   for (const t of dispatchOrder(plan.tasks, opts.dispatchValueContext, opts.resumableTaskIds)) {
     if (opts.expeditesOnly && declaredExpediteReason(t) === "") continue;
-    // Refuse closed records before the ordinary eligibility guards so their reason is stable.
-    // Eligible `done` records also reserve overlap, without consuming a worker lane.
-    if (!isMerged(t.id) && hasClosedRecordStatus(t)) {
-      opts.onFiltered?.(t, "status-done-without-credit");
+    // isDispatchEligible refuses an uncredited closed record right after its one merged-credit read,
+    // and reports it here so eligible `done` records reserve overlap without consuming a lane.
+    let closedRecord = false;
+    if (isDispatchEligible(plan, t, isMerged, opts, () => { closedRecord = true; })) {
+      eligible.push(t);
+      if (stopAtFirst) break;
+    } else if (closedRecord) {
       closed.add(t.id);
       // Only reserve overlap for records that would pass the ordinary early guards. In particular,
       // gardener-closed verify:human and held records must not occupy a lane that origin/main
       // would offer to queued work.
       if (t.status === "done" && closedRecordCanReserveLane(t, opts)) eligible.push(t);
-      continue;
-    }
-    if (isDispatchEligible(plan, t, isMerged, opts)) {
-      eligible.push(t);
-      if (stopAtFirst) break;
     }
   }
   const context = redealFanoutOver(opts.dispatchValueContext, new Set(eligible.map((t) => t.id)));

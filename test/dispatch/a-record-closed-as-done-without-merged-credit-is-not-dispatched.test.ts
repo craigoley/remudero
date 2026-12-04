@@ -89,12 +89,15 @@ test("W1-T16030 criterion 3: queued and credited records keep their existing fil
   );
   const credited = new Set(["W1-T3", "W1-T4", "W1-T5"]);
   const filtered = tallyDispatchFilters();
-  const selected = runnableCandidates(plan, (id) => credited.has(id), 6, {
+  const reads: string[] = [];
+  const selected = runnableCandidates(plan, (id) => { reads.push(id); return credited.has(id); }, 6, {
     ...filtered,
     isCreditIndeterminate: (id) => id === "W1-T6",
   });
 
   assert.deepEqual(selected.map(({ id }) => id), ["W1-T1"]);
+  // origin/main reads each record's merged credit once per pass; the closed-status arm adds no read.
+  assert.deepEqual([...reads].sort(), plan.tasks.map(({ id }) => id).sort());
   const reasons = filtered.snapshot();
   assert.deepEqual(reasons["already-merged"].ids, [...credited]);
   assert.deepEqual(reasons.blocked.ids, ["W1-T2"]);
