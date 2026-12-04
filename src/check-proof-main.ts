@@ -1,6 +1,5 @@
 import { checkProofCommand, MISSING_EXPORT_OBSERVATION_FLAG } from "./lib/check-proof.js";
-import { withSyncChildReservation } from "./lib/host-memory-learning.js";
-import { recordValidationShadow } from "./lib/validation-memory-shadow.js";
+import { runCheckProofAdmitted } from "./lib/check-proof-admission.js";
 import { readSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { PROOF_FILE_READ_BYTES } from "./lib/proof-file-reader-child.js";
@@ -29,7 +28,6 @@ if (process.argv[2] === MISSING_EXPORT_OBSERVATION_FLAG) {
     console.log(JSON.stringify(note === undefined ? { state: "unproven" } : { state: "attributed", note }));
   } catch { console.log(JSON.stringify({ state: "unavailable", reason })); }
 } else {
-  process.exitCode = withSyncChildReservation("check-proof", () => checkProofCommand(process.argv.slice(2)), {
-    bindSelf: true, onOpened: reservation => recordValidationShadow("check-proof", reservation),
-  });
+  // W1-T15792: host memory admits the proof check before its reservation opens.
+  process.exitCode = await runCheckProofAdmitted(() => checkProofCommand(process.argv.slice(2)));
 }

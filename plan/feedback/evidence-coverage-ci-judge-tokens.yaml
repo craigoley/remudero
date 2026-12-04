@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `ci-judge`, field `tokens`.
 
-  Coverage: 424/472 joined worker calls (89.8%) in the trailing 7-day window;
+  Coverage: 293/341 joined worker calls (85.9%) in the trailing 7-day window;
   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
   First seen: 2026-11-07T12:25:59.947Z.
@@ -25,7 +25,7 @@ submission_key: null
 thread_id: null
 evidence_coverage_revision:
   version: 1
-  mainSha: 2d9bdd15fc4cc636c564f4949305e2f6de556d9f
+  mainSha: ee79b3e4d1108d97f21c2b8f0a3930cc2d043def
   expectedRecord: >
     id: evidence-coverage-ci-judge-tokens
 
@@ -35,7 +35,7 @@ evidence_coverage_revision:
       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
       `ci-judge`, field `tokens`.
 
-      Coverage: 392/443 joined worker calls (88.5%) in the trailing 7-day window;
+      Coverage: 356/404 joined worker calls (88.1%) in the trailing 7-day window;
       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
       First seen: 2026-11-07T12:25:59.947Z.
@@ -65,7 +65,7 @@ evidence_coverage_revision:
 
     evidence_coverage_revision:
       version: 1
-      mainSha: 7fbfd3ae80fe3d192cf38d5e5efc8fd46cee717b
+      mainSha: 188bd02c26d5a9bc390cf4a8df1284a5b18b100a
       expectedRecord: >
         id: evidence-coverage-ci-judge-tokens
 
@@ -75,7 +75,7 @@ evidence_coverage_revision:
           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
           `ci-judge`, field `tokens`.
 
-          Coverage: 253/284 joined worker calls (89.1%) in the trailing 7-day window;
+          Coverage: 424/472 joined worker calls (89.8%) in the trailing 7-day window;
           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
           First seen: 2026-11-07T12:25:59.947Z.
@@ -102,19 +102,135 @@ evidence_coverage_revision:
         submission_key: null
 
         thread_id: null
+
+        evidence_coverage_revision:
+          version: 1
+          mainSha: 2d9bdd15fc4cc636c564f4949305e2f6de556d9f
+          expectedRecord: >
+            id: evidence-coverage-ci-judge-tokens
+
+            ts: 2026-11-07T12:28:26.304Z
+
+            raw: >-
+              Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+              `ci-judge`, field `tokens`.
+
+              Coverage: 392/443 joined worker calls (88.5%) in the trailing 7-day window;
+              below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+              First seen: 2026-11-07T12:25:59.947Z.
+
+
+              This follow-up never gates a PR or blocks work. Restore the field at the
+              lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+              reads), or record why this lane legitimately lacks it. The evidence-coverage
+              gardener updates this entry in place while the gap persists.
+            attachments: []
+
+            origin: cli
+
+            status: new
+
+            reply_to: null
+
+            proposal_pr: null
+
+            summary: null
+
+            expansion: null
+
+            submission_key: null
+
+            thread_id: null
+
+            evidence_coverage_revision:
+              version: 1
+              mainSha: 7fbfd3ae80fe3d192cf38d5e5efc8fd46cee717b
+              expectedRecord: >
+                id: evidence-coverage-ci-judge-tokens
+
+                ts: 2026-11-07T12:28:26.304Z
+
+                raw: >-
+                  Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                  `ci-judge`, field `tokens`.
+
+                  Coverage: 253/284 joined worker calls (89.1%) in the trailing 7-day window;
+                  below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                  First seen: 2026-11-07T12:25:59.947Z.
+
+
+                  This follow-up never gates a PR or blocks work. Restore the field at the
+                  lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                  reads), or record why this lane legitimately lacks it. The evidence-coverage
+                  gardener updates this entry in place while the gap persists.
+                attachments: []
+
+                origin: cli
+
+                status: new
+
+                reply_to: null
+
+                proposal_pr: null
+
+                summary: null
+
+                expansion: null
+
+                submission_key: null
+
+                thread_id: null
+              expectedPlan:
+                plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                plan/tasks.d: 8f2c78d44495f455711c601d52b000be4f70b7f1
+              measurement:
+                lane: ci-judge
+                field: tokens
+                observed: 392
+                denominator: 443
+                floor: 0.9
+                baseline: 0.9285714285714286
+                at: 2026-11-10T21:09:01.108Z
+                since: 2026-11-03T21:09:01.108Z
+                line: "Coverage: 392/443 joined worker calls (88.5%) in the trailing 7-day
+                  window; below the field's 90.0% floor — a chronic gap no baseline
+                  excuses."
+              closure:
+                eligible: false
+                reason: record is open
+          expectedPlan:
+            plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+            plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+          measurement:
+            lane: ci-judge
+            field: tokens
+            observed: 424
+            denominator: 472
+            floor: 0.9
+            baseline: 0.904
+            at: 2026-12-02T10:23:31.658Z
+            since: 2026-11-25T10:23:31.658Z
+            line: "Coverage: 424/472 joined worker calls (89.8%) in the trailing 7-day
+              window; below the field's 90.0% floor — a chronic gap no baseline
+              excuses."
+          closure:
+            eligible: false
+            reason: record is open
       expectedPlan:
         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-        plan/tasks.d: 8f2c78d44495f455711c601d52b000be4f70b7f1
+        plan/tasks.d: 412ab832a651b8c2fefe066b5960518a3c4be457
       measurement:
         lane: ci-judge
         field: tokens
-        observed: 392
-        denominator: 443
+        observed: 356
+        denominator: 404
         floor: 0.9
-        baseline: 0.9285714285714286
-        at: 2026-11-10T21:09:01.108Z
-        since: 2026-11-03T21:09:01.108Z
-        line: "Coverage: 392/443 joined worker calls (88.5%) in the trailing 7-day
+        baseline: 0.904
+        at: 2026-12-02T17:36:13.247Z
+        since: 2026-11-25T17:36:13.247Z
+        line: "Coverage: 356/404 joined worker calls (88.1%) in the trailing 7-day
           window; below the field's 90.0% floor — a chronic gap no baseline
           excuses."
       closure:
@@ -122,17 +238,17 @@ evidence_coverage_revision:
         reason: record is open
   expectedPlan:
     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-    plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+    plan/tasks.d: 412ab832a651b8c2fefe066b5960518a3c4be457
   measurement:
     lane: ci-judge
     field: tokens
-    observed: 424
-    denominator: 472
+    observed: 293
+    denominator: 341
     floor: 0.9
     baseline: 0.904
-    at: 2026-12-02T10:23:31.658Z
-    since: 2026-11-25T10:23:31.658Z
-    line: "Coverage: 424/472 joined worker calls (89.8%) in the trailing 7-day
+    at: 2026-12-03T00:58:51.454Z
+    since: 2026-11-26T00:58:51.454Z
+    line: "Coverage: 293/341 joined worker calls (85.9%) in the trailing 7-day
       window; below the field's 90.0% floor — a chronic gap no baseline
       excuses."
   closure:

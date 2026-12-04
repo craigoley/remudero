@@ -207,7 +207,7 @@ import {
   PR_OWNER_RECOVERY_AUTHORIZED_STEP,
   PR_OWNER_RECOVERY_RECEIPT_STEP,
   splitRepo,
-  type RecoveryWiring,
+  recoveryPortsForAuthorizedRepo,
   type RecoveryPorts,
   type RecoveryResult,
 } from "./lib/stale-fix-dispatch-recovery-apply.js";
@@ -296,7 +296,9 @@ import { ledgerCompactCommand, type LedgerCompactCommandDeps } from "./lib/ledge
 import { compactLedgerInWorker } from "./lib/ledger-compact-worker.js";
 import { readModelCommand } from "./lib/read-model-cli.js";
 export { ledgerCompactCommand } from "./lib/ledger-compact.js";
+import { writeLedgerColdShadowCutoff } from "./lib/ledger-cold-index.js";
 import {
+  DEFAULT_LEDGER_COMPACTION_TRIGGER,
   decideLedgerCompaction,
   ledgerCompactionProtectedHours,
   readLedgerCorpusPressure,
@@ -404,11 +406,13 @@ import type { SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
-import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, planGardenSpec, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
+import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { backlogGardenSpec } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
+import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
+import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
@@ -518,7 +522,8 @@ export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
  *  than borrowing {@link RUN_BRANCH_UNFILED_FORM}, which the sweep treats as a fleet worker's. Only the
  *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
 export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign"] as const;
-export type GardenName = (typeof GARDEN_NAMES)[number];
+// Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
+export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts";
 export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
 export const GARDEN_BRANCH_RE = new RegExp(`^(?:${GARDEN_NAMES.join("|")})-garden-\\d+$`);
 
@@ -1360,6 +1365,8 @@ import {
   VERIFY_HUMAN_JUDGED_STEP,
   judgeVerifyHumanShard,
   observedStateKey,
+  lifetimeObservationKey,
+  latestLifetimeVerdictRows,
   automationProposalFromJudgedShard,
   proposalFromJudgedShard,
   realVerifyHumanJudge,
@@ -1483,7 +1490,7 @@ import {
 import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type PlanReconcileShardRecord, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import {
   routedModelIdsFromCheckout,
   watchSuccessorModels,
@@ -1718,7 +1725,7 @@ import {
 import { buildBundle, renderBundle, verifyBundlePolicyProposalsPin } from "./lib/bundle.js";
 import { parse as parseYaml, parseDocument, isSeq, isMap, isScalar, stringify as stringifyYaml } from "yaml";
 import { ContainmentError, probeContainment, type ProbeExecutor } from "./lib/containment.js";
-import { ProviderCapacityBlockedError, assertOpenWeightToolBoundary, providerEligibility, type ProviderCapacity } from "./lib/worker-provider.js";
+import { OPENWEIGHT_FUNCTIONS, ProviderCapacityBlockedError, assertOpenWeightToolBoundary, providerEligibility, type ProviderCapacity } from "./lib/worker-provider.js";
 import { IsolationError, probeIsolation, type ProbeExecutor as IsolationProbeExecutor } from "./lib/isolation.js";
 import {
   buildExportBundle,
@@ -2604,7 +2611,7 @@ export function buildReviewerHealthRoute(
       log("reviewer.healed_review_failed", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
         offending_sha: incident.offending!.sha, exit_code: code, exit_cause: "not-reported", failure: why });
       // tryEscalateAsync never rejects; a failed filing is ledgered as escalation.failed.
-      if (claimHealedDeathEscalation(incident)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
+      if (claimHealedDeathEscalation(incident, statePath)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
       return normal();
     }
     log("review.ran_from_healed_tree", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
@@ -3103,7 +3110,7 @@ import { dropDerivativeAggregateCiFailure } from "./lib/derivative-ci-failure.js
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
 import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
-import { healedReviewerTreeTools, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
+import { healedReviewerTreeTools, readTaskInputAnswer, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions,
   runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge,
@@ -3137,8 +3144,8 @@ import { defaultInstance, flowWorkerLaunchHold, memoryStoreReadFailure, readMemo
 import { claimDrainAdvice } from "./lib/flow-allocation.js";
 import { createMemoryReadTracker, type DispatchGovernorDeps, type MemoryReadHold, type MemoryReadSource, type MemoryReadTracker } from "./lib/dispatch-governor.js";
 import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
-import { daemonOwnedProcess, withSyncChildReservation } from "./lib/host-memory-learning.js";
-import { recordValidationShadow } from "./lib/validation-memory-shadow.js";
+import { daemonOwnedProcess } from "./lib/host-memory-learning.js";
+import { runCheckProofAdmitted } from "./lib/check-proof-admission.js";
 import { installShadowMemorySink, ownContainerWorkLive, readContainerMemoryHeadroom, type ContainerMemoryHeadroom } from "./lib/host-memory-shadow.js";
 import { installStarvationAlertSink } from "./lib/host-memory-admission.js";
 import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
@@ -3217,7 +3224,7 @@ import { branchCitationPattern, branchNamesFingerprint, decideAutomaticBranchRea
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
 import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
-import { resolveVerbTask } from "./lib/verb-task-lookup.js";
+import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, refusalExcerptFromFixReport, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
 import { fetchPrDiff, ghPrDiffAsync, prDiffSourceAsync } from "./lib/pr-diff.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GATEWAY_FETCH_TIMEOUT_MS, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
@@ -4362,24 +4369,26 @@ export function prOwnerCommand(
 
 const PR_OWNER_RECOVER_VALUE_FLAGS = ["--repo", "--task", "--run", "--round", "--head", "--base", "--branch", "--reason", "--authorization"];
 
+type PrOwnerRecoverOptions = { ledgerPath: string; root: string; gh?: (args: string[]) => Promise<unknown> };
+
 /** W1-T12114: the production ports of `rmd pr-owner-recover` — the ledger union, the gh transport,
  *  the inflight claim directory, the /proc probes and git in the repository's own clone. */
-export function prOwnerRecoverPorts(
-  repo: string,
-  opts: { ledgerPath: string; root: string; gh?: (args: string[]) => Promise<unknown> },
-): RecoveryPorts {
-  const { ledgerPath } = opts;
-  const gh = opts.gh ?? ((args: string[]) => ghJsonAsync(args));
-  const stateDir = dirname(ledgerPath);
+export function prOwnerRecoverPorts(repo: string, opts: PrOwnerRecoverOptions): RecoveryPorts {
   const name = splitRepo(repo)?.[1] ?? "";
   const clone = join(opts.root, "repos", name);
   const repoDir = name !== "" && existsSync(clone) ? clone : repoRoot;
+  return { ...prOwnerRecoverCommonPorts(opts), repoDir, git: defaultRecoveryGit(repoDir) };
+}
+
+function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPorts, "repoDir" | "git"> {
+  const { ledgerPath } = opts;
+  const gh = opts.gh ?? ((args: string[]) => ghJsonAsync(args));
+  const stateDir = dirname(ledgerPath);
   const invocation = `pr-owner-recover-${systemClock.now()}`;
   const steps = ["fix.dispatch", "fix.done", PR_OWNER_RECOVERY_AUTHORIZED_STEP, PR_OWNER_RECOVERY_RECEIPT_STEP];
   return {
     stateDir,
     inflightDir: join(stateDir, "inflight"),
-    repoDir,
     readLedger: async () => {
       const read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true, keep: (line) => steps.some((step) => line.includes(`"${step}"`)) });
       const rows: Array<Record<string, unknown>> = [];
@@ -4409,7 +4418,6 @@ export function prOwnerRecoverPorts(
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
     cwdCensus: (path) => ({ state: readProcessCwdCensus(path).state }),
-    git: defaultRecoveryGit(repoDir),
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,
@@ -4433,17 +4441,22 @@ export async function prOwnerRecoverCommand(
   }
   const flag = (name: string) => flagValue(rest, name) ?? "";
   const config = (io.config ?? (() => ({ ledgerPath: ledgerPathFor(loadConfig()), root: loadConfig().root })))();
-  const recovery: RecoveryWiring = {
-    ports: prOwnerRecoverPorts(flag("--repo"), { ...config, ...(io.gh ? { gh: io.gh } : {}) }), claimKeyOf: fixBranchClaimKey, fixRoundClaimId,
-  };
+  const opts = { ...config, gh: io.gh };
+  const claimWiring = { claimKeyOf: fixBranchClaimKey, fixRoundClaimId };
   let result: RecoveryResult;
   if (mode === "apply") {
-    result = await applyStaleFixDispatchRecovery({ authorizationId: flag("--authorization") }, recovery);
+    const common = prOwnerRecoverCommonPorts(opts);
+    const repo = rest.includes("--repo") ? flag("--repo") : undefined;
+    result = await applyStaleFixDispatchRecovery({ authorizationId: flag("--authorization"), repo }, {
+      ...claimWiring,
+      readLedger: common.readLedger,
+      portsForRepo: (authorizedRepo) => recoveryPortsForAuthorizedRepo(authorizedRepo, config.root, repoRoot, common),
+    });
   } else {
     result = await authorizeStaleFixDispatchRecovery({
       repo: flag("--repo"), prNumber, taskId: flag("--task"), runId: flag("--run"), roundId: flag("--round"),
       headSha: flag("--head"), baseSha: flag("--base"), branch: flag("--branch"), reason: flag("--reason"),
-    }, recovery);
+    }, { ...claimWiring, ports: prOwnerRecoverPorts(flag("--repo"), opts) });
   }
   (io.write ?? console.log)(JSON.stringify(result));
   return result.outcome === "authorized" || result.outcome === "released" ? 0 : 1;
@@ -10882,7 +10895,7 @@ export function archiveWorkerTranscript(
   log: (step: string, extra?: Record<string, unknown>) => void,
 ): { path: string; bytes: number } | undefined {
   try {
-    const capped = capStderrExcerpt(opts.text ?? "", TRANSCRIPT_EXCERPT_CAP);
+    const capped = capStderrExcerpt(withoutPapercutDeclarations(opts.text ?? ""), TRANSCRIPT_EXCERPT_CAP);
     // W1-T4615: `model` is the mount's REQUEST (often an alias); routed/served come only from the result.
     const worker = opts.worker;
     const frontMatter = [
@@ -14417,7 +14430,13 @@ export async function evaluateRiskJudgeDispositionCommand(rest: string[]): Promi
   }
 }
 
-export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps = {}): number {
+export function checkAcceptanceCommand(
+  rest: string[], deps: CheckAcceptanceDeps, stateDir: () => string | undefined,
+): number | Promise<number>;
+export function checkAcceptanceCommand(rest: string[], deps?: CheckAcceptanceDeps): number;
+export function checkAcceptanceCommand(
+  rest: string[], deps: CheckAcceptanceDeps = {}, stateDir?: () => string | undefined,
+): number | Promise<number> {
   // design (i): `--base <ref>`, the same spelling/semantics as `check-proof --base`. Matched and
   // its value token excluded BEFORE the body-file scan below — the identical guard
   // `checkProofCommand` uses to keep an omitted `--base` from ever eating argv[0] (baseFlagIdx is
@@ -14446,28 +14465,41 @@ export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps
   // design (i): trailer → that task's shard, exactly as `reviewCommand` resolves it — falling
   // through to the body block only when the trailer is absent or resolves zero criteria.
   const taskId = reviewTaskIdFromBody(body);
+  if (taskId && stateDir && deps.planPath === undefined) {
+    const publicPlan = (id: string) => verbTaskPlan(id, stateDir);
+    return resolveVerbTask(taskId, publicPlan, stateDir).then(located => {
+      if (!located.ok) reportUnknownAcceptanceTask(taskId, located.error);
+      return reportCheckAcceptance(file, body, baseRef, taskId, located.ok ? located.task : undefined, deps,
+        located.ok && located.catalog === "ops");
+    });
+  }
+
   // W1-T10925: the trailer's task resolves in the instance's target plan when cwd's lacks it.
   const located = deps.planPath === undefined && taskId ? verbTaskPlan(taskId) : undefined;
-  if (located && !located.ok) {
-    // The body may still supply acceptance criteria, but an unresolved trailer must remain
-    // visible: the operator needs every searched plan and the target checkout's --repo-root.
-    console.error(`rmd check-acceptance: unknown task '${taskId}' (${located.error}); checking the body Acceptance: block`);
-  }
+  if (located && !located.ok) reportUnknownAcceptanceTask(taskId!, located.error);
   const planPath = deps.planPath ?? (located?.ok ? located.planPath : join(repoRoot, "plan", "tasks.yaml"));
-  let criteria: AcceptanceCriterion[] = [];
-  let declaredFilesForTrailer: string[] = [];
+  let task: Task | undefined;
   if (taskId) {
     try {
-      const plan = loadPlan(planPath);
-      const t = plan.byId.get(taskId);
-      if (t?.acceptance?.length) criteria = t.acceptance;
-      // W1-T2669: read off the SAME task object, never a second plan load.
-      declaredFilesForTrailer = t?.files ?? [];
+      task = loadPlan(planPath).byId.get(taskId);
     } catch {
       // A bad/absent plan is not this command's concern either — fall through to the body,
       // exactly like reviewCommand's own catch does.
     }
   }
+  return reportCheckAcceptance(file, body, baseRef, taskId, task, deps, false);
+}
+
+function reportUnknownAcceptanceTask(taskId: string, error: string): void {
+  console.error(`rmd check-acceptance: unknown task '${taskId}' (${error}); checking the body Acceptance: block`);
+}
+
+function reportCheckAcceptance(
+  file: string, body: string, baseRef: string | undefined, taskId: string | undefined,
+  task: Task | undefined, deps: CheckAcceptanceDeps, ops: boolean,
+): number {
+  let criteria = task?.acceptance ?? [];
+  const declaredFilesForTrailer = task?.files ?? [];
   const trailerResolved = criteria.length > 0;
 
   const d = acceptanceBlockDiagnostics(body);
@@ -14475,7 +14507,7 @@ export function checkAcceptanceCommand(rest: string[], deps: CheckAcceptanceDeps
 
   // design (ii): name the SOURCE, not only the count.
   const source = trailerResolved
-    ? `${taskId}'s shard via the body trailer`
+    ? `${taskId}'s ${ops ? "ops catalog shard" : "shard"} via the body trailer`
     : criteria.length
       ? "the body Acceptance: block"
       : "NONE (fail closed — nothing to judge is never a pass)";
@@ -22801,10 +22833,14 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       const config = configFor();
       const ledgerPath = ledgerPathFor(config);
       const stateDir = dirname(ledgerPath);
+      const sized: Array<{ name: string; bytes: number }> = [];
       const pressure = readLedgerCorpusPressure(stateDir, {
         readdir: readdirSync,
         sizeOf: (path) => statSync(path).size,
+        onRotation: (name, bytes) => sized.push({ name, bytes }),
       });
+      writeLedgerColdShadowCutoff(stateDir, sized, DEFAULT_LEDGER_COMPACTION_TRIGGER.maxArchiveBytes, clock,
+        (path, content) => writeAtomic(path, content));
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
       return decideLedgerCompaction(pressure, lastFiredAtMs, clock.now());
     });
@@ -23405,6 +23441,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
           model: baseMount.model, billing: baseMount.provider === "cash" ? "cash" : "subscription",
           effort: baseMount.effort, tools: true },
         replay,
+        readCadenceCompletions: readMeasurementCadenceCompletions,
       });
       // W1-T3970: the pure plan reconciler is only useful when this production hook supplies the
       // same shard bytes and credit projection as `rmd plan-reconcile`. Build the map once per
@@ -29241,6 +29278,12 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
     // W1-T12221: the seal is async only, as the landing of W1-T12199 is.
     ...(opts.taskFilesLanding ? { landTaskFiles: (inputs: TaskFileInput[], at?: PlanDestinationRepository) => landTaskFilesAsync(at?.checkoutDir ?? opts.repoDir, inputs, {
       ...opts.taskFilesLanding!, targetRepository: at ? { owner: at.owner, repo: at.repo } : { owner: opts.owner, repo: opts.repo }, log: opts.log, lane: opts.name,
+      // Papercut body proofs assert the new shard's contents in the destination candidate.
+      planPrPreflight: opts.taskFilesLanding!.planPrPreflight ?? (at && opts.name === "papercuts"
+        ? (sha, pr) => planPrPreflightAtCommitAsync(at.checkoutDir, sha, {
+          ...pr, codeRoot: opts.repoDir, bodyProofRoot: "plan",
+        }, { log: opts.log })
+        : undefined),
       // W1-T13169: the id was reserved in the public repository, so a destination landing releases it there.
       ...(at ? { reservationGitAsync: (args: string[]) => gitAt(opts.repoDir)(...args) } : {}),
     }) } : {}),
@@ -29417,11 +29460,11 @@ function* gardenLandSteps(
     const at = target === "own" ? undefined : target;
     return yield* landSealedTaskFiles(opts, paths, sealed, (inputs) => io.landTaskFiles!(inputs, at));
   }
-  if (target !== "own") return yield* gardenLandInDestination(opts, root, branch, landing, io, target);
-  if (only) {
+  if (opts.name === "papercuts" || (only && target === "own")) {
     opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: "a checkout that files only task files lands each path under plan/tasks.d with its criterion" });
     return undefined;
   }
+  if (target !== "own") return yield* gardenLandInDestination(opts, root, branch, landing, io, target);
   return yield* gardenCommitAndOpen(opts, root, branch, landing, io, { owner: opts.owner, repo: opts.repo });
 }
 
@@ -29543,7 +29586,7 @@ function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string
  *  the selector-shadow checkout. Not listed: `gate` (it also lands .github/workflows/ci-gate.yml), and the gardens that
  *  edit task files they do not file, reserve no id, or land other files: plan, backlog, redesign, queue-judge, test,
  *  config, export, knowledge, machine-judge, review-replay, fix-lane. */
-const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource"]);
+const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"]);
 
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
@@ -29759,8 +29802,33 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const repairs = { stateDir, repoDir: repoRoot, worktreesRoot: worktreesDir(config), owner, repo, log, taskFilesLanding: { stateRoot: config.root } };
       // W1-T14642: the pass reads the ops catalog too, and an ops edit lands through the sealed landing into the plan destination.
       const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
-      const planPass = gardenPass(planGardenSpec(d, ops), d);
-      const planAndOps: RegisteredGardenPass = Object.assign(async () => { await planPass(); await ops.settled(); }, { due: planPass.due });
+      let opsRead: Promise<Awaited<ReturnType<typeof ops.read>>> | undefined;
+      const readOps = () => (opsRead ??= Promise.resolve(ops.read()));
+      const planPass = gardenPass(planGardenSpec(d, { ...ops, read: readOps }), d);
+      const census = planStateAgreementGarden(d, readOps,
+        (plan) => planGardenReadinessAccessors(plan, ledgerPathFor(config), buildBatchedGithub(owner, repo, {
+          commitTrailerIndex: buildCommitTrailerIndex({ slug: `${owner}/${repo}`, cwd: repoRoot }),
+          // Keep census refreshes in memory while using the board's existing seed.
+          snapshotCache: {
+            closedSeed: () => createBoardSnapshotCache(config.root, owner, repo).closedSeed(),
+            issueSeed: () => undefined,
+            commitClosed: () => false,
+            commitIssues: () => false,
+          },
+        })),
+        (fields) => log(PLAN_STATE_AGREEMENT_STEP, fields));
+      const planAndOps = withDue(async () => {
+        try {
+          await planPass();
+          await ops.settled();
+          await census.run();
+        } finally {
+          opsRead = undefined;
+        }
+      }, () => {
+        const planDue = planPass.due!();
+        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || census.due());
+      });
       return withShardRepairs(stateDir, () => runShardRepairPass(repairs), planAndOps, log);
     }
     case "backlog": {
@@ -29796,6 +29864,37 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     }
     // W1-T5454: the scout looks for work nobody asked for -- a recurring failure-shaped ledger step no task
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.
+    case "papercuts": {
+      const d: GardenerDeps<GardenCheckout, PrState | Promise<PrState>> = deps("papercuts");
+      // A sealed landing can be in Ops and can contain records from multiple gardens.
+      // Read that repository's PR state without giving this pass authority to close it.
+      delete d.closePr;
+      const targetOf = (url: string) => {
+        const at = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/[1-9]\d*$/i.exec(url);
+        if (!at) return undefined;
+        const named = planDestinationRepository(stateDir);
+        const allowed = [{ owner, repo, checkoutDir: repoRoot }, ...(named.outcome === "named" ? [named] : [])];
+        return allowed.find((target) => target.owner.toLowerCase() === at[1]!.toLowerCase() && target.repo.toLowerCase() === at[2]!.toLowerCase());
+      };
+      d.prState = (url) => {
+        const at = targetOf(url);
+        return at ? gardenPrState(at.owner, at.repo, url, ghJsonAsync) : "unknown";
+      };
+      d.pendingSignal = (url) => {
+        const at = targetOf(url);
+        if (!at) return undefined;
+        const open = readOpenBoardSnapshot(config.root, at.owner, at.repo);
+        return gardenPendingSignal(url, open.ok ? open.snapshot.rows : undefined, readOriginMainSha(at.checkoutDir));
+      };
+      const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
+      const spec = papercutGardenSpec(d, {
+        identifyTool: async (publicCommit) => productionPapercutToolResolver(repoRoot,
+          publicCommit === undefined ? undefined : await readPapercutRepositoryPaths(repoRoot, publicCommit)),
+        readOpsPlan: ops.read,
+        prepareMinter: () => prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions),
+      });
+      return withDue(() => runPapercutGarden(spec, d), () => gardenPassDue(spec, d));
+    }
     case "scout": {
       const d = deps("scout");
       return gardenPass(scoutGardenSpec(d, { mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions) }), d);
@@ -38646,7 +38745,9 @@ function createInboxBakeoffReplay(
     const runId = `BAKEOFF-${Date.now()}`;
     const ledgerPath = ledgerPathFor(config);
     const log = (step: string, extra: Record<string, unknown> = {}) =>
-      appendLedger(ledgerPath, { run_id: runId, task_id: "inbox-bakeoff", step, lane: "inbox-bakeoff", ...extra });
+      appendLedger(ledgerPath, { run_id: runId, task_id: "inbox-bakeoff", step, lane: "inbox-bakeoff", ...extra,
+        ...(step === "worktree.add" ? { bakeoff_mode: candidates === undefined ? "manual" : "cadence" } : {}),
+      });
     const settingsFile = renderWorkerSettings({
       templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
       hooksDir: join(resolveInstallRoot(config), "hooks"),
@@ -38717,7 +38818,11 @@ function createInboxBakeoffReplay(
       }, runId });
       for (const row of rows) {
         const refusal = refusals.get(row.candidate);
-        if (refusal) row.label += ` PARTIAL (${refusal})`;
+        if (refusal) {
+          row.label += ` PARTIAL (${refusal})`;
+          row.status = "partial";
+          row.refusal = refusal;
+        }
       }
       console.log(`inbox-bakeoff: ${proposals.length} proposals (${proposals.map((p) => p.id).join(", ")}) on branch ${branch}\n`);
       return rows;
@@ -38802,7 +38907,12 @@ export function buildInboxDraftHook(
         log("inbox.draft_outbox_flush_deferred", { outcome: e.outcome, error: e.message });
       }
       const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
-      if (proposals.length === 0) return; // no active proposals — no spend
+      // 2026-12-03: every start the sweep makes holds the next one off for INBOX_DRAFT_BATCH_MIN_GAP_MS, so a start that
+      // drafts nothing writes why. Without these rows the 18:58 to 21:32Z gap on 12-01 had no cause in the ledger.
+      if (proposals.length === 0) { // no active proposals — no spend
+        log("inbox.draft_batch.skipped", { reason: "no open proposals" });
+        return;
+      }
       const ledgerPath = planningStore?.ledgerPath ?? ledgerPathFor(config);
 
       const draftsPath = join(inboxRoot, "state", "inbox-drafts.json");
@@ -39004,7 +39114,10 @@ export function buildInboxDraftHook(
         return { proposal, batch: deferred && deferred.generation === inboxDraftGeneration(proposal) ? deferred.batch : 0 };
       }).sort((a, b) => a.batch - b.batch).slice(0, DAEMON_DRAFT_BATCH_CAP);
       const due = selected.map(({ proposal }) => proposal);
-      if (due.length === 0) return;
+      if (due.length === 0) {
+        log("inbox.draft_batch.skipped", { reason: "nothing due", proposals: population.length });
+        return;
+      }
 
       // W1-T2561: report how much eligible work the cap leaves for a later poll.
       log("inbox.draft_batch", {
@@ -39132,6 +39245,17 @@ export function buildDepsReadinessAccessors(plan: Plan, deriveDeps: DeriveDeps):
   return { isMerged, depsUnobservable };
 }
 
+/** The shadow census reads one indexed ledger snapshot and keeps any learned credit in memory. */
+export function planGardenReadinessAccessors(plan: Plan, ledgerPath: string, github: GitHub): ReturnType<typeof buildDepsReadinessAccessors> {
+  const { lines, index } = readLedgerSnapshot(ledgerPath);
+  let credit = loadCreditStore(defaultCreditStorePath(ledgerPath));
+  return buildDepsReadinessAccessors(plan, {
+    ledgerPath, github, ledgerIndex: index, readLedger: () => lines, skipUncreditedBuildWarning: true,
+    readCreditStore: () => credit,
+    writeCreditStore: (next) => { credit = next; },
+  });
+}
+
 /** W1-T4075: {@link buildDepsReadinessAccessors}' two answers, read from a tick-read generation's
  *  projection of the same plan instead of re-deriving each task. A task absent from it is absent
  *  from the plan, so it answers `undefined` exactly as the deriving accessor does. */
@@ -39238,7 +39362,12 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   const { owner, repo } = instancePlan.target ?? resolveOwnerRepo();
 
   // W1-T12715: tasks held for an operator answer come first; the console reads the same gates.
-  const held = renderHeldTaskQuestions(projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`));
+  const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath), readCatalog: deps.readInboxCatalog });
+  const held = renderHeldTaskQuestions([
+    ...projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`),
+    // An ops answer can stay in instance state without copying it to the public question store.
+    ...projectHeldTaskQuestionGates(tasks.slice(plan.tasks.length), readTaskInputAnswer(repoRoot, ledgerPath)),
+  ]);
   if (held) console.log(held);
   const registryPath = join(config.root, "state", "inbox-proposals.json");
   const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
@@ -39693,11 +39822,9 @@ export async function routeAdaptiveLifetimePressure(
       .filter((row) => streakRefusal(row) === undefined)
       .map((row) => `${String(row.verdict ?? "unavailable")}: ${String(row.reason ?? row.stage ?? "no reason recorded")}`);
     const ruling = latestLifetimeOperatorRuling(task.note);
-    const key = `${task.id}:adaptive-lifetime=${attributableDispatches}:capacity=${capacityRefusals}:` +
-      `open=${openPrEvidence}:merged=${mergeEvidence}:last=verdict:${lastVerdict}:${terminalRows.length}` +
-      (ruling ? `:ruling=${ruling.date}:${ruling.decision}` : "") +
-      // W1-T13754: an amended contract is a new observed state, so a verdict about the old one is not reused.
-      `:contract=${lifetimeContractDigest(task)}`;
+    const key = lifetimeObservationKey({ taskId: task.id, attributableDispatches, capacityRefusals,
+      openPrEvidence, mergeEvidence, lastVerdict, terminalVerdicts: terminalRows.length,
+      ruling, contractDigest: lifetimeContractDigest(task) });
     if (attributableDispatches === 0) {
       infraOnly.push(task.id);
       if (!rows.some((row) => row.step === "dispatch.lifetime_pressure.infra_only" && row.task_id === task.id && row.observed_state === key)) {
@@ -39737,9 +39864,10 @@ export async function routeAdaptiveLifetimePressure(
       log: (step, fields) => appendLedger(deps.ledgerPath, { run_id: deps.runId, step, ...fields } as LedgerLine),
       spawns: deps.shadowJudgeSpawns,
     });
+  const priorRows = await rowsWithArchivedVerifyHumanVerdictsAsync(deps.ledgerPath, rows);
   const result = await routeVerifyHumanBacklog(shards, {
     judge: async (shard) => rulings.get(observedStateKey(shard)) ?? judge(shard),
-    priorVerdicts: priorVerifyHumanVerdicts(await rowsWithArchivedVerifyHumanVerdictsAsync(deps.ledgerPath, rows)),
+    priorVerdicts: priorVerifyHumanVerdicts(latestLifetimeVerdictRows(priorRows)),
     maxJudged: tasks.length,
     stageProposal: (proposal) =>
       void stageInboxProposalOnce(join(deps.config.root, "state", "inbox-proposals.json"), proposal),
@@ -46542,9 +46670,8 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["preflight", async (rest) => await preflightCommand(rest)],
   ["emissions", (rest) => emissionsCommand(rest)],
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
-  ["check-proof", (rest) => withSyncChildReservation("check-proof", () => checkProofCommand(rest, {}, USAGE), {
-    bindSelf: true, onOpened: reservation => recordValidationShadow("check-proof", reservation),
-  })],
+  // W1-T15792: host memory admits it before that reservation opens.
+  ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, USAGE))],
   ["reap-branches", (rest) => reapBranchesCommand(rest)],
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: USAGE, commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
@@ -46604,7 +46731,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["skill-eval", async (rest) => await skillEvalCommand(rest,
     skillEvalProductionInput(repoRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk))],
   ["procedures", (rest) => proceduresCommand(rest, proceduresProductionInput())],
-  ["check-acceptance", (rest) => checkAcceptanceCommand(rest)],
+  ["check-acceptance", (rest) => checkAcceptanceCommand(rest, {}, instanceStateDirIfConfigured)],
   ["next-task-id", async (rest) => await withGhTransportFloorMode("wait", () => nextTaskIdCommand(rest))],
   ["migration-preview", (rest) => withGhTransportFloorMode("enforce", () => previewPlanTaskMigration(rest))],
   ["move-task", (rest) => withGhTransportFloorMode("enforce", () => movePlanTask(rest, { ledger: (row) => appendLedger(ledgerPathFor(loadConfig()), row) }))],
@@ -47317,8 +47444,22 @@ export {
   type StrikeRegime,
 } from "./lib/tick-read-worker.js";
 
+function isPapercutRmdVerb(name: string): boolean {
+  return COMMANDS.some((command) => command.name === name);
+}
+
+function productionPapercutToolResolver(repoRoot: string, repositoryPaths?: ReadonlySet<string>) {
+  return papercutToolResolver(repoRoot, isPapercutRmdVerb, {
+    // Generic review/manual runs use the same implementation report contract.
+    claude: [...IMPLEMENT_CLAUDE_TOOLS, ...Object.values(GENERIC_ROUTE_TOOL_BOUNDS).flat(), WORKER_RULE_TOOL_NAME],
+    cash: OPENWEIGHT_FUNCTIONS,
+    repositoryPaths,
+  });
+}
+
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    papercutTool: productionPapercutToolResolver,
     // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
     get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
     BRANCH_NAME_CONTRACT_PART,

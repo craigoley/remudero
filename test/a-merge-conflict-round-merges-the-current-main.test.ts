@@ -144,6 +144,8 @@ function mergeRound(f: StaleMain, opts: { strikeCap?: number; guardRoundHead?: b
       log: (step: string, extra?: Record<string, unknown>) => rows.push({ step, task_id: TASK_ID, ...(extra ?? {}) }),
       say: () => {},
       account: (r: WorkerResult) => r,
+      // The pushed head's provenance is read from the worktree, never from GitHub.
+      readHeadShaForProvenance: () => f.wt.git("rev-parse", "HEAD"),
     } as Run["deps"],
   };
   return { run, rows, pushes, issuesFiled, spawns: () => spawns };

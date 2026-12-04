@@ -203,7 +203,9 @@ async function* refusedStream(): AsyncGenerator<unknown> {
 
 test("collectWorkerResult detects the refusal from the SDK's own post-envelope throw", async () => {
   const r = await collectWorkerResult(refusedStream(), { childEnvKeys: [] });
-  assert.equal(r.subtype, "success", "the envelope really does say success — this is the input the defect fed on");
+  // W1-T15943: the envelope says success, but this is an error result, so it is written as one; the envelope's word stays.
+  assert.equal(r.subtype, "error_during_execution", "an error result is never written as success");
+  assert.equal(r.outputRetention?.originalSubtype, "success", "the envelope really does say success — this is the input the defect fed on");
   assert.equal(r.isError, true);
   assert.ok(r.usageRefusal, "the refusal must survive the swallow, where the message still exists");
   assert.equal(r.usageRefusal?.matched, "You've hit your session limit");

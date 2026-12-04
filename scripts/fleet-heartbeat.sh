@@ -1,115 +1,28 @@
 #!/usr/bin/env bash
-# fleet-heartbeat — the mini says "I am still here", on a cadence, to somewhere off the mini.
+# fleet-heartbeat publishes off-host liveness even when the fleet has no work.
+# .github/workflows/fleet-heartbeat-watch.yml detects silence. Keep the reporter independent
+# of the daemon and its Node stack: emptied node_modules can strand a still-running daemon.
 #
-# THE GAP THIS CLOSES. Every off-machine write this fleet makes is ACTIVITY-CONDITIONAL: a branch
-# push when a run produces code, a PR comment when a review posts, `gh issue create` when
-# something escalates. Nothing leaves the machine on a cadence. So during a genuinely quiet
-# period a healthy fleet and a dead one are BYTE-IDENTICAL from outside the machine, and the
-# operator learns nothing — for hours, or until he happens to try. This script is the missing
-# signal; .github/workflows/fleet-heartbeat-watch.yml is the thing that notices its absence.
+# Daemon liveness mirrors deriveLastPoll (src/lib/daemon-health.ts). Every continuing tick
+# logs some daemon.* step, so take the maximum UTC timestamp across the ledger union.
 #
-# ── THE REPORTER MUST NOT DEPEND ON THE THING IT REPORTS ON ────────────────────────────────────
-# This is PLAIN BASH AND GIT. Not an `rmd` verb, not node, not tsx, and it must stay that way.
-# `bin/rmd` is nine lines of bash ending in `exec "$DIR/node_modules/.bin/tsx" …`, so an emptied
-# `node_modules` kills EVERY verb and the launchd supervisor while the already-running daemon
-# keeps serving from resident memory — the fleet looks alive and cannot restart. That happened
-# twice in one week. A heartbeat written as a verb dies in exactly that state, and its silence is
-# then indistinguishable from a power cut. Written in bash it survives, and beats with a payload
-# that NAMES the failure. Adding a node/tsx dependency here silently re-opens that hole.
+# Git plumbing publishes a parentless commit to a dedicated branch without touching the index
+# or worktree, which checkCliFreshness requires clean. A private object store (W1-T10756)
+# keeps beat objects out of the install clone. The watcher reads the branch with github.token.
+# Exit 0 means liveness was published, even if the fleet is unhealthy or the supplement fails.
+# Exit 1 means liveness could not be published.
 #
-# ── THE PAYLOAD CARRIES DAEMON LIVENESS, NOT MERELY ITS OWN EXISTENCE ─────────────────────────
-# A beat that only proves the cron fired is a GREEN LIGHT ON A DEAD FLEET, which is worse than no
-# light at all. So each beat carries the daemon's own last-poll timestamp, read from the ledger.
-#
-# WHY THE `daemon.` PREFIX AND NOT ANY SINGLE STEP. This mirrors `deriveLastPoll`
-# (src/lib/daemon-health.ts) deliberately, rather than inventing a second liveness rule that
-# could disagree with the console's. That function's own header records the finding: `runDaemon`
-# (src/lib/daemon.ts) has NO single ledger step that fires unconditionally every tick —
-# `daemon.pause`, `daemon.headroom`, `daemon.idle` and `daemon.iteration` each fire on a
-# DIFFERENT branch — but every branch that does not exit the process logs at least one
-# `daemon.`-prefixed line before its next tick. The MAX `ts` over the prefix is therefore a real,
-# always-advancing signal. DO NOT add a new unconditional log call to get one; the signal exists.
-# Like `deriveLastPoll`, this takes the MAX rather than the last line — ISO-8601 UTC sorts
-# lexicographically, so `sort | tail -1` is a true max and never assumes ledger append order.
-#
-# ROTATION CANNOT CORRUPT THIS, and nobody should have to rediscover that. `rotateLedger`
-# (src/lib/ledger.ts) keeps only MAX_RETAINED_LINES_PER_STEP = 200 newest lines PER STEP and
-# gzips the rest into `state/ledger.<ts>.ndjson.gz`. A heartbeat reads the MOST RECENT
-# `daemon.`-prefixed line, never a COUNT, so it is indifferent to how many older ones were
-# archived — unlike `priorActionsFromLedger`'s ABSENT_REPUSH_CAP, which counts and therefore had
-# to join DECISION_RELEVANT_LEDGER_STEPS. This reads one line. It needs no registry entry.
-#
-# ── TRANSPORT: A FORCE-PUSHED ROOT COMMIT ON A DEDICATED BRANCH ───────────────────────────────
-# No new credential. The fleet pushes branches continuously, and `writeDaemonPlist`
-# (src/lib/launchd.ts) sets HOME in the unit's closed PATH+HOME allowlist, which is why `git` and
-# `gh` work unattended. Readable from a phone as a branch's last-commit time and subject line.
-#
-# NOT a gist (outside the repo, needs token scope beyond `github.token`, so the watcher could not
-# read it). NOT an issue body (every edit notifies, and it collides with the needs-human lane the
-# watcher itself delivers into). NOT `repository_dispatch` (also needs a token beyond
-# `github.token`, with no advantage over a branch).
-#
-# THE WORKING TREE IS NEVER TOUCHED. This uses git PLUMBING only — hash-object, mktree,
-# commit-tree — so there is no `git add`, no index write, no branch switch, and no checkout
-# mutation. That is load-bearing: `checkCliFreshness` (src/lib/self-sync.ts) refuses verbs on a
-# dirty checkout, and the operator checkout is the one the launchd daemon loads its code from. A
-# heartbeat that dirtied it would break the fleet it exists to watch.
-#
-# EACH BEAT IS A FRESH ROOT COMMIT (no parent) force-pushed over the branch, so the branch is
-# always exactly one commit and never grows. The beat's three objects are written into an object
-# store PRIVATE to that beat (W1-T10756), created under ${RMD_ROOT}/state and removed after the push,
-# so the checkout the script runs from gains no loose objects: it is the converged install the
-# launcher fetches, and nothing there should have to gc a beat's leavings.
-#
-# ── EXIT CODES ────────────────────────────────────────────────────────────────────────────────
-# 0 = the beat was published (whatever it SAID about the fleet's health — a beat reporting a dead
-#     daemon is a SUCCESSFUL beat; the verdict travels in the payload, not the exit code).
-# 1 = liveness could not be published; the watcher will eventually see the silence.
-# A failed consumer supplement leaves the confirmed liveness beat on the remote and exits 0.
-#
-# ── INSTALLING IT ON THE MINI ─────────────────────────────────────────────────────────────────
-# Every five minutes, from the operator checkout, e.g. a launchd agent with
-# StartInterval 300 and ProgramArguments [<checkout>/scripts/fleet-heartbeat.sh], or a crontab
-# line `*/5 * * * * <checkout>/scripts/fleet-heartbeat.sh >/dev/null 2>&1`. It needs no
-# arguments. The watcher's staleness threshold is derived from that five-minute interval — see
-# STALE_AFTER_MINUTES in .github/workflows/fleet-heartbeat-watch.yml before changing the cadence.
-#
-# ── INSTALLING IT ON A CONTAINER HOST (W1-T483) ───────────────────────────────────────────────
-# The Azure host runs the fleet as docker containers and has NO launchd. A host `crontab` line is
-# the install surface, and it is the same one this script's own header already documents:
-#
+# Schedule every five minutes. See STALE_AFTER_MINUTES in the watcher before changing cadence.
+# Use host cron on container hosts (W1-T483) so the beat survives a daemon container's exit:
 #   */5 * * * * RMD_ROOT=<state-root> RMD_HEARTBEAT_BRANCH=heartbeat-<host> \
 #               <checkout>/scripts/fleet-heartbeat.sh >/dev/null 2>&1
-#
-# THE REPORTER MUST NOT RUN INSIDE THE THING IT REPORTS ON, and on a container host that stops
-# being a philosophical point and becomes the whole defect. A beat scheduled INSIDE
-# `remudero-daemon` dies at the same instant the daemon does, so the one condition it exists to
-# report is the one it can never report — and the container also reads "Up N minutes" while the
-# daemon process is gone (the entrypoint shell and its restart-throttle `sleep` keep it alive), so
-# the container's own status cannot stand in either. A SIDECAR container is closer but still wrong
-# twice over: it would need the docker socket mounted to read the restart budget below, which is a
-# privilege escalation for a reporter, and it is itself a container that can be stopped by the same
-# hand or the same host problem. A HOST cron entry has neither objection: it survives every
-# container, it already has docker, and it is plain bash and git — which is the one constraint this
-# script may never trade away (see the header above: an emptied `node_modules` kills every `rmd`
-# verb while the resident daemon keeps serving, and a beat written as a verb goes silent in exactly
-# that state).
-#
-# ── ONE BRANCH PER HOST. TWO HOSTS ON ONE BRANCH IS THE DEFECT, NOT A TIDINESS ISSUE ──────────
-# Each beat is a FORCE-PUSHED PARENTLESS COMMIT, so a branch holds exactly one beat and no history.
-# Two hosts beating to the same branch therefore OVERWRITE each other, and the watcher — which
-# measures `now - last commit` on that branch — reads the freshest of them. A healthy host then
-# masks a dead one completely: measured 2026-08-14, the Azure fleet was down 2h56m while this
-# branch kept reporting `daemon live`, truthfully, about the mini. So SET
-# `RMD_HEARTBEAT_BRANCH` PER HOST and list every branch in the watcher's `HEARTBEAT_BRANCHES`.
-# The default is left at `heartbeat` so an already-installed host keeps beating where it does.
-#
-# Overrides, all optional: RMD_ROOT (config.root), RMD_HEARTBEAT_BRANCH, RMD_HEARTBEAT_REMOTE,
-# RMD_HEARTBEAT_CONTAINER (the container whose restart budget to read; `none` to skip).
+# On launchd, use StartInterval 300 and ProgramArguments [<checkout>/scripts/fleet-heartbeat.sh].
+# Give each host its own RMD_HEARTBEAT_BRANCH and list it in HEARTBEAT_BRANCHES. A shared branch
+# lets healthy hosts overwrite evidence of a dead host (Azure outage, 2026-08-14).
+# Optional overrides: RMD_ROOT, RMD_HEARTBEAT_BRANCH, RMD_HEARTBEAT_REMOTE,
+# RMD_HEARTBEAT_CONTAINER (use `none` to skip its restart budget).
 
-# NOT `set -e`, deliberately. Every probe below is BEST-EFFORT and a probe that cannot answer is
-# itself diagnostic — "the ledger is unreadable" is a finding, not a reason to abort the beat.
-# `-e` would turn the most alarming states this script exists to report into silence.
+# Keep probes best-effort: `set -e` would turn an unreadable probe into a missing heartbeat.
 set -uo pipefail
 
 registry_shadow_observe() { :; }
@@ -155,21 +68,15 @@ BRANCH="${RMD_HEARTBEAT_BRANCH:-heartbeat}"
 REMOTE="${RMD_HEARTBEAT_REMOTE:-origin}"
 PAYLOAD_FILE="heartbeat.txt"
 
-# heartbeat-mini is retired. Keep the historical branch readable for incident evidence, but make
-# every stale cron/launchd installation a hard no-op before it reads state or invokes git. This is
-# intentionally here, rather than only in the installer or watcher: the scheduler is the defect
-# surface, and an old scheduler must not be able to publish again after a code update.
+# Reject stale cron or launchd invocations for retired heartbeat-mini before any state or Git
+# access. Keep the historical branch readable for incident evidence.
 if [ "$BRANCH" = "heartbeat-mini" ]; then
   echo "fleet-heartbeat: heartbeat-mini is retired; no write performed." >&2
   exit 0
 fi
 
-# ── config.root ───────────────────────────────────────────────────────────────────────────────
-# `configPath()` (src/lib/config.ts) is ~/.config/remudero/config.json and `root` defaults to
-# ~/Remudero there; `ledgerPathFor(config)` (src/run-task.ts) is join(root, "state",
-# "ledger.ndjson"). Read with grep rather than a JSON parser on purpose: jq is not guaranteed
-# present, and this script may not reach for node. A malformed or absent config falls back to the
-# same default the TypeScript uses, and says so in the payload rather than failing.
+# Read config.root with grep so the reporter needs neither jq nor Node. Missing or malformed
+# ~/.config/remudero/config.json falls back to ~/Remudero as in src/lib/config.ts.
 CONFIG_FILE="${HOME}/.config/remudero/config.json"
 ROOT_SOURCE="default"
 RMD_ROOT="${RMD_ROOT:-}"
@@ -183,46 +90,20 @@ fi
 LEDGER="${RMD_ROOT}/state/ledger.ndjson"
 STATE_FILE="${RMD_ROOT}/state/heartbeat-last.txt"
 
-# ── ONE BEAT AT A TIME (W1-T3627) ─────────────────────────────────────────────────────────────
-# MEASURED 2026-09-15, on a fleet that was down 75 minutes: this script is the only zgrep caller
-# in the tree, it scans LEDGER_UNION_GLOB twice, and on the Azure host that union is 359 files and
-# 271 MB. One scan is 7.2s on an idle box — a 2.4% duty cycle at the 5-minute cron cadence, and
-# entirely fine. THE COST IS NOT THE DEFECT; THE FEEDBACK LOOP IS. Once anything slows the host a
-# scan passes five minutes, cron fires regardless, and two concurrent scans are slower than one,
-# so the next overlaps too. The process table at the collapse held 56 CONCURRENT zgreps — roughly
-# 28 instances alive at once, none of them finishing — with load 221 on 8 cores and available
-# memory FLAT at 0.9 GiB for an hour. Flat, not sawtoothing, because nothing ever completed and
-# released.
-#
-# THE GUARD IS IN THE SCRIPT, SO IT SURVIVES A HOST RE-PROVISION AND COVERS EVERY INVOCATION.
-# Not in the crontab: a `flock` in the cron line works, but the crontab is hand-maintained host
-# state that no repo file provisions, so a fresh host build (a re-provision) loses it, and it
-# protects only that one caller anyway. Guarding the script instead means the guard ships with the
-# repo and covers every invocation however it is scheduled — cron, a systemd timer, an operator
-# running it by hand.
-#
-# -n, NEVER -w: a late beat must SKIP, not queue. Queuing is what stacking is.
-#
-# flock is an FD LOCK, released by the kernel when the holder exits, so a lock FILE left on disk
-# never wedges a later beat and there is no stale-lock recovery to get wrong.
-#
-# RE-ENTRANCY IS READ FROM THE ENVIRONMENT, because `exec` replaces this process and the child has
-# no other way to know it already holds the lock. Without the guard this would exec itself forever.
+# Serialize every invocation in the script (W1-T3627). Overlapping scans amplified disk pressure
+# until no beat finished on 2026-09-15. `flock -n` skips a late beat and the kernel releases its
+# FD lock at exit. The re-exec guard lives in the environment to prevent recursive locking.
 if [ -z "${RMD_HEARTBEAT_LOCK_HELD:-}" ]; then
   HEARTBEAT_LOCK="${RMD_ROOT}/state/heartbeat.lock"
   mkdir -p "${RMD_ROOT}/state" 2>/dev/null || true
-  # FAIL OPEN ON A HOST WITHOUT flock (macOS ships none): an unguarded beat is the behaviour that
-  # existed before this block, whereas refusing to beat at all would delete the signal entirely.
+  # Keep beating on hosts without flock, including macOS.
   if command -v flock >/dev/null 2>&1; then
     export RMD_HEARTBEAT_LOCK_HELD=1
     exec flock -n "$HEARTBEAT_LOCK" "$0" ${registry_shadow_forward[@]+"${registry_shadow_forward[@]}"} "$@"
   fi
 fi
 
-# ── portable time helpers ─────────────────────────────────────────────────────────────────────
-# The beat runs on macOS (BSD date); the watcher that reads it runs on ubuntu-latest (GNU date).
-# Try GNU first, fall back to BSD, and return empty rather than a wrong number if neither parses —
-# an unparseable timestamp must read as UNKNOWN, never as age zero, which would look healthy.
+# Try GNU date, then BSD date. An unparseable timestamp has unknown age.
 epoch_of() {
   local iso="$1" out
   [ -n "$iso" ] || return 0
@@ -245,10 +126,7 @@ human_age() {
 NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NOW_EPOCH="$(date -u +%s)"
 
-# ── probe: is the CLI usable at all? ──────────────────────────────────────────────────────────
-# One stat plus one count. This names the failure that has now happened twice — an emptied
-# node_modules under a running daemon — and it is the single most valuable field in the payload,
-# because it is the one state a heartbeat written as an `rmd` verb could never report.
+# Check whether the CLI can run so the heartbeat can report an emptied node_modules.
 TSX_PATH="${INSTALL_DIR}/node_modules/.bin/tsx"
 if [ -x "$TSX_PATH" ]; then TSX_PRESENT="yes"; else TSX_PRESENT="no"; fi
 if [ -d "${INSTALL_DIR}/node_modules" ]; then
@@ -271,9 +149,7 @@ DAEMON_LAST_TS=""
 DAEMON_LAST_STEP=""
 DAEMON_BOOT_TS=""
 DAEMON_BOOT_SHA=""
-# W1-T494: initialised HERE, above the readability guard, so an unreadable ledger publishes
-# "unknown" rather than leaving the field unset — the same law the restart/build-sha probes state:
-# DEGRADE TO ABSENT, NEVER TO A LITERAL THAT READS AS HEALTHY.
+# W1-T494: initialize to unknown before checking ledger readability.
 STALE_PIN_SHA=""
 STALE_PIN_NEW_SHA=""
 STALE_PIN_TS=""
@@ -286,40 +162,17 @@ LEDGER_STATE="ok"
 if [ ! -r "$LEDGER" ]; then
   LEDGER_STATE="unreadable — no ledger at ${LEDGER}"
 else
-  # `appendLedger` (src/lib/ledger.ts) serialises `{ ts, ...line }`, so every record begins
-  # literally `{"ts":"…"` with no whitespace — that anchor is why one sed extracts the timestamp
-  # unambiguously without a JSON parser. A torn or differently-shaped line simply does not match
-  # and is skipped, which reads as UNKNOWN rather than as a wrong age.
-  # ── THE UNION, NOT THE LIVE FILE (W1-T3227) ─────────────────────────────────────────────────
-  # The live ledger STRUCTURALLY CANNOT answer "when did the daemon last poll", and reading it
-  # alone produced a five-day-old false STALE on a running fleet. rotateLedger keeps only
-  # DECISION_RELEVANT steps (`daemon.poll` and `daemon.sweep.*` are not among them, so they are
-  # archived as noise on every rotation) and then bounds the health-windowed ones — `daemon.boot`
-  # included — to HEALTH_STEP_RETENTION_WINDOW_MS, fifteen minutes. What survives indefinitely is
-  # the handful of daemon ESCALATION steps, so after any rotation the newest `daemon.*` line in
-  # the live file is whichever escalation last fired, however old.
-  #
-  # MEASURED 2026-09-09 on heartbeat-azure: the 05:08 beat read `STALE — last poll 2h34m ago` and
-  # the 10:05 beat read `STALE — last poll 123h34m ago`. The last poll moved BACKWARD five days in
-  # five hours, which no elapsed time can do; a rotation in between had dropped the recent daemon
-  # lines and left `daemon.headroom_reserve.escalated` from Sept 4 as the newest survivor. The
-  # watch workflow escalated #4782 on that reading.
-  #
-  # So this reads all THREE forms, which is CLAUDE.md's standing rule for any ledger question:
-  # `state/ledger.ndjson`, the plain rotations, and the gzipped ones. A form that matches nothing
-  # contributes nothing; the union is still whatever the other forms hold.
+  # appendLedger writes a leading "ts" field. Torn rows that lack that shape are ignored.
+  # Read the live, plain rotation, and gzipped rotation forms (W1-T3227). Recent daemon.* rows
+  # can rotate out of the live file, leaving an old escalation as its newest row (#4782).
 
-  # ── ONE NEWEST-FIRST PASS, STOPPED WHEN EVERY ANSWER IS FINAL ───────────────────────────────
-  # Three whole-union zgreps per beat read ~6 GB from a disk near its IOPS cap (#11937). This pass
-  # answers T (the max leading ts over `"step":"daemon\.` lines), S (the last daemon step token on
-  # a line carrying `"ts":"<T>"`) and B (the last daemon.boot line). S and B are LAST in union
-  # order (live, plain, gzipped; glob order within each), as `tail -n 1` had them, so an archived
-  # boot still outranks a newer live one: a separate defect, kept here byte-for-byte.
-  # THE STOP: a rotation's stamp bounds every row in it (rotateLedgerLocked; W1-T4100 heals a name
-  # only down to its mtime; compactedArchiveName; the rule rotationWindowMs relies on), so one
-  # stamped a whole second before T cannot change T or S. B is final once no unread file outranks
-  # its file. An unstamped name bounds nothing and is always read; an absent answer is searched
-  # for to the oldest rotation, so "none" means none. LC_ALL=C makes `>` the byte order of `sort`.
+  # One newest-first pass replaces three full scans (#11937). Return the maximum daemon ts T,
+  # the last daemon step on a row at T in union order, and the newest boot by timestamp.
+  # For ties, union order is live, plain, gzip, then glob order within each. File order alone
+  # once let an archived boot outrank a newer live boot (2026-12-03).
+  # A rotation stamp bounds every row (rotateLedgerLocked, compactedArchiveName, W1-T4100).
+  # Skip older rotations only when their stamps rule out every remaining answer. Read unstamped
+  # rotations and continue to the oldest when an answer is absent. LC_ALL=C keeps byte ordering.
   # Falsifier: test/the-beat-answers-its-ledger-questions-in-one-pass.test.ts.
   ledger_union_answers() {
     local _f
@@ -359,7 +212,11 @@ else
             }
           }
         }
-        if (index(line, "daemon") && line ~ /"step":"daemon.boot"/ && r >= bootRank) { bootLine = line; bootRank = r }
+        if (index(line, "daemon") && line ~ /"step":"daemon.boot"/) {
+          ts = ""
+          if (substr(line, 1, 7) == "{\"ts\":\"") { rest = substr(line, 8); p = index(rest, "\""); if (p > 0) ts = substr(rest, 1, p - 1) }
+          if (bootLine == "" || ts > bootMax || (ts == bootMax && r >= bootRank)) { bootLine = line; bootMax = ts; bootRank = r }
+        }
       }
       function scanfile(i,   p, cmd, line, ln) {
         p = path[i]; ln = 0
@@ -380,15 +237,12 @@ else
           while (j >= 1 && (st[ord[j]] < st[k] || (st[ord[j]] == st[k] && ord[j] < k))) { ord[j + 1] = ord[j]; j-- }
           ord[j + 1] = k
         }
-        suf[n + 1] = -1
-        for (k = n; k >= 1; k--) suf[k] = (ord[k] > suf[k + 1]) ? ord[k] : suf[k + 1]
-        haveMax = 0; max = ""; bootRank = -1; bootLine = ""; wantQ = 1
+        haveMax = 0; max = ""; bootRank = -1; bootLine = ""; bootMax = ""; wantQ = 1
         if (n >= 0) scanfile(0)
         for (k = 1; k <= n; k++) {
           i = ord[k]
           if (wantQ && haveMax && st[i] != "~" && st[i] < substr(max, 1, 19)) wantQ = 0
-          if (!wantQ && suf[k] <= bootRank) break
-          if (!wantQ && i <= bootRank) continue
+          if (!wantQ && bootLine != "" && st[i] < substr(bootMax, 1, 19)) break
           scanfile(i)
         }
         print "T=" max
@@ -411,23 +265,10 @@ LEDGER_ANSWERS
     DAEMON_BOOT_SHA="$(printf '%s' "$BOOT_LINE" | grep -o '"head_sha":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
   fi
 
-  # ── probe: the STALE PIN (W1-T494) ───────────────────────────────────────────────────────────
-  # THE DAEMON ALREADY WRITES THIS DOWN AND NOTHING READS IT. `daemonFreshnessFromService`
-  # (src/lib/self-sync.ts) declines to restart on a DIRTY tree, and that guard is CORRECT — a
-  # restart would come back on the same sha, read the same staleness and exit again, which is a
-  # crash loop. So the daemon stays up, correctly, running old code, and logs `daemon.stale_code`
-  # (carrying BOTH old_sha and new_sha) plus `daemon.tree_dirty`. Neither step appears in any
-  # scripts/ or .github/ file, so the condition was invisible from off-host: on the commissioning
-  # host `daemon_boot_head_sha` and `install_head_sha` AGREED while both were ten commits behind,
-  # because the install itself is what failed to advance. Comparing those two can never catch it.
-  #
-  # NO FETCH, AND NO rev-list. Both shas are already in the row, so the distance needs no network
-  # call and no git plumbing — this reads a file the beat already opens, once more.
-  #
-  # NOT ADDED TO DECISION_RELEVANT_LEDGER_STEPS, deliberately: `rotateLedger` retains the 200
-  # newest lines PER STEP, and this reads the MOST RECENT matching line rather than a COUNT, so
-  # archiving cannot change the answer. `ABSENT_REPUSH_CAP` counts and therefore did have to join
-  # that list; this does not.
+  # Stale pin (W1-T494): daemonFreshnessFromService keeps a daemon running on a dirty install
+  # to avoid a restart loop. daemon.stale_code has both SHAs even when boot and install agree
+  # on the same old SHA. Read the latest row without Git or network calls. Rotation retains
+  # the newest row per step, so this probe needs no DECISION_RELEVANT_LEDGER_STEPS entry.
   STALE_LINE="$(grep -F '"step":"daemon.stale_code"' "$LEDGER" 2>/dev/null | tail -n 1)"
   DIRTY_LINE="$(grep -F '"step":"daemon.tree_dirty"' "$LEDGER" 2>/dev/null | tail -n 1)"
   if [ -n "$STALE_LINE" ]; then
@@ -462,9 +303,7 @@ BOOT_EPOCH="$(epoch_of "$DAEMON_BOOT_TS")"
 BOOT_AGE_S=""
 if [ -n "$BOOT_EPOCH" ]; then BOOT_AGE_S="$((NOW_EPOCH - BOOT_EPOCH))"; fi
 
-# The daemon's own poll interval is DEFAULT_POLL_INTERVAL_MS (src/lib/daemon.ts); a poll older
-# than several intervals is stale however healthy the machine underneath it looks. Ten minutes is
-# generous against that default and against a tick that blocked on a slow GitHub read.
+# Allow ten minutes for multiple DEFAULT_POLL_INTERVAL_MS ticks or a slow GitHub read.
 DAEMON_STALE_AFTER_S=600
 if [ -z "$DAEMON_AGE_S" ]; then
   DAEMON_VERDICT="unknown — no daemon.* line in the ledger"
@@ -645,17 +484,10 @@ DISPATCH_LAST_EPOCH="$(epoch_of "$DISPATCH_LAST_TS")"
 DISPATCH_AGE_S=""
 if [ -n "$DISPATCH_LAST_EPOCH" ]; then DISPATCH_AGE_S="$((NOW_EPOCH - DISPATCH_LAST_EPOCH))"; fi
 
-# W1-T13256: THE STALL BOUND IS DERIVED FROM THE FLEET'S OWN CADENCE, NOT A FIXED SIX HOURS.
-# On 2026-11-16 the fleet started nothing for 5h48m while its ordinary cadence was minutes (four
-# dispatches in 27 minutes once unblocked); a fixed 21600 s is many times that cadence and the
-# operator rejects fixed thresholds. The bound is P90 (nearest rank) of the gaps between consecutive
-# dispatches (the W1-T13249 rule, newest 50 gaps within 7 days) times 3: P90 so one long healthy
-# pause (an overnight empty queue) sets the scale without one outlier ruling it, and x3 so a gap
-# has to be three times the fleet's own slow end before it reads stalled. A floor of 1800 s (six
-# beat intervals) stops a burst of back-to-back dispatches from deriving a bound the next ordinary
-# lull would cross. The beat reads only the live ledger: rotation keeps the newest 200 rows per step
-# there and archiving a week for a 5-minute beat is the whole-union read W1-T3227 removed. With
-# fewer than 8 gaps there is nothing to derive from, so the fixed 21600 stays and the source says so.
+# W1-T13256: the stall bound is 3× P90 of the latest 50 dispatch gaps within seven days
+# (W1-T13249), with a 30-minute floor for bursts. With fewer than eight gaps use 21600 s.
+# Use the live ledger's retained rows to avoid a whole-union scan on every beat (W1-T3227).
+# On 2026-11-16 a 5h48m dispatch gap passed under the fixed six-hour threshold.
 DISPATCH_STALL_FALLBACK_S=21600
 DISPATCH_STALL_MIN_GAPS=8
 DISPATCH_STALL_PROBE="$(printf '%s\n' "$DISPATCH_TS_LIST" | LC_ALL=C sort -u | awk -v now="$NOW_EPOCH" '
@@ -709,24 +541,9 @@ fi
 DISK_FREE_KB="$(df -Pk "$RMD_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')"
 [ -n "$DISK_FREE_KB" ] || DISK_FREE_KB="unknown"
 
-# W1-T2767: PER-DEVICE, BECAUSE THE ONE NUMBER ABOVE HAS NEVER ONCE MEASURED THE DISK THAT FILLS.
-#
-# On 2026-09-02 the 29G OS disk hit 100% and the host ran wedged ~25h. `disk_free_kb` read ~102GB
-# green throughout, and correctly: `RMD_ROOT` is a MOUNT of the 126G data disk (dev 66310) while
-# `/` is dev 66306. Three instruments shared that blind spot — this beat, `readDiskHeadroom`
-# (config.root, W1-T2757) and `host-update.sh --reclaim-only` (prunes the docker root, prints
-# `df /`, W1-T2758) — so the pattern, not any one of them, is the finding.
-#
-# WHY THE HOST SIDE HAS TO PUBLISH THIS. The daemon runs INSIDE a container whose `/` is a docker
-# overlay on the data disk; host `/` reaches it only via the `.claude`/`.codex` bind mounts, i.e.
-# incidentally, because those happen to live under /home. An in-container enumeration that reads
-# green today would go silently blind the moment those binds moved. The beat runs on the host and
-# can name the host's own root directly, so this is the reading that cannot be undermined.
-#
-# DEDUPED BY DEVICE, NOT BY PATH: `df -Pk` column 1 is the backing device, so two paths on one
-# filesystem collapse to one row instead of double-reporting the same free space. Every value is
-# `unknown` rather than 0 when unreadable — an unreadable filesystem is never reported as a full
-# one, matching `readDiskFreeBytes`'s own fail-soft discipline.
+# W1-T2767: report host filesystems separately. On 2026-09-02 the OS disk filled while
+# RMD_ROOT on the data disk stayed green (W1-T2757, W1-T2758). A container's overlay or binds
+# cannot reliably represent host /. Dedup by df's device column. Failed reads are unknown.
 df_field() { df -Pk "$1" 2>/dev/null | awk -v c="$2" 'NR==2 {print $c}'; }
 ROOT_FS_FREE_KB="$(df_field / 4)"; [ -n "$ROOT_FS_FREE_KB" ] || ROOT_FS_FREE_KB="unknown"
 ROOT_FS_DEVICE="$(df_field / 1)";  [ -n "$ROOT_FS_DEVICE" ]  || ROOT_FS_DEVICE="unknown"
@@ -744,17 +561,9 @@ for _kb in "$DISK_FREE_KB" "$ROOT_FS_FREE_KB"; do
   esac
 done
 
-# W1-T5549: THE SCRATCH FILESYSTEM, W1-T2767's REMAINING BLIND SPOT. /mnt/scratch is a third device
-# holding every fleet worktree, gate workspace, the read-model, tmp and the 24 GB swapfile; it sat
-# at 87-89% on 2026-10-03 while the two readings above stayed green. A full scratch disk halts
-# builds AND swap, so it is folded into the minimum like the others.
-#
-# `RMD_SCRATCH_ROOT` names it (default /mnt/scratch). A host without one publishes `absent` — a
-# known state, not a failed read — and folds nothing. A scratch path that exists but cannot be read
-# (or answers junk) is `unknown`, which never drags a readable minimum to `unknown` or to 0.
-# DEDUPED BY DEVICE: a scratch path on `/` or on the state disk is free space ALREADY counted, so
-# its reading is published but not folded a second time. An `unknown` device matches nothing, so a
-# numeric reading behind one is still folded — a minimum stays safe either way.
+# W1-T5549: include scratch, which holds worktrees and swap and can fill independently.
+# RMD_SCRATCH_ROOT defaults to /mnt/scratch. A missing root is absent and an unreadable one
+# is unknown. Fold a numeric reading into the minimum unless its known device is already counted.
 SCRATCH_ROOT="${RMD_SCRATCH_ROOT:-/mnt/scratch}"
 if [ -d "$SCRATCH_ROOT" ]; then
   SCRATCH_FS_FREE_KB="$(df_field "$SCRATCH_ROOT" 4)"
@@ -1092,12 +901,8 @@ consumer_${name}_device=${devices}"
   return 0
 }
 
-# The temp-leftover consumer's walk: one `du -sk` for ALL the entries of a temp root and one `df` per root,
-# not one of each per entry (W1-T13190: 1,190 entries cost a Mac beat 117 s in 1,127 du calls). The total,
-# the devices line, the unknown rule and the cut marker mean what consumer_kb's do. The root's device is its
-# first entry's: the entries are direct children of the root, so they live on the root's filesystem. A
-# `du -sk a b c` prints one `kb<TAB>path` line per argument on GNU and BSD alike; any failure, cut or
-# non-numeric line makes the total unknown, never a partial sum.
+# Batch temp entries into one du and use one df per root (W1-T13190). A failed, cut, or
+# nonnumeric result makes the whole total unknown. Each direct child uses the root's device.
 consumer_kb_by_root() {
   local name="$1" total=0 seen=0 failed=0 cut=0 p root out status sum device devices="" paths="" roots="" group=()
   shift
@@ -1200,30 +1005,13 @@ if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
   mkdir -p "$(dirname "$BEAT_N_FILE")" 2>/dev/null && printf '%s\n' "$((BEAT_N + 1))" > "$BEAT_N_FILE" 2>/dev/null
 fi
 
-# ── probe: block-device pressure, as deltas between beats ──────────────────────────────────────
-# WHY: on 2026-10-09 the daemon's checkout, node_modules, state and ledger sat on /mnt/rmd, a
-# StandardSSD E10 data disk (500 IOPS, no host caching). It ran at 42% util on average with 100 ms
-# await, and peaked at 90% and 190 ms. NOTHING in the fleet could see this. `sar` saw it, and only
-# when someone thought to ssh in and run it. Free space (above) says nothing about a disk that is
-# full of WAITING. So the beat publishes each backing device's own util, await and tps. The
-# host-resource gardener (src/lib/host-resource-gardener.ts) tiers a sustained saturation into an
-# incident and then an escalation, and names the cgroups that read the most.
-#
-# DELTAS BETWEEN BEATS: /proc/diskstats and cgroup io.stat are counters since boot. Each beat
-# keeps its raw counters in state/heartbeat-io.txt, and the next beat divides the difference by the
-# real elapsed seconds. So every number is an average over the beat interval, and the interval is
-# published too. A first beat, a counter that went backwards (a reboot, or a container's new
-# cgroup) and an unreadable file all publish `unknown` or nothing. None of them publishes a 0.
-#
-# WHICH DEVICES: the whole disks behind `/`, config.root, the scratch root and every bind mount of
-# each running `remudero-*daemon` container. A partition is folded into its disk, because the IOPS
-# cap and the cgroup io.stat key both belong to the disk. A path on a non-block filesystem
-# (overlay, tmpfs) maps to no device and is skipped.
-#
-# READ-ONLY AND CHEAP: a handful of small procfs/sysfs reads, one `docker ps`, one `docker inspect`
-# and one `findmnt` per distinct path. Nothing walks a filesystem.
-#
-# Seams for the fixtures: RMD_DISKSTATS, RMD_SYS_DEV_BLOCK, RMD_CGROUP_ROOT.
+# Block-device pressure. The 2026-10-09 /mnt/rmd incident showed high I/O wait despite free space.
+# Publish whole-disk util, await and tps for host roots and daemon bind mounts, with top cgroup
+# readers. The host-resource gardener uses these measurements to escalate sustained saturation.
+# Delta counters in state/heartbeat-io.txt over elapsed time. The first beat, reset counters
+# and unreadable counters produce unknown or absent values. Skip paths with no block device.
+# Reads are limited to Docker metadata, procfs/sysfs/cgroups and one findmnt per distinct path.
+# Fixture seams: RMD_DISKSTATS, RMD_SYS_DEV_BLOCK, RMD_CGROUP_ROOT.
 IO_DISKSTATS="${RMD_DISKSTATS:-/proc/diskstats}"
 IO_SYS_DEV_BLOCK="${RMD_SYS_DEV_BLOCK:-/sys/dev/block}"
 IO_CGROUP_ROOT="${RMD_CGROUP_ROOT:-/sys/fs/cgroup}"
@@ -1346,27 +1134,13 @@ ${_io_readers}"
 fi
 [ -n "$IO_LINES" ] || IO_LINES="io_source=unreadable"
 
-# ── probe: each daemon container's memory.high and the tuner's last word (deltas between beats) ──
-# WHY: deploy/memory-high-tuner.sh (#10486) moves each daemon's memory.high, visible until now only in
-# archived ledger rows and the launcher journal. On 2026-10-10 core sat AT its ceiling (8379 MiB = 95%
-# of its 8820 MiB memory.max) still refaulting ~1 GB of page cache per 5 min. Per daemon container:
-#   mem_<c>_high_mib / _max_mib       the live cgroup memory.high and memory.max (`max` = no limit)
-#   mem_<c>_policy_high_mib           the policy floor: the tuner's recorded policy_mib, else the
-#                                     launch annotation (no learned value existed at launch), with
-#                                     mem_<c>_policy_source naming which
-#   mem_<c>_current_mib / _anon_mib / _file_mib    memory.current and memory.stat anon / file
-#   mem_<c>_high_events_delta         memory.events `high` over the beat (mem_interval_s)
-#   mem_<c>_refault_file_pages_delta  memory.stat workingset_refault_file over the beat (pages)
-#   mem_<c>_tuner_action/_reason/_ts  the tuner's last adjustment, from <its instance's state_dir,
-#                                     as the launchers resolve the registry>/state/memory-high-tuned-<c>.json,
-#                                     else that ledger's row; `none` only when live high is not above policy.
-# A first beat, a recycled container (new cgroup, counters from zero) or a counter that went
-# backwards publishes `unknown` for the deltas; any unreadable file publishes `unknown`. Never 0.
-#
-# READ-ONLY AND CHEAP: one `docker ps`, one `docker inspect`, a few small cgroup files per container
-# and one bounded tail of the ledger. Nothing walks a filesystem.
-#
-# Seams for the fixtures: RMD_CGROUP_ROOT, RMD_HEARTBEAT_DOCKER, RMD_INSTANCE_REGISTRY.
+# Daemon memory.high telemetry (deploy/memory-high-tuner.sh, #10486). The core daemon refaulted
+# cache at its ceiling on 2026-10-10. Publish cgroup limits and usage, high events and refault
+# deltas, policy floor and the tuner's last adjustment. Use the instance's state receipt first,
+# then its ledger. Use the launch annotation for an unlearned policy floor. Report action `none`
+# only at or below policy, and unknown deltas on first read, recycle, reset, or read failure.
+# Reads use Docker metadata, cgroup counters and a bounded ledger tail.
+# Fixture seams: RMD_CGROUP_ROOT, RMD_HEARTBEAT_DOCKER, RMD_INSTANCE_REGISTRY.
 MEM_REGISTRY="${RMD_INSTANCE_REGISTRY:-${INSTALL_DIR}/.remudero/daemon-instances.yaml}"
 registry_shadow_observe heartbeat "" "" host
 MEM_CGROUP_ROOT="${RMD_CGROUP_ROOT:-/sys/fs/cgroup}"
@@ -1596,41 +1370,15 @@ else
   CODE_VERDICT="STALE — running ${SOURCE} (${BEAT_SCRIPT_BLOB}), the converged install ${CODE_INSTALL_ROOT} at ${CODE_ROOT_SHA} carries ${CODE_ROOT_BLOB}"
 fi
 
-# ── probe: the container restart budget (W1-T483) ─────────────────────────────────────────────
-# THIS WAS PUBLISHED AS AN EARLY WARNING ONLY, UNTIL W1-T3411. Docker's `--restart=on-failure:N`
-# caps the COUNT of automatic restarts for a container instance, and nothing restores it: measured
-# on this host with three throwaway containers, a container that ran healthily for twenty
-# seconds — and one that ran for two full minutes, twice — still reached the cap and stayed
-# exited. Every non-zero exit spends one, and `daemonExitCode` (src/lib/daemon.ts) returns
-# non-zero for a routine freshness restart as well as for a crash, so a HEALTHY, MERGING fleet
-# empties the budget as fast as it merges. When it empties the container stops for good and
-# nothing brings it back.
-# W1-T3411: A STOPPED-BUT-NOT-REMOVED CONTAINER IS STILL INSPECTABLE, SO THE READ SURVIVES THE
-# STOP TOO. The original note here claimed the budget could never be reported once the container
-# was down, on the theory that "there is nothing left to inspect" — false: `docker` does not
-# remove a container's own record on exit (only `docker rm` does that, or `--rm`, which Docker
-# refuses to combine with a restart policy at all), so `RestartCount` and `.State.Status` both
-# keep answering for an exited container exactly as they did for a running one. What is genuinely
-# true is that THIS SCRIPT reads them from the HOST (see the file header), never from inside the
-# container, which is what makes the reading independent of whatever state the daemon is in.
-# `restart_verdict` below is the reader this task adds: `ok` while under budget, `AT_LIMIT` when
-# the count has reached the cap but the container is still `running` (one more non-zero exit away
-# from stranded), `STOPPED_RETRY_EXHAUSTED` once it is both at cap AND no longer running — the
-# fleet-down case with no ledger row and no process left to write one — and `unlimited`/`unknown`
-# for an uncapped policy or a failed read, exactly mirroring the numeric fields' own cases below.
-# AND IT DEGRADES TO ABSENT, NEVER TO ZERO. A `restart_count=0` means "the whole budget is
-# untouched" — the most reassuring value in the field's range — so a read that FAILED must never
-# produce it. On a host with no docker, or where the inspect fails, the numeric fields are OMITTED
-# ENTIRELY and only `restart_source` is written, carrying the reason. This is the law this repo has
-# corrected seven times, applied to a field whose failure direction is unusually dangerous.
-# `restart_verdict` cannot be omitted the same way — a MISSING field is a worse UI than a wrong
-# one for something meant to be read at a glance — so it degrades to the WORD `unknown` instead,
-# which reads as "no reading", never as "ok".
+# Docker restart budget (W1-T483, W1-T3411). on-failure:N counts each nonzero exit, including
+# routine daemonExitCode freshness restarts. A healthy interval does not replenish the budget.
+# The host can still inspect a stopped container until it is removed.
+# At cap, a running container is AT_LIMIT and a nonrunning one is STOPPED_RETRY_EXHAUSTED.
+# An unavailable or invalid read leaves the numbers absent and the verdict unknown.
+# restart_source explains the failed read. A zero count would imply an intact budget.
 RESTART_CONTAINER="${RMD_HEARTBEAT_CONTAINER:-remudero-daemon}"
-# The runtime is a NAME, not a hardcoded call, for two reasons that are not about testing: a host
-# may keep it off the default PATH, and a podman-based host answers the identical `inspect
-# --format` contract. Overriding it to a path that does not exist is also the only honest way to
-# exercise the no-runtime branch, since `command -v docker` would otherwise find the real one.
+# Allow an explicit runtime path or a compatible Podman runtime. A nonexistent override
+# lets the fixture exercise missing-runtime behavior on a host with Docker.
 RESTART_RUNTIME="${RMD_HEARTBEAT_DOCKER:-docker}"
 RESTART_COUNT=""
 RESTART_MAX=""
@@ -1659,18 +1407,12 @@ else
         ;;
       *)
         RESTART_SOURCE="${RESTART_RUNTIME} inspect ${RESTART_CONTAINER}"
-        # `MaximumRetryCount` is 0 for every policy that does not cap, and for `on-failure` with no
-        # `:N`. Rendering that 0 verbatim would read as "no restarts left" — the opposite of what it
-        # means — so an uncapped policy says so in words, and the verdict agrees with it.
+        # Docker reports MaximumRetryCount=0 for uncapped policies. Publish unlimited in words.
         if [ "$RESTART_POLICY" != "on-failure" ] || [ "$RESTART_MAX" = "0" ]; then
           RESTART_VERDICT="unlimited"
           RESTART_MAX="unlimited"
         elif [ "$RESTART_COUNT" -ge "$RESTART_MAX" ]; then
-          # AT OR OVER THE CAP. `.State.Status` is the only remaining thing that tells "still up,
-          # one crash from stranded" apart from "already down, and Docker will not try again" —
-          # the silent-fleet-retirement case this task exists for. A status that came back empty
-          # or unrecognised is treated as NOT running, same absent-never-reassuring law as above:
-          # the alarming reading is the safe default, never the reassuring one.
+          # At cap, only an explicit running status supports AT_LIMIT.
           if [ "$RESTART_STATE" = "running" ]; then
             RESTART_VERDICT="AT_LIMIT"
           else
@@ -1684,23 +1426,10 @@ else
   fi
 fi
 
-# ── probe: the IMAGE build sha (W1-T496) ───────────────────────────────────────────────────────
-# THE THIRD SHA, AND IT IS NOT A COPY OF THE OTHER TWO. `daemon_boot_head_sha` (the boot ledger
-# line) and `install_head_sha` (`git rev-parse` on INSTALL_DIR) both read the MOUNTED checkout —
-# W1-T494 files the case where the two agreed while both were stale, because a mount-side sha
-# cannot see anything baked. `deploy/Dockerfile` bakes a DIFFERENT sha into the IMAGE at build
-# time, twice over — a `LABEL org.opencontainers.image.revision` and a plain file,
-# `/etc/rmd-build-sha` (0444). Reading the file over `docker exec` is what makes a merged change
-# to a baked path (`deploy/entrypoint.sh`, an apt binary in `deploy/Dockerfile`) distinguishable
-# from a shipped one WITHOUT shelling into the host — see CLAUDE.md for which half of a diff that
-# is. Reuses `RESTART_CONTAINER`/`RESTART_RUNTIME` from the probe above: it is the same daemon
-# container, and a second env var to name it again would answer a question this repo already
-# answered once.
-# DEGRADES TO ABSENT, NEVER TO A LITERAL THAT READS AS HEALTHY — same law as RESTART_COUNT above.
-# THIS MATTERS HERE SPECIFICALLY: the Dockerfile's own `ARG RMD_BUILD_SHA=unknown` means an image
-# built without the build arg writes the literal string `unknown` to the file, and a heartbeat
-# that published that verbatim would look like a real, if odd, sha rather than an absent reading.
-# A build sha is git-hex, so anything else — `unknown` included — is rejected here, not printed.
+# Image build SHA (W1-T496). The boot and install SHAs describe the mounted checkout (W1-T494).
+# Read /etc/rmd-build-sha from the same container as the restart probe to identify shipped
+# Dockerfile or entrypoint code. Accept only Git-hex SHAs, omitting the field for failed reads
+# or the Dockerfile's default `unknown`. See CLAUDE.md's baked-path rule.
 IMAGE_BUILD_SHA=""
 if [ "$RESTART_CONTAINER" = "none" ]; then
   IMAGE_BUILD_SHA_SOURCE="skipped — RMD_HEARTBEAT_CONTAINER=none"
@@ -1786,26 +1515,9 @@ if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ] || [ "${RMD_RUNTIME_HEALTH_WRITE:-}" 
   fi
 fi
 
-# ── probe: is automatic gc disabled by a stale .git/gc.log? (W1-T2529) ───────────────────────────
-# WHAT THIS CLOSES. git writes `.git/gc.log` when a background `gc --auto` fails, and REFUSES to
-# attempt another auto-gc for as long as that file exists — the condition is self-sustaining,
-# because the loose objects that made gc fail keep accumulating and gc never runs again to clear
-# them. On the fleet host this clone is written by every worker worktree, every prune and every
-# fetch, so the object count only goes one way. The ONLY existing signal is a warning
-# `git worktree add` prints to STDERR, interleaved with worker output, that the daemon neither
-# parses nor publishes.
-#
-# THIS IS THE SIGNAL, NOT THE CLEANUP. Checking whether the file exists, and reading its own first
-# line as the reason, is a one-line existence-and-read probe — the SAME kind of "checkable from
-# the beat rather than by shelling in" fact `image_build_sha` (W1-T496) already publishes above.
-# NOTHING HERE RUNS `git gc` OR `git prune`, and this probe never shells `git` at all: reading a
-# path on disk is enough, and running gc/prune unattended on a live clone several worktrees are
-# writing is an operator act with real risk that stays out of scope for a reporter.
-#
-# THE REASON IS READ, NEVER GUESSED. `gc_disabled_reason` is git's own first line from the file —
-# not a fixed string this script made up — so an operator reads the actual root cause git recorded
-# without opening a shell on the host. A healthy clone (no gc.log) reports `gc_verdict=ok` and
-# `gc_disabled_reason=none`, so the field is never a constant regardless of clone state.
+# Report automatic GC blocked by .git/gc.log (W1-T2529). Git stops retrying auto-GC while that
+# file exists, even as loose objects accumulate. Publish its actual first line as the reason.
+# This probe only reads the file. Cleanup of the live clone remains an operator action.
 GC_LOG="${INSTALL_DIR}/.git/gc.log"
 if [ -e "$GC_LOG" ]; then
   GC_VERDICT="DISABLED — .git/gc.log is present, automatic gc will not run until it is removed"
@@ -1994,25 +1706,61 @@ elif [ -n "$reaper_summary" ]; then
   REAPER_VERDICT="ok — ${reaper_summary#rmd-session-reaper: }"
 fi
 
-# ── inbox drafting: the last batch's age, and the depends_on shortlist's recall ─────────────────
-# 2026-11-29: an off-host weekly check needs two answers about the inbox draft rung. Did drafting
-# run lately (a 74-minute sweep and a registry lock timeout left none from 14:48Z to 17:02Z on
-# 2026-11-28)? And would the inboxDraftIndex "topk" shortlist have kept every open task a
-# lint-clean draft cited, which is what switching to it waits on? Both come from the LIVE ledger
-# only, as STALE_LINE does: rotateLedger keeps the newest 200 rows of each step live, so the newest
-# inbox.draft_batch row is always there. A COUNT is not, so the recall totals accumulate in
-# DRAFT_RECALL_STATE_FILE, each beat adding only the rows newer than the newest one it counted.
-# At one beat every 5 minutes, 200 recall rows cannot rotate out between beats. A lost state file
-# restarts the count from the live rows, and draft_recall_since says where the count starts. A row
-# with cited=0 named no open task, so it measures nothing: it counts in draft_recall_rows only.
-# grep -a: GNU grep stops printing matches at the first byte it reads as binary (seen 2026-11-29 on
-# the ledger union), and a silent undercount here would read as recall.
-# Ready to switch: at least 100 measurable rows, and in_shortlist at least 95% of cited.
+# Inbox draft age and shortlist recall. A 74-minute sweep and lock timeout delayed drafting
+# on 2026-11-28. The newest inbox.draft_batch survives rotation in the live ledger. Accumulate
+# recall in DRAFT_RECALL_STATE_FILE by adding only rows newer than the watermark. Losing state
+# starts a new count from live rows, reported by draft_recall_since. Rows with cited=0 count as
+# observed rows but do not measure recall. Use grep -a to avoid binary-ledger undercounts.
+# Switching to topk requires at least 100 measurable rows with at least 95% of citations kept.
 DRAFT_LAST_LINE="$(grep -aF '"step":"inbox.draft_batch"' "$LEDGER" 2>/dev/null | tail -n 1)"
 DRAFT_LAST_TS="$(printf '%s' "$DRAFT_LAST_LINE" | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
 DRAFT_LAST_EPOCH="$(epoch_of "$DRAFT_LAST_TS")"
 DRAFT_LAST_AGE_S=""
 if [ -n "$DRAFT_LAST_EPOCH" ]; then DRAFT_LAST_AGE_S="$((NOW_EPOCH - DRAFT_LAST_EPOCH))"; fi
+# Draft stalls (2026-12-03). Every rung start records a batch, skip, defer, or error. If the
+# latest row is older than twice INBOX_DRAFT_BATCH_MIN_GAP_MS, full passes are missing the rung
+# (2026-12-01). With a recent row and a stale batch, use that row's reason for idle, deferred,
+# or STALLED.
+DRAFT_STALL_AFTER_S=6000
+DRAFT_OUTCOME_LINE="$(grep -aE '"step":"inbox\.(draft_batch\.(skipped|deferred)|draft_rung\.error)"' "$LEDGER" 2>/dev/null | tail -n 1)"
+draft_outcome_field() { printf '%s' "$DRAFT_OUTCOME_LINE" | grep -o "\"$1\":\"[^\"]*\"" | head -n 1 | cut -d'"' -f4; }
+DRAFT_OUTCOME_TS="$(draft_outcome_field ts)"
+DRAFT_OUTCOME=""
+case "$(draft_outcome_field step)" in
+  inbox.draft_batch.skipped) DRAFT_OUTCOME="skipped: $(draft_outcome_field reason)" ;;
+  inbox.draft_batch.deferred) DRAFT_OUTCOME="deferred until $(draft_outcome_field until)" ;;
+  inbox.draft_rung.error) DRAFT_OUTCOME="error: $(draft_outcome_field error | cut -c1-160)" ;;
+esac
+DRAFT_NEWEST_TS="$DRAFT_LAST_TS"
+if [ -n "$DRAFT_OUTCOME_TS" ] && { [ -z "$DRAFT_NEWEST_TS" ] || [[ "$DRAFT_OUTCOME_TS" > "$DRAFT_NEWEST_TS" ]]; }; then
+  DRAFT_NEWEST_TS="$DRAFT_OUTCOME_TS"
+fi
+DRAFT_NEWEST_EPOCH="$(epoch_of "$DRAFT_NEWEST_TS")"
+DRAFT_STALL_VERDICT="ok"
+# With no rung row at all, the daemon's boot is the start: a daemon up longer than the bound (paused before its first
+# full pass, say) has not reached the rung either.
+DRAFT_BOOT_EPOCH="$(epoch_of "$DAEMON_BOOT_TS")"
+if [ -z "$DRAFT_NEWEST_EPOCH" ] && [ -n "$DRAFT_BOOT_EPOCH" ] && [ "$((NOW_EPOCH - DRAFT_BOOT_EPOCH))" -gt "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="STALLED — no draft rung row in the $((NOW_EPOCH - DRAFT_BOOT_EPOCH))s since daemon boot; full passes are not reaching the rung"
+elif [ -z "$DRAFT_NEWEST_EPOCH" ]; then
+  DRAFT_STALL_VERDICT="unknown — no draft rung row in the live ledger"
+elif [ "$((NOW_EPOCH - DRAFT_NEWEST_EPOCH))" -gt "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="STALLED — no draft rung row for $((NOW_EPOCH - DRAFT_NEWEST_EPOCH))s; full passes are not reaching the rung"
+elif [ -n "$DRAFT_LAST_AGE_S" ] && [ "$DRAFT_LAST_AGE_S" -le "$DRAFT_STALL_AFTER_S" ]; then
+  DRAFT_STALL_VERDICT="ok"
+else
+  case "$DRAFT_OUTCOME" in
+    "skipped: no open proposals"|"skipped: nothing due") DRAFT_STALL_VERDICT="idle — ${DRAFT_OUTCOME#skipped: } at ${DRAFT_OUTCOME_TS}" ;;
+    "deferred until "*)
+      DRAFT_UNTIL_EPOCH="$(epoch_of "${DRAFT_OUTCOME#deferred until }")"
+      if [ -n "$DRAFT_UNTIL_EPOCH" ] && [ "$DRAFT_UNTIL_EPOCH" -gt "$NOW_EPOCH" ]; then
+        DRAFT_STALL_VERDICT="deferred — ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}"
+      else
+        DRAFT_STALL_VERDICT="STALLED — no batch for ${DRAFT_LAST_AGE_S:-unknown}s; newest rung outcome: ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}, now past"
+      fi ;;
+    *) DRAFT_STALL_VERDICT="STALLED — no batch for ${DRAFT_LAST_AGE_S:-unknown}s; newest rung outcome: ${DRAFT_OUTCOME} at ${DRAFT_OUTCOME_TS}" ;;
+  esac
+fi
 DRAFT_RECALL_STATE_FILE="${RMD_ROOT}/state/heartbeat-draft-recall.txt"
 draft_recall_prev() { awk -F= -v k="$1" '$1==k {print $2; exit}' "$DRAFT_RECALL_STATE_FILE" 2>/dev/null; }
 DRAFT_RECALL_STATE="$(grep -aF '"step":"inbox.draft_shortlist_recall"' "$LEDGER" 2>/dev/null | LC_ALL=C awk \
@@ -2146,6 +1894,9 @@ escalation_spool_drain_ts=${SPOOL_DRAIN_TS:-none}${SPOOL_LINES}"
 
 PAYLOAD="${PAYLOAD}
 draft_last_batch_ts=${DRAFT_LAST_TS:-none}
+draft_last_outcome_ts=${DRAFT_OUTCOME_TS:-none}
+draft_last_outcome=${DRAFT_OUTCOME:-none}
+draft_stall_verdict=${DRAFT_STALL_VERDICT}
 draft_recall_verdict=${DRAFT_RECALL_VERDICT}
 draft_recall_since=${DRAFT_RECALL_SINCE_TS:-none}
 draft_recall_rows=${DRAFT_RECALL_ROWS:-0}
@@ -2169,20 +1920,14 @@ install_root_head_sha=${CODE_ROOT_SHA:-unknown}
 install_script_blob=${CODE_ROOT_BLOB:-unknown}
 beat_code_verdict=${CODE_VERDICT}"
 
-# Same absent-never-zero shape as RESTART_COUNT/IMAGE_BUILD_SHA below: `supervisor_source` (in the
-# heredoc above) is always present as the diagnosis, and `supervisor_last_age_s` is appended ONLY
-# when a `deploy.` line was actually found and its ts parsed — so
-# `field(payload, "supervisor_last_age_s") === undefined` is the honest signal that nothing was
-# read, never a literal "unknown" sitting in a field a reader might coerce to a number.
+# Always publish supervisor_source. Append supervisor_last_age_s only after parsing a deploy row,
+# so readers have no sentinel to coerce to a number.
 if [ -n "$SUPERVISOR_AGE_S" ]; then
   PAYLOAD="${PAYLOAD}
 supervisor_last_age_s=${SUPERVISOR_AGE_S}"
 fi
 
-# APPENDED, NOT INTERPOLATED WITH A SENTINEL — see the probe's own note above. `restart_source` is
-# always present because it is a diagnosis and can never be misread as headroom; the two NUMBERS
-# appear only when they were actually read, so `field(payload, "restart_count") === undefined` is
-# the honest signal that nothing was measured.
+# Always publish restart_source. Append numeric restart fields only after valid readings.
 if [ -n "$RESTART_COUNT" ]; then
   PAYLOAD="${PAYLOAD}
 restart_container=${RESTART_CONTAINER}
@@ -2191,10 +1936,7 @@ restart_max=${RESTART_MAX}
 restart_policy=${RESTART_POLICY}"
 fi
 
-# Same shape as RESTART_COUNT immediately above: `image_build_sha_source` (in the heredoc) is
-# always present as the diagnosis, and `image_build_sha` itself is appended ONLY on a successful,
-# validated read — so `field(payload, "image_build_sha") === undefined` is the honest signal that
-# nothing was published, never a healthy-looking placeholder.
+# Always publish image_build_sha_source. Append image_build_sha only after validating it.
 if [ -n "$IMAGE_BUILD_SHA" ]; then
   PAYLOAD="${PAYLOAD}
 image_build_sha=${IMAGE_BUILD_SHA}"
@@ -2257,13 +1999,10 @@ publish_beat() (
     || fail "could not build the beat commit"
   [ -n "$commit" ] || fail "commit-tree produced no commit id"
 
-  # THE PUSH SUPPLIES ITS OWN CREDENTIAL (W1-T10756). The converged install has no credential helper
-  # (the old checkout had a repo-local one), and a push from it died "could not read Username". When
-  # GH_TOKEN is set, a helper that reads it is added for THIS push only. It is given through git's
-  # GIT_CONFIG_COUNT/KEY_n/VALUE_n environment, the `-c credential.helper=...` form without a `-c` in
-  # argv, so the subcommand stays the first word after `-C <dir>` for every reader of the call. The
-  # helper looks the token up from its own environment, so the token never reaches argv, the payload
-  # or the crontab. `credential.helper` is a list, so a checkout's own helper still runs first.
+  # The converged install may lack a credential helper (W1-T10756). If GH_TOKEN is set,
+  # append a helper for this push via GIT_CONFIG_COUNT/KEY_n/VALUE_n. This preserves argv
+  # subcommand position and gives existing helpers precedence. The helper reads its own
+  # environment, keeping the token out of argv, payload and crontab.
   if [ -n "${GH_TOKEN:-}" ]; then
     cfg_n="${GIT_CONFIG_COUNT:-0}"
     case "$cfg_n" in ''|*[!0-9]*) cfg_n=0 ;; esac

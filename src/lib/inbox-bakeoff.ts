@@ -1,4 +1,5 @@
 import { systemClock, type Clock } from "./clock.js";
+import { readLedgerUnionRecords } from "./ledger-grep.js";
 import { inboxDraftPrompt, runDraftRung, type DraftSpawn, type Proposal } from "./inbox.js";
 import { cashDeploymentEndpoint, type Config } from "./config-schema.js";
 import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEstimatedTokens,
@@ -13,6 +14,24 @@ import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGH
  *
  * Only the model-facing spawn is injected, so the counting is unit-testable with no paid call.
  */
+
+export const BAKEOFF_CASH_RESERVED_STEP = "inbox.bakeoff_cash_reserved";
+
+/** Missing or torn evidence cannot establish that this interrupted replay reserved nothing. */
+export async function bakeoffHasNoCashReservation(stateDir: string, runId: string, since: string): Promise<boolean> {
+  let complete = true;
+  const markIncomplete = (): void => { complete = false; };
+  const reservations = await readLedgerUnionRecords(stateDir, {
+    step: BAKEOFF_CASH_RESERVED_STEP,
+    since,
+    where: (row) => row.run_id === runId,
+    onUnreadDirectory: markIncomplete,
+    onUnreadArchive: markIncomplete,
+    onUnreadLive: markIncomplete,
+    onMalformedRow: markIncomplete,
+  });
+  return complete && reservations.length === 0;
+}
 
 /** One lane under test. `pin` says how the spawn is pinned to it; the CLI turns that into spawn args. */
 export interface BakeoffCandidate {
@@ -57,17 +76,21 @@ export interface BakeoffRow {
   /** Proposals whose output missed the fragment contract (no markers, half a marker pair, or no output). */
   contractErrors: number;
   truncated: number;
-  status?: "capacity_shortfall";
+  status?: "capacity_shortfall" | "partial";
+  /** The allowance that stopped a partial run, emitted by the production spawn wrapper. */
+  refusal?: string;
   needTokens?: number;
   limitTokens?: number;
   /** Proposals that failed some other way (a spawn that threw, an account refusal). */
   otherErrors: number;
   syntheses: number;
-  /** Cash dollars — 0 for a subscription candidate, whose spend is in {@link notionalUsd}. */
+  /** Usage-rated cash dollars. Older rows without cashHeldUsd may include reservations. */
   cashUsd: number;
+  /** Cash reserved for requests whose usage is still unknown. Excluded from cashUsd. */
+  cashHeldUsd?: number;
   notionalUsd: number;
   wallMs: number;
-  /** Lint-clean drafts per cash dollar; null when there is no cash spend to divide by. */
+  /** Lint-clean drafts per cash dollar; null when spend is zero or has unresolved holds. */
   cleanPerDollar: number | null;
 }
 
@@ -103,7 +126,13 @@ function isContractError(extra: Record<string, unknown>): boolean {
   return typeof extra.fragments === "number" && typeof extra.stamps === "number" && extra.usage_refused !== true;
 }
 
-export function scoreCandidate(candidate: BakeoffCandidate, proposals: number, captured: readonly Captured[], wallMs: number): BakeoffRow {
+export function scoreCandidate(
+  candidate: BakeoffCandidate,
+  proposals: number,
+  captured: readonly Captured[],
+  wallMs: number,
+  cashAccounting?: { meteredUsd: number; heldUsd: number },
+): BakeoffRow {
   let drafted = 0;
   let clean = 0;
   let contractErrors = 0;
@@ -126,7 +155,8 @@ export function scoreCandidate(candidate: BakeoffCandidate, proposals: number, c
     }
   }
   const cash = candidate.billing === "cash";
-  const cashUsd = cash ? usd : 0;
+  const cashUsd = cash ? cashAccounting?.meteredUsd ?? usd : 0;
+  const cashHeldUsd = cashAccounting?.heldUsd ?? 0;
   return {
     candidate: candidate.id,
     label: candidate.label,
@@ -139,9 +169,10 @@ export function scoreCandidate(candidate: BakeoffCandidate, proposals: number, c
     otherErrors,
     syntheses,
     cashUsd,
+    ...(cashAccounting ? { cashHeldUsd } : {}),
     notionalUsd: cash ? 0 : usd,
     wallMs,
-    cleanPerDollar: cash && cashUsd > 0 ? clean / cashUsd : null,
+    cleanPerDollar: cash && cashUsd > 0 && cashHeldUsd === 0 ? clean / cashUsd : null,
   };
 }
 
@@ -163,6 +194,7 @@ export async function runInboxBakeoff(deps: InboxBakeoffPorts): Promise<BakeoffR
       continue;
     }
     const captured: Captured[] = [];
+    const cashAccounting = candidate.billing === "cash" ? { meteredUsd: 0, heldUsd: 0 } : undefined;
     const truncated = new Set<string>();
     // Explicit default overrides the inbox mount's inherited effort; Chat Completions omits it.
     const spawn = deps.spawnFor(candidate.billing === "cash" && candidate.effort === undefined
@@ -174,6 +206,14 @@ export async function runInboxBakeoff(deps: InboxBakeoffPorts): Promise<BakeoffR
       { spawn: async (proposal, prompt, context) => {
         try {
           const worker = await spawn(proposal, prompt, context);
+          if (cashAccounting && !worker.notStarted && Number.isFinite(worker.costUsd) && worker.costUsd >= 0) {
+            // A cash worker's costUsd includes its unresolved allowance. Separate each worker's hold
+            // before summing so a large hold cannot obscure another worker's small receipt.
+            const held = worker.budgetHeldUsd ?? 0;
+            const unresolved = Number.isFinite(held) && held >= 0 && held <= worker.costUsd ? held : worker.costUsd;
+            cashAccounting.meteredUsd += worker.costUsd - unresolved;
+            cashAccounting.heldUsd += unresolved;
+          }
           if (worker.isError && worker.subtype === "openweight_error" &&
             worker.stderr.startsWith("openweight reply was TRUNCATED by the completion budget (finish_reason=")) {
             truncated.add(proposal.id);
@@ -191,30 +231,31 @@ export async function runInboxBakeoff(deps: InboxBakeoffPorts): Promise<BakeoffR
       ...(deps.retryFullIndex === undefined ? {} : { retryFullIndex: deps.retryFullIndex }) },
       runId,
     );
-    const row = scoreCandidate(candidate, deps.proposals.length, captured, now() - started);
+    const row = scoreCandidate(candidate, deps.proposals.length, captured, now() - started, cashAccounting);
     deps.log("inbox.bakeoff", { ...row, run_id: runId });
     rows.push(row);
   }
   return rows;
 }
 
-/** Cash candidates best-first by clean drafts per dollar (a candidate with no cash spend sorts last); the
- *  subscription rows follow separately, never ranked, because their cost is notional. */
-export function rankBakeoff(rows: readonly BakeoffRow[]): { cash: BakeoffRow[]; subscription: BakeoffRow[] } {
-  const cash = rows
-    .filter((r) => r.billing === "cash" && r.status !== "capacity_shortfall")
+/** Only fully accounted cash rows compete on clean drafts per dollar. */
+export function rankBakeoff(rows: readonly BakeoffRow[]): { cash: BakeoffRow[]; held: BakeoffRow[]; subscription: BakeoffRow[] } {
+  const cashRows = rows.filter((r) => r.billing === "cash" && r.status !== "capacity_shortfall");
+  const cash = cashRows.filter((r) => (r.cashHeldUsd ?? 0) === 0)
     .sort((a, b) => (b.cleanPerDollar ?? -1) - (a.cleanPerDollar ?? -1) || b.clean - a.clean);
-  return { cash, subscription: rows.filter((r) => r.billing === "subscription" && r.status !== "capacity_shortfall") };
+  return { cash, held: cashRows.filter((r) => (r.cashHeldUsd ?? 0) > 0),
+    subscription: rows.filter((r) => r.billing === "subscription" && r.status !== "capacity_shortfall") };
 }
 
 export function renderBakeoff(rows: readonly BakeoffRow[]): string {
-  const { cash, subscription } = rankBakeoff(rows);
+  const { cash, held, subscription } = rankBakeoff(rows);
   const line = (r: BakeoffRow, rank: string, cost: string): string =>
     `| ${rank} | ${r.label} | ${r.drafted}/${r.proposals} | ${r.clean}/${r.proposals} | ${r.contractErrors} | ${r.truncated} | ${r.syntheses} | ${cost} | ${(r.wallMs / 60000).toFixed(1)} min | ${r.cleanPerDollar === null ? "n/a" : r.cleanPerDollar.toFixed(1)} |`;
   return [
     "| rank | candidate | drafted | lint-clean | contract errors | truncated | syntheses | cost | wall | clean/$ |",
     "|---|---|---|---|---|---|---|---|---|---|",
     ...cash.map((r, i) => line(r, String(i + 1), `$${r.cashUsd.toFixed(3)}`)),
+    ...held.map((r) => line(r, "—", `$${r.cashUsd.toFixed(3)} metered + $${(r.cashHeldUsd ?? 0).toFixed(3)} held`)),
     ...subscription.map((r) => line(r, "—", `$${r.notionalUsd.toFixed(2)} notional (subscription)`)),
     ...rows.filter((r) => r.status === "capacity_shortfall").map((r) =>
       `not run: ${r.label} — capacity_shortfall (need ${r.needTokens} tokens; learned limit ${r.limitTokens})`),
