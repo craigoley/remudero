@@ -42,7 +42,7 @@ import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
   settleSemanticSamples } from "../../lib/review-verdict-settle.js";
-import { REVIEWER_DURATION_TAIL, reviewerDurationTail } from "../../lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, reviewerDurationTail } from "../../lib/reviewer-duration-tail.js";
 import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLines, reviewReplayLedgerFields, unclassifiedDowngrades, type ReviewReplayInput, type ReviewOutcomeDecision } from "../../lib/review-outcome-class.js";
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -70,7 +70,7 @@ import { readLedgerLines, readRequiredStatusCheckContextsAsync } from "../../lib
 import { holdReviewOfHead, isDispatchedRunBranch } from "../../lib/sweep.js";
 import { headLacksOwnTaskRecord, OWN_TASK_RECORD_MISSING_CAUSE } from "../../lib/sweep.js";
 import { readRuntimeImageSha, REVIEW_REQUEUED_STEP, reviewerImageDecisionDigest } from "../../lib/sweep.js";
-import { REVIEW_RUN_SETTLED_STEPS, REVIEWER_START_FAILED_OUTCOME } from "../../lib/sweep.js";
+import { REVIEW_RUN_SETTLED_STEPS, REVIEWER_START_FAILED_OUTCOME, withheldEvaluatorsForInput } from "../../lib/sweep.js";
 import { ghJson, renderWorkerSettings, cashDivertSpawnFields, spawnWorker, workerLedgerFields, workerTranscript, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment, WorkerAbandonedError, workerSpawnRetiredBy, WorkerSpawnRetiredError, worktreeRemoveAsync } from "../../lib/worker.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
@@ -2121,7 +2121,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerSubtype: string | undefined;
   let reviewerExit: WorkerResult["exit"];
   let reviewerSpawnFailed = false;
-  let reviewerTailStop: { assignment: WorkerSelectionAssignment; bound_ms: number; observed_duration_ms: number } | undefined;
+  let reviewerTailStop: { assignment: WorkerSelectionAssignment; bound_ms: number; observed_duration_ms: number;
+    prior_tail_stops: number } | undefined;
   // W1-T15439: a recorded decision carries its reviewer's text, so findings and follow-ups are kept on this host.
   let reviewerFindingText: string | undefined = recorded?.reviewer_finding_text ?? undefined;
   if (recorded?.evaluator_provenance) evaluatorProvenance = recorded.evaluator_provenance;
@@ -2188,6 +2189,10 @@ export async function runReview(host: ReviewCommandHost, args: {
         const reviewerClockBoundMs =
           host.reviewerClockBoundMs(args.reviewerClockBoundMs);
         const reviewerClockBound = { clockBound: { boundMs: reviewerClockBoundMs } };
+        // PR-21709: each duration-tail stop already withheld at this PR, head and input doubles the tail bound (none is armed
+        // once it reaches the clock bound), so a large change's repeat review gets room to finish instead of holding.
+        const priorTailStops = withheldEvaluatorsForInput({ prUrl, headSha, reviewInputDigest: inputDigest }, reviewerHistory)
+          .attempts.filter((attempt) => attempt.cause === REVIEWER_DURATION_TAIL).length;
         const reviewerSpawn = args.reviewerSpawnWorker ?? ledgeredNonDispatchSpawn("review");
         // W1-T14146: every reviewer call, the judge's and its shadow's, carries the reviewed work, so its assignment
         // receipt records the plan task's class.
@@ -2209,11 +2214,13 @@ export async function runReview(host: ReviewCommandHost, args: {
                 reviewerAssignment = assignment;
                 clearTimeout(timer);
                 const model = assignment.selected.model;
-                const boundMs = model === undefined ? undefined : reviewerDurationTail(reviewerHistory, model);
+                const boundMs = model === undefined ? undefined
+                  : escalatedReviewerTailBound(reviewerDurationTail(reviewerHistory, model), priorTailStops, reviewerClockBoundMs);
                 if (boundMs === undefined) return;
                 const startedAt = systemClock.now();
                 timer = setTimeout(() => {
-                  reviewerTailStop = { assignment, bound_ms: boundMs, observed_duration_ms: systemClock.now() - startedAt };
+                  reviewerTailStop = { assignment, bound_ms: boundMs, observed_duration_ms: systemClock.now() - startedAt,
+                    prior_tail_stops: priorTailStops };
                   stop.abort(new Error(REVIEWER_DURATION_TAIL));
                 }, Math.floor(boundMs) + 1);
                 timer.unref();
@@ -2497,7 +2504,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       ...(evaluatorProvenance.routedModel ? { routed_model: evaluatorProvenance.routedModel } : {}),
       ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}),
       ...(reviewerTailStop === undefined ? {} : { bound_ms: reviewerTailStop.bound_ms,
-        observed_duration_ms: reviewerTailStop.observed_duration_ms }),
+        observed_duration_ms: reviewerTailStop.observed_duration_ms, prior_tail_stops: reviewerTailStop.prior_tail_stops }),
       ...(semanticRefusal === DOWNGRADE_UNCLASSIFIED ? { downgrade_unclassified: replayInput.downgrade_unclassified } : {}) });
   };
   const withholdSemanticVerdict = (decision: ReviewOutcomeDecision): ReviewRunResult => {

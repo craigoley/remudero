@@ -27,3 +27,21 @@ export function reviewerDurationTail(rows: readonly Record<string, unknown>[], m
   const noise = 1.4826 * median(durations.map((ms) => Math.abs(ms - center)));
   return center + SIGNAL_SIGMAS * noise;
 }
+
+/** PR-21709: the tail is blind to how large the reviewed change is, so a large PR overran it on every provider and held
+ *  until a new head was pushed (remudero-ops #2668, #2669, #2702, #2784). Each duration-tail stop already withheld at
+ *  this input doubles the bound. Once the doubled bound reaches the reviewer's own clock bound, no tail stop is armed
+ *  and the clock bound alone governs, so a repeat review of the same input always gets the room to finish. */
+export function escalatedReviewerTailBound(
+  tailMs: number | undefined, priorTailStops: number, clockBoundMs: number,
+): number | undefined {
+  if (tailMs === undefined) return undefined;
+  const boundMs = tailMs * 2 ** Math.max(0, priorTailStops);
+  return boundMs >= clockBoundMs ? undefined : boundMs;
+}
+
+/** Whether every withheld attempt at an input was a duration-tail stop: nothing a fix round or another provider can
+ *  change, only a longer bound, which the next review of that input arms itself. */
+export function onlyDurationTailStops(attempts: readonly { cause: string }[]): boolean {
+  return attempts.length > 0 && attempts.every((attempt) => attempt.cause === REVIEWER_DURATION_TAIL);
+}

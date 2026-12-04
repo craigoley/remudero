@@ -1,5 +1,6 @@
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
+import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
@@ -20060,6 +20061,9 @@ export function reviewWithheldLadder(
   const exhausted = withheld.exclusionUnhonoured ||
     (withheld.eligible !== undefined && withheld.eligible.every((provider) => tried.includes(provider)));
   if (!exhausted && tried.length === 0) return undefined;
+  // PR-21709: an input whose every withheld attempt was a duration-tail stop never holds. The next review of the same
+  // input doubles its own tail bound (and arms none at the clock bound), so re-admitting it converges on a verdict.
+  if (exhausted && onlyDurationTailStops(withheld.attempts)) return undefined;
   const named = withheld.attempts.map((attempt, i) => withheldAttemptText(attempt, i + 1)).join("; ");
   return {
     rung: exhausted ? 4 : 2, attempts: withheld.attempts, excludeProviders: tried,

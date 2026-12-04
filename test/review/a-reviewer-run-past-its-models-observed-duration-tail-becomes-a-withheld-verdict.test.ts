@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
-import { reviewerDurationTail } from "#src/lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, onlyDurationTailStops, reviewerDurationTail } from "#src/lib/reviewer-duration-tail.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import { withheldEvaluatorsForInput, reviewWithheldLadder } from "#src/lib/sweep.js";
@@ -41,7 +41,8 @@ test("W1-T14038 criterion 1: the routed model's successful durations set its own
 
 type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean };
 
-async function review(t: TestContext, samples: Sample[], { missingProof = false, withPriorWithhold = false } = {}) {
+async function review(t: TestContext, samples: Sample[],
+  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND } = {}) {
   const repo = gitRepo({ scope: t, kind: "reviewer-duration-tail" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
@@ -73,17 +74,21 @@ async function review(t: TestContext, samples: Sample[], { missingProof = false,
   const spawns: SpawnWorkerArgs[] = [];
   const aborted: number[] = [];
   let clockStart: number | undefined;
+  const verdicts: Awaited<ReturnType<typeof runReview>>[] = [];
   try {
     process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
-    const verdict = await runReview({ owner: "acme", repo: "remudero", prUrl: PR_URL, task, report,
+    // Each pass is a fresh review of the same PR, head and input, reading the rows the earlier passes wrote.
+    for (let pass = 0; pass < passes; pass++) {
+    const runId = pass === 0 ? "duration-fixture" : `duration-fixture-${pass}`;
+    verdicts.push(await runReview({ owner: "acme", repo: "remudero", prUrl: PR_URL, task, report,
       settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, claudeBin: "/unused" } as never,
-      requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath, runId: "duration-fixture",
+      requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath, runId,
       log: (step, fields = {}) => {
-        const row = { step, run_id: "duration-fixture", task_id: task.id, ...fields };
+        const row = { step, run_id: runId, task_id: task.id, ...fields };
         rows.push(row);
         appendLedger(ledgerPath, row);
       },
-      say: () => {}, account: result => result, reviewerMount: MOUNT, budgetUsd: 0.5, reviewerClockBoundMs: IDLE_BOUND,
+      say: () => {}, account: result => result, reviewerMount: MOUNT, budgetUsd: 0.5, reviewerClockBoundMs: clockBoundMs,
       reviewerSpawnWorker: async (args) => {
         if (clockStart === undefined) {
           clockStart = Date.now();
@@ -110,14 +115,16 @@ async function review(t: TestContext, samples: Sample[], { missingProof = false,
           tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false } as WorkerResult;
       },
       readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused",
-    });
+    }));
+    }
+    const verdict = verdicts.at(-1)!;
     const incomplete = rows.filter(row => row.step === "review.semantic_incomplete");
     const stopped = rows.filter(row => row.step === "review.reviewer.tail_stopped");
     const posted = rows.filter(row => row.step === "review.posted");
     const ladderInput = { prUrl: PR_URL, headSha, reviewInputDigest: incomplete[0]?.review_input_digest as string | undefined };
     const prior = withPriorWithhold && incomplete.length > 0
       ? [{ ...incomplete[0], run_id: "prior-withheld", reason: "required-semantic-error_codex" }] : [];
-    return { verdict, spawns, aborted, incomplete, stopped, posted, rows,
+    return { verdict, verdicts, spawns, aborted, incomplete, stopped, posted, rows,
       withheld: withheldEvaluatorsForInput(ladderInput, rows).attempts,
       ladder: reviewWithheldLadder(ladderInput, [...prior, ...rows]) };
   } finally {
@@ -178,4 +185,53 @@ test("W1-T14038 criterion 4: an in-tail signal still retries with the same promp
   assert.deepEqual(stoppedRetry.aborted, [1]);
   assert.equal(stoppedRetry.spawns.length, 2);
   assert.equal(stoppedRetry.stopped[0]?.selection_assignment_id, "fixture-1");
+});
+
+test("each duration-tail stop already withheld at an input doubles the next review's bound", async (t) => {
+  // Pass 1 overruns the 100 ms tail. Pass 2 reviews the same input with the bound doubled to 200, so 150 ms finishes.
+  const result = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2 });
+  assert.equal(result.verdicts.length, 2);
+  assert.equal(result.verdicts[0]?.verdictWithheld, REASON);
+  assert.equal(result.verdict.state, "success");
+  assert.equal(result.verdict.reviewerOutcome, "success");
+  assert.deepEqual(result.aborted, [0]);
+  assert.deepEqual(result.stopped.map(row => [row.bound_ms, row.prior_tail_stops]), [[100, 0]]);
+  // Pass 2 overruns its doubled bound too; pass 3 is stopped only past 400.
+  const third = await review(t, [{ ms: 101 }, { ms: 201 }, { ms: 399 }], { passes: 3 });
+  assert.deepEqual(third.stopped.map(row => [row.bound_ms, row.prior_tail_stops]), [[100, 0], [200, 1]]);
+  assert.deepEqual(third.incomplete.map(row => row.prior_tail_stops), [0, 1]);
+  assert.equal(third.verdict.state, "success");
+});
+
+test("once the doubled bound reaches the reviewer's clock bound, no duration-tail stop is armed", async (t) => {
+  // The clock bound is 150: the doubled bound (200) would pass it, so pass 2 runs 300 ms with no tail stop.
+  const result = await review(t, [{ ms: 101 }, { ms: 300 }], { passes: 2, clockBoundMs: 150 });
+  assert.deepEqual(result.aborted, [0]);
+  assert.equal(result.stopped.length, 1);
+  assert.equal(result.verdict.state, "success");
+  assert.equal(escalatedReviewerTailBound(100, 0, 150), 100);
+  assert.equal(escalatedReviewerTailBound(100, 1, 150), undefined);
+  assert.equal(escalatedReviewerTailBound(100, 3, 55_000), 800);
+  assert.equal(escalatedReviewerTailBound(undefined, 0, 55_000), undefined);
+});
+
+test("an input withheld only by duration-tail stops on every eligible provider re-admits instead of holding", () => {
+  const head = "a".repeat(40);
+  const view = { prUrl: PR_URL, headSha: head, reviewInputDigest: "v1:input" };
+  const withheld = (runId: string, provider: string, reason: string) => [
+    { step: "review.reviewer", run_id: runId, provider, routed_model: ROUTED, execution_evidence: { assignment: { value: {
+      routing: { decision: { considered: [{ provider: "codex", eligible: true }, { provider: "claude", eligible: true }] } } } } } },
+    { step: "review.semantic_incomplete", run_id: runId, pr_url: PR_URL, head_sha: head, review_input_digest: "v1:input",
+      reason, provider, routed_model: ROUTED, reviewer_outcome: "error_codex" },
+  ];
+  const tailOnly = [...withheld("r1", "codex", REASON), ...withheld("r2", "claude", REASON)];
+  assert.ok(onlyDurationTailStops(withheldEvaluatorsForInput(view, tailOnly).attempts));
+  assert.equal(reviewWithheldLadder(view, tailOnly), undefined);
+  // One non-tail withhold among them keeps the hold: a longer bound would not change that attempt.
+  const mixed = [...withheld("r1", "codex", "required-semantic-error_codex"), ...withheld("r2", "claude", REASON)];
+  assert.equal(onlyDurationTailStops(withheldEvaluatorsForInput(view, mixed).attempts), false);
+  assert.equal(reviewWithheldLadder(view, mixed)?.rung, 4);
+  // Before every eligible provider has tried, a tail-only input still reroutes as before.
+  assert.equal(reviewWithheldLadder(view, [...withheld("r1", "codex", REASON), ...withheld("r2", "codex", REASON)])?.rung, 2);
+  assert.equal(onlyDurationTailStops([]), false);
 });
