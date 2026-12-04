@@ -287,7 +287,10 @@ test("W1-T15284 criteria 2 and 3: JavaScript coercion and shadowed constructors 
     'const valid = { updated_at: new Date((ms - 1)).toISOString() };',
     'const text = { updated_at: COPY };',
     'const dynamic = { updated_at: MISSING.toISOString() };',
+    'const divided = ms / 1;',
+    'const unsupported = { updated_at: divided };',
   ].join("\n"));
+  assert.equal(result.population, 2);
   assert.deepEqual(locations(result.reported), [
     [FILE, 13, "updated_at", CROSSING - 1],
     [FILE, 14, "updated_at", CROSSING],
