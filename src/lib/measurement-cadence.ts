@@ -4,14 +4,18 @@ import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { setPriority as osSetPriority } from "node:os";
 import { promisify } from "node:util";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { getHeapStatistics } from "node:v8";
 import { basename, dirname, join, posix, relative, resolve } from "node:path";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { defaultPreflightSpawn } from "./commit-message.js";
+import { runStepsAsync, runStepsSync, step } from "./git-push.js";
 import { daemonGitCredentialSocketPath } from "./secret-boundary.js";
-import { socketHelperCommand } from "./worktree-git.js";
+import {
+  hostWorktreeGitEnv, pinnedConfigValue, pinnedConfigValueAsync, pinWorktreeGit, socketHelperCommand, type PinnedWorktreeGit,
+} from "./worktree-git.js";
 import { validateConfig, type Config } from "./config.js";
 import { validateConfigShape } from "./config-schema.js";
 import { ruleEfficacyReport, escalateRepeatingRules, type RuleEfficacyReport, type RuleSignature } from "./rule-efficacy.js";
@@ -650,54 +654,69 @@ async function defaultAdoptionShipDateAsync(checkoutDir: string, file: string, n
 
 const adoptionShipDateKey = (file: string, needle?: string) => JSON.stringify([file, needle ?? null]);
 
-function readGitFile(path: string): string | undefined {
-  try {
-    return readFileSync(path, "utf8");
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EISDIR" || code === "ENOENT") return undefined;
-    throw error;
-  }
+type AdoptionRepositoryGit = (file: string, args: string[], env: NodeJS.ProcessEnv) => string | Promise<string>;
+type AdoptionRepositoryConfig = (pin: PinnedWorktreeGit, key: string) => string | undefined | Promise<string | undefined>;
+
+function adoptionRepositoryGitSync(file: string, args: string[], env: NodeJS.ProcessEnv): string {
+  // The shared runner overlays its environment, so explicitly unset everything the pin removed.
+  const inherited = Object.fromEntries(Object.keys(process.env).map((name) => [name, undefined]));
+  const result = defaultPreflightSpawn(file, args, { env: { ...inherited, ...env } });
+  if (result.status !== 0) throw new Error(result.error || result.stderr.trim() || `git exited with status ${result.status}`);
+  return result.stdout;
 }
 
-/** The origin URL, read from git config with no spawn: slots share it (W1-T15752). */
-function adoptionRepositoryIdentity(checkoutDir: string): string | undefined {
+const adoptionRepositoryGitAsync: AdoptionRepositoryGit = async (file, args, env) =>
+  (await execFileAsync(file, args, { env, encoding: "utf8" })).stdout;
+
+/** Common dir and origin (W1-T15752). */
+function* adoptionRepositoryIdentity(checkoutDir: string, capture: AdoptionRepositoryGit, config: AdoptionRepositoryConfig) {
   try {
-    let gitDir = join(checkoutDir, ".git");
-    const pointer = /^gitdir:\s*(.+)$/m.exec(readGitFile(gitDir) ?? "");
-    if (pointer) gitDir = resolve(checkoutDir, pointer[1].trim());
-    const common = readGitFile(join(gitDir, "commondir"));
-    if (common !== undefined) gitDir = resolve(gitDir, common.trim());
-    const config = readFileSync(join(gitDir, "config"), "utf8");
-    const origin = /^\[remote "origin"\][^\[]*?^\s*url\s*=\s*(.+)$/m.exec(config);
-    return origin ? origin[1].trim().replace(/^([a-z+]+:\/\/)[^@/]*@/i, "$1").replace(/\.git$/, "") : undefined;
-  } catch {
-    // No config: fall back to the checkout path.
-    return undefined;
+    const pin = pinWorktreeGit(checkoutDir, () => {});
+    const command = { file: "git", args: ["rev-parse", "--path-format=absolute", "--git-common-dir"] };
+    const commonDir = yield* step(() => capture(command.file, command.args, hostWorktreeGitEnv(pin)));
+    const url = yield* step(() => config(pin, "remote.origin.url"));
+    const origin = url?.replace(/^([a-z+]+:\/\/)[^@/]*@/i, "$1").replace(/\.git$/, "") || undefined;
+    return { repository: realpathSync(commonDir.replace(/\r?\n$/, "")), origin };
+  } catch (error) {
+    return { reason: `could not resolve git common dir or origin, using checkout path: ${String(error)}` };
   }
 }
 
 /** Immutable history answers only; deleting this best-effort store rebuilds it after a rewrite. */
-function adoptionShipDateStore(opts: MeasurementCadenceReportOpts, checkoutDir: string) {
+function* adoptionShipDateStore(
+  opts: MeasurementCadenceReportOpts, checkoutDir: string, capture: AdoptionRepositoryGit, config: AdoptionRepositoryConfig,
+) {
   const path = join(opts.stateDir, "adoption-ship-dates.json");
   const dates = new Map<string, [string, string | null, string]>();
+  const { repository, origin, reason } = yield* adoptionRepositoryIdentity(checkoutDir, capture, config);
   const row = {
     step: "measurement_cadence.ship_dates", run_id: "MEASUREMENT-CADENCE", task_id: "measurement-cadence",
     kept_dates_read: 0, git_lookups: 0, git_lookup_ms: 0,
     store_read_error: undefined as string | undefined,
     store_write_error: undefined as string | undefined,
+    ...(reason === undefined ? {} : { store_identity_reason: reason }),
   };
-  const repository = adoptionRepositoryIdentity(checkoutDir);
   try {
     const raw = JSON.parse(readFileSync(path, "utf8"));
-    if (raw?.version !== 1 || !Array.isArray(raw.dates)) throw new Error("invalid ship-date store shape");
-    const sameRepository = repository !== undefined && typeof raw.repository === "string"
-      ? raw.repository === repository
-      : raw.checkoutDir === checkoutDir;
+    if ((raw?.version !== 1 && raw?.version !== 2) || !Array.isArray(raw.dates)) {
+      throw new Error("invalid ship-date store shape");
+    }
+    const sameCheckout = raw.checkoutDir === checkoutDir;
+    let sameRepository = sameCheckout;
+    if (repository === undefined) {
+      sameRepository = sameCheckout && (raw.version === 2 || existsSync(checkoutDir));
+    } else if (raw.version === 2) {
+      sameRepository = raw.repository === repository && raw.origin === origin;
+    } else {
+      sameRepository = typeof raw.checkoutDir === "string" && existsSync(raw.checkoutDir) &&
+        (typeof raw.repository === "string" ? raw.repository : undefined) === origin &&
+        (yield* adoptionRepositoryIdentity(raw.checkoutDir, capture, config)).repository === repository;
+    }
     if (!sameRepository) {
       throw new Error(
-        `ship-date store is for another checkout (stored ${JSON.stringify({ repository: raw.repository, checkoutDir: raw.checkoutDir })}, ` +
-        `this ${JSON.stringify({ repository, checkoutDir })})`,
+        `ship-date store is for another checkout of another repository (stored ${JSON.stringify({
+          repository: raw.repository, origin: raw.origin, checkoutDir: raw.checkoutDir,
+        })}, this ${JSON.stringify({ repository, origin, checkoutDir })})`,
       );
     }
     for (const entry of raw.dates) {
@@ -742,7 +761,9 @@ function adoptionShipDateStore(opts: MeasurementCadenceReportOpts, checkoutDir: 
       // The checkout can move during an async pass; prune again before publishing.
       const entries = [...dates.values()].filter(([file]) => existsSync(join(checkoutDir, file)));
       try {
-        writeAtomic(path, JSON.stringify({ version: 1, checkoutDir, ...(repository ? { repository } : {}), dates: entries }));
+        writeAtomic(path, JSON.stringify(repository === undefined
+          ? { version: 2, checkoutDir, dates: entries }
+          : { version: 2, repository, ...(origin === undefined ? {} : { origin }), checkoutDir, dates: entries }));
       } catch (error) {
         const reason = String(error);
         row.store_write_error = reason;
@@ -2828,7 +2849,8 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
 
   // ── the fourth verb: the adoption report (W1-T2266) ──────────────────────────────────────────
   noteMeasurementCadencePhase("adoption_report");
-  const shipDates = opts.checkoutDir && !opts.shipDateFor ? adoptionShipDateStore(opts, opts.checkoutDir) : undefined;
+  const shipDates = opts.checkoutDir && !opts.shipDateFor
+    ? runStepsSync(adoptionShipDateStore(opts, opts.checkoutDir, adoptionRepositoryGitSync, pinnedConfigValue)) : undefined;
   const adoptionReport = runAdoptionReport({
     checkoutDir: opts.checkoutDir,
     stateDir: opts.stateDir,
@@ -2996,7 +3018,8 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
   const resolved = new Map<string, string>();
   const keyOf = adoptionShipDateKey;
   const shipDates = opts.checkoutDir && !opts.shipDateFor && !opts.shipDateForAsync
-    ? adoptionShipDateStore(opts, opts.checkoutDir) : undefined;
+    ? await runStepsAsync(adoptionShipDateStore(opts, opts.checkoutDir, adoptionRepositoryGitAsync, pinnedConfigValueAsync))
+    : undefined;
   if (opts.checkoutDir) {
     const checkoutDir = opts.checkoutDir;
     const wanted = new Map<string, { file: string; needle?: string }>();
