@@ -1,11 +1,16 @@
+// @source-text-subject: one test below parses src/lib/daemon.ts's dispatch loop to prove no wait it makes goes unnamed;
+// its subject IS that text. The operator allowed this exemption from the W1-T2905 census on 2026-12-04.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parse } from "acorn";
 
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 import { createCycleStageCursor, CYCLE_STAGE_HELD_STEP, cycleStageHeldTick, livenessPulseTick, noteDaemonRow, type CycleStageHeldMemo,
   type LivenessPulseState } from "#src/lib/liveness-pulse.js";
@@ -208,6 +213,40 @@ test("cycle stage held criterion 2: a nested wait that displaces an outer one le
   assert.equal(rows.length, 4);
 });
 
+test("cycle stage held criterion 1: no await the iteration makes, and no wait it returns, is left unnamed", () => {
+  // Round 5 (2026-12-04): a restart requested at the top of the cycle returned its freshness exit unnamed, so the pulse
+  // named `tick_head` while the exit awaited the in-flight sweep. Every wait the loop body makes goes through `held`.
+  const source = stripTypeScriptTypes(readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8"));
+  type Node = { type: string; start: number; end: number; [key: string]: unknown };
+  const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" }) as unknown as Node;
+  const children = (node: Node): Node[] => Object.entries(node).flatMap(([key, value]) => key === "loc" ? [] :
+    (Array.isArray(value) ? value : [value]).filter((v): v is Node => typeof (v as Node | null)?.type === "string"));
+  const find = (node: Node, match: (n: Node) => boolean): Node | undefined =>
+    match(node) ? node : children(node).map((c) => find(c, match)).find(Boolean);
+  const loop = find(ast, (n) => n.type === "LabeledStatement" && (n.label as Node & { name: string }).name === "dispatchCycle");
+  assert.ok(loop, "positive control: the dispatch loop is found");
+  const isHeld = (n: Node | undefined) => n?.type === "CallExpression" && (n.callee as Node & { name?: string }).name === "held";
+  // A yield of one turn and a returnless flush hold nothing pending, so they are not waits to name.
+  const notWaits = [/^await new Promise\s*\(\(resolve\) => setImmediate\(resolve\)\)$/, /^await flushLifetimePressure\(\)$/];
+  const unnamed: string[] = [];
+  let named = 0;
+  const visit = (node: Node): void => {
+    if (/Function/.test(node.type)) return; // a nested function's awaits are its own, not the iteration's
+    const wait = node.type === "AwaitExpression" ? node.argument as Node
+      : node.type === "ReturnStatement" && (node.argument as Node | null)?.type === "CallExpression" ? node.argument as Node : undefined;
+    if (wait) {
+      const text = source.slice(node.start, node.end).replace(/\s+/g, " ");
+      if (isHeld(wait)) named++;
+      else if (!notWaits.some((re) => re.test(text))) unnamed.push(text.slice(0, 100));
+    }
+    for (const child of children(node)) visit(child);
+  };
+  visit(loop!);
+  assert.deepEqual(unnamed, []);
+  assert.ok(named > 100, `positive control: the scan reached the loop's named waits (${named})`);
+});
+
+
 test("cycle stage held criterion 1: a restart exit waiting for an in-flight sweep names that wait", async () => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-held-restart-exit-"));
   const rows: Row[] = [];
@@ -245,7 +284,9 @@ test("cycle stage held criterion 1: a restart exit waiting for an in-flight swee
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     assert.ok(rows.some((r) => r.step === "daemon.restart_request_consumed"), "the cycle-top request was consumed");
-    for (let i = 0; i < 100 && !rows.some((r) => r.step === CYCLE_STAGE_HELD_STEP); i++) {
+    // Under load an earlier stage can be held past the 20 ms poll too, so wait for the exit's own row, not the first one.
+    const namesExit = (r: Row) => r.step === CYCLE_STAGE_HELD_STEP && String(r.extra.stage).includes("stop_for_freshness");
+    for (let i = 0; i < 100 && !rows.some(namesExit); i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     const held = rows.filter((r) => r.step === CYCLE_STAGE_HELD_STEP);
