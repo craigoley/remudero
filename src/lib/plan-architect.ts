@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, posix } from "node:path";
 import { isMap, isSeq, parseDocument, type Node } from "yaml";
 import { runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
@@ -739,9 +739,8 @@ function stampProductTaskShards(cwd: string, paths: string[], stamp: NonNullable
   if (realpathSync(directory) !== directory) throw new Error("product task shard directory must be inside the plan worktree");
   const updated = paths.flatMap((path) => {
     const file = join(cwd, path);
-    const stat = lstatSync(file);
-    if (!stat.isFile()) throw new Error(`product task shard is not a regular file: ${path}`);
-    const doc = parseDocument<Node>(readFileSync(file, "utf8"));
+    const { text: source, mode } = readProductTaskShard(file, path);
+    const doc = parseDocument<Node>(source);
     const list = doc.contents;
     if (doc.errors.length > 0 || !isSeq(list)) throw new Error(`cannot stamp product task shard: ${path}`);
     const tasks = doc.toJS() as Array<{ id?: string; design?: unknown }>;
@@ -759,10 +758,29 @@ function stampProductTaskShards(cwd: string, paths: string[], stamp: NonNullable
       changed = true;
     }
     if (!changed) return [];
-    return [{ path, file, text: doc.toString({ lineWidth: 0 }), mode: stat.mode & 0o777 }];
+    return [{ path, file, text: doc.toString({ lineWidth: 0 }), mode }];
   });
   for (const { file, text, mode } of updated) writeAtomic(file, text, { mode });
   return updated.map(({ path }) => path);
+}
+
+/** One descriptor answers both "is this a regular file" and "what does it hold": a path-based
+ *  stat followed by a path-based read is a check-then-use race (js/file-system-race). */
+function readProductTaskShard(file: string, path: string): { text: string; mode: number } {
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ELOOP") throw new Error(`product task shard is not a regular file: ${path}`, { cause: error });
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`product task shard is not a regular file: ${path}`);
+    return { text: readFileSync(fd, "utf8"), mode: stat.mode & 0o777 };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export const leafPlanCommitGitAsync = (cwd: string, args: string[], stdio: "inherit" | "pipe"): Promise<string> =>

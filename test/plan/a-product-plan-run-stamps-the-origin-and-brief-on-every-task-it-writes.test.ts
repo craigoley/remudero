@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse, stringify } from "yaml";
@@ -173,4 +173,19 @@ test("a failed product shard stamp restores the index and leaves the proposal un
   assert.equal(git(f.tree, "rev-parse", "HEAD"), before);
   assert.equal(git(f.tree, "diff", "--cached", "--name-only"), "");
   assert.equal(readFileSync(join(f.tree, added), "utf8"), malformed);
+});
+
+test("a product shard that is a symlink is refused through one descriptor and its target is never stamped", async (t) => {
+  const f = await fixture(t);
+  const before = git(f.tree, "rev-parse", "HEAD");
+  const outside = join(dirname(f.tree), "outside-task.yaml");
+  const outsideBytes = stringify([{ ...task, id: "TARGET-T3", design: "Outside design." }]);
+  writeFileSync(outside, outsideBytes);
+  symlinkSync(outside, join(f.tree, added));
+  await assert.rejects(applyPlanProposalCommitAsync(f.tree, "chore(plan): propose a task"),
+    new RegExp(`product task shard is not a regular file: ${added.replace(/\./g, "\\.")}`));
+  assert.equal(readFileSync(outside, "utf8"), outsideBytes);
+  assert.equal(lstatSync(join(f.tree, added)).isSymbolicLink(), true);
+  assert.equal(git(f.tree, "rev-parse", "HEAD"), before);
+  assert.equal(git(f.tree, "diff", "--cached", "--name-only"), "");
 });
