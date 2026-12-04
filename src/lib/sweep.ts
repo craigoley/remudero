@@ -1879,6 +1879,8 @@ export interface BuildSweepEffectsDeps {
   planPrPreflightImpl?: (...args: Parameters<typeof planPrPreflightAtCommitAsync>) => PlanPrPreflightResult | Promise<PlanPrPreflightResult>;
 }
 
+export const FULL_REVIEW_FALLBACK_PHASE = "full-review-fallback";
+
 export type ReviewDispatchMode =
   | { kind: "full-review" }
   | { kind: "reuse"; judgedHeadSha: string }
@@ -4365,7 +4367,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, exit: "retired", review_mode: mode.kind });
           return;
         }
-        // W1-T11729: a restore never falls back to a full review; without its runner it does nothing.
+        // W1-T11729: restoring a delivered verdict requires the reuse runner.
         if (mode.kind === "restore" && !deps.reviewReuseRunner) {
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
           return;
@@ -20383,7 +20385,8 @@ export async function postReviewPastPacerGaps(
 ): Promise<void> {
   let phaseSeen = false;
   const notePhase = (phase: string): void => {
-    phaseSeen = true;
+    // The fallback charge starts before the runner, which can still meet a pacing gap before doing any work.
+    if (phase !== FULL_REVIEW_FALLBACK_PHASE) phaseSeen = true;
     opts.onPhase?.(phase);
   };
   for (let waited = 0; ; waited += 1) {
@@ -23359,6 +23362,8 @@ export function restartInterruptibleDetachedActionCount(): number {
 interface ReviewRegistration {
   taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string;
   latePlanClassification?: true;
+  // The runner can change cost without changing the lane that owns the review.
+  memoryHighKind?: "restore" | "full-review";
 }
 const inFlightReviewRuns = new Map<Promise<void>, ReviewRegistration>();
 let reviewLaneSeq = 0;
@@ -23442,15 +23447,17 @@ export function restartDrainInventory(opts: { children?: boolean } = {}): Restar
 }
 
 /** Hand one review attempt to {@link inFlightReviewRuns}; returns `work` unchanged for the caller to await. */
-export function trackInFlightReview(start: Promise<void> | (() => Promise<void>), review?: Omit<ReviewRegistration, "admittedAtMs"> & { admittedAtMs?: number }): Promise<void> {
+export function trackInFlightReview(start: Promise<void> | ((registration: ReviewRegistration) => Promise<void>),
+  review?: Omit<ReviewRegistration, "admittedAtMs"> & { admittedAtMs?: number }): Promise<void> {
+  const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now() };
   const stop = new AbortController();
-  const work = typeof start === "function" ? reviewCancellation.run(stop.signal, async () => start()) : start;
+  const work = typeof start === "function" ? reviewCancellation.run(stop.signal, async () => start(registration)) : start;
   const held: Promise<void> = work.then(
     () => undefined,
     () => undefined,
   );
-  const laneId = `review-${++reviewLaneSeq}`;
-  reviewLaneTransition(() => inFlightReviewRuns.set(held, { ...review, laneId, admittedAtMs: review?.admittedAtMs ?? systemClock.now() }));
+  registration.laneId = `review-${++reviewLaneSeq}`;
+  reviewLaneTransition(() => inFlightReviewRuns.set(held, registration));
   inFlightReviewStops.set(held, stop);
   void held.finally(() => {
     if (inFlightReviewRuns.has(held)) reviewLaneTransition(() => inFlightReviewRuns.delete(held));
@@ -23504,25 +23511,11 @@ export async function drainInboxDraftBatches(boundMs: number, onWait: (item: Res
 /** W1-T15116: this process's admitted full reviews still running, from every pass and surface (a light pass's
  *  per-PR runSweep included), each of which the memory.high admission charges until it settles. */
 export function inFlightFullReviewCount(): number {
-  // A child-hosted full review is adopted into childWork and then postReview returns, settling its
-  // in-process wrapper while the child continues to consume memory. Count it until child settlement.
-  // During the brief handoff both registries can contain the same review, so deduplicate by PR/head.
-  const running = new Set<string>();
-  let anonymous = 0;
-  const add = (prNumber: number | undefined, headSha: string | undefined): void => {
-    if (prNumber === undefined || headSha === undefined) anonymous++;
-    else running.add(`${prNumber}@${headSha}`);
-  };
-  for (const review of inFlightReviewRuns.values()) {
-    if (review.kind === "full-review") add(review.prNumber, review.headSha);
-  }
-  for (const work of childWork.values()) {
-    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha);
-  }
-  return running.size + anonymous;
+  return inFlightFullReviewPids().length;
 }
 
-/** W1-T15116: the same deduplicated full-review population, with a process pid only for hosted children. */
+/** W1-T15116: deduplicate by PR/head across the in-process registry and the hosted child registry.
+ * After the in-process wrapper settles, the child remains charged until its own settlement. */
 function inFlightFullReviewPids(): Array<number | undefined> {
   const running = new Map<string, number | undefined>();
   let anonymous = 0;
@@ -23535,7 +23528,7 @@ function inFlightFullReviewPids(): Array<number | undefined> {
     if (!running.has(key) || (running.get(key) === undefined && pid !== undefined)) running.set(key, pid);
   };
   for (const review of inFlightReviewRuns.values()) {
-    if (review.kind === "full-review") add(review.prNumber, review.headSha);
+    if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha);
   }
   for (const work of childWork.values()) {
     if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha, work.pid);
@@ -28426,7 +28419,7 @@ async function runSweepPinned(
    *  for minutes with no review in flight. The fresh read is the other half: reading synchronously
    *  after `add` makes the mutex and the durable outcome one atomic decision boundary. */
   async function claimReview(
-    reviewKey: string, pr: OpenPrView,
+    reviewKey: string, pr: OpenPrView, registration: ReviewRegistration,
   ): Promise<{ ok: true; release: () => void; restore?: { judgedHeadSha: string; regressionKey: string } } |
     { ok: false; deduped: boolean; reason: string; cause?: ReviewDedupCause; wait?: true }> {
     // The claim runs before this attempt is registered. A filing already running for this head keeps it.
@@ -28456,11 +28449,13 @@ async function runSweepPinned(
       const pendingClaimDedup = !delivered && (pendingReviewClaimDedups(pr, freshLines) ||
         (pr.reviewState === "pending" && fresh.reviewPendingProofHolds.has(reviewKey)));
       const durableRefusal = fresh.reviewRefused.has(reviewKey);
+      // A restore was queued as a full review. Classify its memory charge before the registry can see it.
+      const restore = deliveredRule.dedups ? undefined : deliveredRule.restore;
+      if (restore !== undefined) registration.memoryHighKind = "restore";
       const retryBackoff =
         retryableReviewThrowBackoffReason(fresh.reviewRetryableThrows, reviewKey, policy, now, fresh.reviewRetryableThrowCounts) ??
         await freshnessBackoff(fresh.reviewFreshnessRefusals, pr);
       // W1-T11729: a delivered verdict GitHub's pending status contradicts is restored, not re-reviewed and not deduped silently.
-      const restore = deliveredRule.dedups ? undefined : deliveredRule.restore;
       if (restore !== undefined && !durableRefusal && retryBackoff === undefined) {
         return { ok: true, release: () => claimedReviewKeys.delete(reviewKey),
           restore: { judgedHeadSha: pr.headSha, regressionKey: restore.regressionKey } };
@@ -33623,11 +33618,11 @@ async function runSweepPinned(
     return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
   };
 
-  const runReview = async (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
+  const runReview = async (job: (typeof orderedReviews)[number], registration: ReviewRegistration, onPhase?: (phase: string) => void,
     beforeStart = deps.beforeLightReviewStart): Promise<void> => {
     const jobDisposition: Disposition =
       job.mode.kind === "full-review" ? "post-review" : job.mode.kind === "reuse" ? "review-reused" : "discriminate-only";
-    const claim = await claimReview(job.reviewKey, job.pr);
+    const claim = await claimReview(job.reviewKey, job.pr, registration);
     const reviewMode: ReviewDispatchMode = claim.ok && claim.restore !== undefined ? { kind: "restore", ...claim.restore } : job.mode;
     if (!claim.ok) {
       await finalizeDisposition(
@@ -33752,6 +33747,10 @@ async function runSweepPinned(
           const reviewStartedAtMs = performance.now();
           const post = () => postReviewPastPacerGaps((phase) => postReview(job.pr, reviewMode, reviewAttemptId, phase), {
             onPhase: (phase) => {
+              if (phase === FULL_REVIEW_FALLBACK_PHASE) {
+                registration.memoryHighKind = "full-review";
+                return;
+              }
               if (phase === "posted") {
                 if (slotId !== undefined) localFlowReviewClaims.delete(slotId);
                 slot?.release();
@@ -33895,7 +33894,8 @@ async function runSweepPinned(
       onPhase?.(value.slice(prefix.length));
     };
     return trackInFlightReview(
-      () => reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt }, () => runReview(job, phase, beforeStart)), {
+      (registration) => reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt },
+        () => runReview(job, registration, phase, beforeStart)), {
       taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
     });
