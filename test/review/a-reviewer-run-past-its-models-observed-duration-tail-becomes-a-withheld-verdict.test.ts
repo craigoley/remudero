@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
+import { reviewerShadowStep } from "#src/lib/reviewer-health.js";
 import { escalatedReviewerTailBound, onlyDurationTailStops, reviewerDurationTail } from "#src/lib/reviewer-duration-tail.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
@@ -42,7 +43,7 @@ test("W1-T14038 criterion 1: the routed model's successful durations set its own
 type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean };
 
 async function review(t: TestContext, samples: Sample[],
-  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND } = {}) {
+  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsRecordOnly = false } = {}) {
   const repo = gitRepo({ scope: t, kind: "reviewer-duration-tail" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
@@ -116,6 +117,15 @@ async function review(t: TestContext, samples: Sample[],
       },
       readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused",
     }));
+    // A record-only judge's withheld row carries the shadow step name (W1-T15438); rename the earlier passes' rows so.
+    if (priorAsRecordOnly) {
+      const renamed = readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean).map((line) => {
+        const row = JSON.parse(line) as Record<string, unknown>;
+        return JSON.stringify(row.step === "review.semantic_incomplete"
+          ? { ...row, step: reviewerShadowStep("review.semantic_incomplete", true) } : row);
+      });
+      writeFileSync(ledgerPath, renamed.join("\n") + "\n");
+    }
     }
     const verdict = verdicts.at(-1)!;
     const incomplete = rows.filter(row => row.step === "review.semantic_incomplete");
@@ -201,6 +211,10 @@ test("each duration-tail stop already withheld at an input doubles the next revi
   assert.deepEqual(third.stopped.map(row => [row.bound_ms, row.prior_tail_stops]), [[100, 0], [200, 1]]);
   assert.deepEqual(third.incomplete.map(row => row.prior_tail_stops), [0, 1]);
   assert.equal(third.verdict.state, "success");
+  // A record-only judge's withheld row, written under the shadow step name, widens the next bound the same way.
+  const recordOnly = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsRecordOnly: true });
+  assert.deepEqual(recordOnly.aborted, [0]);
+  assert.equal(recordOnly.verdict.state, "success");
 });
 
 test("once the doubled bound reaches the reviewer's clock bound, no duration-tail stop is armed", async (t) => {

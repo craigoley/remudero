@@ -2191,7 +2191,15 @@ export async function runReview(host: ReviewCommandHost, args: {
         const reviewerClockBound = { clockBound: { boundMs: reviewerClockBoundMs } };
         // PR-21708: each duration-tail stop already withheld at this PR, head and input doubles the tail bound (none is armed
         // once it reaches the clock bound), so a large change's repeat review gets room to finish instead of holding.
-        const priorTailStops = withheldEvaluatorsForInput({ prUrl, headSha, reviewInputDigest: inputDigest }, reviewerHistory)
+        // A record-only judge writes its withheld row under the shadow name (W1-T15438), so that row counts too, unless the
+        // posting host's own row for the same review attempt is already there.
+        const shadowIncomplete = reviewerShadowStep("review.semantic_incomplete", true);
+        const postedAttempts = new Set(reviewerHistory.flatMap((row) =>
+          row.step === "review.semantic_incomplete" && typeof row.review_attempt_id === "string" ? [row.review_attempt_id] : []));
+        const withheldRows = reviewerHistory.flatMap((row) => row.step !== shadowIncomplete ? [row]
+          : typeof row.review_attempt_id === "string" && postedAttempts.has(row.review_attempt_id) ? []
+          : [{ ...row, step: "review.semantic_incomplete" }]);
+        const priorTailStops = withheldEvaluatorsForInput({ prUrl, headSha, reviewInputDigest: inputDigest }, withheldRows)
           .attempts.filter((attempt) => attempt.cause === REVIEWER_DURATION_TAIL).length;
         const reviewerSpawn = args.reviewerSpawnWorker ?? ledgeredNonDispatchSpawn("review");
         // W1-T14146: every reviewer call, the judge's and its shadow's, carries the reviewed work, so its assignment
