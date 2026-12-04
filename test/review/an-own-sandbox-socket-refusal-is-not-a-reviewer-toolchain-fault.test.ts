@@ -78,12 +78,14 @@ test("W1-T15274 criterion 1: the prompt and verdict contract use the recorded pr
   assert.match(prompt, /orchestrator's proof sandbox permits loopback and has already run each executable proof recorded here/);
   assert.match(prompt, /If your own re-run is refused at a socket, decide PASS or FAIL from the code and the orchestrator's recorded run/);
   assert.match(prompt, /Use UNABLE if you could not read the proof or the code it names/);
+  assert.match(prompt, /For a socket refusal on a re-run, apply the recorded-proof rule above to decide the criterion/);
   assert.match(buildReviewPrompt(input), /a test \(RUN it\)/);
   const contract = reviewerVerdictContract(1).replace(/\s+/g, " ");
   assert.match(contract, /Your own shell sandbox refuses Unix-socket and loopback socket operations by design/);
   assert.match(contract, /The orchestrator's proof sandbox permits loopback/);
   assert.match(contract, /re-run is refused at a socket and the orchestrator already ran the proof, decide PASS or FAIL from the code and the orchestrator's recorded run/);
   assert.match(contract, /Use UNABLE if you could not read the proof or the code it names/);
+  assert.match(contract, /For any other tool, shell or sandbox failure that prevented you from deciding the criterion, emit UNABLE/);
 });
 
 test("W1-T15274 criterion 2: socket-only UNABLE posts pending and escalates once on the same input and head", async (t) => {

@@ -94,7 +94,8 @@ test("the machine-readable reviewer verdict contract matches its pinned text", (
   // W1-T13849, which requires tagged (a)/(c) FAILs and gives (b) its own REVIEW_FOLLOW_UP line.
   // Re-measured for W1-T14161, which adds COUNTEREXAMPLE_PRODUCER_RULE to the contract's class block, and for
   // W1-T15490, which adds LIKELIHOOD_BAR_RULE right after it.
+  // W1-T15274 clarifies the UNABLE exception when the orchestrator already ran a socket proof.
   const sha = (n: number) => createHash("sha256").update(reviewerVerdictContract(n), "utf8").digest("hex");
-  assert.equal(sha(1), "25dcf0acefb7fe7f5627daa10fa57ac5cbb7fb3d0474240cfebd105e374918f3");
-  assert.equal(sha(3), "733f5b11e637490b99eb904c8fde21194984c476bcc4792639bfab36bff02399");
+  assert.equal(sha(1), "d275ac04d062bc0458360342354494213d2cff5eb90974252cd7363bb495733b");
+  assert.equal(sha(3), "c36ea00951157ddf8490ed00319282b40ccc5a1fcd1fc2fda6ac3fdf86a8266b");
 });
