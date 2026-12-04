@@ -2652,6 +2652,8 @@ export function buildBaseReproductionProbe(
     execute?: typeof execWhitelistedProofAsync;
     timeout?: () => number;
     clock?: Clock;
+    /** Revert proof must observe both commits under the current test conditions. */
+    fresh?: boolean;
     /** W1-T8396: probe a trial merge of the PR's head into `mainSha` instead of `mainSha` alone. Its
      *  outcomes are cached per head and main, never read from or mixed with main's own probe rows. */
     merge?: boolean;
@@ -2665,10 +2667,12 @@ export function buildBaseReproductionProbe(
       if (files.length > BASE_REPRODUCTION_MAX_FILES) return Object.assign([], { reason: "too many test files" });
       const results = new Map<string, BaseProbeFile>();
       const key = (file: string) => `${repoDir}:${deps.merge ? `merge:${pr.headSha}:` : ""}${probeCacheKey(mainSha, file)}`;
-      const cache = deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath));
-      for (const file of files) {
-        const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
-        if (cached) results.set(file, { ...cached, cached: true });
+      if (!deps.fresh) {
+        const cache = deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath));
+        for (const file of files) {
+          const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
+          if (cached) results.set(file, { ...cached, cached: true });
+        }
       }
       const missing = files.filter((file) => !results.has(file));
       if (missing.length === 0) return files.map((file) => results.get(file)!);
@@ -19640,6 +19644,14 @@ function mergedCatalogStatusBytes(text: string, taskIds: ReadonlySet<string>, mo
   return text;
 }
 
+/** Match ops core-lint on the pinned record after applying its status flip. */
+function opsPlanReconcileCandidateLintRules(task: Task): string[] {
+  if (task.repo !== "remudero" || !/^tasks\.d\/[^/]+\.yaml$/.test(task.sourcePath ?? "")) return [];
+  return lintTask({ ...task, status: "merged" }, { proofResolvability: "warn" }).violations
+    .filter(violation => violation.severity === "block")
+    .map(violation => violation.check);
+}
+
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
@@ -19718,8 +19730,11 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
           const after = lint({ tasks: changed, byId: new Map(changed.map(task => [task.id, task])) }, only, deps.checkoutRoot);
           const rules = (results: ReturnType<typeof lint>, id: string) => new Set((results.get(id)?.violations ?? []).filter(v => v.severity === "block").map(v => v.check));
           const landable = selected.filter(write => {
-            const prior = rules(before, write.taskId), gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
-            for (const rule of gained) held.push({ taskId: write.taskId, rule }); return gained.length === 0;
+            const prior = rules(before, write.taskId);
+            const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(opsById.get(write.taskId)!), ...gained]);
+            for (const rule of blocks) held.push({ taskId: write.taskId, rule });
+            return blocks.size === 0;
           });
           // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into the landing.
           const batch = takePlanReconcileBatch(landable, write => taskPaths.get(write.taskId)!,
@@ -43373,11 +43388,11 @@ export function mainRepairLaneFor(
   // W1-T8572: the failing test files each fix request carried, so the revert of the same merge proves itself with them.
   const testFilesBySha = new Map<string, readonly string[]>();
   return {
-    reproduceAt: async (sha, files) => {
+    reproduceAt: async (sha, files, options) => {
       const repoDir = repo === resolveOwnerRepo().repo ? repoRoot : join(config.root, "repos", repo);
       const log = (step: string, extra: Record<string, unknown> = {}) =>
         appendLedger(ledgerPath, { run_id: runId, task_id: mainRepairTaskId(sha), step, ...extra });
-      const outcomes = await buildBaseReproductionProbe(config, repoDir, ledgerPath, log)({ prNumber: 0, headSha: sha } as OpenPrView, files, sha);
+      const outcomes = await buildBaseReproductionProbe(config, repoDir, ledgerPath, log, options)({ prNumber: 0, headSha: sha } as OpenPrView, files, sha);
       log("sweep.base_reproduction", { main_sha: sha, files: [...outcomes], verdict: decideBaseReproduction(files, outcomes),
         ...(outcomes.setup_error === undefined ? {} : { setup_error: outcomes.setup_error }),
         ...(outcomes.reason === undefined ? {} : { reason: outcomes.reason }) });
