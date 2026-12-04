@@ -308,6 +308,7 @@
   "daemon-footprint": "memory-budget",
   "daemon-health": "daemon-loop",
   "daemon-memory-census": "memory-budget",
+  "daemon-heap-profiler": "memory-budget",
   "daemon-memory-policy": "memory-budget",
   "daemon-memory-telemetry": "memory-budget",
   "delegation-profile": "inbox-operator",

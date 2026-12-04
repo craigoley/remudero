@@ -436,3 +436,38 @@ test("2026-11-29: a restarted daemon keeps the gap since the last draft batch st
   await boot()();
   assert.equal(batches, 3, "an unreadable start reads as a first boot");
 });
+
+test("2026-12-03: a batch still running past the gap writes why each later pass starts none, and a pass inside the gap writes nothing", async (t) => {
+  const f = sweepFixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T18:58:35.000Z") });
+  const batches: Array<() => void> = [];
+  (f.host as unknown as { buildInboxDraftHook: unknown }).buildInboxDraftHook = () => () =>
+    new Promise<void>((settle) => { batches.push(settle); });
+  const hook = buildSweepHook(f.host, "acme", "fixture", f.config, f.ledgerPath, "DETACH", f.plan,
+    f.log, undefined, {} as GitHub, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => ({ openPrError: "snapshot unavailable" }) as never);
+  const skips = () => f.logs.filter((row) => row.step === "inbox.draft_batch.skipped");
+  await hook();
+  assert.equal(batches.length, 1, "positive control: the first pass starts a batch");
+  t.mock.timers.tick(INBOX_DRAFT_BATCH_MIN_GAP_MS - 1);
+  await hook();
+  assert.deepEqual(skips(), [], "a pass inside the gap is the pace working, so it writes no row");
+  t.mock.timers.tick(1);
+  await hook();
+  assert.equal(batches.length, 1, "the running batch still holds the next start off");
+  assert.deepEqual(skips().map(({ reason, running_ms }) => ({ reason, running_ms })),
+    [{ reason: "the previous draft batch is still running", running_ms: INBOX_DRAFT_BATCH_MIN_GAP_MS }],
+    "the held start is written, with how long the batch has run");
+  batches[0]!();
+  await new Promise((done) => setImmediate(done));
+  await hook();
+  assert.equal(batches.length, 2, "once the batch ends, the next pass starts one");
+  assert.equal(skips().length, 1, "and writes no skip for it");
+  batches[1]!();
+});
+
+test("2026-12-03: the heartbeat calls a draft gap a stall at twice the least gap between batch starts", () => {
+  const script = readFileSync(join(REPO_ROOT, "scripts", "fleet-heartbeat.sh"), "utf8");
+  assert.equal(Number(/^DRAFT_STALL_AFTER_S=(\d+)$/m.exec(script)?.[1]), (2 * INBOX_DRAFT_BATCH_MIN_GAP_MS) / 1000);
+});

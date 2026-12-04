@@ -33,11 +33,11 @@ function reading(fits: number, running: number): LaneMemoryReading {
   };
 }
 
-function plan(tasks: Array<{ id: string; file: string }>) {
+function plan(tasks: Array<{ id: string; file: string; dependsOn?: string[] }>) {
   const dir = mkdtempSync(join(tmpdir(), "rmd-lane-grow-"));
   const f = join(dir, "tasks.yaml");
-  writeFileSync(f, tasks.map(({ id, file }) =>
-    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [${file}]\n`).join(""));
+  writeFileSync(f, tasks.map(({ id, file, dependsOn }) =>
+    `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: [${(dependsOn ?? []).join(", ")}]\n  status: queued\n  files: [${file}]\n`).join(""));
   return loadPlan(f);
 }
 
@@ -58,7 +58,7 @@ type State = {
 };
 
 type HarnessOpts = {
-  tasks?: Array<{ id: string; file: string }>;
+  tasks?: Array<{ id: string; file: string; dependsOn?: string[] }>;
   fits?: number;
   freshness?: boolean;
   opts?: Record<string, unknown>;
@@ -345,7 +345,7 @@ test("W1-T13695: the lane pool offers only a lane it never started, and only whi
   await settle();
   assert.equal(bStarted, true);
   assert.deepEqual(started, ["A", "B"]);
-  assert.deepEqual(control.unstarted!(3), [2]);
+  assert.deepEqual(control.unstarted!(3), [1, 2], "B settled and its refill chose nothing: its lane is idle again, not gone");
   a.resolve("A");
   const outcome = await pool;
   assert.deepEqual(outcome.settled.map((s) => s.status), ["fulfilled", "fulfilled"]);
@@ -370,7 +370,7 @@ test("an offered lane stays owned while a refused proposal is reselected", async
     replacement.resolve({ id: "public" });
     await settle();
     assert.deepEqual(started, ["A", "public"]);
-    assert.deepEqual(control.unstarted!(3), [2]);
+    assert.deepEqual(control.unstarted!(3), [1, 2], "public settled and its refill chose nothing: its lane is idle again");
   } finally {
     replacement.resolve({ id: "public" });
     running.resolve("A");
@@ -391,3 +391,55 @@ test("W1-T13695: a rejected offer closes the pool's starts as an external fault"
   const outcome = await pool;
   assert.equal(outcome.externalFault?.phase, "lane-grow");
 });
+
+test("a retired lane runs again criterion 1: a first-wave lane whose refill chose nothing is offered again while a sibling runs", async () => {
+  const a = deferred<string>();
+  const control: LanePoolControl<string, { id: string }> = {};
+  const started: string[] = [];
+  const pool = runLanePool([{ id: "A" }, { id: "B" }], (id) => { started.push(id); return id === "A" ? a.promise : Promise.resolve(id); },
+    () => undefined, undefined, () => true, undefined, control);
+  assert.deepEqual(control.unstarted!(2), [], "both first-wave lanes are running");
+  await settle();
+  assert.deepEqual(control.unstarted!(2), [1], "B settled and its refill chose nothing: lane 1 is idle while A runs");
+  assert.equal(control.offer!(0, async () => ({ id: "X" })), false, "a running lane is never offered");
+  let started1: boolean | undefined;
+  assert.equal(control.offer!(1, async () => ({ id: "C" }), (s) => { started1 = s; }), true);
+  assert.deepEqual(control.unstarted!(2), [], "a lane being decided is not offered twice");
+  await settle();
+  assert.equal(started1, true);
+  assert.deepEqual(started, ["A", "B", "C"]);
+  a.resolve("A");
+  const outcome = await pool;
+  assert.deepEqual(outcome.settled.map((s) => s.status), ["fulfilled", "fulfilled", "fulfilled"]);
+  assert.deepEqual(control.unstarted!(2), [], "a settled pool offers nothing");
+});
+
+test("a retired lane runs again criterion 2: lanes whose refills found nothing keep taking work merges unblock, round after round, while one sibling runs the whole pass", async () => {
+  // Each round, P<k>'s merge unblocks P<k+1> and Q<k>: P<k>'s lane takes one and an idle lane the other. Q<k> then settles
+  // while the next tasks still wait on P<k+1>, so its lane retires. Before the fix each round spent a never-started lane
+  // for good, and once the pool had none left the round's second task waited for C, the pass's longest build.
+  const rounds = 8;
+  const tasks: Array<{ id: string; file: string; dependsOn?: string[] }> = [
+    { id: "P1", file: "src/P1.ts" }, { id: "B", file: "src/B.ts" }, { id: "C", file: "src/C.ts" },
+  ];
+  for (let k = 1; k <= rounds; k++) {
+    tasks.push({ id: `P${k + 1}`, file: `src/P${k + 1}.ts`, dependsOn: [`P${k}`] }, { id: `Q${k}`, file: `src/Q${k}.ts`, dependsOn: [`P${k}`] });
+  }
+  const h = await harness({ tasks, fits: 3 });
+  try {
+    assert.deepEqual([...h.started].sort(), ["B", "C", "P1"]);
+    h.release("B");
+    await h.poll();
+    for (let k = 1; k <= rounds; k++) {
+      h.release(`P${k}`);
+      for (let i = 0; i < 4 && !(h.started.includes(`P${k + 1}`) && h.started.includes(`Q${k}`)); i++) await h.poll();
+      assert.ok(h.started.includes(`P${k + 1}`) && h.started.includes(`Q${k}`), `round ${k}: both tasks P${k}'s merge unblocked start`);
+      h.release(`Q${k}`);
+      await h.poll();
+    }
+    assert.ok(h.running.has("C"), "C ran the whole pass: it never settled in between");
+  } finally {
+    await h.end();
+  }
+});
+

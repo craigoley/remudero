@@ -1858,6 +1858,16 @@ scratch_guard() {
   done < <(printf '%s\n' "$PROTECTED_WORKTREE_ROOTS" | tr ':' '\n')
   return 0
 }
+# W1-T15931: rmd_retirement_git returns 128 for any promisor config on a Git without --no-lazy-fetch (Azure's 2.43),
+# so no read can fetch objects. That hold is right; this names it, so a healthy partial clone is not counted as broken
+# metadata. A config read touches no objects. The hold itself is unchanged: the caller still holds the unit.
+PARTIAL_CLONE_REASON="partial clone: this Git cannot read it without fetching"
+partial_clone_held() {
+  local repo="$1" top
+  [ "${RMD_RETIREMENT_NO_LAZY_FETCH:-0}" != 1 ] || return 1
+  top=$(cd -P -- "$repo" 2>/dev/null && pwd -P) || return 1
+  [ -n "$(git -c safe.directory="$top" -C "$repo" config --get-regexp '^(extensions\.partialclone|remote\..*\.promisor)$' 2>/dev/null)" ]
+}
 scratch_repo_check() {
   local repo="$1" gitdir status
   if [ -L "$repo/.git" ]; then SCRATCH_REASON="Git metadata has an unexpected type"; return 1; fi
@@ -2814,14 +2824,12 @@ docker_mount_inside() {
   done <<< "$DOCKER_MOUNTS"
   return 1
 }
-unit_bundles() {
-  local p="$1" files f
-  scan_find "$p" \( -name node_modules -o -name .git \) -prune -o -type f -name '*.bundle' -print || return 1
-  files="$SCAN_OUT"
+unit_bundles() {   # unit_bundles <unit> <bundle files found in it>: those not inside a repository of the unit
+  local p="$1" f
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     dump_in_repo "$f" "$p" || printf '%s\n' "$f"
-  done <<< "$files"
+  done <<< "$2"
 }
 preserve_bundles() {
   local p="$1" list="$2" name final work f
@@ -2851,9 +2859,21 @@ preserve_unit() {
   local -a repos=() heads=() ref_hashes=()
   [ -d "$p" ] && [ ! -L "$p" ] || return 0
   preserve_skip "$p" && return 0
-  scan_find "$p" -name node_modules -prune -o -name .git -prune -print; status=$?
-  entries="$SCAN_OUT"; denied="$SCAN_DENIED"
-  bundles="$(unit_bundles "$p")" || status=1
+  # W1-T15896: ONE walk finds both the unit's Git entries and its loose bundles, each pruned at node_modules and .git
+  # as the two walks it replaces were; on the host each walk cost 11 to 15 ms a unit (2026-12-03 trace).
+  scan_find "$p" -name node_modules -prune -o -name .git -prune -print -o -type f -name '*.bundle' -print; status=$?
+  denied="$SCAN_DENIED"
+  entries=""; found=""
+  while IFS= read -r entry; do
+    case "$entry" in
+      "") ;;
+      */.git) entries="$entries$entry
+" ;;
+      *) found="$found$entry
+" ;;
+    esac
+  done <<< "$SCAN_OUT"
+  bundles="$(unit_bundles "$p" "$found")"
   [ -n "$entries$bundles" ] || return 0   # no repository and no bundle: the other sweeps own it
   uid="$(owner_uid "$p")"
   if [ "$uid" != "$RUN_UID" ]; then preserve_hold "$p" "foreign owner (uid ${uid:-unknown}, pass uid $RUN_UID)"; return; fi
@@ -2906,7 +2926,9 @@ preserve_unit() {
       case "$entry" in */.git) repo="${entry%/.git}" ;; *) descend="unreadable repository path"; break ;; esac
       if [ -L "$entry" ]; then descend="Git metadata has an unexpected type ($repo)"; break; fi
       if ! gitdir="$(rgit "$repo" rev-parse --absolute-git-dir 2>/dev/null)" || [ ! -d "$gitdir" ]; then
-        descend="history-unrecoverable: Git metadata is unreadable or missing ($repo)"; break
+        if partial_clone_held "$repo"; then descend="$PARTIAL_CLONE_REASON ($repo)"
+        else descend="history-unrecoverable: Git metadata is unreadable or missing ($repo)"; fi
+        break
       fi
       if [ -f "$gitdir/locked" ]; then descend="Git worktree is locked ($repo)"; break; fi
       if ! git_head_idle "$repo"; then descend="recent or unverified Git HEAD activity ($repo)"; break; fi

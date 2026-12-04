@@ -335,6 +335,16 @@ export function outputContractLines(taskId: string, harnessCommits = false): str
   ];
 }
 
+/** The run-task implementation lane's optional report field. */
+export const PAPERCUT_REPORT_CONTRACT = [
+  "- Start the final report with `REPORT:` on its own line.",
+  "- Optional: report each tool problem on its own line within the REPORT:",
+  "  `PAPERCUT: tool=<tool name> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
+  "  Use the exact worker tool name (for example, run_check), a known command (for example, rmd preflight),",
+  "  or a tracked repository-relative file under scripts/ or .github/workflows/.",
+  "  Do not include secrets. Omit the line if you did not hit a tool problem.",
+].join("\n");
+
 /**
  * MASTER-PLAN §8B: build once per run; re-inject goal, criteria and constraints verbatim.
  * Exclude volatile recon/matched-learnings CONTEXT (§8A). visibleCriteria also excludes

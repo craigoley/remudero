@@ -81,7 +81,8 @@ test("W1-T13364 criterion 2: the real file loads and each row carries the DeepSe
   // W1-T14841 (Craig, 2026-11-25): both rows draw from the auto pool; DeepSeek-V4-Flash answers while it is empty.
   const arm = { provider: "auto", deployment: "auto", fallback: { provider: "cash", deployment: DEEPSEEK } };
   assert.deepEqual(resolveCiJudgeMount(real).shadow, arm);
-  assert.deepEqual(resolveFixProgressJudgeMount(real).shadow, arm);
+  // W1-T15904 (Craig, 2026-12-03): the fix-progress pool leaves decision-1 out.
+  assert.deepEqual(resolveFixProgressJudgeMount(real).shadow, { ...arm, exclude: ["systemone-eastus2"] });
   assert.ok(OPENWEIGHT_CONTEXT_WINDOWS[DEEPSEEK]!.totalTokens > 0);
   assert.ok(openWeightPriceFor(DEEPSEEK).inputUsdPerMillion > 0);
   assert.ok(OPENWEIGHT_RESPONSE_FORMATS[DEEPSEEK]!.length > 0);
