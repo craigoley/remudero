@@ -1807,6 +1807,71 @@ if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
     mv -f "${DRAFT_RECALL_STATE_FILE}.tmp.$$" "$DRAFT_RECALL_STATE_FILE" 2>/dev/null
 fi
 
+# Draft quality (2026-12-04): attempts, redrafts and cost per proposal over the newest 100 drafted
+# proposals, from inbox.draft_account rows (retained live), and the lint checks that caused the most
+# redrafts. A proposal deferred for cash and resumed on a later poll writes one row per pass, and a
+# reframe keeps the proposal ID with a new draft input, so rows group by proposal ID alone: their counts
+# and cost add up, the newest pass gives the outcome and the oldest whether the first attempt was clean.
+# Before this, judging a redraft fix took a hand read of the host ledger.
+DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 1000 | LC_ALL=C awk '
+  function num(row, key,   m) {
+    if (!match(row, "\"" key "\":-?[0-9.eE+-]+")) return 0
+    m = substr(row, RSTART, RLENGTH); sub(/^[^:]*:/, "", m); return m + 0
+  }
+  function str(row, key,   m) {
+    if (!match(row, "\"" key "\":\"[^\"]*\"")) return ""
+    m = substr(row, RSTART, RLENGTH); sub(/^"[^"]*":"/, "", m); sub(/"$/, "", m); return m
+  }
+  { rows[NR] = $0 }
+  END {
+    for (r = NR; r >= 1; r--) {
+      row = rows[r]
+      if (!match(row, /"ts":"[^"]*"/)) continue
+      ts = substr(row, RSTART + 6, RLENGTH - 7)
+      key = str(row, "proposal_id")
+      if (!(key in seen)) {
+        if (n == 100) continue
+        seen[key] = 1; n++
+        if (row ~ /"outcome":"clean"/) clean++
+      }
+      since = ts
+      attempts += num(row, "attempts"); relints += num(row, "relints"); cost += num(row, "cost_usd")
+      firstclean[key] = (row ~ /"first_try_clean":true/)
+      if (num(row, "autofixed") > 0) fixed[key] = 1
+      if (row ~ /"escalated":true/) escalated[key] = 1
+      if (match(row, /"relint_checks":\{[^}]*\}/)) {
+        body = substr(row, RSTART + 17, RLENGTH - 18); k = split(body, parts, ",")
+        for (i = 1; i <= k; i++) if (match(parts[i], /^"[a-z0-9-]+":[0-9]+$/)) {
+          name = parts[i]; sub(/^"/, "", name); sub(/".*/, "", name)
+          c = parts[i]; sub(/.*:/, "", c); checks[name] += c
+        }
+      }
+    }
+    printf "proposals=%d\nsince=%s\n", n, since
+    if (n == 0) exit
+    for (key in firstclean) first += firstclean[key]
+    for (key in fixed) nfixed++
+    for (key in escalated) nescalated++
+    printf "attempts_per_proposal=%.2f\nredrafts_per_proposal=%.2f\n", attempts / n, relints / n
+    printf "first_try_clean_pct=%.1f\nclean_pct=%.1f\nautofix_pct=%.1f\nescalated_pct=%.1f\n", 100 * first / n, 100 * clean / n, 100 * nfixed / n, 100 * nescalated / n
+    printf "cost_per_proposal_usd=%.4f\n", cost / n
+    top = ""
+    for (j = 0; j < 5; j++) {
+      best = ""; bestc = 0
+      for (name in checks) if (checks[name] > bestc || (checks[name] == bestc && name < best)) { best = name; bestc = checks[name] }
+      if (best == "") break
+      top = top (top == "" ? "" : ",") best ":" bestc; delete checks[best]
+    }
+    printf "top_checks=%s\n", (top == "" ? "none" : top)
+  }')"
+draft_quality_now() { printf '%s\n' "$DRAFT_QUALITY" | awk -F= -v k="$1" '$1==k {print $2; exit}'; }
+DRAFT_QUALITY_N="$(draft_quality_now proposals)"
+if [ "${DRAFT_QUALITY_N:-0}" -ge 100 ]; then
+  DRAFT_QUALITY_VERDICT="measured — newest 100 drafted proposals"
+else
+  DRAFT_QUALITY_VERDICT="collecting — ${DRAFT_QUALITY_N:-0} of 100 drafted proposals"
+fi
+
 # ── the payload ───────────────────────────────────────────────────────────────────────────────
 # `key=value`, one per line: greppable, phone-readable, and parseable by the watcher with no jq.
 PAYLOAD="$(cat <<EOF
@@ -1903,7 +1968,16 @@ draft_recall_rows=${DRAFT_RECALL_ROWS:-0}
 draft_recall_measurable=${DRAFT_RECALL_MEASURABLE:-0}
 draft_recall_cited=${DRAFT_RECALL_CITED:-0}
 draft_recall_in_shortlist=${DRAFT_RECALL_IN:-0}
-draft_recall_pct=${DRAFT_RECALL_PCT}"
+draft_recall_pct=${DRAFT_RECALL_PCT}
+draft_quality_verdict=${DRAFT_QUALITY_VERDICT}
+draft_quality_proposals=${DRAFT_QUALITY_N:-0}
+draft_quality_since=$(draft_quality_now since | grep . || echo none)"
+if [ "${DRAFT_QUALITY_N:-0}" -gt 0 ]; then
+  for key in attempts_per_proposal redrafts_per_proposal first_try_clean_pct clean_pct autofix_pct escalated_pct cost_per_proposal_usd top_checks; do
+    PAYLOAD="${PAYLOAD}
+draft_quality_${key}=$(draft_quality_now "$key")"
+  done
+fi
 # Absent, never zero, as supervisor_last_age_s below: no inbox.draft_batch row means no age.
 if [ -n "$DRAFT_LAST_AGE_S" ]; then
   PAYLOAD="${PAYLOAD}
