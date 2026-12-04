@@ -674,10 +674,10 @@ export interface FieldTrialsFlowInput {
   sources: FieldTrialsSource[];
   github: FieldTrialsGithubStore;
   githubPass?: FieldTrialsGithubPass;
-  /** W1-T15908: the time of this run's own GitHub pass when it was online, had no `--max-pages` bound and completed.
-   *  Only a pulls sweep completed by that pass settles a cached open pull; an offline or bounded run leaves it to
-   *  per-pull read evidence (W1-T15996). */
-  githubUnboundedReadAt?: string;
+  /** W1-T15908: this run's own GitHub pass was online with no `--max-pages` bound. Only a repository's pulls sweep that
+   *  pass completed settles a cached open pull, whatever its other GitHub work left pending; an offline or bounded run
+   *  leaves it to per-pull read evidence (W1-T15996). */
+  githubUnbounded?: boolean;
   prior?: FieldTrialsFlowSnapshot;
   caseFiles?: readonly TaskCaseFile[];
   /** Only an independently authenticated caller may supply this; the default ledger/GitHub path supplies none. */
@@ -1051,6 +1051,9 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     byPath: { trailer: 0, branch: 0, ledger: 0, multiplePaths: 0 }, ledgerPrNotInGithub: 0, githubOnlyTasks: 0,
     unmatchedPrs: [], ambiguousPrs: [] };
   const provenance: FieldTrialsFlowSnapshot["provenance"]["sources"] = [];
+  // W1-T15908: the time of this run's own unbounded, online pass, whether or not its other reads all finished.
+  const pass = input.githubUnbounded === true ? input.githubPass : undefined;
+  const unboundedReadAt = pass !== undefined && pass.state !== "skipped" ? pass.asOf : undefined;
   const storeOf = (repo: string) => Object.entries(input.github.repos).find(([name]) => name.toLowerCase() === repo.toLowerCase())?.[1];
   for (const source of input.sources) {
     const store = storeOf(source.repo);
@@ -1060,7 +1063,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     const ledgerRows = readRows.filter((row) => !JUDGE_STEPS.has(row.step) && row.step !== LEARNING_CHECKS_STEP
       && (row.step !== OPERATOR_INTERVENTION_STEP || row.actor === "operator"));
     // W1-T15908: live answers settle against this source's pulls, post-merge main CI and reviews.
-    const judged = judgeTrialRows(source.label, judgeRows, judgeSettlementEvidence(input.asOf, Object.values(store?.pulls ?? {}), readRows, source.repo, pullsReadAtOf(store, input.githubUnboundedReadAt)));
+    const judged = judgeTrialRows(source.label, judgeRows, judgeSettlementEvidence(input.asOf, Object.values(store?.pulls ?? {}), readRows, source.repo, pullsReadAtOf(store, unboundedReadAt)));
     for (const key of judged.privateKeys) privateKeys.add(key);
     for (const { settlement } of readRows) if (settlement !== undefined)
       for (const key of settlement.kind === "main-ci" ? [settlement.sha] : [settlement.head]) if (key !== null) privateKeys.add(key);
@@ -1954,9 +1957,8 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
     values["finding-evidence-keys"] as string | undefined);
   const lessonCatalog = input.repoRoot === undefined ? {}
     : await readLearningCatalog(input.repoRoot, defaultLedgers.get("core") ?? join(config.root, "state"));
-  const githubUnboundedReadAt = values.offline !== true && maxPages === undefined && githubPass.state === "complete" ? nowIso : undefined;
   const snapshot = build({ asOf: nowIso, sources, github, githubPass, findingEvidence,
-    ...(githubUnboundedReadAt === undefined ? {} : { githubUnboundedReadAt }),
+    githubUnbounded: values.offline !== true && maxPages === undefined,
     ...lessonCatalog, ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
   if (lessonCatalog.lessonCatalogComplete === false) snapshot.reasons.push("learning-chain:lesson-catalog-incomplete");
   if (refreshSteps) {

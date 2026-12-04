@@ -90,13 +90,14 @@ test("W1-T15908 criterion 1: fix-progress settles from the pull request's termin
   assert.equal(settledOutcomeOf("fix-progress", key, AT, { ...evidence([settlePull({ state: "open" })]), asOf: later(8), pullsReadAt: null }), null,
     "a store GitHub never read settles no open pull");
   const openPull = { ...pull(6, {}), state: "open" as const, mergedAt: null, closedAt: null };
-  const storeRead = (asOf: string | null, state: "complete" | "partial" = "complete", unboundedReadAt: string | null = asOf) => {
+  const storeRead = (asOf: string | null, state: "complete" | "partial" = "complete", unboundedReadAt: string | null = asOf,
+    passState: "complete" | "partial" | "skipped" = "complete") => {
     const cursors = { ...emptyRepoStore().cursors, pulls: { ...emptyRepoStore().cursors.pulls,
       state: asOf === null ? "never-read" as const : state, asOf,
       ...(state === "partial" ? { resumePage: 2, head: { state: "observed" as const, asOf: later(8), reason: null } } : {}) } };
     const snapshot = buildFieldTrialsFlowSnapshot({ asOf: later(8), sources: [{ label: "core", repo: REPO, ledger: ledger([compared("fix-progress", `PR6@${head(6)}`, "continue", "escalate")]) }],
       github: { version: "field-trials-github-v1", repos: { [REPO]: { ...emptyRepoStore(), pulls: { [openPull.nodeId]: openPull }, cursors } } },
-      ...(unboundedReadAt === null ? {} : { githubUnboundedReadAt: unboundedReadAt }) });
+      ...(unboundedReadAt === null ? {} : { githubUnbounded: true, githubPass: { state: passState, asOf: unboundedReadAt, pagesRead: 1, repos: {} } }) });
     return Object.values(snapshot.families.judges).flatMap((partition) => partition.cells)
       .find((cell) => cell.role === "fix-progress" && cell.model === MODEL && cell.basis === "live")?.settled?.settled;
   };
@@ -105,6 +106,10 @@ test("W1-T15908 criterion 1: fix-progress settles from the pull request's termin
   // A sweep a bounded (`--max-pages`) or offline run left complete is not this run's own unbounded read: unsettled.
   assert.deepEqual([storeRead(later(7.5), "complete", null), storeRead(later(7.5), "complete", later(8))], [0, 0],
     "only a sweep this run's own unbounded pass completed settles a cached-open pull; a bounded or offline run's is W1-T15996's");
+  // The pass stays partial when other GitHub work (another pull request's head checks) is still pending, but its own
+  // completed pulls sweep read the pull directly: it settles.
+  assert.deepEqual([storeRead(later(8), "complete", later(8), "partial"), storeRead(later(8), "complete", later(8), "skipped")], [1, 0],
+    "a completed pulls sweep in this run's unbounded pass settles whatever else the pass left pending; an offline pass never does");
   assert.equal(settledOutcomeOf("fix-progress", `PR2@${head(2)}`, AT, evidence([settlePull({ mergedAt: later(1) })])), null, "an unknown pull request");
   assert.equal(settledOutcomeOf("fix-progress", "unknown", AT, evidence([settlePull({ mergedAt: later(1) })])), null, "a key with no pull request");
   assert.equal(settledOutcomeOf("fix-progress", key, null, evidence([settlePull({ mergedAt: later(1) })])), null, "a judgment with no time");
