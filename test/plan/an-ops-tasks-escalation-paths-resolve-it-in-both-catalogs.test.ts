@@ -15,7 +15,6 @@ import type { GitHub } from "#src/lib/status.js";
 import { runEscalationReconcile } from "#src/lib/sweep.js";
 import { buildEscalationReconcileCandidates, createTickReadProducer, type EscalationIntake } from "#src/lib/tick-read-worker.js";
 import { makeTempDir } from "#src/lib/tmp.js";
-import { buildEscalationTriageRuntime, issueRevalidationRunTaskPorts } from "#src/run-task.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 
 const owner = "fixture-owner", repo = "remudero";
@@ -104,6 +103,7 @@ test("W1-T14830 criterion 2: public candidates stay identical and an unreadable 
 });
 
 test("production escalation reads use the configured ops catalog for reconcile, revalidation and rekick", async t => {
+  const { buildEscalationTriageRuntime, issueRevalidationRunTaskPorts } = await import("#src/" + "run-task.js");
   const { root, stateDir, ledgerPath } = fixture(t);
   const destination = "fixture-private/ops";
   writeFileSync(join(stateDir, "plan-destination.json"), JSON.stringify({ repository: destination, kinds: [] }));
