@@ -240,6 +240,8 @@ test("W1-T13447 criterion 3: Terra ownership and other exclusions leave the prov
   assert.deepEqual(report.excludedAssignments, { genericUnit: 1, terraProtocol: 1, terraProtocolUnreadable: 1,
     economy: 1, cash: 1, claude: 1, outsideSolSeat: 0, operatorPreference: 1, switchback: 0 });
   assert.deepEqual(report.providerCrossTab, [{ epoch: providerExperiment.id, providerArm, modelArm: "sol61", tasks: 1 }]);
+  // The Sol arm picks the provider epoch a task can enter, so the result says the cross-tab is one-sided.
+  assert.match(report.providerCrossTabScope, /^one-sided: the assigned Sol picks which Sol-vs-Sonnet epoch/);
   assert.deepEqual(report.effortCrossTab, [{ effort: "low", modelArm: "sol61", tasks: 1 }]);
 });
 
@@ -414,4 +416,22 @@ test("W1-T13447 criterion 2: only tasks with a settled outcome are scored, and t
   await routingAbCommand([], { stateDir: f.stateDir, today: f.day,
     classifyAttempt: () => ({ outcome: "model", signal: "fixture" }), print: line => output.push(line) });
   assert.ok(output.some(line => line.includes("3 tasks in flight, unscored")), output.join("\n"));
+});
+
+test("W1-T13447 criterion 2: a build that ended no_pr or failed with no retry since is scored as not merged", async t => {
+  const f = fixture(t);
+  await f.register();
+  const experiment = solModelExperiment(f.day);
+  const rows = cohort(f.day, [{ arm: "sol62", tasks: 4, merged: 1, inFlight: 3 }, { arm: "sol61", tasks: 2, merged: 1 }]);
+  const [, noPr, retried, transient] = drawTasks(f.day, "sol62", 4);
+  const ended = (task_id: string, verdict: string) => ({ task_id, run_id: `run-${task_id}`, step: "verdict", verdict,
+    ts: `${f.day}T11:00:00.000Z` });
+  // A terminal no_pr is a settled failure; a failed build retried since, and a transient block, are still open work.
+  rows.push(ended(noPr!, "no_pr"), ended(retried!, "failed"), ended(transient!, "blocked_transient"),
+    { task_id: retried!, run_id: `retry-${retried}`, step: "run.start", ts: `${f.day}T11:30:00.000Z` });
+  const result = evaluateSolModelExperiment(rows, experiment, f.day);
+  assert.deepEqual(result.arms.map(arm => [arm.arm, arm.tasks, arm.in_flight, arm.first_pass_success, arm.merged]),
+    [["sol62", 2, 2, 0.5, 1], ["sol61", 2, 0, 0.5, 1]]);
+  assert.equal(result.inFlightTasks, 2);
+  assert.deepEqual(result.pooledFirstPass, { successes: 2, tasks: 4 });
 });

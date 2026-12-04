@@ -745,9 +745,11 @@ export interface SolModelExperimentResult {
   arms: SolArmResult[];
   differences: SolDifferences;
   excludedAssignments: SolModelExclusionCounts;
-  /** Assigned tasks with no settled outcome yet (no merge, and a pull request still open or none opened): never scored. */
+  /** Assigned tasks with no settled outcome yet (no merge, a pull request still open, or a build still running or retried): never scored. */
   inFlightTasks: number;
   providerCrossTab: Array<{ epoch: string; providerArm: string; modelArm: SolModelArm; tasks: number }>;
+  /** W1-T13447 review: the Sol arm sets the Codex model the provider auction keys its epoch on, so this is not a two-by-two. */
+  providerCrossTabScope: typeof SOL_PROVIDER_CROSS_TAB_SCOPE;
   effortCrossTab: Array<{ effort: string; modelArm: SolModelArm; tasks: number }>;
   assignments: number;
   crossovers: number;
@@ -755,6 +757,8 @@ export interface SolModelExperimentResult {
   missingServedModel: number;
 }
 
+const SOL_PROVIDER_CROSS_TAB_SCOPE = "one-sided: the assigned Sol picks which Sol-vs-Sonnet epoch a task can enter, "
+  + "so each epoch holds mostly one Sol arm; read each cell as a count, never as arms compared within one epoch";
 const record = (value: unknown): Row => value && typeof value === "object" ? value as Row : {};
 const solArms = Object.keys(SOL_MODEL_ARMS) as SolModelArm[];
 
@@ -808,7 +812,9 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
   const within = (at: number) => at >= start && at < end;
   const stamp = (row: Row) => Date.parse(str(row.ts) ?? "");
   const ordered = rows.filter(row => within(stamp(row))).sort((a, b) => stamp(a) - stamp(b));
-  const first = new Map<string, { arm: SolModelArm; at: number; rounds: Set<string>; mergedAt?: number; pulls: Set<string> }>();
+  const first = new Map<string, { arm: SolModelArm; at: number; rounds: Set<string>; mergedAt?: number; pulls: Set<string>; ended?: boolean }>();
+  const lastVerdict = new Map<string, { at: number; verdict: unknown }>();
+  const lastStart = new Map<string, number>();
   const assignments = new Map<string, { task: string; requestedCrossover: boolean }>();
   const receipts = new Map<string, Row>();
   const providerArms = new Map<string, { epoch: string; providerArm: string; modelArm: SolModelArm; tasks: number }>();
@@ -824,6 +830,8 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
     const itt = record(row.experiment);
     const url = str(row.pr_url);
     if (url && task && (row.step === "pr.opened" || row.step === "verdict.merged")) prTasks.set(url, task);
+    if (task && row.step === "verdict") lastVerdict.set(task, { at: stamp(row), verdict: row.verdict });
+    if (task && row.step === "run.start") lastStart.set(task, stamp(row));
     if (row.step === "codex_experiment.excluded" && row.experiment_id === experiment.id && row.reason === "fixLearnerReread") {
       excludedAssignments.fixLearnerReread = (excludedAssignments.fixLearnerReread ?? 0) + 1;
     } else if (row.step === "codex_experiment.excluded" && row.experiment_id === experiment.id && typeof row.reason === "string"
@@ -858,10 +866,16 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
     const at = str(row.merged_at) ? Date.parse(str(row.merged_at)!) : stamp(row);
     if (task && within(at) && at >= task.at && (task.mergedAt === undefined || at < task.mergedAt)) task.mergedAt = at;
   }
-  // W1-T13447 review: a task is scored only once its outcome is settled: merged, or every pull request it opened closed
-  // unmerged. One still in flight is neither a success nor a failure yet, so it is counted apart and sizes nothing.
-  const settled = (task: { mergedAt?: number; pulls: Set<string> }) => task.mergedAt !== undefined
-    || (task.pulls.size > 0 && [...task.pulls].every(url => closed.has(url)));
+  // W1-T13447 review: a task is scored only once its outcome is settled: merged, every pull request it opened closed
+  // unmerged, or its latest build ended no_pr or failed with no retry started since and no pull request open. One still
+  // in flight is neither a success nor a failure yet, so it is counted apart and sizes nothing.
+  for (const [taskId, task] of first) {
+    const verdict = lastVerdict.get(taskId);
+    task.ended = verdict !== undefined && verdict.at >= task.at && (verdict.verdict === "no_pr" || verdict.verdict === "failed")
+      && (lastStart.get(taskId) ?? -Infinity) <= verdict.at && [...task.pulls].every(url => closed.has(url));
+  }
+  const settled = (task: { mergedAt?: number; pulls: Set<string>; ended?: boolean }) => task.mergedAt !== undefined
+    || task.ended === true || (task.pulls.size > 0 && [...task.pulls].every(url => closed.has(url)));
   for (const row of ordered) {
     const assignment = record(row.worker_assignment);
     const provider = record(assignment.selected).provider;
@@ -921,7 +935,8 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
   return { id: experiment.id, kind: experiment.kind, startedOn: experiment.startedOn, day: today, decision: experiment.decision,
     status: sufficient ? "concluded" : today >= experiment.decision.stopOn ? "underpowered" : "running",
     conclusion: sufficient ? winner ? "winner" : "no-difference" : null, winner, requiredTasksPerArm, pooledFirstPass,
-    arms, differences, excludedAssignments, inFlightTasks: [...first.values()].filter(task => !settled(task)).length, providerCrossTab: [...providerArms.values()], effortCrossTab: [...effortArms.values()],
+    arms, differences, excludedAssignments, inFlightTasks: [...first.values()].filter(task => !settled(task)).length, providerCrossTab: [...providerArms.values()],
+    providerCrossTabScope: SOL_PROVIDER_CROSS_TAB_SCOPE, effortCrossTab: [...effortArms.values()],
     assignments: assignments.size, crossovers, assignmentsWithoutReceipt, missingServedModel };
 }
 
@@ -982,6 +997,7 @@ export async function routingAbCommand(rest: string[], opts: RoutingAbCommandOpt
         `(${interval.confidence * 100}% task bootstrap)` : "n/a"}`);
     }
     print(`  exclusions: ${Object.entries(solReport.excludedAssignments).map(([reason, count]) => `${reason} ${count}`).join(", ")}`);
+    print(`  provider cross-tab, ${solReport.providerCrossTabScope}`);
     for (const cell of solReport.providerCrossTab) print(`  ${cell.epoch} ${cell.providerArm} × ${cell.modelArm}: ${cell.tasks} tasks`);
     for (const cell of solReport.effortCrossTab) print(`  ${cell.effort} × ${cell.modelArm}: ${cell.tasks} tasks`);
   }
