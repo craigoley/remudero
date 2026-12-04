@@ -1,18 +1,20 @@
 #!/usr/bin/env node
-// W1-T15950: where mutation-ratchet's two parallel halves split the mutated file.
+// W1-T15950: how mutation-ratchet's two parallel halves divide the mutate set.
 //
 // Stryker keeps a mutant only when a `--mutate file:start-end` range wholly contains it, so a split line
 // that a mutant spans drops that mutant from both halves. A fixed line rots the moment the file above it
 // changes (review of #21633: one added line moved a function across line 327 and lost a mutant). This
-// script reads the file as it is, places every mutant with Stryker's own instrumenter (the same one
-// `npx stryker run` uses), and picks the line that no mutant spans and that balances the halves best.
-// Both halves run it on the same tree, so they agree; mutation-ratchet's merge step still checks the
-// merged count against Stryker's whole-file count and fails closed.
+// script resolves every file stryker.conf.json mutates, places every mutant with Stryker's own
+// instrumenter (the same one `npx stryker run` uses), and picks the one cut, in one file, that no mutant
+// spans and that balances the halves best. Files before the cut go wholly to the first half, files after
+// it wholly to the second, so every configured file is mutated by exactly one half (review of #21633: a
+// multi-file mutate set must be partitioned, never refused). Both halves run it on the same tree, so they
+// agree; mutation-ratchet's merge step still checks the merged count against Stryker's count and fails closed.
 //
-// CLI: node scripts/mutation-split.mjs <file>  ->  GitHub output lines `line=`, `first=`, `second=`, `total=`.
-//      node scripts/mutation-split.mjs --config stryker.conf.json  ->  the same, for the config's one mutated file, plus `file=`.
-//      node scripts/mutation-split.mjs --merge <first.json> <second.json> <first-range> <second-range> <total> <out.json>
-import { readFileSync, writeFileSync } from "node:fs";
+// CLI: node scripts/mutation-split.mjs <file>...  ->  GitHub output lines `first=`, `second=` (--mutate specs), `total=`.
+//      node scripts/mutation-split.mjs --config stryker.conf.json  ->  the same, for every file the config mutates.
+//      node scripts/mutation-split.mjs --merge <first.json> <second.json> <first-spec> <second-spec> <total> <out.json>
+import { globSync, readFileSync, writeFileSync } from "node:fs";
 import { createInstrumenter } from "@stryker-mutator/instrumenter";
 import { commonTokens } from "@stryker-mutator/api/plugin";
 import { createInjector } from "typed-inject";
@@ -53,41 +55,101 @@ export function chooseSplit(spans, lineCount) {
 }
 
 /**
- * The one file a Stryker config mutates. The two halves split ONE file by line range, so a `mutate` set of any other
- * shape (several files, a glob, a range of its own) cannot be split this way: refuse it, and the job fails closed
- * instead of mutating part of the configured set (review of #21633).
+ * Every file a Stryker config mutates, resolved the way Stryker reads `mutate`: each entry is a path or a glob, and
+ * an entry starting with `!` removes what it matches. An entry with a range of its own (`file:1-20`) already names
+ * part of a file, and an entry that matches nothing is a typo; both are refused, so the job fails closed rather than
+ * mutating something other than the configured set.
  */
-export function mutatedFile(config) {
+export function mutatedFiles(config, cwd = ".") {
   const mutate = config?.mutate;
-  if (!Array.isArray(mutate) || mutate.length !== 1 || typeof mutate[0] !== "string" || /[*?{}[\]!:]/.test(mutate[0])) {
-    throw new Error(`mutation-split: stryker.conf.json's mutate must name exactly one file to split, got ${JSON.stringify(mutate)}`);
+  if (!Array.isArray(mutate) || mutate.length === 0 || mutate.some((e) => typeof e !== "string" || e.length === 0)) {
+    throw new Error(`mutation-split: stryker.conf.json's mutate must be a non-empty list of paths or globs, got ${JSON.stringify(mutate)}`);
   }
-  return mutate[0];
+  const posix = (f) => f.split("\\").join("/");
+  const files = new Set();
+  for (const entry of mutate.filter((e) => !e.startsWith("!"))) {
+    if (entry.includes(":")) throw new Error(`mutation-split: mutate entry ${JSON.stringify(entry)} carries a range of its own, which a split cannot keep whole`);
+    const matched = globSync(entry, { cwd });
+    if (matched.length === 0) throw new Error(`mutation-split: mutate entry ${JSON.stringify(entry)} matches no file`);
+    for (const f of matched) {
+      // A --mutate spec is comma-separated, so a path holding a comma cannot be named in one.
+      if (f.includes(",")) throw new Error(`mutation-split: mutated file ${JSON.stringify(f)} has a comma in its path, which a --mutate spec cannot carry`);
+      files.add(posix(f));
+    }
+  }
+  for (const entry of mutate.filter((e) => e.startsWith("!"))) {
+    for (const f of globSync(entry.slice(1), { cwd })) files.delete(posix(f));
+  }
+  if (files.size === 0) throw new Error(`mutation-split: stryker.conf.json's mutate ${JSON.stringify(mutate)} leaves no file to mutate`);
+  return [...files].sort();
 }
 
-/** Parse a `--mutate` line range ("start-end") into numbers. */
-export function parseRange(range) {
-  const m = /^(\d+)-(\d+)$/.exec(String(range));
-  if (!m) throw new Error(`mutation-split: "${range}" is not a start-end line range`);
-  return [Number(m[1]), Number(m[2])];
+/**
+ * Divide `targets` (each a file with its mutant spans and line count, in a fixed order) into two `--mutate` specs.
+ * The cut is after line L of one file (0 = before it, lineCount = after it), at a line no span crosses, with both
+ * halves non-empty and as even as possible. Earlier files go wholly to the first half, later ones to the second.
+ */
+export function planSplit(targets) {
+  const total = targets.reduce((n, t) => n + t.spans.length, 0);
+  if (total < 2) throw new Error(`mutation-split: ${total} mutant(s) — nothing to split`);
+  let best = null;
+  let before = 0;
+  targets.forEach((t, k) => {
+    for (let line = 0; line <= t.lineCount; line++) {
+      if (t.spans.some(([start, end]) => start <= line && end > line)) continue;
+      const first = before + t.spans.filter(([, end]) => end <= line).length;
+      if (first === 0 || first === total) continue;
+      const imbalance = Math.abs(total - 2 * first);
+      // On a tie, a cut at a file's end keeps that file whole in one half.
+      const boundary = line === 0 || line === t.lineCount;
+      if (best === null || imbalance < best.imbalance || (imbalance === best.imbalance && boundary && !best.boundary)) {
+        best = { k, line, first, imbalance, boundary };
+      }
+    }
+    before += t.spans.length;
+  });
+  if (best === null) throw new Error("mutation-split: no line separates the mutants into two non-empty halves");
+  const cut = targets[best.k];
+  const firstParts = targets.slice(0, best.k).map((t) => t.file);
+  const secondParts = targets.slice(best.k + 1).map((t) => t.file);
+  if (best.line >= cut.lineCount) firstParts.push(cut.file);
+  else if (best.line > 0) firstParts.push(`${cut.file}:1-${best.line}`);
+  if (best.line === 0) secondParts.unshift(cut.file);
+  else if (best.line < cut.lineCount) secondParts.unshift(`${cut.file}:${best.line + 1}-99999`);
+  return { first: firstParts.join(","), second: secondParts.join(","), firstCount: best.first, secondCount: total - best.first, total, file: cut.file, line: best.line };
+}
+
+/** Parse a `--mutate` spec ("a.ts:1-20,b.ts") into each file's 1-based line range; a bare path is the whole file. */
+export function parseSpec(spec) {
+  const ranges = {};
+  for (const part of String(spec).split(",")) {
+    const m = /^([^:]+?)(?::(\d+)-(\d+))?$/.exec(part);
+    if (!m) throw new Error(`mutation-split: "${part}" is not a path or a path:start-end range`);
+    if (m[1] in ranges) throw new Error(`mutation-split: "${m[1]}" appears twice in one half`);
+    ranges[m[1]] = m[2] === undefined ? [1, Infinity] : [Number(m[2]), Number(m[3])];
+  }
+  return ranges;
 }
 
 /**
  * Merge the two halves' Stryker reports into one, keeping from each only the mutants wholly inside that half's
- * CURRENT range. Each half restores its own incremental cache, and Stryker keeps a cached result for a mutant the
- * current `--mutate` range excludes: once a later push moves the split, the old half reports mutants that now
- * belong to the other one (review of #21633: 209 reported for 189 instrumented, 406 merged against 386). Filtering
- * by range drops those; the merged count must still equal Stryker's whole-file count, or the merge fails closed.
- * Mutant locations in a Stryker report are 1-based lines, the same as the ranges.
+ * CURRENT spec. Each half restores its own incremental cache, and Stryker keeps a cached result for a mutant the
+ * current `--mutate` set excludes: once a later push moves the cut, the old half reports mutants that now belong to
+ * the other one (review of #21633: 209 reported for 189 instrumented, 406 merged against 386). Filtering by spec
+ * drops those; the merged count must still equal Stryker's count over the whole mutate set, or the merge fails
+ * closed. Report keys are the mutated paths, and mutant locations are 1-based lines, the same as the specs.
  */
-export function mergeHalves(first, second, firstRange, secondRange, total) {
-  const inside = ([lo, hi]) => (m) => m.location.start.line >= lo && m.location.end.line <= hi;
+export function mergeHalves(first, second, firstSpec, secondSpec, total) {
+  const inside = (spec, file) => (m) => {
+    const range = spec[file];
+    return range !== undefined && m.location.start.line >= range[0] && m.location.end.line <= range[1];
+  };
   const merged = { ...second, files: {} };
   const keys = new Set([...Object.keys(first.files ?? {}), ...Object.keys(second.files ?? {})]);
   for (const k of keys) {
     const mutants = [
-      ...(first.files?.[k]?.mutants ?? []).filter(inside(firstRange)),
-      ...(second.files?.[k]?.mutants ?? []).filter(inside(secondRange)),
+      ...(first.files?.[k]?.mutants ?? []).filter(inside(firstSpec, k)),
+      ...(second.files?.[k]?.mutants ?? []).filter(inside(secondSpec, k)),
     ];
     merged.files[k] = { ...(second.files?.[k] ?? first.files[k]), mutants };
   }
@@ -100,24 +162,28 @@ export function mergeHalves(first, second, firstRange, secondRange, total) {
 
 async function main(argv) {
   if (argv[0] === "--merge") {
-    const [, firstPath, secondPath, firstRange, secondRange, total, outPath] = argv;
-    if (!outPath) throw new Error("usage: node scripts/mutation-split.mjs --merge <first.json> <second.json> <first-range> <second-range> <total> <out.json>");
+    const [, firstPath, secondPath, firstSpec, secondSpec, total, outPath] = argv;
+    if (!outPath) throw new Error("usage: node scripts/mutation-split.mjs --merge <first.json> <second.json> <first-spec> <second-spec> <total> <out.json>");
     const read = (path) => JSON.parse(readFileSync(path, "utf8"));
-    const { report, count } = mergeHalves(read(firstPath), read(secondPath), parseRange(firstRange), parseRange(secondRange), Number(total));
+    const { report, count } = mergeHalves(read(firstPath), read(secondPath), parseSpec(firstSpec), parseSpec(secondSpec), Number(total));
     writeFileSync(outPath, JSON.stringify(report));
     process.stdout.write(`merged both halves: ${count} of ${total} mutants\n`);
     return;
   }
   const fromConfig = argv[0] === "--config";
   const config = fromConfig ? JSON.parse(readFileSync(argv[1] ?? "", "utf8")) : undefined;
-  const file = fromConfig ? mutatedFile(config) : argv[0];
-  if (!file) throw new Error("usage: node scripts/mutation-split.mjs <file> | --config <stryker.conf.json>");
-  const source = readFileSync(file, "utf8");
-  const split = chooseSplit(await mutantSpans(file, source, config?.mutator?.excludedMutations ?? []), source.split("\n").length);
-  process.stdout.write(
-    `${fromConfig ? `file=${file}\n` : ""}line=${split.line}\nfirst=1-${split.line}\nsecond=${split.line + 1}-99999\ntotal=${split.total}\n`,
+  const files = fromConfig ? mutatedFiles(config) : argv;
+  if (files.length === 0) throw new Error("usage: node scripts/mutation-split.mjs <file>... | --config <stryker.conf.json>");
+  const targets = [];
+  for (const file of files) {
+    const source = readFileSync(file, "utf8");
+    targets.push({ file, spans: await mutantSpans(file, source, config?.mutator?.excludedMutations ?? []), lineCount: source.split("\n").length });
+  }
+  const split = planSplit(targets);
+  process.stdout.write(`first=${split.first}\nsecond=${split.second}\ntotal=${split.total}\n`);
+  process.stderr.write(
+    `mutation-split: ${files.length} file(s) split after ${split.file} line ${split.line}: ${split.firstCount} + ${split.secondCount} = ${split.total} mutants\n`,
   );
-  process.stderr.write(`mutation-split: ${file} splits after line ${split.line}: ${split.first} + ${split.second} = ${split.total} mutants\n`);
 }
 
 if (isMainModule(import.meta.url)) {

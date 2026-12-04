@@ -22,7 +22,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 
-import { chooseSplit, mergeHalves, mutantSpans, mutatedFile, parseRange } from "#scripts/mutation-split.mjs";
+import { chooseSplit, mergeHalves, mutantSpans, mutatedFiles, parseSpec, planSplit } from "#scripts/mutation-split.mjs";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghStubPath, pathWith } from "#test/helpers/gh-stub.js";
 import { repoRoot } from "#test/helpers/repo-root.js";
@@ -175,8 +175,8 @@ test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside th
   for (const r of COLD_RUNS) assert.ok(projectedSeconds(r, r.total) > 32 * 60, `job ${r.job} was cut off by the 32-minute ceiling`);
   // Both halves run on every PR, each from the split the script computes on the tree it runs on.
   for (const id of ["mutation-ratchet-shard", "mutation-ratchet"]) assert.equal(job(id).if, "github.event_name == 'pull_request'");
-  assert.equal(strykerMutate("mutation-ratchet-shard"), "${{ steps.split.outputs.file }}:${{ steps.split.outputs.first }}");
-  assert.equal(strykerMutate("mutation-ratchet"), "${{ steps.split.outputs.file }}:${{ steps.split.outputs.second }}");
+  assert.equal(strykerMutate("mutation-ratchet-shard"), "${{ steps.split.outputs.first }}");
+  assert.equal(strykerMutate("mutation-ratchet"), "${{ steps.split.outputs.second }}");
   // A PR that edits classify.ts still splits cleanly: insert a line at several places (the review of #21633
   // showed one added line above a fixed split stranding a mutant) and the split still loses none.
   const source = readFileSync(join(repoRoot(), MUTATED), "utf8");
@@ -212,6 +212,8 @@ test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside th
   });
   const firstRange: [number, number] = [1, after.line];
   const secondRange: [number, number] = [after.line + 1, 99999];
+  const firstSpec = { [MUTATED]: firstRange };
+  const secondSpec = { [MUTATED]: secondRange };
   // What each half reports on that push: every mutant its range EVER held, the old split's range included
   // (shifted by the added lines, as Stryker's incremental diff maps an unchanged mutant to its new place).
   const oldLine = before.line + helper.length;
@@ -223,11 +225,11 @@ test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside th
   const ratchetReport = halfReport([oldLine + 1, 99999], secondRange);
   const reported = shardReport.files[MUTATED].mutants.length + ratchetReport.files[MUTATED].mutants.length;
   assert.ok(reported > after.spans.length, `the cached halves over-report (${reported} for ${after.spans.length}): this is the case the review reproduced`);
-  const { count } = mergeHalves(shardReport, ratchetReport, firstRange, secondRange, after.spans.length);
+  const { count } = mergeHalves(shardReport, ratchetReport, firstSpec, secondSpec, after.spans.length);
   assert.equal(count, after.spans.length, "the merge keeps exactly the whole file's mutants after the split moved");
   // And it still fails closed when a half is really missing mutants.
   assert.throws(
-    () => mergeHalves(report([]), ratchetReport, firstRange, secondRange, after.spans.length),
+    () => mergeHalves(report([]), ratchetReport, firstSpec, secondSpec, after.spans.length),
     /merged \d+ mutants, but Stryker instruments \d+/,
   );
 });
@@ -241,10 +243,11 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   const shard = job("mutation-ratchet-shard");
   assert.equal(shard.name, "mutation-ratchet-shard", "the wait step finds the shard by this exact name");
   const wait = (ratchet.steps ?? []).find((s) => s.name?.startsWith("Wait for the first half's shard"));
-  // A re-run of failed jobs carries a successful shard forward from an earlier attempt, so the wait reads the latest
-  // run of each job, never only this attempt's jobs (review of #21633: an attempt-scoped poll waits to its timeout).
-  assert.match(wait?.run ?? "", /actions\/runs\/\$\{GITHUB_RUN_ID\}\/jobs\?filter=latest/, "the wait reads each job's latest run");
-  assert.doesNotMatch(wait?.run ?? "", /\/attempts\//, "the wait never reads only this attempt's jobs");
+  // A re-run of failed jobs can carry a successful shard forward from an earlier attempt, and the latest-attempt list
+  // is not relied on to show it (review of #21633), so the wait reads EVERY attempt's jobs and the shard's newest
+  // execution decides.
+  assert.match(wait?.run ?? "", /actions\/runs\/\$\{GITHUB_RUN_ID\}\/jobs\?filter=all/, "the wait reads every attempt's jobs");
+  assert.doesNotMatch(wait?.run ?? "", /filter=latest|\/attempts\//, "the wait never reads only one attempt's jobs");
   // Run the real step with a stubbed gh and sleep: a failed read (the HTTP 502 that ended the first measured run of
   // this job on 12-04) polls again, a successful shard ends the wait, and any other ending fails closed.
   const runWait = (answers: string[]) => {
@@ -270,22 +273,37 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
       rmSync(dirname(bin), { recursive: true, force: true });
     }
   };
-  const retried = runWait(["502", "in_progress null", "completed success"]);
+  // One page of the jobs list as the step's jq prints it: the page's job count, then each shard row
+  // ("<run_attempt> <job id> <status> <conclusion>").
+  const page = (rows: string[], count = rows.length) => [String(count), ...rows].join("\n");
+  const retried = runWait(["502", page(["1 11 in_progress null"]), page(["1 11 completed success"])]);
   assert.equal(retried.status, 0, retried.out);
   assert.equal(retried.calls, 3, "a failed read and an unfinished shard both poll again");
-  const failed = runWait(["502", "completed failure"]);
+  const failed = runWait(["502", page(["1 11 completed failure"])]);
   assert.equal(failed.status, 1, failed.out);
   assert.match(failed.out, /mutation-ratchet-shard ended 'failure'/);
-  // GitHub answers 502 to a 100-job page of this workflow's runs, so the list is read in 10-job pages.
+  // The retry case the review replayed: attempt 2 re-ran other jobs, and only attempt 1 holds the successful shard.
+  const carried = runWait([page(["1 11 completed success"], 7)]);
+  assert.equal(carried.status, 0, carried.out);
+  // When the shard itself ran again, its newest execution decides, whichever way the older one ended.
+  const rerunFailed = runWait([page(["1 11 completed success", "2 40 in_progress null"]), page(["1 11 completed success", "2 40 completed failure"])]);
+  assert.equal(rerunFailed.status, 1, rerunFailed.out);
+  assert.match(rerunFailed.out, /mutation-ratchet-shard ended 'failure'/);
+  const rerunPassed = runWait([page(["2 40 completed success", "1 11 completed failure"])]);
+  assert.equal(rerunPassed.status, 0, rerunPassed.out);
+  // GitHub answers 502 to a 100-job page of this workflow's runs, so the list is read in 10-job pages, all of them.
   assert.match(wait?.run ?? "", /per_page=10&page=\$\{page\}/, "the jobs list is read in small pages");
   assert.doesNotMatch(wait?.run ?? "", /per_page=100/, "a 100-job page is never asked for");
-  const paged = runWait(["", "completed success"]);
+  const paged = runWait([page([], 10), page(["1 11 completed success"])]);
   assert.equal(paged.status, 0, paged.out);
-  assert.deepEqual(paged.pages, [1, 2], "a page without the shard moves on to the next page");
-  const retriedPage = runWait(["", "502", "", "in_progress null", "completed success"]);
+  assert.deepEqual(paged.pages, [1, 2], "a full page moves on to the next page");
+  const newestLater = runWait([page(["1 11 completed failure"], 10), page(["2 40 completed success"], 3)]);
+  assert.equal(newestLater.status, 0, newestLater.out);
+  assert.deepEqual(newestLater.pages, [1, 2], "every page is read before the newest shard is chosen");
+  const retriedPage = runWait([page([], 10), "502", page([], 10), page(["1 11 in_progress null"]), page(["1 11 completed success"])]);
   assert.equal(retriedPage.status, 0, retriedPage.out);
   assert.deepEqual(retriedPage.pages, [1, 2, 1, 2, 1], "a failed page read starts the next poll from page 1");
-  const missing = runWait(["", "none"]);
+  const missing = runWait([page([], 10), page([], 0)]);
   assert.equal(missing.status, 1, missing.out);
   assert.match(missing.out, /this run has no mutation-ratchet-shard job/);
   assert.match(wait?.run ?? "", /"completed success"\) break/, "only a successful shard lets the ratchet go on");
@@ -299,66 +317,114 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   }
 });
 
-test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and refuses what it cannot split", () => {
+test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and refuses what it cannot split", async () => {
   const script = join(repoRoot(), "scripts", "mutation-split.mjs");
+  const outputs = (stdout: string) => Object.fromEntries(stdout.trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
   const ok = spawnSync(process.execPath, [script, MUTATED], { cwd: repoRoot(), encoding: "utf8" });
   assert.equal(ok.status, 0, ok.stderr);
-  const out = Object.fromEntries(ok.stdout.trim().split("\n").map((l) => l.split("=") as [string, string]));
-  const line = Number(out.line);
-  assert.equal(out.first, `1-${line}`);
-  assert.equal(out.second, `${line + 1}-99999`);
+  const out = outputs(ok.stdout);
+  const line = Number(/:1-(\d+)$/.exec(out.first ?? "")?.[1]);
+  assert.equal(out.first, `${MUTATED}:1-${line}`);
+  assert.equal(out.second, `${MUTATED}:${line + 1}-99999`);
   assert.ok(Number(out.total) > 0);
   const usage = spawnSync(process.execPath, [script], { cwd: repoRoot(), encoding: "utf8" });
   assert.equal(usage.status, 1);
-  assert.match(usage.stderr, /usage: node scripts\/mutation-split\.mjs <file> \| --config/);
+  assert.match(usage.stderr, /usage: node scripts\/mutation-split\.mjs <file>\.\.\. \| --config/);
   assert.throws(() => chooseSplit([[1, 1]], 3), /1 mutant\(s\) — nothing to split/);
   assert.throws(() => chooseSplit([[1, 3], [2, 3]], 3), /no line separates the mutants/);
+  assert.throws(() => planSplit([{ file: "a", spans: [[1, 1]], lineCount: 3 }]), /1 mutant\(s\) — nothing to split/);
+  assert.throws(() => planSplit([{ file: "a", spans: [[1, 3], [2, 3]], lineCount: 3 }]), /no line separates the mutants/);
 
-  // The --merge mode CI runs: it writes the merged report, and exits 1 on a count that is not the whole file's.
+  // The --merge mode CI runs: it writes the merged report, and exits 1 on a count that is not the whole set's.
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-split-`));
   try {
-    const at = (name: string, lines: number[]) => {
+    const mutants = (lines: number[]) => ({ mutants: lines.map((l) => ({ location: { start: { line: l }, end: { line: l } } })) });
+    const at = (name: string, files: Record<string, number[]>) => {
       const path = join(dir, name);
-      writeFileSync(path, JSON.stringify({ files: { f: { mutants: lines.map((l) => ({ location: { start: { line: l }, end: { line: l } } })) } } }));
+      writeFileSync(path, JSON.stringify({ files: Object.fromEntries(Object.entries(files).map(([k, v]) => [k, mutants(v)])) }));
       return path;
     };
-    const a = at("a.json", [1, 2, 9]);
-    const b = at("b.json", [2, 8, 9]);
-    const out = join(dir, "out.json");
-    const merged = spawnSync(process.execPath, [script, "--merge", a, b, "1-5", "6-99999", "4", out], { encoding: "utf8" });
-    assert.equal(merged.status, 0, merged.stderr);
-    assert.match(merged.stdout, /merged both halves: 4 of 4 mutants/);
-    assert.deepEqual(
-      JSON.parse(readFileSync(out, "utf8")).files.f.mutants.map((m: { location: { start: { line: number } } }) => m.location.start.line),
-      [1, 2, 8, 9],
-    );
-    const short = spawnSync(process.execPath, [script, "--merge", a, b, "1-5", "6-99999", "5", out], { encoding: "utf8" });
+    const a = at("a.json", { f: [1, 2, 9] });
+    const b = at("b.json", { f: [2, 8, 9] });
+    const merged = join(dir, "out.json");
+    const run = (...args: string[]) => spawnSync(process.execPath, [script, "--merge", ...args], { encoding: "utf8" });
+    const one = run(a, b, "f:1-5", "f:6-99999", "4", merged);
+    assert.equal(one.status, 0, one.stderr);
+    assert.match(one.stdout, /merged both halves: 4 of 4 mutants/);
+    const lines = (path: string, k: string) => JSON.parse(readFileSync(path, "utf8")).files[k].mutants.map((m: { location: { start: { line: number } } }) => m.location.start.line);
+    assert.deepEqual(lines(merged, "f"), [1, 2, 8, 9]);
+    // Two files: the second half holds the rest of f and all of g; a stale g mutant in the first half is dropped.
+    const a2 = at("a2.json", { f: [1, 2, 9], g: [3] });
+    const b2 = at("b2.json", { f: [2, 8, 9], g: [3, 4] });
+    const two = run(a2, b2, "f:1-5", "f:6-99999,g", "6", merged);
+    assert.equal(two.status, 0, two.stderr);
+    assert.deepEqual([lines(merged, "f"), lines(merged, "g")], [[1, 2, 8, 9], [3, 4]]);
+    const short = run(a, b, "f:1-5", "f:6-99999", "5", merged);
     assert.equal(short.status, 1);
     assert.match(short.stderr, /merged 4 mutants, but Stryker instruments 5/);
-    const noOut = spawnSync(process.execPath, [script, "--merge", a], { encoding: "utf8" });
+    const noOut = run(a);
     assert.equal(noOut.status, 1);
     assert.match(noOut.stderr, /usage: node scripts\/mutation-split\.mjs --merge/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  // --config: the file comes from stryker.conf.json's mutate set, and any set that is not one plain file is refused.
+  assert.deepEqual(parseSpec("a.ts:1-20,b.ts"), { "a.ts": [1, 20], "b.ts": [1, Infinity] });
+  assert.throws(() => parseSpec("a.ts:1-2,a.ts:3-4"), /appears twice in one half/);
+  assert.throws(() => parseSpec("a.ts:1-2,"), /is not a path or a path:start-end range/);
+
+  // --config: the halves come from every file stryker.conf.json mutates.
   const fromConfig = spawnSync(process.execPath, [script, "--config", "stryker.conf.json"], { cwd: repoRoot(), encoding: "utf8" });
   assert.equal(fromConfig.status, 0, fromConfig.stderr);
-  assert.match(fromConfig.stdout, new RegExp(`^file=${MUTATED.replace(/\./g, "\\.")}\nline=${line}\n`));
-  assert.equal(mutatedFile({ mutate: [MUTATED] }), MUTATED);
-  for (const mutate of [[], [MUTATED, "src/lib/other.ts"], ["src/lib/*.ts"], [`${MUTATED}:1-10`], undefined]) {
-    assert.throws(() => mutatedFile({ mutate }), /mutate must name exactly one file to split/, JSON.stringify(mutate));
+  assert.equal(fromConfig.stdout, ok.stdout, "the configured one-file set splits exactly as the file does");
+  const OTHER = "src/lib/block-reason.ts";
+  assert.deepEqual(mutatedFiles({ mutate: [MUTATED] }, repoRoot()), [MUTATED]);
+  assert.deepEqual(mutatedFiles({ mutate: [OTHER, MUTATED] }, repoRoot()), [OTHER, MUTATED].sort());
+  assert.deepEqual(mutatedFiles({ mutate: ["src/lib/classif*.ts"] }, repoRoot()), [MUTATED]);
+  assert.deepEqual(mutatedFiles({ mutate: ["src/lib/{classify,block-reason}.ts", `!${OTHER}`] }, repoRoot()), [MUTATED]);
+  for (const [mutate, why] of [
+    [[], /non-empty list of paths or globs/],
+    [undefined, /non-empty list of paths or globs/],
+    [[`${MUTATED}:1-10`], /carries a range of its own/],
+    [["src/lib/no-such-module.ts"], /matches no file/],
+    [[MUTATED, `!${MUTATED}`], /leaves no file to mutate/],
+  ] as const) {
+    assert.throws(() => mutatedFiles({ mutate }, repoRoot()), why, JSON.stringify(mutate));
   }
+
+  // The scope-widening path the mutation baseline documents (review of #21633): a second file in mutate is split
+  // across the halves, never refused, and every mutant of both files lands in exactly one half.
   const configDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-split-config-`));
   try {
-    const badConfig = join(configDir, "stryker.conf.json");
-    writeFileSync(badConfig, JSON.stringify({ mutate: [MUTATED, "src/lib/other.ts"] }));
-    const refused = spawnSync(process.execPath, [script, "--config", badConfig], { cwd: repoRoot(), encoding: "utf8" });
+    const wide = join(configDir, "stryker.conf.json");
+    writeFileSync(wide, JSON.stringify({ mutate: [MUTATED, OTHER] }));
+    const split = spawnSync(process.execPath, [script, "--config", wide], { cwd: repoRoot(), encoding: "utf8" });
+    assert.equal(split.status, 0, split.stderr);
+    const halvesOut = outputs(split.stdout);
+    const first = parseSpec(halvesOut.first!);
+    const second = parseSpec(halvesOut.second!);
+    assert.deepEqual([...new Set([...Object.keys(first), ...Object.keys(second)])].sort(), [OTHER, MUTATED].sort(), "both configured files are mutated");
+    let expected = 0;
+    for (const file of [OTHER, MUTATED]) {
+      const spans = await mutantSpans(file, readFileSync(join(repoRoot(), file), "utf8"));
+      expected += spans.length;
+      const holders = spans.map(([s0, e0]) => [first, second].filter((h) => h[file] !== undefined && s0 >= h[file]![0] && e0 <= h[file]![1]).length);
+      assert.ok(holders.every((n) => n === 1), `every mutant of ${file} is in exactly one half`);
+    }
+    assert.equal(Number(halvesOut.total), expected, "the total counts both files");
+    const bad = join(configDir, "bad.json");
+    writeFileSync(bad, JSON.stringify({ mutate: [`${MUTATED}:1-10`] }));
+    const refused = spawnSync(process.execPath, [script, "--config", bad], { cwd: repoRoot(), encoding: "utf8" });
     assert.equal(refused.status, 1);
-    assert.match(refused.stderr, /mutate must name exactly one file to split/);
+    assert.match(refused.stderr, /carries a range of its own/);
   } finally {
     rmSync(configDir, { recursive: true, force: true });
   }
-  assert.deepEqual(parseRange("328-99999"), [328, 99999]);
-  assert.throws(() => parseRange("328"), /is not a start-end line range/);
+  // planSplit keeps whole files whole on either side of the cut.
+  const two = [
+    { file: "a", spans: [[1, 1], [2, 2]] as Array<[number, number]>, lineCount: 3 },
+    { file: "b", spans: [[1, 1], [2, 2]] as Array<[number, number]>, lineCount: 3 },
+  ];
+  assert.deepEqual([planSplit(two).first, planSplit(two).second], ["a", "b"]);
+  const three = [{ file: "a", spans: [[1, 1]] as Array<[number, number]>, lineCount: 2 }, { file: "b", spans: [[1, 1], [2, 2], [3, 3]] as Array<[number, number]>, lineCount: 4 }];
+  assert.deepEqual([planSplit(three).first, planSplit(three).second], ["a,b:1-1", "b:2-99999"]);
 });
