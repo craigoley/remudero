@@ -3,10 +3,11 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { fixRoundReaderFor } from "#src/lib/adaptive-wip.js";
-import { benchmarkNonDispatchSpawn } from "#src/lib/benchmark-run.js";
 import type { Config } from "#src/lib/config.js";
 import { fixRoundCapabilityFor } from "#src/lib/fix-progress-judge.js";
 import { pauseDetail, requestPause } from "#src/lib/fleet-control.js";
+import { appendLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
 import { buildFixProgressInput, fixRoundTally, fixRungStalledWithoutNewHead } from "#src/lib/sweep.js";
 import { spawnWorker, type WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -23,18 +24,20 @@ const check = "Build";
 type HoldPhase = "base-refresh" | "census-snapshot" | "routing-evidence" | "worker-start";
 type Row = Record<string, unknown>;
 
-async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "during-routing") {
+async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "during-routing" | "renew-during-census") {
   const repo = gitRepo({ scope: t, branch });
   const headSha = repo.git("rev-parse", "HEAD");
   const config = { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config;
+  const ledgerPath = join(repo.dir, "state", "ledger.ndjson");
   const rows: Row[] = [];
   const phases: HoldPhase[] = [];
   const timestamp = new Date().toISOString();
   const pause = () => requestPause(repo.dir, "container maintenance");
-  if (holdAt === "round-entry") pause();
+  if (holdAt === "round-entry" || holdAt === "renew-during-census") pause();
   let worker: WorkerResult | undefined;
-  const spawn = benchmarkNonDispatchSpawn("sweep-fix", async args => {
+  const spawn: typeof spawnWorker = async args => {
     phases.push("worker-start");
+    assert.equal(args.workerClass, "fix");
     worker = await spawnWorker({
       ...args,
       admitWorkerMemory: async () => {
@@ -48,7 +51,7 @@ async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "du
       queryFn: () => assert.fail("no provider should be called after a fleet or memory refusal"),
     });
     return worker;
-  });
+  };
   const outcome = await runFixRung({
     taskId, task: { id: taskId, title: "fix fleet hold fixture", files: ["repair.txt"] },
     runId, prUrl, branch, worktreePath: repo.dir, initialSessionId: "implementer", mount,
@@ -69,6 +72,11 @@ async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "du
       writeFixCensusSnapshot: async () => {
         phases.push("census-snapshot");
         if (holdAt === "census-snapshot") pause();
+        if (holdAt === "renew-during-census") {
+          const detailBeforeRenewal = pauseDetail(repo.dir);
+          requestPause(repo.dir, "container maintenance", undefined, { until: "indefinite" });
+          assert.equal(pauseDetail(repo.dir), detailBeforeRenewal);
+        }
         return undefined;
       },
       readFixRoutingRows: async () => {
@@ -91,9 +99,14 @@ async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "du
       log: (step, fields) => {
         const identity = step === "worker.spawn_withheld" ? {} : { task_id: taskId, run_id: runId };
         rows.push({ ...identity, ts: timestamp, step, ...fields });
+        if (step === "worker.spawn_withheld") {
+          assert.equal(fields?.task_id, taskId);
+          assert.equal(fields?.run_id, runId);
+          appendLedger(ledgerPath, { ...fields, task_id: taskId, run_id: runId, step });
+        }
         if (holdAt === "routing-evidence" && step === "skills.selection") pause();
       },
-      ledgerPath: join(repo.dir, "state", "ledger.ndjson"),
+      ledgerPath,
       ledgerLines: () => [],
       say: () => {},
       account: result => result,
@@ -101,7 +114,7 @@ async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "du
   });
   const done = rows.filter(row => row.step === "fix.done");
   assert.equal(done.length, 1, outcome.reason);
-  return { done: done[0]!, rows, phases, outcome, worker, headSha, pause: pauseDetail(repo.dir) };
+  return { done: done[0]!, rows, phases, outcome, worker, headSha, ledgerPath, pause: pauseDetail(repo.dir) };
 }
 
 function assertWithheld(round: Awaited<ReturnType<typeof runRound>>, phase: HoldPhase) {
@@ -143,6 +156,7 @@ test("W1-T15201 criterion 4: each preparation boundary re-reads PAUSE before the
   const cases = [
     { holdAt: "base-refresh", phase: "base-refresh", reached: ["base-refresh"] },
     { holdAt: "census-snapshot", phase: "census-snapshot", reached: ["base-refresh", "census-snapshot"] },
+    { holdAt: "renew-during-census", phase: "census-snapshot", reached: ["base-refresh", "census-snapshot"] },
     { holdAt: "routing-evidence", phase: "routing-evidence", reached: ["base-refresh", "census-snapshot"] },
     { holdAt: "during-routing", phase: "routing-evidence", reached: ["base-refresh", "census-snapshot", "routing-evidence"] },
   ] as const;
@@ -155,11 +169,16 @@ test("W1-T15201 criterion 4: each preparation boundary re-reads PAUSE before the
   }
 });
 
-test("W1-T15201 criterion 4: a PAUSE standing at round entry passes preparation and is withheld at worker start", async t => {
+test("W1-T15201 criterion 3: a direct fix round ledgers the worker refusal under a standing PAUSE", async t => {
   const round = await runRound(t, "round-entry");
   assert.deepEqual(round.phases, ["base-refresh", "census-snapshot", "routing-evidence", "worker-start"]);
   assert.deepEqual(round.worker?.spawnWithheld, { control: "PAUSE", detail: round.pause });
   assertWithheld(round, "worker-start");
+  const withheld = readLedgerLines(round.ledgerPath).filter(row => row.step === "worker.spawn_withheld");
+  assert.equal(withheld.length, 1);
+  assert.equal(withheld[0]?.task_id, taskId);
+  assert.equal(withheld[0]?.run_id, runId);
+  assert.equal(withheld[0]?.hold, round.done.hold);
 });
 
 test("W1-T15201 criterion 5: a clear fleet preserves the memory refusal and the round readers", async t => {

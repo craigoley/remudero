@@ -71,7 +71,8 @@ import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNoth
 import { readCiGateRequiredNames, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
 import { FIX_CI_WAIT_HANDOFF_STEP, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, workerAdmissionHold, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
@@ -1140,6 +1141,7 @@ function buildPrerequisitePrDispatchArgs(args: {
       prerequisiteBranch: args.prerequisiteBranch,
     }),
     tools: FIX_WORKER_TOOLS,
+    workerClass: "fix",
     runId: args.runId,
     taskId: args.taskId,
   };
@@ -2665,14 +2667,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "spawn-withheld",
       standDownReason: `${detail} (${phase})` });
   };
-  const readFleetHold = () => opts.config.root === undefined ? undefined : workerAdmissionHold(opts.config.root);
+  const readFleetHold = () => opts.config.root === undefined ? undefined : fleetAdmissionHold(opts.config.root);
   // A hold standing when the round began was weighed by the admission that started it, and the spawn boundary re-reads
   // it (W1-T8141: an operator PAUSE does not end a running round). A preparation boundary ends on a hold since then.
   const entryHold = readFleetHold();
-  const entryHoldDetail = entryHold === undefined ? undefined : describeWorkerAdmissionHold(entryHold);
   const checkPreparationHold = (phase: FixPreparationPhase, headSha: string): FixRungOutcome | undefined => {
     const hold = readFleetHold();
-    return hold === undefined || describeWorkerAdmissionHold(hold) === entryHoldDetail ? undefined
+    return hold === undefined || hold.revision === entryHold?.revision ? undefined
       : finishWithheldSpawn(hold, phase, headSha);
   };
   let needsDesignRefunds = 0;
@@ -4969,6 +4970,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // candidate read `undefined` and the reclaim kill never fired on the process it exists to stop.
       runId: opts.runId,
       taskId: opts.taskId,
+      workerClass: "fix",
       logWorkerSpawnWithheld,
       ...(learnedArms ? { providerRouting: { learnedArms } } : {}),
       ...(lowerTier !== undefined && startReason === undefined ? { economyFirst: {

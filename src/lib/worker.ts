@@ -164,7 +164,7 @@ import {
 } from "./worker-home.js";
 import { awaitMemoryAdmission, type AdmissionPorts } from "./host-memory-admission.js";
 import { currentRunChildReservationId, liveRunChildCount } from "./run-child-reservation.js";
-import { pauseDetail, stopDetail } from "./fleet-control.js";
+import { fleetAdmissionHold } from "./fleet-control.js";
 import type { RunChildProbe } from "./run-child-contract.js";
 import { feedbackLineagePayload, feedbackLineageSnapshot } from "./contributor-admission.js";
 import { envelope as feedbackLineageEnvelope } from "./untrusted-envelope.js";
@@ -2399,12 +2399,10 @@ export interface WorkerAdmissionHold {
   detail: string;
 }
 
-/** Read the fleet hold during fix preparation and admission, matching run-child admission. */
-export function workerAdmissionHold(root: string): WorkerAdmissionHold | undefined {
-  const stop = stopDetail(root);
-  if (stop !== undefined) return { control: "STOP", detail: stop };
-  const pause = pauseDetail(root);
-  return pause === undefined ? undefined : { control: "PAUSE", detail: pause };
+/** Read the fleet hold at worker admission, matching run-child admission. */
+function workerAdmissionHold(root: string): WorkerAdmissionHold | undefined {
+  const hold = fleetAdmissionHold(root);
+  return hold === undefined ? undefined : { control: hold.control, detail: hold.detail };
 }
 
 export function describeWorkerAdmissionHold(hold: WorkerAdmissionHold): string {
