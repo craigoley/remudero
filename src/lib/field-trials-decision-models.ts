@@ -10,11 +10,13 @@
  * Wilson intervals and the consent; the site import runs that script in the one owner-merged field-trials PR.
  *
  * AGGREGATES ONLY. A row carries a role or question, a model id and counts. No decision key, head, pull request number,
- * task id, input digest or prompt text enters it, a model id the site would refuse is withheld, and a row with fewer
+ * task id, input digest or prompt text enters it, a model name the site would refuse is published under
+ * {@link decisionModelsSiteId}, and a row with fewer
  * than {@link DECISION_MODELS_MIN_SETTLED} settled answers is withheld here as well as by the site.
  * Only sources whose repository gave the owner's live aggregate consent contribute.
  * A NEW MODEL NEEDS NO HAND STEP: every model with a settled cell is a row, whatever its name.
  */
+import { createHash } from "node:crypto";
 import type { JudgeTrialCell } from "./field-trials-judges.js";
 import type { ReviewTriageScoreGroup } from "./review-triage.js";
 
@@ -39,6 +41,10 @@ export interface DecisionModelsJudgeInput {
   pairedWithPrimary: number;
   onlyModelRight: number;
   onlyPrimaryRight: number;
+  /** Answers compared with the primary's on the same input, and those that chose the primary's option. Agreement is
+   *  about the choice, not about correctness: two wrong answers can differ. */
+  compared: number;
+  agreed: number;
   costUsd: number | null;
 }
 
@@ -65,8 +71,20 @@ export type DecisionModelsDerivation =
   | { state: "derived"; input: DecisionModelsInput; withheldRows: number }
   | { state: "withheld"; reason: string };
 
-/** One triage answer request: its model and its settled dollars. */
-export interface DecisionModelsTriageRequest { modelId: string; settledUsd: number }
+/** One triage answer request: its model, its settled dollars and its row time. */
+export interface DecisionModelsTriageRequest { modelId: string; settledUsd: number; ts?: string | null }
+
+/**
+ * W1-T15907: the site id of a model name. A name the site accepts is its own id; any other accepted name (a
+ * provider-qualified alias such as `provider/deployment`) becomes its safe characters plus a digest of the whole name,
+ * so a new model needs no rename and two names never share an id.
+ */
+export function decisionModelsSiteId(name: string): string {
+  if (DECISION_MODELS_SAFE_ID.test(name)) return name;
+  const safe = name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 70);
+  const digest = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return safe.length === 0 ? `model-${digest}` : `${safe}-${digest}`;
+}
 
 const isRole = (role: string): role is DecisionModelsJudgeInput["role"] => (DECISION_MODELS_ROLES as readonly string[]).includes(role);
 const isQuestion = (question: string): question is DecisionModelsTriageInput["question"] =>
@@ -76,7 +94,8 @@ const isQuestion = (question: string): question is DecisionModelsTriageInput["qu
  * W1-T15907: the site's input from the judge family's live settled cells, the review-triage score groups and the
  * triage requests. Cells pool over sources and weeks by role, model, surface and side; balanced accuracy is recomputed
  * from the pooled per-class tallies. `windowStart` is the Monday of the oldest week that contributed a published row.
- * Withheld, never partial-but-silent: with no row to publish the derivation says why.
+ * Withheld, never partial-but-silent: with no row to publish the derivation says why. `args.asOf` is the pass's time and
+ * never enters the artifact.
  */
 export function deriveDecisionModelsInput(args: { asOf: string; cells: readonly JudgeTrialCell[];
   triage: readonly ReviewTriageScoreGroup[]; triageRequests: readonly DecisionModelsTriageRequest[] }): DecisionModelsDerivation {
@@ -87,9 +106,11 @@ export function deriveDecisionModelsInput(args: { asOf: string; cells: readonly 
     if (cell.basis !== "live" || figures === undefined || !isRole(cell.role)) continue;
     const primary = cell.side === "primary";
     const surface = cell.modelSurface === "decisions" ? "decisions" as const : "text" as const;
-    const key = JSON.stringify([cell.role, cell.model, surface, primary]);
-    const pool = pools.get(key) ?? { role: cell.role, modelId: cell.model, surface, primary, settled: 0, correct: 0, abstained: 0,
-      pairedWithPrimary: 0, onlyModelRight: 0, onlyPrimaryRight: 0, costUsd: null, byClass: new Map(), oldest: cell.period, newest: null };
+    const modelId = decisionModelsSiteId(cell.model);
+    const key = JSON.stringify([cell.role, modelId, surface, primary]);
+    const pool = pools.get(key) ?? { role: cell.role, modelId, surface, primary, settled: 0, correct: 0, abstained: 0,
+      pairedWithPrimary: 0, onlyModelRight: 0, onlyPrimaryRight: 0, compared: 0, agreed: 0, costUsd: null, byClass: new Map(),
+      oldest: cell.period, newest: null };
     pool.settled += figures.settled;
     pool.correct += figures.correct;
     pool.abstained += figures.abstained;
@@ -98,6 +119,8 @@ export function deriveDecisionModelsInput(args: { asOf: string; cells: readonly 
       pool.pairedWithPrimary += figures.paired.answers;
       pool.onlyModelRight += figures.paired.onlyModelRight;
       pool.onlyPrimaryRight += figures.paired.onlyPrimaryRight;
+      pool.compared += cell.agreement.compared;
+      pool.agreed += cell.agreement.agreed;
     }
     if (figures.settledUsd !== null) pool.costUsd = (pool.costUsd ?? 0) + figures.settledUsd;
     for (const [outcome, tally] of Object.entries(figures.byClass)) {
@@ -113,7 +136,7 @@ export function deriveDecisionModelsInput(args: { asOf: string; cells: readonly 
   const periods: string[] = [];
   const newest: string[] = [];
   for (const pool of pools.values()) {
-    if (pool.settled < DECISION_MODELS_MIN_SETTLED || !DECISION_MODELS_SAFE_ID.test(pool.modelId)) { withheldRows += 1; continue; }
+    if (pool.settled < DECISION_MODELS_MIN_SETTLED) { withheldRows += 1; continue; }
     const recalls = [...pool.byClass.values()].filter((tally) => tally.settled > 0).map((tally) => tally.correct / tally.settled);
     const { byClass: _byClass, oldest, newest: newestAt, ...row } = pool;
     judges.push({ ...row, balancedAccuracy: recalls.reduce((sum, recall) => sum + recall, 0) / recalls.length });
@@ -124,24 +147,29 @@ export function deriveDecisionModelsInput(args: { asOf: string; cells: readonly 
     || a.modelId.localeCompare(b.modelId) || a.surface.localeCompare(b.surface));
   const triage: DecisionModelsTriageInput[] = [];
   for (const group of args.triage) {
-    if (!isQuestion(group.question) || group.brier === null || group.right + group.wrong < DECISION_MODELS_MIN_SETTLED
-      || !DECISION_MODELS_SAFE_ID.test(group.candidate)) { withheldRows += 1; continue; }
-    triage.push({ question: group.question, modelId: group.candidate, right: group.right, wrong: group.wrong, brier: group.brier });
+    if (!isQuestion(group.question) || group.brier === null || group.right + group.wrong < DECISION_MODELS_MIN_SETTLED) { withheldRows += 1; continue; }
+    triage.push({ question: group.question, modelId: decisionModelsSiteId(group.candidate), right: group.right, wrong: group.wrong, brier: group.brier });
   }
   triage.sort((a, b) => a.question.localeCompare(b.question) || a.modelId.localeCompare(b.modelId));
   const published = new Set(triage.map((row) => row.modelId));
   const costs = new Map<string, DecisionModelsTriageCostInput>();
+  const triageTimes: string[] = [];
   for (const request of args.triageRequests) {
-    if (!published.has(request.modelId)) continue;
-    const before = costs.get(request.modelId) ?? { modelId: request.modelId, requests: 0, costUsd: 0 };
-    costs.set(request.modelId, { modelId: request.modelId, requests: before.requests + 1, costUsd: before.costUsd + request.settledUsd });
+    const modelId = decisionModelsSiteId(request.modelId);
+    if (!published.has(modelId)) continue;
+    const before = costs.get(modelId) ?? { modelId, requests: 0, costUsd: 0 };
+    costs.set(modelId, { modelId, requests: before.requests + 1, costUsd: before.costUsd + request.settledUsd });
+    if (typeof request.ts === "string" && Number.isFinite(Date.parse(request.ts))) triageTimes.push(request.ts);
   }
   const triageCost = [...costs.values()].sort((a, b) => a.modelId.localeCompare(b.modelId));
   if (judges.length + triage.length === 0) return { state: "withheld", reason: "no-row-reaches-the-settled-minimum" };
-  // The artifact is as of its newest settled judgment, so a day with no new evidence derives the same file and opens
-  // no PR; a triage-only artifact is as of the pass. Its window starts at the oldest contributing week.
-  const asOf = newest.length === 0 ? args.asOf : newest.sort().at(-1)!;
-  const windowStart = periods.length === 0 ? `${asOf.slice(0, 10)}T00:00:00.000Z` : `${periods.sort()[0]}T00:00:00.000Z`;
+  // Both dates come from the evidence, never the clock, so a refresh of the same evidence derives the same bytes and
+  // opens no PR: as of the newest contributing judgment or triage request, from the oldest contributing week or request.
+  const times = [...newest, ...(triage.length > 0 ? triageTimes : [])].sort();
+  if (times.length === 0) return { state: "withheld", reason: "no-evidence-time" };
+  const asOf = times.at(-1)!;
+  const starts = [...periods.map((period) => `${period}T00:00:00.000Z`), ...(triage.length > 0 ? triageTimes.map((at) => `${at.slice(0, 10)}T00:00:00.000Z`) : [])].sort();
+  const windowStart = starts[0]!;
   return { state: "derived", input: { asOf, windowStart, judges, triage, triageCost }, withheldRows };
 }
 
@@ -151,7 +179,7 @@ export function decisionModelsTriageRequests(lines: readonly Record<string, unkn
   for (const line of lines) {
     if (line.step !== "decision.answered" || line.role !== role || line.outcome !== "answered" || typeof line.candidate !== "string") continue;
     const settledUsd = typeof line.settled_usd === "number" && Number.isFinite(line.settled_usd) && line.settled_usd >= 0 ? line.settled_usd : 0;
-    out.push({ modelId: line.candidate, settledUsd });
+    out.push({ modelId: line.candidate, settledUsd, ts: typeof line.ts === "string" ? line.ts : null });
   }
   return out;
 }

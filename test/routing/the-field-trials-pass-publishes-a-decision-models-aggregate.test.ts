@@ -53,9 +53,11 @@ const triageGroup = (candidate: string, question: string, right: number, wrong: 
 function cells(): JudgeTrialCell[] {
   return [
     cell("fix-progress", "Decision-1", "2026-11-23", figures(8, 6, { byClass: { progress: { settled: 6, correct: 6 }, stop: { settled: 2, correct: 0 } },
-      paired: { answers: 8, onlyModelRight: 3, onlyPrimaryRight: 1 }, abstained: 1, settledUsd: 0.008 })),
+      paired: { answers: 8, onlyModelRight: 3, onlyPrimaryRight: 1 }, abstained: 1, settledUsd: 0.008 }),
+      { agreement: { compared: 8, agreed: 5, rate: 5 / 8 } }),
     cell("fix-progress", "Decision-1", "2026-11-30", figures(4, 2, { byClass: { progress: { settled: 2, correct: 2 }, stop: { settled: 2, correct: 0 } },
-      paired: { answers: 4, onlyModelRight: 1, onlyPrimaryRight: 1 }, settledUsd: 0.004 }), { newestAt: "2026-12-02T09:30:00.000Z" }),
+      paired: { answers: 4, onlyModelRight: 1, onlyPrimaryRight: 1 }, settledUsd: 0.004 }),
+      { newestAt: "2026-12-02T09:30:00.000Z", agreement: { compared: 4, agreed: 1, rate: 1 / 4 } }),
     cell("fix-progress", "primary-judge", "2026-11-30", figures(12, 7, { byClass: { progress: { settled: 8, correct: 6 }, stop: { settled: 4, correct: 1 } },
       paired: { answers: 12, onlyModelRight: 0, onlyPrimaryRight: 0 } }), { side: "primary", modelSurface: "text" }),
     cell("fix-progress", "thin-model", "2026-11-30", figures(9, 9)),
@@ -68,7 +70,8 @@ function cells(): JudgeTrialCell[] {
 
 const TRIAGE = [triageGroup("Decision-1", "docs_only", 30, 2), triageGroup("Decision-1", "size_band", 4, 1),
   triageGroup("Decision-1", "not_a_site_question", 40, 0), triageGroup("Decision-1", "test_only", 20, 0, null)];
-const REQUESTS = [{ modelId: "Decision-1", settledUsd: 0.001 }, { modelId: "Decision-1", settledUsd: 0.002 }, { modelId: "no-triage-row", settledUsd: 1 }];
+const REQUESTS = [{ modelId: "Decision-1", settledUsd: 0.001, ts: "2026-11-25T08:00:00.000Z" }, { modelId: "Decision-1", settledUsd: 0.002, ts: "2026-12-01T10:00:00.000Z" },
+  { modelId: "no-triage-row", settledUsd: 1, ts: "2026-12-03T14:00:00.000Z" }];
 
 const derived = (input: Parameters<typeof deriveDecisionModelsInput>[0]) => {
   const result = deriveDecisionModelsInput(input);
@@ -157,10 +160,11 @@ test("W1-T15907 criterion 1: the derivation writes decision-models-v1 with per r
   // The decision model's two weeks pool; balanced accuracy comes from the pooled classes: progress 8/8, stop 0/4.
   assert.deepEqual(input.judges, [
     { role: "fix-progress", modelId: "primary-judge", surface: "text", primary: true, settled: 12, correct: 7, abstained: 0,
-      pairedWithPrimary: 0, onlyModelRight: 0, onlyPrimaryRight: 0, costUsd: null, balancedAccuracy: (6 / 8 + 1 / 4) / 2 },
+      pairedWithPrimary: 0, onlyModelRight: 0, onlyPrimaryRight: 0, compared: 0, agreed: 0, costUsd: null, balancedAccuracy: (6 / 8 + 1 / 4) / 2 },
     { role: "fix-progress", modelId: "Decision-1", surface: "decisions", primary: false, settled: 12, correct: 8, abstained: 1,
-      pairedWithPrimary: 12, onlyModelRight: 4, onlyPrimaryRight: 2, costUsd: 0.012, balancedAccuracy: 0.5 },
+      pairedWithPrimary: 12, onlyModelRight: 4, onlyPrimaryRight: 2, compared: 12, agreed: 6, costUsd: 0.012, balancedAccuracy: 0.5 },
   ]);
+  // Agreement is about the choice: 6 of 12 chose the primary's option, which the correctness tallies cannot recover.
   assert.equal(input.asOf, "2026-12-02T09:30:00.000Z", "as of the newest settled judgment, so a quiet day derives the same file");
   assert.equal(input.windowStart, "2026-11-23T00:00:00.000Z");
   assert.deepEqual(input.triage, [{ question: "docs_only", modelId: "Decision-1", right: 30, wrong: 2, brier: 0.05 }]);
@@ -176,6 +180,7 @@ test("W1-T15907 criterion 1: the derivation writes decision-models-v1 with per r
   const row = artifact.judges.find((entry: { modelId: string }) => entry.modelId === "Decision-1");
   assert.deepEqual([row.settled, row.correct, row.ciLow, row.ciHigh, row.balancedAccuracy, row.abstained, row.usdPerCorrect],
     [12, 8, 0.391, 0.862, 0.5, 1, 0.0015]);
+  assert.deepEqual([row.compared, row.agreed], [12, 6], "the agreement counts reach the site's script");
   assert.deepEqual(artifact.triage, [{ question: "docs_only", modelId: "Decision-1", right: 30, wrong: 2, brier: 0.05 }]);
   assert.ok("decisionModels" in outcome && outcome.decisionModels?.state === "written");
   assert.match(rest.state.prs[0]!.body, /Decision models: data\/decision-models\.json derived by scripts\/derive-decision-models\.mjs \(consent at 2026-10-27T23:59:59\.999Z; 4 row\(s\) withheld/);
@@ -186,7 +191,9 @@ test("W1-T15907 criterion 1: the derivation writes decision-models-v1 with per r
     { step: "decision.answered", role: "code-review-triage", outcome: "refused", candidate: "Decision-1", settled_usd: 0 },
     { step: "decision.answered", role: "risk", outcome: "answered", candidate: "Decision-1", settled_usd: 1 },
     { step: "verdict", role: "code-review-triage", outcome: "answered", candidate: "Decision-1" },
-  ], "code-review-triage"), [{ modelId: "Decision-1", settledUsd: 0.002 }, { modelId: "Decision-1", settledUsd: 0 }]);
+  ], "code-review-triage"), [{ modelId: "Decision-1", settledUsd: 0.002, ts: null }, { modelId: "Decision-1", settledUsd: 0, ts: null }]);
+  assert.deepEqual(decisionModelsTriageRequests([{ step: "decision.answered", ts: "2026-12-01T10:00:00.000Z", role: "code-review-triage",
+    outcome: "answered", candidate: "Decision-1", settled_usd: 0.002 }], "code-review-triage"), [{ modelId: "Decision-1", settledUsd: 0.002, ts: "2026-12-01T10:00:00.000Z" }]);
 });
 
 test("W1-T15907 criterion 2: invariant:aggregates-only — no key, head, pull request, task id, digest or prompt enters the artifact, and thin rows are withheld", () => {
@@ -196,15 +203,19 @@ test("W1-T15907 criterion 2: invariant:aggregates-only — no key, head, pull re
   assert.equal(DECISION_MODELS_MIN_SETTLED, 10);
   assert.ok(input.judges.every((row) => row.settled >= DECISION_MODELS_MIN_SETTLED));
   assert.ok(input.triage.every((row) => row.right + row.wrong >= DECISION_MODELS_MIN_SETTLED));
-  // A model id the site would refuse is withheld, never published.
-  const odd = deriveDecisionModelsInput({ asOf: NOW, cells: [cell("fix-progress", "bad id/with@key", "2026-11-30", figures(40, 20))], triage: [], triageRequests: [] });
-  assert.deepEqual(odd, { state: "withheld", reason: "no-row-reaches-the-settled-minimum" });
+  // A model name the site's id shape refuses is published under its safe id: its safe characters and a digest.
+  const odd = derived({ asOf: NOW, cells: [cell("fix-progress", "bad id/with@key", "2026-11-30", figures(40, 20))], triage: [], triageRequests: [] });
+  assert.match(odd.input.judges[0]!.modelId, /^bad-id-with-key-[0-9a-f]{8}$/);
+  assert.ok(!JSON.stringify(odd.input).includes("@"));
   // Nothing settled: withheld, and the site import writes nothing and says why.
   assert.deepEqual(deriveDecisionModelsInput({ asOf: NOW, cells: [], triage: [], triageRequests: [] }),
     { state: "withheld", reason: "no-row-reaches-the-settled-minimum" });
-  // A triage-only artifact is as of the pass and its window starts that day.
-  const triageOnly = derived({ asOf: NOW, cells: [], triage: TRIAGE, triageRequests: [] });
-  assert.deepEqual([triageOnly.input.asOf, triageOnly.input.windowStart, triageOnly.input.judges], [NOW, "2026-12-03T00:00:00.000Z", []]);
+  // A triage-only artifact is as of its newest published model's request and starts on its oldest one's day, never the
+  // pass's clock; with no request time at all it is withheld rather than dated by the clock.
+  const triageOnly = derived({ asOf: NOW, cells: [], triage: TRIAGE, triageRequests: REQUESTS });
+  assert.deepEqual([triageOnly.input.asOf, triageOnly.input.windowStart, triageOnly.input.judges],
+    ["2026-12-01T10:00:00.000Z", "2026-11-25T00:00:00.000Z", []]);
+  assert.deepEqual(deriveDecisionModelsInput({ asOf: NOW, cells: [], triage: TRIAGE, triageRequests: [] }), { state: "withheld", reason: "no-evidence-time" });
 });
 
 test("W1-T15907 criterion 2: only sources with a live aggregate consent contribute, and their receipts authorise the artifact", async () => {
@@ -235,6 +246,17 @@ test("W1-T15907 criterion 3: a model newly listed under decision_models appears 
   assert.ok(after.judges.some((row) => row.modelId === "Brand-New-Decision-2" && row.settled === 15));
   assert.deepEqual(after.triage.map((row) => row.modelId), ["Brand-New-Decision-2"]);
   assert.deepEqual(after.triageCost, [{ modelId: "Brand-New-Decision-2", requests: 1, costUsd: 0.01 }]);
+  // A provider-qualified alias that decision_models accepts (`provider/deployment`) needs no rename either: it is published
+  // under a stable safe id, and two names that sanitize alike never share one.
+  const aliased = derived({ asOf: NOW, cells: [...cells(), cell("fix-progress", "systemone/eastus3", "2026-11-30", figures(10, 8)),
+    cell("fix-progress", "systemone-eastus3", "2026-11-30", figures(10, 7))],
+  triage: [triageGroup("systemone/eastus3", "needs_human", 10, 2)], triageRequests: [{ modelId: "systemone/eastus3", settledUsd: 0.02, ts: "2026-12-01T00:00:00.000Z" }] }).input;
+  const aliasId = aliased.judges.find((row) => row.settled === 10 && row.correct === 8)!.modelId;
+  assert.match(aliasId, /^systemone-eastus3-[0-9a-f]{8}$/);
+  assert.ok(aliased.judges.some((row) => row.modelId === "systemone-eastus3" && row.correct === 7), "the native name keeps its own id");
+  assert.deepEqual([aliased.triage.map((row) => row.modelId), aliased.triageCost.map((row) => row.modelId)], [[aliasId], [aliasId]]);
+  assert.equal(derived({ asOf: "2027-01-01T00:00:00.000Z", cells: [cell("fix-progress", "systemone/eastus3", "2026-11-30", figures(10, 8))],
+    triage: [], triageRequests: [] }).input.judges[0]!.modelId, aliasId, "the same name always maps to the same id");
 });
 
 test("W1-T15907 criterion 4: the site import stages data/decision-models.json beside the field note in one PR, and an unchanged artifact opens nothing", async (t) => {
@@ -243,8 +265,11 @@ test("W1-T15907 criterion 4: the site import stages data/decision-models.json be
   assert.equal(staged.outcome.state, "staged");
   assert.deepEqual([...staged.pushed.keys()].sort(), [SITE_DECISION_MODELS_FILE, "data/model-field-note.json"].sort(), "one PR carries both files");
   assert.equal(staged.rest.state.prs.length, 1);
-  // The next pass: the field note is unchanged and the site already holds the same artifact. No PR, nothing written.
-  const same = await importPass(t, derivation, "unchanged", staged.pushed.get(SITE_DECISION_MODELS_FILE));
+  // The next pass, a day later over the same evidence, derives the same bytes: no date comes from the clock.
+  const nextDay = deriveDecisionModelsInput({ asOf: "2026-12-04T15:00:00.000Z", cells: cells(), triage: TRIAGE, triageRequests: REQUESTS });
+  assert.equal(JSON.stringify(nextDay), JSON.stringify(derivation), "two refreshes of the same evidence derive identical input");
+  // The field note is unchanged and the site already holds the same artifact. No PR, nothing written.
+  const same = await importPass(t, nextDay, "unchanged", staged.pushed.get(SITE_DECISION_MODELS_FILE));
   assert.equal(same.outcome.state, "unchanged", JSON.stringify(same.outcome));
   assert.equal(same.rest.state.prs.length, 0);
   // A changed artifact with an unchanged note still ships, alone.
