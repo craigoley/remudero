@@ -231,3 +231,129 @@ test("enforced lane pressure pages even when no candidate can reach the zero-wid
   assert.equal(observed.processReads, 1);
   assert.equal(observed.closed.length, 1);
 });
+
+/** A pool whose first build runs long while a second lane stays free. `finishAt` is the tick each build settles on;
+ *  `memoryHeld` and `costHeld` say which ticks the refill governors defer. */
+async function inFlightPool(opts: {
+  finishAt: Record<string, number>;
+  laneTarget?: boolean;
+  memoryHeld?: (tick: number) => boolean;
+  costHeld?: (tick: number) => boolean;
+  stopAfter: number;
+}) {
+  const dir = await mkdtemp(join(tmpdir(), "rmd-host-headroom-pool-"));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const opened: Array<{ body: string; at: number }> = [];
+  const closed: string[] = [];
+  const started: Array<{ id: string; at: number }> = [];
+  const faults: string[] = [];
+  const settles = new Map<string, () => void>();
+  const merged = new Set<string>();
+  let tick = 0;
+  const iso = (at: number) => new Date(at).toISOString();
+  const rows: Record<string, unknown>[] = Array.from({ length: 10 }, (_, i) => {
+    const at = now - (10 - i) * 60 * MIN;
+    return { step: "dispatch.host_headroom.recovered", ts: iso(at), at_ms: at, repository: "test/remudero",
+      duration_ms: (i === 9 ? 40 : i + 1) * MIN };
+  });
+  await writeFile(ledgerPath, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  const tasks = Object.keys(opts.finishAt).map(id => ({ ...task, id, files: [`src/${id}.ts`] }));
+  const plan = { tasks, byId: new Map(tasks.map(t => [t.id, t])) } as Plan;
+  const settleDue = (): void => {
+    for (const [id, settle] of settles) {
+      if (tick < opts.finishAt[id]!) continue;
+      settles.delete(id);
+      merged.add(id);
+      settle();
+    }
+  };
+  try {
+    await runDaemon(plan, {
+      ...hostIndependentDaemonDeps(),
+      now: () => new Date(now + tick * MIN),
+      sleep: async () => { tick++; settleDue(); },
+      checkStop: () => tick > opts.stopAfter ? "test complete" : undefined,
+      checkFreshness: () => ({ stale: false }),
+      refreshMerged: () => id => merged.has(id),
+      refreshMergedAsync: async () => id => merged.has(id),
+      log: (step, fields) => {
+        if (step === "daemon.escalation.failed") faults.push(String(fields?.error));
+      },
+      checkMemoryGovernor: () => opts.memoryHeld?.(tick)
+        ? { deferred: true, observedAvailableMib: 55, floorMib: 100, tier: "host-short" }
+        : undefined,
+      checkCostGovernor: () => opts.costHeld?.(tick) ? { deferred: true, observedDayCostUsd: 9, ceilingUsd: 1 } : undefined,
+      ...(opts.laneTarget ? { laneGovernor: {
+        mode: () => "enforce" as const,
+        // Room for the running build and no second one: the host arm binds the target at the lanes in flight.
+        read: () => ({
+          containerPressed: false, containerBaseMib: null, containerOnsetMib: null, containerArmCounts: false,
+          containerBasis: "unbounded", hostBaseAvailableMib: 150, hostReserveMib: 100, perLaneMib: 100,
+        }),
+        cpuCount: () => 2,
+      } } : {}),
+      inboxResponder: { scope: { repository: "test/remudero" }, threadStorePath: join(dir, "threads.json"),
+        ledgerPath, readItems: () => [], reframe: () => {} },
+      hostHeadroomPage: {
+        issues: {
+          listOpen: () => [],
+          create: (_title, body) => {
+            opened.push({ body, at: tick });
+            return "https://github.com/test/remudero/issues/1";
+          },
+          closeWithComment: (url) => { closed.push(url); },
+        },
+        readHost: () => ({ hostLoad1: 18.5, hostCpuCount: 8 }),
+        readProcesses: async () => [],
+      },
+      readLedgerLines: () => rows.map(row => JSON.stringify(row)),
+      runOne: (id) => {
+        started.push({ id, at: tick });
+        rows.push({ step: "run.start", run_id: `work-${id}`, task_id: id, repo: task.repo, lane: "run-task",
+          actor: "daemon", ts: iso(now + tick * MIN) });
+        const result = { runId: `work-${id}`, taskId: id, verdict: "merged", merged: true, costUsd: 0 } as RunResult;
+        return new Promise<RunResult>(resolve => {
+          settles.set(id, () => resolve(result));
+          settleDue();
+        });
+      },
+    }, { laneCount: 2, max: tasks.length, pollIntervalMs: MIN });
+    assert.deepEqual(faults, []);
+    const written = (await readFile(ledgerPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    return { opened, closed, started, written };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("W1-T13354 criterion 1: a lane the enforced host target never starts pages during a long sibling build", async () => {
+  const { opened, closed, started, written } = await inFlightPool({
+    finishAt: { "W1-T1": 15, "W1-T2": 0 }, laneTarget: true, stopAfter: 18,
+  });
+  assert.deepEqual(started.map(run => run.id), ["W1-T1", "W1-T2"]);
+  assert.ok(started[1]!.at >= 15, "the held task waits for the long build");
+  assert.equal(opened.length, 1);
+  assert.ok(opened[0]!.at < 15, "the page opens while the sibling build still runs");
+  for (const fact of ["dispatch.lane_target (host)", "all 1 free lanes", "1 dispatchable", "p90"]) {
+    assert.ok(opened[0]!.body.includes(fact), fact);
+  }
+  assert.equal(closed.length, 1);
+  assert.equal(written.filter(row => row.step === "dispatch.host_headroom.escalated").length, 1);
+  assert.equal(written.find(row => row.step === "dispatch.host_headroom.cleared")?.task_id, "W1-T2");
+});
+
+test("W1-T13354 criterion 3: two short memory dips split by another hold in one pool stay two quiet holds", async () => {
+  const dip = (tick: number) => (tick >= 1 && tick < 5) || (tick >= 11 && tick < 15);
+  const { opened, started, written } = await inFlightPool({
+    finishAt: { "W1-T1": 20, "W1-T2": 1, "W1-T3": 0 },
+    memoryHeld: dip,
+    costHeld: tick => tick >= 5 && tick < 11,
+    stopAfter: 22,
+  });
+  assert.deepEqual(opened, []);
+  assert.deepEqual(started.map(run => [run.id, run.at]), [["W1-T1", 1], ["W1-T2", 1], ["W1-T3", 16]]);
+  // The second dip is measured from its own first hold (tick 11) to W1-T3's start (tick 16): the hold the cost
+  // governor interrupted at tick 5 is not carried into it.
+  const recovered = written.filter(row => row.step === "dispatch.host_headroom.recovered" && row.at_ms > now);
+  assert.deepEqual(recovered.map(row => row.duration_ms), [5 * MIN]);
+});

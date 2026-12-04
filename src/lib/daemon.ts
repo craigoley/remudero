@@ -5151,6 +5151,13 @@ export async function runDaemon(
     })().catch(headroomFailure).finally(() => { headroomObservation = undefined; });
     return headroomObservation;
   };
+  // W1-T13354: a decision that holds a free lane for anything but headroom ends the hold, so two short dips around
+  // another hold in one pool are two holds. A build start since the hold began is read first, as its recovery.
+  const interruptHostHeadroom = (): void => {
+    if (hostHeadroom === undefined || !hostHeadroom.armed()) return;
+    scanHeadroomRecovery();
+    hostHeadroom.interrupt();
+  };
   // W1-T14608: the no-start watch. Unwired, it does not exist: no ledger read, no predicate, no row.
   const noStart = deps.onNoTaskStarted === undefined ? undefined : {
     lastStartMs: undefined as number | undefined, ticks: 0, paged: false, bound: undefined as NoTaskStartedBound | undefined,
@@ -10899,6 +10906,10 @@ export async function runDaemon(
       return undefined;
     };
     type RefillExpediteCheck = { allowed: boolean; launchCount: number; timing: ReturnType<typeof dispatchSelectionTiming> };
+    const refillHeadroomWaiting = (): number => headroomWaiting(planForBatch, isMerged, {
+      ...refillDispatchOpts,
+      excludeIds: new Set([...(refillDispatchOpts.excludeIds ?? []), ...passIds, ...[...inFlightTasks].map(task => task.id)]),
+    });
     const decideRefill = (lane: number, finished: Task | undefined, grow?: LaneGrow,
       expediteCheck?: RefillExpediteCheck, publicFallback?: { isMerged?: MergedSet }): Task | undefined | Promise<Task | undefined> => {
       const timing = expediteCheck?.timing ?? dispatchSelectionTiming("lane-refill", selectionTimingClock, timingSink);
@@ -10970,14 +10981,12 @@ export async function runDaemon(
         (enforcedLaneTarget(inFlightTasks.size, timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.())?.wipLimit) <= inFlightTasks.size ? "lane target" : undefined);
       const reviewAfterSelection = held === undefined;
       reason ??= held === undefined ? undefined : holdReviewPrecedence("lane-refill")?.reason ?? held;
-      if (hostHeadroom && reason !== undefined && inFlightTasks.size > 0) {
+      if (hostHeadroom && reason !== undefined) {
         const gate = reason === governorReason ? hostHeadroomGate(governed)
           : reason === "lane target" ? laneTargetHeadroom(inFlightTasks.size, inFlightTasks.size) : undefined;
-        if (gate && [...laneParkedFor.entries()].every(([id, hold]) => id === lane || hold === reason)) {
-          void observeHostHeadroom(gate, inFlightTasks.size, () => headroomWaiting(planForBatch, isMerged, {
-            ...refillDispatchOpts,
-            excludeIds: new Set([...(refillDispatchOpts.excludeIds ?? []), ...passIds, ...[...inFlightTasks].map(task => task.id)]),
-          }));
+        if (gate === undefined) interruptHostHeadroom();
+        else if (inFlightTasks.size > 0 && [...laneParkedFor.entries()].every(([id, hold]) => id === lane || hold === reason)) {
+          void observeHostHeadroom(gate, inFlightTasks.size, refillHeadroomWaiting);
         }
       }
       // 2026-10-12 09:00: one container-short WIP reading held lane 2 for good while two siblings ran on past the hour.
@@ -11247,6 +11256,15 @@ export async function runDaemon(
       if (!growsOnTick || inFlightTasks.size === 0) return;
       const target = enforcedLaneTarget(inFlightTasks.size, deps.readQueueAdmission?.()?.wipLimit);
       const idle = poolControl.unstarted?.(laneCount) ?? [];
+      // W1-T13354: a lane the pool never started is offered nothing while the target admits none, so no refill decides it.
+      // This tick observes the target's headroom hold for it, or ends the hold when the target binds on anything else.
+      if (hostHeadroom && idle.length > 0 && target <= inFlightTasks.size) {
+        const gate = laneTargetHeadroom(target, inFlightTasks.size);
+        if (gate === undefined) interruptHostHeadroom();
+        else if ([...laneParkedFor.values()].every(hold => hold === "lane target")) {
+          void observeHostHeadroom(gate, inFlightTasks.size, refillHeadroomWaiting);
+        }
+      }
       const growNext = (k: number): void => {
         const lane = idle[k];
         if (lane === undefined || inFlightTasks.size + refillProposals.size + growsDeciding >= target) return;
