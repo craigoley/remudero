@@ -46,8 +46,7 @@ test("W1-T14038 criterion 1: the routed model's successful durations set its own
 type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean };
 
 async function review(t: TestContext, samples: Sample[],
-  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsShadow = undefined as "record-only" | "legacy-record-only" | "comparison" | undefined,
-    rotateBetween = false } = {}) {
+  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsShadow = undefined as "record-only" | "legacy-record-only" | "comparison" | undefined } = {}) {
   const repo = gitRepo({ scope: t, kind: "reviewer-duration-tail" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
@@ -136,14 +135,6 @@ async function review(t: TestContext, samples: Sample[],
           : [JSON.stringify(shadowRow)];
       });
       writeFileSync(ledgerPath, renamed.join("\n") + "\n");
-    }
-    // A routine rotation between passes keeps only the decision-relevant rows (ledger.ts DECISION_RELEVANT_LEDGER_STEPS).
-    if (rotateBetween) {
-      for (let i = 0; i < 100; i++) {
-        writeFileSync(ledgerPath, `${JSON.stringify({ run_id: `noise-${i}`, task_id: "NOISE", step: "ci.polling", detail: "x".repeat(80) })}\n`,
-          { flag: "a" });
-      }
-      assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 1024 }).rotated, true);
     }
     }
     const verdict = verdicts.at(-1)!;
@@ -238,9 +229,6 @@ test("each duration-tail stop already withheld at an input doubles the next revi
   const legacy = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "legacy-record-only" });
   assert.deepEqual(legacy.aborted, [0]);
   assert.equal(legacy.verdict.state, "success");
-  // A routine rotation keeps that run's receipt, so the legacy stop still doubles the next bound (200, not 100).
-  const rotated = await review(t, [{ ms: 101 }, { ms: 250 }], { passes: 2, priorAsShadow: "legacy-record-only", rotateBetween: true });
-  assert.deepEqual(rotated.stopped.map(row => [row.bound_ms, row.prior_tail_stops]), [[100, 0], [200, 1]]);
   // A comparison shadow's tail stop is a diagnostic: the real review keeps its first bound and stops at 100 again.
   const comparison = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "comparison" });
   assert.deepEqual(comparison.aborted, [0, 1]);
@@ -290,13 +278,21 @@ test("a record-only judge's withheld duration-tail stop survives ledger rotation
     appendLedger(ledgerPath, { run_id: "judge-run", task_id: "PR-21708", step: shadowStep, pr_url: PR_URL,
       head_sha: "b".repeat(40), review_input_digest: "v1:input", reason: REASON, record_only: true } as LedgerLine,
     { ceilingBytes: Number.MAX_SAFE_INTEGER });
+    // A judge's row written before the `record_only` mark, and the run receipt that tells it from a comparison shadow's.
+    appendLedger(ledgerPath, { run_id: "legacy-judge-run", task_id: "PR-21708", step: shadowStep, pr_url: PR_URL,
+      head_sha: "b".repeat(40), review_input_digest: "v1:input", reason: REASON } as LedgerLine,
+    { ceilingBytes: Number.MAX_SAFE_INTEGER });
+    appendLedger(ledgerPath, { run_id: "legacy-judge-run", task_id: "PR-21708", step: REVIEW_RECORDED_STEP, pr_url: PR_URL,
+      head_sha: "b".repeat(40), written: true } as LedgerLine, { ceilingBytes: Number.MAX_SAFE_INTEGER });
     for (let i = 0; i < 100; i++) {
       writeFileSync(ledgerPath, `${JSON.stringify({ run_id: `noise-${i}`, task_id: "NOISE", step: "ci.polling", detail: "x".repeat(80) })}\n`,
         { flag: "a" });
     }
     assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 1024 }).rotated, true);
-    const kept = readLedgerLines(ledgerPath).filter((row) => row.step === shadowStep);
-    assert.deepEqual(kept.map((row) => [row.run_id, row.reason]), [["judge-run", REASON]]);
+    const live = readLedgerLines(ledgerPath);
+    const kept = live.filter((row) => row.step === shadowStep);
+    assert.deepEqual(kept.map((row) => [row.run_id, row.reason]), [["judge-run", REASON], ["legacy-judge-run", REASON]]);
+    assert.deepEqual(live.filter((row) => row.step === REVIEW_RECORDED_STEP).map((row) => row.run_id), ["legacy-judge-run"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
