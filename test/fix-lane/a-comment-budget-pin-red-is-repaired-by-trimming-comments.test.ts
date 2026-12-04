@@ -13,13 +13,26 @@ const render = (logTail: string) => renderFixPrompt({
 // W1-T16036 criterion 1 in test/fix-lane/a-comment-budget-pin-red-is-repaired-by-trimming-comments.test.ts
 test("W1-T16036 criterion 1: a comment compression pin tells the worker to shorten comments in its source", () => {
   const prompt = render([
-    "not ok 1 - compress-src-lib-main-health-rung-ts.test.ts",
-    "AssertionError: comment bytes must decrease; rewrapping alone is insufficient",
-    "at compressionPinBase(\"src/lib/main-health-rung.ts\", import.meta.url)",
+    "✖ test at test/fix-lane/compress-src-lib-main-health-rung-ts.test.ts:45:3",
+    "AssertionError [ERR_ASSERTION]: comment bytes must decrease; rewrapping alone is insufficient",
   ].join("\n"));
 
   assert.match(prompt, /COMMENT COMPRESSION PIN: shorten or remove comments in src\/lib\/main-health-rung\.ts; never change executable tokens\./);
   assert.match(prompt, /executable tokens/);
+});
+
+test("W1-T16036 criterion 1 class: spec-reporter CLI pin names its source and unknown encodings name no invented path", () => {
+  const cliPrompt = render([
+    "✖ test at test/review/compress-src-cli-commands-review-ts.test.ts:49:3",
+    "AssertionError [ERR_ASSERTION]: comment bytes must decrease; rewrapping alone is insufficient",
+  ].join("\n"));
+  assert.match(cliPrompt, /COMMENT COMPRESSION PIN: shorten or remove comments in src\/cli\/commands\/review\.ts; never change executable tokens\./);
+
+  const unknownPrompt = render([
+    "✖ test at test/review/compress-generated-review-ts.test.ts:49:3",
+    "AssertionError [ERR_ASSERTION]: comment bytes must decrease; rewrapping alone is insufficient",
+  ].join("\n"));
+  assert.doesNotMatch(unknownPrompt, /COMMENT COMPRESSION PIN/);
 });
 
 // W1-T16036 criterion 2 in test/fix-lane/a-comment-budget-pin-red-is-repaired-by-trimming-comments.test.ts

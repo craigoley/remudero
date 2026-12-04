@@ -786,8 +786,13 @@ export function renderFixPrompt(opts: {
       const testFile = failure.logTail.match(/(?:^|[\s/])(?:test\/[^\s:'"]*\/)?compress-([A-Za-z0-9_-]+)\.test\.ts/);
       if (!testFile) return [];
       const encoded = testFile[1]!;
-      const module = encoded.startsWith("src-lib-") ? encoded.slice("src-lib-".length) : encoded;
-      return module.endsWith("-ts") ? [`src/lib/${module.slice(0, -3)}.ts`] : [];
+      if (encoded.startsWith("src-lib-") && encoded.endsWith("-ts")) {
+        return [`src/lib/${encoded.slice("src-lib-".length, -3)}.ts`];
+      }
+      if (encoded.startsWith("src-cli-commands-") && encoded.endsWith("-ts")) {
+        return [`src/cli/commands/${encoded.slice("src-cli-commands-".length, -3)}.ts`];
+      }
+      return [];
     }))].sort();
     // W1-T210: the check NAME and log tail both come from `gh run view
     // --log-failed` — attacker-influenceable CI output — so BOTH (never just
