@@ -741,7 +741,7 @@ test("W1-T15992 criterion 3: through the production review a note posts inline o
   const seen: Array<{ comments: unknown; postedFirst: boolean; statusFirst: boolean }> = [];
   const { verdict, rows } = await drive(`REVIEW_VERDICT 1: PASS\n${note}`, {
     reviewNotePorts: {
-      existingBodies: async () => [],
+      existingComments: async () => [],
       postReview: async (review) => {
         seen.push({ comments: review.comments.map((c) => [c.path, c.line, c.side]),
           postedFirst: readFileSync(ledgerPath, "utf8").includes('"step":"review.posted"'),
