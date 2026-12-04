@@ -169,7 +169,7 @@ test("W1-T15332 criterion 2: adding, moving, rewording messages, and editing an 
 });
 
 test("replacing a PR-added proof expectation removes the original assertion", async (t) => {
-  const changed = before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, deferrals(rows).length,");
+  const changed = before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, rows.length,");
   const result = await round(t, changed, "worker");
   assert.deepEqual(result.pushed, []);
   assert.equal(result.remote, result.start);
@@ -185,7 +185,7 @@ test("a main-held proof assertion may still be sharpened without changing its su
   assert.deepEqual(kept.pushed, [kept.local]);
   assert.equal(kept.remote, kept.local);
 
-  const changed = await round(t, sharpened.replace("assert.ok(dispatched);", "assert.ok(true);"),
+  const changed = await round(t, sharpened.replace("assert.ok(dispatched);", "assert.ok(rows.length > 0);"),
     "worker", acceptance, path, true);
   assert.deepEqual(changed.pushed, []);
   const refusal = changed.rows.find((row) => row.step === "fix.commit_refused");
