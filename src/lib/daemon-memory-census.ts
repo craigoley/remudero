@@ -437,26 +437,31 @@ export function newestLiveSet(...readers: ReadonlyArray<() => LiveSetReading | u
   };
 }
 
-/** Calls `onMajors` once per batch of observed collections that held major (mark-compact) ones, with each major one's
- *  end time in epoch milliseconds, oldest first: V8 can deliver several in one batch. */
-export function observeMajorGc(onMajors: (endsAtMs: number[]) => void): () => void {
+/** One major collection as the gc observer saw it: when it ended (epoch ms) and how long it took. */
+export interface ObservedMajorGc { endAtMs: number; durationMs: number }
+/** One major collection as V8's GC profiler measured it: the heap in use after it, and how long it took. */
+export interface MeasuredMajorGc { bytes: number; durationMs: number }
+
+/** Calls `onMajors` once per batch of observed collections that held major (mark-compact) ones, each with its end time
+ *  in epoch milliseconds and its duration, oldest first: V8 can deliver several in one batch. */
+export function observeMajorGc(onMajors: (majors: ObservedMajorGc[]) => void): () => void {
   const observer = new PerformanceObserver((list) => {
     // On the wall clock every other reading uses (Date.now), anchored now: performance.timeOrigin drifts from it. Floored
     // to that clock's whole milliseconds, so a collection that ended before a reading was stamped never reads as newer.
     const wallNow = systemClock.now();
     const perfNow = performance.now();
-    const ends = list.getEntries()
+    const majors = list.getEntries()
       .filter((entry) => (entry as PerformanceEntry & { detail?: { kind?: number } }).detail?.kind === perfConstants.NODE_PERFORMANCE_GC_MAJOR)
-      .map((entry) => Math.floor(wallNow - (perfNow - (entry.startTime + entry.duration))));
-    if (ends.length > 0) onMajors(ends);
+      .map((entry) => ({ endAtMs: Math.floor(wallNow - (perfNow - (entry.startTime + entry.duration))), durationMs: entry.duration }));
+    if (majors.length > 0) onMajors(majors);
   });
   observer.observe({ entryTypes: ["gc"] });
   return () => observer.disconnect();
 }
 
-/** The heap in use after each mark-compact collection since the last call, oldest first, from V8's own per-collection
- *  statistics (v8.GCProfiler, restarted at each call): the exact post-collection size, not a later re-read. */
-export function majorGcAfterSizes(): { take(): number[]; stop(): void } {
+/** Each mark-compact collection since the last call, oldest first, from V8's own per-collection statistics
+ *  (v8.GCProfiler, restarted at each call): the exact heap in use after it, and its cost as a duration. */
+export function majorGcAfterSizes(): { take(): MeasuredMajorGc[]; stop(): void } {
   let profiler = new GCProfiler();
   profiler.start();
   return {
@@ -464,35 +469,57 @@ export function majorGcAfterSizes(): { take(): number[]; stop(): void } {
       const statistics = profiler.stop()?.statistics ?? [];
       profiler = new GCProfiler();
       profiler.start();
-      return statistics.filter((s) => s.gcType === "MarkSweepCompact").map((s) => s.afterGC.heapStatistics.usedHeapSize);
+      return statistics.filter((s) => s.gcType === "MarkSweepCompact")
+        .map((s) => ({ bytes: s.afterGC.heapStatistics.usedHeapSize, durationMs: s.cost / 1000 }));
     },
     stop: () => void profiler.stop(),
   };
 }
 
+/** How far the two timings of one collection may differ and still be one collection. Under eight parallel processes
+ *  on 2026-12-04 they differed by up to 14% (24 ms of 110 ms), and by under 0.3 ms unloaded; a pair further apart than
+ *  this share, or than 1 ms for a short collection, is two different collections. */
+const SAME_COLLECTION_SHARE = 0.5;
+
 /** The live set after each major collection V8 runs: the heap in use right after it, stamped with the time it ended.
  *  It forces no collection, so the census sees the live set move within one process instead of keeping a reclaim's
- *  one reading as it ages (the 2026-12-03 core boots measured live once, then aged). Several collections delivered in
- *  one batch each replace the reading in turn, so the newest one stands. A reclaim's own forced collection ended before
- *  the reclaim read its live set, so {@link newestLiveSet} keeps the reclaim's reading over it. */
+ *  one reading as it ages (the 2026-12-03 core boots measured live once, then aged).
+ *
+ *  The observer and the profiler report the same collections, in the same order, on their own schedules. The profiler
+ *  is read at each observer batch, after every collection in that batch ended, so it has measured at least as many as
+ *  have been observed: the k-th observed collection is the k-th measured one. An observed collection with no measured
+ *  one predates the profiler, and is dropped; a measured one not yet observed waits for its end time. A pair whose two
+ *  timings disagree past {@link SAME_COLLECTION_SHARE} is not one collection: both queues restart, and the rule above
+ *  realigns them at the next batch. A row's bytes and age therefore always describe one collection. A reclaim's own
+ *  forced collection ended before the reclaim read its live set, so {@link newestLiveSet} keeps the reclaim's reading. */
 export function createMajorGcLiveSet(opts: {
-  observe?: (onMajors: (endsAtMs: number[]) => void) => () => void;
-  afterSizes?: () => { take(): number[]; stop(): void };
-  heapUsed?: () => number;
+  observe?: (onMajors: (majors: ObservedMajorGc[]) => void) => () => void;
+  afterSizes?: () => { take(): MeasuredMajorGc[]; stop(): void };
 } = {}): {
   read(): LiveSetReading | undefined;
   stop(): void;
 } {
-  const heapUsed = opts.heapUsed ?? (() => getHeapStatistics().used_heap_size);
   const sizes = (opts.afterSizes ?? majorGcAfterSizes)();
+  let ended: ObservedMajorGc[] = [];
+  let measured: MeasuredMajorGc[] = [];
   let latest: LiveSetReading | undefined;
-  const stopObserving = (opts.observe ?? observeMajorGc)((ends) => {
-    const after = sizes.take();
-    // Pair the batch's collections with the profiler's, newest with newest; one the profiler did not see reads the heap now.
-    ends.forEach((atMs, i) => {
-      const bytes = after[after.length - ends.length + i] ?? (i === ends.length - 1 ? heapUsed() : undefined);
-      if (bytes !== undefined) latest = { bytes, atMs, basis: "major-gc" };
-    });
+  const stopObserving = (opts.observe ?? observeMajorGc)((majors) => {
+    ended.push(...majors);
+    measured.push(...sizes.take());
+    if (ended.length > measured.length) ended = ended.slice(ended.length - measured.length);
+    const pairs = ended.length;
+    for (let i = 0; i < pairs; i++) {
+      const end = ended[i]!;
+      const size = measured[i]!;
+      if (Math.abs(size.durationMs - end.durationMs) > Math.max(1, SAME_COLLECTION_SHARE * Math.max(size.durationMs, end.durationMs))) {
+        ended = [];
+        measured = [];
+        return;
+      }
+      latest = { bytes: size.bytes, atMs: end.endAtMs, basis: "major-gc" };
+    }
+    ended = [];
+    measured = measured.slice(pairs);
   });
   return { read: () => latest, stop: () => { stopObserving(); sizes.stop(); } };
 }

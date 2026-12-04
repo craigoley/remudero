@@ -10,7 +10,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import { createDaemonSlackReclaimer } from "#src/lib/daemon-memory-policy.js";
 import {
   createLiveSetKeeper, createMajorGcLiveSet, majorGcAfterSizes, newestLiveSet, observeMajorGc, sampleDaemonMemoryCensus, startDaemonMemoryCensus,
-  type LiveSetReading,
+  type LiveSetReading, type MeasuredMajorGc, type ObservedMajorGc,
 } from "#src/lib/daemon-memory-census.js";
 
 const quietIo = {
@@ -19,41 +19,49 @@ const quietIo = {
   yieldTurn: async () => {},
 };
 
-/** A profiler fake: each `take` hands over the post-collection sizes queued since the last one. */
+/** A profiler fake: each `take` hands over the measured collections queued since the last one. */
 function sizesFake() {
-  const queued: number[] = [];
+  const queued: MeasuredMajorGc[] = [];
   let stopped = 0;
   return { queued, stops: () => stopped, source: () => ({ take: () => queued.splice(0), stop: () => { stopped++; } }) };
 }
 
 test("major-gc live set criterion 1: each major collection replaces the live set, and the row names its basis and age", async () => {
-  let fire: ((ends: number[]) => void) | undefined;
+  let fire: ((majors: ObservedMajorGc[]) => void) | undefined;
   let observing = true;
   const sizes = sizesFake();
   const live = createMajorGcLiveSet({
     observe: (onMajors) => { fire = onMajors; return () => { observing = false; }; },
     afterSizes: sizes.source,
-    heapUsed: () => { throw new Error("a collection the profiler measured is never re-read"); },
   });
   assert.equal(live.read(), undefined, "no collection observed yet");
-  sizes.queued.push(1_500_000_000);
-  fire!([1_000_000]);
+  sizes.queued.push({ bytes: 1_500_000_000, durationMs: 30 });
+  fire!([{ endAtMs: 1_000_000, durationMs: 30.05 }]);
   assert.deepEqual(live.read(), { bytes: 1_500_000_000, atMs: 1_000_000, basis: "major-gc" });
-  // Two major collections delivered in one batch: each replaces the reading in turn, with its own size and end time.
-  const seen: Array<LiveSetReading | undefined> = [];
-  sizes.queued.push(2_100_000_000, 2_200_000_000);
-  fire!([4_599_000, 4_600_000]);
-  seen.push(live.read());
-  assert.deepEqual(seen[0], { bytes: 2_200_000_000, atMs: 4_600_000, basis: "major-gc" }, "the newest of the batch stands, at its own size");
-  // A batch the profiler missed part of: the newest collection pairs with the newest size; an unmeasured newest reads the heap.
-  sizes.queued.push(2_300_000_000);
-  fire!([5_000_000, 5_000_500]);
-  assert.deepEqual(live.read(), { bytes: 2_300_000_000, atMs: 5_000_500, basis: "major-gc" });
-  const reread = createMajorGcLiveSet({ observe: (onMajors) => { fire = onMajors; return () => {}; }, afterSizes: sizesFake().source, heapUsed: () => 7 });
-  fire!([9]);
-  assert.deepEqual(reread.read(), { bytes: 7, atMs: 9, basis: "major-gc" }, "with no profiler size it reads the heap");
-  const row = await sampleDaemonMemoryCensus([], { liveSet: live.read }, { ...quietIo, clock: fixedClock(5_005_500) });
-  assert.equal(row.live_after_gc_bytes, 2_300_000_000);
+  // Two collections in one batch: each pairs with its own size, in order, and the newest stands.
+  sizes.queued.push({ bytes: 2_100_000_000, durationMs: 12 }, { bytes: 2_200_000_000, durationMs: 40 });
+  fire!([{ endAtMs: 4_599_000, durationMs: 12.1 }, { endAtMs: 4_600_000, durationMs: 39.9 }]);
+  assert.deepEqual(live.read(), { bytes: 2_200_000_000, atMs: 4_600_000, basis: "major-gc" }, "the newest, at its own size");
+  // Round 2 (2026-12-04): V8 finished a second collection before the first one's batch arrived. The profiler already
+  // holds both sizes; the first batch pairs with the first size only, and the second waits for its own end time.
+  sizes.queued.push({ bytes: 2_300_000_000, durationMs: 20 }, { bytes: 2_400_000_000, durationMs: 55 });
+  fire!([{ endAtMs: 5_000_000, durationMs: 20.02 }]);
+  assert.deepEqual(live.read(), { bytes: 2_300_000_000, atMs: 5_000_000, basis: "major-gc" }, "never the later collection's size");
+  fire!([{ endAtMs: 5_000_500, durationMs: 55.04 }]);
+  assert.deepEqual(live.read(), { bytes: 2_400_000_000, atMs: 5_000_500, basis: "major-gc" }, "the waiting size pairs with its own end");
+  // A collection observed before the profiler started has no size: it is dropped, and the next one pairs with its own.
+  sizes.queued.push({ bytes: 2_500_000_000, durationMs: 9 });
+  fire!([{ endAtMs: 5_001_000, durationMs: 70 }, { endAtMs: 5_002_000, durationMs: 9.01 }]);
+  assert.deepEqual(live.read(), { bytes: 2_500_000_000, atMs: 5_002_000, basis: "major-gc" });
+  // Timings that disagree are two different collections: nothing is written, and the next batch realigns.
+  sizes.queued.push({ bytes: 9_999, durationMs: 200 });
+  fire!([{ endAtMs: 5_003_000, durationMs: 15 }]);
+  assert.equal(live.read()!.bytes, 2_500_000_000, "a misaligned pair writes nothing");
+  sizes.queued.push({ bytes: 2_600_000_000, durationMs: 33 });
+  fire!([{ endAtMs: 5_004_000, durationMs: 33.4 }]);
+  assert.deepEqual(live.read(), { bytes: 2_600_000_000, atMs: 5_004_000, basis: "major-gc" });
+  const row = await sampleDaemonMemoryCensus([], { liveSet: live.read }, { ...quietIo, clock: fixedClock(5_009_000) });
+  assert.equal(row.live_after_gc_bytes, 2_600_000_000);
   assert.equal(row.live_after_gc_age_ms, 5000);
   assert.equal(row.live_after_gc_basis, "major-gc");
   live.stop();
@@ -87,7 +95,7 @@ test("major-gc live set criterion 2: the newer of the reclaim's reading and the 
   const reclaimer = createDaemonSlackReclaimer({ collect: gc, log: (record) => void realKeeper.keep(record) });
   const realMajor = createMajorGcLiveSet();
   const ends: number[] = [];
-  const stopEnds = observeMajorGc((batch) => { ends.push(...batch); });
+  const stopEnds = observeMajorGc((batch) => { ends.push(...batch.map((m) => m.endAtMs)); });
   try {
     const record = reclaimer.reclaim();
     assert.equal(record.outcome, "reclaimed", `positive control: the real reclaim ran (${record.reason ?? ""})`);
@@ -106,8 +114,9 @@ test("major-gc live set criterion 2: the newer of the reclaim's reading and the 
 });
 
 test("major-gc live set criterion 3: the census starts the observer, writes its reading, and stops it with the census", async () => {
-  let fire: ((ends: number[]) => void) | undefined;
+  let fire: ((majors: ObservedMajorGc[]) => void) | undefined;
   let stops = 0;
+  const sizes = sizesFake();
   const timers: Array<() => void> = [];
   const rows: Array<Record<string, unknown>> = [];
   const stop = startDaemonMemoryCensus({
@@ -116,12 +125,13 @@ test("major-gc live set criterion 3: the census starts the observer, writes its 
     io: { ...quietIo, clock: fixedClock(50) },
     liveSet: () => ({ bytes: 10, atMs: 1 }),
     majorGcLiveSet: () => createMajorGcLiveSet({
-      observe: (onMajors) => { fire = onMajors; return () => { stops++; }; }, afterSizes: sizesFake().source, heapUsed: () => 20,
+      observe: (onMajors) => { fire = onMajors; return () => { stops++; }; }, afterSizes: sizes.source,
     }),
     setTimer: (fn) => { timers.push(fn); return {}; },
     clearTimer: () => {},
   });
-  fire!([40]);
+  sizes.queued.push({ bytes: 20, durationMs: 3 });
+  fire!([{ endAtMs: 40, durationMs: 3 }]);
   timers.shift()!();
   for (let i = 0; i < 20 && rows.length === 0; i++) await new Promise((r) => setImmediate(r));
   assert.equal(rows[0]!.live_after_gc_bytes, 20);
@@ -134,25 +144,37 @@ test("major-gc live set criterion 4: the real observer fires on a major collecti
   // A test may force a collection (the live daemon never does): expose gc for this process only.
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
-  const batches: number[][] = [];
-  const stop = observeMajorGc((ends) => { batches.push(ends); });
-  const live = createMajorGcLiveSet();
-  const profiler = majorGcAfterSizes();
+  // The real observer and the real profiler, each recorded as it reports, so the reading can be checked against both.
+  const observed: ObservedMajorGc[] = [];
+  const measured: MeasuredMajorGc[] = [];
+  const live = createMajorGcLiveSet({
+    observe: (onMajors) => observeMajorGc((majors) => {
+      observed.push(...majors);
+      onMajors(majors);
+    }),
+    afterSizes: () => {
+      const real = majorGcAfterSizes();
+      return { take: () => { const taken = real.take(); measured.push(...taken); return taken; }, stop: real.stop };
+    },
+  });
+  const held: object[] = [];
   try {
     const before = Date.now();
     gc();
+    for (let i = 0; i < 100_000; i++) held.push({ i });
     gc();
-    const sizes = profiler.take();
-    assert.ok(sizes.length >= 2 && sizes.every((n) => n > 0), `the profiler measured both collections: ${sizes.join(",")}`);
-    for (let i = 0; i < 50 && (batches.length === 0 || live.read() === undefined); i++) await new Promise((r) => setTimeout(r, 5));
-    const ends = batches.flat();
-    assert.ok(ends.length >= 2, "both forced full collections were observed as major ones");
-    assert.ok(ends.every((t) => t >= before - 5 && t <= Date.now() + 5), "each is stamped with the epoch time it ended");
+    for (let i = 0; i < 50 && observed.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(observed.length >= 2, "both forced full collections were observed as major ones");
+    assert.ok(measured.length >= observed.length && measured.every((m) => m.bytes > 0), `measured: ${JSON.stringify(measured)}`);
+    assert.ok(observed.every((m) => m.endAtMs >= before - 5 && m.endAtMs <= Date.now() + 5), "each is stamped with the epoch time it ended");
     const reading = live.read();
-    assert.ok(reading && reading.bytes > 0 && reading.basis === "major-gc", "the default reader took the size after it");
+    assert.ok(reading && reading.basis === "major-gc", "the default reader paired a collection");
+    // The reading is the newest observed collection, at the size the profiler measured for that same collection: the
+    // k-th observed is the k-th measured.
+    assert.equal(reading.atMs, observed.at(-1)!.endAtMs, "the newest observed collection stands");
+    assert.equal(reading.bytes, measured[observed.length - 1]!.bytes, `its bytes are that collection's own size`);
   } finally {
-    stop();
     live.stop();
-    profiler.stop();
+    held.length = 0;
   }
 });
