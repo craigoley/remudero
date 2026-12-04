@@ -5588,7 +5588,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             deps.say(`fix rung: census retry could not spawn: ${String(error)}`);
             return { kind: "not-spawned" } as const;
           });
-        if (turn.kind === "spawned") {
+        // A turn the worker never started (a fleet hold, an abandoned admission) leaves the first refusal deciding.
+        if (turn.kind === "spawned" && turn.result.notStarted === undefined) {
           const answer = deps.account(turn.result);
           censusRetryCostUsd = answer.costUsd ?? 0;
           censusCheck = await checkRoundCensus();

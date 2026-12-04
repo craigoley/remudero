@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { runFixRung } from "#src/cli/commands/fix.js";
 import type { CensusPushRefusal, ReviewRunResult } from "#src/cli/commands/run-task-verb.js";
 import type { Config } from "#src/lib/config.js";
 import { censusRefusalRepairable } from "#src/lib/fix-census-retry.js";
-import { workerContinuation, workerExecutionForProvider, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
+import { createClaudeExecutableCache, spawnWorker, workerContinuation, workerExecutionForProvider, type SpawnWorkerArgs,
+  type WorkerResult } from "#src/lib/worker.js";
+import { spawnCodexWorker } from "#src/lib/worker-provider.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { censusPushRefusal, fixCommandHost, writeFixCensusSnapshotAsync } from "#test/helpers/run-task-test.js";
 
 const TASK = "W1-T15270";
@@ -18,6 +25,7 @@ const REACH = censusPushRefusal(`${COUNT_HEADER}\n  census-suite: test/the-affec
 const SECOND = censusPushRefusal(`${COUNT_HEADER}\n  fixture-copy: ledgerHelperNames 53 > baseline 51`)!;
 const COMMIT = "fix(census): reuse the existing builder";
 const MOUNT = { model: "sonnet", provider: "claude", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
+const CODEX_MOUNT = { ...MOUNT, provider: "codex" } as const;
 const RUNG_HOST = fixCommandHost();
 
 function worker(text: string, costUsd: number): WorkerResult {
@@ -39,6 +47,9 @@ async function fixRound(t: TestContext, options: {
   saveEdits?: boolean;
   harnessCommits?: boolean;
   outcome?: string;
+  mount?: typeof MOUNT | typeof CODEX_MOUNT;
+  firstProvider?: WorkerResult["provider"];
+  retryWorker?: (args: SpawnWorkerArgs, editsPath: string) => Promise<WorkerResult>;
 }) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "census-retry" });
@@ -61,13 +72,14 @@ async function fixRound(t: TestContext, options: {
   const accountedCosts: Array<number | undefined> = [];
   const rows: Array<{ step: string; fields: Record<string, unknown> }> = [];
   const initial = worker(`REPORT\n${options.outcome ?? "FIX_OUTCOME: FIXED"}\nCOMMIT_MESSAGE: ${COMMIT}`, 1);
-  const first = options.spawnFailure === "missing-session" ? { ...initial, sessionId: "" } : initial;
+  const sessionFirst = options.spawnFailure === "missing-session" ? { ...initial, sessionId: "" } : initial;
+  const first = options.firstProvider ? { ...sessionFirst, provider: options.firstProvider } : sessionFirst;
   const answer = worker(`REPORT\n${options.secondOutcome ?? "FIX_OUTCOME: FIXED"}\nI saved the revised edits.`, 2);
   const harnessCommits = options.harnessCommits ?? true;
   const result = await runFixRung({
     taskId: TASK, runId: "census-retry-run", task: { id: TASK, title: "repair the red", files: [PATH] },
     prUrl: "https://github.com/fixture/remudero/pull/21191", branch, worktreePath: repo.dir, initialSessionId: "previous",
-    mount: MOUNT, settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, workerProviders: { harnessCommitsFix: harnessCommits } } as Config,
+    mount: options.mount ?? MOUNT, settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, workerProviders: { harnessCommitsFix: harnessCommits } } as Config,
     budgetUsd: 5, strikeCap: options.nextStrike ? 2 : 1, initialReview: review,
     reviewBase: { owner: "fixture", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
     deps: {
@@ -84,6 +96,7 @@ async function fixRound(t: TestContext, options: {
           if (options.spawnFailure === "abandoned") {
             return new Promise<never>((_, reject) => args.signal!.addEventListener("abort", () => reject(args.signal!.reason), { once: true }));
           }
+          if (options.retryWorker) return options.retryWorker(args, path);
           writeFileSync(path, "second edits");
           return answer;
         }
@@ -209,4 +222,123 @@ test("W1-T15270 criterion 4: instructions are appended only to the repair turn a
   assert.match(appended, /never rename, re-spell or relocate code to get under a count/);
   assert.match(appended, /report FIX_OUTCOME as before/);
   assert.doesNotMatch(appended, /FIX_OUTCOME:/);
+});
+
+const RETRY_REPORT = "REPORT\nFIX_OUTCOME: FIXED\nI saved the revised edits.";
+const WORKER_SETTINGS = join(REPO_ROOT, "settings", "worker.json");
+
+interface ProviderBoundary { argv?: string[]; prompt?: string; resume?: string; result?: WorkerResult; withheld: unknown[] }
+
+/** The census turn through the real router (spawnWorker) and the real Codex adapter; only the child process is a stand-in.
+ *  `root` is the worker's state root, outside the worktree, where the router materializes the worker home. */
+function codexRetry(seen: ProviderBoundary, root: string) {
+  return async (args: SpawnWorkerArgs, editsPath: string): Promise<WorkerResult> => {
+    const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+    const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr });
+    let prompt = "";
+    stdin.on("data", (chunk: Buffer) => { prompt += chunk.toString(); });
+    const result = await spawnWorker({
+      ...args, settingsFile: WORKER_SETTINGS,
+      config: { root, claudeBin: "/unused/claude", workerProviders: { enabled: ["codex"], codexBin: "/bin/sh",
+        codexModel: "gpt-6-luna", codexHome: join(root, "codex-home"), harnessCommitsFix: true } } as Config,
+      providerRouting: { ...args.providerRouting, spawnCodex: spawnCodexWorker },
+      containment: {
+        spawn: (spawned) => {
+          seen.argv = spawned.args;
+          writeFileSync(editsPath, "second edits");
+          stdout.write(`${JSON.stringify({ type: "thread.started", thread_id: "codex-census-turn" })}\n`);
+          stdout.write(`${JSON.stringify({ type: "turn.started" })}\n`);
+          stdout.write(`${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: RETRY_REPORT } })}\n`);
+          stdout.write(`${JSON.stringify({ type: "turn.completed", usage: {} })}\n`);
+          stdout.end();
+          queueMicrotask(() => child.emit("exit", 0));
+          return { process: child as never, pid: 37_921 };
+        },
+        teardown: () => {},
+      },
+    });
+    seen.prompt = prompt;
+    seen.result = result;
+    return result;
+  };
+}
+
+/** The census turn through the real router and the real Claude adapter; only the SDK query is a stand-in. */
+function claudeRetry(seen: ProviderBoundary, root: string) {
+  return async (args: SpawnWorkerArgs, editsPath: string): Promise<WorkerResult> => {
+    const result = await spawnWorker({
+      ...args, settingsFile: WORKER_SETTINGS,
+      config: { root, claudeBin: "/unused/claude", workerProviders: { enabled: ["claude"], harnessCommitsFix: true } } as Config,
+      claudeExecutable: { cache: createClaudeExecutableCache(), deps: {
+        env: { RMD_CLAUDE_BIN: "/fixture/claude" }, home: root, exists: () => true,
+        which: () => "/fixture/claude", canExecute: () => true, locations: [],
+      } },
+      keychain: { platform: "linux", readCredentialFile: () => JSON.stringify({
+        claudeAiOauth: { accessToken: "fixture-only", expiresAt: Date.now() + 3_600_000 },
+      }) },
+      queryFn: ((query: { prompt: string; options: { resume?: string } }) => {
+        seen.prompt = query.prompt;
+        seen.resume = query.options.resume;
+        writeFileSync(editsPath, "second edits");
+        return (async function* () {
+          yield { type: "result", subtype: "success", is_error: false, result: RETRY_REPORT,
+            session_id: "census-session", total_cost_usd: 2, num_turns: 1 };
+        })();
+      }) as SpawnWorkerArgs["queryFn"],
+    });
+    seen.result = result;
+    return result;
+  };
+}
+
+test("W1-T15270 criterion 1: a writable Codex census turn is a provider-fresh-only handoff at the provider boundary", async (t) => {
+  const seen: ProviderBoundary = { withheld: [] };
+  const run = await fixRound(t, { mount: CODEX_MOUNT, firstProvider: "codex", firstCheck: { refusal: FIXTURE_COPY }, secondCheck: {},
+    retryWorker: codexRetry(seen, ownedFixtureDir(t, "codex-worker-root").dir) });
+  assert.equal(run.attempts.length, 2);
+  const argv = seen.argv!;
+  assert.ok(argv, "the Codex adapter built a real argv");
+  assert.deepEqual(seen.result?.continuation, { mode: "fresh-handoff", reason: "provider-fresh-only", from: "codex", to: "codex" });
+  assert.equal(argv[0], "exec");
+  assert.equal(argv.includes("resume"), false, "a writable Codex turn never takes the containment-less resume form");
+  assert.equal(argv.includes(run.first.sessionId), false);
+  assert.equal(argv[argv.indexOf("-C") + 1], run.worktree, "the fresh turn keeps the worktree cwd");
+  assert.deepEqual(argv.flatMap((arg, index) => arg === "--add-dir" ? [argv[index + 1]] : []),
+    [join(realpathSync(homedir()), ".cache", "remudero", "swc-native")], "the writer keeps its one --add-dir");
+  assert.ok(argv.includes('permissions.rmd_writer.extends=":workspace"'), "the writable sandbox is kept");
+  assert.ok(seen.prompt!.includes(run.attempts[0]!.prompt), "the handoff carries the round prompt");
+  assert.ok(seen.prompt!.includes(FIXTURE_COPY.text), "and the refusal text");
+  assert.deepEqual(run.measuredEdits, ["first edits", "second edits"]);
+  assert.equal(run.pushes.length, 1);
+  assert.equal(run.done?.census_retry, "cleared");
+});
+
+test("W1-T15270 criterion 1: a Claude census turn resumes the first turn's session at the provider boundary", async (t) => {
+  const seen: ProviderBoundary = { withheld: [] };
+  const run = await fixRound(t, { firstCheck: { refusal: REACH }, secondCheck: {}, retryWorker: claudeRetry(seen, ownedFixtureDir(t, "claude-worker-root").dir) });
+  assert.equal(run.attempts.length, 2);
+  assert.equal(seen.resume, run.first.sessionId);
+  assert.deepEqual(seen.result?.continuation, { mode: "resumed", reason: "same-provider", from: "claude", to: "claude" });
+  assert.ok(seen.prompt!.includes(REACH.text));
+  assert.equal(seen.prompt!.includes("Fresh-session handoff"), false, "a real resume carries no handoff context");
+  assert.equal(run.pushes.length, 1);
+  assert.equal(run.done?.census_retry, "cleared");
+});
+
+test("W1-T15270 criterion 2: an operator pause between turns leaves the first refusal deciding, census_retry not-spawned", async (t) => {
+  const seen: ProviderBoundary = { withheld: [] };
+  const run = await fixRound(t, { firstCheck: { refusal: FIXTURE_COPY }, secondCheck: {}, nextStrike: true,
+    retryWorker: (args) => spawnWorker({ ...args, readWorkerAdmissionHold: () => ({ control: "PAUSE", detail: "operator pause" }),
+      logWorkerSpawnWithheld: (row) => { seen.withheld.push(row); } }) });
+  assert.equal(seen.withheld.length, 1, "the real worker boundary withheld the census turn before launch");
+  assert.deepEqual(run.measuredEdits, ["first edits", "first edits"], "one census per strike, none for a turn that never started");
+  assert.deepEqual(run.accountedCosts, [1, 1], "only the two strikes' workers, which ran, are accounted");
+  assert.equal(run.refusal?.reason, FIXTURE_COPY.text);
+  assert.equal(run.refusal?.strike, 1);
+  assert.equal(run.refusal?.census_retry, "not-spawned");
+  assert.equal(run.done?.census_retry, "not-spawned");
+  assert.equal(run.done?.cost_usd, 1);
+  assert.ok(run.attempts.at(-1)!.prompt.includes(`the harness could not commit it — ${FIXTURE_COPY.text}`));
+  assert.deepEqual(run.reports, []);
+  assert.deepEqual(run.pushes, []);
 });
