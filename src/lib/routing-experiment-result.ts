@@ -224,7 +224,8 @@ export async function recordRoutingExperimentResults(opts: {
   const today = opts.today ?? systemClock.iso().slice(0, 10);
   if (!routingDayValid(today)) throw new Error(`invalid routing result day: ${today}`);
   const steps = ["worker.assignment", "worker.attempt", "worker.done", "verdict", "verdict.merged", "fix.done", "review.posted", "pr.opened", "routing.experiment.result"];
-  if (!opts.experiments) steps.push("pr.terminal", "fix.dispatch", "fix.retrigger", "codex_experiment.assignment", "codex_experiment.receipt", "codex_experiment.excluded");
+  // run.start: the Sol trial keeps a no_pr or failed build open while a retry has started since (as routing-ab does).
+  if (!opts.experiments) steps.push("pr.terminal", "fix.dispatch", "fix.retrigger", "run.start", "codex_experiment.assignment", "codex_experiment.receipt", "codex_experiment.excluded");
   const read = readLedgerUnionRecordsSync(opts.stateDir, { refuseIncomplete: true, step: steps });
   if (!read.ok) throw new Error(`routing result ledger unreadable: ${read.unread.join(", ")}`);
   const recorded: Array<RoutingExperimentResult | SolModelExperimentResult> = [];

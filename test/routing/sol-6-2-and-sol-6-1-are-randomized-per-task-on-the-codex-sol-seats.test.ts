@@ -435,3 +435,33 @@ test("W1-T13447 criterion 2: a build that ended no_pr or failed with no retry si
   assert.equal(result.inFlightTasks, 2);
   assert.deepEqual(result.pooledFirstPass, { successes: 2, tasks: 4 });
 });
+
+test("W1-T13447 criterion 2: the daily result pass keeps a no_pr or failed build retried since in flight, as routing-ab does", async t => {
+  const f = fixture(t);
+  await f.register();
+  const rows = cohort(f.day, [{ arm: "sol62", tasks: 4, merged: 1, inFlight: 3 }, { arm: "sol61", tasks: 2, merged: 1 }]);
+  const [, noPr, retriedFailed, retriedNoPr] = drawTasks(f.day, "sol62", 4);
+  const ended = (task_id: string, verdict: string) => ({ task_id, run_id: `run-${task_id}`, step: "verdict", verdict,
+    ts: `${f.day}T11:00:00.000Z` });
+  const retry = (task_id: string) => ({ task_id, run_id: `retry-${task_id}`, step: "run.start", ts: `${f.day}T11:30:00.000Z` });
+  // Both terminal verdicts are followed by a retry's run.start, so only the unretried no_pr is a settled failure.
+  rows.push(ended(noPr!, "no_pr"), ended(retriedFailed!, "failed"), retry(retriedFailed!), ended(retriedNoPr!, "no_pr"), retry(retriedNoPr!));
+  for (const row of rows) appendLedger(f.ledger, row, { clock: fixedClock(Date.parse(row.ts)) });
+  const nextDay = fixedClock(Date.parse(f.day) + 86_400_000).iso().slice(0, 10);
+  // Driven through the daily recorder, which reads the ledger through its own step filter.
+  const recorded = (await recordRoutingExperimentResults({ stateDir: f.stateDir, today: nextDay })).find(row => row.id === ID);
+  assert.ok(recorded && "pooledFirstPass" in recorded, "the daily recorder must write the Sol trial's row");
+  const scored = (result: { arms: Array<{ arm: string; tasks: number; in_flight: number; merged: number }>; inFlightTasks: number }) =>
+    [result.arms.map(arm => [arm.arm, arm.tasks, arm.in_flight, arm.merged]), result.inFlightTasks];
+  assert.deepEqual(scored(recorded), [[["sol62", 2, 2, 1], ["sol61", 2, 0, 1]], 2],
+    "a no_pr or failed build with a retry started since is still in flight, not scored as not merged");
+  assert.deepEqual(recorded.pooledFirstPass, { successes: 2, tasks: 4 });
+  const written = f.rows().filter(row => row.step === "routing.experiment.result" && row.experiment_id === ID && row.day === nextDay);
+  assert.equal(written.length, 1);
+  assert.deepEqual(scored(written[0].result), scored(recorded));
+  const output: string[] = [];
+  await routingAbCommand(["--json"], { stateDir: f.stateDir, today: nextDay,
+    classifyAttempt: () => ({ outcome: "model", signal: "fixture" }), print: line => output.push(line) });
+  const report = JSON.parse(output.join("\n")).codexReports.find((entry: { id: string }) => entry.id === ID);
+  assert.deepEqual(scored(report), scored(recorded), "the daily row and rmd routing-ab agree on what is still in flight");
+});
