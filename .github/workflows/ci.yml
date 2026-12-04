@@ -2862,10 +2862,12 @@ jobs:
     name: mutation-ratchet
     runs-on: ubuntu-26.04
     if: github.event_name == 'pull_request' # W1-T1033: PR-only; see the `on:` block above.
-    # A cancelled cold Stryker run saves no incremental cache. On #21617, the 32m cap
-    # cut off two runs at 313/363 and 338/363 mutants. The slower run projects to 37.1m
-    # at its observed pace; 45m allows for runner variation and remains below ci-gate's 75m wait.
-    timeout-minutes: 45
+    # W1-T10217: a PR's first Stryker run is cold and a cancelled one caches nothing; 10m cut off 5 cold runs.
+    # 32m = the slowest projected cold job (22.4m) x one head's measured pace spread (1.38x); see its test.
+    # W1-T15950: #14217 and #14522 later added two test files to stryker.conf.json's command, and a cold run
+    # of the whole file projected to 37.2m; the run is now split with mutation-ratchet-shard (see its header),
+    # so this job keeps 32m and the light/heavy banding (test/workflow-job-timeouts.test.ts) stays whole.
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2916,12 +2918,72 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: reports/stryker-incremental.json
-          key: mutation-incremental-${{ github.run_id }}
+          key: mutation-incremental-b-${{ github.run_id }}
           restore-keys: |
-            mutation-incremental-
+            mutation-incremental-b-
+      - name: Choose where the two halves split the mutate set (W1-T15950 — follows the files, see scripts/mutation-split.mjs)
+        id: split
+        if: steps.trigger.outputs.matched == 'true'
+        run: node scripts/mutation-split.mjs --config stryker.conf.json >> "$GITHUB_OUTPUT"
       - name: Stryker mutation run (scoped target — see stryker.conf.json; this diff touches it, see trigger step)
         if: steps.trigger.outputs.matched == 'true'
-        run: npx stryker run
+        # W1-T15950: this job mutates the second half of the mutate set while mutation-ratchet-shard mutates
+        # the first; scripts/mutation-split.mjs picks a cut no mutant spans, from the files as they are.
+        run: npx stryker run --mutate "${{ steps.split.outputs.second }}"
+      - name: Wait for the first half's shard (W1-T15950 — fails closed unless mutation-ratchet-shard succeeded)
+        if: steps.trigger.outputs.matched == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # This job's own timeout bounds the wait; both halves run at once, so it is usually short.
+        run: |
+          set -euo pipefail
+          # Every attempt's jobs are read (filter=all), and the shard's newest execution decides: a re-run of
+          # failed jobs may carry a successful shard forward from an earlier attempt, and the latest-attempt list
+          # is not relied on to show it (docs/operator-guide.md, "returns only the LATEST attempt's jobs"; review
+          # of #21633). The list is read 10 jobs a page: GitHub answers HTTP 502 to every 100-job page of this
+          # workflow's runs (run 47236513567, 3 of 3), while 10-job pages answer. Prints the newest shard's
+          # "status conclusion", or "none" when no attempt has a shard job.
+          shard_state() {
+            local page=1 out count rows=""
+            while :; do
+              out="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=10&page=${page}" \
+                --jq '(.jobs | length), (.jobs[] | select(.name == "mutation-ratchet-shard") | "\(.run_attempt) \(.id) \(.status) \(.conclusion)")')" || return 1
+              count="${out%%$'\n'*}"
+              rows="${rows}${out#"$count"}"$'\n'
+              [ "$count" -lt 10 ] && break
+              page=$((page + 1))
+            done
+            local newest
+            newest="$(printf '%s' "$rows" | sort -n -k1,1 -k2,2 | tail -n 1)"
+            if [ -z "$newest" ]; then echo "none"; else echo "$newest" | cut -d' ' -f3-; fi
+          }
+          while :; do
+            # A failed read (an API 5xx) is not an answer: poll again. Only a completed shard ends the wait, and this
+            # job's own timeout still fails it closed if no answer ever comes.
+            SHARD="$(shard_state || echo "unread")"
+            case "$SHARD" in
+              "completed success") break ;;
+              completed*) echo "mutation-ratchet-shard ended '${SHARD#completed }': the first half of the mutate set is untested"; exit 1 ;;
+              none) echo "this run has no mutation-ratchet-shard job: the first half of the mutate set is untested"; exit 1 ;;
+              *) sleep 15 ;;
+            esac
+          done
+      - name: Download the first half's report
+        if: steps.trigger.outputs.matched == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutation-ratchet-shard-report
+          path: reports/shard-a
+      - name: Merge the two halves (W1-T15950 — fails closed when the merged count is not the whole mutate set's)
+        if: steps.trigger.outputs.matched == 'true'
+        run: |
+          set -euo pipefail
+          # The whole mutate set's mutant count, from Stryker's own instrumenter in the split step: no second initial test run.
+          TOTAL="${{ steps.split.outputs.total }}"
+          # Each half's restored incremental cache can still hold mutants from an earlier split; the merge keeps
+          # only those inside each half's current spec, then fails closed unless the count is the whole mutate set's.
+          node scripts/mutation-split.mjs --merge reports/shard-a/mutation.json reports/mutation/mutation.json \
+            "${{ steps.split.outputs.first }}" "${{ steps.split.outputs.second }}" "$TOTAL" reports/mutation/mutation.json
       - name: Mutation ratchet (blocks a test-suite-weakening PR)
         if: steps.trigger.outputs.matched == 'true'
         # W1-T2707: `--ledger` is what makes the verdict emission a real production path rather
@@ -2943,6 +3005,86 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+
+  mutation-ratchet-shard:
+    # W1-T15950: the first half of mutation-ratchet's Stryker run, in parallel. A cold run of the whole
+    # classify.ts (363 mutants) projected to 37.2m against the 32m ceiling, and a light-band job may not
+    # outgrow the 35m Playwright band, so the work is split instead: this job mutates the first half (186
+    # mutants on 12-03) and uploads its report; mutation-ratchet mutates the rest (177), merges this report
+    # and fails closed if this job did not succeed or the merged count is short. scripts/mutation-split.mjs
+    # picks the split line from the file as it is. Each half projects to about 19.6m cold, x1.38 = 27m. Measurements: test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts.
+    name: mutation-ratchet-shard
+    runs-on: ubuntu-26.04
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Determine this diff's fast-lane class (W1-T3512 — this job's own trigger step below already narrows to src/lib/classify.ts; this narrows further, to whether npm ci is worth paying at all)
+        # Bare `node`, no --import tsx: scripts/diff-class.mjs imports the dependency-free
+        # src/lib/plan-scope.ts leaf, so this classifies before npm ci (coverage-ratchet's pattern).
+        # Fails closed twice: an unreadable/empty list resolves to SOURCE inside the script, and
+        # this step's case clamp forces anything else to SOURCE too.
+        # INVARIANT this relies on: `matched=true` below requires touching src/lib/classify.ts or
+        # one of its two test files, all three outside plan scope and outside docs/, so CLASS is
+        # always SOURCE whenever `matched` could be true — skipping npm ci here can never skip a
+        # Stryker run the unmodified trigger step below would otherwise have started.
+        id: classify
+        run: |
+          git diff --name-only HEAD^1...HEAD > changed-files.txt || : > changed-files.txt
+          CLASS="$(node scripts/diff-class.mjs --changed-files changed-files.txt 2>diff-class.log)" || CLASS="SOURCE"
+          case "$CLASS" in
+            PLAN_ONLY|DOCS_ONLY|SOURCE) ;;
+            *) CLASS="SOURCE" ;;
+          esac
+          cat diff-class.log || true
+          echo "class=${CLASS}" >> "$GITHUB_OUTPUT"
+          echo "W1-T3512 fast-lane: this diff classifies as ${CLASS}."
+      - name: Install (clean, from lockfile)
+        run: |
+          CLASS="${{ steps.classify.outputs.class }}"
+          if [ "$CLASS" != "SOURCE" ]; then
+            echo "W1-T3512 fast-lane: class=${CLASS} — skipping npm ci; mutation-ratchet's own trigger step below can only match a src/lib/classify.ts diff, which this diff is not."
+            echo "- W1-T3512 fast-lane: class=${CLASS} — skipped npm ci and the mutation trigger check (no src/** path in this diff)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          npm ci
+      - name: Determine whether this diff can move src/lib/classify.ts's mutation score
+        id: trigger
+        if: steps.classify.outputs.class == 'SOURCE'
+        run: |
+          set -euo pipefail
+          git diff --name-only HEAD^1...HEAD > changed-files.txt
+          cat changed-files.txt
+          node scripts/mutation-ratchet.mjs --changed-files changed-files.txt
+      - name: Restore Stryker incremental cache
+        if: steps.trigger.outputs.matched == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: reports/stryker-incremental.json
+          key: mutation-incremental-a-${{ github.run_id }}
+          restore-keys: |
+            mutation-incremental-a-
+      - name: Choose where the two halves split the mutate set (W1-T15950 — follows the files, see scripts/mutation-split.mjs)
+        id: split
+        if: steps.trigger.outputs.matched == 'true'
+        run: node scripts/mutation-split.mjs --config stryker.conf.json >> "$GITHUB_OUTPUT"
+      - name: Stryker mutation run, first half of the mutate set (W1-T15950)
+        if: steps.trigger.outputs.matched == 'true'
+        run: npx stryker run --mutate "${{ steps.split.outputs.first }}"
+      - name: Upload the first half's report for mutation-ratchet
+        if: steps.trigger.outputs.matched == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-ratchet-shard-report
+          path: reports/mutation/mutation.json
+          if-no-files-found: error
+          retention-days: 1
   learnings-budget-ratchet:
     # W1-T4399: this gate now runs as a step of the `commitlint` job above (see its own header
     # comment) — this job key stays registered, permanently skipped, under its original name.
@@ -3153,7 +3295,7 @@ jobs:
     # is empty. FALSIFIER: test/the-ci-gate-reports-on-the-merge-group-commit.test.ts.
     name: ci-gate
     runs-on: ubuntu-26.04
-    needs: [squash-trailer-gate, ci, flake-screen, flake-retry-aggregate, ci-required, test-slow-plan, test-slow-shard, test-slow, commitlint, leak-grep, coverage-ledger, coverage-ratchet, coverage-ratchet-required, mutation-ratchet, learnings-budget-ratchet, jscpd-gate, claims, assertion-discrimination, lint-plan, depcruise, containment-probe, api-client-drift, no-hand-rolled-fetch, prompt-surface-gate, task-id-existence, source-size, comment-load-ratchet, baseline-monotonic, bash32-cache-seed]
+    needs: [squash-trailer-gate, ci, flake-screen, flake-retry-aggregate, ci-required, test-slow-plan, test-slow-shard, test-slow, commitlint, leak-grep, coverage-ledger, coverage-ratchet, coverage-ratchet-required, mutation-ratchet, mutation-ratchet-shard, learnings-budget-ratchet, jscpd-gate, claims, assertion-discrimination, lint-plan, depcruise, containment-probe, api-client-drift, no-hand-rolled-fetch, prompt-surface-gate, task-id-existence, source-size, comment-load-ratchet, baseline-monotonic, bash32-cache-seed]
     # `always()` must still aggregate a FAILED dependency, but alone it also survives normal
     # cancellation and keeps a superseded PR run's concurrency slot occupied (W1-T4604).
     # GitHub re-evaluates this job condition when cancelling: the second arm releases that run.

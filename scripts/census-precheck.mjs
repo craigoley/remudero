@@ -1715,6 +1715,15 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/rules/a-stalled-shard-checkout-times-out-and-retries.test.ts",
     ].includes(p)) && readHead?.("test/rules/a-stalled-shard-checkout-times-out-and-retries.test.ts") != null,
     remedy: "keep each shard lane's first checkout bounded at 3 minutes with continue-on-error, followed by one retry checkout" },
+  // W1-T15950: the mutation-ratchet split suite reads ci.yml, ci-gate.yml, stryker.conf.json, classify.ts and the split
+  // script, so an edit to any of them asks the suite before the push. A fixture tree that never had the suite starts no child.
+  { testFile: "test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts", gitFree: true,
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      ".github/workflows/ci.yml", ".github/workflows/ci-gate.yml", "stryker.conf.json", "src/lib/classify.ts",
+      "scripts/mutation-split.mjs", "scripts/census-precheck.mjs",
+      "test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts",
+    ].includes(p)) && readHead?.("test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts") != null,
+    remedy: "keep both mutation-ratchet halves inside 32m at the measured cold pace, and keep both halves taking their split from scripts/mutation-split.mjs" },
   // W1-T15177: the proof-discrimination concurrency suite reads that one workflow, so an edit to it asks the suite
   // before the push. A fixture tree that never had the suite starts no child.
   { testFile: "test/rules/a-newer-proof-discrimination-run-cancels-the-older-one.test.ts", gitFree: true,
