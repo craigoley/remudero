@@ -957,7 +957,7 @@ function isOpsCatalogSlug(slug: string): boolean {
 
 /**
  * W1-T11770: the tick reads `current` synchronously and gets the last completed refresh. Each read starts at most one
- * refresh behind it, the W1-T7744 filing-prefetch shape, so a slow or hung read never delays a tick.
+ * refresh behind it, the W1-T7744 filing-prefetch shape.
  */
 /** BACKSTOP: completed private evidence expires even if a successor refresh hangs. W1-T14564: an ok snapshot past it is
  *  still served, marked as the last good one; only evidence with no snapshot is held. */
@@ -970,6 +970,24 @@ export const OPS_DISPATCH_SOURCE_REFRESH_MS = 45_000;
  *  W1-T14374: it also carries the snapshot's shard and byte counts and, for a derived-bound refusal, the bound. */
 export const OPS_CATALOG_REFRESHED_STEP = "dispatch.ops_catalog_refreshed";
 
+const OPS_FULL_REFRESH_WINDOW = 40;
+
+function opsFullRefreshDuration(row: Record<string, unknown>): number | undefined {
+  const ms = row.duration_ms;
+  return row.kind === "full" && typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+}
+
+function recentOpsFullRefreshes(rows: readonly Record<string, unknown>[]): number[] {
+  const durations: number[] = [];
+  for (let i = rows.length - 1; i >= 0 && durations.length < OPS_FULL_REFRESH_WINDOW; i--) {
+    const row = rows[i];
+    if (row?.step !== OPS_CATALOG_REFRESHED_STEP) continue;
+    const ms = opsFullRefreshDuration(row);
+    if (ms !== undefined) durations.push(ms);
+  }
+  return durations.reverse();
+}
+
 export function opsCatalogShadowFeed(
   source: { refresh(): Promise<OpsCatalogShadowInput> }, clock: Clock = systemClock,
   opts: {
@@ -980,12 +998,13 @@ export function opsCatalogShadowFeed(
 ): {
   current(): OpsCatalogShadowInput | undefined;
   forDispatch(): OpsCatalogShadowInput | undefined;
+  pending(): Promise<void> | undefined;
   stop(): void;
 } {
   let latest: OpsCatalogShadowInput | undefined;
   /** W1-T14564: the newest ok evidence and the start of the read that produced it; served while a later one fails. */
   let latestOk: { input: OpsCatalogShadowInput; at: number } | undefined;
-  let inFlight = false;
+  let inFlight: Promise<void> | undefined;
   // Only closed labels and numbers are copied: the input's private plan handle never reaches the row.
   const logRefresh = (served: OpsCatalogShadowInput, durationMs: number): void => {
     if (!opts.log) return;
@@ -1008,11 +1027,10 @@ export function opsCatalogShadowFeed(
   };
   const start = (): void => {
     if (inFlight) return;
-    inFlight = true;
     // Age counts from the start of the read that produced the evidence, never from its slow answer.
     const startedAt = clock.now();
     // refresh() answers failure as an outcome; an unexpected rejection remains unreadable.
-    void source.refresh().then((input) => {
+    inFlight = source.refresh().then((input) => {
       latest = input;
       if (input.outcome === "ok") latestOk = { input, at: startedAt };
     }, (error: unknown) => {
@@ -1026,14 +1044,15 @@ export function opsCatalogShadowFeed(
         // A listener that throws never changes the evidence the refresh produced, nor its row.
         void error;
       }
-    }).finally(() => { inFlight = false; });
+    }).finally(() => { inFlight = undefined; });
   };
   const timer = opts.refreshEveryMs === undefined ? undefined : setInterval(start, opts.refreshEveryMs);
   timer?.unref();
   return {
     current: () => { start(); return latest; },
+    pending: () => inFlight,
     forDispatch: () => {
-      // W1-T14564 (operator ruling 2026-11-23): core never waits on the ops read. While any ok evidence exists it is
+      // W1-T14564 (operator ruling 2026-11-23): while any ok evidence exists it is
       // served: current inside the bound, else marked as the last good snapshot with the refusal and its age. Only
       // with no snapshot at all does a failure or the bound hold dispatch, as before: never an empty catalog.
       if (latestOk === undefined) return latest;
@@ -2491,10 +2510,19 @@ export async function daemonCommand(
     let opsSourceRepository = shadowOpsCatalog;
     const explicitShadow = shadowOpsCatalog === undefined ? undefined
       : opsCatalogShadowFeed(createOpsCatalogShadowSource({ repository: shadowOpsCatalog }, deps.opsCatalogApi), opsClock);
+    const fullRefreshes = recentOpsFullRefreshes(bootLedgerLines);
     // W1-T14214: an ops task is dated from the ops checkout's history at the commit the dispatch capture is bound to.
     // W1-T14218: each ok snapshot the source settles starts that read, so the first selection after a boot is dated.
     const filingFeeds = opsCatalogFilingFeeds(undefined, opsClock, {
-      refreshEveryMs: OPS_DISPATCH_SOURCE_REFRESH_MS, ...(explicitShadow ? {} : { log }),
+      refreshEveryMs: OPS_DISPATCH_SOURCE_REFRESH_MS,
+      log: (step, fields) => {
+        const ms = opsFullRefreshDuration(fields);
+        if (ms !== undefined) {
+          fullRefreshes.push(ms);
+          if (fullRefreshes.length > OPS_FULL_REFRESH_WINDOW) fullRefreshes.shift();
+        }
+        if (!explicitShadow) log(step, fields);
+      },
     }, { publicReader: dispatchFilingPrefetch, log,
       ports: { parseFilingDates: filingDatesFromPlanHistory, gitFor: planSyncGitRunnerAsync },
       ops: (latest) => opsFilingBinding(readOpsSelection(), opsSourceRepository, latest) });
@@ -2641,6 +2669,13 @@ export async function daemonCommand(
           daemonPlanCopies.observe(fresh);
         },
         readOpsTaskDispatch,
+        pendingOpsCatalogAnswer: () => {
+          const settled = filingFeeds.opsShadow?.pending();
+          if (settled === undefined) return undefined;
+          const durations = [...fullRefreshes].sort((a, b) => a - b);
+          const boundMs = durations[Math.ceil(0.9 * durations.length) - 1] ?? OPS_DISPATCH_SOURCE_REFRESH_MS;
+          return { settled, boundMs };
+        },
         // W1-T14865: the ops catalog's open pull requests are watched for a required check left red on an unchanged head.
         opsPullRequestWatch: {
           repository: () => opsSourceRepository,

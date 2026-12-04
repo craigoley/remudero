@@ -1638,6 +1638,42 @@ export type OpsTaskDispatchRead =
   | { outcome: "unavailable"; reason: string; source?: OpsCatalogShadowInput }
   | { outcome: "selected"; source: OpsCatalogShadowInput; publicCommit: string };
 
+interface OpsCatalogPendingAnswer {
+  settled: Promise<void>;
+  boundMs: number;
+}
+
+type OpsCatalogWaitControl =
+  | { outcome: "stopped"; detail?: string }
+  | { outcome: "paused" }
+  | { outcome: "restart_requested"; restart: Extract<DaemonFreshness, { stale: true }> };
+
+async function waitForOpsCatalogAnswer(
+  { settled, boundMs }: OpsCatalogPendingAnswer,
+  pollIntervalMs: number,
+  checkControl: () => OpsCatalogWaitControl | undefined,
+): Promise<OpsCatalogWaitControl | { outcome: "settled" | "timed_out" }> {
+  if (boundMs === 0) return checkControl() ?? { outcome: "timed_out" };
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let controls: ReturnType<typeof setInterval> | undefined;
+  const interrupt = new Promise<OpsCatalogWaitControl | "timed_out">((resolve, reject) => {
+    deadline = setTimeout(() => resolve("timed_out"), boundMs);
+    // Check controls even when the daemon's idle poll is longer than the wait.
+    controls = setInterval(() => {
+      void Promise.resolve().then(checkControl).then(control => {
+        if (control !== undefined) resolve(control);
+      }, reject);
+    }, Math.min(1_000, pollIntervalMs));
+  });
+  try {
+    const result = await Promise.race([settled.then(() => "settled" as const), interrupt]);
+    return typeof result === "string" ? checkControl() ?? { outcome: result } : result;
+  } finally {
+    clearTimeout(deadline);
+    clearInterval(controls);
+  }
+}
+
 interface OpsDispatchContext {
   publicPlan: Plan;
   publicCommit: string;
@@ -1661,6 +1697,8 @@ export interface DaemonDeps {
   selectionTimingNow?: () => number;
   /** Absent by default. This reads completed state only; it never awaits a private source on the tick. */
   readOpsTaskDispatch?: (publicPlan: Plan) => OpsTaskDispatchRead;
+  /** The active feed's first answer and wait bound, queried after a cycle-top source_pending read. */
+  pendingOpsCatalogAnswer?: () => OpsCatalogPendingAnswer | undefined;
   /** W1-T13681: the move janitor, one detached movePlanTask tick per iteration; absent, no tick runs. */
   planTaskMover?: PlanTaskMover;
   /** W1-T14865: the ops catalog repository whose open pull requests the daemon watches for a stalled red required
@@ -9236,8 +9274,6 @@ export async function runDaemon(
         return held("stop_for_freshness", stopForFreshness(freshness, undefined, staleSinceMs));
       }
     }
-    cyclesEntered++;
-
     // Console "drain now", consumed once at the top of a cycle. Its whole effect is "run one dispatch
     // cycle immediately", which this loop body already is, so consuming and ledgering it is the action.
     // The holds above still win: a drain request never overrides a deliberate hold.
@@ -9251,10 +9287,36 @@ export async function runDaemon(
 
     // STOP, PAUSE and restart holds above win before this optional source is considered.
     if (deps.readOpsTaskDispatch) {
-      const captured = captureOpsDispatchPlan(publicPlanForBatch);
+      let captured = captureOpsDispatchPlan(publicPlanForBatch);
+      const { observation } = captured;
+      const pending = observation.outcome === "unavailable" && observation.reason === "source_pending"
+        ? deps.pendingOpsCatalogAnswer?.() : undefined;
+      if (pending !== undefined) {
+        const startedAtMs = daemonClock.now();
+        const result = await held("ops_catalog_pending", waitForOpsCatalogAnswer(pending, pollIntervalMs, () => {
+          if (signalStop) return { outcome: "stopped" };
+          const stop = deps.checkStop?.();
+          if (stop) return { outcome: "stopped", detail: stop };
+          if (deps.checkPause?.()) return { outcome: "paused" };
+          const restart = takeRestartRequest("cycle_top");
+          return restart === undefined ? undefined : { outcome: "restart_requested", restart };
+        }));
+        log("dispatch.ops_pending_wait", {
+          phase: "cycle_top", waited_ms: Math.max(0, daemonClock.now() - startedAtMs),
+          bound_ms: pending.boundMs, outcome: result.outcome,
+        });
+        if (result.outcome === "stopped") {
+          if (result.detail) log("daemon.stop", { detail: result.detail });
+          return held("summary", summary("stopped", result.detail));
+        }
+        if (result.outcome === "paused") continue dispatchCycle;
+        if (result.outcome === "restart_requested") return held("stop_for_freshness", stopForFreshness(result.restart));
+        if (result.outcome === "settled") captured = captureOpsDispatchPlan(publicPlanForBatch);
+      }
       planForBatch = captured.plan;
       opsDispatchObservation = captured.observation;
     }
+    cyclesEntered++;
     const batchOpsPendingHold = opsPendingHold;
     // W1-T13681: the move-task tick, detached after this iteration's ops hold is read.
     startPlanTaskMoveTick(opsDispatchHoldReason);
