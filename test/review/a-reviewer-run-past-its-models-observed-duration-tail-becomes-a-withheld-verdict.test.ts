@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { reviewerShadowStep } from "#src/lib/reviewer-health.js";
-import { escalatedReviewerTailBound, onlyDurationTailStops, reviewerDurationTail } from "#src/lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, onlyDurationTailStops, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "#src/lib/reviewer-duration-tail.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { REVIEW_RECORDED_STEP } from "#src/lib/review-record.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
@@ -293,6 +293,44 @@ test("a record-only judge's withheld duration-tail stop survives ledger rotation
     const kept = live.filter((row) => row.step === shadowStep);
     assert.deepEqual(kept.map((row) => [row.run_id, row.reason]), [["judge-run", REASON], ["legacy-judge-run", REASON]]);
     assert.deepEqual(live.filter((row) => row.step === REVIEW_RECORDED_STEP).map((row) => row.run_id), ["legacy-judge-run"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an upgrade after a pre-marker rotation still counts a legacy judge's archived duration-tail stop", async () => {
+  const shadowStep = reviewerShadowStep("review.semantic_incomplete", true);
+  const headSha = "b".repeat(40);
+  const dir = mkdtempSync(join(tmpdir(), "rmd-tail-archive-"));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const append = (row: Record<string, unknown>) => appendLedger(ledgerPath, row as LedgerLine, { ceilingBytes: Number.MAX_SAFE_INTEGER });
+  try {
+    // A legacy judge's stop (no `record_only` mark) with its run receipt, and a comparison shadow's stop, which has none.
+    append({ run_id: "legacy-judge-run", task_id: "PR-21708", step: shadowStep, pr_url: PR_URL, head_sha: headSha,
+      review_input_digest: "v1:input", reason: REASON, review_attempt_id: "attempt-1" });
+    append({ run_id: "legacy-judge-run", task_id: "PR-21708", step: REVIEW_RECORDED_STEP, pr_url: PR_URL, head_sha: headSha, written: true });
+    append({ run_id: "comparison-run", task_id: "PR-21708", step: shadowStep, pr_url: PR_URL, head_sha: headSha,
+      review_input_digest: "v1:input", reason: REASON, review_attempt_id: "attempt-2" });
+    for (let i = 0; i < 100; i++) {
+      writeFileSync(ledgerPath, `${JSON.stringify({ run_id: `noise-${i}`, task_id: "NOISE", step: "ci.polling", detail: "x".repeat(80) })}\n`,
+        { flag: "a" });
+    }
+    // The rotation a host ran before this upgrade: its retention list kept neither the shadow row nor the receipt.
+    const oldRetention = new Set([...DECISION_RELEVANT_LEDGER_STEPS].filter((step) => step !== shadowStep && step !== REVIEW_RECORDED_STEP));
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 1024, retainedSteps: oldRetention }).rotated, true);
+    const live = readLedgerLines(ledgerPath);
+    assert.equal(live.some((row) => row.step === shadowStep || row.step === REVIEW_RECORDED_STEP), false);
+    const count = (rows: readonly Record<string, unknown>[]) => withheldEvaluatorsForInput({ prUrl: PR_URL, headSha, reviewInputDigest: "v1:input" },
+      withheldReviewRows(rows, shadowStep, REVIEW_RECORDED_STEP)).attempts.filter((attempt) => attempt.cause === REASON).length;
+    assert.equal(count(live), 0);
+    const history = await reviewerTailHistory(ledgerPath, live, PR_URL, reviewerTailHistorySteps(shadowStep, REVIEW_RECORDED_STEP),
+      { prCreatedAt: "2026-01-01T00:00:00.000Z" });
+    assert.equal(count(history), 1);
+    // A row live still holds is read once, not again from the archive.
+    const twice = await reviewerTailHistory(ledgerPath, [...live, ...history.filter((row) => row.step === shadowStep)], PR_URL,
+      reviewerTailHistorySteps(shadowStep, REVIEW_RECORDED_STEP), { prCreatedAt: "2026-01-01T00:00:00.000Z" });
+    assert.equal(twice.filter((row) => row.step === shadowStep).length, 2);
+    assert.equal(count(twice), 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

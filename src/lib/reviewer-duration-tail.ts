@@ -1,4 +1,6 @@
+import { basename, dirname } from "node:path";
 import { median, MIN_POINTS, SIGNAL_SIGMAS } from "./host-resource-gardener.js";
+import { readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
 
 export const REVIEWER_DURATION_TAIL = "reviewer-duration-tail";
 
@@ -44,4 +46,50 @@ export function escalatedReviewerTailBound(
  *  change, only a longer bound, which the next review of that input arms itself. */
 export function onlyDurationTailStops(attempts: readonly { cause: string }[]): boolean {
   return attempts.length > 0 && attempts.every((attempt) => attempt.cause === REVIEWER_DURATION_TAIL);
+}
+
+/** The steps a review reads to count its prior duration-tail stops: the posting host's withheld row, a record-only judge's
+ *  shadow row, that judge's run receipt, and the posted verdict that ends a withheld streak. */
+export function reviewerTailHistorySteps(shadowStep: string, receiptStep: string): string[] {
+  return ["review.posted", "review.semantic_incomplete", shadowStep, receiptStep];
+}
+
+/** PR-21708: a rotation can leave a withheld stop and its run receipt only in an archive (a host that rotated on a
+ *  retention list without them, before upgrading). Read this PR's rows of {@link reviewerTailHistorySteps} from the
+ *  archives cut within the PR's lifetime, oldest first, drop any copy that live history still holds, and put live after
+ *  them, so the count sees the PR's whole history in order. */
+export async function reviewerTailHistory(
+  ledgerPath: string,
+  liveRows: readonly Record<string, unknown>[],
+  prUrl: string,
+  steps: readonly string[],
+  opts: { prCreatedAt?: string; signal?: AbortSignal } = {},
+): Promise<Array<Record<string, unknown>>> {
+  const created = Date.parse(opts.prCreatedAt ?? "");
+  const wanted = new Set(steps);
+  const archived = await readLedgerUnionRecords(dirname(ledgerPath), {
+    step: [...wanted], includeLive: false, signal: opts.signal,
+    where: (row) => row.pr_url === prUrl && !(typeof row.ts === "string" && Date.parse(row.ts) < created),
+    selectRotation: (entry) => !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") < created),
+  });
+  const live = new Set(liveRows.flatMap((row) => typeof row.step === "string" && wanted.has(row.step) ? [JSON.stringify(row)] : []));
+  return [...archived.filter((row) => !live.has(JSON.stringify(row))), ...liveRows];
+}
+
+/** PR-21708: the rows that count as withheld at a review input. A record-only judge writes its withheld row under the
+ *  shadow name (W1-T15438), so that row counts too, unless the posting host's own row for the same review attempt is
+ *  already there. A comparison shadow's row is a diagnostic run and never widens the real review's bound: a judge's row
+ *  carries `record_only`, and one written before that mark existed is known by its run's own receipt row, which a
+ *  comparison run never writes. */
+export function withheldReviewRows(
+  rows: readonly Record<string, unknown>[], shadowStep: string, receiptStep: string,
+): Array<Record<string, unknown>> {
+  const recordedRuns = new Set(rows.flatMap((row) =>
+    row.step === receiptStep && typeof row.run_id === "string" ? [row.run_id] : []));
+  const postedAttempts = new Set(rows.flatMap((row) =>
+    row.step === "review.semantic_incomplete" && typeof row.review_attempt_id === "string" ? [row.review_attempt_id] : []));
+  return rows.flatMap((row) => row.step !== shadowStep ? [row]
+    : row.record_only !== true && !(typeof row.run_id === "string" && recordedRuns.has(row.run_id)) ? []
+    : typeof row.review_attempt_id === "string" && postedAttempts.has(row.review_attempt_id) ? []
+    : [{ ...row, step: "review.semantic_incomplete" }]);
 }

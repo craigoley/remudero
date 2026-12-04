@@ -45,7 +45,7 @@ import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
   settleSemanticSamples } from "../../lib/review-verdict-settle.js";
-import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, reviewerDurationTail } from "../../lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
 import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLines, reviewReplayLedgerFields, unclassifiedDowngrades, type ReviewReplayInput, type ReviewOutcomeDecision } from "../../lib/review-outcome-class.js";
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -2233,19 +2233,11 @@ export async function runReview(host: ReviewCommandHost, args: {
         const reviewerClockBound = { clockBound: { boundMs: reviewerClockBoundMs } };
         // PR-21708: each duration-tail stop already withheld at this PR, head and input doubles the tail bound (none is armed
         // once it reaches the clock bound), so a large change's repeat review gets room to finish instead of holding.
-        // A record-only judge writes its withheld row under the shadow name (W1-T15438), so that row counts too, unless the
-        // posting host's own row for the same review attempt is already there. A comparison shadow's row is a diagnostic run
-        // and never widens the real review's bound: a judge's row carries `record_only`, and one written before that mark
-        // existed is known by its run's own `review.recorded` row, which a comparison run never writes.
+        // The count reads the PR's live and archived history, so a stop or receipt a rotation moved out of live still counts.
         const shadowIncomplete = reviewerShadowStep("review.semantic_incomplete", true);
-        const recordedRuns = new Set(reviewerHistory.flatMap((row) =>
-          row.step === REVIEW_RECORDED_STEP && typeof row.run_id === "string" ? [row.run_id] : []));
-        const postedAttempts = new Set(reviewerHistory.flatMap((row) =>
-          row.step === "review.semantic_incomplete" && typeof row.review_attempt_id === "string" ? [row.review_attempt_id] : []));
-        const withheldRows = reviewerHistory.flatMap((row) => row.step !== shadowIncomplete ? [row]
-          : row.record_only !== true && !(typeof row.run_id === "string" && recordedRuns.has(row.run_id)) ? []
-          : typeof row.review_attempt_id === "string" && postedAttempts.has(row.review_attempt_id) ? []
-          : [{ ...row, step: "review.semantic_incomplete" }]);
+        const tailHistory = await reviewerTailHistory(args.ledgerPath, reviewerHistory, prUrl,
+          reviewerTailHistorySteps(shadowIncomplete, REVIEW_RECORDED_STEP), { prCreatedAt, signal });
+        const withheldRows = withheldReviewRows(tailHistory, shadowIncomplete, REVIEW_RECORDED_STEP);
         const priorTailStops = withheldEvaluatorsForInput({ prUrl, headSha, reviewInputDigest: inputDigest }, withheldRows)
           .attempts.filter((attempt) => attempt.cause === REVIEWER_DURATION_TAIL).length;
         const reviewerSpawn = args.reviewerSpawnWorker ?? ledgeredNonDispatchSpawn("review");
