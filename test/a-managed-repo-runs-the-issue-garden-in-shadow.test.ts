@@ -28,11 +28,13 @@ const consumer = { owner: "acme", repo: "consumer", isSelf: false };
 
 test("a managed repo runs the issue garden in shadow: only issue-revalidation is enabled off self, naming the target", () => {
   for (const name of REGISTERED_GARDEN_NAMES) {
-    assert.equal(registeredGardenEnabled(name, false, {}), name === "issue-revalidation", name);
+    assert.equal(registeredGardenEnabled(name, false, {}), name === "flow" || name === "issue-revalidation", name);
     if (name !== "inbox") assert.equal(registeredGardenEnabled(name, true, {}), true, `${name} still runs on self`);
   }
   assert.deepEqual(registeredGardenTargetArgs("issue-revalidation", consumer), [GARDEN_REPO_FLAG, "acme/consumer"]);
   assert.deepEqual(registeredGardenTargetArgs("issue-revalidation", { ...consumer, isSelf: true }), [], "a self pass's argv is unchanged");
+  assert.deepEqual(registeredGardenTargetArgs("flow", consumer), ["--repo", "acme/consumer"]);
+  assert.deepEqual(registeredGardenTargetArgs("flow", { ...consumer, isSelf: true }), [], "a self pass's argv is unchanged");
   assert.deepEqual(registeredGardenTargetArgs("plan", consumer), []);
   // No per-target block exists in policy.yaml: a non-self target is never above shadow, and off stays off.
   assert.equal(issueRevalidationPolicyForTarget(ACT, false).mode, "shadow");

@@ -794,6 +794,27 @@ function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, path
   return { text, riskRaise, reparked, newlyReparked, fileCriteria };
 }
 
+/** W1-T11038: the one drift between the observed shard and the amendment base that an amendment absorbs is a
+ *  concurrent grant to this same task: its files list kept every observed path and every other byte of the shard is
+ *  unchanged. Any other change (another field, another record, a comment, a removed path) still refuses. */
+function onlyTaskFilesGrew(observed: string, base: string, taskId: string): boolean {
+  const filesOf = (text: string) => {
+    const doc = parseDocument(text);
+    const matches = (isSeq(doc.contents) ? doc.contents.items : []).filter((task) => {
+      const id = isMap(task) ? task.get("id", true) : undefined;
+      return isScalar(id) && String(id.value) === taskId;
+    });
+    const files = matches.length === 1 && isMap(matches[0]) ? matches[0].get("files", true) : undefined;
+    return doc.errors.length === 0 && isSeq(files) && files.range ? { range: files.range, paths: files.toJSON() as unknown[] } : undefined;
+  };
+  const before = filesOf(observed);
+  const after = filesOf(base);
+  return before !== undefined && after !== undefined &&
+    observed.slice(0, before.range[0]) === base.slice(0, after.range[0]) &&
+    observed.slice(before.range[1]) === base.slice(after.range[1]) &&
+    before.paths.every((path) => after.paths.includes(path));
+}
+
 export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts): ScopeAmendmentOutcome {
   const prepared = preparePublicScopeRequest(request, deps);
   return "kind" in prepared ? prepared : writePublicScopeAmendment(request, deps, prepared, deps.findShard(deps.repoDir, request.taskId));
@@ -811,20 +832,25 @@ function writePublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAm
 ): ScopeAmendmentOutcome {
   const refuse = refuseScope;
   if (!shard || !shard.path.startsWith("plan/")) return refuse("shard-not-found", request.taskId);
-  const amended = amendScopeShard(shard, request, paths);
-  if ("kind" in amended) return amended;
-  const { text, riskRaise, reparked, newlyReparked, fileCriteria } = amended;
+  const observed = amendScopeShard(shard, request, paths);
+  if ("kind" in observed) return observed;
   const build = request.kind === "build";
   const wp = deps.worktreePathFor(build ? `${request.taskId}-build-${digest}` : request.taskId, request.prNumber);
   deps.worktreeAdd(deps.repoDir, wp, branch);
   try {
     const currentShard = deps.findShard(wp, request.taskId);
-    if (currentShard?.path !== shard.path || currentShard.text !== shard.text) {
+    if (!currentShard || currentShard.path !== shard.path ||
+        (currentShard.text !== shard.text && !onlyTaskFilesGrew(shard.text, currentShard.text, request.taskId))) {
       return refuse("shard-drifted", "the amendment base differs from the observed task shard");
     }
+    // W1-T11038: a grant merged to this task between the read and the cut is kept: re-amend the base's own record.
+    const base = currentShard;
+    const amended = base.text === shard.text ? observed : amendScopeShard(base, request, paths);
+    if ("kind" in amended) return amended;
+    const { text, riskRaise, reparked, newlyReparked, fileCriteria } = amended;
     // #15766: judged here, in the main checkout the amendment PR's hosted lint-plan reads, never the implementation's.
     const admission = deps.machineFilingAdmission?.(wp);
-    const admitted = admission ? newAmendedBlockers(shard.text, text, shard.path, request.taskId, admission) : undefined;
+    const admitted = admission ? newAmendedBlockers(base.text, text, base.path, request.taskId, admission) : undefined;
     if (admitted && admitted.blockers.length > 0) {
       return refuse("amended-shard-lint", admitted.blockers.map((v) => `${v.check}: ${v.message}`).join("; "));
     }

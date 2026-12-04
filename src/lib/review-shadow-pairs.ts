@@ -21,7 +21,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config } from "./config.js";
 import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
 import { appendLedger } from "./ledger.js";
-import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
+import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo } from "./ledger-union.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
 import {
   CALIBRATION_HEAD_FLAG, calibrationCaseResult, readCalibrationAttemptRows, REVIEWER_MODEL_PIN_FLAG, reviewedByModel, scoreCalibrationModel,
@@ -455,20 +455,20 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
 /** The steps the pairing reads. */
 export const SHADOW_PAIR_READ_STEPS = ["review.posted", REVIEW_SHADOW_PAIR_STEP, REVIEW_SHADOW_PAIR_SCORED_STEP, VERDICT_OUTCOME_STEP];
 
+const SHADOW_PAIR_STEPS = new Set(SHADOW_PAIR_READ_STEPS);
+let shadowPairRotations: LedgerRotationMemo | undefined;
+
 /** Every pairing row of the whole ledger union, archives included. An incomplete union throws: a pairing over a short
- *  history would start a second shadow of a head already paired, or score a pair twice. */
+ *  history would start a second shadow of a head already paired, or score a pair twice.
+ *  A rotation never changes once cut, so its pairing rows are kept from the first read and each later read parses only
+ *  the live file. On 2026-12-04 each live review started two whole-union reads of 1.5 GB of archives, and three were
+ *  in flight at once holding 96 MB of kept lines between them. */
 export async function readShadowPairRows(stateDir: string): Promise<Row[]> {
-  const read = await readLedgerUnionRawLinesAsync(stateDir, { step: SHADOW_PAIR_READ_STEPS, refuseIncomplete: true });
+  shadowPairRotations ??= createLedgerRotationMemo((rows) => rows.filter((row) => typeof row.step === "string" && SHADOW_PAIR_STEPS.has(row.step)),
+    { holder: "review-shadow-pairs", durableDigest: { reducerVersion: "1" }, writeRetention: appendLedger });
+  const read = await readLedgerUnionRecordsMemoized(stateDir, shadowPairRotations, { step: SHADOW_PAIR_READ_STEPS, refuseIncomplete: true });
   if (!read.ok) throw new Error(`the ledger union under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
-  return read.rawLines.flatMap((line) => {
-    try {
-      const row: unknown = JSON.parse(line);
-      return row !== null && typeof row === "object" && !Array.isArray(row) ? [row as Row] : [];
-    } catch {
-      // A step-filtered read never returns a torn line; were one returned, it is no row and is not guessed at.
-      return [];
-    }
-  });
+  return read.rows.filter((row) => !Array.isArray(row));
 }
 
 /** The `rmd review` arguments of one shadow: the live review's pull request, shadow mode, the model pinned. Every other

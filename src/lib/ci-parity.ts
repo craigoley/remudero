@@ -1893,6 +1893,7 @@ export const CI_PARITY_TABLE: CiParityEntry[] = [
       runStep("leak-grep", () => shellOut(spawn, "bash .github/scripts/leak-grep.sh", "bash", [join(repoRoot, ".github", "scripts", "leak-grep.sh")], { cwd: repoRoot })),
     ],
   },
+  { job: "mutation-ratchet-shard", mirrored: false, reason: "GitHub-only first half of mutation-ratchet's Stryker run (W1-T15950); the mutation-ratchet entry below runs the whole file locally" },
   { job: "coverage-ratchet-required", mirrored: false, reason: "GitHub-only LCOV artifact aggregator; the coverage-ratchet entry below evaluates the equivalent complete surface locally" },
   {
     job: "coverage-ledger",

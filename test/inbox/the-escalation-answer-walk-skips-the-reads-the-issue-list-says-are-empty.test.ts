@@ -56,7 +56,7 @@ function gateway(issues: ListedIssue[], comments: Map<number, EscalationIssueCom
     listComments: async (n) => { commentReads.push(n); return comments.get(n) ?? []; },
     listReactions: async (n) => { reactionReads.push(n); return reactions.get(n) ?? []; },
     reactPlusOne: () => {},
-    reactPlusOneOnIssue: () => {},
+    acknowledgeIssueReaction: () => {},
   };
   return { g, commentReads, reactionReads };
 }

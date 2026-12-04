@@ -86,6 +86,8 @@ test("W1-T6077: an in-window guard failure reads main red and uses its sha", asy
   assert.equal(r.observed.state, "red");
   assert.equal(r.observed.decided_by_sha, PARENT);
   assert.deepEqual(r.observed.failing_checks, ["main-plan-guard"]);
+  // W1-T15908: the guard's red is main's state, not the CI result: the head's own required checks passed.
+  assert.deepEqual([r.observed.ci_sha, r.observed.ci_state], [HEAD, "green"]);
 });
 
 test("W1-T6077: the newest in-window verdict decides and skipped verdicts stay separate", () => {

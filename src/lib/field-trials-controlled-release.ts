@@ -22,7 +22,8 @@ import { createHash } from "node:crypto";
 import { fixedClock } from "./clock.js";
 import { TRIAL_REVISION_RE, trialRevisionPins, type TrialRevisionPins } from "./field-trials-cohorts.js";
 import { seededRandom, seedOf } from "./knowledge-value.js";
-import { experimentArmForTask, experimentTaskIdentity, ROUTING_EXPERIMENTS } from "./routing-experiments.js";
+import { experimentArmForTask, experimentTaskIdentity, firstSolModelTerminalResult, ROUTING_EXPERIMENTS,
+  SOL_MODEL_ARMS, SOL_MODEL_TRIAL_ID, solModelExperiment } from "./routing-experiments.js";
 import { ROUTING_DRAW_METHOD } from "./worker-provider.js";
 
 export const CONTROLLED_RELEASE_SCHEMA = "field-trials-v1" as const;
@@ -60,6 +61,7 @@ export interface ControlledEpoch {
   seed: string;
   corpusRevision: string;
   sourceRepos: readonly string[];
+  concludedOn?: string;
 }
 
 /** One `worker.assignment` row of the epoch: what the draw assigned and what actually served it. */
@@ -141,7 +143,7 @@ export type ControlledReleaseRefusal =
   | "assignment-audit-failed" | "site-secondary-unavailable" | "revision-unavailable" | "site-parser-would-reject";
 
 export type ControlledReleaseResult =
-  | { state: "candidate"; release: ControlledFieldTrialsRelease; sidecar: ControlledSidecar }
+  | { state: "candidate"; release: Omit<ControlledFieldTrialsRelease, "publishedAt"> & { publishedAt?: string }; sidecar: ControlledSidecar }
   | { state: "refused"; reason: ControlledReleaseRefusal; detail: string };
 
 const refuse = (reason: ControlledReleaseRefusal, detail: string): ControlledReleaseResult => ({ state: "refused", reason, detail });
@@ -273,6 +275,9 @@ export function siteParserViolation(value: unknown): string | null {
  */
 export function buildControlledFieldTrialsRelease(input: ControlledReleaseInput): ControlledReleaseResult {
   const { epoch } = input;
+  if (epoch.epochId === SOL_MODEL_TRIAL_ID && (!epoch.concludedOn || epoch.concludedOn !== epoch.window.end.slice(0, 10))) {
+    return refuse("horizon-not-reached", `${epoch.epochId}: trial has not concluded`);
+  }
   const [armA, armB] = epoch.arms;
   if (epoch.arms.length !== 2 || armA === armB || epoch.randomizationUnit !== "task" || epoch.drawMethod !== ROUTING_DRAW_METHOD
     || !(epoch.drawProbability > 0 && epoch.drawProbability < 1) || !SITE_ID_PATTERN.test(epoch.epochId)
@@ -343,9 +348,9 @@ export function buildControlledFieldTrialsRelease(input: ControlledReleaseInput)
       ciUpper: Math.max(rounds.ciUpper, Math.round(rounds.value * 10) / 10) });
   }
   const crossed = windowRows.filter((row) => row.servedArm !== null && row.servedArm !== row.assignedArm).length;
-  const body = {
+  const base = {
     schema: CONTROLLED_RELEASE_SCHEMA, releaseId: "", status: "published" as const, publicationScope: "public-opt-in" as const,
-    publishedAt: fixedClock(asOf).iso(), evidence: "controlled" as const, randomizationUnit: "task" as const,
+    evidence: "controlled" as const, randomizationUnit: "task" as const,
     metric: "verified_completion" as const, intervalMethod: "bootstrap-95-task" as const, corpusRevision: epoch.corpusRevision,
     harnessRevision: pins.harness!, scorerRevision: pins.scorer!, assignmentAudit: "pass" as const,
     sourceRepos: sourceIds, consentRegistryRevision: consent.consentRegistryRevision ?? "",
@@ -355,9 +360,13 @@ export function buildControlledFieldTrialsRelease(input: ControlledReleaseInput)
       { metric: "first_pass_success" as const, arms: firstPass, intervalMethod: "bootstrap-95-task" as const },
       { metric: "repair_rounds_mean" as const, arms: repair, intervalMethod: "bootstrap-95-task" as const },
     ],
-  } satisfies ControlledFieldTrialsRelease;
-  body.releaseId = `controlled-${createHash("sha256").update(JSON.stringify({ ...body, releaseId: "" })).digest("hex").slice(0, 16)}`;
-  const violation = siteParserViolation(body);
+  } satisfies Omit<ControlledFieldTrialsRelease, "publishedAt">;
+  const publishedAt = fixedClock(asOf).iso();
+  // Keep the historical epoch's release id stable, including its JSON field order.
+  const { schema, releaseId, status, publicationScope, ...rest } = base;
+  const body = epoch.epochId === SOL_MODEL_TRIAL_ID ? base : { schema, releaseId, status, publicationScope, publishedAt, ...rest };
+  body.releaseId = `controlled-${createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 16)}`;
+  const violation = siteParserViolation({ ...body, publishedAt });
   if (violation !== null) return refuse("site-parser-would-reject", violation);
   const a = rates.get(armA)!;
   const b = rates.get(armB)!;
@@ -378,7 +387,7 @@ interface EpochRegistration {
   /** The experiment's arm label (ROUTING_EXPERIMENTS `arms`) -> the model id the release names. */
   models: Readonly<Record<string, string>>;
   arms: readonly [string, string];
-  window: { start: string; end: string };
+  window: { start: string; end: string } | "conclusion-day";
   seed: string;
 }
 
@@ -388,6 +397,10 @@ const REGISTERED_EPOCHS: readonly EpochRegistration[] = [{
   epochId: SOL_SONNET_EPOCH_ID, experimentId: "sol61-vs-sonnet55", models: { sol61: "gpt-6.1-sol", sonnet: "claude-sonnet-5-5" },
   arms: ["gpt-6.1-sol", "claude-sonnet-5-5"], window: { start: "2026-09-27T00:00:00.000Z", end: "2026-10-24T23:59:59.999Z" },
   seed: "W1-T10843:sol61-vs-sonnet55:2026-10-27",
+}, {
+  epochId: SOL_MODEL_TRIAL_ID, experimentId: SOL_MODEL_TRIAL_ID,
+  models: { sol62: SOL_MODEL_ARMS.sol62.modelId, sol61: SOL_MODEL_ARMS.sol61.modelId },
+  arms: [SOL_MODEL_ARMS.sol62.modelId, SOL_MODEL_ARMS.sol61.modelId], window: "conclusion-day", seed: SOL_MODEL_TRIAL_ID,
 }];
 
 /** What the flow read: the raw ledger union rows and the merged pulls (by exact trailer) of the epoch's source repos. */
@@ -422,8 +435,24 @@ const nonEmpty = (value: unknown): string | undefined => typeof value === "strin
  */
 export function deriveRegisteredEpoch(epochId: string, facts: LedgerEpochFacts): DerivedEpoch | null {
   const reg = REGISTERED_EPOCHS.find((entry) => entry.epochId === epochId);
-  const experiment = ROUTING_EXPERIMENTS.find((entry) => entry.id === reg?.experimentId);
-  if (reg === undefined || experiment === undefined) return null;
+  if (!reg) return null;
+  const rows = [...facts.rows];
+  const dynamic = reg.window === "conclusion-day";
+  const terminal = dynamic ? firstSolModelTerminalResult(rows, "9999-12-31") : undefined;
+  const concluded = terminal?.status === "concluded" ? terminal : undefined;
+  const experiment = ROUTING_EXPERIMENTS.find((entry) => entry.id === reg.experimentId);
+  const solExperiment = concluded ? solModelExperiment(concluded.startedOn) : undefined;
+  const window = reg.window === "conclusion-day"
+    ? { start: concluded ? `${concluded.startedOn}T00:00:00.000Z` : "", end: concluded ? `${concluded.day}T23:59:59.999Z` : "" }
+    : reg.window;
+  const epoch: ControlledEpoch = { epochId: reg.epochId, arms: reg.arms, randomizationUnit: "task", drawMethod: ROUTING_DRAW_METHOD,
+    drawProbability: 1 / reg.arms.length, window,
+    stopping: { afterIso: "", minObservedPerArm: concluded?.requiredTasksPerArm ?? experiment?.minTasksPerArm ?? 0 },
+    seed: reg.seed, corpusRevision: "", sourceRepos: [...facts.sourceRepos], ...(concluded && { concludedOn: concluded.day }) };
+  const pins = trialRevisionPins(facts.protocol?.epochId === epochId ? facts.protocol.stack : undefined);
+  if (dynamic && !concluded) return { epoch, assignments: [], outcomes: [], pins };
+  const cutoff = ms(window.end) + CENSORING_MARGIN_MS;
+  epoch.stopping.afterIso = fixedClock(cutoff).iso();
   const modelIds = Object.values(reg.models);
   const armOf = (model: string | undefined) => model === undefined ? null : modelIds.find((id) => model === id || model.startsWith(`${id}-`)) ?? model;
   const assignments: EpochAssignment[] = [];
@@ -431,12 +460,25 @@ export function deriveRegisteredEpoch(epochId: string, facts: LedgerEpochFacts):
   const served = new Map<string, string>();
   const fixRounds: { taskId: string; at: number; roundId: string | undefined }[] = [];
   const fixModel = new Map<string, string>();
-  for (const row of facts.rows) {
+  for (const row of rows) {
     const step = nonEmpty(row.step);
     const taskId = nonEmpty(row.task_id);
     const at = nonEmpty(row.ts);
     const receiptId = nonEmpty(row.selection_assignment_id);
-    if (step === "worker.assignment" && taskId !== undefined && at !== undefined && Number.isFinite(ms(at))) {
+    if (solExperiment && taskId && experimentTaskIdentity(taskId) && at && Number.isFinite(ms(at))) {
+      const receipt = rec(row.experiment);
+      const id = nonEmpty(row.assignment_id);
+      if (receipt?.id === solExperiment.id && id && step === "codex_experiment.assignment") {
+        const { arm, probability } = experimentArmForTask(solExperiment, taskId);
+        const entry: EpochAssignment = { taskId, at: fixedClock(ms(at)).iso(), assignedArm: reg.models[arm]!, servedArm: null,
+          propensity: receipt.assignedProbability === probability && receipt.assignedArm === arm ? probability : "unavailable" };
+        assignments.push(entry);
+        assignmentIds.set(entry, id);
+      } else if (receipt?.id === solExperiment.id && id && step === "codex_experiment.receipt" && nonEmpty(row.served_model)) {
+        served.set(id, row.served_model as string);
+      }
+    }
+    if (experiment && step === "worker.assignment" && taskId !== undefined && at !== undefined && Number.isFinite(ms(at))) {
       const assignment = rec(row.worker_assignment);
       const routing = rec(assignment?.routing);
       const decision = rec(routing?.decision);
@@ -467,13 +509,8 @@ export function deriveRegisteredEpoch(epochId: string, facts: LedgerEpochFacts):
     const receipt = armOf(served.get(assignmentIds.get(entry) ?? ""));
     if (receipt !== null) entry.servedArm = receipt;
   }
-  const epoch: ControlledEpoch = { epochId: reg.epochId, arms: reg.arms, randomizationUnit: "task", drawMethod: ROUTING_DRAW_METHOD,
-    drawProbability: 1 / reg.arms.length, window: reg.window,
-    stopping: { afterIso: fixedClock(ms(reg.window.end) + CENSORING_MARGIN_MS).iso(), minObservedPerArm: experiment.minTasksPerArm },
-    seed: reg.seed, corpusRevision: "", sourceRepos: [...facts.sourceRepos] };
   const first = firstAssignments(epoch, assignments);
   epoch.corpusRevision = createHash("sha256").update([...first.keys()].sort().join("\n")).digest("hex");
-  const cutoff = ms(reg.window.end) + CENSORING_MARGIN_MS;
   const readThrough = facts.mergesObservedThrough !== null && ms(facts.mergesObservedThrough) >= cutoff;
   const mergesOf = new Map<string, number[]>();
   for (const pull of facts.merged) {
@@ -484,16 +521,15 @@ export function deriveRegisteredEpoch(epochId: string, facts: LedgerEpochFacts):
   const outcomes = [...first.entries()].map(([taskId, row]): EpochTaskOutcome => {
     const start = ms(row.at);
     const rounds = new Map<string, string | undefined>();
-    for (const [index, round] of fixRounds.filter((r) => r.taskId === taskId && r.at >= start && r.at <= ms(reg.window.end)).entries()) {
+    for (const [index, round] of fixRounds.filter((r) => r.taskId === taskId && r.at >= start && r.at <= ms(window.end)).entries()) {
       rounds.set(round.roundId ?? `unnamed:${index}`, round.roundId);
     }
     const repaired = [...new Set([...rounds.values()].flatMap((id) => id === undefined || !fixModel.has(id) ? [] : [fixModel.get(id)!]))];
     const base = { taskId, fixRounds: rounds.size, ...(repaired.length > 0 ? { repairedBy: repaired.join(",") } : {}) };
     if (!readThrough) return { ...base, outcome: "unobserved" };
-    const merge = (mergesOf.get(taskId) ?? []).filter((at) => at >= start && at <= ms(reg.window.end)).sort((a, b) => a - b)[0];
+    const merge = (mergesOf.get(taskId) ?? []).filter((at) => at >= start && at <= ms(window.end)).sort((a, b) => a - b)[0];
     return merge === undefined ? { ...base, outcome: "not-merged", mergedAt: null } : { ...base, outcome: "merged", mergedAt: fixedClock(merge).iso() };
   });
-  const pins = trialRevisionPins(facts.protocol?.epochId === epochId ? facts.protocol.stack : undefined);
   return { epoch, assignments, outcomes, pins };
 }
 

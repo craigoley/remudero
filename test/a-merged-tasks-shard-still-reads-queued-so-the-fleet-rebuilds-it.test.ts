@@ -150,6 +150,7 @@ test("W1-T2675: both dispatch lanes actually supply the probe — the seam is wi
   const threaded = (src: string) => (src.match(/isCreditIndeterminate: deps\.isCreditIndeterminate/g) ?? []).length;
   assert.equal(threaded(drain), 2, "drain.ts threads the probe at both selector sites");
   assert.equal(threaded(daemon), 1, "daemon.ts threads the probe at its selector site");
+  assert.match(daemon, /isCreditIndeterminate: headroomCreditProbe/, "daemon.ts threads the probe to headroom waiting");
 });
 
 test("W1-T2675: the frontier SKIPS a credit-indeterminate task instead of calling it dependency-blocked", () => {

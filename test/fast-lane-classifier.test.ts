@@ -782,6 +782,8 @@ function workflowRunForClass(jobId: string, stepName: string, cls: string) {
  */
 const FAST_LANE_GUARDED_STEPS: Array<{ jobId: string; stepName: string; command: RegExp }> = [
   { jobId: "mutation-ratchet", stepName: "Install (clean, from lockfile)", command: /\/npm ci/ },
+  // W1-T15950: the shard carries the same class-gated Install step, so both arms are proven for it too.
+  { jobId: "mutation-ratchet-shard", stepName: "Install (clean, from lockfile)", command: /\/npm ci/ },
 ];
 
 test("W1-T3512 acceptance 1: the commitlint job's shared classify step is bare Node and precedes every SOURCE-only wired step", () => {
@@ -890,12 +892,12 @@ test("W1-T3512: claims, containment-probe and assertion-discrimination are NOT w
   }
 });
 
-test("W1-T3512: seven ci.yml jobs consult scripts/diff-class.mjs directly (three pre-existing, mutation-ratchet, shared commitlint, coverage-ledger and the coverage-ratchet aggregator), and ten steps inside commitlint additionally consult its shared output", () => {
+test("W1-T3512: eight ci.yml jobs consult scripts/diff-class.mjs directly (three pre-existing, mutation-ratchet and its W1-T15950 shard, shared commitlint, coverage-ledger and the coverage-ratchet aggregator), and ten steps inside commitlint additionally consult its shared output", () => {
   const doc = parseYaml(CI_YML) as { jobs: Record<string, { steps?: Array<{ run?: string }> }> };
   const consulting = Object.entries(doc.jobs)
     .filter(([, job]) => (job.steps ?? []).some((s) => /diff-class\.mjs/.test(s.run ?? "")))
     .map(([id]) => id);
-  const expectedJobs = ["ci", "test-slow-shard", "coverage-ratchet", MUTATION_RATCHET_OWN_JOB, "commitlint", "coverage-ledger", "coverage-ratchet-required"];
+  const expectedJobs = ["ci", "test-slow-shard", "coverage-ratchet", MUTATION_RATCHET_OWN_JOB, "mutation-ratchet-shard", "commitlint", "coverage-ledger", "coverage-ratchet-required"];
   assert.equal(consulting.length, expectedJobs.length, `expected ${expectedJobs.length} jobs consulting diff-class.mjs, got ${consulting.length}: ${consulting.join(", ")}`);
   for (const jobId of expectedJobs) {
     assert.ok(consulting.includes(jobId), `expected ${jobId} among the jobs consulting diff-class.mjs`);

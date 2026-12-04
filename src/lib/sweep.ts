@@ -22,7 +22,7 @@ import type { DispatchBreakJudge } from "./stall-verifier.js";
 import { readCiGateRequiredNames, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
 import { createHeadRehomePorts, headIdentityRed, headRehomePlan, type HeadRehomePorts } from "./head-rehome.js";
 import { argmaxTypedJudgmentOption, runTypedJudgment } from "./typed-judgment.js";
-import { judgeShadowOnlyArm, judgeShadowOnlyPrimary, shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
+import { judgeShadowOnlyArm, judgeShadowOnlyPrimary, recordJudgePrimaryAnswer, shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
 import { diffCoverageTargets } from "./diff-coverage-targets.js";
 import { execFileSync } from "node:child_process";
 import { defaultIsPidAlive } from "./drain-lock.js";
@@ -2787,10 +2787,15 @@ export function productionFixProgressJudge(opts: {
       // Advisory: the verdict returned below is the primary's, whatever the shadow answers or refuses.
       await runJudgeShadow({
         surface: "fix-progress", key: shadowKey,
-        mount, primaryArgs, primaryVerdict: verdict, parse: parseFixProgressVerdict,
+        mount, primaryArgs, primaryVerdict: verdict, primaryCostUsd: result.costUsd,
+        primaryServedModel: result.servedModel ?? result.routedModel ?? undefined, parse: parseFixProgressVerdict,
         agreementKey: (v) => JUDGE_SHADOW_COMPARED_KEY["fix-progress"](v) ?? "",
         spawn, log: opts.log,
       });
+    } else if (opts.log !== undefined) {
+      // W1-T15908: with no shadow row to carry it, the verdict is recorded on its own for the field-trials judge family.
+      recordJudgePrimaryAnswer(opts.log, { role: "fix-progress", key: shadowKey, model: result.servedModel ?? result.routedModel ?? mount.model, provider: mount.provider,
+        answer: JUDGE_SHADOW_COMPARED_KEY["fix-progress"](verdict), costUsd: result.costUsd, headSha: input.headSha });
     }
     return verdict;
   };
@@ -5331,6 +5336,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (headRef.headRefOid !== pr.headSha) {
           if (evidence.resumeCi) return { roundNotRun: true, reason: "head moved before the CI handoff resumed" };
           if (evidence.conflictGardenRound) return { roundNotRun: true, reason: "head moved before the conflict round" };
+          if (pr.pendingAnswer?.scopeAmendmentRetry) return { roundNotRun: true, reason: "head moved before the scope amendment retry" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
             readPr: async () => deps.ghJsonImpl ? ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`])
@@ -9978,6 +9984,7 @@ export interface OpenPrView {
    *  at cap, so the answer re-arms the rung rather than immediately re-exhausting it. Wired
    *  end-to-end and tested, but nothing populates it today. */
   pendingAnswer?: { constraint: string; resetStrikeCounter?: boolean; spent?: true; contributions?: unknown[];
+    scopeAmendmentRetry?: { headSha: string; paths: readonly string[] };
     /** W1-T15393: the fleet's unstick judge wrote the newest part of the constraint ({@link UNSTICK_ANSWERED_STEP}). */
     fleetAnswered?: true };
   /** W1-T176 — true when the ledger already carries a refusal for this exact task/PR/head/body
@@ -31947,8 +31954,10 @@ async function runSweepPinned(
               }
               const roundHold = await readSweepPriorRoundHold(pr);
               const refusedSameRed = sameHeadRedFixRefusal(ledgerLines, pr);
-              const scopeAmendment = ledgerLines.findLast(row => row.task_id === pr.taskId && row.step === "fix.scope_amendment" &&
-                row.head_sha === pr.headSha && (row.pr_number === undefined || Number(row.pr_number) === pr.prNumber));
+              const sameScopeHead = (row: Record<string, unknown>) => row.task_id === pr.taskId && row.head_sha === pr.headSha &&
+                (row.pr_number === undefined || Number(row.pr_number) === pr.prNumber);
+              const scopeAmendmentIndex = ledgerLines.findLastIndex(row => row.step === "fix.scope_amendment" && sameScopeHead(row));
+              const scopeAmendment = ledgerLines[scopeAmendmentIndex];
               // W1-T13865: an amendment recorded only by its URL is found by that URL, and one no pr.terminal row
               // names (reconciliation discovers only pr_url rows) by its live merge time.
               const amendmentUrl = scopeAmendment?.amendment_url ?? scopeAmendment?.amendmentUrl;
@@ -31985,11 +31994,17 @@ async function runSweepPinned(
               if (scopeAmendment?.outcome === "refused") {
                 progressParkedReason = `scope-amendment-refused: ${scopeAmendment.reason}: ${scopeAmendment.detail}`;
               }
-              if (scopeAmendment?.outcome === "refused" && scopeAmendment.reason === "path-not-changed") {
-                const paths = Array.isArray(scopeAmendment.paths) ? scopeAmendment.paths.join(", ") : scopeAmendment.detail;
-                const constraint = `Scope amendment refused (path-not-changed): ${scopeAmendment.detail}; ` +
-                  `make the edit to ${paths} and leave it saved and uncommitted, then report NEEDS_SCOPE`;
+              // The writer puts the first untouched path in detail and the whole ask in paths.
+              const retryPaths = scopeAmendment?.outcome === "refused" && scopeAmendment.reason === "path-not-changed" &&
+                typeof scopeAmendment.detail === "string" && Array.isArray(scopeAmendment.paths) &&
+                scopeAmendment.paths.every((path): path is string => typeof path === "string") && scopeAmendment.paths.includes(scopeAmendment.detail) &&
+                !ledgerLines.slice(scopeAmendmentIndex + 1).some(row => row.step === "fix.dispatch" && sameScopeHead(row))
+                ? scopeAmendment.paths : undefined;
+              if (retryPaths !== undefined) {
+                const constraint = `Scope amendment refused (path-not-changed): ${retryPaths.join(", ")}; ` +
+                  `make the edit to ${retryPaths.join(", ")} and leave it saved and uncommitted, then report NEEDS_SCOPE`;
                 pr.pendingAnswer = { ...pr.pendingAnswer,
+                  scopeAmendmentRetry: { headSha: pr.headSha, paths: retryPaths },
                   constraint: [pr.pendingAnswer?.constraint, constraint].filter(Boolean).join("\n\n") };
               }
               // PR-13039: the fix rung stands down at a head whose round handed off NEEDS_DESIGN; the hold starts on
@@ -32570,7 +32585,9 @@ async function runSweepPinned(
               // the plan-only route below is the same evidence `planRepairEvidence` dispatches without a worker.
               const planOnlyRoute = deps.dispatchPlanOnlyRepair !== undefined && !proofRepairActive &&
                 (planShardRepairDue ? proofDiscrimination : staleProofs) !== undefined;
-              if (!planOnlyRoute && standDownForPriorRound(roundHold)) break;
+              // There is no amendment to wait for after path-not-changed. The next worker must leave the missing edits.
+              const canRetryScope = retryPaths !== undefined && roundHold?.hold === "NEEDS_SCOPE" && !proofRepairActive;
+              if (!planOnlyRoute && !canRetryScope && standDownForPriorRound(roundHold)) break;
               if (!planShardRepairDue && !proofRepairFlagRung && !await askProgress()) break;
               const stall = planShardRepairDue || proofRepairFlagRung ? undefined : await takeStallRemedy(pr, ledgerLines, policy, deps);
               if (stall?.kind === "hold") {
