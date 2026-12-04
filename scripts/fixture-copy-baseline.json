@@ -1,9 +1,9 @@
 {
   "gitInitSites": 223,
   "gitInitFiles": 147,
-  "repoBuilderFunctionNames": 70,
+  "repoBuilderFunctionNames": 73,
   "fakeGithubBuilderNames": 37,
-  "fakeGithubBuilderFiles": 86,
+  "fakeGithubBuilderFiles": 90,
   "ghPathShimFiles": 91,
-  "ledgerHelperNames": 51
+  "ledgerHelperNames": 56
 }

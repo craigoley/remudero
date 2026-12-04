@@ -302,8 +302,8 @@ test("W1-T15553 criterion 3: the PR's own acceptance-proof test may be sharpened
     archive(refusal.replace(TEST_FILE, other)));
 });
 
-test("W1-T15553 criterion 3: a fix round sharpening the PR's own proof test pushes; with #21343's proofs the same round is refused", async (t) => {
-  const own = await fixRung(t, "harness", REWRITTEN, ["unit test: rotation"]);
+test("W1-T15553 criterion 3: rewriting an assertion in the PR's file-proof test pushes; with #21343's proofs the same round is refused", async (t) => {
+  const own = await fixRung(t, "harness", REWRITTEN, [`unit test: ${TEST_FILE}`]);
   assert.equal(own.harnessCommits.length, 1, JSON.stringify(own.rows.map((row) => row.step)));
   assert.deepEqual(own.pushes, own.harnessCommits);
   const replay = await fixRung(t, "harness", REWRITTEN, PR_21343_PROOFS);
