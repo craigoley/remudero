@@ -9,6 +9,9 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading } from "../../lib/review.js";
+// @ts-expect-error executable gate module has no declaration file.
+import { canonicalScopeRefusal as gateCanonicalScopeRefusal, isPlanOnlyDiff } from "../../../scripts/acceptance-author-gate.mjs";
+import { changedFilesInDiff } from "../../lib/dep-review.js";
 import { extractReviewFindings, recordReviewFindings, type FindingCapture } from "../../lib/review-findings.js";
 import { fileReviewFollowUps, liveReviewFollowUpFilingPorts, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult } from "../../lib/review-follow-up-filing.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
@@ -1822,6 +1825,11 @@ export async function runReview(host: ReviewCommandHost, args: {
     });
   }
   const scopeContext = reviewScopeContext(diff, task.files, reviewPlacementAdmitted(diff, args.headCheckoutDir, task.files, task.acceptance ?? []));
+  // W1-T14974: the hosted gate bounds a public task's diff by its files: but cannot read the ops catalog, and this lane
+  // already has. An ops-catalog task's diff takes the gate's own refusal, on the same path list and plan-only rule.
+  const diffPaths = changedFilesInDiff(diff);
+  const canonicalScopeRefusal: { defect: string; message: string } | undefined = task.catalog === "ops" && !isPlanOnlyDiff(diffPaths)
+    ? gateCanonicalScopeRefusal(task.id, { outcome: "found", files: task.files }, diffPaths, false) : undefined;
   const criteria = task.acceptance ?? [];
   const taskIdEvidence = await reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
     args.reservationHomeDir && args.headCheckoutDir ? satelliteReservationRead(args.headCheckoutDir, args.reservationHomeDir) : undefined);
@@ -2055,6 +2063,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     addedTestFiles: args.addedTestFiles,
     // W1-T322: advisory-only inputs — see ReviewEvidence's own doc for both fields.
     taskDeclaredFiles: task.files,
+    canonicalScopeRefusal,
     criteriaFromTaskRecord: args.criteriaFromTaskRecord,
     openTaskIds: args.openTaskIds,
     moverRemoval: args.moverRemoval,

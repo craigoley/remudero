@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
+import { reviewCommand, runReview, opsReviewRecordForHead, type OpsReviewRecord, type ReviewCommandHost } from "#src/cli/commands/review.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import type { WorkerResult } from "#src/lib/worker.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 
 type OpsScope = { outcome: "found"; files: readonly string[] } | { outcome: "unreadable" };
 type OpsReader = (taskId: string, mergeBase: string, root: string) => OpsScope | Promise<OpsScope>;
@@ -185,4 +190,136 @@ test("an unconfigured ops destination is unreadable, not verified absent", async
   const f = fixture(t);
   const result = await readOpsScopeAtMergeBase(taskId, f.ancestor, f.root, join(f.root, "empty-state"));
   assert.deepEqual(result, { outcome: "unreadable" });
+});
+
+// The review lane: the production `rmd review` reads the ops record through findTaskInCatalogs (the configured plan
+// destination and the ops catalog API), never an injected task, and judges the PR diff against its files:.
+const reviewedRecord = `- id: ${taskId}
+  title: Fixture ops implementation
+  repo: remudero
+  depends_on: []
+  type: implement
+  priority: 0
+  risk: low
+  budget_usd: 0.25
+  files: [src/a.ts]
+  design: fixture design narrative
+  acceptance:
+    - claim: the ready marker is present
+      proof: "grep: READY in src/a.ts"
+`;
+
+function opsCatalogApi(text: string | undefined) {
+  // A refused read has its own repository: a readable fixture's snapshot is this process's last good one for its name.
+  const repository = text === undefined ? "fixture-private/ops-refused" : "fixture-private/ops", base = `repos/${repository}`;
+  const hash = (value: string) => createHash("sha1").update(value).digest("hex");
+  const catalog = text ?? "";
+  const commit = hash(`commit ${catalog}`), tree = hash("root"), plan = hash("plan");
+  const blob = hash(`blob ${Buffer.byteLength(catalog)}\0${catalog}`);
+  const api = async (path: string): Promise<unknown> => {
+    if (text === undefined) throw new Error("ops catalog read refused");
+    if (path === base) return { id: 42, full_name: repository, default_branch: "main" };
+    if (path === `${base}/git/ref/heads/main`) return { object: { type: "commit", sha: commit } };
+    if (path === `${base}/git/commits/${commit}`) return { sha: commit, tree: { sha: tree } };
+    if (path === `${base}/git/trees/${tree}`) return { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] };
+    if (path === `${base}/git/trees/${plan}`) return { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] };
+    assert.equal(path, `${base}/git/blobs/${blob}`);
+    return { sha: blob, encoding: "base64", size: Buffer.byteLength(catalog), content: Buffer.from(catalog).toString("base64") };
+  };
+  return { repository, api };
+}
+
+const modified = (path: string, line: string) =>
+  `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${line}\n`;
+
+/** One real `rmd review` of an ops task's head whose PR diff names `changed`, with the catalog record `text` (null: refused). */
+async function reviewOpsHead(t: TestContext, changed: string[], text: string | null = reviewedRecord) {
+  const root = mkdtempSync(join(tmpdir(), "rmd-ops-scope-review-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "repos"));
+  const subject = originWithClone(join(root, "repos", "subject"), { scope: t, seed: {
+    "plan/tasks.yaml": "[]\n", "src/a.ts": "READY\n", "src/b.ts": "extra\n",
+  } }).clone;
+  const head = subject.git("rev-parse", "HEAD"), prUrl = "https://github.com/fixture/subject/pull/42";
+  const ops = opsCatalogApi(text ?? undefined);
+  mkdirSync(join(root, "state"));
+  writeFileSync(join(root, "state", "plan-destination.json"), JSON.stringify({ repository: ops.repository, kinds: [] }));
+  const view = { number: 42, state: "open", merged: false, html_url: prUrl, body: `Remudero-Task: ${taskId}`,
+    head: { ref: `run-${taskId}-1`, sha: head }, updated_at: new Date().toISOString() };
+  const shim = ghShim([
+    { when: "/statuses?", stdout: "[[]]" },
+    { when: "pr diff", stdout: changed.map(path => modified(path, path === "src/a.ts" ? "READY" : "extra")).join("") },
+    { when: "pulls/42", stdout: JSON.stringify(view) },
+    { when: "api", stdout: "{}" },
+  ]);
+  t.after(() => rmSync(shim.dir, { recursive: true, force: true }));
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${shim.dir}:${oldPath ?? ""}`;
+  const host = {
+    GIT_UNTRACKED_FILES_ALL: "--untracked-files=all", JUDGE_AT_OWN_START_FLAG: "--judge-at-own-start",
+    reviewWorktreeAsync: { fetch: () => {} }, acceptedReviewAttemptId: () => undefined, liveWorkerRunIds: new Set<string>(),
+    reviewWorkerLockId: (runId: string) => runId,
+    reviewSubjectGit: (_dir: string, args: string[]) => args[0] === "config" ? "https://github.com/fixture/subject.git" : subject.git(...args),
+    readHeadShaRest: () => head, reviewPostedDescription: () => "fixture status description", reviewerClockBoundMs: () => 60_000,
+  } as unknown as ReviewCommandHost;
+  const lines: string[] = [];
+  const log = t.mock.method(console, "log", (line: string) => { lines.push(String(line)); });
+  const error = t.mock.method(console, "error", (line: string) => { lines.push(String(line)); });
+  let code: number;
+  try {
+    code = await reviewCommand(host, "42", ["--repo", "subject"], {
+      loadConfig: () => ({ root }) as never,
+      resolveOwnerRepo: () => ({ owner: "fixture", repo: "controller" }), fetchView: () => view,
+      fetchHead: () => {}, taskLookup: { api: ops.api },
+      materialize: () => ({ worktreePath: subject.dir }) as never,
+      withMaterialized: async (_path, _repo, body) => body(), buildBaseProof: async () => undefined as never,
+      reviewerCodeFreshness: () => ({ status: "unreadable", reason: "fixture has no deployment identity" }),
+      readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
+      runReview: async args => runReview(host, { ...args, reviewerCodeFreshness: undefined, spawnReviewer: true,
+        reviewerMount: { model: "sonnet", effort: "medium", maxTurns: 10, contextBudget: 120000 },
+        reviewerSpawnWorker: async () => ({ sessionId: "ops-scope-reviewer", text: "REVIEW_VERDICT 1: PASS", blocks: [],
+          stderr: "", exit: { kind: "exit", code: 0 }, costUsd: 0, numTurns: 1, permissionDenials: [], childEnvKeys: [],
+          model: "sonnet", effort: "medium", provider: "claude", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false, subtype: "success", isError: false, apiError: false }) as WorkerResult,
+        readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused" }),
+    }) as number;
+  } finally {
+    log.mock.restore();
+    error.mock.restore();
+    process.env.PATH = oldPath;
+  }
+  const rows = readLedgerLines(join(root, "state", "ledger.ndjson"));
+  const read = opsReviewRecordForHead(rows, prUrl, head);
+  const record = read.status === "found" ? (read as { record: OpsReviewRecord }).record : undefined;
+  return { code, lines, rows, record, published: readFileSync(join(shim.dir, "calls.log"), "utf8") };
+}
+
+test("W1-T14974 criterion 1: the review lane refuses an ops task's diff outside its catalog files:", async t => {
+  const run = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"]);
+  assert.equal(run.code, 1, run.lines.join("\n"));
+  assert.equal(run.record?.state, "failure", run.lines.join("\n"));
+  const scope = run.record!.criteria.filter(criterion => !criterion.met);
+  assert.equal(scope.length, 1, JSON.stringify(run.record!.criteria));
+  assert.match(scope[0]!.reason, new RegExp(`canonical-task-scope-exceeded.*${taskId} changes paths outside .*"src/b\\.ts"`));
+  assert.doesNotMatch(scope[0]!.reason, /"src\/a\.ts"/, "the declared path is not named");
+  assert.ok(run.record!.criteria.some(criterion => criterion.claim === "the ready marker is present" && criterion.met));
+  assert.ok(run.published.includes("remudero-review=failure"), "the failure reaches the PR");
+  assert.ok(!run.published.includes("canonical-task-scope-exceeded"), "an ops PR shows no reason; the host record keeps it");
+});
+
+test("W1-T14974 criterion 1: the review lane passes an ops task's diff inside its catalog files:", async t => {
+  const run = await reviewOpsHead(t, ["src/a.ts"]);
+  assert.equal(run.code, 0, run.lines.join("\n"));
+  assert.equal(run.record?.state, "success", run.lines.join("\n"));
+  assert.ok(run.record!.criteria.every(criterion => criterion.met), JSON.stringify(run.record!.criteria));
+  assert.doesNotMatch(run.lines.join("\n"), /canonical-task-scope/);
+});
+
+test("W1-T14974 criterion 2: an ops record the review lane cannot read keeps the metadata hold, never a scope verdict", async t => {
+  const run = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"], null);
+  assert.equal(run.code, 2, run.lines.join("\n"));
+  assert.ok(run.lines.some(line => line.includes("task catalog unreadable")), run.lines.join("\n"));
+  assert.ok(run.rows.some(row => row.step === "review.catalog.unreadable"), "the unread catalog is ledgered");
+  assert.equal(run.record, undefined, "no verdict record is written");
+  assert.doesNotMatch(`${run.lines.join("\n")}\n${run.published}`, /canonical-task-scope|remudero-review=(failure|success)/);
 });

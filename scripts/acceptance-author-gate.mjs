@@ -452,7 +452,7 @@ function canonicalTaskScopeResolver({ baseSha, headSha, root, readOpsScope }) {
  * @param {readonly string[] | undefined} changedPaths
  * @param {boolean} knownAtHead
  */
-function canonicalScopeRefusal(taskId, scope, changedPaths, knownAtHead) {
+export function canonicalScopeRefusal(taskId, scope, changedPaths, knownAtHead) {
   if (scope.outcome !== "found" && !knownAtHead) return undefined;
   if (scope.outcome !== "found" || scope.files === undefined || scope.files.length === 0) {
     return {

@@ -900,6 +900,10 @@ export interface ReviewEvidence {
   /** W1-T322: inverse-scope advisory flags declared files untouched by the diff; absent disables it.
    * Complements {@link "../run-task.js".scopeGuardOutOfScopeFiles}'s undeclared-file guard. */
   taskDeclaredFiles?: string[];
+  /** W1-T14974: the hosted gate's `canonicalScopeRefusal`, run by the review lane for an ops-catalog task the hosted
+   *  gate cannot read. Present, it is one unmet criterion, so the diff fails review exactly as a public task's fails
+   *  the gate. Absent (every public task, and an in-scope diff) judges as before. */
+  canonicalScopeRefusal?: { defect: string; message: string };
   /** Task ids currently OPEN in the loaded plan (W1-T322), consulted only to check a report's `SHIPS-UNWIRED: <id>`
    *  marker names a real, still-open task. FAIL-CLOSED: absent ⇒ no marker is honoured. */
   openTaskIds?: ReadonlySet<string>;
@@ -7120,6 +7124,10 @@ export function judgeReview(
     if (missing.length > 0) verdicts.push({ claim: "promised follow-ups reported for harvest", proof: "", met: false, floorMet: false,
       reason: `unreported promised follow-ups (copy each into a typed ## Follow-ups entry; rewording or deleting the promise text does not satisfy it): ${missing.map(p => `${p.path}: ${p.text}`).join("; ")}`,
       proof_exec: "not_executable" });
+  }
+  if (evidence.canonicalScopeRefusal) {
+    verdicts.push({ claim: "the diff stays inside the task's declared files", proof: "", met: false, floorMet: false,
+      reason: `${evidence.canonicalScopeRefusal.defect}: ${evidence.canonicalScopeRefusal.message}`, proof_exec: "not_executable" });
   }
   const testTheater = detectTestTheater(evidence.diff);
 
