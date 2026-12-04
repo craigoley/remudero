@@ -14,7 +14,10 @@ const OLD_PROOF = 'proof: "unit test: parseTasksFromYaml parses a non-empty inpu
 const withProof = (proof: string): string => BASE.replace(OLD_PROOF, `proof: ${JSON.stringify(proof)}`);
 const proofOf = (yaml: string): unknown =>
   ((parseYaml(yaml) as Record<string, unknown>[])[0].acceptance as Record<string, unknown>[])[1].proof;
-const facts: DraftRepairFacts = { pathExists: (path) => path === "src/lib/plan.ts", expectedTestPath: () => "test/plan/x.test.ts" };
+const facts: DraftRepairFacts = {
+  pathExists: (path) => path === "src/lib/plan.ts" || path === "src/lib/inbox.ts",
+  expectedTestPath: () => "test/plan/x.test.ts",
+};
 
 test("a grep proof with no file target gets the task's one declared file, so the draft needs no redraft", () => {
   const dirty = withProof("grep: emptyInputGuard(");
@@ -40,6 +43,14 @@ test("a grep proof's line anchors are dropped, so the BRE check passes without a
     { proof: "grep: ## Check evidence and unknowns in docs/recon/escalation-matrix.md", fixes: ["grep-target", "grep-anchor"] });
 });
 
+test("an anchored removed heading still hits the draft absence lint after anchor repair", () => {
+  const anchors = repairedGrepProof("grep: ^## Legacy configuration was removed$ in src/lib/plan.ts", ["src/lib/plan.ts"]);
+  assert.equal(anchors.proof, "grep: ## Legacy configuration was removed in src/lib/plan.ts");
+  const lint = lintDraftedFragment(withProof(anchors.proof), "P9", STAMP);
+  assert.ok(lint.some((v) => v.check === "draft-absence-proof"),
+    "the separate absence lint still rejects a positive search for a literal heading ending in 'removed'");
+});
+
 test("a grep proof aimed at a directory gets the one declared file under it", () => {
   const declared = ["plan/feedback/coverage-ratchet-21137.md", "src/lib/plan.ts", "test/plan/x.test.ts"];
   assert.deepEqual(repairedGrepProof("grep: 03cc7b7098 in plan/feedback", declared),
@@ -50,6 +61,26 @@ test("a grep proof aimed at a directory gets the one declared file under it", ()
   const fixed = repairDraftedFragment(dirty, lintDraftedFragment(dirty, "P9", STAMP), facts);
   assert.deepEqual(fixed.repaired, ["grep-target:NEW-1"]);
   assert.equal(proofOf(fixed.fragmentYaml), "grep: emptyInputGuard( in src/lib/plan.ts");
+});
+
+test("directory resolution uses checkout facts, including dotted and bare directory names", () => {
+  const declared = ["plan/tasks.d/task-1.md", "src/lib/plan.ts"];
+  const facts: Pick<DraftRepairFacts, "pathExists" | "pathIsDirectory"> = {
+    pathExists: (path) => declared.includes(path),
+    pathIsDirectory: (path) => path === "plan/tasks.d" || path === "test",
+  };
+  assert.deepEqual(repairedGrepProof("grep: task heading in plan/tasks.d", declared, facts), {
+    proof: "grep: task heading in plan/tasks.d/task-1.md", fixes: ["grep-target"],
+  });
+  assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in test", ["src/lib/plan.ts"], {
+    pathExists: () => true,
+    pathIsDirectory: (path) => path === "test",
+  }), { proof: "grep: parseTasksFromYaml( in test", fixes: [] },
+  "an explicit directory with no declared descendant is preserved");
+  assert.deepEqual(repairedGrepProof("grep: task heading in plan/tasks.d", ["plan/tasks.d/task-1.md", "plan/tasks.d/task-2.md"], {
+    pathExists: () => true,
+    pathIsDirectory: (path) => path === "plan/tasks.d",
+  }), { proof: "grep: task heading in plan/tasks.d", fixes: [] }, "ambiguous descendants are preserved");
 });
 
 test("a grep proof the declared files and its own text cannot settle is left for the redraft", () => {
@@ -64,6 +95,8 @@ test("a grep proof the declared files and its own text cannot settle is left for
     ["grep: ^[guard]* in src/lib/plan.ts", ["src/lib/plan.ts"]], // another blocking metacharacter remains
     ["grep: price \\$ in src/lib/plan.ts", ["src/lib/plan.ts"]], // an escaped dollar is the text
     ["grep: ^$ in src/lib/plan.ts", ["src/lib/plan.ts"]], // nothing is left without the anchors
+    ["grep: FROM node:", ["deploy/Dockerfile"]], // extensionless files are not yet parser-approved repair targets
+    ["grep: FROM node: in deploy/Dockerfile", ["deploy/Dockerfile"]], // parser cannot yet accept a verified extensionless file
     ["unit test: parseTasksFromYaml parses", ["src/lib/plan.ts"]],
   ] as const) {
     assert.deepEqual(repairedGrepProof(proof, declared), { proof, fixes: [] }, proof);

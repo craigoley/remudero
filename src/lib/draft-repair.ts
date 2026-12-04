@@ -18,6 +18,8 @@ export function draftAutofixOff(stateDir: string): boolean {
 export interface DraftRepairFacts {
   /** True when the repo-relative path exists in the checkout or at origin/main. */
   pathExists: (path: string) => boolean;
+  /** True when the repo-relative path is a directory in the checkout. */
+  pathIsDirectory?: (path: string) => boolean;
   /** The slug-named new test the draft lint accepts for a task with this title and these files (placeTest's folder). */
   expectedTestPath: (title: string, files: readonly string[]) => string;
 }
@@ -38,7 +40,7 @@ export const AUTOFIXABLE_DRAFT_CHECKS: ReadonlySet<string> = new Set([
 const GREP_PROOF_CHECKS: ReadonlyArray<string> = ["proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep"];
 
 /** review.ts DIALECT_GREP_PATH_RE: the pattern is everything before the last ` in <path>` whose path looks like one. */
-const GREP_BODY_WITH_PATH = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
+const GREP_BODY_WITH_PATH = /^(.*?)\s+in\s+(\S+)$/i;
 
 const NEW_TEST_PATH = /^test\/[\w./-]+\.test\.[mc]?[jt]s$/;
 const TITLE_ID_TOKEN = /\b(?:W\d+-T\d+|NEW-\d+)\b/g;
@@ -103,22 +105,30 @@ function bracketHoldsProse(title: string, start: number, end: number): boolean {
  *   every line the anchored pattern matched, so the proof still finds its text. Only applied when no other blocking
  *   metacharacter is left, since an escape needs the author's intent.
  * Any other proof, and any other refusal (`..`, an absolute path, a glob), comes back unchanged. */
-export function repairedGrepProof(proof: string, declaredFiles: readonly string[]): { proof: string; fixes: string[] } {
+export function repairedGrepProof(
+  proof: string,
+  declaredFiles: readonly string[],
+  facts: Pick<DraftRepairFacts, "pathExists" | "pathIsDirectory"> = {},
+): { proof: string; fixes: string[] } {
   const unchanged = { proof, fixes: [] };
   const m = /^(\s*grep:\s*)(.*?)\s*$/is.exec(proof);
   if (!m || m[2].includes("\n")) return unchanged;
-  const candidates = declaredFiles.filter((f) => !NEW_TEST_PATH.test(f) && grepProofTargetNamesNoFile(f) === undefined);
+  const candidates = declaredFiles.filter((f) => !NEW_TEST_PATH.test(f)
+    && grepProofTargetNamesNoFile(f) === undefined && (facts.pathExists?.(f) ?? true));
   const fixes: string[] = [];
   let pattern: string;
   let path: string;
   const split = GREP_BODY_WITH_PATH.exec(m[2]);
-  if (!split) {
+  const hasTarget = split !== null && (/[./*]/.test(split[2]) || facts.pathIsDirectory?.(split[2]) === true);
+  if (!hasTarget || !split) {
     if (candidates.length !== 1 || m[2].trim() === "") return unchanged;
     [pattern, path] = [m[2], candidates[0]];
     fixes.push("grep-target");
   } else {
     [pattern, path] = [split[1], split[2]];
-    if (grepProofTargetNamesNoFile(path) !== undefined) {
+    const explicitDirectory = facts.pathIsDirectory?.(path) === true;
+    if (explicitDirectory || grepProofTargetNamesNoFile(path) !== undefined) {
+      if (!explicitDirectory && !/[./*]/.test(path)) return unchanged;
       if (path.includes("..") || path.includes("*") || isAbsolute(path)) return unchanged;
       const dir = `${path.replace(/^\.\//, "").replace(/\/+$/, "")}/`;
       const under = candidates.filter((f) => f.replace(/^\.\//, "").startsWith(dir));
@@ -280,7 +290,7 @@ export function repairDraftedFragment(
           if (!isMap(criterion) || typeof criterionTarget !== "object" || criterionTarget === null) return;
           const proofNode = criterion.get("proof", true);
           if (!isScalar(proofNode) || typeof proofNode.value !== "string" || !proofNode.range) return;
-          const next = repairedGrepProof(proofNode.value, files);
+          const next = repairedGrepProof(proofNode.value, files, facts);
           if (next.fixes.length === 0) return;
           replaceScalar(proofNode, next.proof, JSON.stringify(next.proof), criterionTarget, "proof");
           for (const fix of next.fixes) fixed.add(fix);
