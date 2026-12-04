@@ -78,6 +78,13 @@ test("a grep proof aimed at a directory gets the one declared file under it", ()
   const isTest = { pathIsDirectory: (path: string) => path === "test" };
   assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in test", ["docs/cli-reference.md"], isTest),
     { proof: "grep: parseTasksFromYaml( in test", fixes: [] });
+  // A backticked directory name is still the author's directory target.
+  assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in `test`", ["src/lib/plan.ts"], isTest),
+    { proof: "grep: parseTasksFromYaml( in `test`", fixes: [] });
+  // An unresolved last word of a sentence aimed at a doc is the sentence's own word.
+  const narrate = "grep: Narrate a ledger window in plain text: what the fleet decided, in sequence";
+  assert.deepEqual(repairedGrepProof(narrate, ["docs/cli-reference.md"], { pathExists: () => false }),
+    { proof: `${narrate} in docs/cli-reference.md`, fixes: ["grep-target"] });
   // An `in` inside a quoted source string is no path clause: its final word is not path-shaped.
   const thrown = 'grep: throw new ProviderRoutingPolicyError("preferred provider must be in enabledProviders");';
   assert.deepEqual(repairedGrepProof(thrown, ["src/lib/provider-routing-policy.ts"], { pathExists: () => false }),

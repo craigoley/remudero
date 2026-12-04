@@ -108,18 +108,19 @@ export function grepPatternReadsAsAbsence(pattern: string): boolean {
 
 /** A file whose text is prose, where a trailing `in <word>` is as likely the sentence as a search target. */
 const PROSE_DOCUMENT = /\.(?:md|markdown|mdx|txt|rst|adoc)$/i;
-/** Words and spaces only, no code punctuation: a pattern that reads as a sentence, not a code fragment. */
-const PROSE_SENTENCE = /^[A-Za-z][\w,'’-]*(?:\s+[\w,'’-]+)+$/;
+/** Code punctuation: a pattern holding any is a code fragment, never a sentence. */
+const CODE_PUNCTUATION = /[(){}[\];=<>`"$\\|]/;
 
 /** A `grep:` proof with only the remedies its own text, the task's declared files and the checkout determine, and the
  * fixes made:
  * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared file; one aimed at a directory, by
  *   name or by the checkout, gets the one declared file under it. Only a path-shaped final word can be a target, so
- *   `in enabledProviders");` is pattern text. A path-shaped `in <name>` that names a checkout file, or a directory
- *   holding a declared file, is the author's target; one the checkout does not resolve (`Dockerfile`) is left for the
- *   redraft. A directory the task declares nothing under is pattern text only after a sentence (no code punctuation)
- *   when the one declared file is a prose document; after a code fragment (`parseTasksFromYaml( in test`) it is the
- *   author's directory target, left for the redraft. Two candidates, or none, is no repair. Every declared file is a
+ *   `in enabledProviders");` is pattern text; a quoted or backticked name is still a name. A path-shaped `in <name>`
+ *   that names a checkout file, or a directory holding a declared file, is the author's target. Any other, an
+ *   unresolved name (`Dockerfile`, `sequence`) or a directory the task declares nothing under, is pattern text only
+ *   after a sentence (words, no code punctuation) when the one declared file is a prose document; after a code
+ *   fragment (`parseTasksFromYaml( in test`) or aimed at a script, it is left for the redraft. Two candidates, or none,
+ *   is no repair. Every declared file is a
  *   candidate, so an extensionless `deploy/Dockerfile` is never passed over for the other one; a chosen target the
  *   proof dialect refuses (no extension, review.ts R-12) is still no repair.
  * - `grep-anchor`: a leading `^` and a trailing `$` are line anchors, which the draft lint blocks. Dropping them keeps
@@ -139,14 +140,18 @@ export function repairedGrepProof(
   const fixes: string[] = [];
   let pattern: string;
   let path: string;
-  const split = GREP_BODY_WITH_PATH.exec(m[2]) ?? /^(.*?)\s+in\s+([\w./-]+)$/i.exec(m[2]);
-  const dirPrefix = (dir: string) => { const bare = dir.replace(/^\.\//, "").replace(/\/+$/, ""); return bare === "." || bare === "" ? "" : `${bare}/`; };
+  const dialect = GREP_BODY_WITH_PATH.exec(m[2]);
+  const bare = dialect ? null : /^(.*?)\s+in\s+([`'"]?)([\w./-]+)\2$/i.exec(m[2]);
+  const split: readonly [string, string, string] | null = dialect ? [dialect[0], dialect[1], dialect[2]] : bare ? [bare[0], bare[1], bare[3]] : null;
+  const dirPrefix = (dir: string) => { const root = dir.replace(/^\.\//, "").replace(/\/+$/, ""); return root === "." || root === "" ? "" : `${root}/`; };
   let named = true;
-  if (split !== null && !GREP_BODY_WITH_PATH.test(m[2])) {
-    if (!isDirectory(split[2])) {
-      if (checkout.pathExists?.(split[2]) !== true) return unchanged;
-    } else if (!declaredFiles.some((f) => f.replace(/^\.\//, "").startsWith(dirPrefix(split[2])))) {
-      if (!PROSE_SENTENCE.test(split[1].trim()) || candidates.length !== 1 || !PROSE_DOCUMENT.test(candidates[0])) return unchanged;
+  if (bare !== null && split !== null) {
+    const resolved = isDirectory(split[2])
+      ? declaredFiles.some((f) => f.replace(/^\.\//, "").startsWith(dirPrefix(split[2])))
+      : checkout.pathExists?.(split[2]) === true;
+    if (!resolved) {
+      const sentence = /\s/.test(split[1].trim()) && !CODE_PUNCTUATION.test(split[1]);
+      if (!sentence || candidates.length !== 1 || !PROSE_DOCUMENT.test(candidates[0])) return unchanged;
       named = false;
     }
   }
