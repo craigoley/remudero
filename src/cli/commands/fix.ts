@@ -12,9 +12,9 @@ import { execFileRouted } from "../../lib/spawn-helper.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
-import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
+import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
-import { ASSERTION_DROP, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
+import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
@@ -24,8 +24,10 @@ import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
@@ -35,7 +37,7 @@ import { billingMode } from "../../lib/env.js";
 import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
-import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher } from "../../lib/open-prs-rest.js";
+import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, rollupForAsync, type GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
@@ -71,7 +73,8 @@ import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNoth
 import { readCiGateRequiredNames, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
 import { FIX_CI_WAIT_HANDOFF_STEP, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation } from "../../lib/worker.js";
+import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
@@ -85,7 +88,7 @@ import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/r
 import type { CriterionRefusalClass } from "../../lib/review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
-import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, deriveStrikeHistory, fetchCiFailures, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
+import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
 
 // Functions kept in the entrypoint arrive through this seam, as in DaemonCommandHost.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1140,6 +1143,7 @@ function buildPrerequisitePrDispatchArgs(args: {
       prerequisiteBranch: args.prerequisiteBranch,
     }),
     tools: FIX_WORKER_TOOLS,
+    checkFixFleetHold: true,
     runId: args.runId,
     taskId: args.taskId,
   };
@@ -2224,20 +2228,24 @@ export async function refreshInheritedCensusRefusal(input: InheritedCensusRefres
   }
 }
 
-/** W1-T12546: red failures read at a published head this rung's worktree already holds, or undefined. */
+/** W1-T12546: red failures read at a published head this rung's worktree already holds. */
 async function adoptableEvidenceHead(prUrl: string, head: string, readHead: () => Promise<string | undefined>,
   requiredContexts: Iterable<string> | undefined,
   deps: Pick<Parameters<RunTaskCommandHost["runFixRung"]>[0]["deps"], "readCiRollup" | "fetchCiFailures" | "log">,
-): Promise<CiFailure[] | undefined> {
-  if (!deps.readCiRollup || !deps.fetchCiFailures) return undefined;
+): Promise<{ failures: CiFailure[] } | { declined: "readers_missing" | "rollup_not_red" | "no_failures_at_head" | "head_moved_during_read" }> {
+  if (!deps.readCiRollup || !deps.fetchCiFailures) return { declined: "readers_missing" };
+  let declined: "rollup_not_red" | "no_failures_at_head" | "head_moved_during_read" = "rollup_not_red";
   try {
-    if (checksStateFromRollup(await deps.readCiRollup(prUrl), requiredContexts) !== "red") return undefined;
+    if (checksStateFromRollup(await deps.readCiRollup(prUrl), requiredContexts) !== "red") return { declined };
+    declined = "no_failures_at_head";
     const failures = await deps.fetchCiFailures(prUrl, head);
+    declined = "head_moved_during_read";
     const after = await readHead();
-    return failures.length > 0 && after === head ? failures : undefined;
+    if (failures.length === 0) return { declined: "no_failures_at_head" };
+    return after === head ? { failures } : { declined };
   } catch (e) {
     deps.log("fix.evidence_head_unread", { head_sha: head, reason: `published head checks unreadable: ${String((e as Error)?.message ?? e)}` });
-    return undefined;
+    return { declined };
   }
 }
 
@@ -2469,6 +2477,175 @@ function changeRefusalInstruction(reason: string): string | undefined {
   return undefined;
 }
 
+const ASSERT_MESSAGE_POSITION: Readonly<Record<string, number>> = {
+  ok: 1, fail: 0, equal: 2, notEqual: 2, strictEqual: 2, notStrictEqual: 2,
+  deepEqual: 2, notDeepEqual: 2, deepStrictEqual: 2, notDeepStrictEqual: 2,
+  match: 2, doesNotMatch: 2, partialDeepStrictEqual: 2,
+};
+
+function memberName(node: Expression | Super): string | undefined {
+  if (node.type !== "MemberExpression") return undefined;
+  if (!node.computed && node.property.type === "Identifier") return node.property.name;
+  if (node.computed && node.property.type === "Literal" && typeof node.property.value === "string") return node.property.value;
+  return undefined;
+}
+
+function expectRoot(node: Expression | Super): CallExpression | undefined {
+  if (node.type === "MemberExpression") return expectRoot(node.object);
+  if (node.type !== "CallExpression") return undefined;
+  return node.callee.type === "Identifier" && node.callee.name === "expect" ? node : expectRoot(node.callee);
+}
+
+function assertionMessagePosition(call: CallExpression): number | undefined {
+  const { callee, arguments: args } = call;
+  if (callee.type === "Identifier") return callee.name === "assert" ? 1 : undefined;
+  if (callee.type !== "MemberExpression") return undefined;
+  const receiver = callee.object;
+  if (!(receiver.type === "Identifier" && receiver.name === "assert") && memberName(receiver) !== "assert") return undefined;
+  const method = memberName(callee);
+  if (method === undefined) return undefined;
+  if (Object.hasOwn(ASSERT_MESSAGE_POSITION, method)) return ASSERT_MESSAGE_POSITION[method];
+  if (["throws", "doesNotThrow", "rejects", "doesNotReject"].includes(method)) {
+    const second = args[1];
+    return second?.type === "TemplateLiteral" || (second?.type === "Literal" && typeof second.value === "string") ? 1 : 2;
+  }
+  return args.length; // Includes ifError and registered t.assert methods with no known message position.
+}
+
+function assertionStatement(node: AnyNode, parent?: AnyNode): string | undefined {
+  if (node.type !== "CallExpression" && node.type !== "MemberExpression") return undefined;
+  const expect = expectRoot(node);
+  if (expect && ((parent?.type === "MemberExpression" && parent.object === node) ||
+    (parent?.type === "CallExpression" && parent.callee === node))) return undefined;
+  const call = expect ?? (node.type === "CallExpression" ? node : undefined);
+  if (!call) return undefined;
+  const message = expect ? 1 : assertionMessagePosition(call);
+  if (message === undefined) return undefined;
+  // Normalize formatting without discarding the expected value or the matcher arguments.
+  return JSON.stringify(node, (key, value) => {
+    if (["start", "end", "loc", "raw"].includes(key)) return undefined;
+    if (key === "arguments" && value === call.arguments) {
+      return call.arguments.filter((_, index) => index !== message);
+    }
+    return typeof value === "bigint" ? String(value) : value;
+  });
+}
+
+type ProofTestAssertions = { title: string; assertions: string[] };
+
+function proofTestAssertions(source: string, path: string, names: readonly string[]): Map<string, ProofTestAssertions> {
+  const js = /\.[cm]?ts$/.test(path) ? stripTypeScriptTypes(source, { mode: "strip" }) : source;
+  const tests = new Map<string, ProofTestAssertions>();
+  const occurrences = new Map<string, number>();
+  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: string[]): void => {
+    const statement = active && assertionStatement(node, parent);
+    if (statement) active.push(statement);
+    let context: { callback: AnyNode; title: string; assertions?: string[] } | undefined;
+    if (node.type === "CallExpression") {
+      const { callee, arguments: [label] } = node;
+      const testVerb = callee.type === "Identifier" ? callee.name
+        : callee.type === "MemberExpression" && callee.object.type === "Identifier" &&
+            ["only", "skip", "todo", "concurrent"].includes(memberName(callee) ?? "") ? callee.object.name
+        : memberName(callee);
+      const callback = node.arguments.findLast(arg => arg.type === "ArrowFunctionExpression" || arg.type === "FunctionExpression");
+      const name = label?.type === "Literal" && typeof label.value === "string" ? label.value
+        : label?.type === "TemplateLiteral" && label.expressions.length === 0 ? label.quasis[0]?.value.cooked ?? undefined : undefined;
+      if (callback && ["test", "it", "describe", "suite"].includes(testVerb ?? "")) {
+        const title = name === undefined ? prefix : prefix ? `${prefix} ${name}` : name;
+        context = { callback, title };
+        if (name !== undefined && (testVerb === "test" || testVerb === "it") && names.some(proof => title.includes(proof))) {
+          const occurrence = (occurrences.get(title) ?? 0) + 1;
+          occurrences.set(title, occurrence);
+          const assertions: string[] = [];
+          tests.set(JSON.stringify([title, occurrence]), { title, assertions });
+          context.assertions = assertions;
+        }
+      }
+    }
+    for (const value of Object.values(node)) {
+      for (const child of Array.isArray(value) ? value : [value]) {
+        if (child === null || typeof child?.type !== "string") continue;
+        if (context && context.callback === child) walk(child, node, context.title, context.assertions);
+        else walk(child, node, prefix, active);
+      }
+    }
+  };
+  walk(parse(js, { ecmaVersion: "latest", sourceType: "module" }), undefined, "");
+  return tests;
+}
+
+type ProofAssertionRemoval = { file: string; test_title: string; count: number };
+
+async function readProofAssertionRemovals(
+  worktree: string, base: string, head: string, names: readonly string[], unread: (detail: { error: string; file?: string }) => void,
+): Promise<ProofAssertionRemoval[]> {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
+  const readFailed = (error: unknown) => {
+    unread({ error: String(error) });
+    return undefined;
+  };
+  const diff = await git(["diff", "--name-status", "--find-renames", "--diff-filter=DMRT", "-z", base, head, "--"])
+    .catch(readFailed);
+  if (diff === undefined) return [];
+  // Compare with the main history actually incorporated by each head. The live main tree may
+  // include edits neither head merged, and the fix round must still answer for its own edits.
+  const mainTip = await git(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    .then(sha => sha.trim(), () => undefined);
+  const mainRange = mainTip === undefined ? undefined : await Promise.all([
+    git(["merge-base", base, mainTip]),
+    git(["merge-base", head, mainTip]),
+  ]).then(([start, end]) => [start.trim(), end.trim()] as const, readFailed);
+  const mainAdvanced = mainRange !== undefined && mainRange[0] !== mainRange[1];
+  const readMainProofs = async (ref: string, path: string) => {
+    if (!(await git(["ls-tree", ref, "--", path])).trim()) return undefined;
+    return proofTestAssertions(await git(["show", `${ref}:${path}`]), path, names);
+  };
+  const fields = diff.split("\0");
+  const removed: ProofAssertionRemoval[] = [];
+  for (let i = 0; i < fields.length - 1;) {
+    const status = fields[i++]!;
+    const file = fields[i++]!;
+    const destination = status.startsWith("R") ? fields[i++]! : file;
+    if (!ASSERTION_TEST_FILE.test(file)) continue;
+    try {
+      const before = proofTestAssertions(await git(["show", `${base}:${file}`]), file, names);
+      if (before.size === 0) continue;
+      const after = status === "D" || !ASSERTION_TEST_FILE.test(destination) ? new Map<string, ProofTestAssertions>()
+        : proofTestAssertions(await git(["show", `${head}:${destination}`]), destination, names);
+      let mainBefore: Map<string, ProofTestAssertions> | undefined;
+      let mainAfter: Map<string, ProofTestAssertions> | undefined;
+      if (mainAdvanced) {
+        try {
+          const [prior, current] = await Promise.all([
+            readMainProofs(mainRange[0], file), readMainProofs(mainRange[1], file),
+          ]);
+          mainAfter = current ?? (destination !== file ? await readMainProofs(mainRange[1], destination) : undefined);
+          mainBefore = prior;
+        } catch (error) {
+          unread({ file, error: String(error) });
+        }
+      }
+      for (const [key, test] of before) {
+        const kept = new Set(after.get(key)?.assertions);
+        const oldMain = new Set(mainBefore?.get(key)?.assertions);
+        const newMain = new Set(mainAfter?.get(key)?.assertions);
+        const expected = test.assertions.filter(assertion => !oldMain.has(assertion) || newMain.has(assertion));
+        // A merge can replace an old main assertion. The round must keep the replacement, too.
+        if (mainBefore?.has(key)) {
+          for (const assertion of newMain) {
+            if (!oldMain.has(assertion) && !expected.includes(assertion)) expected.push(assertion);
+          }
+        }
+        const count = expected.filter(assertion => !kept.has(assertion)).length;
+        if (count > 0) removed.push({ file, test_title: test.title, count });
+      }
+    } catch (error) {
+      unread({ file, error: String(error) });
+    }
+  }
+  return removed;
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
@@ -2650,6 +2827,30 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     proofDiscriminationEvidenceFromCriteria(review.criteria) !== undefined;
   let strikes = 0;
   let retriggers = 0;
+  type FixPreparationPhase = "base-refresh" | "census-snapshot" | "routing-evidence";
+  const logWorkerSpawnWithheld = (row: Record<string, unknown>) => deps.log("worker.spawn_withheld", row);
+  const finishWithheldSpawn = (hold: WorkerAdmissionHold, phase: FixPreparationPhase | "worker-start",
+    headSha: string, roundId = `${opts.runId}:${strikes + retriggers + 1}:${systemClock.now()}`,
+    joinFields: Record<string, unknown> = {}): FixRungOutcome => {
+    const detail = describeWorkerAdmissionHold(hold);
+    deps.log("fix.done", { ...joinFields, task_id: opts.taskId, run_id: opts.runId,
+      pr_number: prNumber, pr_url: opts.prUrl, round_id: roundId, head_sha: headSha,
+      ...(deps.branchClaim ? { branch_claim_run_id: deps.branchClaim.id() } : {}),
+      strike: strikes + 1, round: strikes === 0 ? "resume" : "fresh", subtype: "spawn_withheld",
+      hold: detail, phase, worker_exit: "not_spawned", cost_usd: 0, num_turns: 0 });
+    deps.branchClaim?.release();
+    return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "spawn-withheld",
+      standDownReason: `${detail} (${phase})` });
+  };
+  const readFleetHold = () => opts.config.root === undefined ? undefined : fleetAdmissionHold(opts.config.root);
+  // A hold standing when the round began was weighed by the admission that started it, and the spawn boundary re-reads
+  // it (W1-T8141: an operator PAUSE does not end a running round). A preparation boundary ends on a hold since then.
+  const entryHold = readFleetHold();
+  const checkPreparationHold = (phase: FixPreparationPhase, headSha: string): FixRungOutcome | undefined => {
+    const hold = readFleetHold();
+    return hold === undefined || hold.revision === entryHold?.revision ? undefined
+      : finishWithheldSpawn(hold, phase, headSha);
+  };
   let needsDesignRefunds = 0;
   let needsDesignNote: string | undefined;
   const branchClaimLost = (): FixRungOutcome | undefined => {
@@ -2677,6 +2878,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // A successful CI wait allows review, which switches the rung back to review evidence.
   let noReviewYet = opts.ciFailures !== undefined;
   let currentCiFailures = opts.ciFailures;
+  let handedCheckEvidence: Parameters<typeof publishedAdvanceDecision>[0]["handed"];
   let partialFixCi = false;
   const routingCapabilities = opts.stepUpMount ? loadMounts(mountsPath(repoRoot)).capabilities : undefined;
   // W1-T2804: the head sha THIS rung's most recent gate read judged. Seeded from the dispatching
@@ -2688,6 +2890,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let checksRead: { state?: string; redChecks?: readonly string[]; waited: boolean } = { waited: false,
     state: opts.ciEvidenceDisagreement?.rollup.checks_state, redChecks: opts.ciEvidenceDisagreement?.rollup.red_checks };
   const noteCiWait = (ci: CiGateOutcome | "green" | "red" | "timeout"): void => {
+    handedCheckEvidence = undefined;
     const state = host.ciGateState(ci);
     checksRead = { state: state === "timeout" ? "pending" : state, waited: true };
   };
@@ -2930,6 +3133,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return { outcome: "stood_down", review, strikes, retriggers, reason: prePushStandDown.reason, standDownReason: prePushStandDown.reason };
     }
     try {
+      handedCheckEvidence = undefined;
       const pushed = await push();
       if (isFixRoundPushReceipt(pushed)) roundPushReceipt = pushed;
       return undefined;
@@ -3525,7 +3729,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               reason,
             });
             deps.say(`fix rung: BASE REFRESH requested with no strike spent — ${reason}: ${opts.prUrl}`);
-            return { outcome: "base_refreshed", review, strikes, retriggers, reason };
+            return checkPreparationHold("base-refresh", review.headSha) ??
+              { outcome: "base_refreshed", review, strikes, retriggers, reason };
           }
           deps.log("fix.base_refresh_failed", {
             strike: strikes + 1,
@@ -3543,6 +3748,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         });
       }
     }
+    const heldAfterRefresh = checkPreparationHold("base-refresh",
+      currentMergeConflict === undefined ? review.headSha : currentPinnedSha ?? review.headSha);
+    if (heldAfterRefresh) return heldAfterRefresh;
 
     if (!consultedThisRound && (roundRows.some(row => row.step === "fix.dispatch" || row.step === "fix.retrigger") || !opts.progressDecision)) {
       const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
@@ -4227,13 +4435,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const prerequisiteWorkerId = host.fixWorkerRunId(opts.runId, "prerequisite", systemClock.now());
         const prerequisiteReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, prerequisiteWorkerId, fixLaneBenchmarkWork(opts.task, deps.ledgerPath),
           { prUrl: opts.prUrl, roundId: prerequisiteWorkerId });
-        const spawnOutcome = await host.withPredecessorTranscriptCopies(dispatchArgs, {
+        const spawnOutcome = await host.withPredecessorTranscriptCopies({ ...dispatchArgs, logWorkerSpawnWithheld }, {
           root: opts.config.root, taskId: opts.taskId, excludeRunId: prerequisiteWorkerId,
         }, (args) => host.spawnFixWorkerBounded({ ...deps, spawn: prerequisiteReceipt.spawn }, args, {
           runId: opts.runId, taskId: opts.taskId,
         }), deps.log);
         // W1-T14916: a prerequisite worker that never started opened no PR and was refused nothing: no escalation,
         // no exhausted rung and no "completed-no-pr" outcome, so a later round dispatches it again.
+        if (spawnOutcome.kind === "spawned" && spawnOutcome.result.spawnWithheld) {
+          return finishWithheldSpawn(spawnOutcome.result.spawnWithheld, "worker-start", review.headSha,
+            prerequisiteWorkerId, prerequisiteReceipt.joinFields());
+        }
         if (spawnOutcome.kind === "spawned" && spawnOutcome.result.notStarted !== undefined) {
           deps.branchClaim?.release();
           return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "admission-abandoned",
@@ -4775,6 +4987,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const { harnessCommits: fixHarnessOwnsGit, cashTools: fixCashTools } = host.fixRoundGitOwnership(opts.config);
     const fixCensusApplies = host.fixCensusAppliesToRepo(opts.reviewBase.repo, deps.log);
     const censusSnapshotPath = fixHarnessOwnsGit && fixCensusApplies ? await deps.writeFixCensusSnapshot?.(opts.worktreePath, deps.log) : undefined;
+    const heldAfterCensus = checkPreparationHold("census-snapshot", priorHeadSha);
+    if (heldAfterCensus) return heldAfterCensus;
     if (fixHarnessOwnsGit && fixCensusApplies && !deps.writeFixCensusSnapshot) {
       deps.log("fix.census_snapshot", { outcome: "unavailable", reason: "snapshot producer is not wired" });
     }
@@ -4895,11 +5109,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     // W1-T5535: a mount that names its provider bypasses the auction, so there is nothing to learn for.
     // W1-T15387: the learner weighs each arm on this kind of red, at this round, on this PR, over its lane-wide record.
+    const heldBeforeRouting = checkPreparationHold("routing-evidence", priorHeadSha);
+    if (heldBeforeRouting) return heldBeforeRouting;
     const learnedArms = strikeMount.provider === undefined ? await fixLearnedArmsFor(deps, { strike: attempt, round }, {
       taskId: opts.taskId, prUrl: opts.prUrl,
       ...fixRedKindOf({ mode: fixMode, ci_failures: priorCiFailures?.map(f => f.name),
         unmet_claims: unmet.map(criterion => criterion.claim), reviewer_proof_failures: reviewerProofFailures(unmet) }),
     }) : undefined;
+    const heldAfterRouting = checkPreparationHold("routing-evidence", priorHeadSha);
+    if (heldAfterRouting) return heldAfterRouting;
     const fixArgs: SpawnWorkerArgs = {
       cwd: opts.worktreePath,
       permissionMode: "bypassPermissions",
@@ -4930,6 +5148,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // candidate read `undefined` and the reclaim kill never fired on the process it exists to stop.
       runId: opts.runId,
       taskId: opts.taskId,
+      checkFixFleetHold: true,
+      logWorkerSpawnWithheld,
       ...(learnedArms ? { providerRouting: { learnedArms } } : {}),
       ...(lowerTier !== undefined && startReason === undefined ? { economyFirst: {
         codexCapability: lowerTier, onDecision: (reason) => { startReason = reason; },
@@ -5044,22 +5264,35 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         reason: "remote branch head read failed; no published advance was established" }); }
       // A retained unpublished commit is still this round's existing recovery input, not proof the PR moved.
       if (publishedHead !== undefined && publishedHead !== priorHeadSha) {
-        const adopted = !evidenceHeadAdopted && priorCiFailures !== undefined && publishedHead === roundBase.baseSha
-          ? await adoptableEvidenceHead(opts.prUrl, publishedHead,
+        const advance = publishedAdvanceDecision({ snapshotHeadSha: priorHeadSha, publishedHead,
+          roundBaseSha: roundBase.baseSha, handed: handedCheckEvidence });
+        handedCheckEvidence = undefined;
+        if (advance.kind === "continue_on_handed_head") {
+          deps.log("fix.evidence_head_adopted", { head_sha: priorHeadSha, current_head_sha: advance.headSha,
+            red_checks: [...new Set((currentCiFailures ?? []).map((f) => f.name))], source: "live_round_handoff" });
+          review = { ...review, headSha: advance.headSha };
+          currentPrHeadSha = advance.headSha;
+          continue;
+        }
+        const adoption = evidenceHeadAdopted ? { declined: "adoption_spent" }
+          : priorCiFailures === undefined || publishedHead !== roundBase.baseSha ? { declined: "not_ci_evidence" }
+          : await adoptableEvidenceHead(opts.prUrl, publishedHead,
             () => (deps.readRemoteBranchHead ?? lsRemoteBranchHead)(opts.worktreePath, opts.branch),
-            opts.requiredContexts ?? ghRequiredStatusCheckContexts(opts.reviewBase.owner, opts.reviewBase.repo), deps) : undefined;
-        if (adopted) {
+            opts.requiredContexts ?? ghRequiredStatusCheckContexts(opts.reviewBase.owner, opts.reviewBase.repo), deps);
+        if ("failures" in adoption) {
+          const { failures } = adoption;
           evidenceHeadAdopted = true;
           deps.log("fix.evidence_head_adopted", { head_sha: priorHeadSha, current_head_sha: publishedHead,
-            red_checks: [...new Set(adopted.map((f) => f.name))] });
-          currentCiFailures = adopted;
-          for (const f of adopted) everRedCiCheckNames.add(f.name);
+            red_checks: [...new Set(failures.map((f) => f.name))] });
+          currentCiFailures = failures;
+          for (const f of failures) everRedCiCheckNames.add(f.name);
           review = { ...review, headSha: publishedHead };
           currentPrHeadSha = publishedHead;
           continue;
         }
         const reason = `published branch advanced from ${priorHeadSha} to ${publishedHead} before the worker started; the ordinary sweep must read fresh exact-head failure evidence`;
-        deps.log("fix.evidence_head_superseded", { head_sha: priorHeadSha, current_head_sha: publishedHead, worktree_head_sha: roundBase.baseSha, reason });
+        deps.log("fix.evidence_head_superseded", { head_sha: priorHeadSha, current_head_sha: publishedHead,
+          worktree_head_sha: roundBase.baseSha, reason, adoption_declined: adoption.declined });
         deps.log("fix.stood_down", { head_sha: priorHeadSha, current_head_sha: publishedHead, site: "rung.evidence_head", reason });
         return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
       }
@@ -5093,7 +5326,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         deps.log("fix.economy_escalated", { strike: attempt, round_id: roundId, pr_number: prNumber,
           repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha,
           from: lowerTier, to: mountTier, from_model: escalation.fromModel, to_model: result?.servedModel ?? null,
-          ...(result?.servedModel == null ? { to_model_reason: result?.servedModelReason ?? result?.notStarted ??
+          ...(result?.servedModel == null ? { to_model_reason: result?.servedModelReason ??
+            (result?.spawnWithheld ? result.subtype : result?.notStarted) ??
             (result ? "the provider reported no served model" : spawnOutcome.kind) } : {}),
           failed_round_id: escalation.failedRoundId, cause: escalation.cause });
       }
@@ -5140,6 +5374,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       fixResult = deps.account(spawnOutcome.result);
       const servedFields = fixReceipt.ledgerFields(fixResult);
       learnedArms?.settle?.(fixServedArm(servedFields, fixResult));
+      if (fixResult.spawnWithheld) {
+        const withheld = finishWithheldSpawn(fixResult.spawnWithheld, "worker-start", priorHeadSha, roundId, fixReceipt.joinFields());
+        recordFixLearningsOutcome("no_push");
+        return withheld;
+      }
       if (fixResult.notStarted === "admission-abandoned") {
         if (recheck) await recheck.refresh(roundId);
         deps.log("fix.done", { ...fixReceipt.joinFields(), round_id: roundId, head_sha: priorHeadSha,
@@ -5213,7 +5452,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
 
     const censusCheck = await host.checkFixCensusSnapshotAsync(opts.worktreePath, await censusSnapshotForCheck(opts.worktreePath,
       censusSnapshotPath, currentMergeConflict !== undefined, deps.writeFixCensusSnapshot, deps.log), deps.log);
-    const workerHeadCreatedLocally = host.workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore);
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
       return base === undefined ? undefined : renameDodgeAt(base, head);
@@ -5680,6 +5918,30 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     const pushThrew = (error: unknown): Extract<FixRoundLanding, { landed: false }> => ({ landed: false, outcome: "failed", reason: String((error as Error)?.message ?? error).slice(0, 500) });
     const unlandedStrikes = () => (strikes === attempt ? attempt - 1 : strikes);
+    const refuseRemovedProofAssertions = async (head: string | undefined): Promise<FixRungOutcome | undefined> => {
+      if (!roundStartSha || !head || roundStartSha === head) return undefined;
+      const fields = { round_id: roundId, head_sha: priorHeadSha, strike: attempt, round, mode: fixMode };
+      const unread = ({ error, file }: { error: string; file?: string }) => deps.log("fix.round_commits_read_error", {
+        ...fields, site: "rung.proof_assertions", file, error: error.slice(0, 500),
+      });
+      if (opts.task.acceptance === undefined) {
+        unread({ error: "resolved task acceptance is unavailable" });
+        return undefined;
+      }
+      const names = opts.task.acceptance.flatMap(({ proof }) => {
+        const parsed = proof && parseWhitelistedProof(proof, opts.reviewBase);
+        return parsed && parsed.kind === "test" && parsed.nameFiltered ? [parsed.label] : [];
+      });
+      if (names.length === 0) return undefined;
+      const removed = await readProofAssertionRemovals(opts.worktreePath, roundStartSha, head, names, unread);
+      if (removed.length === 0) return undefined;
+      const reason = "assertion-removed";
+      for (const removal of removed) deps.log("fix.commit_refused", { ...fields, ...removal, reason });
+      deps.log("fix.stood_down", { ...fields, reason });
+      harnessCommitRefused = true;
+      logFixDone(undefined, "commit_refused");
+      return finish({ outcome: "stood_down", review, strikes: unlandedStrikes(), retriggers, reason, standDownReason: reason });
+    };
     const notLandedOutcome = (landing: Extract<FixRoundLanding, { landed: false }>): FixRungOutcome => ({ outcome: "stood_down", review,
       strikes: unlandedStrikes(), retriggers, reason: `fix round push did not land (${landing.outcome})`, standDownReason: `fix round push did not land (${landing.outcome}): ${landing.reason}` });
     const selfCheckBeforePush = async (): Promise<void> => {
@@ -5859,6 +6121,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let green = false;
       if (requeued) {
         try {
+          handedCheckEvidence = undefined;
           const ci = await deps.waitForCiGreen(opts.prUrl, deps.log);
           const handoff = ciHandoff(ci);
           if (handoff) { logFixDone(); return finish(handoff); }
@@ -5917,7 +6180,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const refusalExcerpt = refusalExcerptFromFixReport(fixReport) ?? (remedy === "amendment-proposed"
         ? refusalExcerptForNeedsDesign(fixAction.reason, NEEDS_DESIGN_AMENDMENT_CLASS[sorted.kind]) : undefined);
-      const keepDesignDiff = async (): Promise<{ fields?: Record<string, unknown>; landing?: Extract<FixRoundLanding, { landed: true }> }> => {
+      const keepDesignDiff = async (): Promise<{
+        fields?: Record<string, unknown>;
+        landing?: Extract<FixRoundLanding, { landed: true }>;
+        assertionRefusal?: FixRungOutcome;
+      }> => {
         if (roundStartSha === undefined || currentMergeConflict !== undefined) return {};
         const base = roundStartSha;
         const refused = (reason: string) => ({ fields: { kept_diff_outcome: "refused", kept_diff_reason: reason } });
@@ -5945,6 +6212,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           await selfCheckBeforePush();
           const rename = await checkRoundRename("HEAD");
           if (rename !== undefined) return refused(rename);
+          const assertionRefusal = await refuseRemovedProofAssertions(candidate);
+          if (assertionRefusal) return { assertionRefusal };
           const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
             candidate, "rung.needs_design");
@@ -5959,6 +6228,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       };
       const kept = await keepDesignDiff();
+      if (kept.assertionRefusal) return kept.assertionRefusal;
       // W1-T13046: the hold names what it covers, so the sweep splits those criteria out or rebuilds, never all of them.
       deps.log("fix.needs_design", { reason: fixAction.reason, head_sha: priorHeadSha, contract_revision: currentContractRevision,
         covers_criteria: (evidence.review?.unmetCriteria ?? []).map((criterion) => criterion.claim),
@@ -5999,7 +6269,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const paths = [...new Set(fixAction.paths)].sort();
       let landing: FixRoundLanding | undefined;
       let heldPaths: string[] = [];
-      const pushScopeRepair = async (): Promise<string | undefined> => {
+      const pushScopeRepair = async (): Promise<string | FixRungOutcome | undefined> => {
         if (roundStartSha === undefined || currentMergeConflict !== undefined || harnessCommitRefused || !fixLeftEdits()) return undefined;
         const base = roundStartSha;
         let partialHead: string | undefined;
@@ -6022,6 +6292,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           expectedHeadShaForPush = partialHead;
           renameRefusal = await checkRoundRename("HEAD");
           if (renameRefusal) return undefined;
+          const assertionRefusal = await refuseRemovedProofAssertions(partialHead);
+          if (assertionRefusal) return assertionRefusal;
           // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
           // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
           const candidate: string = partialHead;
@@ -6103,6 +6375,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (workflowPaths.length > 0 || instrumentPaths.length > 0 || unfiledScope) {
         const scopeKind = workflowPaths.length > 0 ? "workflow" : instrumentPaths.length > 0 ? "instrument" : "unfiled";
         const repairedHead = await pushScopeRepair();
+        if (typeof repairedHead === "object") return repairedHead;
         if (renameRefusal) {
           refuseRename(renameRefusal);
           continue;
@@ -6170,6 +6443,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       }
       const repairedHead = await pushScopeRepair();
+      if (typeof repairedHead === "object") return repairedHead;
       if (renameRefusal) {
         refuseRename(renameRefusal);
         continue;
@@ -6321,6 +6595,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       refuseRename(renameRefusal);
       continue;
     }
+    const assertionRefusal = await refuseRemovedProofAssertions(expectedHeadShaForPush);
+    if (assertionRefusal) return assertionRefusal;
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
       const priorHeadSha = opts.guardRoundHead && fixHarnessOwnsGit && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
@@ -6344,7 +6620,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         prUrl: opts.prUrl,
         source: "fix",
         worker: fixResult,
-        workerHeadCreatedLocally,
+        // Read after the harness commits a shell-less worker's edits: that commit is the worker's own work.
+        workerHeadCreatedLocally: host.workerCreatedCurrentHead(opts.worktreePath, workerHeadReflogBefore),
         priorHeadSha,
       },
       {
@@ -6440,10 +6717,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // blocker). Refresh the failing-check content best-effort; a missing/
       // throwing fetchCiFailures still corrects the MODE via `noReviewYet`.
       noReviewYet = true;
-      if (resumed?.failure === "check" && (resumed.ciFailures?.length ?? 0) > 0) {
-        // W1-T13991: the red the sweep handed this round, read on this head; a lagging rollup cannot drop it.
-        currentCiFailures = resumed.ciFailures;
-        for (const f of currentCiFailures ?? []) everRedCiCheckNames.add(f.name);
+      if (resumed?.failure === "check") {
+        try {
+          const { owner, repo } = opts.reviewBase;
+          // The sweep's ordinary failure reader can use the PR's current rollup even when given a SHA.
+          const failures = resumed.ciFailures?.length ? resumed.ciFailures : await fetchCiFailuresAsync(owner, repo,
+            await rollupForAsync(owner, repo, resumed.headSha, args => ghJsonAsync(args, undefined, undefined, { fresh: true })));
+          handedCheckEvidence = { headSha: resumed.headSha, failureCount: failures.length };
+          currentCiFailures = failures;
+          for (const f of failures) everRedCiCheckNames.add(f.name);
+        } catch (error) {
+          deps.log("fix.ci_failures_fetch_error", { strike: strikes, error: String(error) });
+        }
       } else if (deps.fetchCiFailures) {
         try {
           currentCiFailures = await deps.fetchCiFailures(opts.prUrl, ciGateSha(ci));

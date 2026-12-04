@@ -6,6 +6,7 @@
  * FIXED round, and the routing learner credited the arm. These tests drive the real runFixRung.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,6 +73,8 @@ async function round(opts: {
       log: (step, extra) => { rows.push({ ts: new Date().toISOString(), task_id: TASK, step, ...extra }); },
       say: () => {}, account: (result) => result,
       worktreeHasUncommittedChanges: () => true,
+      // The pushed head's provenance is read from the worktree, never from GitHub.
+      readHeadShaForProvenance: () => execFileSync("git", ["-C", opts.worktree, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
       harnessCommitForShellLessWorker: (input) => harnessCommitForShellLessWorker(input,
         { commit: () => ({ committed: true, sha: typeof opts.committed === "string" ? opts.committed : opts.committed(), undeclared: [] }), ahead: () => 1 }),
     },

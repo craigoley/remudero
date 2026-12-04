@@ -24,7 +24,7 @@ import * as census from "#scripts/census-precheck.mjs";
 // @ts-ignore the executable .mjs module has no declaration file.
 import * as author from "#scripts/preflight-author.mjs";
 // @ts-ignore the executable .mjs module has no declaration file.
-import { countFixtureCopiesInTexts, listFixtureCopyFiles } from "#scripts/fixture-copy-census.mjs";
+import { codeOnlyText, countFixtureCopiesInTexts, listFixtureCopyFiles } from "#scripts/fixture-copy-census.mjs";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -403,10 +403,31 @@ test("W1-T12511 criterion 6: authorCensusPrecheckArgs passes --counts-only, so t
 });
 
 test("W1-T12511 criterion 7: replaying the W1-T12842 fixture-copy growth (ledgerHelperNames 53 > 51) refuses at the counts step, before any census suite or the static step", (t) => {
-  // The real population: every test file that declares a ledger helper, and the real baseline (51).
+  // The real population: every test file that declares a ledger helper, and the real baseline. Since W1-T15279 the
+  // census also counts a generic (`function name<T>(`) or async-arrow (`const name = async (`) declaration, so the
+  // real tree sits at its ceiling of 56.
   const texts: [string, string][] = (listFixtureCopyFiles(REPO_ROOT) as string[]).map((name) => [name, readFileSync(join(REPO_ROOT, "test", name), "utf8")]);
-  const bearing = texts.filter((entry) => countFixtureCopiesInTexts([entry]).ledgerHelperNames > 0);
-  const baseline = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/fixture-copy-baseline.json"), "utf8"));
+  const realBearing = texts.filter((entry) => countFixtureCopiesInTexts([entry]).ledgerHelperNames > 0);
+  const current = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/fixture-copy-baseline.json"), "utf8"));
+  const live = countFixtureCopiesInTexts(realBearing).ledgerHelperNames;
+  assert.equal(live, 56, "the real tree under the widened grammar");
+  assert.equal(current.ledgerHelperNames, live, "main sits at the ceiling of the real baseline");
+  // W1-T12842's tree: the same files as the pre-W1-T15279 grammar read them. Each generic or async-arrow declaration
+  // (found in code only, never in literal text) is renamed out, one letter, so offsets stay put.
+  const widenedForm = /\b(function\s+|const\s+)([A-Za-z]*[Ll]edger[A-Za-z]*)(?=\s*<|\s*(?::[^=\n]+)?=\s*(?:async\b|<))/g;
+  const renamed = new Set<string>();
+  const bearing = realBearing.map(([name, text]): [string, string] => {
+    let out = text;
+    for (const m of codeOnlyText(text).matchAll(widenedForm)) {
+      renamed.add(m[2]!);
+      const at = m.index! + m[1]!.length;
+      out = out.slice(0, at) + m[2]!.replace("edger", "edgxr") + out.slice(at + m[2]!.length);
+    }
+    return [name, out];
+  });
+  assert.deepEqual([...renamed].sort(), ["runLedgerCompaction", "watchLedgerReads", "withIsolatedLedger", "withLedger", "withLedgerRoot"],
+    "exactly the five names W1-T15279 brought into the count");
+  const baseline = { ...current, ledgerHelperNames: current.ledgerHelperNames - renamed.size };
   const base = countFixtureCopiesInTexts(bearing).ledgerHelperNames;
   assert.equal(baseline.ledgerHelperNames, 51);
   assert.equal(base, 51, "main sits at the ceiling, as it did when W1-T12842 crossed it");
@@ -437,4 +458,14 @@ test("W1-T12511 criterion 7: replaying the W1-T12842 fixture-copy growth (ledger
   assert.equal(refused.staticCall, undefined, "the static step never started");
   assert.equal(refused.receipt.steps.find((s: { name: string }) => s.name === "census-precheck")?.ok, false);
   assert.ok(!refused.receipt.steps.some((s: { name: string }) => s.name === "static-preflight"), "no static step on the receipt");
+
+  // Beside the replay: the same growth on today's real tree and real baseline (56) is refused at the counts step too.
+  assert.equal(countFixtureCopiesInTexts([...realBearing, ["w1-t12842-replay.test.ts", growth]]).ledgerHelperNames, 58);
+  const today = authorCensus(t, changedTree(t, {
+    "scripts/fixture-copy-baseline.json": JSON.stringify(current),
+    ...Object.fromEntries(realBearing.map(([name, text]) => [`test/${name}`, text])),
+  }, { "test/w1-t12842-replay.test.ts": growth }));
+  assert.equal(today.status, 1, today.err.join("\n"));
+  assert.ok(today.err.some((l) => /^ {2}fixture-copy: ledgerHelperNames 58 > baseline 56 — build the fixture with test\/helpers\//.test(l)), today.err.join("\n"));
+  assert.deepEqual(today.seams, { admitted: 0, measured: 0, suites: 0 }, "the real tree's growth starts no census suite either");
 });

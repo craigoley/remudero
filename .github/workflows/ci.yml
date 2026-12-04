@@ -2862,9 +2862,10 @@ jobs:
     name: mutation-ratchet
     runs-on: ubuntu-26.04
     if: github.event_name == 'pull_request' # W1-T1033: PR-only; see the `on:` block above.
-    # W1-T10217: a PR's first Stryker run is cold and a cancelled one caches nothing; 10m cut off 5 cold runs.
-    # 32m = the slowest projected cold job (22.4m) x one head's measured pace spread (1.38x); see its test.
-    timeout-minutes: 32
+    # A cancelled cold Stryker run saves no incremental cache. On #21617, the 32m cap
+    # cut off two runs at 313/363 and 338/363 mutants. The slower run projects to 37.1m
+    # at its observed pace; 45m allows for runner variation and remains below ci-gate's 75m wait.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
