@@ -11,7 +11,7 @@ import { assertCleanBoot, billingMode, buildWorkerEnv } from "#src/lib/env.js";
 import { loadProposalRegistry, proposalShardDir } from "#src/lib/inbox.js";
 import { BAKEOFF_CANDIDATES, scoreCandidate } from "#src/lib/inbox-bakeoff.js";
 import { readJudgeShadowPoolRecord, recordJudgeReplayFigures } from "#src/lib/judge-shadow.js";
-import { appendLedger, type LedgerActor } from "#src/lib/ledger.js";
+import { appendLedger, type LedgerActor, type LedgerLine } from "#src/lib/ledger.js";
 import {
   measurementCadenceChildMain, measurementCadenceChildRunner, noteMeasurementCadencePhase, type MeasurementCadenceRunResult,
   readMeasurementCadenceCompletions,
@@ -417,6 +417,104 @@ test("an interrupted bake-off that spent something stays trialed and is publishe
     assert.equal(draftFleetRefusalReconciliation, true);
     assert.deepEqual(after, prior);
   });
+
+  for (const scenario of ["paid-before-score", "partial-sibling", "other-producer-score", "all-scored", "returned-draft",
+    "completed-cadence", "split-card", "unrelated-card", "earlier-claim", "sibling-unclaimed"] as const) {
+    await t.test(`a published legacy interruption preserves unscored cash siblings (${scenario})`, async (t) => {
+      const sol = { ...cash, model: "gpt-6.2-sol", efforts: ["low", "medium", "high"] };
+      const sibling = scenario === "earlier-claim" ? cash : { ...sol, model: "gpt-6.1-terra" };
+      const solKey = `cash:${sol.model}`;
+      const siblingKey = `cash:${sibling.model}`;
+      const input = { ...fixture(t), deployed: [sol, sibling] };
+      const siblingUnclaimed = scenario === "sibling-unclaimed";
+      const trialed = siblingUnclaimed ? [solKey] : [solKey, siblingKey];
+      const readinessDigests = Object.fromEntries(trialed.map((id) => [id, sol.readinessDigest]));
+      writeFileSync(join(input.stateDir, "bakeoff-trialed.json"), JSON.stringify({ trialed, readinessDigests }));
+      const card = (uuid: string, keys: string[]) => ({ id: `bakeoff:${uuid}`, evidenceAnchors: [],
+        summary: `Deployment bake-off interrupted for ${keys.join(", ")}. No completed table is available. Re-run manually to measure it; routing is unchanged.` });
+      const cards = [card("96c7137f-4495-4bde-a92d-4f65e6b953bf", scenario === "split-card" ? [solKey]
+        : scenario === "unrelated-card" ? [solKey, cashKey] : [solKey, siblingKey])];
+      if (scenario === "split-card") cards.push(card("775a137f-4495-4f65-a92d-4f65e6b953bf", [siblingKey]));
+      const ledger = join(input.stateDir, "ledger.ndjson");
+      const started = Date.now() - 60_000;
+      const ts = (offset: number) => new Date(started + offset).toISOString();
+      const host = "legacy-draft-sibling-host";
+      const run = { task_id: "inbox-bakeoff", lane: "inbox-bakeoff", host, run_id: `BAKEOFF-${started}` };
+      const rows: LedgerLine[] = [{
+        step: "measurement_cadence.child", outcome: "started", task_id: "DAEMON", lane: "daemon", host,
+        actor_pid: 900, attempt: 1, run_id: `MEASUREMENT-CADENCE-CHILD-${started - 100}`, ts: ts(-100),
+      }, { ...run, step: "worktree.add", branch: `run-${run.run_id}`, ts: ts(100) }];
+      const arms = (model: DeployedModel) => deploymentCandidates([model], incumbent).slice(1);
+      for (const [index, candidate] of arms(sol).entries()) rows.push({
+        ...scoreCandidate(candidate, 8, [], 0), ...run, step: "inbox.bakeoff", model: sol.model,
+        ts: ts(200 + index), status: "partial", refusal: "fleet",
+      });
+      if (["partial-sibling", "other-producer-score", "all-scored"].includes(scenario)) {
+        const siblingArms = scenario === "partial-sibling" ? arms(sibling).slice(0, 1) : arms(sibling);
+        for (const [index, candidate] of siblingArms.entries()) rows.push({
+          ...scoreCandidate(candidate, 8, [], 0), ...run, step: "inbox.bakeoff", model: sibling.model,
+          ts: ts(300 + index), ...(scenario === "other-producer-score" ? { actor_pid: 902 } : {}),
+        });
+      }
+      if (siblingUnclaimed) {
+        const refresh = { ...run, run_id: `BAKEOFF-${started + 700}`, actor_pid: 903 };
+        rows.push({ ...refresh, step: "worktree.add", branch: `run-${refresh.run_id}`, ts: ts(710) });
+        for (const [index, candidate] of arms(sibling).entries()) rows.push({
+          ...scoreCandidate(candidate, 8, [], 0), ...refresh, step: "inbox.bakeoff", model: sibling.model,
+          ts: ts(720 + index), status: "capacity_shortfall",
+        });
+      }
+      if (scenario === "returned-draft") rows.push({
+        step: "judge_replay.finished", task_id: "JUDGE-REPLAY", lane: "direct", host,
+        run_id: `judge-replay-${started + 400}-2257137f-4495-4bde-a92d-4f65e6b953bf`, ts: ts(401),
+        candidate: "unrelated-judge", settled_usd: 0, held_usd: 0,
+      });
+      if (scenario === "completed-cadence") rows.push({
+        step: "knowledge.measured", task_id: "knowledge-measurement", lane: "measurement-cadence", host,
+        run_id: `KNOWLEDGE-MEASUREMENT-${started + 500}`, ts: ts(501),
+      });
+      if (scenario === "paid-before-score") {
+        const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+          import { appendLedger } from "#src/lib/ledger.js";
+          import { DEFAULT_CASH_KEY_ENV } from "#src/lib/config-schema.js";
+          import { sendCashRequest } from "#src/lib/worker-provider.js";
+          const [root, ledger, deployment, rows] = process.argv.slice(1);
+          for (const row of JSON.parse(rows)) appendLedger(ledger, row.step === "measurement_cadence.child"
+            ? { ...row, pid: process.pid } : row, { actor: () => "daemon" });
+          await sendCashRequest({ root, dailyCapUsd: 25, workerProviders: { cashEndpoint: "https://cash.example.test/" } }, {
+            deployment, path: "openai/v1/chat/completions",
+            body: JSON.stringify({ messages: [{ role: "user", content: "fixture" }] }),
+            source: "inbox-bakeoff", outputTokenCeiling: 16, env: { [DEFAULT_CASH_KEY_ENV]: "fixture" },
+            fetchImpl: async () => process.exit(23),
+          });
+        `, input.root, ledger, sibling.model, JSON.stringify(rows)], { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 });
+        assert.equal(child.status, 23, child.error?.message ?? child.stderr);
+        const allowance = JSON.parse(readFileSync(join(input.stateDir, "openweight-allowance.json"), "utf8"));
+        const [held] = Object.values(allowance.reservations) as { settledUsd: number | null; heldUsd: number }[];
+        assert.equal(held?.settledUsd, null);
+        assert.ok(held && held.heldUsd > 0);
+        assert.doesNotMatch(readFileSync(ledger, "utf8"), /gpt-6\.1-terra|judge_replay/);
+      } else {
+        for (const row of rows) appendLedger(ledger, row.step === "measurement_cadence.child" ? { ...row, pid: 901 }
+          : { actor_pid: 901, ...row }, { actor: () => "daemon" });
+      }
+      writeFileSync(join(input.stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: cards }));
+      const attempted = new Set<string>();
+      await runDeploymentBakeoff({ ...input, replay: async (candidates) => {
+        for (const candidate of candidates.slice(1)) attempted.add(candidate.model);
+        return candidates.map((candidate) => ({ ...scoreCandidate(candidate, 8, [], 0), status: "capacity_shortfall" }));
+      } });
+      const exposed = ["paid-before-score", "partial-sibling", "other-producer-score", "sibling-unclaimed"].includes(scenario);
+      assert.deepEqual([...attempted], siblingUnclaimed ? [sibling.model] : exposed ? [] : [sol.model]);
+      const state = readBakeoffTrialState(input.stateDir);
+      assert.deepEqual(state.trialed, exposed ? trialed : [siblingKey]);
+      assert.equal(state.readinessDigests?.[solKey], exposed ? sol.readinessDigest : undefined);
+      assert.equal(state.readinessDigests?.[siblingKey], siblingUnclaimed ? undefined : sibling.readinessDigest);
+      const registry = proposals(input.stateDir);
+      assert.deepEqual(registry.slice(0, cards.length), cards);
+      assert.equal(registry.length, cards.length + (exposed && !siblingUnclaimed ? 0 : 1));
+    });
+  }
 
   for (const scenario of ["paid-answer", "held-finish", "reserved-only", "other-process", "replacement", "before-last-score",
     "held-before-result", "decision-preclaim", "decision-preclaim-completed", "no-preclaim", "old-preclaim", "unrelated-preclaim",

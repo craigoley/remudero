@@ -238,6 +238,7 @@ interface RecordedBakeoffReplay {
   zeroSpendFleetRefused: boolean;
   claimLaunchedAt?: number;
   claudeApiEnabled?: boolean;
+  draftIncomplete?: boolean;
 }
 
 function ledgerRowTime(row: Record<string, unknown>): number {
@@ -541,7 +542,7 @@ function scoredCashCadenceProgress(
     const arms = expectedArms.get(id);
     return run.lastDeployment > position || (arms !== undefined && arms.every((arm) => run.scores.has(arm)));
   };
-  return { passedDeployment, completedCadences, cashExposure, draftClaimLaunches, claudeApiEnabled };
+  return { passedDeployment, completedRuns, completedCadences, cashExposure, draftClaimLaunches, claudeApiEnabled };
 }
 
 /** Rebuild from the latest identified replay per deployment. An unidentified legacy row can
@@ -555,6 +556,7 @@ function draftHistoryFromBakeoffRows(
   measured: Set<string>;
   fleetRefused: Map<string, RecordedBakeoffReplay>;
   fleetRefusedWithCashExposure: Set<string>;
+  passedDeployment?: (producerRun: string, id: string) => boolean;
 } {
   const measured = new Set<string>();
   const fleetRefused = new Map<string, RecordedBakeoffReplay>();
@@ -619,14 +621,16 @@ function draftHistoryFromBakeoffRows(
     });
     if (unresolved) continue;
     const completed = progress?.completedCadences.has(latest.key) === true;
-    fleetRefused.set(id, { ...latest, claimLaunchedAt: completed ? undefined : progress?.draftClaimLaunches.get(latest.key),
+    const claimLaunchedAt = completed ? undefined : progress?.draftClaimLaunches.get(latest.key);
+    fleetRefused.set(id, { ...latest, claimLaunchedAt,
+      draftIncomplete: claimLaunchedAt !== undefined && progress?.completedRuns.has(latest.key) === false,
       claudeApiEnabled: !completed && progress?.claudeApiEnabled.has(latest.key) === true });
     // A native ID can still match a paid row when either side lost its producer stamp.
     if (!completed && (exposedRuns.has(latest.key) || exposedRuns.has(latest.runId)
       || (latest.key === latest.runId && exposedNativeIds.has(latest.runId)))) fleetRefusedWithCashExposure.add(id);
     measured.delete(id);
   }
-  return { measured, fleetRefused, fleetRefusedWithCashExposure };
+  return { measured, fleetRefused, fleetRefusedWithCashExposure, passedDeployment: progress?.passedDeployment };
 }
 
 async function readAuditedBakeoffLedger(
@@ -804,7 +808,7 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
         const completions = await input.readCadenceCompletions?.(input.stateDir);
         const history = draftHistoryFromBakeoffRows(rows, [...new Set([...state.trialed, ...input.deployed.map(key)])], input.incumbent, completions);
         const protectedDrafts = new Set(reconciliation);
-        const subscriptionClaims = new Set(state.trialed.filter((id) => id.startsWith("subscription:")));
+        const subscriptionClaims = state.trialed.filter((id) => id.startsWith("subscription:"));
         const heldJudges = new Set(state.judgeTrialed);
         const judgeKeys = new Set([...heldJudges, ...Object.keys(state.judgeReplayedAt ?? {})]);
         const judgeClaims = [...judgeKeys].map((id) => ({
@@ -815,16 +819,18 @@ export async function runDeploymentBakeoff(input: DeploymentBakeoffInput): Promi
           const launchedAt = replay.claimLaunchedAt;
           // A later replay can overwrite the judge stamp or drop membership. A held key can lack a readable stamp.
           const judges = launchedAt === undefined ? [] : judgeClaims.filter(({ at, held }) => Number.isFinite(at) ? at >= launchedAt : held);
-          const claude = replay.claudeApiEnabled === true && subscriptionClaims.size > 0;
-          return exposed || judges.length > 0 || claude ? [{ id, exposed, judges, claude }] : [];
+          const claudeClaims = replay.claudeApiEnabled ? subscriptionClaims : [];
+          return exposed || judges.length > 0 || claudeClaims.length > 0 || replay.draftIncomplete
+            ? [{ id, exposed, judges, claudeClaims, replay }] : [];
         });
         if (possiblyExposed.length > 0) {
           const interrupted = await publishedInterruptedBakeoffClaims(input.stateDir);
-          for (const { id, exposed, judges, claude } of possiblyExposed) {
-            // An API-enabled child could launch a claimed Claude challenger before its first score.
+          for (const { id, exposed, judges, claudeClaims, replay } of possiblyExposed) {
+            // The same card can name a cash draft that reached transport before its next score.
             if (interrupted === undefined || interrupted.some((claims) => claims.has(id)
-              && (exposed || judges.some((judge) => claims.has(judge.id))
-                || (claude && [...claims].some((claim) => subscriptionClaims.has(claim)))))) protectedDrafts.add(id);
+              && (exposed || judges.some((judge) => claims.has(judge.id)) || claudeClaims.some((claim) => claims.has(claim))
+                || (replay.draftIncomplete && [...claims].some((claim) => claim !== id && /^cash:\S+$/.test(claim)
+                  && history.passedDeployment?.(replay.key, claim) === false))))) protectedDrafts.add(id);
           }
         }
         const retry = state.trialed.filter((id) => history.fleetRefused.has(id) && !protectedDrafts.has(id));
