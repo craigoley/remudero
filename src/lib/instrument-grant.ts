@@ -14,17 +14,23 @@
  * ADDITIVE IS A LINE FACT, NOT A JUDGEMENT: a path is `additive` when its diff adds at least one line and removes
  * none (a new file counts). Any removed or changed line, a deletion, a mode change or a binary diff is `modifies`; a
  * requested path with no diff is `absent`. A baseline whose number moves is therefore `modifies`, never guessed
- * "tighter". The round would be granted only when EVERY requested path is additive.
+ * "tighter". The write-only ledger baseline is shrink-only and requires a separate ratchet-backed verdict.
  */
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { lstat, readFile, writeFile } from "node:fs/promises";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { writeAtomic } from "./fs-race-safe.js";
+import { execFileLoopBounded } from "./loop-bounded-child.js";
+import { isUngrantableInstrumentPath, SCOPE_GRANTABLE_INSTRUMENTS } from "./proof-amendment.js";
+import { withTempDir } from "./tmp.js";
 
 export const INSTRUMENT_GRANT_SHADOW_STEP = "instrument_grant.shadow";
 export const INSTRUMENT_GRANT_SHADOW_DIR = "instrument-grant-shadow";
+const WRITE_ONLY_BASELINE = "scripts/write-only-ledger-step-baseline.json";
 
-export type InstrumentPathVerdict = "additive" | "modifies" | "absent";
+export type InstrumentPathVerdict = "additive" | "modifies" | "absent" | "stale-removal";
 
 export interface InstrumentPathJudgement {
   path: string;
@@ -90,6 +96,7 @@ export function classifyInstrumentDiff(diff: string, requestedPaths: readonly st
     if (file.structural) return { ...base, verdict: "modifies", reason: file.structural };
     if (file.removed > 0) return { ...base, verdict: "modifies", reason: `removes or changes ${file.removed} line(s)` };
     if (file.added === 0) return { ...base, verdict: "absent", reason: "the diff adds no line" };
+    if (path === WRITE_ONLY_BASELINE) return { ...base, verdict: "modifies", reason: "the writeOnly baseline requires verified STALE removals" };
     return { ...base, verdict: "additive", reason: `adds ${file.added} line(s) and removes none` };
   });
   const blocking = paths.filter((p) => p.verdict !== "additive");
@@ -124,6 +131,65 @@ export interface InstrumentGrantShadowInput {
   log: (step: string, fields: Record<string, unknown>) => void;
 }
 
+const WRITE_ONLY_RATCHET = fileURLToPath(new URL("../../scripts/write-only-ledger-step-ratchet.mjs", import.meta.url));
+const STALE_HEADING = 'STALE — listed in "writeOnly" but no longer write-only (it gained a reader, or nothing emits it):';
+
+function writeOnlyRemovals(before: string, after: string): string[] {
+  const oldEntries: unknown = JSON.parse(before)?.writeOnly;
+  const newEntries: unknown = JSON.parse(after)?.writeOnly;
+  if (!Array.isArray(oldEntries) || !oldEntries.every((entry) => typeof entry === "string") ||
+      !Array.isArray(newEntries) || !newEntries.every((entry) => typeof entry === "string")) return [];
+  const remaining = new Set(newEntries);
+  const removed = oldEntries.filter((entry) => !remaining.has(entry));
+  const list = (entries: string[]) => `  "writeOnly": ${JSON.stringify(entries, null, 2).replaceAll("\n", "\n  ")},\n`;
+  // Compare the whole file, preserving the original order, formatting, and every byte outside the list.
+  const expected = before.replace(list(oldEntries), () => list(oldEntries.filter((entry) => remaining.has(entry))));
+  return expected === after ? removed : [];
+}
+
+async function ratchetStaleEntries(worktree: string, baselineAtStart: string): Promise<string[]> {
+  return withTempDir("write-only-stale", async (dir) => {
+    const before = join(dir, "baseline.json");
+    await writeFile(before, baselineAtStart);
+    // The removed entries must still be present in the document the ratchet measures. The separate
+    // file leaves the worker's bytes intact and still lets the ratchet measure inherited drift at the merge base.
+    try {
+      await execFileLoopBounded(process.execPath, [WRITE_ONLY_RATCHET, "--root", worktree, "--baseline", relative(worktree, before)],
+        { cwd: worktree, encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+      return [];
+    } catch (error) {
+      const result = error as { code?: unknown; stdout?: string };
+      if (result.code !== 1 || !result.stdout) {
+        throw new Error(result.stdout?.trim() || String(error), { cause: error });
+      }
+      const section = result.stdout.split(`\n${STALE_HEADING}\n`)[1] ?? "";
+      const lines = section.split("\n");
+      return lines.slice(0, lines.findIndex((line) => !line.startsWith("  "))).map((line) => line.trim());
+    }
+  });
+}
+
+async function verifiedStaleRemovals(input: InstrumentGrantShadowInput, path: InstrumentPathJudgement): Promise<string[]> {
+  if (path.path !== WRITE_ONLY_BASELINE || path.removed === 0) return [];
+  const git = (args: string[]) => input.git(input.worktreePath, args);
+  const before = await git(["show", `${input.headSha}:${WRITE_ONLY_BASELINE}`]);
+  const candidate = join(input.worktreePath, WRITE_ONLY_BASELINE);
+  if (!(await lstat(candidate)).isFile()) return [];
+  const removed = writeOnlyRemovals(before, await readFile(candidate, "utf8"));
+  if (removed.length === 0) return [];
+  const raw = await git(["diff", "--raw", "-z", "--no-renames", input.headSha]);
+  const records = raw.split("\0");
+  const at = records.indexOf(WRITE_ONLY_BASELINE);
+  if (at < 1 || !/^:100644 100644 \S+ \S+ M$/.test(records[at - 1] ?? "")) return [];
+  const otherPaths = records.filter((_, index) => index % 2 === 1 && index !== at);
+  const untracked = (await git(["ls-files", "-z", "--others", "--exclude-standard"])).split("\0");
+  if (untracked.some((file) => file.startsWith("src/")) ||
+      [...otherPaths, ...untracked].some((file) =>
+        isUngrantableInstrumentPath(file) || SCOPE_GRANTABLE_INSTRUMENTS.has(file))) return [];
+  const stale = await ratchetStaleEntries(input.worktreePath, before);
+  return stale.length === removed.length && removed.every((entry) => stale.includes(entry)) ? stale : [];
+}
+
 /** Record the shadow judgement for one instrument stand-down. Never throws: shadow must not change the escalation. */
 export async function recordInstrumentGrantShadow(input: InstrumentGrantShadowInput): Promise<InstrumentGrantJudgement | undefined> {
   try {
@@ -145,12 +211,23 @@ async function recordShadow(input: InstrumentGrantShadowInput): Promise<Instrume
     input.log(INSTRUMENT_GRANT_SHADOW_STEP, { ...base, verdict: "unreadable", reason: `the worker's diff could not be read: ${String((error as Error)?.message ?? error)}` });
     return undefined;
   }
-  const judgement = classifyInstrumentDiff(diff, base.paths);
+  const original = classifyInstrumentDiff(diff, base.paths);
+  const [path] = original.paths;
+  const stale = path && original.paths.length === 1
+    ? await verifiedStaleRemovals(input, path).then((entries) => ({ entries }), (error) => ({ error: String(error) }))
+    : undefined;
+  const entries = stale && "entries" in stale ? stale.entries : undefined;
+  const verified = path !== undefined && entries !== undefined && entries.length > 0;
+  const judgement: InstrumentGrantJudgement = verified
+    ? { verdict: "would_grant", reason: "removes exactly the ratchet's STALE writeOnly entries",
+      paths: [{ ...path, reason: "removes the named STALE entries", verdict: "stale-removal" }] }
+    : original;
   const patchSha256 = createHash("sha256").update(diff).digest("hex");
   const patchPath = join(input.stateDir, INSTRUMENT_GRANT_SHADOW_DIR, `${input.roundId.replace(/[^A-Za-z0-9._-]/g, "_")}.patch`);
   const saved = savePatch(patchPath, diff);
   input.log(INSTRUMENT_GRANT_SHADOW_STEP, {
     ...base, verdict: judgement.verdict, reason: judgement.reason, patch_sha256: patchSha256, ...saved,
+    ...(verified ? { stale_entries: entries } : stale && "error" in stale ? { stale_check_error: stale.error } : {}),
     judged: judgement.paths.map((p) => ({ path: p.path, verdict: p.verdict, added: p.added, removed: p.removed })),
   });
   return judgement;
