@@ -244,18 +244,21 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   const runWait = (answers: string[]) => {
     const state = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-wait-`));
     const calls = join(state, "calls");
+    const args = join(state, "args");
     writeFileSync(calls, "0");
+    writeFileSync(args, "");
     const replies = answers
       .map((a, i) => (a === "502" ? `[ "$n" = ${i} ] && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }` : `[ "$n" = ${i} ] && { echo "${a}"; exit 0; }`))
       .join("\n");
-    const bin = ghStubPath(`#!/usr/bin/env bash\nn=$(cat "${calls}"); echo $((n + 1)) > "${calls}"\n${replies}\nexit 1\n`);
+    const bin = ghStubPath(`#!/usr/bin/env bash\nn=$(cat "${calls}"); echo $((n + 1)) > "${calls}"; echo "$2" >> "${args}"\n${replies}\nexit 1\n`);
     try {
       writeFileSync(join(bin, "sleep"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
       const res = spawnSync("bash", ["-e", "-c", wait!.run!], {
         encoding: "utf8",
         env: { ...process.env, PATH: pathWith(bin), GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "1" },
       });
-      return { status: res.status, out: res.stdout + res.stderr, calls: Number(readFileSync(calls, "utf8")) };
+      const pages = readFileSync(args, "utf8").trim().split("\n").map((a) => Number(/[?&]page=(\d+)/.exec(a)?.[1]));
+      return { status: res.status, out: res.stdout + res.stderr, calls: Number(readFileSync(calls, "utf8")), pages };
     } finally {
       rmSync(state, { recursive: true, force: true });
       rmSync(dirname(bin), { recursive: true, force: true });
@@ -267,6 +270,18 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   const failed = runWait(["502", "completed failure"]);
   assert.equal(failed.status, 1, failed.out);
   assert.match(failed.out, /mutation-ratchet-shard ended 'failure'/);
+  // GitHub answers 502 to a 100-job page of this workflow's runs, so the list is read in 10-job pages.
+  assert.match(wait?.run ?? "", /per_page=10&page=\$\{page\}/, "the jobs list is read in small pages");
+  assert.doesNotMatch(wait?.run ?? "", /per_page=100/, "a 100-job page is never asked for");
+  const paged = runWait(["", "completed success"]);
+  assert.equal(paged.status, 0, paged.out);
+  assert.deepEqual(paged.pages, [1, 2], "a page without the shard moves on to the next page");
+  const retriedPage = runWait(["", "502", "", "in_progress null", "completed success"]);
+  assert.equal(retriedPage.status, 0, retriedPage.out);
+  assert.deepEqual(retriedPage.pages, [1, 2, 1, 2, 1], "a failed page read starts the next poll from page 1");
+  const missing = runWait(["", "none"]);
+  assert.equal(missing.status, 1, missing.out);
+  assert.match(missing.out, /this run has no mutation-ratchet-shard job/);
   assert.match(wait?.run ?? "", /"completed success"\) break/, "only a successful shard lets the ratchet go on");
   assert.match(wait?.run ?? "", /completed\*\) .*exit 1/, "any other ending fails the ratchet closed");
   const upload = (shard.steps ?? []).find((s) => s.uses?.startsWith("actions/upload-artifact@"));

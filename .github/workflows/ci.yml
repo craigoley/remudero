@@ -2938,14 +2938,26 @@ jobs:
         # this attempt's jobs: a re-run of failed jobs carries a successful shard forward from an earlier attempt.
         run: |
           set -euo pipefail
+          # The jobs list is read 10 jobs a page: GitHub answers HTTP 502 to every 100-job page of this
+          # workflow's runs (run 47236513567, 3 of 3), while 10-job pages answer. A page that lacks the
+          # shard prints nothing, and an empty page prints "none" (the run has no shard job).
+          shard_state() {
+            local page=1 out
+            while :; do
+              out="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=10&page=${page}" \
+                --jq '([.jobs[] | select(.name == "mutation-ratchet-shard")][0] // empty | "\(.status) \(.conclusion)"), (if (.jobs | length) == 0 then "none" else empty end)')" || return 1
+              if [ -n "$out" ]; then echo "$out"; return 0; fi
+              page=$((page + 1))
+            done
+          }
           while :; do
             # A failed read (an API 5xx) is not an answer: poll again. Only a completed shard ends the wait, and this
             # job's own timeout still fails it closed if no answer ever comes.
-            SHARD="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=100" \
-              --jq '[.jobs[] | select(.name == "mutation-ratchet-shard")][0] | "\(.status) \(.conclusion)"' || echo "unread")"
+            SHARD="$(shard_state || echo "unread")"
             case "$SHARD" in
               "completed success") break ;;
               completed*) echo "mutation-ratchet-shard ended '${SHARD#completed }': the first half of classify.ts is untested"; exit 1 ;;
+              none) echo "this run has no mutation-ratchet-shard job: the first half of classify.ts is untested"; exit 1 ;;
               *) sleep 15 ;;
             esac
           done
