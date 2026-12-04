@@ -6,9 +6,11 @@
  * LIVE: {@link startDaemonMemoryCensus} writes `daemon.memory` on its own unref'd timer: every V8 heap space, heap and
  * code statistics, /proc/self/status lines, and each holder with its `basis` — "accounted" (kept as it grew), "census"
  * (entries × {@link DAEMON_MEMORY_CALIBRATION}'s measured figure) or "walked" (sliced so no turn spends more than
- * {@link DAEMON_MEMORY_TURN_BUDGET_MS}). `unattributed_live_bytes` is the reclaimer's last live set less the holders.
- * INVARIANT: no heap snapshot, no forced collection, no inspector session in this module. The live process's one heap
- * inspector session is lib/daemon-heap-profiler.ts's sampling profiler, which the operator allowed on 2026-12-04.
+ * {@link DAEMON_MEMORY_TURN_BUDGET_MS}). `unattributed_live_bytes` is the newest live set less the holders: the reclaimer's
+ * collection or a major collection V8 ran on its own ({@link createMajorGcLiveSet}), named in `live_after_gc_basis`.
+ * INVARIANT: no heap snapshot or forced collection in the live process. This module opens no inspector session; the live
+ * process's one heap inspector session is lib/daemon-heap-profiler.ts's sampling profiler, which the operator allowed on
+ * 2026-12-04.
  *
  * OFFLINE: {@link measureHeapHolders} / {@link rankHeapCensus}, driven by scripts/daemon-heap-census.mts in a private
  * --expose-gc process, measure what each holder RETAINS (build, settle, drop, settle) and rank them.
@@ -22,8 +24,8 @@
  */
 
 import { readFileSync } from "node:fs";
-import { performance } from "node:perf_hooks";
-import { getHeapCodeStatistics, getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
+import { constants as perfConstants, performance, PerformanceObserver } from "node:perf_hooks";
+import { GCProfiler, getHeapCodeStatistics, getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { systemClock, type Clock } from "./clock.js";
 import type { LedgerMemoHolderReading } from "./ledger-union.js";
 import type { HolderReading } from "./serve-memory.js";
@@ -402,6 +404,8 @@ async function walkBytes(roots: readonly unknown[], meter: SliceMeter, nodeMax: 
 export interface LiveSetReading {
   bytes: number;
   atMs: number;
+  /** Which collection measured it: the slack reclaimer's (the default) or a major one V8 ran on its own. */
+  basis?: "slack-reclaim" | "major-gc";
 }
 
 /** The live set a `daemon.slack_reclaim` record measured, or undefined for a paced or unavailable one. */
@@ -419,6 +423,107 @@ export function createLiveSetKeeper(clock: Clock = systemClock): { keep<R extend
     },
     read: () => latest,
   };
+}
+
+/** The newest of several live-set readers: a reclaim's forced-by-policy collection or a major collection V8 ran on its
+ *  own, whichever measured last. */
+export function newestLiveSet(...readers: ReadonlyArray<() => LiveSetReading | undefined>): () => LiveSetReading | undefined {
+  return () => {
+    let newest: LiveSetReading | undefined;
+    for (const read of readers) {
+      const reading = read();
+      // A tie keeps the earlier reader's: a reclaim's reading is never displaced by its own collection's.
+      if (reading && (!newest || reading.atMs > newest.atMs)) newest = reading;
+    }
+    return newest;
+  };
+}
+
+/** One major collection as the gc observer saw it: when it ended (epoch ms) and how long it took. */
+export interface ObservedMajorGc { endAtMs: number; durationMs: number }
+/** One major collection as V8's GC profiler measured it: the heap in use after it, and how long it took. */
+export interface MeasuredMajorGc { bytes: number; durationMs: number }
+
+/** Calls `onMajors` once per batch of observed collections that held major (mark-compact) ones, each with its end time
+ *  in epoch milliseconds and its duration, oldest first: V8 can deliver several in one batch. */
+export function observeMajorGc(onMajors: (majors: ObservedMajorGc[]) => void): () => void {
+  const observer = new PerformanceObserver((list) => {
+    // On the wall clock every other reading uses (Date.now), anchored now: performance.timeOrigin drifts from it. Floored
+    // to that clock's whole milliseconds, so a collection that ended before a reading was stamped never reads as newer.
+    const wallNow = systemClock.now();
+    const perfNow = performance.now();
+    const majors = list.getEntries()
+      .filter((entry) => (entry as PerformanceEntry & { detail?: { kind?: number } }).detail?.kind === perfConstants.NODE_PERFORMANCE_GC_MAJOR)
+      .map((entry) => ({ endAtMs: Math.floor(wallNow - (perfNow - (entry.startTime + entry.duration))), durationMs: entry.duration }));
+    if (majors.length > 0) onMajors(majors);
+  });
+  observer.observe({ entryTypes: ["gc"] });
+  return () => observer.disconnect();
+}
+
+/** Each mark-compact collection since the last call, oldest first, from V8's own per-collection statistics
+ *  (v8.GCProfiler, restarted at each call): the exact heap in use after it, and its cost as a duration. */
+export function majorGcAfterSizes(): { take(): MeasuredMajorGc[]; stop(): void } {
+  let profiler = new GCProfiler();
+  profiler.start();
+  return {
+    take: () => {
+      const statistics = profiler.stop()?.statistics ?? [];
+      profiler = new GCProfiler();
+      profiler.start();
+      return statistics.filter((s) => s.gcType === "MarkSweepCompact")
+        .map((s) => ({ bytes: s.afterGC.heapStatistics.usedHeapSize, durationMs: s.cost / 1000 }));
+    },
+    stop: () => void profiler.stop(),
+  };
+}
+
+/** How far the two timings of one collection may differ and still be one collection. Under eight parallel processes
+ *  on 2026-12-04 they differed by up to 14% (24 ms of 110 ms), and by under 0.3 ms unloaded; a pair further apart than
+ *  this share, or than 1 ms for a short collection, is two different collections. */
+const SAME_COLLECTION_SHARE = 0.5;
+
+/** The live set after each major collection V8 runs: the heap in use right after it, stamped with the time it ended.
+ *  It forces no collection, so the census sees the live set move within one process instead of keeping a reclaim's
+ *  one reading as it ages (the 2026-12-03 core boots measured live once, then aged).
+ *
+ *  The observer and the profiler report the same collections, in the same order, on their own schedules. The profiler
+ *  is read at each observer batch, after every collection in that batch ended, so it has measured at least as many as
+ *  have been observed: the k-th observed collection is the k-th measured one. An observed collection with no measured
+ *  one predates the profiler, and is dropped; a measured one not yet observed waits for its end time. A pair whose two
+ *  timings disagree past {@link SAME_COLLECTION_SHARE} is not one collection: both queues restart, and the rule above
+ *  realigns them at the next batch. A row's bytes and age therefore always describe one collection. A reclaim's own
+ *  forced collection ended before the reclaim read its live set, so {@link newestLiveSet} keeps the reclaim's reading. */
+export function createMajorGcLiveSet(opts: {
+  observe?: (onMajors: (majors: ObservedMajorGc[]) => void) => () => void;
+  afterSizes?: () => { take(): MeasuredMajorGc[]; stop(): void };
+} = {}): {
+  read(): LiveSetReading | undefined;
+  stop(): void;
+} {
+  const sizes = (opts.afterSizes ?? majorGcAfterSizes)();
+  let ended: ObservedMajorGc[] = [];
+  let measured: MeasuredMajorGc[] = [];
+  let latest: LiveSetReading | undefined;
+  const stopObserving = (opts.observe ?? observeMajorGc)((majors) => {
+    ended.push(...majors);
+    measured.push(...sizes.take());
+    if (ended.length > measured.length) ended = ended.slice(ended.length - measured.length);
+    const pairs = ended.length;
+    for (let i = 0; i < pairs; i++) {
+      const end = ended[i]!;
+      const size = measured[i]!;
+      if (Math.abs(size.durationMs - end.durationMs) > Math.max(1, SAME_COLLECTION_SHARE * Math.max(size.durationMs, end.durationMs))) {
+        ended = [];
+        measured = [];
+        return;
+      }
+      latest = { bytes: size.bytes, atMs: end.endAtMs, basis: "major-gc" };
+    }
+    ended = [];
+    measured = measured.slice(pairs);
+  });
+  return { read: () => latest, stop: () => { stopObserving(); sizes.stop(); } };
 }
 
 /** A plan sync whose every resolved plan is shown to the plan-copy book (each lane's `synced.plan`). */
@@ -608,7 +713,8 @@ export async function sampleDaemonMemoryCensus(
   const live = context.liveSet?.();
   const liveFields = live === undefined
     ? { unattributed_reason: "no slack_reclaim live set measured in this process yet" }
-    : { live_after_gc_bytes: live.bytes, live_after_gc_age_ms: Math.max(0, clock.now() - live.atMs), unattributed_live_bytes: live.bytes - attributed };
+    : { live_after_gc_bytes: live.bytes, live_after_gc_age_ms: Math.max(0, clock.now() - live.atMs), live_after_gc_basis: live.basis ?? "slack-reclaim",
+        unattributed_live_bytes: live.bytes - attributed };
   meter.onLoopMs += monotonicMs() - meter.sliceStart;
   meter.maxSliceMs = Math.max(meter.maxSliceMs, monotonicMs() - meter.sliceStart);
   meter.sliceStart = monotonicMs();
@@ -632,6 +738,8 @@ export interface DaemonMemoryCensusOptions extends DaemonMemorySampleContext {
   io?: DaemonMemorySampleIo;
   setTimer?: (fn: () => void, ms: number) => { unref?: () => unknown };
   clearTimer?: (timer: { unref?: () => unknown }) => void;
+  /** The major-collection live set beside `liveSet` ({@link createMajorGcLiveSet}); the census starts and stops it. */
+  majorGcLiveSet?: () => { read(): LiveSetReading | undefined; stop(): void };
 }
 
 /**
@@ -646,6 +754,8 @@ export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => 
   const clearTimer = opts.clearTimer ?? ((timer: { unref?: () => unknown }) => clearTimeout(timer as ReturnType<typeof setTimeout>));
   let stopped = false;
   let timer: { unref?: () => unknown } | undefined;
+  const majorGc = (opts.majorGcLiveSet ?? createMajorGcLiveSet)();
+  const liveSet = newestLiveSet(...(opts.liveSet ? [opts.liveSet] : []), majorGc.read);
   const schedule = (): void => {
     if (stopped) return;
     const due = monotonicMs() + intervalMs;
@@ -654,7 +764,7 @@ export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => 
   };
   const tick = async (due: number): Promise<void> => {
     try {
-      const row = await sampleDaemonMemoryCensus(opts.holders(), { ...opts, lateMs: Math.max(0, monotonicMs() - due) }, opts.io);
+      const row = await sampleDaemonMemoryCensus(opts.holders(), { ...opts, liveSet, lateMs: Math.max(0, monotonicMs() - due) }, opts.io);
       if (!stopped) opts.log(DAEMON_MEMORY_STEP, row);
     } catch (error) {
       opts.log(DAEMON_MEMORY_SAMPLE_FAILED_STEP, { reason: String((error as Error)?.message ?? error).slice(0, 200) });
@@ -664,6 +774,7 @@ export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => 
   schedule();
   return () => {
     stopped = true;
+    majorGc.stop();
     if (timer) clearTimer(timer);
   };
 }
