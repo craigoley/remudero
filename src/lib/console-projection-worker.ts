@@ -12,7 +12,6 @@ import { threadName } from "./thread-names.js";
 import { isMainThread, parentPort, threadId, Worker, workerData } from "node:worker_threads";
 import { bundledWorkerUrl } from "./child-entry-argv.js";
 import { listFeedback, type FeedbackEntry } from "./feedback.js";
-import type { PlanDestinationRepositoryRead } from "./plan-destination.js";
 import type { Plan } from "./plan.js";
 import { threadStrictPlan } from "./thread-plan.js";
 import { feedbackOriginTag, type DischargeGithub } from "./trace.js";
@@ -23,7 +22,6 @@ export interface FeedbackProjectionInput {
   root: string;
   planPath: string;
   taskOrigins?: Array<[string, string]>;
-  destination?: PlanDestinationRepositoryRead;
 }
 
 export function taskOriginsOf(plan: Plan): Array<[string, string]> {
@@ -44,7 +42,7 @@ export type FeedbackProjectionOutcome =
 
 /** The projection itself, run wherever it is called from: the worker thread, or inline as the fallback. */
 export function computeFeedbackProjectionSync(input: FeedbackProjectionInput): FeedbackProjectionOutcome {
-  const entries = listFeedback(input.root, { destination: input.destination });
+  const entries = listFeedback(input.root, {});
   try {
     const byOrigin = new Map<string, string[]>();
     for (const [id, origin] of input.taskOrigins ?? taskOriginsOf(threadStrictPlan(input.planPath))) {

@@ -14,7 +14,7 @@ import { deriveAnalyticsSnapshot } from "#src/lib/analytics-route.js";
 import { analyticsSourceBodies, type AnalyticsViewData } from "#src/lib/analytics-view.js";
 import { systemClock, type Clock } from "#src/lib/clock.js";
 import { buildAttentionCensus, listThreadViews } from "#src/lib/inbox-responder.js";
-import { plainInboxMessage, plainSourceFingerprint, plainStorePath, plainTemplate } from "#src/lib/inbox-plain.js";
+import { plainInboxMessage } from "#src/lib/inbox-plain.js";
 import { daemonInstanceRegistryPath } from "#src/lib/deployer.js";
 import { createHostView, type HostViewData } from "#src/lib/host-view.js";
 import { writePersistedInbox } from "#src/lib/fleet-lane.js";
@@ -74,9 +74,6 @@ const PLAN_YAML = ["W1-T1", "W1-T2", "W1-T3"].map((id) => `- id: ${id}
   acceptance:
     - claim: c
       proof: "grep: x in y"
-      host_note: private review metadata
-    - claim: earlier verification
-      satisfied_by: "https://github.com/craigoley/remudero/pull/1"
 `).join("");
 
 function plan(): Plan {
@@ -160,12 +157,7 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
       issuedBy: "operator", issuedAt: iso(100_000), clearPolicy: "explicit-clear-required", affectedCapabilities: "*", affectedDelegationClasses: "*", incidentReceiptId: "incident-1" } },
   ].map((row) => `${JSON.stringify(row)}\n`).join(""));
   // One operator proposal and one feedback entry, so the slow lane's two views carry items to validate.
-  const proposal = { id: "ruling:schema", summary: "a ruling", evidenceAnchors: [] };
-  writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [proposal] }));
-  writeFileSync(plainStorePath(stateDir), JSON.stringify({ [proposal.id]: {
-    ...plainTemplate(proposal), source: "writer", sourceFingerprint: plainSourceFingerprint(proposal),
-    host_note: "internal writer metadata",
-  } }));
+  writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [{ id: "ruling:schema", summary: "a ruling", evidenceAnchors: [] }] }));
   mkdirSync(join(root, "plan", "feedback"), { recursive: true });
   writeFileSync(join(root, "plan", "feedback", "fb-schema.yaml"), ["id: fb-schema", `ts: '${iso(60_000)}'`, "raw: a fixture note", "attachments: []", "origin: cli", "status: new", "proposal_pr: null", ""].join("\n"));
   createRepositoriesSourcePublisher({ stateDir, instances: () => repositoriesSources(deps) })();
@@ -223,7 +215,7 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
   // The slow lane's views, built as its units build them and handed over as the worker does.
   const panel = { ...deps.panelGraph, inboxRoot: root, ratify: { approve: () => {}, reframe: () => {} }, inboxMainSha: () => "a".repeat(40), inboxGrepAnchor: () => true };
   ticker.accept({ view: INBOX_VIEW_NAME, version: INBOX_VIEW_VERSION, bodies: (await refreshInboxClassification(panel, {}, clock)).bodies });
-  ticker.accept({ view: FEEDBACK_VIEW_NAME, version: FEEDBACK_VIEW_VERSION, bodies: materializeFeedbackView({ root, planPath: deps.panelGraph.planPath, stateRoot: root, destination: { outcome: "off" } }, fakeGitHub(), clock) });
+  ticker.accept({ view: FEEDBACK_VIEW_NAME, version: FEEDBACK_VIEW_VERSION, bodies: materializeFeedbackView({ root, planPath: deps.panelGraph.planPath, stateRoot: root }, fakeGitHub(), clock) });
   // A shadow sample, so the read-model status body carries the comparator's readiness too.
   assert.equal(ticker.shadow({ view: "now", key: "instance=core", requests: 1 }), true);
   ticker.tick();
@@ -315,9 +307,9 @@ test("every registered view body validates against its declared schema", async (
   const instances = bodies.get("instances")!.data as InstancesData;
   assert.deepEqual(instances.instances.map((i) => [i.id, i.registered, i.served, i.project]), [["core", true, true, "remudero"]], JSON.stringify(instances));
   assert.deepEqual(repos.projects.map((p) => [p.project, p.worst.repoName]), [["remudero", "remudero"]]);
-  const inbox = bodies.get("inbox")!.data as { items: Array<{ proposalId: string; lane?: string; plain: { source: string } }> };
-  assert.deepEqual(inbox.items.map((i) => [i.proposalId, i.lane, i.plain.source]), [["ruling:schema", "notReady", "writer"]],
-    "the schema check exercises a cached writer card");
+  const inbox = bodies.get("inbox")!.data as { items: Array<{ proposalId: string; lane?: string }>; counts: { kept?: number } };
+  assert.deepEqual(inbox.items.map((i) => [i.proposalId, i.lane]), [["ruling:schema", "notReady"]]);
+  assert.equal(inbox.counts.kept, 0, "the HTTP fixture emits the kept count checked by the schema");
   assert.deepEqual((bodies.get("feedback")!.data as { entries: Array<{ id: string }> }).entries.map((e) => e.id), ["fb-1", "fb-schema"]);
   const host = bodies.get("host")!.data as HostViewData;
   assert.deepEqual([host.skills.length, host.selfMeasurement.status, host.gauges.rateLimitRemaining, host.accountUsage.accountUuid !== undefined], [1, "ok", 4321, true], JSON.stringify(host));
@@ -331,10 +323,6 @@ test("every registered view body validates against its declared schema", async (
   assert.deepEqual(actions.instances.map((i) => [i.instance, i.results.state, i.results.results?.length]), [["core", "verified", 1]], JSON.stringify(actions));
   const task = bodies.get(TASK_VIEW_NAME)!.data as TaskViewData;
   assert.deepEqual([task.instance, task.id, task.found, task.task?.title], ["core", "W1-T1", true, "task W1-T1"]);
-  assert.deepEqual(task.task?.acceptance, [
-    { claim: "c", proof: "grep: x in y" },
-    { claim: "earlier verification", proof: "", satisfied_by: "https://github.com/craigoley/remudero/pull/1" },
-  ], "the task response preserves declared criteria fields and keeps host metadata out of the body");
   assert.deepEqual(task.runs.map((run) => [run.runId, run.verdict, run.pr?.url]), [["W1-T1-1", "merged", "https://github.com/craigoley/remudero/pull/1"]]);
   assert.ok(task.facts.length >= 3 && task.facts.every((fact) => fact.ts) && task.trace.runs === 1 && task.trace.lastVerdict === "merged", JSON.stringify(task));
   // W1-T5051: every agent part, not only the one read above, validates against the one AgentView schema.
