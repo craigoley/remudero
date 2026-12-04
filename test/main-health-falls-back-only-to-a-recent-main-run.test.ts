@@ -110,12 +110,15 @@ test("W1-T6023: a completed run for a sha in main's recent first-parent window d
   const red = await observe({ runs: [...HEAD_RUNS, run(1, PARENT, "failure")], jobs: { 1: "failure" } });
   assert.equal(red.observed.state, "red");
   assert.equal(red.observed.decided_by_sha, PARENT);
+  // W1-T15908: the deciding run's own commit and conclusion ride beside main's state.
+  assert.deepEqual([green.observed.ci_sha, green.observed.ci_state, red.observed.ci_sha, red.observed.ci_state], [GRANDPARENT, "green", PARENT, "red"]);
 });
 
 test("W1-T6023: the 22397b6d run from 2026-09-24 leaves main undetermined and is named, never green", async () => {
   const r = await observe({ runs: [...HEAD_RUNS, run(7047, STALE_GREEN, "success")] });
   assert.equal(r.observed.state, "undetermined");
   assert.equal(r.observed.decided_by_sha, HEAD);
+  assert.deepEqual([r.observed.ci_sha, r.observed.ci_state], [null, null], "W1-T15908: no run concluded, so no CI result");
   assert.match(String(r.observed.reason), new RegExp(STALE_GREEN));
   assert.match(String(r.observed.reason), /first-parent/);
   assert.equal(r.calls.some((p) => p.includes("/runs/7047/jobs?")), false, "a run outside the window is never read");

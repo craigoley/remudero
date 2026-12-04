@@ -1,7 +1,8 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinalizer } from "./lib/followup-filing.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
-import type { OpsCatalogApi } from "./lib/ops-catalog-source.js";
+import type { OpsCatalogApi, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
+import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
   buildSweepEffects as buildSweepEffectsFromModule,
@@ -3403,13 +3404,21 @@ export function buildEscalationTriageRuntime(
           return planAmendmentReceipt(e.taskId, result);
         },
         rekick_once: (e) => {
-          if (io.kick) io.kick(e);
-          else {
-            const task = loadPlan(join(root, "plan", "tasks.yaml")).byId.get(e.taskId);
+          const receipt = `one dispatch requested for ${e.taskId}; clear its kick marker to undo`;
+          if (io.kick) {
+            io.kick(e);
+            return receipt;
+          }
+          const publicPlan = loadPlan(join(root, "plan", "tasks.yaml"));
+          const kick = (task: Task | undefined) => {
             if (!task || !taskAwaitsAmendment(task)) throw new Error("task is not dispatchable");
             requestKick(config.root, e.taskId, "escalation-triage", repo);
-          }
-          return `one dispatch requested for ${e.taskId}; clear its kick marker to undo`;
+            return receipt;
+          };
+          const publicTask = publicPlan.byId.get(e.taskId);
+          const ops = publicTask === undefined ? readEscalationOpsSnapshot(join(config.root, "state")) : undefined;
+          if (ops === undefined) return kick(publicTask);
+          return ops.then(snapshot => kick(catalogReferentPlan(publicPlan, snapshot).byId.get(e.taskId)));
         },
         fleet_answer: (e, taken) => recordFleetAnswer(e, taken?.constraint, deps),
         apply_default: (e) => {
@@ -6520,7 +6529,9 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
     ? deps.preflight(tree, sha, { ...meta, headRef: pr.headRefName })
     : planPrPreflightAtCommitAsync(tree, sha, { ...meta, headRef: pr.headRefName }, { log: deps.log });
   let roundId: string | undefined;
+  const target = ownerRepoFromPrUrl(pr.prUrl);
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
+    ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-conflict" });
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
@@ -6611,7 +6622,9 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     : planPrPreflightAtCommitAsync(tree, sha, { ...meta, headRef: pr.headRefName }, { log: deps.log });
   const files = input.task.files.filter((path) => isInPlanScope(path) && !path.split("/").includes(".."));
   let roundId: string | undefined;
+  const target = ownerRepoFromPrUrl(pr.prUrl);
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
+    ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-gate" });
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
@@ -29663,11 +29676,20 @@ export function issueRevalidationRunTaskPorts(
     reconcile?: Pick<NonNullable<Parameters<typeof buildEscalationReconcileCandidates>[5]>, "github" | "evidenceRootFor" | "creditIo">;
     spawn?: Parameters<typeof issueRevalidationJudgeText>[0]["spawn"];
   } = {},
-): Pick<IssueRevalidationPorts, "hasReferent" | "referentVerdicts"> & { judgeText: ReturnType<typeof issueRevalidationJudgeText> } {
+): Pick<IssueRevalidationPorts, "hasReferent" | "referentVerdicts"> & {
+  refreshReferentPlan: () => Promise<void>;
+  judgeText: ReturnType<typeof issueRevalidationJudgeText>;
+} {
   const { owner, repo, repoRoot, stateDir, log } = ctx;
   let plan: Plan | undefined;
-  const planNow = (): Plan => (plan ??= (seams.loadPlan ?? (() => loadPlan(ctx.planPath ?? resolveRepoLayout(ctx.planRoot ?? repoRoot).planMonolith)))());
+  let opsSnapshot: OpsCatalogSnapshot | undefined;
+  const load = seams.loadPlan ?? (() => loadPlan(ctx.planPath ?? resolveRepoLayout(ctx.planRoot ?? repoRoot).planMonolith));
+  const planNow = (): Plan => (plan ??= catalogReferentPlan(load(), opsSnapshot));
   return {
+    refreshReferentPlan: async () => {
+      opsSnapshot = await readEscalationOpsSnapshot(stateDir);
+      plan = undefined;
+    },
     hasReferent: (issue) => {
       const taskId = issueTaskId(issue) ?? "";
       return /^PR-\d+$/.test(taskId) || planNow().byId.has(taskId) ||
@@ -30050,6 +30072,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       return selectorShadowGardenPass(d, owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions));
     }
     case "flow":
+      if (ctx.isSelf === false) {
+        return flowGardenPass(deps("flow"), owner, repo,
+          () => { throw new Error("managed flow cannot mint a task id"); }, { shadow: true });
+      }
       return flowGardenPass(deps("flow"), owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         { admission: { owner, repo, settings: config.contributorAdmission } });
     // W1-T8864: every open issue re-checked against current evidence. Shadow until the operator flips
@@ -30060,11 +30086,19 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const managed = ctx.isSelf === false, repository = `${owner}/${repo}`;
       const checkout = ctx.targetRoot ?? repoRoot;
       const gardenLog = managed ? (step: string, extra: Record<string, unknown> = {}) => log(step, { ...extra, repository }) : log;
-      return issueRevalidationGardenPass(stateDir, productionIssueRevalidationPorts({
+      const { refreshReferentPlan, ...referents } = issueRevalidationRunTaskPorts({
+        owner, repo, repoRoot, stateDir, log: gardenLog, planRoot: checkout, planPath: managed ? ctx.planPath : undefined,
+      });
+      const ports = productionIssueRevalidationPorts({
         owner, repo, stateDir, repoRoot: checkout, landingStateRoot: config.root, operatorLogins: config.operatorGithubLogins, log: gardenLog,
         ...(managed ? { managedTarget: true, policy: () => issueRevalidationPolicyForTarget(loadIssueRevalidationPolicy(), false) } : {}),
-        ...issueRevalidationRunTaskPorts({ owner, repo, repoRoot, stateDir, log: gardenLog, planRoot: checkout, planPath: managed ? ctx.planPath : undefined }),
-      }), undefined, managed ? repository : undefined);
+        ...referents,
+      });
+      return issueRevalidationGardenPass(stateDir, { ...ports, listOpenIssues: async () => {
+        const issues = await ports.listOpenIssues();
+        if (!managed && issues.length > 0) await refreshReferentPlan();
+        return issues;
+      } }, undefined, managed ? repository : undefined);
     }
     case "evidence-coverage":
       return withDue(() => {
@@ -34397,6 +34431,7 @@ export async function sweepEscalationReconcile(
   const candidates = opts.tickRead?.escalationCandidates ?? await buildEscalationReconcileCandidatesAsync(owner, repo, plan, ledgerPath, log, {
     issues: opts.issues,
     github: opts.github,
+    opsStateDir: dirname(ledgerPath),
     onIntake: (i) => {
       intake = i;
     },

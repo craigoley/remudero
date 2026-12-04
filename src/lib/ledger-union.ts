@@ -977,10 +977,13 @@ export function rotationWindowExcludedThroughMs(stateDir: string, windowMs: numb
 
 /** The line-matching half every raw union read shares: the pattern, step and keep filters and the exact-line dedupe,
  *  accumulated into `rawLines` one buffer (or one slice of one) at a time. */
-function rawLineCollector(opts: LedgerUnionRawReadOptions): { rawLines: string[]; scan: (buf: Buffer, start?: number, maxLines?: number) => number } {
+function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawLines: string[]; scan: (buf: Buffer, start?: number, maxLines?: number) => number } {
   const stepFilter = rawLineStepFilter(opts.step);
   const seen = new Set<string>();
   const rawLines: string[] = [];
+  const kept = { bytes: 0 };
+  unionReadBytes.set(rawLines, kept);
+  enterLedgerMemoBook(site, "union-read", rawLines, measureUnionRead);
   // W1-T3335 — SCANNED, NOT SPLIT. Decoding each file to one string and `split("\n")` it cost +585 MB to keep 323
   // lines and +5,470 MB for the authority table (919 files, 3.84 GB; ~13.7 GB over four callers against an 8 GB
   // heap cap: the daemon's abort). The driver is the per-file string plus array, not what is kept; scanning holds
@@ -996,9 +999,11 @@ function rawLineCollector(opts: LedgerUnionRawReadOptions): { rawLines: string[]
         if (line && (!opts.pattern || opts.pattern.test(line)) && (!stepFilter || stepFilter(line)) && (!opts.keep || opts.keep(line))) {
           if (opts.dedupe === false) {
             rawLines.push(line);
+            kept.bytes += line.length;
           } else if (!seen.has(line)) {
             seen.add(line);
             rawLines.push(line);
+            kept.bytes += line.length;
           }
         }
       }
@@ -1023,7 +1028,7 @@ export function readLedgerUnionRawLinesSync(
   const livePath = ledgerLivePath(stateDir);
   const liveFileRead = fsDeps.existsSync(livePath);
   const minimumTs = sinceMs(opts);
-  const { rawLines, scan } = rawLineCollector(opts);
+  const { rawLines, scan } = rawLineCollector(opts, memoCreationSite());
   let filesRead = 0;
 
   const readEntry = (entry: LedgerCorpusEntry): void => {
@@ -1152,10 +1157,11 @@ export async function readLedgerUnionRawLinesAsync(
   // the window (or with no readable stamp) is dropped here, so a post-window row in the live file or in an archive
   // read for want of a manifest never reaches the caller.
   const keepInWindow = opts.keep;
+  const site = memoCreationSite();
   const { rawLines, scan } = rawLineCollector(maximumTs === undefined ? opts : {
     ...opts,
     keep: (line: string) => (keepInWindow?.(line) ?? true) && lineStampedWithin(line, minimumTs, maximumTs),
-  });
+  }, site);
   let filesRead = 0;
 
   const scanInSlices = async (buf: Buffer): Promise<void> => {
@@ -1314,7 +1320,7 @@ type MemoEntry = { key: string; read?: LedgerRotationRecords; bytes?: number };
  * (daemon-memory-census.ts) sizes them from here, so a memo built deep in a detector or the sweep is named on the
  * row without its owner registering it. A memo built with no `holder` is named by the file that built it.
  */
-export type LedgerMemoKind = "rotation-memo" | "incremental-union";
+export type LedgerMemoKind = "rotation-memo" | "incremental-union" | "union-read";
 interface LedgerMemoBookEntry { name: string; kind: LedgerMemoKind; ref: WeakRef<object>; measure: (target: object) => MemoSize }
 const ledgerMemoBook = new Set<LedgerMemoBookEntry>();
 const ledgerMemoFinalizer = new FinalizationRegistry<LedgerMemoBookEntry>((entry) => ledgerMemoBook.delete(entry));
@@ -1330,6 +1336,8 @@ function enterLedgerMemoBook<T extends object>(name: string, kind: LedgerMemoKin
 // constructor's closure context, which holds the memo itself, and the book would then keep every memo alive.
 const measureRotationMemo = (memo: LedgerRotationMemo): MemoSize => ({ entries: memo.retention().rows, approx_bytes: memo.approxBytes() });
 const measureIncrementalUnion = (union: { size(): MemoSize }): MemoSize => union.size();
+const unionReadBytes = new WeakMap<readonly string[], { bytes: number }>();
+const measureUnionRead = (lines: readonly string[]): MemoSize => ({ entries: lines.length, approx_bytes: unionReadBytes.get(lines)?.bytes ?? 0 });
 
 /** The file (and function, when named) that called a memo constructor, read from raw call sites: a stack is never
  *  formatted, so no source map is decoded for it. */
