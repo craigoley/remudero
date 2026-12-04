@@ -698,6 +698,34 @@ test("a storm that came and went is measured at the rate across the whole incide
   assert.equal(pooledMeasured?.levelLower, wholeWindow, "the pooled SHA's 2 of 2 is in the window's 8 of 14");
   assert.notDeepEqual(pooledAt(pooledPath.slice(1)), pooledMeasured, "dropping the pooled SHA would measure a different window");
 
+  // A setup refusal on a retried head is carried, so it counts 0 of 0. One that finishes late on a code ancestor of the
+  // opening SHA, inside the second burst's run, supplied nothing to that run. It must not start the window and pull the
+  // healthy posts recorded before onset into the window's bound.
+  const carriedShape = pooledAncestor();
+  const carriedState = structuredClone(carriedShape.shape.state);
+  const preIncident = shaRecord(fake("pre-incident-posts"), carriedShape.opening.seq - 1, 3, 0);
+  const lateCarried = patternRecord(fake("late-carried-ancestor"), carriedState.shas[carriedShape.burst.sha]!.seq, "");
+  const carriedUnit = `${PULL}/39999#${lateCarried.sha}`;
+  lateCarried.units[carriedUnit] = "carried";
+  lateCarried.unitOutcomeAt![carriedUnit] = tick();
+  carriedState.shas[carriedShape.burst.sha]!.seq += 1;
+  carriedState.seq = carriedState.shas[carriedShape.burst.sha]!.seq;
+  for (const rec of [preIncident, lateCarried]) carriedState.shas[rec.sha] = rec;
+  const fixedAfterCarried = fake("fixed-after-late-carried");
+  carriedState.shas[fixedAfterCarried] = patternRecord(fixedAfterCarried, ++carriedState.seq, "p", []);
+  const carriedPath = (await health.sequentialCodeOrder(carriedState, carriedState.incident!, fixedAfterCarried,
+    chainGit([fake("before-carried"), lateCarried.sha, preIncident.sha, ...carriedShape.chain.slice(1), fixedAfterCarried])))!;
+  assert.deepEqual(carriedPath, [carriedShape.older.sha, carriedShape.opening.sha, carriedShape.lull.sha, carriedShape.burst.sha,
+    fixedAfterCarried], "a SHA that supplied 0 of 0 to the run does not start the window");
+  const carriedHeads = affectedHeads(carriedState);
+  let carriedClose: { n: number; levelLower: number } | undefined;
+  for (let n = 1; n <= 2_000 && carriedClose === undefined; n++) {
+    carriedState.shas[fixedAfterCarried] = patternRecord(fixedAfterCarried, carriedState.shas[fixedAfterCarried]!.seq, "p".repeat(n), carriedHeads);
+    const back = health.returnedToBaseline(carriedState, carriedState.incident!, fixedAfterCarried, carriedPath);
+    if (back.test?.kind === "sequential") carriedClose = { n, levelLower: back.test.levelLower };
+  }
+  assert.equal(carriedClose?.levelLower, wholeWindow, "the healthy pre-incident posts stay out of the window's 8 of 14");
+
 });
 
 test("a total outage still closes no later than the interval test closes it", () => {

@@ -954,6 +954,16 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
     : { returned: false, judgment };
 }
 
+/** Whether `rec` had a counted outcome (a post or a counted failure) by `at`, when a run that pooled it was judged. An
+ *  outcome without a completion time, or a run without a judgment time, is taken as counted. */
+function countedBy(rec: ReviewerShaRecord, at: string | undefined): boolean {
+  return Object.entries(rec.units).some(([unit, cls]) => {
+    if (!isCountedOutcome(cls)) return false;
+    const completed = rec.unitOutcomeAt?.[unit];
+    return at === undefined || completed === undefined || completed <= at;
+  });
+}
+
 /**
  * The reviewer SHAs on the code path from the incident's opening to `current`, in code order, for
  * {@link returnedToBaseline}'s sequential close; undefined when Git cannot prove that order. First results finish out of
@@ -967,27 +977,31 @@ export async function sequentialCodeOrder(state: ReviewerHealthState, incident: 
   const from = incident.openingRunFrom ?? openingRunFrom(state, incident.regressedSeq, incident.evidence.run);
   if (from === undefined) return undefined;
   // A later regressed SHA's run pools every unproven SHA recorded after the healthy SHA before it (judgeRun), so a SHA
-  // whose own sample never read regressed still supplied refusals to the incident. Its code is a root too.
-  const pooled: Array<(seq: number) => boolean> = [(seq) => seq >= from && seq <= incident.regressedSeq];
-  for (const rec of incidentRegressed(state, incident)) {
-    const run = rec.regressedRun;
+  // whose own sample never read regressed still supplied refusals to the incident. Its code is a root too. A SHA in that
+  // range with no counted outcome when the run was judged (a carried refusal counts 0 of 0) supplied nothing, so it is
+  // not a root: it would start the window early and pull healthy pre-incident posts into the window's bound.
+  const onset = state.shas[incident.regressedSha];
+  const pooled: Array<(rec: ReviewerShaRecord) => boolean> = [(rec) => rec.seq >= from && rec.seq <= incident.regressedSeq
+    && (rec.seq === incident.regressedSeq || rec.regressedAt !== undefined || countedBy(rec, onset?.regressedAt))];
+  for (const regressed of incidentRegressed(state, incident)) {
+    const run = regressed.regressedRun;
     if (run === undefined || run.shas <= 1) {
-      pooled.push((seq) => seq === rec.seq);
+      pooled.push((rec) => rec.seq === regressed.seq);
       continue;
     }
     const since = run.since === null ? undefined : state.shas[run.since];
-    if (run.since === null || since !== undefined) {
-      const after = since?.seq ?? Number.NEGATIVE_INFINITY;
-      pooled.push((seq) => seq > after && seq <= rec.seq);
-      continue;
+    let after = since?.seq ?? Number.NEGATIVE_INFINITY;
+    if (run.since !== null && since === undefined) {
+      // The healthy SHA before the run was pruned; count the run's contributors back instead.
+      const start = openingRunFrom(state, regressed.seq, run);
+      if (start === undefined) return undefined;
+      after = start - 1;
     }
-    // The healthy SHA before the run was pruned; count the run's contributors back instead.
-    const start = openingRunFrom(state, rec.seq, run);
-    if (start === undefined) return undefined;
-    pooled.push((seq) => seq >= start && seq <= rec.seq);
+    pooled.push((rec) => rec.seq === regressed.seq || (rec.seq > after && rec.seq < regressed.seq
+      && rec.regressedAt === undefined && countedBy(rec, regressed.regressedAt)));
   }
   const roots = Object.values(state.shas)
-    .filter((rec) => !rec.healed && pooled.some((within) => within(rec.seq)))
+    .filter((rec) => !rec.healed && pooled.some((within) => within(rec)))
     .sort((a, b) => a.seq - b.seq).map((rec) => rec.sha);
   if (roots.length === 0) return undefined;
   const start = (await git(["merge-base", "--octopus", ...roots]).catch(() => {
