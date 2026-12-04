@@ -770,6 +770,52 @@ test("a storm that came and went is measured at the rate across the whole incide
 
 });
 
+test("the sequential window starts at the shas that fed each run when it was judged", async () => {
+  // A refusal on a retried head is carried (0 of 0). Ingestion freezes its first trial before the carry is classified,
+  // so when a later post replaces it the outcome reads as counted from that earlier time. The run named its
+  // contributors when it was judged, so that sha did not feed the run and must not start the window.
+  const shape = pooledAncestor();
+  const state = structuredClone(shape.shape.state);
+  const burst = state.shas[shape.burst.sha]!;
+  burst.regressedRun = { ...burst.regressedRun!, pooled: [shape.older.sha] };
+  const preIncident = shaRecord(fake("named-pre-incident-posts"), shape.opening.seq - 1, 3, 0);
+  const carriedThenPosted = patternRecord(fake("carried-then-posted"), burst.seq, "p");
+  const [unit] = Object.keys(carriedThenPosted.units);
+  carriedThenPosted.unitFirstCounted![unit!] = { at: shape.older.unitOutcomeAt![Object.keys(shape.older.units)[0]!]!, failed: true };
+  burst.seq += 1;
+  state.seq = burst.seq;
+  for (const rec of [preIncident, carriedThenPosted]) state.shas[rec.sha] = rec;
+  const fixed = fake("fixed-after-named-run");
+  state.shas[fixed] = patternRecord(fixed, ++state.seq, "p", []);
+  const git = chainGit([fake("before-named"), carriedThenPosted.sha, preIncident.sha, ...shape.chain.slice(1), fixed]);
+  const inCodeOrder = [shape.older.sha, shape.opening.sha, shape.lull.sha, shape.burst.sha, fixed];
+  assert.deepEqual(await health.sequentialCodeOrder(state, state.incident!, fixed, git), inCodeOrder,
+    "a sha the run did not name does not start the window, whatever its outcome times read now");
+
+  // A named contributor stays a root whatever its times read now: its heads posted again on the same sha after the
+  // judgment, and this checkpoint kept no first trials.
+  const retried = structuredClone(state);
+  const older = retried.shas[shape.older.sha]!;
+  delete older.unitFirstCounted;
+  for (const head of Object.keys(older.units)) {
+    older.units[head] = "posted";
+    older.unitOutcomeAt![head] = tick();
+  }
+  assert.deepEqual(await health.sequentialCodeOrder(retried, retried.incident!, fixed, git), inCodeOrder,
+    "a sha the run named starts the window");
+
+  // A contributor the checkpoint already pooled away cannot be placed in code order, so no sequential close is proved.
+  const pruned = structuredClone(state);
+  delete pruned.shas[shape.older.sha];
+  assert.equal(await health.sequentialCodeOrder(pruned, pruned.incident!, fixed, git), undefined);
+
+  // A run judged before contributors were named keeps reading the outcomes it could have counted by its judgment time.
+  const unnamed = structuredClone(state);
+  delete unnamed.shas[shape.burst.sha]!.regressedRun!.pooled;
+  assert.deepEqual(await health.sequentialCodeOrder(unnamed, unnamed.incident!, fixed, git),
+    [carriedThenPosted.sha, preIncident.sha, ...inCodeOrder], "an unnamed run falls back to the first trials");
+});
+
 test("a total outage still closes no later than the interval test closes it", () => {
   const shape = incidentAt({ k: 3, n: 3 });
   const first = closesAt(shape, 0, 2_000, 1)!;

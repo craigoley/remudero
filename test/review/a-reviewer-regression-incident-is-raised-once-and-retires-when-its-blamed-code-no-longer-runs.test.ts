@@ -655,6 +655,12 @@ test("W1-T13393: a sha that read regressed on its run is measured at the run's l
   const newest = Object.values(state.shas).filter((rec) => rec.regressedAt !== undefined).sort((a, b) => b.seq - a.seq)[0]!;
   assert.ok(newest.regressedRun, "the newest regressed sha read regressed on its run");
   assert.ok(newest.regressedRun.n > health.shaCounts(newest).n, "its run is wider than its own sample");
+  // Each run names the shas that supplied counted outcomes when it was judged, so no later retry can change them.
+  for (const run of [incident.evidence.run!, newest.regressedRun]) {
+    assert.ok(run.pooled, "the judgment names its contributors");
+    assert.equal(run.pooled.length, run.shas - 1, "every other sha the run counted, and only those");
+    assert.ok(run.pooled.every((sha) => outage.includes(sha) && health.shaCounts(state.shas[sha]!).n > 0));
+  }
   // The level a clean pool is measured against is the run's: count the fewest clean reviews that close it.
   const closesAt = (level: health.ReviewerHealthState): number => {
     const fixed = fake("thin-fixed");
