@@ -123,13 +123,19 @@ test("W1-T14968 criterion 1: a record blocked by core-lint at the pinned base is
 
 test("W1-T14968 criterion 2: clean ops records land in the same ordered batches with identical status edits", async t => {
   const ids = Array.from({ length: 52 }, (_, i) => `W1-T${900100 + i}`);
-  const { ops, origin, stateDir, publicRepo } = reconcileFixture(t,
-    Object.fromEntries(ids.map(id => [shardPath(id), queuedShard(id)])));
+  const sizingId = ids[49]!;
+  const shards = Object.fromEntries(ids.map(id => [shardPath(id), queuedShard(id)]));
+  shards[shardPath(sizingId)] = queuedShard(sizingId)
+    .replace("files: [src/fixture.ts]", "files: [src/lib/daemon.ts, src/lib/launchd.ts, src/lib/review.ts]");
+  const { ops, origin, stateDir, publicRepo } = reconcileFixture(t, shards);
   const before = loadPlan(join(ops.dir, "plan/tasks.yaml"));
   assert.equal(before.tasks.length, ids.length);
   for (const record of before.tasks) {
-    const lint = lintTask(record, { proofResolvability: "warn" });
-    assert.equal(lint.ok, true, `${record.id}: ${JSON.stringify(lint.violations)}`);
+    const queuedLint = lintTask(record, { proofResolvability: "warn" });
+    const queuedBlocks = queuedLint.violations.filter(v => v.severity === "block").map(v => v.check);
+    assert.deepEqual(queuedBlocks, record.id === sizingId ? ["sizing"] : [], record.id);
+    const mergedLint = lintTask({ ...record, status: "merged" }, { proofResolvability: "warn" });
+    assert.equal(mergedLint.ok, true, `${record.id}: ${JSON.stringify(mergedLint.violations)}`);
   }
 
   const batches: Array<Array<{ relPath: string; content: string }>> = [];
@@ -163,6 +169,6 @@ test("W1-T14968 criterion 2: clean ops records land in the same ordered batches 
 
   assert.deepEqual(batches, [ids.slice(0, 50), ids.slice(50)].map(batch => batch.map(id => ({
     relPath: shardPath(id),
-    content: queuedShard(id).replace("status: 'queued'", "status: 'merged'"),
+    content: shards[shardPath(id)]!.replace("status: 'queued'", "status: 'merged'"),
   }))));
 });

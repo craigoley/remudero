@@ -19640,10 +19640,10 @@ function mergedCatalogStatusBytes(text: string, taskIds: ReadonlySet<string>, mo
   return text;
 }
 
-/** Match the ops gate's core-lint step, which checks changed core-dispatched shards individually. */
-function opsPlanReconcileBaseLintRules(task: Task): string[] {
+/** Match ops core-lint on the pinned record after applying its status flip. */
+function opsPlanReconcileCandidateLintRules(task: Task): string[] {
   if (task.repo !== "remudero" || !/^tasks\.d\/[^/]+\.yaml$/.test(task.sourcePath ?? "")) return [];
-  return lintTask(task, { proofResolvability: "warn" }).violations
+  return lintTask({ ...task, status: "merged" }, { proofResolvability: "warn" }).violations
     .filter(violation => violation.severity === "block")
     .map(violation => violation.check);
 }
@@ -19728,7 +19728,7 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
           const landable = selected.filter(write => {
             const prior = rules(before, write.taskId);
             const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
-            const blocks = new Set([...opsPlanReconcileBaseLintRules(opsById.get(write.taskId)!), ...gained]);
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(opsById.get(write.taskId)!), ...gained]);
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
