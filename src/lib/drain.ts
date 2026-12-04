@@ -683,7 +683,9 @@ export type DispatchFilterReason =
   | "held-pre-dispatch-refusal"
   | "run-branch-already-pushed"
   // W1-T5351: the task edits a workflow file, which the fleet App cannot push. Built by an operator.
-  | "operator-build";
+  | "operator-build"
+  // W1-T16030: the record's own status says done or merged, but its id has no merged credit.
+  | "status-done-without-credit";
 
 /** How many ids each bucket names before truncating — a count tells the operator something is
  *  wrong, ids tell him WHICH, and 8 keeps the line readable against today's largest bucket (18). */
@@ -720,6 +722,7 @@ export function tallyDispatchFilters(): {
     "held-pre-dispatch-refusal": [],
     "run-branch-already-pushed": [],
     "operator-build": [],
+    "status-done-without-credit": [],
   };
   const snapshot = (): IdleReasonTally =>
     (Object.keys(seen) as DispatchFilterReason[]).reduce((acc, r) => {
@@ -1007,6 +1010,7 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
       eligible.push(t);
       if (hasClosedRecordStatus(t)) {
         closed.add(t.id);
+        opts.onFiltered?.(t, "status-done-without-credit");
         continue;
       }
       if (stopAtFirst) break;
@@ -1582,8 +1586,10 @@ export function curatedCandidates(
       continue;
     }
     if (!curatedTaskSelectable(t, opts)) continue;
-    if (hasClosedRecordStatus(t)) closed.add(id);
-    else out.push(t);
+    if (hasClosedRecordStatus(t)) {
+      closed.add(id);
+      opts.onFiltered?.(t, "status-done-without-credit");
+    } else out.push(t);
   }
   return out;
 }

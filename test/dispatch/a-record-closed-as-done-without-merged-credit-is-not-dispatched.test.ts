@@ -30,6 +30,16 @@ test("W1-T16030 criterion 1: dispatch selectors refuse closed records without me
   assert.deepEqual(runnableCandidateIds(plan, noCredit), new Set(["W1-T3"]));
 
   assert.deepEqual(curatedCandidates(plan, ids, [], noCredit, 3).map(({ id }) => id), ["W1-T3"]);
+
+  // onFiltered names the refusal once per pass, through the daemon's selector and the curated one.
+  const namedBy = (select: (opts: { onFiltered: ReturnType<typeof tallyDispatchFilters>["onFiltered"] }) => unknown) => {
+    const tally = tallyDispatchFilters();
+    select({ onFiltered: tally.onFiltered });
+    return tally.snapshot()["status-done-without-credit"];
+  };
+  const named = { count: 2, ids: ["W1-T1", "W1-T2"], truncated: 0 };
+  assert.deepEqual(namedBy((opts) => runnableCandidates(plan, noCredit, 3, opts)), named);
+  assert.deepEqual(namedBy((opts) => curatedCandidates(plan, ids, [], noCredit, 3, opts)), named);
 });
 
 test("W1-T16030 criterion 2: lint warns a done record without merged credit or a retirement", () => {
