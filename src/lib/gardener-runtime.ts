@@ -2,7 +2,93 @@ import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { systemClock, type Clock } from "./clock.js";
-import { writeAtomicAsync } from "./fs-race-safe.js";
+import { writeAtomic, writeAtomicAsync } from "./fs-race-safe.js";
+import { incrementalLedgerDigestVersion, ledgerRotationDigests, realLedgerFs, rotationStatKey } from "./ledger-union.js";
+import { readGardenerOrigin, type GardenerOrigin } from "./worker-containment.js";
+
+export interface GardenLedgerReadStats {
+  ledger_bytes_read: number;
+  ledger_rotations_parsed: number;
+}
+
+/** A garden child uses the same durable rotation digests as the incremental union. Its union call still
+ * owns window selection, torn-line reporting and refusal. */
+export function gardenLedgerDigests(
+  stateDir: string,
+  { holder, reducerVersion, steps }: { holder: string; reducerVersion: string; steps: readonly string[] },
+) {
+  let bytes = 0;
+  const fs = {
+    ...realLedgerFs,
+    readFileSync(path: string): Buffer {
+      const content = realLedgerFs.readFileSync(path);
+      bytes += content.length;
+      return content;
+    },
+  };
+  const wanted = new Set(steps);
+  const digests = ledgerRotationDigests(stateDir, rows => rows.filter(row => typeof row.step === "string" && wanted.has(row.step)), {
+    holder, reducerVersion: incrementalLedgerDigestVersion(reducerVersion, steps),
+    statKey: path => rotationStatKey(fs.statSync(path), true),
+  }, fs);
+  const stats = (): GardenLedgerReadStats => ({ ledger_bytes_read: bytes, ledger_rotations_parsed: digests.counts().parsed });
+  return {
+    fs, rotationRecords: digests.rotationRecords,
+    /** The read's counters, also reported to this pass's garden.lifecycle row ({@link reportGardenLedgerRead}). */
+    done: (): GardenLedgerReadStats => {
+      const read = stats();
+      reportGardenLedgerRead(stateDir, read);
+      return read;
+    },
+  };
+}
+
+/** W1-T13973: where a garden child leaves what its pass read. The daemon's runtime writer folds it into the pass's
+ *  garden.lifecycle row, which every pass writes: a garden's own scorecard is skipped when its fingerprint is
+ *  unchanged, after the ledger was already read. */
+export function gardenLedgerReadPath(stateDir: string, name: string): string {
+  return join(stateDir, "cache", "garden-ledger-read", `${name}.json`);
+}
+
+function readGardenLedgerReadReport(path: string): (GardenLedgerReadStats & { passId: string }) | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    // deliberate: no report (a garden that read no ledger) and an unreadable one both leave the row without counters.
+    return undefined;
+  }
+  if (!object(raw) || typeof raw.passId !== "string" || !count(raw.ledger_bytes_read) || !count(raw.ledger_rotations_parsed)) return undefined;
+  return { passId: raw.passId, ledger_bytes_read: raw.ledger_bytes_read, ledger_rotations_parsed: raw.ledger_rotations_parsed };
+}
+
+/** Adds one ledger read to the report of the pass this child runs. Outside a garden child there is no pass to report to. */
+export function reportGardenLedgerRead(stateDir: string, read: GardenLedgerReadStats,
+  origin: GardenerOrigin | undefined = readGardenerOrigin()): void {
+  if (origin?.state !== "linked") return;
+  const path = gardenLedgerReadPath(stateDir, origin.name);
+  const prior = readGardenLedgerReadReport(path);
+  const same = prior?.passId === origin.passId;
+  const report = {
+    passId: origin.passId,
+    ledger_bytes_read: read.ledger_bytes_read + (same ? prior.ledger_bytes_read : 0),
+    ledger_rotations_parsed: read.ledger_rotations_parsed + (same ? prior.ledger_rotations_parsed : 0),
+  };
+  try {
+    writeAtomic(path, JSON.stringify(report) + "\n");
+  } catch {
+    // deliberate: telemetry only; an unwritten report leaves the lifecycle row without counters and never fails the pass.
+  }
+}
+
+/** The finished pass's ledger read. A report left by an earlier pass is not this one's, and the next pass's
+ *  first read replaces it, so nothing is deleted here. */
+function gardenPassLedgerRead(stateDir: string, event: GardenerRuntimeEvent): GardenLedgerReadStats | undefined {
+  if (event.passId === null || !["completed", "failed", "cancelled"].includes(event.phase)) return undefined;
+  const report = readGardenLedgerReadReport(gardenLedgerReadPath(stateDir, event.name));
+  if (report === undefined || report.passId !== event.passId) return undefined;
+  return { ledger_bytes_read: report.ledger_bytes_read, ledger_rotations_parsed: report.ledger_rotations_parsed };
+}
 
 export const GARDENER_RUNTIME_VERSION = 1;
 export const GARDENER_RUNTIME_FILE = "gardener-runtime.json";
@@ -208,7 +294,8 @@ export function createGardenerRuntimeWriter(input: {
       if (event.phase === "failed") { entry.failures++; entry.lastFailureAt = event.observedAt; }
       snapshot.observedAt = event.observedAt;
       revision++;
-      input.log("garden.lifecycle", { ...event, repository: input.repository, daemon_run_id: input.daemonRunId });
+      input.log("garden.lifecycle", { ...event, ...gardenPassLedgerRead(input.stateDir, event),
+        repository: input.repository, daemon_run_id: input.daemonRunId });
       void flush().catch(() => input.log("garden.telemetry_failed", { name: event.name, reason: "runtime-write-failed" }));
     },
   };
