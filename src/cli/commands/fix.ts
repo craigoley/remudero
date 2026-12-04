@@ -81,7 +81,7 @@ import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
 import type { MergeConflictEvidence } from "../../lib/merge-state.js";
 import { runStepsAsync, runStepsSync, step } from "../../lib/git-push.js";
-import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
+import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
 import { assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { extractRefusal, refusalExcerptForNeedsDesign, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
@@ -5020,7 +5020,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     await observeFeedbackInputs(opts.config.contributorAdmission, opts.feedbackContributions ?? [], "fix-adoption", deps.log);
     // W1-T3727: WHO HOLDS THIS ROUND'S GIT, read once by BOTH the prompt and the tool bound so
     // the contract and the surface cannot disagree. The caller already pushes; only the commit moves.
-    const { harnessCommits: fixHarnessOwnsGit, cashTools: fixCashTools } = host.fixRoundGitOwnership(opts.config);
+    const scopeRetry = opts.pendingAnswer?.scopeAmendmentRetry;
+    const scopeRetryPaths = scopeRetry?.headSha === priorHeadSha && !proofRepairRound ? scopeRetry.paths : undefined;
+    const ownership = host.fixRoundGitOwnership(opts.config);
+    const fixHarnessOwnsGit = scopeRetryPaths !== undefined || ownership.harnessCommits;
+    const fixCashTools = scopeRetryPaths === undefined ? ownership.cashTools : FIX_CASH_TOOLS;
     const fixCensusApplies = host.fixCensusAppliesToRepo(opts.reviewBase.repo, deps.log);
     const censusSnapshotPath = fixHarnessOwnsGit && fixCensusApplies ? await deps.writeFixCensusSnapshot?.(opts.worktreePath, deps.log) : undefined;
     const heldAfterCensus = checkPreparationHold("census-snapshot", priorHeadSha);
@@ -5066,6 +5070,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         round: attempt,
         branch: opts.branch,
         evidence,
+        scopeRetryPaths,
         skillsPart: renderSkillsPart(fixSkillSelection.selected),
         // W1-T2607: the SAME baseline captured above (before this invocation's first strike) that
         // fixRungScopeStandDownReason's pre-strike gate already exempts — so the worker is told
@@ -6552,6 +6557,21 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         scope_amendment_refusal: amendment.reason, scope_amendment_refusal_detail: amendment.detail, scope_amendment_asks: scopeAsks,
         fix_outcome: fixOutcome?.kind, ...censusRetryFields });
       if (repairedHead !== undefined && scopeMainOwned.length === 0) {
+        // A path-not-changed refusal asks the worker for an edit it never made; no person needs to grant anything yet.
+        // Carry that refusal to the repaired head once, so the next round there retries the edit instead of opening a
+        // scope issue. The second time at the same paths, the question goes to a person as before.
+        const sameAsk = (row: Record<string, unknown>) => Array.isArray(row.paths) &&
+          [...new Set(row.paths.map(String))].sort().join("\0") === paths.join("\0");
+        const carriedBefore = roundLedger.some((row) => row.step === "fix.scope_amendment" && row.head_sha === priorHeadSha &&
+          row.outcome === "refused" && row.reason === "path-not-changed" && typeof row.carried_from === "string" && sameAsk(row));
+        if (amendment.reason === "path-not-changed" && !carriedBefore) {
+          const reason = "path-not-changed refusal carried to the repaired head for a retry";
+          deps.log("fix.scope_amendment", { outcome: "refused", reason: amendment.reason, detail: amendment.detail,
+            paths: scopeAction.paths, head_sha: repairedHead, pr_number: prNumber, round_id: roundId, carried_from: priorHeadSha,
+            contract_revision: currentContractRevision });
+          finishScopeRound();
+          return finish({ outcome: "stood_down", review, strikes, retriggers, reason });
+        }
         const { issueUrl } = await escalateScope("refused", repairedHead, refusal);
         finishScopeRound();
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "non-test paths need scope", issueUrl });

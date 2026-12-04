@@ -1648,6 +1648,15 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T14832: this census walks src/ for plan readers, so a source file that names loadPlan, planInventory or
+  // tasks.yaml at head or base, the baseline, or the suite asks it. A fixture tree that never had the suite starts no child.
+  { testFile: "test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts", gitFree: true,
+    trigger: ({ changed, readHead, readBase }) => changed.some((p) => [
+      "scripts/plan-reader-catalog-baseline.json", "test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts",
+    ].includes(p) || (p.startsWith("src/") && p.endsWith(".ts") &&
+      [readHead?.(p), readBase?.(p)].some((text) => /loadPlan|planInventory|tasks\.yaml/.test(text ?? ""))))
+      && readHead?.("test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts") != null,
+    remedy: "classify every plan reader in scripts/plan-reader-catalog-baseline.json" },
   { testFile: "test/rules/a-generic-or-async-fixture-builder-is-counted-by-the-fixture-copy-census.test.ts", gitFree: true,
     trigger: ({ changed }) => changed.some((p) =>
       [FIXTURE_BUILDER_FORMS_SUITE, FIXTURE_COPY_BASELINE, "scripts/fixture-copy-census.mjs"].includes(p)),
