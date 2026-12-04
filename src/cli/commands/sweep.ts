@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
@@ -34,6 +35,8 @@ import { fixRebaseMergeFactsFromRest, ghUpdateBranch, readHeadShaRest } from "..
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
 import { completeCutBaseFiles } from "../../lib/local-base-delta.js";
+import type { PlanFilingDiffAtHead } from "../../lib/body-repair.js";
+import { execFileRouted } from "../../lib/spawn-helper.js";
 import type { ComposedRealGraph } from "../../lib/composition-root.js";
 import type { EscalationAnswerGateway } from "../../lib/escalation-answers.js";
 import { readEscalationAnswers } from "../../lib/escalation-answers.js";
@@ -164,6 +167,30 @@ export function sweepFixRungDeps<D extends { upsertFixRoundComment?: FixRoundCom
   return { ...deps, upsertFixRoundComment: deps.upsertFixRoundComment ?? upsertFixRoundComment };
 }
 
+async function readSweepPlanFilingDiff(headSha: string, checkout: string): Promise<PlanFilingDiffAtHead> {
+  if (!/^[0-9a-f]{40}$/i.test(headSha)) return { kind: "unreadable", reason: "the PR head is not a full commit SHA" };
+  const git = defaultMergeProbeGit(checkout);
+  const mergeBaseArgs = ["merge-base", "origin/main", headSha];
+  let base = await git(mergeBaseArgs);
+  if (base.status !== 0) {
+    const fetched = await git(["fetch", "--no-tags", "--quiet", "origin", headSha]);
+    if (fetched.status === 0) base = await git(mergeBaseArgs);
+  }
+  if (base.status !== 0) return { kind: "unreadable", reason: `the merge base for ${headSha} could not be read` };
+  // The shared reader uses synchronous Git. Run it off the daemon loop using the harness source.
+  const code = "const { addedPlanFilingDiffAtHead } = await import(process.argv[1]);" +
+    "process.stdout.write(JSON.stringify(addedPlanFilingDiffAtHead(process.argv[2], process.argv[3], () => process.argv[4])));";
+  try {
+    const { stdout } = await execFileRouted(process.execPath,
+      ["--import", "tsx", "--input-type=module", "--eval", code,
+        new URL("../../run-task.ts", import.meta.url).href, headSha, checkout, base.stdout.trim()],
+      { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8", timeout: 60_000, maxBuffer: 1 << 26 });
+    return JSON.parse(stdout) as PlanFilingDiffAtHead;
+  } catch (error) {
+    return { kind: "unreadable", reason: `the plan filing diff reader failed: ${String(error).split("\n")[0]}` };
+  }
+}
+
 export function buildSweepEffects(
   host: SweepCommandHost & Required<Pick<SweepCommandHost, "freshTreeGit">>,
   deps: BuildSweepEffectsDeps & {
@@ -175,6 +202,7 @@ export function buildSweepEffects(
     reviewerCodeFreshnessImpl?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
     instanceRegistryTextImpl?: () => string | undefined;
     feedbackLandingStateRoot?: string;
+    targetCheckoutRoot?: string;
     /** W1-T10269 test seam: the reviewer-health route. Omitted ⇒ the real route in a live process,
      *  none under test (a review there runs exactly as before). */
     reviewerHealthRouteImpl?: ReturnType<SweepCommandHost["buildReviewerHealthRoute"]>;
@@ -219,6 +247,7 @@ export function buildSweepEffects(
   | "selectAdaptiveReviewWidth"
   | "repairRecordableRatchet"
   | "repairMissingTaskTrailer"
+  | "readPlanFilingDiffAtHead"
 > & {
   /**
    * W1-T3618 — reviewer-code freshness for THIS call's own review effects. W1-T3697: read once PER
@@ -295,7 +324,7 @@ export function buildSweepEffects(
 
   export function fixRungTaskFor(
   */
-  const { reviewerCodeFreshnessImpl, instanceRegistryTextImpl, feedbackLandingStateRoot, reviewerHealthRouteImpl, ...libDeps } = deps;
+  const { reviewerCodeFreshnessImpl, instanceRegistryTextImpl, feedbackLandingStateRoot, reviewerHealthRouteImpl, targetCheckoutRoot, ...libDeps } = deps;
   // W1-T3723: WIRED, not merely exported. A fresh-tree runner nothing passes is the
   // shipped-unwired shape this repo refuses, and the whole point is that a stale reviewer stops
   // needing a restart — which only happens if production actually gets one.
@@ -729,6 +758,8 @@ export function buildSweepEffects(
     fixRungCheckoutRefusedErrorImpl: FixRungCheckoutRefusedError,
     defaultBudgetUsd: DEFAULT_BUDGET_USD,
     ...libDeps,
+    readPlanFilingDiffAtHead: libDeps.readPlanFilingDiffAtHead ??
+      ((pr) => readSweepPlanFilingDiff(pr.headSha, targetCheckoutRoot ?? reviewRepoDir)),
     repoMode: libDeps.repoMode ?? instanceMode(
       `${deps.owner}/${deps.repo}`,
       instanceRegistryTextImpl ? instanceRegistryTextImpl() : readInstanceRegistryText(repoRoot),
@@ -1229,6 +1260,7 @@ export function buildSweepHook(
         policy: DEFAULT_SWEEP_POLICY,
         ciGateSource,
         feedbackLandingStateRoot: config.root,
+        targetCheckoutRoot,
         pacer,
         // W1-T5115: the SAME spawn sweep.ts defaults to, carrying the socket as a git-only handle.
         ...(gitCredentialSocketPath

@@ -12,7 +12,7 @@ import { execFileRouted } from "../../lib/spawn-helper.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
-import { fixRoundBaseHead } from "../../lib/fix-round-base.js";
+import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
@@ -35,7 +35,7 @@ import { billingMode } from "../../lib/env.js";
 import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
-import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher } from "../../lib/open-prs-rest.js";
+import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, rollupForAsync, type GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
@@ -85,7 +85,7 @@ import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/r
 import type { CriterionRefusalClass } from "../../lib/review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
-import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, deriveStrikeHistory, fetchCiFailures, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
+import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
 
 // Functions kept in the entrypoint arrive through this seam, as in DaemonCommandHost.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2224,20 +2224,24 @@ export async function refreshInheritedCensusRefusal(input: InheritedCensusRefres
   }
 }
 
-/** W1-T12546: red failures read at a published head this rung's worktree already holds, or undefined. */
+/** W1-T12546: red failures read at a published head this rung's worktree already holds. */
 async function adoptableEvidenceHead(prUrl: string, head: string, readHead: () => Promise<string | undefined>,
   requiredContexts: Iterable<string> | undefined,
   deps: Pick<Parameters<RunTaskCommandHost["runFixRung"]>[0]["deps"], "readCiRollup" | "fetchCiFailures" | "log">,
-): Promise<CiFailure[] | undefined> {
-  if (!deps.readCiRollup || !deps.fetchCiFailures) return undefined;
+): Promise<{ failures: CiFailure[] } | { declined: "readers_missing" | "rollup_not_red" | "no_failures_at_head" | "head_moved_during_read" }> {
+  if (!deps.readCiRollup || !deps.fetchCiFailures) return { declined: "readers_missing" };
+  let declined: "rollup_not_red" | "no_failures_at_head" | "head_moved_during_read" = "rollup_not_red";
   try {
-    if (checksStateFromRollup(await deps.readCiRollup(prUrl), requiredContexts) !== "red") return undefined;
+    if (checksStateFromRollup(await deps.readCiRollup(prUrl), requiredContexts) !== "red") return { declined };
+    declined = "no_failures_at_head";
     const failures = await deps.fetchCiFailures(prUrl, head);
+    declined = "head_moved_during_read";
     const after = await readHead();
-    return failures.length > 0 && after === head ? failures : undefined;
+    if (failures.length === 0) return { declined: "no_failures_at_head" };
+    return after === head ? { failures } : { declined };
   } catch (e) {
     deps.log("fix.evidence_head_unread", { head_sha: head, reason: `published head checks unreadable: ${String((e as Error)?.message ?? e)}` });
-    return undefined;
+    return { declined };
   }
 }
 
@@ -2677,6 +2681,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // A successful CI wait allows review, which switches the rung back to review evidence.
   let noReviewYet = opts.ciFailures !== undefined;
   let currentCiFailures = opts.ciFailures;
+  let handedCheckEvidence: Parameters<typeof publishedAdvanceDecision>[0]["handed"];
   let partialFixCi = false;
   const routingCapabilities = opts.stepUpMount ? loadMounts(mountsPath(repoRoot)).capabilities : undefined;
   // W1-T2804: the head sha THIS rung's most recent gate read judged. Seeded from the dispatching
@@ -2688,6 +2693,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let checksRead: { state?: string; redChecks?: readonly string[]; waited: boolean } = { waited: false,
     state: opts.ciEvidenceDisagreement?.rollup.checks_state, redChecks: opts.ciEvidenceDisagreement?.rollup.red_checks };
   const noteCiWait = (ci: CiGateOutcome | "green" | "red" | "timeout"): void => {
+    handedCheckEvidence = undefined;
     const state = host.ciGateState(ci);
     checksRead = { state: state === "timeout" ? "pending" : state, waited: true };
   };
@@ -2930,6 +2936,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       return { outcome: "stood_down", review, strikes, retriggers, reason: prePushStandDown.reason, standDownReason: prePushStandDown.reason };
     }
     try {
+      handedCheckEvidence = undefined;
       const pushed = await push();
       if (isFixRoundPushReceipt(pushed)) roundPushReceipt = pushed;
       return undefined;
@@ -5044,22 +5051,35 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         reason: "remote branch head read failed; no published advance was established" }); }
       // A retained unpublished commit is still this round's existing recovery input, not proof the PR moved.
       if (publishedHead !== undefined && publishedHead !== priorHeadSha) {
-        const adopted = !evidenceHeadAdopted && priorCiFailures !== undefined && publishedHead === roundBase.baseSha
-          ? await adoptableEvidenceHead(opts.prUrl, publishedHead,
+        const advance = publishedAdvanceDecision({ snapshotHeadSha: priorHeadSha, publishedHead,
+          roundBaseSha: roundBase.baseSha, handed: handedCheckEvidence });
+        handedCheckEvidence = undefined;
+        if (advance.kind === "continue_on_handed_head") {
+          deps.log("fix.evidence_head_adopted", { head_sha: priorHeadSha, current_head_sha: advance.headSha,
+            red_checks: [...new Set((currentCiFailures ?? []).map((f) => f.name))], source: "live_round_handoff" });
+          review = { ...review, headSha: advance.headSha };
+          currentPrHeadSha = advance.headSha;
+          continue;
+        }
+        const adoption = evidenceHeadAdopted ? { declined: "adoption_spent" }
+          : priorCiFailures === undefined || publishedHead !== roundBase.baseSha ? { declined: "not_ci_evidence" }
+          : await adoptableEvidenceHead(opts.prUrl, publishedHead,
             () => (deps.readRemoteBranchHead ?? lsRemoteBranchHead)(opts.worktreePath, opts.branch),
-            opts.requiredContexts ?? ghRequiredStatusCheckContexts(opts.reviewBase.owner, opts.reviewBase.repo), deps) : undefined;
-        if (adopted) {
+            opts.requiredContexts ?? ghRequiredStatusCheckContexts(opts.reviewBase.owner, opts.reviewBase.repo), deps);
+        if ("failures" in adoption) {
+          const { failures } = adoption;
           evidenceHeadAdopted = true;
           deps.log("fix.evidence_head_adopted", { head_sha: priorHeadSha, current_head_sha: publishedHead,
-            red_checks: [...new Set(adopted.map((f) => f.name))] });
-          currentCiFailures = adopted;
-          for (const f of adopted) everRedCiCheckNames.add(f.name);
+            red_checks: [...new Set(failures.map((f) => f.name))] });
+          currentCiFailures = failures;
+          for (const f of failures) everRedCiCheckNames.add(f.name);
           review = { ...review, headSha: publishedHead };
           currentPrHeadSha = publishedHead;
           continue;
         }
         const reason = `published branch advanced from ${priorHeadSha} to ${publishedHead} before the worker started; the ordinary sweep must read fresh exact-head failure evidence`;
-        deps.log("fix.evidence_head_superseded", { head_sha: priorHeadSha, current_head_sha: publishedHead, worktree_head_sha: roundBase.baseSha, reason });
+        deps.log("fix.evidence_head_superseded", { head_sha: priorHeadSha, current_head_sha: publishedHead,
+          worktree_head_sha: roundBase.baseSha, reason, adoption_declined: adoption.declined });
         deps.log("fix.stood_down", { head_sha: priorHeadSha, current_head_sha: publishedHead, site: "rung.evidence_head", reason });
         return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
       }
@@ -5858,6 +5878,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let green = false;
       if (requeued) {
         try {
+          handedCheckEvidence = undefined;
           const ci = await deps.waitForCiGreen(opts.prUrl, deps.log);
           const handoff = ciHandoff(ci);
           if (handoff) { logFixDone(); return finish(handoff); }
@@ -6440,10 +6461,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // blocker). Refresh the failing-check content best-effort; a missing/
       // throwing fetchCiFailures still corrects the MODE via `noReviewYet`.
       noReviewYet = true;
-      if (resumed?.failure === "check" && (resumed.ciFailures?.length ?? 0) > 0) {
-        // W1-T13991: the red the sweep handed this round, read on this head; a lagging rollup cannot drop it.
-        currentCiFailures = resumed.ciFailures;
-        for (const f of currentCiFailures ?? []) everRedCiCheckNames.add(f.name);
+      if (resumed?.failure === "check") {
+        try {
+          const { owner, repo } = opts.reviewBase;
+          // The sweep's ordinary failure reader can use the PR's current rollup even when given a SHA.
+          const failures = resumed.ciFailures?.length ? resumed.ciFailures : await fetchCiFailuresAsync(owner, repo,
+            await rollupForAsync(owner, repo, resumed.headSha, args => ghJsonAsync(args, undefined, undefined, { fresh: true })));
+          handedCheckEvidence = { headSha: resumed.headSha, failureCount: failures.length };
+          currentCiFailures = failures;
+          for (const f of failures) everRedCiCheckNames.add(f.name);
+        } catch (error) {
+          deps.log("fix.ci_failures_fetch_error", { strike: strikes, error: String(error) });
+        }
       } else if (deps.fetchCiFailures) {
         try {
           currentCiFailures = await deps.fetchCiFailures(opts.prUrl, ciGateSha(ci));
