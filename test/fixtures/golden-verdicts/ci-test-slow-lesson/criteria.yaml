@@ -1,0 +1,2 @@
+- claim: the lane that trips the test-slow gate is reached by a matched learnings entry rather than prose no dispatched worker reads
+  proof: "grep: ci-learning:9362:test-slow in learnings/ci.yaml"

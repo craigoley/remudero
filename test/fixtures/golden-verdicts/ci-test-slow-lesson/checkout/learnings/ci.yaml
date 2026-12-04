@@ -1,0 +1,18 @@
+- id: test-slow-single-suite-at-a-time
+  subsystem: ci
+  lifecycle: active
+  files: ["test/**", "scripts/test-tier-manifest.json", ".github/workflows/ci.yml", package.json]
+  error_signatures: ["test-slow"]
+  fact: >-
+    When verifying test changes or the slow-tier runner, run one full test suite at a time. Do not
+    background or parallelize `node --test` runs; the deny floor refuses concurrent full-suite
+    runs. For focused verification, run one test file or use `--test-name-pattern`. The coverage
+    preflight runs its shards sequentially; let it finish before starting another full suite.
+  evidence: >-
+    The test-slow gate refused seven pull requests recorded as ci-learning:9362:test-slow
+    (9362, 9379, 9380, 9382, 9386, 9396, 9415), and each was repaired. This lesson routes the
+    deny-floor guidance to rounds that fail the test-slow check. The shard-specific lesson above
+    remains scoped to test-slow-shard failures.
+  src: "ci-learning:9362:test-slow"
+  cited: "2026-10-08"
+

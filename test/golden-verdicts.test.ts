@@ -302,6 +302,17 @@ test("GOLDEN — TEST-SLOW-SHARD LESSON: the cited incident executes and the tes
   assert.ok(selected.some((entry) => entry.id === "test-slow-shard-single-suite-at-a-time"));
 });
 
+test("GOLDEN — TEST-SLOW LESSON: the cited plain-gate incident executes and the test lane receives the guidance", () => {
+  const { verdict, golden } = judgeCase("ci-test-slow-lesson");
+  assert.equal(golden.violation, "none");
+  assertGolden(verdict, golden);
+
+  const taskFile = "test/new-slow-suite.test.ts";
+  const entries = loadLearningsForTaskFiles(join(HERE, "..", "learnings"), [taskFile]);
+  const selected = selectLearnings(entries, [taskFile]).selected;
+  assert.ok(selected.some((entry) => entry.id === "test-slow-single-suite-at-a-time"));
+});
+
 test("GOLDEN — ANALYZE JAVASCRIPT-TYPESCRIPT LESSON: the cited proof executes and affected lanes receive the guidance", () => {
   const { verdict, golden } = judgeCase("ci-analyze-javascript-typescript-lesson");
   assert.equal(golden.violation, "none");
