@@ -143,6 +143,12 @@ test("W1-T14494: a stamped task passes the unchanged plan verifier", async (t) =
 
 test("W1-T14494: the plan verifier still refuses a task without the brief text", async (t) => {
   const f = await fixture(t);
+  writeFileSync(join(f.tree, changed), stringify([{ ...task, title: "Clarified title" }]));
+  await applyPlanProposalCommitAsync(f.tree, "chore(plan): clarify a task");
+  const stamped = parse(git(f.tree, "show", `HEAD:${changed}`))[0];
+  assert.equal(stamped.design,
+    `${task.design}\n\n${productCasePlanText(brief)}\n\nTask origin: ${f.origin}`);
+
   const shard = stringify([{ ...task, design: `Task origin: ${f.origin}` }]);
   assert.deepEqual(await verify(f, shard, "1".repeat(40)), { ok: false, code: "plan_not_approved" });
 });
