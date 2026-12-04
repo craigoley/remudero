@@ -2659,6 +2659,7 @@ export async function worktreeContentTree(worktree: string, say: (line: string) 
     await git(["add", "-A"]);
     return (await git(["write-tree"])).trim();
   } catch (error) {
+    // Reason: an unreadable worktree earns no extra census turn, so the round decides as on origin/main.
     say(`fix rung: the worktree's saved edits could not be read: ${String(error)}`);
     return undefined;
   } finally { await rm(scratch, { recursive: true, force: true }); }
