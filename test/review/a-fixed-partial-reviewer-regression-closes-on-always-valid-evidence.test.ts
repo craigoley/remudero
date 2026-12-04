@@ -398,6 +398,30 @@ test("the sequential close requires successful reviews of the affected PR heads 
       assert.notEqual(closesWith(descendantHeads, m), "sequential", `the parent's untested heads keep it open at ${m} (parent late: ${parentLate})`);
     }
   }
+
+  // A commit between the bursts can post before the opening SHA's first result, so it is recorded before onset, and then
+  // refuse another head between the bursts. It is on the incident's code path, so that head needs a retest.
+  const bursts = incidentAt({ k: 3, n: 3 }, [{ clean: 0, refused: 3 }]);
+  const [onsetSha, , burstSha] = Object.keys(bursts.state.shas);
+  const between = bursts.state.shas[Object.keys(bursts.state.shas)[1]!]!;
+  const recordedEarly = patternRecord(fake("posted-before-onset"), bursts.state.shas[onsetSha!]!.seq - 1, "pr");
+  delete bursts.state.shas[between.sha];
+  bursts.state.shas[recordedEarly.sha] = recordedEarly;
+  const refusedBetween = Object.keys(recordedEarly.units).find((unit) => recordedEarly.units[unit] === "setup-refused")!;
+  const fixedAfterBursts = fake("fixed-after-early-intermediate");
+  const pathRun = structuredClone(bursts.state);
+  pathRun.shas[fixedAfterBursts] = patternRecord(fixedAfterBursts, ++pathRun.seq, "p", []);
+  const path = await health.sequentialCodeOrder(pathRun, pathRun.incident!, fixedAfterBursts,
+    chainGit([fake("before-bursts"), onsetSha!, recordedEarly.sha, burstSha!, fixedAfterBursts]));
+  assert.deepEqual(path, [onsetSha, recordedEarly.sha, burstSha, fixedAfterBursts], "a commit recorded before onset stays on the path");
+  const burstHeads = affectedHeads(pathRun).filter((unit) => unit !== refusedBetween);
+  const closesOn = (retested: string[], m: number) => {
+    pathRun.shas[fixedAfterBursts] = patternRecord(fixedAfterBursts, pathRun.shas[fixedAfterBursts]!.seq, "p".repeat(m), retested);
+    return health.returnedToBaseline(pathRun, pathRun.incident!, fixedAfterBursts, path).test?.kind;
+  };
+  const m = Array.from({ length: 400 }, (_, i) => i + 1).find((c) => closesOn([...burstHeads, refusedBetween], c) === "sequential");
+  assert.ok(m !== undefined, "it closes once the head refused between the bursts is retested");
+  assert.notEqual(closesOn(burstHeads, m), "sequential", "and not before");
 });
 
 test("a clean stretch shorter than the regressed sample does not close the incident", () => {
@@ -593,6 +617,26 @@ test("a storm that came and went is measured at the rate across the whole incide
   assert.ok(measured[0]!.inOrder !== null);
   assert.deepEqual(measured[1]!.inOrder, measured[0]!.inOrder, "a late parent is measured as if it had arrived in code order");
   assert.notDeepEqual(measured[1]!.withoutParent, measured[0]!.inOrder, "dropping the parent would measure a different window");
+
+  // The post between the 4 of 8 and 12 of 17 bursts can finish before the opening SHA's first result, so it is recorded
+  // before onset. It is still on the code path between the bursts and lowers the window's bound, as in the in-order run.
+  const postedFirst = incidentAt({ k: 4, n: 8 }, [{ clean: 1, refused: 12, burstClean: 5 }]);
+  const [opening, lullSha, secondBurst] = Object.keys(postedFirst.state.shas);
+  postedFirst.state.shas[lullSha!]!.seq = postedFirst.state.shas[opening!]!.seq - 1;
+  const fixedAfterLull = fake("fixed-after-early-lull");
+  const lullState = structuredClone(postedFirst.state);
+  lullState.shas[fixedAfterLull] = patternRecord(fixedAfterLull, ++lullState.seq, "p", []);
+  const lullPath = (await health.sequentialCodeOrder(lullState, lullState.incident!, fixedAfterLull,
+    chainGit([fake("before-lull"), opening!, lullSha!, secondBurst!, fixedAfterLull])))!;
+  assert.deepEqual(lullPath, [opening, lullSha, secondBurst, fixedAfterLull]);
+  const lullHeads = affectedHeads(lullState);
+  let lullClose: number | undefined;
+  for (let n = 1; n <= 2_000 && lullClose === undefined; n++) {
+    lullState.shas[fixedAfterLull] = patternRecord(fixedAfterLull, lullState.shas[fixedAfterLull]!.seq, "p".repeat(n), lullHeads);
+    if (health.returnedToBaseline(lullState, lullState.incident!, fixedAfterLull, lullPath).test?.kind === "sequential") lullClose = n;
+  }
+  assert.equal(lullClose, withLull.n, "the early post lengthens the clean stretch just as the in-order post does");
+  assert.ok(lullClose > withoutLull.n);
 
 });
 
