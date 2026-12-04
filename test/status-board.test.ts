@@ -1196,6 +1196,12 @@ test("W1-T2637: the circuit-broken row's reset-note FALLBACK (no resetNote given
   );
 });
 
+test("status-done-without-credit wording names both closed statuses", () => {
+  const out = renderQueueHeadBlock(sectionOf([refusedRow("status-done-without-credit")]));
+  const line = out.find((l) => l.startsWith("REFUSED:"));
+  assert.match(line ?? "", /done or merged/);
+});
+
 // ── ACCEPTANCE 3: "the refused list is NOT widened: a task refused for any other reason still
 // produces no refused row at all, so the scope guard stands" ───────────────────────────────────
 

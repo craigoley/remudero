@@ -835,6 +835,12 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
     opts.onFiltered?.(t, "already-merged");
     return false;
   }
+  // A closed status is never evidence of merge. Name it before verify, hold, dependency, or
+  // precondition guards so gardener-closed records cannot disappear under a different reason.
+  if (hasClosedRecordStatus(t)) {
+    opts.onFiltered?.(t, "status-done-without-credit");
+    return false;
+  }
   // W1-T2675: THE CREDIT READ FAILED — refuse rather than guess. Placed immediately after the
   // already-merged arm because it answers the same question that arm just answered false to, and
   // ahead of every other filter because admitting a shipped task costs a full PR lifecycle to undo.
@@ -1006,13 +1012,16 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
   const closed = new Set<string>();
   for (const t of dispatchOrder(plan.tasks, opts.dispatchValueContext, opts.resumableTaskIds)) {
     if (opts.expeditesOnly && declaredExpediteReason(t) === "") continue;
+    // Closed uncredited records reserve their lane in packDisjointFirst, even though they can
+    // never enter worker admission. This preserves the overlap partition seen by the daemon.
+    if (!isMerged(t.id) && hasClosedRecordStatus(t)) {
+      opts.onFiltered?.(t, "status-done-without-credit");
+      eligible.push(t);
+      closed.add(t.id);
+      continue;
+    }
     if (isDispatchEligible(plan, t, isMerged, opts)) {
       eligible.push(t);
-      if (hasClosedRecordStatus(t)) {
-        closed.add(t.id);
-        opts.onFiltered?.(t, "status-done-without-credit");
-        continue;
-      }
       if (stopAtFirst) break;
     }
   }
@@ -1502,6 +1511,10 @@ function nextCurated(
     if (isMerged(id)) continue;
     const t = plan.byId.get(id);
     if (!t) continue;
+    if (hasClosedRecordStatus(t)) {
+      opts.onFiltered?.(t, "status-done-without-credit");
+      continue;
+    }
     if (curatedTaskSelectable(t, opts) && !hasClosedRecordStatus(t)) return t;
   }
   return undefined;
@@ -1581,15 +1594,17 @@ export function curatedCandidates(
     if (isMerged(id)) continue;
     const t = plan.byId.get(id);
     if (!t) continue;
+    if (hasClosedRecordStatus(t)) {
+      closed.add(id);
+      opts.onFiltered?.(t, "status-done-without-credit");
+      continue;
+    }
     if (opts.excludeIds?.has(id)) {
       opts.onFiltered?.(t, "continued-this-pass");
       continue;
     }
     if (!curatedTaskSelectable(t, opts)) continue;
-    if (hasClosedRecordStatus(t)) {
-      closed.add(id);
-      opts.onFiltered?.(t, "status-done-without-credit");
-    } else out.push(t);
+    out.push(t);
   }
   return out;
 }

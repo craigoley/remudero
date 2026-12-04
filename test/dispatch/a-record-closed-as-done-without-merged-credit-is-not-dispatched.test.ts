@@ -19,17 +19,19 @@ function planWith(...records: Array<Pick<Task, "id" | "status"> & Partial<Task>>
 
 test("W1-T16030 criterion 1: dispatch selectors refuse closed records without merge credit", () => {
   const plan = planWith(
-    { id: "W1-T1", status: "done" },
-    { id: "W1-T2", status: "merged", pr: 42 },
-    { id: "W1-T3", status: "queued" },
+    { id: "W1-T1", status: "done", verify: "human" },
+    { id: "W1-T2", status: "merged" },
+    { id: "W1-T3", status: "done", dispatch_hold: true },
+    { id: "W1-T4", status: "merged", pr: 42 },
+    { id: "W1-T5", status: "queued" },
   );
   const ids = plan.tasks.map((task) => task.id);
   const noCredit = () => false;
-  assert.deepEqual(runnableCandidates(plan, noCredit, 3).map(({ id }) => id), ["W1-T3"]);
-  assert.equal(nextRunnable(plan, noCredit)?.id, "W1-T3");
-  assert.deepEqual(runnableCandidateIds(plan, noCredit), new Set(["W1-T3"]));
+  assert.deepEqual(runnableCandidates(plan, noCredit, 5).map(({ id }) => id), ["W1-T5"]);
+  assert.equal(nextRunnable(plan, noCredit)?.id, "W1-T5");
+  assert.deepEqual(runnableCandidateIds(plan, noCredit), new Set(["W1-T5"]));
 
-  assert.deepEqual(curatedCandidates(plan, ids, [], noCredit, 3).map(({ id }) => id), ["W1-T3"]);
+  assert.deepEqual(curatedCandidates(plan, ids, [], noCredit, 5).map(({ id }) => id), ["W1-T5"]);
 
   // onFiltered names the refusal once per pass, through the daemon's selector and the curated one.
   const namedBy = (select: (opts: { onFiltered: ReturnType<typeof tallyDispatchFilters>["onFiltered"] }) => unknown) => {
@@ -37,9 +39,9 @@ test("W1-T16030 criterion 1: dispatch selectors refuse closed records without me
     select({ onFiltered: tally.onFiltered });
     return tally.snapshot()["status-done-without-credit"];
   };
-  const named = { count: 2, ids: ["W1-T1", "W1-T2"], truncated: 0 };
-  assert.deepEqual(namedBy((opts) => runnableCandidates(plan, noCredit, 3, opts)), named);
-  assert.deepEqual(namedBy((opts) => curatedCandidates(plan, ids, [], noCredit, 3, opts)), named);
+  const named = { count: 4, ids: ["W1-T1", "W1-T2", "W1-T3", "W1-T4"], truncated: 0 };
+  assert.deepEqual(namedBy((opts) => runnableCandidates(plan, noCredit, 5, opts)), named);
+  assert.deepEqual(namedBy((opts) => curatedCandidates(plan, ids, [], noCredit, 5, opts)), named);
 });
 
 test("W1-T16030 criterion 2: lint warns a done record without merged credit or a retirement", () => {
