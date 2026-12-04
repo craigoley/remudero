@@ -158,9 +158,11 @@ test("W1-T15950 criterion 1: the mutation-ratchet ceiling fits a cold run of the
   assert.equal(shard.mutants + ratchet.mutants, 363, "the measured halves together are the whole file the cold runs above measured");
   assert.ok(shard.jobSeconds! * spread() <= ceilingSeconds("mutation-ratchet-shard"),
     `the shard's measured ${(shard.jobSeconds! / 60).toFixed(1)}m cold job x${spread()} must fit its ceiling`);
-  // After its own Stryker run, mutation-ratchet waits for the shard (one 15s poll at worst once the shard is done),
+  // After its own Stryker run, mutation-ratchet waits for the shard (one poll interval at worst once the shard is done, read from the step),
   // then downloads, merges and runs mutation-ratchet.mjs: the measured tail.
-  const POLL_SECONDS = 15;
+  const waitStep = (job("mutation-ratchet").steps ?? []).find((st) => st.name?.startsWith("Wait for the first half's shard"));
+  const POLL_SECONDS = Number(/\bsleep (\d+)\b/.exec(waitStep?.run ?? "")?.[1]);
+  assert.ok(POLL_SECONDS > 0, "the shard wait polls on a fixed sleep that this path is sized with");
   const tail = ratchet.jobSeconds! - ratchet.strykerDoneSeconds;
   const ratchetPath = (Math.max(ratchet.strykerDoneSeconds, shard.jobSeconds!) + POLL_SECONDS + tail) * spread();
   assert.ok(ratchetPath <= ceilingSeconds("mutation-ratchet"),
