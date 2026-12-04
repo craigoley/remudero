@@ -86,7 +86,7 @@ test("a memoized plan-behind read answers what the spawned read answers as each 
 
 test("a linked worktree's plan-behind read resolves its own HEAD through the common dir", (t) => {
   const slot = behindSlot(t);
-  const linked = slot.repo.addWorktree(join(slot.repo.dir, "..", `${slot.repo.dir.split("/").pop()}-linked`), "linked", "HEAD");
+  const linked = slot.repo.addWorktree(join(slot.repo.dir, "linked"), "linked", "HEAD");
   t.after(() => linked.cleanup());
   const planPath = join(linked.dir, "plan", "tasks.yaml");
   assert.equal(nowView.planHeadsFromRefFiles(linked.dir, "HEAD"), linked.git("rev-parse", "HEAD", "origin/main"));

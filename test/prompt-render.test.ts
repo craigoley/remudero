@@ -145,6 +145,7 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // W1-T8834 adds admitted_outside_files; its proof titles and artifact generators are exercised
   // by the-build-prompt-names-what-the-harness-admits-outside-files.test.ts.
   // W1-T15530 adds the reviewer_rubric part; test/worker/the-implement-prompt-names-what-the-reviewer-checks.test.ts pins it.
+  assert.doesNotMatch(implement, /PAPERCUT:/);
   assert.equal(sha256(implement), "b46e34911e2b4b5758b2fd957e37eeef1cb3595ea3ae5934984bad714c462e93");
 });
 

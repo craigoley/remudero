@@ -6,6 +6,7 @@ import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJ
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
 import { createHash } from "node:crypto";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
@@ -617,6 +618,14 @@ export function sampleHostLoad(read: (path: string) => string = (path) => readFi
 /** W1-T15626: the elapsed ms and the applied limit of the run that threw, set by {@link timedProofChild}. */
 interface ProofRunEndCarrier { proofRunEnd?: { elapsedMs: number; limitMs: number } }
 
+class ProofPerTestTimeoutError extends RmdError {
+  readonly code = "ETIMEDOUT";
+
+  constructor(message: string) {
+    super("child_process", GENERIC_EXIT_CODE, message);
+  }
+}
+
 /** Bytes of a run's stderr an interrupted proof's reason keeps (W1-T15626). */
 export const PROOF_RUN_END_STDERR_BYTES = 500;
 
@@ -627,6 +636,7 @@ export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "exec
   if (e === null || typeof e !== "object") return "exec error";
   const err = e as { message?: unknown; code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown } & ProofRunEndCarrier;
   const first = typeof err.message === "string" ? err.message.split("\n")[0].slice(0, 120) : "exec error";
+  if (e instanceof ProofPerTestTimeoutError) return first;
   const elapsedMs = err.proofRunEnd?.elapsedMs ?? proof.executionDurationMs;
   const limitMs = err.proofRunEnd?.limitMs ?? fixedLimitMs;
   const signal = typeof err.signal === "string" && err.signal !== "" ? err.signal : undefined;
@@ -4246,8 +4256,14 @@ export function execWhitelistedProof(
     }
     return "fail";
   };
+  const checkPerTestTimeout = (stdout: string): void => {
+    if (whitelisted.kind !== "test" || whitelisted.runner === "vitest") return;
+    const timeout = nodeTestTimedOutOnly(stdout);
+    if (timeout !== undefined) throw new ProofPerTestTimeoutError(timeout);
+  };
   try {
     const { stdout, tallyText } = splitProofOutput(args, runChild());
+    checkPerTestTimeout(stdout);
     // Read before every verdict: an unfinished file can hide the very failure, or the very title, the verdict reads.
     const unfinished = whitelisted.kind === "test"
       ? unfinishedProofRun(args, cwd, tallyText, literalNodeTestTarget(args) === undefined ? undefined : preflightFiles)
@@ -4283,18 +4299,23 @@ export function execWhitelistedProof(
     }
     return cacheAwareProofResult(whitelisted, "pass");
   } catch (e) {
-    const err = e as NodeJS.ErrnoException & { status?: number | null; stdout?: string | Buffer | null; stderr?: string | Buffer | null };
+    const err = e as NodeJS.ErrnoException &
+      { status?: number | null; stdout?: string | Buffer | null; stderr?: string | Buffer | null };
     // A TIMEOUT IS NOT A VERDICT, AND THE GUARD BELOW CANNOT SEE ONE (W1-T2742). `execFileSync` kills the child with
     // SIGTERM at `timeoutMs`, but `node --test` TRAPS SIGTERM and shuts down cleanly, so the error carries `status:
     // 1`, `signal: null`, `killed: undefined` — MEASURED — and reads as an ordinary nonzero exit, grading a merely
     // slow proof `executed_fail`. Node sets `code: "ETIMEDOUT"` regardless, so it is checked FIRST.
     if (err.code === "ETIMEDOUT") throw err; // ⇒ exec_error: ran out of time, concluded nothing
     if (typeof err.status !== "number") throw err; // killed by signal (timeout) / spawn error (ENOENT, …) ⇒ exec_error
+    // grep exit 2 means it could not even LOOK — a renamed or missing target, a read error — distinct from exit 1's
+    // "looked, found nothing" (W1-T219, recon R-13(iv)). Only the latter is evidence of absence.
+    if (whitelisted.kind === "grep" && err.status === 2) throw err;
     // A clean nonzero exit. For a name-filtered proof this does NOT necessarily mean OUR named test failed — read the
     // TAP stream node still attaches to the error rather than trusting the code.
+    const { stdout } = splitProofOutput(args, outputText(err.stdout));
+    const stderr = outputText(err.stderr);
+    checkPerTestTimeout(stdout);
     if (whitelisted.nameFiltered) {
-      const { stdout } = splitProofOutput(args, outputText(err.stdout));
-      const stderr = typeof err.stderr === "string" ? err.stderr : (err.stderr?.toString("utf8") ?? "");
       const outcome = vitestNameFiltered ? vitestNameFilteredOutcome(stdout, stderr) : nameFilteredOutcome(stdout, stderr);
       if (outcome === "cannot-load" && !deps.loadRetried) {
         recordLoadError(whitelisted, `${stdout}\n${stderr}`);
@@ -4307,15 +4328,11 @@ export function execWhitelistedProof(
       }
       return outcome === "fail" ? recordFailure(err.status, stdout, stderr) : cacheAwareProofResult(whitelisted, outcome);
     }
-    // grep exit 2 means it could not even LOOK — a renamed or missing target, a read error — distinct from exit 1's
-    // "looked, found nothing" (W1-T219, recon R-13(iv)). Only the latter is evidence of absence.
-    if (whitelisted.kind === "grep" && err.status === 2) throw err;
     // A PURE-PATH `unit test:` proof's clean nonzero exit is not automatically a genuine fail either (W1-T1077): a
     // failing test's `not ok` names the TEST'S OWN TITLE, a broken runtime's names the FILE ITSELF, and BOTH exit 1.
     // Read the SAME stdout the name-filtered branch reads; only when every `not ok` is the file's own wrapper name
     // does the run count as never-executed. An ABSENT file reports no TAP lines and falls through to `"fail"`.
     if (whitelisted.kind === "test" && !whitelisted.nameFiltered) {
-      const { stdout } = splitProofOutput(args, outputText(err.stdout));
       // AN INCOMPLETE RUN IS NOT A FAILING ONE (W1-T2740), read BEFORE the wrapper-name classifier on purpose: the two
       // discriminators are orthogonal and this one is stronger. `runtime-broken` describes a run that COMPLETED and
       // whose only `not ok` names the file itself; a stream with NO summary did not finish at all. NOT a request to
@@ -4328,7 +4345,7 @@ export function execWhitelistedProof(
       if (wrapperName !== undefined) throw new PureProofNeverExecutedError(wrapperName, stdout);
     }
     // a single-file/grep proof's own nonzero exit is a genuine fail
-    return recordFailure(err.status, splitProofOutput(args, outputText(err.stdout)).stdout, outputText(err.stderr));
+    return recordFailure(err.status, stdout, stderr);
   }
 }
 
@@ -4574,6 +4591,40 @@ const TAP_RESULT_LINE_RE = /^\s*(ok|not ok) \d+ - (.+?)\s*$/;
  * It proves a {@link TEST_GLOB} name-filtered run completed rather than hitting {@link execWhitelistedProof}'s timeout. */
 function hasFinalSummary(stdout: string): boolean {
   return /^# duration_ms\b/m.test(stdout);
+}
+
+/** The first per-test timeout's diagnostic, when every cancellation in the completed TAP run was a timeout. */
+function nodeTestTimedOutOnly(stdout: string): string | undefined {
+  if (!hasFinalSummary(stdout) || !/^# fail 0\r?$/m.test(stdout)) return undefined;
+  const cancelled = /^# cancelled ([1-9]\d*)\r?$/m.exec(stdout);
+  if (cancelled === null) return undefined;
+
+  const lines = stdout.split(/\r?\n/);
+  let timeouts = 0;
+  let firstTimeout: string | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const result = TAP_RESULT_LINE_RE.exec(lines[i]);
+    if (result?.[1] !== "not ok" || / # TODO(?: |$)/.test(result[2])) continue;
+    const indent = lines[i].match(/^ */)![0] + "  ";
+    if (lines[++i] !== `${indent}---`) return undefined;
+    let failureType: string | undefined;
+    let error: string | undefined;
+    let suite = false;
+    while (lines[++i]?.startsWith(indent) && lines[i] !== `${indent}...`) {
+      const field = lines[i].slice(indent.length);
+      failureType ??= /^failureType: ['"]?(\w+)['"]?$/.exec(field)?.[1];
+      error ??= /^error: ['"]?(test timed out after \d+(?:\.\d+)?ms)['"]?$/.exec(field)?.[1];
+      suite ||= /^type: ['"]?suite['"]?$/.test(field);
+    }
+    if (lines[i] !== `${indent}...`) return undefined;
+    // A describe() suite repeats its children's result. The TAP summary counts the children.
+    if (suite && failureType === "subtestsFailed") continue;
+    // An explicit cancellation type wins over user-supplied abort text.
+    if (failureType === undefined ? error === undefined : failureType !== "testTimeoutFailure") return undefined;
+    timeouts++;
+    firstTimeout ??= `${error ?? "test hit its per-test timeout"} (${redactProofOutput(result[2])})`;
+  }
+  return timeouts === Number(cancelled[1]) ? firstTimeout : undefined;
 }
 
 export const MODULE_LOAD_ERROR_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND/i;
@@ -5215,6 +5266,8 @@ export function judgeCriterion(
           reason = `${reason} — NOTE: proof (${whitelisted.kind}: ${whitelisted.label}) ${why}; inconclusive under ` +
             `host load, not an unmet criterion — the review is pending until a re-review at lower load`;
         };
+        const risingLoadTimeoutReason = "timed out while host load rose (load1 and CPU pressure both higher at its end); " +
+          "hosted CI passed the same file at this head";
         try {
           const outcome = exec(whitelisted, execCtx.cwd);
           proofLoad = whitelisted.kind === "test" ? whitelisted.executionLoad : undefined;
@@ -5358,8 +5411,7 @@ export function judgeCriterion(
           ) {
             // W1-T15302: a run that only TIMED OUT while load and CPU pressure both rose concluded nothing, however low it
             // started; an assertion failure still falls to the arm below.
-            inconclusiveUnderLoad("timed out while host load rose (load1 and CPU pressure both higher at its end); hosted CI " +
-              "passed the same file at this head");
+            inconclusiveUnderLoad(risingLoadTimeoutReason);
           } else if (
             hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed) &&
             // A failure that REPRODUCES with the proof starting below the load the prior review recorded is conclusive.
@@ -5450,6 +5502,9 @@ export function judgeCriterion(
               reason = `${reason} — FAIL: proof (${whitelisted.kind}: ${whitelisted.label}) could not complete twice ` +
                 `(${cause}); the prior attempt started at load1 ${priorStart} and this one at load1 ${ranAt}, so host load ` +
                 "does not explain it — fix the slow or broken proof";
+            } else if (e instanceof ProofPerTestTimeoutError && loadRoseDuring(whitelisted.executionLoad) &&
+              hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed)) {
+              inconclusiveUnderLoad(`${risingLoadTimeoutReason} (${cause})`);
             } else inconclusiveUnderLoad(`could not complete (${cause})`);
           } else {
             proofExec = "exec_error";
@@ -7991,6 +8046,20 @@ export function reproducedReviewFailuresFromHistory(
   return results;
 }
 
+/**
+ * W1-T15564 (Craig's 2026-12-03 ruling, R3): a later round FAILs only on what the fix round could have caused or left
+ * undone. An earlier finding this head leaves unfixed still binds, and so does a blocking defect in lines changed since
+ * the newest earlier reviewed head. Any other new finding is on code the earlier review already judged, so it becomes a
+ * PASS with a follow-up instead of another round. Without that commit in the checkout the reviewer judges as round one.
+ */
+export function laterRoundRule(newestEarlierHead: string): string {
+  return `Later round: this head follows the review of ${newestEarlierHead}. Read what changed since with ` +
+    `\`git diff ${newestEarlierHead} HEAD\`. A FAIL here binds only for (i) an earlier finding above that this head ` +
+    `leaves unfixed, or (ii) a blocking defect in lines changed since ${newestEarlierHead}. Any other new finding is on ` +
+    `code the earlier review already judged: emit PASS for that criterion and one \`REVIEW_FOLLOW_UP <criterion>: <your ` +
+    `finding>\` line. If that commit is not in this checkout, judge this head as a first review.`;
+}
+
 /** W1-T14166: a FAIL clause posted for this PR at an earlier head. */
 export interface PriorHeadFinding { headSha: string; criterion: number; claim: string; clause: string }
 
@@ -9363,6 +9432,17 @@ export const LIKELIHOOD_BAR_RULE =
   `PASS and a REVIEW_FOLLOW_UP line. An absolute claim ("never", "exactly as on origin/main") is judged on those ` +
   `ordinary inputs.`;
 
+/** Craig's 2026-12-03 ruling (R1): reviewers note fixes and follow-ups and never stick a PR on a nit. Only a
+ *  blocking defect FAILs; polish is a REVIEW_FINDING note. Rendered after {@link LIKELIHOOD_BAR_RULE} in step 4
+ *  and the verdict contract. */
+export const BLOCKING_DEFECT_RULE =
+  `Only a blocking defect is a FAIL: on an ordinary input the change does not do what the criterion claims, or it ` +
+  `breaks behaviour that works on origin/main (a previously passing test, a production path). Never FAIL for test ` +
+  `strength beyond what the claim needs while the proof still exercises the claim, a missing extra test, naming, ` +
+  `comments, docs, wording, style or a cleaner design: emit PASS and record each as a REVIEW_FINDING with severity ` +
+  `"low" and its remedy, so the author sees it as a note. An out-of-claim issue that breaks nothing on origin/main ` +
+  `is (b).`;
+
 /** Render the prompt for a FRESH-context REVIEW worker (acceptance #1/#3). The worker is read-only plus gh: it reads
  * the diff, the criteria and the implement REPORT, and verdicts each criterion against its proof. It does NOT post the
  * status — the deny-floor (W1-T203) refuses any status POST from a worker — so it emits `REVIEW_VERDICT` lines and the
@@ -9416,7 +9496,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       ...earlierFindings,
       "The same-head reproduced-failure rule takes precedence. If resolution of a same-head finding is unverified, FAIL the affected criterion even if an earlier finding required the change.",
       "If this head changed code to satisfy an earlier finding for the same criterion and you would now FAIL that change or require its reverse, emit PASS for that criterion and one `REVIEW_FOLLOW_UP <criterion>: <the earlier finding> versus <your finding>` line naming both; the operator decides.",
-      "A FAIL on behaviour no earlier finding for that criterion required still binds.",
+      laterRoundRule(input.priorHeadFindings!.at(-1)!.headSha),
     ] : []),
     ...(narrative.design || narrative.amendment ? [
       "Honor these constraints when judging the stated criteria. A passing proof does not",
@@ -9470,6 +9550,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     ]),
     `   ${COUNTEREXAMPLE_PRODUCER_RULE}`,
     `   ${LIKELIHOOD_BAR_RULE}`,
+    `   ${BLOCKING_DEFECT_RULE}`,
     `5. ${REVIEW_PRODUCER_TRACE_LINES[0]}`,
     ...REVIEW_PRODUCER_TRACE_LINES.slice(1).map((line) => `   ${line}`),
     `6. Inspect the WIDENED PATHS closely for harmful behavior that makes a claim false:`,
@@ -9519,6 +9600,7 @@ export function reviewerVerdictContract(count: number): string {
     `(a) or (c) finding on the same criterion, alongside the follow-up line.`,
     COUNTEREXAMPLE_PRODUCER_RULE,
     LIKELIHOOD_BAR_RULE,
+    BLOCKING_DEFECT_RULE,
     ``,
     `ON A FAIL, THE TEXT AFTER THE TOKEN IS THE WHOLE POINT. It is recorded verbatim`,
     `on that criterion's row and is the ONLY thing an author or operator ever sees`,
@@ -9709,12 +9791,22 @@ export function parseReviewerVerdictClauses(text: string, count: number): (strin
 
 // ── Acceptance criteria from a PR body (manual plan/doc PRs) ───────────────
 
-/** Strip a single layer of matching `"..."` or `'...'` quotes, if present. Inside double quotes, `\"` and `\\` unescape
- *  as a YAML double-quoted scalar's do (W1-T14913), so a body proof carries the same text as its plan record. */
-function stripQuotes(s: string): string {
+/** Strip matching quotes and decode a YAML double-quoted scalar copied from a plan record. */
+function stripQuotes(s: string, isProof = false): string {
   const m = s.match(/^(["'])([\s\S]*)\1$/);
   if (!m) return s;
-  return m[1] === '"' ? m[2].replace(/\\(["\\])/g, "$1") : m[2];
+  const [, quote, text] = m;
+  if (quote !== '"' || !text.includes("\\")) return text;
+  // Legacy grep proofs use a single \b as a word boundary. Keep it literal when reading the YAML scalar.
+  const yaml = isProof && DIALECT_GREP_RE.test(stripCodeSpan(text.trim()))
+    ? s.replace(/\\\\|\\b/g, (escape) => escape === "\\b" ? "\\\\b" : escape)
+    : s;
+  const { contents, errors } = parseDocument(yaml);
+  if (errors.length === 0 && isScalar(contents) && contents.range?.[1] === yaml.length && typeof contents.value === "string") {
+    return contents.value;
+  }
+  // Hand-authored bodies can contain raw regex escapes or inner quotes that YAML does not accept.
+  return text.replace(/\\(["\\])/g, "$1");
 }
 
 /** W1-T14913: a double-quoted body proof whose escapes the parser unescaped, mapped to the text between its quotes as
@@ -9749,7 +9841,7 @@ export function bodyProofSetDivergence(bodyCriteria: readonly AcceptanceCriterio
 
 /** The proof a `proof:` value reads as, remembering its as-written text when unescaping changed it. */
 function readQuotedProof(criterion: AcceptanceCriterion, value: string): string {
-  const proof = stripQuotes(value);
+  const proof = stripQuotes(value, true);
   const raw = value.match(/^"([\s\S]*)"$/)?.[1];
   if (raw !== undefined && raw !== proof) quotedProofAsWritten.set(criterion, raw);
   return proof;

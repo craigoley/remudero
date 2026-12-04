@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 
@@ -171,4 +171,56 @@ test("installed package and toolchain trees are never touched: lib/python3.12/te
     assert.equal(existsSync(f), true, `${f}\n${r.stdout}`);
     assert.equal(existsSync(`${f}.gz`), false, `${f} is never compressed`);
   }
+});
+
+test("W1-T15799 criterion 1: the dumps phase walks a root once for each pass kind, not once for each of its entries", () => {
+  const fx = phaseFixture();
+  const root = join(fx.root, "dump-root");
+  for (let i = 0; i < 40; i++) mkdirSync(join(root, `entry-${i}`, "nested"), { recursive: true });
+  const idle = join(root, "entry-7", "nested", "native.json");
+  const body = dump(idle, 6 * MB);
+  const old = join(root, "entry-31", "old-run.log");
+  dump(old, 6 * MB);
+  age(root, 13);
+  ageDays(old, 20);
+  const calls = join(fx.root, "find-calls.txt");
+  const counting = join(fx.root, "counting-find");
+  writeFileSync(counting, `#!/usr/bin/env bash\nprintf '%s\\n' "$1" >> ${JSON.stringify(calls)}\nexec ${JSON.stringify(fx.env.RMD_CLEANUP_FIND)} "$@"\n`);
+  chmodSync(counting, 0o755);
+
+  const r = run(fx, { ...fx.env, RMD_CLEANUP_FIND: counting, RMD_CLEANUP_PRESERVE_ROOTS: "", RMD_CLEANUP_DUMP_ROOTS: root, RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "" });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const walks = readFileSync(calls, "utf8").split("\n").filter(l => l.startsWith(`${root}/`));
+  assert.equal(walks.length, 2, `one expiry walk and one compression walk over the 40 entries:\n${walks.join("\n")}`);
+  assert.deepEqual(gunzipSync(readFileSync(`${idle}.gz`)), body, r.stdout);
+  assert.equal(existsSync(idle), false, r.stdout);
+  assert.equal(existsSync(old), false, `the old dump still expires:\n${r.stdout}`);
+});
+
+test("W1-T15865 criterion 1: dump expiry judges only the packed files the janitor compressed, before any per-file check", () => {
+  const fx = phaseFixture();
+  const root = join(fx.root, "dump-root");
+  const big = join(root, "unit", "native.json");
+  dump(big, 6 * MB);
+  const foreign = Array.from({ length: 30 }, (_, i) => join(root, "unit", "archive", `foreign-${i}.log.gz`));
+  for (const f of foreign) dump(f, 100);
+  age(join(root, "unit"), 13);
+  const env = { ...fx.env, RMD_CLEANUP_PRESERVE_ROOTS: "", RMD_CLEANUP_DUMP_ROOTS: root, RMD_CLEANUP_DUMP_RESUMABLE_ROOTS: "" };
+  const first = run(fx, env);
+  assert.equal(first.status, 0, first.stderr + first.stdout);
+  assert.equal(existsSync(`${big}.gz`), true, first.stdout);
+
+  for (const f of [`${big}.gz`, ...foreign]) ageDays(f, 20);
+  const shim = join(fx.root, "stat-shim");
+  mkdirSync(shim);
+  const calls = join(fx.root, "stat-calls.txt");
+  const realStat = execFileSync("sh", ["-c", "command -v stat"], { encoding: "utf8" }).trim();
+  writeFileSync(join(shim, "stat"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(calls)}\nexec ${JSON.stringify(realStat)} "$@"\n`);
+  chmodSync(join(shim, "stat"), 0o755);
+  const second = run(fx, { ...env, PATH: `${shim}:${process.env.PATH ?? "/usr/bin:/bin"}` });
+  assert.equal(second.status, 0, second.stderr + second.stdout);
+  assert.equal(existsSync(`${big}.gz`), false, `the janitor's own compressed copy expires:\n${second.stdout}`);
+  for (const f of foreign) assert.equal(existsSync(f), true, `${f} was not written by the janitor and stays`);
+  const foreignStats = readFileSync(calls, "utf8").split("\n").filter(l => l.includes(`${join(root, "unit", "archive")}/`));
+  assert.deepEqual(foreignStats, [], "no foreign packed file is stat-ed for its owner or mount");
 });

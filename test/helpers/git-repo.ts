@@ -17,6 +17,10 @@
  * names (`GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null`, repo `user.email`/`user.name`
  * unset) in test/helpers/git-repo.test.ts.
  *
+ * Every invocation also sets `maintenance.auto=false` so a commit cannot start a detached
+ * maintenance process that removes a test's `objects/maintenance.lock`. This works across Git
+ * versions, including 2.39, which checks the same setting before running maintenance synchronously.
+ *
  * TMP HYGIENE, TWO LAYERS. test/setup/tmp-hygiene.ts (loaded on every `npm test`/`npm run
  * test:ci` invocation) monkeypatches `node:fs`'s `mkdtempSync` process-wide: every dir it creates
  * is recorded and removed in a `process.on("exit")` handler, and any BARE prefix is normalized so
@@ -55,6 +59,12 @@ const GIT_ENV: NodeJS.ProcessEnv = {
   GIT_COMMITTER_NAME: GIT_REPO_FIXTURE_IDENTITY.name,
   GIT_COMMITTER_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
 };
+
+const configCount = Number.parseInt(GIT_ENV.GIT_CONFIG_COUNT ?? "0", 10);
+const configIndex = Number.isInteger(configCount) && configCount > 0 ? configCount : 0;
+GIT_ENV[`GIT_CONFIG_KEY_${configIndex}`] = "maintenance.auto";
+GIT_ENV[`GIT_CONFIG_VALUE_${configIndex}`] = "false";
+GIT_ENV.GIT_CONFIG_COUNT = String(configIndex + 1);
 
 export interface GitRepoOpts {
   /** Reclaim this fresh fixture at test/suite completion; exit cleanup remains a backstop. */

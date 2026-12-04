@@ -27,8 +27,8 @@
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
-import { tsImport } from "tsx/esm/api";
 import { parseSync } from "@swc/core";
+import { tsImport } from "tsx/esm/api";
 
 /** Days of warning before a fixture actually expires. One CI-week: long enough that the failure
  *  lands as a named warning someone can act on, short enough not to flag half the corpus. */
@@ -206,12 +206,140 @@ export const AGED_FIELDS = [
     offsetDays: 7,
     consumers: ["dispatchValueContextForSelection", ".buildDispatchValueContext?.("],
   },
+  {
+    field: "ts",
+    threshold: "sweep refusal-amendment window (REFUSAL_AMENDMENT_MAX_AGE_MS, 3 days)",
+    source: "src/lib/refusal-amendment.ts",
+    evidence: ["REFUSAL_AMENDMENT_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000", "Date.parse(row.ts)", "nowMs - at > maxAgeMs"],
+    offsetDays: 3,
+    consumers: ["draftRefusalAmendments", "noPrVerdictRowsFromLedger"],
+    readsWithRealClock: readsRefusalWindowWithRealClock,
+  },
 ];
 
+function syntaxSome(node, predicate) {
+  return node !== null && typeof node === "object" &&
+    (predicate(node) || Object.values(node).some((child) => syntaxSome(child, predicate)));
+}
+
+function syntaxName(node) {
+  if (node?.type === "Computed") return node.expression.type === "StringLiteral" ? node.expression.value : undefined;
+  if (node?.type === "MemberExpression") return syntaxName(node.property);
+  return node?.value;
+}
+
+function isOpaqueSweepOption(property) {
+  return property.type === "SpreadElement" ||
+    (property.key?.type === "Computed" && syntaxName(property.key) === undefined);
+}
+
+function sweepOptionName(property) {
+  return syntaxName(property.key ?? property);
+}
+
+function lastSweepOption(deps, name) {
+  return deps.properties.findLast((property) => isOpaqueSweepOption(property) || sweepOptionName(property) === name);
+}
+
+function isMissingOption(node) {
+  return node?.type === "NullLiteral" || (node?.type === "Identifier" && node.value === "undefined");
+}
+
+function readsSystemClock(expression) {
+  return syntaxSome(expression, (node) =>
+    (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+      syntaxName(node.callee) === "now" && ["Date", "systemClock"].includes(node.callee.object.value)) ||
+    (node.type === "NewExpression" && node.callee.value === "Date" && !node.arguments?.length),
+  );
+}
+
+function sweepReadsRefusalWindow(deps) {
+  if (deps.type !== "ObjectExpression") return true;
+  const draft = lastSweepOption(deps, "draftRefusalAmendments");
+  const surface = lastSweepOption(deps, "repairAdmissionSurface");
+  const clock = lastSweepOption(deps, "now");
+  if (!draft || isMissingOption(draft.value) || surface?.value?.value === "light") return false;
+  return !clock || isOpaqueSweepOption(clock) || isMissingOption(clock.value);
+}
+
+const TRANSPARENT_EXPRESSIONS = new Set([
+  "ParenthesisExpression", "TsAsExpression", "TsTypeAssertion", "TsSatisfiesExpression", "TsNonNullExpression",
+]);
+
+function bindingKey(identifier) {
+  return `${identifier.ctxt}:${identifier.value}`;
+}
+
+function resolveFixtureExpression(node, initializers) {
+  const seen = new Set();
+  while (node) {
+    if (TRANSPARENT_EXPRESSIONS.has(node.type)) {
+      node = node.expression;
+      continue;
+    }
+    if (node.type !== "Identifier") break;
+    const key = bindingKey(node);
+    const initializer = initializers.get(key);
+    if (!initializer || seen.has(key)) break;
+    seen.add(key);
+    node = initializer;
+  }
+  return node;
+}
+
+function readsRefusalWindowWithRealClock(text) {
+  let tree;
+  try {
+    tree = parseSync(text, { syntax: "typescript" });
+  } catch (error) {
+    if (error.code !== "GenericFailure") throw error;
+    return text.includes("draftRefusalAmendments") && text.includes("runSweep");
+  }
+
+  const initializers = new Map();
+  const importedNames = new Map();
+  let hasDraftOption = false;
+  syntaxSome(tree, (node) => {
+    if (node.type === "ObjectExpression" && node.properties.some((p) => sweepOptionName(p) === "draftRefusalAmendments")) {
+      hasDraftOption = true;
+    }
+    if (node.type === "VariableDeclaration" && node.kind === "const") {
+      for (const { id, init } of node.declarations) {
+        if (id.type === "Identifier" && init) initializers.set(bindingKey(id), init);
+      }
+    }
+    if (node.type === "ImportSpecifier" && node.imported) {
+      importedNames.set(bindingKey(node.local), node.imported.value);
+    }
+    return false;
+  });
+  const resolve = (node) => resolveFixtureExpression(node, initializers);
+
+  return syntaxSome(tree, (node) => {
+    if (node.type !== "CallExpression") return false;
+    const expression = resolve(node.callee);
+    const imported = expression.type === "Identifier" ? importedNames.get(bindingKey(expression)) : undefined;
+    const callee = imported ?? syntaxName(expression);
+    // Drafting receives already-selected candidates. A direct caller ages ledger rows only if
+    // it runs the verdict filter with the wall clock and the default three-day window.
+    if (callee === "noPrVerdictRowsFromLedger") {
+      const maxAge = resolve(node.arguments[2]?.expression);
+      return (maxAge === undefined || maxAge.value === "undefined" ||
+        maxAge.value === "REFUSAL_AMENDMENT_MAX_AGE_MS" || maxAge.value === 3 * MS_PER_DAY) &&
+        readsSystemClock(resolve(node.arguments[1]?.expression));
+    }
+    if (callee !== "runSweep" || !hasDraftOption) return false;
+    const deps = node.arguments[1];
+    // Opaque deps may wire the effect. An object we can inspect has to wire it on this call,
+    // enable the refusal pass, and use the real-time default.
+    return Boolean(deps && (deps.spread || sweepReadsRefusalWindow(resolve(deps.expression))));
+  });
+}
+
 /** True when `row` applies to a file with this text: an unscoped row applies everywhere, a row
- *  with `consumers` only where the file names one of the real-clock entry points it lists. */
+ *  with `consumers` only where the file names one of its entry points and uses the real clock. */
 export function rowAppliesTo(row, text) {
-  return !row.consumers || row.consumers.some((c) => text.includes(c));
+  return (!row.consumers || row.consumers.some((c) => text.includes(c))) && (row.readsWithRealClock?.(text) ?? true);
 }
 
 /** A row's key, bare, quoted or JSON-escaped inside a string, after a left word boundary, then an
@@ -239,27 +367,21 @@ function parseClockBindings(text) {
   let tree;
   try {
     tree = parseSync(text, { syntax: "typescript", target: "es2022", decorators: true });
-  } catch {
+  } catch (error) {
+    if (error.code !== "GenericFailure") throw error;
     // Literal reads still work for fixture fragments. An unparsed binding cannot establish a fixed instant.
     return { bindings, properties };
   }
-  function visit(node) {
+  syntaxSome(tree, (node) => {
     if (node.type === "KeyValueProperty") properties.set(node.key.span.start, node.value);
     if (node.type === "VariableDeclaration" && node.kind === "const") {
       for (const { id, init } of node.declarations) {
         if (id.type === "Identifier" && init) bindings.set(bindingKey(id), init);
       }
     }
-    for (const child of Object.values(node)) {
-      if (child && typeof child === "object") visit(child);
-    }
-  }
-  visit(tree);
+    return false;
+  });
   return { bindings, properties };
-}
-
-function bindingKey(identifier) {
-  return `${identifier.ctxt}:${identifier.value}`;
 }
 
 function isGlobalDate(node) {

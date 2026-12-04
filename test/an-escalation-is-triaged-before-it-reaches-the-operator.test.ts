@@ -36,6 +36,13 @@ import { pendingKicks } from "../src/lib/fleet-control.js";
 import type { Config } from "../src/lib/config.js";
 import type { EscalationJudgeVerdict } from "../src/lib/escalate.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "../src/lib/ledger.js";
+import { existsSync, rmSync } from "node:fs";
+import type { TestContext } from "node:test";
+import { judgeEscalation, type EscalateDeps } from "#src/lib/escalate.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
+import type { SpawnWorkerArgs } from "#src/lib/worker.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for o/r.
 process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
 
@@ -857,4 +864,52 @@ test("W1-T8868: an unreadable issue listing is logged by the rejudge sweep, neve
   assert.equal(logged.length, 1);
   assert.equal(logged[0].step, "sweep.escalation_triage.failed");
   assert.match(String(logged[0].extra?.reason), /listing unavailable/);
+});
+
+// W1-T15775 — the escalation judge for a cross-repo sweep read `<target>/.remudero/mounts.yaml`. A target checkout such as
+// remudero-ops carries no mounts table, so 370 of 374 ops escalation.judged rows from 2026-11-18 to 2026-12-02 failed
+// open with "judge unavailable (runner configuration is missing: no mounts table at …/remudero-ops/.remudero/mounts.yaml)".
+// Every other judge in run-task.ts reads the engine's table; this one now does too.
+const w15775Escalation: Escalation = {
+  class: "BLOCKED", taskId: "PR-2371", summary: "PR needs a clarification", detail: "plan-only PR is red on ops-gate",
+  options: [{ label: "re-dispatch-with-constraint", detail: "a constrained round" }, { label: "revise-spec", detail: "a task edit" }],
+  recommendation: "re-dispatch-with-constraint",
+} as Escalation;
+
+function emptyTargetDir(t: TestContext): string {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}judge-target-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function w15775JudgeFor(root: string, spawned: SpawnWorkerArgs[]) {
+  const runtime = buildEscalationTriageRuntime({ root, config: { root } as Config, owner: "craigoley", repo: "remudero-ops" }, {
+    readRows: () => [], seenAt: () => undefined, windowMs: () => 1,
+    spawnJudge: (async (args: SpawnWorkerArgs) => {
+      spawned.push(args);
+      return { text: "ESCALATION_JUDGE_CATEGORY: gate\nESCALATION_JUDGE_DECISION: deliver\nESCALATION_JUDGE_REASON: the gate needs a plan repair\n" };
+    }) as never,
+  });
+  return runtime({} as EscalateDeps<AsyncIssueGateway>).judge!;
+}
+
+test("W1-T15775 criterion 1: a target checkout without a mounts table still gets a real escalation judge verdict", async (t) => {
+  const root = emptyTargetDir(t);
+  assert.equal(existsSync(mountsPath(root)), false, "the target carries no mounts table, as remudero-ops does not");
+  const spawned: SpawnWorkerArgs[] = [];
+  const verdict = await judgeEscalation(w15775Escalation, { judge: w15775JudgeFor(root, spawned) });
+  assert.equal(spawned.length, 1, "the judge was spawned instead of failing before it");
+  assert.equal(verdict.decision, "deliver");
+  assert.equal(verdict.reason, "the gate needs a plan repair");
+  assert.doesNotMatch(verdict.reason, /judge unavailable|no mounts table/);
+});
+
+test("W1-T15775 criterion 2: the judge runs on the engine's mounts table and keeps the target as its working directory", async (t) => {
+  const root = emptyTargetDir(t);
+  const spawned: SpawnWorkerArgs[] = [];
+  await w15775JudgeFor(root, spawned)(w15775Escalation);
+  const mount = loadMounts(mountsPath(REPO_ROOT)).escalation_judge;
+  assert.ok(mount, "the engine's table names an escalation_judge row");
+  assert.equal(spawned[0]!.model, mount.model, "the engine table's escalation judge model");
+  assert.equal(spawned[0]!.cwd, root, "the target checkout stays the judge's cwd");
 });

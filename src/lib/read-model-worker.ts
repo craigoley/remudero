@@ -7,7 +7,7 @@
  */
 import { threadName } from "./thread-names.js";
 import type { ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1095,6 +1095,14 @@ export interface ReadModelTicker {
 }
 
 /** One view, or one instance's share of a per-instance view: the unit the pass budgets, times and paces. */
+/** W1-T15777: the incident kind a unit working without publishing raises. */
+export const UNPUBLISHED_VIEW_INCIDENT = "read_model.view_unpublished";
+
+/** W1-T15777: a stored run count is a whole count. */
+function isRunCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
 interface ViewUnit {
   view: ReadModelView | ReadModelViewFactory;
   made?: ReadModelView;
@@ -1127,6 +1135,12 @@ interface ViewUnit {
   builtKeys?: string[];
   skipCandidates?: number;
   skipMismatch?: true;
+  /** W1-T15777: view_builds windows since its last ready build call in which it spent time and never reached one. */
+  openRun?: number;
+  /** W1-T15777: the longest such run that ended in a ready call without raising; undefined until one ended. */
+  healthyRun?: number;
+  /** W1-T15777: the open run already raised its one incident. */
+  raisedRun?: true;
 }
 
 /** A unit's inputs as named parts, in the order a moved part is reported; two digests are equal when every part is. */
@@ -1580,11 +1594,15 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       try {
         const raw = home.meta(costKey(unit));
         if (raw === undefined) continue;
-        const saved = JSON.parse(raw) as { version?: number; holder?: string; costMs?: number; coldCostMs?: number; heavy?: boolean } | null;
+        const saved = JSON.parse(raw) as { version?: number; holder?: string; costMs?: number; coldCostMs?: number; heavy?: boolean; openRun?: number; healthyRun?: number; raisedRun?: boolean } | null;
         if (!saved || saved.version !== 1 || typeof saved.holder !== "string" || saved.holder === holder || typeof saved.costMs !== "number" || !Number.isFinite(saved.costMs) || saved.costMs < 0 ||
           (saved.coldCostMs !== undefined && (typeof saved.coldCostMs !== "number" || !Number.isFinite(saved.coldCostMs) || saved.coldCostMs < 0))) continue;
         unit.costMs = saved.costMs;
         unit.coldCostMs = saved.coldCostMs;
+        // W1-T15777: the run counts are optional; one that is not a whole count is dropped alone.
+        if (isRunCount(saved.openRun)) unit.openRun = saved.openRun;
+        if (isRunCount(saved.healthyRun)) unit.healthyRun = saved.healthyRun;
+        if (saved.raisedRun === true) unit.raisedRun = true;
         unit.restoredColdCost = true;
         unit.heavy = Math.max(saved.costMs, saved.coldCostMs ?? 0) > soloMs;
         unit.storedCost = raw;
@@ -1602,7 +1620,10 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     const home = slots[0];
     if (switches.projector !== "on" || home?.db === undefined || home.lease === undefined) return;
     const value = JSON.stringify({ version: 1, holder, costMs: unit.costMs, heavy: laneCostMs > soloMs,
-      ...(unit.coldCostMs === undefined ? {} : { coldCostMs: unit.coldCostMs }) });
+      ...(unit.coldCostMs === undefined ? {} : { coldCostMs: unit.coldCostMs }),
+      ...(unit.openRun === undefined ? {} : { openRun: unit.openRun }),
+      ...(unit.healthyRun === undefined ? {} : { healthyRun: unit.healthyRun }),
+      ...(unit.raisedRun ? { raisedRun: true } : {}) });
     if (value === unit.storedCost && home.ino === unit.storedCostIno) return;
     try {
       const db = home.db;
@@ -1791,10 +1812,45 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         ...(opts.lane ? { lane: opts.lane } : {}),
         ...counts, ...(cpuUs === undefined ? {} : { cpuMs: Math.round(cpuUs / 1000) }), ...(stageMs ? { stageMs } : {}), ...(skipped > 0 ? { skipped } : {}), ...(Object.keys(notSkipped).length > 0 ? { not_skipped: notSkipped } : {}), window: [viewBuildsFrom, now],
       });
+      noteUnpublishedRun(unit, tally.calls > 0, tally.ms > 0, cpuUs);
     }
     viewBuilds.clear();
     viewBuildsFrom = now;
   }
+  /**
+   * W1-T15777 — A UNIT THAT WORKS WITHOUT PUBLISHING REACHES SOMEONE. OBSERVED 2026-12-02 on the Azure host: repositories
+   * spent 41 core-hours in 7 days in windows with calls 0 and builds 0 (a plan read that never succeeded, W1-T15657), and
+   * only a hand RECON found it; these rows were written and nothing read them. A window counts when the unit spent time
+   * and no build call was ready; idle and read-paced stretches write no row, so the count is in windows, never time. A ready
+   * call ends the run, and a run that did not raise is learned. Past twice the unit's longest healthy run (floor one)
+   * it appends ONE incident.event the SRE gardener triages (the cost-anomaly route, W1-T4417), and no more until the run
+   * ends. A unit with no learned run is never raised. It reports only: nothing is stopped, skipped or deferred.
+   */
+  function noteUnpublishedRun(unit: ViewUnit, ready: boolean, worked: boolean, cpuUs: number | undefined): void {
+    const before = JSON.stringify([unit.openRun, unit.healthyRun, unit.raisedRun]);
+    if (ready) {
+      if (!unit.raisedRun) unit.healthyRun = Math.max(unit.healthyRun ?? 0, unit.openRun ?? 0);
+      unit.openRun = 0;
+      unit.raisedRun = undefined;
+    } else if (worked) {
+      unit.openRun = (unit.openRun ?? 0) + 1;
+      if (!unit.raisedRun && unit.healthyRun !== undefined && unit.openRun > 2 * Math.max(unit.healthyRun, 1)) {
+        unit.raisedRun = true;
+        const where = `${unit.view.name}@${unit.slot?.instance.name ?? "all"}:${opts.lane ?? (viewsOnly ? "views" : "projector")}`;
+        const name = `${UNPUBLISHED_VIEW_INCIDENT}:${where}`;
+        log("incident.event", {
+          run_id: `INCIDENT-${UNPUBLISHED_VIEW_INCIDENT}-${where}`, task_id: "INCIDENT", source: "daemon", kind: UNPUBLISHED_VIEW_INCIDENT, name,
+          fingerprint: createHash("sha256").update(`${UNPUBLISHED_VIEW_INCIDENT}\u0000${name}`, "utf8").digest("hex"),
+          message: `read-model unit ${where} has worked ${unit.openRun} view_builds windows without a ready build call; its longest healthy run is ${unit.healthyRun}` +
+            `${cpuUs === undefined ? "" : `, and this window spent ${Math.round(cpuUs / 1000)} ms of thread CPU`}. Its stepped prepare is not finishing: read its read_model.slow_view stages.`,
+        });
+      }
+    } else return;
+    if (JSON.stringify([unit.openRun, unit.healthyRun, unit.raisedRun]) !== before && unit.costMs !== undefined) {
+      persistUnitCost(unit, Math.max(unit.peakMs ?? unit.costMs, unit.coldCostMs ?? 0));
+    }
+  }
+
   /** When serve last answered a read of each view; a view never read counts from this ticker's start. */
   const readAt = new Map<string, number>();
   const pacedFrom = clock.now();

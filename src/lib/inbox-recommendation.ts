@@ -205,7 +205,7 @@ export type EvidenceKind = "pr" | "sha" | "task" | "path";
 export interface RecommendationEvidence {
   /** Every task record in the plan's shard directory on main, by task id: its path and blob. */
   shards(): Promise<Map<string, { path: string; blob: string }>>;
-  shardText(path: string): Promise<string | undefined>;
+  shardText(path: string, taskId?: string): Promise<string | undefined>;
   /** Commits on main that name the task, newest first, as "sha subject" lines. */
   taskHistory(taskId: string): Promise<string[]>;
   /** The kind an evidence entry resolves as on main, or undefined when it resolves as nothing. */
@@ -287,7 +287,15 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
       return {
         ...at, repository: selected.repository, commit,
         shards: async () => new Map((await records()).shards),
-        shardText: async (path) => git(["show", commit + ":" + path]),
+        shardText: async (path, taskId) => {
+          const text = await at.shardText(path);
+          if (text === undefined || path !== plan.planMonolith || taskId === undefined) return text;
+          const lines = text.split(/(?<=\n)/);
+          const start = lines.findIndex((line) => line.trimEnd() === `- id: ${taskId}`);
+          if (start === -1) return `Task ${taskId} was not found in ${path} at ${commit}.`;
+          const end = lines.findIndex((line, index) => index > start && line.startsWith("- id:"));
+          return lines.slice(start, end === -1 ? undefined : end).join("");
+        },
         qualification: async () => {
           const tasks: Record<string, string> = {};
           const { shards, monolith } = await records();
@@ -680,7 +688,7 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
     const plain = plainInboxMessage(item.proposal, plainStore);
     const ctx: RecommendationContext = {
       proposal: item.proposal, lane: item.lane, plain,
-      ...(item.shard ? { shardText: await sourceRead(() => evidence.shardText(item.shard!.path)) } : {}),
+      ...(item.shard ? { shardText: await sourceRead(() => evidence.shardText(item.shard!.path, taskId)) } : {}),
       history: taskId === undefined ? [] : await sourceRead(() => evidence.taskHistory(taskId)),
     };
     let problems: string[] = [];

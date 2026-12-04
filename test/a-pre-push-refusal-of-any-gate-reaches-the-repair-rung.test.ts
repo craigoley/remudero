@@ -54,7 +54,7 @@ function tierFixture() {
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "seed");
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
-  const wt = repo.addWorktree(join(repo.dir, "..", `${repo.dir.split("/").pop()}-wt`), "run-T-TIER-1");
+  const wt = repo.addWorktree(join(repo.dir, "wt"), "run-T-TIER-1");
   wt.git("config", "user.email", "tier@fixture.invalid");
   wt.git("config", "user.name", "tier fixture");
   return { repo, wt, cleanup: () => { rmSync(wt.dir, { recursive: true, force: true }); repo.cleanup(); } };

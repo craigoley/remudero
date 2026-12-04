@@ -951,6 +951,11 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // read) and for the recall rows each beat adds to its running sum; archived rows would read as no batch, or go uncounted.
   "inbox.draft_batch",
   "inbox.draft_shortlist_recall",
+  // 2026-12-03: the same beat names the newest draft rung outcome that was not a batch, so a long gap since the last
+  // inbox.draft_batch row reads as idle, deferred or stalled, with its reason, from the live file alone.
+  "inbox.draft_batch.skipped",
+  "inbox.draft_batch.deferred",
+  "inbox.draft_rung.error",
   "ratify.approved",
   "approve.id_materialized", // The saved improvement filing receipt recovers the actual task identities from this row.
   "ratify.reframed",
@@ -2750,9 +2755,11 @@ export const STATE_BACKUP_PROPOSALS_REGISTER_RELPATH = "inbox-proposals.json";
 
 /** Only proven rederivable state/ paths are excluded: status.json (W1-T234 rationale), engines/worktrees (W1-T13222):
  *  leased reviewer checkouts rebuilt from a revision, 1.3 GB on the host, one of which was reaped mid-walk on 2026-11-16,
- *  and daemon-slots (W1-T14890): the deploy slots' git checkouts and their reviewer trees, rebuilt from git at the next
- *  handoff, 5.1 GB on the host on 2026-11-25, when a dangling node_modules/.bin link under it failed core's snapshot. */
-export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots"]);
+ *  daemon-slots (W1-T14890): the deploy slots' git checkouts and their reviewer trees, rebuilt from git at the next
+ *  handoff, 5.1 GB on the host on 2026-11-25, when a dangling node_modules/.bin link under it failed core's snapshot,
+ *  and proof-dependency-seeds (W1-T15921, review.ts REVIEWER_PROOF_SEED_STORE): lockfile-keyed npm installs a proof
+ *  primes again on a miss, about 90% of the console and site backups on 2026-12-03 (1.85 of 2.11 GB, 0.90 of 1.01 GB). */
+export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds"]);
 
 /** One completed snapshot. */
 export interface StateBackupSnapshot {

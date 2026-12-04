@@ -16,6 +16,7 @@ import { WorkerSpawnRetiredError, type WorkerResult } from "#src/lib/worker.js";
 import { runReview } from "#test/helpers/run-task-test.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { reviewerRowIdentity } from "#src/cli/commands/review.js";
 
 const why = "the change does not do what the claim says";
 const fail = (n: number) => `REVIEW_VERDICT ${n}: FAIL (c) — ${why} (${n})`;
@@ -281,4 +282,22 @@ test("W1-T15413: an extra sample that cannot run casts no vote and the other two
   const retired = await review(t, [PR21047_FIRST, new WorkerSpawnRetiredError("drain")]);
   assert.equal(retired.verdict.state, "pending", "a retiring daemon still stands the review down");
   assert.equal(retired.settled.length, 0);
+});
+
+// W1-T15782 — 1,403 of 1,500 review.reviewer rows on 2026-12-02 named neither their pull request nor its head.
+test("W1-T15782 criterion 1: every review.reviewer row names its pull request and head, the extra sample's too", async (t) => {
+  const r = await review(t, [PR21047_FIRST, PR21047_FIRST]);
+  const reviewer = r.rows.filter((row) => row.step === "review.reviewer").map((row) => row.fields);
+  assert.equal(reviewer.length, 2, "the first sample and the extra same-input sample each wrote a row");
+  for (const fields of reviewer) {
+    assert.equal(fields.pr_url, "https://github.com/acme/remudero/pull/21047");
+    assert.equal(fields.pr_number, 21047);
+    assert.equal(fields.head_sha, r.headSha);
+  }
+});
+
+test("W1-T15782 criterion 2: a pull request url with no number keeps the url and head and omits pr_number", () => {
+  assert.deepEqual(reviewerRowIdentity("https://example.test/not-a-pr", "abc123"), { pr_url: "https://example.test/not-a-pr", head_sha: "abc123" });
+  assert.deepEqual(reviewerRowIdentity("https://github.com/acme/remudero/pull/7", "abc123"),
+    { pr_url: "https://github.com/acme/remudero/pull/7", pr_number: 7, head_sha: "abc123" });
 });

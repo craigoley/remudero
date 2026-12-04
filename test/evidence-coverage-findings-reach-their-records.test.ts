@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse, stringify } from "yaml";
@@ -276,6 +277,45 @@ test("private coverage producer: a non-new local record that fetched main never 
 });
 
 test("private coverage context: the default API transport shells out and incomplete local sources refuse explicitly", (t) => {
+  defaultTransportShellsOut(t);
+});
+
+test("W1-T15646 criterion 1: the default API transport subprocess reaches its shim under this process's own TMPDIR", (t) => {
+  // A host whose temp root is not the default one (macOS's per-user TMPDIR) must not lose the subprocess's calls to the
+  // shim. The own root sits outside /tmp, where a child given no TMPDIR falls back, so such a child reads a different
+  // root. The first writable parent outside /tmp wins: this process's TMPDIR, then /var/tmp, then the checkout's test/
+  // folder (ci-parity's `.tmp-w1-*` precedent). A review sandbox has no /var/tmp and only its worktree is writable
+  // outside /tmp; a host with none of the three fails here by name, never by skipping.
+  const fallbackRoot = "/tmp";
+  const outside = (path: string) => path !== fallbackRoot && !path.startsWith(`${fallbackRoot}/`);
+  const parents = [tmpdir(), "/var/tmp", join(REPO_ROOT, "test")].filter(outside);
+  const own = ownTempRoot(parents);
+  const saved = process.env.TMPDIR;
+  process.env.TMPDIR = own;
+  t.after(() => {
+    if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved;
+    rmSync(own, { recursive: true, force: true });
+  });
+  // POSITIVE CONTROL: this process now reads its own temp root, and a child with no TMPDIR would read another.
+  assert.equal(tmpdir(), own, "the test process reads the TMPDIR it set");
+  assert.ok(outside(own), `the own TMPDIR ${own} sits outside the fallback temp root ${fallbackRoot}`);
+  defaultTransportShellsOut(t);
+});
+
+/** A fresh `.tmp-w1-t15646-*` directory under the first parent that takes one; names every parent that refused. */
+function ownTempRoot(parents: string[]): string {
+  const refused: string[] = [];
+  for (const parent of parents) {
+    try {
+      return mkdtempSync(join(parent, ".tmp-w1-t15646-own-tmpdir-"));
+    } catch (error) {
+      refused.push(`${parent}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+    }
+  }
+  throw new Error(`no writable temp parent outside /tmp: ${refused.join("; ") || "none outside /tmp"}`);
+}
+
+function defaultTransportShellsOut(t: TestContext): void {
   const f = fixture(t);
   writeFileSync(join(f.root, "plan", "tasks.yaml"), stringify([{ id: "W1-T42", title: "repair evidence", repo: "r",
     type: "implement", origin: `feedback#${f.id}` }]));
@@ -293,7 +333,8 @@ test("private coverage context: the default API transport shells out and incompl
      const ctx = prepareEvidenceRecordContext(process.argv[2], {repository:"o/r"});
      console.log(JSON.stringify(ctx.closure(process.argv[3], "accepted")));`,
     pathToFileURL(join(REPO_ROOT, "src/lib/evidence-coverage-record-context.ts")).href, f.root, f.id],
-    { cwd: REPO_ROOT, encoding: "utf8", env: { PATH: `${shim.dir}:${process.env.PATH}`, HOME: home,
+    // TMPDIR rides along: the child must read the same temp root as the fixture it is handed.
+    { cwd: REPO_ROOT, encoding: "utf8", env: { PATH: `${shim.dir}:${process.env.PATH}`, HOME: home, ...(process.env.TMPDIR === undefined ? {} : { TMPDIR: process.env.TMPDIR }),
       GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0" } });
   assert.equal(JSON.parse(result.trim()).eligible, true);
   const commands = shim.calls();
@@ -303,7 +344,7 @@ test("private coverage context: the default API transport shells out and incompl
   assert.throws(() => refused({ id: f.id, action: "update", lane: "containment", field: "servedModel", raw: "coverage",
     measurement: { lane: "containment", field: "servedModel", observed: 51, denominator: 100, floor: 0.9,
       at: "2026-10-14T18:46:00.000Z", since: "2026-10-07T18:46:00.000Z", line: "Coverage: 51/100 joined worker calls (51.0%)" } }), /source unavailable/);
-});
+}
 
 test("private coverage producer: deletion on fetched main never resurrects a served or queued record", (t) => {
   const f = fixture(t);
