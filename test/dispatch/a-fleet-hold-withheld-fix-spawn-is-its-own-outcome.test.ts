@@ -35,12 +35,15 @@ async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "du
   const pause = () => requestPause(repo.dir, "container maintenance");
   if (holdAt === "round-entry" || holdAt === "renew-during-census") pause();
   let worker: WorkerResult | undefined;
+  let memoryClass: string | undefined;
   const spawn: typeof spawnWorker = async args => {
     phases.push("worker-start");
-    assert.equal(args.workerClass, "fix");
     worker = await spawnWorker({
       ...args,
-      admitWorkerMemory: async () => {
+      // The inline run-task wrapper classifies workers under their parent run's memory budget.
+      workerClass: args.workerClass ?? "implement",
+      admitWorkerMemory: async admission => {
+        memoryClass = admission.workerClass;
         if (holdAt === "worker-start") {
           pause();
           return { kind: "not-enforced", why: "fixture" };
@@ -114,7 +117,7 @@ async function runRound(t: TestContext, holdAt?: HoldPhase | "round-entry" | "du
   });
   const done = rows.filter(row => row.step === "fix.done");
   assert.equal(done.length, 1, outcome.reason);
-  return { done: done[0]!, rows, phases, outcome, worker, headSha, ledgerPath, pause: pauseDetail(repo.dir) };
+  return { done: done[0]!, rows, phases, outcome, worker, memoryClass, headSha, ledgerPath, pause: pauseDetail(repo.dir) };
 }
 
 function assertWithheld(round: Awaited<ReturnType<typeof runRound>>, phase: HoldPhase) {
@@ -182,8 +185,9 @@ test("W1-T15201 criterion 3: a direct fix round ledgers the worker refusal under
 });
 
 test("W1-T15201 criterion 5: a clear fleet preserves the memory refusal and the round readers", async t => {
-  const { done, phases, outcome, headSha } = await runRound(t);
+  const { done, phases, outcome, memoryClass, headSha } = await runRound(t);
   assert.deepEqual(phases, ["base-refresh", "census-snapshot", "routing-evidence", "worker-start"]);
+  assert.equal(memoryClass, "implement");
   assert.equal(outcome.reason, "admission-abandoned");
   assert.equal(done.subtype, "admission_abandoned");
   assert.equal(done.worker_exit, "not_spawned");

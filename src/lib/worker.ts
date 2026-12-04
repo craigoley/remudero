@@ -1232,6 +1232,8 @@ export interface SpawnWorkerArgs {
   memoryShadow?: Partial<AdmissionPorts>;
   /** W1-T11336: admission seam for proving a newly held start releases its reservation. */
   admitWorkerMemory?: typeof awaitMemoryAdmission;
+  /** Apply fix-lane STOP/PAUSE admission when a dispatch wrapper supplies the worker's memory class. */
+  checkFixFleetHold?: boolean;
   /** W1-T11336: read the STOP/PAUSE hold at the in-process fix spawn boundary. Production reads fleet-control state. */
   readWorkerAdmissionHold?: typeof workerAdmissionHold;
   /** Observe a fix spawn withheld by a fresh fleet hold; omitted, the row is written to stderr. */
@@ -2814,9 +2816,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       return notStartedResult();
     }
   };
-  // W1-T11336, W1-T12497: the sweep's admission may precede a fleet PAUSE by tens of minutes. Every fix start,
-  // in process or in a run child, re-reads the hold here; reviews and other classes retain their existing path.
-  if (workerClassOf(args) === "fix") {
+  // A fix start re-reads the hold here, including inline repairs admitted under their parent run's memory class.
+  if (args.checkFixFleetHold || workerClassOf(args) === "fix") {
     const root = (args.config ?? loadConfig()).root;
     const hold = (args.readWorkerAdmissionHold ?? workerAdmissionHold)(root);
     if (hold) {

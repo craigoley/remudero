@@ -1141,7 +1141,7 @@ function buildPrerequisitePrDispatchArgs(args: {
       prerequisiteBranch: args.prerequisiteBranch,
     }),
     tools: FIX_WORKER_TOOLS,
-    workerClass: "fix",
+    checkFixFleetHold: true,
     runId: args.runId,
     taskId: args.taskId,
   };
@@ -4970,7 +4970,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // candidate read `undefined` and the reclaim kill never fired on the process it exists to stop.
       runId: opts.runId,
       taskId: opts.taskId,
-      workerClass: "fix",
+      checkFixFleetHold: true,
       logWorkerSpawnWithheld,
       ...(learnedArms ? { providerRouting: { learnedArms } } : {}),
       ...(lowerTier !== undefined && startReason === undefined ? { economyFirst: {
