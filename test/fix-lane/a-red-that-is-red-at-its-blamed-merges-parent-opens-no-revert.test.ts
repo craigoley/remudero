@@ -111,9 +111,9 @@ function fixture(t: TestContext, options: {
       `not ok ${i + 1} - ${title}\n  ---\n${options.noFile ? "" : `  location: '/home/runner/work/r/${FILE}:110:3'\n`}  ...`,
     ).join("\n") })),
     repair: {
-      ...(options.local ? { reproduceAt: (sha, files) => {
+      ...(options.local ? { reproduceAt: (sha, files, optionsAt) => {
         localCalls.push({ sha, files });
-        return options.local!(sha, files);
+        return options.local!(sha, files, optionsAt);
       } } : {}),
       openFixPr: (request) => { fixes.push(request); return FIX_PR; },
       openRevertPr: (request) => { reverts.push(request); return { prUrl: REVERT_PR }; },
@@ -234,16 +234,14 @@ test("CI-bisected repairs compare files from the located row even when current l
 });
 
 test("W1-T15292 criterion 3: the PR's green CI withholds only without a same-pass contrast", async (t) => {
-  const unavailable = (outcome: BaseProbeOutcome, at: string, cached = false): MainRepairLane["reproduceAt"] =>
-    (sha, files) => files.map((file) => result(file, sha === at ? outcome : sha === PARENT ? "passes" : "fails", sha === at && cached));
+  const unavailable = (outcome: BaseProbeOutcome, at: string): MainRepairLane["reproduceAt"] =>
+    (sha, files) => files.map((file) => result(file, sha === at ? outcome : sha === PARENT ? "passes" : "fails"));
   for (const options of [
     {},
     { noFile: true, local: unavailable("unrunnable", PARENT) },
     { local: unavailable("unrunnable", CULPRIT) },
     { local: unavailable("unrunnable", PARENT) },
     { local: unavailable("absent", PARENT) },
-    { cachedAt: CULPRIT, local: unavailable("fails", CULPRIT, true) },
-    { cachedAt: PARENT, local: unavailable("passes", PARENT, true) },
     { local: () => { throw new Error("checkout unavailable"); } },
   ]) {
     const f = fixture(t, { ...options, prRun: "green" });
@@ -256,18 +254,18 @@ test("W1-T15292 criterion 3: the PR's green CI withholds only without a same-pas
     assert.equal(f.requests.filter((path) => path === PR_RUNS).length, 1);
     assert.ok(!f.requests.includes(`actions/runs/${PR_RUN + 2}/jobs?per_page=100`));
     assert.equal(f.localCalls.length, options.local && !options.noFile ? 2 : 0);
-    if (options.cachedAt) {
-      const row = f.rows("main.repair.probe_concluded").find((probe) => probe.probe_sha === options.cachedAt);
-      assert.deepEqual(row?.outcomes, [result(FILE, options.cachedAt === CULPRIT ? "fails" : "passes", true)]);
-      assert.equal(row?.verdict, "inconclusive");
-    }
   }
-  const collision = fixture(t, { prRun: "green", local: unavailable("passes", PARENT) });
-  await collision.observe();
-  await collision.stall();
-  await collision.observe();
-  assert.deepEqual(collision.reverts.map((request) => request.offendingSha), [CULPRIT]);
-  assert.ok(!collision.requests.includes(PR_RUNS));
+  for (const cachedAt of [CULPRIT, PARENT]) {
+    const collision = fixture(t, { prRun: "green", local: (sha, files, options) =>
+      files.map((file) => result(file, sha === PARENT ? "passes" : "fails", sha === cachedAt && !options?.fresh)) });
+    await collision.observe();
+    await collision.stall();
+    await collision.observe();
+    assert.deepEqual(collision.reverts.map((request) => request.offendingSha), [CULPRIT]);
+    assert.ok(!collision.requests.includes(PR_RUNS));
+    const proof = String(collision.rows("main.repair.revert_opened")[0]?.proof);
+    assert.match(proof, /run 20 is red.*run 10 is green.*culprit local fails, first parent local passes/);
+  }
 });
 
 test("the prior CI proof stands when the PR run is missing, red, inconclusive or unreadable", async (t) => {
@@ -290,6 +288,22 @@ test("two passing local runs withhold the revert without reading PR CI", async (
   assert.deepEqual(f.reverts, []);
   assert.equal(f.fixes.length, 1);
   assert.match(String(f.rows("main.repair.revert_withheld")[0]?.reason), /culprit local passes, first parent local passes/);
+  assert.ok(!f.requests.includes(PR_RUNS));
+});
+
+test("a restart replaces a revert proof based on an older cached result", async (t) => {
+  const f = fixture(t, { prRun: "green", located: { method: "first-red-run", test_files: [FILE] },
+    local: (sha, files) => files.map((file) => result(file, sha === PARENT ? "passes" : "fails")) });
+  const at = { first_red_sha: CULPRIT, after_green_sha: PARENT, method: "local-test", purpose: "revert-proof", run_id: "before-fresh-probes" };
+  f.ledger.append([
+    { ...at, step: "main.repair.bisecting" },
+    { ...at, step: "main.repair.probe_concluded", probe_sha: CULPRIT, verdict: "inconclusive", outcomes: [result(FILE, "fails", true)] },
+    { ...at, step: "main.repair.probe_concluded", probe_sha: PARENT, verdict: "green", outcomes: [result(FILE, "passes")] },
+  ]);
+  await f.stall();
+  await f.observe();
+  assert.deepEqual(f.localCalls, [CULPRIT, PARENT].map((sha) => ({ sha, files: [FILE] })));
+  assert.deepEqual(f.reverts.map((request) => request.offendingSha), [CULPRIT]);
   assert.ok(!f.requests.includes(PR_RUNS));
 });
 

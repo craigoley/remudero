@@ -2647,6 +2647,8 @@ export function buildBaseReproductionProbe(
     execute?: typeof execWhitelistedProofAsync;
     timeout?: () => number;
     clock?: Clock;
+    /** Revert proof must observe both commits under the current test conditions. */
+    fresh?: boolean;
     /** W1-T8396: probe a trial merge of the PR's head into `mainSha` instead of `mainSha` alone. Its
      *  outcomes are cached per head and main, never read from or mixed with main's own probe rows. */
     merge?: boolean;
@@ -2660,10 +2662,12 @@ export function buildBaseReproductionProbe(
       if (files.length > BASE_REPRODUCTION_MAX_FILES) return Object.assign([], { reason: "too many test files" });
       const results = new Map<string, BaseProbeFile>();
       const key = (file: string) => `${repoDir}:${deps.merge ? `merge:${pr.headSha}:` : ""}${probeCacheKey(mainSha, file)}`;
-      const cache = deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath));
-      for (const file of files) {
-        const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
-        if (cached) results.set(file, { ...cached, cached: true });
+      if (!deps.fresh) {
+        const cache = deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath));
+        for (const file of files) {
+          const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
+          if (cached) results.set(file, { ...cached, cached: true });
+        }
       }
       const missing = files.filter((file) => !results.has(file));
       if (missing.length === 0) return files.map((file) => results.get(file)!);
@@ -43281,11 +43285,11 @@ export function mainRepairLaneFor(
   // W1-T8572: the failing test files each fix request carried, so the revert of the same merge proves itself with them.
   const testFilesBySha = new Map<string, readonly string[]>();
   return {
-    reproduceAt: async (sha, files) => {
+    reproduceAt: async (sha, files, options) => {
       const repoDir = repo === resolveOwnerRepo().repo ? repoRoot : join(config.root, "repos", repo);
       const log = (step: string, extra: Record<string, unknown> = {}) =>
         appendLedger(ledgerPath, { run_id: runId, task_id: mainRepairTaskId(sha), step, ...extra });
-      const outcomes = await buildBaseReproductionProbe(config, repoDir, ledgerPath, log)({ prNumber: 0, headSha: sha } as OpenPrView, files, sha);
+      const outcomes = await buildBaseReproductionProbe(config, repoDir, ledgerPath, log, options)({ prNumber: 0, headSha: sha } as OpenPrView, files, sha);
       log("sweep.base_reproduction", { main_sha: sha, files: [...outcomes], verdict: decideBaseReproduction(files, outcomes),
         ...(outcomes.setup_error === undefined ? {} : { setup_error: outcomes.setup_error }),
         ...(outcomes.reason === undefined ? {} : { reason: outcomes.reason }) });

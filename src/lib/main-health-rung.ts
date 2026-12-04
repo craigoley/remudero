@@ -443,7 +443,7 @@ export interface MainRepairLane {
   closePr?(prUrl: string, comment: string): Awaitable<void>;
   /** W1-T7760: runs CI on commits whose own push run was cancelled. Defaults to GitHub's REST over `fetch`. */
   probes?: MainRepairProbes;
-  reproduceAt?(sha: string, testFiles: readonly string[]): Awaitable<BaseProbeResult>;
+  reproduceAt?(sha: string, testFiles: readonly string[], options?: { fresh: true }): Awaitable<BaseProbeResult>;
 }
 
 /** W1-T7760: dispatchable workflow carrying required checks; all workflow push triggers filter to
@@ -1947,9 +1947,11 @@ export function buildMainHealthRung(
       return { unreadable: String((error as Error)?.message ?? error) };
     }
   };
-  const readLocalProbe = async (reproduce: NonNullable<MainRepairLane["reproduceAt"]>, sha: string, files: readonly string[]) => {
+  const readLocalProbe = async (
+    reproduce: NonNullable<MainRepairLane["reproduceAt"]>, sha: string, files: readonly string[], options?: { fresh: true },
+  ) => {
     try {
-      return await reproduce(sha, files);
+      return await reproduce(sha, files, options);
     } catch (error) {
       const reason = String(error);
       return baseProbeSetupFailure(files, reason);
@@ -1977,19 +1979,23 @@ export function buildMainHealthRung(
     if (start < 0 && record.bisected) {
       const locatedAt = repairLines.findLastIndex((row) => row.step === "main.repair.located" && row.offending_sha === sha);
       const firstRed = repairLines[locatedAt]?.bisection_of;
-      // A CI bisection can follow a local attempt that could not run. Keep that attempt's unavailability.
+      // A current local failure to run can precede CI bisection. Do not retry that same setup.
       if (typeof firstRed === "string" && repairLines.slice(0, locatedAt).some((row) =>
         row.purpose !== at.purpose && row.first_red_sha === firstRed && row.step === "main.repair.probe_concluded" && row.method === "local-test" &&
         row.verdict === "inconclusive" && (row.probe_sha === sha || row.probe_sha === parentSha) &&
-        Array.isArray(row.files) && files.every((file) => (row.files as unknown[]).includes(file)))) return "unavailable";
+        Array.isArray(row.files) && files.every((file) => (row.files as unknown[]).includes(file)) &&
+        Array.isArray(row.outcomes) && (row.outcomes as BaseProbeResult).some(({ file, outcome, cached }) =>
+          files.includes(file) && !cached && (outcome === "unrunnable" || outcome === "absent")))) return "unavailable";
     }
     const pass = start < 0 ? [] : proofRows.slice(start).filter((row) => row.run_id === proofRows[start]?.run_id);
     const state = mainBisectionFromLedger(pass, sha);
     if (shas.every((probeSha) => state.localAttempts.has(probeSha))) {
-      return shas.map((probeSha) => {
+      const runs = shas.map<SamePassLocalRun>((probeSha) => {
         const row = pass.findLast((line) => line.step === "main.repair.probe_concluded" && line.probe_sha === probeSha);
         return { sha: probeSha, method: "local-test", outcomes: Array.isArray(row?.outcomes) ? row.outcomes as BaseProbeResult : [] };
       });
+      // A comparison recorded before the runner supported fresh probes may contain cached results.
+      if (runs.every(({ outcomes }) => outcomes.every(({ cached }) => !cached))) return runs;
     }
     const key = `revert-proof:${sha}`;
     if (localProbes.has(key)) return "pending";
@@ -1999,7 +2005,7 @@ export function buildMainHealthRung(
       repairRow("main.repair.proof_pending", { ...at, offending_sha: sha, head_sha: ctx.sha, files });
     }
     localProbes.add(key);
-    void Promise.all(shas.map((probeSha) => readLocalProbe(reproduce, probeSha, files)))
+    void Promise.all(shas.map((probeSha) => readLocalProbe(reproduce, probeSha, files, { fresh: true })))
       .then((outcomes) => shas.forEach((probeSha, i) => writeLocalProbe(at, probeSha, files, outcomes[i]!)))
       .finally(() => localProbes.delete(key))
       .catch((error: unknown) => deps.log("main.repair.probe_unreadable", { ...at, error: String(error) }));
@@ -2049,19 +2055,19 @@ export function buildMainHealthRung(
       ? compareLocalRuns(lane.reproduceAt.bind(lane), ctx, record, proof.parentSha, files) : "unavailable";
     if (runs === "pending") return { pending: true };
     if (runs !== "unavailable") {
-      // The shared reproduction runner can supply older results for the same SHA. Only fresh outcomes compare clocks.
-      const localRuns = runs.map((run) => ({ ...run, outcomes: run.outcomes.filter((outcome) => !outcome.cached) }));
-      const firstParent = localRuns[1]!;
+      const [culprit, firstParent] = runs;
       const byFile = (run: SamePassLocalRun) => new Map(run.outcomes.map(({ file, outcome }) => [file, outcome]));
-      const atCulprit = byFile(localRuns[0]!);
-      const atParent = byFile(firstParent);
+      const atCulprit = byFile(culprit!);
+      const atParent = byFile(firstParent!);
       const parentFailures = files.filter((file) => atParent.get(file) === "fails");
       if (parentFailures.length > 0) return { redAtParent: true, files: parentFailures,
         reason: `the first parent \`${proof.parentSha}\`'s local run reproduces the red (${parentFailures.join(", ")}: local fails)`,
         outcomes: runs.map((run) => ({ sha: run.sha, outcomes: run.outcomes })) };
       const ran = (outcome: BaseProbeOutcome | undefined) => outcome === "fails" || outcome === "passes";
       const runnable = files.filter((file) => ran(atCulprit.get(file)) && ran(atParent.get(file)));
-      const contrast = sameFileContrast({ parentSha: proof.parentSha, failingChecks: [], localRuns }, sha, runnable, red);
+      const contrast = sameFileContrast({
+        parentSha: proof.parentSha, failingChecks: [], localRuns: runs.map((run) => ({ ...run })),
+      }, sha, runnable, red);
       if (contrast.proven) return { ...proof, detail: `${proof.detail}. The same-pass local contrast reports ` + runnable
         .map((file) => `${file}: culprit local ${atCulprit.get(file)}, first parent local ${atParent.get(file)}`).join(". ") };
       if (runnable.length === files.length) return contrast;
