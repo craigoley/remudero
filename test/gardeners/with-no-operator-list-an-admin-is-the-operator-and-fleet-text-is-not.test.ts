@@ -142,8 +142,12 @@ test("W1-T15283 criterion 1: routed reaction authority follows the issue reposit
   const permissions: string[] = [];
   const landed: unknown[][] = [];
   let sweep = 0;
-  const gateway = ghEscalationAnswerGateway("acme", "ops", async ([verb, path]) => {
+  const gateway = ghEscalationAnswerGateway("acme", "ops", async ([verb, path], writeActorRepository) => {
     assert.equal(verb, "api");
+    if (path === "user") {
+      assert.equal(writeActorRepository, legacyRepo);
+      return "legacy-fleet";
+    }
     if (path?.startsWith(`repos/${REPO}/issues?`)) return "[]";
     if (path?.startsWith(`repos/${legacyRepo}/issues?`)) return JSON.stringify([{
       number: 43, html_url: legacyUrl, state: "open", title: "Choose a repair", body: question.body,
@@ -164,6 +168,10 @@ test("W1-T15283 criterion 1: routed reaction authority follows the issue reposit
     writeLedger: (_path, row) => { landed.push([row.origin, row.authority]); },
   }, clock);
 
+  mkdirSync(join(root, "plan"), { recursive: true });
+  writeFileSync(join(root, "plan", "questions.ndjson"), JSON.stringify({
+    ts: OLD, task: "W1-T42", origin: "issue#43:reaction:1", answer: "retry",
+  }) + "\n");
   sweep = 1;
   assert.deepEqual(await pass(), { accepted: 2, ignored: 0, unreadable: 0 });
   sweep = 2;

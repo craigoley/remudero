@@ -301,6 +301,14 @@ test("W1-T4676: ghEscalationAnswerGateway reads issue reactions over REST and ac
   });
 });
 
+test("W1-T4676: ghEscalationAnswerGateway surfaces an unreadable acknowledgement identity", async () => {
+  await withShim([{ when: "api user", stderr: "fixture user lookup failed", exit: 1 }], async (calls) => {
+    const gateway = ghEscalationAnswerGateway("o", "r");
+    await assert.rejects(gateway.acknowledgementLogin!(), /fixture user lookup failed/);
+    assert.ok(calls().includes("api user --jq .login"));
+  });
+});
+
 test("W1-T4676: ghEscalationAnswerGateway refuses a reactions page that is not a JSON array", async () => {
   await withShim([{ when: "issues/32/reactions", stdout: JSON.stringify({ message: "Not Found" }) }], async () => {
     await assert.rejects(async () => ghEscalationAnswerGateway("o", "r").listReactions!(32), /expected a JSON array page/);
