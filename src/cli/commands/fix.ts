@@ -2578,11 +2578,12 @@ async function readProofAssertionRemovals(
   worktree: string, base: string, head: string, names: readonly string[], unread: (detail: { error: string; file?: string }) => void,
 ): Promise<ProofAssertionRemoval[]> {
   const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
+  const readFailed = (error: unknown) => {
+    unread({ error: String(error) });
+    return undefined;
+  };
   const diff = await git(["diff", "--name-status", "--find-renames", "--diff-filter=DMRT", "-z", base, head, "--"])
-    .catch((error: unknown) => {
-      unread({ error: String(error) });
-      return undefined;
-    });
+    .catch(readFailed);
   if (diff === undefined) return [];
   // Compare with the main history actually incorporated by each head. The live main tree may
   // include edits neither head merged, and the fix round must still answer for its own edits.
@@ -2591,10 +2592,7 @@ async function readProofAssertionRemovals(
   const mainRange = mainTip === undefined ? undefined : await Promise.all([
     git(["merge-base", base, mainTip]),
     git(["merge-base", head, mainTip]),
-  ]).then(([start, end]) => [start.trim(), end.trim()] as const, (error: unknown) => {
-    unread({ error: String(error) });
-    return undefined;
-  });
+  ]).then(([start, end]) => [start.trim(), end.trim()] as const, readFailed);
   const mainAdvanced = mainRange !== undefined && mainRange[0] !== mainRange[1];
   const readMainProofs = async (ref: string, path: string) => {
     if (!(await git(["ls-tree", ref, "--", path])).trim()) return undefined;

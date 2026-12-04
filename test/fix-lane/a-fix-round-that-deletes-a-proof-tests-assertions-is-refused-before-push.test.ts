@@ -39,8 +39,8 @@ const branchAssertion = "  assert.ok(rows.length > 0);\n";
 const beforeWithBranchAssertion = before.replace("  assert.ok(dispatched);\n", `  assert.ok(dispatched);\n${branchAssertion}`);
 
 async function round(t: TestContext, after: string, kind: "worker" | "scope" | "design", {
-  criteria = acceptance, destination = path, mainRewrite,
-}: { criteria?: typeof acceptance | null; destination?: string; mainRewrite?: string } = {}) {
+  criteria = acceptance, destination = path, mainRewrite, unrelatedMain = false,
+}: { criteria?: typeof acceptance | null; destination?: string; mainRewrite?: string; unrelatedMain?: boolean } = {}) {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ bare: true, scope: t });
   repo.git("config", "user.name", "Fix fixture");
@@ -68,6 +68,10 @@ async function round(t: TestContext, after: string, kind: "worker" | "scope" | "
     repo.git("checkout", "-q", branch);
   }
   repo.git("push", "-q", "origin", branch);
+  if (unrelatedMain) {
+    const root = repo.git("commit-tree", repo.git("rev-parse", "main^{tree}"), "-m", "unrelated main");
+    repo.git("update-ref", "refs/remotes/origin/main", root);
+  }
   const start = repo.git("rev-parse", "HEAD");
   const remoteHead = () => remote.git("rev-parse", `refs/heads/${branch}`);
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
@@ -217,6 +221,15 @@ test("a worker cannot rewrite an expectation just because main also holds it", a
   assert.equal(result.remote, result.start);
   const refusal = result.rows.find((row) => row.step === "fix.commit_refused");
   assert.equal(refusal?.count, 1);
+});
+
+test("unreadable main ancestry is recorded and cannot excuse a proof assertion removal", async (t) => {
+  const result = await round(t, deleted, "worker", { unrelatedMain: true });
+  assert.deepEqual(result.pushed, []);
+  assert.equal(result.remote, result.start);
+  assert.equal(result.rows.find((row) => row.step === "fix.commit_refused")?.count, 3);
+  const unread = result.rows.find(row => row.step === "fix.round_commits_read_error" && row.site === "rung.proof_assertions");
+  assert.match(String(unread?.error), /merge-base/);
 });
 
 test("an unparseable merged main file cannot excuse a worker's assertion removal", async (t) => {
