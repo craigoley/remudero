@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import "#src/lib/live-analytics-snapshot-cache.js";
 import { OPS_CATALOG_REFRESHED_STEP, OPS_DISPATCH_SOURCE_REFRESH_MS } from "#src/cli/commands/daemon.js";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { consumeRestartInPlace, pauseDetail, requestPause, requestRestartInPlace, requestStop, stopDetail } from "#src/lib/fleet-control.js";
+import { PLAN_MOVE_STAND_DOWN, type PlanTaskMover } from "#src/lib/plan-task-move-janitor.js";
 import { appendLedger } from "#src/lib/ledger.js";
+import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
 import { mergePlanBlobs, type Plan } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -115,8 +117,17 @@ function oneBatch(plan: Plan, deps: Partial<DaemonDeps>) {
 test("W1-T14707 criterion 1: the first batch admits an ops task when the pending cold catalog settles", async t => {
   const fixture = coldCatalog(t);
   await fixture.start(async (plan, wired) => {
+    let applied = false;
+    const mover: PlanTaskMover = { memory: {}, ports: {
+      readSwitch: () => ({ move: { outcome: "on", repository: REPOSITORY, checkoutDir: "/ops" },
+        dispatch: { outcome: "on", repository: REPOSITORY, checkoutDir: "/ops" } }),
+      readOpsCatalog: () => "ok", readHeads: async () => ({ ops: { repository: REPOSITORY, checkoutDir: "/ops" },
+        publicRepository: "fixture/public", publicCommit: "a".repeat(40), opsCommit: "b".repeat(40), key: "heads" }),
+      move: async (_pin, apply) => { if (apply) applied = true; return { status: 0, out: { step: "copy", applied } }; },
+      readPull: async () => ({ state: "CLOSED" }), onMain: async () => true,
+    } };
     const batch = oneBatch(plan, { readOpsTaskDispatch: wired.readOpsTaskDispatch,
-      pendingOpsCatalogAnswer: wired.pendingOpsCatalogAnswer, now: fixture.now });
+      pendingOpsCatalogAnswer: wired.pendingOpsCatalogAnswer, now: fixture.now, planTaskMover: mover });
     await setImmediate();
     const beforeAnswer = [...batch.projected];
     fixture.advance(17);
@@ -125,6 +136,9 @@ test("W1-T14707 criterion 1: the first batch admits an ops task when the pending
     assert.deepEqual(beforeAnswer, [], "no batch projection before the first answer");
     assert.deepEqual(batch.projected[0], [PUBLIC_TASK, OPS_TASK]);
     assert.deepEqual(summary.attempted, [OPS_TASK]);
+    await setImmediate();
+    assert.equal(applied, false, "the janitor received source_pending from the first capture before recapture cleared it");
+    assert.ok(batch.rows.some(row => row.step === PLAN_MOVE_STAND_DOWN && row.reason === "ops_dispatch_held" && row.detail === "source_pending"));
     assert.deepEqual(batch.rows.find(row => row.step === WAIT_STEP), {
       step: WAIT_STEP, phase: "cycle_top", waited_ms: 17, bound_ms: OPS_DISPATCH_SOURCE_REFRESH_MS, outcome: "settled",
     });
@@ -143,12 +157,21 @@ test("W1-T14707 criterion 1: the first batch admits an ops task when the pending
 
 test("W1-T14707 criterion 2: the p90 of full refresh rows bounds the wait and a timeout holds ops", async t => {
   const fixture = coldCatalog(t);
+  const archiveStamp = new Date().toISOString().replace(/:/g, "-").replace(/\.(\d{3})Z$/, "-$1Z");
+  const archiveAt = Date.now();
+  const archivedRows = Array.from({ length: 5 }, (_, index) => JSON.stringify({ task_id: "DAEMON", run_id: "prior-daemon",
+      step: OPS_CATALOG_REFRESHED_STEP, kind: "full", duration_ms: 100 + index * 10,
+      ts: new Date(archiveAt + index).toISOString() }));
+  writeFileSync(join(dirname(fixture.ledger), `ledger.${archiveStamp}.ndjson`), `${archivedRows.join("\n")}\n`);
+  appendFileSync(fixture.ledger, `${archivedRows.at(-1)}\n`); // rotation overlap: the union must count this once.
   const save = (kind: string, duration_ms: number) =>
     appendLedger(fixture.ledger, { task_id: "DAEMON", run_id: "prior-daemon", step: OPS_CATALOG_REFRESHED_STEP, kind, duration_ms });
-  for (const ms of [5, 10, 15, 20, 25, 30, 35, 40, 75, 10_000]) save("full", ms);
+  for (const ms of [5, 10, 15, 20, 25, 30, 35, 40, 45]) save("full", ms);
   save("revalidate", 20_000);
+  assert.equal(readLedgerUnionRecordsSync(dirname(fixture.ledger), { step: OPS_CATALOG_REFRESHED_STEP, refuseIncomplete: true }).rows.length, 15);
   await fixture.start(async (plan, wired) => {
     try {
+      assert.equal(wired.pendingOpsCatalogAnswer?.()?.boundMs, 130, "rotated full refresh rows contribute to the startup sample");
       const batch = oneBatch(plan, { readOpsTaskDispatch: wired.readOpsTaskDispatch,
         pendingOpsCatalogAnswer: wired.pendingOpsCatalogAnswer, now: () => new Date() });
       const beforeDeadline = [...batch.projected];
@@ -158,7 +181,7 @@ test("W1-T14707 criterion 2: the p90 of full refresh rows bounds the wait and a 
       assert.deepEqual(batch.projected[0], [PUBLIC_TASK]);
       assert.deepEqual(summary.attempted, [PUBLIC_TASK]);
       assert.ok(typeof wait?.waited_ms === "number" && wait.waited_ms > 0);
-      assert.deepEqual(wait, { step: WAIT_STEP, phase: "cycle_top", waited_ms: wait.waited_ms, bound_ms: 75, outcome: "timed_out" });
+      assert.deepEqual(wait, { step: WAIT_STEP, phase: "cycle_top", waited_ms: wait.waited_ms, bound_ms: 130, outcome: "timed_out" });
       assert.equal(batch.rows.find(row => row.step === "dispatch.ops_catalog_held")?.outcome, "source_pending");
     } finally {
       fixture.answer();
@@ -201,4 +224,22 @@ test("W1-T14707 criterion 3: stop, pause and restart interrupt the wait before t
       assert.equal(summary.stopReason, control === "restart_requested" ? "stale" : "stopped");
     });
   }
+});
+
+test("W1-T14707 criterion 3 covers a fleet PAUSE published while a cached clear verdict is in use", async () => {
+  const plan = mergePlanBlobs([{ label: "public", text: planText(PUBLIC_TASK, 10) }]);
+  const source = deferredAnswer();
+  let paused = false;
+  const batch = oneBatch(plan, {
+    readOpsTaskDispatch: () => ({ outcome: "unavailable", reason: "source_pending" }),
+    pendingOpsCatalogAnswer: () => ({ settled: source.promise, boundMs: 10_000 }),
+    refreshPause: async () => { paused = true; return "shared fleet pause"; },
+    checkStop: () => paused ? "fleet paused" : undefined,
+  });
+  await setImmediate();
+  source.resolve();
+  const summary = await batch.run;
+  assert.deepEqual(batch.projected, [], "the fresh shared PAUSE verdict wins before recapture and selection");
+  assert.equal(summary.stopReason, "stopped");
+  assert.equal(batch.rows.find(row => row.step === WAIT_STEP)?.outcome, "settled");
 });

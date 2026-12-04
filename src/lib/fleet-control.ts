@@ -852,6 +852,23 @@ export async function prepareSharedPause(root: string, deps: SharedPauseGitDeps)
   await sharedPauseRefreshes.get(deps)?.pending;
 }
 
+/** Re-read the shared ref after a wait boundary; a cached verdict may predate a fleet PAUSE. */
+export async function refreshSharedPauseNow(root: string, deps: SharedPauseGitDeps): Promise<string | undefined> {
+  const local = pauseDetail(root);
+  if (local && !isRecyclePauseDetail(local)) return local;
+  if (!deps.runAsync) return checkSharedPause(root, deps);
+  let state = sharedPauseRefreshes.get(deps);
+  if (!state) {
+    state = { detail: sharedPauseReadDetail({ status: 1 }, null), nextReadAt: 0, inFlight: false };
+    sharedPauseRefreshes.set(deps, state);
+  }
+  // Drain any older read first: its answer may have been requested before the PAUSE was published.
+  if (state.inFlight) await state.pending;
+  beginSharedPauseRefresh(deps, state);
+  await state.pending;
+  return state.detail ?? local;
+}
+
 /** Stop refreshes at command exit, including a read that completes after shutdown. */
 export function disposeSharedPauseRefresh(deps: SharedPauseGitDeps): void {
   const state = sharedPauseRefreshes.get(deps);

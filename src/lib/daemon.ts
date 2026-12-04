@@ -1623,6 +1623,8 @@ export interface DaemonDeps {
   readOpsTaskDispatch?: (publicPlan: Plan) => OpsTaskDispatchRead;
   /** The active feed's first answer and wait bound, queried after a cycle-top source_pending read. */
   pendingOpsCatalogAnswer?: () => OpsCatalogPendingAnswer | undefined;
+  /** Force a fresh shared PAUSE verdict after an awaited cycle-top source wait. */
+  refreshPause?: () => Promise<string | undefined>;
   /** W1-T13681: the move janitor, one detached movePlanTask tick per iteration; absent, no tick runs. */
   planTaskMover?: PlanTaskMover;
   /** W1-T14865: the ops catalog repository whose open pull requests the daemon watches for a stalled red required
@@ -9142,12 +9144,16 @@ export async function runDaemon(
     if (requestedRestart) return held("stop_for_freshness", stopForFreshness(requestedRestart));
 
     // STOP, PAUSE and restart holds above win before this optional source is considered.
+    let planMoveTickStarted = false;
     if (deps.readOpsTaskDispatch) {
       let captured = captureOpsDispatchPlan(publicPlanForBatch);
       const { observation } = captured;
       const pending = observation.outcome === "unavailable" && observation.reason === "source_pending"
         ? deps.pendingOpsCatalogAnswer?.() : undefined;
       if (pending !== undefined) {
+        // Give the move janitor the first capture's hold before the refresh can clear it.
+        startPlanTaskMoveTick(opsDispatchHoldReason);
+        planMoveTickStarted = true;
         const startedAtMs = daemonClock.now();
         const result = await held("ops_catalog_pending", waitForOpsCatalogAnswer(pending, pollIntervalMs, () => {
           if (signalStop) return { outcome: "stopped" };
@@ -9167,7 +9173,15 @@ export async function runDaemon(
         }
         if (result.outcome === "paused") continue dispatchCycle;
         if (result.outcome === "restart_requested") return held("stop_for_freshness", stopForFreshness(result.restart));
-        if (result.outcome === "settled") captured = captureOpsDispatchPlan(publicPlanForBatch);
+        if (result.outcome === "settled") {
+          const freshPause = await held("ops_catalog_pending_pause_recheck", deps.refreshPause?.() ?? Promise.resolve(undefined));
+          const stopAfterWait = deps.checkStop?.();
+          if (signalStop || stopAfterWait) return held("summary", summary("stopped", stopAfterWait));
+          if (freshPause || deps.checkPause?.()) continue dispatchCycle;
+          const freshRestart = takeRestartRequest("cycle_top");
+          if (freshRestart) return held("stop_for_freshness", stopForFreshness(freshRestart));
+          captured = captureOpsDispatchPlan(publicPlanForBatch);
+        }
       }
       planForBatch = captured.plan;
       opsDispatchObservation = captured.observation;
@@ -9175,7 +9189,7 @@ export async function runDaemon(
     cyclesEntered++;
     const batchOpsPendingHold = opsPendingHold;
     // W1-T13681: the move-task tick, detached after this iteration's ops hold is read.
-    startPlanTaskMoveTick(opsDispatchHoldReason);
+    if (!planMoveTickStarted) startPlanTaskMoveTick(opsDispatchHoldReason);
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
     let isMerged = deps.refreshMergedAsync ? await held("refresh_merged_async", deps.refreshMergedAsync(planForBatch)) : deps.refreshMerged(planForBatch);

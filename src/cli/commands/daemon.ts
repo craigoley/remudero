@@ -56,7 +56,7 @@ import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequen
 import { fileTargetJobStore, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
-import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
+import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, RESTART_HISTORY_WINDOW_MS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
 import { sweepStrandedReviewWorktreesAsync } from "../../lib/review-worktree-reclaim.js";
 import { reapRetiredReviewerTreesAsync } from "../../lib/reviewer-tree-reaper.js";
 import { sweepReclaimableArtifacts } from "../../lib/disk-artifact-reclaim.js";
@@ -129,7 +129,7 @@ import { DAEMON_LABEL } from "../../lib/launchd.js";
 import { createSlotPreparer } from "../../lib/serve-slots.js";
 import { asyncGit, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
-import { checkSharedPause, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
+import { checkSharedPause, disposeSharedPauseRefresh, prepareSharedPause, refreshSharedPauseNow, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
 import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
@@ -2510,7 +2510,19 @@ export async function daemonCommand(
     let opsSourceRepository = shadowOpsCatalog;
     const explicitShadow = shadowOpsCatalog === undefined ? undefined
       : opsCatalogShadowFeed(createOpsCatalogShadowSource({ repository: shadowOpsCatalog }, deps.opsCatalogApi), opsClock);
-    const fullRefreshes = recentOpsFullRefreshes(bootLedgerLines);
+    let fullRefreshes: number[];
+    try {
+      const history = readLedgerUnionRecordsSync(dirname(ledgerPathFor(config)), {
+        step: OPS_CATALOG_REFRESHED_STEP, sinceTs: fixedClock(systemClock.now() - RESTART_HISTORY_WINDOW_MS).iso(),
+        rotationWindowMs: RESTART_HISTORY_WINDOW_MS, refuseIncomplete: true,
+      });
+      if (!history.ok) throw new Error(`ops refresh history unreadable: ${[...history.unread, ...history.unclassified].join(", ")}`);
+      fullRefreshes = recentOpsFullRefreshes(history.rows);
+    } catch (error) {
+      // Unreadable archive history cannot be treated as an empty sample; retain live evidence and name the loss.
+      log("dispatch.ops_refresh_history_unreadable", { reason: String((error as Error)?.message ?? error).slice(0, 240) });
+      fullRefreshes = recentOpsFullRefreshes(bootLedgerLines);
+    }
     // W1-T14214: an ops task is dated from the ops checkout's history at the commit the dispatch capture is bound to.
     // W1-T14218: each ok snapshot the source settles starts that read, so the first selection after a boot is dated.
     const filingFeeds = opsCatalogFilingFeeds(undefined, opsClock, {
@@ -2967,6 +2979,9 @@ export async function daemonCommand(
         // (`refs/rmd-pause/hold`) only when the local file is silent — see checkSharedPause's
         // own doc for why UNREACHABLE reads as held, never as clear.
         checkPause,
+        ...(!deps.checkPause && !deps.runDaemon ? {
+          refreshPause: () => refreshSharedPauseNow(config.root, realDeps().sharedPauseGit),
+        } : {}),
         workerAdmissionHold: () => retirement.admissionHold(() => resolveFleetControlHold({ checkStop, checkPause })),
         heapAdmissionHoldMode: heapHoldMode.mode,
         ...(heapHoldMode.error ? { heapAdmissionHoldModeError: heapHoldMode.error } : {}),
