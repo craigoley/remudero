@@ -9,11 +9,14 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading } from "../../lib/review.js";
+// @ts-expect-error executable gate module has no declaration file.
+import { canonicalScopeRefusal as gateCanonicalScopeRefusal, isPlanOnlyDiff, readOpsScopeAtMergeBase } from "../../../scripts/acceptance-author-gate.mjs";
+import { changedFilesInDiff } from "../../lib/dep-review.js";
 import { extractReviewFindings, recordReviewFindings, type FindingCapture } from "../../lib/review-findings.js";
 import {
   fileReviewFollowUps, liveReviewFollowUpFilingPorts, reviewFollowUpEntryId, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult,
 } from "../../lib/review-follow-up-filing.js";
-import { feedbackEntryRepoPath } from "../../lib/feedback.js";
+import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -1554,6 +1557,28 @@ export function reviewerRowIdentity(prUrl: string, headSha: string): { pr_url: s
   return { pr_url: prUrl, ...(prNumber === undefined ? {} : { pr_number: prNumber }), head_sha: headSha };
 }
 
+/** W1-T14974: the gate's CanonicalTaskScope as the merge-base read answers it. */
+export type OpsMergeBaseScope = { outcome: "found"; files: readonly string[] | undefined } | { outcome: "absent" | "unreadable" };
+
+/** W1-T14974: the gate's merge-base ops reader with the catalog modules this file links statically. `rmd review` runs
+ *  from the run-task bundle under plain node, where the gate's own runtime load of those .ts modules finds no loader. */
+export function readOpsScopeForReview(taskId: string, mergeBase: string, root: string, stateDir: string,
+  api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {
+  return readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir, api,
+    { instanceStateDir, planDestinationRepository, findTaskInCatalogs, defaultOpsCatalogApi }) as Promise<OpsMergeBaseScope>;
+}
+
+/** W1-T14974: an ops task's files: at the PR merge base, through the gate's shared catalog reader
+ *  ({@link readOpsScopeAtMergeBase}: ops main as of the merge base's commit time). Any read it cannot make answers
+ *  `unreadable`, which the caller names as an unenforced scope and never refuses on. */
+async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headCheckoutDir: string | undefined,
+  configRoot: string | undefined, api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {
+  if (headCheckoutDir === undefined || configRoot === undefined) return { outcome: "unreadable" };
+  return hostWorktreeGitAsync(headCheckoutDir, ["merge-base", "origin/main", headSha])
+    .then(mergeBase => readOpsScopeForReview(taskId, mergeBase.trim(), headCheckoutDir, join(configRoot, "state"), api))
+    .catch(() => /* git and catalog errors can carry private catalog details; unreadable is named by the caller */ ({ outcome: "unreadable" as const }));
+}
+
 export async function runReview(host: ReviewCommandHost, args: {
   owner: string;
   repo: string;
@@ -1696,6 +1721,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   recordedDecision?: ReviewDecisionRecord;
   /** W1-T15439 test seam: the paths changed between the recording host's reviewer code and this host's. Default: git. */
   recordedCodeChangedPaths?: (from: string, to: string) => Promise<readonly string[] | undefined>;
+  /** W1-T14974: the ops catalog api the merge-base scope read takes. Omitted, the shared reader's default api. */
+  opsCatalogApi?: OpsCatalogApi;
 }): Promise<ReviewRunResult> {
   // W1-T15030: the run is held live in this process for its whole claimed span, whichever caller runs it (reviewCommand,
   // runTask, the fix lane), so the orphan judge never reads a running review's silence as a dead owner.
@@ -1876,6 +1903,19 @@ export async function runReview(host: ReviewCommandHost, args: {
       .then((row) => log(CI_RISK_SCORED_STEP, row));
   }
   const scopeContext = reviewScopeContext(diff, task.files, reviewPlacementAdmitted(diff, args.headCheckoutDir, task.files, task.acceptance ?? []));
+  // W1-T14974: the hosted gate bounds a public task's diff by its files: but cannot read the ops catalog, and this lane
+  // can. An ops-catalog task's diff takes the gate's own refusal, on the same path list and plan-only rule, against the
+  // ops record AT THE PR MERGE BASE read through the gate's shared catalog reader: the current record cannot authorize
+  // a path, since an amendment after the merge base is not the scope the PR was cut against. Only a declared scope and
+  // a readable path list are judged; an unread or absent record is named as an unenforced scope, never a refusal of its
+  // own (invariant public-scope-unchanged).
+  const diffPaths = changedFilesInDiff(diff);
+  const opsScope = task.catalog !== "ops" || diffPaths.length === 0 || isPlanOnlyDiff(diffPaths) ? undefined
+    : await opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi);
+  if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
+  const canonicalScopeRefusal: { defect: string; message: string } | undefined =
+    opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
+      ? gateCanonicalScopeRefusal(task.id, opsScope, diffPaths, false) : undefined;
   const criteria = task.acceptance ?? [];
   const taskIdEvidence = await reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
     args.reservationHomeDir && args.headCheckoutDir ? satelliteReservationRead(args.headCheckoutDir, args.reservationHomeDir) : undefined);
@@ -1922,6 +1962,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   let decisionDigest = reviewerImageDecisionDigest(requiredSemanticDecisionDigest(preparedDecision.decisionDigest,
     args.requireSemanticReview === true), { headSha, runtimeImageSha, requeues });
   if (hostedProofs?.receipt !== undefined) decisionDigest = hostedProofDecisionDigest(decisionDigest, hostedProofs.receipt);
+  decisionDigest = opsScopeDecisionDigest(decisionDigest, opsScope);
   let planLintRetry: Parameters<typeof claimReviewDecision>[0]["planLintRetry"];
   let retryReuseFacts: ReviewReuseFacts | undefined;
   if (args.planLintRetryHead !== undefined && !args.shadow) {
@@ -2109,6 +2150,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     addedTestFiles: args.addedTestFiles,
     // W1-T322: advisory-only inputs — see ReviewEvidence's own doc for both fields.
     taskDeclaredFiles: task.files,
+    canonicalScopeRefusal,
     criteriaFromTaskRecord: args.criteriaFromTaskRecord,
     openTaskIds: args.openTaskIds,
     moverRemoval: args.moverRemoval,
@@ -3516,6 +3558,17 @@ export function hostedProofDecisionDigest(decisionDigest: string, hostedProofRec
   return createHash("sha256").update(JSON.stringify({ decisionDigest, hostedProofReceipt })).digest("hex");
 }
 
+/** W1-T14974: a decision digest bound to the ops task's merge-base scope read. A verdict recorded while that scope was
+ *  unenforced (unreadable or absent) is another decision than one judged against the record, so a retry after ops
+ *  history becomes readable judges afresh instead of replaying it. No read (a public task, a plan-only or empty diff)
+ *  keeps the digest exactly as it was. */
+export function opsScopeDecisionDigest(decisionDigest: string, scope: OpsMergeBaseScope | undefined): string {
+  if (scope === undefined) return decisionDigest;
+  const files = scope.outcome === "found" ? [...(scope.files ?? [])].sort() : null;
+  return createHash("sha256").update(JSON.stringify({ kind: "ops-merge-base-scope-v1", decisionDigest, outcome: scope.outcome, files }))
+    .digest("hex");
+}
+
 /** W1-T15438 C2: a record-only review's diff, pinned at both ends: GitHub's compare of the PR's base sha with the head
  *  the review input was hashed over. `gh pr diff` reads whatever the head is when it runs, so a push and a force-push
  *  back between the head reads could give the judge another head's diff. No base sha, no unpinned fallback: refused. */
@@ -4401,6 +4454,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
               repoRoot, ...(deps.pinnedDiffExec === undefined ? {} : { exec: deps.pinnedDiffExec }) }) }),
             ...(calibrationCase ? { calibrationCase: true } : {}),
             ...(recordedDecision !== undefined ? { recordedDecision } : {}),
+            opsCatalogApi: deps.taskLookup?.api,
           }), join(config.root, "state", "inflight")),
         ),
       baseProof?.baseIsGrepTree ? (_repo, tree) => rmSync(tree, { recursive: true, force: true }) : undefined,
