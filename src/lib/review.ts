@@ -15968,17 +15968,3 @@ async function defaultPostRepairLeaseStatus(o: { owner: string; repo: string; sh
   if (o.description) args.push("-f", `description=${o.description.slice(0, 140)}`);
   await execGhStatusPostAsync(args, process.env);
 }
-
-/** W1-T14974: the modules the acceptance gate's merge-base ops scope reader needs, loaded only when it reads one. The
- *  specifiers are literal, so the run-task bundle links them and the bundled `rmd review` reads the record under plain
- *  node; they live here, beside the gate's other review imports, so the gate's own source stays free of them. */
-export async function opsScopeReaderModules() {
-  const [feedback, destination, lookup, source] = await Promise.all([
-    import("./feedback.js"), import("./plan-destination.js"), import("./task-lookup.js"),
-    import("./ops-catalog-source.js"),
-  ]);
-  return {
-    instanceStateDir: feedback.instanceStateDir, planDestinationRepository: destination.planDestinationRepository,
-    findTaskInCatalogs: lookup.findTaskInCatalogs, defaultOpsCatalogApi: source.defaultOpsCatalogApi,
-  };
-}

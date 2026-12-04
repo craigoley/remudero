@@ -16,7 +16,7 @@ import { extractReviewFindings, recordReviewFindings, type FindingCapture } from
 import {
   fileReviewFollowUps, liveReviewFollowUpFilingPorts, reviewFollowUpEntryId, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult,
 } from "../../lib/review-follow-up-filing.js";
-import { feedbackEntryRepoPath } from "../../lib/feedback.js";
+import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -1560,6 +1560,14 @@ export function reviewerRowIdentity(prUrl: string, headSha: string): { pr_url: s
 /** W1-T14974: the gate's CanonicalTaskScope as the merge-base read answers it. */
 export type OpsMergeBaseScope = { outcome: "found"; files: readonly string[] | undefined } | { outcome: "absent" | "unreadable" };
 
+/** W1-T14974: the gate's merge-base ops reader with the catalog modules this file links statically. `rmd review` runs
+ *  from the run-task bundle under plain node, where the gate's own runtime load of those .ts modules finds no loader. */
+export function readOpsScopeForReview(taskId: string, mergeBase: string, root: string, stateDir: string,
+  api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {
+  return readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir, api,
+    { instanceStateDir, planDestinationRepository, findTaskInCatalogs, defaultOpsCatalogApi }) as Promise<OpsMergeBaseScope>;
+}
+
 /** W1-T14974: an ops task's files: at the PR merge base, through the gate's shared catalog reader
  *  ({@link readOpsScopeAtMergeBase}: ops main as of the merge base's commit time). Any read it cannot make answers
  *  `unreadable`, which the caller names as an unenforced scope and never refuses on. */
@@ -1567,7 +1575,7 @@ async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headChecko
   configRoot: string | undefined, api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {
   if (headCheckoutDir === undefined || configRoot === undefined) return { outcome: "unreadable" };
   return hostWorktreeGitAsync(headCheckoutDir, ["merge-base", "origin/main", headSha])
-    .then(mergeBase => readOpsScopeAtMergeBase(taskId, mergeBase.trim(), headCheckoutDir, join(configRoot, "state"), api) as Promise<OpsMergeBaseScope>)
+    .then(mergeBase => readOpsScopeForReview(taskId, mergeBase.trim(), headCheckoutDir, join(configRoot, "state"), api))
     .catch(() => /* git and catalog errors can carry private catalog details; unreadable is named by the caller */ ({ outcome: "unreadable" as const }));
 }
 

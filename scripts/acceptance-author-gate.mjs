@@ -41,6 +41,7 @@
 // — design item (ii), W1-T1060) printed to stderr.
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { isMainModule } from "./lib/argv.mjs";
@@ -52,7 +53,6 @@ import {
   explainGrepProofRefusal,
   explainUnitTestProofRefusal,
   filingSelfCreditCheck,
-  opsScopeReaderModules,
   parseAcceptanceBlock,
   bodyProofSetDivergence,
   parseWhitelistedProof,
@@ -396,10 +396,36 @@ function scopeGit(root) {
  * @param {string} root
  * @param {string | undefined} [stateDir]
  * @param {import("../src/lib/ops-catalog-source.ts").OpsCatalogApi | undefined} [api]
+ * @param {OpsScopeReaderModules | undefined} [modules] the catalog modules, from a caller that links them statically
  * @returns {Promise<CanonicalTaskScope>}
  */
-export async function readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir, api) {
-  return readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api);
+export async function readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir, api, modules) {
+  return readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api, modules ?? loadOpsScopeReaderModules());
+}
+
+/**
+ * @typedef {{
+ *   instanceStateDir: typeof import("../src/lib/feedback.ts").instanceStateDir,
+ *   planDestinationRepository: typeof import("../src/lib/plan-destination.ts").planDestinationRepository,
+ *   findTaskInCatalogs: typeof import("../src/lib/task-lookup.ts").findTaskInCatalogs,
+ *   defaultOpsCatalogApi: typeof import("../src/lib/ops-catalog-source.ts").defaultOpsCatalogApi,
+ * }} OpsScopeReaderModules
+ */
+
+/**
+ * The gate's own CLI runs under `node --import tsx`, which loads these .ts paths at runtime. A bundled caller cannot
+ * (no tsx loader), so `rmd review` passes the modules it links statically (W1-T14974: src/cli/commands/review.ts's
+ * readOpsScopeForReview). Loaded on use, not at the top, so the gate's own module graph is unchanged.
+ * @returns {OpsScopeReaderModules}
+ */
+function loadOpsScopeReaderModules() {
+  const requireFromRepo = createRequire(join(REPO_ROOT, "package.json"));
+  return {
+    instanceStateDir: requireFromRepo("./src/lib/feedback.ts").instanceStateDir,
+    planDestinationRepository: requireFromRepo("./src/lib/plan-destination.ts").planDestinationRepository,
+    findTaskInCatalogs: requireFromRepo("./src/lib/task-lookup.ts").findTaskInCatalogs,
+    defaultOpsCatalogApi: requireFromRepo("./src/lib/ops-catalog-source.ts").defaultOpsCatalogApi,
+  };
 }
 
 /**
@@ -1021,12 +1047,10 @@ if (isMainModule(import.meta.url)) {
 }
 
 /** @param {string} taskId @param {string} mergeBase @param {string} root @param {string | undefined} stateDir
- * @param {import("../src/lib/ops-catalog-source.ts").OpsCatalogApi | undefined} api */
-async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api) {
-  // Never a runtime require of a computed .ts path: `rmd review` runs this reader from the run-task bundle under plain
-  // node, where only what esbuild linked into the bundle can load (opsScopeReaderModules imports by literal specifier).
-  const { instanceStateDir, planDestinationRepository, findTaskInCatalogs, defaultOpsCatalogApi } =
-    await opsScopeReaderModules();
+ * @param {import("../src/lib/ops-catalog-source.ts").OpsCatalogApi | undefined} api
+ * @param {OpsScopeReaderModules} modules */
+async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api, modules) {
+  const { instanceStateDir, planDestinationRepository, findTaskInCatalogs, defaultOpsCatalogApi } = modules;
   if (!COMMIT_SHA.test(mergeBase)) return { outcome: "unreadable" };
   const mergeBaseTime = scopeGit(root)(["show", "-s", "--format=%cI", mergeBase]).trim();
   if (!/^\d{4}-\d\d-\d\dT/.test(mergeBaseTime)) return { outcome: "unreadable" };

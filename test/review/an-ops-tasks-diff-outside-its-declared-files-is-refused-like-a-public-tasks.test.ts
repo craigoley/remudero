@@ -234,10 +234,11 @@ test("an unconfigured ops destination is unreadable, not verified absent", async
   assert.deepEqual(result, { outcome: "unreadable" });
 });
 
-// `rmd review` runs from the run-task child-entry bundle under plain node (scripts/build-child-entries.mjs), where a
-// runtime require of a .ts path finds no tsx loader: the reader then threw ERR_MODULE_NOT_FOUND, which the review lane
-// names as an unenforced scope, so a readable ops record was never enforced on the host.
-test("W1-T14974 criterion 1: the merge-base ops reader reads the record from a child-entry bundle under plain node", async t => {
+// `rmd review` runs from the run-task child-entry bundle under plain node (scripts/build-child-entries.mjs), where the
+// gate's runtime require of a .ts path finds no tsx loader: the reader then threw ERR_MODULE_NOT_FOUND, which the review
+// lane names as an unenforced scope, so a readable ops record was never enforced on the host. The review lane's reader
+// (readOpsScopeForReview) hands the gate the catalog modules it links statically.
+test("W1-T14974 criterion 1: the review lane's merge-base ops reader reads the record from a child-entry bundle under plain node", async t => {
   const build = createRequire(import.meta.url)(join(REPO_ROOT, "scripts", "build-child-entries.mjs")) as {
     buildChildEntries(opts: { root: string; entries: { name: string; source: string }[]; workers: string[]; outDir: string }): Promise<unknown>;
   };
@@ -246,20 +247,22 @@ test("W1-T14974 criterion 1: the merge-base ops reader reads the record from a c
   const { dir } = ownedFixtureDir(t, "w14974-bundle");
   const entry = join(dir, "read-ops-scope.mjs");
   // A path, not a file: URL, which esbuild would leave external for node to load from source at runtime.
-  writeFileSync(entry, `import { readOpsScopeAtMergeBase } from ${JSON.stringify(join(REPO_ROOT, "scripts", "acceptance-author-gate.mjs"))};
+  writeFileSync(entry, `import { readOpsScopeForReview } from ${JSON.stringify(join(REPO_ROOT, "src", "cli", "commands", "review.ts"))};
 const [prefix, commit, responses, root, mergeBase, stateDir] = JSON.parse(process.argv[2]);
 const served = new Map(responses);
 const api = async path => path === prefix + "/git/ref/heads/main" ? { object: { type: "commit", sha: commit } }
   : path.startsWith(prefix + "/commits?") ? [{ sha: commit }] : served.get(path);
-console.log("SCOPE " + JSON.stringify(await readOpsScopeAtMergeBase(${JSON.stringify(taskId)}, mergeBase, root, stateDir, api)));
+console.log("SCOPE " + JSON.stringify(await readOpsScopeForReview(${JSON.stringify(taskId)}, mergeBase, root, stateDir, api)));
 `);
   const out = join(dir, "bundle");
   mkdirSync(out);
   // Child-entry builds externalize packages, so the bundle needs node_modules at runtime.
   symlinkSync(join(REPO_ROOT, "node_modules"), join(out, "node_modules"), "dir");
   await build.buildChildEntries({ root: REPO_ROOT, entries: [{ name: "read-ops-scope", source: entry }], workers: [], outDir: out });
-  assert.match(readFileSync(join(out, "read-ops-scope.mjs"), "utf8"), /function readOpsScopeFromSharedCatalog\b/,
-    "the reader is linked into the bundle, not loaded from source");
+  const bundled = readFileSync(join(out, "read-ops-scope.mjs"), "utf8");
+  for (const linked of [/function readOpsScopeFromSharedCatalog\b/, /function findTaskInCatalogs\b/, /function instanceStateDir\b/]) {
+    assert.match(bundled, linked, "the reader and its catalog modules are linked into the bundle, not loaded from source");
+  }
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: "" };
   delete env.NODE_OPTIONS;
   // A plain node child: no tsx loader and no --import flags, as the bundled review runs.
