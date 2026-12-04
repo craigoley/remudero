@@ -2924,21 +2924,22 @@ jobs:
       - name: Choose where the two halves split classify.ts (W1-T15950 — follows the file, see scripts/mutation-split.mjs)
         id: split
         if: steps.trigger.outputs.matched == 'true'
-        run: node scripts/mutation-split.mjs src/lib/classify.ts >> "$GITHUB_OUTPUT"
+        run: node scripts/mutation-split.mjs --config stryker.conf.json >> "$GITHUB_OUTPUT"
       - name: Stryker mutation run (scoped target — see stryker.conf.json; this diff touches it, see trigger step)
         if: steps.trigger.outputs.matched == 'true'
         # W1-T15950: this job mutates the second half of classify.ts while mutation-ratchet-shard mutates
         # the first; scripts/mutation-split.mjs picks a line no mutant spans, from the file as it is.
-        run: npx stryker run --mutate "src/lib/classify.ts:${{ steps.split.outputs.second }}"
+        run: npx stryker run --mutate "${{ steps.split.outputs.file }}:${{ steps.split.outputs.second }}"
       - name: Wait for the first half's shard (W1-T15950 — fails closed unless mutation-ratchet-shard succeeded)
         if: steps.trigger.outputs.matched == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        # This job's own timeout bounds the wait; both halves run at once, so it is usually short.
+        # This job's own timeout bounds the wait; both halves run at once, so it is usually short. filter=latest, not
+        # this attempt's jobs: a re-run of failed jobs carries a successful shard forward from an earlier attempt.
         run: |
           set -euo pipefail
           while :; do
-            SHARD="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+            SHARD="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=100" \
               --jq '[.jobs[] | select(.name == "mutation-ratchet-shard")][0] | "\(.status) \(.conclusion)"')"
             case "$SHARD" in
               "completed success") break ;;
@@ -2956,9 +2957,8 @@ jobs:
         if: steps.trigger.outputs.matched == 'true'
         run: |
           set -euo pipefail
-          # The whole file's mutant count, from Stryker itself: a dry run instruments without testing.
-          npx stryker run --dryRunOnly --incrementalFile reports/stryker-dry-run-incremental.json --reporters clear-text > dry-run.log 2>&1
-          TOTAL="$(grep -oE 'Instrumented 1 source file\(s\) with [0-9]+ mutant' dry-run.log | grep -oE '[0-9]+ mutant' | grep -oE '[0-9]+')"
+          # The whole file's mutant count, from Stryker's own instrumenter in the split step: no second initial test run.
+          TOTAL="${{ steps.split.outputs.total }}"
           # Each half's restored incremental cache can still hold mutants from an earlier split; the merge keeps
           # only those inside each half's current range, then fails closed unless the count is the whole file's.
           node scripts/mutation-split.mjs --merge reports/shard-a/mutation.json reports/mutation/mutation.json \
@@ -3052,10 +3052,10 @@ jobs:
       - name: Choose where the two halves split classify.ts (W1-T15950 — follows the file, see scripts/mutation-split.mjs)
         id: split
         if: steps.trigger.outputs.matched == 'true'
-        run: node scripts/mutation-split.mjs src/lib/classify.ts >> "$GITHUB_OUTPUT"
+        run: node scripts/mutation-split.mjs --config stryker.conf.json >> "$GITHUB_OUTPUT"
       - name: Stryker mutation run, first half of classify.ts (W1-T15950)
         if: steps.trigger.outputs.matched == 'true'
-        run: npx stryker run --mutate "src/lib/classify.ts:${{ steps.split.outputs.first }}"
+        run: npx stryker run --mutate "${{ steps.split.outputs.file }}:${{ steps.split.outputs.first }}"
       - name: Upload the first half's report for mutation-ratchet
         if: steps.trigger.outputs.matched == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

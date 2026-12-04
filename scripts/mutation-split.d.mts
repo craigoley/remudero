@@ -1,5 +1,5 @@
 /** W1-T15950: types for scripts/mutation-split.mjs. */
-export declare function mutantSpans(fileName: string, source: string): Promise<Array<[number, number]>>;
+export declare function mutantSpans(fileName: string, source: string, excludedMutations?: readonly string[]): Promise<Array<[number, number]>>;
 export declare function chooseSplit(
   spans: ReadonlyArray<readonly [number, number]>,
   lineCount: number,
@@ -14,3 +14,4 @@ export declare function mergeHalves<R extends StrykerReport>(
   secondRange: readonly [number, number],
   total: number,
 ): { report: R; count: number };
+export declare function mutatedFile(config: unknown): string;

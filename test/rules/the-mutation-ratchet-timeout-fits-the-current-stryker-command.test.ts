@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 
-import { chooseSplit, mergeHalves, mutantSpans, parseRange } from "#scripts/mutation-split.mjs";
+import { chooseSplit, mergeHalves, mutantSpans, mutatedFile, parseRange } from "#scripts/mutation-split.mjs";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { repoRoot } from "#test/helpers/repo-root.js";
 
@@ -90,8 +90,8 @@ function strykerMutate(id: string): string {
   const m = /--mutate "([^"]+)"/.exec(runs[0]!);
   assert.ok(m, `${id}'s Stryker step passes a --mutate range`);
   assert.ok(
-    steps.some((s) => (s as { id?: string }).id === "split" && /node scripts\/mutation-split\.mjs src\/lib\/classify\.ts >> "\$GITHUB_OUTPUT"/.test(s.run ?? "")),
-    `${id} computes its split from the file with scripts/mutation-split.mjs`,
+    steps.some((s) => (s as { id?: string }).id === "split" && /node scripts\/mutation-split\.mjs --config stryker\.conf\.json >> "\$GITHUB_OUTPUT"/.test(s.run ?? "")),
+    `${id} computes its split from stryker.conf.json's mutated file with scripts/mutation-split.mjs`,
   );
   return m[1]!;
 }
@@ -138,8 +138,8 @@ test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside th
   for (const r of COLD_RUNS) assert.ok(projectedSeconds(r, r.total) > 32 * 60, `job ${r.job} was cut off by the 32-minute ceiling`);
   // Both halves run on every PR, each from the split the script computes on the tree it runs on.
   for (const id of ["mutation-ratchet-shard", "mutation-ratchet"]) assert.equal(job(id).if, "github.event_name == 'pull_request'");
-  assert.equal(strykerMutate("mutation-ratchet-shard"), `${MUTATED}:\${{ steps.split.outputs.first }}`);
-  assert.equal(strykerMutate("mutation-ratchet"), `${MUTATED}:\${{ steps.split.outputs.second }}`);
+  assert.equal(strykerMutate("mutation-ratchet-shard"), "${{ steps.split.outputs.file }}:${{ steps.split.outputs.first }}");
+  assert.equal(strykerMutate("mutation-ratchet"), "${{ steps.split.outputs.file }}:${{ steps.split.outputs.second }}");
   // A PR that edits classify.ts still splits cleanly: insert a line at several places (the review of #21633
   // showed one added line above a fixed split stranding a mutant) and the split still loses none.
   const source = readFileSync(join(repoRoot(), MUTATED), "utf8");
@@ -156,7 +156,7 @@ test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside th
   }
   // And the merge fails closed when the two halves do not add up to the whole file.
   const merge = (job("mutation-ratchet").steps ?? []).find((s) => s.name?.startsWith("Merge the two halves"));
-  assert.match(merge?.run ?? "", /npx stryker run --dryRunOnly/, "the merge counts the whole file with Stryker itself");
+  assert.match(merge?.run ?? "", /TOTAL="\$\{\{ steps\.split\.outputs\.total \}\}"/, "the merge counts the whole file with Stryker's own instrumenter, not a second initial test run");
   assert.match(
     merge?.run ?? "",
     /node scripts\/mutation-split\.mjs --merge .*\n.*steps\.split\.outputs\.first.*steps\.split\.outputs\.second/,
@@ -204,6 +204,10 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   const shard = job("mutation-ratchet-shard");
   assert.equal(shard.name, "mutation-ratchet-shard", "the wait step finds the shard by this exact name");
   const wait = (ratchet.steps ?? []).find((s) => s.name?.startsWith("Wait for the first half's shard"));
+  // A re-run of failed jobs carries a successful shard forward from an earlier attempt, so the wait reads the latest
+  // run of each job, never only this attempt's jobs (review of #21633: an attempt-scoped poll waits to its timeout).
+  assert.match(wait?.run ?? "", /actions\/runs\/\$\{GITHUB_RUN_ID\}\/jobs\?filter=latest/, "the wait reads each job's latest run");
+  assert.doesNotMatch(wait?.run ?? "", /\/attempts\//, "the wait never reads only this attempt's jobs");
   assert.match(wait?.run ?? "", /"completed success"\) break/, "only a successful shard lets the ratchet go on");
   assert.match(wait?.run ?? "", /completed\*\) .*exit 1/, "any other ending fails the ratchet closed");
   const upload = (shard.steps ?? []).find((s) => s.uses?.startsWith("actions/upload-artifact@"));
@@ -226,7 +230,7 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
   assert.ok(Number(out.total) > 0);
   const usage = spawnSync(process.execPath, [script], { cwd: repoRoot(), encoding: "utf8" });
   assert.equal(usage.status, 1);
-  assert.match(usage.stderr, /usage: node scripts\/mutation-split\.mjs <file>/);
+  assert.match(usage.stderr, /usage: node scripts\/mutation-split\.mjs <file> \| --config/);
   assert.throws(() => chooseSplit([[1, 1]], 3), /1 mutant\(s\) — nothing to split/);
   assert.throws(() => chooseSplit([[1, 3], [2, 3]], 3), /no line separates the mutants/);
 
@@ -256,6 +260,24 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
     assert.match(noOut.stderr, /usage: node scripts\/mutation-split\.mjs --merge/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+  // --config: the file comes from stryker.conf.json's mutate set, and any set that is not one plain file is refused.
+  const fromConfig = spawnSync(process.execPath, [script, "--config", "stryker.conf.json"], { cwd: repoRoot(), encoding: "utf8" });
+  assert.equal(fromConfig.status, 0, fromConfig.stderr);
+  assert.match(fromConfig.stdout, new RegExp(`^file=${MUTATED.replace(/\./g, "\\.")}\nline=${line}\n`));
+  assert.equal(mutatedFile({ mutate: [MUTATED] }), MUTATED);
+  for (const mutate of [[], [MUTATED, "src/lib/other.ts"], ["src/lib/*.ts"], [`${MUTATED}:1-10`], undefined]) {
+    assert.throws(() => mutatedFile({ mutate }), /mutate must name exactly one file to split/, JSON.stringify(mutate));
+  }
+  const configDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-split-config-`));
+  try {
+    const badConfig = join(configDir, "stryker.conf.json");
+    writeFileSync(badConfig, JSON.stringify({ mutate: [MUTATED, "src/lib/other.ts"] }));
+    const refused = spawnSync(process.execPath, [script, "--config", badConfig], { cwd: repoRoot(), encoding: "utf8" });
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /mutate must name exactly one file to split/);
+  } finally {
+    rmSync(configDir, { recursive: true, force: true });
   }
   assert.deepEqual(parseRange("328-99999"), [328, 99999]);
   assert.throws(() => parseRange("328"), /is not a start-end line range/);
