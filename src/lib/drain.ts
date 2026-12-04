@@ -980,8 +980,10 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
   const inFlight = opts.inFlight ?? [];
   const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts);
   const expedite = applyExpediteLane(ordered, limit, inFlight, opts);
-  // W1-T16030: a closed record is packed in its place and then dropped, so no other record's pick moves.
-  const collected = packDisjointFirst(expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts)
+  // W1-T16030: closed records reserve overlap when eligible, but never consume a dispatch slot.
+  const collected = packDisjointFirst(
+    expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts, closed,
+  )
     .filter((t) => !closed.has(t.id));
   // W1-T2397: observe, then dispatch anyway — the same placement `nextRunnable` uses, one level over,
   // so it cannot alter the batch. This is the DAEMON's selector: `runDaemon` calls this one.
@@ -998,7 +1000,7 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
 
 /** The dispatcher's exact eligibility pass, before its disjoint lane packing. A read-only
  *  frontier needs membership for every task, not an N-lane pack of all N candidates.
- *  `closed` (W1-T16030) names ordered records that are never dispatched but keep their place. */
+  *  `closed` (W1-T16030) names refused records; only eligible `done` records reserve overlap. */
 function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts, headOnly = false):
   { ordered: Task[]; closed: ReadonlySet<string> } {
   opts.beginSelectionPass?.();
@@ -1012,12 +1014,15 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
   const closed = new Set<string>();
   for (const t of dispatchOrder(plan.tasks, opts.dispatchValueContext, opts.resumableTaskIds)) {
     if (opts.expeditesOnly && declaredExpediteReason(t) === "") continue;
-    // Closed uncredited records reserve their lane in packDisjointFirst, even though they can
-    // never enter worker admission. This preserves the overlap partition seen by the daemon.
+    // Refuse closed records before the ordinary eligibility guards so their reason is stable.
+    // Eligible `done` records also reserve overlap, without consuming a worker lane.
     if (!isMerged(t.id) && hasClosedRecordStatus(t)) {
       opts.onFiltered?.(t, "status-done-without-credit");
-      eligible.push(t);
       closed.add(t.id);
+      // Only reserve overlap for records that would pass the ordinary early guards. In particular,
+      // gardener-closed verify:human and held records must not occupy a lane that origin/main
+      // would offer to queued work.
+      if (t.status === "done" && closedRecordCanReserveLane(t, opts)) eligible.push(t);
       continue;
     }
     if (isDispatchEligible(plan, t, isMerged, opts)) {
@@ -1029,6 +1034,14 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
   const ordered = applyMachineShare(dispatchOrder(eligible, context, opts.resumableTaskIds), opts);
   opts.onEligibleOrdered?.(ordered, context);
   return { ordered, closed };
+}
+
+function closedRecordCanReserveLane(task: Task, opts: NextRunnableOpts): boolean {
+  return task.dispatch_hold !== true &&
+    !operatorReleaseContractChanged(task) &&
+    (task.verify === "auto" || opts.releasedIds?.has(task.id) === true) &&
+    !(task.verify === "auto" && isRecordTask(task)) &&
+    workflowPaths(task).length === 0;
 }
 
 /** Every eligible id through the SAME predicate and filter callbacks as the dispatcher, without
@@ -1048,12 +1061,13 @@ export function runnableCandidateIds(plan: Plan, isMerged: MergedSet, opts: Next
 function packDisjointFirst(
   eligible: readonly Task[], limit: number, observedByTask: ObservedScopeByTask, inFlight: readonly Task[],
   reserve: PriorityReserveOpts = {},
+  nonConsumingIds: ReadonlySet<string> = new Set(),
 ): Task[] {
   const collected: Task[] = [];
   const inFlightIds = new Set(inFlight.map((t) => t.id));
   const remaining = eligible.filter((t) => !inFlightIds.has(t.id));
   const released = new Set<string>();
-  while (collected.length < limit && remaining.length > 0) {
+  while (collected.filter((task) => !nonConsumingIds.has(task.id)).length < limit && remaining.length > 0) {
     const occupied = [...inFlight, ...collected];
     // W1-T8514: a candidate skipped for overlap holds its files against STRICTLY lower-priority candidates.
     const waiting: Task[] = [];
@@ -1087,7 +1101,15 @@ function packDisjointFirst(
       waiting.push(candidate);
     }
     if (remaining.length === 0) break;
-    if (pickIndex === -1) pickIndex = 0; // no disjoint candidate remains — fall back to dispatchOrder position
+    if (pickIndex === -1) {
+      const onlyClosedHolders = occupied.length > 0 && occupied.every((task) => nonConsumingIds.has(task.id));
+      if (onlyClosedHolders) {
+        // A closed record preserves overlap ordering, but cannot make an otherwise runnable task
+        // consume a lane when no disjoint candidate is available this pass.
+        break;
+      }
+      pickIndex = 0; // no disjoint candidate remains — fall back to dispatchOrder position
+    }
     collected.push(remaining[pickIndex]);
     remaining.splice(pickIndex, 1);
   }
@@ -1586,16 +1608,13 @@ export function curatedCandidates(
   opts.beginSelectionPass?.();
   const done = new Set(attempted);
   const out: Task[] = [];
-  // W1-T16030: a selectable closed record keeps its slot unbuilt, so the batch around it is unchanged.
-  const closed = new Set<string>();
   for (const id of curated) {
-    if (out.length + closed.size >= limit) break;
-    if (done.has(id) || out.some((t) => t.id === id) || closed.has(id)) continue;
+    if (out.length >= limit) break;
+    if (done.has(id) || out.some((t) => t.id === id)) continue;
     if (isMerged(id)) continue;
     const t = plan.byId.get(id);
     if (!t) continue;
     if (hasClosedRecordStatus(t)) {
-      closed.add(id);
       opts.onFiltered?.(t, "status-done-without-credit");
       continue;
     }

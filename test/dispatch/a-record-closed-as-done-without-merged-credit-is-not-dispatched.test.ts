@@ -113,10 +113,21 @@ test("W1-T16030 criterion 3: a closed record keeps its lane, so queued selection
   const onMain = runnableCandidates(records("queued"), noCredit, 2).map(({ id }) => id);
   assert.deepEqual(onMain, ["W1-T1", "W1-T3"]);
   const plan = records("done");
-  assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), onMain.filter((id) => id !== "W1-T1"));
+  assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), ["W1-T3", "W1-T4"]);
 
   const curated = plan.tasks.map(({ id }) => id);
   const curatedOnMain = curatedCandidates(records("queued"), curated, [], noCredit, 2).map(({ id }) => id);
   assert.deepEqual(curatedOnMain, ["W1-T1", "W1-T2"]);
-  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), ["W1-T2"]);
+  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), ["W1-T2", "W1-T3"]);
+});
+
+test("W1-T16030 criterion 3: ineligible closed records do not consume a natural or curated lane", () => {
+  const plan = planWith(
+    { id: "W1-T1", status: "done", verify: "human", files: ["src/lib/a.ts"] },
+    { id: "W1-T2", status: "merged", dispatch_hold: true, files: ["src/lib/b.ts"] },
+    { id: "W1-T3", status: "queued", files: ["src/lib/c.ts"] },
+  );
+  const noCredit = () => false;
+  assert.deepEqual(runnableCandidates(plan, noCredit, 1).map(({ id }) => id), ["W1-T3"]);
+  assert.deepEqual(curatedCandidates(plan, plan.tasks.map(({ id }) => id), [], noCredit, 1).map(({ id }) => id), ["W1-T3"]);
 });
