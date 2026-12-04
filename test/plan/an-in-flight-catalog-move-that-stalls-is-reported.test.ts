@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fixedClock, systemClock } from "#src/lib/clock.js";
+import { configPath } from "#src/lib/config.js";
+import { rotateLedger } from "#src/lib/ledger.js";
+import { ledgerPathFor } from "#src/lib/ledger-path.js";
+import { readLedgerUnionRawLinesAsync } from "#src/lib/ledger-union.js";
+import { MOVE_STEP, withMovedFromLine } from "#src/lib/plan-task-move.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
+import { moveWorld, OPS, record, shard, type ModelPull, type MoveWorld } from "#test/helpers/plan-move-world.js";
+
+const minute = 60_000;
+const day = 24 * 60 * minute;
+const start = Math.floor(systemClock.now() / minute) * minute - 3 * day;
+const ledgerOf = (w: MoveWorld) => ledgerPathFor({ root: w.root });
+const runAt = (w: MoveWorld, at: number) => w.run(true, { clock: fixedClock(at), stallLedgerPath: ledgerOf(w) });
+
+async function stalled(w: MoveWorld) {
+  const state = dirname(ledgerOf(w));
+  mkdirSync(state, { recursive: true });
+  const history = await readLedgerUnionRawLinesAsync(state, { step: "plan_move.stalled", refuseIncomplete: true });
+  assert.deepEqual(history.unread, []);
+  return history.rawLines.map(line => {
+    const { move_id, age_ms, bound_ms, held_ids, samples } = JSON.parse(line);
+    return { move_id, age_ms, bound_ms, held_ids, samples };
+  });
+}
+
+/** Land the actual mover's PR, stamping its squash commit with the fixture's clock. */
+function landAt(w: MoveWorld, pr: ModelPull, at: number): string {
+  const previous = w.merge(pr);
+  const { clone } = w.sides[pr.repository];
+  const date = new Date(at).toISOString();
+  execFileSync("git", ["-C", clone.dir, "commit", "--quiet", "--amend", "--no-edit", "--date", date], {
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: GIT_REPO_FIXTURE_IDENTITY.name,
+      GIT_AUTHOR_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
+      GIT_COMMITTER_NAME: GIT_REPO_FIXTURE_IDENTITY.name,
+      GIT_COMMITTER_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
+      GIT_COMMITTER_DATE: date,
+    },
+  });
+  clone.git("push", "--quiet", `--force-with-lease=refs/heads/main:${previous}`, "origin", "main");
+  return w.main(pr.repository);
+}
+
+async function copy(w: MoveWorld, ids: string[], at: number): Promise<string> {
+  const publicPin = w.commitTo("public", Object.fromEntries(ids.map(id => [shard(id), record(id)])), `file ${ids.join(" ")}`);
+  for (const id of ids) w.pub.origin.git("update-ref", `refs/rmd-id/${id}`, publicPin);
+  const run = await runAt(w, at);
+  assert.equal(run.out.step, "copy", run.lines.join("\n"));
+  assert.equal(w.ledger.at(-1)?.step, MOVE_STEP);
+  const pr = w.pulls.at(-1)!;
+  assert.equal(pr.repository, "ops");
+  assert.deepEqual(pr.files, ids.map(shard));
+  return landAt(w, pr, at);
+}
+
+test("W1-T16038 criterion 1: a held batch writes one stall row only after exceeding the finished moves' p90", async t => {
+  const w = moveWorld(t, {});
+  const durations = [4, 2, 5, 3, 6];
+  for (const [index, duration] of durations.entries()) {
+    const ids = index === 0 ? ["W1-T1", "W1-T2"] : [`W1-T${index + 2}`];
+    const at = start + index * 10 * minute;
+    await copy(w, ids, at);
+    const finished = await runAt(w, at + duration * minute);
+    assert.equal(finished.out.step, "remove", finished.lines.join("\n"));
+    const removal = w.pulls.at(-1)!;
+    assert.deepEqual(removal.files, ids.map(shard));
+    landAt(w, removal, at + duration * minute);
+  }
+
+  const at = start + 60 * minute, bound = 6 * minute;
+  const ids = ["W1-T7", "W1-T8"];
+  const move = await copy(w, ids, at);
+  const boundary = await runAt(w, at + bound);
+  assert.equal(boundary.out.step, "remove");
+  assert.deepEqual(await stalled(w), []);
+
+  assert.equal((await runAt(w, at + bound + 1)).out.step, "wait");
+  const ledger = ledgerOf(w);
+  const noise = { step: "fixture.noise", run_id: "noise", task_id: ids[0], detail: "x".repeat(1024) };
+  writeFileSync(ledger, JSON.stringify(noise) + "\n", { flag: "a" });
+  assert.equal(rotateLedger(ledger, { ceilingBytes: 1024 }).rotated, true);
+  const retained = readLedgerLines(ledger).filter(row => row.step === "plan_move.stalled");
+  assert.deepEqual(retained.map(row => row.move_id), [`${OPS}@${move}`]);
+  assert.equal((await runAt(w, at + bound + minute)).out.step, "wait");
+  assert.deepEqual(await stalled(w), [{ move_id: `${OPS}@${move}`, age_ms: bound + 1, bound_ms: bound, held_ids: ids, samples: 5 }]);
+
+  landAt(w, w.pulls.at(-1)!, at + bound + minute);
+  assert.equal((await runAt(w, at + 2 * day)).out.step, "complete");
+  assert.equal((await stalled(w)).length, 1);
+});
+
+test("W1-T16038 criterion 2: the backstop observation preserves the mover's steps and leaves the moving copies held", async t => {
+  const w = moveWorld(t, {});
+  const id = "W1-T1";
+  const move = await copy(w, [id], start);
+  const publicBytes = w.bytes("public", shard(id));
+  const opsBytes = w.bytes("ops", shard(id));
+  assert.equal(opsBytes, withMovedFromLine(publicBytes!, id, w.main("public")));
+  const boundary = await runAt(w, start + day);
+  assert.equal(boundary.out.step, "remove");
+  assert.deepEqual(await stalled(w), []);
+
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const blocker = join(w.root, "blocked-state");
+  writeFileSync(blocker, "a file cannot hold the observation lock");
+  const tooOld = fixedClock(start + day + 1);
+  const badLedger = await w.run(true, { clock: tooOld, stallLedgerPath: join(blocker, "ignored") });
+  const preview = await w.run(false, { clock: tooOld, stallLedgerPath: ledgerOf(w) });
+  assert.deepEqual(badLedger, preview);
+  assert.deepEqual(await stalled(w), []);
+
+  const home = process.env.HOME;
+  process.env.HOME = join(w.root, "home");
+  try {
+    mkdirSync(dirname(configPath()), { recursive: true });
+    writeFileSync(configPath(), JSON.stringify({ root: w.root, claudeBin: process.execPath }));
+    const observed = await w.run(true, { clock: tooOld });
+    assert.deepEqual(observed, preview);
+  } finally {
+    if (home === undefined) delete process.env.HOME;
+    else process.env.HOME = home;
+  }
+  assert.deepEqual(await stalled(w), [{ move_id: `${OPS}@${move}`, age_ms: day + 1, bound_ms: day, held_ids: [id], samples: 0 }]);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.deepEqual([w.bytes("public", shard(id)), w.bytes("ops", shard(id))], [publicBytes, opsBytes]);
+  assert.equal(w.pulls.length, 2);
+});
