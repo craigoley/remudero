@@ -74,6 +74,14 @@ test("a grep proof aimed at a directory gets the one declared file under it", ()
   const sentenceFixed = repairDraftedFragment(sentence, lintDraftedFragment(sentence, "P9", STAMP), { ...facts, pathIsDirectory: (p) => p === "src" });
   assert.equal(proofOf(sentenceFixed.fragmentYaml), "grep: Keep generated fixtures in src in docs/cli-reference.md");
   assert.deepEqual(lintDraftedFragment(sentenceFixed.fragmentYaml, "P9", STAMP), [], "the repaired sentence lints clean");
+  // After a code fragment the same directory is the author's target, so a docs-only task does not swallow it.
+  const isTest = { pathIsDirectory: (path: string) => path === "test" };
+  assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in test", ["docs/cli-reference.md"], isTest),
+    { proof: "grep: parseTasksFromYaml( in test", fixes: [] });
+  // An `in` inside a quoted source string is no path clause: its final word is not path-shaped.
+  const thrown = 'grep: throw new ProviderRoutingPolicyError("preferred provider must be in enabledProviders");';
+  assert.deepEqual(repairedGrepProof(thrown, ["src/lib/provider-routing-policy.ts"], { pathExists: () => false }),
+    { proof: `${thrown} in src/lib/provider-routing-policy.ts`, fixes: ["grep-target"] });
   // `.` is the checkout root: every declared file is under it.
   assert.deepEqual(repairedGrepProof("grep: emptyInputGuard( in .", ["src/lib/plan.ts"], { pathIsDirectory: (p) => p === "." }),
     { proof: "grep: emptyInputGuard( in src/lib/plan.ts", fixes: ["grep-target"] });
