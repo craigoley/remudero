@@ -58,6 +58,7 @@ export type LintCheck =
   | "proof-grep-self-certifying"
   | "proof-grep-already-true"
   | "proof-grep-comment-only"
+  | "grep-proof-bare-identifier"
   | "proof-engine-divergence"
   | "proof-scope"
   | "proof-self-path"
@@ -1247,6 +1248,32 @@ export function proofGrepWrappedPatternViolations(task: Task, opts: LintOpts = {
         "acceptance-author gate refuses this proof shape when the PR opens.",
     });
   });
+  return violations;
+}
+
+function proofGrepBareIdentifierViolations(task: Task, opts: LintOpts): LintViolation[] {
+  const { baseAcceptance } = opts;
+  if (!baseAcceptance) return [];
+  const current = task.acceptance ?? [];
+  const judged = new Set([
+    ...criteriaAdded(baseAcceptance, current),
+    ...criteriaProofChanged(baseAcceptance, current).map((pair) => pair.current),
+  ]);
+  const violations: LintViolation[] = [];
+  for (const [i, criterion] of current.entries()) {
+    if (!judged.has(criterion) || criterion.satisfied_by) continue;
+    const proof = parseWhitelistedProof(criterion.proof ?? "");
+    if (!proof || proof.authorSelectedArgv) continue;
+    const target = proofGrepPatternAndPath(proof);
+    if (!target || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(target.pattern)) continue;
+    violations.push({
+      check: "grep-proof-bare-identifier",
+      severity: "block",
+      message:
+        `criterion ${i + 1} \`grep: ${target.pattern} in ${target.path}\` uses a bare identifier that can match ` +
+        `inside a longer identifier. Use the call form \`${target.pattern}(\` or a word-bounded pattern.`,
+    });
+  }
   return violations;
 }
 
@@ -3857,6 +3884,7 @@ const BUILD_VERIFICATION_CHECKS = new Set<LintCheck>([
   "proof-grep-self-certifying",
   "proof-grep-already-true",
   "proof-grep-comment-only",
+  "grep-proof-bare-identifier",
   "proof-engine-divergence",
   "proof-scope",
   "proof-self-path",
@@ -4064,6 +4092,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofGrepAlreadyTrueViolations(task, opts));
   violations.push(...proofGrepCommentOnlyViolations(task, opts));
   violations.push(...proofGrepWrappedPatternViolations(task, opts));
+  violations.push(...proofGrepBareIdentifierViolations(task, opts));
   violations.push(...proofUnitTestBaseWrapperViolations(task, opts));
   violations.push(...proofTestOnlyDiscriminationViolations(task));
   violations.push(...newShardRuleSuiteViolations(task, opts));
