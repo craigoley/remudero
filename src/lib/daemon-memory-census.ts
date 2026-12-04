@@ -7,7 +7,8 @@
  * code statistics, /proc/self/status lines, and each holder with its `basis` — "accounted" (kept as it grew), "census"
  * (entries × {@link DAEMON_MEMORY_CALIBRATION}'s measured figure) or "walked" (sliced so no turn spends more than
  * {@link DAEMON_MEMORY_TURN_BUDGET_MS}). `unattributed_live_bytes` is the reclaimer's last live set less the holders.
- * INVARIANT: no heap snapshot, no forced collection, no inspector session in the live process.
+ * INVARIANT: no heap snapshot, no forced collection, no inspector session in this module. The live process's one heap
+ * inspector session is lib/daemon-heap-profiler.ts's sampling profiler, which the operator allowed on 2026-12-04.
  *
  * OFFLINE: {@link measureHeapHolders} / {@link rankHeapCensus}, driven by scripts/daemon-heap-census.mts in a private
  * --expose-gc process, measure what each holder RETAINS (build, settle, drop, settle) and rank them.

@@ -2,12 +2,7 @@ import type { LifetimeIndexFailure } from "../../lib/lifetime-identity-index.js"
 import { createTargetWipMemory } from "../../lib/target-wip-ownership.js";
 import { pendingImprovementActions } from "../../lib/improvement-thread.js";
 import type { RatifyCliGateway } from "../../lib/panel-graph.js";
-/**
- * W1-T9333 — the `daemon` verb's handler, moved out of `src/run-task.ts` (decomposition: one verb per module).
- * `daemonCommand` is the unchanged body; the run-task.ts symbols it reaches arrive through {@link DaemonCommandHost}
- * (never an import — `cli-no-run-task`), and `src/run-task.ts` keeps a same-named function that builds the host
- * and delegates here, so HANDLERS and every caller are unchanged.
- */
+/** The daemon CLI handler moved from src/run-task.ts (W1-T9333). The wrapper supplies DaemonCommandHost. */
 import type { tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
 import { registeredGardenEnabled, registeredGardenTargetArgs } from "../../lib/garden-registry.js";
 import { startReadPlane, startReadPlaneTelemetry, onePassPerGeneration, freshReadGeneration, joinableRead, keepLastServe, type ReadGeneration } from "../../lib/read-plane.js";
@@ -108,6 +103,7 @@ import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit,
 import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
+import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
 import { createEscalationTriageHistoryReader, expeditePastWipHistoryReader, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
 import { createDaemonFootprint, daemonFootprintPath, installDaemonFootprint } from "../../lib/daemon-footprint.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
@@ -154,13 +150,7 @@ import {
 } from "../../lib/run-child-mode.js";
 import { type TickReadOptions, startTickReadWorker, tickReadWorkerUrl, fetchCiFailuresAsync, mergeLogEvidenceByRoot, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
-/**
- * W1-T9333: everything `daemonCommand` reaches in `src/run-task.ts` that is not a `src/lib` symbol. This module
- * may not import run-task.ts (`cli-no-run-task`: a cycle with HANDLERS), so run-task.ts builds this object and passes
- * it in, like the repo's other `*Deps` seams. Each member is the SAME function or value run-task.ts defines. Their
- * real parameter types are run-task.ts-local, so members are typed loosely here; the delegating `daemonCommand`
- * in run-task.ts keeps the same name and call signature for every caller.
- */
+/** The adapter supplies run-task-local functions and values (W1-T9333). cli-no-run-task prevents a HANDLERS cycle. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type HostFn = (...args: any[]) => any;
 
@@ -499,11 +489,9 @@ export interface GardenBuildContext {
 }
 
 /**
- * W1-T12200: at boot, read the host switch for new plan files and make the checkout a writer needs.
- * No host file: nothing happens. Otherwise one `daemon.plan_destination` row carries the outcome, the kinds
- * that are on and the state of the checkout. The row never carries the repository name or a path under
- * `repos/`, and the clone's output is not kept: the name is private (the W1-T11768 rule).
- * A clone that fails is a row, not a refusal to boot. The next boot tries again.
+ * The host switch provisions a plan checkout at boot (W1-T12200). No switch means no work or row.
+ * The outcome omits repository names, paths under repos/, and clone output (W1-T11768).
+ * A clone failure is recorded and retried at the next boot.
  */
 async function bootPlanDestination(
   stateDir: string,
@@ -557,12 +545,8 @@ export function createDaemonInboxResponder(opts: {
 }
 
 /**
- * W1-T10615: ONE daemon's view of the kick markers under its own config root. A repo-scoped marker
- * (`KICK_REQUESTED-<repo>:<taskId>`) belongs only to the daemon whose target names that repository; an
- * unscoped legacy marker only to the self daemon, whose plan the console's Run button reads. Every other
- * daemon leaves a marker alone, so it can neither consume nor refuse a kick another repository's plan
- * owns. A marker is offered only while the exact file its clear would delete exists, so a marker whose
- * body disagrees with its name is never dispatched and is left for an operator, as a garbage one is.
+ * A scoped kick belongs to its target daemon. Only self handles legacy unscoped kicks (W1-T10615).
+ * A filename/body mismatch stays on disk for an operator, just like a malformed marker.
  */
 export function daemonKickPort(root: string, target: { repo: string; isSelf: boolean }): {
   pendingKicks: () => DaemonKick[];
@@ -705,12 +689,7 @@ export interface NativeTargetJobContext {
   runDrain?: typeof runDrain;
 }
 
-/**
- * W1-T10799: the core daemon's owner of ONE bounded native job for a managed target with no daemon of its own. It
- * composes {@link runBoundedTargetJob} over the real durable record, the real registry and managed set, and the
- * maintained drain with the core daemon's own governors, and takes no capacity of its own: the daemon runs it inline in
- * the lane it reserves.
- */
+/** The Core daemon runs one managed-target job inline in its reserved lane (W1-T10799). */
 export function createNativeTargetJobRunner(ctx: NativeTargetJobContext): (kick: DaemonKick & { repo: string }, daemonDeps: DaemonDeps, onDispatch?: () => void) => Promise<BoundedTargetJobOutcome> {
   const store = fileTargetJobStore(ctx.root);
   const stateDir = join(ctx.root, "state");
@@ -783,21 +762,8 @@ export function daemonTargetCheckoutRoot(target: { repo: string; isSelf: boolean
 }
 
 /**
- * W1-T916 — the ONE ref read behind {@link DrainDeps.readPushedRunBranches} and its daemon twin.
- * Raw `git ls-remote --heads origin 'run-*'` output, returned verbatim for `runBranchTaskIds`
- * (drain.ts) to parse ONCE PER PASS above the dispatch loop. Scoped to `run-*` so the refspec
- * filters server-side rather than shipping every head back; `ls-remote` speaks the git protocol and
- * spends neither the REST nor the GraphQL budget — measured at 46 refs in 199 ms with `core`
- * remaining identical before and after.
- *
- * FAIL OPEN, DELIBERATELY. A throw (network blip, auth, no remote) yields `""`, which parses to an
- * EMPTY set, so no task is refused — precisely the behaviour before this existed. The degraded
- * outcome is "no improvement", never "dispatch wrongly blocked", which is the only safe direction
- * for a guard that decides whether work starts at all.
- *
- * `exec` is appended LAST and defaulted so no caller shifts; it exists because the catch arm above
- * is otherwise unreachable from any offline test, which is exactly how this task's own defect
- * (a seam nothing supplied) came about.
+ * Read raw run refs once per pass. The server filters run-*, and Git spends no API budget (W1-T916).
+ * The sync reader fails open with an empty result. The injected exec tests that failure offline.
  */
 type RunBranchSyncExec = (cmd: string, args: string[], opts: { encoding: "utf8"; cwd: string }) => string;
 type RunBranchAsyncExec = (cmd: string, args: string[], opts: { encoding: "utf8"; cwd: string; timeout: number; killSignal: "SIGKILL" }) => Promise<{ stdout: string }>;
@@ -1083,11 +1049,8 @@ export function opsCatalogShadowFeed(
 }
 
 /**
- * W1-T14218: the ops catalog feed and the catalog-aware filing reader, wired so the reader is warm before a selection
- * needs it. W1-T14214's reader read the ops history only behind a selection, and the source's first read starts
- * unawaited at boot, so the first selection after a boot (about the only one a boot gets) dated no ops task. Each
- * settled ok snapshot now starts the ops filing read, unawaited and off the loop; selections keep their prefetch
- * behind. A commit already dated is answered from its settled read, so a steady source costs no git read.
+ * Warm filing history on settled ops snapshots so the first post-boot selection can date tasks
+ * (W1-T14214, W1-T14218). This runs off-loop, and a dated commit needs no new Git read.
  */
 export function opsCatalogFilingFeeds(
   source: { refresh(): Promise<OpsCatalogShadowInput> } | undefined, clock: Clock,
@@ -1324,26 +1287,13 @@ export async function daemonCommand(
     raiseEscalation?: (e: Escalation) => string;
     /** W1-T14545: the blue-green handoff; production omits it and gets {@link createDaemonHandoff}. */
     handoff?: DaemonHandoff;
-    /** Injectable GitHub-gateway constructor for the merged-status projection. Defaults to the
-     *  BATCHED {@link buildBatchedGithub} — one NON-search `gh pr list` per projection, which is
-     *  what keeps merge state derivable while GitHub's GraphQL `search()` connection is
-     *  throttled. Mirrors {@link drainCommand}'s identical seam so a test can prove which
-     *  gateway the daemon derives from without a network round-trip. */
+    /** Defaults to {@link buildBatchedGithub}, whose non-search PR list works during GraphQL search throttling. */
     githubFactory?: (owner: string, repo: string) => GitHub;
     /** Explicit fixture configuration; production keeps the existing config loader. */
     config?: Config;
-    /** Injectable self-target repo root. Defaults to this module's real `repoRoot`. A
-     *  self-target run with no explicit `--plan` derives its plan path from THIS value
-     *  (`resolveDaemonTarget`) and then git-syncs it (`syncPlanOrRefuse`) — a test that
-     *  needs to drive that sync's REFUSED/WARNING branches (its own `say` callback,
-     *  W1-T143) without a real `git fetch origin` against this repo's actual remote
-     *  points it at a local git fixture instead. Production never passes this. */
+    /** Self-target fixtures can exercise W1-T143's sync refusal/warning with a local origin and no --plan. */
     repoRoot?: string;
-    /** Injectable daemon loop (W1-T160 coverage seam). Defaults to the real {@link runDaemon}.
-     *  A test passes a stub that captures the wired `DaemonDeps` and returns immediately, so the
-     *  hook-wiring the daemon builds just before its loop (checkRetroTrigger/runRetroTrigger,
-     *  self-target only) is exercised without spawning a real, unbounded daemon. Production never
-     *  passes this. */
+    /** W1-T160 tests capture the self-target retro hooks without running the unbounded {@link runDaemon} loop. */
     runDaemon?: typeof runDaemon;
     /** W1-T14233: the transport under the closed-PR reader; production uses the async gh transport. */
     closedRunBranchPrFetch?: (args: string[]) => Promise<unknown>;
@@ -1357,9 +1307,7 @@ export async function daemonCommand(
      * established fix/review implementations; tests inject terminal fakes without touching GitHub. */
     fixCommand?: DaemonCommandHost["fixCommand"];
     reviewCommand?: DaemonCommandHost["reviewCommand"];
-    /** Injectable sweep-hook builders for composition-root tests. Production keeps both real
-     * builders; the seam lets a test observe the immutable reviewer-code provenance handed to
-     * the full and light paths without reading this source file as text. */
+    /** Lets tests observe immutable reviewer-code provenance in both sweep builders. */
     buildSweepHook?: DaemonSweepHookBuilder;
     buildSweepLightHook?: DaemonSweepLightHookBuilder;
     /** Composition seam: observe the cache-only triage input without starting a read worker. */
@@ -1371,15 +1319,14 @@ export async function daemonCommand(
      * the canonical local/shared fleet controls below. */
     checkStop?: () => string | undefined;
     checkPause?: () => string | undefined;
-    /** Injectable W1-T2568 wake wiring and signal re-raise for deterministic shutdown coverage.
-     * Production keeps the real filesystem watcher and `process.kill`; tests can observe that
-     * the watcher closes before the daemon re-raises SIGINT/SIGTERM without signalling the test
-     * runner itself. */
+    /** Tests observe watcher closure before SIGINT/SIGTERM is re-raised without signalling the runner (W1-T2568). */
     wireSweepWake?: typeof wireSweepWakeToDaemon;
     startGitCredentialSocket?: typeof startDaemonGitCredentialSocket;
     startReadPlane?: typeof startReadPlane;
     startLoopTelemetry?: typeof startReadPlaneTelemetry;
     startMemoryCensus?: typeof startDaemonMemoryCensus;
+    /** The live heap's allocating stacks (`daemon.heap_profile`); production samples on the daemon's own thread. */
+    startHeapProfiler?: typeof startDaemonHeapProfiler;
     processKill?: (pid: number, signal: NodeJS.Signals) => boolean;
     /** Best-effort boot projection for provider routing; production writes one bounded state file. */
     writeProviderRoutingStatus?: (root: string, input: ProviderRoutingWriteInput) => void;
@@ -1396,11 +1343,7 @@ export async function daemonCommand(
      *  identical seam. Production omits it and reads the real `/proc/meminfo`. */
     readAvailableMemoryMib?: () => number;
     readQueuePressure?: typeof productionFixPressure;
-    /** W1-T3401: injectable residual escalation judge for `escalateBlock` below (the SAME seam
-     *  shape `runFixRung`'s own `opts.escalationJudge` already uses — `opts.escalationJudge ??
-     *  realEscalationJudge({...})`). Production omits it and gets the real, cheapest-mount,
-     *  no-tools spawn; a test injects a fake so the block-escalation wiring is exercised without
-     *  a real worker spawn. */
+    /** Tests exercise W1-T3401's block escalation without the real cheapest-mount, no-tools judge. */
     escalationJudge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
     gardenPassesInProcess?: boolean;
     /** W1-T5361 test seam: the garden pass spawn every registered garden runs through, instead of the child. */
@@ -1514,18 +1457,13 @@ export async function daemonCommand(
     unwireOwnCheckoutCredentialHelper,
     writeSyncLine,
   } = host;
-  // 2026-10-10: FIRST, BEFORE ANYTHING ALLOCATES. Keep the heap a fixed multiple of what survives each
-  // collection instead of letting garbage reach ~4x the live set under the 8 GB ceiling, and take that
-  // ceiling out of the NODE_OPTIONS every child inherits. Never fatal: a malformed policy row boots on
-  // the defaults and names itself on the daemon.memory_policy row below.
+  // Set GC policy before allocations and remove the inherited child heap cap (2026-10-10).
+  // Invalid policy boots on defaults and is recorded on daemon.memory_policy.
   const memoryPolicyRead = readDaemonMemoryPolicy(policyPath(deps.repoRoot ?? repoRoot));
   const memoryPolicyApplied = (deps.applyMemoryPolicy ?? applyDaemonMemoryPolicy)(memoryPolicyRead.policy);
   const heapHoldMode = readHeapAdmissionHoldMode(policyPath(deps.repoRoot ?? repoRoot));
-  // W1-T2697: mark THIS process as the daemon BEFORE anything below can append a ledger row —
-  // every `appendLedger` call this process makes (in-process, e.g. a wired sweep tick) from here
-  // on reports `actor: "daemon"` rather than the operator-shell default. See
-  // `deriveLedgerActor`'s doc (src/lib/ledger.ts) for why a worker this daemon later spawns is
-  // still `"worker"` despite inheriting this same env marker.
+  // Mark the process before its first ledger write (W1-T2697). deriveLedgerActor in src/lib/ledger.ts still
+  // identifies spawned workers as workers even when they inherit the marker.
   markDaemonProcessActor();
   // W1-T7092: subscribe the worker-heaps registry before anything below can spawn a thread, exactly
   // as serve does, so daemon.alive can size every worker isolate by its spawn site.
@@ -1552,38 +1490,25 @@ export async function daemonCommand(
   const allowStale = rest.includes("--allow-stale");
   const maxIdx = rest.indexOf("--max");
   const pollIdx = rest.indexOf("--poll-ms");
-  // W1-T253 (P37 CONSUMERS): pollIntervalMs + the headroom curve read from `plan/policy.yaml`
-  // (never `daemon.ts`'s own fs-free literal defaults — see headroomPolicyFromCurve's doc)
-  // on every real invocation, so a plan-reviewed policy edit retunes the LIVE daemon with
-  // zero code change.
+  // Real invocations take poll cadence and headroom from plan/policy.yaml (W1-T253, P37).
   const policy = loadPolicy(policyPath(repoRoot));
   const opts: DaemonOpts = {
     max: maxIdx >= 0 ? Number(rest[maxIdx + 1]) : undefined,
     pollIntervalMs: pollIdx >= 0 ? Number(rest[pollIdx + 1]) : policy.values.pollIntervalMs,
     headroomPolicy: headroomPolicyFromCurve(policy.values.headroom.curve),
-    // W1-T343 (ADOPT drain's EXISTING LANE MACHINERY, SHIP DARK): the SAME SweepPolicy row
-    // `drainCommand` already reads for `rmd drain` (ONE threshold home, never a second) —
-    // raising either is a policy-data edit (plan/policy.yaml), never a CLI flag or a second
-    // constant here. Default 1 keeps this call BYTE-IDENTICAL to before this task — see
-    // `DaemonOpts.laneCount`'s own doc for the proof.
+    // Daemon and drain share SweepPolicy's lane rows. Change concurrency in policy data (W1-T343).
+    // Default 1 preserves the single-lane path described by DaemonOpts.laneCount.
     laneCount: DEFAULT_SWEEP_POLICY.dispatchLanes,
     wipLimit: DEFAULT_SWEEP_POLICY.wipLimit,
     // W1-T15547: this checkout's `sweep.buildBackoff*` rows, read at start like pollIntervalMs above.
     buildBackoff: policy.values.sweep.buildBackoff,
-    // W1-T1044: the wall-clock bound on `await deps.sweep()`. W1-T1219: this row no longer also
-    // feeds `buildSweepEffects`'s fix-rung worker-spawn bound — a sweep tick and that spawn are
-    // different populations, so each now reads its OWN `plan/policy.yaml` row (see
-    // `fixSpawnWallClockBoundMs`'s own doc for why one row could no longer bound both).
+    // This bounds the awaited sweep (W1-T1044). Fix-worker spawns have their own policy row (W1-T1219).
     sweepWallClockBoundMs: policy.values.sweepWallClockBoundMs,
     // W1-T12228: the four freshnessRestart rows (plan/policy.yaml); read at start, so an edit applies after the next restart.
     ...freshnessRestartOpts(policy.values.freshnessRestart),
   };
   const config = deps.config ?? loadConfig();
-  // Headroom governor switch (operator ruling fb-1784894405468-a4153e; default clause
-  // reversed 2026-07-25 — the switch now defaults ON, and this host opts OUT explicitly
-  // via config `headroom.enabled: false`): resolve the host posture from config/env HERE
-  // and pass it explicitly, so the live daemon reads the flag while the library keeps
-  // its enforcement default.
+  // Resolve the live headroom switch here. It defaults on since 2026-07-25, after ruling fb-1784894405468-a4153e.
   opts.headroomEnabled = resolveHeadroomEnabled(config) && !providerRoutingOwnsHeadroom(config);
   const ledgerPath = ledgerPathFor(config);
   const statusPath = join(config.root, "state", "status.json");
@@ -1591,11 +1516,8 @@ export async function daemonCommand(
   const reposDir = join(config.root, "repos");
   // deps.repoRoot's doc (above, W1-T143) explains why this is injectable at all.
   const effectiveRepoRoot = deps.repoRoot ?? repoRoot;
-  // W1-T3581: capture the SHA of the source tree that loaded THIS daemon process once. The
-  // mutable checkout may advance while the process stays alive, so it cannot prove which review
-  // code is executing. This is intentionally the same module-relative source used for the
-  // daemon.boot `boot_head_sha` below, and is never refreshed from cwd or HEAD during a sweep.
-  // W1-T9333: this module sits two directories deeper than src/run-task.ts did, so the repo root is two more levels up.
+  // Pin the loaded review code SHA for this process (W1-T3581). The checkout may advance while it runs.
+  // Resolve relative to this module after the move from src/run-task.ts (W1-T9333).
   const daemonModuleRepoDir = dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url)))));
   const daemonLoadedCodeSha = (() => {
     try {
@@ -1612,10 +1534,8 @@ export async function daemonCommand(
     ...reviewerCodeRecoveryFromLoadedModule(daemonModuleRepoDir, daemonLoadedCodeSha),
     freshTreeReviewAvailable: true,
   };
-  // ── REPO TARGETING + self-target GUARD (fix/daemon-repo-targeting). The daemon must know
-  // WHICH repo to drain, EXPLICITLY — the old code read the plan from its own checkout and
-  // hardcoded the "remudero" gateway, so an unattended run silently drained its own source.
-  // --repo/--plan choose the gateway + plan source; W1-T12d targets the sandbox explicitly.
+  // Bind gateway and plan to the explicit target. The old hardcoded self gateway drained the wrong repo
+  // (fix/daemon-repo-targeting). W1-T12d names the sandbox explicitly.
   const resolved = resolveDaemonTarget(
     { selfOwner: self.owner, selfRepo: self.repo, repoRoot: effectiveRepoRoot, reposDir },
     rest,
@@ -1680,13 +1600,8 @@ export async function daemonCommand(
     self_host: target.isSelf,
     dry_run: target.dryRun,
   });
-  // W1-T143 (DAEMON OBSERVABILITY): name the daemon's canonical paths ALOUD, at boot,
-  // before ANYTHING else (including a --dry-run early return) — so the ledger location
-  // is provably deterministic (a pure function of config.root, ledgerPathFor) and never
-  // folklore (rationale: config.root defaults to os.homedir()/Remudero, the PARENT of the
-  // repo checkout, not where an operator instinctively looks). Ledgered (`daemon.paths`)
-  // AND printed (writeSyncLine — see its doc for why NOT console.log) so it lands on
-  // whichever channel the operator is actually watching.
+  // Print and ledger canonical paths before even a dry-run return (W1-T143).
+  // The default config root is the checkout's parent. See writeSyncLine for the output contract.
   const outLogPath = join(config.root, "state", "logs", "daemon.out.log");
   const errLogPath = join(config.root, "state", "logs", "daemon.err.log");
   log("daemon.paths", { ledger_path: ledgerPath, out_log: outLogPath, err_log: errLogPath });
@@ -1844,45 +1759,16 @@ export async function daemonCommand(
   });
   const githubFactory = deps.githubFactory ?? gatewayFor;
 
-  // W1-T2509 — ONE GATEWAY PER owner/repo FOR THE WHOLE DAEMON, handed to every dispatch lane.
-  // STILL SEPARATE FROM `githubFactory` ABOVE, but no longer because the projection gateway is
-  // short-lived: R-24 hoisted that one too (`projectionGithub`, below), so both now live for the
-  // whole lifetime. What remains separate is the RESET — the projection gateway drops its failure
-  // verdicts at the top of every tick, the LANE gateway never does, because the lanes of ONE tick
-  // are admitted together and should answer from ONE snapshot. Keyed per owner/repo, so a task
-  // carrying a different `repo:` is never answered by the target's gateway.
-  //
-  // KEYED ON owner/repo, NOT ON THE DRAIN TARGET: a task carrying a different `repo:` than the
-  // drain's must never be answered by the target's gateway. Staleness is bounded by
-  // `buildBatchedGithub`'s own `ttlMs` (15 s default, far under `pollIntervalMs`), so a warm
-  // gateway still refetches every poll — warming changes a fetch's SHAPE, never whether one
-  // happens (`buildInboxDraftHook`'s doc makes the identical argument, with measurements).
+  // Share one lane gateway per owner/repo for the daemon lifetime (W1-T2509, R-24).
+  // Projection resets failure flags each tick. Lanes keep their shared snapshot and refresh on TTL.
   const laneGithubFor = memoiseGatewayByRepo((o: string, r: string) => (deps.githubFactory ? deps.githubFactory(o, r) : gatewayFor(o, r)));
   const targetRepositoryFor = nativeTargetRepositoryResolver(config.root, laneGithubFor);
   // W1-T9647/W1-T9763: the plans held are counted on `daemon.memory`; one revision is one instance there.
   const daemonPlanCopies = createPlanCopyBook({ refs: () => [plan, activePlanRef.current, tickReadGeneration?.facts.plan] });
   const planSyncCoalescer = createPlanSyncCoalescer(target.planPath, observedPlanSync(planReaders.sync, daemonPlanCopies.observe));
-  // R-24 (docs/audits/recon-2026-09-05.md) — ONE PROJECTION GATEWAY FOR THE WHOLE DAEMON
-  // LIFETIME, built HERE rather than inside `refreshMerged` below. `target.owner`/`target.repo`
-  // are resolved ONCE, before this line (`resolveDaemonTarget`, `const target`), and no path
-  // reassigns either for the life of the process — so there is no repo change for a rebuilt
-  // instance to track, and `drainCommand`'s `owner`/`repo` are `const` for the same reason.
-  //
-  // THE DEFECT. `buildBatchedGithub` holds `knownBoardPrs` — the row cache `fetchBoardPrsRest`'s
-  // early stop compares against — at GATEWAY scope. Invoking the factory INSIDE `refreshMerged`
-  // therefore handed every tick a gateway with an empty cache, so `projectPlan` →
-  // `listMergedHeadBranches` → `index` → `mergedRows` → the closed half walked the repo COLD every
-  // tick: the code's own 2026-08-26 measurement is 25 requests / 21.8 s at 2,400 PRs, and this
-  // repo has passed 4,080. The REST `sort=updated&direction=desc` early stop can only pay off on
-  // an instance that outlives one tick. It is the same fix `memoiseGatewayByRepo` (above) already
-  // applied to the LANE gateway, applied to the one consumer that reads on every tick.
-  //
-  // AND WHY THE OLD PER-TICK INSTANCE IS NOT SIMPLY LOST. It bought exactly one property: a
-  // gateway closes over mutable failure verdicts, and a hoisted instance would let one tick's
-  // outage mark every later tick indeterminate. `resetFailureFlags()` (called at the top of
-  // `refreshMerged`, below) buys that property directly and per tick, without discarding the
-  // delta cache alongside it — see that method's own doc for why a failed half's EMPTY rows are
-  // dropped WITH its verdict rather than left behind under a healthy label.
+  // Keep the projection gateway warm across ticks (R-24, docs/audits/recon-2026-09-05.md). Rebuilding it
+  // discarded knownBoardPrs and forced a cold closed-PR walk every tick. resetFailureFlags clears
+  // each tick's failed verdicts and their empty rows while retaining the delta cache.
   let lastReviewProjection: Map<string, StatusProjection> | undefined;
   const activePlanRef: { current: Plan } = { current: plan };
   const projectionGithub = githubFactory(target.owner, target.repo);
@@ -1915,18 +1801,11 @@ export async function daemonCommand(
     const p = lastProj?.get(id);
     return p?.prState === "OPEN" ? p.prNumber : undefined;
   };
-  // W1-T2675: the credit-read-failed probe, off the SAME `lastProj` snapshot `isOpenPr` reads and
-  // `refreshMerged` just built — never a second GitHub read path. `merged: false` alone cannot tell
-  // "no credit exists" from "the credit read failed"; `indeterminate` is the field that can, and
-  // `StatusProjection`'s own doc requires a dispatch gate to treat it as DO NOT ACT.
+  // Reuse lastProj and hold dispatch on indeterminate credit (W1-T2675). A failed read and no credit differ.
   const isCreditIndeterminate = (id: string): boolean => lastProj?.get(id)?.indeterminate === true;
   const isIndependentFailureBlocked = (id: string): boolean =>
     lastProj?.get(id)?.independentFailureBlocked === true;
-  // W1-T2397: the SAME observation drainCommand builds, on the lane that carries the dispatches —
-  // `daemon.boot` 347 and `run.start` 558 against `drain.start` 16, and the motivating instance
-  // (W1-T2387 dispatched while #3102 was open, producing #3109) came through HERE. Reads
-  // `lastProj`, the same projection `isOpenPr` just above and `openPrCount` just below read, so it
-  // adds no fetch of its own.
+  // Dispatch dedup reuses lastProj (W1-T2397). W1-T2387 produced #3109 while #3102 was still open.
   const { openSiblingBuildFor, onOpenSiblingBuild } = openSiblingObservation("daemon", () => lastProj, log);
   // W1-T3144: identical to drainCommand — complete board depth from the projection's existing
   // batch read, with the old projection count retained only for gateways that omit that method.
@@ -2022,20 +1901,9 @@ export async function daemonCommand(
       tickReadStartedAtMs = Math.min(tickReadStartedAtMs ?? startedAtMs, startedAtMs);
     }) : readTick);
 
-  // W1-T414: ONE batched read for this whole `rmd daemon` invocation — see drainCommand's
-  // identical wiring/doc just above. Resolved AFTER the `--dry-run` early return above (never
-  // before it — a preview must spawn/read nothing beyond `refreshMerged`'s own projection), and
-  // once at boot, like `breakerGateFor`'s own cache immediately below, rather than re-fetched
-  // per tick.
-  // W1-T2318: DEFERRED, NOT REMOVED. `listOpenHeadBranches()` is a full board walk — MEASURED at
-  // 26 sequential REST calls and 22.2s, of which the single open page its consumers actually read
-  // took 432ms — and computing it HERE put all of it on the boot critical path, synchronously,
-  // before anything needed the result. The closed half of that walk is still built, still shared,
-  // and still correct for `findMergedByTrailer`/`findMergedByTrailerAll`/`findMergedByHeadBranch`
-  // (W1-T377's design, deliberately untouched); it is simply no longer this caller's boot cost.
-  //
-  // MEMOISED HERE TOO, not just inside `breakerGateFor`, because `isFeedbackOpenPr` below reads the
-  // SAME list and must not trigger a second walk.
+  // Memoize the open-branch read once per boot after dry-run (W1-T414). The breaker and feedback
+  // guard share it. Read lazily so a full board walk stays off the boot path (W1-T2318).
+  // Closed credit still comes from the same gateway (W1-T377).
   let openHeadBranchesMemo: ReadonlyArray<PrRef> | null | undefined;
   let openHeadBranchesRead = false;
   const openHeadBranchesForBreaker = (): ReadonlyArray<PrRef> | null | undefined => {
@@ -2067,12 +1935,8 @@ export async function daemonCommand(
   }
   // W1-T206: see breakerGateFor's doc — ONE cache for this whole `rmd daemon` invocation.
   const breakerGate = breakerGateFor(ledgerPath, openHeadBranchesForBreaker, archivedLifetime.history);
-  // W1-T119: same freshness contract as `isOpenPr` — the SAME projection
-  // `refreshMerged` just derived, never a second GitHub read path. W1-T206: ALSO
-  // indeterminate when the ledger's dispatch-breaker read for this task cannot be
-  // trusted (absent/rotated ledger reading as fewer dispatches than a live process
-  // already knows about) — nextRunnable already skips-and-retries on indeterminate
-  // rather than escalating, exactly the behavior a torn read needs here too.
+  // Reuse lastProj (W1-T119). A torn or rotated breaker read stays indeterminate (W1-T206),
+  // so selection skips and retries without escalating.
   const isIndeterminate = (id: string) =>
     lastProj?.get(id)?.indeterminate === true || breakerGate.isIndeterminate(id);
 
@@ -2091,12 +1955,9 @@ export async function daemonCommand(
   let standbyPromotion: { prepareMs: number; waitMs: number; lockWaitMs: number; takeoverStartMs: number } | undefined;
   const filingPrefetch = deps.filingPrefetch ?? dispatchFilingPrefetch;
   let standbyFilingRead: Promise<unknown> | undefined;
-  // W1-T14635: the rotations the boot's two union reads walk are read now, while the active daemon still works, and kept
-  // for those reads; once promoted the boot reads only what the cache misses (the live file and any newer rotation).
-  // W1-T14860: the filing read is read-only, so the standby starts it while the active daemon still works, and the boot
-  // awaits that same read after the lock instead of starting one there. A plan the post-lock sync moves is seen one
-  // selection later, which the prefetched reader already allows (W1-T7744). W1-T14879: it starts before the rotation warm
-  // below, whose synchronous reads took 108 s on the 2026-11-25 21:12Z hand-over, so the git read runs beside them.
+  // Warm rotations while the active daemon runs, then read misses after promotion (W1-T14635).
+  // Start the read-only filing history first so it overlaps warming (W1-T14860, W1-T14879).
+  // Boot awaits that same filing read. A post-lock plan change is seen one selection later (W1-T7744).
   if (standby?.ports) standbyFilingRead = filingPrefetch.refresh(target.planPath);
   const rotationCache = standby?.ports ? createLedgerRotationCache() : undefined;
   if (rotationCache) {
@@ -2234,16 +2095,8 @@ export async function daemonCommand(
     // W1-T9665: which failing tests each merge since green reaches, over this checkout's import graph.
     readAffectedInput: (changed) => readAffectedSuitesInputAsync(targetCheckoutRoot, changed),
   });
-  // W1-T2568 — THE GITHUB-EVENT WAKE'S ENTIRE DAEMON-SIDE WIRING. `wireSweepWakeToDaemon`
-  // (lib/github-event-wake.ts) consumes any boot-pending marker, arms an `fs.watch` on the
-  // shared state directory `remudero-serve`'s `POST /v1/hooks/github` route also writes into,
-  // and returns a drop-in replacement for `DaemonDeps.sleep` that resolves early on a wake —
-  // every idle wait in `runDaemon`'s loop (STOP/PAUSE, "nothing runnable", backoff) already
-  // funnels through that ONE dependency, so this is the entire interrupt: zero changes to
-  // lib/daemon.ts, which stays fs-free. `.close()` MUST run on every exit path (design v: "the
-  // watcher is closed on daemon shutdown and cannot keep the process alive after normal stop")
-  // — wired into `onSignal` immediately below AND the ordinary `finally`, mirroring exactly how
-  // `drainLock.release()`/`consumeStop` are already wired into both.
+  // W1-T2568 consumes boot-pending markers and watches the state directory shared with the webhook.
+  // The wake interrupts top-level sleeps. Close the watcher on signal and normal cleanup so it cannot keep Node alive.
   const githubEventWake = (deps.wireSweepWake ?? wireSweepWakeToDaemon)(config.root, log, undefined, {
     checkSettleMs: policy.values.githubEventWake.checkSettleMs,
     // W1-T2787: the callback fires when the daemon-side check/status burst settles, even when an
@@ -2353,14 +2206,8 @@ export async function daemonCommand(
     .map((l) => String(l.ts ?? ""))
     .filter(Boolean)
     .slice(-200);
-  // W1-T117/W1-T356: the orphan sweep, composed from the module's OWN exported defaults
-  // (design part i/ii) — ONE shared closure wired into BOTH daemonBoot's boot-time param
-  // (below) and DaemonDeps.sweepOrphans (the per-poll half, at the deps literal further
-  // down), so both halves run the identical attribution/kill/ledger logic rather than two
-  // independently drifting copies. `isRunActive` is `orphanSweepRunActive` (W1-T5998): a lock
-  // alone missed this daemon's lockless reviews and its fix workers. Each kill's own
-  // `worker_orphan_killed` ledger line carries the ORPHAN's run_id/task_id (never this
-  // daemon's own runId), matching `sweepOrphanWorkers`'s `ledger` dep contract.
+  // Boot and poll share the exported orphan sweep defaults (W1-T117, W1-T356). A lock-only check missed
+  // lockless reviews and fixes (W1-T5998). Kill rows name the orphan's run and task.
   const inflightDir = join(config.root, "state", "inflight");
   const orphanWorkerScope = workerInstallationScope(config.root);
   const sweepOrphans = () =>
@@ -2372,22 +2219,10 @@ export async function daemonCommand(
       kill: (pid) => killProcessGroup(pid),
       ledger: orphanWorkerKillLedger(ledgerPath),
     });
-  // W1-T530: the feedback-landing sweep, ONE shared option set wired into BOTH daemonBoot's
-  // boot-time param (below) and DaemonDeps.sweepFeedbackLanding (the per-poll half, at the deps
-  // literal further down) — mirrors `sweepOrphans` immediately above in shape. `repoRoot` (not
-  // `config.root`/`target.repo`'s drained checkout) is the SAME root `captureFeedback`'s CLI
-  // entry point already lands from (line ~16396): `plan/feedback/` is this harness's own inbox.
-  // Only the self-target daemon owns that inbox. A non-self daemon must not push a branch from
-  // this checkout and ask GitHub to create its PR in the unrelated drained repository.
-  // W1-T1000002: `ledgerLines` lets this rung's ONE arm-origin (`ensurePrOpen`, feedback-landing.ts)
-  // honour a standing operator hold — the SAME `ledgerPath` this daemon boot already reads
-  // everywhere else in this function, never a second path construction.
-  // W1-T3990: opening/reusing a landing PR is also a durable review handoff. The callback starts
-  // the SAME review command the board sweep uses, so the first landing cannot sit green-but-
-  // unreviewed waiting for a human. `reviewCommand` owns its pending-post idempotency and exact
-  // head checks; a failed promise is logged and the landing remains open for the next pass.
-  // W1-T3995: extracted into `makeLandingReviewRequest` (parse/dispatch/log, no daemon-boot
-  // state) so the retry/ordering behaviour above is unit-testable without booting the daemon.
+  // Land feedback only in this checkout's plan/feedback/ where captureFeedback writes it (W1-T530). A foreign target
+  // would otherwise open its PR in the wrong repo. The daemon ledger supplies standing holds (W1-T1000002).
+  // Opening or reusing a landing PR hands it to review immediately (W1-T3990). Review owns exact-head
+  // checks and idempotency. Failed requests leave the PR open for retry. See makeLandingReviewRequest (W1-T3995).
   const requestLandingReview: LandingReviewRequest = makeLandingReviewRequest(
     log,
     reviewCommand,
@@ -2407,13 +2242,8 @@ export async function daemonCommand(
       })
     : undefined;
   const sweepFeedbackLandingRung = feedbackLandingRungs?.perPoll;
-  // ANTHROPIC-clean-env boot assertion (W1-T12b): checked once, before the loop
-  // starts, over the daemon process's OWN live env — belt-and-suspenders atop
-  // the launchd unit's own closed EnvironmentVariables allowlist (lib/launchd.ts).
-  // Also runs the W1-T115 boot sweep of stale rmd-owned temp dirs (the
-  // 26,711-dir ENOSPC incident's backstop) and logs the count via daemon.tmp_sweep.
-  // `runDaemon` is a test-only loop seam. Its fixtures must not inherit the live shared hold a
-  // production daemon is deliberately required to honour; injected `checkPause` still takes precedence.
+  // Assert clean ANTHROPIC env in the live process before the loop (W1-T12b). The W1-T115 temp sweep
+  // is the ENOSPC backstop and records daemon.tmp_sweep. Injected loops use fixture holds unless checkPause is supplied.
   const checkPause = deps.checkPause ?? (deps.runDaemon ? () => pauseDetail(config.root) : () => checkSharedPause(config.root, realDeps().sharedPauseGit));
   if (!deps.checkPause && !deps.runDaemon) {
     cleanup.push({ resource: "shared_pause_refresh", close: () => disposeSharedPauseRefresh(realDeps().sharedPauseGit) });
@@ -2437,25 +2267,15 @@ export async function daemonCommand(
     log,
     process.env,
     () => {
-      // STEP 2 backstop: reap SDK worker-scratchpad orphans a crashed orchestrator
-      // could not reap at teardown (lib/worker-scratch.ts). Age-ceilinged (24h) so a
-      // live session is never collateral; runs in the same clean-env boot as the tmp
-      // sweep. Logged separately; returns the tmp summary daemonBoot renders.
+      // Reap scratchpads left by crashed orchestrators after 24h. Log separately from the tmp summary.
       const scratch = sweepStaleWorkerScratch();
       if (scratch.removed.length) {
         log("daemon.scratch_sweep", { removed: scratch.removed.length, sample: scratch.removed.slice(0, 5) });
       }
-      // impl-EK boot rung: abandoned REVIEW CLONES (36 measured across the scratch roots on
-      // 2026-08-01, 5866 MiB). DRY-RUN UNTIL THE OPERATOR OPTS IN — `scratchReap.enabled` is
-      // false by default, so this SURVEYS and ledgers what it would reclaim and deletes
-      // nothing. Ownership is decided by CONTENT (a standalone clone of this repo), never a
-      // name glob: these roots are shared with another application and other sessions.
+      // impl-EK surveys abandoned review clones unless scratchReap.enabled is set. Verify ownership by
+      // clone content since roots are shared.
       logCloneReapSurvey(config, log);
-      // W1-T170 boot sweep: reap per-spawn worker-home dirs (`<root>/worker-home-<id>`)
-      // orphaned by a run/spawn that ended without reaching its own reapWorkerHome
-      // call (a kill -9, a crashed daemon). Same 24h age ceiling as the scratch/tmp
-      // sweeps above — a still-running spawn's home is always recent (materialize
-      // touches it on every use) and never collateral.
+      // W1-T170 reaps abandoned worker homes after 24h. Materialization refreshes their age to spare live homes.
       const homes = sweepStaleWorkerHomes(workerHomeDir(config), { stateRoot: config.root });
       if (homes.removed.length) {
         log("daemon.worker_home_sweep", { removed: homes.removed.length, sample: homes.removed.slice(0, 5) });
@@ -2481,14 +2301,8 @@ export async function daemonCommand(
             grantApps: [config.claudeBin, "/usr/bin/security"],
           })
       : undefined,
-    // W1-T215's boot-rate invariant, WIRED (it shipped 2026-07-22/#590 and sat unasked through
-    // the 2026-08-03 ten-boot ENOSPC storm — the exact incident it detects). `priorBoots` is an
-    // EAGER pre-boot snapshot, never a lazy read: daemonBoot logs THIS boot's own `daemon.boot`
-    // line BEFORE consulting the check, and its contract says priorBoots "must NOT include this
-    // boot's own timestamp" (daemonBoot appends it via `now`). Bounded tail per
-    // detectDaemonCrashLoop's own doc ("a bounded recent tail, never full history"): 200 boots
-    // covers >3h of a one-per-minute storm. `daemon.boot` is DECISION_RELEVANT (W1-T244), so
-    // the read survives rotation. Window/now take DEFAULT_CRASHLOOP_WINDOW/wall-clock defaults.
+    // Pass the pre-boot snapshot to exclude this boot (W1-T215, #590, 2026-08-03 ENOSPC storm).
+    // Use a bounded tail and keep the decision rows across rotation (W1-T244).
     {
       priorBoots: () => priorDaemonBootTs,
       onBreach: (verdict: CrashLoopVerdict) =>
@@ -2512,12 +2326,8 @@ export async function daemonCommand(
     // shared `sweepOrphans` closure defined above this call (built from worker-containment.ts's
     // own exported defaults, never a hand-rolled substitute).
     sweepOrphans,
-    // THE SHA THIS PROCESS IS ACTUALLY EXECUTING. Resolved from the directory the RUNNING
-    // MODULE was loaded from (`import.meta.url`), never from cwd and never re-read later — the
-    // deploy supervisor compares this against the checkout's HEAD, and a value read live at
-    // comparison time would always match and reproduce the very bug this closes. Best-effort:
-    // if git is unavailable the field is omitted and the supervisor fails eager (one extra
-    // restart at an idle gap), which is strictly safer than recording a wrong sha.
+    // Use the load-time SHA. A live reread would always match the supervisor's checkout. If Git
+    // is unavailable, omission lets the supervisor restart at an idle gap.
     daemonLoadedCodeSha,
     // W1-T14787: no boot-time feedback-landing pass. It is the per-poll pass, and the first tick owes that pass to the
     // due-rungs timer, which lands it off the loop. Awaited here it held a promoted standby dark 34.6 s (2026-11-25).
@@ -2538,16 +2348,9 @@ export async function daemonCommand(
         return undefined;
       }
     })(),
-    // W1-T2332: the canonical checkout's HISTORY HORIZON, measured HERE — the caller — exactly
-    // where `bootHeadSha` above already resolves `git rev-parse HEAD`, over the SAME
-    // module-relative directory (never cwd, same reasoning as `bootHeadSha`'s own comment: the
-    // daemon/CLI/worker run from different directories and only the module path is stable across
-    // them). `readCheckoutDepth` shares its one try/catch with both git reads, so a partial
-    // answer omits the fields exactly like a failed one — never a guessed value. A shallow
-    // checkout does NOT halt this boot (T197 doctrine, this function's own doctrine for the
-    // keychain rung above); `rmd doctor`'s `checkout-depth` arm is where the FAIL verdict lives.
-    // Appended LAST, after the node pin, per `daemonBoot`'s own "no positional caller shifts"
-    // discipline.
+    // W1-T2332 measures history at the same module-relative root where bootHeadSha ran git rev-parse HEAD.
+    // A partial or failed read omits depth. Shallow history is advisory here and fails doctor (T197).
+    // Keep this positional argument last, after the Node pin.
     readCheckoutDepth(daemonModuleRepoDir),
     );
   }
@@ -2581,12 +2384,8 @@ export async function daemonCommand(
   // a drained target's, so wiring it for a non-self target would either read the wrong repo's
   // posture into the wrong repo's baseline or silently do nothing useful.
   const githubPostureHooks = target.isSelf ? buildGithubPostureDaemonHooks({ config }) : undefined;
-  // W1-T1259: the measurement-cadence rung ("is this system getting better" —
-  // rule-efficacy/verdict-calibration/autonomy-rate). SELF-TARGET ONLY, same reason
-  // retro/auto-triage/github-posture are — the ledger/state this reads and the git history it
-  // joins against both live under THIS process's own config.root/repoRoot, never a drained
-  // target's. Without this line `deps.checkMeasurementCadence` is undefined and the whole rung
-  // is dead code, exactly how #1066 merged auto-triage's consumer with no producer.
+  // W1-T1259 joins the local ledger and checkout history, so it runs only on self.
+  // Keep the producer wired. #1066 shipped a similar hook with only a consumer.
   const measurementCadenceHooks = target.isSelf ? buildMeasurementCadenceDaemonHooks({ config }) : undefined;
   // W1-T5723: the cadence runs in a child that a daemon restart adopts rather than kills.
   const measurementCadenceChild = target.isSelf ? measurementCadenceChildRunner({
@@ -2621,13 +2420,8 @@ export async function daemonCommand(
   // W1-T2923: one policy-gated cadence over the repository-intake rungs that used to require
   // hand-run verbs. SELF-TARGET ONLY: every runner writes this harness checkout/state.
   const intakeRungHooks = target.isSelf ? buildIntakeRungsDaemonHooks({ config }) : undefined;
-  // W1-T2304: the board-review rung. SELF-TARGET ONLY, same reason as the rungs above — the
-  // marker, the report artifact and the proposal registry all live under THIS process's own
-  // config.root. WITHOUT THIS LINE `deps.checkBoardReview` is undefined and the whole rung is
-  // dead code, which is not a hypothetical here: that is precisely what shipped in #2952 and
-  // stayed dead for the eight hours between its merge and this fix.
-  // W1-T4051: handed THIS tick's projection and plan — the same `lastProj` `isOpenPr` and `openPrCount`
-  // read — so the check never derives a second one on a cold gateway (was ~120 s of synchronous `gh`).
+  // W1-T2304 is self-only because its marker, report and registry live under config.root. #2952 shipped without this producer.
+  // Reuse this tick's projection and plan to prevent another cold read (W1-T4051).
   const boardReviewHooks = target.isSelf
     ? boardReviewHooksForTick(config, { projection: () => lastProj, plan: () => activePlanRef.current })
     : undefined;
@@ -2682,6 +2476,9 @@ export async function daemonCommand(
     log, liveSet: daemonLiveSet.read, bootHeadSha: daemonLoadedCodeSha,
   });
   cleanup.push({ resource: "memory_census", close: stopMemoryCensus });
+  // What the census cannot name: the stacks that allocated what the heap still holds, sampled by V8 (operator, 2026-12-04).
+  const stopHeapProfiler = (deps.startHeapProfiler ?? startDaemonHeapProfiler)({ log });
+  cleanup.push({ resource: "heap_profiler", close: stopHeapProfiler });
   log("daemon.heap_ceiling_shadow", { basis: "boot", ...slackReclaimer.derivedCeiling() });
     try { await gardenerRuntime.flush(); } catch { log("garden.telemetry_failed", { reason: "runtime-inventory-write-failed" }); }
     // W1-T7744: the filing read is awaited here, before the loop, and behind each selection after — never on the loop.
@@ -2904,22 +2701,9 @@ export async function daemonCommand(
         // pair, same factory, same contract — and this is the lane that actually dispatches.
         openSiblingBuildFor,
         onOpenSiblingBuild,
-        // W1-T916 — THE ARGUMENT W1-T534 DECLARED AND NOTHING PASSED, SUPPLIED HERE AT LAST.
-        // `nextRunnable` consumes `opts.hasPushedRunBranch?.(t.id)`; with no supplier that
-        // optional call short-circuited to `undefined` on every pass, so the duplicate-dispatch
-        // guard never fired — invisibly, because the omission is legal at type-check and raises
-        // nothing at runtime. This module is where the read belongs: `drain.ts` is pure (it has no
-        // `child_process` import at all) and `git ls-remote` already runs here.
-        //
-        // ONE SWEEP PER PASS. Returns the RAW output; `runDrain` parses it once ABOVE its own
-        // dispatch loop via `runBranchTaskIds`. Scoped to `run-*` so the refspec filters
-        // server-side rather than shipping every head back. `ls-remote` speaks the git protocol and
-        // spends neither the REST nor the GraphQL budget — measured at 46 refs in 199 ms with
-        // `core` remaining identical before and after.
-        //
-        // FAIL OPEN, DELIBERATELY: a failed read (network blip, auth) refuses no task. W1-T5805: the
-        // daemon awaits it, at each tick and lane refill, and ledgers the failure.
-        // W1-T10897: the TARGET repo's origin — the engine checkout's lists only the engine's run branches.
+        // Feed the pushed-branch guard that W1-T534 declared without a producer (W1-T916). The target checkout
+        // (W1-T10897) yields raw run-* refs for one parse per pass without spending API budget.
+        // The daemon awaits and records failures at each tick and refill, then leaves dispatch eligible (W1-T5805).
         readPushedRunBranches: () => readPushedRunBranchesOutputAsync(targetCheckoutRoot),
         // W1-T14233: without it the W1-T1207 closed-unmerged exemption never applies in the daemon.
         readClosedRunBranchPrs: () => readClosedRunBranchPrsOutputAsync(target.owner, target.repo, deps.closedRunBranchPrFetch),
@@ -2985,14 +2769,8 @@ export async function daemonCommand(
         // fresh per-consultation re-derivation of today's ledgered spend, mirroring the streak/
         // lifetime breakers' restart-survives freshness contract — see costGovernorGateFor's doc.
         checkCostGovernor: costGovernorGateFor(ledgerPath, runId, deps.now),
-        // W1-T331: THE LIVE CEILING costGovernorGateFor's own doc, immediately above, describes —
-        // re-reads the SAME repoRoot-scoped plan/policy.yaml the boot-time `policy` (line ~8754,
-        // loaded ONCE for pollIntervalMs/the headroom curve) also reads, but THIS one is called
-        // AGAIN on every tick (runDaemon's own placement, daemon.ts) rather than reused from that
-        // boot-frozen binding — reusing it here would just move the identical frozen-at-import
-        // defect from sweep.ts's module scope to this function's closure scope. See
-        // dailyCostCeilingReloader's own doc for why production wires it with no `deps.policy`
-        // override (only a test does).
+        // Reload the repo-scoped ceiling each tick (W1-T331). Reusing the boot policy would freeze live edits.
+        // Production omits deps.policy so dailyCostCeilingReloader reads policy data.
         reloadDailyCostCeilingUsd: dailyCostCeilingReloader(),
         // WIP CEILING (W1-T321 wires checkQueueGovernor's own predicate, sweep.ts, the W1-T121
         // 23-open-PR incident): the SAME batch `openPrCount` reads just above, split by ownership
@@ -3157,30 +2935,11 @@ export async function daemonCommand(
         workerAdmissionHold: () => retirement.admissionHold(() => resolveFleetControlHold({ checkStop, checkPause })),
         heapAdmissionHoldMode: heapHoldMode.mode,
         ...(heapHoldMode.error ? { heapAdmissionHoldModeError: heapHoldMode.error } : {}),
-        // CODE FRESHNESS — THE PRODUCER W1-T126 NEVER GOT. The consumer has read
-        // `deps.checkFreshness` since 2026 and this object never supplied it, so the stale
-        // self-restart had fired ZERO times in the Azure daemon's 6,838-row ledger. MEASURED
-        // consequence on 2026-08-13: that daemon sat on one sha for five hours while origin/main
-        // moved seven commits, dispatched W1-T404 from the STALE plan blob (filtered
-        // `verify: human` after the flip had merged), and its triage selector re-picked a feedback
-        // entry that a merged commit had already settled — one cause, three symptoms.
-        //
-        // WHY THIS IS A TICK CHECK AND NOT THE BOOT GATE THAT ALREADY EXISTS. `serviceFreshnessGate`
-        // (below) runs this SAME predicate at every `rmd daemon` boot and has ledgered
-        // `daemon.stale_code` zero times — not because the daemon is never stale, but because
-        // `deploy/entrypoint.sh` checks out origin/main IMMEDIATELY BEFORE it, so the boot gate can
-        // only ever observe a condition the boot itself just eliminated. Staleness is acquired
-        // DURING a process's life; only a per-tick check can see it.
-        //
-        // NEVER INTERRUPTS A WORKER. `runDaemon` consults this between iterations only, after the
-        // current `runOne` has resolved — the same drain-and-hold discipline `checkStop`/`checkPause`
-        // rely on, stated in `DaemonDeps.checkFreshness`'s own contract and pinned by
-        // test/daemon-freshness-wiring.test.ts's ordering test. So no idle gate has to be added: a
-        // dispatch runs to its verdict first, which is also what bounds the restart rate (measured:
-        // the daemon is inside a dispatch 18.2% of wall clock, p50 28.3 min).
-        // 2026-10-11: a tracked edit in a live checkout deferred every refresh for five hours, silently.
-        // The same read drains the host-escalation spool: host-side alerts the host itself could not post.
-        // W1-T14360: each pending commit carries the tasks its own Remudero-Task lines name, for the expedite fast path.
+        // W1-T126's freshness hook had no producer, leaving Azure on stale code and selecting stale tasks.
+        // Check between iterations. The boot gate runs just after entrypoint refresh, so it misses later drift.
+        // Running dispatches finish first (test/daemon-freshness-wiring.test.ts). Dirty checkouts can defer
+        // every refresh (2026-10-11). This same read drains the host-escalation spool and tags pending commits
+        // with their Remudero-Task trailers for expedited work (W1-T14360).
         checkFreshness: testRunnerOnItsOwnCheckout(repoRoot)
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), escalationSpoolDrainWiring(config)),
@@ -3189,22 +2948,9 @@ export async function daemonCommand(
         // W1-T10919: read main's tree directly; a config-only fetch need not reset the consumer checkout.
         readTerminalPreDispatchRefusalRevisions: () => terminalPreDispatchRefusalRevisions(join(config.root, "state"), () => runnerConfigDigest(targetCheckoutRoot, "origin/main")),
         categorizedRefusalRejoinFor: (id) => lastProj?.get(id)?.categorizedRefusalRejoin,
-        // impl-FZ / W1-T3554 — PLAN FRESHNESS, on BOTH the self-target and dedicated non-self
-        // paths, so the reload always reads the SAME source the boot did (origin/main, never the
-        // working tree). An explicit `--plan` keeps the frozen-at-boot behaviour for BOTH, because
-        // that caller asked for a literal file.
-        //
-        // Change detection is a TREE SHA, not a timestamp: `origin/main:plan` covers the monolith
-        // AND all 45 shards in one ~8ms call, and only when it moves do we pay the ~60ms parse of
-        // a ~1MB plan. Unchanged ticks therefore cost 8ms, not 60. The self-target sha is read from
-        // the already-fetched origin/main ref rather than fetching here — `checkFreshness` above
-        // already fetches this SAME checkout every tick — while the dedicated non-self target
-        // fetches for itself (see `dedicatedTargetPlanReloader`'s own doc for why: nothing else
-        // keeps ITS checkout's origin/main current between dispatches).
-        // Mirrors the BOOT condition at the plan binding above (`target.isSelf && !--plan` /
-        // `!target.isSelf && !--plan`) exactly, so the reload source can never diverge from the
-        // load source. Selection itself lives in `resolveReloadPlan` (its own doc, above) so this
-        // callsite stays a single reachable line regardless of which arm a given caller exercises.
+        // Reload the same origin/main plan the daemon booted from. An explicit --plan stays fixed (impl-FZ, W1-T3554).
+        // Use the plan tree SHA to skip parsing unchanged shards. Self reuses the freshness fetch. A dedicated
+        // target fetches its own origin/main because the self check never updates it. See resolveReloadPlan.
         reloadPlan: flagValue(rest, "--plan") ? undefined : resolveReloadPlan(target, allowStale, log,
           { load: planReaders.reload }, { load: (path: string) => loadTargetPlanForReload(path, `${target.owner}/${target.repo}`) }),
         // Console UP NEXT write-actions (fb-1784988460437-9daa9b): the daemon
@@ -3277,13 +3023,9 @@ export async function daemonCommand(
               gardens: [
                 // W1-T5361: the machine-filing judge is one of them, so its git work runs in a child too.
                 ...REGISTERED_GARDEN_NAMES.map(offLoopGarden),
-                // W1-T4385: the SRE lane, in its OWN lane rather than sharing the core dispatch
-                // thread (operator ruling 2026-09-23, sre-lane.ts's own doc). W1-T8232: it runs on
-                // the registry's live `primary: true` instance, resolved from this daemon's own
-                // state root (`sreLaneEnabled`); `RMD_SRE_LANE=0` turns it off and `=1` still turns
-                // it on anywhere. The starter is inert until called, so it is built on every start
-                // and dropped when off; either way one `sre_lane.started`/`sre_lane.disabled` row
-                // says so. `state/SRE_LANE_OFF` stays the pause switch.
+                // The SRE lane runs independently of dispatch (W1-T4385, operator ruling 2026-09-23).
+                // Default to the registry's primary (W1-T8232). RMD_SRE_LANE=0 disables it and =1 enables it anywhere.
+                // Emit a started/disabled row either way. state/SRE_LANE_OFF still pauses the lane.
                 ...(await daemonSreLaneEnabled(config.root, repoRoot, log, {
                   escalate: (info) => escalateSreLaneUnresolved(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }, srePage.mayWrite),
                   clear: (info) => escalateSreLaneUnresolvedCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }, srePage.mayWrite),
@@ -3381,19 +3123,9 @@ export async function daemonCommand(
         // hours-to-reset. Explicit here (though `runDaemon` defaults the same
         // way when omitted) so the real wiring is as self-documenting as `sleep`.
         now: () => new Date(),
-        // LEVEL-TRIGGERED PR-PIPELINE RECONCILER (W1-T77): the SAME runSweep the
-        // LEVEL-TRIGGERED PR-PIPELINE RECONCILER (W1-T77): the SAME runSweep the
-        // `rmd sweep` CLI invokes, run once per poll iteration so no open PR
-        // strands open-and-orphaned (#111/#113/#123). Best-effort by contract.
-        // W1-T320: threads the SAME repoRoot-scoped `policy` (loaded above for
-        // pollIntervalMs/the headroom curve) into the per-poll tmp-sweep rung — the
-        // regression lock this task's design demands (proof against the sweep
-        // configuration the daemon command actually builds, never a hand-built fixture).
-        // W1-T468: the ONE real pacer instance for this daemon's life — shared by this hook's own
-        // sweep enumeration and its board gateway's PR/issue reads, so the three-call burst that
-        // trips GitHub's secondary rate limit at the poll cadence cannot collide. `github` (the
-        // param before this one) is left undefined so the hook builds its own board gateway,
-        // which is the ONLY construction this pacer can actually reach.
+        // Run the regular PR reconciler every poll so open PRs do not strand (#111/#113/#123, W1-T77).
+        // Use the same repo-scoped temp policy as boot (W1-T320). Leave github undefined so the hook builds
+        // a board gateway sharing the daemon's pacer and avoids secondary rate-limit bursts (W1-T468).
         sweep: buildSweepHook(
           target.owner,
           target.repo,
@@ -3532,22 +3264,9 @@ export async function daemonCommand(
         // what makes that switch mean something; the operator throws it.
         checkCiLearningCadence: ciLearningHooks?.checkCiLearningCadence,
         runCiLearningCadence: ciLearningHooks?.runCiLearningCadence,
-        // W1-T1019: W1-T300's OWN in-flight guard (daemon.ts, `deps.isFeedbackOpenPr`/
-        // `deps.readFeedbackLiveState`) shipped consulted-but-never-supplied — `?.` with no `??`
-        // fallback, so `openPrNumber` read `undefined` on every pass and the guard never once
-        // refused a fire (77 `auto_triage.fired` rows against 0 `skipped_inflight`). Wired HERE,
-        // the one construction site the sibling `isOpenPr`/`readLiveState` pair above is also
-        // bound from, per daemon.ts's own comment: "the SAME shape as the task lane's
-        // `isOpenPr`/`readLiveState` pair above, keyed on feedback id instead of task id."
-        //
-        // isFeedbackOpenPr REUSES `openHeadBranchesForBreaker` — the SAME batched, once-per-boot
-        // `listOpenHeadBranches()` cache `isOpenPr` above reads via `lastProj`, never a second
-        // GitHub call — and `taskIdFromRunBranch` (status.ts, already imported), the SAME head-
-        // branch-ownership reader `corroborateOpenByBranch` uses. A triage run's own branch is
-        // `run-TRIAGE-<feedbackId>-<epochMs>` (triageCommandLocked's `taskId = \`TRIAGE-${feedbackId}\``,
-        // `branch = \`run-${runId}\``), so matching `taskIdFromRunBranch(head) === \`TRIAGE-${feedbackId}\``
-        // against the OPEN slice of that SAME cache is the feedback-keyed twin of `isOpenPr`'s own
-        // `lastProj`-backed read — newest PR wins on a multi-hit, mirroring status.ts's own rung.
+        // Supply both halves of W1-T300's in-flight guard here (W1-T1019). The optional consumer alone
+        // never refused a duplicate. Reuse the breaker branch cache and taskIdFromRunBranch to match
+        // the TRIAGE-<feedbackId> key from triageCommandLocked and pick the newest open PR.
         isFeedbackOpenPr: (feedbackId) => {
           const wantTaskId = `TRIAGE-${feedbackId}`;
           const hit = (openHeadBranchesForBreaker() ?? [])
@@ -3561,26 +3280,10 @@ export async function daemonCommand(
         // feedback entry forever (W1-T177's confirming-read discipline, applied to this lane).
         readFeedbackLiveState: (_feedbackId, prNumber) => ghLiveStateByNumber(target.owner, target.repo, prNumber),
         readFeedbackStatusOnMain: (feedbackId) => feedbackStatusOnMain(repoRoot, feedbackId),
-        // W1-T46 block-reasoning: a GENUINE BLOCKER (real downstream work
-        // transitively needs the blocked task) opens a `needs-human` issue
-        // naming the dependents it protects, via W1-T8's escalation taxonomy
-        // — never a bare halt with no actionable trail.
-        //
-        // W1-T3401: routed through `escalateWithJudge` rather than the bare `escalate` this used
-        // to call — BLOCKED was the largest never-judged class (49 of 72 escalated task ids,
-        // measured over the ledger union since 2026-09-08) precisely because THIS site never
-        // consulted the residual escalation judge at all. Safe to make async: `escalateBlock`
-        // is already declared `(info) => void | Promise<void>` (lib/daemon.ts) and its one caller
-        // already `await`s it (lib/daemon.ts) — unlike the genuinely-synchronous breaker callbacks
-        // elsewhere in this file (e.g. the crash-loop/rate-limit breakers), no interface change is
-        // needed to add the `await` here. `realEscalationJudge` is built from `effectiveRepoRoot`
-        // (this repo's own checkout, self-target-injectable — never `config.root`, the separate
-        // state/workspace root, nor the drained TARGET repo's own checkout), the SAME root
-        // `verifyHumanSweepCommand` resolves its own read-only judge mounts/settings against
-        // (`mountsPath(root)`/`join(root, "settings", "worker.json")` with `root = deps.root ??
-        // repoRoot`). A judge that throws, times out, or returns unparseable output fails OPEN to
-        // `deliver` (`judgeEscalation`'s documented polarity) — the halt path never loses an
-        // escalation, it only gains a chance to demote a non-issue to a fleet notice.
+        // For a genuine downstream blocker, open an issue naming the dependents (W1-T46, W1-T8).
+        // The awaited hook can ask the residual judge before paging (W1-T3401). Use the engine checkout for
+        // judge settings and mounts, like verifyHumanSweepCommand. An error, timeout or unparseable
+        // verdict fails open to deliver.
         escalateBlock: async ({ task, result, dependents }) => {
           await escalateWithJudge(
             {
@@ -3623,16 +3326,9 @@ export async function daemonCommand(
       opts,
     );
     writeSyncLine(1, "\n" + renderDaemonSummary(summary));
-    // The pure stop-reason -> exit-code mapping lives in lib/daemon.ts
-    // (`daemonExitCode`), unit-tested there with no process spawn (Rule 18):
-    // 0 only on a clean stop (STOP requested / max reached); a block, a
-    // pause, or an error is non-zero so a supervising wrapper (or launchd,
-    // W1-T12b) notices. Headroom exhaustion never reaches here as a
-    // stopReason at all — it is an in-process idle state inside runDaemon,
-    // never a process exit.
-    // W1-T2546: the SUMMARY-aware code, so an environmental refusal (a rate-limit 403, a 5xx,
-    // a transport fault) is not charged to the container crash-restart budget. Every non-`error`
-    // reason still resolves through `daemonExitCode` itself, unchanged.
+    // daemonExitCode maps clean stops to zero and gives supervisors a nonzero exit for holds or errors
+    // (Rule 18, W1-T12b). Headroom stays an in-process idle state. Environmental errors spare the
+    // container crash budget (W1-T2546).
     const exitCode = daemonExitCodeForSummary(summary);
     // W1-T15431: launchd restarts its own job's restart exit, so that successor's boot pages the SRE lane.
     if (restartSuccessorProven(exitCode, launchdJob)) srePage.successorFollows();
@@ -3789,11 +3485,9 @@ export interface AfterReleaseWork {
 }
 
 /**
- * W1-T15431: the boot SRE lane page reads the whole ledger union, then writes (closes or opens an issue, then a ledger
- * row). An exit held on that read for 320 s to 1357 s on 11-30, long after the successor owned the lane, and the
- * successor's own boot runs the same page. So an exit a successor follows (a yield to a ready standby, or a stale or
- * heap-pressure restart) that finds the page still reading hands it off: the page then never writes, and the process
- * exits. Any other exit, and a page already writing, is waited on, so no page is lost and no issue is left half done.
+ * Hand an SRE page still reading the union to a proven successor (W1-T15431). The old process skips the
+ * write phase because the successor repeats the boot read. Otherwise await the page, including any
+ * write in progress, so no issue is left half done. See the 11-30 exits delayed by union reads.
  */
 export function sreLanePageHandoff(): {
   mayWrite: () => boolean;

@@ -87,14 +87,16 @@ test("the reviewer prompt asks for a one-line explanation, not its reasoning", (
   assert.doesNotMatch(prompt, /write out your reasoning/i);
 });
 
-test("the machine-readable reviewer verdict contract is byte-identical to its pre-change text", () => {
+test("the machine-readable reviewer verdict contract matches its pinned text", () => {
   // Hashes measured at origin/main 231b7673b, before the wording change in `buildReviewPrompt`; re-measured once
   // for W1-T11209, which deliberately names the clause budget in the contract (its criterion 3), and once for
   // W1-T11428, which deliberately adds the UNABLE verdict form for a reviewer that could not inspect, and once for
   // W1-T13849, which requires tagged (a)/(c) FAILs and gives (b) its own REVIEW_FOLLOW_UP line.
   // Re-measured for W1-T14161, which adds COUNTEREXAMPLE_PRODUCER_RULE to the contract's class block, and for
-  // W1-T15490, which adds LIKELIHOOD_BAR_RULE right after it.
+  // W1-T15490, which adds LIKELIHOOD_BAR_RULE right after it, and for Craig's 2026-12-03 R1 ruling, which adds
+  // BLOCKING_DEFECT_RULE right after that.
+  // W1-T15274 clarifies the UNABLE exception when the orchestrator already ran a socket proof.
   const sha = (n: number) => createHash("sha256").update(reviewerVerdictContract(n), "utf8").digest("hex");
-  assert.equal(sha(1), "25dcf0acefb7fe7f5627daa10fa57ac5cbb7fb3d0474240cfebd105e374918f3");
-  assert.equal(sha(3), "733f5b11e637490b99eb904c8fde21194984c476bcc4792639bfab36bff02399");
+  assert.equal(sha(1), "5c817768533e365f34fef8cd7b2157992d0f4c61143204ce708a115e8112f877");
+  assert.equal(sha(3), "a2dc201ff160e14df0bef2e0cc481f97152c2e9c5ea9286b294aabe1db519a0c");
 });
