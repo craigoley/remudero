@@ -189,3 +189,35 @@ test("a product shard that is a symlink is refused through one descriptor and it
   assert.equal(git(f.tree, "rev-parse", "HEAD"), before);
   assert.equal(git(f.tree, "diff", "--cached", "--name-only"), "");
 });
+
+test("W1-T14494 criterion 2: a run stamps only the record it changed and leaves the other bytes as they were", async (t) => {
+  const f = await fixture(t);
+  const pair = "plan/tasks.d/TARGET-T4-pair.yaml";
+  // Hand formatting a YAML round trip would rewrite: quoting, spacing, a flow list, a folded scalar, comments.
+  const changedRecord = "- id: TARGET-T5\n  title: Changed by the run\n  design: |-\n    Before.\n";
+  const keptRecord = "\n# Kept with TARGET-T4\n- id: TARGET-T4\n  title:   'Planner keeps this'   # odd spacing\n" +
+    "  files: [ src/a.ts,  src/b.ts ]\n  design: >-\n    Folded design\n    that stays as written.\n";
+  writeFileSync(join(f.tree, pair), changedRecord + keptRecord);
+  git(f.tree, "add", "--", pair);
+  git(f.tree, "commit", "-q", "-m", "seed a two-record shard");
+
+  const steps: Array<[string, Record<string, unknown> | undefined]> = [];
+  const log = (name: string, extra?: Record<string, unknown>) => { steps.push([name, extra]); };
+  writeFileSync(join(f.tree, pair), changedRecord.replace("Before.", "After.") + keptRecord);
+  await applyPlanProposalCommitAsync(f.tree, "chore(plan): clarify one record", log);
+  const stored = git(f.tree, "show", `HEAD:${pair}`);
+  assert.ok(stored.endsWith(keptRecord), stored);
+  const [stamped, kept] = parse(stored);
+  assert.equal(stamped.design, `After.\n\n${productCasePlanText(brief)}\n\nTask origin: ${f.origin}`);
+  assert.equal(kept.design, "Folded design that stays as written.");
+  assert.deepEqual(steps.filter(([name]) => name === "plan_commit.product_stamp"), [["plan_commit.product_stamp", { tasks: ["TARGET-T5"] }]]);
+
+  const before = stored;
+  steps.length = 0;
+  writeFileSync(join(f.tree, "plan", "notes.md"), "Planner notes only\n");
+  await applyPlanProposalCommitAsync(f.tree, "chore(plan): record a note", log);
+  assert.equal(git(f.tree, "show", `HEAD:${pair}`), before);
+  assert.equal(readFileSync(join(f.tree, pair), "utf8"), before);
+  assert.deepEqual(steps.filter(([name]) => name === "plan_commit.product_stamp"),
+    [["plan_commit.product_stamp", { tasks: [], detail: "no task was created or changed, so no task is admissible" }]]);
+});
