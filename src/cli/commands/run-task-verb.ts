@@ -7724,6 +7724,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // that follows never mutates it). NEVER the operator's working checkout —
       // the deterministic floor observes THIS run's repo state, not report prose.
       headCheckoutDir: worktreePath,
+      // W1-T16022: the branch this run pushed, so the advisory CI-risk row reads its branch history.
+      headRefName: branch,
       reviewerCodeFreshness: () => checkReviewerCodeFreshnessAsync(repoRoot, process.env),
       ledgerPath,
       runId,
