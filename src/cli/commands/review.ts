@@ -1827,8 +1827,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   const scopeContext = reviewScopeContext(diff, task.files, reviewPlacementAdmitted(diff, args.headCheckoutDir, task.files, task.acceptance ?? []));
   // W1-T14974: the hosted gate bounds a public task's diff by its files: but cannot read the ops catalog, and this lane
   // already has. An ops-catalog task's diff takes the gate's own refusal, on the same path list and plan-only rule.
+  // Only a declared scope and a readable path list are judged: a task this lane holds no files: for, or a diff with no
+  // paths, is never a scope refusal of its own here (invariant public-scope-unchanged).
   const diffPaths = changedFilesInDiff(diff);
-  const canonicalScopeRefusal: { defect: string; message: string } | undefined = task.catalog === "ops" && !isPlanOnlyDiff(diffPaths)
+  const canonicalScopeRefusal: { defect: string; message: string } | undefined = task.catalog === "ops" &&
+    (task.files?.length ?? 0) > 0 && diffPaths.length > 0 && !isPlanOnlyDiff(diffPaths)
     ? gateCanonicalScopeRefusal(task.id, { outcome: "found", files: task.files }, diffPaths, false) : undefined;
   const criteria = task.acceptance ?? [];
   const taskIdEvidence = await reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
