@@ -70,8 +70,9 @@ export function createCycleStageCursor(): {
   };
 }
 
-/** What the held-stage report last wrote: the stage entry it named and the age it named it at. */
-export interface CycleStageHeldMemo { entry?: string; writtenAgeMs?: number }
+/** What the held-stage report wrote in this iteration: each stage entry it named, and the age it last named it at. A
+ *  nested wait that displaces an outer one leaves the outer entry's baseline in place, so restoring it doubles on. */
+export interface CycleStageHeldMemo { iterationStartedAtMs?: number; writtenAgeMs?: Map<string, number> }
 
 /**
  * Once the iteration has gone past one poll interval since its daemon.tick, write the stage it awaits: once per stage
@@ -86,11 +87,16 @@ export function cycleStageHeldTick(
   const iterationAgeMs = nowMs - held.iterationStartedAtMs;
   if (!(iterationAgeMs > intervalMs)) return;
   const stageAgeMs = nowMs - held.stageEnteredAtMs;
-  const entry = `${held.iterationStartedAtMs}\u0000${held.stage}\u0000${held.stageEnteredAtMs}`;
-  if (memo.entry === entry && stageAgeMs < 2 * memo.writtenAgeMs!) return;
-  memo.entry = entry;
+  // A new iteration starts with no baselines: the entries it named before are finished.
+  if (memo.iterationStartedAtMs !== held.iterationStartedAtMs || memo.writtenAgeMs === undefined) {
+    memo.iterationStartedAtMs = held.iterationStartedAtMs;
+    memo.writtenAgeMs = new Map();
+  }
+  const entry = `${held.stage}\u0000${held.stageEnteredAtMs}`;
+  const written = memo.writtenAgeMs.get(entry);
+  if (written !== undefined && stageAgeMs < 2 * written) return;
   // The age this row names is the doubling baseline for the next, so a young stage repeats once its named age doubles.
-  memo.writtenAgeMs = Math.max(1, stageAgeMs);
+  memo.writtenAgeMs.set(entry, Math.max(1, stageAgeMs));
   log(CYCLE_STAGE_HELD_STEP, { stage: held.stage, stage_age_ms: Math.round(stageAgeMs),
     iteration_age_ms: Math.round(iterationAgeMs), poll_interval_ms: intervalMs });
 }

@@ -9023,9 +9023,9 @@ export async function runDaemon(
     spendGatesOpen = false;
     reservedForTargetJob = undefined;
 
-    if (signalStop) return summary("stopped");
+    if (signalStop) return held("summary", summary("stopped"));
     if (opts.max !== undefined && attempted.length >= opts.max) {
-      return summary("max_reached", `${opts.max} task(s)`);
+      return held("summary", summary("max_reached", `${opts.max} task(s)`));
     }
 
     // Fleet control: checked first, every tick, so a hard STOP wins any race against PAUSE and against
@@ -9033,7 +9033,7 @@ export async function runDaemon(
     const stopped = deps.checkStop?.();
     if (stopped) {
       log("daemon.stop", { detail: stopped });
-      return summary("stopped", stopped);
+      return held("summary", summary("stopped", stopped));
     }
 
     if (sreFallbackRoot && conflictReceipts && !conflictGovernorRead) {
@@ -9113,7 +9113,7 @@ export async function runDaemon(
       const memoryExitAtMs = daemonClock.now();
       log("daemon.memory_exit", { phases_ms: { drain: Math.max(0, memoryExitAtMs - memoryDrainStartedAtMs),
         total: Math.max(0, memoryExitAtMs - memoryDecisionAtMs) } });
-      return summary("heap_pressure", heapPressure);
+      return held("summary", summary("heap_pressure", heapPressure));
     }
 
     // Plan freshness. The plan arrives as a parameter and was never reassigned, so a task filed after this boot began
@@ -9219,7 +9219,7 @@ export async function runDaemon(
           phase: "pre_cycle",
         });
       } else if (decideFreshness(freshness) === "restart") {
-        return stopForFreshness(freshness, undefined, staleSinceMs);
+        return held("stop_for_freshness", stopForFreshness(freshness, undefined, staleSinceMs));
       }
     }
     cyclesEntered++;
@@ -9233,7 +9233,7 @@ export async function runDaemon(
     }
     // W1-T11327: a requested restart in place, read once here where the holds above already outrank it.
     const requestedRestart = takeRestartRequest("cycle_top");
-    if (requestedRestart) return stopForFreshness(requestedRestart);
+    if (requestedRestart) return held("stop_for_freshness", stopForFreshness(requestedRestart));
 
     // STOP, PAUSE and restart holds above win before this optional source is considered.
     if (deps.readOpsTaskDispatch) {
@@ -10044,7 +10044,7 @@ export async function runDaemon(
               attempted.push(job.taskId);
               noteTaskStart(job.taskId);
             });
-            try { closed = ["ended", "refused"].includes((await (flow.slot ? flow.slot.run(runJob) : runJob())).state); }
+            try { closed = ["ended", "refused"].includes((await held("run_job", flow.slot ? flow.slot.run(runJob) : runJob())).state); }
             catch (e) { log("target_job.error", { task: job.taskId, origin: job.origin, repo: job.repo, error: String((e as Error)?.message ?? e) }); }
             finally { flow.slot?.release(); }
             if (closed) continue;
@@ -10589,7 +10589,7 @@ export async function runDaemon(
       const staleReviewerIdleFreshness = requestStaleReviewerRestart();
       if (staleReviewerIdleFreshness) {
         await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-        return stopForFreshness(staleReviewerIdleFreshness);
+        return held("stop_for_freshness", stopForFreshness(staleReviewerIdleFreshness));
       }
       // The ordinary zero-dispatch state also includes queue holds, failed credit reads, released
       // human tasks, and in-flight PR work. None is proof of an exhausted queue. The strict gate
@@ -10617,7 +10617,7 @@ export async function runDaemon(
               (!inboxResponder || !inboxResponder.isBusy()) &&
               !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
               log("daemon.idle_starved.enter", { repo: deps.targetRepo, open_prs: 0, plan_tasks: planForBatch.tasks.length });
-              return summary("idle_starved", "confirmed empty PR board and no unblocked task");
+              return held("summary", summary("idle_starved", "confirmed empty PR board and no unblocked task"));
             }
           }
         } catch (e) {
@@ -10650,12 +10650,12 @@ export async function runDaemon(
     const workerHold = holdWorkerAdmission("dispatch");
     if (workerHold?.control === "SIGNAL") {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-      return summary("stopped");
+      return held("summary", summary("stopped"));
     }
     if (workerHold?.control === "STOP") {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       log("daemon.stop", { detail: workerHold.detail });
-      return summary("stopped", workerHold.detail);
+      return held("summary", summary("stopped", workerHold.detail));
     }
     if (workerHold?.control === "PAUSE") {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
@@ -10685,7 +10685,7 @@ export async function runDaemon(
     if (restopped) {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       log("daemon.stop", { detail: restopped });
-      return summary("stopped", restopped);
+      return held("summary", summary("stopped", restopped));
     }
     const repaused = deps.checkPause?.();
     if (repaused) {
@@ -10737,7 +10737,7 @@ export async function runDaemon(
       // proved it can freeze ordinary phase transitions (W1-T2865). The drain runs its own review-only clock
       // beside it (W1-T4053).
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-      return stopForFreshness(refetchedFreshness);
+      return held("stop_for_freshness", stopForFreshness(refetchedFreshness));
     }
     if (refetchedFreshness?.stale) {
       log("daemon.freshness_deferred", {
@@ -11683,7 +11683,7 @@ export async function runDaemon(
         // W1-T10000: the pool released every run waiting for its child's admission; the restart abandons each wait.
         const abandoning = [...pendingChildren.values()];
         pendingChildren.clear();
-        await Promise.allSettled(abandoning.map((pending) => pending.abort()));
+        await held("abort_abandoning", Promise.allSettled(abandoning.map((pending) => pending.abort())));
         markSettle("abandon_pending");
       }
       try { log("dispatch.settled_set", settledSetPayload(admitted, poolOutcome.settled, laneCount)); }
@@ -11863,7 +11863,7 @@ export async function runDaemon(
 
     if (fatalError && poolOutcome.fault === undefined && phaseFaults.length === 0 && reporting.faults.length === 0) {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-      return summary("error", `${fatalError.taskId}: ${fatalError.message}`, reporting);
+      return held("summary", summary("error", `${fatalError.taskId}: ${fatalError.message}`, reporting));
     }
 
     // A successful lane — including one returning a non-spawn-infra blocked verdict — clears the backoff
@@ -11917,22 +11917,22 @@ export async function runDaemon(
         ...phaseFaults.map(({ phase, reason }) => `${phase}: ${String((reason as Error)?.message ?? reason)}`),
       ].join("; ");
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-      return summary("error", detail, reporting);
+      return held("summary", summary("error", detail, reporting));
     }
     if (blockedDetail !== undefined) {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-      return summary("blocked", blockedDetail, reporting);
+      return held("summary", summary("blocked", blockedDetail, reporting));
     }
 
     if (signalStop) {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-      return summary("stopped", undefined, reporting);
+      return held("summary", summary("stopped", undefined, reporting));
     }
     if (restartDecided && !deps.checkStop?.() && !deps.checkPause?.()) {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       markSettle("interphase_stop");
       freshnessPhases.settle = { ...settleParts, process_by_task: { ...settleProcess } };
-      return stopForFreshness(restartDecided, restartWait.decidedAtMs);
+      return held("stop_for_freshness", stopForFreshness(restartDecided, restartWait.decidedAtMs));
     }
     setIdleLaneFreshnessDrain(false);
     restartWindow = undefined;
