@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { recordBranchUpdate } from "#src/lib/branch-update.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { FLOW_REPORT_FILE, FLOW_STATE_FILE, FLOW_WOULD_FILE_STEP, type FlowStageStat } from "#src/lib/flow-gardener.js";
-import { flowGardenPass, MANAGED_FLOW_GARDEN_ENV, registeredGardenEnabled, registeredGardenTargetArgs } from "#src/lib/garden-registry.js";
+import { flowGardenPass, registeredGardenEnabled, registeredGardenTargetArgs } from "#src/lib/garden-registry.js";
 import { applyOperatorMergeHold } from "#src/lib/operator-merge-hold.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -46,15 +46,13 @@ function fixture(t: FixtureScope, additionalOpen: Record<string, unknown>[] = []
   return { root, stateDir, events, fields, reads, readJson, log, clock: fixedClock(now) };
 }
 
-test("W1-T13592 criterion 1: flow is enabled for a managed target and its pass receives the target argv", () => {
-  const optedIn = { [MANAGED_FLOW_GARDEN_ENV]: "shadow" };
-  assert.equal(registeredGardenEnabled("flow", false, optedIn), true);
-  assert.equal(registeredGardenEnabled("flow", true, optedIn), true, "self still runs flow");
-  // Without the shadow opt-in a managed target's inventory stays issue-revalidation alone; any other value is not an opt-in.
-  assert.equal(registeredGardenEnabled("flow", false, {}), false);
-  assert.equal(registeredGardenEnabled("flow", false, { [MANAGED_FLOW_GARDEN_ENV]: "act" }), false);
-  assert.equal(registeredGardenEnabled("issue-revalidation", false, {}), true);
-  assert.equal(registeredGardenEnabled("plan", false, optedIn), false, "the opt-in names flow only");
+test("W1-T13592 criterion 1: flow is enabled for a managed target with no opt-in, and its pass receives the target argv", () => {
+  // The production call: daemon.ts and gardenTargetContext pass no env, so the daemon's own process.env decides.
+  assert.equal(registeredGardenEnabled("flow", false), true, "a managed target runs flow on the daemon's own env");
+  assert.equal(registeredGardenEnabled("flow", false, {}), true, "no variable is needed to enable it");
+  assert.equal(registeredGardenEnabled("flow", true), true, "self still runs flow");
+  assert.equal(registeredGardenEnabled("issue-revalidation", false), true);
+  assert.equal(registeredGardenEnabled("plan", false), false, "a self-only garden stays off a managed target");
   assert.deepEqual(registeredGardenTargetArgs("flow", managed), ["--repo", "acme/consumer"]);
 });
 

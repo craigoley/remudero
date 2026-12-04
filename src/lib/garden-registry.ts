@@ -96,14 +96,9 @@ type PacedGardenName = RegisteredGardenName | "conflict";
  *  gardens that also run on a non-self managed target, over THAT repository. Every other garden stays self-only. */
 export const PER_TARGET_GARDEN_NAMES: readonly RegisteredGardenName[] = ["flow", "issue-revalidation"];
 
-/** W1-T13592: the flow garden runs off self only when this env is `shadow`. Without it a managed target runs only
- *  issue-revalidation, the inventory a `--repo` daemon has always shown. */
-export const MANAGED_FLOW_GARDEN_ENV = "RMD_MANAGED_FLOW_GARDEN";
-
 /** Disabled Inbox mode is represented consistently in starters, due probes and runtime health. */
 export function registeredGardenEnabled(name: RegisteredGardenName, isSelf: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
-  const offSelf = PER_TARGET_GARDEN_NAMES.includes(name) && (name !== "flow" || env[MANAGED_FLOW_GARDEN_ENV] === "shadow");
-  return (isSelf || offSelf) && (name !== "inbox" || inboxGardenerMode(env) !== "off");
+  return (isSelf || PER_TARGET_GARDEN_NAMES.includes(name)) && (name !== "inbox" || inboxGardenerMode(env) !== "off");
 }
 
 /** The child's flag naming the managed repository a per-target garden's pass reads (`owner/repo`). */
