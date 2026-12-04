@@ -777,6 +777,18 @@ export function renderFixPrompt(opts: {
   if (mode === "ci-log") {
     const sameHeadReview = (opts.evidence.review?.unmetCriteria.length ?? 0) > 0 ? opts.evidence.review : undefined;
     const failures = opts.evidence.ciFailures ?? [];
+    // Compression pins protect executable tokens, so their remedy is confined to comments.
+    const compressionPinPaths = [...new Set(failures.flatMap((failure) => {
+      if (!/comment bytes must decrease/i.test(failure.logTail)) return [];
+      const fromArgument = [...failure.logTail.matchAll(/compressionPinBase\(\s*["']([^"']+)["']/g)]
+        .map((match) => match[1]!).find((path) => path.startsWith("src/") && path.endsWith(".ts"));
+      if (fromArgument) return [fromArgument];
+      const testFile = failure.logTail.match(/(?:^|[\s/])(?:test\/[^\s:'"]*\/)?compress-([A-Za-z0-9_-]+)\.test\.ts/);
+      if (!testFile) return [];
+      const encoded = testFile[1]!;
+      const module = encoded.startsWith("src-lib-") ? encoded.slice("src-lib-".length) : encoded;
+      return module.endsWith("-ts") ? [`src/lib/${module.slice(0, -3)}.ts`] : [];
+    }))].sort();
     // W1-T210: the check NAME and log tail both come from `gh run view
     // --log-failed` — attacker-influenceable CI output — so BOTH (never just
     // the tail) are neutralized against the fence marker and rendered INSIDE
@@ -833,6 +845,8 @@ export function renderFixPrompt(opts: {
         `criteria or task scope to chase a reviewer verdict here.`,
       ]),
       "",
+      ...compressionPinPaths.map((path) => `COMMENT COMPRESSION PIN: shorten or remove comments in ${path}; never change executable tokens.`),
+      ...(compressionPinPaths.length ? [""] : []),
       rendered,
       ...(sameHeadReview ? ["", "A review at this exact head also judged these criteria unmet — current, not stale:",
         renderUnmetCriteria(sameHeadReview)] : []),
