@@ -9,6 +9,7 @@ test("W1-T10249: check:test:test/every-view-body-matches-its-schema.test.ts:flak
   // The fix that landed in #12892 declares the field in InboxCounts.
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
+  env.NODE_V8_COVERAGE = "";
   const run = spawnSync(process.execPath, [
     "--import", "tsx",
     "--import", "./test/setup/tmp-hygiene.ts",
