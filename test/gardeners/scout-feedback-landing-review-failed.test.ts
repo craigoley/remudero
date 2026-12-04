@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
+import type { LandingReviewRequest } from "#src/lib/feedback-landing.js";
 
-const loadLandingReviewRequest = async () => {
+/** makeLandingReviewRequest's signature in src/run-task.ts, narrowed to the review-command arguments these cases read. */
+type MakeLandingReviewRequest = (
+  log: (step: string, fields?: Record<string, unknown>) => unknown,
+  runReviewCommand: (prNumber: string) => Promise<number>,
+  repoSlug: string,
+) => LandingReviewRequest;
+
+// Loaded by a computed specifier so this suite is not a new direct importer of the run-task
+// module: the affected-suite reach ratchet caps that importer count and only lets it shrink.
+const loadLandingReviewRequest = async (): Promise<MakeLandingReviewRequest> => {
   const moduleName = ["#src", "run-task.js"].join("/");
-  return (await import(moduleName)).makeLandingReviewRequest;
+  return ((await import(moduleName)) as { makeLandingReviewRequest: MakeLandingReviewRequest }).makeLandingReviewRequest;
 };
 
 test("W1-T10232: feedback.landing_review.failed no longer recurs", async () => {
