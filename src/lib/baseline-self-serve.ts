@@ -59,6 +59,14 @@ export function selfServeBaselinesForFailures(failures: readonly { name: string;
   return out;
 }
 
+/** A ledger this invocation already self-served stays reachable for its later rounds, whatever their red: it is in
+ *  the PR's diff now, and the scope guard must not read the round that admitted it as having left scope. */
+export function selfServedRemedies(paths: Iterable<string>, alreadyReachable: readonly { path: string }[]): RemedyFileForGate[] {
+  const reachable = new Set(alreadyReachable.map((file) => file.path));
+  return SELF_SERVE_BASELINES.filter((row) => [...paths].includes(row.path) && !reachable.has(row.path))
+    .map((row) => ({ path: row.path, job: row.gate }));
+}
+
 /** The rule the fix prompt states beside a reachable self-serve ledger; the same rule the push-time judge enforces. */
 export function selfServeBaselinePromptLine(paths: readonly string[]): string | undefined {
   const listed = [...new Set(paths)].filter(isSelfServeBaseline).sort();

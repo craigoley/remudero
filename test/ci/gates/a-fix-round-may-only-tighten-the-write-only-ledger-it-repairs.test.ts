@@ -168,7 +168,7 @@ function worker(text: string): WorkerResult {
   };
 }
 
-async function fixRound(t: TestContext, edits: string[]) {
+async function fixRound(t: TestContext, edits: string[], later?: { red: CiFailure; source: string }) {
   const { repo, head, write } = twoCommitPr(t);
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
   const failures: CiFailure[] = [{ name: "comment-load-ratchet", logTail: `${GATE}: BLOCKED — 1 unrecorded, 1 stale` }];
@@ -189,11 +189,18 @@ async function fixRound(t: TestContext, edits: string[]) {
     deps: {
       spawn: async (args) => {
         prompts.push(String(args.prompt));
-        write(BASELINE_PATH, edits[prompts.length - 1]!);
+        const edit = edits[prompts.length - 1];
+        if (edit !== undefined) write(BASELINE_PATH, edit);
+        else write("src/lib/new.ts", later?.source ?? assert.fail("no edit for this round"));
         repo.git("commit", "-qam", `round ${prompts.length}`);
         return worker("FIX_OUTCOME: FIXED");
       },
-      waitForCiGreen: async () => ({ state: "green", sha: pushed.at(-1) ?? assert.fail("CI expects the pushed head") }),
+      waitForCiGreen: async () => ({ state: later !== undefined && pushed.length === 1 ? "red" as const : "green" as const,
+        sha: pushed.at(-1) ?? assert.fail("CI expects the pushed head") }),
+      ...(later === undefined ? {} : {
+        fetchCiFailures: async () => (pushed.length === 1 ? [later.red] : []),
+        fetchPrDiffFiles: async () => (pushed.length === 0 ? ["src/lib/new.ts"] : ["src/lib/new.ts", BASELINE_PATH]),
+      }),
       runReview: async () => ({ ...initialReview, state: "success", headSha: pushed.at(-1) ?? assert.fail("review expects the pushed head") }),
       fetchPrBody: async () => "## Summary\n\nRepair the ledger step.",
       readHeadShaForProvenance: () => pushed.at(-1) ?? assert.fail("provenance expects the pushed head"),
@@ -214,6 +221,17 @@ test("a round that only tightens the ledger pushes it and records what it self-s
   assert.match(prompts[0]!, /SELF-SERVE BASELINE/);
   const served = rows.find((row) => row.step === "fix.baseline_self_served");
   assert.deepEqual([served?.path, served?.removed_debt, served?.recorded_steps], [BASELINE_PATH, ["a.gone"], ["d.new_step"]]);
+});
+
+test("a later round with another red keeps the ledger it self-served in scope", async (t) => {
+  const tightened = ledger(["b.kept"], { "c.main_row": "nothing reads it", "d.new_step": "an audit row nothing reads" });
+  const { outcome, prompts, pushed, rows } = await fixRound(t, [tightened],
+    { red: { name: "unit-tests", logTail: "1 failing" }, source: 'log("d.new_step", { fixed: true });\n' });
+  assert.equal(prompts.length, 2, "the second red got its own round");
+  assert.deepEqual(rows.filter((row) => row.step === "fix.stood_down").map((row) => row.site), [],
+    "the self-served ledger is not read as the round leaving scope");
+  assert.equal(pushed.length, 2);
+  assert.equal(outcome.outcome, "fixed");
 });
 
 test("a loosening never leaves the worktree, and the next strike is told why with the ledger still offered", async (t) => {
