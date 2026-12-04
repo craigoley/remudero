@@ -116,11 +116,11 @@ const CODE_PUNCTUATION = /[(){}[\];=<>`"$\\|]/;
  * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared file; one aimed at a directory, by
  *   name or by the checkout, gets the one declared file under it. Only a path-shaped final word can be a target, so
  *   `in enabledProviders");` is pattern text; a quoted or backticked name is still a name. A path-shaped `in <name>`
- *   that names a checkout file, or a directory holding a declared file, is the author's target. Any other, an
- *   unresolved name (`Dockerfile`, `sequence`) or a directory the task declares nothing under, is pattern text only
- *   after a sentence (words, no code punctuation) when the one declared file is a prose document; after a code
- *   fragment (`parseTasksFromYaml( in test`) or aimed at a script, it is left for the redraft. Two candidates, or none,
- *   is no repair. Every declared file is a
+ *   that names anything in the checkout, file or directory, is the author's target, since the original search may
+ *   match there (`id: NEW-1 in test`); a directory holding no declared file is then left for the redraft. Only an
+ *   unresolved name (`sequence`) is pattern text, and only after a sentence (words, no code punctuation) when the one
+ *   declared file is a prose document; after a code fragment or aimed at a script (`FROM node: in Dockerfile` with
+ *   `deploy/entrypoint.sh`), it is left for the redraft. Two candidates, or none, is no repair. Every declared file is a
  *   candidate, so an extensionless `deploy/Dockerfile` is never passed over for the other one; a chosen target the
  *   proof dialect refuses (no extension, review.ts R-12) is still no repair.
  * - `grep-anchor`: a leading `^` and a trailing `$` are line anchors, which the draft lint blocks. Dropping them keeps
@@ -146,10 +146,8 @@ export function repairedGrepProof(
   const dirPrefix = (dir: string) => { const root = dir.replace(/^\.\//, "").replace(/\/+$/, ""); return root === "." || root === "" ? "" : `${root}/`; };
   let named = true;
   if (bare !== null && split !== null) {
-    const resolved = isDirectory(split[2])
-      ? declaredFiles.some((f) => f.replace(/^\.\//, "").startsWith(dirPrefix(split[2])))
-      : checkout.pathExists?.(split[2]) === true;
-    if (!resolved) {
+    const onDisk = isDirectory(split[2]) || checkout.pathExists?.(split[2].replace(/^\.\//, "")) === true;
+    if (!onDisk) {
       const sentence = /\s/.test(split[1].trim()) && !CODE_PUNCTUATION.test(split[1]);
       if (!sentence || candidates.length !== 1 || !PROSE_DOCUMENT.test(candidates[0])) return unchanged;
       named = false;

@@ -66,18 +66,7 @@ test("a grep proof aimed at a directory gets the one declared file under it", ()
   const sharded = repairDraftedFragment(shard, [{ check: "draft-directory-grep" }],
     { ...facts, pathIsDirectory: (path) => path === "plan/tasks.d" });
   assert.deepEqual(sharded.repaired, [], "no declared file is under plan/tasks.d, so nothing is retargeted");
-  // A proposed doc sentence ending `in src`, where the task declares nothing under src/, is the sentence: it gets the doc.
-  const isSrc = { pathIsDirectory: (path: string) => path === "src" };
-  assert.deepEqual(repairedGrepProof("grep: Keep generated fixtures in src", ["docs/cli-reference.md"], isSrc),
-    { proof: "grep: Keep generated fixtures in src in docs/cli-reference.md", fixes: ["grep-target"] });
-  const sentence = withProof("grep: Keep generated fixtures in src").replace("    - src/lib/plan.ts\n", "    - docs/cli-reference.md\n");
-  const sentenceFixed = repairDraftedFragment(sentence, lintDraftedFragment(sentence, "P9", STAMP), { ...facts, pathIsDirectory: (p) => p === "src" });
-  assert.equal(proofOf(sentenceFixed.fragmentYaml), "grep: Keep generated fixtures in src in docs/cli-reference.md");
-  assert.deepEqual(lintDraftedFragment(sentenceFixed.fragmentYaml, "P9", STAMP), [], "the repaired sentence lints clean");
-  // After a code fragment the same directory is the author's target, so a docs-only task does not swallow it.
   const isTest = { pathIsDirectory: (path: string) => path === "test" };
-  assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in test", ["docs/cli-reference.md"], isTest),
-    { proof: "grep: parseTasksFromYaml( in test", fixes: [] });
   // A backticked directory name is still the author's directory target.
   assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in `test`", ["src/lib/plan.ts"], isTest),
     { proof: "grep: parseTasksFromYaml( in `test`", fixes: [] });
@@ -116,6 +105,17 @@ test("a grep proof the declared files and its own text cannot settle is left for
   const isTest = { pathIsDirectory: (path: string) => path === "test" };
   assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in test", ["src/lib/plan.ts"], isTest),
     { proof: "grep: parseTasksFromYaml( in test", fixes: [] });
+  // A trailing word naming a checkout directory with no declared file under it is still the author's target, even after
+  // a sentence aimed at a doc: the original search may match there, so neither a code nor a prose head is folded.
+  for (const proof of ["grep: parseTasksFromYaml( in test", "grep: id: NEW-1 in test"]) {
+    assert.deepEqual(repairedGrepProof(proof, ["docs/cli-reference.md"], isTest), { proof, fixes: [] }, proof);
+  }
+  const isSrc = { pathIsDirectory: (path: string) => path === "src" };
+  assert.deepEqual(repairedGrepProof("grep: Keep generated fixtures in src", ["docs/cli-reference.md"], isSrc),
+    { proof: "grep: Keep generated fixtures in src", fixes: [] });
+  // So is a trailing word naming a checkout file, even one the dialect refuses as a target.
+  assert.deepEqual(repairedGrepProof("grep: Use the slim base image in Dockerfile", ["docs/cli-reference.md"],
+    { pathExists: (p) => p === "Dockerfile" }), { proof: "grep: Use the slim base image in Dockerfile", fixes: [] });
   // An unresolved trailing name like `Dockerfile` reads as the author's target in a script, so no other file is guessed.
   assert.deepEqual(repairedGrepProof("grep: FROM node: in Dockerfile", ["deploy/entrypoint.sh"], { pathExists: () => false }),
     { proof: "grep: FROM node: in Dockerfile", fixes: [] });
