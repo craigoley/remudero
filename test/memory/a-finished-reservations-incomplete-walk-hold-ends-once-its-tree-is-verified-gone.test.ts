@@ -21,6 +21,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import {
   readMemoryLedger,
   sweepMemoryReservations,
+  UNRECORDED_HOLD_CAUSE,
   type HostMemoryLedgerOptions,
   type MemoryReservationEntry,
   type ProbeResult,
@@ -364,6 +365,24 @@ test("incomplete-walk hold cause criterion 2: an entry a daemon without causes h
   missing.walk.complete = false;
   sweepMemoryReservations(missing.deps({ clock: fixedClock(NOW + 60_000) }));
   assert.deepEqual(missing.onDisk(`${adopted.id}-b`)?.holdCause, { at: missAt, reason: "time bound 250ms" });
+});
+
+test("incomplete-walk hold cause criterion 3: a hold whose miss a complete walk overwrote before causes were kept names its cause unrecorded, at the earliest time it shows", () => {
+  // The prior daemon missed a walk, then walked completely and kept the hold with no cause: no record of the miss survives.
+  const heldAt = new Date(NOW - 5 * 60_000).toISOString();
+  const adopted: MemoryReservationEntry = { ...liveTestEntry(), holdReason: "incomplete-process-walk", walk: { at: heldAt, complete: true } };
+  const c = container([adopted]);
+  const unrecorded = { at: heldAt, reason: UNRECORDED_HOLD_CAUSE };
+  assert.deepEqual(readMemoryLedger(c.deps())?.entries[0]?.holdCause, unrecorded, "the reading names it before any sweep");
+  const later = sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 60_000) }));
+  assert.equal(c.onDisk(adopted.id)?.holdReason, "incomplete-process-walk", "positive control: the hold continues");
+  assert.deepEqual(c.onDisk(adopted.id)?.holdCause, unrecorded, "the complete sweep records it, at the earlier time");
+  assert.ok(ledgerIncompleteCauses(later?.reading).includes(
+    `ledger-incomplete:entry ${adopted.id} uncertain incomplete-process-walk (${UNRECORDED_HOLD_CAUSE} at ${heldAt})`),
+  JSON.stringify(ledgerIncompleteCauses(later?.reading)));
+  // A later sweep keeps that time rather than its own.
+  sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 120_000) }));
+  assert.deepEqual(c.onDisk(adopted.id)?.holdCause, unrecorded);
 });
 
 test("W1-T13658 criterion 3: each dispatch.lane_target row carries the host numbers its bound was cut from, null when unread", () => {

@@ -758,11 +758,17 @@ function orphansSince(entry: MemoryReservationEntry, listing: ProcessListing, li
   return [...found.values()];
 }
 
+/** Names an incomplete-walk hold whose first miss no record keeps: a daemon without causes held it, and a complete walk
+ *  since overwrote the miss. Its time is the earliest this entry shows it held, so the hold began no later. */
+export const UNRECORDED_HOLD_CAUSE = "cause unrecorded, held by a daemon that kept none";
+
 /** The cause an entry's incomplete-walk hold carries forward: its recorded one, else the incomplete walk it was last
- *  judged by (an entry a daemon without causes wrote still keeps that walk's time and reason), else none. */
+ *  judged by (an entry a daemon without causes wrote still keeps that walk's time and reason), else, for an entry still
+ *  held, the unrecorded cause at the earliest time it shows. */
 function carriedHoldCause(entry: MemoryReservationEntry): MemoryReservationEntry["holdCause"] {
   if (entry.holdCause) return entry.holdCause;
   if (entry.walk?.complete === false) return { at: entry.walk.at, reason: entry.walk.reason ?? "incomplete" };
+  if (entry.holdReason === INCOMPLETE_WALK_HOLD) return { at: entry.walk?.at ?? entry.verifiedAt, reason: UNRECORDED_HOLD_CAUSE };
   return undefined;
 }
 
@@ -855,6 +861,7 @@ function readingOf(
       occupancyReleased: entry.occupancyReleasedAt !== undefined,
       ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
       ...(entry.holdReason && entry.holdCause ? { holdCause: entry.holdCause } : {}),
+      ...(entry.holdReason === INCOMPLETE_WALK_HOLD && !entry.holdCause ? { holdCause: carriedHoldCause(entry) } : {}),
     };
   });
   return {
