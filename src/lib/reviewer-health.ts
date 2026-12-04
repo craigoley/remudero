@@ -155,7 +155,7 @@ export interface ReviewerShaRecord {
   regressedAt?: string;
   /** W1-T13393: the run of unproven shas this sha read regressed on (its judgment's `run`), whose level a close is
    *  measured against; absent when its own sample read regressed, or in a file written before it. */
-  regressedRun?: { k: number; n: number; shas: number; since: string | null };
+  regressedRun?: { k: number; n: number; shas: number; since: string | null; pooled?: string[] };
   /** W1-T13850: per evaluator model, each posted code-PR decision and whether it passed or failed. Keyed by
    *  the PR head and the posted review's own identity (its decision digest, else its attempt id), so a
    *  replayed row counts once and a FAIL and a later PASS at one head both count. Absent in a file written
@@ -657,8 +657,10 @@ export interface ReviewerShaJudgment {
   /** The normal quantile of the family tail the exact bounds were read at: reported, it decides nothing. */
   z: number | null;
   /** W1-T13392: present when the sha read regressed on its run of unproven shas rather than its own sample: k and n
-   *  pool `shas` shas, and `since` is the newest earlier sha whose own sample read healthy (null: none tracked). */
-  run?: { shas: number; since: string | null };
+   *  pool `shas` shas, and `since` is the newest earlier sha whose own sample read healthy (null: none tracked).
+   *  `pooled` names the earlier shas that supplied counted outcomes when it was judged (absent in older files): a later
+   *  retry or post cannot change which shas fed the run. */
+  run?: { shas: number; since: string | null; pooled?: string[] };
 }
 
 /** k = units not posted though the reviewer ran or was refused by setup; n adds the posted units.
@@ -806,6 +808,7 @@ function judgeRun(state: ReviewerHealthState, sha: string, keepRegressed: boolea
   let shas = 1;
   let baseline = own.baseline;
   let since: string | null = null;
+  const contributors: string[] = [];
   for (let i = earlier.length - 1; i >= 0; i -= 1) {
     const other = earlier[i]!;
     if (other.regressedAt !== undefined && !keepRegressed) continue;
@@ -816,18 +819,29 @@ function judgeRun(state: ReviewerHealthState, sha: string, keepRegressed: boolea
     }
     k += c.k;
     n += c.n;
-    if (c.n > 0) shas += 1;
+    if (c.n > 0) {
+      shas += 1;
+      contributors.push(other.sha);
+    }
     baseline = before[i]!;
   }
   if (shas === 1) return own;
   const run = judgeAtTail(tail, sha, k, n, baseline);
-  return run.state === "regressed" || keepRegressed ? { ...run, run: { shas, since } } : own;
+  return run.state === "regressed" || keepRegressed ? { ...run, run: { shas, since, pooled: contributors.reverse() } } : own;
 }
 
 /** The incident's regressed shas, newest last. */
 function incidentRegressed(state: ReviewerHealthState, incident: ReviewerIncident): ReviewerShaRecord[] {
   return Object.values(state.shas).filter((rec) => rec.regressedAt !== undefined && !rec.healed && rec.seq >= incident.regressedSeq)
     .sort((a, b) => a.seq - b.seq);
+}
+
+/** Every SHA this incident regressed, in record order. A SHA recorded before the opening can still regress after it
+ *  opened: a review that spans a main advance records its refusal late, and its run extends this incident. A SHA that
+ *  regressed before this incident opened belongs to an earlier one. */
+function regressedDuring(state: ReviewerHealthState, incident: ReviewerIncident): ReviewerShaRecord[] {
+  return Object.values(state.shas).filter((rec) => rec.regressedAt !== undefined && !rec.healed
+    && (rec.seq >= incident.regressedSeq || rec.regressedAt >= incident.openedAt)).sort((a, b) => a.seq - b.seq);
 }
 
 /** Find the first SHA that contributed to the opening sample. Older checkpoints may have already pooled it away. */
@@ -973,8 +987,9 @@ function countedBy(rec: ReviewerShaRecord, at: string | undefined): boolean {
  * {@link returnedToBaseline}'s sequential close; undefined when Git cannot prove that order. First results finish out of
  * code order (a parent's refusals can arrive after its descendant's, and a commit between bursts can post before the
  * opening SHA's first result), so neither end of the window is read from the record order. The path starts at the
- * common ancestor of the opening run, every regressed SHA and every SHA pooled into a regressed SHA's run, and every
- * recorded SHA on its first-parent ancestry path belongs to it, whenever its first result was recorded.
+ * common ancestor of the opening run, every SHA the incident regressed (one recorded before the opening included) and
+ * every SHA pooled into a regressed SHA's run, and every recorded SHA on its first-parent ancestry path belongs to it,
+ * whenever its first result was recorded.
  */
 export async function sequentialCodeOrder(state: ReviewerHealthState, incident: ReviewerIncident, current: string, git: GitText,
   cache: Map<string, string> = new Map()): Promise<string[] | undefined> {
@@ -984,13 +999,29 @@ export async function sequentialCodeOrder(state: ReviewerHealthState, incident: 
   // whose own sample never read regressed still supplied refusals to the incident. Its code is a root too. A SHA in that
   // range with no counted outcome when the run was judged (a carried refusal counts 0 of 0) supplied nothing, so it is
   // not a root: it would start the window early and pull healthy pre-incident posts into the window's bound.
+  // A run judged with its contributors named is read from that list, which no later outcome can change. An older run
+  // falls back to the outcomes it could have counted by its judgment time.
   const onset = state.shas[incident.regressedSha];
+  const named = (list: string[] | undefined): Set<string> | null | undefined => {
+    if (list === undefined) return undefined;
+    // A contributor the checkpoint already pooled away cannot be placed in code order.
+    return list.every((sha) => state.shas[sha] !== undefined) ? new Set(list) : null;
+  };
+  const opening = named(incident.evidence.run?.pooled);
+  if (opening === null) return undefined;
   const pooled: Array<(rec: ReviewerShaRecord) => boolean> = [(rec) => rec.seq >= from && rec.seq <= incident.regressedSeq
-    && (rec.seq === incident.regressedSeq || rec.regressedAt !== undefined || countedBy(rec, onset?.regressedAt))];
-  for (const regressed of incidentRegressed(state, incident)) {
+    && (rec.seq === incident.regressedSeq || rec.regressedAt !== undefined
+      || (opening === undefined ? countedBy(rec, onset?.regressedAt) : opening.has(rec.sha)))];
+  for (const regressed of regressedDuring(state, incident)) {
     const run = regressed.regressedRun;
     if (run === undefined || run.shas <= 1) {
       pooled.push((rec) => rec.seq === regressed.seq);
+      continue;
+    }
+    const contributors = named(run.pooled);
+    if (contributors === null) return undefined;
+    if (contributors !== undefined) {
+      pooled.push((rec) => rec.seq === regressed.seq || contributors.has(rec.sha));
       continue;
     }
     const since = run.since === null ? undefined : state.shas[run.since];
