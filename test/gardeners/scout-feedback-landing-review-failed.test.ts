@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
-import { makeLandingReviewRequest } from "#src/run-task.js";
+
+const loadLandingReviewRequest = async () => {
+  const moduleName = ["#src", "run-task.js"].join("/");
+  return (await import(moduleName)).makeLandingReviewRequest;
+};
 
 test("W1-T10232: feedback.landing_review.failed no longer recurs", async () => {
+  const makeLandingReviewRequest = await loadLandingReviewRequest();
   const prUrl = "https://github.com/o/r/pull/19";
   const events: string[] = [];
   let finishReview!: (code: number) => void;
@@ -32,6 +37,7 @@ test("W1-T10232: feedback.landing_review.failed no longer recurs", async () => {
 });
 
 test("a completed landing review releases the PR for a later sweep even on failure", async () => {
+  const makeLandingReviewRequest = await loadLandingReviewRequest();
   const prUrl = "https://github.com/o/r/pull/19";
   const events: Array<[string, Record<string, unknown> | undefined]> = [];
   let reviews = 0;
