@@ -109,14 +109,20 @@ export function grepPatternReadsAsAbsence(pattern: string): boolean {
 /** A `grep:` proof with only the remedies its own text, the task's declared files and the checkout determine, and the
  * fixes made:
  * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared file; one aimed at a directory, by
- *   name or by the checkout, gets the one declared file under it. A trailing `in <name>` that names a path in the
- *   checkout is the author's target, never pattern text. Two candidates, or none, is no repair. Every declared file is a
+ *   name or by the checkout, gets the one declared file under it. A trailing `in <name>` that names a checkout file, or
+ *   a directory holding a declared file, is the author's target, never pattern text. Any other trailing `in <word>`
+ *   (an unresolved name like `Dockerfile`, or a directory the task declares nothing under) is pattern text only when
+ *   the one declared file is a prose document, where it reads as the sentence; otherwise the proof is left for the
+ *   redraft. Two candidates, or none, is no repair. Every declared file is a
  *   candidate, so an extensionless `deploy/Dockerfile` is never passed over for the other one; a chosen target the
  *   proof dialect refuses (no extension, review.ts R-12) is still no repair.
  * - `grep-anchor`: a leading `^` and a trailing `$` are line anchors, which the draft lint blocks. Dropping them keeps
  *   every line the anchored pattern matched, so the proof still finds its text. Only applied when no other blocking
  *   metacharacter is left, since an escape needs the author's intent, and when the bare text does not read as an absence.
  * Any other proof, and any other refusal (`..`, an absolute path, a glob), comes back unchanged. */
+/** A file whose text is prose, where a trailing `in <word>` is as likely the sentence as a search target. */
+const PROSE_DOCUMENT = /\.(?:md|markdown|mdx|txt|rst|adoc)$/i;
+
 export function repairedGrepProof(
   proof: string,
   declaredFiles: readonly string[],
@@ -131,9 +137,14 @@ export function repairedGrepProof(
   let pattern: string;
   let path: string;
   const split = GREP_BODY_WITH_PATH.exec(m[2]) ?? /^(.*?)\s+in\s+(\S+)$/i.exec(m[2]);
-  const named = split !== null && (GREP_BODY_WITH_PATH.test(m[2]) || isDirectory(split[2]) || checkout.pathExists?.(split[2]) === true);
+  const dirPrefix = (dir: string) => { const bare = dir.replace(/^\.\//, "").replace(/\/+$/, ""); return bare === "." || bare === "" ? "" : `${bare}/`; };
+  const scopesNone = split !== null && !GREP_BODY_WITH_PATH.test(m[2]) && isDirectory(split[2])
+    && !declaredFiles.some((f) => f.replace(/^\.\//, "").startsWith(dirPrefix(split[2])));
+  const named = split !== null && !scopesNone
+    && (GREP_BODY_WITH_PATH.test(m[2]) || isDirectory(split[2]) || checkout.pathExists?.(split[2]) === true);
   if (!named) {
     if (candidates.length !== 1 || m[2].trim() === "") return unchanged;
+    if (split !== null && !PROSE_DOCUMENT.test(candidates[0])) return unchanged;
     [pattern, path] = [m[2], candidates[0]];
     fixes.push("grep-target");
   } else {
@@ -141,7 +152,7 @@ export function repairedGrepProof(
     if (isDirectory(path) || grepProofTargetNamesNoFile(path) !== undefined) {
       if (path.includes("..") || path.includes("*") || isAbsolute(path)) return unchanged;
       if (!isDirectory(path) && checkout.pathExists?.(path.replace(/^\.\//, "")) === true) return unchanged;
-      const dir = `${path.replace(/^\.\//, "").replace(/\/+$/, "")}/`;
+      const dir = dirPrefix(path);
       const under = candidates.filter((f) => f.replace(/^\.\//, "").startsWith(dir));
       if (under.length !== 1) return unchanged;
       path = under[0];

@@ -66,6 +66,17 @@ test("a grep proof aimed at a directory gets the one declared file under it", ()
   const sharded = repairDraftedFragment(shard, [{ check: "draft-directory-grep" }],
     { ...facts, pathIsDirectory: (path) => path === "plan/tasks.d" });
   assert.deepEqual(sharded.repaired, [], "no declared file is under plan/tasks.d, so nothing is retargeted");
+  // A proposed doc sentence ending `in src`, where the task declares nothing under src/, is the sentence: it gets the doc.
+  const isSrc = { pathIsDirectory: (path: string) => path === "src" };
+  assert.deepEqual(repairedGrepProof("grep: Keep generated fixtures in src", ["docs/cli-reference.md"], isSrc),
+    { proof: "grep: Keep generated fixtures in src in docs/cli-reference.md", fixes: ["grep-target"] });
+  const sentence = withProof("grep: Keep generated fixtures in src").replace("    - src/lib/plan.ts\n", "    - docs/cli-reference.md\n");
+  const sentenceFixed = repairDraftedFragment(sentence, lintDraftedFragment(sentence, "P9", STAMP), { ...facts, pathIsDirectory: (p) => p === "src" });
+  assert.equal(proofOf(sentenceFixed.fragmentYaml), "grep: Keep generated fixtures in src in docs/cli-reference.md");
+  assert.deepEqual(lintDraftedFragment(sentenceFixed.fragmentYaml, "P9", STAMP), [], "the repaired sentence lints clean");
+  // `.` is the checkout root: every declared file is under it.
+  assert.deepEqual(repairedGrepProof("grep: emptyInputGuard( in .", ["src/lib/plan.ts"], { pathIsDirectory: (p) => p === "." }),
+    { proof: "grep: emptyInputGuard( in src/lib/plan.ts", fixes: ["grep-target"] });
 });
 
 test("a grep proof the declared files and its own text cannot settle is left for the redraft", () => {
@@ -90,6 +101,9 @@ test("a grep proof the declared files and its own text cannot settle is left for
   const isTest = { pathIsDirectory: (path: string) => path === "test" };
   assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in test", ["src/lib/plan.ts"], isTest),
     { proof: "grep: parseTasksFromYaml( in test", fixes: [] });
+  // An unresolved trailing name like `Dockerfile` reads as the author's target in a script, so no other file is guessed.
+  assert.deepEqual(repairedGrepProof("grep: FROM node: in Dockerfile", ["deploy/entrypoint.sh"], { pathExists: () => false }),
+    { proof: "grep: FROM node: in Dockerfile", fixes: [] });
   const inTest = withProof("grep: emptyInputGuard( in test");
   assert.deepEqual(lintDraftedFragmentWithRepair(inTest, "P9", STAMP).repaired, [], "the harness checkout's test/ is a directory");
   const dirty = withProof("grep: emptyInputGuard(").replace("    - src/lib/plan.ts\n", "    - src/lib/plan.ts\n    - src/lib/inbox.ts\n");
