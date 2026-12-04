@@ -205,6 +205,7 @@ export const AGED_FIELDS = [
     evidence: ["DISPATCH_VALUE_WINDOW_MS = 7 * 24 * 60 * 60_000", "const since = nowMs - windowMs", "ts >= since"],
     offsetDays: 7,
     consumers: ["dispatchValueContextForSelection", ".buildDispatchValueContext?.("],
+    legacyLedgerFragment: true,
   },
   {
     field: "ts",
@@ -353,12 +354,38 @@ const MAX_ALIAS_HOPS = 8;
 /** Index the parser's resolved identifier contexts, including block and parameter shadowing. */
 function fileClockConstants(text) {
   let parsed;
+  let legacy;
   return {
-    resolve(offset) {
-      parsed ??= parseClockBindings(text);
-      return propertyInstant(parsed.properties.get(offset + 1), parsed.bindings);
+    resolve(offset, row) {
+      if (parsed === undefined) parsed = parseClockBindings(text) ?? null;
+      if (parsed) return propertyInstant(parsed.properties.get(offset + 1), parsed.bindings);
+      if (!row.legacyLedgerFragment) return undefined;
+      if (legacy === undefined) legacy = parseLedgerFragment(text) ?? null;
+      if (!legacy) return undefined;
+      const prefixBytes = offset < legacy.start ? 0 : legacy.prefixBytes;
+      return propertyInstant(legacy.properties.get(offset + prefixBytes + 1), legacy.bindings);
     },
   };
+}
+
+/** Recover the two forms of historical dispatch excerpts that predate the TypeScript parser. */
+function parseLedgerFragment(text) {
+  const fragment = /((?:^[\t ]*ts:[\t ]*new Date\([^\r\n]*\)\.toISOString\(\),?[\t ]*(?:\r?\n|$))+)\s*$/dm.exec(text);
+  if (fragment) {
+    const [start] = fragment.indices[1];
+    const prefix = "({\n";
+    const parsed = parseClockBindings(`${text.slice(0, start)}${prefix}${text.slice(start)}\n});`);
+    return parsed && { ...parsed, start: Buffer.byteLength(text.slice(0, start)), prefixBytes: Buffer.byteLength(prefix) };
+  }
+
+  // A transcript can end with the continuation of a different block. Keep a complete prefix
+  // only when that trailing fragment cannot add another binding to it.
+  const lastBlock = text.lastIndexOf("\n}\n");
+  const suffix = text.slice(lastBlock + 3);
+  if (lastBlock === -1 || !/^[\t ]+\S/.test(suffix) || !/}\s*,\s*$/.test(suffix)
+      || /\b(?:const|let|var|function|class|import)\b/.test(suffix)) return undefined;
+  const parsed = parseClockBindings(text.slice(0, lastBlock + 3));
+  return parsed && { ...parsed, start: Infinity, prefixBytes: 0 };
 }
 
 function parseClockBindings(text) {
@@ -371,8 +398,8 @@ function parseClockBindings(text) {
     tree = parseSync(source, { syntax: "typescript", target: "es2022", decorators: true });
   } catch (error) {
     if (error.code !== "GenericFailure") throw error;
-    // Literal reads still work for fixture fragments. An unparsed binding cannot establish a fixed instant.
-    return { bindings, properties };
+    // Literal reads still work even when the source has no recoverable binding tree.
+    return undefined;
   }
   syntaxSome(tree, (node) => {
     if (node.type === "KeyValueProperty") properties.set(node.key.span.start, node.value);
@@ -480,7 +507,7 @@ function stampOnLine(line, row, constants, offset) {
   const candidate = new RegExp(String.raw`(?:^|[^\w$])(["']?${row.field}["']?)\s*:\s*(?:[A-Za-z_$]|\x60)`, "dg");
   for (const match of line.matchAll(candidate)) {
     const keyStart = offset + Buffer.byteLength(line.slice(0, match.indices[1][0]));
-    const result = constants.resolve(keyStart);
+    const result = constants.resolve(keyStart, row);
     if (!result?.instant) continue;
     const date = new Date(result.value);
     if (!Number.isNaN(date.getTime())) return { stampText: date.toISOString(), named: true };
@@ -809,7 +836,7 @@ export function refusePopulationDrop(currentByFile, recordedByFile = RECORDED_PO
 export function proveNearCrossings(reported, runSuites, controlShiftDays) {
   const byFile = new Map();
   for (const row of reported) {
-    if (row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS) {
+    if (crossingIsNear(row)) {
       const rows = byFile.get(row.file) ?? [];
       rows.push(row);
       byFile.set(row.file, rows);
@@ -859,14 +886,16 @@ export function perFileRunSuites(runSuite) {
   }));
 }
 
-/** Headline and exit share this decision: near crossings need verdicts; further crossings keep attribution. */
+function crossingIsNear(row) {
+  return row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS;
+}
+
+/** Headline and exit share this decision. Named sweep crossings need proof inside the 24-hour tier. */
 export function isBlocked({ reported, populationDrop = [] }) {
-  const introduced = reported.filter((r) => {
-    if (!r.verification) return r.inherited !== true;
-    if (r.namedSweep) return r.verification.verdict === "confirmed";
-    return r.verification.verdict !== "shifted_passed";
+  return populationDrop.length > 0 || reported.some((row) => {
+    if (row.namedSweep && crossingIsNear(row)) return row.verification?.verdict === "confirmed";
+    return row.verification ? row.verification.verdict !== "shifted_passed" : row.inherited !== true;
   });
-  return introduced.length > 0 || populationDrop.length > 0;
 }
 
 /** ISO day for a report line — the DATE IT GOES RED is the whole point of the output. */
@@ -1058,7 +1087,7 @@ export async function main({
     thresholdDays: policy.staleDays,
     readBaseFile,
   });
-  if (result.reported.some((r) => r.daysLeft > 0 && r.daysLeft * 24 < NEAR_CROSSING_HOURS)) {
+  if (result.reported.some(crossingIsNear)) {
     const shared = await loadGateGardener();
     const batched = runSuites ?? (runSuite ? perFileRunSuites(runSuite) : (files, days) => shared.runSuitesShifted(repoRoot, files, days));
     proveNearCrossings(result.reported, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);

@@ -786,12 +786,10 @@ test("anchor arithmetic resolves units, products and getTime anchors, and skips 
   const text = [
     'const T0 = new Date("2026-10-04T00:00:00Z").getTime();',
     "const HOUR = 60 * 60 * 1000;",
-    "const fixtures = [",
-    "  { ts: new Date(T0 - 2 * HOUR + 30_000).toISOString() },",
-    "  { ts: new Date(T0 - MYSTERY).toISOString() },",
-    "  { ts: new Date(other(T0)).toISOString() },",
-    '  { ts: new Date(Date.parse("2026-10-04T00:00:00Z")).toISOString() },',
-    "];",
+    "  ts: new Date(T0 - 2 * HOUR + 30_000).toISOString(),",
+    "  ts: new Date(T0 - MYSTERY).toISOString(),",
+    "  ts: new Date(other(T0)).toISOString(),",
+    '  ts: new Date(Date.parse("2026-10-04T00:00:00Z")).toISOString(),',
   ].join("\n");
   const r = censusOf(consumer + text, Date.parse("2026-10-04T00:00:00Z"));
   assert.equal(r.population, 1, "only the evaluable offset is measured -- an unknown unit or a call is skipped, never guessed");

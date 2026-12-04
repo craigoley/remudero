@@ -297,6 +297,20 @@ test("W1-T15284 criteria 2 and 3: JavaScript coercion and shadowed constructors 
   ]);
 });
 
+test("W1-T15284 criterion 3: malformed ledger fragments with no recoverable bindings produce no stamps", () => {
+  const prefix = [
+    'const FIXED = Date.parse("2026-11-24T12:00:00Z");',
+    "dispatchValueContextForSelection(rows);",
+    "const broken = ;",
+  ].join("\n");
+  for (const suffix of [
+    "const row = { ts: new Date(FIXED).toISOString() };",
+    "  ts: new Date(FIXED).toISOString(),",
+  ]) {
+    assert.equal(scan(`${prefix}\n${suffix}`).population, 0);
+  }
+});
+
 test("W1-T15284 criterion 4: the near-crossing verdict controls charging a named sweep stamp, inherited or not", () => {
   // The literal base is the same instant spelled inline: the stamp is the base's, so only the shifted run may charge it.
   for (const [label, base] of [["no base", undefined], ["identical base", BEFORE_21233], ["literal base", LITERAL_BASE]] as const) {
@@ -304,7 +318,7 @@ test("W1-T15284 criterion 4: the near-crossing verdict controls charging a named
       const result = scan(BEFORE_21233, { now: CROSSING - 0.5 * DAY, base });
       const inherited = base === undefined ? undefined : true;
       assert.deepEqual(result.reported.map((row) => [row.line, row.inherited, row.daysLeft]), [[3, inherited, 0.5]], label);
-      assert.equal(isBlocked(result), base === undefined, label);
+      assert.equal(isBlocked(result), false, `${label}: a near crossing needs a verdict before it can block`);
       const calls: Array<[string[], number]> = [];
       proveNearCrossings(result.reported, (files, days) => {
         calls.push([files, days]);
