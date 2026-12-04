@@ -589,13 +589,14 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   "dispatch.host_headroom.escalated", "dispatch.host_headroom.cleared",
   // W1-T15427 (#21395 review): a stopped cycle's boundary, which rotation may archive before the successor's boot reads it.
   ...STOPPED_CYCLE_BOUNDARY_STEPS];
+/** W1-T14707: `extraSteps` lets a caller add rows it writes and reads back itself, after the daemon's own list. */
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
-  rotationRecords?: LedgerRotationHook): readonly string[] {
+  rotationRecords?: LedgerRotationHook, extraSteps: readonly string[] = []): readonly string[] {
   const read = readLedgerUnionRecordsSync(stateDir, {
     ...(rotationRecords ? { rotationRecords } : {}),
     refuseIncomplete: true, sinceTs: fixedClock(nowMs - RESTART_HISTORY_WINDOW_MS).iso(),
     rotationWindowMs: RESTART_HISTORY_WINDOW_MS,
-    step: [...RESTART_HISTORY_STEPS],
+    step: [...RESTART_HISTORY_STEPS, ...extraSteps],
   });
   if (!read.ok) throw new Error(`restart history unreadable: ${[...read.unread, ...read.unclassified].join(", ")}`);
   return read.rows.map((row) => JSON.stringify(row));
@@ -1973,6 +1974,9 @@ export interface DaemonDeps {
    *  iterations only, after the current dispatch has resolved, so in-flight work always runs to full
    *  completion before a pause is honoured (W1-T11). */
   checkPause?: () => string | undefined;
+  /** W1-T14707: `checkPause` answered from a shared read begun after the call, awaited once a cycle top's ops wait ends;
+   *  absent, `checkPause` itself is read. */
+  checkPauseFresh?: () => Promise<string | undefined>;
   /** W1-T4429: the hold behind `checkPause` (owner/expiry/liveness); absent, no governor runs. It calls
    *  `clearPauseHold` once at `lapsed` and `onPauseNeedsHuman` once at `needs_human`. */
   checkPauseHold?: () => PauseHoldGovernorInput | undefined;
@@ -9142,40 +9146,48 @@ export async function runDaemon(
     if (requestedRestart) return held("stop_for_freshness", stopForFreshness(requestedRestart));
 
     // STOP, PAUSE and restart holds above win before this optional source is considered.
+    let pendingOpsAnswer: OpsCatalogPendingAnswer | undefined;
     if (deps.readOpsTaskDispatch) {
-      let captured = captureOpsDispatchPlan(publicPlanForBatch);
-      const { observation } = captured;
-      const pending = observation.outcome === "unavailable" && observation.reason === "source_pending"
-        ? deps.pendingOpsCatalogAnswer?.() : undefined;
-      if (pending !== undefined) {
-        const startedAtMs = daemonClock.now();
-        const result = await held("ops_catalog_pending", waitForOpsCatalogAnswer(pending, pollIntervalMs, () => {
-          if (signalStop) return { outcome: "stopped" };
-          const stop = deps.checkStop?.();
-          if (stop) return { outcome: "stopped", detail: stop };
-          if (deps.checkPause?.()) return { outcome: "paused" };
-          const restart = takeRestartRequest("cycle_top");
-          return restart === undefined ? undefined : { outcome: "restart_requested", restart };
-        }));
-        log("dispatch.ops_pending_wait", {
-          phase: "cycle_top", waited_ms: Math.max(0, daemonClock.now() - startedAtMs),
-          bound_ms: pending.boundMs, outcome: result.outcome,
-        });
-        if (result.outcome === "stopped") {
-          if (result.detail) log("daemon.stop", { detail: result.detail });
-          return held("summary", summary("stopped", result.detail));
-        }
-        if (result.outcome === "paused") continue dispatchCycle;
-        if (result.outcome === "restart_requested") return held("stop_for_freshness", stopForFreshness(result.restart));
-        if (result.outcome === "settled") captured = captureOpsDispatchPlan(publicPlanForBatch);
-      }
+      const captured = captureOpsDispatchPlan(publicPlanForBatch);
       planForBatch = captured.plan;
       opsDispatchObservation = captured.observation;
+      pendingOpsAnswer = captured.observation.outcome === "unavailable" && captured.observation.reason === "source_pending"
+        ? deps.pendingOpsCatalogAnswer?.() : undefined;
+    }
+    // W1-T13681: the move-task tick, detached after this iteration's ops hold is read. W1-T14707: from the first capture,
+    // before any ops wait, so the janitor is handed the hold this cycle top recorded, never a later capture's clear.
+    startPlanTaskMoveTick(opsDispatchHoldReason);
+    if (pendingOpsAnswer !== undefined) {
+      const startedAtMs = daemonClock.now();
+      let result = await held("ops_catalog_pending", waitForOpsCatalogAnswer(pendingOpsAnswer, pollIntervalMs, () => {
+        if (signalStop) return { outcome: "stopped" };
+        const stop = deps.checkStop?.();
+        if (stop) return { outcome: "stopped", detail: stop };
+        if (deps.checkPause?.()) return { outcome: "paused" };
+        const restart = takeRestartRequest("cycle_top");
+        return restart === undefined ? undefined : { outcome: "restart_requested", restart };
+      }));
+      // The shared PAUSE reader serves its last completed read: a hold set late in the wait is read fresh before the batch.
+      if ((result.outcome === "settled" || result.outcome === "timed_out") && deps.checkPauseFresh &&
+        await held("ops_catalog_pending_pause", deps.checkPauseFresh())) result = { outcome: "paused" };
+      log("dispatch.ops_pending_wait", {
+        phase: "cycle_top", waited_ms: Math.max(0, daemonClock.now() - startedAtMs),
+        bound_ms: pendingOpsAnswer.boundMs, outcome: result.outcome,
+      });
+      if (result.outcome === "stopped") {
+        if (result.detail) log("daemon.stop", { detail: result.detail });
+        return held("summary", summary("stopped", result.detail));
+      }
+      if (result.outcome === "paused") continue dispatchCycle;
+      if (result.outcome === "restart_requested") return held("stop_for_freshness", stopForFreshness(result.restart));
+      if (result.outcome === "settled") {
+        const captured = captureOpsDispatchPlan(publicPlanForBatch);
+        planForBatch = captured.plan;
+        opsDispatchObservation = captured.observation;
+      }
     }
     cyclesEntered++;
     const batchOpsPendingHold = opsPendingHold;
-    // W1-T13681: the move-task tick, detached after this iteration's ops hold is read.
-    startPlanTaskMoveTick(opsDispatchHoldReason);
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
     let isMerged = deps.refreshMergedAsync ? await held("refresh_merged_async", deps.refreshMergedAsync(planForBatch)) : deps.refreshMerged(planForBatch);

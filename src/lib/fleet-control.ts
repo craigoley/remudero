@@ -891,6 +891,26 @@ export function checkSharedPause(root: string, deps: SharedPauseGitDeps): string
   return sharedPauseReadDetail(ls, ls.sha ? resolveSharedPauseAnchor(ls.sha, deps) : null) ?? local;
 }
 
+/**
+ * W1-T14707: {@link checkSharedPause} answered from a shared read that began after this call, for a caller that has
+ * waited and must not act on a verdict older than its wait. A read already in flight began before the call, so it is
+ * awaited and one more is made. Local holds answer at once; a synchronous seam reads the origin directly as before.
+ */
+export async function checkSharedPauseFresh(root: string, deps: SharedPauseGitDeps): Promise<string | undefined> {
+  const local = pauseDetail(root);
+  if ((local && !isRecyclePauseDetail(local)) || !deps.runAsync) return checkSharedPause(root, deps);
+  const state = sharedPauseRefreshes.get(deps);
+  if (state === undefined) {
+    await prepareSharedPause(root, deps);
+  } else if (!state.stopped) {
+    if (state.inFlight) await state.pending;
+    // Reads never overlap: one begun by another caller after the read above settled is already fresh.
+    if (!state.inFlight) beginSharedPauseRefresh(deps, state);
+    await state.pending;
+  }
+  return checkSharedPause(root, deps);
+}
+
 function sharedPauseReadDetail(ls: SharedPauseLsRemote, anchor: SharedPauseAnchorInfo | null): string | undefined {
   if (ls.status === 0 && ls.sha) {
     if (anchor) {

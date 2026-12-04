@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
 import "#src/lib/live-analytics-snapshot-cache.js";
 import { OPS_CATALOG_REFRESHED_STEP, OPS_DISPATCH_SOURCE_REFRESH_MS } from "#src/cli/commands/daemon.js";
-import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
-import { consumeRestartInPlace, pauseDetail, requestPause, requestRestartInPlace, requestStop, stopDetail } from "#src/lib/fleet-control.js";
+import { runDaemon, type DaemonDeps, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
+import { checkSharedPause, checkSharedPauseFresh, consumeRestartInPlace, disposeSharedPauseRefresh, pauseDetail, requestPause,
+  requestRestartInPlace, requestStop, stopDetail, type SharedPauseGitDeps } from "#src/lib/fleet-control.js";
+import type { PlanTaskMover } from "#src/lib/plan-task-move-janitor.js";
+import { drainDetachedSweepActions } from "#src/lib/sweep.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { mergePlanBlobs, type Plan } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
@@ -201,4 +205,134 @@ test("W1-T14707 criterion 3: stop, pause and restart interrupt the wait before t
       assert.equal(summary.stopReason, control === "restart_requested" ? "stale" : "stopped");
     });
   }
+});
+
+const PENDING: OpsTaskDispatchRead = { outcome: "unavailable", reason: "source_pending" };
+const healthy = (): OpsTaskDispatchRead => ({ outcome: "selected", publicCommit: "a".repeat(40),
+  source: { outcome: "ok", plan: mergePlanBlobs([{ label: "ops", text: "[]\n" }]), opsCommit: "b".repeat(40), identityDigest: "c".repeat(64) } });
+
+test("W1-T14707 criterion 1: the janitor a pending cycle top starts is handed that cycle's hold, not the settled recapture's clear", async () => {
+  const plan = mergePlanBlobs([{ label: "public", text: planText(PUBLIC_TASK, 10) }]);
+  const source = deferredAnswer();
+  let answered = false;
+  const holds: Array<string | undefined> = [];
+  const mover: PlanTaskMover = { memory: {}, ports: {
+    readSwitch: () => ({ move: { outcome: "on", repository: REPOSITORY, checkoutDir: "" }, dispatch: { outcome: "on", repository: REPOSITORY, checkoutDir: "" } }),
+    readOpsCatalog: () => "ok",
+    readHeads: async ops => ({ ops, publicRepository: "fixture/public", publicCommit: "d".repeat(40), opsCommit: "e".repeat(40), key: "pin" }),
+    move: async (_pin, apply) => ({ status: 0, out: apply ? { step: "copy", applied: false, outcome: "fixture" } : { step: "copy" } }),
+    readPull: async () => ({ state: "OPEN" }),
+    onMain: async () => true,
+  } };
+  const batch = oneBatch(plan, {
+    now: () => new Date(),
+    readOpsTaskDispatch: () => answered ? healthy() : PENDING,
+    pendingOpsCatalogAnswer: () => ({ settled: source.promise, boundMs: 10_000 }),
+    planTaskMover: mover,
+  });
+  const standDowns = () => batch.rows.filter(row => row.step === "plan.move.stand_down");
+  for (let i = 0; i < 500 && standDowns().length === 0; i++) await delay(2);
+  const duringWait = [...standDowns()];
+  answered = true;
+  source.resolve();
+  const summary = await batch.run;
+  await drainDetachedSweepActions({ boundMs: 60_000 });
+  for (const row of batch.rows) if (row.step === "plan.move.stand_down") holds.push(String(row.detail ?? row.reason));
+  assert.deepEqual(summary.attempted, [PUBLIC_TASK]);
+  assert.equal(batch.rows.find(row => row.step === WAIT_STEP)?.outcome, "settled");
+  assert.deepEqual(duringWait.map(row => [row.reason, row.detail]), [["ops_dispatch_held", "source_pending"]],
+    "the janitor starts from the first capture, before the wait, with the hold it recorded");
+  assert.equal(holds[0], "source_pending");
+});
+
+test("W1-T14707 criterion 2: the boot's union read seeds the bound with full refreshes rotation archived, each counted once", async t => {
+  const fixture = coldCatalog(t);
+  const state = join(fixture.ledger, "..");
+  const at = (agoMs: number) => new Date(Date.now() - agoMs).toISOString();
+  const row = (agoMs: number, kind: string, duration_ms: number) => JSON.stringify({ ts: at(agoMs), run_id: "prior-daemon",
+    task_id: "DAEMON", step: OPS_CATALOG_REFRESHED_STEP, kind, duration_ms });
+  // Archived: nine full reads of 20-100 ms and one of 400 ms (newest); a revalidate never counts.
+  const archived = [20, 30, 40, 50, 60, 70, 80, 90, 100].map((ms, i) => row(600_000 - i * 1_000, "full", ms));
+  const newest = row(300_000, "full", 400);
+  archived.push(newest, row(290_000, "revalidate", 50_000));
+  const stamp = at(120_000).replace(/[:.]/g, "-");
+  writeFileSync(join(state, `ledger.${stamp}.ndjson.gz`), gzipSync(archived.join("\n") + "\n"));
+  // Rotation carried the newest full read forward into the live file: the same row in both.
+  writeFileSync(fixture.ledger, newest + "\n");
+  await fixture.start(async (plan, wired) => {
+    try {
+      assert.deepEqual(wired.readOpsTaskDispatch?.(plan), { outcome: "unavailable", reason: "source_pending" });
+      assert.equal(wired.pendingOpsCatalogAnswer?.()?.boundMs, 400, "before the union read only the live row is known");
+      const history = wired.readRestartHistory?.() ?? [];
+      assert.ok(history.some(line => line.includes(OPS_CATALOG_REFRESHED_STEP)), "the union read carries the refresh rows");
+      // p90 of the ten distinct full reads is 100; counting the carried row twice would make it 400.
+      assert.equal(wired.pendingOpsCatalogAnswer?.()?.boundMs, 100);
+    } finally {
+      fixture.answer();
+      await setImmediate();
+    }
+  });
+});
+
+test("W1-T14707 criterion 3: a shared PAUSE set late in the wait is read fresh before the batch is chosen", async t => {
+  const plan = mergePlanBlobs([{ label: "public", text: planText(PUBLIC_TASK, 10) }]);
+  const source = deferredAnswer();
+  let shared = false, verdict: string | undefined, freshReads = 0, done = false;
+  const batch = oneBatch(plan, {
+    now: () => new Date(),
+    readOpsTaskDispatch: () => PENDING,
+    pendingOpsCatalogAnswer: () => ({ settled: source.promise, boundMs: 10_000 }),
+    checkStop: () => done ? "fixture finished" : undefined,
+    // The shared reader serves its last completed read; only a fresh read sees the hold set during the wait.
+    checkPause: () => verdict,
+    checkPauseFresh: async () => { freshReads++; verdict = shared ? "shared hold: fixture" : undefined; return verdict; },
+    sleep: async () => { if (verdict) done = true; },
+  });
+  await setImmediate();
+  shared = true;
+  source.resolve();
+  const summary = await batch.run;
+  t.diagnostic(`fresh reads: ${freshReads}`);
+  assert.equal(freshReads, 1);
+  assert.equal(batch.rows.find(row => row.step === WAIT_STEP)?.outcome, "paused");
+  assert.deepEqual(batch.projected, [], "the fresh PAUSE wins before any batch projection");
+  assert.deepEqual(summary.attempted, []);
+});
+
+test("W1-T14707 criterion 3: the fresh shared PAUSE read awaits a read begun after the call, not one already in flight", async t => {
+  const { dir: root } = ownedFixtureDir(t, "ops-wait-shared-pause");
+  const anchor = "rmd-pause hold 42@other-host 2026-10-09T00:00:00Z\nsession: session-42\nreason: maintenance\nexpires: indefinite\n";
+  let held = false, lsReads = 0;
+  const gates: Array<() => void> = [];
+  const deps: SharedPauseGitDeps = {
+    run: () => ({ status: 1, stdout: "" }),
+    mintAnchor: () => "unused",
+    runAsync: async args => {
+      if (args[0] === "cat-file") return { status: 0, stdout: anchor };
+      lsReads++;
+      // The answer is the remote as the read began; the read settles only when the test lets it.
+      const answer = held ? { status: 0, stdout: "held-sha\trefs/rmd-pause/hold\n" } : { status: 0, stdout: "" };
+      await new Promise<void>(resolve => gates.push(resolve));
+      return answer;
+    },
+  };
+  t.after(() => disposeSharedPauseRefresh(deps));
+  const release = async () => { for (let i = 0; i < 50 && gates.length === 0; i++) await setImmediate(); gates.shift()?.(); };
+  assert.match(checkSharedPause(root, deps) ?? "", /cannot reach origin/, "a first read in flight holds");
+  // The PAUSE lands while that read is in flight; it answers absent.
+  held = true;
+  const fresh = checkSharedPauseFresh(root, deps);
+  await release();
+  await release();
+  assert.match(await fresh ?? "", /maintenance/, "the fresh read sees the hold the in-flight read could not");
+  assert.equal(lsReads, 2);
+  // With no read made yet, the fresh read is the first one.
+  const first: SharedPauseGitDeps = { ...deps, runAsync: async args => args[0] === "cat-file"
+    ? { status: 0, stdout: anchor } : { status: 0, stdout: "held-sha\trefs/rmd-pause/hold\n" } };
+  t.after(() => disposeSharedPauseRefresh(first));
+  assert.match(await checkSharedPauseFresh(root, first) ?? "", /maintenance/);
+  // A local PAUSE answers at once, without a shared read.
+  requestPause(root, "local fixture");
+  assert.match(await checkSharedPauseFresh(root, deps) ?? "", /local fixture/);
+  assert.equal(lsReads, 2);
 });
