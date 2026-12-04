@@ -389,6 +389,16 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["answered", "refused", "unavailable", "failed"],
   },
   {
+    // W1-T16022: shadow only; no gate, route, review step or judge reads this row.
+    step: "ci_risk.scored",
+    meaning:
+      "One advisory estimate, written as a review starts on a head, that the head's CI run fails: the pull " +
+      "request, the head, the fixed history model's version, the score from 0 to 1, the diff and branch features it " +
+      "read, and the path keys and branch word its public history table did not hold. A shadow review writes none.",
+    writer: ["runReview"],
+    outcomes: ["scored"],
+  },
+  {
     // W1-T12418: offline only; no live judge, gate or route reads this row.
     step: "judge_replay.batch",
     meaning:

@@ -58,6 +58,7 @@ import { loadMounts, mountsPath, resolveMount, type Mount } from "../../lib/moun
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import type { ReviewTriagePullRequest } from "../../lib/review-triage.js";
+import { CI_RISK_SCORED_STEP, ciRiskScoredRow } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -1866,6 +1867,8 @@ export async function runReview(host: ReviewCommandHost, args: {
       process.stderr.write(`review triage unavailable: ${error instanceof Error ? error.message : String(error)}\n`);
     });
   }
+  // W1-T16022: an advisory first-CI risk score for this head, recorded beside the triage. Shadow only: nothing reads it.
+  if (!args.shadow) log(CI_RISK_SCORED_STEP, ciRiskScoredRow({ prUrl, headSha, diff, headRefName: args.headRefName }));
   const scopeContext = reviewScopeContext(diff, task.files, reviewPlacementAdmitted(diff, args.headCheckoutDir, task.files, task.acceptance ?? []));
   const criteria = task.acceptance ?? [];
   const taskIdEvidence = await reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
