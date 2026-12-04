@@ -46,7 +46,8 @@ test("W1-T14038 criterion 1: the routed model's successful durations set its own
 type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean };
 
 async function review(t: TestContext, samples: Sample[],
-  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsShadow = undefined as "record-only" | "legacy-record-only" | "comparison" | undefined } = {}) {
+  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsShadow = undefined as "record-only" | "legacy-record-only" | "comparison" | undefined,
+    rotateBetween = false } = {}) {
   const repo = gitRepo({ scope: t, kind: "reviewer-duration-tail" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
@@ -135,6 +136,14 @@ async function review(t: TestContext, samples: Sample[],
           : [JSON.stringify(shadowRow)];
       });
       writeFileSync(ledgerPath, renamed.join("\n") + "\n");
+    }
+    // A routine rotation between passes keeps only the decision-relevant rows (ledger.ts DECISION_RELEVANT_LEDGER_STEPS).
+    if (rotateBetween) {
+      for (let i = 0; i < 100; i++) {
+        writeFileSync(ledgerPath, `${JSON.stringify({ run_id: `noise-${i}`, task_id: "NOISE", step: "ci.polling", detail: "x".repeat(80) })}\n`,
+          { flag: "a" });
+      }
+      assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 1024 }).rotated, true);
     }
     }
     const verdict = verdicts.at(-1)!;
@@ -229,6 +238,9 @@ test("each duration-tail stop already withheld at an input doubles the next revi
   const legacy = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "legacy-record-only" });
   assert.deepEqual(legacy.aborted, [0]);
   assert.equal(legacy.verdict.state, "success");
+  // A routine rotation keeps that run's receipt, so the legacy stop still doubles the next bound (200, not 100).
+  const rotated = await review(t, [{ ms: 101 }, { ms: 250 }], { passes: 2, priorAsShadow: "legacy-record-only", rotateBetween: true });
+  assert.deepEqual(rotated.stopped.map(row => [row.bound_ms, row.prior_tail_stops]), [[100, 0], [200, 1]]);
   // A comparison shadow's tail stop is a diagnostic: the real review keeps its first bound and stops at 100 again.
   const comparison = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "comparison" });
   assert.deepEqual(comparison.aborted, [0, 1]);
@@ -271,6 +283,7 @@ test("an input withheld only by duration-tail stops on every eligible provider r
 test("a record-only judge's withheld duration-tail stop survives ledger rotation", () => {
   const shadowStep = reviewerShadowStep("review.semantic_incomplete", true);
   assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(shadowStep), true);
+  assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(REVIEW_RECORDED_STEP), true);
   const dir = mkdtempSync(join(tmpdir(), "rmd-tail-rotation-"));
   const ledgerPath = join(dir, "ledger.ndjson");
   try {
