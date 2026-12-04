@@ -50,7 +50,9 @@ import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
 import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
-import { landReviewFindingsAsync, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult } from "../../lib/feedback-landing.js";
+import {
+  landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
+} from "../../lib/feedback-landing.js";
 import { defaultOpsCatalogApi, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { loadMounts, mountsPath, resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
@@ -1361,7 +1363,7 @@ export function defaultReviewFollowUpFiler(ledgerPath: string): ReviewFollowUpFi
 export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: string, entryIds: readonly string[]): Promise<string | undefined> {
   const destination = planDestinationRepository(stateDir);
   if (destination.outcome === "off") return "the plan destination is off, so queued feedback lands in the public repository";
-  if (destination.outcome === "unreadable" || !existsSync(join(destination.checkoutDir, ".git"))) {
+  if (destination.outcome === "unreadable" || !planDestinationCheckoutPresent(destination.checkoutDir)) {
     return "the plan destination could not be determined, so where the feedback would land is unknown";
   }
   if (!destination.kinds.includes("feedback")) {
