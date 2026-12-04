@@ -57,7 +57,7 @@ const RED = [check("ci", "failure"), check("test-slow", "success"), check("cover
 /** The head's own checks have not registered yet, so the head concluded nothing and main walks back. */
 const HEAD_CHECKS: Check[] = [];
 
-function harness(world: { runs: Run[]; jobs: Record<number, Check[]>; commits: ReadonlyArray<[string, number]> }) {
+function harness(world: { runs: Run[]; jobs: Record<number, Check[]>; commits: ReadonlyArray<[string, number]>; headChecks?: Check[] }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t7757-`));
   const rows: Record<string, unknown>[] = [];
   const jobsRead: number[] = [];
@@ -67,7 +67,7 @@ function harness(world: { runs: Run[]; jobs: Record<number, Check[]>; commits: R
       const path = args[1]!;
       if (path === "repos/o/r") return { default_branch: "main" };
       if (path === "repos/o/r/commits/main") return { sha: HEAD };
-      if (path.includes("/check-runs?")) return { check_runs: HEAD_CHECKS };
+      if (path.includes("/check-runs?")) return { check_runs: world.headChecks ?? HEAD_CHECKS };
       if (path.endsWith("/status")) return { statuses: [] };
       if (path.includes("/actions/runs?")) return { workflow_runs: world.runs };
       if (path.startsWith("repos/o/r/commits?")) return commitsPage(world.commits);
@@ -147,6 +147,23 @@ test("W1-T7757: a newer commit with required checks still running reads pending,
     assert.ok(String(observed.reason).includes(NEWER), "names the pending commit");
     assert.ok(String(observed.reason).includes(OLDER), "names the older green commit");
     assert.deepEqual(observed.pending_checks, ["test-slow"], "coverage-ratchet is a known vacuous pass, never pending evidence");
+    // W1-T15908: the older commit's own run concluded green, and the row says so beside main's undetermined state.
+    assert.deepEqual([observed.decided_by_sha, observed.ci_sha, observed.ci_state], [OLDER, OLDER, "green"]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("W1-T15908: a red main-tripwire beside green required checks turns main red but leaves the head's own CI green", async () => {
+  // GitHub runs CI and main-tripwire as separate workflows on a main push. The tripwire's red is main's state, not the
+  // required checks' conclusion: ci_state records what CI concluded on the merge commit.
+  const h = harness({ runs: [run(1, HEAD, "success")], jobs: { 1: GREEN }, commits: COMMITS,
+    headChecks: [...GREEN, check("main-tripwire", "failure")] });
+  try {
+    const observed = await h.observe();
+    assert.equal(observed.state, "red");
+    assert.match(String(observed.reason), /main-tripwire is red/, "the tripwire decided main's red");
+    assert.deepEqual([observed.ci_sha, observed.ci_state], [HEAD, "green"]);
   } finally {
     h.cleanup();
   }

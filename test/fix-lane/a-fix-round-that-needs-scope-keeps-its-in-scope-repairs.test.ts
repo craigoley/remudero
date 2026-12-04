@@ -25,7 +25,10 @@ const original = "original\n";
 const repair = "repaired\n";
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 
-async function fixScope(requested: string, edits: Record<string, string>, fault?: "push-misses" | "push-throws" | "head-moved") {
+type Row = { step: string } & Record<string, unknown>;
+
+async function fixScope(requested: string, edits: Record<string, string>, fault?: "push-misses" | "push-throws" | "head-moved",
+  seed: (start: string) => Row[] = () => []) {
   const repo = gitRepo();
   const remote = gitRepo({ bare: true });
   repo.git("config", "user.name", "Fixture");
@@ -48,7 +51,7 @@ async function fixScope(requested: string, edits: Record<string, string>, fault?
   repo.git("push", "-q", "origin", branch);
   const start = repo.git("rev-parse", "HEAD");
   const remoteHead = () => remote.git("rev-parse", `refs/heads/${branch}`);
-  const rows: Array<{ step: string } & Record<string, unknown>> = [];
+  const rows: Row[] = seed(start).map((row) => ({ task_id: taskId, pr_number: 7, ...row }));
   const issues: string[] = [];
   let pushes = 0;
   const review = {
@@ -198,4 +201,39 @@ test("W1-T13377 criterion 2: a blocked-only edit or a moved head leaves the remo
   assert.equal(moved.head, moved.start);
   assert.equal(moved.repo.git("log", "-1", "--format=%s"), "concurrent head");
   assert.match(String(moved.rows.find((row) => row.step === "implement.harness_commit_refused")?.reason), /branch moved/);
+});
+
+test("a path-not-changed refusal after a partial repair is carried to the repaired head instead of escalated", async () => {
+  const { start, head, pushes, rows, issues, result } = await fixScope(refused, { [declared]: repair });
+  assert.equal(result.outcome, "stood_down");
+  assert.equal(pushes, 1);
+  assert.notEqual(head, start);
+  assert.equal(issues.length, 0);
+  const scopeRows = rows.filter((row) => row.step === "fix.scope_amendment");
+  assert.ok(scopeRows.some((row) => row.head_sha === start && row.outcome === "refused" && row.reason === "path-not-changed"));
+  assert.ok(!scopeRows.some((row) => String(row.outcome).endsWith("-escalated")));
+  const carried = scopeRows.at(-1);
+  assert.equal(carried?.outcome, "refused");
+  assert.equal(carried?.reason, "path-not-changed");
+  assert.equal(carried?.detail, refused);
+  assert.deepEqual(carried?.paths, [refused]);
+  assert.equal(carried?.head_sha, head);
+  assert.equal(carried?.carried_from, start);
+  assert.equal(rows.find((row) => row.step === "fix.done")?.pushed_head_sha, head);
+});
+
+test("a path-not-changed refusal already carried to this head escalates after the next partial repair", async () => {
+  const { start, head, pushes, rows, issues, result } = await fixScope(refused, { [declared]: repair }, undefined, (at) => [{
+    step: "fix.scope_amendment", outcome: "refused", reason: "path-not-changed", detail: refused, paths: [refused],
+    head_sha: at, carried_from: "0".repeat(40),
+  }]);
+  assert.equal(result.outcome, "stood_down");
+  assert.equal(pushes, 1);
+  assert.notEqual(head, start);
+  assert.equal(issues.length, 1);
+  assert.ok(issues[0].includes(refused));
+  const escalated = rows.findLast((row) => row.step === "fix.scope_amendment");
+  assert.equal(escalated?.outcome, "refused-escalated");
+  assert.equal(escalated?.head_sha, head);
+  assert.ok(!rows.some((row) => row.step === "fix.scope_amendment" && row.head_sha === head && row.carried_from !== undefined));
 });

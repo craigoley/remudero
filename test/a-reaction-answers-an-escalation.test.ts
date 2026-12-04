@@ -92,7 +92,7 @@ function fakeGateway(
     listComments: () => [],
     listReactions: () => reactions,
     reactPlusOne: () => assert.fail("a reaction answer never reacts to a comment"),
-    reactPlusOneOnIssue: (issueNumber) => {
+    acknowledgeIssueReaction: (issueNumber) => {
       reactedOnIssue.push(issueNumber);
     },
   };
@@ -275,7 +275,7 @@ async function withShim<T>(routes: GhShimRoute[], fn: (calls: () => string[]) =>
   }
 }
 
-test("W1-T4676: ghEscalationAnswerGateway reads issue reactions over REST and acknowledges with +1 on the issue", async () => {
+test("W1-T4676: ghEscalationAnswerGateway reads issue reactions over REST and acknowledges with eyes on the issue", async () => {
   const reactions = JSON.stringify([
     { id: 7001, content: "+1", user: { login: "craigoley", type: "User" } },
     { id: 7002, user: null },
@@ -287,8 +287,8 @@ test("W1-T4676: ghEscalationAnswerGateway reads issue reactions over REST and ac
       { id: 7001, content: "+1", authorLogin: "craigoley", authorType: "User" },
       { id: 7002, content: "", authorLogin: "", authorType: "User" },
     ]);
-    gateway.reactPlusOneOnIssue!(31);
-    assert.ok(calls().some((c) => c.includes("repos/o/r/issues/31/reactions") && c.includes("content=+1")));
+    gateway.acknowledgeIssueReaction!(31);
+    assert.ok(calls().some((c) => c.includes("repos/o/r/issues/31/reactions") && c.includes("content=eyes")));
     assert.ok(!calls().some((c) => c.includes("body=")), "never posts a comment");
     assert.ok(
       !calls().some((c) => c.includes("issues/comments/") && c.includes("content=+1")),

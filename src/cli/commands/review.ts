@@ -13,7 +13,10 @@ import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRe
 import { canonicalScopeRefusal as gateCanonicalScopeRefusal, isPlanOnlyDiff, readOpsScopeAtMergeBase } from "../../../scripts/acceptance-author-gate.mjs";
 import { changedFilesInDiff } from "../../lib/dep-review.js";
 import { extractReviewFindings, recordReviewFindings, type FindingCapture } from "../../lib/review-findings.js";
-import { fileReviewFollowUps, liveReviewFollowUpFilingPorts, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult } from "../../lib/review-follow-up-filing.js";
+import {
+  fileReviewFollowUps, liveReviewFollowUpFilingPorts, reviewFollowUpEntryId, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult,
+} from "../../lib/review-follow-up-filing.js";
+import { feedbackEntryRepoPath } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -50,12 +53,15 @@ import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
 import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
-import { landReviewFindingsAsync, reviewFindingsRelPath, type LandFeedbackResult } from "../../lib/feedback-landing.js";
+import {
+  landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
+} from "../../lib/feedback-landing.js";
 import { defaultOpsCatalogApi, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { loadMounts, mountsPath, resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import type { ReviewTriagePullRequest } from "../../lib/review-triage.js";
+import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -115,6 +121,8 @@ export interface ReviewCommandHost {
   reviewSubjectGit(repoDir: string, argv: string[]): string;
   /** W1-T12419: the shadow decision-model triage of a pull request before its review. Absent ⇒ no triage. */
   triagePullRequest?(config: Config, pr: ReviewTriagePullRequest): Promise<unknown>;
+  /** W1-T16022 test seam: reads the reviewed head's own diff for the advisory CI-risk row. Default {@link readCiRiskDiff}. */
+  readCiRiskDiff?: CiRiskDiffReader;
   /** W1-T15389: the fix round's branch claim key (run-task's fixBranchClaimKey). Absent ⇒ no fix claim is read. */
   fixBranchClaimKey?(owner: string, repo: string, branch: string): string;
 }
@@ -1354,14 +1362,54 @@ export function defaultReviewFollowUpFiler(ledgerPath: string): ReviewFollowUpFi
   return (input) => fileReviewFollowUps(input, ports);
 }
 
+/** W1-T15995: why an ops-catalog task's follow-ups would not stay private on this host, or undefined when they would.
+ *  It asks the landing sweep's own rule (sweepWithPlanDestination, queuedRecordHome), so the two cannot disagree:
+ *  feedback routes to the destination only while it is named, takes the feedback kind and has a checkout, and an
+ *  entry the public checkout or its origin/main already holds keeps landing there. */
+export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: string, entryIds: readonly string[]): Promise<string | undefined> {
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome === "off") return "the plan destination is off, so queued feedback lands in the public repository";
+  if (destination.outcome === "unreadable" || !planDestinationCheckoutPresent(destination.checkoutDir)) {
+    return "the plan destination could not be determined, so where the feedback would land is unknown";
+  }
+  if (!destination.kinds.includes("feedback")) {
+    return "the plan destination does not take the feedback kind, so queued feedback lands in the public repository";
+  }
+  for (const id of entryIds) {
+    if (await queuedRecordHome(publicRoot, destination.checkoutDir, feedbackEntryRepoPath(id), true) === "public") {
+      return "an entry for this pull request is already held by the public repository, so an update would land there";
+    }
+  }
+  return undefined;
+}
+
 /** W1-T15491: runs after the status and comment post, so it can change no verdict. A review without follow-ups, or
  *  without a pull request number, files nothing; a failure is one row, never thrown. */
-export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, input: Omit<ReviewFollowUpFilingInput, "prNumber"> &
-  { prNumber: number | undefined }, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
-  const { prNumber } = input;
+export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, input: Omit<ReviewFollowUpFilingInput, "prNumber"> & {
+  prNumber: number | undefined;
+  /** W1-T15995: an ops-catalog task's follow-ups file only where `opsWithheld` finds a private destination. */
+  catalog?: "public" | "ops";
+  opsWithheld?: (entryIds: readonly string[]) => Promise<string | undefined>;
+}, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
+  const { prNumber, catalog, opsWithheld, ...filing } = input;
   if (filer === null || input.followUps.length === 0 || prNumber === undefined) return;
+  if (catalog === "ops") {
+    const ids = [...new Set(input.followUps.map((f) => reviewFollowUpEntryId(input.owner, input.repo, prNumber, f.criterion)))];
+    let withheld: string | undefined;
+    try {
+      withheld = opsWithheld === undefined ? "no private plan destination check was given" : await opsWithheld(ids);
+    } catch (error) {
+      // A check that cannot answer withholds: the follow-ups stay private, and the reason carries the error.
+      withheld = `the plan destination check failed (${String((error as Error)?.message ?? error)})`;
+    }
+    if (withheld !== undefined) {
+      log(REVIEW_FOLLOW_UP_FILING_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, follow_ups: input.followUps.length,
+        withheld: true, reason: `withheld: ${withheld}; an ops-catalog task's follow-ups stay in their private review.follow_up_finding rows` });
+      return;
+    }
+  }
   try {
-    const result = await filer({ ...input, prNumber });
+    const result = await filer({ ...filing, prNumber });
     log(REVIEW_FOLLOW_UP_FILED_STEP, { pr_number: prNumber, head_sha: input.headSha, ...result });
   } catch (error) {
     log(REVIEW_FOLLOW_UP_FILING_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, follow_ups: input.followUps.length,
@@ -1839,6 +1887,12 @@ export async function runReview(host: ReviewCommandHost, args: {
     void host.triagePullRequest(args.config, { prUrl, headSha, title: task.title ?? task.id, diff }).catch((error: unknown) => {
       process.stderr.write(`review triage unavailable: ${error instanceof Error ? error.message : String(error)}\n`);
     });
+  }
+  // W1-T16022: an advisory first-CI risk score for this head, recorded beside the triage. Shadow only: nothing reads it.
+  // The score reads the diff of exactly this head, not the fetched PR diff a push during the review can move.
+  if (!args.shadow) {
+    void ciRiskRowForHead({ prUrl, headSha, headRefName: args.headRefName, checkoutDir: args.headCheckoutDir }, host.readCiRiskDiff)
+      .then((row) => log(CI_RISK_SCORED_STEP, row));
   }
   const scopeContext = reviewScopeContext(diff, task.files, reviewPlacementAdmitted(diff, args.headCheckoutDir, task.files, task.acceptance ?? []));
   // W1-T14974: the hosted gate bounds a public task's diff by its files: but cannot read the ops catalog, and this lane
@@ -2986,7 +3040,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   await fileFollowUpsAfterPost(args.fileReviewFollowUps ?? defaultReviewFollowUpFiler(args.ledgerPath), {
     owner, repo, prNumber: reviewPrNumber(prUrl), headSha, provider: evaluatorProvenance.provider ?? "unknown",
     model: evaluatorProvenance.servedModel ?? evaluatorProvenance.routedModel ?? evaluatorProvenance.requestedModel ?? "unknown",
-    followUps: followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true) }, log);
+    followUps: followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true), catalog: task.catalog,
+    opsWithheld: (ids) => opsFollowUpsWithheldReason(dirname(args.ledgerPath), repoRoot, ids) }, log);
   await deliverReviewNotesAfterPost({
     catalog: task.catalog, owner, repo, prNumber: reviewPrNumber(prUrl), headSha,
     notes: reviewNoteFindings(findingCapture.findings, (n) => verdict.criteria[n - 1]?.holdout === true),

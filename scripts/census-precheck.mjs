@@ -1648,6 +1648,15 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T14832: this census walks src/ for plan readers, so a source file that names loadPlan, planInventory or
+  // tasks.yaml at head or base, the baseline, or the suite asks it. A fixture tree that never had the suite starts no child.
+  { testFile: "test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts", gitFree: true,
+    trigger: ({ changed, readHead, readBase }) => changed.some((p) => [
+      "scripts/plan-reader-catalog-baseline.json", "test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts",
+    ].includes(p) || (p.startsWith("src/") && p.endsWith(".ts") &&
+      [readHead?.(p), readBase?.(p)].some((text) => /loadPlan|planInventory|tasks\.yaml/.test(text ?? ""))))
+      && readHead?.("test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts") != null,
+    remedy: "classify every plan reader in scripts/plan-reader-catalog-baseline.json" },
   { testFile: "test/rules/a-generic-or-async-fixture-builder-is-counted-by-the-fixture-copy-census.test.ts", gitFree: true,
     trigger: ({ changed }) => changed.some((p) =>
       [FIXTURE_BUILDER_FORMS_SUITE, FIXTURE_COPY_BASELINE, "scripts/fixture-copy-census.mjs"].includes(p)),
@@ -1715,6 +1724,15 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/rules/a-stalled-shard-checkout-times-out-and-retries.test.ts",
     ].includes(p)) && readHead?.("test/rules/a-stalled-shard-checkout-times-out-and-retries.test.ts") != null,
     remedy: "keep each shard lane's first checkout bounded at 3 minutes with continue-on-error, followed by one retry checkout" },
+  // W1-T15950: the mutation-ratchet split suite reads ci.yml, ci-gate.yml, stryker.conf.json, classify.ts and the split
+  // script, so an edit to any of them asks the suite before the push. A fixture tree that never had the suite starts no child.
+  { testFile: "test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts", gitFree: true,
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      ".github/workflows/ci.yml", ".github/workflows/ci-gate.yml", "stryker.conf.json", "src/lib/classify.ts",
+      "scripts/mutation-split.mjs", "scripts/census-precheck.mjs",
+      "test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts",
+    ].includes(p)) && readHead?.("test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts") != null,
+    remedy: "keep both mutation-ratchet halves inside 32m at the measured cold pace, and keep both halves taking their split from scripts/mutation-split.mjs" },
   // W1-T15177: the proof-discrimination concurrency suite reads that one workflow, so an edit to it asks the suite
   // before the push. A fixture tree that never had the suite starts no child.
   { testFile: "test/rules/a-newer-proof-discrimination-run-cancels-the-older-one.test.ts", gitFree: true,

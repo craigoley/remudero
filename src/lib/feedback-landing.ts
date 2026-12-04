@@ -1602,8 +1602,9 @@ export function planDestinationLandingOpts<O extends LandFeedbackOpts | LandFeed
   };
 }
 
-/** W1-T12203: a queued record lands where a checkout or its origin/main holds it. A new record follows the switch. */
-async function queuedRecordHome(root: string, checkoutDir: string, rel: string, kindOn: boolean): Promise<"public" | "destination"> {
+/** W1-T12203: a queued record lands where a checkout or its origin/main holds it. A new record follows the switch.
+ *  W1-T15995: exported so a review's ops follow-up guard reads the very rule this sweep routes by. */
+export async function queuedRecordHome(root: string, checkoutDir: string, rel: string, kindOn: boolean): Promise<"public" | "destination"> {
   const onMain = async (dir: string): Promise<boolean> => {
     try {
       await defaultGitAsync(dir)(["cat-file", "-e", `origin/main:${rel}`]);
@@ -1621,6 +1622,12 @@ async function queuedRecordHome(root: string, checkoutDir: string, rel: string, 
   return kindOn ? "destination" : "public";
 }
 
+/** W1-T15995: whether the plan destination's checkout exists. The sweep holds queued feedback while it does not, and a
+ *  review's ops follow-up guard asks the same predicate, so the two read one rule. */
+export function planDestinationCheckoutPresent(checkoutDir: string): boolean {
+  return existsSync(join(checkoutDir, ".git"));
+}
+
 async function sweepWithPlanDestination(
   root: string,
   opts: Omit<SweepFeedbackLandingAsyncOpts, "planPrPreflight">,
@@ -1632,7 +1639,7 @@ async function sweepWithPlanDestination(
   // With `feedback` out of the kinds and nothing queued, the kind is off: the pass is today's pass, with no added row.
   const kindOn = named.outcome === "named" && named.kinds.includes("feedback");
   if (named.outcome === "named" && !kindOn && queued.length === 0) return sweepFeedbackLandingAsync(root, opts);
-  if (named.outcome === "unreadable" || !existsSync(join(named.checkoutDir, ".git"))) {
+  if (named.outcome === "unreadable" || !planDestinationCheckoutPresent(named.checkoutDir)) {
     // A queued record has no known repository while the switch cannot be read: it waits in the queue.
     const reason = named.outcome === "unreadable" ? named.reason : "the plan destination checkout is not a git checkout";
     const log = opts.log;

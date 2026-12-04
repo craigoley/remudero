@@ -1,7 +1,8 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinalizer } from "./lib/followup-filing.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
-import type { OpsCatalogApi } from "./lib/ops-catalog-source.js";
+import type { OpsCatalogApi, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
+import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
   buildSweepEffects as buildSweepEffectsFromModule,
@@ -1955,7 +1956,7 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, dispatchesWithoutNewOwnedPr, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, dispatchesWithoutNewOwnedPr, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
 import { fleetAnswerAtHead, recordFleetAnswer } from "./lib/sweep.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, prAddedLinesFromPullFiles, failingSourceFilesFromCiFailures, failingTestFilesFromCiFailures, projectMergedTaskCandidates, actionableGateFailuresFromReasons, armOutcomeArmed, dispatchFixSpent, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, isFleetOwnedRunBranch, splitOpenPrOwnership, checksStateFromRollup, checksPendingSinceFromRollup, CI_GATE_CHECK_NAME, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, deriveDisposition, diffCoverageReport, fixCeilingInForce, fixDispatchBudget, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, renderClarificationQuestion, renderSweepSummary, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, runCreditBackfill, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, runSweep, runSweepLightPass, runLightPassReadyRefresh, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, withFullSweepRepairAdmission, redQualityGateNames, stillRedRequiredNames, terminalStateReason, toQuestionEntry, usableInstrumentEntanglementPaths, type ActionableGateFailure, type ArmedStalledPr, type CiFailure, type ClarificationQuestion, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MemoryGovernorResult, type MergeConflictEvidence, type OpenPrView, type PlanScopedFixRoundInput, type ReviewDispatchMode, type ReviewReuseInputs, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type PostReviewStallVerdict, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, type UncreditableHeadReason, ABSENT_REPUSH_CAP, DEFAULT_FIX_CLASSES, buildSweepEffects as buildSweepEffectsFromLib, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, currentPlanIneligibilityReason, defaultSweepGhRun, dispatchFixCatchOutcome, discriminateReviewReuse, discriminateReviewReuseAsync, escalationTaskIdFor, fixDispatchErrorClass, fixDispatchSignalDeath, fixHeadAcceptable, fixRungTaskFor, foreignHeadIsStuck, isDispatchedRunBranch, detectPostReviewStall, isCappedReviewOrphanEscalation, proofDiscriminationEvidenceFromCriteria, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, sweepArmTaskId, uncreditableHeadReason, planOnlyRunBranchReceipts, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, trackRepairLadder, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, type FixRoundBranchClaim, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
@@ -3403,13 +3404,21 @@ export function buildEscalationTriageRuntime(
           return planAmendmentReceipt(e.taskId, result);
         },
         rekick_once: (e) => {
-          if (io.kick) io.kick(e);
-          else {
-            const task = loadPlan(join(root, "plan", "tasks.yaml")).byId.get(e.taskId);
+          const receipt = `one dispatch requested for ${e.taskId}; clear its kick marker to undo`;
+          if (io.kick) {
+            io.kick(e);
+            return receipt;
+          }
+          const publicPlan = loadPlan(join(root, "plan", "tasks.yaml"));
+          const kick = (task: Task | undefined) => {
             if (!task || !taskAwaitsAmendment(task)) throw new Error("task is not dispatchable");
             requestKick(config.root, e.taskId, "escalation-triage", repo);
-          }
-          return `one dispatch requested for ${e.taskId}; clear its kick marker to undo`;
+            return receipt;
+          };
+          const publicTask = publicPlan.byId.get(e.taskId);
+          const ops = publicTask === undefined ? readEscalationOpsSnapshot(join(config.root, "state")) : undefined;
+          if (ops === undefined) return kick(publicTask);
+          return ops.then(snapshot => kick(catalogReferentPlan(publicPlan, snapshot).byId.get(e.taskId)));
         },
         fleet_answer: (e, taken) => recordFleetAnswer(e, taken?.constraint, deps),
         apply_default: (e) => {
@@ -6520,7 +6529,9 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
     ? deps.preflight(tree, sha, { ...meta, headRef: pr.headRefName })
     : planPrPreflightAtCommitAsync(tree, sha, { ...meta, headRef: pr.headRefName }, { log: deps.log });
   let roundId: string | undefined;
+  const target = ownerRepoFromPrUrl(pr.prUrl);
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
+    ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-conflict" });
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
@@ -6611,7 +6622,9 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     : planPrPreflightAtCommitAsync(tree, sha, { ...meta, headRef: pr.headRefName }, { log: deps.log });
   const files = input.task.files.filter((path) => isInPlanScope(path) && !path.split("/").includes(".."));
   let roundId: string | undefined;
+  const target = ownerRepoFromPrUrl(pr.prUrl);
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
+    ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-gate" });
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
@@ -19665,8 +19678,12 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
   let credited: CreditedMergedIds;
   try { credited = deps.creditedMergedIds(context.plan); }
   catch (error) { void error; deps.log?.("plan.reconcile.unknown", { reason: "credit-projection-unreadable" }); return undefined; }
-  const publicInput = buildPublicPlanReconcileInput({ ...deps, creditedMergedIds: () => credited });
-  if (!publicInput) return undefined;
+  const basePublicInput = buildPublicPlanReconcileInput({ ...deps, creditedMergedIds: () => credited });
+  if (!basePublicInput) return undefined;
+  const publicInput = {
+    ...basePublicInput,
+    ...protectInFlightCatalogMoves(basePublicInput, context.plan, context.inFlightMovedIds),
+  };
   const target = context.destination, pin = context.commit, ops = context.opsPlan;
   if (context.outcome !== "ok" || !target || !pin || !ops || ops.tasks.length === 0) return { ...publicInput, catalogOutcome: context.outcome };
   const sources = new Map<string, string>(), taskPaths = new Map<string, string>();
@@ -19706,9 +19723,7 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
     ...publicInput,
     catalogOutcome: "ok",
     // These are reducer rows, not source files or public serializers. Landing reads pinned source bytes above.
-    shards: [...publicInput.shards, ...ops.tasks.map(task => ({ taskId: task.id,
-      text: `- id: ${task.id}\n  status: ${task.status}\n${task.retirement ? "  retirement: retained\n" : ""}` }))],
-    isCreditedMerged: id => credited.has(id),
+    shards: [...publicInput.shards, ...ops.tasks.map(catalogStatusReconcileRow)],
     land: writes => {
       let landed = 0; const held: PlanReconcileHeld[] = [];
       const pub = writes.filter(write => !opsById.has(write.taskId)), selected = writes.filter(write => opsById.has(write.taskId));
@@ -29663,11 +29678,20 @@ export function issueRevalidationRunTaskPorts(
     reconcile?: Pick<NonNullable<Parameters<typeof buildEscalationReconcileCandidates>[5]>, "github" | "evidenceRootFor" | "creditIo">;
     spawn?: Parameters<typeof issueRevalidationJudgeText>[0]["spawn"];
   } = {},
-): Pick<IssueRevalidationPorts, "hasReferent" | "referentVerdicts"> & { judgeText: ReturnType<typeof issueRevalidationJudgeText> } {
+): Pick<IssueRevalidationPorts, "hasReferent" | "referentVerdicts"> & {
+  refreshReferentPlan: () => Promise<void>;
+  judgeText: ReturnType<typeof issueRevalidationJudgeText>;
+} {
   const { owner, repo, repoRoot, stateDir, log } = ctx;
   let plan: Plan | undefined;
-  const planNow = (): Plan => (plan ??= (seams.loadPlan ?? (() => loadPlan(ctx.planPath ?? resolveRepoLayout(ctx.planRoot ?? repoRoot).planMonolith)))());
+  let opsSnapshot: OpsCatalogSnapshot | undefined;
+  const load = seams.loadPlan ?? (() => loadPlan(ctx.planPath ?? resolveRepoLayout(ctx.planRoot ?? repoRoot).planMonolith));
+  const planNow = (): Plan => (plan ??= catalogReferentPlan(load(), opsSnapshot));
   return {
+    refreshReferentPlan: async () => {
+      opsSnapshot = await readEscalationOpsSnapshot(stateDir);
+      plan = undefined;
+    },
     hasReferent: (issue) => {
       const taskId = issueTaskId(issue) ?? "";
       return /^PR-\d+$/.test(taskId) || planNow().byId.has(taskId) ||
@@ -30050,6 +30074,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       return selectorShadowGardenPass(d, owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions));
     }
     case "flow":
+      if (ctx.isSelf === false) {
+        return flowGardenPass(deps("flow"), owner, repo,
+          () => { throw new Error("managed flow cannot mint a task id"); }, { shadow: true });
+      }
       return flowGardenPass(deps("flow"), owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         { admission: { owner, repo, settings: config.contributorAdmission } });
     // W1-T8864: every open issue re-checked against current evidence. Shadow until the operator flips
@@ -30060,11 +30088,19 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const managed = ctx.isSelf === false, repository = `${owner}/${repo}`;
       const checkout = ctx.targetRoot ?? repoRoot;
       const gardenLog = managed ? (step: string, extra: Record<string, unknown> = {}) => log(step, { ...extra, repository }) : log;
-      return issueRevalidationGardenPass(stateDir, productionIssueRevalidationPorts({
+      const { refreshReferentPlan, ...referents } = issueRevalidationRunTaskPorts({
+        owner, repo, repoRoot, stateDir, log: gardenLog, planRoot: checkout, planPath: managed ? ctx.planPath : undefined,
+      });
+      const ports = productionIssueRevalidationPorts({
         owner, repo, stateDir, repoRoot: checkout, landingStateRoot: config.root, operatorLogins: config.operatorGithubLogins, log: gardenLog,
         ...(managed ? { managedTarget: true, policy: () => issueRevalidationPolicyForTarget(loadIssueRevalidationPolicy(), false) } : {}),
-        ...issueRevalidationRunTaskPorts({ owner, repo, repoRoot, stateDir, log: gardenLog, planRoot: checkout, planPath: managed ? ctx.planPath : undefined }),
-      }), undefined, managed ? repository : undefined);
+        ...referents,
+      });
+      return issueRevalidationGardenPass(stateDir, { ...ports, listOpenIssues: async () => {
+        const issues = await ports.listOpenIssues();
+        if (!managed && issues.length > 0) await refreshReferentPlan();
+        return issues;
+      } }, undefined, managed ? repository : undefined);
     }
     case "evidence-coverage":
       return withDue(() => {
@@ -34397,6 +34433,7 @@ export async function sweepEscalationReconcile(
   const candidates = opts.tickRead?.escalationCandidates ?? await buildEscalationReconcileCandidatesAsync(owner, repo, plan, ledgerPath, log, {
     issues: opts.issues,
     github: opts.github,
+    opsStateDir: dirname(ledgerPath),
     onIntake: (i) => {
       intake = i;
     },
