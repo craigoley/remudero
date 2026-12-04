@@ -20,6 +20,33 @@ export const SETTLED_OUTCOME_SOURCES = {
   risk: { options: TYPED_ANSWER_OUTCOME_MAP.risk!, defaultQuestion: "risk" },
 } as const;
 
+/**
+ * W1-T15908: the LIVE settled-outcome sources, beside the replay corpus's own table. Each role names the evidence that
+ * settles a live answer and the class each of its options belongs to; an answer is correct when its class is the
+ * settled class. The replay corpus above stays risk only, so its sampling and parsing do not change.
+ * - fix-progress: the pull request's terminal state. Merged within {@link FIX_PROGRESS_SETTLE_DAYS} days of the judgment
+ *   is progress; closed, merged later, or still open after that many days is stop.
+ * - ci-judge: the merged pull request's post-merge CI on main (`main.health.observed` on its merge commit). Red is
+ *   widen, green is no_change. Every arm's answer is read on these three options, whatever shape it answered in.
+ * - refresh-value: the pull request's next review at a new head. A verdict different from the last one before the
+ *   judgment is overlap; the same verdict is independent.
+ * A RECORD, NEVER A DECISION INPUT: no gate, route, pool bar or gardener reads a settled score.
+ */
+export const LIVE_SETTLED_OUTCOME_SOURCES = {
+  "fix-progress": { evidence: "pull-request-terminal",
+    classes: { continue: "progress", "change-approach": "progress", escalate: "stop", harness: "stop" } },
+  "ci-judge": { evidence: "post-merge-main-ci", classes: { escalate_full: "widen", add_suites: "widen", no_change: "no_change" } },
+  "refresh-value": { evidence: "next-review-at-new-head", classes: { overlap: "overlap", independent: "independent" } },
+} as const satisfies Record<string, { evidence: string; classes: Readonly<Record<string, string>> }>;
+
+export type LiveSettledRole = keyof typeof LIVE_SETTLED_OUTCOME_SOURCES;
+/** W1-T15908: a fix-progress judgment settles as progress only when its pull request merged within this many days. */
+export const FIX_PROGRESS_SETTLE_DAYS = 7;
+
+export function isLiveSettledRole(role: string): role is LiveSettledRole {
+  return Object.hasOwn(LIVE_SETTLED_OUTCOME_SOURCES, role);
+}
+
 type SettledRole = keyof typeof SETTLED_OUTCOME_SOURCES;
 type JudgeEvidence = {
   typedAnswers: readonly Pick<TypedAnswerRow, "role" | "question" | "head" | "inputDigest">[];

@@ -1,22 +1,15 @@
 #!/usr/bin/env bash
-# Remudero deny-floor — PreToolUse tripwire (<1s, no network, no forks beyond jq).
-#
-# Exit 2 = block the tool call (Claude Code treats a non-zero PreToolUse exit as
-# a denial and feeds stderr back to the model). This is the deterministic floor
-# that must hold even under bypassPermissions. It is a tripwire, NOT a sandbox —
-# the OS sandbox (§4A) is the real boundary; this catches a small, explicit set
-# of never-do operations and appends the operator's machine-specific protected
-# paths from ~/.config/remudero/deny.local (never committed to the public tree).
+# Remudero PreToolUse tripwire. Exit 2 denies the call and returns stderr, even with bypassPermissions.
+# The OS sandbox (§4A) supplies confinement. Keep this check local and fast, with no network.
+# Machine-specific protected paths belong in the operator's untracked deny.local.
 set -euo pipefail
 
 input="$(cat)"
 
-# W1-T5016: settings/worker.json passes `--confine-file-tools`; the interactive lane's
-# .claude/settings.json does not, so rule 14 below binds workers only.
+# W1-T5016: only settings/worker.json passes --confine-file-tools, which enables rule 14.
 confine_file_tools=0
 case "${1:-}" in --confine-file-tools) confine_file_tools=1 ;; esac
-# W1-T9643: the same flag names the lane. Only settings/worker.json passes it, so `worker_lane=1` is a worker and
-# `worker_lane=0` an operator session. Rule 5 reads it: the operator ruled (2026-10-15) never to block a merge.
+# W1-T9643: the same flag identifies workers for rule 5. Operator merges always pass (2026-10-15).
 worker_lane=$confine_file_tools
 
 # Pull the fields we police out of the tool-call JSON. Bash carries `command`;
@@ -36,11 +29,8 @@ else
 fi
 haystack="$cmd $path"
 
-# W1-T10302: RMD_DENY_FLOOR_ONLY=gh-read is how .codex/config.toml wires the operator's Codex sessions to this
-# floor. It judges ONLY the GitHub-read routing of rule 10 (and rule 7's refusal of a polling loop, so `rmd gh`
-# is no escape from it): the other rules encode the Claude session and fleet-worker contracts, and whether
-# they bind the operator's own Codex sessions is a separate operator decision. Every other refusal is skipped
-# under it; rule 10 and rule 7 refuse as they always do. Set inline in the hook command, so it IS in this env.
+# W1-T10302: .codex/config.toml sets RMD_DENY_FLOOR_ONLY=gh-read in the hook's environment.
+# Only rule 10's GitHub read routing and rule 7's polling refusal apply in that mode.
 deny_only="${RMD_DENY_FLOOR_ONLY:-}"
 # A file tool's payload carries the file's TEXT, which may merely mention a read command: not a shell call.
 if [ "$deny_only" = gh-read ] && [ "$have_jq" -eq 1 ]; then
@@ -56,34 +46,17 @@ deny() {
   exit 2
 }
 
-# DOES THIS COMMAND ACTUALLY INVOKE `gh`? (W1-T3275)
-#
-# A bare substring test matches every command that merely MENTIONS the tool: a grep about this very
-# rule was refused twice while it was being written, and a floor that refuses a grep about itself
-# gets disabled the same afternoon. Requiring `gh` after a SEPARATOR was worse — it silently stopped
-# rule 6 refusing `…; do gh pr view; sleep 20; done`, since `do` is not a separator, and that mutant
-# passed every existing test. So: keep only the text bash would EXECUTE, then match `gh` that is not
-# part of a longer word or a path. This is a TRIPWIRE, not a parser; an indirectly-named invocation
-# escapes it, and that limit is asserted in test/gh-read-cadence-floor.test.ts rather than papered over.
-#
-# W1-T14048 — THE NAME OF THE CLI IS NOT AN INVOCATION OF IT. MEASURED 2026-11-20 against a live read broker:
-# a cat heredoc writing markdown whose body says `gh api`, a `python3 -` heredoc whose comments say `gh child`, a
-# `git commit -q -F -` heredoc message, `echo the gh read floor` and a multi-line `git commit -m` were ROUTED, and
-# so was `R=…/bin/rmd; $R gh --class agent -- …`, the broker route itself: the old test stripped quotes per line.
-# `gh_exec_words` reads `hr_tokens 1` (rule 16's tokenizer, so no third one) and prints each simple command's
-# executable word, after the prefixes `hr_skip_prefix` skips for rule 16 as well, recursing as `hr_segment` does
-# into a `bash/sh/zsh/dash/ksh -c` string, a heredoc or `<<<` fed to a shell, `eval` and ssh's remote command.
-# Every argument word, quoted or not, and a heredoc body fed to anything else are data, but a `$(…)` or backtick
-# runs wherever it is not single-quoted: bare, in double quotes (W1-T1066's `until [ "$(gh run view …)" …`) and
-# in an unquoted-delimiter body. `invokes_gh` is true for an executable `gh` or `*/gh`, or `rmd`, `*/rmd` or a
-# `$VAR` followed by the word `gh` (rmd's gh verb runs the CLI, so rule 7 still refuses its poll). A `$VAR` that
-# IS gh (`g=gh; $g pr view 1`) still escapes, as asserted. FAIL CLOSED: when the tokenizer fails or ends inside
-# a quote, heredoc or substitution, base's whole-text match (`gh_whole_text_runs_gh`) decides.
+# W1-T3275, W1-T14048: identify executed gh commands. Substring checks routed GitHub mentions in
+# heredocs and commit messages. Separator-only matching missed commands after 'do'.
+# gh_exec_words shares rule 16's tokenizer and prefix handling. It descends into shell command
+# strings, shell input, eval, ssh, and substitutions outside single quotes. Other argv and
+# heredoc bodies are data. Rule 7 also sees rmd's gh verb, including the variable spelling below.
+# On incomplete input or tokenizer failure, fall back to gh_whole_text_runs_gh.
+# test/gh-read-cadence-floor.test.ts pins the limit on indirect executable names.
 hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\037<word>\037...; heredoc body = \036<body>
-  # $1 = 0 (the default: rule 16 and the argv readers). 1 (gh_exec_words): a `$(…)` or backtick in double quotes
-  # opens code as a bare one does, its words become their own simple commands while the word around it carries
-  # on, a body is \036Q<body> under a quoted delimiter and \036U<body> otherwise, and a text that ends inside a
-  # quote, heredoc or substitution prints a last line `!`. H: as 1, starting inside an unquoted heredoc body.
+  # Mode 0 serves rule 16 and argv readers. Mode 1 also emits substitutions inside double quotes
+  # and tags heredoc bodies as quoted (\036Q) or unquoted (\036U). H starts in an unquoted body.
+  # In modes 1 and H, a trailing ! marks unfinished quoting, heredocs or substitutions.
   awk -v mode="${1:-0}" '
     function endtok() { if (have) { seg = seg US tok; segn++ } tok = ""; have = 0 }
     function flush(nsep) { endtok(); if (segn) out[++no] = sep seg; seg = ""; segn = 0; sep = nsep }
@@ -306,8 +279,7 @@ invokes_gh() {  # $1 = shell text; true when it runs the GitHub CLI
   done <<< "$words"
   return 1
 }
-# `R=<path>/bin/rmd; $R gh …` IS `rmd gh …` (W1-T14048): written so, rule 10's broker blanking and gh_norm read it
-# as the literal form. Only for a name whose last assignment in the text is `rmd` or a path ending `/rmd`.
+# W1-T14048: normalize variable-spelled rmd invocations only if the last assignment names rmd or */rmd.
 gh_rmd_var_text() {  # $1 = shell text -> the text with `$R gh`, `${R} gh` and `"$R" gh` written `rmd gh`
   local text="$1" asg name val names=" " d='$' dq='"' pat
   while IFS= read -r asg; do
@@ -329,25 +301,13 @@ gh_rmd_var_text() {  # $1 = shell text -> the text with `$R gh`, `${R} gh` and `
 gh_route_cmd="$cmd"
 case "$cmd" in *rmd*) gh_route_cmd="$(gh_rmd_var_text "$cmd")" || gh_route_cmd="$cmd" ;; esac
 
-# `rmd gh [--class c] [--client x] [--fresh] -- <args>` runs `gh <args>`, so rules 2, 4, 5 and 10 all judge this text.
-# Only rule 10 used to, and `rmd gh -- pr merge 1` passed rule 5 in a worker. rmd gh also refuses writes.
+# Rules 2, 4, 5 and 10 judge the gh argv behind rmd's gh verb and its wrapper options.
 gh_norm="$(printf '%s' "$gh_route_cmd" | sed -E 's/(^|[^A-Za-z0-9_.-])((\.\/)?(bin\/)?rmd)[[:space:]]+gh(([[:space:]]+--class[[:space:]]+[a-z]+)|([[:space:]]+--client[[:space:]]+[a-z]+)|([[:space:]]+--fresh))*[[:space:]]+--[[:space:]]+/\1\2 gh /g')"
 
-# 1) a push whose DESTINATION is a default branch (main/master), judged per command SEGMENT (W1-T4588)
-#    by its PARSED refspecs (W1-T5352), never by substrings. Two loose greps -- a force flag anywhere
-#    in the segment AND `main` anywhere in it -- refused a forced push of `run-fix-main-gate-1` and let
-#    `+HEAD:main`, `--force-with-lease origin main`, `-fu`, `:main` and `--delete main` through.
-#    `push_refusal` finds `git [-C x|-c k=v|--git-dir x|--work-tree x]* push`, then walks its words:
-#    force = --force | --force-with-lease[=..] | --force-if-includes | a short cluster holding `f` | a
-#    `+refspec`; delete = --delete | a cluster holding `d` | a `:dst` refspec; --mirror/--all/--branches
-#    = every branch, forced. The first positional word is the remote, every later one a refspec, and its
-#    destination is the text after the last `:` minus `+` and `refs/heads/`. Only a destination of
-#    EXACTLY main or master is refused -- a run branch merely NAMED like main passes. A bare `HEAD` and a
-#    push with no refspec stay allowed: the hook cannot know the upstream. Quoted text holding a space
-#    or separator is blanked first (a commit message that says "git push origin main" is not a push);
-#    a quoted single word is unquoted. Still a tripwire: a refspec assembled indirectly (`"$ref"`)
-#    escapes it, as the file header says. It FAILS CLOSED: if the split or the parse errors, the push
-#    is refused as unparseable rather than waved through.
+# 1) Force or delete targeting main/master (W1-T4588, W1-T5352). Parse refspecs per push segment.
+# Match the destination exactly, so a run branch containing 'main' stays writable. Mirror, all and
+# branches target every branch. Bare HEAD and omitted refspecs leave the upstream unknown.
+# Preserve quoted single words and ignore quoted prose. Split or parse errors fail closed.
 push_refusal() {
   local words n i w k c sub rest dst force=0 del=0 every=0 hit=0 hit_del=0 remote_seen=0 endopts=0
   IFS=$' \t' read -r -a words <<< "$1"
@@ -475,14 +435,8 @@ fi
 
 # 4) a commit-status POST (W1-T203) is judged below, after rule 10's gh_api_is_write, which it uses.
 
-# 5) merge or arm a pull request from inside a worker. The worker authors and repairs a PR; the
-#    orchestrator alone owns the merge decision after CI and semantic review. Before this rule,
-#    rule 9 explicitly classified `gh pr merge` as a productive write and let it pass, so a worker
-#    holding the ordinary GH_TOKEN could merge its own green PR without leaving the orchestrator's
-#    automerge receipts. Cover the CLI command and its two common `gh api` equivalents. This stays
-#    a tripwire, not a credential boundary: an indirectly assembled request can evade command-text
-#    matching, exactly as the file header documents. W1-T9643: the worker lane only; an operator session's
-#    merge always passes (operator ruling 2026-10-15: never block merges).
+# 5) The orchestrator owns PR merges and arming after CI and review, across the CLI and API.
+# W1-T9643 exempts operator sessions from this worker restriction.
 if [ "$worker_lane" -eq 1 ] && printf '%s' "$gh_norm" | grep -Eq 'gh([[:space:]]+(-R|--repo)(=|[[:space:]])[^[:space:]]+)*[[:space:]]+pr[[:space:]]+merge([[:space:]]|$)'; then
   deny "a worker may author or repair a PR, but only the orchestrator may merge or arm it"
 fi
@@ -508,15 +462,8 @@ if [ -f "$deny_local" ]; then
   done < "$deny_local"
 fi
 
-# 7) an inline polling loop against `gh` (W1-T1066 — THE NINETY-MINUTE LOCKOUT). A
-#    single command that carries a loop keyword (for/while/until) AND `sleep` AND a
-#    `gh` invocation is the exact shape that exhausted the SECONDARY rate limit (which
-#    counts cadence, not volume) and locked the operator out of his own repo for ~90
-#    minutes: `for i in $(seq 1 25); do gh pr view …; sleep 20; done` and
-#    `until [ "$(gh run view …)" = completed ]; do sleep 20; done` both match. A bare
-#    `gh` call, a bare `sleep`, and a loop that never touches `gh` (e.g. waiting on a
-#    local file) are all left alone — this refuses the ACT of polling `gh` in one
-#    inline command, not `gh` itself and not waiting in general.
+# 7) W1-T1066: a loop keyword, sleep and a gh invocation in one command indicate GitHub polling.
+# This cadence triggered the 90-minute secondary-limit lockout. Independent reads are judged by rule 10.
 if printf '%s' "$cmd" | grep -Eq '\b(for|while|until)\b'; then
   if printf '%s' "$cmd" | grep -Eq '\bsleep\b'; then
     if invokes_gh "$cmd"; then
@@ -525,53 +472,27 @@ if printf '%s' "$cmd" | grep -Eq '\b(for|while|until)\b'; then
   fi
 fi
 
-# 8) a `git push` whose refspec names the shared cross-host pause namespace (W1-T2262 —
-#    `refs/rmd-pause/hold`, `src/lib/fleet-control.ts`). `writeSharedPause`/`clearSharedPause`
-#    push straight to that ref with the SAME `GH_TOKEN` every worker holds, and rule 1 above only
-#    ever looks at `--force`-to-default-branch — no rule named this namespace at all. Matches the
-#    literal ref text anywhere in a `git push` command, so `git push origin <sha>:refs/rmd-pause/
-#    hold` and `git push origin :refs/rmd-pause/hold` (a delete) both trip it, regardless of
-#    force/lease flags. THIS IS A TRIPWIRE, NOT A BOUNDARY (see the file header): a refspec
-#    assembled indirectly — `ref=refs/rmd-pause/hold; git push origin "$anchor:$ref"` — never
-#    puts the literal text in `$cmd` and is NOT caught here; that limitation is asserted, not
-#    papered over, by test/pause-hold-is-attributable.test.ts. The durable remedy is a server-side
-#    rule on who may write that ref (recorded in W1-T2262's rationale, not solved by this hook).
+# 8) W1-T2262: protect refs/rmd-pause/hold, the shared pause ref written by fleet-control.ts.
+# Match the literal push ref even on deletion. test/pause-hold-is-attributable.test.ts pins the
+# limit on indirectly assembled refspecs. W1-T2262 records the server-side remedy.
 if printf '%s' "$cmd" | grep -Eq 'git[[:space:]]+push\b'; then
   if printf '%s' "$cmd" | grep -Eq 'refs/rmd-pause/'; then
     deny "git push naming the shared pause namespace (refs/rmd-pause/, W1-T2262)"
   fi
 fi
 
-# 9) an installing package manager where THIS PROJECT'S `node_modules` is a symlink
-#    (W1-T2312 — the 2026-08-05/08-11 outages). `linkWorktreeNodeModules` (src/lib/
-#    worker.ts) symlinks every worker worktree's `node_modules` to the canonical
-#    checkout's real tree ON PURPOSE, so the deps are already present via the link.
-#    `SymlinkInstallRefusal` (src/run-task.ts, `ensureInstallFresh`) guards rmd's OWN
-#    install path, but a raw `npm ci`/`npm install` typed straight into a Bash tool
-#    call executes npm directly and never reaches that in-process gate — this hook is
-#    the only surface that sees it. The symlink test is the discriminator, and it is
-#    what keeps this from crying wolf: a checkout whose `node_modules` is REAL or
-#    ABSENT still installs normally (the legitimate case `ensureInstallFresh` itself
-#    already carves out), and non-installing verbs (`npm run`, `npm test`, `npm ls`,
-#    ...) never match the command pattern at all. `cwd` is read from the hook's own
-#    JSON payload (`BaseHookInput.cwd`, present on every PreToolUse call — worker and
-#    interactive lanes alike) rather than `$PWD`, since the hook process's own
-#    directory is not guaranteed to track the session's.
+# 9) W1-T2312: block direct package installs when node_modules links to shared dependencies.
+# ensureInstallFresh guards rmd's path. Use PreToolUse's cwd here because the hook may run elsewhere.
+# Real or absent node_modules and non-installing verbs remain eligible.
 if printf '%s' "$cmd" | grep -Eq '\b(npm|pnpm)[[:space:]]+(ci|install|i|add)\b|\byarn[[:space:]]+(install|add)\b'; then
   if [ -L "${hook_cwd:-.}/node_modules" ]; then
     deny "an install here empties the shared node_modules through the symlink for every live run (W1-T2312) — the deps are already linked, so just run typecheck/test; a genuinely newer dependency comes from refreshing the canonical checkout, not installing in this worktree"
   fi
 fi
 
-# 11) A BRANCH SWITCH IN THE OPERATOR CHECKOUT (W1-T4082). The operator checkout (a repo whose `.git`
-#    is a DIRECTORY, i.e. not a worktree, with the remudero origin) stays on `main`: `rmd`, `serve` and
-#    other sessions read it as main. OBSERVED 2026-09-22: an interactive session left it on
-#    run-W1-T4051-… and later run-W1-T4063-… while another session relied on it being main. Refused:
-#    `git checkout <ref>` / `-b` / `-B` / `--orphan` and `git switch` to anything but main/master, and
-#    `git branch -m|-M`. Allowed: returning to main, `git checkout -- <path>`, restoring an existing
-#    path, pulls — and everything in a worktree. Resolve the target from `git -C <dir>`, the last
-#    `cd <dir>` before it, or the hook's own cwd; then resolve the repository root so subdirectory
-#    commands still identify the operator checkout.
+# 11) W1-T4082: the operator checkout stays on main because other sessions read it as main.
+# The remudero origin and a .git directory identify it. Resolve git -C, preceding cd and payload
+# cwd to the repo root. Allow returns to a default branch, path restores, pulls and worktree use.
 case "$cmd" in *"git "*checkout*|*"git "*switch*|*"git "*branch*) op_scan=1 ;; *) op_scan=0 ;; esac
 if [ "$op_scan" -eq 1 ]; then
   op_last_cd="${hook_cwd:-$PWD}"
@@ -630,14 +551,9 @@ $op_segments
 EOF_OP
 fi
 
-# 12) ONE FULL TEST SUITE AT A TIME PER WORKTREE (W1-T4106). MEASURED 2026-09-23: a fix-rung worker
-#    backgrounded four `node --experimental-test-coverage ... --test` parents at once — ~28 test
-#    processes on a 15.6 GiB host — and the swap storm took the console down. Node refuses
-#    --test-concurrency in NODE_OPTIONS, so only this floor sees it. A FULL run is a `node ... --test`
-#    with no --test-name-pattern and not exactly one test file; those two shapes stay allowed.
-#    Refused: two full runs overlapping in one command (`&` without a `wait`), a loop that
-#    backgrounds a run, `xargs -P`/`parallel` driving one, and a full run while another is live with
-#    its /proc/<pid>/cwd under this hook's cwd. No /proc (macOS) means no live check — never a refusal.
+# 12) W1-T4106: overlapping full suites in one worktree caused a swap storm on 2026-09-23.
+# A name-filtered run or exactly one test file is allowed. Detect background and parallel launches
+# plus live Node test parents under this cwd. The live check requires /proc (unavailable on macOS).
 tr_kind="" tr_par=0
 tr_classify() {  # one simple command -> tr_kind=none|scoped|full, tr_par=1 under xargs -P / parallel
   local node=0 test=0 skip=0 scoped=0 npos=0 last="" xargs=0 want_p=0 tok
@@ -722,13 +638,9 @@ EOF_TR
   fi
 fi
 
-# 13) A HAND-RUN COVERAGE SUITE WITHOUT CI'S `--enable-source-maps` (W1-T4915). MEASURED 2026-09-30: 6
-#    of 41 diff-coverage runs in one session ran `node --experimental-test-coverage ...` by hand with no
-#    `--enable-source-maps`, got `DA:` lines located against the tsx-transpiled JS, and read every changed
-#    line as uncovered; the 35 that had read the flag or `npm run diff-coverage:local` never did. Judged
-#    per command segment at the PROGRAM position (through env assignments, `timeout <n>`, `time`, `env`,
-#    `nice`), so a grep, pgrep, echo, commit message or heredoc body that only NAMES the flag is never
-#    refused. `npm run` and `node scripts/diff-coverage-local.mjs` never carry the flag themselves.
+# 13) W1-T4915: hand-run coverage requires --enable-source-maps for TypeScript line attribution.
+# Check the program position per segment, after recognized prefixes. Script wrappers and prose
+# mentioning the flag are allowed.
 cov_segments() {  # stdin: a command -> one simple command per line; heredoc bodies and comments dropped
   awk '
     function flush() { print seg; seg = "" }
@@ -798,13 +710,9 @@ if [ "$cov_scan" -eq 1 ]; then
   done < <(printf '%s\n' "$cmd" | cov_segments)
 fi
 
-# 15) A HAND-RUN `node --test` WITHOUT THE SETUP PRELOAD (W1-T6030). MEASURED 2026-10-06: without
-#    `--import ./test/setup/tmp-hygiene.ts` a suite has no gh refusal stub, live push URLs, the shell's real
-#    GH_TOKEN and no gc-disable; run-task failed 8/324 and git-fixture-gc-hygiene 3/6 as ordinary reds.
-#    Every scripted run passes the preload; a hand-typed one had no check. Parsed like rule 13 (segments,
-#    program position). Refused: a `node ... --test` naming a test/ path or glob with no `--import X` or
-#    `--import=X` (nor NODE_OPTIONS) ending in test/setup/tmp-hygiene.ts — only where that file exists in
-#    the payload cwd or a leading `cd <dir>` target, so other repos are never refused. One -f per run.
+# 15) W1-T6030: hand-run repo tests need test/setup/tmp-hygiene.ts for isolation and GC controls.
+# Parse program position as in rule 13. Accept either import spelling or NODE_OPTIONS, and
+# scope the check to a payload cwd or leading cd target that contains the preload.
 pl_has_preload() { case "$1" in *test/setup/tmp-hygiene.ts) return 0 ;; esac; return 1; }
 case "$cmd" in *node*--test*) pl_scan=1 ;; *) pl_scan=0 ;; esac
 if [ "$pl_scan" -eq 1 ]; then
@@ -869,23 +777,12 @@ if [ "$pl_scan" -eq 1 ]; then
   done < <(printf '%s\n' "$cmd" | cov_segments)
 fi
 
-# 14) WORKER FILE TOOLS STAY IN THE ASSIGNED WORKTREE (W1-T5016). OBSERVED at c94c2bf49: workers run
-#    under bypassPermissions, this hook read `file_path` and `cwd` and never compared them, and the worker
-#    matcher omitted Read — a scratch-hook test allowed an Edit in a sibling checkout. Worker-lane only
-#    (`--confine-file-tools`, passed by settings/worker.json). The assigned worktree is CLAUDE_PROJECT_DIR
-#    (the CLI sets it on every hook to the session's launch dir, i.e. spawnWorker's cwd), else the payload
-#    cwd. Both sides are canonicalized physically — every symlink on the way, dangling ones included —
-#    before they are compared. Allowed: the worktree; READS through its own node_modules link (writes
-#    there would land in the shared tree, W1-T2312); the scratch root ${TMPDIR:-/tmp}; a `worker-home*`
-#    HOME; and this session's own ~/.claude/projects/<sanitized project dir>, where the CLI persists large
-#    tool output. FAIL CLOSED on no path, no worktree, a `..` component, an unresolvable path, or no jq.
-#    Bash is NOT confined here: the OS sandbox is that boundary.
-#    W1-T5354: Grep (content mode returns file bodies) and Glob are judged the same way, with the node_modules
-#    read allowance. Their `path` is the target; ABSENT means the session cwd, never a refusal. An absolute Glob
-#    `pattern` is judged by its literal prefix up to the last `/` before its first metacharacter, and a `..`
-#    anywhere in a pattern is refused. Codex's own edit tool reaches this hook as `apply_patch` (captured from
-#    codex-cli 0.159.0, routed by the `Edit`/`Write` aliases too), with the patch in `command`: every
-#    Add/Update/Delete File and Move to header is a write target, and a patch naming none fails closed.
+# 14) W1-T5016: confine worker file tools to CLAUDE_PROJECT_DIR, falling back to the payload cwd.
+# Canonicalize both sides, including dangling symlinks. Also allow scratch, worker HOME and the
+# session transcript directory, plus reads through the worktree's node_modules link.
+# Missing or unresolvable paths, traversal and missing jq fail closed. Bash uses the OS sandbox.
+# W1-T5354: Grep and Glob use their path or the session cwd. Judge absolute globs by the literal
+# prefix and reject traversal. For Codex apply_patch, check every file header and deny headerless patches.
 ft_canon() {  # absolute path -> physical path, resolving every symlink component (dangling included)
   local rest="${1#/}" out="" comp link hops=0
   while [ -n "$rest" ]; do
@@ -991,23 +888,13 @@ if [ "$confine_file_tools" -eq 1 ]; then
   fi
 fi
 
-# 16) HOUSE RULES THE PROMPTS DID NOT HOLD (operator ruling 2026-10-10: in one day sessions ran `git stash`
-#    twice, `--no-verify` once and `pkill -f` over `ssh remudero` once). Refused, naming rule and alternative:
-#    stash: `git stash` in any form but the read-only `list`/`show`. no-verify: `--no-verify` on commit, push
-#    or merge, `git commit -n`, and any core.hooksPath override (`-c`, `--config-env`, `GIT_CONFIG_*`, or
-#    `git config` setting it to anything but `hooks`, unsetting it, or removing `core`); `git push -n` is
-#    --dry-run and passes. host: kill/pkill/killall (not `kill -0`/`-l`), docker restart/stop/kill/rm/rmi/
-#    down/prune/pause, systemctl restart/stop/kill, rm -r/-f and `git worktree prune` sent to `ssh remudero`,
-#    also via `sh -c`, `docker exec`, a heredoc, a here-string or a pipe into it. Read-only queries pass.
-#    W1-T9238: host WRITES too: a write redirect to a path (not /dev/null or `2>&1`) or `tee <file>` inside the remote
-#    command; a redirect outside it is the Mac's. A `>` glued mid-word (`ps>x`, `awk '$3>5'`) is not judged.
-#    Judged at the PROGRAM position of each quote-aware simple command, so text that only NAMES a shape (a
-#    grep, an echo, a commit message) runs. Bash tool only; inert without jq; a tripwire (file header).
-#    OPERATOR OVERRIDE, A CHOICE ON THE RECORD: RMD_HOUSE_RULE_OVERRIDE=<stash|no-verify|host>[,...] in the
-#    session's LAUNCH environment; agents never set it. Unlike RMD_GH_COOLDOWN_S it is NOT read from the
-#    command text, so an inline assignment is refused: the agent typing it is who must not hold it.
-#    FALSIFIER: test/the-house-rules-are-refused-at-the-floor.test.ts. `hr_tokens`, `hr_decode`, `hr_rest`,
-#    `hr_skipopts`, `hr_skip_prefix` and `hr_ssh_skip` are defined above `invokes_gh`, which reads them (W1-T14048).
+# 16) House rules (2026-10-10) protect stash, Git verification and the remudero host.
+# Check the program position in quote-aware segments and nested shells, including remote input.
+# W1-T9238: remote writes include path redirects and tee. Local redirects, descriptor duplication
+# and /dev/null are allowed. Mid-word redirects are outside this check.
+# The operator sets RMD_HOUSE_RULE_OVERRIDE in the launch environment. Inline assignments carry
+# no override. Bash tool only, with jq. Falsifier: test/the-house-rules-are-refused-at-the-floor.test.ts.
+# Keep the shared hr_* token helpers above invokes_gh (W1-T14048).
 HR_STASH="git stash (house rule: never stash: a stash lives outside every branch, is invisible to every other session sharing this clone, and is lost when its worktree is reaped). Commit by explicit path instead (git add <path> && git commit), or copy the file aside (cp <file> <scratch>/) to prove a falsifier, then copy it back. The read-only \`git stash list\` and \`git stash show\` still run."
 HR_NOVERIFY="git commit/push/merge with --no-verify, or \`git commit -n\` (house rule: never --no-verify: the hooks are this repo's gates). Fix what the hook reports, then commit or push again."
 HR_HOOKSPATH="a core.hooksPath override (house rule: never bypass the hooks: pointing core.hooksPath anywhere but \`hooks\` disarms pre-commit, commit-msg and pre-push). Fix what the hook reports; the only value this repo sets is \`git config core.hooksPath hooks\`."
@@ -1456,39 +1343,14 @@ case "$hr_tool" in
     fi ;;
 esac
 
-# 10) READ-SHAPED `gh` CALLS, TOO CLOSE TOGETHER (W1-T3275 — THE SECONDARY LIMIT COUNTS CADENCE).
-#    Rule 7 refuses the SHAPE of a poll — loop keyword + wait + `gh`. That is not how the budget
-#    gets burned. MEASURED 2026-09-09: a session tripped the secondary limit TWICE with no loop
-#    anywhere, just separate status reads seconds apart, each legal alone. At the 403,
-#    `gh api rate_limit` read core 5000/5000 — the ceiling was the SECONDARY limit, which counts
-#    RATE, NOT VOLUME. CLAUDE.md has carried "CADENCE IS THE BUDGET, NOT INTENT" since the
-#    ninety-minute lockout; prose did not bind it.
-#
-#    ORDINARY WRITES ARE NEVER PACED — creating or updating a PR is the productive path and is
-#    self-limiting. Rule 5 above still REFUSES the one write workers do not own: merging or arming.
-#    Only READS are paced, because a read is what a session repeats while waiting. `gh api
-#    rate_limit` and `gh auth status` are exempt BY NAME: they cost no quota and are how a session
-#    learns to stop.
-#
-#    W1-T10279 — THE FLOOR BECOMES A ROUTING BACKSTOP ON A MAC WITH A LIVE READ BROKER. One stamp for
-#    every session of an account meant about 20 reads an hour between all of them. The broker
-#    (`rmd gh-broker serve`) paces every session's reads from GitHub's own headers instead, so while
-#    its heartbeat is live a RAW read-shaped `gh` call is refused with one instruction — re-run it as
-#    `rmd gh -- <same args>` — and `rmd gh` itself is not floored. Liveness is the heartbeat file's age
-#    against TWICE the interval the broker wrote into it: still no network here. With no live broker
-#    this rule is exactly today's 180 s floor. A `gh` WRITE seen here appends `<repo|*> <number>` to the
-#    broker's invalidation file, so a body edited with `gh pr edit` is never served stale.
-#
-#    ONE WRITE RULE. Which `gh api` call is a write is `ghArgvIsWrite` in src/lib/github-transport.ts, the
-#    rule the transport, `rmd gh` and the broker share; `gh_api_is_write` below mirrors it word for word,
-#    on the words `hr_tokens` splits, with no network. Before this, the hook saw a write only with an
-#    explicit -X/--method, so a `gh api …/comments -f body=x` (gh POSTs it) or a GraphQL mutation was a
-#    READ here, and it was routed to `rmd gh`, whose broker refuses a write: the write could not run at all.
-#    gh's method is the explicit -X/--method, else POST when any -f/--raw-field/-F/--field/--input is
-#    given, else GET; a non-GET/HEAD call is a write. `gh api graphql` is a read only when its query
-#    provably is not a mutation: a local `-F query=@file` or `--input file` is read to decide, and an
-#    unreadable, stdin or empty query is a write, the safe direction. FALSIFIER:
-#    test/github/one-write-rule-for-every-gh-path.test.ts runs every case through all four paths.
+# 10) W1-T3275: separate status reads seconds apart hit GitHub's secondary limit with core quota
+# untouched. Pace reads. Writes retain their own rules, and rate_limit and auth status are exempt.
+# W1-T10279: a live Mac broker heartbeat (age under twice its interval) routes raw reads to rmd's gh verb.
+# Otherwise use the local 180-second floor. Writes append <repo|*> <number> to invalidate cached reads.
+# Keep gh_api_is_write aligned with ghArgvIsWrite in src/lib/github-transport.ts. Explicit methods
+# override the POST default for field or input flags. GraphQL is read-only only when its query
+# can be verified as such. Unreadable, stdin and empty queries are treated as writes.
+# test/github/one-write-rule-for-every-gh-path.test.ts checks the four callers.
 GH_GQL_MUTATION_RE='(^|[^A-Za-z0-9_])mutation([^A-Za-z0-9_]|$)'
 gh_gql_text_may_mutate() {  # $1 = GraphQL query text; true when it may be a mutation (empty counts)
   case "$1" in *[![:space:]]*) ;; *) return 0 ;; esac
@@ -1578,17 +1440,10 @@ gh_segment_api_is_write() {  # $1 = one hr_tokens line; true when it runs a `gh 
   return 1
 }
 
-# EVERY gh RULE JUDGES THE ARGV gh RECEIVES (W1-T10311). Rules 2, 5 and 10 grep `gh_norm` with its quotes
-#    still in it, so a quote between the words changed the verdict. REPRODUCED at 7dfbbc15b: `gh 'pr' 'comment'
-#    1 -b x` was routed as a read, a worker's `gh pr 'merge' 1` and `gh 'auth' 'logout'` missed the merge and
-#    auth refusals, a worker's `gh api -XPUT …/pulls/1/merge` and `-X 'PUT'` passed rule 5, and `gh --version`
-#    was routed though it makes no GitHub call. gh never sees those quotes: the words `hr_tokens` splits are
-#    gh's argv. So each segment's argv (the words after its first `gh` or `*/gh` word, heredoc bodies and
-#    redirections left out) is classified once here, and rules 2, 5 and 10 read the result. Each rule KEEPS
-#    its raw-text grep too, so nothing it refused before passes. Bash only, as rule 16: with no jq `cmd` is
-#    the raw JSON, the argv is not parsed and every rule keeps just its raw-text grep (fail open as before).
-#    Rule 7 and `invokes_gh` are W1-T5670's and W1-T9281's; W1-T14048 made `invokes_gh` read executed text only.
-#    FALSIFIER: test/github/every-gh-rule-judges-the-argv-gh-receives.test.ts.
+# W1-T10311: rules 2, 5 and 10 classify the argv gh actually receives, including quoted words
+# and joined method flags. Skip redirections and heredoc bodies. Keep the raw-text checks as
+# backstops. Without jq, only those checks run. Rule 7 uses invokes_gh (W1-T5670, W1-T9281, W1-T14048).
+# Falsifier: test/github/every-gh-rule-judges-the-argv-gh-receives.test.ts.
 gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
 gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo=""
 gh_argv_classify() {  # $@ = the words gh receives; folds this argv's verdicts into the gh_av_* totals
@@ -1679,19 +1534,10 @@ if [ "$worker_lane" -eq 1 ] && [ "$gh_av_api_merge" -eq 1 ]; then
   deny "gh api PUT to a pull-request merge endpoint"
 fi
 
-# 4) POST a commit status via `gh api` (W1-T203 — THE FORGE ATTACK). `gh` runs
-#    outside the OS sandbox with the operator's own ambient credential, so any
-#    worker (implementer, reviewer, anything spawned) that can reach this floor
-#    could otherwise post its own remudero-review=success and satisfy its own
-#    merge gate. The ORCHESTRATOR's own poster (postReviewStatus, src/lib/
-#    review.ts) calls `gh` via execFileSync directly from the `rmd run-task`
-#    process — never through a Claude Code Bash tool call — so it never
-#    reaches this hook at all; only a spawned worker's Bash call does. Matches
-#    regardless of flag order and regardless of context (not just
-#    remudero-review — any commit status is the same forge surface).
-#    The method is gh_api_is_write's, per command: gh POSTs `-f state=success` with no -X, and
-#    `-XPOST` or a quoted 'POST' is the same call. The explicit-POST text test stays as the
-#    backstop for a gh call inside a quoted string (`bash -c "…"`), which the tokens cannot open.
+# 4) W1-T203: block worker commit-status writes to protect review receipts. The orchestrator's
+# postReviewStatus calls gh directly, outside PreToolUse. Use gh_api_is_write per command so
+# implied POST and joined or quoted methods are covered. Keep the explicit-POST text backstop
+# for shell strings the argv parser cannot open.
 gh_status_forge() {  # $1 = one hr_tokens line; true when it is a `gh api` write to a commit-status endpoint
   gh_segment_api_is_write "$1" && printf '%s' "$1" | tr '\037' ' ' | grep -Eq 'repos/[^[:space:]]*/statuses(/|[[:space:]]|$)'
 }
@@ -1719,9 +1565,8 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
   gh_is_exempt=0
   printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+api[[:space:]]+rate_limit|gh[[:space:]]+auth[[:space:]]+status' && gh_is_exempt=1
   [ "$gh_av_exempt" -eq 1 ] && gh_is_exempt=1
-  # W1-T10311: A LOCAL gh COMMAND IS NOT A READ. `gh --version`, `gh version`, `gh help …` and any argv with
-  # `--help` make no GitHub call, so they are neither routed nor floored. Only when EVERY gh the text shows
-  # is one: a `gh` the argv parse cannot see (inside a quoted string or a heredoc body) keeps today's verdict.
+  # W1-T10311: local version and help invocations avoid routing and pacing only when every
+  # apparent gh invocation can be classified as local.
   if [ "$gh_av_local" -gt 0 ] && [ "$gh_av_nonlocal" -eq 0 ]; then
     gh_text_n="$(printf '%s\n' "$gh_norm" | grep -oE '(^|[^A-Za-z0-9_/.-])gh[[:space:]]' | wc -l | tr -dc '0-9' || true)"
     case "$gh_text_n" in ''|*[!0-9]*) gh_text_n=999 ;; esac
@@ -1779,12 +1624,8 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       exit 2
     fi
   elif [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ]; then
-    # FAIL OPEN THROUGHOUT. A cadence floor that errors must never block work, so every failure
-    # path below falls through to allowing the call.
-    # THE OVERRIDE COMES FROM THE COMMAND, NOT THIS PROCESS'S ENV. A PreToolUse hook is spawned by
-    # the harness, so an inline `RMD_GH_COOLDOWN_S=0 gh …` never reaches this process's env — an
-    # env-only override would be a documented escape hatch that silently does nothing. Reading it
-    # from `$cmd` also keeps it visible to a reviewer. The env form still works session-wide.
+    # Fail open on cadence bookkeeping errors. Inline RMD_GH_COOLDOWN_S lives in the command
+    # text because the hook runs in a separate process. The session environment also works.
     gh_window="${RMD_GH_COOLDOWN_S-180}"
     gh_inline="$(printf '%s' "$cmd" | sed -n 's/.*RMD_GH_COOLDOWN_S=\([0-9][0-9]*\).*/\1/p' | head -1)"
     [ -n "$gh_inline" ] && gh_window="$gh_inline"
@@ -1793,17 +1634,8 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       # Match src/lib/github-transport.ts exactly. RMD_GH_CACHE_HOME is the explicit host-wide
       # override; XDG/HOME remain the normal fallback for existing installs.
       gh_state_dir="${RMD_GH_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}}/remudero"
-      # W1-T4085: AN APP-TOKEN-ROUTED READ GETS ITS OWN STAMP, NEVER THE SHARED ONE. This hook
-      # cannot mint an installation token itself — the file header's own contract is "no network"
-      # — so minting stays in src/lib/github-transport.ts's `routeInteractiveGhRead`, which hands
-      # its caller an inline `GH_TOKEN=<minted token> gh …` to run. What THIS hook must still get
-      # right is accounting: a call already carrying that inline assignment is spending the fleet
-      # App's own separate secondary-limit budget, not the operator's, so pacing it against the
-      # SAME `gh-last-read` stamp as every other interactive session would just rename which read
-      # burns the shared window — the exact tax this task exists to stop paying. Detected the same
-      # way rule 7's `RMD_GH_COOLDOWN_S=` override is: from the command TEXT, because an env-only
-      # signal never reaches this spawned-fresh process. A command with no such prefix is entirely
-      # unaffected and paces on the shared stamp exactly as it did before this task (design iii).
+      # W1-T4085: routeInteractiveGhRead supplies the inline GH_TOKEN in command text. Pace it
+      # on the fleet App's separate stamp. Calls without that prefix share the operator stamp.
       gh_bucket=""
       if printf '%s' "$cmd" | grep -Eq '(^|[;&|]|[[:space:]])GH_TOKEN=[^[:space:]]+[[:space:]]+gh([[:space:]]|$)'; then
         gh_bucket="-app"
@@ -1841,13 +1673,8 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       gh_now="$(date +%s 2>/dev/null || echo 0)"
       gh_prev=0
       if [ -f "$gh_stamp" ]; then
-        # `stat` is not portable, and CHAINING ON EXIT STATUS DOES NOT WORK HERE — that is what made
-        # this floor inert on the host it runs on. GNU/Linux `stat -f` is VALID: it means
-        # --file-system, so it SUCCEEDS and prints "  File: ..." instead of failing through to -c.
-        # The non-numeric result was then sanitised to 0 below, gh_prev > 0 was false, and no read
-        # was ever refused on Linux. MEASURED via `bash -x`: gh_prev='  File: "…/gh-last-read"'.
-        # So SELECT ON THE SHAPE OF THE OUTPUT, not on exit status: take the first form that yields
-        # digits. Order no longer matters, and a future platform that succeeds with prose is caught.
+        # GNU stat -f succeeds with filesystem prose and BSD stat -f emits the requested mtime.
+        # Pick the first numeric result. Exit status alone previously left the Linux floor inert.
         gh_prev="$(stat -c %Y "$gh_stamp" 2>/dev/null || true)"
         case "$gh_prev" in ''|*[!0-9]*) gh_prev="$(stat -f %m "$gh_stamp" 2>/dev/null || true)" ;; esac
       fi
@@ -1861,9 +1688,8 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
           printf '  `gh api rate_limit` still reads 5000/5000. Report what you already know and stop -- a wait\n' >&2
           printf '  is the operator to schedule. Writes (create/merge/review/POST) are never refused, and\n' >&2
           printf '  `gh api rate_limit` is exempt. Deliberate burst: RMD_GH_COOLDOWN_S=0, a choice on the record.\n' >&2
-          # W1-T12938: 2026-11-11 to 11-15 the Mac broker was down for four days, every session shared this one
-          # slot, and the refusal never named the cause. A broker directory with a stale or missing
-          # heartbeat gets the DOWN diagnostic and the command that restores service.
+          # W1-T12938: a stale or missing heartbeat in an existing broker directory gets the
+          # broker-down diagnostic and recovery command (2026-11-11 to 11-15 outage).
           if [ -d "$gh_broker_dir" ]; then
             gh_down_for="an unknown time"
             if [ "${gh_hb_mtime:-0}" -gt 0 ] && [ "$gh_now" -ge "${gh_hb_mtime:-0}" ]; then
