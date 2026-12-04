@@ -9685,7 +9685,7 @@ export async function runDaemon(
       const gate = hostHeadroomGate(tickGovernor);
       if (hostHeadroom && gate) {
         const occupied = new Set(childTaskIds());
-        await observeHostHeadroom(gate, occupied.size, async () => {
+        await held("host_headroom_observation", observeHostHeadroom(gate, occupied.size, async () => {
           const refusals = deps.readTerminalPreDispatchRefusalRevisions?.();
           const headroomCreditProbe = deps.isCreditIndeterminate;
           const options: NextRunnableOpts = {
@@ -9705,7 +9705,7 @@ export async function runDaemon(
           if (waiting === 0 || !deps.readPushedRunBranches) return waiting;
           const branches = runBranchStateFrom(await deps.readPushedRunBranches(), undefined, resumableHandoffs);
           return headroomWaiting(planForBatch, isMerged, { ...options, ...runBranchDispatchOpts(branches, [], () => {}) });
-        });
+        }));
       }
       if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue;
       await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
@@ -10219,7 +10219,7 @@ export async function runDaemon(
       tickEligible = [...dispatchSet];
       const gate = laneTargetHeadroom(forcedTarget, occupiedTasks.length);
       if (hostHeadroom && gate && !flowHold && !hasChildTask(forcedNext.id)) {
-        await observeHostHeadroom(gate, occupiedTasks.length, () => 1);
+        await held("host_headroom_observation", observeHostHeadroom(gate, occupiedTasks.length, () => 1));
       }
     } else {
       const tickBackoff = tickTiming.probe("boardOpenPrCount", openPrBackoff);
@@ -10260,10 +10260,10 @@ export async function runDaemon(
       };
       const gate = laneTargetHeadroom(tickLaneTarget, occupiedTasks.length);
       if (hostHeadroom && gate && !tickExpedite && !flowHold && !reservedForTargetJob && wipBudget > occupiedTasks.length) {
-        await observeHostHeadroom(gate, occupiedTasks.length, () => headroomWaiting(planForBatch, tickMerged, {
+        await held("host_headroom_observation", observeHostHeadroom(gate, occupiedTasks.length, () => headroomWaiting(planForBatch, tickMerged, {
           ...frontierOpts,
           ...runBranchDispatchOpts(runBranchStateThisTick, planOnlyReceiptsThisTick, () => {}),
-        }));
+        })));
       }
       const pass = tickTiming.selectionInputs(planForBatch, tickMerged, budget, frontierOpts);
       const selection = captureExpediteFrontier(planForBatch, pass.opts, budget);
@@ -10711,7 +10711,8 @@ export async function runDaemon(
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
       const gate = hostHeadroomGate(deferredVerdict);
-      if (hostHeadroom && gate && !withheldByOps) await observeHostHeadroom(gate, 0, () => dispatchSet.length);
+      if (hostHeadroom && gate && !withheldByOps) await held("host_headroom_observation",
+        observeHostHeadroom(gate, 0, () => dispatchSet.length));
       sampleIdleLane(0, true, dispatchSet.length);
       if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
       await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
@@ -11620,8 +11621,8 @@ export async function runDaemon(
       ticks++;
       sampleIdleLane(0, true, dispatchSet.length);
       if (reservedBuilds?.size && dispatchSet.every(task => reservedBuilds.has(task.id))) {
-        await observeHostHeadroom({ reason: "dispatch.new_build_held", evidence: reservedBuilds.values().next().value! },
-          0, () => dispatchSet.length);
+        await held("host_headroom_observation", observeHostHeadroom(
+          { reason: "dispatch.new_build_held", evidence: reservedBuilds.values().next().value! }, 0, () => dispatchSet.length));
       }
       await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       markSettle("new_build_hold");
