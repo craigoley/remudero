@@ -37,8 +37,8 @@
  * way comments do (there is no per-reaction relationship classification to read) — so this reader
  * compares a reaction's `user.login` against the repo owner login the gateway itself was built
  * with, then checks repository admin permission, when no explicit human list is configured.
- * Accepting a reaction posts a `+1` on the same issue. That acknowledgement uses the account
- * authenticating `gh`, whose reactions can qualify if it has operator authority.
+ * Accepting a reaction posts `eyes` on the same issue so the acknowledgement cannot be
+ * read back as an answer, even when the fleet uses a repository admin’s credentials.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -112,7 +112,7 @@ export interface EscalationIssueReaction {
 
 /** What {@link readEscalationAnswers} needs from GitHub — a NARROWER surface than {@link
  *  "./escalate.js".IssueGateway}: it only ever reads (`listOpen`, `listComments`,
- *  `listReactions`) and acknowledges (`reactPlusOne`, `reactPlusOneOnIssue`), never creates,
+ *  `listReactions`) and acknowledges (`reactPlusOne`, `acknowledgeIssueReaction`), never creates,
  *  closes, or comments. Reactions require `listReactions` and a source of operator authority. */
 export interface EscalationAnswerGateway {
   readonly admission?: AdmissionSettings;
@@ -144,7 +144,7 @@ export interface EscalationAnswerGateway {
   /** Acknowledge an ACCEPTED issue-level reaction with the fleet's OWN `+1` on the SAME issue —
    *  mirrors {@link reactPlusOne} for a channel with no comment id to react to. Best-effort, and
    *  optional — see the interface's own header. */
-  reactPlusOneOnIssue?(issueNumber: number, issueUrl?: string): void;
+  acknowledgeIssueReaction?(issueNumber: number, issueUrl?: string): void;
 }
 
 /** W1-T13688: an open issue with the comment and reaction counts its list row gave, as given (absent when not). */
@@ -247,7 +247,7 @@ export function ghEscalationAnswerGateway(
       listReactions(issueNumber, issueUrl) { return byUrl(issueUrl).listReactions?.(issueNumber, issueUrl) ?? []; },
       isRepoAdmin(login, issueUrl) { return byUrl(issueUrl).isRepoAdmin?.(login, issueUrl) ?? Promise.resolve(false); },
       reactPlusOne(commentId, issueUrl) { byUrl(issueUrl).reactPlusOne(commentId, issueUrl); },
-      reactPlusOneOnIssue(issueNumber, issueUrl) { byUrl(issueUrl).reactPlusOneOnIssue?.(issueNumber, issueUrl); },
+      acknowledgeIssueReaction(issueNumber, issueUrl) { byUrl(issueUrl).acknowledgeIssueReaction?.(issueNumber, issueUrl); },
     };
   }
   const repoArg = `${owner}/${repo}`;
@@ -282,7 +282,13 @@ export function ghEscalationAnswerGateway(
       let read = adminReads.get(key);
       if (read === undefined) {
         read = readText(["api", `repos/${repoArg}/collaborators/${encodeURIComponent(login)}/permission`])
-          .then((raw) => (JSON.parse(raw) as { permission?: unknown }).permission === "admin");
+          .then((raw) => {
+            const permission = (JSON.parse(raw) as { permission?: unknown } | null)?.permission;
+            if (permission === "admin") return true;
+            if (permission === "maintain" || permission === "write" || permission === "triage" ||
+                permission === "read" || permission === "none") return false;
+            throw new Error("unreadable repository permission");
+          });
         read.catch(() => {
           // deliberate: a failed read is not cached, so the next pass reads it again rather than
           // inheriting a refusal; the caller sees the same rejection through `read` and counts it.
@@ -382,8 +388,8 @@ export function ghEscalationAnswerGateway(
     reactPlusOne(commentId) {
       run(["api", `repos/${repoArg}/issues/comments/${commentId}/reactions`, "-f", "content=+1"]);
     },
-    reactPlusOneOnIssue(issueNumber) {
-      run(["api", `repos/${repoArg}/issues/${issueNumber}/reactions`, "-f", "content=+1"]);
+    acknowledgeIssueReaction(issueNumber) {
+      run(["api", `repos/${repoArg}/issues/${issueNumber}/reactions`, "-f", "content=eyes"]);
     },
   };
 }
@@ -976,7 +982,7 @@ export async function readEscalationAnswers(
         stage = "answer_parse";
         acceptedAnswers.push({ origin, text: answer, namesOption });
         try {
-          gateway.reactPlusOneOnIssue?.(issue.number, issue.url);
+          gateway.acknowledgeIssueReaction?.(issue.number, issue.url);
         } catch {
           // best-effort acknowledgement — a failed reaction never un-lands the answer.
         }

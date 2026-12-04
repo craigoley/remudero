@@ -273,7 +273,7 @@ test("W1-T7754 answers: real comment and reaction bindings survive the durable s
         : [{ ...f.issue, html_url: "https://github.com/acme/widgets/issues/4" }]), ["actor-1"],
       enabled ? { settings: f.settings, read: f.read } : undefined);
     gateway.reactPlusOne = () => {};
-    gateway.reactPlusOneOnIssue = () => {};
+    gateway.acknowledgeIssueReaction = () => {};
     try {
       const result = await readEscalationAnswers(root, "fixture", gateway,
         { ledgerPath: join(root, "ledger.ndjson"), writeLedger: (_path, row) => rows.push(row) }, fixedClock(NOW));

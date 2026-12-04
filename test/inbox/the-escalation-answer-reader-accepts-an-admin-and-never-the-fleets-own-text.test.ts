@@ -1,7 +1,6 @@
 // W1-T13223: craigoley is an organization, so its owner's login (cao825) comments as MEMBER and the owner rule refused
 // every answer (#17274: 27 comments, not-owner). Fleet automation also posts as that login, so its own text must never
-// become an answer, and reactions keep their narrower rule because the fleet's acknowledgement reaction is posted as
-// whichever login gh uses.
+// become an answer. The configured-list reaction case below checks that admin permission cannot override the list.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

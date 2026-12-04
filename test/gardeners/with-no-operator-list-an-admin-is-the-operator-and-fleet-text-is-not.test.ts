@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
@@ -53,7 +53,7 @@ function answers(t: TestContext, reactions: ReturnType<typeof reaction>[], readP
     root, permissions, rows,
     pass: () => readEscalationAnswers(root, "RUN", {
       ...gateway, ownerLogin: ownerLogin ?? undefined, refusalIssues: undefined, listCommentsSince: undefined,
-      listOpen: () => [question], listComments: () => [], reactPlusOneOnIssue: () => {},
+      listOpen: () => [question], listComments: () => [], acknowledgeIssueReaction: () => {},
     }, { ledgerPath: join(root, "ledger.ndjson"), writeLedger: (_path, row) => { rows.push(row); } }, clock),
   };
 }
@@ -94,23 +94,37 @@ function garden(t: TestContext, threads: RevalidationComment[][], readPermission
 test("W1-T15283 criterion 1: admin reactions land with repository-admin authority and unreadable permission holds the issue", async t => {
   useFixtureHome(t);
   const f = answers(t, [reaction(1, "cao825"), reaction(2, "CAO825", "-1"), reaction(3, "reader"),
-    reaction(4, "irrelevant", "heart")], login => JSON.stringify({ permission: login === "cao825" ? "admin" : "read" }));
+    reaction(4, "irrelevant", "heart"), reaction(5, "fleet-admin", "eyes")],
+    login => JSON.stringify({ permission: login === "cao825" || login === "fleet-admin" ? "admin" : "read" }));
   assert.deepEqual(await f.pass(), { accepted: 2, ignored: 0, unreadable: 0 });
   assert.deepEqual(f.permissions, ["cao825", "reader"]);
   assert.deepEqual(f.rows.map(r => [r.origin, r.authority, r.answer]), [
     ["issue#42:reaction:1", "repository-admin", "retry"], ["issue#42:reaction:2", "repository-admin", 'no — declining "retry"'],
   ]);
 
-  const noOwner = answers(t, [reaction(5, "cao825")], () => '{"permission":"admin"}', undefined, null);
+  const stored = readFileSync(join(f.root, "plan", "questions.ndjson"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line) as { task: string; answer: string; origin: string });
+  assert.deepEqual(stored.map(row => [row.task, row.origin, row.answer]), [
+    ["W1-T42", "issue#42:reaction:1", "retry"], ["W1-T42", "issue#42:reaction:2", 'no — declining "retry"'],
+  ]);
+
+  const noOwner = answers(t, [reaction(6, "cao825")], () => '{"permission":"admin"}', undefined, null);
   assert.equal((await noOwner.pass()).accepted, 1);
 
-  const unread = answers(t, [reaction(6, "acme"), reaction(7, "cao825")], () => { throw new Error("permission HTTP 502"); });
+  const unread = answers(t, [reaction(7, "acme"), reaction(8, "cao825")], () => { throw new Error("permission HTTP 502"); });
   assert.deepEqual(await unread.pass(), {
     accepted: 0, ignored: 0, unreadable: 1,
     reactionPermissionFailures: [{ issue_url: URL, author_login: "cao825", reason: "permission HTTP 502" }],
   });
   assert.deepEqual(unread.rows, []);
   assert.equal(existsSync(join(unread.root, "plan", "questions.ndjson")), false);
+
+  const malformed = answers(t, [reaction(9, "acme"), reaction(10, "cao825")], () => "{}");
+  assert.deepEqual(await malformed.pass(), {
+    accepted: 0, ignored: 0, unreadable: 1,
+    reactionPermissionFailures: [{ issue_url: URL, author_login: "cao825", reason: "unreadable repository permission" }],
+  });
+  assert.deepEqual(malformed.rows, []);
 });
 
 test("W1-T15283 criterion 2: admin speech keeps issues and unreadable permissions prevent closing and refreshing", async t => {
