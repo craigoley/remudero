@@ -49,8 +49,8 @@ const COLD_RUNS: readonly ColdRun[] = [
 /** MEASURED cold runs of the SPLIT jobs themselves, start to finish, on GitHub's runners (review of #21633 asked for
  *  these, not projections). Run 47233483960 at head 5f222abb1: no incremental cache for either half existed yet.
  *  `jobSeconds` is the job's own start to completion; `strykerDoneSeconds` is job start to Stryker's last line. That
- *  run's mutation-ratchet ended early on a 502 in its shard wait (fixed since), so for it only the Stryker part is
- *  measured; the shard ran to success. */
+ *  run's mutation-ratchet ended early on a 502 in its shard wait (fixed since), so its own half comes from run
+ *  47241695731 at head a40051bc8, where mutation-ratchet had no incremental cache either and ran to success. */
 interface SplitColdRun {
   readonly job: number;
   readonly id: "mutation-ratchet-shard" | "mutation-ratchet";
@@ -61,8 +61,9 @@ interface SplitColdRun {
 const SPLIT_COLD_RUNS: readonly SplitColdRun[] = [
   // 00:07:13 -> Stryker "Done in 17 minutes and 47 seconds" at 00:25:45 -> job completed 00:25:52.
   { job: 144706365871, id: "mutation-ratchet-shard", mutants: 186, strykerDoneSeconds: 1112, jobSeconds: 1119 },
-  // 00:07:13 -> last Stryker line 00:19:03.
-  { job: 144706364992, id: "mutation-ratchet", mutants: 177, strykerDoneSeconds: 710 },
+  // 01:17:22 -> Stryker "Done in 12 minutes and 27 seconds" at 01:30:26 -> wait, download, merge, ratchet -> job completed 01:30:37.
+  // (Run 47233483960's cold half of the same 177 mutants finished Stryker sooner, at 710s.)
+  { job: 144735412980, id: "mutation-ratchet", mutants: 177, strykerDoneSeconds: 784, jobSeconds: 795 },
 ];
 
 /** W1-T10217's measured runner-to-runner pace spread on one head. It is wider than this head's own
@@ -157,8 +158,11 @@ test("W1-T15950 criterion 1: the mutation-ratchet ceiling fits a cold run of the
   assert.equal(shard.mutants + ratchet.mutants, 363, "the measured halves together are the whole file the cold runs above measured");
   assert.ok(shard.jobSeconds! * spread() <= ceilingSeconds("mutation-ratchet-shard"),
     `the shard's measured ${(shard.jobSeconds! / 60).toFixed(1)}m cold job x${spread()} must fit its ceiling`);
-  const RATCHET_TAIL_SECONDS = 60; // download, merge and mutation-ratchet.mjs: no Stryker run, measured on the next run
-  const ratchetPath = (Math.max(ratchet.strykerDoneSeconds, shard.jobSeconds!) + RATCHET_TAIL_SECONDS) * spread();
+  // After its own Stryker run, mutation-ratchet waits for the shard (one 15s poll at worst once the shard is done),
+  // then downloads, merges and runs mutation-ratchet.mjs: the measured tail.
+  const POLL_SECONDS = 15;
+  const tail = ratchet.jobSeconds! - ratchet.strykerDoneSeconds;
+  const ratchetPath = (Math.max(ratchet.strykerDoneSeconds, shard.jobSeconds!) + POLL_SECONDS + tail) * spread();
   assert.ok(ratchetPath <= ceilingSeconds("mutation-ratchet"),
     `mutation-ratchet's measured cold path x${spread()} is ${(ratchetPath / 60).toFixed(1)}m, over its ceiling`);
 });
