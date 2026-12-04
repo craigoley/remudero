@@ -2510,9 +2510,7 @@ function assertionMessagePosition(call: CallExpression): number | undefined {
   return args.length; // Includes ifError and registered t.assert methods with no known message position.
 }
 
-type AssertionShape = { text: string; subject: string };
-
-function assertionStatement(node: AnyNode, parent?: AnyNode): AssertionShape | undefined {
+function assertionStatement(node: AnyNode, parent?: AnyNode): string | undefined {
   if (node.type !== "CallExpression" && node.type !== "MemberExpression") return undefined;
   const expect = expectRoot(node);
   if (expect && ((parent?.type === "MemberExpression" && parent.object === node) ||
@@ -2521,29 +2519,26 @@ function assertionStatement(node: AnyNode, parent?: AnyNode): AssertionShape | u
   if (!call) return undefined;
   const message = expect ? 1 : assertionMessagePosition(call);
   if (message === undefined) return undefined;
-  const matcher = expect && node.type === "CallExpression" && node !== expect ? node.arguments : undefined;
-  // Positions and literal spellings vary with formatting. Values, operators and matcher chains survive.
-  const read = (subject: boolean) => JSON.stringify(node, (key, value) => {
+  // Normalize formatting without discarding the expected value or the matcher arguments.
+  return JSON.stringify(node, (key, value) => {
     if (["start", "end", "loc", "raw"].includes(key)) return undefined;
     if (key === "arguments" && value === call.arguments) {
-      return call.arguments.filter((_, index) => index !== message && !(subject && !expect && index > 0));
+      return call.arguments.filter((_, index) => index !== message);
     }
-    if (subject && key === "arguments" && value === matcher) return [];
     return typeof value === "bigint" ? String(value) : value;
   });
-  return { text: read(false), subject: read(true) };
 }
 
-type ProofTestAssertions = { title: string; assertions: AssertionShape[] };
+type ProofTestAssertions = { title: string; assertions: string[] };
 
 function proofTestAssertions(source: string, path: string, names: readonly string[]): Map<string, ProofTestAssertions> {
   const js = /\.[cm]?ts$/.test(path) ? stripTypeScriptTypes(source, { mode: "strip" }) : source;
   const tests = new Map<string, ProofTestAssertions>();
   const occurrences = new Map<string, number>();
-  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: AssertionShape[]): void => {
+  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: string[]): void => {
     const statement = active && assertionStatement(node, parent);
     if (statement) active.push(statement);
-    let context: { callback: AnyNode; title: string; assertions?: AssertionShape[] } | undefined;
+    let context: { callback: AnyNode; title: string; assertions?: string[] } | undefined;
     if (node.type === "CallExpression") {
       const { callee, arguments: [label] } = node;
       const testVerb = callee.type === "Identifier" ? callee.name
@@ -2559,7 +2554,7 @@ function proofTestAssertions(source: string, path: string, names: readonly strin
         if (name !== undefined && (testVerb === "test" || testVerb === "it") && names.some(proof => title.includes(proof))) {
           const occurrence = (occurrences.get(title) ?? 0) + 1;
           occurrences.set(title, occurrence);
-          const assertions: AssertionShape[] = [];
+          const assertions: string[] = [];
           tests.set(JSON.stringify([title, occurrence]), { title, assertions });
           context.assertions = assertions;
         }
@@ -2589,6 +2584,22 @@ async function readProofAssertionRemovals(
       return undefined;
     });
   if (diff === undefined) return [];
+  // Compare with the main history actually incorporated by each head. The live main tree may
+  // include edits neither head merged, and the fix round must still answer for its own edits.
+  const mainTip = await git(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    .then(sha => sha.trim(), () => undefined);
+  const mainRange = mainTip === undefined ? undefined : await Promise.all([
+    git(["merge-base", base, mainTip]),
+    git(["merge-base", head, mainTip]),
+  ]).then(([start, end]) => [start.trim(), end.trim()] as const, (error: unknown) => {
+    unread({ error: String(error) });
+    return undefined;
+  });
+  const mainAdvanced = mainRange !== undefined && mainRange[0] !== mainRange[1];
+  const readMainProofs = async (ref: string, path: string) => {
+    if (!(await git(["ls-tree", ref, "--", path])).trim()) return undefined;
+    return proofTestAssertions(await git(["show", `${ref}:${path}`]), path, names);
+  };
   const fields = diff.split("\0");
   const removed: ProofAssertionRemoval[] = [];
   for (let i = 0; i < fields.length - 1;) {
@@ -2601,29 +2612,31 @@ async function readProofAssertionRemovals(
       if (before.size === 0) continue;
       const after = status === "D" || !ASSERTION_TEST_FILE.test(destination) ? new Map<string, ProofTestAssertions>()
         : proofTestAssertions(await git(["show", `${head}:${destination}`]), destination, names);
-      let mainTests: Map<string, ProofTestAssertions> | undefined;
-      for (const [key, test] of before) {
-        const now = after.get(key)?.assertions ?? [];
-        const kept = new Set(now.map(({ text }) => text));
-        const held = new Set(test.assertions.map(({ text }) => text));
-        const replacements = now.filter(({ text }) => !held.has(text)).map(({ subject }) => subject);
-        let mainHeld = new Set<string>();
-        if (replacements.length > 0 && test.assertions.some(({ text, subject }) => !kept.has(text) && replacements.includes(subject))) {
-          mainTests ??= await git(["show", `refs/remotes/origin/main:${file}`])
-            .then(source => proofTestAssertions(source, file, names))
-            // A missing or unreadable main copy cannot establish the existing sharpening exception.
-            .catch(() => new Map<string, ProofTestAssertions>());
-          mainHeld = new Set(mainTests.get(key)?.assertions.map(({ text }) => text));
+      let mainBefore: Map<string, ProofTestAssertions> | undefined;
+      let mainAfter: Map<string, ProofTestAssertions> | undefined;
+      if (mainAdvanced) {
+        try {
+          const [prior, current] = await Promise.all([
+            readMainProofs(mainRange[0], file), readMainProofs(mainRange[1], file),
+          ]);
+          mainAfter = current ?? (destination !== file ? await readMainProofs(mainRange[1], destination) : undefined);
+          mainBefore = prior;
+        } catch (error) {
+          unread({ file, error: String(error) });
         }
-        // Preserve the main-held assertion guard's exception for sharpening the PR's own proof.
-        // A replacement in a PR-added proof must not erase a check the round started with.
-        const count = test.assertions.filter(({ text, subject }) => {
-          if (kept.has(text)) return false;
-          if (!mainHeld.has(text)) return true;
-          const at = replacements.indexOf(subject);
-          if (at >= 0) replacements.splice(at, 1);
-          return at < 0;
-        }).length;
+      }
+      for (const [key, test] of before) {
+        const kept = new Set(after.get(key)?.assertions);
+        const oldMain = new Set(mainBefore?.get(key)?.assertions);
+        const newMain = new Set(mainAfter?.get(key)?.assertions);
+        const expected = test.assertions.filter(assertion => !oldMain.has(assertion) || newMain.has(assertion));
+        // A merge can replace an old main assertion. The round must keep the replacement, too.
+        if (mainBefore?.has(key)) {
+          for (const assertion of newMain) {
+            if (!oldMain.has(assertion) && !expected.includes(assertion)) expected.push(assertion);
+          }
+        }
+        const count = expected.filter(assertion => !kept.has(assertion)).length;
         if (count > 0) removed.push({ file, test_title: test.title, count });
       }
     } catch (error) {
@@ -6121,7 +6134,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const refusalExcerpt = refusalExcerptFromFixReport(fixReport) ?? (remedy === "amendment-proposed"
         ? refusalExcerptForNeedsDesign(fixAction.reason, NEEDS_DESIGN_AMENDMENT_CLASS[sorted.kind]) : undefined);
-      const keepDesignDiff = async (): Promise<{ fields?: Record<string, unknown>; landing?: Extract<FixRoundLanding, { landed: true }> }> => {
+      const keepDesignDiff = async (): Promise<{
+        fields?: Record<string, unknown>;
+        landing?: Extract<FixRoundLanding, { landed: true }>;
+        assertionRefusal?: FixRungOutcome;
+      }> => {
         if (roundStartSha === undefined || currentMergeConflict !== undefined) return {};
         const base = roundStartSha;
         const refused = (reason: string) => ({ fields: { kept_diff_outcome: "refused", kept_diff_reason: reason } });
@@ -6149,6 +6166,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           await selfCheckBeforePush();
           const rename = await checkRoundRename("HEAD");
           if (rename !== undefined) return refused(rename);
+          const assertionRefusal = await refuseRemovedProofAssertions(candidate);
+          if (assertionRefusal) return { assertionRefusal };
           const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
             candidate, "rung.needs_design");
@@ -6163,6 +6182,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       };
       const kept = await keepDesignDiff();
+      if (kept.assertionRefusal) return kept.assertionRefusal;
       // W1-T13046: the hold names what it covers, so the sweep splits those criteria out or rebuilds, never all of them.
       deps.log("fix.needs_design", { reason: fixAction.reason, head_sha: priorHeadSha, contract_revision: currentContractRevision,
         covers_criteria: (evidence.review?.unmetCriteria ?? []).map((criterion) => criterion.claim),

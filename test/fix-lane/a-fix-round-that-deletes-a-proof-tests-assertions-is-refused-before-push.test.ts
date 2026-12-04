@@ -35,10 +35,12 @@ const before = [
 const deleted = before.replace(`  ${assertion}\n  ${contextAssertion}\n  ${expectAssertion}\n`, "");
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 
-async function round(
-  t: TestContext, after: string, kind: "worker" | "scope",
-  criteria: typeof acceptance | null = acceptance, destination = path, mainHoldsProof = false,
-) {
+const branchAssertion = "  assert.ok(rows.length > 0);\n";
+const beforeWithBranchAssertion = before.replace("  assert.ok(dispatched);\n", `  assert.ok(dispatched);\n${branchAssertion}`);
+
+async function round(t: TestContext, after: string, kind: "worker" | "scope" | "design", {
+  criteria = acceptance, destination = path, mainRewrite,
+}: { criteria?: typeof acceptance | null; destination?: string; mainRewrite?: string } = {}) {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ bare: true, scope: t });
   repo.git("config", "user.name", "Fix fixture");
@@ -49,16 +51,21 @@ async function round(
   };
   write(".gitignore", "state/\n");
   write(outsideScope, "export const original = true;\n");
-  if (mainHoldsProof) write(path, before);
+  if (mainRewrite !== undefined) write(path, before);
   repo.git("add", "-A");
   repo.git("commit", "-qm", "main");
   repo.addRemote("origin", remote.dir);
   repo.git("push", "-q", "origin", "main");
   repo.git("checkout", "-qb", branch);
-  if (!mainHoldsProof) {
-    write(path, before);
-    repo.git("add", "--", path);
-    repo.git("commit", "-qm", "add the dispatch proof");
+  write(path, mainRewrite === undefined ? before : beforeWithBranchAssertion);
+  repo.git("add", "--", path);
+  repo.git("commit", "-qm", "add a dispatch assertion");
+  if (mainRewrite !== undefined) {
+    repo.git("checkout", "-q", "main");
+    write(path, mainRewrite);
+    repo.git("commit", "-qam", "main updates the proof");
+    repo.git("push", "-q", "origin", "main");
+    repo.git("checkout", "-q", branch);
   }
   repo.git("push", "-q", "origin", branch);
   const start = repo.git("rev-parse", "HEAD");
@@ -75,20 +82,23 @@ async function round(
     taskId, runId: "proof-assertion-removal", task: { id: taskId, title, acceptance: criteria ?? undefined, files: [path] },
     prUrl: "https://github.com/craigoley/remudero/pull/7", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount, settingsFile: join(repo.dir, "settings.json"),
-    config: { root: repo.dir, workerProviders: { harnessCommitsFix: kind === "scope" } } as Config,
+    config: { root: repo.dir, workerProviders: { harnessCommitsFix: kind !== "worker" } } as Config,
     budgetUsd: 10, strikeCap: 1, guardRoundHead: true, initialReview: { ...review, criteria: [...review.criteria] },
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
     partialRepairTypecheck: { typecheck: async () => ({ status: 0, output: "", timedOut: false }) },
     escalationJudge: async () => ({ decision: "deliver", reason: "fixture delivers" }),
     deps: {
       spawn: async () => {
+        if (mainRewrite !== undefined) repo.git("merge", "--no-edit", "origin/main");
         if (destination !== path) repo.git("mv", path, destination);
         write(destination, after);
-        if (kind === "worker") repo.git("commit", "-qam", "fix(review): repair proof");
-        else write(outsideScope, "export const original = false;\n");
+        if (kind === "worker" && repo.git("status", "--porcelain")) repo.git("commit", "-qam", "fix(review): repair proof");
+        if (kind === "scope") write(outsideScope, "export const original = false;\n");
         return {
           provider: kind === "worker" ? "claude" : "codex", sessionId: "worker", costUsd: 0, numTurns: 1,
-          text: kind === "worker" ? "FIX_OUTCOME: FIXED" : `FIX_OUTCOME: NEEDS_SCOPE ${outsideScope}`,
+          text: kind === "worker" ? "FIX_OUTCOME: FIXED"
+            : kind === "design" ? "FIX_OUTCOME: NEEDS_DESIGN the cause of the timeouts is unknown; which retry design should we use?"
+            : `FIX_OUTCOME: NEEDS_SCOPE ${outsideScope}`,
           blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
           model: mount.model, effort: mount.effort, tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
           modelUsage: {}, compactionEvents: [], qualitySuspect: false,
@@ -124,7 +134,7 @@ async function round(
 }
 
 test("W1-T15332 criterion 1: a worker commit losing assertions from a proof-named test is refused before push", async (t) => {
-  for (const kind of ["worker", "scope"] as const) {
+  for (const kind of ["worker", "scope", "design"] as const) {
     const result = await round(t, deleted, kind);
     assert.notEqual(result.local, result.start, JSON.stringify(result.rows));
     assert.deepEqual(result.pushed, [], kind);
@@ -138,7 +148,7 @@ test("W1-T15332 criterion 1: a worker commit losing assertions from a proof-name
     assert.equal(result.rows.find((row) => row.step === "fix.stood_down")?.reason, "assertion-removed", kind);
   }
 
-  const renamed = await round(t, before, "worker", acceptance, "test/sweep/fix-review.ts");
+  const renamed = await round(t, before, "worker", { destination: "test/sweep/fix-review.ts" });
   assert.deepEqual(renamed.pushed, []);
   assert.equal(renamed.remote, renamed.start);
   const refusal = renamed.rows.find((row) => row.step === "fix.commit_refused");
@@ -163,9 +173,11 @@ test("W1-T15332 criterion 2: adding, moving, rewording messages, and editing an 
     assert.equal(result.remote, result.local, label);
     assert.equal(result.rows.some((row) => row.reason === "assertion-removed"), false, label);
   }
-  const partial = await round(t, moved, "scope");
-  assert.deepEqual(partial.pushed, [partial.local], JSON.stringify(partial.rows));
-  assert.equal(partial.remote, partial.local);
+  for (const kind of ["scope", "design"] as const) {
+    const partial = await round(t, moved, kind);
+    assert.deepEqual(partial.pushed, [partial.local], JSON.stringify(partial.rows));
+    assert.equal(partial.remote, partial.local);
+  }
 });
 
 test("replacing a PR-added proof expectation removes the original assertion", async (t) => {
@@ -178,22 +190,45 @@ test("replacing a PR-added proof expectation removes the original assertion", as
     ["assertion-removed", path, title, 1]);
 });
 
-test("a main-held proof assertion may still be sharpened without changing its subject", async (t) => {
-  const sharpened = before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,")
-    .replace('not.toBe("pending")', 'not.toBe("queued")');
-  const kept = await round(t, sharpened, "worker", acceptance, path, true);
-  assert.deepEqual(kept.pushed, [kept.local]);
-  assert.equal(kept.remote, kept.local);
+test("merging main's proof edit still pushes, but deleting a branch assertion in the same round does not", async (t) => {
+  const mainRewrite = before.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,");
+  const merged = beforeWithBranchAssertion.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,");
+  const inherited = await round(t, merged, "worker", { mainRewrite });
+  assert.deepEqual(inherited.pushed, [inherited.local]);
+  assert.equal(inherited.remote, inherited.local);
 
-  const changed = await round(t, sharpened.replace("assert.ok(dispatched);", "assert.ok(rows.length > 0);"),
-    "worker", acceptance, path, true);
-  assert.deepEqual(changed.pushed, []);
-  const refusal = changed.rows.find((row) => row.step === "fix.commit_refused");
-  assert.deepEqual([refusal?.reason, refusal?.test_title, refusal?.count], ["assertion-removed", title, 1]);
+  const removed = await round(t, mainRewrite, "worker", { mainRewrite });
+  assert.deepEqual(removed.pushed, []);
+  assert.equal(removed.remote, removed.start);
+  const refusal = removed.rows.find((row) => row.step === "fix.commit_refused");
+  assert.deepEqual([refusal?.reason, refusal?.file, refusal?.test_title, refusal?.count],
+    ["assertion-removed", path, title, 1]);
+
+  const removedMain = await round(t, merged.replace('  assert.equal(deferrals(rows).length, 1, "there were no deferrals");\n', ""),
+    "worker", { mainRewrite });
+  assert.deepEqual(removedMain.pushed, []);
+  assert.equal(removedMain.rows.find((row) => row.step === "fix.commit_refused")?.count, 1);
+});
+
+test("a worker cannot rewrite an expectation just because main also holds it", async (t) => {
+  const changed = beforeWithBranchAssertion.replace("deferrals(rows).length, 0,", "deferrals(rows).length, 1,");
+  const result = await round(t, changed, "worker", { mainRewrite: before + "// main updates the test file\n" });
+  assert.deepEqual(result.pushed, []);
+  assert.equal(result.remote, result.start);
+  const refusal = result.rows.find((row) => row.step === "fix.commit_refused");
+  assert.equal(refusal?.count, 1);
+});
+
+test("an unparseable merged main file cannot excuse a worker's assertion removal", async (t) => {
+  const result = await round(t, deleted, "worker", { mainRewrite: before + "/*" });
+  assert.deepEqual(result.pushed, []);
+  const unread = result.rows.find(row => row.step === "fix.round_commits_read_error" && row.site === "rung.proof_assertions");
+  assert.equal(unread?.file, path);
+  assert.match(String(unread?.error), /unterminated|syntax/i);
 });
 
 test("a missing task acceptance snapshot is recorded and the round still pushes", async (t) => {
-  const result = await round(t, deleted, "worker", null);
+  const result = await round(t, deleted, "worker", { criteria: null });
   assert.deepEqual(result.pushed, [result.local]);
   const unread = result.rows.find(row => row.step === "fix.round_commits_read_error" && row.site === "rung.proof_assertions");
   assert.equal(unread?.error, "resolved task acceptance is unavailable");
