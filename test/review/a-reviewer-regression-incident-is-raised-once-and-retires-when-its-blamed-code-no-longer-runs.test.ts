@@ -657,6 +657,13 @@ test("a run judgment names the shas whose counted outcomes it pooled", async (t)
     assert.equal(run.pooled.length, run.shas - 1, "every other sha the run counted, and only those");
     assert.ok(run.pooled.every((sha) => outage.includes(sha) && health.shaCounts(state.shas[sha]!).n > 0));
   }
+  // Exactly: the second sha's run opens the incident on the first sha's refusals; the third sha's run skips the regressed
+  // second sha and pools the first again. The sha being judged is never its own contributor.
+  assert.equal(incident.evidence.sha, outage[1]);
+  assert.deepEqual(incident.evidence.run.pooled, [outage[0]]);
+  assert.equal(state.shas[outage[0]!]!.regressedAt, undefined);
+  assert.deepEqual(state.shas[outage[1]!]!.regressedRun?.pooled, [outage[0]]);
+  assert.deepEqual(state.shas[outage[2]!]!.regressedRun?.pooled, [outage[0]]);
 });
 
 test("W1-T13393: a sha that read regressed on its run is measured at the run's level, not its own thin sample", async (t) => {

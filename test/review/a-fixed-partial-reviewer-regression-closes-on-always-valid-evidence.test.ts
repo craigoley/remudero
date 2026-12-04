@@ -814,6 +814,29 @@ test("the sequential window starts at the shas that fed each run when it was jud
   delete unnamed.shas[shape.burst.sha]!.regressedRun!.pooled;
   assert.deepEqual(await health.sequentialCodeOrder(unnamed, unnamed.incident!, fixed, git),
     [carriedThenPosted.sha, preIncident.sha, ...inCodeOrder], "an unnamed run falls back to the first trials");
+
+  // A review that spans a main advance can record a late refusal on SHA B after SHA C, recorded later, has opened the
+  // incident. B's run then reads regressed, names its code ancestor A and extends the incident. B and A are both on the
+  // code path before C, so the window starts at A, not at C.
+  const late = structuredClone(incidentAt({ k: 4, n: 8 }).state);
+  const lateOpening = late.shas[late.incident!.regressedSha]!;
+  const beforeLate = shaRecord(fake("late-regressed-pre-incident"), lateOpening.seq - 3, 3, 0);
+  const lateAncestor = shaRecord(fake("late-regressed-ancestor"), lateOpening.seq - 2, 0, 2);
+  const lateRegressed = shaRecord(fake("late-regressed"), lateOpening.seq - 1, 0, 2, tick());
+  assert.ok(lateRegressed.regressedAt! > late.incident!.openedAt, "B regressed after the incident opened");
+  lateRegressed.regressedRun = { k: 4, n: 4, shas: 2, since: beforeLate.sha, pooled: [lateAncestor.sha] };
+  for (const rec of [beforeLate, lateAncestor, lateRegressed]) late.shas[rec.sha] = rec;
+  const lateFixed = fake("fixed-after-late-regressed");
+  late.shas[lateFixed] = patternRecord(lateFixed, ++late.seq, "p", []);
+  const lateGit = chainGit([fake("before-late-regressed"), beforeLate.sha, lateAncestor.sha, lateRegressed.sha, lateOpening.sha, lateFixed]);
+  assert.deepEqual(await health.sequentialCodeOrder(late, late.incident!, lateFixed, lateGit),
+    [lateAncestor.sha, lateRegressed.sha, lateOpening.sha, lateFixed],
+    "a sha recorded before the opening that regresses after it, and the ancestor its run named, start the window");
+  // The same SHA regressed in an earlier incident, before this one opened, belongs to that incident.
+  const earlier = structuredClone(late);
+  earlier.shas[lateRegressed.sha]!.regressedAt = "2026-11-30T00:00:00.000Z";
+  assert.deepEqual(await health.sequentialCodeOrder(earlier, earlier.incident!, lateFixed, lateGit), [lateOpening.sha, lateFixed],
+    "a sha an earlier incident regressed does not start this incident's window");
 });
 
 test("a total outage still closes no later than the interval test closes it", () => {

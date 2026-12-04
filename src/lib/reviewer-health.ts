@@ -836,6 +836,14 @@ function incidentRegressed(state: ReviewerHealthState, incident: ReviewerInciden
     .sort((a, b) => a.seq - b.seq);
 }
 
+/** Every SHA this incident regressed, in record order. A SHA recorded before the opening can still regress after it
+ *  opened: a review that spans a main advance records its refusal late, and its run extends this incident. A SHA that
+ *  regressed before this incident opened belongs to an earlier one. */
+function regressedDuring(state: ReviewerHealthState, incident: ReviewerIncident): ReviewerShaRecord[] {
+  return Object.values(state.shas).filter((rec) => rec.regressedAt !== undefined && !rec.healed
+    && (rec.seq >= incident.regressedSeq || rec.regressedAt >= incident.openedAt)).sort((a, b) => a.seq - b.seq);
+}
+
 /** Find the first SHA that contributed to the opening sample. Older checkpoints may have already pooled it away. */
 function openingRunFrom(state: ReviewerHealthState, trigger: number, run: ReviewerShaJudgment["run"]): number | undefined {
   if (run === undefined) return trigger;
@@ -979,8 +987,9 @@ function countedBy(rec: ReviewerShaRecord, at: string | undefined): boolean {
  * {@link returnedToBaseline}'s sequential close; undefined when Git cannot prove that order. First results finish out of
  * code order (a parent's refusals can arrive after its descendant's, and a commit between bursts can post before the
  * opening SHA's first result), so neither end of the window is read from the record order. The path starts at the
- * common ancestor of the opening run, every regressed SHA and every SHA pooled into a regressed SHA's run, and every
- * recorded SHA on its first-parent ancestry path belongs to it, whenever its first result was recorded.
+ * common ancestor of the opening run, every SHA the incident regressed (one recorded before the opening included) and
+ * every SHA pooled into a regressed SHA's run, and every recorded SHA on its first-parent ancestry path belongs to it,
+ * whenever its first result was recorded.
  */
 export async function sequentialCodeOrder(state: ReviewerHealthState, incident: ReviewerIncident, current: string, git: GitText,
   cache: Map<string, string> = new Map()): Promise<string[] | undefined> {
@@ -1003,7 +1012,7 @@ export async function sequentialCodeOrder(state: ReviewerHealthState, incident: 
   const pooled: Array<(rec: ReviewerShaRecord) => boolean> = [(rec) => rec.seq >= from && rec.seq <= incident.regressedSeq
     && (rec.seq === incident.regressedSeq || rec.regressedAt !== undefined
       || (opening === undefined ? countedBy(rec, onset?.regressedAt) : opening.has(rec.sha)))];
-  for (const regressed of incidentRegressed(state, incident)) {
+  for (const regressed of regressedDuring(state, incident)) {
     const run = regressed.regressedRun;
     if (run === undefined || run.shas <= 1) {
       pooled.push((rec) => rec.seq === regressed.seq);
