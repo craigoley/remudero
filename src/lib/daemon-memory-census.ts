@@ -443,7 +443,7 @@ export function observeMajorGc(onMajors: (endsAtMs: number[]) => void): () => vo
   const observer = new PerformanceObserver((list) => {
     // On the wall clock every other reading uses (Date.now), anchored now: performance.timeOrigin drifts from it. Floored
     // to that clock's whole milliseconds, so a collection that ended before a reading was stamped never reads as newer.
-    const wallNow = Date.now();
+    const wallNow = systemClock.now();
     const perfNow = performance.now();
     const ends = list.getEntries()
       .filter((entry) => (entry as PerformanceEntry & { detail?: { kind?: number } }).detail?.kind === perfConstants.NODE_PERFORMANCE_GC_MAJOR)
