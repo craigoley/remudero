@@ -13,7 +13,7 @@ import { extractReviewFindings, recordReviewFindings, type FindingCapture } from
 import {
   fileReviewFollowUps, liveReviewFollowUpFilingPorts, reviewFollowUpEntryId, type ReviewFollowUpFilingInput, type ReviewFollowUpFilingResult,
 } from "../../lib/review-follow-up-filing.js";
-import { feedbackEntryPath } from "../../lib/feedback.js";
+import { feedbackEntryRepoPath } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -50,7 +50,7 @@ import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
 import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
-import { landReviewFindingsAsync, reviewFindingsRelPath, type LandFeedbackResult } from "../../lib/feedback-landing.js";
+import { landReviewFindingsAsync, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult } from "../../lib/feedback-landing.js";
 import { defaultOpsCatalogApi, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { loadMounts, mountsPath, resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
@@ -1355,17 +1355,22 @@ export function defaultReviewFollowUpFiler(ledgerPath: string): ReviewFollowUpFi
 }
 
 /** W1-T15995: why an ops-catalog task's follow-ups would not stay private on this host, or undefined when they would.
- *  Queued feedback lands in the public checkout unless the plan destination is named and takes the feedback kind
- *  (feedback-landing.ts, sweepWithPlanDestination), and an entry that already stands in the public checkout stays
- *  there (queuedRecordHome), so an update to it would land publicly too. */
-export function opsFollowUpsWithheldReason(stateDir: string, publicRoot: string, entryIds: readonly string[]): string | undefined {
+ *  It asks the landing sweep's own rule (sweepWithPlanDestination, queuedRecordHome), so the two cannot disagree:
+ *  feedback routes to the destination only while it is named, takes the feedback kind and has a checkout, and an
+ *  entry the public checkout or its origin/main already holds keeps landing there. */
+export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: string, entryIds: readonly string[]): Promise<string | undefined> {
   const destination = planDestinationRepository(stateDir);
-  if (destination.outcome !== "named") return `the plan destination is ${destination.outcome}, so queued feedback lands in the public repository`;
+  if (destination.outcome === "off") return "the plan destination is off, so queued feedback lands in the public repository";
+  if (destination.outcome === "unreadable" || !existsSync(join(destination.checkoutDir, ".git"))) {
+    return "the plan destination could not be determined, so where the feedback would land is unknown";
+  }
   if (!destination.kinds.includes("feedback")) {
     return "the plan destination does not take the feedback kind, so queued feedback lands in the public repository";
   }
-  if (entryIds.some((id) => existsSync(feedbackEntryPath(publicRoot, id)))) {
-    return "an entry for this pull request already stands in the public repository, so an update would land there";
+  for (const id of entryIds) {
+    if (await queuedRecordHome(publicRoot, destination.checkoutDir, feedbackEntryRepoPath(id), true) === "public") {
+      return "an entry for this pull request is already held by the public repository, so an update would land there";
+    }
   }
   return undefined;
 }
@@ -1376,13 +1381,18 @@ export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, 
   prNumber: number | undefined;
   /** W1-T15995: an ops-catalog task's follow-ups file only where `opsWithheld` finds a private destination. */
   catalog?: "public" | "ops";
-  opsWithheld?: (entryIds: readonly string[]) => string | undefined;
+  opsWithheld?: (entryIds: readonly string[]) => Promise<string | undefined>;
 }, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
   const { prNumber, catalog, opsWithheld, ...filing } = input;
   if (filer === null || input.followUps.length === 0 || prNumber === undefined) return;
   if (catalog === "ops") {
     const ids = [...new Set(input.followUps.map((f) => reviewFollowUpEntryId(input.owner, input.repo, prNumber, f.criterion)))];
-    const withheld = opsWithheld === undefined ? "no private plan destination check was given" : opsWithheld(ids);
+    let withheld: string | undefined;
+    try {
+      withheld = opsWithheld === undefined ? "no private plan destination check was given" : await opsWithheld(ids);
+    } catch (error) {
+      withheld = `the plan destination check failed (${String((error as Error)?.message ?? error)})`;
+    }
     if (withheld !== undefined) {
       log(REVIEW_FOLLOW_UP_FILING_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, follow_ups: input.followUps.length,
         withheld: true, reason: `withheld: ${withheld}; an ops-catalog task's follow-ups stay in their private review.follow_up_finding rows` });

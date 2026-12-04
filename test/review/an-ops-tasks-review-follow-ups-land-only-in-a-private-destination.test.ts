@@ -3,12 +3,13 @@
 // destination is named and takes the feedback kind; an entry already in the public checkout stays there. So an ops
 // task's follow-ups file only where they stay private, and otherwise one row says they were withheld.
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { fileFollowUpsAfterPost, opsFollowUpsWithheldReason, REVIEW_FOLLOW_UP_FILED_STEP, REVIEW_FOLLOW_UP_FILING_FAILED_STEP } from "#src/cli/commands/review.js";
-import { feedbackEntryPath } from "#src/lib/feedback.js";
+import { feedbackEntryPath, feedbackEntryRepoPath } from "#src/lib/feedback.js";
 import { planDestinationPath } from "#src/lib/plan-destination.js";
 import { reviewFollowUpEntryId, type ReviewFollowUpFilingInput } from "#src/lib/review-follow-up-filing.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -21,16 +22,39 @@ function input(): Omit<ReviewFollowUpFilingInput, "prNumber"> & { prNumber: numb
     followUps: [{ criterion: 2, clause: "an empty list is not handled", source: "fail-b" }] };
 }
 
-/** A host state dir and a public checkout. `destination` is the plan-destination.json body, or undefined for none. */
-function host(t: Parameters<typeof ownedFixtureDir>[0], destination: string | undefined, publicEntry = false) {
+/** Runs git in `cwd` with a fixture identity, since CI has none. */
+function git(cwd: string, ...args: string[]): void {
+  execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args],
+    { cwd, stdio: "ignore" });
+}
+
+/** A checkout whose origin/main holds `files` at one commit; `dropFromTree` then deletes them from the working tree. */
+function checkout(dir: string, files: Record<string, string>, dropFromTree = false): void {
+  mkdirSync(dir, { recursive: true });
+  git(dir, "init", "-q", "-b", "main");
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(join(dir, rel, ".."), { recursive: true });
+    writeFileSync(join(dir, rel), text);
+  }
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "--allow-empty", "-m", "fixture");
+  git(dir, "update-ref", "refs/remotes/origin/main", "HEAD");
+  if (dropFromTree) for (const rel of Object.keys(files)) rmSync(join(dir, rel));
+}
+
+type PublicEntry = "none" | "on-disk" | "origin-main-only";
+
+/** A host: its state dir with `destination` as plan-destination.json (undefined for none), the destination's ops
+ *  checkout beside it (unless `opsCheckout` is false), and a public checkout holding the PR's entry as `publicEntry`. */
+function host(t: Parameters<typeof ownedFixtureDir>[0], destination: string | undefined, publicEntry: PublicEntry = "none", opsCheckout = true) {
   const { dir } = ownedFixtureDir(t, "ops-follow-up-destination");
   const stateDir = join(dir, "state"), publicRoot = join(dir, "public");
   mkdirSync(stateDir, { recursive: true });
   if (destination !== undefined) writeFileSync(planDestinationPath(stateDir), destination);
-  if (publicEntry) {
-    mkdirSync(join(feedbackEntryPath(publicRoot, ID), ".."), { recursive: true });
-    writeFileSync(feedbackEntryPath(publicRoot, ID), "status: new\nraw: earlier\n");
-  }
+  if (opsCheckout) checkout(join(dir, "repos", "ops"), {});
+  const entry = { [feedbackEntryRepoPath(ID)]: "status: new\nraw: earlier\n" };
+  checkout(publicRoot, publicEntry === "none" ? {} : entry, publicEntry === "origin-main-only");
+  if (publicEntry === "origin-main-only") assert.equal(existsSync(feedbackEntryPath(publicRoot, ID)), false, "the working tree lacks it");
   return (ids: readonly string[]) => opsFollowUpsWithheldReason(stateDir, publicRoot, ids);
 }
 
@@ -45,14 +69,17 @@ const PRIVATE = JSON.stringify({ repository: "acme/ops", kinds: ["feedback", "ta
 
 test("W1-T15995 criterion 1: an ops-catalog task's follow-ups are withheld unless the plan destination is named, takes feedback and holds no public entry", async (t) => {
   for (const [label, destination, publicEntry, reason] of [
-    ["no destination file", undefined, false, /withheld: the plan destination is off, so queued feedback lands in the public repository/],
-    ["an unreadable destination", "{not json", false, /withheld: the plan destination is unreadable/],
-    ["a destination without the feedback kind", JSON.stringify({ repository: "acme/ops", kinds: ["task"] }), false, /does not take the feedback kind/],
-    ["an entry already in the public checkout", PRIVATE, true, /already stands in the public repository/],
+    ["no destination file", undefined, "none", /withheld: the plan destination is off, so queued feedback lands in the public repository/],
+    ["an unreadable destination", "{not json", "none", /withheld: the plan destination could not be determined/],
+    ["a named destination with no checkout", PRIVATE, "none", /withheld: the plan destination could not be determined/],
+    ["a destination without the feedback kind", JSON.stringify({ repository: "acme/ops", kinds: ["task"] }), "none", /does not take the feedback kind/],
+    ["an entry in the public checkout", PRIVATE, "on-disk", /already held by the public repository/],
+    ["an entry only public origin/main holds, the checkout lagging", PRIVATE, "origin-main-only", /already held by the public repository/],
   ] as const) {
     await t.test(label, async (st) => {
       const r = recorder();
-      await fileFollowUpsAfterPost(r.filer, { ...input(), catalog: "ops", opsWithheld: host(st, destination, publicEntry) }, r.log);
+      const check = host(st, destination, publicEntry, label !== "a named destination with no checkout");
+      await fileFollowUpsAfterPost(r.filer, { ...input(), catalog: "ops", opsWithheld: check }, r.log);
       assert.equal(r.filed.length, 0, "nothing is filed");
       assert.equal(r.rows.length, 1);
       const [step, extra] = r.rows[0]!;
@@ -68,6 +95,13 @@ test("W1-T15995 criterion 1: an ops-catalog task's follow-ups are withheld unles
     const r = recorder();
     await fileFollowUpsAfterPost(r.filer, { ...input(), catalog: "ops" }, r.log);
     assert.deepEqual([r.filed.length, r.rows[0]![0], r.rows[0]![1].withheld], [0, REVIEW_FOLLOW_UP_FILING_FAILED_STEP, true]);
+  });
+
+  await t.test("a destination check that throws withholds and is one row, never a throw", async () => {
+    const r = recorder();
+    await fileFollowUpsAfterPost(r.filer, { ...input(), catalog: "ops", opsWithheld: async () => { throw new Error("no HEAD"); } }, r.log);
+    assert.equal(r.filed.length, 0);
+    assert.match(String(r.rows[0]![1].reason), /^withheld: the plan destination check failed \(no HEAD\)/);
   });
 
   await t.test("the check reads one entry id per criterion", async (st) => {

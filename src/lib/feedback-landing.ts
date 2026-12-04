@@ -1602,8 +1602,9 @@ export function planDestinationLandingOpts<O extends LandFeedbackOpts | LandFeed
   };
 }
 
-/** W1-T12203: a queued record lands where a checkout or its origin/main holds it. A new record follows the switch. */
-async function queuedRecordHome(root: string, checkoutDir: string, rel: string, kindOn: boolean): Promise<"public" | "destination"> {
+/** W1-T12203: a queued record lands where a checkout or its origin/main holds it. A new record follows the switch.
+ *  W1-T15995: exported so a review's ops follow-up guard reads the very rule this sweep routes by. */
+export async function queuedRecordHome(root: string, checkoutDir: string, rel: string, kindOn: boolean): Promise<"public" | "destination"> {
   const onMain = async (dir: string): Promise<boolean> => {
     try {
       await defaultGitAsync(dir)(["cat-file", "-e", `origin/main:${rel}`]);
