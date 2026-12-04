@@ -999,6 +999,15 @@ function guardrailUnits(rows: FlowRow[]): GuardrailUnit[] {
   return units;
 }
 
+/** W1-T15908: when GitHub last vouched for a store's pulls: its newest completed or partial sweep, or its newest
+ *  observed head read. Null for a store never read (an offline refresh with no GitHub read behind it). */
+function pullsReadAtOf(store: GithubRepoStore | undefined): string | null {
+  const cursor = store?.cursors.pulls;
+  const reads = [cursor && (cursor.state === "complete" || cursor.state === "partial") ? cursor.asOf : null,
+    cursor?.head?.state === "observed" ? cursor.head.asOf : null].filter((at): at is string => at !== null && Number.isFinite(Date.parse(at)));
+  return reads.length === 0 ? null : reads.reduce((a, b) => (Date.parse(a) >= Date.parse(b) ? a : b));
+}
+
 function learningUnits(ctx: SourceContext, pullsByRepo: (repo: string) => GithubRepoStore | undefined): LearningUnit[] {
   const units: LearningUnit[] = [];
   for (const row of ctx.rows) {
@@ -1048,7 +1057,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     const ledgerRows = readRows.filter((row) => !JUDGE_STEPS.has(row.step) && row.step !== LEARNING_CHECKS_STEP
       && (row.step !== OPERATOR_INTERVENTION_STEP || row.actor === "operator"));
     // W1-T15908: live answers settle against this source's pulls, post-merge main CI and reviews.
-    const judged = judgeTrialRows(source.label, judgeRows, judgeSettlementEvidence(input.asOf, Object.values(store?.pulls ?? {}), readRows, source.repo));
+    const judged = judgeTrialRows(source.label, judgeRows, judgeSettlementEvidence(input.asOf, Object.values(store?.pulls ?? {}), readRows, source.repo, pullsReadAtOf(store)));
     for (const key of judged.privateKeys) privateKeys.add(key);
     for (const { settlement } of readRows) if (settlement !== undefined)
       for (const key of settlement.kind === "main-ci" ? [settlement.sha] : [settlement.head]) if (key !== null) privateKeys.add(key);

@@ -203,6 +203,9 @@ export interface JudgeSettlementPull {
 /** W1-T15908: one source's settlement evidence. Private: nothing of it but a class enters a row. */
 export interface JudgeSettlementEvidence {
   asOf: string;
+  /** When GitHub last vouched for the pulls' states: an offline refresh reuses a store read days earlier, and a pull
+   *  that store holds as open may have merged since. Null when the store was never read. */
+  pullsReadAt: string | null;
   pulls: ReadonlyMap<number, JudgeSettlementPull>;
   /** A merge commit's own CI on main: red when any observation of it was red. */
   mainCi: ReadonlyMap<string, "green" | "red">;
@@ -216,7 +219,8 @@ export interface JudgeSettlementEvidence {
  * reviews of several repositories (`rmd review --repo`), and a pull request number is only unique within one.
  */
 export function judgeSettlementEvidence(asOf: string, pulls: Iterable<JudgeSettlementPull>,
-  rows: Iterable<{ ts: string | null; settlement?: JudgeSettlementProjection }>, repo?: string): JudgeSettlementEvidence {
+  rows: Iterable<{ ts: string | null; settlement?: JudgeSettlementProjection }>, repo?: string,
+  pullsReadAt: string | null = asOf): JudgeSettlementEvidence {
   const ownRepo = repo?.toLowerCase();
   const mainCi = new Map<string, "green" | "red">();
   const reviews = new Map<number, Array<{ ts: string; head: string | null; state: string }>>();
@@ -230,7 +234,7 @@ export function judgeSettlementEvidence(asOf: string, pulls: Iterable<JudgeSettl
     }
   }
   for (const list of reviews.values()) list.sort((a, b) => a.ts.localeCompare(b.ts));
-  return { asOf, pulls: new Map([...pulls].map((pull) => [pull.number, pull])), mainCi, reviews };
+  return { asOf, pullsReadAt, pulls: new Map([...pulls].map((pull) => [pull.number, pull])), mainCi, reviews };
 }
 
 const DAY_MS = 86_400_000;
@@ -262,7 +266,9 @@ export function settledOutcomeOf(role: LiveSettledRole, decisionKey: string | nu
   }
   if (Number.isFinite(merged)) return merged - judged <= FIX_PROGRESS_SETTLE_DAYS * DAY_MS ? "progress" : "stop";
   if (pull.state === "closed") return "stop";
-  return Date.parse(evidence.asOf) - judged >= FIX_PROGRESS_SETTLE_DAYS * DAY_MS ? "stop" : null;
+  // Still open is stop only when GitHub said so at or after the cutoff: a pull read as open before it may have merged
+  // inside the window since, and stays unsettled until a read shows it.
+  return Date.parse(evidence.pullsReadAt ?? "") - judged >= FIX_PROGRESS_SETTLE_DAYS * DAY_MS ? "stop" : null;
 }
 
 /**

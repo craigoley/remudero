@@ -76,7 +76,7 @@ const settlePull = (fields: Partial<JudgeSettlementPull>): JudgeSettlementPull =
 test("W1-T15908 criterion 1: fix-progress settles from the pull request's terminal state — merged within 7 days is progress, closed or open past 7 days is stop", () => {
   const key = `PR1@${head(1)}`;
   const settle = (fields: Partial<JudgeSettlementPull>, asOf = AS_OF) =>
-    settledOutcomeOf("fix-progress", key, AT, { ...evidence([settlePull(fields)]), asOf });
+    settledOutcomeOf("fix-progress", key, AT, { ...evidence([settlePull(fields)]), asOf, pullsReadAt: asOf });
   assert.equal(FIX_PROGRESS_SETTLE_DAYS, 7);
   assert.equal(settle({ mergedAt: later(2) }), "progress");
   assert.equal(settle({ mergedAt: later(7) }), "progress", "the seventh day is inside the window");
@@ -84,6 +84,21 @@ test("W1-T15908 criterion 1: fix-progress settles from the pull request's termin
   assert.equal(settle({ closedAt: later(1) }), "stop", "closed without merging");
   assert.equal(settle({ state: "open" }, later(8)), "stop", "still open after 7 days");
   assert.equal(settle({ state: "open" }, later(3)), null, "still open inside the window is unsettled");
+  // An offline refresh reuses a store GitHub last read on day 1: the pull may have merged on day 4, so open is not stop.
+  assert.equal(settledOutcomeOf("fix-progress", key, AT, { ...evidence([settlePull({ state: "open" })]), asOf: later(8), pullsReadAt: later(1) }), null,
+    "a pull last read as open before the cutoff is unsettled");
+  assert.equal(settledOutcomeOf("fix-progress", key, AT, { ...evidence([settlePull({ state: "open" })]), asOf: later(8), pullsReadAt: null }), null,
+    "a store GitHub never read settles no open pull");
+  const openPull = { ...pull(6, {}), state: "open" as const, mergedAt: null, closedAt: null };
+  const storeRead = (asOf: string | null) => {
+    const snapshot = buildFieldTrialsFlowSnapshot({ asOf: later(8), sources: [{ label: "core", repo: REPO, ledger: ledger([compared("fix-progress", `PR6@${head(6)}`, "continue", "escalate")]) }],
+      github: { version: "field-trials-github-v1", repos: { [REPO]: { ...emptyRepoStore(), pulls: { [openPull.nodeId]: openPull },
+        cursors: { ...emptyRepoStore().cursors, pulls: { ...emptyRepoStore().cursors.pulls, state: asOf === null ? "never-read" : "complete", asOf } } } } } });
+    return Object.values(snapshot.families.judges).flatMap((partition) => partition.cells)
+      .find((cell) => cell.role === "fix-progress" && cell.model === MODEL && cell.basis === "live")?.settled?.settled;
+  };
+  assert.deepEqual([storeRead(later(1)), storeRead(later(7.5)), storeRead(null)], [0, 1, 0],
+    "through the snapshot, an open pull settles stop only on a GitHub read at or after the cutoff");
   assert.equal(settledOutcomeOf("fix-progress", `PR2@${head(2)}`, AT, evidence([settlePull({ mergedAt: later(1) })])), null, "an unknown pull request");
   assert.equal(settledOutcomeOf("fix-progress", "unknown", AT, evidence([settlePull({ mergedAt: later(1) })])), null, "a key with no pull request");
   assert.equal(settledOutcomeOf("fix-progress", key, null, evidence([settlePull({ mergedAt: later(1) })])), null, "a judgment with no time");
