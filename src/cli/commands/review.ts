@@ -2192,11 +2192,13 @@ export async function runReview(host: ReviewCommandHost, args: {
         // PR-21708: each duration-tail stop already withheld at this PR, head and input doubles the tail bound (none is armed
         // once it reaches the clock bound), so a large change's repeat review gets room to finish instead of holding.
         // A record-only judge writes its withheld row under the shadow name (W1-T15438), so that row counts too, unless the
-        // posting host's own row for the same review attempt is already there.
+        // posting host's own row for the same review attempt is already there. A comparison shadow's row (no `record_only`)
+        // is a diagnostic run and never widens the real review's bound.
         const shadowIncomplete = reviewerShadowStep("review.semantic_incomplete", true);
         const postedAttempts = new Set(reviewerHistory.flatMap((row) =>
           row.step === "review.semantic_incomplete" && typeof row.review_attempt_id === "string" ? [row.review_attempt_id] : []));
         const withheldRows = reviewerHistory.flatMap((row) => row.step !== shadowIncomplete ? [row]
+          : row.record_only !== true ? []
           : typeof row.review_attempt_id === "string" && postedAttempts.has(row.review_attempt_id) ? []
           : [{ ...row, step: "review.semantic_incomplete" }]);
         const priorTailStops = withheldEvaluatorsForInput({ prUrl, headSha, reviewInputDigest: inputDigest }, withheldRows)
@@ -3871,6 +3873,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     const whole = (step === REVIEW_RECORDED_STEP ? deps.appendLedgerWhole ?? appendLedgerWhole : appendLedgerWhole)(ledgerPath, {
       run_id: runId, task_id: reviewKey, step: step === REVIEW_RECORDED_STEP ? step : reviewerShadowStep(step, shadow), lane: "review",
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId, review_input_digest: inputDigest }), ...extra,
+      // PR-21708: a record-only judge's withhold is a real review attempt; a comparison shadow's is only a diagnostic.
+      ...(recordOnlyPath !== undefined && step === "review.semantic_incomplete" ? { record_only: true } : {}),
       ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG)) });
     if (step === REVIEW_RECORDED_STEP && !whole) {
       throw new Error(`the ${REVIEW_RECORDED_STEP} row was written short to ${ledgerPath}; it may be torn`);

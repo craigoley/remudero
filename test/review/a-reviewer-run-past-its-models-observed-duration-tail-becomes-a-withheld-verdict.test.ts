@@ -45,7 +45,7 @@ test("W1-T14038 criterion 1: the routed model's successful durations set its own
 type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean };
 
 async function review(t: TestContext, samples: Sample[],
-  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsRecordOnly = false } = {}) {
+  { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsShadow = undefined as "record-only" | "comparison" | undefined } = {}) {
   const repo = gitRepo({ scope: t, kind: "reviewer-duration-tail" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
@@ -119,12 +119,14 @@ async function review(t: TestContext, samples: Sample[],
       },
       readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused",
     }));
-    // A record-only judge's withheld row carries the shadow step name (W1-T15438); rename the earlier passes' rows so.
-    if (priorAsRecordOnly) {
+    // A record-only judge's withheld row carries the shadow step name and `record_only` (W1-T15438); a comparison shadow's
+    // carries the name alone. Rename the earlier passes' rows to the chosen kind.
+    if (priorAsShadow !== undefined) {
       const renamed = readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean).map((line) => {
         const row = JSON.parse(line) as Record<string, unknown>;
         return JSON.stringify(row.step === "review.semantic_incomplete"
-          ? { ...row, step: reviewerShadowStep("review.semantic_incomplete", true) } : row);
+          ? { ...row, step: reviewerShadowStep("review.semantic_incomplete", true),
+            ...(priorAsShadow === "record-only" ? { record_only: true } : {}) } : row);
       });
       writeFileSync(ledgerPath, renamed.join("\n") + "\n");
     }
@@ -214,9 +216,13 @@ test("each duration-tail stop already withheld at an input doubles the next revi
   assert.deepEqual(third.incomplete.map(row => row.prior_tail_stops), [0, 1]);
   assert.equal(third.verdict.state, "success");
   // A record-only judge's withheld row, written under the shadow step name, widens the next bound the same way.
-  const recordOnly = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsRecordOnly: true });
+  const recordOnly = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "record-only" });
   assert.deepEqual(recordOnly.aborted, [0]);
   assert.equal(recordOnly.verdict.state, "success");
+  // A comparison shadow's tail stop is a diagnostic: the real review keeps its first bound and stops at 100 again.
+  const comparison = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "comparison" });
+  assert.deepEqual(comparison.aborted, [0, 1]);
+  assert.deepEqual(comparison.stopped.map(row => [row.bound_ms, row.prior_tail_stops]), [[100, 0], [100, 0]]);
 });
 
 test("once the doubled bound reaches the reviewer's clock bound, no duration-tail stop is armed", async (t) => {
@@ -259,7 +265,7 @@ test("a record-only judge's withheld duration-tail stop survives ledger rotation
   const ledgerPath = join(dir, "ledger.ndjson");
   try {
     appendLedger(ledgerPath, { run_id: "judge-run", task_id: "PR-21708", step: shadowStep, pr_url: PR_URL,
-      head_sha: "b".repeat(40), review_input_digest: "v1:input", reason: REASON } as LedgerLine,
+      head_sha: "b".repeat(40), review_input_digest: "v1:input", reason: REASON, record_only: true } as LedgerLine,
     { ceilingBytes: Number.MAX_SAFE_INTEGER });
     for (let i = 0; i < 100; i++) {
       writeFileSync(ledgerPath, `${JSON.stringify({ run_id: `noise-${i}`, task_id: "NOISE", step: "ci.polling", detail: "x".repeat(80) })}\n`,
