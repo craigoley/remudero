@@ -6552,6 +6552,21 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         scope_amendment_refusal: amendment.reason, scope_amendment_refusal_detail: amendment.detail, scope_amendment_asks: scopeAsks,
         fix_outcome: fixOutcome?.kind, ...censusRetryFields });
       if (repairedHead !== undefined && scopeMainOwned.length === 0) {
+        // A path-not-changed refusal asks the worker for an edit it never made; no person needs to grant anything yet.
+        // Carry that refusal to the repaired head once, so the next round there retries the edit instead of opening a
+        // scope issue. The second time at the same paths, the question goes to a person as before.
+        const sameAsk = (row: Record<string, unknown>) => Array.isArray(row.paths) &&
+          [...new Set(row.paths.map(String))].sort().join("\0") === paths.join("\0");
+        const carriedBefore = roundLedger.some((row) => row.step === "fix.scope_amendment" && row.head_sha === priorHeadSha &&
+          row.outcome === "refused" && row.reason === "path-not-changed" && typeof row.carried_from === "string" && sameAsk(row));
+        if (amendment.reason === "path-not-changed" && !carriedBefore) {
+          const reason = "path-not-changed refusal carried to the repaired head for a retry";
+          deps.log("fix.scope_amendment", { outcome: "refused", reason: amendment.reason, detail: amendment.detail,
+            paths: scopeAction.paths, head_sha: repairedHead, pr_number: prNumber, round_id: roundId, carried_from: priorHeadSha,
+            contract_revision: currentContractRevision });
+          finishScopeRound();
+          return finish({ outcome: "stood_down", review, strikes, retriggers, reason });
+        }
         const { issueUrl } = await escalateScope("refused", repairedHead, refusal);
         finishScopeRound();
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "non-test paths need scope", issueUrl });
