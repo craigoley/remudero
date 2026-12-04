@@ -4272,9 +4272,7 @@ export async function spawnCodexWorker(
   // W1-T15315: a prompt-only judge whose cwd Codex may not read (the managed state deny) starts in its worker home.
   args = codexPromptOnlyCwd(args);
   return withTempDir("codex-worker", async (privateTmpDir) => {
-    // The native-cache namespace and its `--add-dir` write grant exist only for a writer whose cwd the
-    // hardened Git adapter POSITIVELY verifies as a worktree. Anything else gets neither the setting,
-    // the grant, nor a created directory.
+    // Native-cache write access requires a positively verified worktree cwd.
     const nativeCacheRoot = process.platform !== "win32" && !codexReadOnly(args) && args.sandboxIntent !== "disposable-review" &&
       await verifiedGitWorktree(args.cwd)
       ? prepareWorkerNativeCache() : undefined;
@@ -4314,9 +4312,12 @@ async function spawnCodexModelTrial(args: CodexSpawnArgs, config: Config, select
   const override = config.workerProviders?.codexModel || (capability && config.workerProviders?.codexModels?.[capability]);
   const pair = Object.values(SOL_MODEL_ARMS).map(arm => arm.modelId);
   const ledger = ledgerPathFor(config);
-  if (exclusion || !taskId || !selection || !decision || override || !decision.mappedCandidates.some(model => pair.some(id => id === model))) {
+  const operatorChoice = decision?.preferredModel ? "operatorPreference" : decision?.switchback ? "switchback" : undefined;
+  if (exclusion || operatorChoice || !taskId || !selection || !decision || override
+    || !decision.mappedCandidates.some(model => pair.some(id => id === model))) {
     appendLedger(ledger, { run_id: args.runId ?? "unattributed", task_id: taskId ?? "unattributed",
-      step: "codex_experiment.excluded", experiment_id: experiment.id, assignment_id: randomUUID(), reason: exclusion ?? "outsideSolSeat" });
+      step: "codex_experiment.excluded", experiment_id: experiment.id, assignment_id: randomUUID(),
+      reason: exclusion ?? operatorChoice ?? "outsideSolSeat" });
     return ordinary();
   }
 

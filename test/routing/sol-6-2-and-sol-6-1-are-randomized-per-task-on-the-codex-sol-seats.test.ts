@@ -47,7 +47,8 @@ function fixture(t: TestContext) {
       return await recordRoutingExperimentResults({ stateDir, today: day });
     },
     spawn: async (taskId: string, model: string | null, visible = [SOL62, SOL61], effort = "high",
-      capability: "balanced" | "frontier" | "economy" = "balanced", spawnError?: Error, defaultEffort = false) => {
+      capability: "balanced" | "frontier" | "economy" = "balanced", spawnError?: Error, defaultEffort = false,
+      preferredModel?: string) => {
       const session = join(sessions, `rollout-fixture-${THREAD}.jsonl`);
       if (model) writeFileSync(session, JSON.stringify({ type: "turn_context", payload: { model } }) + "\n");
       else rmSync(session, { force: true });
@@ -55,7 +56,9 @@ function fixture(t: TestContext) {
         supportedReasoningEfforts: [{ reasoningEffort: defaultEffort && id === SOL61 ? "low" : effort }] })),
         { rateLimits: { primary: { usedPercent: 5, windowDurationMins: 300 } } }, config,
         capability === "frontier" ? "claude-opus-5-5" : undefined, defaultEffort ? undefined : effort, capabilities,
-        capability === "economy" ? { codexCapability: capability } : {});
+        { ...(capability === "economy" ? { codexCapability: capability } : {}),
+          ...(preferredModel ? { preferredModel: { capability, effort, model: preferredModel } } : {}) });
+      if (preferredModel) assert.equal(selection.modelDecision?.preferredModel, preferredModel);
       let requested: string | undefined;
       await spawnCodexWorker({ cwd: root, workerHome: root, prompt: "fixture", taskId, runId: `run-${taskId}`,
         settingsFile: join(REPO_ROOT, "settings", "worker.json"), tools: ["Read"],
@@ -196,6 +199,7 @@ test("W1-T13447 criterion 3: Terra ownership and other exclusions leave the prov
   assert.equal(await f.spawn(taskId, SOL62, undefined, "low"), SOL62);
   rmSync(receiptPath, { recursive: true });
   assert.equal(await f.spawn(taskId, SOL61, undefined, "low"), SOL61);
+  assert.equal(await f.spawn(taskId, SOL62, undefined, "high", "balanced", undefined, false, SOL62), SOL62);
   const providerExperiment = ROUTING_EXPERIMENTS.find(row => row.id === "sol62-vs-sonnet55")!;
   assert.notEqual(experimentDrawSeed(experiment, taskId).point, experimentDrawSeed(providerExperiment, taskId).point);
   const providerArm = experimentArmForTask(providerExperiment, taskId).arm;
@@ -210,7 +214,7 @@ test("W1-T13447 criterion 3: Terra ownership and other exclusions leave the prov
   const report = JSON.parse(output[0]!).codexReports?.find((row: { id: string }) => row.id === ID);
   assert.equal(report?.assignments, 1);
   assert.deepEqual(report.excludedAssignments, { genericUnit: 1, terraProtocol: 1, terraProtocolUnreadable: 1,
-    economy: 1, cash: 1, claude: 1, outsideSolSeat: 0 });
+    economy: 1, cash: 1, claude: 1, outsideSolSeat: 0, operatorPreference: 1, switchback: 0 });
   assert.deepEqual(report.providerCrossTab, [{ epoch: providerExperiment.id, providerArm, modelArm: "sol61", tasks: 1 }]);
   assert.deepEqual(report.effortCrossTab, [{ effort: "low", modelArm: "sol61", tasks: 1 }]);
 });

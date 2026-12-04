@@ -286,7 +286,7 @@ export function registerSolModelExperiment(stateDir: string, rows: readonly Row[
 }
 
 export type SolModelExclusion = "genericUnit" | "terraProtocol" | "terraProtocolUnreadable" | "economy"
-  | "cash" | "claude" | "outsideSolSeat";
+  | "cash" | "claude" | "outsideSolSeat" | "operatorPreference" | "switchback";
 
 export function solModelSeatExclusion(input: {
   stateDir: string; taskId?: string; capability?: string; effort?: string; currentSol?: string; nowMs: number;
@@ -806,7 +806,7 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
   const effortTasks = new Set<string>();
   const prTasks = new Map<string, string>();
   const excludedAssignments: Record<SolModelExclusion, number> = { genericUnit: 0, terraProtocol: 0, terraProtocolUnreadable: 0,
-    economy: 0, cash: 0, claude: 0, outsideSolSeat: 0 };
+    economy: 0, cash: 0, claude: 0, outsideSolSeat: 0, operatorPreference: 0, switchback: 0 };
   for (const row of ordered) {
     const task = experimentTaskIdentity(str(row.task_id));
     const id = str(row.assignment_id);
