@@ -7,6 +7,7 @@ import {
   WORKER_PR_AUTHORITY_LINES,
   GH_PR_EDIT_FALLBACK_LINES,
 } from "./compaction.js";
+import { selfServeBaselinePromptLine } from "./baseline-self-serve.js";
 import type { CapabilityReceipt } from "./capability-grant.js";
 import { GENERATED_LEDGER_CLASSES, isCompanionPath } from "./companion-paths.js";
 import type { RemedyFileForGate } from "./ci-parity.js";
@@ -549,6 +550,8 @@ export function renderFixPrompt(opts: {
                   `the "do NOT push it" rule above verbatim.`,
               ]
             : []),
+          // A reachable self-serve ledger carries the rule its push-time judge enforces (src/lib/baseline-self-serve.ts).
+          ...(!planOnlyTask ? [selfServeBaselinePromptLine((opts.reachableRemedyFiles ?? []).map((r) => r.path))].filter((line): line is string => line !== undefined) : []),
           ...(!planOnlyTask
             ? [
                 `REGISTRY EXCEPTION (W1-T2651): the one bounded exception to "do not push it" is a path this ` +

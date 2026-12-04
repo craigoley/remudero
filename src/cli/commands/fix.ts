@@ -39,6 +39,7 @@ import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, rollupForAsync, type GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
+import { isSelfServeBaseline, judgeSelfServeRound, selfServeBaselinesForFailures } from "../../lib/baseline-self-serve.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
 import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
@@ -3145,6 +3146,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       baselineDiffFiles, priorHead, nextHead,
       args => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { maxBuffer: 1 << 26 })));
   };
+  // A self-serve ledger this invocation offered or the PR already carries: the round's edit of it is judged before push.
+  const selfServeOffered = new Set<string>();
+  const selfServeRound = async (headSha: string | undefined) => {
+    const scope = [...selfServeOffered, ...(baselineDiffFiles ?? []).filter(isSelfServeBaseline)];
+    if (headSha === undefined || scope.length === 0) return { kind: "untouched" as const };
+    return await judgeSelfServeRound(
+      (args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
+      { priorHead: review.headSha, nextHead: headSha, declaredFiles: opts.task.files ?? [] });
+  };
   const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string): Promise<FixRungOutcome | "refused" | undefined> => {
     roundPushFailure = undefined;
     roundPushReceipt = undefined;
@@ -3169,6 +3179,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
     try {
       handedCheckEvidence = undefined;
+      const selfServe = await selfServeRound(headSha);
+      if (selfServe.kind === "admitted") {
+        deps.log("fix.baseline_self_served", { site, head_sha: headSha, pr_head_sha: review.headSha, path: selfServe.path,
+          removed_debt: selfServe.removedDebt, removed_record_only: selfServe.removedRecordOnly, recorded_steps: selfServe.recordedSteps });
+      } else if (selfServe.kind === "refused") {
+        throw new host.FixRoundPushError("run-error", selfServe.refusal, selfServe.refusal.text);
+      }
       const pushed = await push();
       if (isFixRoundPushReceipt(pushed)) roundPushReceipt = pushed;
       return undefined;
@@ -4179,8 +4196,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const reachableRemedyFiles = [
       ...remedyFilesForFailingChecks((currentCiFailures ?? []).map((f) => f.name)),
       ...offeredCensusBaselines().map((path) => ({ path, job: "census-precheck" })),
+      ...selfServeBaselinesForFailures(currentCiFailures ?? []),
       ...namedReachablePaths,
     ];
+    for (const file of reachableRemedyFiles) if (isSelfServeBaseline(file.path)) selfServeOffered.add(file.path);
     let unfiledGrant: Awaited<ReturnType<typeof unfiledGrantNow>>;
     try { unfiledGrant = await unfiledGrantNow(); }
     catch (error) {
