@@ -19,8 +19,87 @@ import type { Clock } from "./clock.js";
 /** The pulse row. It keeps the `daemon.` prefix every liveness reader selects on. */
 export const LIVENESS_PULSE_STEP = "daemon.pulse";
 
+/**
+ * W1-T15983: the stage a dispatch iteration is awaiting, written while it is held. `daemon.cycle_phases` names each
+ * stage's time only at the NEXT tick, so an iteration that never reaches one names nothing: on 2026-12-03 one held
+ * from 16:20:50Z for over 70 minutes, RESTART_REQUESTED sat unread, and a recycle would have erased the only record.
+ */
+export const CYCLE_STAGE_HELD_STEP = "daemon.cycle_stage_held";
+
 /** Rows that report on the loop rather than on work, so they never reset `quiet_ms`. */
-const OBSERVABILITY_STEPS: ReadonlySet<string> = new Set([LIVENESS_PULSE_STEP, "daemon.loop_lag"]);
+const OBSERVABILITY_STEPS: ReadonlySet<string> = new Set([LIVENESS_PULSE_STEP, "daemon.loop_lag", CYCLE_STAGE_HELD_STEP]);
+
+/** The dispatch iteration's current stage, as the daemon's `cycleStage` cursor holds it. */
+export interface HeldCycleStage { stage: string; stageEnteredAtMs: number; iterationStartedAtMs: number }
+
+/**
+ * The cursor the pulse reads. `tick` restarts it the moment daemon.tick is written, before the new iteration awaits
+ * anything, so a pulse during the tick head never names the previous iteration's last stage; `enter` moves it to each
+ * stage the iteration then awaits. Nothing is read before the first tick.
+ */
+export function createCycleStageCursor(): {
+  tick: (atMs: number) => void; enter: (stage: string, atMs: number) => void; read: () => HeldCycleStage | undefined;
+  /** The stage the iteration last marked, under any await named over it. */
+  marked: () => string | undefined;
+  /** Name an await the iteration makes (daemon.ts's `held` wraps every one) for as long as it is pending, so the pulse
+   *  never reports a finished stage, aged by a later wait, as the one held. */
+  during: <T>(stage: string, atMs: number, work: () => Promise<T>) => Promise<T>;
+} {
+  let current: HeldCycleStage | undefined;
+  let overlay: { stage: HeldCycleStage; token: object } | undefined;
+  return {
+    tick: (atMs) => { overlay = undefined; current = { stage: "tick_head", stageEnteredAtMs: atMs, iterationStartedAtMs: atMs }; },
+    enter: (stage, atMs) => {
+      overlay = undefined;
+      if (current) current = { stage, stageEnteredAtMs: atMs, iterationStartedAtMs: current.iterationStartedAtMs };
+    },
+    read: () => overlay?.stage ?? current,
+    marked: () => current?.stage,
+    during: (stage, atMs, work) => {
+      if (!current) return work();
+      const outer = overlay;
+      const mine = { stage: { stage, stageEnteredAtMs: atMs, iterationStartedAtMs: current.iterationStartedAtMs }, token: {} };
+      overlay = mine;
+      const restore = (): void => { if (overlay === mine) overlay = outer; };
+      // The caller awaits the very promise it handed over, with no wrapper: an await here adds no microtask turn, so the
+      // iteration's interleaving with its concurrent ticker is exactly what it was unnamed. The restore rides beside it.
+      const pending = work();
+      pending.then(restore, restore);
+      return pending;
+    },
+  };
+}
+
+/** What the held-stage report wrote in this iteration: each stage entry it named, and the age it last named it at. A
+ *  nested wait that displaces an outer one leaves the outer entry's baseline in place, so restoring it doubles on. */
+export interface CycleStageHeldMemo { iterationStartedAtMs?: number; writtenAgeMs?: Map<string, number> }
+
+/**
+ * Once the iteration has gone past one poll interval since its daemon.tick, write the stage it awaits: once per stage
+ * entry, then again each time that stage's age doubles, so a stage held for hours writes a handful of rows, not one per
+ * pulse. Eligibility reads the iteration's age, never the stage's, so short stages that together pass the interval
+ * are still named.
+ */
+export function cycleStageHeldTick(
+  memo: CycleStageHeldMemo, held: HeldCycleStage | undefined, nowMs: number, intervalMs: number, log: PulseLog,
+): void {
+  if (held === undefined) return;
+  const iterationAgeMs = nowMs - held.iterationStartedAtMs;
+  if (!(iterationAgeMs > intervalMs)) return;
+  const stageAgeMs = nowMs - held.stageEnteredAtMs;
+  // A new iteration starts with no baselines: the entries it named before are finished.
+  if (memo.iterationStartedAtMs !== held.iterationStartedAtMs || memo.writtenAgeMs === undefined) {
+    memo.iterationStartedAtMs = held.iterationStartedAtMs;
+    memo.writtenAgeMs = new Map();
+  }
+  const entry = `${held.stage}\u0000${held.stageEnteredAtMs}`;
+  const written = memo.writtenAgeMs.get(entry);
+  if (written !== undefined && stageAgeMs < 2 * written) return;
+  // The age this row names is the doubling baseline for the next, so a young stage repeats once its named age doubles.
+  memo.writtenAgeMs.set(entry, Math.max(1, stageAgeMs));
+  log(CYCLE_STAGE_HELD_STEP, { stage: held.stage, stage_age_ms: Math.round(stageAgeMs),
+    iteration_age_ms: Math.round(iterationAgeMs), poll_interval_ms: intervalMs });
+}
 
 export type PulseLog = (step: string, extra?: Record<string, unknown>) => void;
 export type PulseLagReport = (sample: { phase: string; dueAtMs: number; observedAtMs: number; intervalMs: number }) => void;
@@ -58,13 +137,16 @@ export function startLivenessPulse(
   clock: Clock,
   log: PulseLog,
   reportLag: PulseLagReport,
+  heldStage?: () => HeldCycleStage | undefined,
 ): { note: (step: string) => void; stop: () => void } {
   const startedAtMs = clock.now();
   const state: LivenessPulseState = { lastWorkRowAtMs: startedAtMs, lastTickAtMs: startedAtMs };
+  const heldMemo: CycleStageHeldMemo = {};
   const period = Math.max(1, intervalMs);
   const timer = setInterval(() => {
     try {
       livenessPulseTick(state, clock.now(), period, log, reportLag);
+      if (heldStage) cycleStageHeldTick(heldMemo, heldStage(), clock.now(), period, log);
     } catch {
       // Reason: a throwing logger must cost one pulse, never the daemon.
     }
