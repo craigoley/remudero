@@ -132,6 +132,20 @@ function parentAndDescendant(parentLate: boolean, parent = { posted: 0, refused:
   return { shape, parent: p, descendant: d, chain: [fake("before-incident"), p.sha, d.sha] };
 }
 
+/** A 4 of 8 opening, a lull, and a second burst whose 4 of 5 run pools an older SHA's late refusals. The older SHA is a
+ *  code ancestor of the opening SHA and its own 2 of 2 never read regressed, but it first records between the bursts. */
+function pooledAncestor() {
+  const shape = incidentAt({ k: 4, n: 8 });
+  const state = shape.state;
+  const opening = state.shas[shape.incident.regressedSha]!;
+  const lull = shaRecord(fake("pooled-lull"), ++state.seq, 1, 0);
+  const older = shaRecord(fake("pooled-older"), ++state.seq, 0, 2);
+  const burst = shaRecord(fake("pooled-burst"), ++state.seq, 1, 2, tick());
+  burst.regressedRun = { k: 4, n: 5, shas: 2, since: lull.sha };
+  for (const rec of [lull, older, burst]) state.shas[rec.sha] = rec;
+  return { shape, opening, lull, older, burst, chain: [fake("before-pooled"), older.sha, opening.sha, lull.sha, burst.sha] };
+}
+
 /** The fewest clean reviews (with `per1000` refusals in every thousand) at which the incident closes, and by which test. */
 function closesAt(shape: ReturnType<typeof incidentAt>, per1000: number, max: number, step = 10): { n: number; test: string } | null {
   for (let n = step; n <= max; n += step) {
@@ -399,6 +413,28 @@ test("the sequential close requires successful reviews of the affected PR heads 
     }
   }
 
+  // The second burst's 4 of 5 run pools an older SHA's two late refusals, though that SHA's own sample never read regressed.
+  // It is a code ancestor of the opening SHA, so the window starts there and its heads need a retest too.
+  {
+    const { shape: pooledShape, older, opening, lull, burst, chain } = pooledAncestor();
+    const state = structuredClone(pooledShape.state);
+    const fixed = fake("fixed-after-pooled-ancestor");
+    state.shas[fixed] = patternRecord(fixed, ++state.seq, "p", []);
+    const ordered = await health.sequentialCodeOrder(state, state.incident!, fixed, chainGit([...chain, fixed]));
+    assert.deepEqual(ordered, [older.sha, opening.sha, lull.sha, burst.sha, fixed], "the pooled ancestor starts the window");
+    const olderHeads = Object.keys(older.units);
+    const otherHeads = affectedHeads(state).filter((unit) => !olderHeads.includes(unit));
+    const closesWith = (retested: string[], m: number) => {
+      state.shas[fixed] = patternRecord(fixed, state.shas[fixed]!.seq, "p".repeat(m), retested);
+      return health.returnedToBaseline(state, state.incident!, fixed, ordered).test?.kind;
+    };
+    const n = Array.from({ length: 400 }, (_, i) => i + 1).find((m) => closesWith([...olderHeads, ...otherHeads], m) === "sequential");
+    assert.ok(n !== undefined, "it closes once every head is retested");
+    for (const m of [n, n * 4]) {
+      assert.notEqual(closesWith(otherHeads, m), "sequential", `the pooled ancestor's untested heads keep it open at ${m}`);
+    }
+  }
+
   // A commit between the bursts can post before the opening SHA's first result, so it is recorded before onset, and then
   // refuse another head between the bursts. It is on the incident's code path, so that head needs a retest.
   const bursts = incidentAt({ k: 3, n: 3 }, [{ clean: 0, refused: 3 }]);
@@ -637,6 +673,30 @@ test("a storm that came and went is measured at the rate across the whole incide
   }
   assert.equal(lullClose, withLull.n, "the early post lengthens the clean stretch just as the in-order post does");
   assert.ok(lullClose > withoutLull.n);
+
+  // An older SHA's two late refusals pooled into the second burst's 4 of 5 run, so its sample is part of the incident's
+  // window although its own 2 of 2 never read regressed. The bound is the lower of the newest level's and that whole window's.
+  const { shape: pooledShape, older, opening: pooledOpening, lull: pooledLull, burst, chain: pooledChain } = pooledAncestor();
+  const pooledState = structuredClone(pooledShape.state);
+  const fixedAfterPooled = fake("fixed-after-pooled-storm");
+  pooledState.shas[fixedAfterPooled] = patternRecord(fixedAfterPooled, ++pooledState.seq, "p", []);
+  const pooledPath = (await health.sequentialCodeOrder(pooledState, pooledState.incident!, fixedAfterPooled,
+    chainGit([...pooledChain, fixedAfterPooled])))!;
+  assert.deepEqual(pooledPath, [older.sha, pooledOpening.sha, pooledLull.sha, burst.sha, fixedAfterPooled]);
+  const pooledHeads = affectedHeads(pooledState);
+  const pooledAt = (path: string[]) => {
+    for (let n = 1; n <= 2_000; n++) {
+      pooledState.shas[fixedAfterPooled] = patternRecord(fixedAfterPooled, pooledState.shas[fixedAfterPooled]!.seq, "p".repeat(n), pooledHeads);
+      const back = health.returnedToBaseline(pooledState, pooledState.incident!, fixedAfterPooled, path);
+      if (back.test?.kind === "sequential") return { n, levelLower: back.test.levelLower };
+    }
+    return null;
+  };
+  const wholeWindow = Math.min(health.sequentialCloseEvidence(0, 1, { k: 8, n: 14 }).levelLower,
+    health.sequentialCloseEvidence(0, 1, { k: 4, n: 5 }).levelLower);
+  const pooledMeasured = pooledAt(pooledPath);
+  assert.equal(pooledMeasured?.levelLower, wholeWindow, "the pooled SHA's 2 of 2 is in the window's 8 of 14");
+  assert.notDeepEqual(pooledAt(pooledPath.slice(1)), pooledMeasured, "dropping the pooled SHA would measure a different window");
 
 });
 

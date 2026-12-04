@@ -959,15 +959,35 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
  * {@link returnedToBaseline}'s sequential close; undefined when Git cannot prove that order. First results finish out of
  * code order (a parent's refusals can arrive after its descendant's, and a commit between bursts can post before the
  * opening SHA's first result), so neither end of the window is read from the record order. The path starts at the
- * common ancestor of the opening run and every regressed SHA, and every recorded SHA on its first-parent ancestry path
- * belongs to it, whenever its first result was recorded.
+ * common ancestor of the opening run, every regressed SHA and every SHA pooled into a regressed SHA's run, and every
+ * recorded SHA on its first-parent ancestry path belongs to it, whenever its first result was recorded.
  */
 export async function sequentialCodeOrder(state: ReviewerHealthState, incident: ReviewerIncident, current: string, git: GitText,
   cache: Map<string, string> = new Map()): Promise<string[] | undefined> {
   const from = incident.openingRunFrom ?? openingRunFrom(state, incident.regressedSeq, incident.evidence.run);
   if (from === undefined) return undefined;
+  // A later regressed SHA's run pools every unproven SHA recorded after the healthy SHA before it (judgeRun), so a SHA
+  // whose own sample never read regressed still supplied refusals to the incident. Its code is a root too.
+  const pooled: Array<(seq: number) => boolean> = [(seq) => seq >= from && seq <= incident.regressedSeq];
+  for (const rec of incidentRegressed(state, incident)) {
+    const run = rec.regressedRun;
+    if (run === undefined || run.shas <= 1) {
+      pooled.push((seq) => seq === rec.seq);
+      continue;
+    }
+    const since = run.since === null ? undefined : state.shas[run.since];
+    if (run.since === null || since !== undefined) {
+      const after = since?.seq ?? Number.NEGATIVE_INFINITY;
+      pooled.push((seq) => seq > after && seq <= rec.seq);
+      continue;
+    }
+    // The healthy SHA before the run was pruned; count the run's contributors back instead.
+    const start = openingRunFrom(state, rec.seq, run);
+    if (start === undefined) return undefined;
+    pooled.push((seq) => seq >= start && seq <= rec.seq);
+  }
   const roots = Object.values(state.shas)
-    .filter((rec) => !rec.healed && rec.seq >= from && (rec.seq <= incident.regressedSeq || rec.regressedAt !== undefined))
+    .filter((rec) => !rec.healed && pooled.some((within) => within(rec.seq)))
     .sort((a, b) => a.seq - b.seq).map((rec) => rec.sha);
   if (roots.length === 0) return undefined;
   const start = (await git(["merge-base", "--octopus", ...roots]).catch(() => {
