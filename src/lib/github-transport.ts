@@ -373,6 +373,8 @@ export function ghJson(
     execArgs: string[],
     opts: { encoding: "utf8"; maxBuffer: number; timeout: number; killSignal?: NodeJS.Signals | number; env?: NodeJS.ProcessEnv },
   ) => string = execFileSync,
+  // W1-T16015: an explicit child environment (a caller's own fresh token) in place of this process's ambient one.
+  env?: NodeJS.ProcessEnv,
 ): unknown {
   // W1-T3297: injected exec reaches no network and must not spend a shared window.
   const isApiCall = args[0] === "api";
@@ -380,15 +382,16 @@ export function ghJson(
   admitInstallationReadSync(args);
   let spawned = { file: "gh", args: execArgs };
   if (exec === execFileSync) {
-    refuseSentinelGhToken("gh", args, undefined);
-    const socket = ghBrokerSocketFor(execArgs, undefined);
+    refuseSentinelGhToken("gh", args, env);
+    const socket = ghBrokerSocketFor(execArgs, env);
     if (socket === undefined) applyGhReadCadence(args);
-    else spawned = ghBrokerClientSpawn(socket, execArgs, ghBrokerClassOf(undefined));
+    else spawned = ghBrokerClientSpawn(socket, execArgs, ghBrokerClassOf(env));
   }
   const execOpts: { encoding: "utf8"; maxBuffer: number; timeout: number; killSignal: NodeJS.Signals; env?: NodeJS.ProcessEnv } =
-    { encoding: "utf8", maxBuffer: DEFAULT_GH_MAX_BUFFER, timeout: DEFAULT_GH_CALL_TIMEOUT_MS, killSignal: DEFAULT_GH_SYNC_KILL_SIGNAL };
+    { encoding: "utf8", maxBuffer: DEFAULT_GH_MAX_BUFFER, timeout: DEFAULT_GH_CALL_TIMEOUT_MS, killSignal: DEFAULT_GH_SYNC_KILL_SIGNAL,
+      ...(env === undefined ? {} : { env }) };
   // W1-T11926: only the real spawn takes a credential. An injected exec reaches no network.
-  presentUnexpiredTokenSync(args);
+  presentUnexpiredTokenSync(args, env);
   let out: string;
   try {
     out = exec(spawned.file, spawned.args, exec === execFileSync ? withGhCredentialEnv(spawned.file, spawned.args, execOpts) : execOpts);
