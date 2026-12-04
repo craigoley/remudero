@@ -201,7 +201,7 @@ export type SelfServeRoundOutcome =
   | { kind: "refused"; path: string; reasons: string[]; refusal: SelfServeRefusal };
 
 /** The ratchet's own source population: every tracked src/ module it scans. */
-const RATCHET_SOURCE_RE = /^src\/.+\.(?:ts|mts|mjs)$/;
+export const RATCHET_SOURCE_RE = /^src\/.+\.(?:ts|mts|mjs)$/;
 
 /** Every src/ source at `rev`, read through one `git cat-file --batch`, as the ratchet reads the merge base. */
 export async function readSrcAt(git: SelfServeGit, rev: string): Promise<{ path: string; text: string }[]> {

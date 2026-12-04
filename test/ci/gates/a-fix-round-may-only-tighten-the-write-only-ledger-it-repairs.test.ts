@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import {
+  RATCHET_SOURCE_RE,
   SELF_SERVE_BASELINES,
   WRITE_ONLY_LEDGER_BASELINE,
   WRITE_ONLY_LEDGER_GATE,
@@ -98,6 +99,13 @@ const twoCommitPr = (t: TestContext) => prBranchRepo(t, { kind: "self-serve-ledg
 
 const gitIn = (dir: string) => async (args: string[], input?: string) =>
   execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", input, maxBuffer: 1 << 26, stdio: ["pipe", "pipe", "pipe"] });
+
+test("the judge scans the same src/ modules the ratchet scans, and nothing else", () => {
+  assert.equal(RATCHET_SOURCE_RE.test("src/lib/review.ts"), true);
+  assert.equal(RATCHET_SOURCE_RE.test("src/cli/x.mjs"), true);
+  assert.equal(RATCHET_SOURCE_RE.test("test/a.test.ts"), false, "a test file emits no ledger step the gate counts");
+  assert.equal(RATCHET_SOURCE_RE.test("src/lib/rows.json"), false);
+});
 
 test("the round judge reads the edit, and which steps are new, from git", async (t) => {
   const { repo, head, write } = twoCommitPr(t);
