@@ -2646,6 +2646,19 @@ async function readProofAssertionRemovals(
   return removed;
 }
 
+const FIX_RUNG_PUBLIC_OPTION_DETAILS: ReadonlyMap<string, string> = new Map([
+  ["adopt", "Confirm the local changes are intentional and keep them when resuming the fix rung."],
+  ["yield", "Leave the branch to the person who pushed the current head."],
+  ["confirm-takeover", "Confirm the push was expected and rerun `rmd fix` on the current head."],
+  ["repair-cause", "Resolve the underlying blocker so the fix lane can resume on a new head."],
+  ["hand-fix", "Repair the PR by hand and push the fix to the same branch."],
+  ["close", "Close the PR and re-scope the task."],
+  ["route-repair", "Send the needed changes to their owner or file a separate repair task."],
+  ["revise-pr", "Explicitly grant the needed scope to this PR and resume its fix lane."],
+  ["re-judge", "Examine the review evidence and issue a new review decision."],
+  ["hold", "Keep the PR blocked until an input to the review decision changes."],
+]);
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
@@ -2666,7 +2679,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...escalation,
       summary: `${task.title}${pullRequest ? ` — ${pullRequest}` : ""}`,
       detail: [acceptance || task.title, publicFacts].filter(Boolean).join("\n\n"),
-      options: escalation.options.map((option) => ({ ...option, detail: task.title })),
+      options: escalation.options.map((option) => ({
+        ...option,
+        detail: FIX_RUNG_PUBLIC_OPTION_DETAILS.get(option.label) ?? task.title,
+      })),
       runId: undefined,
       decisionSummary: null,
       contractRevision: undefined,
