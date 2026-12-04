@@ -955,6 +955,8 @@ async function fixRungStandDownReason(
     redCheckNames?: readonly string[];
     pendingAnswer?: { spent?: true };
     current?: { conflictEvidenceCaptured: boolean; baseSha?: string; conflictRound?: true };
+    /** A body-less ops issue may be released only against a positively fresh catalog revision. */
+    currentRevision?: () => Promise<string | undefined>;
     recordedRevision?: (candidate: OpenIssue) => Promise<string | undefined>;
     resolve?: (candidate: OpenIssue, clearedCause: string) => void;
   },
@@ -1043,11 +1045,13 @@ async function fixRungStandDownReason(
       const atHeldHead = escalationHeadSha(candidate.body) === openEscalation.headSha;
       const recorded = atHeldHead && escalationContractRevision(candidate.body) === undefined
         ? await openEscalation.recordedRevision?.(candidate) : undefined;
-      const current = openEscalation.key.contractRevision;
+      const current = openEscalation.currentRevision
+        ? await openEscalation.currentRevision()
+        : openEscalation.key.contractRevision;
       const alreadyAsked = openEscalationStandDownReason(
         openEscalation.headSha,
         candidate,
-        openEscalation.key.contractRevision,
+        current,
         openEscalation.current,
         openEscalation.redCheckNames,
         openEscalation.pendingAnswer,
@@ -2313,6 +2317,23 @@ function recordedFixContract(rows: readonly Record<string, unknown>[], taskId: s
   return typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision) ? revision : undefined;
 }
 
+/** Only the latest ruling for this held head can leave a scope amendment pending. A later
+ * already-declared or moved-contract ruling answers the old receipt and must not replay it. */
+export function latestPendingScopeAmendment(
+  rows: readonly Record<string, unknown>[], taskId: string, prNumber: number | undefined, headSha: string,
+): Record<string, unknown> | undefined {
+  const latest = rows.findLast((row) => row.step === "fix.scope_amendment" && row.task_id === taskId &&
+    row.pr_number === prNumber && row.head_sha === headSha);
+  return latest && ["created", "resumed", "branch_update_requested"].includes(String(latest.outcome)) ? latest : undefined;
+}
+
+/** A last-good lookup is useful for continued work, but cannot answer whether an ops question
+ * changed since birth. Only a fresh catalog hit supplies a revision to the release probe. */
+export function freshOpsTaskContractRevision(found: TaskLookupResult): string | undefined {
+  return found.outcome === "found" && found.catalog === "ops" && found.lastGood === undefined
+    ? taskContractRevision(found.task) : undefined;
+}
+
 function fixRoundRoutingLedger(persisted: readonly Record<string, unknown>[], local: readonly Record<string, unknown>[],
   taskId: string, prNumber: number | undefined, prUrl: string): Record<string, unknown>[] {
   const rows = new Map<string, Record<string, unknown>>();
@@ -3457,6 +3478,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         holdRows = history;
         if (history.some(row => row.step === "fix.needs_design" && row.task_id === opts.taskId &&
             row.head_sha === head && !(typeof row.contract_revision === "string" && row.contract_revision !== currentContractRevision))) return true;
+        // The synchronous archive predicate has no fresh ops catalog read. Defer its issue
+        // decision to fixRungStandDownReason, which can distinguish a live revision from last-good.
+        if (opsTask) return false;
         const key = fixEscalationDedupKey(opts.taskId, opts.prUrl, head, false, noReviewYet, currentContractRevision);
         return findDuplicateEscalations({ ...key, cause: undefined }, { issues: deps.issues }).some(issue =>
           openEscalationStandDownReason(head, issue, currentContractRevision,
@@ -3501,12 +3525,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             key: { ...fixEscalationDedupKey(opts.taskId, opts.prUrl, holdHeadSha,
               currentMergeConflict !== undefined, noReviewYet, currentContractRevision),
               ...(holdHeadSha !== currentPrHeadSha ? { cause: undefined } : {}) },
-            find: (key: EscalationDedupKey) => findDuplicateEscalations(key, { issues: deps.issues }),
+            // Ops issues intentionally have no Contract line. Fetch the same task/PR/head
+            // candidates independent of the dispatch object's revision, then let the fresh
+            // catalog read and issue birth row decide whether any candidate is answered.
+            find: (key: EscalationDedupKey) => findDuplicateEscalations(
+              opsTask ? { ...key, contractRevision: undefined } : key, { issues: deps.issues }),
             pendingAnswer: openEscalationRelease(opts.pendingAnswer ?? (opts.constraint !== undefined ? {} : undefined), holdLedgerRows,
               prNumber, holdHeadSha),
             redCheckNames: noReviewYet ? currentCiFailures?.map(f => f.name) : undefined,
             current: { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(currentMergeConflict), baseSha: opts.baseSha,
               ...(hasCapturedMergeConflictEvidence(currentMergeConflict) ? { conflictRound: true as const } : {}) },
+            currentRevision: opsTask ? async () => {
+              const found = await readScopeCatalog(opts.taskId, { ...deps.opsScopeAmendment?.catalogLookup, opsSnapshot: undefined });
+              return freshOpsTaskContractRevision(found);
+            } : undefined,
             recordedRevision: opsTask ? async (candidate) => {
               const recorded = recordedFixContract(holdRows, opts.taskId, candidate.url);
               if (recorded !== undefined) return recorded;
@@ -4818,9 +4850,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const priorHeadSha = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
     const roundLedger = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     const refutedFlake = flakeClaimsForHead(roundLedger, opts.taskId, priorHeadSha, prNumber).length > 0;
-    const pendingScope = roundLedger.findLast((row) => row.step === "fix.scope_amendment" &&
-      row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha &&
-      ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
+    const pendingScope = latestPendingScopeAmendment(roundLedger, opts.taskId, prNumber, priorHeadSha);
     let scopeMergeStartSha: string | undefined;
     let verifiedScopePaths: readonly string[] = [];
     let scopeMergeRecovery: ScopeMergeRecovery | undefined;

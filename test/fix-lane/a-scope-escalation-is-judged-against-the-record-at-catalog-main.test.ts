@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { runFixRung, type FixRungOptions } from "#src/cli/commands/fix.js";
+import { freshOpsTaskContractRevision, latestPendingScopeAmendment, runFixRung, type FixRungOptions } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import { escalationContractRevision, escalationHeadSha, taskContractRevision, type OpenIssue } from "#src/lib/escalate.js";
 import { anchoredFixOutcome, decideFixOutcomeAction } from "#src/lib/fix-outcome.js";
@@ -177,6 +177,13 @@ test("W1-T15277 criterion 1: a declaration in both contracts goes back to the wo
     assert.equal(f.landedText(shared), "repaired in round 2");
     if (catalog === "ops") assert.ok(f.ops.reads.includes(f.ops.ref), "a pinned snapshot cannot prove fresh scope");
   }
+  const pending = { step: "fix.scope_amendment", task_id: taskId, pr_number: 7, head_sha: "held-head",
+    outcome: "created", paths: [shared] };
+  for (const outcome of ["already-declared", "scope-contract-moved"]) {
+    assert.equal(latestPendingScopeAmendment([pending, { ...pending, outcome }], taskId, 7, "held-head"), undefined,
+      `${outcome} must supersede the stale pending amendment receipt`);
+  }
+  assert.equal(latestPendingScopeAmendment([pending], taskId, 7, "held-head"), pending);
 });
 
 test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carries only the undeclared path", async t => {
@@ -225,7 +232,7 @@ test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain 
   await unreadable.round([kept], [[shared]]);
   assert.deepEqual(unreadable.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
 
-  const f = fixture(t, [kept, shared]);
+  const f = fixture(t, [kept]);
   await f.round([kept], [[shared]], { scopeDeclaredAtCatalogMain: async () => ({ unreadable: "fixture read refused" }) });
   assert.deepEqual(f.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
   const issue = f.issues[0]!;
@@ -247,6 +254,14 @@ test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain 
     await stillHeld([kept, shared]);
   }
   writeLedger([birth!], { dir: f.state });
-  issue.body += `\n**Contract:** ${taskContractRevision(task([kept, shared], "ops"))}\n`;
+  issue.body += `\n**Contract:** ${taskContractRevision(task([kept], "ops"))}\n`;
   await stillHeld([kept, shared]);
+
+  const fresh = task([kept, shared], "ops");
+  const cachedFound = { outcome: "found", task: fresh, catalog: "ops", commit: "cached-commit",
+    lastGood: { refusal: "unreadable", snapshotAgeMs: 1 } } as const;
+  assert.equal(freshOpsTaskContractRevision(cachedFound), undefined,
+    "a last-good record cannot release an open question after a refused current read");
+  assert.equal(freshOpsTaskContractRevision({ outcome: "found", task: fresh, catalog: "ops", commit: "fresh-commit" }),
+    taskContractRevision(fresh));
 });
