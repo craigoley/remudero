@@ -2317,16 +2317,6 @@ function recordedFixContract(rows: readonly Record<string, unknown>[], taskId: s
   return typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision) ? revision : undefined;
 }
 
-/** Only the latest ruling for this held head can leave a scope amendment pending. A later
- * already-declared or moved-contract ruling answers the old receipt and must not replay it. */
-export function latestPendingScopeAmendment(
-  rows: readonly Record<string, unknown>[], taskId: string, prNumber: number | undefined, headSha: string,
-): Record<string, unknown> | undefined {
-  const latest = rows.findLast((row) => row.step === "fix.scope_amendment" && row.task_id === taskId &&
-    row.pr_number === prNumber && row.head_sha === headSha);
-  return latest && ["created", "resumed", "branch_update_requested"].includes(String(latest.outcome)) ? latest : undefined;
-}
-
 /** A last-good lookup is useful for continued work, but cannot answer whether an ops question
  * changed since birth. Only a fresh catalog hit supplies a revision to the release probe. */
 export function freshOpsTaskContractRevision(found: TaskLookupResult): string | undefined {
@@ -4850,7 +4840,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const priorHeadSha = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
     const roundLedger = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     const refutedFlake = flakeClaimsForHead(roundLedger, opts.taskId, priorHeadSha, prNumber).length > 0;
-    const pendingScope = latestPendingScopeAmendment(roundLedger, opts.taskId, prNumber, priorHeadSha);
+    const pendingScope = roundLedger.findLast((row) => row.step === "fix.scope_amendment" &&
+      row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha &&
+      ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
     let scopeMergeStartSha: string | undefined;
     let verifiedScopePaths: readonly string[] = [];
     let scopeMergeRecovery: ScopeMergeRecovery | undefined;
@@ -5664,14 +5656,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     let fixAction = await workerOutcomeAction(fixOutcome);
     // Scope requests that survive the catalog and attribution checks can use saved edits the commit path
-    // already permits. Each other path needs an exact grant in the verified amendment.
-    const scopeRepair = fixAction.kind === "scope-needed" && fixHarnessOwnsGit && !fixResult.isError &&
+    // already permits. Each other path needs an exact grant in the verified amendment. A path main already
+    // declares is in scope, so a round that restored a verified amendment's saved edits lands them before
+    // any retry: the retry would otherwise start without them.
+    const declaredAfterRecovery = fixAction.kind === "scope-declared" && verifiedScopePaths.length > 0;
+    const repairPaths = fixAction.kind === "scope-needed" || (fixAction.kind === "scope-declared" && declaredAfterRecovery)
+      ? fixAction.paths : undefined;
+    const scopeRepair = repairPaths !== undefined && fixHarnessOwnsGit && !fixResult.isError &&
       !unfiledScope && !proofRepairRound && (currentMergeConflict === undefined || conflictRepairMainSha !== undefined) &&
       baselineDiffFiles !== undefined && baselineDiffFiles.length > 0 && fixScopeRegime(opts.task.files, baselineDiffFiles) === "files" &&
-      fixAction.paths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
-        verifiedScopePaths.includes(path)))
-      ? resolvedScopeRepair(opts.worktreePath, fixAction.paths, protectedScopePath, host, scopeMergeRecovery, protectedScopeMerge)
+      repairPaths.every(path => !protectedScopePath(path) && (Object.hasOwn(REGENERABLE_ARTIFACT_GENERATORS, path) ||
+        verifiedScopePaths.includes(path) || declaredAfterRecovery))
+      ? resolvedScopeRepair(opts.worktreePath, repairPaths, protectedScopePath, host, scopeMergeRecovery, protectedScopeMerge)
       : undefined;
+    if (scopeRepair && fixAction.kind === "scope-declared") {
+      deps.log("fix.scope_amendment", { outcome: "already-declared", paths: fixAction.paths, record_commit: fixAction.commit,
+        catalog: opsTask ? "ops" : "public", recovered_paths: verifiedScopePaths, head_sha: priorHeadSha, pr_number: prNumber,
+        round_id: roundId, ...(scopeRepair.kind === "push-merge" ? { merge_sha: scopeRepair.head, supplied_by_merge: true } : {}) });
+      fixAction = { kind: "commit" };
+      fixOutcome = { kind: "FIXED" };
+    }
     if (scopeRepair && fixAction.kind === "scope-needed") {
       deps.log("fix.scope_amendment", {
         outcome: fixAction.paths.some(path => verifiedScopePaths.includes(path)) ? "merged-scope-admitted" : "regenerable-admitted",
@@ -5966,8 +5970,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...waitFields,
     });
     // W1-T5955: the round ends here, so its branch claim does too; the CI wait holds none.
-    const logFixDone = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding): void => {
-      logFixDoneRow(pushedHeadSha, subtype, landing);
+    const logFixDone = (pushedHeadSha?: string, subtype?: string, landing?: FixRoundLanding, fields?: Record<string, unknown>): void => {
+      logFixDoneRow(pushedHeadSha, subtype, landing, fields);
       if (pushedHeadSha === undefined && landing !== undefined && !landing.landed && landing.outcome === "failed") {
         // W1-T14138: a failed push is no push only when the remote was read after it and does not hold the round's
         // commit; with no readable remote the round stays unresolved.
@@ -6372,7 +6376,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId };
       if (fixAction.kind === "scope-contract-moved") {
         const reason = `the task contract at catalog main ${commit} now declares ${paths.join(", ")}`;
-        logFixDone(undefined, "scope_contract_moved");
+        // The ruling stands on the round's own contract. The sweep's NEEDS_SCOPE hold compares this revision
+        // with the record it reads, so the moved record dispatches the next rung instead of holding it.
+        logFixDone(undefined, "scope_contract_moved", undefined, { contract_revision: currentContractRevision });
         deps.log("fix.stood_down", { ...fields, site: "rung.scope_contract_moved", reason });
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
       }

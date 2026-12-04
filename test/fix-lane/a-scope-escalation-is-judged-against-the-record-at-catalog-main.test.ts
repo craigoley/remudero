@@ -3,13 +3,19 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { freshOpsTaskContractRevision, latestPendingScopeAmendment, runFixRung, type FixRungOptions } from "#src/cli/commands/fix.js";
+import { freshOpsTaskContractRevision, runFixRung, type FixRungOptions } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import { escalationContractRevision, escalationHeadSha, taskContractRevision, type OpenIssue } from "#src/lib/escalate.js";
 import { anchoredFixOutcome, decideFixOutcomeAction } from "#src/lib/fix-outcome.js";
+import { priorRoundHold } from "#src/lib/fix-progress-judge.js";
+import type { TaskFileInput } from "#src/lib/feedback-landing.js";
+import type { OpsCatalogLastGood, OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
+import { mergePlanBlobs, type Task } from "#src/lib/plan.js";
+import type { TaskLookupResult } from "#src/lib/task-lookup.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
+import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, originWithClone } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
@@ -23,6 +29,9 @@ const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 
 const title = "repair the fixture";
 const contract = [{ claim: "the red is repaired", proof: `grep: repaired in ${kept}` }];
 const task = (files: string[], catalog: "ops" | "public") => ({ id: taskId, title, catalog, files, acceptance: contract });
+/** The same task as the catalog lookup returns it: a whole plan record. */
+const catalogRecord = (files: string[]): Task & { catalog: "ops" } => ({ ...task(files, "ops"), catalog: "ops",
+  repo: "remudero", depends_on: [], type: "implement", verify: "auto", risk: "high", status: "queued", attempts: 0 });
 const yaml = (files: readonly string[]) => JSON.stringify([{
   id: taskId, title, repo: "remudero", files, acceptance: contract, depends_on: [], type: "implement", risk: "high", verify: "auto",
 }]);
@@ -177,13 +186,113 @@ test("W1-T15277 criterion 1: a declaration in both contracts goes back to the wo
     assert.equal(f.landedText(shared), "repaired in round 2");
     if (catalog === "ops") assert.ok(f.ops.reads.includes(f.ops.ref), "a pinned snapshot cannot prove fresh scope");
   }
-  const pending = { step: "fix.scope_amendment", task_id: taskId, pr_number: 7, head_sha: "held-head",
-    outcome: "created", paths: [shared] };
-  for (const outcome of ["already-declared", "scope-contract-moved"]) {
-    assert.equal(latestPendingScopeAmendment([pending, { ...pending, outcome }], taskId, 7, "held-head"), undefined,
-      `${outcome} must supersede the stale pending amendment receipt`);
+});
+
+/** A rung whose ops scope amendment merged: the resumed round restores the saved edit before its worker runs. */
+function recoveryFixture(t: TestContext) {
+  const { dir: root } = ownedFixtureDir(t, "scope-recovery");
+  const checkoutDir = join(root, "repos", "remudero");
+  const recordPath = `plan/tasks.d/${taskId}-fixture.yaml`;
+  const recordText = `- id: ${taskId}\n  title: ${title}\n  repo: remudero\n  depends_on: []\n  type: implement\n  risk: high\n` +
+    `  verify: auto\n  files:\n    - ${kept}\n  acceptance:\n    - claim: the red is repaired\n      proof: "grep: repaired in ${kept}"\n`;
+  const opsSnapshot = (text: string): OpsCatalogSnapshot => ({ outcome: "ok", counts: {} as OpsCatalogSnapshot["counts"],
+    plan: mergePlanBlobs([{ label: recordPath.slice("plan/".length), text }]) });
+  const { clone } = originWithClone(checkoutDir, { scope: t, seed: { "plan/tasks.yaml": "[]\n", [kept]: "original\n", [shared]: "original\n" } });
+  for (const [key, value] of [["user.name", GIT_REPO_FIXTURE_IDENTITY.name], ["user.email", GIT_REPO_FIXTURE_IDENTITY.email]]) {
+    clone.git("config", key!, value!);
   }
-  assert.equal(latestPendingScopeAmendment([pending], taskId, 7, "held-head"), pending);
+  writeFileSync(join(checkoutDir, kept), "initial PR edit\n");
+  clone.git("commit", "-qam", "initial PR edit");
+  const head = clone.git("rev-parse", "HEAD");
+  const { origin: opsOrigin } = originWithClone(join(root, "repos", "ops"), { scope: t });
+  const publisher = gitRepo({ scope: t, cloneFrom: opsOrigin.dir });
+  mkdirSync(dirname(join(publisher.dir, recordPath)), { recursive: true });
+  writeFileSync(join(publisher.dir, recordPath), recordText);
+  publisher.git("add", "-A");
+  publisher.git("commit", "-qm", "add the ops record");
+  publisher.git("push", "-q", "origin", "main");
+  mkdirSync(join(root, "state"), { recursive: true });
+  writeFileSync(join(root, "state", "plan-destination.json"), JSON.stringify({ repository: "acme/ops", kinds: [] }));
+
+  const opsUrl = "https://github.com/acme/ops/pull/17";
+  const rows: Array<Record<string, unknown>> = [];
+  const landedInputs: TaskFileInput[] = [];
+  const pushed: string[] = [];
+  const state = { merged: false, catalog: opsSnapshot(recordText), edit: true, spawns: 0 };
+  const review = {
+    state: "failure", criteria: [{ ...contract[0]!, met: false, reason: "red", proof_exec: "not_executable" }],
+    summary: "red", headSha: head, reviewerOutcome: "failure", capped: false, floorDegraded: false,
+    keywordOnly: false, planOnly: false, testTheater: false,
+  } satisfies FixRungOptions["initialReview"];
+  const round = () => runFixRung({
+    taskId, runId: "scope-recovery", task: { id: taskId, title, files: [kept], acceptance: contract }, prUrl, branch,
+    worktreePath: checkoutDir, initialSessionId: "initial", mount, settingsFile: join(root, "settings.json"), budgetUsd: 10,
+    strikeCap: 2, config: { root, workerProviders: { harnessCommitsFix: true } } as Config, initialReview: review,
+    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: checkoutDir, reviewerMount: mount },
+    deps: {
+      spawn: async () => {
+        state.spawns++;
+        if (state.edit) writeFileSync(join(checkoutDir, shared), "repaired in the asking round\n");
+        return {
+          provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1, text: `FIX_OUTCOME: NEEDS_SCOPE ${shared}`,
+          blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+          model: "sonnet", effort: "medium", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+        } satisfies WorkerResult;
+      },
+      // The record at main declares the path once the amendment merged; before that it does not.
+      scopeDeclaredAtCatalogMain: async (_taskId, paths) => state.merged
+        ? { declared: [...paths], undeclared: [], commit: "amended-main" }
+        : { declared: [], undeclared: [...paths], commit: "record-main" },
+      scopeAmendmentPortsIo: {
+        probeExistingPlanPrFn: () => undefined,
+        worktreeAddFn: () => assert.fail("the ops record never opens a public worktree"),
+        gitPushFn: () => assert.fail("the ops record never pushes a public branch"),
+        createPlanPrRestFn: () => assert.fail("the ops record never opens a public PR"),
+        isPrMergedNowFn: () => state.merged,
+        assertLiveWriteAllowedFn: () => {},
+      },
+      opsScopeAmendment: {
+        catalogLookup: { opsSnapshot: state.catalog, readLastGood: async () => ({ outcome: "none", reason: "no_record" }) },
+        landTaskFiles: async (_dir, files) => {
+          landedInputs.push(...files);
+          return { landed: [recordPath], prUrl: opsUrl, waiting: [], refused: [], setAside: [], pushed: true };
+        },
+      },
+      fetchPrDiffFiles: async () => [kept], fetchPrBody: async () => `Remudero-Task: ${taskId}`,
+      readLiveState: async () => ({ ok: true, state: "OPEN" }),
+      waitForCiGreen: async () => "green",
+      runReview: async () => ({ ...review, state: "success", headSha: pushed.at(-1) ?? head }),
+      readHeadShaForProvenance: () => clone.git("rev-parse", "HEAD"),
+      push: (_path, _ref, pushedHead) => { pushed.push(pushedHead ?? clone.git("rev-parse", "HEAD")); },
+      issues: { create: () => assert.fail("a declared path never asks a person"), listOpen: () => [] },
+      ledgerPath: join(root, "state", "ledger.ndjson"), ledgerLines: () => rows,
+      log: (step, fields) => { rows.push({ step, task_id: taskId, pr_number: 7, ...fields }); },
+      say: () => {}, account: result => result,
+    },
+  }, fixCommandHost());
+  return { clone, head, state, rows, landedInputs, pushed, round, opsSnapshot,
+    scopeRows: () => rows.filter(row => row.step === "fix.scope_amendment") };
+}
+
+test("W1-T15277 criterion 1: a declared path whose merged amendment restored saved work lands that work before any retry", async t => {
+  const f = recoveryFixture(t);
+  await f.round();
+  const created = f.scopeRows().find(row => row.outcome === "created");
+  assert.deepEqual([created?.catalog, created?.recovery_status], ["ops", "saved"]);
+  f.clone.git("reset", "--hard", f.head);
+  f.state.merged = true;
+  f.state.catalog = f.opsSnapshot(f.landedInputs[0]!.content);
+  f.state.edit = false;
+  f.state.spawns = 0;
+  const result = await f.round();
+  assert.ok(f.scopeRows().some(row => row.outcome === "amendment_merged"), JSON.stringify(f.scopeRows()));
+  const admitted = f.scopeRows().find(row => row.outcome === "already-declared");
+  assert.deepEqual([admitted?.paths, admitted?.recovered_paths, admitted?.record_commit], [[shared], [shared], "amended-main"]);
+  assert.equal(f.state.spawns, 1, `the restored edit lands before any retry: ${result.reason ?? result.outcome}`);
+  const landed = f.pushed.at(-1);
+  assert.ok(landed && landed !== f.head, "the restored edit is pushed");
+  assert.equal(f.clone.git("show", `${landed}:${shared}`), "repaired in the asking round");
 });
 
 test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carries only the undeclared path", async t => {
@@ -195,6 +304,22 @@ test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carrie
   assert.deepEqual(moved.issues, []);
   const stopped = moved.rows.find(row => row.site === "rung.scope_contract_moved");
   assert.deepEqual([stopped?.paths, stopped?.record_commit], [[shared], moved.ops.commit]);
+  // The sweep's NEEDS_SCOPE hold reads this round's fix.done: against the moved record it holds nothing.
+  const done = moved.rows.findLast(row => row.step === "fix.done");
+  assert.equal(done?.subtype, "scope_contract_moved");
+  const ledger = moved.rows.map(row => ({ ts: new Date().toISOString(), ...row }));
+  assert.equal(priorRoundHold(ledger, { taskId, headSha: String(done?.head_sha),
+    contractRevision: taskContractRevision(catalogRecord([kept, shared])) }), undefined);
+
+  // A path main newly declares does not hide a path it still lacks: the amendment writer gets that path,
+  // and the round is not stood down for the moved contract.
+  const movedAndMissing = fixture(t, [kept, shared]);
+  const asked = await movedAndMissing.round([kept], [[shared, extra]]);
+  assert.ok(!movedAndMissing.rows.some(row => row.site === "rung.scope_contract_moved"), asked.reason);
+  assert.deepEqual(movedAndMissing.scopeCalls, [[extra]]);
+  assert.deepEqual(movedAndMissing.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [extra]);
+  assert.ok(movedAndMissing.issues[0]?.body?.includes(extra));
+  assert.ok(!movedAndMissing.issues[0]?.body?.includes(shared));
 
   const mixed = fixture(t, [kept, shared]);
   await mixed.round([kept, shared], [[shared, extra]]);
@@ -254,14 +379,29 @@ test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain 
     await stillHeld([kept, shared]);
   }
   writeLedger([birth!], { dir: f.state });
+  const bodyWithoutContract = issue.body;
   issue.body += `\n**Contract:** ${taskContractRevision(task([kept], "ops"))}\n`;
   await stillHeld([kept, shared]);
 
-  const fresh = task([kept, shared], "ops");
-  const cachedFound = { outcome: "found", task: fresh, catalog: "ops", commit: "cached-commit",
-    lastGood: { refusal: "unreadable", snapshotAgeMs: 1 } } as const;
+  const fresh = catalogRecord([kept, shared]);
+  const cachedFound: TaskLookupResult = { outcome: "found", task: fresh, catalog: "ops", commit: "cached-commit",
+    lastGood: { refusal: "unreadable", snapshotAgeMs: 1 } };
   assert.equal(freshOpsTaskContractRevision(cachedFound), undefined,
     "a last-good record cannot release an open question after a refused current read");
   assert.equal(freshOpsTaskContractRevision({ outcome: "found", task: fresh, catalog: "ops", commit: "fresh-commit" }),
     taskContractRevision(fresh));
+
+  // The rung was dispatched from a last-good record that declares the path, and the live read is refused:
+  // only a fresh revision may close the question, so the issue stays open and the lane stays down.
+  const lastGood = async (): Promise<OpsCatalogLastGood> => ({ outcome: "ok", identityDigest: "last-good", acceptedAt: 0, ageMs: 1,
+    counts: { shards: 1, bytes: 1 }, plan: mergePlanBlobs([{ label: "tasks.yaml", text: yaml([kept, shared]) }]) });
+  issue.body = bodyWithoutContract;
+  assert.equal(escalationContractRevision(issue.body), undefined);
+  const held = await f.round([kept, shared], [], { opsScopeAmendment: { catalogLookup: {
+    api: async () => { throw new Error("fixture: the live ops read is refused"); },
+    opsSnapshot: { outcome: "malformed", counts: {} as never }, readLastGood: lastGood,
+  } } });
+  assert.match(held.reason, /ALREADY OPEN/);
+  assert.equal(f.prompts.length, 1);
+  assert.deepEqual(f.closed, []);
 });

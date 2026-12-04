@@ -69,10 +69,15 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
       const outsideRound = facts.outsideRoundContract;
       if (atMain && "declared" in atMain && outsideRound !== undefined) {
         const declared = paths.filter(path => atMain.declared.includes(path));
-        const moved = declared.filter(path => outsideRound.includes(path));
-        if (moved.length > 0) return { kind: "scope-contract-moved", paths: moved, commit: atMain.commit };
-        if (declared.length === paths.length) return { kind: "scope-declared", paths, commit: atMain.commit };
-        paths = paths.filter(path => !declared.includes(path));
+        // A path still undeclared at main needs the amendment writer whatever else main now declares;
+        // a moved contract stands the round down only when nothing else is left to ask for.
+        if (declared.length < paths.length) paths = paths.filter(path => !declared.includes(path));
+        else {
+          const moved = declared.filter(path => outsideRound.includes(path));
+          return moved.length > 0
+            ? { kind: "scope-contract-moved", paths: moved, commit: atMain.commit }
+            : { kind: "scope-declared", paths, commit: atMain.commit };
+        }
       }
       // W1-T9561: only evidence the diff cannot reach the red reroutes; `diff-reaches` and `unknown` keep the amendment.
       return facts.attribution?.kind === "diff-cannot-reach"
