@@ -32,24 +32,38 @@ test("W1-T16030 criterion 1: dispatch selectors refuse closed records without me
   assert.deepEqual(curatedCandidates(plan, ids, [], noCredit, 3).map(({ id }) => id), ["W1-T3"]);
 });
 
-test("W1-T16030 criterion 2: lint warns a done record without a PR or retirement", () => {
+test("W1-T16030 criterion 2: lint warns a done record without merged credit or a retirement", () => {
   const { tasks: [done, merged, blocked, withPr] } = planWith(
     { id: "W1-T1", status: "done" },
     { id: "W1-T2", status: "merged" },
     { id: "W1-T3", status: "blocked", retirement: "closed" },
     { id: "W1-T4", status: "done", pr: 42 },
   );
+  const doneWarnings = (task: Task, opts?: Parameters<typeof lintTask>[1]) =>
+    lintTask(task, opts).violations.filter(({ check }) => check === "status-done-without-retirement");
   const result = lintTask(done);
   assert.equal(result.ok, true);
-  const findings = result.violations.filter(({ check }) => check === "status-done-without-retirement");
+  const findings = doneWarnings(done);
   assert.equal(findings.length, 1);
   assert.equal(findings[0].severity, "warn");
   assert.match(findings[0].message, /W1-T1\b/);
   assert.match(findings[0].message, /status: blocked with a retirement/);
-  for (const task of [merged, blocked, withPr]) {
+  for (const task of [merged, blocked]) {
     assertLintClean(task);
-    assert.equal(lintTask(task).violations.some(({ check }) => check === findings[0].check), false);
+    assert.equal(doneWarnings(task).length, 0);
   }
+
+  // A `pr:` number names a pull request, not a merge (#21704 review): PR #42 may have closed unmerged.
+  const prOnly = doneWarnings(withPr);
+  assert.equal(prOnly.length, 1);
+  assert.match(prOnly[0].message, /W1-T4\b/);
+  // Merged credit is the evidence lint-plan already injects for the post-merge checks.
+  const credit = (merged: boolean, statusResolvable = true) =>
+    ({ postMergeAmendment: { statusResolvable, merged, followUpFiled: false } });
+  assert.equal(doneWarnings(withPr, credit(true)).length, 0);
+  assert.equal(doneWarnings(done, credit(true)).length, 0);
+  assert.equal(doneWarnings(withPr, credit(false)).length, 1);
+  assert.equal(doneWarnings(withPr, credit(true, false)).length, 1);
 });
 
 test("W1-T16030 criterion 3: queued and credited records keep their existing filter outcomes", () => {
@@ -73,4 +87,24 @@ test("W1-T16030 criterion 3: queued and credited records keep their existing fil
   assert.deepEqual(reasons["already-merged"].ids, [...credited]);
   assert.deepEqual(reasons.blocked.ids, ["W1-T2"]);
   assert.deepEqual(reasons["credit-indeterminate"].ids, ["W1-T6"]);
+});
+
+test("W1-T16030 criterion 3: a closed record keeps its lane, so queued selection matches origin/main on overlapping scopes", () => {
+  const records = (closedStatus: Task["status"]) => planWith(
+    { id: "W1-T1", status: closedStatus, files: ["src/lib/a.ts"] },
+    { id: "W1-T2", status: "queued", files: ["src/lib/a.ts", "src/lib/b.ts"] },
+    { id: "W1-T3", status: "queued", files: ["src/lib/b.ts"] },
+    { id: "W1-T4", status: "queued", files: ["src/lib/d.ts"] },
+  );
+  const noCredit = () => false;
+  // origin/main never read `status: done`, so the same record at `queued` is origin/main's answer.
+  const onMain = runnableCandidates(records("queued"), noCredit, 2).map(({ id }) => id);
+  assert.deepEqual(onMain, ["W1-T1", "W1-T3"]);
+  const plan = records("done");
+  assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), onMain.filter((id) => id !== "W1-T1"));
+
+  const curated = plan.tasks.map(({ id }) => id);
+  const curatedOnMain = curatedCandidates(records("queued"), curated, [], noCredit, 2).map(({ id }) => id);
+  assert.deepEqual(curatedOnMain, ["W1-T1", "W1-T2"]);
+  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), ["W1-T2"]);
 });

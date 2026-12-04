@@ -4043,6 +4043,20 @@ export function designContractChanged(base: Task | undefined, task: Task): boole
   return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim || c.proof !== after[i]!.proof);
 }
 
+/** W1-T16030: a done record with no retirement warns unless the injected merged credit says its id merged.
+ *  A `pr:` number is not that evidence: it names a pull request, which may have closed unmerged. */
+function statusDoneWithoutRetirementViolations(task: Task, opts: LintOpts): LintViolation[] {
+  if (task.status !== "done" || task.retirement !== undefined) return [];
+  const credit = opts.postMergeAmendment;
+  if (credit?.statusResolvable === true && credit.merged) return [];
+  return [{
+    check: "status-done-without-retirement",
+    severity: "warn",
+    message: `task ${task.id} is status: done with no merged credit and no retirement. ` +
+      "To close without a merge, use status: blocked with a retirement.",
+  }];
+}
+
 export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   const violations: LintViolation[] = [];
   const sizing = sizingViolation(task, opts);
@@ -4071,14 +4085,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...humanOnlyReportViolations(task, opts));
   violations.push(...postMergeAmendmentViolations(task, opts));
   violations.push(...blockedDispositionViolations(task, opts));
-  if (task.status === "done" && task.pr === undefined && task.retirement === undefined) {
-    violations.push({
-      check: "status-done-without-retirement",
-      severity: "warn",
-      message: `task ${task.id} is status: done and names neither a PR nor a retirement. ` +
-        "To close without a merge, use status: blocked with a retirement.",
-    });
-  }
+  violations.push(...statusDoneWithoutRetirementViolations(task, opts));
   violations.push(...needsInputViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));

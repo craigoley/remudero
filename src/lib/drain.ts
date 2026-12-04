@@ -649,7 +649,8 @@ function observeOpenSibling(t: Task, opts: NextRunnableOpts): void {
 }
 
 export function nextRunnable(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts = {}): Task | undefined {
-  const t = dispatchEligibleCandidates(plan, isMerged, opts, true)[0];
+  const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts, true);
+  const t = ordered.find((candidate) => !closed.has(candidate.id));
   if (t === undefined) return undefined;
   // W1-T2397: observe, then dispatch anyway. Placed AFTER eligibility said yes and BEFORE the task
   // is returned unchanged, so it is structurally incapable of changing the answer.
@@ -809,6 +810,7 @@ export function taskTargetsRepo(taskRepo: string | undefined, targetRepo: string
   return normalizeRepoName(taskRepo) === normalizeRepoName(targetRepo);
 }
 
+/** W1-T16030: the record's own status says done or merged; credit decides first, so this is one with no merged credit. */
 function hasClosedRecordStatus(task: Task): boolean {
   return task.status === "done" || task.status === "merged";
 }
@@ -817,7 +819,8 @@ function hasClosedRecordStatus(task: Task): boolean {
  *  Solo-ineligible tasks must never become concurrent candidates; guard order is load-bearing. */
 function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
   const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
-  // `opts.onFiltered` reports the first refusal.
+  // THE FORMERLY-SILENT DECLINES. `opts.onFiltered` is observation ONLY — every `return false`
+  // below is byte-identical to before, in the same order, so no task's dispatchability changes.
   if (isMerged(t.id)) {
     // W1-T951: fires BEFORE `onFiltered`, like every other paired observation on this chain.
     // It never gates, so omitting `isSinglePathCredit` is byte-identical to before it existed.
@@ -836,7 +839,6 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
     opts.onFiltered?.(t, "credit-indeterminate");
     return false;
   }
-  if (hasClosedRecordStatus(t)) return false;
   // CONTINUED THIS PASS (NON_HALTING_VERDICTS): a continued task is unmerged with an open PR, so
   // every later selection would offer it again — an unbounded re-dispatch inside one drain.
   // `isOpenPr` usually catches it but is optional; this guard needs no reads and cannot be omitted.
@@ -967,8 +969,11 @@ function taskPreconditionHolds(task: Task, opts: NextRunnableOpts): boolean {
 export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: number, opts: NextRunnableOpts = {}): Task[] {
   if (limit <= 0) return [];
   const inFlight = opts.inFlight ?? [];
-  const expedite = applyExpediteLane(dispatchEligibleCandidates(plan, isMerged, opts), limit, inFlight, opts);
-  const collected = packDisjointFirst(expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts);
+  const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts);
+  const expedite = applyExpediteLane(ordered, limit, inFlight, opts);
+  // W1-T16030: a closed record is packed in its place and then dropped, so no other record's pick moves.
+  const collected = packDisjointFirst(expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts)
+    .filter((t) => !closed.has(t.id));
   // W1-T2397: observe, then dispatch anyway — the same placement `nextRunnable` uses, one level over,
   // so it cannot alter the batch. This is the DAEMON's selector: `runDaemon` calls this one.
   for (const t of collected) observeOpenSibling(t, opts);
@@ -983,8 +988,10 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
 }
 
 /** The dispatcher's exact eligibility pass, before its disjoint lane packing. A read-only
- *  frontier needs membership for every task, not an N-lane pack of all N candidates. */
-function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts, headOnly = false): Task[] {
+ *  frontier needs membership for every task, not an N-lane pack of all N candidates.
+ *  `closed` (W1-T16030) names ordered records that are never dispatched but keep their place. */
+function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts, headOnly = false):
+  { ordered: Task[]; closed: ReadonlySet<string> } {
   opts.beginSelectionPass?.();
   // W1-T10028: eligibility is walked ONCE (its callbacks write rows and tallies, and the live read is not free),
   // in the pre-pass order; the fan-out slots are then dealt over the eligible set only and that set is re-sorted.
@@ -993,24 +1000,30 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
   const stopAtFirst = headOnly && stridePassInputs(opts.dispatchValueContext) === undefined && opts.onEligibleOrdered === undefined &&
     opts.machineShare === undefined;
   const eligible: Task[] = [];
+  const closed = new Set<string>();
   for (const t of dispatchOrder(plan.tasks, opts.dispatchValueContext, opts.resumableTaskIds)) {
     if (opts.expeditesOnly && declaredExpediteReason(t) === "") continue;
     if (isDispatchEligible(plan, t, isMerged, opts)) {
       eligible.push(t);
+      if (hasClosedRecordStatus(t)) {
+        closed.add(t.id);
+        continue;
+      }
       if (stopAtFirst) break;
     }
   }
   const context = redealFanoutOver(opts.dispatchValueContext, new Set(eligible.map((t) => t.id)));
   const ordered = applyMachineShare(dispatchOrder(eligible, context, opts.resumableTaskIds), opts);
   opts.onEligibleOrdered?.(ordered, context);
-  return ordered;
+  return { ordered, closed };
 }
 
 /** Every eligible id through the SAME predicate and filter callbacks as the dispatcher, without
  *  disjoint packing. This is membership only: never use it to choose a dispatch lane or infer
  *  that two tasks are safe to run together. */
 export function runnableCandidateIds(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts = {}): ReadonlySet<string> {
-  return new Set(dispatchEligibleCandidates(plan, isMerged, opts).map((task) => task.id));
+  const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts);
+  return new Set(ordered.filter((task) => !closed.has(task.id)).map((task) => task.id));
 }
 
 /** W1-T476: fill up to `limit` slots, preferring the first remaining candidate disjoint from
@@ -1485,17 +1498,16 @@ function nextCurated(
     if (isMerged(id)) continue;
     const t = plan.byId.get(id);
     if (!t) continue;
-    if (curatedTaskSelectable(t, opts)) return t;
+    if (curatedTaskSelectable(t, opts) && !hasClosedRecordStatus(t)) return t;
   }
   return undefined;
 }
 
 /** The ONE copy of the curated per-task skip rules (W1-T140), after the caller's own attempted /
- *  merged / unknown-id checks: closed status, failure block, precondition, indeterminate read, circuit breaker,
+ *  merged / unknown-id checks: failure block, precondition, indeterminate read, circuit breaker,
  *  open-PR in-flight guard and the pushed-run-branch backstop. Shared by {@link nextCurated}
  *  (single lane) and {@link curatedCandidates} (lanes) so the two paths cannot drift. */
 function curatedTaskSelectable(t: Task, opts: NextRunnableOpts): boolean {
-  if (hasClosedRecordStatus(t)) return false;
   if (opts.expeditesOnly && declaredExpediteReason(t) === "") return false;
   const id = t.id;
   if (opts.isIndependentFailureBlocked?.(id)) {
@@ -1557,9 +1569,11 @@ export function curatedCandidates(
   opts.beginSelectionPass?.();
   const done = new Set(attempted);
   const out: Task[] = [];
+  // W1-T16030: a selectable closed record keeps its slot unbuilt, so the batch around it is unchanged.
+  const closed = new Set<string>();
   for (const id of curated) {
-    if (out.length >= limit) break;
-    if (done.has(id) || out.some((t) => t.id === id)) continue;
+    if (out.length + closed.size >= limit) break;
+    if (done.has(id) || out.some((t) => t.id === id) || closed.has(id)) continue;
     if (isMerged(id)) continue;
     const t = plan.byId.get(id);
     if (!t) continue;
@@ -1567,7 +1581,9 @@ export function curatedCandidates(
       opts.onFiltered?.(t, "continued-this-pass");
       continue;
     }
-    if (curatedTaskSelectable(t, opts)) out.push(t);
+    if (!curatedTaskSelectable(t, opts)) continue;
+    if (hasClosedRecordStatus(t)) closed.add(id);
+    else out.push(t);
   }
   return out;
 }
