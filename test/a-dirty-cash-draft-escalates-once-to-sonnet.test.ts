@@ -33,9 +33,12 @@ test("W1-T4916: a proposal the cash ladder leaves dirty gets one Sonnet attempt"
   assert.match(escalationPrompts[0], /blocking violation|must be|acceptance/i);
   assert.equal(outcome.ok, true);
   assert.equal(events.find((event) => event.step === "inbox.drafted")?.extra?.lint_clean, true);
-  assert.deepEqual(events.filter((event) => event.step === "inbox.draft_escalated").map((event) => event.extra), [
+  const escalated = events.filter((event) => event.step === "inbox.draft_escalated").map((event) => event.extra);
+  assert.deepEqual(escalated.map(({ checks: _checks, ...rest }: Record<string, unknown> = {}) => rest), [
     { proposal_id: "P9", from: "gpt-oss-120b", to: "claude-sonnet-5-5", reason: "dirty-lint" },
   ]);
+  const checks = escalated[0]?.checks;
+  assert.ok(Array.isArray(checks) && checks.length > 0, "the rescue names the checks that left the draft dirty");
 });
 
 test("W1-T4916: a clean cash draft never escalates", async () => {
