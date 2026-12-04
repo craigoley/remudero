@@ -905,8 +905,8 @@ function nonDispatchTerminalEvidence(result: WorkerResult | undefined) {
         ? { state: "observed" as const, value: subtype }
         : unavailable(subtype === undefined || subtype === "" ? "terminal-field-not-reported" : "invalid-terminal-field"),
       isError: flag(result.isError), apiError: flag(result.apiError),
-      invocation: result.notStarted === "admission-abandoned"
-        ? { state: "observed" as const, value: "not-started" as const, reason: "admission-abandoned" }
+      invocation: result.notStarted !== undefined
+        ? { state: "observed" as const, value: "not-started" as const, reason: result.notStarted }
         : unavailable("provider-invocation-not-reported"),
       allowanceRefused: flag(result.budgetRefused),
       reservedUsd: amount(result.budgetReservedUsd), settledUsd: amount(result.budgetSettledUsd) };
