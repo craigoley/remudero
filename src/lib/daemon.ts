@@ -6253,7 +6253,7 @@ export async function runDaemon(
     catch (reason) { /* Retained in the cleanup AggregateError, after every other stop is attempted. */ failures.push(reason); }
     for (const stop of [
       () => prActionPumpRef.stop(), () => improvementActionPumpRef.stop(), () => plainBackfill?.stop(), () => recommendationBackfill?.stop(), () => fleetLane?.stop(),
-      () => inboxResponder?.stop(), () => gardenerRef.stop(), () => livenessPulse?.stop(), () => uninstallReviewLaneTransition(),
+      () => inboxResponder?.stop(), () => gardenerRef.stop(), () => uninstallReviewLaneTransition(),
     ]) {
       try { stop(); }
       catch (reason) { /* Retained in the cleanup AggregateError, never converted into successful closure. */ failures.push(reason); }
@@ -6269,7 +6269,8 @@ export async function runDaemon(
   const summary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting?: SettlementReporting): Promise<DaemonSummary> => {
     const releaseReviewIntake = holdReviewIntake(`daemon exiting (${stopReason}); review intake is closed`);
     try { return await settleSummary(stopReason, stopDetail, reporting); }
-    finally { releaseReviewIntake(); }
+    // W1-T15983: the pulse outlives the stop drain (an in-flight sweep, reviews, judging), so a held exit is named.
+    finally { releaseReviewIntake(); livenessPulse?.stop(); }
   };
   const settleSummary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
@@ -12002,6 +12003,7 @@ export async function runDaemon(
       catch (cleanupReason) { /* Caller receives the original failure plus this named cleanup failure. */ cleanupFaults.push(cleanupReason); }
       try { await held("close_owned_services", closeOwnedServices(reporting.report)); }
       catch (cleanupReason) { /* Caller receives the original failure plus this named cleanup failure. */ cleanupFaults.push(cleanupReason); }
+      livenessPulse?.stop();
       if (cleanupFaults.length) throw new AggregateError([reason, ...cleanupFaults], "post-settlement reconciliation and cleanup failed");
       throw reason;
     }

@@ -298,3 +298,49 @@ test("cycle stage held criterion 1: a restart exit waiting for an in-flight swee
     await daemon;
   }
 });
+
+test("cycle stage held criterion 1: an operator stop draining an in-flight sweep names that wait", async () => {
+  // Round 6 (2026-12-04): a STOP's summary closed the pulse with the owned services, then awaited the in-flight sweep,
+  // so a stop held for minutes wrote no held row. The pulse now stops only once the stop drain settles.
+  const dir = mkdtempSync(join(tmpdir(), "rmd-held-stop-drain-"));
+  const rows: Row[] = [];
+  let finishSweep!: () => void;
+  let markSweepStarted!: () => void;
+  const sweepStarted = new Promise<void>((resolve) => { markSweepStarted = resolve; });
+  const pendingSweep = new Promise<void>((resolve) => { finishSweep = resolve; });
+  let stopArmed = false;
+  const run = async (): Promise<void> => {
+    try {
+      const file = join(dir, "tasks.yaml");
+      writeFileSync(file, "- id: A\n  title: a\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n");
+      await runDaemon(loadPlan(file), {
+        refreshMerged: () => () => true,
+        sweep: async () => { markSweepStarted(); await pendingSweep; },
+        checkStop: () => (stopArmed ? "operator STOP" : undefined),
+        sleep: async () => new Promise<void>((resolve) => setTimeout(resolve, 5)),
+        runOne: async (id) => ({ taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" }),
+        log: (step, extra = {}) => void rows.push({ step, extra }),
+        livenessPulse: true,
+      } satisfies DaemonDeps, { pollIntervalMs: 20 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const daemon = run();
+  let settled = false;
+  void daemon.then(() => { settled = true; }, () => { settled = true; });
+  try {
+    await sweepStarted;
+    stopArmed = true;
+    for (let i = 0; i < 100 && !rows.some((r) => r.step === "daemon.stop"); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(rows.some((r) => r.step === "daemon.stop"), "positive control: the STOP was read");
+    const stopAt = rows.findIndex((r) => r.step === "daemon.stop");
+    const namesDrain = (r: Row, i: number) => i > stopAt && r.step === CYCLE_STAGE_HELD_STEP && String(r.extra.stage).includes("summary");
+    for (let i = 0; i < 200 && !rows.some(namesDrain); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(settled, false, "the stop is still draining the sweep");
+    assert.ok(rows.some(namesDrain), `the draining stop is named: ${JSON.stringify(rows.slice(stopAt).filter((r) => r.step === CYCLE_STAGE_HELD_STEP).map((r) => r.extra.stage))}`);
+  } finally {
+    finishSweep();
+    await daemon;
+  }
+});
