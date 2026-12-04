@@ -108,9 +108,11 @@ export function grepPatternReadsAsAbsence(pattern: string): boolean {
 
 /** A `grep:` proof with only the remedies its own text, the task's declared files and the checkout determine, and the
  * fixes made:
- * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared file the proof dialect accepts as a
- *   target; one aimed at a directory, by name or by the checkout, gets the one such file under it. A trailing `in <name>`
- *   that names a path in the checkout is the author's target, never pattern text. Two candidates, or none, is no repair.
+ * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared file; one aimed at a directory, by
+ *   name or by the checkout, gets the one declared file under it. A trailing `in <name>` that names a path in the
+ *   checkout is the author's target, never pattern text. Two candidates, or none, is no repair. Every declared file is a
+ *   candidate, so an extensionless `deploy/Dockerfile` is never passed over for the other one; a chosen target the
+ *   proof dialect refuses (no extension, review.ts R-12) is still no repair.
  * - `grep-anchor`: a leading `^` and a trailing `$` are line anchors, which the draft lint blocks. Dropping them keeps
  *   every line the anchored pattern matched, so the proof still finds its text. Only applied when no other blocking
  *   metacharacter is left, since an escape needs the author's intent, and when the bare text does not read as an absence.
@@ -124,8 +126,7 @@ export function repairedGrepProof(
   const m = /^(\s*grep:\s*)(.*?)\s*$/is.exec(proof);
   if (!m || m[2].includes("\n")) return unchanged;
   const isDirectory = (path: string) => path.endsWith("/") || checkout.pathIsDirectory?.(path.replace(/^\.\//, "").replace(/\/+$/, "")) === true;
-  const candidates = declaredFiles.filter((f) => !NEW_TEST_PATH.test(f) && !isDirectory(f)
-    && GREP_BODY_WITH_PATH.test(`x in ${f}`) && grepProofTargetNamesNoFile(f) === undefined);
+  const candidates = declaredFiles.filter((f) => !NEW_TEST_PATH.test(f) && !isDirectory(f));
   const fixes: string[] = [];
   let pattern: string;
   let path: string;
@@ -147,6 +148,7 @@ export function repairedGrepProof(
       fixes.push("grep-target");
     }
   }
+  if (!GREP_BODY_WITH_PATH.test(`x in ${path}`) || grepProofTargetNamesNoFile(path) !== undefined) return unchanged;
   const blocking = breMetacharsIn(pattern).blocking;
   if (blocking.includes("^") || blocking.includes("$")) {
     let unanchored = pattern.startsWith("^") ? pattern.slice(1) : pattern;

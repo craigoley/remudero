@@ -96,3 +96,16 @@ test("a grep proof the declared files and its own text cannot settle is left for
   assert.deepEqual(repairDraftedFragment(dirty, lintDraftedFragment(dirty, "P9", STAMP), facts).repaired, [],
     "a draft whose proof could target two files is left for the redraft");
 });
+
+test("a declared extensionless file is a candidate, so a pathless grep proof is never retargeted past it", () => {
+  // `deploy/Dockerfile` is a real file the task declares. Dropping it from the candidates aimed the proof at the other
+  // declared file, a guess the author never made.
+  for (const declared of [["deploy/Dockerfile", "src/lib/plan.ts"], ["Makefile", "src/lib/plan.ts"]]) {
+    assert.deepEqual(repairedGrepProof("grep: FROM node:", declared), { proof: "grep: FROM node:", fixes: [] }, declared[0]);
+  }
+  const dirty = withProof("grep: FROM node:").replace("    - src/lib/plan.ts\n", "    - deploy/Dockerfile\n    - src/lib/plan.ts\n");
+  assert.deepEqual(repairDraftedFragment(dirty, lintDraftedFragment(dirty, "P9", STAMP), facts).repaired, [],
+    "two declared files: the proof is left for the redraft, not aimed at src/lib/plan.ts");
+  // The one file under a directory target is no repair either when the proof dialect refuses it.
+  assert.deepEqual(repairedGrepProof("grep: FROM node: in deploy", ["deploy/Dockerfile"], { pathIsDirectory: (p) => p === "deploy" }).fixes, []);
+});
