@@ -3135,7 +3135,6 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           });
           dirty = undefined;
         }
-        // A zero-work budget refusal ran no request, so its account counts no attempt unless a paid rung of it fell through.
         const logAttempt = draftWorkerRanNoRequest(worker) && !paidFallback ? deps.log : log;
         logAttempt("inbox.draft_synthesized", {
           proposal_id: proposal.id,
