@@ -20,8 +20,8 @@
 import { ciRemedyExecutionOf, ciRemedyExecutionReport, type CiRemedyExecution } from "./ci-remedy-execution.js";
 import { importedModuleOf, preventionRegistrationsOf, preventionAdoption, type ImportedModuleEvidence, type PreventionSourceRegistration } from "./prevention-source-evidence.js";
 import { servedTrialCohorts, trialRevisionPins, type TrialRevisionPins } from "./field-trials-cohorts.js";
-import { JUDGE_TRIAL_CELL_VERSION, JUDGE_TRIAL_STEPS, judgeReplayAges, judgeTrialCellKey, judgeTrialCells, judgeTrialRows, projectJudgeTrialRow,
-  type JudgeReplayAge, type JudgeTrialCell, type JudgeTrialProjection, type JudgeTrialRow } from "./field-trials-judges.js";
+import { JUDGE_SETTLEMENT_STEPS, JUDGE_TRIAL_CELL_VERSION, JUDGE_TRIAL_STEPS, judgeReplayAges, judgeSettlementEvidence, projectJudgeSettlementRow, judgeTrialCellKey, judgeTrialCells, judgeTrialRows, projectJudgeTrialRow,
+  type JudgeReplayAge, type JudgeSettlementProjection, type JudgeTrialCell, type JudgeTrialProjection, type JudgeTrialRow } from "./field-trials-judges.js";
 import { buildControlledFieldTrialsRelease, deriveRegisteredEpoch, SITE_SECONDARY_COMMIT, type ControlledReleaseInput,
   type ControlledReleaseResult, type LedgerEpochFacts } from "./field-trials-controlled-release.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
@@ -89,6 +89,8 @@ const REVIEW_GATE = "remudero-review";
 const GUARDRAIL_STEPS = new Set(["inbox.drafted", "fix.done", "fix.exhausted", "fix.commit_refused", "fix.stood_down"]);
 /** W1-T12423: rows read only by the judge family (lib/field-trials-judges.ts); they stay out of every other family and figure. */
 const JUDGE_STEPS = new Set<string>(JUDGE_TRIAL_STEPS);
+/** W1-T15908: the steps whose rows settle a live judge answer; review.posted is a flow step already. */
+const JUDGE_SETTLEMENT_STEP_SET = new Set<string>(JUDGE_SETTLEMENT_STEPS);
 const STAGES = ["eligible", "assigned", "worker", "pr", "review", "merge", "deployment", "verified"] as const;
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -138,6 +140,8 @@ export interface FlowRow {
   fixRoundId?: string;
   /** W1-T12423: a judge row's answers, latency and dollars; present only on a JUDGE_STEPS row. */
   judge?: JudgeTrialProjection;
+  /** W1-T15908: a main.health.observed or review.posted row's settlement fields. Private: only a class leaves it. */
+  settlement?: JudgeSettlementProjection;
   notionalCostUsd?: number | null;
   notionalCostReported?: boolean;
   repair?: RepairCostContext;
@@ -180,7 +184,7 @@ export interface FlowRow {
 
 function flowRelevant(row: Record<string, unknown>): boolean {
   const step = String(row.step);
-  return FLOW_STEPS.has(step) || GUARDRAIL_STEPS.has(step) || JUDGE_STEPS.has(step) || step.endsWith(".scorecard") || step.endsWith(".gardener_judged")
+  return FLOW_STEPS.has(step) || GUARDRAIL_STEPS.has(step) || JUDGE_STEPS.has(step) || JUDGE_SETTLEMENT_STEP_SET.has(step) || step.endsWith(".scorecard") || step.endsWith(".gardener_judged")
     || (step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks))
     || step === OPERATOR_INTERVENTION_STEP
     || (row.actor === "operator" && typeof row.task_id === "string");
@@ -267,8 +271,10 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
   const pinned = (field: string) => record(stack?.[field])?.state === "observed";
   const url = PR_URL_RE.exec(String(row.pr_url ?? "")) ?? PR_URL_RE.exec(String(row.repair_pr_url ?? ""));
   const judge = JUDGE_STEPS.has(String(row.step)) ? projectJudgeTrialRow(row) : undefined;
+  const settlement = JUDGE_SETTLEMENT_STEP_SET.has(String(row.step)) ? projectJudgeSettlementRow(row) : undefined;
   return {
     ...(judge ? { judge } : {}),
+    ...(settlement ? { settlement } : {}),
     fingerprint, ts: iso(row.ts), step: String(row.step), host: text(row.host), actor: text(row.actor),
     taskId: text(row.task_id), runId: text(row.run_id),
     assignmentId: text(assignment?.id) ?? text(row.selection_assignment_id),
@@ -668,6 +674,10 @@ export interface FieldTrialsFlowInput {
   sources: FieldTrialsSource[];
   github: FieldTrialsGithubStore;
   githubPass?: FieldTrialsGithubPass;
+  /** W1-T15908: this run's own GitHub pass was online with no `--max-pages` bound. Only a repository's pulls sweep that
+   *  pass completed settles a cached open pull, whatever its other GitHub work left pending; an offline or bounded run
+   *  leaves it to per-pull read evidence (W1-T15996). */
+  githubUnbounded?: boolean;
   prior?: FieldTrialsFlowSnapshot;
   caseFiles?: readonly TaskCaseFile[];
   /** Only an independently authenticated caller may supply this; the default ledger/GitHub path supplies none. */
@@ -993,6 +1003,14 @@ function guardrailUnits(rows: FlowRow[]): GuardrailUnit[] {
   return units;
 }
 
+/** W1-T15908: when a completed GitHub sweep vouched for the store's pulls. A partial/page-bounded sweep and its
+ *  page-one head observation do not establish that a particular cached pull was reached. */
+function pullsReadAtOf(store: GithubRepoStore | undefined, unboundedReadAt: string | undefined): string | null {
+  const cursor = store?.cursors.pulls;
+  const readAt = cursor?.state === "complete" && unboundedReadAt !== undefined && cursor.asOf === unboundedReadAt ? cursor.asOf : null;
+  return readAt !== null && Number.isFinite(Date.parse(readAt)) ? readAt : null;
+}
+
 function learningUnits(ctx: SourceContext, pullsByRepo: (repo: string) => GithubRepoStore | undefined): LearningUnit[] {
   const units: LearningUnit[] = [];
   for (const row of ctx.rows) {
@@ -1033,6 +1051,9 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     byPath: { trailer: 0, branch: 0, ledger: 0, multiplePaths: 0 }, ledgerPrNotInGithub: 0, githubOnlyTasks: 0,
     unmatchedPrs: [], ambiguousPrs: [] };
   const provenance: FieldTrialsFlowSnapshot["provenance"]["sources"] = [];
+  // W1-T15908: the time of this run's own unbounded, online pass, whether or not its other reads all finished.
+  const pass = input.githubUnbounded === true ? input.githubPass : undefined;
+  const unboundedReadAt = pass !== undefined && pass.state !== "skipped" ? pass.asOf : undefined;
   const storeOf = (repo: string) => Object.entries(input.github.repos).find(([name]) => name.toLowerCase() === repo.toLowerCase())?.[1];
   for (const source of input.sources) {
     const store = storeOf(source.repo);
@@ -1041,8 +1062,11 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     const judgeRows = readRows.filter((row) => JUDGE_STEPS.has(row.step));
     const ledgerRows = readRows.filter((row) => !JUDGE_STEPS.has(row.step) && row.step !== LEARNING_CHECKS_STEP
       && (row.step !== OPERATOR_INTERVENTION_STEP || row.actor === "operator"));
-    const judged = judgeTrialRows(source.label, judgeRows);
+    // W1-T15908: live answers settle against this source's pulls, post-merge main CI and reviews.
+    const judged = judgeTrialRows(source.label, judgeRows, judgeSettlementEvidence(input.asOf, Object.values(store?.pulls ?? {}), readRows, source.repo, pullsReadAtOf(store, unboundedReadAt)));
     for (const key of judged.privateKeys) privateKeys.add(key);
+    for (const { settlement } of readRows) if (settlement !== undefined)
+      for (const key of settlement.kind === "main-ci" ? [settlement.sha] : [settlement.head]) if (key !== null) privateKeys.add(key);
     for (const row of judgeRows) for (const key of [row.taskId, row.host, row.headSha]) if (key !== null) privateKeys.add(key);
     for (const row of judged.rows) units.judges.push(withDigest({ key: judgeTrialCellKey(row, periodOf), row, cellVersion: JUDGE_TRIAL_CELL_VERSION }));
     // Only these three bounded schemas feed the private finding fold. Avoid a second copy
@@ -1934,6 +1958,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   const lessonCatalog = input.repoRoot === undefined ? {}
     : await readLearningCatalog(input.repoRoot, defaultLedgers.get("core") ?? join(config.root, "state"));
   const snapshot = build({ asOf: nowIso, sources, github, githubPass, findingEvidence,
+    githubUnbounded: values.offline !== true && maxPages === undefined,
     ...lessonCatalog, ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
   if (lessonCatalog.lessonCatalogComplete === false) snapshot.reasons.push("learning-chain:lesson-catalog-incomplete");
   if (refreshSteps) {

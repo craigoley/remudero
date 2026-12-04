@@ -34,6 +34,7 @@ import { growCapturedRiskCorpus, hasCapturedRiskInputs, TYPED_ANSWER_OUTCOME_MAP
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
+import { JUDGE_PRIMARY_ANSWERED_STEP } from "./judge-primary-step.js";
 import { JUDGE_SHADOW_COMPARED_KEY } from "./risk-judge.js";
 import { appendPanelLedger, bearerTokenId, isRecord, jsonAction, sendJson } from "./panel-actions.js";
 import type { Route } from "./service.js";
@@ -177,6 +178,27 @@ const isJudgeShadowStep = (step: unknown): boolean => (JUDGE_SHADOW_ROW_STEPS as
 /** W1-T14853: the rows judge-shadow.ts writes for every other shadow arm, cash or decision model, and for a decision
  *  model asked as a judge's primary that gave nothing (`served_as: "primary"`). */
 export const JUDGE_SHADOW_ARM_STEPS = ["judge_shadow.compared", "judge_shadow.skipped"] as const;
+export { JUDGE_PRIMARY_ANSWERED_STEP };
+
+/** W1-T15908: the primary judge's own answer a judge row carries, whatever the shadow did: its role, decision key,
+ *  model, provider, answer (a judge_shadow row's compared key of its verdict, or its option) and dollars. A row that
+ *  names no primary model or no answer carries none. Private: the decision key names a pull request and head. */
+export function judgePrimaryAnswerOf(line: Row): { role: string; decisionKey: string | undefined; model: string; provider: string | undefined;
+  answer: string; costUsd: number | undefined } | undefined {
+  const model = str(line.primary_model);
+  const role = str(line.role) ?? str(line.surface);
+  if (model === undefined || role === undefined) return undefined;
+  let answer: string | undefined;
+  if ((JUDGE_SHADOW_ROW_STEPS as readonly unknown[]).includes(line.step)) {
+    answer = Object.hasOwn(JUDGE_SHADOW_COMPARED_KEY, role) ? JUDGE_SHADOW_COMPARED_KEY[role as keyof typeof JUDGE_SHADOW_COMPARED_KEY](line.primary_verdict) : undefined;
+  } else if (isJudgeShadowArmStep(line.step) || line.step === JUDGE_PRIMARY_ANSWERED_STEP) {
+    answer = str(line.primary_answer);
+  }
+  if (answer === undefined) return undefined;
+  const cost = line.primary_cost_usd;
+  return { role, decisionKey: str(line.decision_key), model, provider: str(line.primary_provider), answer,
+    costUsd: typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined };
+}
 const isJudgeShadowArmStep = (step: unknown): boolean => (JUDGE_SHADOW_ARM_STEPS as readonly unknown[]).includes(step);
 const isTypedAnswerStep = (step: unknown): boolean =>
   step === "shadow_judge.paired" || step === "decision.answered" || step === "judge_replay.answered" || isJudgeShadowStep(step) ||
