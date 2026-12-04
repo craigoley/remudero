@@ -92,20 +92,31 @@ test("major-gc live set criterion 2: the newer of the reclaim's reading and the 
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
   const realKeeper = createLiveSetKeeper();
-  const reclaimer = createDaemonSlackReclaimer({ collect: gc, log: (record) => void realKeeper.keep(record) });
   const realMajor = createMajorGcLiveSet();
   const ends: number[] = [];
   const stopEnds = observeMajorGc((batch) => { ends.push(...batch.map((m) => m.endAtMs)); });
   try {
-    const record = reclaimer.reclaim();
-    assert.equal(record.outcome, "reclaimed", `positive control: the real reclaim ran (${record.reason ?? ""})`);
-    for (let i = 0; i < 50 && realMajor.read() === undefined; i++) await new Promise((r) => setTimeout(r, 5));
-    assert.ok(realMajor.read(), "positive control: the reclaim's collection was observed");
+    // A pair whose two timings disagree past the share is dropped by design and realigns at the next collection, so a
+    // loaded runner may need a second reclaim before the observer holds a reading. Each reclaim gets a fresh reclaimer:
+    // a reused one may pace a reclaim that freed nothing.
+    let first = 0;
+    let reclaims = 0;
+    while (realMajor.read() === undefined && reclaims < 5) {
+      reclaims++;
+      first = ends.length;
+      const reclaimer = createDaemonSlackReclaimer({ collect: gc, log: (record) => void realKeeper.keep(record) });
+      const record = reclaimer.reclaim();
+      assert.equal(record.outcome, "reclaimed", `positive control: the real reclaim ran (${record.reason ?? ""})`);
+      for (let i = 0; i < 400 && ends.length === first; i++) await new Promise((r) => setTimeout(r, 5));
+      assert.ok(ends.length > first, `positive control: the reclaim's collection was observed (reclaim ${reclaims})`);
+      for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    }
+    assert.ok(realMajor.read(), `positive control: the observer paired a collection within ${reclaims} reclaim(s)`);
     const reclaimedAt = realKeeper.read()!.atMs;
     // The reclaim's own collection ended before the reclaim stamped its reading, and is never stamped later than it.
-    assert.ok(ends.length > 0 && ends[0]! <= reclaimedAt, `the reclaim's collection (${ends[0]}) is not newer than its reading (${reclaimedAt})`);
+    assert.ok(ends[first]! <= reclaimedAt, `the reclaim's collection (${ends[first]}) is not newer than its reading (${reclaimedAt})`);
     // A busy runner may collect again on its own while the test waits: that collection is newer, and it rightly wins.
-    const independent = ends.some((end) => end > reclaimedAt);
+    const independent = ends.slice(first).some((end) => end > reclaimedAt);
     assert.equal(newestLiveSet(realKeeper.read, realMajor.read)()?.basis, independent ? "major-gc" : undefined, "the reclaim's reading stands over its own collection");
   } finally {
     stopEnds();
