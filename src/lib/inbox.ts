@@ -23,6 +23,8 @@ import { isGhRateLimitError } from "./status.js";
 /** Structurally includes `LintViolation` and `draft-parse` without widening the linter's union. */
 export type DraftLintViolation = RelintViolation;
 import { callSiteCandidates, MAX_RELINT_ATTEMPTS, relintGuidanceLines, type RelintViolation } from "./relint.js";
+import { draftAccountRow, draftWorkerRanNoRequest, observeDraftAccount, observeDraftFallback, settleDraftAccount, skipDraftAttempt,
+  type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
 import { inboxKind, isAgeOnlyInboxInformation } from "./inbox-owner.js";
@@ -3006,13 +3008,15 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
   const lane = cashFit && deps.lane ? draftLaneFingerprint(deps.lane) : undefined;
   const requestHistory = (lane === undefined ? undefined : CASH_DRAFT_REQUEST_HISTORY.get(lane)) ?? [];
   if (lane !== undefined) CASH_DRAFT_REQUEST_HISTORY.set(lane, requestHistory);
+  const accounts: DraftAccounts = new Map();
+  const log: DraftRungDeps["log"] = (step, extra) => { observeDraftAccount(accounts, step, extra); deps.log(step, extra); };
   const draftOne = async (proposal: Proposal, snapshot?: InboxDraftSnapshot): Promise<DraftRungOutcome> => {
     // ONE repair pass per answer, before its violations spend a redraft; a fully repaired draft caches as a clean one.
     const lintAndRepair = (draft: ParsedDraft, attempt: number): { parsed: ParsedDraft; violations: DraftLintViolation[] } => {
       if (draft.releaseTaskId) return { parsed: draft, violations: [] };
       const linted = lintDraftedFragmentWithRepair(draft.fragmentYaml, proposal.id, draft.stampLine, deps.repoFacts, deps.draftAutofix !== false);
       if (linted.repaired.length === 0) return { parsed: draft, violations: linted.violations };
-      deps.log("inbox.draft_autofixed", { proposal_id: proposal.id, attempt, repaired: linted.repaired, remaining: linted.violations.length });
+      log("inbox.draft_autofixed", { proposal_id: proposal.id, attempt, repaired: linted.repaired, remaining: linted.violations.length });
       return { parsed: { ...draft, fragmentYaml: linted.fragmentYaml }, violations: linted.violations };
     };
     let lastWorker: DraftWorkerResult | undefined;
@@ -3045,6 +3049,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
       let hasPaidCashWork = false;
       let attempts = 0;
       let unreadableCash: { outcome: DraftRungOutcome; deployment: string } | undefined;
+      let lastUnspent = false;
       for (let attempt = 1; attempt <= MAX_DRAFT_LINT_ATTEMPTS; attempt++) {
         lastWorker = undefined;
         lastRequestedModel = null;
@@ -3057,8 +3062,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         const cashIndexChars = cashBase?.indexChars ?? promptIndex?.indexChars ?? planIndexChars;
         const cashAvoidModels = retry ? [...retry.avoidModels] : avoidModels;
         const paidDeployments = [...(retry?.paidDeployments ?? [])];
+        let paidFallback = false;
         const logCashSkip = (skipped: Extract<CashDraftFit, { fits: false }>, expectedRequests: number, promptChars: number) => {
-          deps.log("inbox.draft_cash_skipped", { proposal_id: proposal.id, attempt: cashAttempt, reason: skipped.reason, deployment: skipped.deployment,
+          log("inbox.draft_cash_skipped", { proposal_id: proposal.id, attempt: cashAttempt, reason: skipped.reason, deployment: skipped.deployment,
             estimated_tokens: skipped.estimatedTokens, window_tokens: skipped.reason === "window" ? skipped.windowTokens ?? null : null,
             estimated_usd: skipped.reason === "allowance" ? skipped.estimatedUsd : null,
             left_usd: skipped.reason === "allowance" ? skipped.leftUsd : null, expected_requests: expectedRequests,
@@ -3077,6 +3083,8 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
                   return fit;
                 }, paidCashDeployments: paidDeployments,
                 onCashFallback: (deployment, result) => {
+                  observeDraftFallback(accounts, proposal.id, result);
+                  paidFallback ||= result.costUsd > 0;
                   if (result.provider === "cash") observeCashDraftRequests(requestHistory, result);
                   if (draftHasPaidCashWork(result) && !paidDeployments.includes(deployment)) paidDeployments.push(deployment);
                 } } : {}),
@@ -3096,6 +3104,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               ? { cashResume: { generation, attempt: cashAttempt, paidDeployments, avoidModels: cashAvoidModels, relint: cashDirty } } : {}) };
           if (skipped.reason !== "allowance" || skipped.leftUsd !== null || !deps.escalate) return outcome;
           unreadableCash = { outcome, deployment: skipped.deployment };
+          skipDraftAttempt(accounts, proposal.id);
           attempts = attempt;
           parsed = null;
           break;
@@ -3119,7 +3128,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         if (dirty) {
           // NAME THE FALL-THROUGH, with the model that actually answered — a spawn that ignored `avoidModels` shows up
           // here as from === to, which is the record a retried-same-model regression must leave.
-          deps.log("inbox.draft_fellthrough", {
+          log("inbox.draft_fellthrough", {
             proposal_id: proposal.id,
             attempt,
             from: dirty.from,
@@ -3128,7 +3137,10 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           });
           dirty = undefined;
         }
-        deps.log("inbox.draft_synthesized", {
+        lastUnspent = draftWorkerRanNoRequest(worker) && !paidFallback;
+        if (lastUnspent) skipDraftAttempt(accounts, proposal.id);
+        const logAttempt = lastUnspent ? deps.log : log;
+        logAttempt("inbox.draft_synthesized", {
           proposal_id: proposal.id,
           draft_input_key: draftInputKey(proposal),
           attempt,
@@ -3149,7 +3161,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         ({ parsed, violations } = lintAndRepair(parsed, attempt));
         if (violations.length === 0) break; // lint-clean, or repaired clean — cache it
         if (attempt < MAX_DRAFT_LINT_ATTEMPTS) {
-          deps.log("inbox.draft_relint", { proposal_id: proposal.id, attempt, violations: violations.map((v) => v.message) });
+          log("inbox.draft_relint", { proposal_id: proposal.id, attempt, checks: violations.map((v) => v.check), violations: violations.map((v) => v.message) });
           const from = draftWorkerModel(worker);
           if (from !== null && !avoidModels.includes(from)) avoidModels.push(from);
           dirty = { from, violations: violations.map((v) => v.message),
@@ -3171,13 +3183,14 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           const escalate = deps.escalate;
           const escalated = await withGuardrailAttempt("relint-used", attempts + 1, () => escalate(proposal, escalationPrompt, reason));
           if (escalated) {
-            deps.log("inbox.draft_escalated", {
+            log("inbox.draft_escalated", {
               proposal_id: proposal.id,
               from: unreadableCash?.deployment ?? (lastWorker ? draftWorkerModel(lastWorker) : null),
               to: escalated.servedModel ?? draftWorkerModel(escalated),
               reason,
+              ...(reason === "dirty-lint" ? { checks: violations.map((v) => v.check) } : reason === "fragment-contract" && !lastUnspent ? { checks: ["fragment-contract"] } : {}),
             });
-            deps.log("inbox.draft_synthesized", {
+            log("inbox.draft_synthesized", {
               proposal_id: proposal.id,
               draft_input_key: draftInputKey(proposal),
               attempt: attempts + 1,
@@ -3197,7 +3210,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           }
         } catch (error) {
           // A failed subscription attempt cannot discard the cash fragment already produced.
-          deps.log("inbox.draft_escalation_error", { proposal_id: proposal.id, error: String((error as Error)?.message ?? error) });
+          log("inbox.draft_escalation_error", { proposal_id: proposal.id, error: String((error as Error)?.message ?? error) });
         }
       }
       if (unreadableCash && !lastWorker) return unreadableCash.outcome;
@@ -3211,7 +3224,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         const error = refusal
           ? `refused by the account before any output: ${refusal.matched}`
           : (failure.reason ?? "no FRAGMENT/STAMP markers in worker output");
-        deps.log("inbox.draft_error", {
+        log("inbox.draft_error", {
           proposal_id: proposal.id,
           ...draftModelFields(lastWorker),
           ...(lastWorker ? { provider: lastWorker.provider, model: draftWorkerModel(lastWorker), selection_assignment_id: lastWorker.selectionAssignmentId } : {}),
@@ -3248,15 +3261,16 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         // missed; under "topk", a dependency the drafter found by its own search.
         const k = deps.topK ?? DEFAULT_DEPENDS_ON_SHORTLIST_K;
         const recall = draftShortlistRecallFromRows(proposal, rows, parsed.fragmentYaml, k);
-        if (recall) deps.log("inbox.draft_shortlist_recall", { proposal_id: proposal.id, mode: deps.indexMode ?? "full", k, ...recall });
+        if (recall) log("inbox.draft_shortlist_recall", { proposal_id: proposal.id, mode: deps.indexMode ?? "full", k, ...recall });
       }
       // A still-dirty draft after the bounded retries is cached anyway and surfaces NOT-READY, but the unresolved set
       // is named on the ledger so the retro sees what the rung could not fix.
-      if (!deps.causalScope) deps.log("inbox.drafted", { proposal_id: proposal.id, draft_input_key: draftInputKey(proposal), ...draftModelFields(lastWorker), lint_clean: violations.length === 0, unresolved_violations: violations.map((v) => v.message) });
+      settleDraftAccount(accounts, proposal.id, violations.map((v) => v.check));
+      if (!deps.causalScope) log("inbox.drafted", { proposal_id: proposal.id, draft_input_key: draftInputKey(proposal), ...draftModelFields(lastWorker), lint_clean: violations.length === 0, unresolved_violations: violations.map((v) => v.message) });
       return { proposalId: proposal.id, ok: true, candidate };
     } catch (e) {
       const error = String((e as Error)?.message ?? e);
-      deps.log("inbox.draft_error", { proposal_id: proposal.id, ...draftModelFields(lastWorker, lastRequestedModel), error });
+      log("inbox.draft_error", { proposal_id: proposal.id, ...draftModelFields(lastWorker, lastRequestedModel), error });
       return { proposalId: proposal.id, ok: false, error,
         ...(e instanceof CashDraftResumeBlockedError ? { refused: { matched: e.message }, cashDeferred: true } : {}) };
     }
@@ -3272,6 +3286,8 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
       const index = nextIndex++;
       const { proposal, snapshot } = captured[index];
       const outcome = await draftOne(proposal, snapshot);
+      const accountRow = draftAccountRow(accounts.get(proposal.id), proposal.id, draftInputKey(proposal), outcome);
+      if (accountRow) deps.log("inbox.draft_account", accountRow);
       if (snapshot) {
         outcome.snapshot = snapshot;
       }
