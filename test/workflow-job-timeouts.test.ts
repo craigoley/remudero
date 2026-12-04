@@ -117,9 +117,8 @@ test("W1-T1009: the Playwright-carrying jobs are bounded inside the heavy band",
     playwrightJobs.length > 0,
     "expected at least one Playwright-carrying job — an empty band would make every assertion below vacuous",
   );
-  // The mutation job has its own measured cold-run floor and shares the gate cap below.
   const lightMinutes = Object.entries(jobs)
-    .filter(([jobId]) => !playwrightJobs.includes(jobId) && jobId !== "mutation-ratchet")
+    .filter(([jobId]) => !playwrightJobs.includes(jobId))
     .map(([, job]) => job["timeout-minutes"])
     .filter((m): m is number => typeof m === "number" && Number.isFinite(m));
   assert.ok(lightMinutes.length > 0, "expected at least one light-band job to separate the heavy band from");
@@ -171,7 +170,8 @@ test("W1-T1009: the bound is strictly below ci-gate's own declared wait cap", as
     );
   }
 
-  // Every job, including the mutation ratchet, must finish within the gate's wait budget.
+  // Every LIGHT-band job must also clear the tail comfortably below the cap — this is the same
+  // property, just checked for the whole file rather than only the two heavy jobs.
   for (const [jobId, job] of Object.entries(jobs)) {
     const timeoutMinutes = job["timeout-minutes"];
     if (typeof timeoutMinutes !== "number") continue;

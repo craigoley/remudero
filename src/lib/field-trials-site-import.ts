@@ -30,6 +30,7 @@ import { plannerPrWriteToken } from "./secret-boundary.js";
 import type { GhApiFetcher } from "./open-prs-rest.js";
 import { createPlanPrRest, probeExistingPlanPr } from "./plan-pr-emitter.js";
 import type { ModelFieldNoteBody } from "./field-trials-field-note.js";
+import type { DecisionModelsDerivation } from "./field-trials-decision-models.js";
 import { fixedClock } from "./clock.js";
 
 export const SITE_IMPORT_OWNER = "craigoley";
@@ -54,10 +55,10 @@ export type SiteImportOutcome =
   | { state: "refused"; by: "exporter" | "site"; reason: string; releaseId?: string }
   | { state: "site-checkout-failed"; reason: string }
   | { state: "site-stage-mode-unavailable"; releaseId: string }
-  | { state: "unchanged"; releaseId: string; verifiedOutcome?: VerifiedOutcomeWrite }
+  | { state: "unchanged"; releaseId: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite }
   | { state: "stage-failed"; releaseId: string; reason: string }
   | { state: "staged"; releaseId: string; pr: "opened" | "updated"; prUrl: string; prNumber: number; files: string[];
-      verifiedOutcome?: VerifiedOutcomeWrite }
+      verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite }
   | { state: "site-grant-missing"; releaseId: string; reason: string; missing: string[]; grant: string }
   | { state: "publish-failed"; releaseId: string; reason: string; grant: string };
 
@@ -71,7 +72,22 @@ export interface SiteImportInput {
   exportCandidate: (released: readonly SiteRelease[]) => FieldNoteExport;
   /** W1-T14985: the cohort index and the owner's consent receipts the site's verified-outcome derivation reads. */
   verifiedOutcome?: SiteVerifiedOutcomeSource;
+  /** W1-T15907: the Decision models input (lib/field-trials-decision-models.ts) and the receipts that authorise it. */
+  decisionModels?: SiteDecisionModelsSource;
 }
+
+/** W1-T15907: the site's own derivation of data/decision-models.json (PORTAL-T71). */
+export const SITE_DECISION_MODELS_SCRIPT = "scripts/derive-decision-models.mjs";
+export const SITE_DECISION_MODELS_FILE = "data/decision-models.json";
+
+export interface SiteDecisionModelsSource {
+  derivation: DecisionModelsDerivation;
+  /** The owner's live aggregate receipts of the repositories whose ledgers contributed. */
+  receipts: readonly string[];
+}
+
+/** Whether this pass wrote the Decision models artifact, or the reason it wrote none. */
+export type DecisionModelsWrite = { state: "written"; consentAt: string; withheldRows: number } | { state: "not-written"; reason: string };
 
 /** W1-T14985: the site's own derivation of data/model-verified-outcome.json (PORTAL-T65). */
 export const SITE_VERIFIED_OUTCOME_SCRIPT = "scripts/derive-model-verified-outcome.mjs";
@@ -144,6 +160,35 @@ function deriveVerifiedOutcome(spawn: NonNullable<PreflightFastDeps["spawn"]>, s
     return { state: "not-written", reason: `site-derive-exit-${run.status}: ${said}` };
   }
   return { state: "written", consentAt: consent.at };
+}
+
+/** W1-T15907: run the site's derivation over core's aggregate input, so core and site never disagree on the figures. */
+function deriveDecisionModels(spawn: NonNullable<PreflightFastDeps["spawn"]>, siteDir: string, workDir: string,
+  source: SiteDecisionModelsSource, nowIso: string): DecisionModelsWrite {
+  if (source.derivation.state !== "derived") return { state: "not-written", reason: source.derivation.reason };
+  if (source.receipts.length === 0) return { state: "not-written", reason: "no-aggregate-consent" };
+  const consent = consentAtFromReceipts(source.receipts, nowIso);
+  if ("reason" in consent) return { state: "not-written", reason: consent.reason };
+  try { readFileSync(join(siteDir, SITE_DECISION_MODELS_SCRIPT), "utf8"); }
+  catch (error) {
+    return { state: "not-written", reason: `site-derive-script-unreadable: ${(error as NodeJS.ErrnoException).code ?? String(error)}` };
+  }
+  const inputPath = join(workDir, "decision-models-input.json");
+  writeFileSync(inputPath, JSON.stringify(source.derivation.input), { mode: 0o600 });
+  const run = spawn(process.execPath, [SITE_DECISION_MODELS_SCRIPT, inputPath, consent.at, SITE_DECISION_MODELS_FILE], { cwd: siteDir });
+  if (run.status !== 0) {
+    const lines = run.stderr.trim().split("\n");
+    const said = lines.find((line) => /^(Uncaught )?\w*Error: /.test(line))?.replace(/^(Uncaught )?\w*Error: /, "")
+      ?? lines.find((line) => /\S/.test(line)) ?? "";
+    return { state: "not-written", reason: `site-derive-exit-${run.status}: ${said}` };
+  }
+  return { state: "written", consentAt: consent.at, withheldRows: source.derivation.withheldRows };
+}
+
+function decisionModelsLine(write: DecisionModelsWrite): string {
+  return write.state === "written"
+    ? `- Decision models: ${SITE_DECISION_MODELS_FILE} derived by ${SITE_DECISION_MODELS_SCRIPT} (consent at ${write.consentAt}; ${write.withheldRows} row(s) withheld under the settled minimum).\n`
+    : `- Decision models: not written (${write.reason}).\n`;
 }
 
 function verifiedOutcomeLine(write: VerifiedOutcomeWrite): string {
@@ -350,14 +395,18 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
     // W1-T14985: the verified outcome rides in the same reviewed PR, derived by the site's own script.
     const verifiedOutcome = input.verifiedOutcome === undefined ? undefined
       : deriveVerifiedOutcome(spawn, siteDir, input.verifiedOutcome, input.nowIso);
-    const outcomeFields = verifiedOutcome === undefined ? {} : { verifiedOutcome };
-    if (unchanged && verifiedOutcome?.state !== "written") return { state: "unchanged", releaseId, ...outcomeFields };
+    // W1-T15907: the Decision models artifact rides in the same PR, derived by the site's own script.
+    const decisionModels = input.decisionModels === undefined ? undefined
+      : deriveDecisionModels(spawn, siteDir, workDir, input.decisionModels, input.nowIso);
+    const outcomeFields = { ...(verifiedOutcome === undefined ? {} : { verifiedOutcome }), ...(decisionModels === undefined ? {} : { decisionModels }) };
+    if (unchanged && verifiedOutcome?.state !== "written" && decisionModels?.state !== "written") return { state: "unchanged", releaseId, ...outcomeFields };
     const files = await stagedFiles(siteDir);
     if (unchanged && files === "stage-reported-staged-but-changed-nothing") return { state: "unchanged", releaseId, ...outcomeFields };
     if (typeof files === "string") return { state: "stage-failed", releaseId, reason: files };
-    const staged = unchanged ? `## Daily verified outcome: ${releaseId}\n\n- The field note is unchanged.\n`
+    const staged = unchanged ? `## Daily field-trials data: ${releaseId}\n\n- The field note is unchanged.\n`
       + "- Review: the owner merge of this PR is the review.\n" : readFileSync(summaryPath, "utf8");
-    const summary = verifiedOutcome === undefined ? staged : `${staged.replace(/\n*$/, "\n")}${verifiedOutcomeLine(verifiedOutcome)}`;
+    const withOutcome = verifiedOutcome === undefined ? staged : `${staged.replace(/\n*$/, "\n")}${verifiedOutcomeLine(verifiedOutcome)}`;
+    const summary = decisionModels === undefined ? withOutcome : `${withOutcome.replace(/\n*$/, "\n")}${decisionModelsLine(decisionModels)}`;
     const proof = await (deps.writeProof ?? appWriteProof())(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
     if (!proof.ok) return { state: "site-grant-missing", releaseId, reason: proof.reason, missing: proof.missing, grant: SITE_IMPORT_GRANT };
     try { return { ...await publish(deps.fetch ?? siteTokenFetch(proof.token), siteDir, workDir, releaseId, files, summary), ...outcomeFields }; }

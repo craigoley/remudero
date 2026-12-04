@@ -180,6 +180,8 @@ jobs:
       # W1-T11206: `test-slow-shard (*/*)` is ONE entry for every slow-tier shard. Its matrix and
       # total come from ci.yml's test-slow-plan at run time, so the census
       # (src/lib/ci-control-plane.ts runtimeMatrixName) names each run-time part `*`.
+      # W1-T15950: mutation-ratchet-shard is the first half of mutation-ratchet's Stryker run. It is advisory
+      # because mutation-ratchet, which is REQUIRED, fails closed unless the shard succeeded.
       ADVISORY: >-
         [
         "squash-trailer-gate",
@@ -235,7 +237,8 @@ jobs:
         "heartbeat-watch (reads every host's beat branch off-machine; silent per host until installed)",
         "probe-path-filter",
         "recovery-drill (throwaway fixtures, real recovery code, no live fleet touched)",
-        "scan-pr / osv-scan"
+        "scan-pr / osv-scan",
+        "mutation-ratchet-shard"
         ]
       # W1-T261 re-aggregate grace window — the mechanism is in the step below. Env, not literals,
       # so tests shrink both to seconds.

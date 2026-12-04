@@ -1,7 +1,6 @@
 // W1-T13223: craigoley is an organization, so its owner's login (cao825) comments as MEMBER and the owner rule refused
 // every answer (#17274: 27 comments, not-owner). Fleet automation also posts as that login, so its own text must never
-// become an answer, and reactions keep their narrower rule because the fleet's acknowledgement reaction is posted as
-// whichever login gh uses.
+// become an answer. The configured-list reaction case below checks that admin permission cannot override the list.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -77,8 +76,9 @@ test("W1-T13223 criterion 3: an unreadable admin read neither accepts nor ledger
   assert.equal((await f.pass()).accepted, 1);
 });
 
-test("W1-T13223 criterion 4: invariant:reactions-unchanged — an admin's reaction is not accepted on admin permission", async t => {
-  const f = fixture(t, { reactions: [{ id: 30, content: "+1", authorLogin: "cao825", authorType: "User" }], admin: async () => true });
+test("W1-T13223 criterion 4: a configured operator list still excludes an unlisted admin reaction", async t => {
+  const f = fixture(t, { reactions: [{ id: 30, content: "+1", authorLogin: "cao825", authorType: "User" }],
+    admin: async () => true, operatorLogins: ["someone-else"] });
   assert.equal((await f.pass()).accepted, 0);
   assert.equal(f.adminCalls.length, 0);
   const owner = fixture(t, { reactions: [{ id: 31, content: "+1", authorLogin: "o", authorType: "User" }], admin: async () => true });

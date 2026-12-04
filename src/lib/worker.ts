@@ -5683,6 +5683,8 @@ export interface QuestionAnswerEntry {
   answer_id?: string;
   author_login?: string;
   authority?: string;
+  /** Issue votes recorded after the fleet switched to a non-voting acknowledgement. */
+  reaction_acknowledgement?: "eyes";
   source?: "ledger" | "store";
 }
 

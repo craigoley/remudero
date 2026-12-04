@@ -611,7 +611,7 @@ function poolReader(t: TestContext, pool: string, codeRepository: string | undef
     throw new Error(`unrouted read ${at}`);
   }, undefined, undefined, ...(codeRepository === undefined ? [] : [codeRepository]));
   gateway.reactPlusOne = (id) => void reacted.push(id);
-  gateway.reactPlusOneOnIssue = (n) => void reacted.push(n);
+  gateway.acknowledgeIssueReaction = (n) => void reacted.push(n);
   const ledgerPath = join(root, "state", "ledger.ndjson");
   const read = async () => {
     const result = await readEscalationAnswers(root, "RUN-ANSWERS", gateway, { ledgerPath });
@@ -730,7 +730,7 @@ test("W1-T14998 criterion 6: an owner reply on this repository's own issue lands
   const gateway = ghEscalationAnswerGateway(poolOwner, poolRepo, exec, undefined, undefined, CORE_REPO, repositories.slice(1));
   const acknowledged: string[] = [];
   gateway.reactPlusOne = (id, url) => void acknowledged.push(`${url}#${id}`);
-  gateway.reactPlusOneOnIssue = (n, url) => void acknowledged.push(`${url}#${n}`);
+  gateway.acknowledgeIssueReaction = (n, url) => void acknowledged.push(`${url}#${n}`);
   const result = await readEscalationAnswers(root, "RUN-ANSWERS", gateway, { ledgerPath });
   const stored = readFileSync(join(root, "plan", "questions.ndjson"), "utf8").trim().split("\n")
     .map((line) => JSON.parse(line) as { task: string; origin: string }).map((row) => [row.task, row.origin]);
@@ -771,7 +771,7 @@ test("W1-T14998: routed answers include legacy code-repository issues and scope 
     throw new Error(`unexpected routed answer read ${path}`);
   }, undefined, undefined, CORE_REPO, [CORE_REPO]));
   gateway.reactPlusOne = (id) => { writes.push(["comment-reaction", String(id)]); };
-  gateway.reactPlusOneOnIssue = (number) => { writes.push(["issue-reaction", String(number)]); };
+  gateway.acknowledgeIssueReaction = (number) => { writes.push(["issue-reaction", String(number)]); };
   const ledgerPath = join(root, "state", "ledger.ndjson");
   const result = await readEscalationAnswers(root, "RUN-ROUTED-ANSWER", gateway, {
     ledgerPath,

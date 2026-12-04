@@ -17,6 +17,7 @@ import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { GardenMintTimedOutError, landedPrUrl, prepareGardenTaskIds, recordGardenMintTimeout, type GardenTaskIdMinter, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { classifyContribution, feedbackContentDigest, type AdmissionSettings, type AdmissionDecision } from "./contributor-admission.js";
+import { prUrlKey } from "./ledger-carry.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import { loadPlan, newTestPath, retirementHoldsOrigin, taskLandedOnMain } from "./plan.js";
@@ -28,6 +29,7 @@ const MIN_MS = 60_000;
 const DAY_MS = 24 * 60 * MIN_MS;
 
 export const FLOW_REPORT_STEP = "flow.report";
+export const FLOW_WOULD_FILE_STEP = "flow.would_file";
 export const FLOW_REGRESSION_FILED_STEP = "flow.regression_filed";
 export const FLOW_REGRESSION_OPEN_STEP = "flow.regression_open";
 export const FLOW_FILING_DEFERRED_STEP = "flow.filing_deferred";
@@ -267,6 +269,7 @@ export async function observeAdmissionFlow(deps: GardenerDeps, input: AdmissionF
 const FLOW_LINE = new RegExp(
   `"step":"(?:${READ_STEPS.map((s) => s.replaceAll(".", "\\.")).join("|")})"|"arm_surface"|"run_id":"GARDEN-[^"]*".*"(?:pr_url|filing_pr)":"https:`,
 );
+const FLOW_SHADOW_LINE = new RegExp(`${FLOW_LINE.source}|"step":"${FLOW_WOULD_FILE_STEP.replaceAll(".", "\\.")}"`);
 
 type Row = Record<string, unknown>;
 
@@ -282,12 +285,32 @@ export const FLOW_STANDING_STEPS = ["automerge.hold_engaged", "automerge.hold_re
 
 /** The ledger union since `sinceIso`, narrowed to the rows a flow pass reads, preceded by every standing decision
  *  older than it, read from the whole union in ledger order (a hold is "last one wins"). */
-export function readFlowLedger(stateDir: string, sinceIso: string): FlowLedgerRead {
-  const read = readLedgerUnionRecordsSync(stateDir, { since: sinceIso, pattern: FLOW_LINE, refuseIncomplete: true });
-  const standing = readLedgerUnionRecordsSync(stateDir, { step: FLOW_STANDING_STEPS, refuseIncomplete: true });
+export function readFlowLedger(stateDir: string, sinceIso: string, repository?: string): FlowLedgerRead {
+  const target = repository?.toLowerCase();
+  const pattern = repository === undefined ? FLOW_LINE : FLOW_SHADOW_LINE;
+  const read = readLedgerUnionRecordsSync(stateDir, { since: sinceIso, pattern, refuseIncomplete: true });
+  const standing = readLedgerUnionRecordsSync(stateDir, {
+    step: target === undefined ? FLOW_STANDING_STEPS : [...FLOW_STANDING_STEPS, "daemon.target"],
+    refuseIncomplete: true,
+  });
   const sinceMs = Date.parse(sinceIso);
-  const older = standing.rows.filter((row) => typeof row.ts === "string" && Date.parse(row.ts) < sinceMs);
-  return { ok: read.ok && standing.ok, rows: [...older, ...read.rows], unread: [...read.unread, ...standing.unread] };
+  const older = standing.rows.filter((row) => row.step !== "daemon.target" && tsOf(row) < sinceMs);
+  const rows = [...older, ...read.rows];
+  const runTargets = new Map<unknown, string>();
+  for (const row of standing.rows) {
+    if (row.step === "daemon.target" && typeof row.run_id === "string" && typeof row.gateway === "string") {
+      runTargets.set(row.run_id, row.gateway);
+    }
+  }
+  return { ok: read.ok && standing.ok, rows: target === undefined ? rows : rows.filter((row) => {
+    const pr = prUrlKey(row.pr_url) ?? prUrlKey(row.repair_pr_url) ?? prUrlKey(row.filing_pr);
+    const scope = pr?.split("#", 1)[0]
+      ?? (typeof row.repository === "string" ? row.repository : undefined)
+      ?? (typeof row.repo === "string" && /^[^/\s]+\/[^/\s]+$/.test(row.repo) ? row.repo : undefined)
+      ?? runTargets.get(row.run_id);
+    // Holds and older receipts without repository metadata already apply within this instance's ledger.
+    return scope === undefined || scope.toLowerCase() === target;
+  }), unread: [...read.unread, ...standing.unread] };
 }
 
 export interface FlowCiReading {
@@ -851,15 +874,19 @@ interface FlowState {
     baselineP50?: number | null; pressure: boolean; streak: number; producer?: string };
 }
 
-function readState(stateDir: string): FlowState {
-  const raw = readFileIfExists(join(stateDir, FLOW_STATE_FILE));
+function flowOutputDir(stateDir: string, repository?: string): string {
+  return repository === undefined ? stateDir : join(stateDir, "flow-gardener", encodeURIComponent(repository.toLowerCase()));
+}
+
+function readState(outputDir: string): FlowState {
+  const raw = readFileIfExists(join(outputDir, FLOW_STATE_FILE));
   return raw === undefined ? {} : JSON.parse(raw) as FlowState;
 }
 
 /** Whether today's pass has yet to report; an unreadable state file is due (the pass names it). */
-export function flowPassDue(stateDir: string, clock: Clock = systemClock): boolean {
+export function flowPassDue(stateDir: string, clock: Clock = systemClock, repository?: string): boolean {
   try {
-    return readState(stateDir).lastReportDay !== clock.iso().slice(0, 10);
+    return readState(flowOutputDir(stateDir, repository)).lastReportDay !== clock.iso().slice(0, 10);
   } catch (e) {
     void e; // the pass itself reads the state again and ledgers it as flow.input_unreadable
     return true;
@@ -900,17 +927,24 @@ export interface FlowPassResult {
   filed: string[];
 }
 
-/** One daily pass: measure, report, and file each regressed stage that has no open follow-up. */
+interface FlowShadowPass {
+  repository: string;
+  logCandidate: (day: string, key: string, slowest: number[]) => void;
+}
+
+/** One daily pass to measure, report, and handle regressions. */
 export async function runFlowGardener(
-  deps: GardenerDeps, sources: FlowGardenSources, opts: { ghReadsPerPass?: number } = {},
+  deps: GardenerDeps, sources: FlowGardenSources, opts: { ghReadsPerPass?: number; shadow?: FlowShadowPass } = {},
 ): Promise<FlowPassResult> {
   const clock = deps.clock ?? systemClock;
   const nowMs = clock.now();
   const day = clock.iso().slice(0, 10);
+  const { shadow } = opts;
+  const outputDir = flowOutputDir(deps.stateDir, shadow?.repository);
   const unreadable = (input: string, extra: Record<string, unknown>) => deps.log(FLOW_INPUT_UNREADABLE_STEP, { input, ...extra });
   let state: FlowState = {};
   try {
-    state = readState(deps.stateDir);
+    state = readState(outputDir);
   } catch (e) {
     unreadable("state", { error: String((e as Error)?.message ?? e) });
   }
@@ -921,7 +955,7 @@ export async function runFlowGardener(
       unreadable("admission-shadow", { reason: "admission-observation-unavailable" }); }
   }
   const sinceIso = fixedClock(nowMs - FLOW_READ_DAYS * DAY_MS).iso();
-  const ledger = (sources.readLedger ?? ((iso) => readFlowLedger(deps.stateDir, iso)))(sinceIso);
+  const ledger = (sources.readLedger ?? ((iso) => readFlowLedger(deps.stateDir, iso, shadow?.repository)))(sinceIso);
   if (!ledger.ok) {
     unreadable("ledger", { unread: ledger.unread });
     deps.log("flow.open_queue_shadow", { mode: "shadow", permission: "not-granted", action: "none", status: "UNKNOWN",
@@ -980,7 +1014,7 @@ export async function runFlowGardener(
   const regressed = stats.filter((s) => s.regressed).sort((a, b) =>
     (b.current!.p50 / Math.max(b.baseline!.p50, 1)) - (a.current!.p50 / Math.max(a.baseline!.p50, 1)) || a.key.localeCompare(b.key));
   const inWindow = (from: number, to: number) => prs.filter((pr) => pr.mergedMs > from && pr.mergedMs <= to).length;
-  writeAtomic(join(deps.stateDir, FLOW_REPORT_FILE), renderMarkdown(day, stats, repair));
+  writeAtomic(join(outputDir, FLOW_REPORT_FILE), renderMarkdown(day, stats, repair));
   deps.log(FLOW_REPORT_STEP, {
     day,
     prs_current: inWindow(nowMs - DAY_MS, nowMs),
@@ -994,11 +1028,19 @@ export async function runFlowGardener(
 
   const population = regressed.map((s) => s.current!.p50 - s.baseline!.p50);
   const remedy = openRepairFiling(repair);
-  const filed = await fileRegressions(deps, sources, state,
-    [...regressed.map((s) => stageFiling(s, population)), ...(remedy === undefined ? [] : [remedy])], { nowMs, day });
+  const filings = [...regressed.map((s) => stageFiling(s, population)), ...(remedy === undefined ? [] : [remedy])];
+  let filed: { decided: boolean; keys: string[] };
+  if (shadow !== undefined) {
+    // A candidate can already be in the ledger when a prior pass stopped before saving its daily state.
+    const recorded = new Set(ledger.rows.filter((row) => row.step === FLOW_WOULD_FILE_STEP && row.day === day).map((row) => row.key));
+    for (const { key, prs } of filings) if (!recorded.has(key)) shadow.logCandidate(day, key, prs);
+    filed = { decided: true, keys: [] };
+  } else {
+    filed = await fileRegressions(deps, sources, state, filings, { nowMs, day });
+  }
   const next: FlowState = { ...state, ci: cache, ...(filed.decided ? { lastReportDay: day } : {}) };
-  mkdirSync(deps.stateDir, { recursive: true });
-  writeAtomic(join(deps.stateDir, FLOW_STATE_FILE), JSON.stringify(next) + "\n");
+  mkdirSync(outputDir, { recursive: true });
+  writeAtomic(join(outputDir, FLOW_STATE_FILE), JSON.stringify(next) + "\n");
   return { ran: true, stats, filed: filed.keys };
 }
 
