@@ -14,13 +14,32 @@
 export const DRAFT_ACCOUNT_STEPS = ["inbox.draft_synthesized", "inbox.draft_relint", "inbox.draft_autofixed",
   "inbox.draft_escalated"] as const;
 
-/** True when a synthesized attempt reached a model: it cost money or counted a token. A cash request refused at its
- *  budget reservation before transport still writes `inbox.draft_synthesized`, with neither, and spent nothing. */
-function attemptSpent(extra: Record<string, unknown> | undefined): boolean {
-  if (typeof extra?.cost_usd === "number" && extra.cost_usd > 0) return true;
-  const tokens = extra?.tokens;
-  if (typeof tokens !== "object" || tokens === null) return false;
-  return Object.values(tokens).some((n) => typeof n === "number" && n > 0);
+/** The parts of a worker result's receipt the account reads; a `WorkerResult` satisfies it. */
+interface DraftWorkerReceipt {
+  isError: boolean;
+  budgetRefused?: boolean;
+  budgetReservedUsd?: number;
+  budgetSettledUsd?: number;
+  costUsd: number;
+  tokens: { input: number; output: number; cacheRead: number; cacheCreation: number };
+  servedModel?: string | null;
+  sessionId: string;
+  text: string;
+  blocks: readonly unknown[];
+}
+
+/**
+ * True when a worker result's own receipt proves the provider ran no request: the zero-work budget refusal the draft
+ * router keeps out of its quality samples (worker.ts `notInvokedBudgetRefusal`, repeated here because worker.ts is
+ * outside this change). A cash request refused at its budget reservation still writes `inbox.draft_synthesized`, so the
+ * rung keeps that row out of the account. `budgetRefused` alone does not qualify: a refusal after paid turns, or an
+ * answer whose usage went unreported, still spent an attempt.
+ */
+export function draftWorkerRanNoRequest(result: DraftWorkerReceipt): boolean {
+  return result.isError && result.budgetRefused === true &&
+    result.budgetReservedUsd === 0 && result.budgetSettledUsd === 0 && result.costUsd === 0 &&
+    result.tokens.input === 0 && result.tokens.output === 0 && result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0 &&
+    result.servedModel === null && result.sessionId === "" && result.text === "" && result.blocks.length === 0;
 }
 
 export interface DraftAccount {
@@ -34,6 +53,8 @@ export interface DraftAccount {
   relintChecks: Record<string, number>;
   /** The checks still failing on the draft that was kept; undefined until the rung settles it. */
   unresolved?: string[];
+  /** The lowest attempt number this account synthesized: above 1 when the rung resumed a saved cash attempt. */
+  firstAttempt?: number;
 }
 
 export type DraftAccounts = Map<string, DraftAccount>;
@@ -54,16 +75,23 @@ function redraft(found: DraftAccount, extra: Record<string, unknown> | undefined
   for (const check of new Set(checks)) found.relintChecks[check] = (found.relintChecks[check] ?? 0) + 1;
 }
 
+/** A cash ladder rung that answered and was paid, then fell through to another deployment, is spend the final row omits. */
+export function observeDraftFallback(accounts: DraftAccounts, proposalId: string, result: Pick<DraftWorkerReceipt, "costUsd">): void {
+  if (Number.isFinite(result.costUsd) && result.costUsd > 0) account(accounts, proposalId).costUsd += result.costUsd;
+}
+
 /** Folds one ledger row the draft rung wrote into its proposal's account. */
 export function observeDraftAccount(accounts: DraftAccounts, step: string, extra?: Record<string, unknown>): void {
   const proposalId = extra?.proposal_id;
   if (typeof proposalId !== "string" || !proposalId) return;
   switch (step) {
     case "inbox.draft_synthesized": {
-      if (!attemptSpent(extra)) return;
       const found = account(accounts, proposalId);
       found.attempts++;
       if (typeof extra?.cost_usd === "number" && Number.isFinite(extra.cost_usd)) found.costUsd += extra.cost_usd;
+      if (typeof extra?.attempt === "number" && Number.isInteger(extra.attempt) && extra.attempt > 0) {
+        found.firstAttempt = Math.min(found.firstAttempt ?? extra.attempt, extra.attempt);
+      }
       return;
     }
     case "inbox.draft_relint":
@@ -101,7 +129,8 @@ export function draftAccountRow(found: DraftAccount | undefined, proposalId: str
     relints: found.relints,
     autofixed: found.autofixed,
     escalated: found.escalated,
-    first_try_clean: result === "clean" && found.relints === 0 && !found.escalated,
+    // A resumed cash attempt above 1 answered an earlier attempt's redraft, so it is never the first try.
+    first_try_clean: result === "clean" && found.relints === 0 && !found.escalated && (found.firstAttempt ?? 1) === 1,
     cost_usd: Math.round(found.costUsd * 1e6) / 1e6,
     relint_checks: found.relintChecks,
     unresolved_checks: unresolved,

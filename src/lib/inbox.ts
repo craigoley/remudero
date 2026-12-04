@@ -23,7 +23,8 @@ import { isGhRateLimitError } from "./status.js";
 /** Structurally includes `LintViolation` and `draft-parse` without widening the linter's union. */
 export type DraftLintViolation = RelintViolation;
 import { callSiteCandidates, MAX_RELINT_ATTEMPTS, relintGuidanceLines, type RelintViolation } from "./relint.js";
-import { draftAccountRow, observeDraftAccount, settleDraftAccount, type DraftAccounts } from "./draft-account.js";
+import { draftAccountRow, draftWorkerRanNoRequest, observeDraftAccount, observeDraftFallback, settleDraftAccount,
+  type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
 import { inboxKind, isAgeOnlyInboxInformation } from "./inbox-owner.js";
@@ -3060,6 +3061,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         const cashIndexChars = cashBase?.indexChars ?? promptIndex?.indexChars ?? planIndexChars;
         const cashAvoidModels = retry ? [...retry.avoidModels] : avoidModels;
         const paidDeployments = [...(retry?.paidDeployments ?? [])];
+        let paidFallback = false;
         const logCashSkip = (skipped: Extract<CashDraftFit, { fits: false }>, expectedRequests: number, promptChars: number) => {
           log("inbox.draft_cash_skipped", { proposal_id: proposal.id, attempt: cashAttempt, reason: skipped.reason, deployment: skipped.deployment,
             estimated_tokens: skipped.estimatedTokens, window_tokens: skipped.reason === "window" ? skipped.windowTokens ?? null : null,
@@ -3080,6 +3082,8 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
                   return fit;
                 }, paidCashDeployments: paidDeployments,
                 onCashFallback: (deployment, result) => {
+                  observeDraftFallback(accounts, proposal.id, result);
+                  paidFallback ||= result.costUsd > 0;
                   if (result.provider === "cash") observeCashDraftRequests(requestHistory, result);
                   if (draftHasPaidCashWork(result) && !paidDeployments.includes(deployment)) paidDeployments.push(deployment);
                 } } : {}),
@@ -3131,7 +3135,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           });
           dirty = undefined;
         }
-        log("inbox.draft_synthesized", {
+        // A zero-work budget refusal ran no request, so its account counts no attempt unless a paid rung of it fell through.
+        const logAttempt = draftWorkerRanNoRequest(worker) && !paidFallback ? deps.log : log;
+        logAttempt("inbox.draft_synthesized", {
           proposal_id: proposal.id,
           draft_input_key: draftInputKey(proposal),
           attempt,
