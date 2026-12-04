@@ -373,7 +373,6 @@ export function ghJson(
     execArgs: string[],
     opts: { encoding: "utf8"; maxBuffer: number; timeout: number; killSignal?: NodeJS.Signals | number; env?: NodeJS.ProcessEnv },
   ) => string = execFileSync,
-  // W1-T16015: an explicit child environment (a caller's own fresh token) in place of this process's ambient one.
   env?: NodeJS.ProcessEnv,
 ): unknown {
   // W1-T3297: injected exec reaches no network and must not spend a shared window.
