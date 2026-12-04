@@ -3,8 +3,12 @@ import { lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, type WorkerProviderId } from "./config.js";
 import { fixedClock, systemClock } from "./clock.js";
+import { normalQuantile, twoProportionSampleSize } from "./eval-card.js";
+import { writeAtomic } from "./fs-race-safe.js";
+import { isMergedLedgerRow } from "./ledger-carry.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { seededRandom, seedOf } from "./knowledge-value.js";
+import { wilsonInterval } from "./model-drift.js";
 import { mergeCashRequestEfforts, summarizeCashRequestEfforts, type CashRequestEffortEvidence } from "./cash-request-effort.js";
 
 export interface RoutingDrawKey {
@@ -226,12 +230,96 @@ export function codexRoutingExperiment(protocol: CodexTrialRegistration): CodexR
   };
 }
 
+export const SOL_MODEL_TRIAL_ID = "sol62-vs-sol61";
+const SOL_MODEL_TRIAL_TASK = "W1-T13447";
+const SOL_MODEL_TRIAL_HORIZON_DAYS = 90;
+const SOL_MODEL_CAPABILITIES: readonly string[] = ["balanced", "frontier"];
+const SOL_MODEL_EFFORTS: readonly string[] = ["low", "medium", "high"];
+export const SOL_MODEL_ARMS = {
+  sol62: { provider: "codex", model: /^gpt-6\.2-sol$/, modelId: "gpt-6.2-sol" },
+  sol61: { provider: "codex", model: /^gpt-6\.1-sol$/, modelId: "gpt-6.1-sol" },
+} as const;
+export type SolModelArm = keyof typeof SOL_MODEL_ARMS;
+export interface SolModelExperiment {
+  id: typeof SOL_MODEL_TRIAL_ID;
+  kind: CodexRoutingExperiment["kind"];
+  arms: typeof SOL_MODEL_ARMS;
+  startedOn: string;
+  decision: RoutingExperiment["decision"];
+}
+
+export function routingDayValid(day: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day))
+    && fixedClock(Date.parse(day)).iso().slice(0, 10) === day;
+}
+
+export function solModelExperiment(startedOn: string): SolModelExperiment {
+  if (!routingDayValid(startedOn)) throw new Error(`invalid ${SOL_MODEL_TRIAL_ID} start day: ${startedOn}`);
+  const stopOn = fixedClock(Date.parse(startedOn) + SOL_MODEL_TRIAL_HORIZON_DAYS * 86_400_000).iso().slice(0, 10);
+  return { id: SOL_MODEL_TRIAL_ID, kind: "codex-vs-codex", arms: SOL_MODEL_ARMS, startedOn,
+    decision: { minimumDifference: 0.1, power: 0.8, confidence: 0.95, stopOn } };
+}
+
+const solModelRegistrationPath = (stateDir: string) => join(stateDir, `${SOL_MODEL_TRIAL_ID}.registration.json`);
+
+export function readSolModelExperiment(stateDir: string): SolModelExperiment | undefined {
+  const registration = readTrialJson(solModelRegistrationPath(stateDir));
+  const startedOn = registration?.startedOn;
+  return registration?.id === SOL_MODEL_TRIAL_ID && typeof startedOn === "string" && routingDayValid(startedOn)
+    ? solModelExperiment(startedOn) : undefined;
+}
+
+/** The cadence joins the filed task's PR to a GitHub terminal observation, even when the sweep itself owns the row. */
+export function registerSolModelExperiment(stateDir: string, rows: readonly Row[], today: string): SolModelExperiment | undefined {
+  const registered = readSolModelExperiment(stateDir);
+  if (registered) return registered;
+  const pulls = new Set(rows.filter(row => row.task_id === SOL_MODEL_TRIAL_TASK
+    && (row.step === "pr.opened" || row.step === "verdict.merged")).map(row => str(row.pr_url)).filter(Boolean));
+  const first = rows.flatMap(row => {
+    if (row.step !== "pr.terminal" || row.state !== "merged" || !pulls.has(str(row.pr_url))) return [];
+    const at = Date.parse(str(row.merged_at) ?? "");
+    return Number.isFinite(at) ? [fixedClock(at).iso().slice(0, 10)] : [];
+  }).sort()[0];
+  if (!first || first > today) return undefined;
+  writeAtomic(solModelRegistrationPath(stateDir), JSON.stringify({ id: SOL_MODEL_TRIAL_ID, startedOn: first }) + "\n");
+  return solModelExperiment(first);
+}
+
+export type SolModelExclusion = "genericUnit" | "terraProtocol" | "terraProtocolUnreadable" | "economy"
+  | "cash" | "claude" | "outsideSolSeat";
+
+export function solModelSeatExclusion(input: {
+  stateDir: string; taskId?: string; capability?: string; effort?: string; currentSol?: string; nowMs: number;
+}): SolModelExclusion | undefined {
+  if (input.capability === "economy") return "economy";
+  if (!SOL_MODEL_CAPABILITIES.includes(input.capability ?? "") || !SOL_MODEL_EFFORTS.includes(input.effort ?? "")) return "outsideSolSeat";
+  if (!experimentTaskIdentity(input.taskId)) return "genericUnit";
+  if (input.capability !== "balanced" || input.effort === "high") return undefined;
+  try {
+    return readCodexBalancedTrialProtocols(input.stateDir).some(protocol =>
+      protocol.lead === input.currentSol && protocol.pilotRequest.arms.control.effort === input.effort
+      && codexBalancedTrialActive(input.stateDir, protocol, input.nowMs)) ? "terraProtocol" : undefined;
+  } catch (error) {
+    console.error("codex balanced trial state unreadable", (error as NodeJS.ErrnoException).code ?? "unknown");
+    return "terraProtocolUnreadable";
+  }
+}
+
 export interface CodexExperimentAssignment {
   id: string;
   trialId: string;
   protocolDigest: string;
   unit: "task";
   assignedArm: CodexArm;
+  assignedProbability: number;
+  assignedModel: string;
+  seed: string;
+}
+
+export interface SolModelAssignment {
+  id: typeof SOL_MODEL_TRIAL_ID;
+  unit: "task";
+  assignedArm: SolModelArm;
   assignedProbability: number;
   assignedModel: string;
   seed: string;
@@ -268,7 +356,7 @@ export function codexExperimentArmForTask(input: {
 type CodexAssignmentIdentity = { runId?: string; taskId: string; assignmentId: string; requestedModel?: string };
 
 export function intentionToTreatRow(
-  identity: CodexAssignmentIdentity, assignment: CodexExperimentAssignment, receipt?: {
+  identity: CodexAssignmentIdentity, assignment: CodexExperimentAssignment | SolModelAssignment, receipt?: {
     servedModel: string | null; servedModelReason?: string; servedModelSource?: string;
     costUsd?: number; success: boolean; guardrail?: string;
   },
@@ -318,7 +406,7 @@ export function routingExperimentFor(
  * every attempt of a task reads the same value: the SAME weights still decide the served provider
  * (no share moves), while the assigned arm below is a pure function of the task.
  */
-export function experimentDrawSeed(experiment: RoutingExperiment | CodexRoutingExperiment, taskId: string): RoutingDrawSeed {
+export function experimentDrawSeed(experiment: RoutingExperiment | CodexRoutingExperiment | SolModelExperiment, taskId: string): RoutingDrawSeed {
   return {
     unit: "task",
     taskId,
@@ -342,16 +430,17 @@ export interface ExperimentIntentionToTreat {
 /** The arm a task is assigned: its task-keyed draw split equally across the declared arms. */
 export function experimentArmForTask(experiment: RoutingExperiment, taskId: string): { arm: string; probability: number };
 export function experimentArmForTask(experiment: CodexRoutingExperiment, taskId: string): { arm: CodexArm; probability: number };
-export function experimentArmForTask(experiment: RoutingExperiment | CodexRoutingExperiment, taskId: string): { arm: string; probability: number } {
+export function experimentArmForTask(experiment: SolModelExperiment, taskId: string): { arm: SolModelArm; probability: number };
+export function experimentArmForTask(experiment: RoutingExperiment | CodexRoutingExperiment | SolModelExperiment, taskId: string): { arm: string; probability: number } {
   const seed = experimentDrawSeed(experiment, taskId);
-  if ("kind" in experiment) {
+  if ("allocation" in experiment) {
     // Use the registration's benchmark A/B parity draw, including its arm order.
     const parity = createHash("sha256").update(["benchmark-aa-allocation-v1", experiment.seed, seed.taskId].join("\0"))
       .digest().readUInt32BE(0) % 2;
     const arm = parity === 0 ? "paid" : "control";
     return { arm, probability: experiment.allocation[arm] };
   }
-  const arms = Object.values(experiment.arms) as string[];
+  const arms = "kind" in experiment ? Object.keys(experiment.arms) : Object.values(experiment.arms) as string[];
   const { value } = routingDrawValue(seed);
   return { arm: arms[Math.min(arms.length - 1, Math.floor(value * arms.length))]!, probability: 1 / arms.length };
 }
@@ -588,7 +677,7 @@ function codexExperimentReports(rows: readonly Row[]) {
     if (!isAssignment && row.step !== "codex_experiment.receipt") continue;
     const id = str((row.experiment as Partial<CodexExperimentAssignment> | undefined)?.id);
     const assignmentId = str(row.assignment_id);
-    if (!id || !assignmentId) continue;
+    if (!id || id === SOL_MODEL_TRIAL_ID || !assignmentId) continue;
     const epoch = epochs.get(id) ?? { assignments: new Map<string, Row>(), receipts: new Map<string, Row>() };
     (isAssignment ? epoch.assignments : epoch.receipts).set(assignmentId, row);
     epochs.set(id, epoch);
@@ -615,6 +704,202 @@ function codexExperimentReports(rows: readonly Row[]) {
   });
 }
 
+export function requiredSolModelTasksPerArm(experiment: SolModelExperiment, pooled = { successes: 0, tasks: 0 }): number {
+  const { minimumDifference, power, confidence } = experiment.decision;
+  const alpha = 1 - confidence;
+  const halfDifference = minimumDifference / 2;
+  const interval = pooled.tasks === 0 ? { lower: 0, upper: 1 }
+    : wilsonInterval(pooled.successes, pooled.tasks, normalQuantile(1 - alpha / 2));
+  const centre = Math.max(halfDifference, interval.lower, Math.min(0.5, interval.upper));
+  const rate = Math.min(1 - halfDifference, centre);
+  return Math.ceil(twoProportionSampleSize(rate - halfDifference, rate + halfDifference, alpha, power));
+}
+
+const solMetrics = ["first_pass_success", "repair_rounds_mean", "merged"] as const;
+type SolMetric = typeof solMetrics[number];
+type SolOutcomes = Record<SolMetric, number>;
+type SolInterval = { lower: number; upper: number; confidence: number; method: "task-bootstrap" };
+type SolDifferences = Record<SolMetric, (SolInterval & { difference: number }) | null>;
+type SolArmResult = { arm: SolModelArm; model: string; tasks: number; first_pass_success: number | null;
+  repair_rounds_mean: number | null; merged: number; merge_rate: number | null; intervals: Record<SolMetric, SolInterval | null> };
+export interface SolModelExperimentResult {
+  id: typeof SOL_MODEL_TRIAL_ID;
+  kind: "codex-vs-codex";
+  startedOn: string;
+  day: string;
+  status: "running" | "concluded" | "underpowered";
+  conclusion: "winner" | "no-difference" | null;
+  winner: SolModelArm | null;
+  decision: SolModelExperiment["decision"];
+  requiredTasksPerArm: number;
+  pooledFirstPass: { successes: number; tasks: number };
+  arms: SolArmResult[];
+  differences: SolDifferences;
+  excludedAssignments: Record<SolModelExclusion, number>;
+  providerCrossTab: Array<{ epoch: string; providerArm: string; modelArm: SolModelArm; tasks: number }>;
+  effortCrossTab: Array<{ effort: string; modelArm: SolModelArm; tasks: number }>;
+  assignments: number;
+  crossovers: number;
+  assignmentsWithoutReceipt: number;
+  missingServedModel: number;
+}
+
+const record = (value: unknown): Row => value && typeof value === "object" ? value as Row : {};
+const solArms = Object.keys(SOL_MODEL_ARMS) as SolModelArm[];
+
+function solBootstrap(groups: SolOutcomes[][], confidence: number, seed: string) {
+  const rng = seededRandom(seedOf(seed));
+  const measurements = () => ({ first_pass_success: [], repair_rounds_mean: [], merged: [] } as Record<SolMetric, number[]>);
+  const samples = solArms.map(measurements);
+  const differences = measurements();
+  const resamples = groups.some(group => group.length) ? 2000 : 0;
+  for (let i = 0; i < resamples; i += 1) {
+    const means = groups.map(group => {
+      const totals: SolOutcomes = { first_pass_success: 0, repair_rounds_mean: 0, merged: 0 };
+      for (let j = 0; j < group.length; j += 1) {
+        const task = group[Math.floor(rng() * group.length)]!;
+        for (const metric of solMetrics) totals[metric] += task[metric];
+      }
+      return totals;
+    });
+    for (const metric of solMetrics) {
+      const first = means[0]![metric] / groups[0]!.length;
+      const second = means[1]![metric] / groups[1]!.length;
+      if (groups[0]!.length) samples[0]![metric].push(first);
+      if (groups[1]!.length) samples[1]![metric].push(second);
+      if (groups[0]!.length && groups[1]!.length) differences[metric].push(second - first);
+    }
+  }
+  const intervals = (byMetric: Record<SolMetric, number[]>) => Object.fromEntries(solMetrics.map(metric => {
+    const values = byMetric[metric].sort((a, b) => a - b);
+    const tail = (1 - confidence) / 2;
+    return [metric, values.length ? { lower: values[Math.floor(tail * (values.length - 1))]!,
+      upper: values[Math.ceil((1 - tail) * (values.length - 1))]!, confidence, method: "task-bootstrap" } : null];
+  })) as Record<SolMetric, SolInterval | null>;
+  return { arms: samples.map(intervals), differences: intervals(differences) };
+}
+
+/** The first terminal snapshot fixes the analytical window for the CLI and controlled release. */
+export function firstSolModelTerminalResult(rows: readonly Row[], throughDay: string): SolModelExperimentResult | undefined {
+  return rows.filter(row => row.step === "routing.experiment.result" && row.experiment_id === SOL_MODEL_TRIAL_ID
+    && typeof row.day === "string" && routingDayValid(row.day) && row.day <= throughDay)
+    .map(row => record(row.result).day === row.day ? row.result as SolModelExperimentResult : undefined)
+    .filter((result): result is SolModelExperimentResult => result?.id === SOL_MODEL_TRIAL_ID
+      && routingDayValid(result.startedOn) && result.startedOn <= result.day
+      && Number.isSafeInteger(result.requiredTasksPerArm) && result.requiredTasksPerArm > 0
+      && (result.status === "concluded" || result.status === "underpowered"))
+    .sort((a, b) => a.day.localeCompare(b.day))[0];
+}
+
+export function evaluateSolModelExperiment(rows: readonly Row[], experiment: SolModelExperiment, today: string): SolModelExperimentResult {
+  const start = Date.parse(experiment.startedOn);
+  const end = Date.parse(today < experiment.decision.stopOn ? today : experiment.decision.stopOn) + 86_400_000;
+  const within = (at: number) => at >= start && at < end;
+  const stamp = (row: Row) => Date.parse(str(row.ts) ?? "");
+  const ordered = rows.filter(row => within(stamp(row))).sort((a, b) => stamp(a) - stamp(b));
+  const first = new Map<string, { arm: SolModelArm; at: number; rounds: Set<string>; mergedAt?: number }>();
+  const assignments = new Map<string, { task: string; requestedCrossover: boolean }>();
+  const receipts = new Map<string, Row>();
+  const providerArms = new Map<string, { epoch: string; providerArm: string; modelArm: SolModelArm; tasks: number }>();
+  const effortArms = new Map<string, { effort: string; modelArm: SolModelArm; tasks: number }>();
+  const providerTasks = new Set<string>();
+  const effortTasks = new Set<string>();
+  const prTasks = new Map<string, string>();
+  const excludedAssignments: Record<SolModelExclusion, number> = { genericUnit: 0, terraProtocol: 0, terraProtocolUnreadable: 0,
+    economy: 0, cash: 0, claude: 0, outsideSolSeat: 0 };
+  for (const row of ordered) {
+    const task = experimentTaskIdentity(str(row.task_id));
+    const id = str(row.assignment_id);
+    const itt = record(row.experiment);
+    const url = str(row.pr_url);
+    if (url && task && (row.step === "pr.opened" || row.step === "verdict.merged")) prTasks.set(url, task);
+    if (row.step === "codex_experiment.excluded" && row.experiment_id === experiment.id && typeof row.reason === "string"
+      && Object.hasOwn(excludedAssignments, row.reason)) excludedAssignments[row.reason as SolModelExclusion] += 1;
+    if (itt.id !== experiment.id || !id || !task) continue;
+    if (row.step === "codex_experiment.receipt") receipts.set(id, row);
+    if (row.step !== "codex_experiment.assignment" || assignments.has(id)) continue;
+    const { arm, probability } = experimentArmForTask(experiment, task);
+    if (itt.assignedArm !== arm || itt.assignedProbability !== probability) continue;
+    assignments.set(id, { task, requestedCrossover: row.requested_crossover === true });
+    if (!first.has(task)) first.set(task, { arm, at: stamp(row), rounds: new Set() });
+    const effort = str(row.effort);
+    const unit = JSON.stringify([task, effort]);
+    if (effort && !effortTasks.has(unit)) {
+      effortTasks.add(unit);
+      const key = JSON.stringify([effort, arm]);
+      const cell = effortArms.get(key) ?? { effort, modelArm: arm, tasks: 0 };
+      cell.tasks += 1;
+      effortArms.set(key, cell);
+    }
+  }
+  for (const row of rows) {
+    if (!isMergedLedgerRow(row)) continue;
+    const task = first.get(prTasks.get(str(row.pr_url) ?? "") ?? str(row.task_id) ?? "");
+    const at = str(row.merged_at) ? Date.parse(str(row.merged_at)!) : stamp(row);
+    if (task && within(at) && at >= task.at && (task.mergedAt === undefined || at < task.mergedAt)) task.mergedAt = at;
+  }
+  for (const row of ordered) {
+    const assignment = record(row.worker_assignment);
+    const provider = record(assignment.selected).provider;
+    const providerItt = record(record(assignment.routing).experiment);
+    const taskId = str(row.task_id) ?? "";
+    const task = first.get(taskId);
+    if (row.step === "worker.assignment") {
+      if (provider === "cash" || provider === "openweight") excludedAssignments.cash += 1;
+      if (provider === "claude") excludedAssignments.claude += 1;
+      const epoch = str(providerItt.id), providerArm = str(providerItt.assignedArm);
+      if (task && epoch && providerArm && ROUTING_EXPERIMENTS.some(entry =>
+        entry.id === epoch && entry.arms.claude === "sonnet" && Object.values(entry.arms).includes(providerArm))) {
+        const unit = JSON.stringify([taskId, epoch]);
+        if (providerTasks.has(unit)) continue;
+        providerTasks.add(unit);
+        const key = JSON.stringify([epoch, providerArm, task.arm]);
+        const cell = providerArms.get(key) ?? { epoch, providerArm, modelArm: task.arm, tasks: 0 };
+        cell.tasks += 1;
+        providerArms.set(key, cell);
+      }
+    }
+    if (!task || stamp(row) < task.at
+      || (row.step !== "fix.dispatch" && row.step !== "fix.retrigger") || row.kind === "proof_amendment") continue;
+    task.rounds.add(str(row.round_id) ?? JSON.stringify(row));
+  }
+  const taskOutcomes = [...first.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, task]) => ({ arm: task.arm,
+    metrics: { first_pass_success: Number(task.mergedAt !== undefined && task.rounds.size === 0),
+      repair_rounds_mean: task.rounds.size, merged: Number(task.mergedAt !== undefined) } }));
+  const pooledFirstPass = { successes: taskOutcomes.reduce((n, task) => n + task.metrics.first_pass_success, 0), tasks: taskOutcomes.length };
+  const requiredTasksPerArm = requiredSolModelTasksPerArm(experiment, pooledFirstPass);
+  const groups = solArms.map(arm => taskOutcomes.filter(task => task.arm === arm).map(task => task.metrics));
+  const intervals = solBootstrap(groups, experiment.decision.confidence, experiment.id);
+  const arms = solArms.map((arm, index): SolArmResult => {
+    const group = groups[index]!;
+    return { arm, model: experiment.arms[arm].modelId, tasks: group.length,
+      first_pass_success: mean(group.map(task => task.first_pass_success)), repair_rounds_mean: mean(group.map(task => task.repair_rounds_mean)),
+      merged: group.reduce((n, task) => n + task.merged, 0), merge_rate: mean(group.map(task => task.merged)), intervals: intervals.arms[index]! };
+  });
+  const differences = Object.fromEntries(solMetrics.map(metric => {
+    const interval = intervals.differences[metric];
+    const key = metric === "merged" ? "merge_rate" : metric;
+    return [metric, interval ? { ...interval, difference: arms[1]![key]! - arms[0]![key]! } : null];
+  })) as SolDifferences;
+  const sufficient = arms.every(arm => arm.tasks >= requiredTasksPerArm);
+  const primary = differences.first_pass_success;
+  const winner = sufficient && primary ? primary.lower > 0 ? solArms[1]! : primary.upper < 0 ? solArms[0]! : null : null;
+  let assignmentsWithoutReceipt = 0;
+  let missingServedModel = 0;
+  let crossovers = 0;
+  for (const [id, assignment] of assignments) {
+    const receipt = receipts.get(id);
+    if (receipt === undefined) assignmentsWithoutReceipt += 1;
+    else if ((str(receipt.served_model) ?? "").trim() === "") missingServedModel += 1;
+    if (assignment.requestedCrossover || receipt?.crossover === true) crossovers += 1;
+  }
+  return { id: experiment.id, kind: experiment.kind, startedOn: experiment.startedOn, day: today, decision: experiment.decision,
+    status: sufficient ? "concluded" : today >= experiment.decision.stopOn ? "underpowered" : "running",
+    conclusion: sufficient ? winner ? "winner" : "no-difference" : null, winner, requiredTasksPerArm, pooledFirstPass,
+    arms, differences, excludedAssignments, providerCrossTab: [...providerArms.values()], effortCrossTab: [...effortArms.values()],
+    assignments: assignments.size, crossovers, assignmentsWithoutReceipt, missingServedModel };
+}
+
 /** `rmd routing-ab [--json]`: every live experiment's arms, read over the whole ledger union. */
 export async function routingAbCommand(rest: string[], opts: RoutingAbCommandOpts): Promise<number> {
   const print = opts.print ?? ((line: string) => console.log(line));
@@ -628,8 +913,12 @@ export async function routingAbCommand(rest: string[], opts: RoutingAbCommandOpt
   const today = opts.today ?? systemClock.iso().slice(0, 10);
   const reports = ROUTING_EXPERIMENTS.map((experiment) => evaluateRoutingExperiment(rows, experiment, today, opts.classifyAttempt));
   const codexReports = codexExperimentReports(rows);
+  const solExperiment = readSolModelExperiment(stateDir);
+  const solReport = firstSolModelTerminalResult(rows, today) ?? (solExperiment && today >= solExperiment.startedOn
+    ? evaluateSolModelExperiment(rows, solExperiment, today) : undefined);
   if (rest.includes("--json")) {
-    print(JSON.stringify({ stateDir, rowsRead: rows.length, reports, ...(codexReports.length > 0 && { codexReports }) }));
+    const models = solReport ? [...codexReports, solReport] : codexReports;
+    print(JSON.stringify({ stateDir, rowsRead: rows.length, reports, ...(models.length > 0 && { codexReports: models }) }));
     return 0;
   }
   print(`state dir: ${stateDir} (${rows.length} ledger rows read)`);
@@ -652,6 +941,23 @@ export async function routingAbCommand(rest: string[], opts: RoutingAbCommandOpt
     print(`${report.id}: ${report.assignments} assignments, ${report.crossovers} crossovers, ${report.missingServedModel} without served-model evidence`);
     for (const arm of report.arms) print(`  ${arm.arm} (${arm.model ?? "unobserved"}): ${arm.tasks} tasks, ${arm.merged} merged`);
     if (report.guardrails.length > 0) print(`  guardrails fired: ${report.guardrails.join(", ")}`);
+  }
+  if (solReport) {
+    print(`${solReport.id}: ${solReport.status}; ${solReport.requiredTasksPerArm} tasks needed per arm; ` +
+      `${solReport.crossovers} crossovers, ${solReport.assignmentsWithoutReceipt} without a transport receipt, ` +
+      `${solReport.missingServedModel} receipts with an unreadable served model`);
+    for (const arm of solReport.arms) print(`  ${arm.arm} (${arm.model}): ${arm.tasks} tasks, ${arm.merged} merged, ` +
+      `${fmt(arm.first_pass_success, 100, "%")} first-pass success, ${fmt(arm.repair_rounds_mean)} repair rounds/task`);
+    for (const metric of solMetrics) {
+      const interval = solReport.differences[metric];
+      const label = metric === "merged" ? "merge_rate" : metric;
+      print(`  ${label} difference (sol61 minus sol62): ${interval ?
+        `${fmt(interval.difference, 1, "", 3)} [${fmt(interval.lower, 1, "", 3)}, ${fmt(interval.upper, 1, "", 3)}] ` +
+        `(${interval.confidence * 100}% task bootstrap)` : "n/a"}`);
+    }
+    print(`  exclusions: ${Object.entries(solReport.excludedAssignments).map(([reason, count]) => `${reason} ${count}`).join(", ")}`);
+    for (const cell of solReport.providerCrossTab) print(`  ${cell.epoch} ${cell.providerArm} × ${cell.modelArm}: ${cell.tasks} tasks`);
+    for (const cell of solReport.effortCrossTab) print(`  ${cell.effort} × ${cell.modelArm}: ${cell.tasks} tasks`);
   }
   return 0;
 }

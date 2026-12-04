@@ -46,7 +46,8 @@ import { aliasRewriteFields, rewriteAddedTestImports, type AddedTestAliasRewrite
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { seedOf } from "./knowledge-value.js";
 import { CODEX_BALANCED_TREATMENT_MODEL, codexExperimentArmForTask, intentionToTreatRow, latchCodexBalancedGuardrail,
-  routingDrawValue, type RoutingDrawKey, type RoutingDrawSeed } from "./routing-experiments.js";
+  experimentArmForTask, experimentDrawSeed, readSolModelExperiment, routingDrawValue, solModelSeatExclusion,
+  SOL_MODEL_ARMS, type RoutingDrawKey, type RoutingDrawSeed, type SolModelAssignment } from "./routing-experiments.js";
 export { routingDrawSeed, routingDrawValue, type RoutingDrawKey, type RoutingDrawSeed } from "./routing-experiments.js";
 import { withFleetCashAllowanceLock } from "./cash-allowance-lock.js";
 import { resolveHeadroomLimitPct, type HeadroomPolicy, type SdkUsageCase, type UsageSnapshot, type WeeklyWindow } from "./headroom.js";
@@ -4281,12 +4282,77 @@ export async function spawnCodexWorker(
     refuseRetiredLaunch();
     const spawn = (route: CodexSpawnSelection | undefined, profile?: PrivateRegistryCodexProfile) =>
       spawnCodexWorkerInPrivateTemp(args, config, privateTmpDir, route, profile, nativeCacheRoot);
-    if (selected === undefined) return spawnCodexBalancedSelection(args, config, selection, route => spawn(route));
+    if (selected === undefined) return spawnCodexModelTrial(args, config, selection, route => spawn(route));
     return withPrivateRegistryCodexProfile(args, config, selected, profile => {
       refuseRetiredLaunch();
-      return spawnCodexBalancedSelection(args, config, selection, route => spawn(route, profile));
+      return spawnCodexModelTrial(args, config, selection, route => spawn(route, profile));
     }, nativeCacheRoot);
   });
+}
+
+async function spawnCodexModelTrial(args: CodexSpawnArgs, config: Config, selection: CodexSpawnSelection | undefined,
+  spawn: (route: CodexSpawnSelection | undefined) => Promise<CodexWorkerResult>): Promise<CodexWorkerResult> {
+  const ordinary = () => spawnCodexBalancedSelection(args, config, selection, spawn);
+  const stateDir = join(config.root, "state");
+  const now = systemClock.now();
+  const day = fixedClock(now).iso().slice(0, 10);
+  let experiment: ReturnType<typeof readSolModelExperiment>;
+  try {
+    experiment = readSolModelExperiment(stateDir);
+  } catch (error) {
+    console.error("Sol model trial registration unreadable", (error as NodeJS.ErrnoException).code ?? "unknown");
+    return ordinary();
+  }
+  if (!experiment || day < experiment.startedOn || day > experiment.decision.stopOn) return ordinary();
+  const decision = selection?.modelDecision;
+  const capability = decision?.requestedCapability;
+  const effort = selection?.effort;
+  const taskId = args.taskId;
+  const currentSol = capability === "balanced" && (effort === "low" || effort === "medium")
+    ? balancedTrialControl(resolveCapabilityLadder(config, {}), effort) : undefined;
+  const exclusion = solModelSeatExclusion({ stateDir, taskId, capability, effort, currentSol, nowMs: now });
+  const override = config.workerProviders?.codexModel || (capability && config.workerProviders?.codexModels?.[capability]);
+  const pair = Object.values(SOL_MODEL_ARMS).map(arm => arm.modelId);
+  const ledger = ledgerPathFor(config);
+  if (exclusion || !taskId || !selection || !decision || override || !decision.mappedCandidates.some(model => pair.some(id => id === model))) {
+    appendLedger(ledger, { run_id: args.runId ?? "unattributed", task_id: taskId ?? "unattributed",
+      step: "codex_experiment.excluded", experiment_id: experiment.id, assignment_id: randomUUID(), reason: exclusion ?? "outsideSolSeat" });
+    return ordinary();
+  }
+
+  // The provider draw has already run. The Codex transport considers the trial's task-ranked pair
+  // against the account-visible effort and quota observations from that same selection.
+  const { arm, probability } = experimentArmForTask(experiment, taskId);
+  const assignedModel = experiment.arms[arm].modelId;
+  const preferred = [assignedModel, ...pair.filter(id => id !== assignedModel)];
+  const considered = [...preferred.filter(id => decision.mappedCandidates.includes(id)),
+    ...decision.mappedCandidates.filter(id => !preferred.some(model => model === id))];
+  const original = decision.options.find(option => option.selected);
+  const requestedModel = preferred.find(id => decision.options.some(option => option.id === id && option.eligible
+    && option.supportedEfforts.some(supported => supported === effort)
+    && (option.lane === undefined || original?.lane !== undefined))) ?? selection.model;
+  const route = { ...selection, model: requestedModel, modelDecision: { ...decision, mappedCandidates: considered,
+    selectedModel: requestedModel, options: decision.options.map(option => ({ ...option, selected: option.id === requestedModel })) } };
+  const assignment: SolModelAssignment = { id: experiment.id, unit: "task", assignedArm: arm, assignedProbability: probability,
+    assignedModel, seed: routingDrawValue(experimentDrawSeed(experiment, taskId)).seed };
+  const identity = { runId: args.runId, taskId, assignmentId: randomUUID(), requestedModel };
+  appendLedger(ledger, { ...intentionToTreatRow(identity, assignment), step: "codex_experiment.assignment",
+    capability, effort, considered_models: considered, requested_crossover: requestedModel !== assignedModel,
+    served_model: null, served_model_reason: "pending Codex transport receipt" });
+  const receipt = (served: ObservedServedModel & { servedModelSource?: CodexServedModelSource }, success: boolean, costUsd?: number) =>
+    appendLedger(ledger, { ...intentionToTreatRow(identity, assignment, { ...served, success, costUsd }), step: "codex_experiment.receipt" });
+  let result: CodexWorkerResult;
+  try { result = await spawn(route); }
+  catch (error) {
+    try {
+      receipt(observedServedModelOf(error) ?? { servedModel: null, servedModelReason: "Codex attempt threw before reporting a served model" }, false);
+    } finally { throw error; }
+  }
+  receipt({ servedModel: result.servedModel ?? null,
+    ...(result.servedModel === null || result.servedModel === undefined
+      ? { servedModelReason: result.servedModelReason ?? CODEX_SERVED_MODEL_REASON } : {}),
+    servedModelSource: result.servedModelSource }, !result.isError, result.costUsd);
+  return result;
 }
 
 async function spawnCodexBalancedSelection(args: CodexSpawnArgs, config: Config, selection: CodexSpawnSelection | undefined,
