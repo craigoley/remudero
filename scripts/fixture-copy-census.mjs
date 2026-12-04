@@ -84,13 +84,14 @@ export function codeOnlyText(text) {
   return out.join("");
 }
 
-/** A builder function/const declaration whose name contains one of `word`'s alternatives — either
- *  `function name(` or `const name = (...) =>` (an arrow function; a plain `const x = "foo"` or
- *  `const x = otherFn()` is NOT a builder and does not match). Shared by the repo/GitHub/ledger
- *  signatures below, which differ only in `word`. */
-function builderDeclarationRe(word) {
+/** A function or const-arrow declaration named by one of `word`'s alternatives. Type parameters
+ *  can contain one nested angle-bracket pair, as in `<T extends Record<string, unknown>>`. */
+export function builderDeclarationRe(word) {
+  const name = `([a-zA-Z]*(?:${word})[A-Za-z]*)`;
+  const typeParameters = String.raw`(?:<(?:[^<>]|<[^<>]*>)+>\s*)?`;
   return new RegExp(
-    `function\\s+([a-zA-Z]*(?:${word})[A-Za-z]*)\\s*\\(` + `|const\\s+([a-zA-Z]*(?:${word})[A-Za-z]*)\\s*(?::[^=\\n]+)?=\\s*\\([^)]*\\)\\s*(?::[^=\\n]+)?=>`,
+    String.raw`function\s+${name}\s*${typeParameters}\(` +
+      String.raw`|const\s+${name}\s*(?::[^=\n]+)?=\s*(?:async[^\S\r\n\u2028\u2029]*)?${typeParameters}\([^)]*\)\s*(?::[^=\n]+)?=>`,
     "g",
   );
 }

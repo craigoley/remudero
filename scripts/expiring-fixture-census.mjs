@@ -27,6 +27,7 @@
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
+import { parseSync } from "@swc/core";
 import { tsImport } from "tsx/esm/api";
 
 /** Days of warning before a fixture actually expires. One CI-week: long enough that the failure
@@ -204,19 +205,142 @@ export const AGED_FIELDS = [
     evidence: ["DISPATCH_VALUE_WINDOW_MS = 7 * 24 * 60 * 60_000", "const since = nowMs - windowMs", "ts >= since"],
     offsetDays: 7,
     consumers: ["dispatchValueContextForSelection", ".buildDispatchValueContext?.("],
-    // Its stamps are DERIVED from a file clock anchor, never written as literals -- see
-    // `stampsOnLine`. Opt-in per row: MEASURED 2026-10-10, resolving derived stamps for the sweep
-    // rows above surfaced three new crossings (a-requeue-never-cancels-a-sibling-run,
-    // stacked-child-fix-hold, the-sweep-repairs-a-machine-plan-prs-mechanical-reds) and all three
-    // stayed green with their anchor aged a month back -- `runSweep` takes the injected clock.
-    derived: true,
+    legacyLedgerFragment: true,
+  },
+  {
+    field: "ts",
+    threshold: "sweep refusal-amendment window (REFUSAL_AMENDMENT_MAX_AGE_MS, 3 days)",
+    source: "src/lib/refusal-amendment.ts",
+    evidence: ["REFUSAL_AMENDMENT_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000", "Date.parse(row.ts)", "nowMs - at > maxAgeMs"],
+    offsetDays: 3,
+    consumers: ["draftRefusalAmendments", "noPrVerdictRowsFromLedger"],
+    readsWithRealClock: readsRefusalWindowWithRealClock,
   },
 ];
 
+function syntaxSome(node, predicate) {
+  return node !== null && typeof node === "object" &&
+    (predicate(node) || Object.values(node).some((child) => syntaxSome(child, predicate)));
+}
+
+function syntaxName(node) {
+  if (node?.type === "Computed") return node.expression.type === "StringLiteral" ? node.expression.value : undefined;
+  if (node?.type === "MemberExpression") return syntaxName(node.property);
+  return node?.value;
+}
+
+function isOpaqueSweepOption(property) {
+  return property.type === "SpreadElement" ||
+    (property.key?.type === "Computed" && syntaxName(property.key) === undefined);
+}
+
+function sweepOptionName(property) {
+  return syntaxName(property.key ?? property);
+}
+
+function lastSweepOption(deps, name) {
+  return deps.properties.findLast((property) => isOpaqueSweepOption(property) || sweepOptionName(property) === name);
+}
+
+function isMissingOption(node) {
+  return node?.type === "NullLiteral" || (node?.type === "Identifier" && node.value === "undefined");
+}
+
+function readsSystemClock(expression) {
+  return syntaxSome(expression, (node) =>
+    (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+      syntaxName(node.callee) === "now" && ["Date", "systemClock"].includes(node.callee.object.value)) ||
+    (node.type === "NewExpression" && node.callee.value === "Date" && !node.arguments?.length),
+  );
+}
+
+function sweepReadsRefusalWindow(deps) {
+  if (deps.type !== "ObjectExpression") return true;
+  const draft = lastSweepOption(deps, "draftRefusalAmendments");
+  const surface = lastSweepOption(deps, "repairAdmissionSurface");
+  const clock = lastSweepOption(deps, "now");
+  if (!draft || isMissingOption(draft.value) || surface?.value?.value === "light") return false;
+  return !clock || isOpaqueSweepOption(clock) || isMissingOption(clock.value);
+}
+
+const TRANSPARENT_EXPRESSIONS = new Set([
+  "ParenthesisExpression", "TsAsExpression", "TsTypeAssertion", "TsSatisfiesExpression", "TsNonNullExpression",
+]);
+
+function bindingKey(identifier) {
+  return `${identifier.ctxt}:${identifier.value}`;
+}
+
+function resolveFixtureExpression(node, initializers) {
+  const seen = new Set();
+  while (node) {
+    if (TRANSPARENT_EXPRESSIONS.has(node.type)) {
+      node = node.expression;
+      continue;
+    }
+    if (node.type !== "Identifier") break;
+    const key = bindingKey(node);
+    const initializer = initializers.get(key);
+    if (!initializer || seen.has(key)) break;
+    seen.add(key);
+    node = initializer;
+  }
+  return node;
+}
+
+function readsRefusalWindowWithRealClock(text) {
+  let tree;
+  try {
+    tree = parseSync(text, { syntax: "typescript" });
+  } catch (error) {
+    if (error.code !== "GenericFailure") throw error;
+    return text.includes("draftRefusalAmendments") && text.includes("runSweep");
+  }
+
+  const initializers = new Map();
+  const importedNames = new Map();
+  let hasDraftOption = false;
+  syntaxSome(tree, (node) => {
+    if (node.type === "ObjectExpression" && node.properties.some((p) => sweepOptionName(p) === "draftRefusalAmendments")) {
+      hasDraftOption = true;
+    }
+    if (node.type === "VariableDeclaration" && node.kind === "const") {
+      for (const { id, init } of node.declarations) {
+        if (id.type === "Identifier" && init) initializers.set(bindingKey(id), init);
+      }
+    }
+    if (node.type === "ImportSpecifier" && node.imported) {
+      importedNames.set(bindingKey(node.local), node.imported.value);
+    }
+    return false;
+  });
+  const resolve = (node) => resolveFixtureExpression(node, initializers);
+
+  return syntaxSome(tree, (node) => {
+    if (node.type !== "CallExpression") return false;
+    const expression = resolve(node.callee);
+    const imported = expression.type === "Identifier" ? importedNames.get(bindingKey(expression)) : undefined;
+    const callee = imported ?? syntaxName(expression);
+    // Drafting receives already-selected candidates. A direct caller ages ledger rows only if
+    // it runs the verdict filter with the wall clock and the default three-day window.
+    if (callee === "noPrVerdictRowsFromLedger") {
+      const maxAge = resolve(node.arguments[2]?.expression);
+      return (maxAge === undefined || maxAge.value === "undefined" ||
+        maxAge.value === "REFUSAL_AMENDMENT_MAX_AGE_MS" || maxAge.value === 3 * MS_PER_DAY) &&
+        readsSystemClock(resolve(node.arguments[1]?.expression));
+    }
+    if (callee !== "runSweep" || !hasDraftOption) return false;
+    const deps = node.arguments[1];
+    // Opaque deps may wire the effect. An object we can inspect has to wire it on this call,
+    // enable the refusal pass, and use the real-time default.
+    return Boolean(deps && (deps.spread || sweepReadsRefusalWindow(resolve(deps.expression))));
+  });
+}
+
 /** True when `row` applies to a file with this text: an unscoped row applies everywhere, a row
- *  with `consumers` only where the file names one of the real-clock entry points it lists. */
+ *  with `consumers` only where the file names one of its entry points and uses the real clock. */
 export function rowAppliesTo(row, text) {
-  return !row.consumers || row.consumers.some((c) => text.includes(c));
+  return (!row.consumers || row.consumers.some((c) => text.includes(c))) && (row.readsWithRealClock?.(text) ?? true);
 }
 
 /** A row's key, bare, quoted or JSON-escaped inside a string, after a left word boundary, then an
@@ -225,68 +349,193 @@ function stampRe(field) {
   return new RegExp(`(?:^|[^\\w$])\\\\?["'\u0060]?${field}\\\\?["'\u0060]?\\s*:\\s*\\\\?["'\u0060](\\d{4}-\\d{2}-\\d{2}T[^"'\u0060\\\\]*)`);
 }
 
-// ── THE DERIVED STAMP (2026-10-10) ──────────────────────────────────────────────────────────────
-//
-// `stampRe` reads a stamp only when the ISO literal sits ON the field's line. The bomb that took
-// main red on 2026-10-10 never did: the literal lived ONCE, in a file-level clock anchor
-// (`const NOW = Date.parse("2026-10-04T12:00:00Z")`), and every row was DERIVED from it
-// (`ts: new Date(NOW - DAY).toISOString()`). The literal scan measured zero stamps in that file and
-// reported OK. A derived stamp is the same fixed date with arithmetic in front of it, so it is
-// resolved here and judged exactly like a literal one: same margin, same base attribution, same
-// exemption marker, for every row that sets `derived: true`. An offset the resolver cannot
-// evaluate is skipped, never guessed.
+const MAX_ALIAS_HOPS = 8;
 
-const ANCHOR_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*(?:Date\.parse\(\s*["'\u0060](\d{4}-\d{2}-\d{2}T[^"'\u0060]*)["'\u0060]\s*\)|new Date\(\s*["'\u0060](\d{4}-\d{2}-\d{2}T[^"'\u0060]*)["'\u0060]\s*\)\.getTime\(\))\s*;?\s*$/;
-const UNIT_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::\s*number\s*)?=\s*([\d_]+(?:\s*\*\s*[\d_]+)*)\s*;?\s*$/;
+/** Index the parser's resolved identifier contexts, including block and parameter shadowing. */
+function fileClockConstants(text) {
+  let parsed;
+  let legacy;
+  return {
+    resolve(offset, row) {
+      if (parsed === undefined) parsed = parseClockBindings(text) ?? null;
+      if (parsed) return propertyInstant(parsed.properties.get(offset + 1), parsed.bindings);
+      if (!row.legacyLedgerFragment) return undefined;
+      if (legacy === undefined) legacy = parseLedgerFragment(text) ?? null;
+      if (!legacy) return undefined;
+      const prefixBytes = offset < legacy.start ? 0 : legacy.prefixBytes;
+      return propertyInstant(legacy.properties.get(offset + prefixBytes + 1), legacy.bindings);
+    },
+    resolveLedgerComment(line, offset) {
+      const stamp = /^[\t ]*\/\/.*?\bts[\"'\x60]?\s*:\s*(new Date\([^()]+\)\.toISOString\(\))/.exec(line);
+      if (!stamp) return undefined;
+      // The dispatch census historically reads derived ts examples in comments. Parse the expression
+      // in the comment's own lexical scope so a shadowing binding still prevents a fixed instant.
+      const source = Buffer.from(text);
+      const prefix = "void ({";
+      const before = source.subarray(0, offset).toString();
+      const after = source.subarray(offset + Buffer.byteLength(line)).toString();
+      const parsedComment = parseClockBindings(`${before}${prefix}ts: ${stamp[1]}});${after}`);
+      if (!parsedComment) return undefined;
+      const key = offset + Buffer.byteLength(prefix) + 1;
+      return propertyInstant(parsedComment.properties.get(key), parsedComment.bindings);
+    },
+  };
+}
 
-/** File-level clock anchors and numeric unit constants (`DAY = 86_400_000`), by name. */
-export function fileClockConstants(text) {
-  const anchors = new Map();
-  const units = new Map();
-  for (const line of text.split("\n")) {
-    const a = ANCHOR_RE.exec(line);
-    if (a) {
-      const ms = Date.parse(a[2] ?? a[3]);
-      if (!Number.isNaN(ms)) anchors.set(a[1], ms);
-      continue;
-    }
-    const u = UNIT_RE.exec(line);
-    if (u) units.set(u[1], u[2].split("*").reduce((acc, n) => acc * Number(n.trim().replace(/_/g, "")), 1));
+/** Recover the two forms of historical dispatch excerpts that predate the TypeScript parser. */
+function parseLedgerFragment(text) {
+  const fragment = /((?:^[\t ]*ts:[\t ]*new Date\([^\r\n]*\)\.toISOString\(\),?[\t ]*(?:\r?\n|$))+)\s*$/dm.exec(text);
+  if (fragment) {
+    const [start] = fragment.indices[1];
+    const prefix = "({\n";
+    const parsed = parseClockBindings(`${text.slice(0, start)}${prefix}${text.slice(start)}\n});`);
+    return parsed && { ...parsed, start: Buffer.byteLength(text.slice(0, start)), prefixBytes: Buffer.byteLength(prefix) };
   }
-  return { anchors, units };
+
+  // A transcript can end with the continuation of a different block. Keep a complete prefix
+  // only when that trailing fragment cannot add another binding to it.
+  const lastBlock = text.lastIndexOf("\n}\n");
+  const suffix = text.slice(lastBlock + 3);
+  if (lastBlock === -1 || !/^[\t ]+\S/.test(suffix) || !/}\s*,\s*$/.test(suffix)
+      || /\b(?:const|let|var|function|class|import)\b/.test(suffix)) return undefined;
+  const parsed = parseClockBindings(text.slice(0, lastBlock + 3));
+  return parsed && { ...parsed, start: Infinity, prefixBytes: 0 };
 }
 
-/** `ANCHOR`, `ANCHOR - DAY`, `ANCHOR - 30 * DAY + 2 * HOUR`, `ANCHOR - 60_000`: the ms value, or
- *  undefined for anything else (a call, a local, an unknown unit). */
-export function resolveAnchorExpr(expr, { anchors, units }) {
-  const tokens = expr.replace(/\s+/g, "").match(/^([A-Za-z_$][\w$]*)((?:[+-][\w$*]+)*)$/);
-  if (!tokens || !anchors.has(tokens[1])) return undefined;
-  let total = anchors.get(tokens[1]);
-  for (const [, sign, term] of tokens[2].matchAll(/([+-])([\w$*]+)/g)) {
-    let value = 1;
-    for (const factor of term.split("*")) {
-      if (/^[\d_]+$/.test(factor)) value *= Number(factor.replace(/_/g, ""));
-      else if (units.has(factor)) value *= units.get(factor);
-      else return undefined;
-    }
-    total += sign === "-" ? -value : value;
+function parseClockBindings(text) {
+  const bindings = new Map();
+  const properties = new Map();
+  let tree;
+  // A truncated final declaration still shadows earlier reads. Its missing initializer has no instant.
+  const source = /\b(?:const|let|var)\s+[$\w]+\s*=\s*$/.test(text) ? `${text}\nvoid 0` : text;
+  try {
+    tree = parseSync(source, { syntax: "typescript", target: "es2022", decorators: true });
+  } catch (error) {
+    if (error.code !== "GenericFailure") throw error;
+    // Literal reads still work even when the source has no recoverable binding tree.
+    return undefined;
   }
-  return total;
+  syntaxSome(tree, (node) => {
+    if (node.type === "KeyValueProperty") properties.set(node.key.span.start, node.value);
+    if (node.type === "VariableDeclaration" && node.kind === "const") {
+      for (const { id, init } of node.declarations) {
+        if (id.type === "Identifier" && init) bindings.set(bindingKey(id), init);
+      }
+    }
+    return false;
+  });
+  return { bindings, properties };
 }
 
-function derivedStampRe(field) {
-  return new RegExp(`(?:^|[^\\w$])["'\u0060]?${field}["'\u0060]?\\s*:\\s*new Date\\(([^()]+)\\)\\.toISOString\\(\\)`);
+function isGlobalDate(node) {
+  // SWC gives unresolved globals context 1 and local or imported bindings their own contexts.
+  return node.type === "Identifier" && node.value === "Date" && node.ctxt === 1;
 }
 
-/** Every stamp `row` measures on `line`: the literal one, or one derived from a file clock anchor. */
-export function stampsOnLine(line, row, constants) {
+function methodReceiver(node, name) {
+  if (node.type !== "CallExpression" || node.callee.type !== "MemberExpression"
+      || node.callee.property.type !== "Identifier" || node.callee.property.value !== name) return undefined;
+  return node.callee.object;
+}
+
+function singleArgument(node) {
+  const [arg] = node.arguments ?? [];
+  return node.arguments?.length === 1 && !arg.spread ? arg.expression : undefined;
+}
+
+function fixedInstant(node, bindings, hops) {
+  const receiver = methodReceiver(node, "parse");
+  if (receiver && isGlobalDate(receiver)) {
+    const arg = singleArgument(node);
+    const stamp = evaluate(arg, bindings, hops + 1);
+    return stamp?.type === "string" ? { ...stamp, type: "number" } : undefined;
+  }
+  const getTime = methodReceiver(node, "getTime");
+  if (getTime && node.arguments.length === 0) {
+    const stamp = evaluate(getTime, bindings, hops + 1);
+    return stamp?.type === "date" ? { ...stamp, type: "number" } : undefined;
+  }
+  if (node.type === "NewExpression" && isGlobalDate(node.callee)) {
+    const arg = singleArgument(node);
+    const stamp = evaluate(arg, bindings, hops + 1);
+    return stamp?.instant && Number.isFinite(new Date(stamp.value).getTime())
+      ? { ...stamp, type: "date" } : undefined;
+  }
+  const stamp = node.type === "StringLiteral" ? node.value
+    : node.type === "TemplateLiteral" && node.expressions.length === 0 ? node.quasis[0].cooked : undefined;
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(stamp ?? "")) return undefined;
+  const value = Date.parse(stamp);
+  return Number.isFinite(value) ? { value, type: "string", instant: true } : undefined;
+}
+
+function evaluate(node, bindings, hops = 0) {
+  if (!node || hops > MAX_ALIAS_HOPS) return undefined;
+  if (node.type === "Identifier") {
+    const init = bindings.get(bindingKey(node));
+    return init && init.span.end <= node.span.start ? evaluate(init, bindings, hops + 1) : undefined;
+  }
+  if (node.type === "NumericLiteral") return { value: node.value, type: "number", instant: false };
+  if (node.type === "ParenthesisExpression") return evaluate(node.expression, bindings, hops);
+  if (node.type !== "BinaryExpression") return fixedInstant(node, bindings, hops);
+  const left = evaluate(node.left, bindings, hops + 1);
+  const right = evaluate(node.right, bindings, hops + 1);
+  if (!left || right?.type !== "number" || right.instant) return undefined;
+  if (node.operator === "-" && left.type !== "string") {
+    return { value: left.value - right.value, type: "number", instant: left.instant };
+  }
+  if (left.type !== "number") return undefined;
+  if (node.operator === "+") return { ...left, value: left.value + right.value };
+  if (node.operator === "*" && !left.instant) return { ...left, value: left.value * right.value };
+  return undefined;
+}
+
+function propertyInstant(node, bindings) {
+  if (!node) return undefined;
+  if (node.type === "Identifier") return evaluate(node, bindings);
+  if (node.type === "TemplateLiteral" && node.expressions.length === 1 && node.quasis.every(q => q.raw === "")) {
+    const stamp = evaluate(node.expressions[0], bindings);
+    return stamp?.type === "string" ? stamp : undefined;
+  }
+  const receiver = methodReceiver(node, "toISOString");
+  if (!receiver || node.arguments.length !== 0) return undefined;
+  if (receiver.type === "Identifier") {
+    const stamp = evaluate(receiver, bindings);
+    return stamp?.type === "date" ? stamp : undefined;
+  }
+  if (receiver.type !== "NewExpression" || !isGlobalDate(receiver.callee)) return undefined;
+  const arg = singleArgument(receiver);
+  if (!arg || !["Identifier", "BinaryExpression", "ParenthesisExpression"].includes(arg.type)) return undefined;
+  return evaluate(arg, bindings);
+}
+
+function inheritanceStampKey(stampText) {
+  const instant = Date.parse(stampText);
+  return Number.isNaN(instant) ? stampText : String(instant);
+}
+
+/** A literal stamp or a supported expression based on a preceding clock binding. */
+function stampOnLine(line, row, constants, offset) {
   const literal = stampRe(row.field).exec(line);
-  if (literal) return [literal[1]];
-  if (!row.derived || !constants || constants.anchors.size === 0) return [];
-  const derived = derivedStampRe(row.field).exec(line);
-  if (!derived) return [];
-  const ms = resolveAnchorExpr(derived[1], constants);
-  return ms === undefined ? [] : [new Date(ms).toISOString()];
+  if (literal) return { stampText: literal[1], named: false };
+  // The regex bounds the parse work. Only a property at that exact source position can supply a named stamp.
+  const candidate = new RegExp(String.raw`(?:^|[^\w$])(["']?${row.field}["']?)\s*:\s*(?:[A-Za-z_$]|\x60)`, "dg");
+  for (const match of line.matchAll(candidate)) {
+    const keyStart = offset + Buffer.byteLength(line.slice(0, match.indices[1][0]));
+    const result = constants.resolve(keyStart, row)
+      ?? (row.legacyLedgerFragment ? constants.resolveLedgerComment(line, offset) : undefined);
+    if (!result?.instant) continue;
+    const date = new Date(result.value);
+    if (!Number.isNaN(date.getTime())) return { stampText: date.toISOString(), named: true };
+  }
+  return undefined;
+}
+
+function* fixtureLines(text) {
+  let offset = 0;
+  for (const [index, line] of text.split("\n").entries()) {
+    yield { index, line, offset };
+    offset += Buffer.byteLength(line) + 1;
+  }
 }
 
 /** The population ratchet: each file's measured fixture count as captured on W1-T3334.
@@ -521,12 +770,13 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
     const rows = AGED_FIELDS.filter((row) => rowAppliesTo(row, text));
-    for (const [index, line] of lines.entries()) {
+    for (const { index, line, offset } of fixtureLines(text)) {
       for (const row of rows) {
         // The stamp as it is actually written in a fixture: `field: "2026-08-26T18:15:00Z"`, or
         // derived from a fixed anchor: `field: new Date(NOW - DAY).toISOString()`.
-        const [stampText] = stampsOnLine(line, row, constants);
-        if (stampText === undefined) continue;
+        const match = stampOnLine(line, row, constants, offset);
+        if (!match) continue;
+        const { stampText, named } = match;
         population += 1;
         populationByFile[file] = (populationByFile[file] ?? 0) + 1;
 
@@ -536,6 +786,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
         const daysLeft = (expiresAt - now) / MS_PER_DAY;
 
         const record = { file, line: index + 1, field: row.field, threshold: row.threshold, stamp: stampText, expiresAt, daysLeft };
+        if (named && row.offsetDays === STALE_DAYS_OFFSET) record.namedSweep = true;
 
         // The marker may sit on the line itself or on the comment line directly above it.
         const nearby = `${line}\n${index > 0 ? lines[index - 1] : ""}`;
@@ -565,15 +816,17 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       const baseText = readBaseFile(file);
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
-      for (const line of baseText.split("\n")) {
-        for (const row of AGED_FIELDS) {
-          for (const stampText of stampsOnLine(line, row, baseConstants)) inheritedKeys.add(`${file}\u0000${row.field}\u0000${stampText}`);
+      const baseRows = AGED_FIELDS.filter(row => rowAppliesTo(row, baseText));
+      for (const { line, offset } of fixtureLines(baseText)) {
+        for (const row of baseRows) {
+          const match = stampOnLine(line, row, baseConstants, offset);
+          if (match) inheritedKeys.add(`${file}\u0000${row.field}\u0000${row.threshold}\u0000${inheritanceStampKey(match.stampText)}`);
         }
       }
     }
   }
   for (const r of reported) {
-    r.inherited = readBaseFile ? inheritedKeys.has(`${r.file}\u0000${r.field}\u0000${r.stamp}`) : undefined;
+    r.inherited = readBaseFile ? inheritedKeys.has(`${r.file}\u0000${r.field}\u0000${r.threshold}\u0000${inheritanceStampKey(r.stamp)}`) : undefined;
   }
   return { population, populationByFile, reported, exempt, alreadyExpired };
 }
@@ -598,7 +851,7 @@ export function refusePopulationDrop(currentByFile, recordedByFile = RECORDED_PO
 export function proveNearCrossings(reported, runSuites, controlShiftDays) {
   const byFile = new Map();
   for (const row of reported) {
-    if (row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS) {
+    if (crossingIsNear(row)) {
       const rows = byFile.get(row.file) ?? [];
       rows.push(row);
       byFile.set(row.file, rows);
@@ -648,12 +901,16 @@ export function perFileRunSuites(runSuite) {
   }));
 }
 
-/** Headline and exit share this decision: near crossings need verdicts; further crossings keep attribution. */
+function crossingIsNear(row) {
+  return row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS;
+}
+
+/** Headline and exit share this decision. Named sweep crossings need proof inside the 24-hour tier. */
 export function isBlocked({ reported, populationDrop = [] }) {
-  const introduced = reported.filter((r) => r.verification
-    ? r.verification.verdict !== "shifted_passed"
-    : r.inherited !== true);
-  return introduced.length > 0 || populationDrop.length > 0;
+  return populationDrop.length > 0 || reported.some((row) => {
+    if (row.namedSweep && crossingIsNear(row)) return row.verification?.verdict === "confirmed";
+    return row.verification ? row.verification.verdict !== "shifted_passed" : row.inherited !== true;
+  });
 }
 
 /** ISO day for a report line — the DATE IT GOES RED is the whole point of the output. */
@@ -684,7 +941,7 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
           `by the base and warned ahead of its red date on the push-to-main lane (${CENSUS_MAIN_BRANCH_RUN}):`,
       );
     } else {
-      out.push(`expiring-fixture-census: CLEAR -- near crossings stayed green in their shifted re-runs; ${reported.length} crossing(s) reported below:`);
+      out.push(`expiring-fixture-census: CLEAR -- no crossing met its blocking rule; ${reported.length} crossing(s) reported below:`);
     }
     for (const r of [...reported].sort((a, b) => a.daysLeft - b.daysLeft)) {
       const owner = r.inherited === true ? "  [inherited from the base -- NOT this diff]" : "";
@@ -845,7 +1102,7 @@ export async function main({
     thresholdDays: policy.staleDays,
     readBaseFile,
   });
-  if (result.reported.some((r) => r.daysLeft > 0 && r.daysLeft * 24 < NEAR_CROSSING_HOURS)) {
+  if (result.reported.some(crossingIsNear)) {
     const shared = await loadGateGardener();
     const batched = runSuites ?? (runSuite ? perFileRunSuites(runSuite) : (files, days) => shared.runSuitesShifted(repoRoot, files, days));
     proveNearCrossings(result.reported, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
