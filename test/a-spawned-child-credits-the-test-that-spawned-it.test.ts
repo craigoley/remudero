@@ -13,7 +13,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -104,7 +104,7 @@ function readMap(name: string): ImpactMap {
 
 test("W1-T6108: the child writes under its suite's directory, and its report lands beside a record naming that suite", () => {
   const observed = readFileSync(join(fixture.dir, "observed.txt"), "utf8");
-  assert.match(observed, new RegExp(`${hygiene.CHILD_COVERAGE_DIR_PREFIX}[^/]+/test/spawner\\.test\\.ts$`), `the child inherited ${observed}`);
+  assert.match(observed, new RegExp(`${hygiene.CHILD_COVERAGE_DIR_PREFIX}[^/]+/active/test/spawner\\.test\\.ts$`), `the child inherited ${observed}`);
   const names = readdirSync(fixture.raw);
   const records = names.filter((n) => n.startsWith("rmd-v8-children-"));
   assert.equal(records.length, 1, `exactly the spawner moved child reports: ${names.join(", ")}`);
@@ -228,38 +228,26 @@ test("W1-T6108: the redirect applies only to a suite's main thread under coverag
   }
 });
 
-test("W1-T6108: a late child report is collected when directory cleanup races it", () => {
+test("W1-T6108: child reports can land immediately before and after the coverage handoff", (t) => {
   const out = mkdtempSync(join(tmpdir(), "rmd-t6108-late-child-coverage-"));
-  try {
-    const redirect = hygiene.redirectChildCoverage({ NODE_V8_COVERAGE: out }, {
-      script: join(REPO_ROOT, "test", "x.test.ts"), cwd: REPO_ROOT,
-    });
-    assert.ok(redirect);
-    writeFileSync(join(redirect.childDir, "coverage-3-0000000000000-2.json"), "{}");
-    let removeAttempts = 0;
-    let linkAttempts = 0;
-    const moved = hygiene.flattenChildCoverage(redirect, () => 1234567890125, (path) => {
-      removeAttempts += 1;
-      if (removeAttempts === 1) {
-        writeFileSync(join(path, "coverage-4-0000000000000-3.json"), "{}");
-        throw Object.assign(new Error("Directory not empty"), { code: "ENOTEMPTY" });
-      }
-      rmSync(path, { recursive: true, force: true });
-    }, (target, path) => {
-      linkAttempts += 1;
-      if (linkAttempts === 1) {
-        mkdirSync(path);
-        writeFileSync(join(path, "coverage-5-0000000000000-4.json"), "{}");
-        throw Object.assign(new Error("File exists"), { code: "EEXIST" });
-      }
-      symlinkSync(target, path, "dir");
-    });
-    assert.deepEqual(moved, ["coverage-3-0000000000000-2.json", "coverage-4-0000000000000-3.json", "coverage-5-0000000000000-4.json"]);
-    assert.equal(removeAttempts, 3, "cleanup retries after both late report writes");
-    assert.equal(linkAttempts, 2, "the link is retried after the path is recreated");
-    const record = JSON.parse(readFileSync(join(out, `rmd-v8-children-${process.pid}-1234567890125.json`), "utf8")) as { reports: string[] };
-    assert.deepEqual(record.reports, moved, "the receipt covers both the original and late report");
-  } finally {
-    rmSync(out, { recursive: true, force: true });
-  }
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const redirect = hygiene.redirectChildCoverage({ NODE_V8_COVERAGE: out }, {
+    script: join(REPO_ROOT, "test", "x.test.ts"), cwd: REPO_ROOT,
+  });
+  assert.ok(redirect);
+  t.after(() => rmSync(redirect.root, { recursive: true, force: true }));
+
+  const before = "coverage-3-0000000000000-2.json";
+  const after = "coverage-4-0000000000000-3.json";
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    const handoff = to === join(redirect.root, "active");
+    if (handoff) writeFileSync(join(redirect.childDir, before), "{}");
+    rename(from, to);
+    if (handoff) writeFileSync(join(redirect.childDir, after), "{}");
+  });
+
+  assert.deepEqual(hygiene.flattenChildCoverage(redirect, () => 1234567890125), [before]);
+  assert.deepEqual(readdirSync(out).sort(), [before, after, `rmd-v8-children-${process.pid}-1234567890125.json`]);
+  assert.equal(ratchet.childSuitesIn(out).get(join(out, before)), "test/x.test.ts");
 });
