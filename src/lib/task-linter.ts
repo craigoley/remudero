@@ -76,6 +76,7 @@ export type LintCheck =
   | "machine-author-verify"
   | "machine-filing-admission"
   | "blocked-task-disposition"
+  | "status-done-without-retirement"
   | "blocked-record-unruled"
   | "blocked-without-disposition"
   | "provenance"
@@ -4070,6 +4071,14 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...humanOnlyReportViolations(task, opts));
   violations.push(...postMergeAmendmentViolations(task, opts));
   violations.push(...blockedDispositionViolations(task, opts));
+  if (task.status === "done" && task.pr === undefined && task.retirement === undefined) {
+    violations.push({
+      check: "status-done-without-retirement",
+      severity: "warn",
+      message: `task ${task.id} is status: done and names neither a PR nor a retirement. ` +
+        "To close without a merge, use status: blocked with a retirement.",
+    });
+  }
   violations.push(...needsInputViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));

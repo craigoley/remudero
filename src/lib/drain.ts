@@ -809,12 +809,15 @@ export function taskTargetsRepo(taskRepo: string | undefined, targetRepo: string
   return normalizeRepoName(taskRepo) === normalizeRepoName(targetRepo);
 }
 
+function hasClosedRecordStatus(task: Task): boolean {
+  return task.status === "done" || task.status === "merged";
+}
+
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
  *  Solo-ineligible tasks must never become concurrent candidates; guard order is load-bearing. */
 function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
   const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
-  // THE FORMERLY-SILENT DECLINES. `opts.onFiltered` is observation ONLY — every `return false`
-  // below is byte-identical to before, in the same order, so no task's dispatchability changes.
+  // `opts.onFiltered` reports the first refusal.
   if (isMerged(t.id)) {
     // W1-T951: fires BEFORE `onFiltered`, like every other paired observation on this chain.
     // It never gates, so omitting `isSinglePathCredit` is byte-identical to before it existed.
@@ -833,6 +836,7 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
     opts.onFiltered?.(t, "credit-indeterminate");
     return false;
   }
+  if (hasClosedRecordStatus(t)) return false;
   // CONTINUED THIS PASS (NON_HALTING_VERDICTS): a continued task is unmerged with an open PR, so
   // every later selection would offer it again — an unbounded re-dispatch inside one drain.
   // `isOpenPr` usually catches it but is optional; this guard needs no reads and cannot be omitted.
@@ -1487,10 +1491,11 @@ function nextCurated(
 }
 
 /** The ONE copy of the curated per-task skip rules (W1-T140), after the caller's own attempted /
- *  merged / unknown-id checks: failure block, precondition, indeterminate read, circuit breaker,
+ *  merged / unknown-id checks: closed status, failure block, precondition, indeterminate read, circuit breaker,
  *  open-PR in-flight guard and the pushed-run-branch backstop. Shared by {@link nextCurated}
  *  (single lane) and {@link curatedCandidates} (lanes) so the two paths cannot drift. */
 function curatedTaskSelectable(t: Task, opts: NextRunnableOpts): boolean {
+  if (hasClosedRecordStatus(t)) return false;
   if (opts.expeditesOnly && declaredExpediteReason(t) === "") return false;
   const id = t.id;
   if (opts.isIndependentFailureBlocked?.(id)) {
