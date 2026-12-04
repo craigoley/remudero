@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire } from "node:module";
 import { test, type TestContext } from "node:test";
-import { reviewCommand, runReview, opsReviewRecordForHead, type OpsReviewRecord, type ReviewCommandHost } from "#src/cli/commands/review.js";
+import { reviewCommand, runReview, opsReviewRecordForHead, opsScopeDecisionDigest, type OpsReviewRecord, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import { judgeReview } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, originWithClone } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type OpsScope = { outcome: "found"; files: readonly string[] } | { outcome: "unreadable" };
 type OpsReader = (taskId: string, mergeBase: string, root: string) => OpsScope | Promise<OpsScope>;
@@ -97,7 +100,7 @@ function sharedCatalog(f: ReturnType<typeof fixture>, text: string | undefined) 
     assert.ok(responses.has(path), `unexpected shared ops catalog read: ${path}`);
     return responses.get(path);
   };
-  return { stateDir, api, calls };
+  return { stateDir, api, calls, prefix, commit, responses };
 }
 
 async function check(t: TestContext, f: ReturnType<typeof fixture>, readOpsScope?: OpsReader) {
@@ -193,6 +196,43 @@ test("an unconfigured ops destination is unreadable, not verified absent", async
   assert.deepEqual(result, { outcome: "unreadable" });
 });
 
+// `rmd review` runs from the run-task child-entry bundle under plain node (scripts/build-child-entries.mjs), where a
+// runtime require of a .ts path finds no tsx loader: the reader then threw ERR_MODULE_NOT_FOUND, which the review lane
+// names as an unenforced scope, so a readable ops record was never enforced on the host.
+test("W1-T14974 criterion 1: the merge-base ops reader reads the record from a child-entry bundle under plain node", async t => {
+  const build = createRequire(import.meta.url)(join(REPO_ROOT, "scripts", "build-child-entries.mjs")) as {
+    buildChildEntries(opts: { root: string; entries: { name: string; source: string }[]; workers: string[]; outDir: string }): Promise<unknown>;
+  };
+  const f = fixture(t);
+  const catalog = sharedCatalog(f, record("a"));
+  const { dir } = ownedFixtureDir(t, "w14974-bundle");
+  const entry = join(dir, "read-ops-scope.mjs");
+  // A path, not a file: URL, which esbuild would leave external for node to load from source at runtime.
+  writeFileSync(entry, `import { readOpsScopeAtMergeBase } from ${JSON.stringify(join(REPO_ROOT, "scripts", "acceptance-author-gate.mjs"))};
+const [prefix, commit, responses, root, mergeBase, stateDir] = JSON.parse(process.argv[2]);
+const served = new Map(responses);
+const api = async path => path === prefix + "/git/ref/heads/main" ? { object: { type: "commit", sha: commit } }
+  : path.startsWith(prefix + "/commits?") ? [{ sha: commit }] : served.get(path);
+console.log("SCOPE " + JSON.stringify(await readOpsScopeAtMergeBase(${JSON.stringify(taskId)}, mergeBase, root, stateDir, api)));
+`);
+  const out = join(dir, "bundle");
+  mkdirSync(out);
+  // Child-entry builds externalize packages, so the bundle needs node_modules at runtime.
+  symlinkSync(join(REPO_ROOT, "node_modules"), join(out, "node_modules"), "dir");
+  await build.buildChildEntries({ root: REPO_ROOT, entries: [{ name: "read-ops-scope", source: entry }], workers: [], outDir: out });
+  assert.match(readFileSync(join(out, "read-ops-scope.mjs"), "utf8"), /function readOpsScopeFromSharedCatalog\b/,
+    "the reader is linked into the bundle, not loaded from source");
+  const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: "" };
+  delete env.NODE_OPTIONS;
+  // A plain node child: no tsx loader and no --import flags, as the bundled review runs.
+  const run = spawnSync(process.execPath, [join(out, "read-ops-scope.mjs"),
+    JSON.stringify([catalog.prefix, catalog.commit, [...catalog.responses], f.root, f.ancestor, catalog.stateDir])],
+  { cwd: dir, env, encoding: "utf8" });
+  const answer = run.stdout.split("\n").find(line => line.startsWith("SCOPE "));
+  assert.ok(answer, `the bundled reader answered: ${run.stdout.slice(-400)} ${run.stderr.slice(-800)}`);
+  assert.deepEqual(JSON.parse(answer.slice("SCOPE ".length)), { outcome: "found", files: ["a"] });
+});
+
 // The review lane: the production `rmd review` reads the ops record through findTaskInCatalogs (the configured plan
 // destination and the ops catalog API), never an injected task, and judges the PR diff against its files:.
 const reviewedRecord = `- id: ${taskId}
@@ -245,16 +285,18 @@ const modified = (path: string, line: string) =>
 
 /** One real `rmd review` of an ops task's head whose PR diff names `changed`, with the catalog record `text` (null: refused). */
 async function reviewOpsHead(t: TestContext, changed: string[], text: string | null = reviewedRecord,
-  atMergeBase: string | null = text) {
-  const root = mkdtempSync(join(tmpdir(), "rmd-ops-scope-review-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(join(root, "repos"));
-  const subject = originWithClone(join(root, "repos", "subject"), { scope: t, seed: {
+  atMergeBase: string | null = text, prior?: { root: string; subject: ReturnType<typeof originWithClone>["clone"] }) {
+  const root = prior?.root ?? mkdtempSync(join(tmpdir(), "rmd-ops-scope-review-"));
+  if (prior === undefined) {
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(join(root, "repos"));
+    mkdirSync(join(root, "state"));
+  }
+  const subject = prior?.subject ?? originWithClone(join(root, "repos", "subject"), { scope: t, seed: {
     "plan/tasks.yaml": "[]\n", "src/a.ts": "READY\n", "src/b.ts": "extra\n",
   } }).clone;
   const head = subject.git("rev-parse", "HEAD"), prUrl = "https://github.com/fixture/subject/pull/42";
   const ops = opsCatalogApi(text ?? undefined, atMergeBase);
-  mkdirSync(join(root, "state"));
   writeFileSync(join(root, "state", "plan-destination.json"), JSON.stringify({ repository: ops.repository, kinds: [] }));
   const view = { number: 42, state: "open", merged: false, html_url: prUrl, body: `Remudero-Task: ${taskId}`,
     head: { ref: `run-${taskId}-1`, sha: head }, updated_at: new Date().toISOString() };
@@ -303,7 +345,7 @@ async function reviewOpsHead(t: TestContext, changed: string[], text: string | n
   const rows = readLedgerLines(join(root, "state", "ledger.ndjson"));
   const read = opsReviewRecordForHead(rows, prUrl, head);
   const record = read.status === "found" ? (read as { record: OpsReviewRecord }).record : undefined;
-  return { code, lines, rows, record, published: readFileSync(join(shim.dir, "calls.log"), "utf8"), ops,
+  return { code, lines, rows, record, published: readFileSync(join(shim.dir, "calls.log"), "utf8"), ops, root, subject,
     headCommitTime: subject.git("show", "-s", "--format=%cI", head) };
 }
 
@@ -357,6 +399,33 @@ test("W1-T14974 criterion 2: an ops record the review lane cannot read at the me
   assert.ok(run.lines.some(line => line === `rmd review: ${taskId} scope unenforced: ops record unreadable at the merge base`),
     run.lines.join("\n"));
   assert.doesNotMatch(`${run.lines.join("\n")}\n${run.published}`, /canonical-task-scope/);
+});
+
+test("W1-T14974 criterion 1: a retry after the merge-base ops record becomes readable judges it, never replaying the unenforced pass", async t => {
+  const unenforced = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"], reviewedRecord, null);
+  assert.equal(unenforced.record?.state, "success", unenforced.lines.join("\n"));
+  // The same head, diff and ledger; only the ops history at the merge base is now readable.
+  const retry = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"], reviewedRecord, reviewedRecord, unenforced);
+  assert.equal(retry.code, 1, retry.lines.join("\n"));
+  const record = opsReviewRecordForHead(retry.rows, "https://github.com/fixture/subject/pull/42", retry.subject.git("rev-parse", "HEAD"));
+  assert.equal(record.status, "found");
+  const judged = (record as { record: OpsReviewRecord }).record;
+  assert.equal(judged.state, "failure", retry.lines.join("\n"));
+  assert.ok(judged.criteria.some(criterion => !criterion.met && /canonical-task-scope-exceeded/.test(criterion.reason)),
+    JSON.stringify(judged.criteria));
+});
+
+test("W1-T14974 criterion 2: the merge-base scope read is part of an ops review's decision digest; no read keeps it unchanged", () => {
+  const base = "v2:fixture-decision";
+  const digests = [
+    opsScopeDecisionDigest(base, { outcome: "unreadable" }),
+    opsScopeDecisionDigest(base, { outcome: "absent" }),
+    opsScopeDecisionDigest(base, { outcome: "found", files: ["src/a.ts"] }),
+    opsScopeDecisionDigest(base, { outcome: "found", files: ["src/a.ts", "src/b.ts"] }),
+  ];
+  assert.equal(new Set([base, ...digests]).size, 5, "each scope outcome is its own decision");
+  assert.equal(opsScopeDecisionDigest(base, { outcome: "found", files: ["src/b.ts", "src/a.ts"] }), digests[3], "file order is not a decision");
+  assert.equal(opsScopeDecisionDigest(base, undefined), base, "a public task's digest is exactly origin/main's");
 });
 
 test("W1-T14974 criterion 1: a canonical scope refusal in the evidence is one unmet criterion of the verdict", () => {

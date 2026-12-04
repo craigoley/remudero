@@ -41,7 +41,6 @@
 // — design item (ii), W1-T1060) printed to stderr.
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { isMainModule } from "./lib/argv.mjs";
@@ -67,6 +66,12 @@ import { loadPlan, loadPlanAtRef } from "../src/lib/plan.ts";
 import { isInPlanScope } from "../src/lib/plan-scope.ts";
 import { lintTask } from "../src/lib/task-linter.ts";
 import { taskIdFromRunBranch } from "../src/lib/status.ts";
+// Static imports, never a runtime require of a .ts path: `rmd review` runs this reader from the run-task bundle under
+// plain node, where only what esbuild linked into the bundle can load.
+import { instanceStateDir } from "../src/lib/feedback.ts";
+import { planDestinationRepository } from "../src/lib/plan-destination.ts";
+import { findTaskInCatalogs } from "../src/lib/task-lookup.ts";
+import { defaultOpsCatalogApi } from "../src/lib/ops-catalog-source.ts";
 import { execFileSync } from "node:child_process";
 import { REPO_ROOT } from "./lib/repo-root.mjs";
 
@@ -1015,11 +1020,6 @@ if (isMainModule(import.meta.url)) {
 /** @param {string} taskId @param {string} mergeBase @param {string} root @param {string | undefined} stateDir
  * @param {import("../src/lib/ops-catalog-source.ts").OpsCatalogApi | undefined} api */
 async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api) {
-  const requireFromRepo = createRequire(join(REPO_ROOT, "package.json"));
-  const { instanceStateDir } = requireFromRepo("./src/lib/feedback.ts");
-  const { planDestinationRepository } = requireFromRepo("./src/lib/plan-destination.ts");
-  const { findTaskInCatalogs } = requireFromRepo("./src/lib/task-lookup.ts");
-  const { defaultOpsCatalogApi } = requireFromRepo("./src/lib/ops-catalog-source.ts");
   if (!COMMIT_SHA.test(mergeBase)) return { outcome: "unreadable" };
   const mergeBaseTime = scopeGit(root)(["show", "-s", "--format=%cI", mergeBase]).trim();
   if (!/^\d{4}-\d\d-\d\dT/.test(mergeBaseTime)) return { outcome: "unreadable" };

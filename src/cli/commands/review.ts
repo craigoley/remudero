@@ -1558,7 +1558,7 @@ export function reviewerRowIdentity(prUrl: string, headSha: string): { pr_url: s
 }
 
 /** W1-T14974: the gate's CanonicalTaskScope as the merge-base read answers it. */
-type OpsMergeBaseScope = { outcome: "found"; files: readonly string[] | undefined } | { outcome: "absent" | "unreadable" };
+export type OpsMergeBaseScope = { outcome: "found"; files: readonly string[] | undefined } | { outcome: "absent" | "unreadable" };
 
 /** W1-T14974: an ops task's files: at the PR merge base, through the gate's shared catalog reader
  *  ({@link readOpsScopeAtMergeBase}: ops main as of the merge base's commit time). Any read it cannot make answers
@@ -1954,6 +1954,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   let decisionDigest = reviewerImageDecisionDigest(requiredSemanticDecisionDigest(preparedDecision.decisionDigest,
     args.requireSemanticReview === true), { headSha, runtimeImageSha, requeues });
   if (hostedProofs?.receipt !== undefined) decisionDigest = hostedProofDecisionDigest(decisionDigest, hostedProofs.receipt);
+  decisionDigest = opsScopeDecisionDigest(decisionDigest, opsScope);
   let planLintRetry: Parameters<typeof claimReviewDecision>[0]["planLintRetry"];
   let retryReuseFacts: ReviewReuseFacts | undefined;
   if (args.planLintRetryHead !== undefined && !args.shadow) {
@@ -3527,6 +3528,17 @@ export function recordOnlyViewArgs(args: string[]): string[] {
 /** A decision digest bound to a hosted-proof receipt: the bare sha-256 hex a record carries (W1-T15438 B). */
 export function hostedProofDecisionDigest(decisionDigest: string, hostedProofReceipt: unknown): string {
   return createHash("sha256").update(JSON.stringify({ decisionDigest, hostedProofReceipt })).digest("hex");
+}
+
+/** W1-T14974: a decision digest bound to the ops task's merge-base scope read. A verdict recorded while that scope was
+ *  unenforced (unreadable or absent) is another decision than one judged against the record, so a retry after ops
+ *  history becomes readable judges afresh instead of replaying it. No read (a public task, a plan-only or empty diff)
+ *  keeps the digest exactly as it was. */
+export function opsScopeDecisionDigest(decisionDigest: string, scope: OpsMergeBaseScope | undefined): string {
+  if (scope === undefined) return decisionDigest;
+  const files = scope.outcome === "found" ? [...(scope.files ?? [])].sort() : null;
+  return createHash("sha256").update(JSON.stringify({ kind: "ops-merge-base-scope-v1", decisionDigest, outcome: scope.outcome, files }))
+    .digest("hex");
 }
 
 /** W1-T15438 C2: a record-only review's diff, pinned at both ends: GitHub's compare of the PR's base sha with the head
