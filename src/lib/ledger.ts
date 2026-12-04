@@ -1008,6 +1008,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "main.run_gap.dispatched", // mainRunGapHistoryFromLedger: lost, a gap commit's workflows dispatch again.
   "main.repair.bisecting", // W1-T7760 mainBisectionFromLedger: lost, a probe in flight is dispatched a second time.
   "main.repair.probe_concluded", // W1-T7760 mainBisectionFromLedger: lost, a concluded probe is re-run and the bisection restarts.
+  "main.repair.proof_pending", // W1-T15292: a restarted comparison reuses this announcement instead of writing it again.
   "main.repair.fix_opened", // W1-T8575 mainRepairPrUrlsFromLedger (sweep.ts): lost, a red-main repair PR is held for the red it repairs.
   "main.repair.located", // W1-T8042 mainRepairRedsFromLedger (sweep.ts): lost, a red shared across PRs opens a second record.
   "main.repair.resolved", // W1-T8042 same fold: lost, a repaired red's record reads open and absorbs a new red.
@@ -1016,6 +1017,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "main.repair.fix_dispatched", // Lost: the lane forgets an attempt and its dispatching daemon.
   "main.repair.fix_refused", // Lost: a completed or lost fix run reads as still in flight.
   "main.repair.progress_judged", // Lost: the lane judges the same ended attempt again.
+  "main.repair.rerouted", // W1-T15292: retain the first-parent failure and both local outcomes behind the fixture repair.
   "main.repair.revert_opened", // Lost: the lane can open a second revert for the same offending merge.
   "main.repair.revert_refused", // Lost: the lane retries a revert that was already refused.
   "main.repair.revert_withheld", // Lost: the lane retries a revert whose culprit could not be proven.

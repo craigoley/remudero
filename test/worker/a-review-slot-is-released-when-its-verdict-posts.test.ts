@@ -17,7 +17,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import {
   adoptChildWork, buildSweepEffects, childWorkCount, childWorkHoldsReviewKey, childWorkLeftRunning,
-  DEFAULT_SWEEP_POLICY, drainInFlightReviews, registerChildWork, resetChildWork,
+  DEFAULT_SWEEP_POLICY, drainInFlightReviews, FULL_REVIEW_FALLBACK_PHASE, registerChildWork, resetChildWork,
   reportReviewPhase, reviewAdmissionBound, runSweep, runSweepLightPass, settleChildWork,
   type ChildWorkRegistration, type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
@@ -115,6 +115,8 @@ describe("test/worker/a-review-slot-is-released-when-its-verdict-posts.test.ts",
         let cleaned = false;
         let fallback = false;
         const boundAtPublication: number[] = [];
+        const fallbackPhases: string[] = [];
+        const boundAtFallback: number[] = [];
         const host = {
           freshTreeGit: unexpected,
           realDeps: () => ({ reviewWorktree: { addWorktree: unexpected } }),
@@ -151,6 +153,12 @@ describe("test/worker/a-review-slot-is-released-when-its-verdict-posts.test.ts",
         try {
           assert.deepEqual(reviewAdmissionBound(1), { bound: 0, inFlight: 1 });
           work = effects.postReview!(subject, { kind, judgedHeadSha: "prior-head" }, undefined, (phase) => {
+            // W1-T15184: the fallback signal is a memory.high charge, not a publication; it is recorded apart.
+            if (phase === FULL_REVIEW_FALLBACK_PHASE) {
+              fallbackPhases.push(phase);
+              boundAtFallback.push(reviewAdmissionBound(1).bound);
+              return;
+            }
             phases.push(`review:${phase}`);
             boundAtPublication.push(reviewAdmissionBound(1).bound);
           }) as Promise<unknown>;
@@ -166,6 +174,10 @@ describe("test/worker/a-review-slot-is-released-when-its-verdict-posts.test.ts",
           const terminal = publication !== "failed";
           assert.deepEqual(phases, terminal ? ["review:posted"] : []);
           assert.deepEqual(boundAtPublication, terminal ? [1] : []);
+          // W1-T15184: a fallback announces itself once, before it runs, and still holds its slot until it posts.
+          const fellBack = publication.endsWith("fallback");
+          assert.deepEqual(fallbackPhases, fellBack ? ["full-review-fallback"] : []);
+          assert.deepEqual(boundAtFallback, fellBack ? [0] : []);
           assert.equal(childWorkHoldsReviewKey("reuse-child"), true);
           const done = rows.find((row) => row.step === "sweep.post_review.done");
           assert.ok(done, JSON.stringify(rows));
