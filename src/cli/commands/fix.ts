@@ -26,7 +26,7 @@ import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { copyFile, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { createRequire, stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
@@ -210,7 +210,14 @@ function fixAffectedSuites(root: string, tracked: string, changed: string[]): st
   const files = new Map<string, string>();
   for (const path of tracked.split("\0")) {
     const file = join(root, path);
-    if (/\.(?:ts|mts|mjs|js|cjs)$/.test(path) && lstatSync(file).isFile()) files.set(path, readFileSync(file, "utf8"));
+    if (/\.(?:ts|mts|mjs|js|cjs)$/.test(path)) {
+      const descriptor = openSync(file, "r");
+      try {
+        if (fstatSync(descriptor).isFile()) files.set(path, readFileSync(descriptor, "utf8"));
+      } finally {
+        closeSync(descriptor);
+      }
+    }
   }
   const { importers } = buildAffectedSuitesGraph(files, changed, { root });
   const reached = new Set(changed);
