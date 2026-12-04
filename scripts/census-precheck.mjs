@@ -1648,6 +1648,12 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T14832: this census walks every src/**/*.ts plan reader, so source and baseline edits must ask it.
+  { testFile: "test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts",
+    trigger: ({ changed }) => changed.some((p) => /^src\/.*\.ts$/.test(p) ||
+      p === "scripts/plan-reader-catalog-baseline.json" ||
+      p === "test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts"),
+    remedy: "classify every plan reader in scripts/plan-reader-catalog-baseline.json" },
   { testFile: "test/rules/a-generic-or-async-fixture-builder-is-counted-by-the-fixture-copy-census.test.ts", gitFree: true,
     trigger: ({ changed }) => changed.some((p) =>
       [FIXTURE_BUILDER_FORMS_SUITE, FIXTURE_COPY_BASELINE, "scripts/fixture-copy-census.mjs"].includes(p)),
