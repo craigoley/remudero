@@ -1210,10 +1210,10 @@ function feedbackFileStat(path: string, nowMs: number): { identity: string; sett
 /** List every captured entry of both roots, oldest first (id is Date.now()-prefixed, so filename sort = capture order).
  *  W1-T13334: a file is read and parsed again only when it is new or its stat identity changed. The stat comes before
  *  the read, so no answer is older than the file. Each call returns its own copy of every entry. */
-export function listFeedback(root: string, opts: { status?: FeedbackStatus } = {}): FeedbackEntry[] {
+export function listFeedback(root: string, opts: { status?: FeedbackStatus; destination?: PlanDestinationRepositoryRead } = {}): FeedbackEntry[] {
   const files = new Map<string, { path: string; text: string; dir: string; identity: string; settled: boolean }>();
   const nowMs = systemClock.now();
-  const roots = hostFeedbackRoots(root);
+  const roots = opts.destination === undefined ? hostFeedbackRoots(root) : feedbackReadRoots(root, opts.destination);
   for (const r of roots) {
     const dir = feedbackDir(r);
     if (r === roots[1]) {

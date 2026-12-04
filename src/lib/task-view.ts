@@ -372,12 +372,19 @@ export function createTaskView(opts: TaskViewOptions): {
     const firstTs = tsOf(rows[0]);
     const lastTs = tsOf(rows.at(-1));
     const task = planned.task;
+    // Older satisfied-by criteria can omit proof, and the plan loader retains host metadata.
+    const acceptance = (task?.acceptance ?? []).slice(0, ACCEPTANCE_ROWS).map((criterion) => ({
+      claim: criterion.claim,
+      proof: typeof criterion.proof === "string" ? criterion.proof : "",
+      ...(criterion.satisfied_by === undefined ? {} : { satisfied_by: criterion.satisfied_by }),
+      ...(typeof criterion.holdout === "boolean" ? { holdout: criterion.holdout } : {}),
+    }));
     const data: TaskViewData = {
       instance: instance.name,
       id,
       found: projection !== undefined || task !== undefined || rows.length > 0,
       ...(reason ? { reason } : {}),
-      ...(task ? { task: { title: task.title, type: task.type, risk: task.risk, ...(task.priority !== undefined ? { priority: task.priority } : {}), status: task.status, dependsOn: task.depends_on, ...(task.rationale ? { rationale: task.rationale } : {}), acceptance: (task.acceptance ?? []).slice(0, ACCEPTANCE_ROWS) } } : {}),
+      ...(task ? { task: { title: task.title, type: task.type, risk: task.risk, ...(task.priority !== undefined ? { priority: task.priority } : {}), status: task.status, dependsOn: task.depends_on, ...(task.rationale ? { rationale: task.rationale } : {}), acceptance } } : {}),
       ...(projection ? { projection: {
         status: projection.status, merged: projection.merged, source: projection.source,
         ...(projection.prNumber !== undefined ? { prNumber: projection.prNumber } : {}),

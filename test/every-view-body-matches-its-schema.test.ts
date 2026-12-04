@@ -74,6 +74,9 @@ const PLAN_YAML = ["W1-T1", "W1-T2", "W1-T3"].map((id) => `- id: ${id}
   acceptance:
     - claim: c
       proof: "grep: x in y"
+      host_note: private review metadata
+    - claim: earlier verification
+      satisfied_by: "https://github.com/craigoley/remudero/pull/1"
 `).join("");
 
 function plan(): Plan {
@@ -215,7 +218,7 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
   // The slow lane's views, built as its units build them and handed over as the worker does.
   const panel = { ...deps.panelGraph, inboxRoot: root, ratify: { approve: () => {}, reframe: () => {} }, inboxMainSha: () => "a".repeat(40), inboxGrepAnchor: () => true };
   ticker.accept({ view: INBOX_VIEW_NAME, version: INBOX_VIEW_VERSION, bodies: (await refreshInboxClassification(panel, {}, clock)).bodies });
-  ticker.accept({ view: FEEDBACK_VIEW_NAME, version: FEEDBACK_VIEW_VERSION, bodies: materializeFeedbackView({ root, planPath: deps.panelGraph.planPath, stateRoot: root }, fakeGitHub(), clock) });
+  ticker.accept({ view: FEEDBACK_VIEW_NAME, version: FEEDBACK_VIEW_VERSION, bodies: materializeFeedbackView({ root, planPath: deps.panelGraph.planPath, stateRoot: root, destination: { outcome: "off" } }, fakeGitHub(), clock) });
   // A shadow sample, so the read-model status body carries the comparator's readiness too.
   assert.equal(ticker.shadow({ view: "now", key: "instance=core", requests: 1 }), true);
   ticker.tick();
@@ -321,6 +324,10 @@ test("every registered view body validates against its declared schema", async (
   assert.deepEqual(actions.instances.map((i) => [i.instance, i.results.state, i.results.results?.length]), [["core", "verified", 1]], JSON.stringify(actions));
   const task = bodies.get(TASK_VIEW_NAME)!.data as TaskViewData;
   assert.deepEqual([task.instance, task.id, task.found, task.task?.title], ["core", "W1-T1", true, "task W1-T1"]);
+  assert.deepEqual(task.task?.acceptance, [
+    { claim: "c", proof: "grep: x in y" },
+    { claim: "earlier verification", proof: "", satisfied_by: "https://github.com/craigoley/remudero/pull/1" },
+  ], "the task response preserves declared criteria fields and keeps host metadata out of the body");
   assert.deepEqual(task.runs.map((run) => [run.runId, run.verdict, run.pr?.url]), [["W1-T1-1", "merged", "https://github.com/craigoley/remudero/pull/1"]]);
   assert.ok(task.facts.length >= 3 && task.facts.every((fact) => fact.ts) && task.trace.runs === 1 && task.trace.lastVerdict === "merged", JSON.stringify(task));
   // W1-T5051: every agent part, not only the one read above, validates against the one AgentView schema.

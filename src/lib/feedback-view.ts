@@ -90,7 +90,7 @@ function feedbackBodies(input: FeedbackProjectionInput & { stateRoot: string }, 
 }
 
 /** One slow-lane pass: read every entry and the plan's filed tasks, project, and page. */
-export function materializeFeedbackView(input: { root: string; planPath: string; stateRoot: string }, github: GitHub, clock: Clock = systemClock): FeedbackViewBody[] {
+export function materializeFeedbackView(input: FeedbackProjectionInput & { stateRoot: string }, github: GitHub, clock: Clock = systemClock): FeedbackViewBody[] {
   return feedbackBodies(input, github, clock);
 }
 
