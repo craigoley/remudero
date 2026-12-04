@@ -24,7 +24,11 @@
  * The mover never deletes a record it has not first found byte-identical in the other catalog, never uses a run-
  * branch or a Remudero-Task line (so neither merge credits the task as built), and pushes, deletes and mints no
  * refs/rmd-id reservation. Any unreadable or incomplete read is UNKNOWN and takes no step. Without --apply it prints
- * the step it would take and writes nothing.
+ * the step it would take and writes nothing to either repository.
+ *
+ * W1-T16038: with or without --apply, a move in flight past the bound its finished moves set writes one local
+ * plan_move.stalled row. The dry run observes too: it is the read the daemon janitor still makes while it stands down
+ * on a wait or a hold, and that stand-down is where a stalled move sits.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -251,7 +255,8 @@ async function observeStalledMoves(o: MigrationOptions, publicPlan: Plan, opsPla
       }
     }
   }
-  const now = clock.now(), durations: number[] = [];
+  // date(), never now(): now() names the mover's branch, and an observation takes no reading a step counts on.
+  const now = clock.date().getTime(), durations: number[] = [];
   for (const copy of copies) {
     if (copy.members.length === 0 || copy.removedAt.size !== copy.members.length) continue;
     const finished = Math.max(...copy.removedAt.values());
@@ -390,7 +395,7 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
     const publicRefs = await refs(o.publicRoot, o.publicRepo), opsRefs = await refs(o.opsRoot, o.opsRepo);
     const pub = await catalog(o.publicRoot, o.publicCommit), ops = await catalog(o.opsRoot, o.opsCommit, true);
     const state = await readState(o, publicRefs, opsRefs, { reader, movers: true });
-    if (apply && state.publicLive.length === 0 && state.opsLive.length === 0) {
+    if (state.publicLive.length === 0 && state.opsLive.length === 0) {
       try { await observeStalledMoves(o, pub.plan, ops.plan, ports, clock); }
       catch (error) {
         void error;
