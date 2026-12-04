@@ -38,6 +38,12 @@ test("a grep proof's line anchors are dropped, so the BRE check passes without a
   const declared = ["docs/recon/escalation-matrix.md"];
   assert.deepEqual(repairedGrepProof("grep: ^## Check evidence and unknowns$", declared),
     { proof: "grep: ## Check evidence and unknowns in docs/recon/escalation-matrix.md", fixes: ["grep-target", "grep-anchor"] });
+  // A heading's last word can read like an absence ("removed"). It is the line's literal text, so it lints clean unanchored.
+  const heading = withProof("grep: ^## Legacy configuration was removed$ in src/lib/plan.ts");
+  const healed = lintDraftedFragmentWithRepair(heading, "P9", STAMP);
+  assert.deepEqual(healed.violations, []);
+  assert.deepEqual(healed.repaired, ["grep-anchor:NEW-1"]);
+  assert.equal(proofOf(healed.fragmentYaml), "grep: ## Legacy configuration was removed in src/lib/plan.ts");
 });
 
 test("a grep proof aimed at a directory gets the one declared file under it", () => {
@@ -50,6 +56,16 @@ test("a grep proof aimed at a directory gets the one declared file under it", ()
   const fixed = repairDraftedFragment(dirty, lintDraftedFragment(dirty, "P9", STAMP), facts);
   assert.deepEqual(fixed.repaired, ["grep-target:NEW-1"]);
   assert.equal(proofOf(fixed.fragmentYaml), "grep: emptyInputGuard( in src/lib/plan.ts");
+  // The checkout, not the name, says what a directory is: `plan/tasks.d` has a dot, and `docs` is a bare word.
+  const checkout = { pathIsDirectory: (path: string) => path === "plan/tasks.d" || path === "docs" };
+  assert.deepEqual(repairedGrepProof("grep: W1-T1 in plan/tasks.d", ["plan/tasks.d/w1.yaml"], checkout),
+    { proof: "grep: W1-T1 in plan/tasks.d/w1.yaml", fixes: ["grep-target"] });
+  assert.deepEqual(repairedGrepProof("grep: Legacy configuration in docs", ["docs/config.md", "src/lib/plan.ts"], checkout),
+    { proof: "grep: Legacy configuration in docs/config.md", fixes: ["grep-target"] });
+  const shard = withProof("grep: emptyInputGuard( in plan/tasks.d");
+  const sharded = repairDraftedFragment(shard, [{ check: "draft-directory-grep" }],
+    { ...facts, pathIsDirectory: (path) => path === "plan/tasks.d" });
+  assert.deepEqual(sharded.repaired, [], "no declared file is under plan/tasks.d, so nothing is retargeted");
 });
 
 test("a grep proof the declared files and its own text cannot settle is left for the redraft", () => {
@@ -65,9 +81,17 @@ test("a grep proof the declared files and its own text cannot settle is left for
     ["grep: price \\$ in src/lib/plan.ts", ["src/lib/plan.ts"]], // an escaped dollar is the text
     ["grep: ^$ in src/lib/plan.ts", ["src/lib/plan.ts"]], // nothing is left without the anchors
     ["unit test: parseTasksFromYaml parses", ["src/lib/plan.ts"]],
+    ["grep: FROM node:", ["deploy/Dockerfile"]], // the proof dialect refuses an extensionless target, so no repair lints clean
+    ["grep: ^the legacy flag was removed$ in src/lib/plan.ts", ["src/lib/plan.ts"]], // bare, it would read as an absence
   ] as const) {
     assert.deepEqual(repairedGrepProof(proof, declared), { proof, fixes: [] }, proof);
   }
+  // A trailing `in <name>` naming a checkout directory is the author's target, never pattern text to grep elsewhere.
+  const isTest = { pathIsDirectory: (path: string) => path === "test" };
+  assert.deepEqual(repairedGrepProof("grep: parseTasksFromYaml( in test", ["src/lib/plan.ts"], isTest),
+    { proof: "grep: parseTasksFromYaml( in test", fixes: [] });
+  const inTest = withProof("grep: emptyInputGuard( in test");
+  assert.deepEqual(lintDraftedFragmentWithRepair(inTest, "P9", STAMP).repaired, [], "the harness checkout's test/ is a directory");
   const dirty = withProof("grep: emptyInputGuard(").replace("    - src/lib/plan.ts\n", "    - src/lib/plan.ts\n    - src/lib/inbox.ts\n");
   assert.deepEqual(repairDraftedFragment(dirty, lintDraftedFragment(dirty, "P9", STAMP), facts).repaired, [],
     "a draft whose proof could target two files is left for the redraft");

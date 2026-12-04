@@ -20,6 +20,8 @@ export interface DraftRepairFacts {
   pathExists: (path: string) => boolean;
   /** The slug-named new test the draft lint accepts for a task with this title and these files (placeTest's folder). */
   expectedTestPath: (title: string, files: readonly string[]) => string;
+  /** True when the repo-relative path is a directory in the checkout, as the draft lint's `draft-directory-grep` reads it. */
+  pathIsDirectory?: (path: string) => boolean;
 }
 
 export interface DraftRepair {
@@ -96,30 +98,48 @@ function bracketHoldsProse(title: string, start: number, end: number): boolean {
   return title.slice(open + 1, end + close).replace(TITLE_ID_TOKEN, "").replace(/[\s:;,|/\u2013\u2014-]/g, "").length > 0;
 }
 
-/** A `grep:` proof with only the remedies its own text and the task's declared files determine, and the fixes made:
- * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared non-test file; one aimed at a
- *   directory gets the one declared file under that directory. Two candidates, or none, is no repair.
+/** True when a `grep:` pattern reads as an absence ("x removed", "no `x`"), which the draft lint refuses because no file
+ *  holds that text. A markdown heading is the literal text of a line, so it never reads as one. */
+export function grepPatternReadsAsAbsence(pattern: string): boolean {
+  const text = pattern.trim();
+  if (/^#{1,6}\s/.test(text)) return false;
+  return /\s(?:not found|absent|no longer|is gone|removed)$/i.test(text) || /^(?:no|not)\s+["'`]/i.test(text);
+}
+
+/** A `grep:` proof with only the remedies its own text, the task's declared files and the checkout determine, and the
+ * fixes made:
+ * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared file the proof dialect accepts as a
+ *   target; one aimed at a directory, by name or by the checkout, gets the one such file under it. A trailing `in <name>`
+ *   that names a path in the checkout is the author's target, never pattern text. Two candidates, or none, is no repair.
  * - `grep-anchor`: a leading `^` and a trailing `$` are line anchors, which the draft lint blocks. Dropping them keeps
  *   every line the anchored pattern matched, so the proof still finds its text. Only applied when no other blocking
- *   metacharacter is left, since an escape needs the author's intent.
+ *   metacharacter is left, since an escape needs the author's intent, and when the bare text does not read as an absence.
  * Any other proof, and any other refusal (`..`, an absolute path, a glob), comes back unchanged. */
-export function repairedGrepProof(proof: string, declaredFiles: readonly string[]): { proof: string; fixes: string[] } {
+export function repairedGrepProof(
+  proof: string,
+  declaredFiles: readonly string[],
+  checkout: { pathIsDirectory?: (path: string) => boolean; pathExists?: (path: string) => boolean } = {},
+): { proof: string; fixes: string[] } {
   const unchanged = { proof, fixes: [] };
   const m = /^(\s*grep:\s*)(.*?)\s*$/is.exec(proof);
   if (!m || m[2].includes("\n")) return unchanged;
-  const candidates = declaredFiles.filter((f) => !NEW_TEST_PATH.test(f) && grepProofTargetNamesNoFile(f) === undefined);
+  const isDirectory = (path: string) => path.endsWith("/") || checkout.pathIsDirectory?.(path.replace(/^\.\//, "").replace(/\/+$/, "")) === true;
+  const candidates = declaredFiles.filter((f) => !NEW_TEST_PATH.test(f) && !isDirectory(f)
+    && GREP_BODY_WITH_PATH.test(`x in ${f}`) && grepProofTargetNamesNoFile(f) === undefined);
   const fixes: string[] = [];
   let pattern: string;
   let path: string;
-  const split = GREP_BODY_WITH_PATH.exec(m[2]);
-  if (!split) {
+  const split = GREP_BODY_WITH_PATH.exec(m[2]) ?? /^(.*?)\s+in\s+(\S+)$/i.exec(m[2]);
+  const named = split !== null && (GREP_BODY_WITH_PATH.test(m[2]) || isDirectory(split[2]) || checkout.pathExists?.(split[2]) === true);
+  if (!named) {
     if (candidates.length !== 1 || m[2].trim() === "") return unchanged;
     [pattern, path] = [m[2], candidates[0]];
     fixes.push("grep-target");
   } else {
     [pattern, path] = [split[1], split[2]];
-    if (grepProofTargetNamesNoFile(path) !== undefined) {
+    if (isDirectory(path) || grepProofTargetNamesNoFile(path) !== undefined) {
       if (path.includes("..") || path.includes("*") || isAbsolute(path)) return unchanged;
+      if (!isDirectory(path) && checkout.pathExists?.(path.replace(/^\.\//, "")) === true) return unchanged;
       const dir = `${path.replace(/^\.\//, "").replace(/\/+$/, "")}/`;
       const under = candidates.filter((f) => f.replace(/^\.\//, "").startsWith(dir));
       if (under.length !== 1) return unchanged;
@@ -132,7 +152,8 @@ export function repairedGrepProof(proof: string, declaredFiles: readonly string[
     let unanchored = pattern.startsWith("^") ? pattern.slice(1) : pattern;
     // A final `$` after an even run of backslashes, none included, is unescaped: an anchor, not the text.
     if (/(?<!\\)(?:\\\\)*\$$/.test(unanchored)) unanchored = unanchored.slice(0, -1);
-    if (unanchored !== pattern && unanchored.trim() !== "" && breMetacharsIn(unanchored).blocking.length === 0) {
+    if (unanchored !== pattern && unanchored.trim() !== "" && breMetacharsIn(unanchored).blocking.length === 0
+      && !grepPatternReadsAsAbsence(unanchored)) {
       pattern = unanchored;
       fixes.push("grep-anchor");
     }
@@ -280,7 +301,7 @@ export function repairDraftedFragment(
           if (!isMap(criterion) || typeof criterionTarget !== "object" || criterionTarget === null) return;
           const proofNode = criterion.get("proof", true);
           if (!isScalar(proofNode) || typeof proofNode.value !== "string" || !proofNode.range) return;
-          const next = repairedGrepProof(proofNode.value, files);
+          const next = repairedGrepProof(proofNode.value, files, { pathIsDirectory: facts.pathIsDirectory, pathExists: facts.pathExists });
           if (next.fixes.length === 0) return;
           replaceScalar(proofNode, next.proof, JSON.stringify(next.proof), criterionTarget, "proof");
           for (const fix of next.fixes) fixed.add(fix);
