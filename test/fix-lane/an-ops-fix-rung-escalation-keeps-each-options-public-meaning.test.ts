@@ -36,7 +36,7 @@ type Scenario = Partial<Omit<FixRungOptions, "deps">> & { deps?: Partial<FixRung
 async function publish(t: TestContext, catalog: "ops" | "public", scenario: Scenario) {
   const root = mkdtempSync(join(tmpdir(), "rmd-fix-options-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const opened: Array<{ title: string; body: string }> = [];
+  const opened: Array<{ title: string; body: string; labels: string[] }> = [];
   const task = { id: taskId, title, catalog, files: ["src/fixture.ts"], acceptance: [{ claim, proof }] };
   const { deps, ...options } = scenario;
   const outcome = await runFixRung({
@@ -53,8 +53,8 @@ async function publish(t: TestContext, catalog: "ops" | "public", scenario: Scen
       push: () => {}, ledgerPath: join(root, "ledger.ndjson"),
       issues: {
         listOpen: () => [],
-        create: (title, body) => {
-          opened.push({ title, body });
+        create: (title, body, labels) => {
+          opened.push({ title, body, labels });
           return "https://github.com/fixture/remudero/issues/99";
         },
       },
@@ -121,7 +121,7 @@ test("W1-T14815 criterion 1: the fix rung publishes distinct fixed descriptions 
     ]],
     [takeover, [
       "- **yield** — Leave the branch to the person who pushed the current head.",
-      "- **confirm-takeover** — Confirm the push was expected and rerun `rmd fix` on the current head.",
+      "- **confirm-takeover** — Confirm the push was expected so the fix rung can resume on the current head.",
     ]],
     [dirtyTree, [
       `- **discard** — ${title}`,
@@ -129,10 +129,10 @@ test("W1-T14815 criterion 1: the fix rung publishes distinct fixed descriptions 
     ]],
     [designHold, [
       "- **repair-cause** — Resolve the underlying blocker so the fix lane can resume on a new head.",
-      "- **hand-fix** — Repair the PR by hand and push the fix to the same branch.",
+      "- **hand-fix** — Make a manual repair to the pull request, then push it to the same branch.",
     ]],
     [progressStop, [
-      "- **hand-fix** — Repair the PR by hand and push the fix to the same branch.",
+      "- **hand-fix** — Make a manual repair to the pull request, then push it to the same branch.",
       "- **close** — Close the PR and re-scope the task.",
     ]],
     [reviewConflict, [
@@ -145,6 +145,12 @@ test("W1-T14815 criterion 1: the fix rung publishes distinct fixed descriptions 
     const { issue } = await publish(t, "ops", scenario);
     const options = section(issue.body, "Options").split("\n");
     assert.deepEqual(options, expected);
+    if (options.some((option) => option.startsWith("- **confirm-takeover**")) ||
+        options.some((option) => option.startsWith("- **hand-fix**"))) {
+      assert.ok(issue.labels.includes("needs-question"), `expected needs-question, got ${issue.labels.join(", ")}`);
+      assert.ok(!issue.labels.includes("needs-action"), `unexpected needs-action label: ${issue.labels.join(", ")}`);
+      assert.ok(issue.body.includes("**To answer:** reply on this issue"), "question reply instructions remain published");
+    }
     for (const option of options) {
       const [label, detail] = option.split(" — ");
       if (detail !== title) descriptions.set(label!, detail!);
@@ -162,7 +168,7 @@ test("W1-T14815 criterion 2: ops issues keep the title fallback and scrub privat
   assert.equal(issue.body.split("\n")[0], publicSummary);
   assert.equal(section(issue.body, "Details"), `- ${claim}`);
   assert.equal(section(issue.body, "Recommendation"), "hand-fix");
-  assert.match(section(issue.body, "Options"), /^- \*\*hand-fix\*\* — Repair the PR by hand and push the fix to the same branch\./);
+  assert.match(section(issue.body, "Options"), /^- \*\*hand-fix\*\* — Make a manual repair to the pull request, then push it to the same branch\./);
   for (const privateText of [loop, reason, proof, "private review finding", runId, "## Decision Summary", "**Run:**"]) {
     assert.ok(!issue.body.includes(privateText), `published ${privateText}`);
   }

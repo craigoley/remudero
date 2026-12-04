@@ -2649,9 +2649,9 @@ async function readProofAssertionRemovals(
 const FIX_RUNG_PUBLIC_OPTION_DETAILS: ReadonlyMap<string, string> = new Map([
   ["adopt", "Confirm the local changes are intentional and keep them when resuming the fix rung."],
   ["yield", "Leave the branch to the person who pushed the current head."],
-  ["confirm-takeover", "Confirm the push was expected and rerun `rmd fix` on the current head."],
+  ["confirm-takeover", "Confirm the push was expected so the fix rung can resume on the current head."],
   ["repair-cause", "Resolve the underlying blocker so the fix lane can resume on a new head."],
-  ["hand-fix", "Repair the PR by hand and push the fix to the same branch."],
+  ["hand-fix", "Make a manual repair to the pull request, then push it to the same branch."],
   ["close", "Close the PR and re-scope the task."],
   ["route-repair", "Send the needed changes to their owner or file a separate repair task."],
   ["revise-pr", "Explicitly grant the needed scope to this PR and resume its fix lane."],
