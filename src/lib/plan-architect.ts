@@ -1,5 +1,9 @@
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, posix } from "node:path";
+import { isMap, isSeq, parseDocument, type Node } from "yaml";
 import { runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
 import { checkCommitMessage, shapeCommitMessage } from "./commit-message.js";
+import { writeAtomic } from "./fs-race-safe.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import type { Escalation, EscalationOption } from "./escalate.js";
 import { grillChoiceError, parseGrillFalsifier, parseGrillOptions, parseGrillRecommendation } from "./grill-choices.js";
@@ -409,7 +413,7 @@ export function unreservedFiledIds(diff: string, reservedIds: string[]): string[
   return out;
 }
 
-// ── Deterministic decision (pure) ────────────────────────────────────────────
+// ── Deterministic decision ──────────────────────────────────────────────────
 
 export interface DecidePlanInput {
   verdict: PlanVerdict | null;
@@ -425,7 +429,7 @@ export type PlanDecision =
   | { action: "error"; reason: string };
 
 /**
- * The three-way verdict as a PURE function — the SINGLE definition invoked for all three
+ * The three-way verdict is the single definition invoked for all three
  * modes (mirrors {@link "./triage.js".decideTriage}): ground truth is what FILES the worker
  * actually touched, cross-checked against its declared verdict AND against plan scope — an
  * inconsistency (e.g. claiming CLEAR while also editing plan/tasks.yaml, or touching src/)
@@ -446,7 +450,7 @@ export function decidePlanArchitect(input: DecidePlanInput): PlanDecision {
     if (input.changedFiles.length > 0) {
       return { action: "error", reason: `CLEAR but files were changed: ${input.changedFiles.join(", ")}` };
     }
-    return { action: "no_action", detail: input.verdict.note };
+    return { action: "no_action", detail: input.verdict.note + noAdmissibleProductTask() };
   }
   if (input.verdict.kind === "grill") {
     if (input.changedFiles.length > 0) {
@@ -459,9 +463,10 @@ export function decidePlanArchitect(input: DecidePlanInput): PlanDecision {
   }
   // proposed
   if (input.changedFiles.length === 0) {
-    return { action: "error", reason: "PROPOSED but no plan files were changed" };
+    return { action: "error", reason: "PROPOSED but no plan files were changed" + noAdmissibleProductTask() };
   }
-  return { action: "propose", detail: input.verdict.summary, files: input.changedFiles };
+  const note = input.changedFiles.some(isProductTaskShard) ? "" : noAdmissibleProductTask();
+  return { action: "propose", detail: input.verdict.summary + note, files: input.changedFiles };
 }
 
 /**
@@ -475,10 +480,28 @@ export function decidePlanArchitect(input: DecidePlanInput): PlanDecision {
 export function formatPlanVerdictLine(mode: PlanMode, decision: PlanDecision): string {
   if (decision.action === "no_action") return `--mode=${mode}: CLEAR — ${decision.detail}`;
   if (decision.action === "grill") {
-    return `--mode=${mode}: GRILL — ${decision.detail} (interactive/async delivery is W1-T42's job)`;
+    return `--mode=${mode}: GRILL — ${decision.detail} (interactive/async delivery is W1-T42's job)${noAdmissibleProductTask()}`;
   }
   if (decision.action === "propose") return `--mode=${mode}: PROPOSED — ${decision.detail}`;
   return `--mode=${mode}: ERROR — ${decision.reason}`;
+}
+
+const productShardDirectory = "plan/tasks.d";
+const isProductTaskShard = (path: string) => posix.dirname(path) === productShardDirectory && /\.ya?ml$/.test(path);
+
+/** The gateway launches a fresh plan CLI with the frozen brief as a single argument. */
+function productPlanInvocationStamp() {
+  const [command, modeFlag, brief, repoFlag, root, ...extra] = process.argv.slice(2);
+  if (extra.length || command !== "plan" || repoFlag !== "--repo-root" || !root || !isAbsolute(root) ||
+    (modeFlag !== "--mode=create" && modeFlag !== "--mode=clarify") || brief === undefined) return undefined;
+  const approved = /(?:^|\n)(Approved product brief:\n\{\n(?: {2}[^\n]*\n)+\})(?=\n|$)/.exec(brief)?.[1];
+  const origin = /(?:^|\n)(Task origin: product-plan#prd_[a-f0-9]{32}\/pplan-([a-f0-9]{24}))\n\nOperation: \2[a-f0-9]{40}(?=\n|$)/.exec(brief)?.[1];
+  if (approved === undefined || origin === undefined) return undefined;
+  return { mode: modeFlag === "--mode=clarify" ? "clarify" : "create", approved, origin } as const;
+}
+
+function noAdmissibleProductTask(): string {
+  return productPlanInvocationStamp()?.mode === "clarify" ? " — no task is admissible" : "";
 }
 
 // ── THE GRILL: the needs-human escalation payload (W1-T42, wired by W1-T354) ────────────────
@@ -588,6 +611,7 @@ export function applyPlanProposalCommit(
     log,
     stepPrefix: "plan_commit",
     optionalPath: MASTER_PLAN,
+    productStamp: productPlanInvocationStamp(),
     ...(git ? { git } : {}),
   });
 }
@@ -635,6 +659,7 @@ export function gitAddAndCommitWithRollback(
     stepPrefix: string;
     /** W1-T14413: an `addArgs` path the commit stages only when it is present or tracked. */
     optionalPath?: string;
+    productStamp?: ReturnType<typeof productPlanInvocationStamp>;
     /** Test seam; production is {@link leafPlanCommitGit}. */
     git?: PlanCommitGit;
   },
@@ -651,6 +676,7 @@ function* planCommitSteps(
     log: (step: string, extra?: Record<string, unknown>) => void;
     stepPrefix: string;
     optionalPath?: string;
+    productStamp?: ReturnType<typeof productPlanInvocationStamp>;
     /** Test seam; production is {@link leafPlanCommitGit}. */
     git?: (cwd: string, args: string[], stdio: "inherit" | "pipe") => string | Promise<string>;
   },
@@ -679,6 +705,13 @@ function* planCommitSteps(
     (yield* step(() => git(cwd, ["add", ...addArgs.filter((arg) => arg !== optional)], stdio)));
   }
   try {
+    const stamp = opts.productStamp;
+    if (stamp) {
+      const names = yield* step(() => git(cwd, ["diff", "--cached", "--name-only", "--no-renames",
+        "--diff-filter=AMT", "-z", "HEAD", "--", productShardDirectory], "pipe"));
+      const stamped = stampProductTaskShards(cwd, names.split("\0").filter(isProductTaskShard), stamp);
+      if (stamped.length > 0) yield* step(() => git(cwd, ["--literal-pathspecs", "add", "--", ...stamped], stdio));
+    }
     (yield* step(() => git(cwd, ["commit", "-m", commitMessage], stdio)));
   } catch (commitError) {
     if (preTree !== null) {
@@ -700,6 +733,38 @@ function* planCommitSteps(
   }
 }
 
+function stampProductTaskShards(cwd: string, paths: string[], stamp: NonNullable<ReturnType<typeof productPlanInvocationStamp>>): string[] {
+  if (paths.length === 0) return [];
+  const directory = join(realpathSync(cwd), productShardDirectory);
+  if (realpathSync(directory) !== directory) throw new Error("product task shard directory must be inside the plan worktree");
+  const updated = paths.flatMap((path) => {
+    const file = join(cwd, path);
+    const stat = lstatSync(file);
+    if (!stat.isFile()) throw new Error(`product task shard is not a regular file: ${path}`);
+    const doc = parseDocument<Node>(readFileSync(file, "utf8"));
+    const list = doc.contents;
+    if (doc.errors.length > 0 || !isSeq(list)) throw new Error(`cannot stamp product task shard: ${path}`);
+    const tasks = doc.toJS() as Array<{ id?: string; design?: unknown }>;
+    let changed = false;
+    for (const [index, task] of list.items.entries()) {
+      if (!isMap(task) || typeof tasks[index]?.id !== "string") throw new Error(`cannot stamp product task in ${path}`);
+      const design = tasks[index].design;
+      const prior = typeof design === "string" ? design : "";
+      const missing = [
+        ...(prior.includes(stamp.approved) ? [] : [stamp.approved]),
+        ...(prior.split("\n").includes(stamp.origin) ? [] : [stamp.origin]),
+      ];
+      if (missing.length === 0) continue;
+      task.set("design", [prior, ...missing].filter(Boolean).join("\n\n"));
+      changed = true;
+    }
+    if (!changed) return [];
+    return [{ path, file, text: doc.toString({ lineWidth: 0 }), mode: stat.mode & 0o777 }];
+  });
+  for (const { file, text, mode } of updated) writeAtomic(file, text, { mode });
+  return updated.map(({ path }) => path);
+}
+
 export const leafPlanCommitGitAsync = (cwd: string, args: string[], stdio: "inherit" | "pipe"): Promise<string> =>
   hostWorktreeGitAsync(cwd, args, { stdio: stdio === "inherit" ? "inherit-stdout" : "pipe" });
 
@@ -710,5 +775,6 @@ export function applyPlanProposalCommitAsync(
 ): Promise<void> {
   return runStepsAsync(planCommitSteps(cwd, ["-A", "--", "plan/", MASTER_PLAN], commitMessage, {
     stdio: "inherit", log, stepPrefix: "plan_commit", optionalPath: MASTER_PLAN, git,
+    productStamp: productPlanInvocationStamp(),
   }));
 }
