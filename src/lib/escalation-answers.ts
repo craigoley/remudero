@@ -131,6 +131,8 @@ export interface EscalationAnswerGateway {
   listReactions?(issueNumber: number, issueUrl?: string): EscalationIssueReaction[] | Promise<EscalationIssueReaction[]>;
   /** The repository owner's GitHub login, used for reactions when no operator list is set. */
   readonly ownerLogin?: string;
+  /** In a routed pool, use the owner of the repository that holds this issue. */
+  ownerLoginForIssue?(issueUrl: string): string | undefined;
   /** Explicit human principals from validated config; when present replaces owner inference on both channels. */
   readonly operatorLogins?: readonly string[];
   /** Whether `login` holds admin permission on the issue's repository. Throws on an unreadable
@@ -244,6 +246,7 @@ export function ghEscalationAnswerGateway(
         return since === undefined ? { newestUpdatedAt }
           : { issueNumbers: [...issueNumbers], newestUpdatedAt };
       },
+      ownerLoginForIssue(issueUrl) { return byUrl(issueUrl).ownerLogin; },
       listReactions(issueNumber, issueUrl) { return byUrl(issueUrl).listReactions?.(issueNumber, issueUrl) ?? []; },
       isRepoAdmin(login, issueUrl) { return byUrl(issueUrl).isRepoAdmin?.(login, issueUrl) ?? Promise.resolve(false); },
       reactPlusOne(commentId, issueUrl) { byUrl(issueUrl).reactPlusOne(commentId, issueUrl); },
@@ -292,7 +295,7 @@ export function ghEscalationAnswerGateway(
         read.catch(() => {
           // deliberate: a failed read is not cached, so the next pass reads it again rather than
           // inheriting a refusal; the caller sees the same rejection through `read` and counts it.
-          adminReads.delete(key);
+          if (adminReads.get(key) === read) adminReads.delete(key);
         });
         adminReads.set(key, read);
       }
@@ -302,6 +305,7 @@ export function ghEscalationAnswerGateway(
     // repository itself included; unrouted, it is the repository's own gateway, unfiltered and unstamped.
     refusalIssues: scopedToCodeRepository(refusalRaw, repoArg, codeRepository, routed),
     async listOpen(label) {
+      adminReads.clear(); // Share permission reads within a walk and recheck authority on the next one.
       const raw = await readText(labelledIssuesRestArgs(repoArg, label, "open"));
       const listed = parseLabelledIssuesRest(raw);
       const rows = splitConcatenatedJsonPages(raw).flatMap(chunk => JSON.parse(chunk)) as Array<RestCommentRow & {
@@ -825,8 +829,6 @@ export async function readEscalationAnswers(
     stage = "recorded_origins";
     const recordedOrigins = recordedQuestionStoreOrigins(root);
     stage = "answer_parse";
-    const reactionRefusal = (reaction: EscalationIssueReaction) => operatorRefusal(reaction, gateway.operatorLogins,
-      reaction.authorLogin.toLowerCase() === gateway.ownerLogin?.toLowerCase());
     /** Land one ACCEPTED answer (a comment or a reaction) in the shared store — design (ii)'s "one
      *  sink, whichever channel answered", now three channels deep. */
     const landAnswer = async (taskId: string, origin: string, answer: string, authorLogin: string, subject?: FeedbackAdmissionSubject,
@@ -879,7 +881,12 @@ export async function readEscalationAnswers(
       }
       // Resolve reaction permissions before landing answers so an unreadable permission defers the issue.
       let reactions: EscalationIssueReaction[] = [];
-      if (gateway.listReactions && (gateway.ownerLogin || gateway.operatorLogins !== undefined || gateway.isRepoAdmin)) {
+      const ownerLogin = gateway.operatorLogins === undefined
+        ? (gateway.ownerLoginForIssue?.(issue.url) ?? gateway.ownerLogin)?.toLowerCase()
+        : undefined;
+      const reactionRefusal = (reaction: EscalationIssueReaction) => operatorRefusal(reaction, gateway.operatorLogins,
+        reaction.authorLogin.toLowerCase() === ownerLogin);
+      if (gateway.listReactions && (ownerLogin || gateway.operatorLogins !== undefined || gateway.isRepoAdmin)) {
         try {
           reactions = listedNone(issue.listedReactions) ? [] : await gateway.listReactions(issue.number, issue.url);
         } catch {
@@ -892,7 +899,7 @@ export async function readEscalationAnswers(
           if (reactionRefusal(reaction) !== "not-owner" || !reaction.authorLogin ||
               !reactionAnswerText(reaction.content, issue.body ?? "")) continue;
           try {
-            if (await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) adminReactions.add(reaction);
+            if ((await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) === true) adminReactions.add(reaction);
           } catch (error) {
             unreadable++;
             reactionPermissionFailures.push({

@@ -127,6 +127,53 @@ test("W1-T15283 criterion 1: admin reactions land with repository-admin authorit
   assert.deepEqual(malformed.rows, []);
 });
 
+test("W1-T15283 criterion 1: routed reaction authority follows the issue repository and is rechecked on the next sweep", async t => {
+  useFixtureHome(t);
+  const legacyRepo = "legacy/code";
+  const legacyUrl = `https://github.com/${legacyRepo}/issues/43`;
+  const root = ownedFixtureDir(t, "routed-reaction-authority").dir;
+  const permissions: string[] = [];
+  const landed: unknown[][] = [];
+  let sweep = 0;
+  const gateway = ghEscalationAnswerGateway("acme", "ops", async ([verb, path]) => {
+    assert.equal(verb, "api");
+    if (path?.startsWith(`repos/${REPO}/issues?`)) return "[]";
+    if (path?.startsWith(`repos/${legacyRepo}/issues?`)) return JSON.stringify([{
+      number: 43, html_url: legacyUrl, state: "open", title: "Choose a repair", body: question.body,
+      labels: [{ name: "needs-question" }], comments: 0, reactions: { total_count: 3 },
+    }]);
+    if (path === `repos/${legacyRepo}/issues/43/reactions?per_page=100`) {
+      return JSON.stringify([reaction(3 * sweep, "legacy"), reaction(3 * sweep + 1, "acme"), reaction(3 * sweep + 2, "admin")]);
+    }
+    const login = new RegExp(`^repos/${legacyRepo}/collaborators/([^/]+)/permission$`).exec(path!)?.[1];
+    assert.ok(login, path);
+    permissions.push(login);
+    if (login === "admin" && sweep === 3) throw new Error("permission HTTP 502");
+    return JSON.stringify({ permission: login === "admin" && sweep === 1 ? "admin" : "read" });
+  }, undefined, undefined, legacyRepo, [legacyRepo]);
+  Object.assign(gateway, { refusalIssues: undefined, listCommentsSince: undefined, acknowledgeIssueReaction: () => {} });
+  const pass = () => readEscalationAnswers(root, "RUN", gateway, {
+    ledgerPath: join(root, "ledger.ndjson"),
+    writeLedger: (_path, row) => { landed.push([row.origin, row.authority]); },
+  }, clock);
+
+  sweep = 1;
+  assert.deepEqual(await pass(), { accepted: 2, ignored: 0, unreadable: 0 });
+  sweep = 2;
+  assert.deepEqual(await pass(), { accepted: 1, ignored: 0, unreadable: 0 });
+  sweep = 3;
+  assert.deepEqual(await pass(), {
+    accepted: 0, ignored: 0, unreadable: 1,
+    reactionPermissionFailures: [{ issue_url: legacyUrl, author_login: "admin", reason: "permission HTTP 502" }],
+  });
+  assert.deepEqual(permissions, ["acme", "admin", "acme", "admin", "acme", "admin"]);
+  assert.deepEqual(landed, [
+    ["issue#43:reaction:3", "repository-owner"],
+    ["issue#43:reaction:5", "repository-admin"],
+    ["issue#43:reaction:6", "repository-owner"],
+  ]);
+});
+
 test("W1-T15283 criterion 2: admin speech keeps issues and unreadable permissions prevent closing and refreshing", async t => {
   useFixtureHome(t);
   let unavailable = true;
