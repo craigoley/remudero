@@ -10,13 +10,15 @@
  * checks that cause redrafts from the newest of them.
  */
 
-/** The steps of one proposal's draft that its account folds in; every other step is ignored. */
-export const DRAFT_ACCOUNT_STEPS = ["inbox.draft_synthesized", "inbox.draft_relint", "inbox.draft_autofixed",
-  "inbox.draft_escalated"] as const;
+/** The rows of one proposal's draft that its account folds in; every other step is ignored. Attempts and cost are not
+ *  rows: {@link finalizeDraftAttempt} counts them once per spawn. */
+export const DRAFT_ACCOUNT_STEPS = ["inbox.draft_relint", "inbox.draft_autofixed", "inbox.draft_escalated"] as const;
 
 /** The parts of a worker result's receipt the account reads; a `WorkerResult` satisfies it. */
 interface DraftWorkerReceipt {
   isError: boolean;
+  provider?: string;
+  requestEfforts?: readonly { requests: number }[];
   budgetRefused?: boolean;
   budgetReservedUsd?: number;
   budgetSettledUsd?: number;
@@ -26,16 +28,20 @@ interface DraftWorkerReceipt {
   sessionId: string;
   text: string;
   blocks: readonly unknown[];
+  notStarted?: string;
 }
 
 /**
  * True when a worker result's own receipt proves the provider ran no request: the zero-work budget refusal the draft
  * router keeps out of its quality samples (worker.ts `notInvokedBudgetRefusal`, repeated here because worker.ts is
- * outside this change). A cash request refused at its budget reservation still writes `inbox.draft_synthesized`, so the
- * rung keeps that row out of the account. `budgetRefused` alone does not qualify: a refusal after paid turns, or an
- * answer whose usage went unreported, still spent an attempt.
+ * outside this change). `budgetRefused` alone does not qualify: a refusal after paid turns, or an answer whose usage
+ * went unreported, still spent an attempt.
  */
 export function draftWorkerRanNoRequest(result: DraftWorkerReceipt): boolean {
+  // Cash receipts record each actual transport call. An empty, present list proves a pre-transport refusal.
+  if (result.provider === "cash" && Array.isArray(result.requestEfforts)) {
+    return result.requestEfforts.reduce((total, row) => total + row.requests, 0) === 0;
+  }
   return result.isError && result.budgetRefused === true &&
     result.budgetReservedUsd === 0 && result.budgetSettledUsd === 0 && result.costUsd === 0 &&
     result.tokens.input === 0 && result.tokens.output === 0 && result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0 &&
@@ -53,10 +59,10 @@ export interface DraftAccount {
   relintChecks: Record<string, number>;
   /** The checks still failing on the draft that was kept; undefined until the rung settles it. */
   unresolved?: string[];
-  /** The lowest attempt this account synthesized, less the slots before it that ran no request: above 1 on a resume. */
+  /** The lowest numbered attempt this pass spawned: above 1 when the rung resumed a saved cash attempt. */
   firstAttempt?: number;
-  /** Attempt slots whose worker ran no request; the next attempt that ran one takes their place. */
-  unspent?: number;
+  /** Whether the newest spawn ran a request: only a draft a request produced can cause a redraft. */
+  lastRan?: boolean;
 }
 
 export type DraftAccounts = Map<string, DraftAccount>;
@@ -77,9 +83,32 @@ function redraft(found: DraftAccount, extra: Record<string, unknown> | undefined
   for (const check of new Set(checks)) found.relintChecks[check] = (found.relintChecks[check] ?? 0) + 1;
 }
 
-/** A cash ladder rung that answered and was paid, then fell through to another deployment, is spend the final row omits. */
-export function observeDraftFallback(accounts: DraftAccounts, proposalId: string, result: Pick<DraftWorkerReceipt, "costUsd">): void {
-  if (Number.isFinite(result.costUsd) && result.costUsd > 0) account(accounts, proposalId).costUsd += result.costUsd;
+/** The cash ladder rungs one spawn ran before it fell through to another deployment. */
+export interface DraftFallthrough { ran: boolean; costUsd: number }
+
+export const draftFallthrough = (): DraftFallthrough => ({ ran: false, costUsd: 0 });
+
+/** A rung that fell through still ran its request and spent its cost, which the spawn's own result omits. */
+export function observeDraftFallback(fallthrough: DraftFallthrough, result: DraftWorkerReceipt): void {
+  if (draftWorkerRanNoRequest(result)) return;
+  fallthrough.ran = true;
+  if (Number.isFinite(result.costUsd) && result.costUsd > 0) fallthrough.costUsd += result.costUsd;
+}
+
+/**
+ * THE ONE PLACE AN ATTEMPT IS COUNTED: once per draft spawn, however the spawn ended (an answer, a cash-fit refusal
+ * after a paid rung, a throw). A spawn is an attempt when any of its rungs ran a request; its cost is every rung's.
+ * `attempt` numbers a ladder spawn (a rescue passes none), so a resumed attempt above 1 is never a first try.
+ */
+export function finalizeDraftAttempt(accounts: DraftAccounts, proposalId: string, attempt: number | undefined,
+  fallthrough: DraftFallthrough | undefined, worker: DraftWorkerReceipt | undefined): void {
+  const found = account(accounts, proposalId);
+  if (attempt !== undefined) found.firstAttempt = Math.min(found.firstAttempt ?? attempt, attempt);
+  const answered = worker !== undefined && !worker.notStarted && !draftWorkerRanNoRequest(worker);
+  found.lastRan = answered || fallthrough?.ran === true;
+  if (!found.lastRan) return;
+  found.attempts++;
+  found.costUsd += (fallthrough?.costUsd ?? 0) + (answered && Number.isFinite(worker.costUsd) ? worker.costUsd : 0);
 }
 
 /** Folds one ledger row the draft rung wrote into its proposal's account. */
@@ -87,16 +116,6 @@ export function observeDraftAccount(accounts: DraftAccounts, step: string, extra
   const proposalId = extra?.proposal_id;
   if (typeof proposalId !== "string" || !proposalId) return;
   switch (step) {
-    case "inbox.draft_synthesized": {
-      const found = account(accounts, proposalId);
-      found.attempts++;
-      if (typeof extra?.cost_usd === "number" && Number.isFinite(extra.cost_usd)) found.costUsd += extra.cost_usd;
-      if (typeof extra?.attempt === "number" && Number.isInteger(extra.attempt) && extra.attempt > 0) {
-        const slot = extra.attempt - (found.unspent ?? 0);
-        found.firstAttempt = Math.min(found.firstAttempt ?? slot, slot);
-      }
-      return;
-    }
     case "inbox.draft_relint":
       redraft(account(accounts, proposalId), extra);
       return;
@@ -106,20 +125,12 @@ export function observeDraftAccount(accounts: DraftAccounts, step: string, extra
     case "inbox.draft_escalated": {
       const found = account(accounts, proposalId);
       found.escalated = true;
-      // A rescue of a draft still dirty, or missing its fragment, after the bounded attempts is one more redraft.
+      // A rescue of a draft still dirty, or missing its fragment, after the bounded attempts is one more redraft. The rung
+      // names checks only for a draft a request produced: after a spawn that ran none, the rescue is the first answer.
       if (Array.isArray(extra?.checks)) redraft(found, extra);
       return;
     }
   }
-}
-
-/**
- * An attempt slot that ran no request (a cash refusal at its reservation, or a skip before transport): the next attempt
- * that does run takes the slot, so a rescue that answers in its place is that slot's attempt, not a redraft of it.
- */
-export function skipDraftAttempt(accounts: DraftAccounts, proposalId: string): void {
-  const found = account(accounts, proposalId);
-  found.unspent = (found.unspent ?? 0) + 1;
 }
 
 /** Records the checks still failing on the draft the rung keeps. */
@@ -141,9 +152,9 @@ export function draftAccountRow(found: DraftAccount | undefined, proposalId: str
     relints: found.relints,
     autofixed: found.autofixed,
     escalated: found.escalated,
-    // A resumed cash attempt above 1 answered an earlier attempt's redraft, so it is never the first try. An escalation
-    // counts as a redraft only when it carries checks; one standing in for a slot that ran no request is the first try.
-    first_try_clean: result === "clean" && found.relints === 0 && (found.firstAttempt ?? 1) === 1,
+    // Clean on the first request that ran: one attempt, kept clean. A resumed cash attempt above 1 answered an earlier
+    // attempt's redraft, so it is never the first try. A rescue that was the only request is.
+    first_try_clean: result === "clean" && found.attempts === 1 && (found.firstAttempt ?? 1) === 1,
     cost_usd: Math.round(found.costUsd * 1e6) / 1e6,
     relint_checks: found.relintChecks,
     unresolved_checks: unresolved,
