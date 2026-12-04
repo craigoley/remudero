@@ -96,7 +96,7 @@ import {
   type InjectCoverageImprovementResult,
 } from "./coverage-improvement.js";
 import { handRunCensus, type HandRunCensusCadenceOpts, type HandRunCensusCadenceResult } from "./hand-run-census.js";
-import { lintPlan, lintTask, type LintResult } from "./task-linter.js";
+import { lintPlan, type LintResult } from "./task-linter.js";
 import { machineShardDesign, machineShardFilingRefusal, machineShardHeaderLines, machineShardLint } from "./machine-filing.js";
 import { mechanicalRulingRow, type MechanicalDecision } from "./mechanical-rulings.js";
 import { isRulingShaped, parkedEscalation } from "./machine-filing-judge.js";
@@ -1650,14 +1650,6 @@ export type PlanReconcileHold = (checkoutRoot: string, records: readonly PlanRec
 export type PlanReconcileLint = (plan: Plan, only: ReadonlySet<string>, checkoutRoot: string) => Map<string, LintResult>;
 
 const lintAsTheShardCensus: PlanReconcileLint = (plan, only, root) => lintPlan(plan, () => ({ moduleExists: (rel) => existsSync(join(root, rel)) }), only);
-
-/** Match the ops gate's core-lint step, which checks changed core-dispatched shards individually. */
-export function opsPlanReconcileBaseLintRules(task: Task): string[] {
-  if (task.repo !== "remudero" || !/^tasks\.d\/[^/]+\.yaml$/.test(task.sourcePath ?? "")) return [];
-  return lintTask(task, { proofResolvability: "warn" }).violations
-    .filter(violation => violation.severity === "block")
-    .map(violation => violation.check);
-}
 
 /** W1-T11175: hold each flip whose task newly gains a blocking lint rule, so one bad flip cannot refuse the rest. */
 export function planReconcileLintHold(lint: PlanReconcileLint = lintAsTheShardCensus): PlanReconcileHold {
