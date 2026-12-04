@@ -285,8 +285,11 @@ export function registerSolModelExperiment(stateDir: string, rows: readonly Row[
   return solModelExperiment(first);
 }
 
+/** `fixLearnerReread`: the fix learner's own Codex re-read, never the operator's console preference (W1-T13447 review). */
 export type SolModelExclusion = "genericUnit" | "terraProtocol" | "terraProtocolUnreadable" | "economy"
-  | "cash" | "claude" | "outsideSolSeat" | "operatorPreference" | "switchback";
+  | "cash" | "claude" | "outsideSolSeat" | "operatorPreference" | "switchback" | "fixLearnerReread";
+/** Every reason is counted; the learner's re-read appears only once one happened, since the stand-aside makes it rare. */
+export type SolModelExclusionCounts = Record<Exclude<SolModelExclusion, "fixLearnerReread">, number> & { fixLearnerReread?: number };
 
 export function solModelSeatExclusion(input: {
   stateDir: string; taskId?: string; capability?: string; effort?: string; currentSol?: string; nowMs: number;
@@ -324,6 +327,12 @@ export interface SolModelAssignment {
   assignedModel: string;
   seed: string;
 }
+
+/** What the Codex model selection decided for the Sol trial; the spawn writes it to the ledger once. */
+export type SolModelTrialDecision =
+  | { experimentId: typeof SOL_MODEL_TRIAL_ID; excluded: SolModelExclusion }
+  | { experimentId: typeof SOL_MODEL_TRIAL_ID; taskId: string; assignment: SolModelAssignment; considered: string[];
+    requestedCrossover: boolean };
 
 export function codexExperimentArmForTask(input: {
   stateDir: string; taskId: string; provider: string; capability?: string; effort?: string;
@@ -720,7 +729,7 @@ type SolMetric = typeof solMetrics[number];
 type SolOutcomes = Record<SolMetric, number>;
 type SolInterval = { lower: number; upper: number; confidence: number; method: "task-bootstrap" };
 type SolDifferences = Record<SolMetric, (SolInterval & { difference: number }) | null>;
-type SolArmResult = { arm: SolModelArm; model: string; tasks: number; first_pass_success: number | null;
+type SolArmResult = { arm: SolModelArm; model: string; tasks: number; in_flight: number; first_pass_success: number | null;
   repair_rounds_mean: number | null; merged: number; merge_rate: number | null; intervals: Record<SolMetric, SolInterval | null> };
 export interface SolModelExperimentResult {
   id: typeof SOL_MODEL_TRIAL_ID;
@@ -735,7 +744,9 @@ export interface SolModelExperimentResult {
   pooledFirstPass: { successes: number; tasks: number };
   arms: SolArmResult[];
   differences: SolDifferences;
-  excludedAssignments: Record<SolModelExclusion, number>;
+  excludedAssignments: SolModelExclusionCounts;
+  /** Assigned tasks with no settled outcome yet (no merge, and a pull request still open or none opened): never scored. */
+  inFlightTasks: number;
   providerCrossTab: Array<{ epoch: string; providerArm: string; modelArm: SolModelArm; tasks: number }>;
   effortCrossTab: Array<{ effort: string; modelArm: SolModelArm; tasks: number }>;
   assignments: number;
@@ -797,7 +808,7 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
   const within = (at: number) => at >= start && at < end;
   const stamp = (row: Row) => Date.parse(str(row.ts) ?? "");
   const ordered = rows.filter(row => within(stamp(row))).sort((a, b) => stamp(a) - stamp(b));
-  const first = new Map<string, { arm: SolModelArm; at: number; rounds: Set<string>; mergedAt?: number }>();
+  const first = new Map<string, { arm: SolModelArm; at: number; rounds: Set<string>; mergedAt?: number; pulls: Set<string> }>();
   const assignments = new Map<string, { task: string; requestedCrossover: boolean }>();
   const receipts = new Map<string, Row>();
   const providerArms = new Map<string, { epoch: string; providerArm: string; modelArm: SolModelArm; tasks: number }>();
@@ -805,7 +816,7 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
   const providerTasks = new Set<string>();
   const effortTasks = new Set<string>();
   const prTasks = new Map<string, string>();
-  const excludedAssignments: Record<SolModelExclusion, number> = { genericUnit: 0, terraProtocol: 0, terraProtocolUnreadable: 0,
+  const excludedAssignments: SolModelExclusionCounts = { genericUnit: 0, terraProtocol: 0, terraProtocolUnreadable: 0,
     economy: 0, cash: 0, claude: 0, outsideSolSeat: 0, operatorPreference: 0, switchback: 0 };
   for (const row of ordered) {
     const task = experimentTaskIdentity(str(row.task_id));
@@ -813,15 +824,17 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
     const itt = record(row.experiment);
     const url = str(row.pr_url);
     if (url && task && (row.step === "pr.opened" || row.step === "verdict.merged")) prTasks.set(url, task);
-    if (row.step === "codex_experiment.excluded" && row.experiment_id === experiment.id && typeof row.reason === "string"
-      && Object.hasOwn(excludedAssignments, row.reason)) excludedAssignments[row.reason as SolModelExclusion] += 1;
+    if (row.step === "codex_experiment.excluded" && row.experiment_id === experiment.id && row.reason === "fixLearnerReread") {
+      excludedAssignments.fixLearnerReread = (excludedAssignments.fixLearnerReread ?? 0) + 1;
+    } else if (row.step === "codex_experiment.excluded" && row.experiment_id === experiment.id && typeof row.reason === "string"
+      && Object.hasOwn(excludedAssignments, row.reason)) excludedAssignments[row.reason as Exclude<SolModelExclusion, "fixLearnerReread">] += 1;
     if (itt.id !== experiment.id || !id || !task) continue;
     if (row.step === "codex_experiment.receipt") receipts.set(id, row);
     if (row.step !== "codex_experiment.assignment" || assignments.has(id)) continue;
     const { arm, probability } = experimentArmForTask(experiment, task);
     if (itt.assignedArm !== arm || itt.assignedProbability !== probability) continue;
     assignments.set(id, { task, requestedCrossover: row.requested_crossover === true });
-    if (!first.has(task)) first.set(task, { arm, at: stamp(row), rounds: new Set() });
+    if (!first.has(task)) first.set(task, { arm, at: stamp(row), rounds: new Set(), pulls: new Set() });
     const effort = str(row.effort);
     const unit = JSON.stringify([task, effort]);
     if (effort && !effortTasks.has(unit)) {
@@ -832,12 +845,23 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
       effortArms.set(key, cell);
     }
   }
+  for (const [url, taskId] of prTasks) first.get(taskId)?.pulls.add(url);
+  const closed = new Set<string>();
   for (const row of rows) {
+    if (row.step === "pr.terminal" && row.state === "closed" && str(row.pr_url)) {
+      const task = first.get(prTasks.get(str(row.pr_url)!) ?? "");
+      const at = str(row.closed_at) ? Date.parse(str(row.closed_at)!) : stamp(row);
+      if (task && within(at) && at >= task.at) closed.add(str(row.pr_url)!);
+    }
     if (!isMergedLedgerRow(row)) continue;
     const task = first.get(prTasks.get(str(row.pr_url) ?? "") ?? str(row.task_id) ?? "");
     const at = str(row.merged_at) ? Date.parse(str(row.merged_at)!) : stamp(row);
     if (task && within(at) && at >= task.at && (task.mergedAt === undefined || at < task.mergedAt)) task.mergedAt = at;
   }
+  // W1-T13447 review: a task is scored only once its outcome is settled: merged, or every pull request it opened closed
+  // unmerged. One still in flight is neither a success nor a failure yet, so it is counted apart and sizes nothing.
+  const settled = (task: { mergedAt?: number; pulls: Set<string> }) => task.mergedAt !== undefined
+    || (task.pulls.size > 0 && [...task.pulls].every(url => closed.has(url)));
   for (const row of ordered) {
     const assignment = record(row.worker_assignment);
     const provider = record(assignment.selected).provider;
@@ -863,7 +887,7 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
       || (row.step !== "fix.dispatch" && row.step !== "fix.retrigger") || row.kind === "proof_amendment") continue;
     task.rounds.add(str(row.round_id) ?? JSON.stringify(row));
   }
-  const taskOutcomes = [...first.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, task]) => ({ arm: task.arm,
+  const taskOutcomes = [...first.entries()].sort(([a], [b]) => a.localeCompare(b)).filter(([, task]) => settled(task)).map(([, task]) => ({ arm: task.arm,
     metrics: { first_pass_success: Number(task.mergedAt !== undefined && task.rounds.size === 0),
       repair_rounds_mean: task.rounds.size, merged: Number(task.mergedAt !== undefined) } }));
   const pooledFirstPass = { successes: taskOutcomes.reduce((n, task) => n + task.metrics.first_pass_success, 0), tasks: taskOutcomes.length };
@@ -873,6 +897,7 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
   const arms = solArms.map((arm, index): SolArmResult => {
     const group = groups[index]!;
     return { arm, model: experiment.arms[arm].modelId, tasks: group.length,
+      in_flight: [...first.values()].filter(task => task.arm === arm && !settled(task)).length,
       first_pass_success: mean(group.map(task => task.first_pass_success)), repair_rounds_mean: mean(group.map(task => task.repair_rounds_mean)),
       merged: group.reduce((n, task) => n + task.merged, 0), merge_rate: mean(group.map(task => task.merged)), intervals: intervals.arms[index]! };
   });
@@ -896,7 +921,7 @@ export function evaluateSolModelExperiment(rows: readonly Row[], experiment: Sol
   return { id: experiment.id, kind: experiment.kind, startedOn: experiment.startedOn, day: today, decision: experiment.decision,
     status: sufficient ? "concluded" : today >= experiment.decision.stopOn ? "underpowered" : "running",
     conclusion: sufficient ? winner ? "winner" : "no-difference" : null, winner, requiredTasksPerArm, pooledFirstPass,
-    arms, differences, excludedAssignments, providerCrossTab: [...providerArms.values()], effortCrossTab: [...effortArms.values()],
+    arms, differences, excludedAssignments, inFlightTasks: [...first.values()].filter(task => !settled(task)).length, providerCrossTab: [...providerArms.values()], effortCrossTab: [...effortArms.values()],
     assignments: assignments.size, crossovers, assignmentsWithoutReceipt, missingServedModel };
 }
 
@@ -944,6 +969,7 @@ export async function routingAbCommand(rest: string[], opts: RoutingAbCommandOpt
   }
   if (solReport) {
     print(`${solReport.id}: ${solReport.status}; ${solReport.requiredTasksPerArm} tasks needed per arm; ` +
+      `${solReport.inFlightTasks ?? 0} tasks in flight, unscored; ` +
       `${solReport.crossovers} crossovers, ${solReport.assignmentsWithoutReceipt} without a transport receipt, ` +
       `${solReport.missingServedModel} receipts with an unreadable served model`);
     for (const arm of solReport.arms) print(`  ${arm.arm} (${arm.model}): ${arm.tasks} tasks, ${arm.merged} merged, ` +

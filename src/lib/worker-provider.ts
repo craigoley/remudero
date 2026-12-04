@@ -47,7 +47,7 @@ import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { seedOf } from "./knowledge-value.js";
 import { CODEX_BALANCED_TREATMENT_MODEL, codexExperimentArmForTask, intentionToTreatRow, latchCodexBalancedGuardrail,
   experimentArmForTask, experimentDrawSeed, readSolModelExperiment, routingDrawValue, solModelSeatExclusion,
-  SOL_MODEL_ARMS, type RoutingDrawKey, type RoutingDrawSeed, type SolModelAssignment } from "./routing-experiments.js";
+  SOL_MODEL_ARMS, type RoutingDrawKey, type RoutingDrawSeed, type SolModelExclusion, type SolModelTrialDecision } from "./routing-experiments.js";
 export { routingDrawSeed, routingDrawValue, type RoutingDrawKey, type RoutingDrawSeed } from "./routing-experiments.js";
 import { withFleetCashAllowanceLock } from "./cash-allowance-lock.js";
 import { resolveHeadroomLimitPct, type HeadroomPolicy, type SdkUsageCase, type UsageSnapshot, type WeeklyWindow } from "./headroom.js";
@@ -392,6 +392,9 @@ export interface CodexModelDecisionOption {
 /** Which lane started a spawn on the tier below its mount: a first fix round (W1-T13967) or a canary build (W1-T14549). */
 export type EconomyFirstReason = "fix-economy-first" | "build-economy-first";
 
+/** Who set a Codex model preference: the operator's console policy, or the fix learner's re-read (W1-T13447). */
+export type CodexPreferenceSource = "operator" | "fix-learner";
+
 export interface CodexModelDecision {
   requestedCapability: CodexModelTier;
   capabilityOverride?: { from: CodexModelTier; reason: EconomyFirstReason };
@@ -401,6 +404,8 @@ export interface CodexModelDecision {
   selectedModel?: string;
   selectedEffort?: string;
   preferredModel?: string;
+  /** Present with {@link preferredModel} when the caller said where the preference came from. */
+  preferenceSource?: CodexPreferenceSource;
   preferenceBypass?: CodexModelPreferenceBypassReason;
   /** Task-stable overlap assignment, attached only when both versions were eligible. */
   switchback?: SwitchbackAssignment;
@@ -413,6 +418,8 @@ export interface CodexModelDecision {
   capabilityFallbackReason?: CodexCapabilityFallbackReason;
   /** W1-T3958: the routing-pool-v1 receipt, present only when the read was given a pool. */
   routingPool?: RoutingPoolDecision;
+  /** W1-T13447: the Sol trial's assignment or exclusion, decided by this selection; present only while it is registered. */
+  solModelTrial?: SolModelTrialDecision;
 }
 
 export interface ProviderSelection {
@@ -1615,6 +1622,44 @@ export function codexCapacityFromRateLimits(result: unknown): ProviderCapacity {
 }
 
 /**
+ * W1-T13447: the Sol trial's decision for one Codex selection, or undefined while the trial is not registered or not
+ * running today. Exclusions come from registration state and the selection's own inputs, never from outcomes.
+ */
+function solModelTrialFor(config: Config, input: {
+  taskId?: string; capability: CodexModelTier; effort: string; mappedCandidates: readonly string[];
+  preference?: CodexPreferenceSource; switchback: boolean;
+}): Exclude<SolModelTrialDecision, { assignment: unknown }>
+  | Omit<Extract<SolModelTrialDecision, { assignment: unknown }>, "considered" | "requestedCrossover"> | undefined {
+  if (typeof config.root !== "string") return undefined;
+  const stateDir = join(config.root, "state");
+  const now = systemClock.now();
+  let experiment: ReturnType<typeof readSolModelExperiment>;
+  try {
+    experiment = readSolModelExperiment(stateDir);
+  } catch (error) {
+    console.error("Sol model trial registration unreadable", (error as NodeJS.ErrnoException).code ?? "unknown");
+    return undefined;
+  }
+  const day = fixedClock(now).iso().slice(0, 10);
+  if (!experiment || day < experiment.startedOn || day > experiment.decision.stopOn) return undefined;
+  const { taskId, capability, effort } = input;
+  const currentSol = capability === "balanced" && (effort === "low" || effort === "medium")
+    ? balancedTrialControl(resolveCapabilityLadder(config, {}), effort) : undefined;
+  const pair: readonly string[] = Object.values(SOL_MODEL_ARMS).map((arm) => arm.modelId);
+  // The fix learner's re-read is told apart from the operator's console preference (W1-T13447 review, finding c3-low).
+  const preferred: SolModelExclusion | undefined = input.preference === "fix-learner" ? "fixLearnerReread"
+    : input.preference === "operator" ? "operatorPreference" : input.switchback ? "switchback" : undefined;
+  const excluded = solModelSeatExclusion({ stateDir, taskId, capability, effort, currentSol, nowMs: now }) ?? preferred
+    ?? (!taskId || config.workerProviders?.codexModel || config.workerProviders?.codexModels?.[capability]
+      || !input.mappedCandidates.some((model) => pair.includes(model)) ? "outsideSolSeat" : undefined);
+  if (excluded) return { experimentId: experiment.id, excluded };
+  const { arm, probability } = experimentArmForTask(experiment, taskId!);
+  return { experimentId: experiment.id, taskId: taskId!, assignment: { id: experiment.id, unit: "task", assignedArm: arm,
+    assignedProbability: probability, assignedModel: experiment.arms[arm].modelId,
+    seed: routingDrawValue(experimentDrawSeed(experiment, taskId!)).seed } };
+}
+
+/**
  * Pick an account-visible model using its own quota bucket. W1-T2573 resolves the Claude
  * model's tier through {@link codexCapabilityForRequestedModel} and uses the requested
  * effort in {@link codexCandidatesForCapability}. The operator's per-tier
@@ -1630,7 +1675,7 @@ export function selectCodexModel(
   policy: { preferredModel?: CodexModelPreference; reservePercent?: number;
     switchback?: { window: VersionSwitchbackWindow; taskId: string; at: string };
     headroomTiming?: ProviderHeadroomTiming; codexCapability?: CodexModelTier;
-    economyReason?: EconomyFirstReason } = {},
+    economyReason?: EconomyFirstReason; taskId?: string; preferenceSource?: CodexPreferenceSource } = {},
 ): ProviderCapacity {
   const reading = rateLimits && typeof rateLimits === "object" ? rateLimits as CodexRateLimitResult : {};
   const visible = [...visibleCodexModels(models).values()];
@@ -1715,14 +1760,36 @@ export function selectCodexModel(
     : null;
   if (switchback) selected = eligible.find((candidate) => candidate.option?.id === switchback.model);
   selected ??= eligible[0];
+  // W1-T13447: the task's Sol arm is applied HERE, inside the Codex model selection and before the considered list, so
+  // the capacity this read returns, and with it the worker.assignment row and routedModel, names the model launched.
+  const resolvedEffort = (candidate: NonNullable<typeof selected>) =>
+    requestedEffort ?? candidate.model.defaultReasoningEffort ?? candidate.option?.supportedEfforts[0] ?? "default";
+  const trialEffort = selected ? resolvedEffort(selected) : undefined;
+  const trial = selected && trialEffort ? solModelTrialFor(config, { taskId: policy.taskId, capability: tier, effort: trialEffort,
+    mappedCandidates, preference: scopedPreference ? policy.preferenceSource ?? "operator" : undefined,
+    switchback: Boolean(switchback) }) : undefined;
+  let considered = mappedCandidates;
+  let solModelTrial: SolModelTrialDecision | undefined = trial && "excluded" in trial ? trial : undefined;
+  if (trial && "assignment" in trial && trialEffort) {
+    const assigned = trial.assignment.assignedModel;
+    const solOrder = [assigned, ...Object.values(SOL_MODEL_ARMS).map((arm) => arm.modelId as string).filter((id) => id !== assigned)];
+    considered = [...solOrder.filter((id) => mappedCandidates.includes(id)), ...mappedCandidates.filter((id) => !solOrder.includes(id))];
+    // The assigned Sol leads, the other Sol follows; when neither is offered at this effort the row's own pick serves.
+    selected = solOrder.map((id) => eligible.find((candidate) => candidate.option?.id === id
+      && candidate.option.supportedEfforts.includes(trialEffort))).find((candidate) => candidate !== undefined) ?? selected;
+    solModelTrial = { ...trial, considered,
+      requestedCrossover: canonicalCodexModelId(selected!.model) !== assigned };
+  }
   const decisionBase: CodexModelDecision = {
     requestedCapability: tier,
     ...(tier !== mountTier ? { capabilityOverride: { from: mountTier, reason: policy.economyReason ?? "fix-economy-first" } } : {}),
     requestedEffort: requestedEffortLabel,
-    mappedCandidates,
+    mappedCandidates: considered,
     options,
     ...(requestedModel ? { requestedModel } : {}),
     ...(scopedPreference ? { preferredModel: scopedPreference.model } : {}),
+    ...(scopedPreference && policy.preferenceSource ? { preferenceSource: policy.preferenceSource } : {}),
+    ...(solModelTrial ? { solModelTrial } : {}),
     ...(preferenceBypass ? { preferenceBypass } : {}),
     ...(switchback ? { switchback } : {}),
     ...(capabilityFallbackReason ? { capabilityFallbackReason } : {}),
@@ -1760,7 +1827,8 @@ export function selectCodexModel(
     };
   }
   const efforts = selected.option?.supportedEfforts ?? [];
-  const effort = requestedEffort ?? selected.model.defaultReasoningEffort ?? efforts[0] ?? "default";
+  const effort = (solModelTrial && "assignment" in solModelTrial ? trialEffort : undefined)
+    ?? requestedEffort ?? selected.model.defaultReasoningEffort ?? efforts[0] ?? "default";
   const selectedModel = canonicalCodexModelId(selected.model)!;
   for (const option of options) option.selected = option.id === selectedModel;
   const borrowedRescue = selected.borrowed && selected.option?.lane === "codex-credits"
@@ -1834,6 +1902,10 @@ export interface CodexCapacityDeps {
   preferredModel?: CodexModelPreference;
   reservePercent?: number;
   headroomTiming?: ProviderHeadroomTiming;
+  /** W1-T13447: the task this read selects for, so the Sol trial's arm is applied inside the selection. */
+  taskId?: string;
+  /** Where {@link preferredModel} came from; the fix learner's re-read is not the operator's console preference. */
+  preferenceSource?: CodexPreferenceSource;
   /** Explicit task context for an operator-registered version overlap. */
   switchback?: { window: VersionSwitchbackWindow; taskId: string; at: string };
   /**
@@ -2292,6 +2364,8 @@ function selectCodexRuntime(
       codexCapability: deps.codexCapability,
       ...(deps.economyReason ? { economyReason: deps.economyReason } : {}),
       ...(deps.headroomTiming ? { headroomTiming: deps.headroomTiming } : {}),
+      ...(deps.taskId ? { taskId: deps.taskId } : {}),
+      ...(deps.preferredModel && deps.preferenceSource ? { preferenceSource: deps.preferenceSource } : {}),
     });
   const capacity: ProviderCapacity = !deps.selectedModel && !read.readable && !read.exhausted
     ? { ...read, probeFailure: "terminal" }
@@ -4291,55 +4365,36 @@ export async function spawnCodexWorker(
 async function spawnCodexModelTrial(args: CodexSpawnArgs, config: Config, selection: CodexSpawnSelection | undefined,
   spawn: (route: CodexSpawnSelection | undefined) => Promise<CodexWorkerResult>): Promise<CodexWorkerResult> {
   const ordinary = () => spawnCodexBalancedSelection(args, config, selection, spawn);
-  const stateDir = join(config.root, "state");
-  const now = systemClock.now();
-  const day = fixedClock(now).iso().slice(0, 10);
-  let experiment: ReturnType<typeof readSolModelExperiment>;
-  try {
-    experiment = readSolModelExperiment(stateDir);
-  } catch (error) {
-    console.error("Sol model trial registration unreadable", (error as NodeJS.ErrnoException).code ?? "unknown");
-    return ordinary();
-  }
-  if (!experiment || day < experiment.startedOn || day > experiment.decision.stopOn) return ordinary();
-  const decision = selection?.modelDecision;
-  const capability = decision?.requestedCapability;
-  const effort = selection?.effort;
-  const taskId = args.taskId;
-  const currentSol = capability === "balanced" && (effort === "low" || effort === "medium")
-    ? balancedTrialControl(resolveCapabilityLadder(config, {}), effort) : undefined;
-  const exclusion = solModelSeatExclusion({ stateDir, taskId, capability, effort, currentSol, nowMs: now });
-  const override = config.workerProviders?.codexModel || (capability && config.workerProviders?.codexModels?.[capability]);
-  const pair = Object.values(SOL_MODEL_ARMS).map(arm => arm.modelId);
   const ledger = ledgerPathFor(config);
-  const operatorChoice = decision?.preferredModel ? "operatorPreference" : decision?.switchback ? "switchback" : undefined;
-  if (exclusion || operatorChoice || !taskId || !selection || !decision || override
-    || !decision.mappedCandidates.some(model => pair.some(id => id === model))) {
-    appendLedger(ledger, { run_id: args.runId ?? "unattributed", task_id: taskId ?? "unattributed",
-      step: "codex_experiment.excluded", experiment_id: experiment.id, assignment_id: randomUUID(),
-      reason: exclusion ?? operatorChoice ?? "outsideSolSeat" });
+  const excluded = (experimentId: string, reason: SolModelExclusion) => appendLedger(ledger, { run_id: args.runId ?? "unattributed",
+    task_id: args.taskId ?? "unattributed", step: "codex_experiment.excluded", experiment_id: experimentId,
+    assignment_id: randomUUID(), reason });
+  const trial = selection?.modelDecision?.solModelTrial;
+  if (trial === undefined) {
+    // A spawn whose selection never reached the trial (a mount-affinity spawn has none) is counted outside the Sol seat.
+    const now = systemClock.now();
+    const day = fixedClock(now).iso().slice(0, 10);
+    let experiment: ReturnType<typeof readSolModelExperiment>;
+    try {
+      experiment = readSolModelExperiment(join(config.root, "state"));
+    } catch (error) {
+      console.error("Sol model trial registration unreadable", (error as NodeJS.ErrnoException).code ?? "unknown");
+      return ordinary();
+    }
+    if (experiment && day >= experiment.startedOn && day <= experiment.decision.stopOn) excluded(experiment.id, "outsideSolSeat");
     return ordinary();
   }
-
-  // The provider draw has already run. The Codex transport considers the trial's task-ranked pair
-  // against the account-visible effort and quota observations from that same selection.
-  const { arm, probability } = experimentArmForTask(experiment, taskId);
-  const assignedModel = experiment.arms[arm].modelId;
-  const preferred = [assignedModel, ...pair.filter(id => id !== assignedModel)];
-  const considered = [...preferred.filter(id => decision.mappedCandidates.includes(id)),
-    ...decision.mappedCandidates.filter(id => !preferred.some(model => model === id))];
-  const original = decision.options.find(option => option.selected);
-  const requestedModel = preferred.find(id => decision.options.some(option => option.id === id && option.eligible
-    && option.supportedEfforts.some(supported => supported === effort)
-    && (option.lane === undefined || original?.lane !== undefined))) ?? selection.model;
-  const route = { ...selection, model: requestedModel, modelDecision: { ...decision, mappedCandidates: considered,
-    selectedModel: requestedModel, options: decision.options.map(option => ({ ...option, selected: option.id === requestedModel })) } };
-  const assignment: SolModelAssignment = { id: experiment.id, unit: "task", assignedArm: arm, assignedProbability: probability,
-    assignedModel, seed: routingDrawValue(experimentDrawSeed(experiment, taskId)).seed };
-  const identity = { runId: args.runId, taskId, assignmentId: randomUUID(), requestedModel };
+  if ("excluded" in trial) {
+    excluded(trial.experimentId, trial.excluded);
+    return ordinary();
+  }
+  // The selection already serves the task's Sol (W1-T13447): the spawn launches exactly the model it names.
+  const route = selection!;
+  const { assignment } = trial;
+  const identity = { runId: args.runId, taskId: trial.taskId, assignmentId: randomUUID(), requestedModel: route.model };
   appendLedger(ledger, { ...intentionToTreatRow(identity, assignment), step: "codex_experiment.assignment",
-    capability, effort, considered_models: considered, requested_crossover: requestedModel !== assignedModel,
-    served_model: null, served_model_reason: "pending Codex transport receipt" });
+    capability: route.modelDecision?.requestedCapability, effort: route.effort, considered_models: trial.considered,
+    requested_crossover: trial.requestedCrossover, served_model: null, served_model_reason: "pending Codex transport receipt" });
   const receipt = (served: ObservedServedModel & { servedModelSource?: CodexServedModelSource }, success: boolean, costUsd?: number) =>
     appendLedger(ledger, { ...intentionToTreatRow(identity, assignment, { ...served, success, costUsd }), step: "codex_experiment.receipt" });
   let result: CodexWorkerResult;
