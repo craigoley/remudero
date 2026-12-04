@@ -66,12 +66,6 @@ import { loadPlan, loadPlanAtRef } from "../src/lib/plan.ts";
 import { isInPlanScope } from "../src/lib/plan-scope.ts";
 import { lintTask } from "../src/lib/task-linter.ts";
 import { taskIdFromRunBranch } from "../src/lib/status.ts";
-// Static imports, never a runtime require of a .ts path: `rmd review` runs this reader from the run-task bundle under
-// plain node, where only what esbuild linked into the bundle can load.
-import { instanceStateDir } from "../src/lib/feedback.ts";
-import { planDestinationRepository } from "../src/lib/plan-destination.ts";
-import { findTaskInCatalogs } from "../src/lib/task-lookup.ts";
-import { defaultOpsCatalogApi } from "../src/lib/ops-catalog-source.ts";
 import { execFileSync } from "node:child_process";
 import { REPO_ROOT } from "./lib/repo-root.mjs";
 
@@ -1028,6 +1022,14 @@ if (isMainModule(import.meta.url)) {
 /** @param {string} taskId @param {string} mergeBase @param {string} root @param {string | undefined} stateDir
  * @param {import("../src/lib/ops-catalog-source.ts").OpsCatalogApi | undefined} api */
 async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api) {
+  // Literal specifiers, never a runtime require of a computed .ts path: `rmd review` runs this reader from the run-task
+  // bundle under plain node, where only what esbuild linked into the bundle can load, and esbuild links a literal
+  // import(). Loaded here rather than at the top, so the gate's own module graph stays what its other callers load.
+  const [{ instanceStateDir }, { planDestinationRepository }, { findTaskInCatalogs }, { defaultOpsCatalogApi }] =
+    await Promise.all([
+      import("../src/lib/feedback.ts"), import("../src/lib/plan-destination.ts"), import("../src/lib/task-lookup.ts"),
+      import("../src/lib/ops-catalog-source.ts"),
+    ]);
   if (!COMMIT_SHA.test(mergeBase)) return { outcome: "unreadable" };
   const mergeBaseTime = scopeGit(root)(["show", "-s", "--format=%cI", mergeBase]).trim();
   if (!/^\d{4}-\d\d-\d\dT/.test(mergeBaseTime)) return { outcome: "unreadable" };
