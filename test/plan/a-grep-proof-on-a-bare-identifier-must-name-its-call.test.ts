@@ -12,7 +12,9 @@ function criterion(pattern: string, claim = "The replay sample uses the ledger r
 }
 
 function guardCriterion(pattern: string): AcceptanceCriterion {
-  return { ...criterion(pattern), kind: "guard" };
+  // `kind` is a plan-file field the linter reads through a cast; AcceptanceCriterion does not type it.
+  const guarded = { ...criterion(pattern), kind: "guard" };
+  return guarded;
 }
 
 function task(acceptance: AcceptanceCriterion[]): Task {
