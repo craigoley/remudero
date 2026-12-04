@@ -45,7 +45,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
-import { ghExec, ghTextAsync, ghWriteActorLogin } from "./github-transport.js";
+import { ghExec, ghTextAsync } from "./github-transport.js";
 import { appendLedger, type LedgerWriterDeps } from "./ledger.js";
 import { appendQuestionAnswer, type QuestionAnswerEntry } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -132,8 +132,6 @@ export interface EscalationAnswerGateway {
   readonly ownerLogin?: string;
   /** In a routed pool, use the owner of the repository that holds this issue. */
   ownerLoginForIssue?(issueUrl: string): string | undefined;
-  /** Login whose credential the fleet uses to acknowledge issue reactions. */
-  acknowledgementLogin?(issueUrl?: string): Promise<string>;
   /** Explicit human principals from validated config; when present replaces owner inference on both channels. */
   readonly operatorLogins?: readonly string[];
   /** Whether `login` holds admin permission on the issue's repository. Throws on an unreadable
@@ -196,8 +194,7 @@ export function ghEscalationAnswerGateway(
   repo: string,
   // W1-T6248: reads go through the async transport, which awaits the same cadence gap and lock
   // the synchronous one slept through on the daemon loop (a 20.3 s block, live profile 2026-10-07).
-  readText: (args: string[], writeActorRepository?: string) => Promise<string> = (args, writeActorRepository) =>
-    writeActorRepository === undefined ? ghTextAsync(args) : ghWriteActorLogin(writeActorRepository),
+  readText: (args: string[]) => Promise<string> = (args) => ghTextAsync(args),
   operatorLogins?: readonly string[],
   feedback?: { settings: AdmissionSettings; read?: AdmissionRead },
   // W1-T14998: the code repository whose replies this reader lands; `owner/repo` is where its escalation issues live.
@@ -247,7 +244,6 @@ export function ghEscalationAnswerGateway(
           : { issueNumbers: [...issueNumbers], newestUpdatedAt };
       },
       ownerLoginForIssue(issueUrl) { return byUrl(issueUrl).ownerLogin; },
-      acknowledgementLogin(issueUrl) { return byUrl(issueUrl).acknowledgementLogin!(issueUrl); },
       listReactions(issueNumber, issueUrl) { return byUrl(issueUrl).listReactions?.(issueNumber, issueUrl) ?? []; },
       isRepoAdmin(login, issueUrl) { return byUrl(issueUrl).isRepoAdmin?.(login, issueUrl) ?? Promise.resolve(false); },
       reactPlusOne(commentId, issueUrl) { byUrl(issueUrl).reactPlusOne(commentId, issueUrl); },
@@ -266,7 +262,6 @@ export function ghEscalationAnswerGateway(
   const run = (args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const parents = new Map<number, FeedbackAdmissionSubject>();
   const adminReads = new Map<string, Promise<boolean>>();
-  let acknowledgementLogin: Promise<string> | undefined;
   let repository: FeedbackAdmissionSubject["repository"];
   const subject = (kind: FeedbackAdmissionSubject["kind"], sourceRef: string, issueNumber: number,
     item: RestCommentRow | RestReactionRow, parent?: FeedbackAdmissionSubject): FeedbackAdmissionSubject => ({
@@ -282,13 +277,6 @@ export function ghEscalationAnswerGateway(
     sourceRead: feedback?.read,
     ownerLogin: owner,
     operatorLogins,
-    acknowledgementLogin() {
-      return acknowledgementLogin ??= readText(["api", "user", "--jq", ".login"], repoArg).then(raw => {
-        const login = raw.trim().toLowerCase();
-        if (!login) throw new Error("unreadable reaction acknowledgement login");
-        return login;
-      });
-    },
     isRepoAdmin(login) {
       const key = login.toLowerCase();
       let read = adminReads.get(key);
@@ -315,7 +303,6 @@ export function ghEscalationAnswerGateway(
     refusalIssues: scopedToCodeRepository(refusalRaw, repoArg, codeRepository, routed),
     async listOpen(label) {
       adminReads.clear(); // Share permission reads within a walk and recheck authority on the next one.
-      acknowledgementLogin = undefined;
       const raw = await readText(labelledIssuesRestArgs(repoArg, label, "open"));
       const listed = parseLabelledIssuesRest(raw);
       const rows = splitConcatenatedJsonPages(raw).flatMap(chunk => JSON.parse(chunk)) as Array<RestCommentRow & {
@@ -918,15 +905,14 @@ export async function readEscalationAnswers(
         for (const reaction of reactions) {
           if (reactionRefusal(reaction) !== "not-owner" || !reaction.authorLogin ||
               !reactionAnswerText(reaction.content, issue.body ?? "")) continue;
-          try {
-            if ((await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) !== true) continue;
+          // The old writer posted +1 after recording a reaction and did not persist its ID or
+          // author. A later thumbs-up cannot gain admin authority from the fallback alone.
+          if (reaction.content === "+1" && legacyAnswerAt !== undefined) {
             const createdAt = Date.parse(reaction.createdAt ?? "");
-            // The old writer posted +1 after landing a reaction. A later +1 under its own
-            // credential is ambiguous, so it cannot acquire new authority from the admin fallback.
-            if (reaction.content === "+1" && legacyAnswerAt !== undefined &&
-                (!Number.isFinite(createdAt) || createdAt >= legacyAnswerAt) &&
-                reaction.authorLogin.toLowerCase() === await gateway.acknowledgementLogin?.(issue.url)) continue;
-            adminReactions.add(reaction);
+            if (!Number.isFinite(createdAt) || createdAt >= legacyAnswerAt) continue;
+          }
+          try {
+            if ((await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) === true) adminReactions.add(reaction);
           } catch (error) {
             unreadable++;
             reactionPermissionFailures.push({

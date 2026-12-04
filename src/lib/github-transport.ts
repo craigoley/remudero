@@ -600,8 +600,12 @@ function ghHttpReadFor(args: readonly string[], timeoutMs?: number): { paged: bo
   } };
 }
 
-/** Paced text reads without JSON parsing. A custom env isolates in-flight reads.
- * Latin-1 preserves binary artifacts byte for byte and bypasses the UTF-8 broker. */
+/** Bounded, paced async `gh` transport for endpoints whose response is plain text (for example
+ * Actions job logs). Unlike {@link ghJsonAsync}, this deliberately preserves the response as text
+ * and never attempts JSON parsing. `env` (W1-T9549) is the child's environment, as {@link ghExec}'s
+ * `opts.env` is; a call that names one never shares another caller's in-flight read. `encoding: "latin1"`
+ * (W1-T13183) keeps every byte, so `Buffer.from(text, "latin1")` is a binary body such as an artifact zip;
+ * the broker answers only UTF-8 text, so such a read runs `gh` itself. */
 export async function ghTextAsync(
   args: string[],
   opts: { maxBuffer?: number; timeout?: number; env?: NodeJS.ProcessEnv; fresh?: true; encoding?: "latin1"; signal?: AbortSignal } = {},
@@ -656,28 +660,6 @@ export async function ghTextAsync(
     return await request;
   } finally {
     if (asyncReadInFlight.get(key) === request) asyncReadInFlight.delete(key);
-  }
-}
-
-/** Resolve the login using the same repository credential as a direct write. The read
- * broker may use a different account, which cannot identify the author of an acknowledgement. */
-export async function ghWriteActorLogin(repo: string): Promise<string> {
-  const args = ["api", "user", "--jq", ".login"];
-  const env = process.env;
-  refuseSentinelGhToken("gh", args, env);
-  const credential = resolveGithubCredential({ repo, env, operation: "gh api user" });
-  const childEnv = credential.childEnv(env);
-  await admitInstallationReadAsync(args);
-  await applyGhReadCadenceAsync(args);
-  await presentUnexpiredTokenAsync(args, childEnv);
-  try {
-    const { stdout } = await withGhKillEscalation(execFileRouted("gh", args, {
-      env: childEnv, encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS,
-    }), args, DEFAULT_GH_CALL_TIMEOUT_MS);
-    return stdout;
-  } catch (error) {
-    noteInstallationRefusal(error);
-    throw error;
   }
 }
 

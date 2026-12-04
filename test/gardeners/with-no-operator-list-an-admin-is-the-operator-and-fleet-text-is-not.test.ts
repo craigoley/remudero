@@ -38,19 +38,13 @@ const comment = (authorLogin: string, authorAssociation: string, body = "Wait be
   ({ authorLogin, authorAssociation, body, authorType, createdAt: OLD });
 
 function answers(t: TestContext, reactions: ReturnType<typeof reaction>[], readPermission: (login: string) => string,
-  operatorLogins?: readonly string[], ownerLogin: string | null = "acme",
-  readAcknowledgementLogin?: () => string) {
+  operatorLogins?: readonly string[], ownerLogin: string | null = "acme") {
   const root = ownedFixtureDir(t, "operator-answers").dir;
   const permissions: string[] = [];
   const rows: Array<Record<string, unknown>> = [];
-  const gateway = ghEscalationAnswerGateway("acme", "ops", async ([verb, path, jqFlag, selector], writeActorRepository) => {
+  const gateway = ghEscalationAnswerGateway("acme", "ops", async ([verb, path]) => {
     assert.equal(verb, "api");
     if (path === `repos/${REPO}/issues/42/reactions?per_page=100`) return JSON.stringify(reactions);
-    if (path === "user") {
-      assert.deepEqual([jqFlag, selector, writeActorRepository], ["--jq", ".login", REPO]);
-      assert.ok(readAcknowledgementLogin, "unexpected lookup of the fleet acknowledgement login");
-      return readAcknowledgementLogin();
-    }
     const login = new RegExp(`^repos/${REPO}/collaborators/([^/]+)/permission$`).exec(path!)?.[1];
     assert.ok(login, path);
     permissions.push(login);
@@ -142,12 +136,8 @@ test("W1-T15283 criterion 1: routed reaction authority follows the issue reposit
   const permissions: string[] = [];
   const landed: unknown[][] = [];
   let sweep = 0;
-  const gateway = ghEscalationAnswerGateway("acme", "ops", async ([verb, path], writeActorRepository) => {
+  const gateway = ghEscalationAnswerGateway("acme", "ops", async ([verb, path]) => {
     assert.equal(verb, "api");
-    if (path === "user") {
-      assert.equal(writeActorRepository, legacyRepo);
-      return "legacy-fleet";
-    }
     if (path?.startsWith(`repos/${REPO}/issues?`)) return "[]";
     if (path?.startsWith(`repos/${legacyRepo}/issues?`)) return JSON.stringify([{
       number: 43, html_url: legacyUrl, state: "open", title: "Choose a repair", body: question.body,
@@ -168,10 +158,6 @@ test("W1-T15283 criterion 1: routed reaction authority follows the issue reposit
     writeLedger: (_path, row) => { landed.push([row.origin, row.authority]); },
   }, clock);
 
-  mkdirSync(join(root, "plan"), { recursive: true });
-  writeFileSync(join(root, "plan", "questions.ndjson"), JSON.stringify({
-    ts: OLD, task: "W1-T42", origin: "issue#43:reaction:1", answer: "retry",
-  }) + "\n");
   sweep = 1;
   assert.deepEqual(await pass(), { accepted: 2, ignored: 0, unreadable: 0 });
   sweep = 2;
@@ -189,7 +175,7 @@ test("W1-T15283 criterion 1: routed reaction authority follows the issue reposit
   ]);
 });
 
-test("W1-T15283 criterion 1: a legacy fleet thumbs-up cannot turn an operator's decline into admin approval", async t => {
+test("W1-T15283 criterion 1: legacy fleet thumbs-ups never gain admin authority after a credential change", async t => {
   useFixtureHome(t);
   const beforeAnswer = "2026-11-27T10:00:00Z";
   const answerAt = "2026-11-27T10:01:00.125Z";
@@ -197,8 +183,10 @@ test("W1-T15283 criterion 1: a legacy fleet thumbs-up cannot turn an operator's 
   const afterAnswer = "2026-11-27T10:02:00Z";
   const reactions = [
     reaction(1, "operator", "-1", "User", beforeAnswer),
-    reaction(2, "fleet-admin", "+1", "User", acknowledgementAt),
-    reaction(3, "other-admin", "+1", "User", afterAnswer),
+    reaction(2, "retired-write-login", "+1", "User", acknowledgementAt),
+    reaction(3, "other-admin", "+1", "User", beforeAnswer),
+    reaction(4, "different-admin", "-1", "User", afterAnswer),
+    reaction(5, "another-retired-login"),
   ];
   const admin = (login: string) => JSON.stringify({ permission: login === "operator" ? "read" : "admin" });
   const seedDecline = (root: string, eyes = false) => {
@@ -208,31 +196,27 @@ test("W1-T15283 criterion 1: a legacy fleet thumbs-up cannot turn an operator's 
       ...(eyes ? { reaction_acknowledgement: "eyes" } : {}),
     }) + "\n");
   };
-  let identityReads = 0;
-  const f = answers(t, reactions, admin, undefined, "acme", () => { identityReads++; return "Fleet-Admin\n"; });
+  const f = answers(t, reactions, admin);
   seedDecline(f.root);
-  assert.deepEqual(await f.pass(), { accepted: 1, ignored: 0, unreadable: 0 });
-  assert.deepEqual(f.rows.map(r => [r.origin, r.authority]), [["issue#42:reaction:3", "repository-admin"]]);
-  assert.equal(identityReads, 1, "reuse the acknowledgement identity within the walk");
+  assert.deepEqual(await f.pass(), { accepted: 2, ignored: 0, unreadable: 0 });
+  assert.deepEqual(f.rows.map(r => [r.origin, r.authority]), [
+    ["issue#42:reaction:3", "repository-admin"],
+    ["issue#42:reaction:4", "repository-admin"],
+  ]);
+  assert.deepEqual(f.permissions, ["operator", "other-admin", "different-admin"]);
   const stored = readFileSync(join(f.root, "plan", "questions.ndjson"), "utf8");
-  assert.ok(!stored.includes("issue#42:reaction:2"), "the legacy acknowledgement never reaches the answer store");
+  assert.ok(!stored.includes("issue#42:reaction:2"));
+  assert.ok(!stored.includes("issue#42:reaction:5"));
   assert.match(stored, /"reaction_acknowledgement":"eyes"/);
 
-  const earlier = answers(t, [reaction(4, "fleet-admin", "+1", "User", beforeAnswer)], admin);
-  seedDecline(earlier.root);
-  assert.equal((await earlier.pass()).accepted, 1, "a vote older than the legacy answer cannot acknowledge it");
-
-  const modern = answers(t, [reaction(5, "fleet-admin", "+1", "User", afterAnswer)], admin);
+  const modern = answers(t, [reaction(6, "other-admin", "+1", "User", afterAnswer)], admin);
   seedDecline(modern.root, true);
-  assert.equal((await modern.pass()).accepted, 1, "eyes-era answers need no legacy acknowledgement check");
+  assert.equal((await modern.pass()).accepted, 1, "eyes-era answers cannot produce legacy acknowledgements");
 
-  const unreadable = answers(t, reactions, admin, undefined, "acme", () => "");
-  seedDecline(unreadable.root);
-  assert.deepEqual(await unreadable.pass(), {
-    accepted: 0, ignored: 0, unreadable: 1,
-    reactionPermissionFailures: [{ issue_url: URL, author_login: "fleet-admin", reason: "unreadable reaction acknowledgement login" }],
-  });
-  assert.deepEqual(unreadable.rows, []);
+  const configured = answers(t, [reaction(7, "listed-operator", "+1", "User", afterAnswer)],
+    () => assert.fail("configured operator needs no permission lookup"), ["listed-operator"]);
+  seedDecline(configured.root);
+  assert.equal((await configured.pass()).accepted, 1, "the configured list still governs explicit authority");
 });
 
 test("W1-T15283 criterion 2: admin speech keeps issues and unreadable permissions prevent closing and refreshing", async t => {
