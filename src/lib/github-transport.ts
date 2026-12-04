@@ -600,12 +600,8 @@ function ghHttpReadFor(args: readonly string[], timeoutMs?: number): { paged: bo
   } };
 }
 
-/** Bounded, paced async `gh` transport for endpoints whose response is plain text (for example
- * Actions job logs). Unlike {@link ghJsonAsync}, this deliberately preserves the response as text
- * and never attempts JSON parsing. `env` (W1-T9549) is the child's environment, as {@link ghExec}'s
- * `opts.env` is; a call that names one never shares another caller's in-flight read. `encoding: "latin1"`
- * (W1-T13183) keeps every byte, so `Buffer.from(text, "latin1")` is a binary body such as an artifact zip;
- * the broker answers only UTF-8 text, so such a read runs `gh` itself. */
+/** Paced text reads without JSON parsing. A custom env isolates in-flight reads.
+ * Latin-1 preserves binary artifacts byte for byte and bypasses the UTF-8 broker. */
 export async function ghTextAsync(
   args: string[],
   opts: { maxBuffer?: number; timeout?: number; env?: NodeJS.ProcessEnv; fresh?: true; encoding?: "latin1"; signal?: AbortSignal } = {},
