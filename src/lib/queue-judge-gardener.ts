@@ -1029,7 +1029,8 @@ export function buildQueueJudgeSources(
       const read = readLedgerUnionRecordsSync(deps.stateDir, {
         step: steps, sinceTs: sinceIso, refuseIncomplete: true, rotationRecords: digests.rotationRecords,
       }, digests.fs);
-      observeLedgerRead?.(digests.stats());
+      const ledgerRead = digests.done();
+      observeLedgerRead?.(ledgerRead);
       if (!read.ok) throw new Error(`queue judge: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },

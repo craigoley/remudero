@@ -229,8 +229,10 @@ function reviewerRegressionExclusions(stateDir: string): string[] {
   return [...shas];
 }
 
-/** Keyed review replay requires archives and counts torn lines even outside the requested steps. */
-function ledgerRowsForReviewReplay(stateDir: string, readLedger?: typeof readLedgerUnionRecordsSync,
+/** Review replay reads the whole union, each archive answered from its durable rotation digest (not a keyed
+ *  manifest lookup): it requires archives and refuses a torn line even outside the requested steps, which a
+ *  step-keyed read cannot see. */
+function readReviewReplayLedger(stateDir: string, readLedger?: typeof readLedgerUnionRecordsSync,
   observe?: (stats: GardenLedgerReadStats) => void): Record<string, unknown>[] {
   const digests = readLedger === undefined ? gardenLedgerDigests(stateDir, {
     steps: REVIEW_REPLAY_READ_STEPS, holder: "review-replay", reducerVersion: "1",
@@ -239,14 +241,15 @@ function ledgerRowsForReviewReplay(stateDir: string, readLedger?: typeof readLed
     step: REVIEW_REPLAY_READ_STEPS, requireArchives: true, refuseIncomplete: true,
     ...(digests ? { rotationRecords: digests.rotationRecords } : {}),
   }, digests?.fs);
-  if (digests) observe?.(digests.stats());
+  const read = digests?.done();
+  if (read) observe?.(read);
   if (!ledger.ok || ledger.torn > 0) throw new Error("review replay refuses an incomplete ledger union");
   return ledger.rows;
 }
 
 function readReviewReplaySample(options: { stateDir: string; generatorRevision: string;
   since?: string; readLedger?: typeof readLedgerUnionRecordsSync }, observe?: (stats: GardenLedgerReadStats) => void): ReviewReplaySample {
-  const rows = ledgerRowsForReviewReplay(options.stateDir, options.readLedger, observe);
+  const rows = readReviewReplayLedger(options.stateDir, options.readLedger, observe);
   return deriveReviewReplaySample(rows, { ...options,
     regressedReviewerShas: reviewerRegressionExclusions(options.stateDir) });
 }

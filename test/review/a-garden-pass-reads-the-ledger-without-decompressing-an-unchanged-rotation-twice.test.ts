@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
 import { daemonEvidenceCoverageInput, runEvidenceCoverageGardener, type EvidenceCoverageFollowup } from "#src/lib/evidence-coverage-gardener.js";
+import { runGardenAsync } from "#src/lib/gardener.js";
+import { createGardenerRuntimeWriter } from "#src/lib/gardener-runtime.js";
 import { ledgerRotationEntries, readLedgerUnionRecordsSync, realLedgerFs } from "#src/lib/ledger-union.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
 import { QUEUE_JUDGE_SCORECARD_STEP, queueJudgeGardenSpec, type QueueJudgeSources } from "#src/lib/queue-judge-gardener.js";
 import { parseReviewReplaySample, refreshReviewReplaySample, REVIEW_REPLAY_SAMPLE_PATH, reviewReplayGardenSpec } from "#src/lib/review-replay-sample.js";
 import { emptyReviewerHealthState, reviewerHealthStatePath, saveReviewerHealthState } from "#src/lib/reviewer-health.js";
+import { GARDENER_ORIGIN_ENV } from "#src/lib/worker-containment.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -134,6 +138,56 @@ test("W1-T13973 criterion 3: the review-replay pass row reports actual bytes and
     assert.equal(row?.ledger_bytes_read, read.bytes);
     assert.equal(row?.ledger_rotations_parsed, rotations);
   }
+});
+
+test("W1-T13973 criterion 3: a review-replay pass whose fingerprint is unchanged still reports its read in garden.lifecycle", async (t) => {
+  const { root, stateDir } = reviewFixture(t);
+  refreshReviewReplaySample({ stateDir, root, generatorRevision: revision, readLedger: readLedgerUnionRecordsSync });
+  const lifecycle: Array<Record<string, unknown>> = [];
+  const runtime = createGardenerRuntimeWriter({
+    stateDir, repository: "fixture/repo", daemonRunId: "fixture-daemon", clock: fixedClock(now), write: async () => {},
+    gardens: [{ name: "review-replay", enabled: true, cadenceMs: 3_600_000, scope: "repository" }],
+    log: (step, fields) => { if (step === "garden.lifecycle") lifecycle.push({ ...fields }); },
+  });
+  const saved = process.env[GARDENER_ORIGIN_ENV];
+  t.after(() => {
+    if (saved === undefined) delete process.env[GARDENER_ORIGIN_ENV];
+    else process.env[GARDENER_ORIGIN_ENV] = saved;
+  });
+  const scorecards: Array<Record<string, unknown>> = [];
+  // One pass as the registry runs it: a child linked to its pass id, then the daemon records the pass's end.
+  const pass = async (at: number) => {
+    const passId = randomUUID();
+    process.env[GARDENER_ORIGIN_ENV] = JSON.stringify({ version: 1, name: "review-replay", passId });
+    const deps = {
+      repoRoot: root, stateDir, clock: fixedClock(at),
+      openWorkspace: () => { throw new Error("a matching sample opens no checkout"); },
+      log: (step: string, fields?: Record<string, unknown>) => { if (step === "review-replay.scorecard") scorecards.push({ ...fields }); },
+    };
+    const result = await runGardenAsync(reviewReplayGardenSpec(deps, () => revision), deps);
+    delete process.env[GARDENER_ORIGIN_ENV];
+    runtime.record({ name: "review-replay", phase: "completed", observedAt: new Date(at).toISOString(), passId,
+      nextDueAt: null, queueMs: 0, executionMs: 1, exit: 0, reason: "process-completed" });
+    return { result, row: lifecycle.find(row => row.passId === passId) };
+  };
+  const first = await pass(now);
+  assert.equal(first.row?.ledger_rotations_parsed, 2);
+  assert.ok(Number(first.row?.ledger_bytes_read) > 0);
+  // The same generator revision in the next hour bucket: the cheap fingerprint changes, the ledger is read again,
+  // and the inventory fingerprint matches, so the gardener returns before any scorecard.
+  const second = await pass(now + 3_600_000);
+  assert.equal(second.result.ran, false);
+  assert.equal(scorecards.length, 1, "only the first pass wrote a scorecard");
+  assert.ok(Number(second.row?.ledger_bytes_read) > 0, "the unchanged pass still read the ledger and says so");
+  assert.equal(second.row?.ledger_rotations_parsed, 0);
+  // A pass that read nothing is not credited with the report an earlier pass left.
+  const unread = randomUUID();
+  runtime.record({ name: "review-replay", phase: "completed", observedAt: new Date(now + 7_200_000).toISOString(), passId: unread,
+    nextDueAt: null, queueMs: 0, executionMs: 1, exit: 0, reason: "process-completed" });
+  const silent = lifecycle.find(row => row.passId === unread);
+  assert.ok(silent);
+  assert.equal("ledger_bytes_read" in silent, false);
+  assert.equal(lifecycle.length, 3);
 });
 
 function queueFixture(t: TestContext) {

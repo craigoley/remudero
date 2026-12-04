@@ -627,7 +627,7 @@ export function daemonEvidenceCoverageInput(input: { stateDir: string; root: str
       const read = readLedgerUnionRecordsSync(input.stateDir, {
         sinceTs, step: EVIDENCE_STEPS, refuseIncomplete: true, rotationRecords: digests.rotationRecords,
       }, digests.fs);
-      const ledgerRead = digests.stats();
+      const ledgerRead = digests.done();
       return read.ok ? { ok: true, rows: read.rows, ledgerRead }
         : { ok: false, reason: `ledger union incomplete: ${read.unread.length} unread`, ledgerRead };
     },
