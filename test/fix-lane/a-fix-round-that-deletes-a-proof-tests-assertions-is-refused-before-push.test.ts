@@ -35,7 +35,10 @@ const before = [
 const deleted = before.replace(`  ${assertion}\n  ${contextAssertion}\n  ${expectAssertion}\n`, "");
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 
-async function round(t: TestContext, after: string, kind: "worker" | "scope", criteria: typeof acceptance | null = acceptance) {
+async function round(
+  t: TestContext, after: string, kind: "worker" | "scope",
+  criteria: typeof acceptance | null = acceptance, destination = path,
+) {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ bare: true, scope: t });
   repo.git("config", "user.name", "Fix fixture");
@@ -76,7 +79,8 @@ async function round(t: TestContext, after: string, kind: "worker" | "scope", cr
     escalationJudge: async () => ({ decision: "deliver", reason: "fixture delivers" }),
     deps: {
       spawn: async () => {
-        write(path, after);
+        if (destination !== path) repo.git("mv", path, destination);
+        write(destination, after);
         if (kind === "worker") repo.git("commit", "-qam", "fix(review): repair proof");
         else write(outsideScope, "export const original = false;\n");
         return {
@@ -130,6 +134,13 @@ test("W1-T15332 criterion 1: a worker commit losing assertions from a proof-name
     assert.equal(result.rows.find((row) => row.step === "fix.done")?.subtype, "commit_refused", kind);
     assert.equal(result.rows.find((row) => row.step === "fix.stood_down")?.reason, "assertion-removed", kind);
   }
+
+  const renamed = await round(t, before, "worker", acceptance, "test/sweep/fix-review.ts");
+  assert.deepEqual(renamed.pushed, []);
+  assert.equal(renamed.remote, renamed.start);
+  const refusal = renamed.rows.find((row) => row.step === "fix.commit_refused");
+  assert.deepEqual([refusal?.reason, refusal?.file, refusal?.test_title, refusal?.count],
+    ["assertion-removed", path, title, 6]);
 });
 
 test("W1-T15332 criterion 2: adding, moving, rewording messages, and editing an unproven test still push", async (t) => {

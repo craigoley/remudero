@@ -2595,7 +2595,7 @@ async function readProofAssertionRemovals(
     try {
       const before = proofTestAssertions(await git(["show", `${base}:${file}`]), file, names);
       if (before.size === 0) continue;
-      const after = status === "D" ? new Map<string, ProofTestAssertions>()
+      const after = status === "D" || !ASSERTION_TEST_FILE.test(destination) ? new Map<string, ProofTestAssertions>()
         : proofTestAssertions(await git(["show", `${head}:${destination}`]), destination, names);
       for (const [key, test] of before) {
         const now = after.get(key)?.assertions ?? [];
