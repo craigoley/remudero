@@ -127,7 +127,8 @@ test("W1-T14166 criterion 2: a reversal becomes one follow-up only for the same 
   assert.match(rule, /If this head changed code to satisfy an earlier finding for the same criterion and you would now FAIL that change or require its reverse, emit PASS/);
   assert.match(rule, /REVIEW_FOLLOW_UP <criterion>: <the earlier finding> versus <your finding>/);
   assert.match(rule, /the operator decides/);
-  assert.match(rule, /A FAIL on behaviour no earlier finding for that criterion required still binds\./);
+  // W1-T15564 (R3) replaced "a FAIL on behaviour no earlier finding required still binds" with the later-round rule.
+  assert.ok(rule.includes(review.laterRoundRule(EARLIER_A)));
   // The PASS and its follow-up reach the existing follow-up channel as one item.
   const transcript = `REVIEW_VERDICT 1: PASS\nREVIEW_VERDICT 2: PASS\nREVIEW_FOLLOW_UP 2: earlier head ${EARLIER_A.slice(0, 12)} required the release versus this head's FAIL forbidding it\nREVIEW_VERDICT 3: FAIL (c) The independent hold no longer remains active.`;
   const followUps = review.reviewFollowUps([{}, {}, {}], transcript);
