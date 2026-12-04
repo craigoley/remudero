@@ -1,5 +1,6 @@
 /**
  * Transient-vs-strike classifier + diagnose-then-retry (W1-T7, MASTER-PLAN §4
+ * (Measurement-only comment for W1-T15950's split mutation-ratchet timing; never merged.)
  * "Loop hardening" — the SynthWatch pattern). A bounded, DETERMINISTIC
  * predicate over a failure's observable signals — network errors, GitHub 5xx,
  * CI-infra flake, or a worker's SDK error subtype — decides whether a retry
