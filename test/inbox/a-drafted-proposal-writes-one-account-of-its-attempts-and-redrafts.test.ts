@@ -9,8 +9,9 @@ import { test } from "node:test";
 
 import { captureInboxDraftSnapshot, inboxDraftExampleFragmentYaml, inboxDraftRelintPrompt, lintDraftedFragment, runDraftRung,
   type DraftRungDeps, type Proposal } from "#src/lib/inbox.js";
-import { draftAccountRow, observeDraftAccount, type DraftAccounts } from "#src/lib/draft-account.js";
+import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, observeDraftAccount, type DraftAccounts } from "#src/lib/draft-account.js";
 import type { WorkerResult } from "#src/lib/worker.js";
+import { CashDraftSkippedError } from "#src/lib/worker-provider.js";
 
 const BASE = inboxDraftExampleFragmentYaml();
 const proposal: Proposal = { id: "P9", summary: "tighten the guard", evidenceAnchors: [] };
@@ -93,13 +94,14 @@ test("a redrafted proposal's account counts its attempts, its cost and the check
 
 test("a draft account folds only the rung's own rows and writes nothing for a proposal that spent no attempt", () => {
   const accounts: DraftAccounts = new Map();
-  observeDraftAccount(accounts, "inbox.draft_synthesized", { proposal_id: "P1", cost_usd: 0.1 });
+  finalizeDraftAttempt(accounts, "P1", 1, undefined, worker("answer", 0.1));
   observeDraftAccount(accounts, "inbox.draft_relint", { proposal_id: "P1", checks: ["sizing", "sizing", 7] });
   observeDraftAccount(accounts, "inbox.draft_autofixed", { proposal_id: "P1" });
   observeDraftAccount(accounts, "inbox.draft_escalated", { proposal_id: "P1" });
-  observeDraftAccount(accounts, "inbox.draft_synthesized", { proposal_id: "P1", cost_usd: "free" });
+  finalizeDraftAttempt(accounts, "P1", 2, undefined, worker("answer", Number.NaN));
+  observeDraftAccount(accounts, "inbox.draft_synthesized", { proposal_id: "P1", cost_usd: 5 });
   observeDraftAccount(accounts, "inbox.draft_error", { proposal_id: "P1" });
-  observeDraftAccount(accounts, "inbox.draft_synthesized", {});
+  observeDraftAccount(accounts, "inbox.draft_relint", { checks: ["sizing"] });
   const row = draftAccountRow(accounts.get("P1"), "P1", "k", { ok: false });
   assert.deepEqual(row, { proposal_id: "P1", draft_input_key: "k", outcome: "failed", attempts: 2, relints: 1, autofixed: 1,
     escalated: true, first_try_clean: false, cost_usd: 0.1, relint_checks: { sizing: 1 }, unresolved_checks: [] });
@@ -107,6 +109,9 @@ test("a draft account folds only the rung's own rows and writes nothing for a pr
   observeDraftAccount(accounts, "inbox.draft_relint", { proposal_id: "P2" });
   assert.equal(draftAccountRow(accounts.get("P2"), "P2", "k", { ok: true }), undefined, "no attempt, no account");
   assert.equal(draftAccountRow(undefined, "P3", "k", { ok: true }), undefined);
+  finalizeDraftAttempt(accounts, "P4", 1, undefined, refusedBeforeAnyRequest());
+  finalizeDraftAttempt(accounts, "P4", 2, draftFallthrough(), { ...worker("", 0), notStarted: "fleet-hold" });
+  assert.equal(draftAccountRow(accounts.get("P4"), "P4", "k", { ok: false }), undefined, "spawns that ran no request are no attempt");
 });
 
 test("a cash ladder rung that was paid and fell through counts in the account beside the rung that answered", async () => {
@@ -186,4 +191,27 @@ test("a rescue standing in for a cash request the daily cap refused before trans
   assert.equal(account?.relints, 1, "the refused corrective request is no second redraft");
   assert.deepEqual(account?.relint_checks, Object.fromEntries([...new Set(checks)].map((c) => [c, 1])));
   assert.equal(account?.first_try_clean, false);
+});
+
+test("a paid cash rung that falls through and then fails the cash fit is an attempt of the deferral's account", async () => {
+  const skipped = new CashDraftSkippedError({ fits: false, reason: "window", deployment: "gpt-oss-20b", estimatedTokens: 9_000_000 });
+  const paidThenSkipped: DraftRungDeps["spawn"] = async (_proposal, _prompt, ctx) => {
+    ctx?.onCashFallback?.("gpt-oss-120b", { ...worker("no markers", 0.25), provider: "cash" });
+    throw skipped;
+  };
+  // A lint-dirty first draft, then a relint whose paid rung fell through before the next rung's cash fit refused.
+  let spawns = 0;
+  const relinted = await rung({ cashFit: () => ({ fits: true }),
+    spawn: async (...args) => spawns++ === 0 ? { ...worker(answer(UNFIXABLE), 0.25), provider: "cash" } : paidThenSkipped(...args) });
+  assert.ok(relinted.some((e) => e.step === "inbox.draft_relint"), "setup: the first draft was sent back for a relint");
+  assert.equal(accountOf(relinted)?.outcome, "deferred");
+  assert.equal(accountOf(relinted)?.attempts, 2, "the paid relint ran a request, so it is an attempt");
+  assert.equal(accountOf(relinted)?.relints, 1);
+  assert.equal(accountOf(relinted)?.cost_usd, 0.5);
+
+  // The same exit on the first attempt still writes the account, so its spend is not lost.
+  const first = await rung({ cashFit: () => ({ fits: true }), spawn: paidThenSkipped });
+  assert.equal(accountOf(first)?.outcome, "deferred");
+  assert.equal(accountOf(first)?.attempts, 1);
+  assert.equal(accountOf(first)?.cost_usd, 0.25);
 });

@@ -23,7 +23,7 @@ import { isGhRateLimitError } from "./status.js";
 /** Structurally includes `LintViolation` and `draft-parse` without widening the linter's union. */
 export type DraftLintViolation = RelintViolation;
 import { callSiteCandidates, MAX_RELINT_ATTEMPTS, relintGuidanceLines, type RelintViolation } from "./relint.js";
-import { draftAccountRow, draftWorkerRanNoRequest, observeDraftAccount, observeDraftFallback, settleDraftAccount, skipDraftAttempt,
+import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, observeDraftAccount, observeDraftFallback, settleDraftAccount,
   type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
@@ -3049,7 +3049,6 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
       let hasPaidCashWork = false;
       let attempts = 0;
       let unreadableCash: { outcome: DraftRungOutcome; deployment: string } | undefined;
-      let lastUnspent = false;
       for (let attempt = 1; attempt <= MAX_DRAFT_LINT_ATTEMPTS; attempt++) {
         lastWorker = undefined;
         lastRequestedModel = null;
@@ -3062,7 +3061,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         const cashIndexChars = cashBase?.indexChars ?? promptIndex?.indexChars ?? planIndexChars;
         const cashAvoidModels = retry ? [...retry.avoidModels] : avoidModels;
         const paidDeployments = [...(retry?.paidDeployments ?? [])];
-        let paidFallback = false;
+        const fallthrough = draftFallthrough();
         const logCashSkip = (skipped: Extract<CashDraftFit, { fits: false }>, expectedRequests: number, promptChars: number) => {
           log("inbox.draft_cash_skipped", { proposal_id: proposal.id, attempt: cashAttempt, reason: skipped.reason, deployment: skipped.deployment,
             estimated_tokens: skipped.estimatedTokens, window_tokens: skipped.reason === "window" ? skipped.windowTokens ?? null : null,
@@ -3072,8 +3071,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
             prompt_chars: promptChars, plan_index_chars: cashIndexChars });
         };
         let worker: DraftWorkerResult;
+        let spawned: DraftWorkerResult | undefined;
         try {
-          worker = await withGuardrailAttempt("relint-used", attempt, () =>
+          worker = spawned = await withGuardrailAttempt("relint-used", attempt, () =>
             deps.spawn(proposal, prompt, { attempt, avoidModels: [...avoidModels],
               onRequestedModel: model => { lastRequestedModel = model; },
               ...(cashFit ? { cashFit: input => {
@@ -3083,8 +3083,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
                   return fit;
                 }, paidCashDeployments: paidDeployments,
                 onCashFallback: (deployment, result) => {
-                  observeDraftFallback(accounts, proposal.id, result);
-                  paidFallback ||= result.costUsd > 0;
+                  observeDraftFallback(fallthrough, result);
                   if (result.provider === "cash") observeCashDraftRequests(requestHistory, result);
                   if (draftHasPaidCashWork(result) && !paidDeployments.includes(deployment)) paidDeployments.push(deployment);
                 } } : {}),
@@ -3104,10 +3103,11 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               ? { cashResume: { generation, attempt: cashAttempt, paidDeployments, avoidModels: cashAvoidModels, relint: cashDirty } } : {}) };
           if (skipped.reason !== "allowance" || skipped.leftUsd !== null || !deps.escalate) return outcome;
           unreadableCash = { outcome, deployment: skipped.deployment };
-          skipDraftAttempt(accounts, proposal.id);
           attempts = attempt;
           parsed = null;
           break;
+        } finally {
+          finalizeDraftAttempt(accounts, proposal.id, spawned && spawned.provider !== "cash" ? attempt : cashAttempt, fallthrough, spawned);
         }
         // W1-T14916: a withheld start (a retired daemon, an abandoned admission) never ran, so it keys no attempt.
         if (worker.notStarted) return { proposalId: proposal.id, ok: false, error: `draft worker not started: ${worker.notStarted}`,
@@ -3137,10 +3137,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           });
           dirty = undefined;
         }
-        lastUnspent = draftWorkerRanNoRequest(worker) && !paidFallback;
-        if (lastUnspent) skipDraftAttempt(accounts, proposal.id);
-        const logAttempt = lastUnspent ? deps.log : log;
-        logAttempt("inbox.draft_synthesized", {
+        log("inbox.draft_synthesized", {
           proposal_id: proposal.id,
           draft_input_key: draftInputKey(proposal),
           attempt,
@@ -3188,8 +3185,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               from: unreadableCash?.deployment ?? (lastWorker ? draftWorkerModel(lastWorker) : null),
               to: escalated.servedModel ?? draftWorkerModel(escalated),
               reason,
-              ...(reason === "dirty-lint" ? { checks: violations.map((v) => v.check) } : reason === "fragment-contract" && !lastUnspent ? { checks: ["fragment-contract"] } : {}),
+              ...(reason === "dirty-lint" ? { checks: violations.map((v) => v.check) } : reason === "fragment-contract" && accounts.get(proposal.id)?.lastRan ? { checks: ["fragment-contract"] } : {}),
             });
+            finalizeDraftAttempt(accounts, proposal.id, undefined, undefined, escalated);
             log("inbox.draft_synthesized", {
               proposal_id: proposal.id,
               draft_input_key: draftInputKey(proposal),

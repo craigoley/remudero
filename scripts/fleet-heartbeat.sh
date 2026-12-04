@@ -1809,10 +1809,10 @@ fi
 
 # Draft quality (2026-12-04): attempts, redrafts and cost per proposal over the newest 100 drafted
 # proposals, from inbox.draft_account rows (retained live), and the lint checks that caused the most
-# redrafts. A proposal deferred for cash and resumed on a later poll writes one row per pass, and a
-# reframe keeps the proposal ID with a new draft input, so rows group by proposal ID alone: their counts
-# and cost add up, the newest pass gives the outcome and the oldest whether the first attempt was clean.
-# Before this, judging a redraft fix took a hand read of the host ledger.
+# redrafts. The window is 100 distinct proposal ids: every row of a proposal adds its counts and cost,
+# and a reframe's new draft input does not take a second slot. The newest row gives the outcome; the
+# oldest pass of the newest input (a cash resume keeps its input) gives whether the first attempt was
+# clean. Before this, judging a redraft fix took a hand read of the host ledger.
 DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 1000 | LC_ALL=C awk '
   function num(row, key,   m) {
     if (!match(row, "\"" key "\":-?[0-9.eE+-]+")) return 0
@@ -1828,15 +1828,15 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
       row = rows[r]
       if (!match(row, /"ts":"[^"]*"/)) continue
       ts = substr(row, RSTART + 6, RLENGTH - 7)
-      key = str(row, "proposal_id")
+      key = str(row, "proposal_id"); input = str(row, "draft_input_key")
       if (!(key in seen)) {
         if (n == 100) continue
-        seen[key] = 1; n++
+        seen[key] = 1; newest[key] = input; n++
         if (row ~ /"outcome":"clean"/) clean++
       }
       since = ts
       attempts += num(row, "attempts"); relints += num(row, "relints"); cost += num(row, "cost_usd")
-      firstclean[key] = (row ~ /"first_try_clean":true/)
+      if (input == newest[key]) firstclean[key] = (row ~ /"first_try_clean":true/)
       if (num(row, "autofixed") > 0) fixed[key] = 1
       if (row ~ /"escalated":true/) escalated[key] = 1
       if (match(row, /"relint_checks":\{[^}]*\}/)) {
