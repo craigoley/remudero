@@ -256,6 +256,30 @@ test("W1-T15284 criteria 2 and 3: a read resolves the preceding binding at its e
   ]);
 });
 
+test("W1-T15284 criteria 2 and 3: JavaScript coercion and shadowed constructors cannot invent stamps", () => {
+  const result = scan([
+    'const STAMP = "2026-11-14T16:41:24.000Z";',
+    'const COPY = STAMP;',
+    'const MISSING = new Date();',
+    'const fabricated = STAMP - 1;',
+    'const rejected = { updated_at: fabricated };',
+    'const wrongReceiver = { updated_at: STAMP.toISOString() };',
+    'const ms = Date.parse(STAMP);',
+    'const numericTemplate = { updated_at: `${ms}` };',
+    'function shadow(Date: typeof globalThis.Date) {',
+    '  return { updated_at: new Date(STAMP).toISOString() };',
+    '}',
+    'updated_at: STAMP;',
+    'const valid = { updated_at: new Date((ms - 1)).toISOString() };',
+    'const text = { updated_at: COPY };',
+    'const dynamic = { updated_at: MISSING.toISOString() };',
+  ].join("\n"));
+  assert.deepEqual(locations(result.reported), [
+    [FILE, 13, "updated_at", CROSSING - 1],
+    [FILE, 14, "updated_at", CROSSING],
+  ]);
+});
+
 test("W1-T15284 criterion 4: the near-crossing verdict controls charging a named sweep stamp, inherited or not", () => {
   // The literal base is the same instant spelled inline: the stamp is the base's, so only the shifted run may charge it.
   for (const [label, base] of [["no base", undefined], ["identical base", BEFORE_21233], ["literal base", LITERAL_BASE]] as const) {

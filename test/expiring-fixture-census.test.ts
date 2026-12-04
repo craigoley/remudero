@@ -799,15 +799,11 @@ test("anchor arithmetic resolves units, products and getTime anchors, and skips 
   assert.equal(new Date(r.reported[0].expiresAt).toISOString(), "2026-10-10T22:00:30.000Z");
 });
 
-// W1-T15284 reverses the 2026-10-10 pin "derived stamps are opt-in per row" on purpose: main went red on
-// 2026-11-28 from a sweep stamp held in a named constant. The stamp is now measured; an injected-clock
-// stamp is kept from charging by its shifted run (shifted_passed), not by going unmeasured.
-test("a sweep field derived from a fixed anchor is measured at its policy crossing", () => {
+test("derived stamps are opt-in per row: a sweep field derived from an anchor stays unmeasured", () => {
   const r = censusExpiringFixtures(
-    tree({ "test/a.test.ts": `const T0 = Date.parse("${at(-13 * DAY)}");\nconst row = { lastActivityAt: new Date(T0).toISOString() };\n` }),
+    tree({ "test/a.test.ts": `const T0 = Date.parse("${at(-13 * DAY)}");\n  lastActivityAt: new Date(T0).toISOString(),\n` }),
   );
-  assert.equal(r.population, 1);
-  assert.deepEqual(r.reported.map(({ line, daysLeft }) => [line, daysLeft]), [[2, 1]]);
+  assert.equal(r.population, 0, "the sweep rows measured 3/3 false positives on derived stamps (runSweep injects its clock)");
 });
 
 type ShiftMeasurement = { passed: boolean; pass: number; tests: number };

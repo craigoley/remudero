@@ -220,37 +220,31 @@ function stampRe(field) {
   return new RegExp(`(?:^|[^\\w$])\\\\?["'\u0060]?${field}\\\\?["'\u0060]?\\s*:\\s*\\\\?["'\u0060](\\d{4}-\\d{2}-\\d{2}T[^"'\u0060\\\\]*)`);
 }
 
-const IDENTIFIER = String.raw`[A-Za-z_$][\w$]*`;
 const MAX_ALIAS_HOPS = 8;
 
 /** Index the parser's resolved identifier contexts, including block and parameter shadowing. */
 function fileClockConstants(text) {
   let parsed;
   return {
-    resolve(expression, offset) {
+    resolve(offset) {
       parsed ??= parseClockBindings(text);
-      const start = offset + 1;
-      const end = start + Buffer.byteLength(expression);
-      const node = parsed.expressions.get(`${start}:${end}`);
-      return evaluate(node, parsed.bindings);
+      return propertyInstant(parsed.properties.get(offset + 1), parsed.bindings);
     },
   };
 }
 
 function parseClockBindings(text) {
   const bindings = new Map();
-  const expressions = new Map();
+  const properties = new Map();
   let tree;
   try {
     tree = parseSync(text, { syntax: "typescript", target: "es2022", decorators: true });
   } catch {
     // Literal reads still work for fixture fragments. An unparsed binding cannot establish a fixed instant.
-    return { bindings, expressions };
+    return { bindings, properties };
   }
   function visit(node) {
-    if ((node.type === "Identifier" && node.ctxt !== undefined) || node.type === "BinaryExpression" || node.type === "ParenthesisExpression") {
-      expressions.set(`${node.span.start}:${node.span.end}`, node);
-    }
+    if (node.type === "KeyValueProperty") properties.set(node.key.span.start, node.value);
     if (node.type === "VariableDeclaration" && node.kind === "const") {
       for (const { id, init } of node.declarations) {
         if (id.type === "Identifier" && init) bindings.set(bindingKey(id), init);
@@ -261,7 +255,7 @@ function parseClockBindings(text) {
     }
   }
   visit(tree);
-  return { bindings, expressions };
+  return { bindings, properties };
 }
 
 function bindingKey(identifier) {
@@ -273,15 +267,10 @@ function isGlobalDate(node) {
   return node.type === "Identifier" && node.value === "Date" && node.ctxt === 1;
 }
 
-function dateArgument(node) {
-  if (node.type === "CallExpression" && node.callee.type === "MemberExpression"
-      && node.callee.property.value === "parse" && isGlobalDate(node.callee.object)) {
-    return singleArgument(node);
-  }
-  let date = node;
-  if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && node.callee.property.value === "getTime"
-      && node.arguments.length === 0) date = node.callee.object;
-  return date.type === "NewExpression" && isGlobalDate(date.callee) ? singleArgument(date) : undefined;
+function methodReceiver(node, name) {
+  if (node.type !== "CallExpression" || node.callee.type !== "MemberExpression"
+      || node.callee.property.type !== "Identifier" || node.callee.property.value !== name) return undefined;
+  return node.callee.object;
 }
 
 function singleArgument(node) {
@@ -289,13 +278,29 @@ function singleArgument(node) {
   return node.arguments?.length === 1 && !arg.spread ? arg.expression : undefined;
 }
 
-function literalInstant(node) {
-  const source = dateArgument(node) ?? node;
-  const stamp = source.type === "StringLiteral" ? source.value
-    : source.type === "TemplateLiteral" && source.expressions.length === 0 ? source.quasis[0].cooked : undefined;
+function fixedInstant(node, bindings, hops) {
+  const receiver = methodReceiver(node, "parse");
+  if (receiver && isGlobalDate(receiver)) {
+    const arg = singleArgument(node);
+    const stamp = evaluate(arg, bindings, hops + 1);
+    return stamp?.type === "string" ? { ...stamp, type: "number" } : undefined;
+  }
+  const getTime = methodReceiver(node, "getTime");
+  if (getTime && node.arguments.length === 0) {
+    const stamp = evaluate(getTime, bindings, hops + 1);
+    return stamp?.type === "date" ? { ...stamp, type: "number" } : undefined;
+  }
+  if (node.type === "NewExpression" && isGlobalDate(node.callee)) {
+    const arg = singleArgument(node);
+    const stamp = evaluate(arg, bindings, hops + 1);
+    return stamp?.instant && Number.isFinite(new Date(stamp.value).getTime())
+      ? { ...stamp, type: "date" } : undefined;
+  }
+  const stamp = node.type === "StringLiteral" ? node.value
+    : node.type === "TemplateLiteral" && node.expressions.length === 0 ? node.quasis[0].cooked : undefined;
   if (!/^\d{4}-\d{2}-\d{2}T/.test(stamp ?? "")) return undefined;
-  const ms = Date.parse(stamp);
-  return Number.isFinite(ms) ? { value: ms, instant: true } : undefined;
+  const value = Date.parse(stamp);
+  return Number.isFinite(value) ? { value, type: "string", instant: true } : undefined;
 }
 
 function evaluate(node, bindings, hops = 0) {
@@ -304,26 +309,38 @@ function evaluate(node, bindings, hops = 0) {
     const init = bindings.get(bindingKey(node));
     return init && init.span.end <= node.span.start ? evaluate(init, bindings, hops + 1) : undefined;
   }
-  if (node.type === "NumericLiteral") return { value: node.value, instant: false };
+  if (node.type === "NumericLiteral") return { value: node.value, type: "number", instant: false };
   if (node.type === "ParenthesisExpression") return evaluate(node.expression, bindings, hops);
-  if (node.type !== "BinaryExpression") return literalInstant(node);
+  if (node.type !== "BinaryExpression") return fixedInstant(node, bindings, hops);
   const left = evaluate(node.left, bindings, hops + 1);
   const right = evaluate(node.right, bindings, hops + 1);
-  if (!left || !right || right.instant) return undefined;
-  if (node.operator === "+") return { value: left.value + right.value, instant: left.instant };
-  if (node.operator === "-") return { value: left.value - right.value, instant: left.instant };
-  if (node.operator === "*" && !left.instant) return { value: left.value * right.value, instant: false };
+  if (!left || right?.type !== "number" || right.instant) return undefined;
+  if (node.operator === "-" && left.type !== "string") {
+    return { value: left.value - right.value, type: "number", instant: left.instant };
+  }
+  if (left.type !== "number") return undefined;
+  if (node.operator === "+") return { ...left, value: left.value + right.value };
+  if (node.operator === "*" && !left.instant) return { ...left, value: left.value * right.value };
   return undefined;
 }
 
-function namedStampRe(field) {
-  const key = String.raw`(?:^|[^\w$])["'\x60]?${field}["'\x60]?\s*:\s*`;
-  // Keep reading derived stamps embedded in backtick-delimited text.
-  const derived = String.raw`new Date\(([^()]+)\)\.toISOString\(\)\x60?`;
-  const direct = String.raw`(${IDENTIFIER})(?:\.toISOString\(\))?`;
-  const template = String.raw`\x60\$\{\s*(${IDENTIFIER})\s*\}\x60`;
-  const end = String.raw`(?=\s*(?:[,;)}\]]|//|$))`;
-  return new RegExp(`${key}(?:${derived}|${direct}|${template})${end}`, "d");
+function propertyInstant(node, bindings) {
+  if (!node) return undefined;
+  if (node.type === "Identifier") return evaluate(node, bindings);
+  if (node.type === "TemplateLiteral" && node.expressions.length === 1 && node.quasis.every(q => q.raw === "")) {
+    const stamp = evaluate(node.expressions[0], bindings);
+    return stamp?.type === "string" ? stamp : undefined;
+  }
+  const receiver = methodReceiver(node, "toISOString");
+  if (!receiver || node.arguments.length !== 0) return undefined;
+  if (receiver.type === "Identifier") {
+    const stamp = evaluate(receiver, bindings);
+    return stamp?.type === "date" ? stamp : undefined;
+  }
+  if (receiver.type !== "NewExpression" || !isGlobalDate(receiver.callee)) return undefined;
+  const arg = singleArgument(receiver);
+  if (!arg || !["Identifier", "BinaryExpression", "ParenthesisExpression"].includes(arg.type)) return undefined;
+  return evaluate(arg, bindings);
 }
 
 function inheritanceStampKey(stampText) {
@@ -335,15 +352,16 @@ function inheritanceStampKey(stampText) {
 function stampOnLine(line, row, constants, offset) {
   const literal = stampRe(row.field).exec(line);
   if (literal) return { stampText: literal[1], named: false };
-  const match = namedStampRe(row.field).exec(line);
-  if (!match || !constants) return undefined;
-  const [start, end] = match.indices.slice(1).find(Boolean);
-  const expression = line.slice(start, end).trimStart();
-  const valueStart = offset + Buffer.byteLength(line.slice(0, end - expression.length));
-  const result = constants.resolve(expression.trimEnd(), valueStart);
-  if (!result?.instant) return undefined;
-  const date = new Date(result.value);
-  return Number.isNaN(date.getTime()) ? undefined : { stampText: date.toISOString(), named: true };
+  // The regex bounds the parse work. Only a property at that exact source position can supply a named stamp.
+  const candidate = new RegExp(String.raw`(?:^|[^\w$])(["']?${row.field}["']?)\s*:\s*(?:[A-Za-z_$]|\x60)`, "dg");
+  for (const match of line.matchAll(candidate)) {
+    const keyStart = offset + Buffer.byteLength(line.slice(0, match.indices[1][0]));
+    const result = constants.resolve(keyStart);
+    if (!result?.instant) continue;
+    const date = new Date(result.value);
+    if (!Number.isNaN(date.getTime())) return { stampText: date.toISOString(), named: true };
+  }
+  return undefined;
 }
 
 function* fixtureLines(text) {
