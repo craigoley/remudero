@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { FIX_CASH_TOOLS } from "#src/lib/fix-fence.js";
 import { restoreScopeAmendmentWork, type ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
+import { renderFixPrompt } from "#src/lib/prompt-render.js";
 import { buildFixDispatchEnvelope, readFixDispatchEnvelope, runSweep, type FixDispatchEvidence, type OpenPrView } from "#src/lib/sweep.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
@@ -181,4 +182,18 @@ test("W1-T16026 criterion 2: a round without the refusal keeps the prompt and wr
   assert.deepEqual(refusal?.undeclared, [outside]);
   assert.equal(fixed.repo.git("rev-parse", "HEAD"), fixed.headSha);
   assert.deepEqual(fixed.pushes, []);
+});
+
+test("W1-T16026 criterion 2: renderFixPrompt adds the retry line only when the sweep names retry paths", () => {
+  // The CI log envelope generates a fresh boundary every time. Hold its value constant to compare renders.
+  const render = (scopeRetryPaths?: readonly string[]) => renderFixPrompt({ task, round: 1, branch,
+    evidence: { ciFailures }, scopeRetryPaths })
+    .replace(/(<\/?untrusted_external_data[^>]* boundary=")[\w-]+(?=">)/g, "$1fixture");
+  const plain = render();
+  assert.doesNotMatch(plain, /scope amendment retry/);
+  const line = `For this scope amendment retry, save edits to ${outside}, ${otherOutside} in the worktree. ` +
+    `The declared scope above governs commits. Leave the edits uncommitted and report FIX_OUTCOME: NEEDS_SCOPE ${outside},${otherOutside}.`;
+  const retry = render([outside, otherOutside]);
+  assert.equal(retry.split("\n").filter(text => text === line).length, 1);
+  assert.equal(retry.replace(`\n${line}\n`, ""), plain);
 });

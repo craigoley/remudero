@@ -32002,7 +32002,7 @@ async function runSweepPinned(
                 ? scopeAmendment.paths : undefined;
               if (retryPaths !== undefined) {
                 const constraint = `Scope amendment refused (path-not-changed): ${retryPaths.join(", ")}; ` +
-                  "save the edits to those paths uncommitted, then report NEEDS_SCOPE";
+                  `make the edit to ${retryPaths.join(", ")} and leave it saved and uncommitted, then report NEEDS_SCOPE`;
                 pr.pendingAnswer = { ...pr.pendingAnswer,
                   scopeAmendmentRetry: { headSha: pr.headSha, paths: retryPaths },
                   constraint: [pr.pendingAnswer?.constraint, constraint].filter(Boolean).join("\n\n") };
