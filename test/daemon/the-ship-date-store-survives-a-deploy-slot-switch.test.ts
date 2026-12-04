@@ -6,6 +6,7 @@ import { runMeasurementCadenceReport, runMeasurementCadenceReportAsync } from "#
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const files = ["src/lib/first.ts", "src/lib/second.ts"];
+const origin = "https://example.invalid/owner/repo.git";
 
 function repository(t: TestContext, date = "2026-01-02T03:04:05+01:00") {
   const repo = gitRepo({ kind: "ship-date-slots" });
@@ -61,6 +62,8 @@ test("W1-T14793 criterion 1: switching linked deploy slots keeps all dates witho
 test("W1-T14793 criterion 2: foreign and stale stores are rebuilt and absent files are pruned", (t) => {
   const f = fixture(t);
   const foreign = repository(t, "2026-02-03T04:05:06+01:00");
+  f.repo.addRemote("origin", origin);
+  foreign.addRemote("origin", origin);
   runMeasurementCadenceReport(f.options(foreign.dir));
   const foreignStore = f.read();
   const current = () => runMeasurementCadenceReport(f.options(f.slotB.dir));
@@ -71,8 +74,19 @@ test("W1-T14793 criterion 2: foreign and stale stores are rebuilt and absent fil
   assert.equal(f.metrics().git_lookups, files.length);
   assert.notDeepEqual(rebuilt.dates, foreignStore.dates);
 
+  current();
+  const sameRepositoryStore = f.read();
+  assert.equal(sameRepositoryStore.origin, "https://example.invalid/owner/repo");
+  f.repo.git("remote", "set-url", "origin", "https://example.invalid/owner/another-repo.git");
+  current();
+  assert.match(String(f.metrics().store_read_error), /another repository/);
+  assert.equal(f.metrics().kept_dates_read, 0);
+  assert.equal(f.metrics().git_lookups, files.length);
+  assert.equal(f.read().origin, "https://example.invalid/owner/another-repo");
+  rebuilt = f.read();
+
   f.repo.git("worktree", "remove", f.slotA.dir);
-  f.write({ version: 1, checkoutDir: f.slotA.dir, dates: foreignStore.dates });
+  f.write({ version: 1, repository: origin, checkoutDir: f.slotA.dir, dates: foreignStore.dates });
   current();
   assert.match(String(f.metrics().store_read_error), /another repository/);
   assert.equal(f.metrics().kept_dates_read, 0);
@@ -107,20 +121,22 @@ test("W1-T14793 criterion 3: a version-1 sibling store is read and rewritten as 
   assert.equal(f.metrics().git_lookups, 0);
 });
 
-test("W1-T14793 criterion 3: version-1 migration validates the checkout common dir", async (t) => {
+test("W1-T14793 criterion 3: a version-1 store naming its origin migrates only while that origin matches", async (t) => {
   const f = fixture(t);
+  f.repo.addRemote("origin", origin);
   runMeasurementCadenceReport(f.options(f.slotA.dir));
   const { dates } = f.read();
-  const v1 = { version: 1, repository: "legacy-value-is-ignored", checkoutDir: f.slotA.dir, dates };
+  const v1 = { version: 1, repository: "https://example.invalid/owner/repo", checkoutDir: f.slotA.dir, dates };
   f.write(v1);
   await runMeasurementCadenceReportAsync(f.options(f.slotB.dir));
   assert.equal(f.metrics().store_read_error, undefined);
   assert.equal(f.metrics().kept_dates_read, dates.length);
   assert.equal(f.metrics().git_lookups, 0);
-  assert.deepEqual(f.read(), { version: 2, repository: f.commonDir, checkoutDir: f.slotB.dir, dates });
+  assert.deepEqual(f.read(), {
+    version: 2, repository: f.commonDir, origin: v1.repository, checkoutDir: f.slotB.dir, dates,
+  });
 
-  const foreign = repository(t);
-  f.write({ ...v1, checkoutDir: foreign.dir });
+  f.write({ ...v1, repository: "https://example.invalid/owner/another-repo" });
   await runMeasurementCadenceReportAsync(f.options(f.slotB.dir));
   assert.match(String(f.metrics().store_read_error), /another repository/);
   assert.equal(f.metrics().kept_dates_read, 0);
