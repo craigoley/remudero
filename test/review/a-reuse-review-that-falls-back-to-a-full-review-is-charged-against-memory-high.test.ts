@@ -214,10 +214,34 @@ test("W1-T15184 criterion 3: the same pass holds a full review behind a running 
 test("W1-T15184 criterion 4: successful reuse and restore stay uncharged while another review is admitted", async (t) => {
   for (const mode of ["reuse", "restore"] as const) {
     const replay = mode === "reuse" ? reuseCandidate(21107, mode) : restoreCandidate(21108);
-    const full = candidate(21109);
+    const idleControl = candidate(21109);
+    const besideReplay = candidate(21110);
+    const afterPosting = candidate(21111);
     const freshness = blocked();
+    const posted = blocked();
     const fullStarts: number[] = [];
+    const chargesAtAdmission: number[] = [];
     const f = fixture(t, async (pr) => { fullStarts.push(pr); return 0; }, () => freshness.wait(replay.prNumber));
+    const memoryHigh = f.deps.reviewMemoryHigh!;
+    const read = memoryHigh.read;
+    memoryHigh.read = () => {
+      chargesAtAdmission.push(inFlightFullReviewCount());
+      return read();
+    };
+    const postReview = f.deps.postReview!;
+    f.deps.postReview = async (pr, dispatchMode, attempt, onPhase) => {
+      const result = await postReview(pr, dispatchMode, attempt, onPhase);
+      if (pr.prNumber === replay.prNumber) await posted.wait(pr.prNumber);
+      return result;
+    };
+    const chargeFor = async (pr: OpenPrView): Promise<number[]> => {
+      const firstRead = chargesAtAdmission.length;
+      await f.run(pr);
+      return chargesAtAdmission.slice(firstRead);
+    };
+    const idleCharge = await chargeFor(idleControl);
+    assert.deepEqual(idleCharge, [0], "the idle control reaches memory admission with zero running charge");
+    assert.deepEqual(fullStarts, [idleControl.prNumber], "one full review fits with an idle registry");
     f.deliver(replay, mode === "reuse" ? PRIOR_HEAD : replay.headSha, "success");
     await withGhShim([
       { when: "/statuses?", stdout: "[[]]" },
@@ -230,14 +254,23 @@ test("W1-T15184 criterion 4: successful reuse and restore stay uncharged while a
       try {
         assert.equal(await started(freshness.entered, pass), replay.prNumber);
         assert.deepEqual(counts, [0], `${mode} starts without a full-review charge`);
-        await f.run(full);
-        assert.deepEqual(fullStarts, [full.prNumber]);
+        assert.deepEqual(await chargeFor(besideReplay), idleCharge, `admission while ${mode} checks freshness matches idle`);
+        assert.deepEqual(fullStarts, [idleControl.prNumber, besideReplay.prNumber]);
+        freshness.release();
+        assert.equal(await started(posted.entered, pass), replay.prNumber);
+        assert.equal(inFlightFullReviewCount(), 0, `${mode} stays uncharged after posting, before settlement`);
+        assert.deepEqual(await chargeFor(afterPosting), idleCharge, `admission after ${mode} posts matches idle`);
       } finally {
         freshness.release();
-        await pass;
-        uninstall();
+        posted.release();
+        try {
+          await pass;
+        } finally {
+          uninstall();
+        }
       }
-      assert.deepEqual(fullStarts, [full.prNumber], `${mode} never invokes the fallback runner`);
+      assert.deepEqual(fullStarts, [idleControl.prNumber, besideReplay.prNumber, afterPosting.prNumber],
+        `${mode} never invokes the fallback runner and admits both neighboring full reviews`);
       assert.ok(shim.calls().some((call) => call.includes("context=remudero-review") && call.includes("state=success")));
       assert.ok(f.rows().some((row) => mode === "restore" ? row.step === REVIEW_STATUS_RESTORED_STEP
         : row.step === "review.posted" && row.effective_review_mode === "verdict-reuse"));
