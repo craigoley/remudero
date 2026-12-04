@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import { buildOpenPrViews } from "#src/run-task.js";
 import { reviewInputDigest } from "#src/lib/review.js";
+import { inlineNoteMarker } from "#src/lib/review-inline-notes.js";
 import {
   classifyScannerBlocker,
   hydrateMergeStateObservations,
@@ -503,4 +504,22 @@ test("the repair shares the fix rung's hold, claim, host admission and detached 
   const unspent = sweepDeps([], { dispatchFix: () => false });
   await runSweep([blockedPr()], unspent.deps, DEFAULT_SWEEP_POLICY);
   assert.equal(unspent.rec.rows.find((row) => row.step === "sweep.disposed")?.spent, false);
+});
+
+test("W1-T15992 criterion 1: a bot's non-blocking review note beside the CodeQL thread leaves the scanner route as it was", () => {
+  const cause = (o: ScannerBlockerObservation): string => (o.kind === "ambiguous" ? o.cause : o.kind);
+  const note = (type: string) => ({ body: `${inlineNoteMarker("k1")}\n**Review note (not blocking, naming):** x`,
+    user: { login: type === "Bot" ? "remudero-fleet[bot]" : "craigoley", type } });
+  assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [botThread()])), "codeql-singleton");
+  assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [botThread(), note("Bot")])), "codeql-singleton",
+    "a review note is not another bot's thread");
+  assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [botThread(), note("User")])), "human-thread",
+    "a person quoting the marker is still a person");
+  const otherBot = { body: "Consider a guard.", user: { login: "remudero-fleet[bot]", type: "Bot" } };
+  assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [botThread(), otherBot])), "non-codeql",
+    "a bot comment without the marker still refuses the route");
+  const citing = { ...note("Bot"), body: `${note("Bot").body} — see https://github.com/${OWNER}/${REPO}/security/code-scanning/${ALERT}` };
+  assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [citing])), "unthreaded",
+    "a note quoting the alert URL is not the scanner's thread");
+  assert.equal(cause(classifyScannerBlocker(CANDIDATE, [codeqlAlert()], [botThread(), citing])), "codeql-singleton");
 });
