@@ -45,6 +45,25 @@ const COLD_RUNS: readonly ColdRun[] = [
   { job: 144281594294, head: "5fcbdd247", preSeconds: 75.7, mutationSeconds: 1850.2, tested: 338, total: 363 },
 ];
 
+/** MEASURED cold runs of the SPLIT jobs themselves, start to finish, on GitHub's runners (review of #21633 asked for
+ *  these, not projections). Run 47233483960 at head 5f222abb1: no incremental cache for either half existed yet.
+ *  `jobSeconds` is the job's own start to completion; `strykerDoneSeconds` is job start to Stryker's last line. That
+ *  run's mutation-ratchet ended early on a 502 in its shard wait (fixed since), so for it only the Stryker part is
+ *  measured; the shard ran to success. */
+interface SplitColdRun {
+  readonly job: number;
+  readonly id: "mutation-ratchet-shard" | "mutation-ratchet";
+  readonly mutants: number;
+  readonly strykerDoneSeconds: number;
+  readonly jobSeconds?: number;
+}
+const SPLIT_COLD_RUNS: readonly SplitColdRun[] = [
+  // 00:07:13 -> Stryker "Done in 17 minutes and 47 seconds" at 00:25:45 -> job completed 00:25:52.
+  { job: 144706365871, id: "mutation-ratchet-shard", mutants: 186, strykerDoneSeconds: 1112, jobSeconds: 1119 },
+  // 00:07:13 -> last Stryker line 00:19:03.
+  { job: 144706364992, id: "mutation-ratchet", mutants: 177, strykerDoneSeconds: 710 },
+];
+
 /** W1-T10217's measured runner-to-runner pace spread on one head. It is wider than this head's own
  *  spread (1.09x), so the wider one sizes each half. */
 const W1_T10217_PACE_SPREAD = 1.38;
@@ -130,6 +149,17 @@ test("W1-T15950 criterion 1: the mutation-ratchet ceiling fits a cold run of the
     const need = Math.max(...COLD_RUNS.map((r) => projectedSeconds(r, mutants))) * spread();
     assert.ok(ceilingSeconds(id) >= need, `${id}'s ${ceilingSeconds(id) / 60}m ceiling cancels a cold run of its ${mutants} mutants: it needs ${(need / 60).toFixed(1)}m`);
   }
+  // And the measured cold runs of the split jobs fit, with the same spread. mutation-ratchet waits for the shard, so
+  // its critical path is the slower of its own Stryker run and the shard's whole job, plus its merge and ratchet.
+  const shard = SPLIT_COLD_RUNS.find((r) => r.id === "mutation-ratchet-shard")!;
+  const ratchet = SPLIT_COLD_RUNS.find((r) => r.id === "mutation-ratchet")!;
+  assert.equal(shard.mutants + ratchet.mutants, 363, "the measured halves together are the whole file the cold runs above measured");
+  assert.ok(shard.jobSeconds! * spread() <= ceilingSeconds("mutation-ratchet-shard"),
+    `the shard's measured ${(shard.jobSeconds! / 60).toFixed(1)}m cold job x${spread()} must fit its ceiling`);
+  const RATCHET_TAIL_SECONDS = 60; // download, merge and mutation-ratchet.mjs: no Stryker run, measured on the next run
+  const ratchetPath = (Math.max(ratchet.strykerDoneSeconds, shard.jobSeconds!) + RATCHET_TAIL_SECONDS) * spread();
+  assert.ok(ratchetPath <= ceilingSeconds("mutation-ratchet"),
+    `mutation-ratchet's measured cold path x${spread()} is ${(ratchetPath / 60).toFixed(1)}m, over its ceiling`);
 });
 
 test("W1-T15950 criterion 2: a cold run touching classify.ts completes inside the ceiling", async () => {
@@ -208,6 +238,33 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   // run of each job, never only this attempt's jobs (review of #21633: an attempt-scoped poll waits to its timeout).
   assert.match(wait?.run ?? "", /actions\/runs\/\$\{GITHUB_RUN_ID\}\/jobs\?filter=latest/, "the wait reads each job's latest run");
   assert.doesNotMatch(wait?.run ?? "", /\/attempts\//, "the wait never reads only this attempt's jobs");
+  // Run the real step with a stubbed gh and sleep: a failed read (the HTTP 502 that ended the first measured run of
+  // this job on 12-04) polls again, a successful shard ends the wait, and any other ending fails closed.
+  const runWait = (answers: string[]) => {
+    const bin = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-wait-`));
+    try {
+      const calls = join(bin, "calls");
+      writeFileSync(calls, "0");
+      const gh = answers
+        .map((a, i) => (a === "502" ? `[ "$n" = ${i} ] && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }` : `[ "$n" = ${i} ] && { echo "${a}"; exit 0; }`))
+        .join("\n");
+      writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash\nn=$(cat "${calls}"); echo $((n + 1)) > "${calls}"\n${gh}\nexit 1\n`, { mode: 0o755 });
+      writeFileSync(join(bin, "sleep"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+      const res = spawnSync("bash", ["-e", "-c", wait!.run!], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "1" },
+      });
+      return { status: res.status, out: res.stdout + res.stderr, calls: Number(readFileSync(calls, "utf8")) };
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  };
+  const retried = runWait(["502", "in_progress null", "completed success"]);
+  assert.equal(retried.status, 0, retried.out);
+  assert.equal(retried.calls, 3, "a failed read and an unfinished shard both poll again");
+  const failed = runWait(["502", "completed failure"]);
+  assert.equal(failed.status, 1, failed.out);
+  assert.match(failed.out, /mutation-ratchet-shard ended 'failure'/);
   assert.match(wait?.run ?? "", /"completed success"\) break/, "only a successful shard lets the ratchet go on");
   assert.match(wait?.run ?? "", /completed\*\) .*exit 1/, "any other ending fails the ratchet closed");
   const upload = (shard.steps ?? []).find((s) => s.uses?.startsWith("actions/upload-artifact@"));
