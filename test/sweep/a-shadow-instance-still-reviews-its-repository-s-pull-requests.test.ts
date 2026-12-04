@@ -58,11 +58,30 @@ async function pass(repoMode: "shadow" | "live", pr: OpenPrView) {
           assert.deepEqual(args, ["--repo", "remudero-ops"]);
           assert.equal(options.executionMode, "semantic");
           if (options.onPhase) options.onPhase("reviewing");
-          for (const state of ["pending", "failure"]) {
-            execFileSync("gh", ["api", "-X", "POST", `${REPOSITORY}/statuses/${HEAD}`,
-              "-f", "context=remudero-review", "-f", `state=${state}`], { encoding: "utf8" });
-          }
-          return 1;
+          const { reviewCommand } = await import("#src/cli/commands/review.js");
+          return reviewCommand({
+            GIT_UNTRACKED_FILES_ALL: "all", JUDGE_AT_OWN_START_FLAG: "--judge-at-own-start",
+            acceptedReviewAttemptId: () => undefined, attributeWorkerStreamEvent: (event) => event,
+            ledgeredNonDispatchSpawn: (_lane, raw) => raw ?? (() => { throw new Error("unexpected spawn"); }) as never,
+            lintPlanForReview: async () => ({ ok: true, errors: [] } as never), liveWorkerRunIds: new Set(),
+            materializeReviewWorktree: async () => { throw new Error("unexpected materialization"); },
+            readHeadShaRest: () => HEAD, readMainPlanTreeSha: () => "", realDeps: () => ({ reviewWorktree: { fetch: () => {} } }) as never,
+            reviewPostedDescription: () => "fixture", reviewWorkerLockId: (id) => id, reviewerClockBoundMs: () => 0,
+            reviewSubjectGit: () => "", reviewWorktreeAsync: { fetch: () => {} },
+          } as never, String(PR), ["--repo", "remudero-ops"], {
+            fetchView: () => ({ number: PR, state: "open", html_url: PR_URL, body: BODY,
+              head: { sha: HEAD, ref: `run-${TASK}-1795038804000` }, base: { ref: "main" } }),
+            loadConfig: () => config,
+            fetchHead: () => {},
+            reviewerCodeFreshness: () => ({ fresh: true } as never),
+            postStatus: async (input: { post: (...args: unknown[]) => unknown; state: string }) => {
+              execFileSync("gh", ["api", "-X", "POST", `${REPOSITORY}/statuses/${HEAD}`,
+                "-f", "context=remudero-review", "-f", `state=${input.state}`], { encoding: "utf8" });
+              return { posted: true } as never;
+            },
+            runReview: async () => ({ state: "failure", summary: "fixture failure", criteria: [] } as never),
+            executionMode: "semantic", readReviewStatusHistory: () => ({ statuses: [] } as never),
+          });
         },
       });
       const deps: SweepDeps = {
