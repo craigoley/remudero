@@ -134,7 +134,9 @@ test("a budget refusal before the first request writes no account, but one after
   assert.equal(accountOf(uninvoked), undefined, "a provider that ran no request spent no attempt");
 
   const afterPaidTurns = await rung({ spawn: async () => ({ ...refusedBeforeAnyRequest(), costUsd: 0.125, sessionId: "S-paid",
-    requestEfforts: [{ requests: 1 }], tokens: { input: 900, output: 40, cacheRead: 0, cacheCreation: 0 } }) });
+    requestEfforts: [{ provenance: "adapter-fetch-call", transport: "chat-completions", parameter: "reasoning_effort",
+      state: "parameter-omitted", value: null, providerEffectiveEffort: null, requests: 1 }],
+    tokens: { input: 900, output: 40, cacheRead: 0, cacheCreation: 0 } }) });
   assert.equal(accountOf(afterPaidTurns)?.attempts, 1, "a refusal after paid turns is an attempt");
   assert.equal(accountOf(afterPaidTurns)?.cost_usd, 0.125);
 
@@ -155,7 +157,7 @@ test("a budget refusal before the first request writes no account, but one after
 test("cash transport evidence controls attempts and rescue redraft attribution", async () => {
   const events = await rung({
     spawn: async () => refusedBeforeAnyRequest(),
-    escalate: async () => ({ ...worker(answer(BASE), 0.5), provider: "subscription" }),
+    escalate: async () => ({ ...worker(answer(BASE), 0.5), provider: "claude" }),
   });
   const escalation = events.find((e) => e.step === "inbox.draft_escalated")?.extra;
   assert.equal(escalation?.checks, undefined, "a rescue after a cash pre-transport refusal is the first request, not a redraft");
@@ -164,7 +166,8 @@ test("cash transport evidence controls attempts and rescue redraft attribution",
     unresolved_checks: [] });
 
   const cashAnswer = await rung({ spawn: async () => ({ ...worker(answer(BASE), 0), provider: "cash",
-    requestEfforts: [{ requests: 1 }] }) });
+    requestEfforts: [{ provenance: "adapter-fetch-call", transport: "chat-completions", parameter: "reasoning_effort",
+      state: "parameter-omitted", value: null, providerEffectiveEffort: null, requests: 1 }] }) });
   assert.equal(accountOf(cashAnswer)?.attempts, 1, "one observed transport request is an attempt even when usage is zero");
 });
 
