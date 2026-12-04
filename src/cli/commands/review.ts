@@ -1391,6 +1391,7 @@ export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, 
     try {
       withheld = opsWithheld === undefined ? "no private plan destination check was given" : await opsWithheld(ids);
     } catch (error) {
+      // A check that cannot answer withholds: the follow-ups stay private, and the reason carries the error.
       withheld = `the plan destination check failed (${String((error as Error)?.message ?? error)})`;
     }
     if (withheld !== undefined) {
