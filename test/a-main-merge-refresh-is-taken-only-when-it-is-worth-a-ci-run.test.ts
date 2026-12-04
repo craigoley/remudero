@@ -317,7 +317,9 @@ test("W1-T7735: the production refresh judge has an off switch, a single flight,
     assert.equal(await judge(q), "independent", "a judged head is not re-spent");
     assert.equal(spawned.length, 1);
     assert.match(spawned[0]!, /diff cut at 40000 characters/);
-    assert.deepEqual(logs, ["sweep.refresh.judge_spend"]);
+    // W1-T15908: beside its spend, the one ruling may write its shadow's row or its own judge_primary.answered row.
+    assert.deepEqual(logs.filter((step) => !step.startsWith("judge_shadow.") && step !== "judge_primary.answered"), ["sweep.refresh.judge_spend"]);
+    assert.ok(logs.filter((step) => step.startsWith("judge_shadow.") || step === "judge_primary.answered").length <= 1, logs.join(", "));
 
     writeFileSync(join(stateDir, REFRESH_JUDGE_OFF_FILE), "");
     const off = await askRefreshJudge(judge, { ...q, headSha: "h2" });
@@ -355,7 +357,7 @@ test("a failed refresh worker cannot release a refresh or cache a valid-looking 
           subtype: "success", isError: false, apiError: false, ...(calls < 3 ? refusal : {}) };
       }) as unknown as Parameters<typeof productionRefreshJudge>[0]["spawn"];
       const judge = productionRefreshJudge({ repoRoot: process.cwd(), stateDir, diff: async () => "fixture diff", spawn,
-        log: (_step, fields) => spend.push(fields) });
+        log: (step, fields) => { if (step === "sweep.refresh.judge_spend") spend.push(fields); } });
       const q: RefreshJudgeQuestion = { prNumber: 5, headSha: "same-head", prFiles: ["a.ts"], baseFiles: ["b.ts"],
         baseTruncated: false, cause: "distance-baseline", ciInFlight: true };
       for (let attempt = 0; attempt < 2; attempt += 1) {

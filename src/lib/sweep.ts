@@ -22,7 +22,7 @@ import type { DispatchBreakJudge } from "./stall-verifier.js";
 import { readCiGateRequiredNames, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
 import { createHeadRehomePorts, headIdentityRed, headRehomePlan, type HeadRehomePorts } from "./head-rehome.js";
 import { argmaxTypedJudgmentOption, runTypedJudgment } from "./typed-judgment.js";
-import { judgeShadowOnlyArm, judgeShadowOnlyPrimary, shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
+import { judgeShadowOnlyArm, judgeShadowOnlyPrimary, recordJudgePrimaryAnswer, shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
 import { diffCoverageTargets } from "./diff-coverage-targets.js";
 import { execFileSync } from "node:child_process";
 import { defaultIsPidAlive } from "./drain-lock.js";
@@ -2787,10 +2787,15 @@ export function productionFixProgressJudge(opts: {
       // Advisory: the verdict returned below is the primary's, whatever the shadow answers or refuses.
       await runJudgeShadow({
         surface: "fix-progress", key: shadowKey,
-        mount, primaryArgs, primaryVerdict: verdict, parse: parseFixProgressVerdict,
+        mount, primaryArgs, primaryVerdict: verdict, primaryCostUsd: result.costUsd,
+        primaryServedModel: result.servedModel ?? result.routedModel ?? undefined, parse: parseFixProgressVerdict,
         agreementKey: (v) => JUDGE_SHADOW_COMPARED_KEY["fix-progress"](v) ?? "",
         spawn, log: opts.log,
       });
+    } else if (opts.log !== undefined) {
+      // W1-T15908: with no shadow row to carry it, the verdict is recorded on its own for the field-trials judge family.
+      recordJudgePrimaryAnswer(opts.log, { role: "fix-progress", key: shadowKey, model: result.servedModel ?? result.routedModel ?? mount.model, provider: mount.provider,
+        answer: JUDGE_SHADOW_COMPARED_KEY["fix-progress"](verdict), costUsd: result.costUsd, headSha: input.headSha });
     }
     return verdict;
   };

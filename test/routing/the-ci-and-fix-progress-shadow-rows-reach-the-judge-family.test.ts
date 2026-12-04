@@ -14,10 +14,12 @@ import { CI_JUDGE_HEADS_FILE, judgeCiEscalation, productionCiJudgePorts } from "
 import { buildModelFieldNoteCandidate, PINNED_SITE_CONSENT_REGISTRY } from "#src/lib/field-trials-field-note.js";
 import { buildFieldTrialsFlowSnapshot, buildFieldTrialsRelease, periodOf, projectFlowRow, readFieldTrialsLedger, type FieldTrialsConsent,
   type FieldTrialsFlowSnapshot, type FieldTrialsLedgerRead } from "#src/lib/field-trials-flow.js";
+import { emptyRepoStore } from "#src/lib/field-trials-github.js";
 import { judgeTrialCells, judgeTrialRows, type JudgeTrialCell } from "#src/lib/field-trials-judges.js";
 import { buildFixProgressInput } from "#src/lib/fix-progress-judge.js";
 import { emptyJudgeVerdictFold, foldJudgeVerdictRow, judgeCalibrationRow } from "#src/lib/judge-calibration.js";
-import { mountsPath } from "#src/lib/mounts.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
+import { productionRefreshJudge } from "#src/lib/refresh-value.js";
 import { JUDGE_SHADOW_COMPARED_KEY } from "#src/lib/risk-judge.js";
 import { productionFixProgressJudge } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -186,7 +188,9 @@ function projected(rows: Row[]): FieldTrialsLedgerRead {
   return { state: "observed", reason: null, forms: { gzip: 0, plain: 0, live: 1 }, malformedRows: 0, duplicateRows: 0, futureRows: 0,
     unreadSources: 0, newestTs: null, rows: rows.map((row, i) => projectFlowRow(row, `fp-${i}`)) };
 }
-const cellsOfRows = (rows: Row[]): JudgeTrialCell[] => judgeTrialCells(judgeTrialRows("core", projected(rows).rows).rows, periodOf);
+// W1-T15908: the primary judge's own cells sit beside the shadow cells; the-judge-family-scores-judges-against-settled-outcomes scores them.
+const cellsOfRows = (rows: Row[]): JudgeTrialCell[] =>
+  judgeTrialCells(judgeTrialRows("core", projected(rows).rows).rows, periodOf).filter((cell) => cell.side !== "primary");
 const CI_CELL = `core|${WEEK}|live|ci-judge|${DEEPSEEK}|text|-`;
 const FIX_CELL = `core|${WEEK}|live|fix-progress|${DEEPSEEK}|text|-`;
 
@@ -266,7 +270,16 @@ test("W1-T13365 criterion 4: the snapshot's judge family has a live cell per sur
   assert.equal(ledger.rows.filter((row) => row.judge !== undefined).length, rows.length, "the snapshot reads all three judge_shadow steps");
   const withRows = snapshotOf(ledger);
   assert.deepEqual(Object.keys(without.families.judges), []);
-  assert.deepEqual(Object.keys(withRows.families.judges).sort(), [CI_CELL, FIX_CELL].sort());
+  const keys = Object.keys(withRows.families.judges);
+  assert.deepEqual(keys.filter((key) => !key.endsWith("|primary")).sort(), [CI_CELL, FIX_CELL].sort());
+  // W1-T15908: and one cell of each judge's own primary answers.
+  assert.deepEqual(keys.filter((key) => key.endsWith("|primary")).map((key) => key.split("|")[3]).sort(), ["ci-judge", "fix-progress"]);
+  // W1-T15908: every shadow row names the primary worker's own dollars, so the primary's cell has them.
+  const paired = rows.filter((row) => row.step === "judge_shadow.paired");
+  assert.ok(paired.length > 0 && paired.every((row) => row.primary_cost_usd === 0.01), JSON.stringify(paired.map((row) => row.primary_cost_usd)));
+  for (const key of keys.filter((cell) => cell.endsWith("|primary"))) {
+    assert.equal(withRows.families.judges[key]!.cells.settledUsd.median, 0.01, `${key}: the primary's own dollars`);
+  }
   const ci = withRows.families.judges[CI_CELL]!.cells;
   assert.deepEqual({ source: ci.source, period: ci.period, basis: ci.basis, role: ci.role, model: ci.model, modelSurface: ci.modelSurface, corpusDigest: ci.corpusDigest },
     { source: "core", period: WEEK, basis: "live", role: "ci-judge", model: DEEPSEEK, modelSurface: "text", corpusDigest: null });
@@ -315,4 +328,116 @@ test("W1-T13365 criterion 5: invariant:the-release-is-byte-identical — the rel
   for (const text of [JSON.stringify(release(withRows)), JSON.stringify(note(withRows))]) {
     for (const judged of [DEEPSEEK, "ci-judge", "fix-progress"]) assert.equal(text.includes(judged), false, judged);
   }
+});
+
+/** W1-T15908: a root whose mounts give both judges no shadow arm, and the refresh judge `refresh` for its arm. */
+function unshadowedRoot(t: { after: (fn: () => void) => void }, refresh: string | null): string {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}primary-family-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, ".remudero"), { recursive: true });
+  mkdirSync(join(dir, "state"), { recursive: true });
+  const real = readFileSync(mountsPath(REPO_ROOT), "utf8").replace(/^(?:ci_judge|fix_progress_judge):.*\n(?:[ \t]+.*\n)*/gm, "")
+    .replace(/^  refresh-value: auto\n/m, refresh === null ? "" : `  refresh-value: ${refresh}\n`);
+  writeFileSync(mountsPath(dir), `${real}
+ci_judge: { model: haiku, effort: low, max_turns: 400, context_budget: 60000 }
+fix_progress_judge: { model: haiku, effort: low, max_turns: 400, context_budget: 60000 }
+`);
+  return dir;
+}
+
+/** A decision-model reply as askDecisionModel writes it, with one answer. */
+const decisionReply = (role: string, answer: Record<string, unknown>) => ({ role, input_digest: "d", candidate: "decisions-eastus",
+  deployment: "gpt-6.1-terra", shape: "openai-decisions", model_surface: "decisions", outcome: "answered", served_model: "gpt-6-luna",
+  latency_ms: 50, reserved_usd: 0.002, settled_usd: 0.0004, held_usd: 0, usage: null, question_count: 1, answers: [answer] });
+const decisionSeams = (reply: Record<string, unknown>, pool?: () => never[]) => ({
+  config: () => ({ claudeBin: "/unused", root: "/unused", workerProviders: { cashDeploymentEndpoints: {
+    "gpt-6.1-terra": { endpoint: "https://fixture.cognitiveservices.azure.com/", keyEnv: "RMD_FIXTURE_DECISION_KEY" } } } }),
+  env: { RMD_FIXTURE_DECISION_KEY: "fixture-key-never-printed" }, ask: async () => reply, learnedLimit: () => undefined, alternatives: () => [],
+  ownerRepo: async () => ({ owner: "craigoley", repo: "remudero" }), ...(pool === undefined ? {} : { pool }),
+}) as unknown as NonNullable<Parameters<typeof productionFixProgressJudge>[0]["shadowDecisions"]>;
+const untilRow = async (rows: Row[], step: string) => {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && !rows.some((row) => row.step === step)) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  const found = rows.filter((row) => row.step === step);
+  assert.equal(found.length, 1, `one ${step} row: ${JSON.stringify(rows.map((row) => row.step))}`);
+  return found[0]!;
+};
+
+test("W1-T15908: every primary judge answer reaches the judge family, whatever its shadow did", async (t) => {
+  // No shadow arm on any of the three judges: each writes its own judge_primary.answered row.
+  const root = unshadowedRoot(t, null);
+  const ci = stampedRowsAt(10);
+  rmSync(join(root, "state", CI_JUDGE_HEADS_FILE), { force: true });
+  await judgeCiEscalation(productionCiJudgePorts({
+    owner: "o", repo: "r", repoRoot: root, stateDir: join(root, "state"), log: ci.log,
+    ghJson: async () => [{ number: 31, head: { sha: "a1b2c3d4" } }],
+    ghText: async (args) => (args.includes("--name-only") ? "src/a.ts\n" : "diff text"),
+    suiteIds: () => KNOWN, floor: () => ({ suites: ["test/a.test.ts"], fullRun: false }),
+    spawn: async () => worker(CI_PRIMARY, 0.01),
+  }));
+  const ciPrimary = await untilRow(ci.rows, "judge_primary.answered");
+  assert.deepEqual([ciPrimary.role, ciPrimary.decision_key, ciPrimary.primary_answer, ciPrimary.primary_cost_usd], ["ci-judge", "PR31@a1b2c3d4", CI_KEY, 0.01]);
+  // An unreadable suite list leaves the verdict unread on its three options: no answer is recorded, and the pass goes on
+  // to judge the pull request exactly as before.
+  const unread = stampedRowsAt(10.5);
+  rmSync(join(root, "state", CI_JUDGE_HEADS_FILE), { force: true });
+  let suiteReads = 0;
+  await judgeCiEscalation(productionCiJudgePorts({
+    owner: "o", repo: "r", repoRoot: root, stateDir: join(root, "state"), log: unread.log,
+    ghJson: async () => [{ number: 34, head: { sha: "d4e5f6a7" } }],
+    ghText: async (args) => (args.includes("--name-only") ? "src/a.ts\n" : "diff text"),
+    suiteIds: async () => { if (++suiteReads === 1) throw new Error("git ls-files exploded"); return KNOWN; },
+    floor: () => ({ suites: ["test/a.test.ts"], fullRun: false }),
+    spawn: async () => worker(CI_PRIMARY, 0.01),
+  }));
+  await untilRow(unread.rows, "ci_judge.judged");
+  assert.equal(suiteReads, 2, "the judge's own read threw; the pass read the suites again");
+  assert.deepEqual(unread.rows.filter((row) => row.step === "judge_primary.answered"), [], "an unread verdict records no answer");
+  const fix = stampedRowsAt(11);
+  await productionFixProgressJudge({ cwd: root, settingsFile: join(root, "settings", "worker.json"), log: fix.log,
+    spawn: async () => worker(FIX_PRIMARY, 0.02) })(buildFixProgressInput({ taskId: "W1-T1", prNumber: 32, headSha: "b2c3d4e5", currentRed: ["ci"], ledger: [] }));
+  const fixPrimary = await untilRow(fix.rows, "judge_primary.answered");
+  assert.deepEqual([fixPrimary.role, fixPrimary.decision_key, fixPrimary.primary_answer, fixPrimary.primary_cost_usd], ["fix-progress", "PR32@b2c3d4e5", "continue", 0.02]);
+  const question = { prNumber: 33, headSha: "c3d4e5f6", prFiles: ["a"], baseFiles: ["b"], baseTruncated: false, cause: "tests", ciInFlight: false } as const;
+  const refreshRows = stampedRowsAt(12);
+  assert.equal(await productionRefreshJudge({ repoRoot: root, stateDir: join(root, "state"), log: refreshRows.log, diff: async () => "diff",
+    spawn: async () => worker('{"verdict":"overlap","reason":"shared file"}', 0.03, { subtype: "success" }) })(question), "overlap");
+  const refreshPrimary = await untilRow(refreshRows.rows, "judge_primary.answered");
+  assert.deepEqual([refreshPrimary.role, refreshPrimary.decision_key, refreshPrimary.primary_answer], ["refresh-value", "33@c3d4e5f6", "overlap"]);
+
+  // The shipped auto arm with an empty pool and no fallback asks no model, so the ruling is recorded on its own.
+  const autoRoot = unshadowedRoot(t, "auto");
+  const auto = stampedRowsAt(13);
+  assert.equal(await productionRefreshJudge({ repoRoot: autoRoot, stateDir: join(autoRoot, "state"), log: auto.log, diff: async () => "diff",
+    shadowDecisions: decisionSeams({}, () => []), spawn: async () => worker('{"verdict":"overlap","reason":"shared file"}', 0.03, { subtype: "success" }) })(
+    { ...question, prNumber: 34, headSha: "d4e5f6a7" }), "overlap");
+  const autoPrimary = await untilRow(auto.rows, "judge_primary.answered");
+  assert.deepEqual([autoPrimary.role, autoPrimary.decision_key, autoPrimary.primary_answer], ["refresh-value", "34@d4e5f6a7", "overlap"]);
+
+  // A decision shadow that answers cannot-tell keeps the primary's answer and dollars on its skipped row.
+  const abstaining = stampedRowsAt(14);
+  await productionFixProgressJudge({ cwd: root, settingsFile: join(root, "settings", "worker.json"), log: abstaining.log,
+    mount: { model: "haiku", effort: "low", maxTurns: 400, contextBudget: 60000, shadow: { provider: "decisions", deployment: "gpt-6.1-terra",
+      candidate: loadMounts(mountsPath(REPO_ROOT)).decision_models!["decisions-eastus"]! } },
+    shadowDecisions: decisionSeams(decisionReply("fix-progress", { name: "fix_progress", outcome: "abstained", reason: "cannot-tell" })),
+    spawn: async () => worker(FIX_PRIMARY, 0.004) })(buildFixProgressInput({ taskId: "W1-T1", prNumber: 35, headSha: "e5f6a7b8", currentRed: ["ci"], ledger: [] }));
+  const skipped = await untilRow(abstaining.rows, "judge_shadow.skipped");
+  assert.deepEqual([skipped.abstained, skipped.primary_answer, skipped.primary_cost_usd], ["cannot-tell", "continue", 0.004]);
+
+  // Through the snapshot: each primary answer is one settled answer of its role's primary cell.
+  const rows = [ciPrimary, fixPrimary, refreshPrimary, autoPrimary, skipped,
+    { ts: "2026-10-06T13:00:00.000Z", step: "main.health.observed", sha: "f".repeat(40), state: "green", decided_by_sha: "f".repeat(40), ci_sha: "e".repeat(40), ci_state: "green" },
+    ...[33, 34].flatMap((n) => [
+      { ts: "2026-10-06T00:00:00.000Z", step: "review.posted", pr_url: `https://github.com/${REPO}/pull/${n}`, head_sha: n === 33 ? "c3d4e5f6" : "d4e5f6a7", state: "failure" },
+      { ts: "2026-10-07T00:00:00.000Z", step: "review.posted", pr_url: `https://github.com/${REPO}/pull/${n}`, head_sha: "9".repeat(8), state: "success" }])];
+  const pulls = Object.fromEntries([31, 32, 35].map((n) => [`PR_${n}`, { nodeId: `PR_${n}`, number: n, state: "closed", createdAt: "2026-10-01T00:00:00.000Z",
+    updatedAt: null, mergedAt: "2026-10-07T00:00:00.000Z", closedAt: "2026-10-07T00:00:00.000Z", headRef: `run-T-${n}`, headSha: "a".repeat(8),
+    mergeCommitSha: n === 31 ? "e".repeat(40) : null, trailerTaskIds: [], revertsPr: null, authorClass: "bot", detail: { state: "pending" } }]));
+  const snapshot = buildFieldTrialsFlowSnapshot({ asOf: AS_OF, sources: [{ label: "core", repo: REPO, ledger: await readLedger(rows) }],
+    github: { version: "field-trials-github-v1", repos: { [REPO]: { ...emptyRepoStore(), pulls } } } } as Parameters<typeof buildFieldTrialsFlowSnapshot>[0]);
+  const primaryCells = Object.values(snapshot.families.judges).map((partition) => partition.cells).filter((cell) => cell.side === "primary");
+  const byRole = Object.fromEntries(primaryCells.map((cell) => [cell.role, [cell.settled?.settled, cell.settled?.correct]]));
+  // ci: green post-merge CI, the primary added suites (widen): wrong. fix-progress: merged in time, continue twice: right.
+  // refresh-value: the verdict changed at the next head, overlap twice: right.
+  assert.deepEqual(byRole, { "ci-judge": [1, 0], "fix-progress": [2, 2], "refresh-value": [2, 2] });
 });
