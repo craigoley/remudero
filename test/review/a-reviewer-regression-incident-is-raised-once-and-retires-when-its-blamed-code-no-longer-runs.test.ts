@@ -634,6 +634,38 @@ test("W1-T13393 criterion 4: invariant:a-healed-incident-keeps-its-route — an 
   assert.equal(closeTest, "interval", "the interval test still closes where origin/main closed");
 });
 
+test("a run judgment names the shas whose counted outcomes it pooled", async (t) => {
+  // A thin total outage while main moves: each run that opens or extends the incident pools earlier shas. The judgment
+  // names them, so no later retry or post on those shas can change which shas fed it.
+  const h = harness(t);
+  h.save(pooledState());
+  const outage = [0, 1, 2].map((i) => fake(`named-thin-${i}`));
+  let pr = 700;
+  for (const sha of outage) {
+    for (let u = 0; u < 2; u++) {
+      h.queue.push({ ts: tick(), host: "h", step: "review.semantic_setup_refused", reason: "head-task-metadata-unavailable",
+        reviewer_code_sha: sha, pr_url: `${PULL}/${pr}`, head_sha: fake(`named-thin-head-${pr++}`) });
+      await h.evaluate(sha);
+    }
+  }
+  const state = h.load();
+  const incident = state.incident!;
+  assert.ok(incident.evidence.run, "a run opened the incident");
+  const runs = [incident.evidence.run, ...Object.values(state.shas).flatMap((rec) => rec.regressedRun ?? [])];
+  for (const run of runs) {
+    assert.ok(run.pooled, "the judgment names its contributors");
+    assert.equal(run.pooled.length, run.shas - 1, "every other sha the run counted, and only those");
+    assert.ok(run.pooled.every((sha) => outage.includes(sha) && health.shaCounts(state.shas[sha]!).n > 0));
+  }
+  // Exactly: the second sha's run opens the incident on the first sha's refusals; the third sha's run skips the regressed
+  // second sha and pools the first again. The sha being judged is never its own contributor.
+  assert.equal(incident.evidence.sha, outage[1]);
+  assert.deepEqual(incident.evidence.run.pooled, [outage[0]]);
+  assert.equal(state.shas[outage[0]!]!.regressedAt, undefined);
+  assert.deepEqual(state.shas[outage[1]!]!.regressedRun?.pooled, [outage[0]]);
+  assert.deepEqual(state.shas[outage[2]!]!.regressedRun?.pooled, [outage[0]]);
+});
+
 test("W1-T13393: a sha that read regressed on its run is measured at the run's level, not its own thin sample", async (t) => {
   // A thin total outage: two refusals per sha while main moves; the run opens it, and each sha records its run.
   const h = harness(t);
