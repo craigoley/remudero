@@ -23,7 +23,7 @@ import { isGhRateLimitError } from "./status.js";
 /** Structurally includes `LintViolation` and `draft-parse` without widening the linter's union. */
 export type DraftLintViolation = RelintViolation;
 import { callSiteCandidates, MAX_RELINT_ATTEMPTS, relintGuidanceLines, type RelintViolation } from "./relint.js";
-import { draftAccountRow, draftWorkerRanNoRequest, observeDraftAccount, observeDraftFallback, settleDraftAccount,
+import { draftAccountRow, draftWorkerRanNoRequest, observeDraftAccount, observeDraftFallback, settleDraftAccount, skipDraftAttempt,
   type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
@@ -3049,6 +3049,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
       let hasPaidCashWork = false;
       let attempts = 0;
       let unreadableCash: { outcome: DraftRungOutcome; deployment: string } | undefined;
+      let lastUnspent = false;
       for (let attempt = 1; attempt <= MAX_DRAFT_LINT_ATTEMPTS; attempt++) {
         lastWorker = undefined;
         lastRequestedModel = null;
@@ -3103,6 +3104,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               ? { cashResume: { generation, attempt: cashAttempt, paidDeployments, avoidModels: cashAvoidModels, relint: cashDirty } } : {}) };
           if (skipped.reason !== "allowance" || skipped.leftUsd !== null || !deps.escalate) return outcome;
           unreadableCash = { outcome, deployment: skipped.deployment };
+          skipDraftAttempt(accounts, proposal.id);
           attempts = attempt;
           parsed = null;
           break;
@@ -3135,7 +3137,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           });
           dirty = undefined;
         }
-        const logAttempt = draftWorkerRanNoRequest(worker) && !paidFallback ? deps.log : log;
+        lastUnspent = draftWorkerRanNoRequest(worker) && !paidFallback;
+        if (lastUnspent) skipDraftAttempt(accounts, proposal.id);
+        const logAttempt = lastUnspent ? deps.log : log;
         logAttempt("inbox.draft_synthesized", {
           proposal_id: proposal.id,
           draft_input_key: draftInputKey(proposal),
@@ -3184,7 +3188,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               from: unreadableCash?.deployment ?? (lastWorker ? draftWorkerModel(lastWorker) : null),
               to: escalated.servedModel ?? draftWorkerModel(escalated),
               reason,
-              ...(reason === "dirty-lint" ? { checks: violations.map((v) => v.check) } : reason === "fragment-contract" ? { checks: ["fragment-contract"] } : {}),
+              ...(reason === "dirty-lint" ? { checks: violations.map((v) => v.check) } : reason === "fragment-contract" && !lastUnspent ? { checks: ["fragment-contract"] } : {}),
             });
             log("inbox.draft_synthesized", {
               proposal_id: proposal.id,

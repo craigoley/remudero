@@ -53,8 +53,10 @@ export interface DraftAccount {
   relintChecks: Record<string, number>;
   /** The checks still failing on the draft that was kept; undefined until the rung settles it. */
   unresolved?: string[];
-  /** The lowest attempt number this account synthesized: above 1 when the rung resumed a saved cash attempt. */
+  /** The lowest attempt this account synthesized, less the slots before it that ran no request: above 1 on a resume. */
   firstAttempt?: number;
+  /** Attempt slots whose worker ran no request; the next attempt that ran one takes their place. */
+  unspent?: number;
 }
 
 export type DraftAccounts = Map<string, DraftAccount>;
@@ -90,7 +92,8 @@ export function observeDraftAccount(accounts: DraftAccounts, step: string, extra
       found.attempts++;
       if (typeof extra?.cost_usd === "number" && Number.isFinite(extra.cost_usd)) found.costUsd += extra.cost_usd;
       if (typeof extra?.attempt === "number" && Number.isInteger(extra.attempt) && extra.attempt > 0) {
-        found.firstAttempt = Math.min(found.firstAttempt ?? extra.attempt, extra.attempt);
+        const slot = extra.attempt - (found.unspent ?? 0);
+        found.firstAttempt = Math.min(found.firstAttempt ?? slot, slot);
       }
       return;
     }
@@ -108,6 +111,15 @@ export function observeDraftAccount(accounts: DraftAccounts, step: string, extra
       return;
     }
   }
+}
+
+/**
+ * An attempt slot that ran no request (a cash refusal at its reservation, or a skip before transport): the next attempt
+ * that does run takes the slot, so a rescue that answers in its place is that slot's attempt, not a redraft of it.
+ */
+export function skipDraftAttempt(accounts: DraftAccounts, proposalId: string): void {
+  const found = account(accounts, proposalId);
+  found.unspent = (found.unspent ?? 0) + 1;
 }
 
 /** Records the checks still failing on the draft the rung keeps. */
@@ -129,8 +141,9 @@ export function draftAccountRow(found: DraftAccount | undefined, proposalId: str
     relints: found.relints,
     autofixed: found.autofixed,
     escalated: found.escalated,
-    // A resumed cash attempt above 1 answered an earlier attempt's redraft, so it is never the first try.
-    first_try_clean: result === "clean" && found.relints === 0 && !found.escalated && (found.firstAttempt ?? 1) === 1,
+    // A resumed cash attempt above 1 answered an earlier attempt's redraft, so it is never the first try. An escalation
+    // counts as a redraft only when it carries checks; one standing in for a slot that ran no request is the first try.
+    first_try_clean: result === "clean" && found.relints === 0 && (found.firstAttempt ?? 1) === 1,
     cost_usd: Math.round(found.costUsd * 1e6) / 1e6,
     relint_checks: found.relintChecks,
     unresolved_checks: unresolved,

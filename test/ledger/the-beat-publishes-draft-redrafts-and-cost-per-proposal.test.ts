@@ -73,6 +73,12 @@ test("the beat measures only the newest 100 drafted proposals", () => {
   assert.equal(field(grouped, "draft_quality_clean_pct"), "100.0", "the newest pass decides the outcome");
   assert.equal(field(grouped, "draft_quality_cost_per_proposal_usd"), "0.0030");
   assert.equal(field(grouped, "draft_quality_top_checks"), "sizing:1");
+
+  // A reframe keeps the proposal ID and changes its draft input key: still one proposal, so no newer proposal drops out.
+  const reframed = runBeat({ ledger: [rows[0], ...passes.map((row, i) => i === passes.length - 1 ? row.replace('"draft_input_key":"k"',
+    '"draft_input_key":"k-reframed"') : row)] }).published;
+  assert.equal(field(reframed, "draft_quality_since"), "2026-12-03T00:00:00.000Z", "the reframed proposal holds one slot of the 100");
+  assert.equal(field(reframed, "draft_quality_attempts_per_proposal"), "1.02");
 });
 
 test("a real ledger rotation keeps the draft account rows live for the beat", () => {

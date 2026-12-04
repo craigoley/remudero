@@ -163,3 +163,27 @@ test("a clean answer to a resumed cash relint at attempt two is not clean on the
   assert.equal(account?.outcome, "clean");
   assert.equal(account?.first_try_clean, false, "attempt two answered an earlier attempt's redraft");
 });
+
+test("a rescue standing in for a cash request the daily cap refused before transport is no redraft", async () => {
+  const cashCapThenRescue = (answers: string[]) => {
+    let spawns = 0;
+    return rung({
+      spawn: async () => spawns < answers.length ? { ...worker(answer(answers[spawns++]), 0.25), provider: "cash" } : refusedBeforeAnyRequest(),
+      escalate: async () => worker(answer(BASE), 0.5),
+    });
+  };
+  const first = await cashCapThenRescue([]);
+  assert.equal(first.find((e) => e.step === "inbox.draft_escalated")?.extra?.checks, undefined,
+    "the refused request produced no fragment, so the rescue names no check");
+  assert.deepEqual(accountOf(first), { proposal_id: "P9", draft_input_key: accountOf(first)?.draft_input_key, outcome: "clean",
+    attempts: 1, relints: 0, autofixed: 0, escalated: true, first_try_clean: true, cost_usd: 0.5, relint_checks: {},
+    unresolved_checks: [] }, "the rescue answered the first request that ran: one attempt, clean on the first try");
+
+  const corrective = await cashCapThenRescue([UNFIXABLE]);
+  const checks = corrective.find((e) => e.step === "inbox.draft_relint")?.extra?.checks as string[];
+  const account = accountOf(corrective);
+  assert.equal(account?.attempts, 2, "the dirty draft and the rescue that answered its corrective prompt");
+  assert.equal(account?.relints, 1, "the refused corrective request is no second redraft");
+  assert.deepEqual(account?.relint_checks, Object.fromEntries([...new Set(checks)].map((c) => [c, 1])));
+  assert.equal(account?.first_try_clean, false);
+});
