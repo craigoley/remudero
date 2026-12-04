@@ -999,13 +999,12 @@ function guardrailUnits(rows: FlowRow[]): GuardrailUnit[] {
   return units;
 }
 
-/** W1-T15908: when GitHub last vouched for a store's pulls: its newest completed or partial sweep, or its newest
- *  observed head read. Null for a store never read (an offline refresh with no GitHub read behind it). */
+/** W1-T15908: when a completed GitHub sweep vouched for the store's pulls. A partial/page-bounded sweep and its
+ *  page-one head observation do not establish that a particular cached pull was reached. */
 function pullsReadAtOf(store: GithubRepoStore | undefined): string | null {
   const cursor = store?.cursors.pulls;
-  const reads = [cursor && (cursor.state === "complete" || cursor.state === "partial") ? cursor.asOf : null,
-    cursor?.head?.state === "observed" ? cursor.head.asOf : null].filter((at): at is string => at !== null && Number.isFinite(Date.parse(at)));
-  return reads.length === 0 ? null : reads.reduce((a, b) => (Date.parse(a) >= Date.parse(b) ? a : b));
+  const readAt = cursor?.state === "complete" ? cursor.asOf : null;
+  return readAt !== null && Number.isFinite(Date.parse(readAt)) ? readAt : null;
 }
 
 function learningUnits(ctx: SourceContext, pullsByRepo: (repo: string) => GithubRepoStore | undefined): LearningUnit[] {
