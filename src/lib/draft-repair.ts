@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { isMap, isScalar, isSeq, parseDocument, type Scalar, type YAMLMap } from "yaml";
+import { breMetacharsIn } from "./bre-metachars.js";
 import { isPlacedTestPath, type Task } from "./plan.js";
+import { grepProofTargetNamesNoFile } from "./review.js";
 import { rule15FilingViolation, rulingVerifyViolation } from "./task-linter.js";
 
 /** While `state/DRAFT_AUTOFIX_OFF` exists the draft rung lints a drafted fragment as it came from the model, so every
@@ -29,7 +31,14 @@ export interface DraftRepair {
 /** The lint checks whose remedy this module can compute. Every other check is left to a redraft. */
 export const AUTOFIXABLE_DRAFT_CHECKS: ReadonlySet<string> = new Set([
   "draft-placeholder-title", "draft-path-missing", "draft-test-unplaced", "shard-shape", "ruling-verify", "rule15-filing",
+  "proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep",
 ]);
+
+/** The checks a `grep:` proof with no file target, or with `^`/`$` anchors, raises; {@link repairedGrepProof} fixes them. */
+const GREP_PROOF_CHECKS: ReadonlyArray<string> = ["proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep"];
+
+/** review.ts DIALECT_GREP_PATH_RE: the pattern is everything before the last ` in <path>` whose path looks like one. */
+const GREP_BODY_WITH_PATH = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
 
 const NEW_TEST_PATH = /^test\/[\w./-]+\.test\.[mc]?[jt]s$/;
 const TITLE_ID_TOKEN = /\b(?:W\d+-T\d+|NEW-\d+)\b/g;
@@ -87,6 +96,51 @@ function bracketHoldsProse(title: string, start: number, end: number): boolean {
   return title.slice(open + 1, end + close).replace(TITLE_ID_TOKEN, "").replace(/[\s:;,|/\u2013\u2014-]/g, "").length > 0;
 }
 
+/** A `grep:` proof with only the remedies its own text and the task's declared files determine, and the fixes made:
+ * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared non-test file; one aimed at a
+ *   directory gets the one declared file under that directory. Two candidates, or none, is no repair.
+ * - `grep-anchor`: a leading `^` and a trailing `$` are line anchors, which the draft lint blocks. Dropping them keeps
+ *   every line the anchored pattern matched, so the proof still finds its text. Only applied when no other blocking
+ *   metacharacter is left, since an escape needs the author's intent.
+ * Any other proof, and any other refusal (`..`, an absolute path, a glob), comes back unchanged. */
+export function repairedGrepProof(proof: string, declaredFiles: readonly string[]): { proof: string; fixes: string[] } {
+  const unchanged = { proof, fixes: [] };
+  const m = /^(\s*grep:\s*)(.*?)\s*$/is.exec(proof);
+  if (!m || m[2].includes("\n")) return unchanged;
+  const candidates = declaredFiles.filter((f) => !NEW_TEST_PATH.test(f) && grepProofTargetNamesNoFile(f) === undefined);
+  const fixes: string[] = [];
+  let pattern: string;
+  let path: string;
+  const split = GREP_BODY_WITH_PATH.exec(m[2]);
+  if (!split) {
+    if (candidates.length !== 1 || m[2].trim() === "") return unchanged;
+    [pattern, path] = [m[2], candidates[0]];
+    fixes.push("grep-target");
+  } else {
+    [pattern, path] = [split[1], split[2]];
+    if (grepProofTargetNamesNoFile(path) !== undefined) {
+      if (path.includes("..") || path.includes("*") || isAbsolute(path)) return unchanged;
+      const dir = `${path.replace(/^\.\//, "").replace(/\/+$/, "")}/`;
+      const under = candidates.filter((f) => f.replace(/^\.\//, "").startsWith(dir));
+      if (under.length !== 1) return unchanged;
+      path = under[0];
+      fixes.push("grep-target");
+    }
+  }
+  const blocking = breMetacharsIn(pattern).blocking;
+  if (blocking.includes("^") || blocking.includes("$")) {
+    let unanchored = pattern.startsWith("^") ? pattern.slice(1) : pattern;
+    // A final `$` after an even run of backslashes, none included, is unescaped: an anchor, not the text.
+    if (/(?<!\\)(?:\\\\)*\$$/.test(unanchored)) unanchored = unanchored.slice(0, -1);
+    if (unanchored !== pattern && unanchored.trim() !== "" && breMetacharsIn(unanchored).blocking.length === 0) {
+      pattern = unanchored;
+      fixes.push("grep-anchor");
+    }
+  }
+  if (fixes.length === 0) return unchanged;
+  return { proof: `${m[1]}${pattern} in ${path}`, fixes };
+}
+
 /** True when THIS task, not merely some task of the fragment, raises a ruling-verify or rule15-filing the lint reported:
  *  the linter's own predicates on the task's own id, files, verify and status. */
 function raisesRecordCheck(target: Record<string, unknown>, id: string, files: readonly string[], checks: ReadonlySet<string>): boolean {
@@ -122,6 +176,8 @@ function pathPattern(path: string): RegExp {
  *   that declares a `.github/workflows/` path, the one exception the prompt and `draft-human-ask-repeated` allow.
  * - `ruling-verify` / `rule15-filing`: `verify: human`, only for a workflow-path task that itself raises the check, since the draft lint refuses
  *   `verify: human` everywhere else and the remedy left is a split no script can choose.
+ * - `proof-dialect` / `proof-resolvability` / `proof-grep-safety` / `draft-directory-grep`: each `grep:` proof gets the
+ *   target and anchor fixes of {@link repairedGrepProof}, the two most common causes of a redraft (2026-11-28..12-04).
  * Bytes outside the edited scalars are kept. A result that does not re-parse to exactly the intended change comes back
  * as the original fragment with nothing repaired.
  */
@@ -211,6 +267,25 @@ export function repairDraftedFragment(
       if (next !== undefined) {
         replaceScalar(verifyNode, next, next, target, "verify");
         repaired.push(`verify:${id}`);
+      }
+    }
+
+    if (GREP_PROOF_CHECKS.some((c) => checks.has(c))) {
+      const acceptance = node.get("acceptance", true);
+      const acceptanceTarget = target["acceptance"];
+      if (isSeq(acceptance) && Array.isArray(acceptanceTarget)) {
+        const fixed = new Set<string>();
+        acceptance.items.forEach((criterion, i) => {
+          const criterionTarget = acceptanceTarget[i] as Record<string, unknown>;
+          if (!isMap(criterion) || typeof criterionTarget !== "object" || criterionTarget === null) return;
+          const proofNode = criterion.get("proof", true);
+          if (!isScalar(proofNode) || typeof proofNode.value !== "string" || !proofNode.range) return;
+          const next = repairedGrepProof(proofNode.value, files);
+          if (next.fixes.length === 0) return;
+          replaceScalar(proofNode, next.proof, JSON.stringify(next.proof), criterionTarget, "proof");
+          for (const fix of next.fixes) fixed.add(fix);
+        });
+        for (const fix of fixed) repaired.push(`${fix}:${id}`);
       }
     }
   }
