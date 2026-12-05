@@ -34,7 +34,7 @@ async function retainedRound(t: TestContext, rejectPush = false) {
     },
     prUrl: "https://github.com/o/fixture/pull/13122", branch, worktreePath: lane.dir,
     initialSessionId: "initial-session", mount, settingsFile: join(lane.dir, "settings.json"),
-    config: { root: lane.dir, workerProviders: { harnessCommitsFix: true } },
+    config: { claudeBin: "", root: lane.dir, workerProviders: { harnessCommitsFix: true } },
     budgetUsd: 5, strikeCap: 1, guardRoundHead: true, initialReview: review,
     ciFailures: [{ name: "ci", logTail: "repair is incomplete" }],
     reviewBase: { owner: "o", repo: "fixture", headCheckoutDir: lane.dir, reviewerMount: mount },
