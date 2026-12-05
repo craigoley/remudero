@@ -79,7 +79,7 @@ test("the fix rung's prompt also no longer carries the --ci-parity obligation", 
     evidence: {} as never,
   } as never);
   assert.doesNotMatch(fix, /rmd preflight --ci-parity/, "removed from both prompts together");
-  assert.match(fix, /git push origin HEAD/, "the fix rung still pushes once its own steps are done");
+  assert.doesNotMatch(fix, /git push origin HEAD/, "the fix rung commits and leaves the push to the gated harness (W1-T16035)");
 });
 
 // ── (3) the anchor re-injected after compaction reflects the same absence ────────────────────
