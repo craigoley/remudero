@@ -1059,6 +1059,11 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // status.ts's plan-only credit refusal reads it once rotation stops carrying a merged PR's review rows.
   PLAN_ONLY_REVIEW_MARKER_STEP,
   "review.post_refused",
+  // The review claim readers in review.ts and sweep.ts use these as settlement receipts.
+  // Dropping them while retaining review.pending_posted revives a finished run's claim.
+  "review.stood_down",
+  "review.replay_input",
+  "review.skipped_closed_lifecycle",
   "review.cannot_evaluate_escalated",
   // W1-T913: `lastPendingReviewStatusFromLedger` (review.ts) reads this back for per-head
   // idempotence AND the staleness clock; dropping it makes a review stalled for hours read as fresh.
