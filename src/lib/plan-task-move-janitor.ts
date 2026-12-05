@@ -8,7 +8,8 @@
  *      `dispatch_ops_tasks` off stands the tick down too, since a moved task would then never dispatch;
  *   2. both mains, pinned: the ref listings of both repositories and their head commits;
  *   3. the step this janitor opened last: until GitHub reads its pull request merged into the pinned main, or closed,
- *      nothing else runs (GitHub's search can lag a pull request just opened, so the mover's own WAIT is not enough);
+ *      the janitor holds the step gate; GitHub's search can lag a new pull request, so it reads the pull directly.
+ *      While that pull stays open, the read-only stall observer may report an in-flight move;
  *   4. the mover's dry run at those heads (`movePlanTask` without --apply): WAIT, HELD, UNKNOWN or nothing to move
  *      stands down. A dry-run answer is kept until a ref of either repository moves, so a quiet pair of mains
  *      costs no repeated catalog read; an UNKNOWN answer is never kept;
@@ -77,6 +78,8 @@ export interface PlanTaskMovePorts {
   readHeads(ops: OpsTarget): Promise<MovePin>;
   /** movePlanTask at the pinned heads; `apply` false is the dry run. The janitor's only write to either remote. */
   move(pin: MovePin, apply: boolean): Promise<MoveRun>;
+  /** Read-only stall observation at the same pin, independent of the mover's step gate. */
+  observeStalls?(pin: MovePin): Promise<void>;
   /** A direct read of one pull request (never a search), so one just opened is never missed. */
   readPull(pin: MovePin, side: Side, number: number): Promise<MoverPull>;
   /** Is `commit` on the pinned main of that side? */
@@ -191,7 +194,15 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     if (memory.lastStep) {
       enter("last_step");
       const last = await lastStepState(ports, pin, memory.lastStep);
-      if (last.state !== "landed" && last.state !== "closed") return standDown(last.state, last.detail);
+      if (last.state !== "landed" && last.state !== "closed") {
+        // A remembered open step still holds the reconcile. Observe stalls independently, without
+        // asking the mover to preview or apply another step while its pull request is open.
+        if (last.state === "mover_pull_request_open") {
+          try { await ports.observeStalls?.(pin); }
+          catch (error) { void error; /* Observation cannot change the open-step stand-down. */ }
+        }
+        return standDown(last.state, last.detail);
+      }
       memory.lastStep = undefined;
       memory.answer = undefined;
     }
@@ -333,6 +344,13 @@ export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
         const failed = error as { code?: unknown; stdout?: unknown };
         return { status: typeof failed.code === "number" ? failed.code : 1, out: lastLine(typeof failed.stdout === "string" ? failed.stdout : "") };
       }
+    },
+    observeStalls: async pin => {
+      const args = [...(host.execArgv ?? process.execArgv), host.cliEntry, "move-task",
+        "--public-root", host.publicRoot, "--public-commit", pin.publicCommit, "--public-repo", pin.publicRepository,
+        "--ops-root", pin.ops.checkoutDir, "--ops-commit", pin.opsCommit, "--ops-repo", pin.ops.repository, "--observe-stalls"];
+      await exec(process.execPath, args, { cwd: host.publicRoot, encoding: "utf8", timeout: PLAN_TASK_MOVE_CHILD_TIMEOUT_MS,
+        killSignal: "SIGKILL", maxBuffer: 1 << 24 });
     },
     readPull: async (pin, side, number) => {
       const row = await gh(["api", `repos/${side === "public" ? pin.publicRepository : pin.ops.repository}/pulls/${number}`]) as

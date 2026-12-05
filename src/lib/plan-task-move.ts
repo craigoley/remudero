@@ -383,8 +383,11 @@ function plannedConverge(o: MigrationOptions, state: PreviewState, publicRefs: M
 export async function movePlanTask(args: readonly string[], ports: MovePorts): Promise<number> {
   const print = ports.print ?? ((line: string) => console.log(line));
   const apply = args.includes("--apply");
-  const o = migrationOptions(args.filter(arg => arg !== "--apply"));
-  if (!o || args.filter(arg => arg === "--apply").length > 1) { print(JSON.stringify({ step: "unknown", reason: "usage" })); return 2; }
+  const observeOnly = args.includes("--observe-stalls");
+  const o = migrationOptions(args.filter(arg => arg !== "--apply" && arg !== "--observe-stalls"));
+  if (!o || args.filter(arg => arg === "--apply").length > 1 || args.filter(arg => arg === "--observe-stalls").length > 1 || (apply && observeOnly)) {
+    print(JSON.stringify({ step: "unknown", reason: "usage" })); return 2;
+  }
   const reader = ports.graphql, clock = ports.clock ?? systemClock;
   const report = (step: MoveStep, extra: Json = {}): number => {
     print(JSON.stringify({ step, applied: false, publicCommit: o.publicCommit, opsCommit: o.opsCommit, ...extra }));
@@ -394,13 +397,15 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
   try {
     const publicRefs = await refs(o.publicRoot, o.publicRepo), opsRefs = await refs(o.opsRoot, o.opsRepo);
     const pub = await catalog(o.publicRoot, o.publicCommit), ops = await catalog(o.opsRoot, o.opsCommit, true);
+    if (observeOnly) {
+      await observeStalledMoves(o, pub.plan, ops.plan, ports, clock);
+      return report("none");
+    }
     const state = await readState(o, publicRefs, opsRefs, { reader, movers: true });
-    if (state.publicLive.length === 0 && state.opsLive.length === 0) {
-      try { await observeStalledMoves(o, pub.plan, ops.plan, ports, clock); }
-      catch (error) {
-        void error;
-        console.warn("move-task: catalog move stall observation failed");
-      }
+    try { await observeStalledMoves(o, pub.plan, ops.plan, ports, clock); }
+    catch (error) {
+      void error;
+      console.warn("move-task: catalog move stall observation failed");
     }
     const open = [...(state.publicMoves ?? []).map(pr => ({ repository: o.publicRepo, number: pr.number, head: pr.headRefName })),
       ...(state.opsMoves ?? []).map(pr => ({ repository: o.opsRepo, number: pr.number, head: pr.headRefName }))];

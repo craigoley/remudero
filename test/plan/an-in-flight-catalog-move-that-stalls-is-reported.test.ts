@@ -9,7 +9,7 @@ import { rotateLedger } from "#src/lib/ledger.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { readLedgerUnionRawLinesAsync } from "#src/lib/ledger-union.js";
 import { MOVE_STEP, withMovedFromLine } from "#src/lib/plan-task-move.js";
-import { createPlanTaskMover, runPlanTaskMoveTick, type PlanTaskMover } from "#src/lib/plan-task-move-janitor.js";
+import { createPlanTaskMover, planTaskMovePorts, runPlanTaskMoveTick, type PlanTaskMover } from "#src/lib/plan-task-move-janitor.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
 import { moveWorld, OPS, PUBLIC, record, shard, type ModelPull, type MoveWorld } from "#test/helpers/plan-move-world.js";
@@ -145,6 +145,7 @@ function janitorAt(w: MoveWorld, at: () => number): PlanTaskMover {
     readHeads: async ops => ({ ops, publicRepository: PUBLIC, publicCommit: w.main("public"), opsCommit: w.main("ops"),
       key: `${w.sides.public.origin.git("for-each-ref")}\n${w.sides.ops.origin.git("for-each-ref")}` }),
     move: async (_pin, apply) => { const run = await runAt(w, at(), apply); return { status: run.status, out: run.out }; },
+    observeStalls: async () => { await runAt(w, at(), false); },
     readPull: async (_pin, _side, number) => ({ state: w.pulls.find(pr => pr.number === number)!.state === "OPEN" ? "OPEN" : "CLOSED" }),
     onMain: async () => true,
   });
@@ -164,11 +165,28 @@ test("W1-T16038 criterion 1: the janitor, standing down on a mover pull request 
   // Inside the bound (no finished moves: the 24-hour backstop) the janitor stands down and nothing is reported.
   assert.deepEqual(await tick(), { outcome: "stand_down", reason: "mover_pull_request_open" });
   assert.deepEqual(await stalled(w), []);
-  // Past the bound, once a ref moves and the janitor reads its dry run again, the stand-down reports the stall.
+  // Past the bound, the janitor observes independently while the remembered removal pull remains open.
   w.pub.origin.git("update-ref", "refs/heads/fleet-churn", w.main("public"));
   now = start + day + 1;
   assert.deepEqual(await tick(), { outcome: "stand_down", reason: "mover_pull_request_open" });
   assert.deepEqual(await stalled(w), [{ move_id: `${OPS}@${move}`, age_ms: day + 1, bound_ms: day, held_ids: [id], samples: 0 }]);
   assert.deepEqual(rows, [{ step: "plan.move.stand_down", reason: "mover_pull_request_open" }], "one stand-down row, and no step taken");
   assert.equal(w.pulls.length, 2);
+});
+
+test("W1-T16038 criterion 1: the production janitor port invokes the observation-only mover mode", async () => {
+  const invocations: string[][] = [];
+  const ports = planTaskMovePorts({ publicRoot: "/public", publicRepository: PUBLIC, readSwitch: () => ({ move: { outcome: "off" }, dispatch: { outcome: "off" } }),
+    readOpsCatalog: () => undefined, cliEntry: "/repo/cli.js", exec: async (_file, args) => {
+      invocations.push([...args]);
+      return { stdout: "{\"step\":\"none\"}\n", stderr: "" };
+    } });
+  const pin = { ops: { repository: OPS, checkoutDir: "/ops" }, publicRepository: PUBLIC,
+    publicCommit: "a".repeat(40), opsCommit: "b".repeat(40), key: "pinned" };
+
+  await ports.observeStalls?.(pin);
+
+  assert.equal(invocations.length, 1);
+  assert.ok(invocations[0]!.includes("--observe-stalls"));
+  assert.ok(!invocations[0]!.includes("--apply"));
 });

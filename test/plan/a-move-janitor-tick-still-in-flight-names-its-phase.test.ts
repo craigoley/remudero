@@ -258,7 +258,7 @@ test("W1-T14536 criterion 4: invariant:one-tick-in-flight — the daemon still s
       calls: { switch: 1, heads: 1, pulls: 0, dry: 1, apply: 0 } },
     { name: "an open last step", over: { readPull: async () => ({ state: "OPEN" }) }, lastStep: true, outcome: { outcome: "stand_down", reason: "mover_pull_request_open" },
       rows: [{ step: "plan.move.stand_down", data: { reason: "mover_pull_request_open" } }],
-      calls: { switch: 1, heads: 1, pulls: 0, dry: 0, apply: 0 } },
+      calls: { switch: 1, heads: 1, pulls: 0, dry: 1, apply: 0 } },
     { name: "nothing to move", over: { move: async () => ({ status: 0, out: { step: "none" } }) }, outcome: { outcome: "stand_down", reason: "nothing_to_move" },
       rows: [{ step: "plan.move.stand_down", data: { reason: "nothing_to_move" } }],
       calls: { switch: 1, heads: 1, pulls: 0, dry: 0, apply: 0 } },
