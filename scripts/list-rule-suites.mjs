@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { listRuleSuites } from "../src/lib/ci-parity.ts";
 import { lowPriorityCommand, pressureWidth, readHostPressure } from "../src/lib/test-slot.ts";
+import { repoSnapshot } from "../test/helpers/repo-snapshot.ts";
 import { isMainModule } from "./lib/argv.mjs";
 import { recordRuleSuiteReads, ruleSuiteShadowLine } from "./record-rule-suite-reads.mjs";
 import { balanceFilesByDuration, boundedNodeTestArgs, loadManifest, medianMeasuredDurationMs, weightedDurationMs } from "./test-tier-manifest.mjs";
@@ -247,6 +248,7 @@ export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurr
   }
   if (argv[0] === "--run" && argv[1] === "--shard") {
     if (argv.length === 3 && argv[2] === "all") {
+      if (process.env.RMD_RULE_REPO_SNAPSHOT) repoSnapshot(root);
       const { shards, suites, targetMs } = repoShardPlan(root);
       console.log(`rule-checks: running ${suites.length} suites in ${shards.length} shards (target ${targetMs} ms)`);
       const runOrder = interleaveShards(shards);

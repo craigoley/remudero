@@ -31,6 +31,12 @@ test("W1-T9878: the shard count is derived from the measured target wall time", 
 });
 
 test("the CLI runs a complete partition and refuses invalid shard coordinates", async (t) => {
+  const previousCache = process.env.RMD_RULE_REPO_SNAPSHOT;
+  process.env.RMD_RULE_REPO_SNAPSHOT = tempDir(t);
+  t.after(() => {
+    if (previousCache === undefined) delete process.env.RMD_RULE_REPO_SNAPSHOT;
+    else process.env.RMD_RULE_REPO_SNAPSHOT = previousCache;
+  });
   let count = 0;
   const log = t.mock.method(console, "log", (value: unknown) => { if (typeof value === "number") count = value; });
   t.mock.method(console, "error", () => {});
