@@ -1111,21 +1111,28 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
       if is_snapshot_name "${n}"; then printf '%s\n' "${n}"; fi
     done | sort
   }
+  # The state/ paths snapshotState leaves out — src/lib/ledger.ts STATE_BACKUP_EXCLUDED_RELPATHS,
+  # word for word. The estimate below leaves out the same ones; on 2026-12-05 it still counted
+  # proof-dependency-seeds, which PR #21603 had taken out of the copy, and refused a backup that fit.
+  # test/a-failed-nightly-backup-alarms-the-fleet.test.ts walks the TypeScript set, so a path added
+  # there and not here fails CI instead of a night.
+  STATE_BACKUP_EXCLUDED_RELPATHS="status.json engines/worktrees daemon-slots proof-dependency-seeds"
   # W1-T14396: the bytes one snapshot of <state> into <backups> needs. Every regular file the
-  # snapshot copies (snapshotState leaves out status.json, engines/worktrees and daemon-slots), minus
+  # snapshot copies (every path above is left out, as a file or as a directory), minus
   # each top-level ledger rotation the newest archive already holds at the same size (it is
   # hard-linked, not copied), plus a margin of 5% and at least 64 MiB. Sizes come from `wc -c`,
   # which reads the same on the host's GNU tools and on BSD.
   state_snapshot_estimate_bytes() {
-    local state="$1" backups="$2" total linked=0 prev="" f name size prior_size margin engine_glob="" i e
+    local state="$1" backups="$2" total linked=0 prev="" f name size prior_size margin engine_glob="" i e rel
+    local -a skip=()
     for ((i = 0; i < 64; i++)); do engine_glob="${engine_glob}[0-9a-f]"; done
+    for rel in ${STATE_BACKUP_EXCLUDED_RELPATHS}; do skip+=(! -path "${state}/${rel}" ! -path "${state}/${rel}/*"); done
     # At each engine root (engines/<64 hex>/) snapshotState copies only the evidence: engine.json, the
     # pin files and node_modules (a link is kept as a link; a real directory is copied). Anything else
     # there is left out of the archive, so it is left out of the estimate too.
     # An unreadable file is left out rather than failing the rung: the margin covers it.
     total="$( {
-      find "${state}" -type f ! -path "${state}/status.json" ! -path "${state}/engines/worktrees/*" \
-        ! -path "${state}/daemon-slots/*" ! -path "${state}/engines/${engine_glob}/*" -exec wc -c {} + 2>/dev/null || true
+      find "${state}" -type f "${skip[@]}" ! -path "${state}/engines/${engine_glob}/*" -exec wc -c {} + 2>/dev/null || true
       for e in "${state}"/engines/${engine_glob}; do
         [ -d "${e}" ] || continue
         for name in engine.json package.json package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml; do

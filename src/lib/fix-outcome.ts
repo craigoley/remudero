@@ -58,6 +58,7 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
   attribution?: RedAttribution;
   declaredAtMain?: ScopeAtCatalogMain;
   outsideRoundContract?: readonly string[];
+  hasInScopeEdits?: boolean;
 }): FixOutcomeAction {
   if (!outcome) return { kind: "legacy" };
   switch (outcome.kind) {
@@ -84,7 +85,7 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
         }
       }
       // W1-T9561: only evidence the diff cannot reach the red reroutes; `diff-reaches` and `unknown` keep the amendment.
-      return facts.attribution?.kind === "diff-cannot-reach"
+      return facts.attribution?.kind === "diff-cannot-reach" && !facts.hasInScopeEdits
         ? { kind: "rerun-once", rerouted: { paths: outcome.paths.filter(path => paths.includes(path) || testPaths.includes(path)), attribution: facts.attribution } }
         : { kind: "scope-needed", testPaths, paths, ...(facts.attribution ? { attribution: facts.attribution } : {}) };
     }
