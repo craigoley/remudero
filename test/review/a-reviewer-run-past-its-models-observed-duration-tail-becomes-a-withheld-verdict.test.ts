@@ -335,3 +335,41 @@ test("an upgrade after a pre-marker rotation still counts a legacy judge's archi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a verdict rotation kept in live clears only the archived tail stops written before it", async () => {
+  const shadowStep = reviewerShadowStep("review.semantic_incomplete", true);
+  const headSha = "b".repeat(40);
+  const dir = mkdtempSync(join(tmpdir(), "rmd-tail-order-"));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const append = (row: Record<string, unknown>) => appendLedger(ledgerPath, row as LedgerLine, { ceilingBytes: Number.MAX_SAFE_INTEGER });
+  const stop = (runId: string, ts: string) => {
+    append({ ts, run_id: runId, task_id: "PR-21708", step: shadowStep, pr_url: PR_URL, head_sha: headSha,
+      review_input_digest: "v1:input", reason: REASON, review_attempt_id: `${runId}-attempt` });
+    append({ ts, run_id: runId, task_id: "PR-21708", step: REVIEW_RECORDED_STEP, pr_url: PR_URL, head_sha: headSha, written: true });
+  };
+  try {
+    // A legacy judge's stop, the verdict that ends that streak, then a later legacy judge's stop at the same input.
+    stop("before-verdict", "2026-11-01T00:00:00.000Z");
+    append({ ts: "2026-11-01T01:00:00.000Z", run_id: "verdict-run", task_id: "PR-21708", step: "review.posted", pr_url: PR_URL,
+      head_sha: headSha, review_input_digest: "v1:input", state: "success" });
+    stop("after-verdict", "2026-11-01T02:00:00.000Z");
+    for (let i = 0; i < 100; i++) {
+      writeFileSync(ledgerPath, `${JSON.stringify({ run_id: `noise-${i}`, task_id: "NOISE", step: "ci.polling", detail: "x".repeat(80) })}\n`,
+        { flag: "a" });
+    }
+    const oldRetention = new Set([...DECISION_RELEVANT_LEDGER_STEPS].filter((step) => step !== shadowStep && step !== REVIEW_RECORDED_STEP));
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 1024, retainedSteps: oldRetention }).rotated, true);
+    const live = readLedgerLines(ledgerPath);
+    assert.deepEqual(live.filter((row) => row.step === "review.posted").map((row) => row.run_id), ["verdict-run"]);
+    assert.equal(live.some((row) => row.step === shadowStep), false);
+    const history = await reviewerTailHistory(ledgerPath, live, PR_URL, reviewerTailHistorySteps(shadowStep, REVIEW_RECORDED_STEP),
+      { prCreatedAt: "2026-10-01T00:00:00.000Z" });
+    assert.deepEqual(history.filter((row) => row.step === shadowStep || row.step === "review.posted").map((row) => row.run_id),
+      ["before-verdict", "verdict-run", "after-verdict"]);
+    const attempts = withheldEvaluatorsForInput({ prUrl: PR_URL, headSha, reviewInputDigest: "v1:input" },
+      withheldReviewRows(history, shadowStep, REVIEW_RECORDED_STEP)).attempts;
+    assert.deepEqual(attempts.map((attempt) => [attempt.runId, attempt.cause]), [["after-verdict", REASON]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

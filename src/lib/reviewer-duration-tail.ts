@@ -56,8 +56,8 @@ export function reviewerTailHistorySteps(shadowStep: string, receiptStep: string
 
 /** PR-21708: a rotation can leave a withheld stop and its run receipt only in an archive (a host that rotated on a
  *  retention list without them, before upgrading). Read this PR's rows of {@link reviewerTailHistorySteps} from the
- *  archives cut within the PR's lifetime, oldest first, drop any copy that live history still holds, and put live after
- *  them, so the count sees the PR's whole history in order. */
+ *  archives cut within the PR's lifetime, drop any copy that live history still holds, and merge the rest into live by
+ *  time, so the count sees the PR's whole history in order. */
 export async function reviewerTailHistory(
   ledgerPath: string,
   liveRows: readonly Record<string, unknown>[],
@@ -73,7 +73,30 @@ export async function reviewerTailHistory(
     selectRotation: (entry) => !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") < created),
   });
   const live = new Set(liveRows.flatMap((row) => typeof row.step === "string" && wanted.has(row.step) ? [JSON.stringify(row)] : []));
-  return [...archived.filter((row) => !live.has(JSON.stringify(row))), ...liveRows];
+  return mergedByTime(archived.filter((row) => !live.has(JSON.stringify(row))), liveRows);
+}
+
+/** Merges two histories, each already oldest first, by each row's `ts`, so a verdict that rotation retained in live keeps
+ *  its place before a newer stop that only an archive holds. A row with no readable `ts` from the archive goes first: the
+ *  archive holds what was cut before live began. */
+function mergedByTime(
+  archived: readonly Record<string, unknown>[], live: readonly Record<string, unknown>[],
+): Array<Record<string, unknown>> {
+  const at = (row: Record<string, unknown>): number => typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+  const older = archived.every((row) => Number.isFinite(at(row)))
+    ? archived.map((row, index) => ({ row, index })).sort((a, b) => at(a.row) - at(b.row) || a.index - b.index).map(({ row }) => row)
+    : [...archived];
+  const merged: Array<Record<string, unknown>> = [];
+  let a = 0;
+  let l = 0;
+  while (a < older.length || l < live.length) {
+    const archivedAt = a < older.length ? at(older[a]!) : Number.NaN;
+    const liveAt = l < live.length ? at(live[l]!) : Number.NaN;
+    const takeArchived = l >= live.length ||
+      (a < older.length && (!Number.isFinite(archivedAt) || !Number.isFinite(liveAt) || archivedAt <= liveAt));
+    merged.push(takeArchived ? older[a++]! : live[l++]!);
+  }
+  return merged;
 }
 
 /** PR-21708: the rows that count as withheld at a review input. A record-only judge writes its withheld row under the
