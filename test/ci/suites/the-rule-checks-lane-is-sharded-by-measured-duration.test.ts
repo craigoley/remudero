@@ -46,8 +46,9 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
   let count = 0;
   const log = t.mock.method(console, "log", (value: unknown) => { if (typeof value === "number") count = value; });
   const errorLog = t.mock.method(console, "error", () => {});
-  const population = suiteFiles.slice().sort();
-  const plan = { suites: population, ...ruleShardPlan(population, manifest, [8]) };
+  const population = ["test/alpha.test.ts", "test/big.test.ts", "test/fresh.test.ts", "test/middle.test.ts"];
+  const timings = { files: { ...manifest.files, "test/alpha.test.ts": 2 } };
+  const plan = { suites: population, ...ruleShardPlan(population, timings, [8]) };
   const cli = (args: string[], run?: unknown, runConcurrently?: unknown) =>
     main(args, run, 2, runConcurrently, undefined, false, { loadShardPlan: () => plan });
   assert.equal(cli(["--shard-count"]), 0);
@@ -59,20 +60,21 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
     assert.equal(status, 0);
   }
   assert.deepEqual(shards.flat().sort(), population);
-  const heads = shards.map(shard => shard[0]);
+  const expectedOrder = ["test/big.test.ts", "test/middle.test.ts", "test/alpha.test.ts", "test/fresh.test.ts"];
+  assert.notDeepEqual(expectedOrder.slice(0, count), shards.map(shard => shard[0]), "the first wave does not front-load the heaviest suites");
   const started: string[] = [];
   const failed = population.filter((_, index) => index === 0 || index === population.length - 1);
   assert.equal(await cli(["--run", "--shard", "all"], undefined,
     (_root: string, options: { concurrency: number; suites: string[]; runOrder: string[] }) => {
       assert.equal(options.concurrency, 2);
-      assert.deepEqual(options.runOrder.slice(0, count), heads);
+      assert.deepEqual(options.runOrder, expectedOrder);
       assert.deepEqual(options.runOrder.slice().sort(), options.suites.slice().sort());
       return runRuleSuitesConcurrently(REPO_ROOT, { ...options, run: async (suite: string) => {
         started.push(suite);
         return { status: failed.includes(suite) ? 1 : 0 };
       } });
     }), 1);
-  assert.deepEqual(started.slice(0, count), heads);
+  assert.deepEqual(started, expectedOrder);
   assert.deepEqual(started.slice().sort(), population.slice().sort());
   assert.deepEqual(errorLog.mock.calls.at(-1)?.arguments, [`rule-checks: failed suites: ${failed.join(" ")}`]);
   const serialAll: string[] = [];
@@ -80,7 +82,7 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
     serialAll.push(args.at(-1)!);
     return { status: 0 };
   }), 0);
-  assert.deepEqual(serialAll.slice(0, count), heads);
+  assert.deepEqual(serialAll, expectedOrder);
   assert.equal(cli(["--run", "--shard", "missing"]), 2);
   assert.equal(cli(["--run", "--shard", `${count + 1}/${count}`]), 2);
   const suiteRuns: string[] = [];

@@ -208,10 +208,11 @@ function repoShardPlan(repoRoot) {
   return { suites, ...ruleShardPlan(suites, manifest, samples.map(sample => sample.milliseconds)) };
 }
 
-/** Start the heaviest wave across shards first. Any idle worker can take the next suite, while
- * the existing pool still governs total pressure and prints one aggregate verdict. */
+/** Interleave the balanced shards in path order within each shard. On #21777, the
+ * three most expensive censuses took longer when they started together on hosted runners.
+ * Any idle worker can still take the next suite under the shared pressure limit. */
 function interleaveShards(shards) {
-  const queues = shards.map(shard => [...shard].reverse());
+  const queues = shards.map(shard => [...shard].sort().reverse());
   const order = [];
   while (queues.some(queue => queue.length > 0)) {
     for (const queue of queues) if (queue.length > 0) order.push(queue.pop());
