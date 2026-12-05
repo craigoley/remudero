@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -452,7 +452,8 @@ test("after a rotation, the bound is fit to the model's latest calls and never t
     }
     // Another model takes the route for a while: its newer completions fill the step's retention cap.
     for (let i = 0; i < 250; i++) append(durationRow(300, "other"));
-    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 1024 }).rotated, true);
+    // A ceiling just under the file: the step cap trims the core, and nothing is shed by age.
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: statSync(ledgerPath).size - 1 }).rotated, true);
     const afterSwitch = readLedgerLines(ledgerPath);
     assert.equal(afterSwitch.filter(row => row.step === REVIEWER_TAIL_STOPPED_STEP).length, 6, "rotation keeps the stops");
     assert.equal(afterSwitch.some(row => row.step === "review.reviewer" && row.routed_model === ROUTED), false);
