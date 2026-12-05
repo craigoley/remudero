@@ -49,7 +49,8 @@ async function readState(path: string): Promise<State> {
   if (state?.version !== 1 || !Array.isArray(state.settled) || !state.settled.every(positiveInt) || !positions ||
       !Array.isArray(deferred) || deferred.some((entry) => {
         const row = object(entry);
-        return !positiveInt(row?.id) || (row.workflow !== undefined && (typeof row.workflow !== "string" || !WORKFLOW_SOURCES.has(row.workflow)));
+        return row === undefined || !positiveInt(row.id) ||
+          (row.workflow !== undefined && (typeof row.workflow !== "string" || !WORKFLOW_SOURCES.has(row.workflow)));
       }) ||
       Object.entries(positions).some(([source, position]) => {
         const p = object(position);

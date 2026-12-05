@@ -325,6 +325,16 @@ test("unavailable run and attempt reads preserve both observations without block
     `comment https://github.com/${PRIVATE_REPOSITORY}/issues/2`]);
 });
 
+test("malformed deferred records refuse intake before a GitHub read", async (t) => {
+  const f = host(t, []);
+  f.input.readText = async () => assert.fail("invalid saved state cannot read GitHub");
+  const cursor = join(f.input.stateDir, "workflow-alert-intake.json");
+  for (const record of [null, { id: 0 }, { id: 1, workflow: "unknown-workflow" }]) {
+    writeFileSync(cursor, JSON.stringify({ version: 1, settled: [], positions: {}, deferred: [record] }));
+    await assert.rejects(f.run(), /workflow alert intake state is unreadable/);
+  }
+});
+
 test("a malformed downloaded artifact cannot block a later run of the same workflow", async (t) => {
   const alert = [{ source: "coverage-nightly", action: "raise" }] satisfies ScriptEvent[];
   const malformed = { ...hostedRun(t, 276, 1, alert), zip: Buffer.from("invalid ZIP") };
