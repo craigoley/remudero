@@ -53,9 +53,10 @@ function input(changed: string[], over: Partial<AffectedSuitesInput> = {}): Affe
 const select = (changed: string[], over: Partial<AffectedSuitesInput> = {}) => selectAffectedSuites(changed, input(changed, over));
 
 const truncatedCoverageSuite = "test/a-truncated-child-coverage-report-does-not-fail-an-all-pass-shard.test.ts";
+const emptyCoverageSuite = "test/an-empty-coverage-file-retries-the-shard-not-fails-it.test.ts";
 const hungCoverageSuite = "test/ci/suites/a-hung-coverage-test-fails-by-name.test.ts";
 const operatorReadModelSuite = "test/operator-agent-gets-read-the-read-model.test.ts";
-const truncatedCoverageEdges = [
+const coverageShardEdges = [
   ".github/workflows/ci.yml",
   "scripts/test-tier-manifest.mjs",
   "scripts/test-with-retry.mjs",
@@ -64,9 +65,9 @@ const truncatedCoverageEdges = [
   operatorReadModelSuite,
 ] as const;
 
-function truncatedCoverageInput(): AffectedSuitesInput {
+function coverageShardInput(): AffectedSuitesInput {
   const files = new Map(
-    [truncatedCoverageSuite, ...truncatedCoverageEdges.slice(1)].map(
+    [truncatedCoverageSuite, emptyCoverageSuite, ...coverageShardEdges.slice(1)].map(
       (file) => [file, readFileSync(join(REPO_ROOT, file), "utf8")],
     ),
   );
@@ -74,8 +75,8 @@ function truncatedCoverageInput(): AffectedSuitesInput {
 }
 
 test("W1-T13245: the selector covers the recorded suite for every recorded edge", async (t) => {
-  const input = truncatedCoverageInput();
-  for (const edge of truncatedCoverageEdges) {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
     await t.test(edge, () => {
       const selection = selectAffectedSuites([edge], input);
       assert.equal(selection.fullRun, false);
@@ -85,8 +86,8 @@ test("W1-T13245: the selector covers the recorded suite for every recorded edge"
 });
 
 test("W1-T13245: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
-  const input = truncatedCoverageInput();
-  for (const edge of truncatedCoverageEdges) {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
     await t.test(edge, () => {
       const selection = selectAffectedSuites([edge], input);
       assert.deepEqual(shadowRecord(selection, [truncatedCoverageSuite], { [truncatedCoverageSuite]: "failed" }).failures, [
@@ -97,15 +98,57 @@ test("W1-T13245: the shadow record reads the recorded suite as selected for ever
 });
 
 test("W1-T13245: the selector still selects every suite it selected before the repair", () => {
-  const input = truncatedCoverageInput();
+  const input = coverageShardInput();
   // The old floor selected the hung-coverage suite for all six edges and the operator suite for its own two edges.
-  for (const edge of truncatedCoverageEdges) {
+  for (const edge of coverageShardEdges) {
     const selection = selectAffectedSuites([edge], input);
     assert.equal(selection.fullRun, false, edge);
     assert.ok(selection.suites.includes(hungCoverageSuite), edge);
     if (edge === "test/helpers/operator-agent-corpus.ts" || edge === operatorReadModelSuite) {
       assert.ok(selection.suites.includes(operatorReadModelSuite), edge);
     }
+  }
+});
+
+test("W1-T13247: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.suites.includes(emptyCoverageSuite));
+    });
+  }
+});
+
+test("W1-T13247: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.deepEqual(shadowRecord(selection, [emptyCoverageSuite], { [emptyCoverageSuite]: "failed" }).failures, [
+        { file: emptyCoverageSuite, floor: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T13247: the selector still selects every suite it selected before the repair", async (t) => {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
+    await t.test(edge, () => {
+      const previousSuites = [truncatedCoverageSuite, hungCoverageSuite];
+      if (edge === "test/helpers/operator-agent-corpus.ts" || edge === operatorReadModelSuite) {
+        previousSuites.push(operatorReadModelSuite);
+      }
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      const remaining = new Set(selection.suites);
+      assert.ok(remaining.delete(emptyCoverageSuite), "the repaired suite is selected alongside the previous suites");
+      for (const suite of previousSuites) {
+        assert.ok(remaining.has(suite), `still selects ${suite}`);
+      }
+    });
   }
 });
 
