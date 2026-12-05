@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readBoundedProcessCwdCensus } from "#src/lib/process-cwd-census.js";
+import { describeProcessCwdProbe, readBoundedProcessCwdCensus, type UnreadableCwdDetail } from "#src/lib/process-cwd-census.js";
 import { reapStaleWorktrees, reapStaleWorktreesAsync, writeRunLock, type WorktreeReapOpts } from "#src/lib/worker.js";
 
 const reapers = [reapStaleWorktrees, reapStaleWorktreesAsync];
@@ -19,7 +19,24 @@ function fixture() {
   return { root, entry, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-test("W1-T15026 a tree a live process works in is kept as live-cwd", { skip: !existsSync("/proc/self/cwd") }, async () => {
+/** The short name of a pid the census could not read, so a CI log names the process, never its argv or cwd. */
+function commOf(pid: number): string {
+  try {
+    return readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+  } catch (error) {
+    return `unreadable:${(error as NodeJS.ErrnoException).code ?? "unknown"}`;
+  }
+}
+
+test("W1-T15026 a tree a live process works in is kept as live-cwd", { skip: !existsSync("/proc/self/cwd") }, async (t) => {
+  // Record what the host's full census answers, without asserting it: a host whose login session runs same-uid
+  // processes the census cannot read ((sd-pam), sshd sessions) answers unknown, and the log must say which pid.
+  let hostDetail: UnreadableCwdDetail | undefined;
+  const hostCensus = readBoundedProcessCwdCensus(join(realpathSync(tmpdir()), "rmd-live-cwd-host-probe"), {
+    onUnreadable: (detail) => { hostDetail = detail; },
+  });
+  const unreadable = hostDetail ? ` comm=${commOf(hostDetail.pid)}` : "";
+  t.diagnostic(`host cwd census: ${describeProcessCwdProbe(hostCensus, hostDetail) ?? hostCensus.state}${unreadable}`);
   for (const reap of reapers) {
     const f = fixture();
     const alias = `${f.root}-alias`;
@@ -48,7 +65,8 @@ test("W1-T15026 a tree a live process works in is kept as live-cwd", { skip: !ex
       assert.equal(existsSync(f.entry), true);
       child.kill();
       await exited;
-      const cleared = await reap(alias, stale);
+      // The same child-scoped census, now over an exited pid: the occupant leaving is what releases the tree.
+      const cleared = await reap(alias, { ...stale, processCwdCensus });
       assert.deepEqual(cleared.reaped, [name]);
       assert.equal(existsSync(f.entry), false);
     } finally {
