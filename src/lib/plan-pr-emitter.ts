@@ -73,21 +73,24 @@ export function renderAcceptanceBlock(criteria: AcceptanceCriterion[]): string {
     );
   }
   const lines = ["Acceptance:"];
-  for (const { claim, proof } of criteria) {
+  for (const criterion of criteria) {
+    const { claim, proof } = criterion;
     // Both sides quoted and escaped as YAML double quotes, so `stripQuotes` returns exactly what was passed in
     // (it unescapes `\"` and `\\`, W1-T14913).
     if (claim.includes("|") || proof.includes("|")) {
       const quoted = (text: string) => `"${text.replace(/[\\"]/g, "\\$&")}"`;
       lines.push(`- claim: ${quoted(claim)}`, `  proof: ${quoted(proof)}`);
-      continue;
+    } else {
+      lines.push(`- ${claim} | ${proof}`);
     }
-    lines.push(`- ${claim} | ${proof}`);
+    if ((criterion as { kind?: unknown }).kind === "guard") lines.push("  kind: guard");
   }
   const block = lines.join("\n"), parsed = parseAcceptanceBlock(block);
   const lost = criteria.findIndex((criterion, index) => !criterion.proof.trim() ||
-    parsed[index]?.claim !== criterion.claim || parsed[index]?.proof !== criterion.proof);
+    parsed[index]?.claim !== criterion.claim || parsed[index]?.proof !== criterion.proof ||
+    (parsed[index] as { kind?: unknown } | undefined)?.kind !== (criterion as { kind?: unknown }).kind);
   if (parsed.length !== criteria.length || lost >= 0) {
-    throw new Error(`renderAcceptanceBlock: lossless round trip refused at criterion ${lost >= 0 ? lost + 1 : parsed.length + 1}; preserve every authored claim and proof`);
+    throw new Error(`renderAcceptanceBlock: lossless round trip refused at criterion ${lost >= 0 ? lost + 1 : parsed.length + 1}; preserve every authored claim, proof and kind`);
   }
   return block;
 }
