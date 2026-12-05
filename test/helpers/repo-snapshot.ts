@@ -39,15 +39,15 @@ export function repoSnapshot(root: string, cacheDir = process.env.RMD_RULE_REPO_
   const trackedFiles = tree && cacheDir
     ? cleanTreePaths(root, cacheDir, tree)
     : paths(git(root, "ls-files", "-z"));
-  const contents = new Map<string, Buffer>();
+  const contents = new Map<string, string>();
   return {
     trackedFiles,
-    read(file: string): Buffer {
+    read(file: string): string {
       if (isAbsolute(file) || file.split("/").includes("..")) throw new Error(`path outside repository: ${file}`);
-      if (tree === undefined) return readFileSync(join(root, file));
+      if (tree === undefined) return readFileSync(join(root, file), "utf8");
       let content = contents.get(file);
       if (content === undefined) {
-        content = readFileSync(join(root, file));
+        content = readFileSync(join(root, file), "utf8");
         contents.set(file, content);
       }
       return content;

@@ -112,8 +112,6 @@ case "$tool $*" in
   *diff-class.mjs*) echo SOURCE ;;
   *containment-diff-trigger.ts*) echo "matched=false" >> "$GITHUB_OUTPUT" ;;
   *bundled-gate-report.mjs*) echo "$2" ;;
-  *list-rule-suites.mjs*--shard-count) echo 2 ;;
-  "node -p "*) echo 2 ;;
 esac
 case "$tool $*" in *"\${FAIL_ON:-@never@}"*) exit 1 ;; esac
 exit 0
@@ -261,12 +259,7 @@ const PR_ARGV: Record<string, string[]> = {
     "git rev-parse --verify HEAD^1^{commit}", `git archive ${QUEUE_BASE}`,
   ],
   classify: ["git diff --name-only HEAD^1...HEAD", "node scripts/diff-class.mjs --changed-files changed-files.txt"],
-  "rule-checks": [
-    "node --import tsx scripts/list-rule-suites.mjs --shard-count",
-    'node -p require("node:os").availableParallelism()',
-    "node --import tsx scripts/list-rule-suites.mjs --run --shard 1/2",
-    "node --import tsx scripts/list-rule-suites.mjs --run --shard 2/2",
-  ],
+  "rule-checks": ["node --import tsx scripts/list-rule-suites.mjs --run --shard all"],
   "leak-grep": ["leak-grep.sh "],
   "learnings-budget-ratchet": ["npm run --silent learnings-budget-ratchet"],
   "claude-md-budget-ratchet": ["npm run --silent claude-md-budget-ratchet", "env BASE_SHA=HEAD^1"],
@@ -289,16 +282,6 @@ const PR_ARGV: Record<string, string[]> = {
   "write-only-ledger-step": ["npm run --silent write-only-ledger-step"], // W1-T14149
   "baseline-monotonic": ["node scripts/baseline-monotonic-check.mjs"],
 };
-
-function assertStepCalls(run: JobRun, id: string, expected: string[]): void {
-  const actual = run.calls.get(id);
-  if (id === "rule-checks") {
-    assert.deepEqual(actual?.slice(0, 2), expected.slice(0, 2), id);
-    assert.deepEqual(actual?.slice(2).sort(), expected.slice(2).sort(), id);
-  } else {
-    assert.deepEqual(actual, expected, id);
-  }
-}
 
 test("W1-T5522: a group commit runs the ratchets against the queue base", () => {
   const run = runJob("merge_group");
@@ -344,7 +327,7 @@ test("W1-T5522: the pull_request steps are unchanged and the PR-only steps skip"
   assert.equal(pr.outcomes.get("setup-node"), "success");
   assert.deepEqual(pr.failures, []);
   // Every step reaches exactly the argv (and the CLAUDE.md BASE_SHA) it reached before this task.
-  for (const [id, argv] of Object.entries(PR_ARGV)) assertStepCalls(pr, id, argv);
+  for (const [id, argv] of Object.entries(PR_ARGV)) assert.deepEqual(pr.calls.get(id), argv, id);
   assert.deepEqual(
     [...pr.calls.keys()].filter((k) => !k.startsWith("#")).sort(),
     [...Object.keys(PR_ARGV), "report-gates"].sort(),
@@ -366,7 +349,7 @@ test("W1-T5522: the pull_request steps are unchanged and the PR-only steps skip"
   assert.ok(!reportLines().some((l) => l.name === "commitlint"));
   // The merge_group arms leave every OTHER step's argv identical to pull_request.
   const rebased = new Set(["dependency-evidence", "classify", "claude-md-budget-ratchet", "lint-plan", "containment-probe", "prompt-surface-gate", "task-id-existence", "source-size", "comment-load-ratchet", "expiring-fixture-census", "write-only-ledger-step", "baseline-monotonic"]);
-  for (const [id, argv] of Object.entries(PR_ARGV)) if (!rebased.has(id)) assertStepCalls(group, id, argv);
+  for (const [id, argv] of Object.entries(PR_ARGV)) if (!rebased.has(id)) assert.deepEqual(group.calls.get(id), argv, id);
 });
 
 test("merge-group reporter refuses an unavailable action setup outcome in the executed job fixture", () => {

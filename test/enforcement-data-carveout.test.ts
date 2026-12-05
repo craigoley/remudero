@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { basename } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -209,8 +210,11 @@ test("the rule-15 interaction is REAL but empty here: criteriaTampered needs a c
 function deriveEnforcementDataCandidates(): string[] {
   const snapshot = repoSnapshot(REPO_ROOT);
   const tracked = snapshot.trackedFiles;
-  const readers = tracked.filter((f) => /^(src|scripts)\//.test(f) && /\.(ts|mjs|cjs|js|sh)$/.test(f));
-  const corpus = readers.map((f) => snapshot.read(f).toString("utf8")).join("\n");
+  const isReader = (file: string) => /^(src|scripts)\//.test(file) && /\.(ts|mjs|cjs|js|sh)$/.test(file);
+  const readers = tracked.filter(isReader);
+  const liveReaders = execFileSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\0").filter(isReader);
+  assert.deepEqual(readers, liveReaders, "the cached reader population matches the live index");
+  const corpus = readers.map((f) => snapshot.read(f)).join("\n");
   return tracked
     .filter((f) => f.startsWith("plan/") && /\.(ya?ml|json)$/.test(f))
     .filter((f) => corpus.includes(f) || corpus.includes(basename(f)))

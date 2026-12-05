@@ -46,7 +46,7 @@ function currentSources(): Map<string, string> {
     /^test\/.*\.test\.ts$/.test(p) && !/^test\/(helpers|setup|lib|fixtures)\//.test(p));
   const untracked = new Set(git("ls-files", "--others", "--", "test").split("\n"));
   assertInspected("root guard tracked tests", files.filter((p) => !untracked.has(p)).length, tracked.length);
-  return new Map(files.map((file) => [file, snapshot.read(file).toString("utf8")]));
+  return new Map(files.map((file) => [file, snapshot.read(file)]));
 }
 
 type Tree = { files: Set<string>; rooted: Set<string> };

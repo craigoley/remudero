@@ -31,7 +31,7 @@ test("W1-T9878: the shard count is derived from the measured target wall time", 
 
 test("the CLI runs a complete partition and refuses invalid shard coordinates", async (t) => {
   let count = 0;
-  const log = t.mock.method(console, "log", (value: number) => { count = value; });
+  const log = t.mock.method(console, "log", (value: unknown) => { if (typeof value === "number") count = value; });
   t.mock.method(console, "error", () => {});
   assert.equal(main(["--shard-count"]), 0);
   assert.ok(Number.isInteger(count) && count > 0);
@@ -42,6 +42,20 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
     assert.equal(status, 0);
   }
   assert.deepEqual(shards.flat().sort(), ruleSuites().sort());
+  const heads = shards.map(shard => shard[0]);
+  assert.equal(await main(["--run", "--shard", "all"], undefined, 2,
+    (_root: string, options: { concurrency: number; suites: string[]; runOrder: string[] }) => {
+      assert.equal(options.concurrency, 2);
+      assert.deepEqual(options.runOrder.slice(0, count), heads);
+      assert.deepEqual(options.runOrder.slice().sort(), options.suites.slice().sort());
+      return 1;
+    }), 1);
+  const serialAll: string[] = [];
+  assert.equal(main(["--run", "--shard", "all"], (_file: string, args: string[]) => {
+    serialAll.push(args.at(-1)!);
+    return { status: 0 };
+  }), 0);
+  assert.deepEqual(serialAll.slice(0, count), heads);
   assert.equal(main(["--run", "--shard", "missing"]), 2);
   assert.equal(main(["--run", "--shard", `${count + 1}/${count}`]), 2);
   const suiteRuns: string[] = [];
@@ -80,7 +94,7 @@ test("W1-T9878: the repo snapshot is reused for one tree sha and rebuilt for ano
   const firstKey = git("rev-parse", "HEAD^{tree}").trim() + ".json";
   assert.deepEqual(repoSnapshot(root, cache).trackedFiles, ["first"]);
   const firstInode = statSync(join(cache, firstKey)).ino;
-  assert.equal(repoSnapshot(root, cache).read("first").toString(), "one");
+  assert.equal(repoSnapshot(root, cache).read("first"), "one");
   assert.equal(statSync(join(cache, firstKey)).ino, firstInode, "reuse the existing index file");
   writeFileSync(join(root, "second"), "two");
   git("add", "second");
@@ -91,31 +105,24 @@ test("W1-T9878: the repo snapshot is reused for one tree sha and rebuilt for ano
 
 test("W1-T9878: a dirty worktree bypasses the snapshot cache", (t) => {
   const { root, cache, git } = fixture(t);
-  assert.equal(repoSnapshot(root, cache).read("first").toString(), "one");
+  assert.equal(repoSnapshot(root, cache).read("first"), "one");
   const prepared = readdirSync(cache);
   writeFileSync(join(root, "first"), "changed");
   writeFileSync(join(root, "second"), "staged only");
   git("add", "second");
   const snapshot = repoSnapshot(root, cache);
   assert.deepEqual(snapshot.trackedFiles, ["first", "second"]);
-  assert.equal(snapshot.read("first").toString(), "changed");
+  assert.equal(snapshot.read("first"), "changed");
   assert.deepEqual(readdirSync(cache), prepared);
 });
 
-test("the required rule step runs every shard and retains failures from all waves", (t) => {
+test("the required rule step runs the shared shard pool and retains its failing verdict", (t) => {
   const dir = tempDir(t);
   writeFileSync(join(dir, "node"), `#!/usr/bin/env bash
-case "$*" in
-  *--shard-count) echo 5 ;;
-  -p*) echo 3 ;;
-  *--shard*)
-    echo "observed $\{@: -1} at width $RMD_RULE_SUITE_CONCURRENCY"
-    if [[ "$\{@: -1}" == 2/5 ]]; then
-      echo 'rule-checks: failed suites: test/bad.test.ts'
-      exit 1
-    fi ;;
-  *) exit 98 ;;
-esac
+[[ "$*" == "--import tsx scripts/list-rule-suites.mjs --run --shard all" ]] || exit 98
+[[ "$RMD_RULE_REPO_SNAPSHOT" == "$RUNNER_TEMP/rule-repo-snapshot" ]] || exit 99
+echo 'rule-checks: failed suites: test/bad.test.ts'
+exit 1
 `, { mode: 0o755 });
   const workflow = parse(readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8"));
   const ruleStep = workflow.jobs.commitlint.steps.find((step: { id?: string }) => step.id === "rule-checks");
@@ -126,9 +133,5 @@ esac
   });
   assert.equal(run.status, 1, run.stderr);
   const log = readFileSync(join(dir, "gate-reports/rule-checks.log"), "utf8");
-  assert.deepEqual(log.match(/^observed .+$/gm), [
-    "observed 1/5 at width 1", "observed 2/5 at width 1", "observed 3/5 at width 1",
-    "observed 4/5 at width 2", "observed 5/5 at width 1",
-  ]);
   assert.match(log, /^rule-checks: failed suites: test\/bad\.test\.ts$/m);
 });

@@ -1418,34 +1418,7 @@ jobs:
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/gate-reports"
           export RMD_RULE_REPO_SNAPSHOT="$RUNNER_TEMP/rule-repo-snapshot"
-          shard_count=$(node --import tsx scripts/list-rule-suites.mjs --shard-count) || exit 1
-          workers=$(node -p 'require("node:os").availableParallelism()') || exit 1
-          run_shards() {
-            local failed=0
-            local first active shard width index log
-            local -a pids logs
-            for ((first=1; first<=shard_count; first+=workers)); do
-              active=$((shard_count - first + 1))
-              if ((active > workers)); then active=$workers; fi
-              pids=()
-              logs=()
-              for ((index=0; index<active; index++)); do
-                shard=$((first + index))
-                width=$((workers / active + (index < workers % active)))
-                log="$RUNNER_TEMP/rule-checks-shard-${shard}.log"
-                echo "rule-checks: starting shard ${shard}/${shard_count} with ${width} worker(s)"
-                RMD_RULE_SUITE_CONCURRENCY="$width" node --import tsx scripts/list-rule-suites.mjs --run --shard "${shard}/${shard_count}" > "$log" 2>&1 &
-                pids+=("$!")
-                logs+=("$log")
-              done
-              for ((index=0; index<active; index++)); do
-                if ! wait "${pids[index]}"; then failed=1; fi
-                cat "${logs[index]}" || failed=1
-              done
-            done
-            return "$failed"
-          }
-          run_shards 2>&1 | tee "$RUNNER_TEMP/gate-reports/rule-checks.log"
+          node --import tsx scripts/list-rule-suites.mjs --run --shard all 2>&1 | tee "$RUNNER_TEMP/gate-reports/rule-checks.log"
 
       - name: leak-grep (plaintext secret tripwire)
         id: leak-grep
