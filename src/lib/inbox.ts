@@ -2766,7 +2766,7 @@ function draftGrepTargetReader(pathExists: DraftRepoFacts["moduleExists"], isDir
   if (!isDirectory) return undefined;
   return (path) => {
     if (path.endsWith("/") || isDirectory(path)) return "directory";
-    return pathExists(path) ? "file" : "absent";
+    return pathExists(path) ? "file" : (path.split("/").pop() ?? "").includes(".") ? undefined : "absent";
   };
 }
 

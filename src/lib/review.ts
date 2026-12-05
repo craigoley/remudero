@@ -1527,18 +1527,25 @@ export function grepProofTargetNamesNoFile(path: string): string | undefined {
 export type GrepProofTargetKind = "file" | "directory" | "absent";
 export type GrepProofTargetReader = (repoRelPath: string) => GrepProofTargetKind | undefined;
 
-/** The checkout settles an extensionless target and refuses a directory; a dotted absent path stays the executor's. */
+/** The checkout accepts an extensionless file and refuses a directory or an absent target (W1-T3653). */
 export function grepProofTargetRefusal(path: string, readTargetKind?: GrepProofTargetReader): string | undefined {
   const kind = readTargetKind?.(path);
   if (kind === "file") return undefined;
   if (kind === "directory") {
     return `target \`${path}\` is a directory in this checkout — ${GREP_PROOF_FILE_TARGET_REQUIREMENT}`;
   }
-  if (kind === "absent" && grepProofTargetNamesNoFile(path) !== undefined) {
+  if (kind === "absent") {
     return `target \`${path}\` does not exist in this checkout — a \`grep:\` proof must name a FILE that is ` +
       "actually there; check the path for a typo (it is not being refused as a directory)";
   }
   return grepProofTargetNamesNoFile(path);
+}
+
+/** The parse's refusal: a dotted path the checkout lacks stays the executor's to grade, as before checkout facts. */
+function parsedGrepTargetRefusal(path: string, readTargetKind?: GrepProofTargetReader): string | undefined {
+  const kind = readTargetKind?.(path);
+  const parseKind = kind === "absent" && grepProofTargetNamesNoFile(path) === undefined ? undefined : kind;
+  return grepProofTargetRefusal(path, readTargetKind && (() => parseKind));
 }
 
 export function grepProofTargetKindAt(cwd: string, path: string): GrepProofTargetKind | undefined {
@@ -1573,7 +1580,7 @@ export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProo
   if (isAbsolute(path)) return `target \`${path}\` is an absolute path — a proof may only read files the PR head contains`;
   if (path.includes("*")) return `target \`${path}\` carries a glob (\`*\`), which execFile never expands`;
   if (path === "-") return "target `-` would read standard input — name an explicit file";
-  return grepProofTargetRefusal(path, readTargetKind);
+  return parsedGrepTargetRefusal(path, readTargetKind);
 }
 
 /** WHY a `unit test:` proof body failed to parse, as one sentence for a human — `undefined` when it
@@ -1653,7 +1660,7 @@ function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader):
   // No shell here (execFile) ⇒ no glob expansion: a literal '*' target can never resolve to a real file and would
   // always exit non-zero, silently manufacturing a spurious executed_fail. Refuse rather than run it.
   if (path.includes("*") || path === "-") return null;
-  if (grepProofTargetRefusal(path, readTargetKind) !== undefined) return null;
+  if (parsedGrepTargetRefusal(path, readTargetKind) !== undefined) return null;
   // `-r` is a no-op on a plain FILE target, kept only so the emitted argv stays byte-identical for every file proof
   // already written (test/proof-engine-declaration pins `["-arn", "--", pattern, path]`). `-a` makes the verdict
   // INDEPENDENT OF THE HOST'S GREP and can only widen. TRAP: without `-a` a NUL byte makes BSD grep exit 0 with

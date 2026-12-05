@@ -170,7 +170,7 @@ function grepOnlyBaseTargetsWithReader(
   for (const criterion of criteria) {
     const proof = typeof criterion.proof === "string" ? parseWhitelistedProof(criterion.proof, undefined, readTargetKind) : null;
     if (!proof) continue;
-    if (proof.kind !== "grep") return undefined;
+    if (proof.kind !== "grep" || proof.fileState !== undefined) return undefined;
     targets.push(proof.args[proof.args.length - 1]);
   }
   return targets;
