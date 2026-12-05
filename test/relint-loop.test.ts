@@ -787,13 +787,13 @@ test("lintPlanForReview runs its real offline child against changed tasks", asyn
       "  acceptance:",
       '    - claim: "the new fixture line distinguishes the head from base"',
       "      kind: guard",
-      '      proof: "grep: relint_real_child_fixture_discriminates_head in test/relint-loop.test.ts"',
+      '      proof: "grep: const relint_real_child_fixture_discriminates_head in test/relint-loop.test.ts"',
       "",
     ].join("\n");
     writeFileSync(join(shardDir, `${taskId}-fixture.yaml`), fixture);
     mkdirSync(join(repoDir, "test"), { recursive: true });
     writeFileSync(join(repoDir, "test", "relint-loop.test.ts"), `const ${marker} = true;\n`);
-    const proofHit = execFileSync("grep", ["-arn", "--", marker, "test/relint-loop.test.ts"], { cwd: repoDir, encoding: "utf8" });
+    const proofHit = execFileSync("grep", ["-arn", "--", `const ${marker}`, "test/relint-loop.test.ts"], { cwd: repoDir, encoding: "utf8" });
     assert.match(proofHit, /relint_real_child_fixture_discriminates_head/);
     execFileSync("git", ["-C", repoDir, "add", "plan/tasks.d", "test/relint-loop.test.ts"], { encoding: "utf8", env: GIT_ENV });
     execFileSync("git", ["-C", repoDir, "commit", "--quiet", "-m", "test: add a clean changed-task fixture"], {

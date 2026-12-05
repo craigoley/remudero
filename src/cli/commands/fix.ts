@@ -5362,9 +5362,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
       }
     }
-    // Local reproduction commits and scope merges can advance the commit base before the remote moves.
+    // Retained unpublished commits and scope merges advance the commit base without moving the remote lease.
     const roundPushBaseSha = scopeMergeStartSha ??
-      (priorReproduction && publishedHead === priorHeadSha ? priorHeadSha : roundBase.baseSha);
+      (publishedHead === priorHeadSha ? priorHeadSha : roundBase.baseSha);
     const roundStartHeadSha = roundBase.advanced && publishedHead === priorHeadSha ? priorHeadSha // proven unpublished
       : scopeMergeStartSha ?? roundBase.baseSha; // W1-T14138: may already be on the PR, so re-pushing it is no push
     const pushedByThisRound = (sha: string | undefined): boolean => sha !== undefined && sha !== roundStartHeadSha;
@@ -5629,10 +5629,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log("fix.scope_amendment", { outcome: "registration-admitted", paths: action.paths, head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
       return { kind: "commit" };
     };
+    const readWorkerPaths = () => hostWorktreeGitAsync(opts.worktreePath,
+      ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
     const decideRoundAction = async () => {
       ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
+      const attribution = await attributeRed(fixOutcome);
+      const hasInScopeEdits = attribution?.kind === "diff-cannot-reach" &&
+        (await readWorkerPaths())?.some((path) => fixDeclaredPaths.includes(path)) === true;
       return admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, {
-        admitTests: admitFixTests, attribution: await attributeRed(fixOutcome),
+        admitTests: admitFixTests, attribution, hasInScopeEdits,
       })));
     };
     let fixAction = await decideRoundAction();
@@ -6214,8 +6219,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const rerouted = fixAction.rerouted;
       if (rerouted) {
-        const saved = await hostWorktreeGitAsync(opts.worktreePath, ["status", "--porcelain", "-z", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
-        deps.log("fix.scope_rerouted", { ...scopeReroutedFields(rerouted, fixReport, saved?.filter((path) => !fixDeclaredPaths.includes(path))), head_sha: priorHeadSha });
+        const saved = await readWorkerPaths();
+        deps.log("fix.scope_rerouted", { ...scopeReroutedFields(rerouted, fixReport, saved), head_sha: priorHeadSha });
         fixClaimFields.flake_claim_source = "scope-rerouted";
       }
       const spent = requeuedCheckKeysFromLedger((deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))());

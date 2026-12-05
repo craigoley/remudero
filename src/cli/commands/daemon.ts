@@ -104,6 +104,7 @@ import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, read
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
 import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
+import { takeRequestedHeapSnapshot } from "../../lib/daemon-heap-snapshot.js";
 import { createEscalationTriageHistoryReader, expeditePastWipHistoryReader, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
 import { createDaemonFootprint, daemonFootprintPath, installDaemonFootprint } from "../../lib/daemon-footprint.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
@@ -129,7 +130,7 @@ import { DAEMON_LABEL } from "../../lib/launchd.js";
 import { createSlotPreparer } from "../../lib/serve-slots.js";
 import { asyncGit, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
-import { checkSharedPause, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
+import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
 import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
@@ -957,7 +958,7 @@ function isOpsCatalogSlug(slug: string): boolean {
 
 /**
  * W1-T11770: the tick reads `current` synchronously and gets the last completed refresh. Each read starts at most one
- * refresh behind it, the W1-T7744 filing-prefetch shape, so a slow or hung read never delays a tick.
+ * refresh behind it, the W1-T7744 filing-prefetch shape.
  */
 /** BACKSTOP: completed private evidence expires even if a successor refresh hangs. W1-T14564: an ok snapshot past it is
  *  still served, marked as the last good one; only evidence with no snapshot is held. */
@@ -969,6 +970,44 @@ export const OPS_DISPATCH_SOURCE_REFRESH_MS = 45_000;
 /** W1-T13705: one row per completed refresh, so an unreadable catalog says why. No URL, body or token reaches it.
  *  W1-T14374: it also carries the snapshot's shard and byte counts and, for a derived-bound refusal, the bound. */
 export const OPS_CATALOG_REFRESHED_STEP = "dispatch.ops_catalog_refreshed";
+/** W1-T14707: the boot's union read also carries this feed's refresh rows, so rotation never empties the ops wait's
+ *  sample of full-read durations; the standby warms the same list. */
+const OPS_RESTART_HISTORY_STEPS: readonly string[] = [OPS_CATALOG_REFRESHED_STEP];
+const DAEMON_RESTART_HISTORY_STEPS: readonly string[] = [...RESTART_HISTORY_STEPS, ...OPS_RESTART_HISTORY_STEPS];
+
+const OPS_FULL_REFRESH_WINDOW = 40;
+
+function opsFullRefreshDuration(row: Record<string, unknown>): number | undefined {
+  const ms = row.duration_ms;
+  return row.kind === "full" && typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+}
+
+/** W1-T14707: the newest full refreshes earlier processes recorded, oldest first. The live rows and the boot's union
+ *  read both hold the live file, and rotation carries rows forward, so a row read twice counts once. A row this process
+ *  wrote is left out: its own refreshes are counted as they complete. */
+export function recentOpsFullRefreshes(rows: readonly unknown[], ownRunId?: string): number[] {
+  const seen = new Set<string>();
+  const found: Array<{ at: number; ms: number }> = [];
+  for (const entry of rows) {
+    let row: unknown = entry;
+    if (typeof entry === "string") {
+      if (!entry.includes(OPS_CATALOG_REFRESHED_STEP)) continue;
+      try { row = JSON.parse(entry); } catch (error) { void error; /* a torn row records no duration */ continue; }
+    }
+    if (row === null || typeof row !== "object") continue;
+    const fields = row as Record<string, unknown>;
+    if (fields.step !== OPS_CATALOG_REFRESHED_STEP || (ownRunId !== undefined && fields.run_id === ownRunId)) continue;
+    const ms = opsFullRefreshDuration(fields);
+    if (ms === undefined) continue;
+    const key = JSON.stringify([fields.ts, fields.run_id, ms]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const at = typeof fields.ts === "string" ? Date.parse(fields.ts) : Number.NaN;
+    found.push({ at: Number.isFinite(at) ? at : 0, ms });
+  }
+  // A stable sort keeps the read order among rows with no readable time.
+  return found.sort((a, b) => a.at - b.at).slice(-OPS_FULL_REFRESH_WINDOW).map(({ ms }) => ms);
+}
 
 export function opsCatalogShadowFeed(
   source: { refresh(): Promise<OpsCatalogShadowInput> }, clock: Clock = systemClock,
@@ -980,12 +1019,13 @@ export function opsCatalogShadowFeed(
 ): {
   current(): OpsCatalogShadowInput | undefined;
   forDispatch(): OpsCatalogShadowInput | undefined;
+  pending(): Promise<void> | undefined;
   stop(): void;
 } {
   let latest: OpsCatalogShadowInput | undefined;
   /** W1-T14564: the newest ok evidence and the start of the read that produced it; served while a later one fails. */
   let latestOk: { input: OpsCatalogShadowInput; at: number } | undefined;
-  let inFlight = false;
+  let inFlight: Promise<void> | undefined;
   // Only closed labels and numbers are copied: the input's private plan handle never reaches the row.
   const logRefresh = (served: OpsCatalogShadowInput, durationMs: number): void => {
     if (!opts.log) return;
@@ -1008,11 +1048,10 @@ export function opsCatalogShadowFeed(
   };
   const start = (): void => {
     if (inFlight) return;
-    inFlight = true;
     // Age counts from the start of the read that produced the evidence, never from its slow answer.
     const startedAt = clock.now();
     // refresh() answers failure as an outcome; an unexpected rejection remains unreadable.
-    void source.refresh().then((input) => {
+    inFlight = source.refresh().then((input) => {
       latest = input;
       if (input.outcome === "ok") latestOk = { input, at: startedAt };
     }, (error: unknown) => {
@@ -1026,14 +1065,15 @@ export function opsCatalogShadowFeed(
         // A listener that throws never changes the evidence the refresh produced, nor its row.
         void error;
       }
-    }).finally(() => { inFlight = false; });
+    }).finally(() => { inFlight = undefined; });
   };
   const timer = opts.refreshEveryMs === undefined ? undefined : setInterval(start, opts.refreshEveryMs);
   timer?.unref();
   return {
     current: () => { start(); return latest; },
+    pending: () => inFlight,
     forDispatch: () => {
-      // W1-T14564 (operator ruling 2026-11-23): core never waits on the ops read. While any ok evidence exists it is
+      // W1-T14564 (operator ruling 2026-11-23): while any ok evidence exists it is
       // served: current inside the bound, else marked as the last good snapshot with the refusal and its age. Only
       // with no snapshot at all does a failure or the bound hold dispatch, as before: never an empty catalog.
       if (latestOk === undefined) return latest;
@@ -1275,7 +1315,7 @@ async function daemonStandbyCommand(rest: string[], deps: NonNullable<Parameters
 /** W1-T14635: the standby reads the rotations the boot's two union reads walk, while the active daemon still works. */
 function warmStandbyRotations(stateDir: string, cache: ReturnType<typeof createLedgerRotationCache>): void {
   readRunChildModeUnion(stateDir, undefined, cache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS]));
-  readRestartHistoryLines(stateDir, undefined, cache.hook(RESTART_HISTORY_STEPS));
+  readRestartHistoryLines(stateDir, undefined, cache.hook(DAEMON_RESTART_HISTORY_STEPS), OPS_RESTART_HISTORY_STEPS);
 }
 
 export async function daemonCommand(
@@ -2491,10 +2531,21 @@ export async function daemonCommand(
     let opsSourceRepository = shadowOpsCatalog;
     const explicitShadow = shadowOpsCatalog === undefined ? undefined
       : opsCatalogShadowFeed(createOpsCatalogShadowSource({ repository: shadowOpsCatalog }, deps.opsCatalogApi), opsClock);
+    // W1-T14707: seeded from the live file now and from the boot's union read once runDaemon makes it (readRestartHistory).
+    let seededFullRefreshes = recentOpsFullRefreshes(bootLedgerLines);
+    const fullRefreshes: number[] = [];
     // W1-T14214: an ops task is dated from the ops checkout's history at the commit the dispatch capture is bound to.
     // W1-T14218: each ok snapshot the source settles starts that read, so the first selection after a boot is dated.
     const filingFeeds = opsCatalogFilingFeeds(undefined, opsClock, {
-      refreshEveryMs: OPS_DISPATCH_SOURCE_REFRESH_MS, ...(explicitShadow ? {} : { log }),
+      refreshEveryMs: OPS_DISPATCH_SOURCE_REFRESH_MS,
+      log: (step, fields) => {
+        const ms = opsFullRefreshDuration(fields);
+        if (ms !== undefined) {
+          fullRefreshes.push(ms);
+          if (fullRefreshes.length > OPS_FULL_REFRESH_WINDOW) fullRefreshes.shift();
+        }
+        if (!explicitShadow) log(step, fields);
+      },
     }, { publicReader: dispatchFilingPrefetch, log,
       ports: { parseFilingDates: filingDatesFromPlanHistory, gitFor: planSyncGitRunnerAsync },
       ops: (latest) => opsFilingBinding(readOpsSelection(), opsSourceRepository, latest) });
@@ -2641,6 +2692,13 @@ export async function daemonCommand(
           daemonPlanCopies.observe(fresh);
         },
         readOpsTaskDispatch,
+        pendingOpsCatalogAnswer: () => {
+          const settled = filingFeeds.opsShadow?.pending();
+          if (settled === undefined) return undefined;
+          const durations = [...seededFullRefreshes, ...fullRefreshes].slice(-OPS_FULL_REFRESH_WINDOW).sort((a, b) => a - b);
+          const boundMs = durations[Math.ceil(0.9 * durations.length) - 1] ?? OPS_DISPATCH_SOURCE_REFRESH_MS;
+          return { settled, boundMs };
+        },
         // W1-T14865: the ops catalog's open pull requests are watched for a required check left red on an unchanged head.
         opsPullRequestWatch: {
           repository: () => opsSourceRepository,
@@ -2688,10 +2746,14 @@ export async function daemonCommand(
         // W1-T10348: the operator releases rotation cannot shed, beside the ledger they were written to.
         readDurableReleases: () => readOperatorReleaseRecords(dirname(ledgerPathFor(config))),
         readRestartHistory: () => {
-          if (rotationCache === undefined) return readRestartHistoryLines(dirname(ledgerPathFor(config)));
-          // W1-T14635: the boot's last union read; the warm rows are dropped after it.
-          try { return readRestartHistoryLines(dirname(ledgerPathFor(config)), undefined, rotationCache.hook(RESTART_HISTORY_STEPS)); }
-          finally { rotationCache.dispose(); }
+          // W1-T14635: a standby's warm rows answer the boot's last union read and are dropped after it.
+          const warm = rotationCache?.hook(DAEMON_RESTART_HISTORY_STEPS);
+          let lines: readonly string[];
+          try { lines = readRestartHistoryLines(dirname(ledgerPathFor(config)), undefined, warm, OPS_RESTART_HISTORY_STEPS); }
+          finally { rotationCache?.dispose(); }
+          // W1-T14707: the full refreshes rotation archived seed the ops wait's bound beside the live file's.
+          seededFullRefreshes = recentOpsFullRefreshes([...lines, ...bootLedgerLines], runId);
+          return lines;
         },
         taskInputAnswer: dispatchInputAnswer,
         // W1-T9680: a worker push's token — the credential socket's own scoped mint, else the ambient GH_TOKEN.
@@ -2932,6 +2994,8 @@ export async function daemonCommand(
         // (`refs/rmd-pause/hold`) only when the local file is silent — see checkSharedPause's
         // own doc for why UNREACHABLE reads as held, never as clear.
         checkPause,
+        // W1-T14707: the cycle top's ops wait ends on a shared read begun after it; an injected PAUSE reads as before.
+        ...(deps.checkPause || deps.runDaemon ? {} : { checkPauseFresh: () => checkSharedPauseFresh(config.root, realDeps().sharedPauseGit) }),
         workerAdmissionHold: () => retirement.admissionHold(() => resolveFleetControlHold({ checkStop, checkPause })),
         heapAdmissionHoldMode: heapHoldMode.mode,
         ...(heapHoldMode.error ? { heapAdmissionHoldModeError: heapHoldMode.error } : {}),
@@ -3006,6 +3070,7 @@ export async function daemonCommand(
           log: successorMarkingLog(srePage, log, join(config.root, "state")),
           prepareSlot: createSlotPreparer({ repoDir: effectiveRepoRoot, gensDir: daemonSlotsDir(join(config.root, "state")),
             log: (step, extra) => log(step.replace(/^serve\./, "daemon."), extra) }) }),
+        takeRequestedHeapSnapshot: () => { takeRequestedHeapSnapshot({ stateDir: join(config.root, "state"), log }); },
         consumeRestartRequest: () => {
           const request = consumeRestartInPlace(config.root);
           return request && { ...request, ...(daemonLoadedCodeSha ? { codeSha: daemonLoadedCodeSha } : {}) };

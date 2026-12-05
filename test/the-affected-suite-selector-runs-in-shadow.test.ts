@@ -52,6 +52,106 @@ function input(changed: string[], over: Partial<AffectedSuitesInput> = {}): Affe
 }
 const select = (changed: string[], over: Partial<AffectedSuitesInput> = {}) => selectAffectedSuites(changed, input(changed, over));
 
+const truncatedCoverageSuite = "test/a-truncated-child-coverage-report-does-not-fail-an-all-pass-shard.test.ts";
+const emptyCoverageSuite = "test/an-empty-coverage-file-retries-the-shard-not-fails-it.test.ts";
+const hungCoverageSuite = "test/ci/suites/a-hung-coverage-test-fails-by-name.test.ts";
+const operatorReadModelSuite = "test/operator-agent-gets-read-the-read-model.test.ts";
+const coverageShardEdges = [
+  ".github/workflows/ci.yml",
+  "scripts/test-tier-manifest.mjs",
+  "scripts/test-with-retry.mjs",
+  hungCoverageSuite,
+  "test/helpers/operator-agent-corpus.ts",
+  operatorReadModelSuite,
+] as const;
+
+function coverageShardInput(): AffectedSuitesInput {
+  const files = new Map(
+    [truncatedCoverageSuite, emptyCoverageSuite, ...coverageShardEdges.slice(1)].map(
+      (file) => [file, readFileSync(join(REPO_ROOT, file), "utf8")],
+    ),
+  );
+  return { files, pathReaders: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T13245: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.suites.includes(truncatedCoverageSuite));
+    });
+  }
+});
+
+test("W1-T13245: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.deepEqual(shadowRecord(selection, [truncatedCoverageSuite], { [truncatedCoverageSuite]: "failed" }).failures, [
+        { file: truncatedCoverageSuite, floor: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T13245: the selector still selects every suite it selected before the repair", () => {
+  const input = coverageShardInput();
+  // The old floor selected the hung-coverage suite for all six edges and the operator suite for its own two edges.
+  for (const edge of coverageShardEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(hungCoverageSuite), edge);
+    if (edge === "test/helpers/operator-agent-corpus.ts" || edge === operatorReadModelSuite) {
+      assert.ok(selection.suites.includes(operatorReadModelSuite), edge);
+    }
+  }
+});
+
+test("W1-T13247: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.suites.includes(emptyCoverageSuite));
+    });
+  }
+});
+
+test("W1-T13247: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.deepEqual(shadowRecord(selection, [emptyCoverageSuite], { [emptyCoverageSuite]: "failed" }).failures, [
+        { file: emptyCoverageSuite, floor: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T13247: the selector still selects every suite it selected before the repair", async (t) => {
+  const input = coverageShardInput();
+  for (const edge of coverageShardEdges) {
+    await t.test(edge, () => {
+      const previousSuites = [truncatedCoverageSuite, hungCoverageSuite];
+      if (edge === "test/helpers/operator-agent-corpus.ts" || edge === operatorReadModelSuite) {
+        previousSuites.push(operatorReadModelSuite);
+      }
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      const remaining = new Set(selection.suites);
+      assert.ok(remaining.delete(emptyCoverageSuite), "the repaired suite is selected alongside the previous suites");
+      for (const suite of previousSuites) {
+        assert.ok(remaining.has(suite), `still selects ${suite}`);
+      }
+    });
+  }
+});
+
 test("W1-T4404: the selector includes callers and path-reading suites of a changed module", () => {
   const sel = select(["src/a.ts"]);
   assert.equal(sel.fullRun, false);
@@ -606,6 +706,57 @@ test("W1-T13161: the selector still selects every suite it selected before the r
     assert.ok(narrow, edge);
     assert.ok(narrow.includes(escalationRetirabilitySuite), edge);
     if (edge === flowMergeabilitySuite) assert.ok(narrow.includes(flowMergeabilitySuite));
+  }
+});
+
+const coverageRecoverySuite = "test/a-coverage-recovery-never-greens-a-failing-run.test.ts";
+const coverageRecoveryBaseline = [
+  [".github/workflows/ci.yml", [hungCoverageSuite]],
+  ["scripts/test-tier-manifest.mjs", [hungCoverageSuite]],
+  ["scripts/test-with-retry.mjs", [hungCoverageSuite]],
+  [hungCoverageSuite, [hungCoverageSuite]],
+  ["test/helpers/operator-agent-corpus.ts", [operatorReadModelSuite]],
+  [operatorReadModelSuite, [operatorReadModelSuite]],
+] as const;
+const coverageRecoveryInput: AffectedSuitesInput = {
+  files: new Map([
+    ["scripts/test-tier-manifest.mjs", ""],
+    ["scripts/test-with-retry.mjs", ""],
+    ["test/helpers/operator-agent-corpus.ts", ""],
+    [coverageRecoverySuite, 'new URL("../scripts/test-with-retry.mjs", import.meta.url);'],
+    [hungCoverageSuite, [
+      'import "#scripts/test-tier-manifest.mjs";',
+      'import "#scripts/test-with-retry.mjs";',
+      'readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");',
+    ].join("\n")],
+    [operatorReadModelSuite, 'import "#test/helpers/operator-agent-corpus.js";'],
+  ]),
+  pathReaders: [],
+  symbolSuites: [],
+};
+
+test("W1-T13246: the selector covers the recorded suite for every recorded edge", () => {
+  const missedEdges = coverageRecoveryBaseline.filter(([edge]) =>
+    !selectAffectedSuites([edge], coverageRecoveryInput).suites.includes(coverageRecoverySuite));
+  assert.deepEqual(missedEdges.map(([edge]) => edge), []);
+});
+
+test("W1-T13246: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const verdicts = coverageRecoveryBaseline.map(([edge]) => {
+    const selection = selectAffectedSuites([edge], coverageRecoveryInput);
+    const { failures } = shadowRecord(selection, [coverageRecoverySuite], { [coverageRecoverySuite]: "failed" });
+    return { edge, failure: failures[0] };
+  });
+  assert.deepEqual(verdicts, coverageRecoveryBaseline.map(([edge]) => ({
+    edge, failure: { file: coverageRecoverySuite, floor: "selected", narrow: "selected", retry: "failed" },
+  })));
+});
+
+test("W1-T13246: the selector still selects every suite it selected before the repair", () => {
+  for (const [edge, priorSuites] of coverageRecoveryBaseline) {
+    const { fullRun, suites } = selectAffectedSuites([edge], coverageRecoveryInput);
+    assert.equal(fullRun, false, edge);
+    assert.deepEqual(suites, [...priorSuites, coverageRecoverySuite].sort(), edge);
   }
 });
 

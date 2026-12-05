@@ -35,11 +35,11 @@ const CLEAN_SHARD = [
   "    - docs/a.md",
   "  acceptance:",
   '    - claim: "the doc says hello"',
-  '      proof: "grep: hello in docs/a.md"',
+  '      proof: "grep: says hello in docs/a.md"',
   "",
 ].join("\n");
 
-const BARE_TITLE_SHARD = CLEAN_SHARD.replace('"grep: hello in docs/a.md"', '"the doc says hello"');
+const BARE_TITLE_SHARD = CLEAN_SHARD.replace('"grep: says hello in docs/a.md"', '"the doc says hello"');
 const MACHINE_ONLY_SHARD = CLEAN_SHARD.replace("verify: auto", "verify: human\n  author_class: machine").replaceAll("docs/a.md", "docs/nowhere.md");
 
 function fixture(t: TestContext, opts: { lintScript?: string } = {}) {
@@ -96,7 +96,7 @@ test("W1-T4901: a plan-only diff whose shard fails the plan lint is refused, nam
 test("W1-T4901: positive control, a clean shard passes the same precheck", (t) => {
   const f = fixture(t);
   f.writeShard(CLEAN_SHARD);
-  writeFileSync(join(f.work.dir, "docs", "a.md"), "hello\n");
+  writeFileSync(join(f.work.dir, "docs", "a.md"), "the doc says hello\n");
   f.commit("file a clean shard and its matching documentation", ["plan", "docs/a.md"]);
   const result = f.precheck();
   assert.equal(result.status, 0, result.stderr);
@@ -211,7 +211,7 @@ test("run in-process: a shard that fails the lint exits 1 naming the rule, a cle
   assert.deepEqual(refused.out, []);
 
   f.writeShard(CLEAN_SHARD);
-  writeFileSync(join(f.work.dir, "docs", "a.md"), "hello\n");
+  writeFileSync(join(f.work.dir, "docs", "a.md"), "the doc says hello\n");
   f.commit("repair the shard and add its matching documentation", ["plan", "docs/a.md"]);
   assert.deepEqual(runIn(f.work.dir), { exit: 0, out: ["lint-plan-precheck: OK -- the plan lint passes on this diff"], err: [] });
 });

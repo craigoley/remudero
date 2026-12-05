@@ -685,9 +685,9 @@ test("a managed repo runs the issue garden in shadow: the daemon on a non-self t
     },
   });
   assert.equal(code, 0);
-  assert.deepEqual(spawned, ["flow", "issue-revalidation"].map((name) => ({ name, args: [GARDEN_REPO_FLAG, "acme/consumer", GARDEN_PLAN_FLAG, planPath] })));
+  assert.deepEqual(spawned, ["ci-friction", "flow", "issue-revalidation"].map((name) => ({ name, args: [GARDEN_REPO_FLAG, "acme/consumer", GARDEN_PLAN_FLAG, planPath] })));
   const inventory = JSON.parse(readFileSync(join(root, "state", "gardener-runtime.json"), "utf8")) as { gardens: Array<{ name: string; enabled: boolean }> };
-  assert.deepEqual(inventory.gardens.filter((g) => g.enabled).map((g) => g.name), ["flow", "issue-revalidation"]);
+  assert.deepEqual(inventory.gardens.filter((g) => g.enabled).map((g) => g.name), ["ci-friction", "flow", "issue-revalidation"]);
 });
 
 // The reviewer's counterexample (#16084): `rmd daemon --repo acme/consumer --plan <file>` reads <file> and never clones,
@@ -716,7 +716,7 @@ test("a managed repo runs the issue garden in shadow: the daemon's garden child 
     },
   });
   assert.equal(code, 0);
-  assert.equal(spawned.length, 2);
+  assert.equal(spawned.length, 3);
   const { name, args } = spawned.find((pass) => pass.name === "issue-revalidation")!;
   const entry = "/opt/rmd/run-task.js";
   const argv = gardenChildNodeArgv(name, args, 512, { execArgv: [], entry }, false, () => {});

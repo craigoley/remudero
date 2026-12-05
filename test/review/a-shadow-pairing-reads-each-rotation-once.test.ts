@@ -7,7 +7,7 @@ import { readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:f
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
-import { readShadowPairRows } from "#src/lib/review-shadow-pairs.js";
+import { postedLiveReviewOf, readShadowPairRows } from "#src/lib/review-shadow-pairs.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const posted = (head: string) => ({ step: "review.posted", ts: "2026-12-04T08:00:00.000Z", pr_url: "https://github.com/o/r/pull/7", head_sha: head });
@@ -31,6 +31,30 @@ test("shadow pair read criterion 1: a rotation's pairing rows are read once, and
     fx.append([posted("live2")]);
     const second = await readShadowPairRows(fx.dir);
     assert.deepEqual(second.map((r) => r.head_sha).sort(), ["archived", "live1", "live2"], "the archive's rows come from the first read; the live file is read again");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+// On 2026-12-05 the union's 15,662 review.posted rows were 86 MB, 96% of what the pairing kept: each row carries the whole
+// review, and the pairing reads a handful of its fields.
+test("shadow pair read criterion 2: a kept review.posted row holds only the fields the pairing reads, and pairs as the full row does", async () => {
+  const full = {
+    ts: "2026-12-05T01:00:00.000Z", run_id: "r1", task_id: "REVIEW", step: "review.posted", state: "failure",
+    pr_url: "https://github.com/o/r/pull/9", head_sha: "abc", review_attempt_id: "att-1", body: "x".repeat(20_000),
+    evaluator_provenance: { provider: "codex", requestedModel: "m-1", servedModel: "m-1-served", promptDigest: "d".repeat(64) },
+    decision_verdict: { criteria: [{ claim: "c1", met: false, reason: "r".repeat(5_000), proof_exec: "executed_fail" }], reasons: ["why"] },
+  };
+  const fx = writeLedger([{ ...full, head_sha: "live" }], { rotations: [{ at: "2026-12-05T00:30:00.000Z", gz: true, rows: [full] }] });
+  try {
+    const rows = await readShadowPairRows(fx.dir);
+    const expected = (head: string) => ({
+      ts: full.ts, step: "review.posted", state: "failure", pr_url: full.pr_url, head_sha: head, review_attempt_id: "att-1",
+      evaluator_provenance: { provider: "codex", requestedModel: "m-1" }, decision_verdict: { criteria: [{ claim: "c1", met: false }] },
+    });
+    assert.deepEqual(rows.sort((a, b) => String(a.head_sha).localeCompare(String(b.head_sha))), [expected("abc"), expected("live")]);
+    assert.ok(postedLiveReviewOf(full) !== undefined, "positive control: the full row is a pairable live review");
+    assert.deepEqual(rows.map((row) => postedLiveReviewOf(row)), [postedLiveReviewOf(full), postedLiveReviewOf({ ...full, head_sha: "live" })]);
   } finally {
     rmSync(fx.dir, { recursive: true, force: true });
   }

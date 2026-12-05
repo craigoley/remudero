@@ -90,3 +90,8 @@ test("ladderOrigin is not exported from flow-remedy-gardener", async () => {
   const module = await import("#src/lib/flow-remedy-gardener.js");
   assert.equal(Object.hasOwn(module, "ladderOrigin"), false);
 });
+
+test("DRAFT_ACCOUNT_STEPS is not exported from draft-account", async () => {
+  const module = await import("#src/lib/draft-account.js");
+  assert.equal(Object.hasOwn(module, "DRAFT_ACCOUNT_STEPS"), false);
+});

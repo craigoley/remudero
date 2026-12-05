@@ -8,7 +8,8 @@
  *      `dispatch_ops_tasks` off stands the tick down too, since a moved task would then never dispatch;
  *   2. both mains, pinned: the ref listings of both repositories and their head commits;
  *   3. the step this janitor opened last: until GitHub reads its pull request merged into the pinned main, or closed,
- *      nothing else runs (GitHub's search can lag a pull request just opened, so the mover's own WAIT is not enough);
+ *      the janitor holds the step gate; GitHub's search can lag a new pull request, so it reads the pull directly.
+ *      While that step holds the gate, the read-only stall observer may report an in-flight move;
  *   4. the mover's dry run at those heads (`movePlanTask` without --apply): WAIT, HELD, UNKNOWN or nothing to move
  *      stands down. A dry-run answer is kept until a ref of either repository moves, so a quiet pair of mains
  *      costs no repeated catalog read; an UNKNOWN answer is never kept;
@@ -69,6 +70,15 @@ export interface OpsTarget { repository: string; checkoutDir: string }
 export interface MovePin { ops: OpsTarget; publicRepository: string; publicCommit: string; opsCommit: string; key: string }
 export interface MoveRun { status: number; out: Json }
 export type MoverPull = { state: "OPEN" } | { state: "CLOSED" } | { state: "MERGED"; mergeCommit: string };
+/** W1-T16038: what a completed stall observation saw: the epoch ms the earliest in-flight move crosses its bound. */
+export interface StallObservation { dueAtMs: number | undefined }
+/** The mover answer's own stall fields: a failed observation is unknown, else the crossing still ahead, if any. */
+export function stallObservationOf(out: Json): StallObservation | undefined {
+  if (out.stallObservation === "failed") return undefined;
+  const due = out.stallDueAtMs;
+  if (due === undefined) return { dueAtMs: undefined };
+  return typeof due === "number" && Number.isFinite(due) ? { dueAtMs: due } : undefined;
+}
 
 export interface PlanTaskMovePorts {
   readSwitch(): PlanTaskMoveSwitch;
@@ -77,6 +87,9 @@ export interface PlanTaskMovePorts {
   readHeads(ops: OpsTarget): Promise<MovePin>;
   /** movePlanTask at the pinned heads; `apply` false is the dry run. The janitor's only write to either remote. */
   move(pin: MovePin, apply: boolean): Promise<MoveRun>;
+  /** Read-only stall observation at the same pin, independent of the mover's step gate. It answers when the
+   *  earliest in-flight move it saw will cross its bound, or undefined when no move still has a crossing ahead. */
+  observeStalls?(pin: MovePin): Promise<StallObservation>;
   /** A direct read of one pull request (never a search), so one just opened is never missed. */
   readPull(pin: MovePin, side: Side, number: number): Promise<MoverPull>;
   /** Is `commit` on the pinned main of that side? */
@@ -91,6 +104,9 @@ export interface PlanTaskMoveMemory {
   /** Ticks the held stand-down reason has answered; the row that replaces it names them as previous_ticks. */
   standDownTicks?: number;
   lastStep?: { side: Side; number: number };
+  /** W1-T16038: the last completed stall observation while `lastStep` holds the gate: the pin it read and the crossing
+   *  it saw ahead. The run that opened the step observed too, so this survives into every tick the step holds. */
+  stallObserved?: { key: string; dueAtMs: number | undefined };
   answer?: { key: string; run: MoveRun };
   /** W1-T14536: the tick in flight: the phase it is in, set before each awaited port, and when it started; cleared
    *  when it settles. The daemon's plan.move.tick_in_flight row names the phase. */
@@ -191,8 +207,22 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     if (memory.lastStep) {
       enter("last_step");
       const last = await lastStepState(ports, pin, memory.lastStep);
-      if (last.state !== "landed" && last.state !== "closed") return standDown(last.state, last.detail);
+      if (last.state !== "landed" && last.state !== "closed") {
+        // W1-T16038: the step still holds the gate (open, unreadable or unverified) and the reconcile its ids, and this
+        // return skips the dry run whose read observes stalls. Observe first, read-only; never preview or apply here.
+        // A completed observation at this pin that saw no crossing ahead, or one the tick's clock has not passed, already
+        // answers for this tick; anything else (a new pin, a crossing passed, no clock, no record) observes again.
+        const seen = memory.stallObserved, now = inputs.startedAtMs;
+        const covered = seen !== undefined && seen.key === pin.key && (seen.dueAtMs === undefined || (now !== undefined && now <= seen.dueAtMs));
+        if (!covered && ports.observeStalls) {
+          memory.stallObserved = undefined;
+          try { memory.stallObserved = { key: pin.key, dueAtMs: (await ports.observeStalls(pin)).dueAtMs }; }
+          catch (error) { void error; /* Observation cannot change the held-step stand-down; the next tick observes again. */ }
+        }
+        return standDown(last.state, last.detail);
+      }
       memory.lastStep = undefined;
+      memory.stallObserved = undefined;
       memory.answer = undefined;
     }
     let dry = memory.answer?.key === pin.key ? memory.answer.run : undefined;
@@ -218,7 +248,12 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     const ran = await ports.move(pin, true);
     const repository = text(ran.out.repository);
     const opened = ran.out.applied === true && typeof ran.out.pullRequest === "number" && repository !== undefined;
-    if (opened) memory.lastStep = { side: repository === pin.publicRepository ? "public" : "ops", number: ran.out.pullRequest as number };
+    if (opened) {
+      memory.lastStep = { side: repository === pin.publicRepository ? "public" : "ops", number: ran.out.pullRequest as number };
+      // W1-T16038: the applying run observed at this pin before it opened the step; its answer is the first record.
+      const observed = stallObservationOf(ran.out);
+      memory.stallObserved = observed === undefined ? undefined : { key: pin.key, dueAtMs: observed.dueAtMs };
+    }
     try {
       inputs.log(PLAN_MOVE_JANITOR_STEP, { move_step: text(ran.out.step) ?? null, applied: opened, task_id: text(ran.out.id) ?? null,
         ...(Array.isArray(ran.out.ids) ? { task_ids: ran.out.ids.map(String) } : {}),
@@ -305,6 +340,21 @@ export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
     return { commit, listing: listed.stdout };
   };
   const rootOf = (pin: MovePin, side: Side) => side === "public" ? host.publicRoot : pin.ops.checkoutDir;
+  /** `rmd move-task` at the pin in its own process, so the catalog read never holds the daemon loop. */
+  const runVerb = async (pin: MovePin, extra: readonly string[]): Promise<MoveRun> => {
+    const args = [...(host.execArgv ?? process.execArgv), host.cliEntry, "move-task",
+      "--public-root", host.publicRoot, "--public-commit", pin.publicCommit, "--public-repo", pin.publicRepository,
+      "--ops-root", pin.ops.checkoutDir, "--ops-commit", pin.opsCommit, "--ops-repo", pin.ops.repository, ...extra];
+    try {
+      const out = await exec(process.execPath, args, { cwd: host.publicRoot, encoding: "utf8", timeout: PLAN_TASK_MOVE_CHILD_TIMEOUT_MS,
+        killSignal: "SIGKILL", maxBuffer: 1 << 24 });
+      return { status: 0, out: lastLine(out.stdout) };
+    } catch (error) {
+      // The verb exits 1 on unknown evidence or a failed write and still prints its one line: that line is the answer.
+      const failed = error as { code?: unknown; stdout?: unknown };
+      return { status: typeof failed.code === "number" ? failed.code : 1, out: lastLine(typeof failed.stdout === "string" ? failed.stdout : "") };
+    }
+  };
   return {
     readSwitch: host.readSwitch,
     readOpsCatalog: host.readOpsCatalog,
@@ -320,19 +370,15 @@ export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
       const key = createHash("sha256").update(pub.listing).update("\0").update(opsHead.listing).digest("hex");
       return { ops, publicRepository: host.publicRepository, publicCommit: pub.commit, opsCommit: opsHead.commit, key };
     },
-    move: async (pin, apply) => {
-      const args = [...(host.execArgv ?? process.execArgv), host.cliEntry, "move-task",
-        "--public-root", host.publicRoot, "--public-commit", pin.publicCommit, "--public-repo", pin.publicRepository,
-        "--ops-root", pin.ops.checkoutDir, "--ops-commit", pin.opsCommit, "--ops-repo", pin.ops.repository, ...(apply ? ["--apply"] : [])];
-      try {
-        const out = await exec(process.execPath, args, { cwd: host.publicRoot, encoding: "utf8", timeout: PLAN_TASK_MOVE_CHILD_TIMEOUT_MS,
-          killSignal: "SIGKILL", maxBuffer: 1 << 24 });
-        return { status: 0, out: lastLine(out.stdout) };
-      } catch (error) {
-        // The verb exits 1 on unknown evidence or a failed write and still prints its one line: that line is the answer.
-        const failed = error as { code?: unknown; stdout?: unknown };
-        return { status: typeof failed.code === "number" ? failed.code : 1, out: lastLine(typeof failed.stdout === "string" ? failed.stdout : "") };
-      }
+    move: async (pin, apply) => await runVerb(pin, apply ? ["--apply"] : []),
+    // W1-T16038: the observation parses both catalogs, so it runs in its own process like a step, never on the daemon
+    // loop. `--observe-stalls` previews and applies nothing, so the last-step gate still holds every step.
+    observeStalls: async pin => {
+      const run = await runVerb(pin, ["--observe-stalls"]);
+      if (run.status !== 0) throw new Error(text(run.out.reason) ?? "observation_failed");
+      const observed = stallObservationOf(run.out);
+      if (observed === undefined) throw new Error("observation_unparsable");
+      return observed;
     },
     readPull: async (pin, side, number) => {
       const row = await gh(["api", `repos/${side === "public" ? pin.publicRepository : pin.ops.repository}/pulls/${number}`]) as
