@@ -732,9 +732,8 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(coverageMode) && files.some((f) => coverageModeEdges.includes(f))) {
     pathReaders.push(coverageMode);
   }
-  // W1-T13245: keep the truncated-report regression in the selection for changes to the shard and its tests.
-  const truncatedCoverage = suitePath("test/a-truncated-child-coverage-report-does-not-fail-an-all-pass-shard.test.ts");
-  const truncatedCoverageEdges = [
+  // Keep the truncated-report and empty-coverage retry regressions selected for the recorded shard changes.
+  const coverageShardEdges = [
     ".github/workflows/ci.yml",
     "scripts/test-tier-manifest.mjs",
     "scripts/test-with-retry.mjs",
@@ -742,8 +741,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     "test/helpers/operator-agent-corpus.ts",
     suitePath("test/operator-agent-gets-read-the-read-model.test.ts"),
   ];
-  if (input.files.has(truncatedCoverage) && truncatedCoverageEdges.some((edge) => changedSet.has(edge))) {
-    pathReaders.push(truncatedCoverage);
+  if (coverageShardEdges.some((edge) => changedSet.has(edge))) {
+    for (const cited of [
+      "test/a-truncated-child-coverage-report-does-not-fail-an-all-pass-shard.test.ts",
+      "test/an-empty-coverage-file-retries-the-shard-not-fails-it.test.ts",
+    ]) {
+      const suite = suitePath(cited);
+      if (input.files.has(suite)) pathReaders.push(suite);
+    }
   }
   const nowViewRederives = suitePath("test/now-view-rederives-only-dirtied-tasks.test.ts");
   const nowViewRederivesEdges = [
