@@ -7,7 +7,7 @@ import { readInboxGardenerStore, inboxGardenerPath, inboxRetirementFor, inboxOpe
  * re-prioritization has no schema support. History: docs/forensics/panel-graph.md. */
 
 import { readPage, readPageRequest, readSnapshotCursor, snapshotCursor, type ReadPageRequest } from "./read-page.js";
-import { adoptionFindingGone, adoptionLatestPath, readAdoptionLatest } from "./measurement-cadence.js";
+import { adoptionFindingGone, adoptionLatestPath, readAdoptionLatest, planTaskLanded } from "./measurement-cadence.js";
 import { createHash, randomUUID } from "node:crypto";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { inboxBoardReferents } from "./inbox-board-referents.js";
@@ -38,6 +38,7 @@ import {
   buildLedgerIndex,
   projectPlan,
   readLedgerLines,
+  readMergeCreditedTaskIds,
   SERVE_KEEPS_CREDITS_IN_MEMORY,
   taskIdFromRunBranch,
   isDispatchBreakerTripped,
@@ -2126,8 +2127,9 @@ function prepareInboxPass(
   boardReferents: ReturnType<typeof inboxBoardReferents>,
   archiveReleases: ReadonlyMap<string, string> = new Map(),
   verdictReceipts: readonly VerdictReceipt[] = readVerdictReceipts(join(deps.inboxRoot, "state")),
-  // W1-T15105: a decline lapses only on the public plan, so an ops task's declined ask holds exactly as on main.
+  // Public declines keep their projection rule; ops flags are supplied only by Inbox read passes.
   lapsePlan: Plan = plan,
+  opsDeclineFlags: ReadonlyMap<string, boolean> = new Map(),
 ): InboxPass {
   const { registryPath, draftsPath, inflightPath, adoptionPath, attemptsPath } = inboxInputPaths(deps);
   const drafts: DraftCache = parseDraftCache(readFileIfExists(draftsPath));
@@ -2170,10 +2172,12 @@ function prepareInboxPass(
     if (!lapseDeclines) return classified;
     const declinedTask = classified.state === "declined" ? /^verify-human:([A-Za-z0-9-]+)$/.exec(proposal.id)?.[1] : undefined;
     const receipt = declinedTask ? newestReceiptOf(proposal.id) : undefined;
-    const task = declinedTask ? lapsePlan.byId.get(declinedTask) : undefined;
+    const task = declinedTask ? lapsePlan.byId.get(declinedTask)
+      ?? (opsDeclineFlags.has(declinedTask) ? plan.byId.get(declinedTask) : undefined) : undefined;
     if (!receipt || receipt.step !== "panel.proposal_declined" || !task) return classified;
     const deps = task.depends_on ?? [];
-    const depsAllMerged = deps.every((d) => { const t = lapsePlan.byId.get(d); return t !== undefined && isMerged(t); });
+    const depsAllMerged = opsDeclineFlags.get(task.id)
+      ?? deps.every((d) => { const t = lapsePlan.byId.get(d); return t !== undefined && isMerged(t); });
     const lapse = declineLapse(receipt, currentDeclineState(receipt.observed_state, depsAllMerged), deps);
     // Classified as it would have been before the decline, with the reason it came back.
     return lapse ? { ...classifyWith(proposal, () => undefined), reopenedBecause: lapse.because } as InboxClassification : classified;
@@ -2228,7 +2232,28 @@ export function projectInboxPlan(deps: Pick<PanelGraphDeps, "ledgerPath" | "stat
   const referentPlan = deps.inboxReferentPlan && ((p: Plan) => combined === null ? (combined = deps.inboxReferentPlan!(p)) : combined);
   const referentDeps = { inboxReferentPlan: referentPlan };
   const boardReferents = withOpsOwnTaskReferents(referentDeps, plan, projection, openPrs, mergedPrs ?? [], statusDeps, readProposals);
-  return { projection, boardReferents, ...opsAskTasks(referentDeps, plan, projection, statusDeps, readProposals) };
+  const asks = opsAskTasks(referentDeps, plan, projection, statusDeps, readProposals);
+  return { projection, boardReferents, ...asks, lapseReferentPlan: combined ?? undefined };
+}
+
+/** Only declined ops asks need the judge's archive-aware dependency flags, never the write verbs. */
+function opsDeclineLapseFlags(ledgerPath: string, plan: Plan, combined: Plan | undefined, proposals: readonly Proposal[],
+  ledgerLines: LedgerLines, receipts: readonly VerdictReceipt[]): Map<string, boolean> {
+  const flags = new Map<string, boolean>();
+  if (!combined) return flags;
+  const verdicts = proposalVerdictsWithReceipts(ledgerLines, receipts);
+  const tasks = proposals.flatMap(proposal => {
+    const id = /^verify-human:([A-Za-z0-9-]+)$/.exec(proposal.id)?.[1];
+    const task = id && !plan.byId.has(id) && !verdicts.isRatified(proposal.id) && verdicts.isDeclined(proposal.id)
+      ? combined.byId.get(id) : undefined;
+    return task && (task.depends_on ?? []).every(dep => combined.byId.has(dep)) ? [task] : [];
+  });
+  if (tasks.length === 0) return flags;
+  const candidates = new Set(tasks.flatMap(task => task.depends_on ?? []));
+  const credited = candidates.size === 0 ? new Set<string>()
+    : readMergeCreditedTaskIds(ledgerPath, { candidates, readLive: () => ledgerLines }).credited;
+  for (const task of tasks) flags.set(task.id, (task.depends_on ?? []).every(dep => planTaskLanded(combined.byId.get(dep), credited)));
+  return flags;
 }
 
 /** Add only named ops tasks to the ask plan; retain the public projection. */
@@ -2395,6 +2420,7 @@ interface InboxFingerprint {
   projection: Map<string, StatusProjection>;
   askPlan: Plan;
   askProjection: Map<string, StatusProjection>;
+  opsDeclineFlags: ReadonlyMap<string, boolean>;
   boardReferents: ReturnType<typeof inboxBoardReferents>;
   ledgerLines: LedgerLines;
   archiveReleases?: ReadonlyMap<string, string>;
@@ -2442,12 +2468,13 @@ function inboxFingerprint(deps: PanelGraphDeps, state: InboxClassifyState, readP
     plan = last?.planKey !== undefined && last.planKey === planKey ? last.plan : inboxPlan(deps);
   }
   const readProposals = inboxProposalReader(deps);
-  const { projection, boardReferents, askPlan, askProjection } = projectInboxPlan(deps, plan, ledgerLines, readProposals);
+  const { projection, boardReferents, askPlan, askProjection, lapseReferentPlan } = projectInboxPlan(deps, plan, ledgerLines, readProposals);
+  const opsDeclineFlags = opsDeclineLapseFlags(deps.ledgerPath, plan, lapseReferentPlan, readProposals(), ledgerLines, verdictReceipts);
   const archiveKey = archiveReleases?.size ? [...archiveReleases].sort(([a], [b]) => a.localeCompare(b)) : null;
   const key = JSON.stringify([stamps, sha ?? null, verdictDigest, projectionDigest(askProjection, boardReferents), archiveKey,
-    ...askTasksKey(plan, askPlan)]);
+    ...askTasksKey(plan, askPlan), [...opsDeclineFlags]]);
   return { key, writeKey: inboxWriteKey(inputs), sha, plan, planKey, readPlanSnapshot, readProposals, projection, askPlan, askProjection,
-    boardReferents, ledgerLines, archiveReleases, verdictReceipts };
+    boardReferents, ledgerLines, archiveReleases, verdictReceipts, opsDeclineFlags };
 }
 
 /**
@@ -2487,7 +2514,7 @@ export function classifyAllProposalsMemo(deps: PanelGraphDeps, readPlanSnapshot?
   const reused = reusableResult(state, fp);
   if (reused !== undefined) return reused;
   const generation = state.generation = {};
-  const pass = prepareInboxPass(deps, fp.readProposals(), fp.askPlan, fp.askProjection, fp.ledgerLines, anchorGrepFor(deps, fp.sha), fp.boardReferents, fp.archiveReleases, fp.verdictReceipts, fp.plan);
+  const pass = prepareInboxPass(deps, fp.readProposals(), fp.askPlan, fp.askProjection, fp.ledgerLines, anchorGrepFor(deps, fp.sha), fp.boardReferents, fp.archiveReleases, fp.verdictReceipts, fp.plan, fp.opsDeclineFlags);
   const result = { plan: fp.plan, registryPath: pass.registryPath, proposals: pass.proposals, classifications: pass.proposals.map(p => pass.classifyOne(p)), ledgerLines: fp.ledgerLines, projection: fp.projection };
   holdInboxResult(state, generation, fp, result);
   return result;
@@ -2568,7 +2595,7 @@ export async function classifyAllProposalsSliced(
   const generation = state.generation = {};
   const warmFailures = new Map<string, unknown>();
   const answers = new Map<string, boolean>();
-  const pass = prepareInboxPass(deps, fp.readProposals(), fp.askPlan, fp.askProjection, fp.ledgerLines, anchorGrepFor(deps, fp.sha, warmFailures, answers), fp.boardReferents, fp.archiveReleases, fp.verdictReceipts, fp.plan);
+  const pass = prepareInboxPass(deps, fp.readProposals(), fp.askPlan, fp.askProjection, fp.ledgerLines, anchorGrepFor(deps, fp.sha, warmFailures, answers), fp.boardReferents, fp.archiveReleases, fp.verdictReceipts, fp.plan, fp.opsDeclineFlags);
   const run = async (): Promise<ClassifiedInbox> => {
     await warmInboxAnchors(deps, fp.sha, pass.proposals, warmFailures, answers);
     const classifications: InboxClassification[] = [];

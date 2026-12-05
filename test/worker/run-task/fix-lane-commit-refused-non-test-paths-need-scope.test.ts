@@ -221,6 +221,9 @@ async function runRound(t: TestContext, requested: string[], edits: string[], de
       },
       fetchPrDiffFiles: async () => [declared],
       readMainTip: () => mainSha,
+      // These regressions exercise post-amendment recovery, not the catalog-main
+      // scope judgment. Keep that new lookup unreadable in this isolated fixture.
+      scopeDeclaredAtCatalogMain: async () => ({ unreadable: "fixture catalog is not the task catalog" }),
       requeueCheck: (failure) => { requeued.push(String(failure.jobId)); return true; },
       fetchPrBody: async () => "",
       scopeAmendmentWritePorts,
