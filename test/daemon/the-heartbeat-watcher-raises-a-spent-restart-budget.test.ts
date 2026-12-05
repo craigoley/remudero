@@ -81,6 +81,7 @@ function mutateOnce(script: string, mutate?: [string, string]): string {
 
 /** A healthy beat's liveness lines, every arm of the W1-T3367 chain reading clean. */
 const HEALTHY: Record<string, string> = {
+  beat_code_verdict: "unknown",
   daemon_verdict: "live",
   supervisor_verdict: "live",
   dispatch_verdict: "building",
