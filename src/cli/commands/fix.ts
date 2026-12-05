@@ -5534,9 +5534,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
       }
     }
-    // Local reproduction commits and scope merges can advance the commit base before the remote moves.
+    // Retained unpublished commits and scope merges advance the commit base without moving the remote lease.
     const roundPushBaseSha = scopeMergeStartSha ??
-      ((priorReproduction || preflightRefusedBaseSha !== undefined) && publishedHead === priorHeadSha ? priorHeadSha : roundBase.baseSha);
+      (publishedHead === priorHeadSha ? priorHeadSha : roundBase.baseSha);
     const roundStartHeadSha = roundBase.advanced && publishedHead === priorHeadSha ? priorHeadSha // proven unpublished
       : scopeMergeStartSha ?? roundBase.baseSha; // W1-T14138: may already be on the PR, so re-pushing it is no push
     const pushedByThisRound = (sha: string | undefined): boolean => sha !== undefined && sha !== roundStartHeadSha;
