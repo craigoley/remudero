@@ -240,6 +240,29 @@ test("W1-T16049 criterion 1: the first read that sees a registered check times i
   });
 });
 
+test("W1-T16049 criterion 1: check creation time excludes runner queue delay from the learned bound", async (t) => {
+  const f = landing(t);
+  const [first, second] = paths;
+  assert.equal((await f.land(epoch, [first])).pushed, true);
+  f.checks(() => [check("", iso(epoch + 50_000), iso(epoch + 20_000))]);
+  assert.equal((await f.land(epoch + 50_000)).pushed, false);
+
+  f.checks(() => [check("FAILURE", iso(epoch + 50_000), iso(epoch + 20_000))]);
+  const secondPush = epoch + minute;
+  assert.equal((await f.land(secondPush, [second])).pushed, true);
+  const stuck = f.head();
+
+  f.checks(() => [check("", iso(secondPush + 50_000), iso(secondPush + 20_000))]);
+  assert.equal((await f.land(secondPush + 50_000)).pushed, false);
+  f.checks(() => []);
+  assert.equal((await f.land(secondPush + 90_000)).pushed, true, "20s registration plus 60s margin expires at 80s, not 110s");
+  const row = f.rows.findLast(({ step }) => step === "task_files_landing.opened");
+  assert.deepEqual(row?.rebuilt, {
+    head_sha: stuck, checks: "none", failing_checks: [],
+    reason: "the head registered no checks after 90000 ms (bound 80000 ms from landing history)",
+  });
+});
+
 test("W1-T16049 criterion 2: the final seal reads past the broker cache before it replaces or closes a head with no checks", async (t) => {
   const f = landing(t);
   assert.equal((await f.land(epoch, [paths[0]])).pushed, true);

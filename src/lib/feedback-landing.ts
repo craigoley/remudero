@@ -2925,10 +2925,10 @@ function* landingCheckTiming(
     }
     if (checks !== "none") {
       if (history.head === pr.headRefOid) return undefined; // Later attempts do not time the first check.
-      // A check registers no later than this first read sees it, nor than a start or creation time it reports.
-      // A queued check reports neither, and a start can trail registration by the runner queue.
+      // A check's creation time is its registration sample. Runner start can trail it by queue time,
+      // so when creation metadata is absent, use this first observation rather than the start time.
       const reported = pr.statusCheckRollup!.filter((check) => (check.name ?? check.context) !== "remudero-review")
-        .map((check) => Date.parse(check.startedAt ?? check.createdAt ?? ""))
+        .map((check) => Date.parse(check.createdAt ?? ""))
         .filter((at) => at >= headMs && at <= now);
       const slowestMs = Math.max(slowest ?? 0, Math.min(now, ...reported) - headMs);
       mkdirSync(dirname(path), { recursive: true });
