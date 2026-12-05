@@ -20,7 +20,7 @@ const SHARD = `- id: W9-T1
     - docs/a.md
   acceptance:
     - claim: The document says hello
-      proof: "grep: hello in docs/a.md"
+      proof: "grep: says hello in docs/a.md"
 `;
 
 function fixture(t: TestContext, existingShard = false) {
@@ -37,7 +37,7 @@ function fixture(t: TestContext, existingShard = false) {
   mkdirSync(join(repo.dir, "docs"));
   copyFileSync(join(REPO_ROOT, "plan/policy.yaml"), join(repo.dir, "plan/policy.yaml"));
   writeFileSync(join(repo.dir, "plan/tasks.yaml"), "[]\n");
-  writeFileSync(join(repo.dir, "docs/a.md"), "hello\n");
+  writeFileSync(join(repo.dir, "docs/a.md"), "the document says hello\n");
   const lint = (shard = SHARD) => {
     writeFileSync(join(repo.dir, "plan/tasks.d/prior.yaml"), shard);
     repo.git("add", ".");
@@ -63,7 +63,7 @@ test("W1-T10621: a README-only repository can qualify its first valid sharded pl
 
 test("W1-T10621: the first plan still refuses malformed or unreserved new task records", (t) => {
   const { lint } = fixture(t);
-  const result = lint(SHARD.replace("grep: hello in docs/a.md", "a bare proof title"));
+  const result = lint(SHARD.replace("grep: says hello in docs/a.md", "a bare proof title"));
   assert.equal(result.code, 1, result.output);
   assert.match(result.output, /\[proof-dialect\]/);
   assert.match(result.output, /rmd lint-plan: 1 task\(s\) checked/);
