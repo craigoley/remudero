@@ -46,7 +46,8 @@ export function reviewerDurationTail(
 ): number | undefined {
   const recordedRuns = new Set(recordOnly === undefined ? [] : rows.flatMap((row) =>
     row.step === recordOnly.receiptStep && typeof row.run_id === "string" ? [row.run_id] : []));
-  const judged = (row: Record<string, unknown>) => row.record_only === true || recordedRuns.has(row.run_id);
+  const judged = (row: Record<string, unknown>) => row.record_only === true ||
+    (typeof row.run_id === "string" && recordedRuns.has(row.run_id));
   const isStep = (row: Record<string, unknown>, step: string) => row.step === step ||
     (recordOnly !== undefined && row.step === recordOnly.shadowStep(step) && judged(row));
   const calls = rows.flatMap((row) => {
