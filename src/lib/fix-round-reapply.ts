@@ -119,7 +119,8 @@ export const realFixRoundReapplyPorts: FixRoundReapplyPorts = {
   },
   merge: async (wt, _branch, tip) => {
     try {
-      await hostWorktreeGitAsync(wt, ["merge", "--no-edit", tip]);
+      // Reapplying divergent commits requires a merge even when the host prefers ff-only.
+      await hostWorktreeGitAsync(wt, ["merge", "--no-ff", "--no-edit", tip]);
     } catch (error) {
       const aborted = await hostWorktreeGitAsync(wt, ["merge", "--abort"]).then(() => "", (abortError: unknown) =>
         `; merge --abort also failed: ${String((abortError as Error)?.message ?? abortError).slice(0, 200)}`);
