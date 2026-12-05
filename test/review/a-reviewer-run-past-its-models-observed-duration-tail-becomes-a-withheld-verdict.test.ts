@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { reviewerShadowStep } from "#src/lib/reviewer-health.js";
-import { escalatedReviewerTailBound, onlyDurationTailStops, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "#src/lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, onlyDurationTailStops, REVIEWER_TAIL_RECENT_CALLS, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "#src/lib/reviewer-duration-tail.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { REVIEW_RECORDED_STEP } from "#src/lib/review-record.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
@@ -372,4 +372,43 @@ test("a verdict rotation kept in live clears only the archived tail stops writte
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function stoppedRow(observed_duration_ms: unknown, routed_model = ROUTED) {
+  return { step: REVIEWER_TAIL_STOPPED_STEP, reason: REASON, routed_model, bound_ms: 100, observed_duration_ms };
+}
+
+test("a duration-tail stop counts at the time it had run, so a slowed host raises the bound instead of stopping every run", () => {
+  const quiet = [100, 100, 100, 100].map(ms => durationRow(ms));
+  assert.equal(reviewerDurationTail(quiet, ROUTED), 100);
+  // Four reviews of a slowed host were stopped past 100 ms. Left out, they would hold the bound at 100 for good.
+  const slowed = [...quiet, ...[150, 160, 170, 180].map(ms => stoppedRow(ms))];
+  assert.ok(Math.abs(reviewerDurationTail(slowed, ROUTED)! - (125 + 3 * 1.4826 * 25)) < 1e-9);
+  // Another model's stops, and a stop with no usable time, never train this bound.
+  const ignored = [...quiet, stoppedRow(5000, "other"), stoppedRow("150"), stoppedRow(Infinity), stoppedRow(-1), stoppedRow(undefined)];
+  assert.equal(reviewerDurationTail(ignored, ROUTED), 100);
+  // The stopped call's own review.reviewer row carries the tail verdict and is not counted a second time.
+  const once = [100, 100].map(ms => durationRow(ms));
+  assert.equal(reviewerDurationTail([...once, { ...durationRow(150), verdict: REASON }, stoppedRow(150)], ROUTED), undefined);
+});
+
+test("the bound is fit to the model's latest calls, so it follows what reviews take now", () => {
+  assert.equal(REVIEWER_TAIL_RECENT_CALLS, 50);
+  const recentMs = [180, 190, 200, 210, 220];
+  const recent = Array.from({ length: REVIEWER_TAIL_RECENT_CALLS }, (_, i) => [
+    durationRow(recentMs[i % recentMs.length]!),
+    durationRow(9000, "other"), // another model's calls take no place in this model's window
+  ]).flat();
+  const expected = 200 + 3 * 1.4826 * 10;
+  // Older calls at a quiet host's 100 ms, or a slow spell's 5000 ms, no longer move the bound.
+  for (const olderMs of [100, 5000]) {
+    const older = Array.from({ length: 200 }, () => durationRow(olderMs));
+    assert.ok(Math.abs(reviewerDurationTail([...older, ...recent], ROUTED)! - expected) < 1e-9);
+  }
+  // Fewer than the window counts every call.
+  assert.equal(reviewerDurationTail([100, 100, 100, 300].map(ms => durationRow(ms)), ROUTED), 100);
+});
+
+test("ledger rotation keeps duration-tail stops, which the bound counts", () => {
+  assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(REVIEWER_TAIL_STOPPED_STEP), true);
 });

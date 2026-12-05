@@ -1075,6 +1075,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // PR-21708: a record-only run's receipt (review-record.ts REVIEW_RECORDED_STEP). A judge's withheld row written before
   // the `record_only` mark existed is told apart from a comparison shadow's only by its run's receipt, so it is kept too.
   "review.recorded",
+  // reviewerDurationTail (reviewer-duration-tail.ts) counts each duration-tail stop at the time it had run, so the bound
+  // can move up while it stops runs. Rotation dropping these rows would fit the bound only to the calls under it again.
+  "review.reviewer.tail_stopped",
   "review.ran_from_healed_tree",
   // W1-T1017: W1-T322's ships-unwired advisory floor line. The deciding reader is not code — it is
   // the operator adjudicating W1-T323's advisory-versus-blocking flip against this exact corpus.
