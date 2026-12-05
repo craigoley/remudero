@@ -23,7 +23,7 @@ import { isGhRateLimitError } from "./status.js";
 /** Structurally includes `LintViolation` and `draft-parse` without widening the linter's union. */
 export type DraftLintViolation = RelintViolation;
 import { callSiteCandidates, MAX_RELINT_ATTEMPTS, relintGuidanceLines, type RelintViolation } from "./relint.js";
-import { draftAccountRow, draftWorkerRanNoRequest, observeDraftAccount, observeDraftFallback, settleDraftAccount, skipDraftAttempt,
+import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, observeDraftAccount, observeDraftFallback, settleDraftAccount,
   type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
@@ -36,7 +36,7 @@ import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filin
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
 import { placeTest } from "./test-placement.js";
-import { repairDraftedFragment } from "./draft-repair.js";
+import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { loadManagedRepos } from "./managed-repos.js";
@@ -2639,15 +2639,13 @@ function draftPlaceholderViolations(
  *  function-local on purpose: the negative-reachability ratchet counts module-scope `_RE` validators. */
 function draftAbsenceProofViolations(task: import("./plan.js").Task): DraftLintViolation[] {
   const splitPattern = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
-  const absenceSuffix = /\s(?:not found|absent|no longer|is gone|removed)$/i;
-  const absencePrefix = /^(?:no|not)\s+["'`]/i;
   const out: DraftLintViolation[] = [];
   for (const [i, criterion] of (task.acceptance ?? []).entries()) {
     const proof = typeof criterion.proof === "string" ? criterion.proof.trim() : "";
     const body = /^grep:\s*([\s\S]*)$/i.exec(proof)?.[1];
     if (body === undefined) continue;
     const pattern = (splitPattern.exec(body.trim())?.[1] ?? "").trim();
-    if (absenceSuffix.test(pattern) || absencePrefix.test(pattern)) {
+    if (grepPatternReadsAsAbsence(pattern)) {
       out.push({
         check: "draft-absence-proof",
         severity: "block",
@@ -2895,12 +2893,15 @@ export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: 
   facts?: DraftRepoFacts, autofix = true): RepairedDraftLint {
   const moduleExists = facts?.moduleExists ?? HARNESS_FACTS.moduleExists;
   const atBase = facts?.pathExistsAtBase ?? (moduleExists === HARNESS_FACTS.moduleExists ? HARNESS_FACTS.pathExistsAtBase! : () => false);
+  const isDirectory = facts?.pathIsDirectory
+    ?? ((path: string) => fs.statSync(resolvePath(HARNESS_ROOT, path), { throwIfNoEntry: false })?.isDirectory() === true);
   const lint = (yaml: string) => lintDraftedFragment(yaml, proposalId, stampLine, undefined, moduleExists,
-    facts?.readGrepProofFile ?? HARNESS_FACTS.readGrepProofFile, facts?.pathIsDirectory, atBase);
+    facts?.readGrepProofFile ?? HARNESS_FACTS.readGrepProofFile, isDirectory, atBase);
   const first = lint(fragmentYaml);
   if (!autofix || first.length === 0) return { fragmentYaml, violations: first, repaired: [] };
   const fixed = repairDraftedFragment(fragmentYaml, first, {
     pathExists: (path) => moduleExists(path) || atBase(path),
+    pathIsDirectory: isDirectory,
     expectedTestPath: (title, files) => draftExpectedTestPath(files, draftShardSlug(title)),
   });
   const approved = repairRatificationFragment(fixed.fragmentYaml, proposalId);
@@ -3049,7 +3050,6 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
       let hasPaidCashWork = false;
       let attempts = 0;
       let unreadableCash: { outcome: DraftRungOutcome; deployment: string } | undefined;
-      let lastUnspent = false;
       for (let attempt = 1; attempt <= MAX_DRAFT_LINT_ATTEMPTS; attempt++) {
         lastWorker = undefined;
         lastRequestedModel = null;
@@ -3062,7 +3062,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
         const cashIndexChars = cashBase?.indexChars ?? promptIndex?.indexChars ?? planIndexChars;
         const cashAvoidModels = retry ? [...retry.avoidModels] : avoidModels;
         const paidDeployments = [...(retry?.paidDeployments ?? [])];
-        let paidFallback = false;
+        const fallthrough = draftFallthrough();
         const logCashSkip = (skipped: Extract<CashDraftFit, { fits: false }>, expectedRequests: number, promptChars: number) => {
           log("inbox.draft_cash_skipped", { proposal_id: proposal.id, attempt: cashAttempt, reason: skipped.reason, deployment: skipped.deployment,
             estimated_tokens: skipped.estimatedTokens, window_tokens: skipped.reason === "window" ? skipped.windowTokens ?? null : null,
@@ -3072,8 +3072,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
             prompt_chars: promptChars, plan_index_chars: cashIndexChars });
         };
         let worker: DraftWorkerResult;
+        let spawned: DraftWorkerResult | undefined;
         try {
-          worker = await withGuardrailAttempt("relint-used", attempt, () =>
+          worker = spawned = await withGuardrailAttempt("relint-used", attempt, () =>
             deps.spawn(proposal, prompt, { attempt, avoidModels: [...avoidModels],
               onRequestedModel: model => { lastRequestedModel = model; },
               ...(cashFit ? { cashFit: input => {
@@ -3083,8 +3084,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
                   return fit;
                 }, paidCashDeployments: paidDeployments,
                 onCashFallback: (deployment, result) => {
-                  observeDraftFallback(accounts, proposal.id, result);
-                  paidFallback ||= result.costUsd > 0;
+                  observeDraftFallback(fallthrough, result);
                   if (result.provider === "cash") observeCashDraftRequests(requestHistory, result);
                   if (draftHasPaidCashWork(result) && !paidDeployments.includes(deployment)) paidDeployments.push(deployment);
                 } } : {}),
@@ -3104,10 +3104,11 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               ? { cashResume: { generation, attempt: cashAttempt, paidDeployments, avoidModels: cashAvoidModels, relint: cashDirty } } : {}) };
           if (skipped.reason !== "allowance" || skipped.leftUsd !== null || !deps.escalate) return outcome;
           unreadableCash = { outcome, deployment: skipped.deployment };
-          skipDraftAttempt(accounts, proposal.id);
           attempts = attempt;
           parsed = null;
           break;
+        } finally {
+          finalizeDraftAttempt(accounts, proposal.id, spawned && spawned.provider !== "cash" ? attempt : cashAttempt, fallthrough, spawned);
         }
         // W1-T14916: a withheld start (a retired daemon, an abandoned admission) never ran, so it keys no attempt.
         if (worker.notStarted) return { proposalId: proposal.id, ok: false, error: `draft worker not started: ${worker.notStarted}`,
@@ -3137,10 +3138,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           });
           dirty = undefined;
         }
-        lastUnspent = draftWorkerRanNoRequest(worker) && !paidFallback;
-        if (lastUnspent) skipDraftAttempt(accounts, proposal.id);
-        const logAttempt = lastUnspent ? deps.log : log;
-        logAttempt("inbox.draft_synthesized", {
+        log("inbox.draft_synthesized", {
           proposal_id: proposal.id,
           draft_input_key: draftInputKey(proposal),
           attempt,
@@ -3188,8 +3186,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               from: unreadableCash?.deployment ?? (lastWorker ? draftWorkerModel(lastWorker) : null),
               to: escalated.servedModel ?? draftWorkerModel(escalated),
               reason,
-              ...(reason === "dirty-lint" ? { checks: violations.map((v) => v.check) } : reason === "fragment-contract" && !lastUnspent ? { checks: ["fragment-contract"] } : {}),
+              ...(reason === "dirty-lint" ? { checks: violations.map((v) => v.check) } : reason === "fragment-contract" && accounts.get(proposal.id)?.lastRan ? { checks: ["fragment-contract"] } : {}),
             });
+            finalizeDraftAttempt(accounts, proposal.id, undefined, undefined, escalated);
             log("inbox.draft_synthesized", {
               proposal_id: proposal.id,
               draft_input_key: draftInputKey(proposal),
