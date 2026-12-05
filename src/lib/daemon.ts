@@ -2020,6 +2020,8 @@ export interface DaemonDeps {
   /** W1-T11327: read and delete the `RESTART_REQUESTED` marker, consumed once. A defined return asks this process to
    *  leave through its freshness exit (DAEMON_EXIT_STALE), leaving run children for the next boot to adopt. */
   consumeRestartRequest?: () => { origin: string; requestedAt: string; codeSha?: string } | null;
+  /** Writes the one heap snapshot the host asked for (lib/daemon-heap-snapshot.ts), on the freshness exit after the drain. */
+  takeRequestedHeapSnapshot?: () => void;
   /** W1-T15427: receives the drain a SIGTERM runs before the process exits (daemonCommand's `onSignal`): the drain the
    *  freshness exit takes, bounded by the predicted end of the work in flight. The returned function withdraws it. */
   registerSignalDrain?: (drain: SignalDrain) => () => void;
@@ -7527,6 +7529,7 @@ export async function runDaemon(
     freshness: Extract<DaemonFreshness, { stale: true }>, dispatchLatchAtMs?: number, advanceSinceMs?: number,
   ): Promise<DaemonSummary> => {
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
+    deps.takeRequestedHeapSnapshot?.();
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
     const standbyAvailable = measuredStandbyReady === undefined || await measuredStandbyReady;
