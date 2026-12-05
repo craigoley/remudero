@@ -9,6 +9,7 @@ import { readClassificationSnapshot } from "./fleet-lane.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { classifiedInboxOwner } from "./inbox-owner.js";
 import { INBOX_SPEAKER, optionAction, plainInboxMessage, plainStorePath, readPlainStore, type InboxOptionLane, type PlainBackfillDeps, type PlainOptionAction } from "./inbox-plain.js";
+import { firstBalancedJsonObject } from "./model-answer-json.js";
 import type { Mount } from "./mounts.js";
 import { checkOperatorMessage } from "./operator-message.js";
 import { spawnWorker } from "./worker.js";
@@ -447,45 +448,6 @@ export function buildRecommendationPrompt(ctx: RecommendationContext, retryProbl
   ].join("\n");
 }
 
-/** The end of the balanced `{…}` span opening at `start`, braces inside JSON strings not counted; -1 when unclosed. */
-function balancedEnd(text: string, start: number): number {
-  let depth = 0;
-  let inString = false;
-  for (let i = start; i < text.length; i += 1) {
-    const c = text[i];
-    if (inString) {
-      if (c === "\\") i += 1;
-      else if (c === '"') inString = false;
-    } else if (c === '"') inString = true;
-    else if (c === "{") depth += 1;
-    else if (c === "}" && --depth === 0) return i;
-  }
-  return -1;
-}
-
-/** W1-T10229: the recommendation object in a writer reply, or `null` when it holds none. Each balanced `{…}` span is
- *  tried in order, so a fenced answer followed by a note holding a brace is still read: the old greedy
- *  /\{[\s\S]*\}/ ran to the note's last brace, failed to parse, and the valid answer was refused. The first object
- *  with an `action` wins, else the first object. */
-export function recommendationAnswerJson(text: string): unknown {
-  let first: unknown = null;
-  for (let start = text.indexOf("{"); start !== -1; start = text.indexOf("{", start + 1)) {
-    const end = balancedEnd(text, start);
-    if (end === -1) continue;
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>;
-    } catch {
-      // deliberate: prose in braces is not the answer; the next span is tried.
-      continue;
-    }
-    if (Object.hasOwn(parsed, "action")) return parsed;
-    first ??= parsed;
-    start = end;
-  }
-  return first;
-}
-
 /** W1-T10229: a writer spawn that gave no model answer. `unattempted` when it never ran (admission abandoned). */
 export class RecommendationSpawnError extends RmdError {
   constructor(readonly unattempted: boolean, detail: string) {
@@ -506,7 +468,7 @@ export function realRecommendationWriter(opts: { mount: Mount; cwd: string; sett
       throw new RecommendationSpawnError(result.notStarted !== undefined,
         result.notStarted ?? `${result.subtype}: ${result.text.trim().slice(0, 200)}`);
     }
-    return recommendationAnswerJson(result.text);
+    return firstBalancedJsonObject(result.text, "action");
   };
 }
 

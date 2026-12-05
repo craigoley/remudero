@@ -23,6 +23,7 @@ import {
   landFeedback, landFeedbackStatusContent, planDestinationLandingOpts, queueFeedbackRecord, queuedFeedbackDir, readQueuedFeedbackRecords,
   type LandFeedbackOpts,
 } from "./feedback-landing.js";
+import { firstBalancedJsonObject } from "./model-answer-json.js";
 import type { JudgeMount, Mount, Mounts } from "./mounts.js";
 import { shadowJudgeCall } from "./judge-shadow.js";
 import { providerLessRiskJudgeMount, resolveRiskJudgeMount } from "./risk-judge.js";
@@ -296,13 +297,7 @@ export function buildDecisionSummarySpawnArgs(opts: {
 
 /** The JSON object in a decision-summary reply, or `null` when it holds none. */
 function decisionSummaryJson(text: string): unknown {
-  const match = /\{[\s\S]*\}/.exec(text);
-  if (!match) return null;
-  try {
-    return JSON.parse(match[0]);
-  } catch {
-    return null;
-  }
+  return firstBalancedJsonObject(text, "headline");
 }
 
 /** Wire a real {@link SummarizeDeps.summarize} to an actual worker spawn — the production
@@ -504,13 +499,7 @@ export function realFeedbackExpander(opts: {
     const result: WorkerResult = await spawn(
       buildFeedbackExpansionSpawnArgs({ input, mount: opts.mount, cwd: opts.cwd, settingsFile: opts.settingsFile }),
     );
-    const match = /\{[\s\S]*\}/.exec(result.text);
-    if (!match) return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
-    }
+    return firstBalancedJsonObject(result.text, "claim");
   };
 }
 
