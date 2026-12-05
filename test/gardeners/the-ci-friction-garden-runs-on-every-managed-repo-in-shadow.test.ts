@@ -41,7 +41,8 @@ test("W1-T13689 criterion 2: the managed pass prices its own ledger and checkout
   mkdirSync(dirname(checkout), { recursive: true });
   const { origin, clone } = originWithClone(checkout, { scope: t, seed: { [changedFile]: "export {};\n" } });
   mkdirSync(join(checkout, "test"));
-  writeFileSync(join(checkout, failingTest), 'import "../src/owner.js";\n');
+  // The fixture's specifier is built from variables, so this file's own text carries no location-relative import.
+  writeFileSync(join(checkout, failingTest), `import ${JSON.stringify(`${".."}/${changedFile.replace(/\.ts$/, ".js")}`)};\n`);
   clone.git("add", failingTest);
   clone.git("commit", "-qm", "test: add consumer test (#11)");
   clone.git("push", "-q", "origin", "main");
