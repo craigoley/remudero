@@ -11718,6 +11718,7 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "full suite has run, so no edit to it can change what a CI gate measures. Promote it to INSTRUMENT_SURFACE when " +
     "W1-T4406 lets a selection skip suites.",
   "plan/tasks.yaml": "plan/task DATA, not gate logic",
+  "scripts/build-read-map.mjs": "Builds optional nightly suite-read evidence. No nightly coverage or test verdict reads its output.",
   "package-lock.json": "a dependency lockfile, not gate logic",
   "deploy/package.json": "the image's CLI manifest, an acr-build trigger input (IMAGE_BAKED_PATHS), not gate logic",
   "deploy/package-lock.json": "the image's CLI lockfile, an acr-build trigger input (IMAGE_BAKED_PATHS), not gate logic",

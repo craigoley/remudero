@@ -104,6 +104,7 @@ import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, read
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
 import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
+import { takeRequestedHeapSnapshot } from "../../lib/daemon-heap-snapshot.js";
 import { createEscalationTriageHistoryReader, expeditePastWipHistoryReader, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
 import { createDaemonFootprint, daemonFootprintPath, installDaemonFootprint } from "../../lib/daemon-footprint.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
@@ -3069,6 +3070,7 @@ export async function daemonCommand(
           log: successorMarkingLog(srePage, log, join(config.root, "state")),
           prepareSlot: createSlotPreparer({ repoDir: effectiveRepoRoot, gensDir: daemonSlotsDir(join(config.root, "state")),
             log: (step, extra) => log(step.replace(/^serve\./, "daemon."), extra) }) }),
+        takeRequestedHeapSnapshot: () => { takeRequestedHeapSnapshot({ stateDir: join(config.root, "state"), log }); },
         consumeRestartRequest: () => {
           const request = consumeRestartInPlace(config.root);
           return request && { ...request, ...(daemonLoadedCodeSha ? { codeSha: daemonLoadedCodeSha } : {}) };
