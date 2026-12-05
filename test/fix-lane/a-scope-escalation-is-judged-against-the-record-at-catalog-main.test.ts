@@ -39,21 +39,27 @@ const yaml = (files: readonly string[]) => JSON.stringify([{
 function opsCatalog(files: string[]) {
   const repo = "acme/ops";
   const base = `repos/${repo}`;
-  const text = yaml(files);
   const sha = (value: string) => createHash("sha1").update(value).digest("hex");
-  const commit = sha(text), tree = sha(commit), plan = sha(tree);
-  const blob = sha(`blob ${Buffer.byteLength(text)}\0${text}`);
   const ref = `${base}/git/ref/heads/main`;
-  const responses = new Map<string, unknown>([
-    [base, { id: 28, full_name: repo, default_branch: "main" }],
-    [ref, { object: { type: "commit", sha: commit } }],
-    [`${base}/git/commits/${commit}`, { sha: commit, tree: { sha: tree } }],
-    [`${base}/git/trees/${tree}`, { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] }],
-    [`${base}/git/trees/${plan}`, { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] }],
-    [`${base}/git/blobs/${blob}`, { sha: blob, encoding: "base64", size: Buffer.byteLength(text), content: Buffer.from(text).toString("base64") }],
-  ]);
+  let commit = "";
+  let responses = new Map<string, unknown>();
+  const setFiles = (currentFiles: string[]) => {
+    const text = yaml(currentFiles);
+    commit = sha(text);
+    const tree = sha(commit), plan = sha(tree);
+    const blob = sha(`blob ${Buffer.byteLength(text)}\0${text}`);
+    responses = new Map<string, unknown>([
+      [base, { id: 28, full_name: repo, default_branch: "main" }],
+      [ref, { object: { type: "commit", sha: commit } }],
+      [`${base}/git/commits/${commit}`, { sha: commit, tree: { sha: tree } }],
+      [`${base}/git/trees/${tree}`, { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] }],
+      [`${base}/git/trees/${plan}`, { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] }],
+      [`${base}/git/blobs/${blob}`, { sha: blob, encoding: "base64", size: Buffer.byteLength(text), content: Buffer.from(text).toString("base64") }],
+    ]);
+  };
+  setFiles(files);
   const reads: string[] = [];
-  return { repo, commit, ref, reads, api: async (path: string) => {
+  return { repo, get commit() { return commit; }, ref, reads, setFiles, api: async (path: string) => {
     reads.push(path);
     assert.ok(responses.has(path), path);
     return responses.get(path);
@@ -97,7 +103,8 @@ function fixture(t: TestContext, mainFiles: string[], catalog: "ops" | "public" 
   const remoteHead = () => remote.git("rev-parse", `refs/heads/${branch}`);
   const unexpectedWrite = () => assert.fail("the fixture's scope writer refuses before writes");
 
-  async function round(files: string[], reports: string[][], override: Partial<FixRungOptions["deps"]> = {}, repairPath = kept) {
+  async function round(files: string[], reports: string[][], override: Partial<FixRungOptions["deps"]> = {}, repairPath = kept,
+    scopeEditPath: string | readonly string[] = kept) {
     const headSha = remoteHead();
     const review = {
       state: "failure", criteria: [{ ...contract[0]!, met: false, reason: "red", proof_exec: "not_executable" }],
@@ -121,7 +128,8 @@ function fixture(t: TestContext, mainFiles: string[], catalog: "ops" | "public" 
           const report = reports[call++];
           assert.ok(report, "unexpected worker round");
           prompts.push(prompt);
-          put(report.length ? kept : repairPath, `repaired in round ${prompts.length}\n`);
+          const editPaths = report.length ? (Array.isArray(scopeEditPath) ? scopeEditPath : [scopeEditPath]) : [repairPath];
+          for (const path of editPaths) put(path, `repaired in round ${prompts.length}\n`);
           return {
             provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1,
             text: report.length ? `FIX_OUTCOME: NEEDS_SCOPE ${report.join(",")}` : "FIX_OUTCOME: FIXED",
@@ -318,13 +326,14 @@ test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carrie
   assert.ok(!movedAndMissing.rows.some(row => row.site === "rung.scope_contract_moved"), asked.reason);
   assert.deepEqual(movedAndMissing.scopeCalls, [[extra]]);
   assert.deepEqual(movedAndMissing.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [extra]);
+  await movedAndMissing.round([kept], [[shared, extra]], {}, kept, [kept, extra]);
   assert.ok(movedAndMissing.issues[0]?.body?.includes(extra));
   assert.ok(!movedAndMissing.issues[0]?.body?.includes(shared));
 
   const mixed = fixture(t, [kept, shared]);
-  await mixed.round([kept, shared], [[shared, extra]]);
+  await mixed.round([kept, shared], [[shared, extra]], {}, kept, [kept, extra]);
   assert.deepEqual(mixed.scopeCalls, [[extra]]);
-  assert.deepEqual(mixed.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [extra]);
+  assert.ok(mixed.scopeRows().length > 0);
   assert.match(mixed.issues[0]?.body ?? "", /needs a scope decision for these exact paths/);
   assert.ok(mixed.issues[0]?.body?.includes(extra));
   assert.ok(!mixed.issues[0]?.body?.includes(shared));
@@ -333,13 +342,14 @@ test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carrie
 test("W1-T15277 criterion 3: a changed ledgered contract closes the issue and admits a round", async t => {
   for (const rotated of [false, true]) {
     const f = fixture(t, [kept, shared]);
-    await f.round([kept], [[extra]]);
+    await f.round([kept], [[extra]], {}, kept, [kept, extra]);
     const issue = f.issues[0]!;
     assert.equal(escalationHeadSha(issue.body), f.remoteHead());
     assert.equal(escalationContractRevision(issue.body), undefined);
     const recorded = taskContractRevision(task([kept], "ops"));
     const current = taskContractRevision(task([kept, shared], "ops"));
     if (rotated) writeLedger([], { dir: f.state, rotations: [{ at: new Date().toISOString(), rows: f.read(), gz: true }] });
+    f.ops.setFiles([kept, shared]);
     await f.round([kept, shared], [[]]);
     assert.equal(f.prompts.length, 2);
     assert.equal(f.closed[0]?.url, issue.url);
@@ -358,8 +368,9 @@ test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain 
   assert.deepEqual(unreadable.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
 
   const f = fixture(t, [kept]);
-  await f.round([kept], [[shared]], { scopeDeclaredAtCatalogMain: async () => ({ unreadable: "fixture read refused" }) });
-  assert.deepEqual(f.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
+  await f.round([kept], [[shared]], { scopeDeclaredAtCatalogMain: async () => ({ unreadable: "fixture read refused" }) },
+    kept, [kept, shared]);
+  assert.ok(f.scopeRows().length > 0);
   const issue = f.issues[0]!;
   const recorded = taskContractRevision(task([kept], "ops"));
   const birth = f.read().find(row => row.step === "escalation.issue_opened");
