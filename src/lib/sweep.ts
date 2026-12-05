@@ -19,6 +19,7 @@ import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolv
   type FixProgressInput, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict,
   sameCriterionStall, nextStallRemedy, stallRemedyRows, failedApproaches, rowPrNumber, type StallRemedy,
   type FixProgressReaskResult, type FixProgressReaskedFrom, type PriorRoundHold } from "./fix-progress-judge.js";
+import { SCOPE_CONTRACT_MOVED_SUBTYPE } from "./fix-outcome.js";
 import type { DispatchBreakJudge } from "./stall-verifier.js";
 import { readCiGateRequiredNames, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
 import { createHeadRehomePorts, headIdentityRed, headRehomePlan, type HeadRehomePorts } from "./head-rehome.js";
@@ -6324,8 +6325,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
               // rethrow meant for a dispatch that never got this far.
               if (s === "fix.dispatch" || s === "fix.retrigger") dispatchStarted = true;
               // The next sweep compares main to this revision. The worker's task above came from the PR head.
+              // A round that stood down on a moved record keeps its own revision: main's would hold the head against that record.
               log(s, { task_id: task.id, pr_number: pr.prNumber, ...extra,
-                ...(s === "fix.done" && extra?.fix_outcome === "NEEDS_SCOPE"
+                ...(s === "fix.done" && extra?.fix_outcome === "NEEDS_SCOPE" && extra.subtype !== SCOPE_CONTRACT_MOVED_SUBTYPE
                   ? { contract_revision: contractRevisionFor(pr).contractRevision } : {}) });
             },
             say,
@@ -12703,6 +12705,14 @@ function refusedHeadContract(lines: readonly Record<string, unknown>[], pr: Open
   return lines.findLast(row => row.step === "fix.contract_hold" && row.kind === "open-escalation" &&
     row.task_id === fixLedgerTaskIdFor(pr) && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
     typeof row.contract_revision === "string");
+}
+
+/** A public round reads its contract at the PR head. When it stood down because main's record declares paths that
+ *  contract lacked, the next public round can read that declaration only from a head that took main. */
+function movedPublicScopeRound(lines: readonly Record<string, unknown>[], taskId: string | undefined, headSha: string) {
+  const done = lines.findLast(row => row.step === "fix.done" && row.task_id === taskId && row.head_sha === headSha);
+  return done?.subtype === SCOPE_CONTRACT_MOVED_SUBTYPE && done.catalog === "public" && typeof done.contract_revision === "string"
+    ? done as Record<string, unknown> & { contract_revision: string } : undefined;
 }
 
 async function headContractRefreshHistory(deps: Pick<SweepDeps, "ledgerPath" | "readHeadContractRefreshHistory">) {
@@ -31557,7 +31567,8 @@ async function runSweepPinned(
                 break;
               }
               const contractHoldLines = deps.headContractHoldEvidenceFor?.(pr) ?? ledgerLines;
-              const headContractHold = refusedHeadContract(contractHoldLines, pr);
+              const headContractHold = refusedHeadContract(contractHoldLines, pr) ??
+                movedPublicScopeRound(ledgerLines, fixLedgerTaskIdFor(pr), pr.headSha);
               const currentHoldContract = headContractHold && pr.taskId !== undefined
                 ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
               if (headContractHold && currentHoldContract !== undefined && currentHoldContract !== headContractHold.contract_revision) {
