@@ -44,7 +44,9 @@ export function anchoredFixOutcome(report: string): FixOutcome | undefined {
   return undefined;
 }
 
-export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: { admitTests: boolean; attribution?: RedAttribution }): FixOutcomeAction {
+export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
+  admitTests: boolean; attribution?: RedAttribution; hasInScopeEdits?: boolean;
+}): FixOutcomeAction {
   if (!outcome) return { kind: "legacy" };
   switch (outcome.kind) {
     case "FIXED": return { kind: "commit" };
@@ -55,8 +57,8 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
       const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/")) : [];
       const paths = outcome.paths.filter((path) => !testPaths.includes(path));
       if (paths.length === 0) return { kind: "commit" };
-      // W1-T9561: only evidence the diff cannot reach the red reroutes; `diff-reaches` and `unknown` keep the amendment.
-      return facts.attribution?.kind === "diff-cannot-reach"
+      // W1-T9561: reroute an independent red only if there are no in-scope edits to keep.
+      return facts.attribution?.kind === "diff-cannot-reach" && !facts.hasInScopeEdits
         ? { kind: "rerun-once", rerouted: { paths: outcome.paths, attribution: facts.attribution } }
         : { kind: "scope-needed", testPaths, paths, ...(facts.attribution ? { attribution: facts.attribution } : {}) };
     }
