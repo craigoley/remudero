@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
 // @ts-expect-error the rule-suite runner is an executable JavaScript module
 import { main, ruleShardPlan, ruleSuites } from "#scripts/list-rule-suites.mjs";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
 
@@ -74,15 +75,8 @@ function tempDir(t: TestContext): string {
 }
 
 function fixture(t: TestContext) {
-  const dir = tempDir(t);
-  const root = join(dir, "repo");
-  const cache = join(dir, "snapshot");
-  mkdirSync(root);
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
-  git("init", "-q");
-  git("config", "user.name", "Test");
-  git("config", "user.email", "test@example.com");
-  git("config", "commit.gpgsign", "false");
+  const cache = join(tempDir(t), "snapshot");
+  const { dir: root, git } = gitRepo({ scope: t, seedCommit: false, kind: "rule-shards-tree" });
   writeFileSync(join(root, "first"), "one");
   git("add", "first");
   git("commit", "-qm", "Initial tree");
