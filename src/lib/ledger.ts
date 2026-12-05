@@ -1232,6 +1232,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "plan.move.janitor_step",
   "plan.move.stand_down",
   "plan.move.step",
+  "plan_move.stalled", // The mover uses these receipts to suppress duplicate stall reports.
   // W1-T14536: plan.move.tick_in_flight (PLAN_TASK_MOVE_IN_FLIGHT_STEP, daemon.ts) names the phase and age of a tick
   // that has not settled.
   "plan.move.tick_in_flight",
