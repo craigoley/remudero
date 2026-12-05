@@ -347,6 +347,8 @@ export interface SharedPauseGitDeps {
   run(args: string[]): { status: number; stdout: string };
   /** Nonblocking read leaf. Production supplies this; synchronous fixtures retain their seam. */
   runAsync?(args: string[]): Promise<{ status: number; stdout: string }>;
+  /** W1-T14707: reads the pause ref directly, bypassing the host verdict cache for a post-wait check. */
+  runAsyncFresh?(args: string[]): Promise<{ status: number; stdout: string }>;
   /** Mint an orphan commit over the empty tree, like TriageClaimReserver.mintAnchor;
    * fakes may return a fixed string. W1-T4429: optional info goes in the commit body. */
   mintAnchor(info?: SharedPauseMintInfo): string;
@@ -628,6 +630,15 @@ export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadC
   });
   return {
     run,
+    // W1-T14707: this intentionally bypasses both verdict and in-flight host caches. A post-wait
+    // control check must observe a PAUSE that another host published during the wait.
+    runAsyncFresh: async (args) => {
+      if (!cache || !isPauseRead(args)) return directAsync(args);
+      cache.drop();
+      const read = await directAsync(args);
+      cache.write(read);
+      return read;
+    },
     runAsync: async (args) => {
       if (!cache || !isPauseRead(args)) return directAsync(args);
       const fresh = cache.read();
@@ -808,9 +819,10 @@ interface SharedPauseRefresh {
 
 const sharedPauseRefreshes = new WeakMap<SharedPauseGitDeps, SharedPauseRefresh>();
 
-async function refreshSharedPause(deps: SharedPauseGitDeps, state: SharedPauseRefresh): Promise<void> {
+async function refreshSharedPause(deps: SharedPauseGitDeps, state: SharedPauseRefresh, fresh = false): Promise<void> {
   try {
-    const ls = parseSharedPauseLsRemote(await deps.runAsync!(["ls-remote", "origin", sharedPauseRef()]));
+    const runAsync = fresh ? (deps.runAsyncFresh ?? deps.runAsync)! : deps.runAsync!;
+    const ls = parseSharedPauseLsRemote(await runAsync(["ls-remote", "origin", sharedPauseRef()]));
     let anchor: SharedPauseAnchorInfo | null = null;
     if (ls.status === 0 && ls.sha) {
       const memo = sharedPauseAnchorMemo(deps);
@@ -839,11 +851,11 @@ async function refreshSharedPause(deps: SharedPauseGitDeps, state: SharedPauseRe
   }
 }
 
-function beginSharedPauseRefresh(deps: SharedPauseGitDeps, state: SharedPauseRefresh): void {
+function beginSharedPauseRefresh(deps: SharedPauseGitDeps, state: SharedPauseRefresh, fresh = false): void {
   clearTimeout(state.timer);
   state.inFlight = true;
   state.nextReadAt = systemClock.now() + SHARED_PAUSE_REFRESH_MS;
-  state.pending = refreshSharedPause(deps, state);
+  state.pending = refreshSharedPause(deps, state, fresh);
 }
 
 /** Await the first verdict at command startup without blocking other event-loop work. */
@@ -889,6 +901,27 @@ export function checkSharedPause(root: string, deps: SharedPauseGitDeps): string
   }
   const ls = lsRemoteSharedPause(deps);
   return sharedPauseReadDetail(ls, ls.sha ? resolveSharedPauseAnchor(ls.sha, deps) : null) ?? local;
+}
+
+/**
+ * W1-T14707: {@link checkSharedPause} answered from a shared read that began after this call, for a caller that has
+ * waited and must not act on a verdict older than its wait. A read already in flight began before the call, so it is
+ * awaited and one more is made. Local holds answer at once; a synchronous seam reads the origin directly as before.
+ */
+export async function checkSharedPauseFresh(root: string, deps: SharedPauseGitDeps): Promise<string | undefined> {
+  const local = pauseDetail(root);
+  if ((local && !isRecyclePauseDetail(local)) || !deps.runAsync) return checkSharedPause(root, deps);
+  let state = sharedPauseRefreshes.get(deps);
+  if (state === undefined) {
+    state = { detail: sharedPauseReadDetail({ status: 1 }, null), nextReadAt: 0, inFlight: false };
+    sharedPauseRefreshes.set(deps, state);
+  }
+  if (state.inFlight) await state.pending;
+  // Always start a new observation after the call. The cached runAsync path can return a clear verdict
+  // written before a remote PAUSE landed, even though this check itself began after the wait.
+  beginSharedPauseRefresh(deps, state, true);
+  await state.pending;
+  return checkSharedPause(root, deps);
 }
 
 function sharedPauseReadDetail(ls: SharedPauseLsRemote, anchor: SharedPauseAnchorInfo | null): string | undefined {
