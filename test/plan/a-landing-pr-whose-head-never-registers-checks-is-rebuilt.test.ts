@@ -113,7 +113,10 @@ test("W1-T16049 criterion 1: a missing check trigger rebuilds the waiting edits 
   assert.equal(opened.pushed, true);
 
   const secondPush = epoch + 10 * minute;
-  f.checks(() => [check("", iso(epoch + 9 * minute)), { ...check("", iso(epoch + 8 * minute)), name: "lint" }]);
+  f.checks(() => [
+    { ...check("", iso(epoch + 9 * minute)), createdAt: iso(epoch + 9 * minute) },
+    { ...check("", iso(epoch + 8 * minute)), name: "lint", createdAt: iso(epoch + 8 * minute) },
+  ]);
   assert.equal((await f.land(epoch + 9 * minute)).pushed, false, "the first registered checks are observed while CI is pending");
   f.checks(() => [check("FAILURE", iso(epoch + 9 * minute))]);
   assert.equal((await f.land(secondPush, [second])).pushed, true, "the slow landing was observed before its red head was replaced");
@@ -237,6 +240,28 @@ test("W1-T16049 criterion 1: the first read that sees a registered check times i
   assert.deepEqual(row?.rebuilt, {
     head_sha: stuck, checks: "none", failing_checks: [],
     reason: "the head registered no checks after 1440001 ms (bound 1440000 ms from landing history)",
+  });
+});
+
+test("W1-T16049 criterion 1: a check created and started between polls uses registration time, not runner queue time", async (t) => {
+  const f = landing(t);
+  assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
+  const registeredAt = epoch + 20_000;
+  const startedAt = epoch + 50_000;
+  f.checks(() => [{ ...check("", iso(startedAt)), createdAt: iso(registeredAt) }]);
+  assert.equal((await f.land(epoch + minute)).pushed, false, "the poll observes a check already started on a runner");
+
+  f.checks(() => [{ ...check("FAILURE", iso(startedAt)), createdAt: iso(registeredAt) }]);
+  assert.equal((await f.land(epoch + 70_000, [paths[1]])).pushed, true, "the red landing is rebuilt as usual");
+  const stuck = f.head();
+
+  f.checks(() => []);
+  const expired = epoch + 70_000 + 90_000;
+  assert.equal((await f.land(expired)).pushed, true, "the 80-second bound must not include 30 seconds of runner queue time");
+  const row = f.rows.findLast(({ step }) => step === "task_files_landing.opened");
+  assert.deepEqual(row?.rebuilt, {
+    head_sha: stuck, checks: "none", failing_checks: [],
+    reason: "the head registered no checks after 90000 ms (bound 80000 ms from landing history)",
   });
 });
 
