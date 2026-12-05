@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
 // @ts-expect-error the rule-suite runner is an executable JavaScript module
-import { main, ruleShardPlan, ruleSuites } from "#scripts/list-rule-suites.mjs";
+import { main, ruleShardPlan, ruleSuites, runRuleSuitesConcurrently } from "#scripts/list-rule-suites.mjs";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
@@ -39,7 +39,7 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
   });
   let count = 0;
   const log = t.mock.method(console, "log", (value: unknown) => { if (typeof value === "number") count = value; });
-  t.mock.method(console, "error", () => {});
+  const errorLog = t.mock.method(console, "error", () => {});
   assert.equal(main(["--shard-count"]), 0);
   assert.ok(Number.isInteger(count) && count > 0);
   const shards: string[][] = [];
@@ -50,13 +50,22 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
   }
   assert.deepEqual(shards.flat().sort(), ruleSuites().sort());
   const heads = shards.map(shard => shard[0]);
+  const started: string[] = [];
+  const population = ruleSuites();
+  const failed = population.filter((_, index) => index === 0 || index === population.length - 1);
   assert.equal(await main(["--run", "--shard", "all"], undefined, 2,
     (_root: string, options: { concurrency: number; suites: string[]; runOrder: string[] }) => {
       assert.equal(options.concurrency, 2);
       assert.deepEqual(options.runOrder.slice(0, count), heads);
       assert.deepEqual(options.runOrder.slice().sort(), options.suites.slice().sort());
-      return 1;
+      return runRuleSuitesConcurrently(REPO_ROOT, { ...options, run: async (suite: string) => {
+        started.push(suite);
+        return { status: failed.includes(suite) ? 1 : 0 };
+      } });
     }), 1);
+  assert.deepEqual(started.slice(0, count), heads);
+  assert.deepEqual(started.slice().sort(), population.slice().sort());
+  assert.deepEqual(errorLog.mock.calls.at(-1)?.arguments, [`rule-checks: failed suites: ${failed.join(" ")}`]);
   const serialAll: string[] = [];
   assert.equal(main(["--run", "--shard", "all"], (_file: string, args: string[]) => {
     serialAll.push(args.at(-1)!);
