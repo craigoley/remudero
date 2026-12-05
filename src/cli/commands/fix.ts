@@ -324,11 +324,12 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     let unmeasured: string | undefined;
     for (const suite of suites) {
       const tap = await fixSuiteTap(candidate, suite, remaining, signal);
-      if (!/^# tests [1-9]\d*$/m.test(tap) || !/^# cancelled 0$/m.test(tap)) {
+      if (!/^# tests [1-9]\d*$/m.test(tap)) {
         unmeasured ??= `${suite} did not report a completed test run`;
         continue;
       }
-      if (/^# fail 0$/m.test(tap)) continue;
+      // A cancelled test (a timeout, or a throwing hook cancelling its children) is attributed like a failed one.
+      if (/^# fail 0$/m.test(tap) && /^# cancelled 0$/m.test(tap)) continue;
       const failures = failingTestsFromTap(tap, candidate);
       if (failures.length === 0) {
         unmeasured ??= `${suite} reported no attributable test failure`;
@@ -337,14 +338,14 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       baseline ??= await checkout("start", start);
       if (!existsSync(join(baseline, suite))) continue;
       const baseTap = await fixSuiteTap(baseline, suite, remaining, signal);
-      if (!/^# tests [1-9]\d*$/m.test(baseTap) || !/^# cancelled 0$/m.test(baseTap)) {
+      if (!/^# tests [1-9]\d*$/m.test(baseTap)) {
         unmeasured ??= `${suite} did not report a completed test run at the round start`;
         continue;
       }
       const passed = passedFixTests(baseTap);
       for (const failing of failingTestsFromTap(baseTap, baseline)) passed.delete(failing.title);
       const regressed = failures.find(test => test.fileLevel
-        ? /^# fail 0$/m.test(baseTap) && /^# pass [1-9]\d*$/m.test(baseTap)
+        ? /^# fail 0$/m.test(baseTap) && /^# cancelled 0$/m.test(baseTap) && /^# pass [1-9]\d*$/m.test(baseTap)
         : passed.has(test.title));
       if (regressed) return { outcome: "refused", reason: "affected-suite-red", detail: `${suite} :: ${regressed.title}` };
     }

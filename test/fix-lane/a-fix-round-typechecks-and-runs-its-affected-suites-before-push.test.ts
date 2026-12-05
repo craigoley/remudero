@@ -19,7 +19,7 @@ const typedTest = "test/fix-lane/fix-types.test.ts";
 const passingTitle = "preserves the stored ship date";
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 
-function fixture(t: TestContext, redAtStart = false) {
+function fixture(t: TestContext, redAtStart = false, hookFailsAfterStart = false) {
   const repo = gitRepo({ scope: t, branch });
   const remote = gitRepo({ scope: t, bare: true });
   repo.git("config", "user.name", "Fixture");
@@ -37,9 +37,10 @@ function fixture(t: TestContext, redAtStart = false) {
   writeSource("stored", 0);
   write(typedTest, `export const reviewed: string = "good";\n`);
   write(sibling, `import { strictEqual } from "node:assert";
-import { describe, test } from "node:test";
-import { stamp } from "#src/cli/commands/fix.js";
+import { before, describe, test } from "node:test";
+import { revision, stamp } from "#src/cli/commands/fix.js";
 describe("adoption scan", () => {
+  before(() => { if (${hookFailsAfterStart} && revision > 0) throw new Error("the scan hook lost its ship dates"); });
   test(${JSON.stringify(passingTitle)}, () => strictEqual(stamp, "stored"));
   test("unrelated assertion", () => strictEqual(${redAtStart}, false));
 });\n`);
@@ -54,8 +55,8 @@ describe("adoption scan", () => {
 }
 
 async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fixture>) => void>,
-  options: { redAtStart?: boolean; budgetMs?: number } = {}) {
-  const fx = fixture(t, options.redAtStart);
+  options: { redAtStart?: boolean; hookFailsAfterStart?: boolean; budgetMs?: number } = {}) {
+  const fx = fixture(t, options.redAtStart, options.hookFailsAfterStart);
   const rows: Array<Record<string, unknown> & { step: string }> = [];
   const pushes: string[] = [];
   const prompts: string[] = [];
@@ -130,6 +131,23 @@ test("W1-T16035 criterion 2: a green sibling test regresses and the next strike 
   assert.deepEqual(refusals.map(row => [row.reason, row.detail]), Array.from({ length: 2 }, () =>
     ["affected-suite-red", `${sibling} :: adoption scan > ${passingTitle}`]));
   assert.ok(run.prompts[1]?.includes(`${sibling} :: adoption scan > ${passingTitle}`));
+});
+
+test("W1-T16035 criterion 2: green sibling tests cancelled by a throwing hook are a regression, not an unmeasured suite", async t => {
+  const run = await runRound(t, [fx => fx.writeSource("stored", 1)], { hookFailsAfterStart: true });
+  assert.deepEqual(run.pushes, [], JSON.stringify(run.preflightRows));
+  assert.equal(run.remoteHead(), run.start);
+  const refusal = run.rows.find(row => row.step === "fix.commit_refused");
+  assert.equal(refusal?.reason, "affected-suite-red", JSON.stringify(run.preflightRows));
+  assert.match(String(refusal.detail), new RegExp(`^${sibling.replace(/[.]/g, "[.]")} :: adoption scan`));
+});
+
+test("W1-T16035 criterion 2: a source change that stops a green sibling suite loading is a whole-file regression", async t => {
+  const run = await runRound(t, [fx => fx.write(source,
+    `export const stamp: string = "stored";\nexport const revision = 1;\nif (revision > 0) throw new Error("the scan module no longer loads");\n`)]);
+  assert.deepEqual(run.pushes, [], JSON.stringify(run.preflightRows));
+  const refusal = run.rows.find(row => row.step === "fix.commit_refused");
+  assert.deepEqual([refusal?.reason, refusal?.detail], ["affected-suite-red", `${sibling} :: (whole file)`], JSON.stringify(run.preflightRows));
 });
 
 test("W1-T16035 criterion 3: a green round pushes with both green and already-red sibling suites", async t => {
