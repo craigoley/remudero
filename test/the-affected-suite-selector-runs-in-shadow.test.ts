@@ -667,8 +667,6 @@ test("W1-T13161: the selector still selects every suite it selected before the r
 });
 
 const coverageRecoverySuite = "test/a-coverage-recovery-never-greens-a-failing-run.test.ts";
-const hungCoverageSuite = "test/ci/suites/a-hung-coverage-test-fails-by-name.test.ts";
-const operatorReadModelSuite = "test/operator-agent-gets-read-the-read-model.test.ts";
 const coverageRecoveryBaseline = [
   [".github/workflows/ci.yml", [hungCoverageSuite]],
   ["scripts/test-tier-manifest.mjs", [hungCoverageSuite]],
