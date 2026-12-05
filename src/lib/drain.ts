@@ -650,6 +650,8 @@ function observeOpenSibling(t: Task, opts: NextRunnableOpts): void {
 
 export function nextRunnable(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts = {}): Task | undefined {
   const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts, true);
+  // W1-T16030: one lane, run in sequence, so a closed record holds no lane here: the serial picks are origin/main's
+  // serial picks less the closed record (holding the only lane would stop the drain with queued work left).
   const t = ordered.find((candidate) => !closed.has(candidate.id));
   if (t === undefined) return undefined;
   // W1-T2397: observe, then dispatch anyway. Placed AFTER eligibility said yes and BEFORE the task
@@ -987,10 +989,11 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
   const inFlight = opts.inFlight ?? [];
   const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts);
   const expedite = applyExpediteLane(ordered, limit, inFlight, opts);
+  const observedByTask = opts.observedByTask ?? NO_OBSERVED_SCOPE;
   // W1-T16030: origin/main's pack at the same lane budget, so every queued pick is unchanged; an eligible closed
-  // record keeps the lane and the overlap it held there, and is then withheld from dispatch.
-  const collected = packDisjointFirst(expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts)
-    .filter((t) => !closed.has(t.id));
+  // record keeps the lane and the overlap it held there, through the caller's partition, and is withheld from dispatch.
+  const packed = packDisjointFirst(expedite.ordered, limit, observedByTask, inFlight, opts);
+  const collected = packed.filter((t) => !closed.has(t.id));
   // W1-T2397: observe, then dispatch anyway — the same placement `nextRunnable` uses, one level over,
   // so it cannot alter the batch. This is the DAEMON's selector: `runDaemon` calls this one.
   for (const t of collected) observeOpenSibling(t, opts);
@@ -1001,7 +1004,34 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
       if (reason !== undefined) opts.onExpedited?.(t, { reason, ...lane });
     }
   }
-  return collected;
+  return withholdClosedPicks(packed, closed, inFlight, observedByTask);
+}
+
+/** W1-T16030: the picks a caller may partition once the eligible closed records are withheld. `picks` is origin/main's
+ *  pick list, closed records included, in the order the caller partitions it after `inFlight` (`runDrainLanes`
+ *  partitions the picks alone; the daemon's tick and lane refill put the `inFlight` it passed first). A closed record
+ *  that partition would have placed still holds its files: a queued pick origin/main deferred is withheld when no
+ *  placement that stays, ahead of it, would still defer it. The caller's partition of the result then places exactly
+ *  origin/main's placements less the closed records, and every other pick it keeps stays deferred. */
+function withholdClosedPicks(
+  picks: readonly Task[], closed: ReadonlySet<string>, inFlight: readonly Task[], observedByTask: ObservedScopeByTask,
+): Task[] {
+  if (!picks.some((t) => closed.has(t.id))) return [...picks];
+  const order = [...inFlight, ...picks];
+  const placedOnMain = new Set(partitionByFileOverlap(order, observedByTask).dispatch);
+  const staying: Task[] = [];
+  const kept: Task[] = [];
+  order.forEach((t, index) => {
+    const isPick = index >= inFlight.length;
+    if (isPick && closed.has(t.id)) return;
+    if (placedOnMain.has(t)) {
+      staying.push(t);
+      if (isPick) kept.push(t);
+    } else if (isPick && !isDisjointFromEvery(staying, t, observedByTask)) {
+      kept.push(t);
+    }
+  });
+  return kept;
 }
 
 /** The dispatcher's exact eligibility pass, before its disjoint lane packing. A read-only
@@ -1588,13 +1618,13 @@ export function curatedCandidates(
   if (limit <= 0) return [];
   opts.beginSelectionPass?.();
   const done = new Set(attempted);
-  const out: Task[] = [];
-  // W1-T16030: a closed record origin/main would have picked keeps its slot here, so the queued picks are
-  // origin/main's at the same budget; it is withheld from `out`, never dispatched.
-  const closedSlots = new Set<string>();
+  // W1-T16030: `picked` is origin/main's curated pick list at the same budget, so a closed record origin/main would
+  // have picked keeps its slot, and its files through runDrainLanes' partition; it is withheld, never dispatched.
+  const picked: Task[] = [];
+  const closed = new Set<string>();
   for (const id of curated) {
-    if (out.length + closedSlots.size >= limit) break;
-    if (done.has(id) || out.some((t) => t.id === id) || closedSlots.has(id)) continue;
+    if (picked.length >= limit) break;
+    if (done.has(id) || picked.some((t) => t.id === id)) continue;
     if (isMerged(id)) continue;
     const t = plan.byId.get(id);
     if (!t) continue;
@@ -1607,10 +1637,10 @@ export function curatedCandidates(
       continue;
     }
     if (!curatedTaskSelectable(t, checks)) continue;
-    if (closedRecord) closedSlots.add(id);
-    else out.push(t);
+    picked.push(t);
+    if (closedRecord) closed.add(id);
   }
-  return out;
+  return withholdClosedPicks(picked, closed, opts.inFlight ?? [], opts.observedByTask ?? NO_OBSERVED_SCOPE);
 }
 
 /** W1-T5719 — a live-state reader may be synchronous (CLI callers, tests) or return a promise (the
