@@ -49,6 +49,15 @@ test("a new test file that reds the imported census reaches it", async () => {
 });
 
 test("suites that walk in their own text keep their walks", () => {
+  // This proof also pins the two rows this change adds: without them the imported
+  // fixture-copy walks disappear at the merge base, so the proof discriminates.
+  for (const file of importedCensuses) {
+    const suite = CENSUS_MEMBERSHIP_SUITES.find((candidate) => candidate.testFile === file);
+    assert.ok(suite, `${file} is recorded as a census membership suite`);
+    assert.deepEqual(suite.walks, ["test/"], file);
+    assert.deepEqual(censusWalksOf(file, sourceOf(file)), ["test/"], file);
+  }
+
   const previousWalks: Record<string, readonly string[]> = {
     "test/bound-kind-declared.test.ts": ["src/"],
     "test/ledger-literal-census.test.ts": ["src/"],
