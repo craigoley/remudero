@@ -65,4 +65,14 @@ test("W1-T13164 criterion 5: missing arguments or a malformed commit exit with u
     assert.equal(main(args), 2);
     assert.equal(existsSync(output), false);
   }
+  const diagnostics: string[] = [];
+  const originalError = console.error;
+  console.error = (message?: unknown) => diagnostics.push(String(message));
+  try {
+    assert.equal(main(["--unknown-option"]), 2);
+  } finally {
+    console.error = originalError;
+  }
+  assert.match(diagnostics[0] ?? "", /^build-read-map: /);
+  assert.equal(existsSync(output), false);
 });
