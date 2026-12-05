@@ -11,7 +11,7 @@ import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, bu
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
-import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain } from "../../lib/fix-outcome.js";
+import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
@@ -3523,12 +3523,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         holdRows = history;
         if (history.some(row => row.step === "fix.needs_design" && row.task_id === opts.taskId &&
             row.head_sha === head && !(typeof row.contract_revision === "string" && row.contract_revision !== currentContractRevision))) return true;
-        // The synchronous archive predicate has no fresh ops catalog read. Defer its issue
-        // decision to fixRungStandDownReason, which can distinguish a live revision from last-good.
-        if (opsTask) return false;
-        const key = fixEscalationDedupKey(opts.taskId, opts.prUrl, head, false, noReviewYet, currentContractRevision);
+        // The synchronous walk has no fresh ops catalog read, and an ops issue has no Contract line. It still
+        // reports a head with an open ops question; fixRungStandDownReason releases it only on a fresh revision.
+        const revision = opsTask ? undefined : currentContractRevision;
+        const key = fixEscalationDedupKey(opts.taskId, opts.prUrl, head, false, noReviewYet, revision);
         return findDuplicateEscalations({ ...key, cause: undefined }, { issues: deps.issues }).some(issue =>
-          openEscalationStandDownReason(head, issue, currentContractRevision,
+          openEscalationStandDownReason(head, issue, revision,
             { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(currentMergeConflict), baseSha: opts.baseSha },
             noReviewYet ? currentCiFailures?.map(f => f.name) : undefined,
             openEscalationRelease(opts.pendingAnswer, history, prNumber, head)) !== undefined);
@@ -6501,7 +6501,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const reason = `the task contract at catalog main ${commit} now declares ${paths.join(", ")}`;
         // The ruling stands on the round's own contract. The sweep's NEEDS_SCOPE hold compares this revision
         // with the record it reads, so the moved record dispatches the next rung instead of holding it.
-        logFixDone(undefined, "scope_contract_moved", undefined, { contract_revision: currentContractRevision });
+        logFixDone(undefined, SCOPE_CONTRACT_MOVED_SUBTYPE, undefined, { contract_revision: currentContractRevision, catalog: fields.catalog });
         deps.log("fix.stood_down", { ...fields, site: "rung.scope_contract_moved", reason });
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
       }

@@ -12,6 +12,10 @@ export type FixOutcome =
 /** W1-T9561: a NEEDS_SCOPE the harness sent to the flake rerun, because the PR's diff cannot reach its red. */
 export type ScopeReroute = { paths: string[]; attribution: RedAttribution };
 
+/** The fix.done subtype of a round that stood down because the record at catalog main declares paths its own
+ *  contract lacked. That row keeps the round's contract revision, so a moved record never holds the head. */
+export const SCOPE_CONTRACT_MOVED_SUBTYPE = "scope_contract_moved";
+
 export type ScopeAtCatalogMain =
   | { declared: string[]; undeclared: string[]; commit: string }
   | { unreadable: string };
