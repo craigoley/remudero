@@ -609,6 +609,59 @@ test("W1-T13161: the selector still selects every suite it selected before the r
   }
 });
 
+const coverageRecoverySuite = "test/a-coverage-recovery-never-greens-a-failing-run.test.ts";
+const hungCoverageSuite = "test/ci/suites/a-hung-coverage-test-fails-by-name.test.ts";
+const operatorReadModelSuite = "test/operator-agent-gets-read-the-read-model.test.ts";
+const coverageRecoveryBaseline = [
+  [".github/workflows/ci.yml", [hungCoverageSuite]],
+  ["scripts/test-tier-manifest.mjs", [hungCoverageSuite]],
+  ["scripts/test-with-retry.mjs", [hungCoverageSuite]],
+  [hungCoverageSuite, [hungCoverageSuite]],
+  ["test/helpers/operator-agent-corpus.ts", [operatorReadModelSuite]],
+  [operatorReadModelSuite, [operatorReadModelSuite]],
+] as const;
+const coverageRecoveryInput: AffectedSuitesInput = {
+  files: new Map([
+    ["scripts/test-tier-manifest.mjs", ""],
+    ["scripts/test-with-retry.mjs", ""],
+    ["test/helpers/operator-agent-corpus.ts", ""],
+    [coverageRecoverySuite, 'new URL("../scripts/test-with-retry.mjs", import.meta.url);'],
+    [hungCoverageSuite, [
+      'import "#scripts/test-tier-manifest.mjs";',
+      'import "#scripts/test-with-retry.mjs";',
+      'readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");',
+    ].join("\n")],
+    [operatorReadModelSuite, 'import "#test/helpers/operator-agent-corpus.js";'],
+  ]),
+  pathReaders: [],
+  symbolSuites: [],
+};
+
+test("W1-T13246: the selector covers the recorded suite for every recorded edge", () => {
+  const missedEdges = coverageRecoveryBaseline.filter(([edge]) =>
+    !selectAffectedSuites([edge], coverageRecoveryInput).suites.includes(coverageRecoverySuite));
+  assert.deepEqual(missedEdges.map(([edge]) => edge), []);
+});
+
+test("W1-T13246: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const verdicts = coverageRecoveryBaseline.map(([edge]) => {
+    const selection = selectAffectedSuites([edge], coverageRecoveryInput);
+    const { failures } = shadowRecord(selection, [coverageRecoverySuite], { [coverageRecoverySuite]: "failed" });
+    return { edge, failure: failures[0] };
+  });
+  assert.deepEqual(verdicts, coverageRecoveryBaseline.map(([edge]) => ({
+    edge, failure: { file: coverageRecoverySuite, floor: "selected", narrow: "selected", retry: "failed" },
+  })));
+});
+
+test("W1-T13246: the selector still selects every suite it selected before the repair", () => {
+  for (const [edge, priorSuites] of coverageRecoveryBaseline) {
+    const { fullRun, suites } = selectAffectedSuites([edge], coverageRecoveryInput);
+    assert.equal(fullRun, false, edge);
+    assert.deepEqual(suites, [...priorSuites, coverageRecoverySuite].sort(), edge);
+  }
+});
+
 test("W1-T6751: the precheck census is selected for each recorded miss edge", () => {
   const census = "test/every-ci-census-is-asked-before-the-push.test.ts";
   const edges = [
