@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { hostResourceStatePath, parseHeartbeatPayload, runHostResourcePass, type HostResourcePorts } from "#src/lib/host-resource-gardener.js";
+import { STATE_BACKUP_EXCLUDED_RELPATHS } from "#src/lib/ledger.js";
 import { runBeat, REPO_ROOT } from "#test/helpers/fleet-heartbeat-harness.js";
 
 const PROOF = "test/a-failed-nightly-backup-alarms-the-fleet.test.ts";
@@ -437,6 +438,45 @@ test(`${PROOF}: W1-T14396 criterion 2: only an engine root's evidence counts tow
     mkdirSync(engine(g.root), { recursive: true });
     // The same bytes in an evidence file are copied, so they count.
     writeFileSync(join(engine(g.root), "package-lock.json"), Buffer.alloc(4 * MIB, 98));
+    stubFreeSpace(g.dir, 65 * 1024);
+    const refused = g.rung("ok", { RMD_STATE_BACKUP_KEEP: "2" });
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(g.read().reason!, /not enough free space/);
+    assert.equal(archivesOf(g.root).length, ARCHIVE_STAMPS.length);
+  } finally { rmSync(g.dir, { recursive: true, force: true }); }
+});
+
+test(`${PROOF}: every path snapshotState leaves out is left out of the free-space estimate, as a file or as a directory`, () => {
+  // Walks the TypeScript set itself, so a path added to STATE_BACKUP_EXCLUDED_RELPATHS and not to
+  // host-update.sh fails here. On 2026-12-05 the estimate still counted proof-dependency-seeds, which
+  // PR #21603 had left out of the copy, and refused the nightly backup for space.
+  const excluded = [...STATE_BACKUP_EXCLUDED_RELPATHS];
+  assert.ok(excluded.includes("proof-dependency-seeds"), "the set this walks is the live one");
+  const place = (root: string, shape: "file" | "directory" | "sibling") => {
+    for (const rel of excluded) {
+      const at = join(root, "state", shape === "sibling" ? `${rel}-kept` : rel);
+      const file = shape === "file" ? at : join(at, "blob.bin");
+      mkdirSync(join(file, ".."), { recursive: true });
+      writeFileSync(file, Buffer.alloc(4 * MIB, 99));
+    }
+  };
+  for (const shape of ["file", "directory"] as const) {
+    const f = fixture();
+    try {
+      seedArchives(f.root);
+      place(f.root, shape);
+      // 65 MiB free: the 64 MiB margin and the live ledger fit; any one 4 MiB excluded path counted would not.
+      stubFreeSpace(f.dir, 65 * 1024);
+      const r = f.rung("ok", { RMD_STATE_BACKUP_KEEP: "2" });
+      assert.equal(r.status, 0, `each of ${excluded.join(", ")} as a ${shape} must be left out of the estimate: ${r.stderr}`);
+      assert.equal(f.read().result, "ok");
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  }
+  // Positive control: a sibling that only shares a prefix is copied, so it counts and the same disk refuses.
+  const g = fixture();
+  try {
+    seedArchives(g.root);
+    place(g.root, "sibling");
     stubFreeSpace(g.dir, 65 * 1024);
     const refused = g.rung("ok", { RMD_STATE_BACKUP_KEEP: "2" });
     assert.equal(refused.status, 1, refused.stderr);
