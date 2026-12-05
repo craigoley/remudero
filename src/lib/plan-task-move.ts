@@ -24,12 +24,25 @@
  * The mover never deletes a record it has not first found byte-identical in the other catalog, never uses a run-
  * branch or a Remudero-Task line (so neither merge credits the task as built), and pushes, deletes and mints no
  * refs/rmd-id reservation. Any unreadable or incomplete read is UNKNOWN and takes no step. Without --apply it prints
- * the step it would take and writes nothing.
+ * the step it would take and writes nothing to either repository.
+ *
+ * W1-T16038: with or without --apply, a move in flight past the bound its finished moves set writes one local
+ * plan_move.stalled row. The dry run observes too: it is the read the daemon janitor still makes while it stands down
+ * on a wait or a hold, and that stand-down is where a stalled move sits. `--observe-stalls` runs only the observation:
+ * the child the janitor spawns while its own last step holds the gate, where it makes no dry run.
  */
 import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { parse as parseYaml, parseDocument } from "yaml";
-import { systemClock, type Clock } from "./clock.js";
-import { MOVED_FROM_VALUE, defaultGitRunnerAsync, withoutOneMovedFromLine } from "./plan.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { loadConfig } from "./config.js";
+import { quantileOf } from "./daemon-memory-policy.js";
+import { appendLedgerWhole, ledgerRotationLockPath, tryAcquireRotationLock, type LedgerLine } from "./ledger.js";
+import { ledgerPathFor } from "./ledger-path.js";
+import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
+import { assertLedgerPathNotLive } from "./live-write-guard.js";
+import { MOVED_FROM_VALUE, defaultGitRunnerAsync, withoutOneMovedFromLine, type Plan } from "./plan.js";
 import {
   MOVE_COPY_RECEIPT, PreviewUnknown, type OpsGateNamedReader, type BatchFits, catalog, liveHeadJudge, migrationOptions, publicReferences, readState, refs, selectPlanTaskMigration, unknown,
   heldAtBase, moveReservation, unresolvedCitations, type CatalogOriginal, type MigrationGraphqlReader, type MigrationOptions, type PreviewState,
@@ -37,7 +50,7 @@ import {
 import { planPrPreflightAllows, planPrPreflightAtCommitAsync, ratifyPrCreateRestArgs, type PlanPrPreflightResult } from "./plan-pr-emitter.js";
 import { ghJsonAsync } from "./github-transport.js";
 import type { OpsCatalogBoundsIo } from "./ops-catalog-source.js";
-import { taskIdFromRunBranch } from "./status.js";
+import { isInFlightCatalogMove, taskIdFromRunBranch } from "./status.js";
 
 export const MOVE_STEP = "plan.move.step";
 export const MOVED_TO_TRAILER = "Remudero-Moved-To:";
@@ -45,6 +58,9 @@ export const MOVE_RESTORED_TRAILER = "Remudero-Move-Restored:";
 export const MOVE_ROLLBACK_TRAILER = "Remudero-Move-Rollback:";
 export const MOVE_RESERVATION_TRAILER = "Remudero-Move-Reservation:";
 export const MOVE_BRANCH_PREFIX = "plan-move-";
+const MOVE_STALLED = "plan_move.stalled";
+const STALL_BACKSTOP_MS = 24 * 60 * 60 * 1000;
+const MIN_FINISHED_MOVES = 5;
 
 export type MoveStep = "copy" | "remove" | "rollback" | "restore" | "wait" | "complete" | "none" | "held" | "unknown";
 type Json = Record<string, unknown>;
@@ -54,6 +70,8 @@ type Preflight = (repoDir: string, commit: string, pr: { title: string; body: st
 export interface MovePorts {
   /** Every row this verb writes: one `plan.move.step` per step taken. Required: a mover never writes silently. */
   ledger: (row: { run_id: string; task_id: string; step: string } & Json) => void;
+  /** The ledger used to check and record stalled moves. Defaults to the CLI's instance ledger. */
+  stallLedgerPath?: string;
   /** The GraphQL reader the preview and the mover share; the CLI's own read by default. */
   graphql?: MigrationGraphqlReader;
   /** Open one pull request; GitHub's REST create by default. */
@@ -199,6 +217,91 @@ async function moverHistory(root: string, commit: string): Promise<Map<string, M
   return latest;
 }
 
+interface CopyMember { id: string; path: string; blob: string; source: string }
+interface MoveCopy { commit: string; at: number; members: CopyMember[]; removedAt: Map<string, number> }
+
+async function moveReceipts(root: string, pin: string, trailer: string): Promise<Array<{ commit: string; at: number; body: string }>> {
+  const out = await git(root, ["log", "--first-parent", "--format=%H%x1f%ct%x1f%B%x1e", `--grep=^${trailer}`, pin]);
+  return out.trim().split("\x1e").filter(entry => entry.trim()).map(entry => {
+    const [commit, seconds, body] = entry.trim().split("\x1f", 3) as [string, string, string];
+    return { commit, at: Number(seconds) * 1000, body };
+  });
+}
+
+/** Writes one row per held move past its bound; answers the epoch ms the earliest held move inside it will cross. */
+async function observeStalledMoves(o: MigrationOptions, publicPlan: Plan, opsPlan: Plan, ports: MovePorts, clock: Clock): Promise<number | undefined> {
+  const shared = opsPlan.tasks.filter(task => publicPlan.byId.has(task.id));
+  if (shared.length === 0 || shared.some(task => !isInFlightCatalogMove(publicPlan.byId.get(task.id)!, task))) return undefined;
+  const [copiesOnMain, removalsOnMain, ancestry] = await Promise.all([
+    moveReceipts(o.opsRoot, o.opsCommit, MOVE_COPY_RECEIPT),
+    moveReceipts(o.publicRoot, o.publicCommit, MOVED_TO_TRAILER),
+    git(o.opsRoot, ["rev-list", "--first-parent", o.opsCommit]),
+  ]);
+  const copies: MoveCopy[] = copiesOnMain.map(({ commit, at, body }) => ({ commit, at, removedAt: new Map(),
+    members: [...body.matchAll(/^Remudero-Move-Copy: (\S+) path=(\S+) blob=([0-9a-f]{40}) from=(remudero@[0-9a-f]{40})$/gm)]
+      .map(([, id, path, blob, source]) => ({ id: id!, path: path!, blob: blob!, source: source! })) }));
+  const positions = new Map(ancestry.trim().split("\n").map((sha, index) => [sha, index]));
+  const copiesById = new Map<string, MoveCopy[]>();
+  for (const copy of copies) for (const { id } of copy.members) {
+    const prior = copiesById.get(id);
+    if (prior) prior.push(copy); else copiesById.set(id, [copy]);
+  }
+  for (const { at, body } of removalsOnMain) {
+    for (const [, repository, pin, id, path, blob] of body.matchAll(/^Remudero-Moved-To: (\S+)@([0-9a-f]{40}) (\S+) path=(\S+) blob=([0-9a-f]{40})$/gm)) {
+      const pinnedAt = positions.get(pin!);
+      if (repository !== o.opsRepo || pinnedAt === undefined) continue;
+      // A retry can copy the same id and blob. The removal's ops pin selects the copy it actually saw.
+      const copy = copiesById.get(id!)?.find(candidate => positions.get(candidate.commit)! >= pinnedAt);
+      if (copy && at >= copy.at && copy.members.some(member => member.id === id && member.path === path && member.blob === blob)) {
+        copy.removedAt.set(id!, Math.min(at, copy.removedAt.get(id!) ?? at));
+      }
+    }
+  }
+  // date(), never now(): now() names the mover's branch, and an observation takes no reading a step counts on.
+  const now = clock.date().getTime(), durations: number[] = [];
+  for (const copy of copies) {
+    if (copy.members.length === 0 || copy.removedAt.size !== copy.members.length) continue;
+    const finished = Math.max(...copy.removedAt.values());
+    if (finished <= now) durations.push(finished - copy.at);
+  }
+  const bound = durations.length < MIN_FINISHED_MOVES ? STALL_BACKSTOP_MS : quantileOf(durations, 0.9)!;
+  const heldByMove = new Map<MoveCopy, string[]>();
+  let due: number | undefined;
+  for (const task of shared) {
+    const copy = copiesById.get(task.id)?.[0];
+    if (!copy || !copy.members.some(member => member.id === task.id && member.path === task.sourcePath && member.source === task.moved_from)) continue;
+    if (now - copy.at <= bound) { due = Math.min(due ?? Infinity, copy.at + bound); continue; }
+    const ids = heldByMove.get(copy) ?? [];
+    ids.push(task.id);
+    heldByMove.set(copy, ids);
+  }
+  if (heldByMove.size === 0) return due;
+
+  const ledger = ports.stallLedgerPath ?? ledgerPathFor(loadConfig());
+  assertLedgerPathNotLive(ledger);
+  const stateDir = dirname(ledger);
+  mkdirSync(stateDir, { recursive: true });
+  // Serialize observers and keep the prior alert from moving to an archive during the read.
+  const release = tryAcquireRotationLock(ledgerRotationLockPath(ledger));
+  if (!release) throw new Error("catalog move stall ledger rotating");
+  try {
+    const sinceTs = fixedClock(Math.min(...[...heldByMove.keys()].map(copy => copy.at))).iso();
+    const history = await readLedgerUnionRawLinesAsync(stateDir, { step: MOVE_STALLED, sinceTs, refuseIncomplete: true });
+    if (!history.ok) throw new Error("catalog move stall ledger unreadable");
+    const reported = new Set(history.rawLines.map(raw => (JSON.parse(raw) as LedgerLine).move_id));
+    for (const [copy, heldIds] of heldByMove) {
+      const moveId = `${o.opsRepo}@${copy.commit}`;
+      if (reported.has(moveId)) continue;
+      const written = appendLedgerWhole(ledger, { step: MOVE_STALLED, run_id: moveId, task_id: heldIds.sort()[0]!,
+        move_id: moveId, age_ms: now - copy.at, bound_ms: bound, held_ids: heldIds, samples: durations.length }, { clock });
+      if (!written) throw new Error("catalog move stall row write incomplete");
+    }
+  } finally {
+    release();
+  }
+  return due;
+}
+
 /** What owns the public copy right now: a claim, a run branch, or an open pull request on the id or its record. */
 function publicOwner(id: string, path: string, remote: Map<string, string>, open: Json[]): string | undefined {
   if (remote.has(`refs/rmd-dispatch/${id}`)) return "claimed";
@@ -285,18 +388,36 @@ function plannedConverge(o: MigrationOptions, state: PreviewState, publicRefs: M
 export async function movePlanTask(args: readonly string[], ports: MovePorts): Promise<number> {
   const print = ports.print ?? ((line: string) => console.log(line));
   const apply = args.includes("--apply");
-  const o = migrationOptions(args.filter(arg => arg !== "--apply"));
-  if (!o || args.filter(arg => arg === "--apply").length > 1) { print(JSON.stringify({ step: "unknown", reason: "usage" })); return 2; }
+  const observeOnly = args.includes("--observe-stalls");
+  const o = migrationOptions(args.filter(arg => arg !== "--apply" && arg !== "--observe-stalls"));
+  if (!o || args.filter(arg => arg === "--apply").length > 1 || args.filter(arg => arg === "--observe-stalls").length > 1 || (apply && observeOnly)) {
+    print(JSON.stringify({ step: "unknown", reason: "usage" })); return 2;
+  }
   const reader = ports.graphql, clock = ports.clock ?? systemClock;
   const report = (step: MoveStep, extra: Json = {}): number => {
     print(JSON.stringify({ step, applied: false, publicCommit: o.publicCommit, opsCommit: o.opsCommit, ...extra }));
     return step === "unknown" ? 1 : 0;
   };
   let planned: PlannedStep;
+  // W1-T16038: the opened step's answer carries what its observation saw, so the janitor holding that step knows
+  // when the next crossing is due; a failed observation says so, and the janitor then observes on its next tick.
+  let stalls: Json = {};
   try {
     const publicRefs = await refs(o.publicRoot, o.publicRepo), opsRefs = await refs(o.opsRoot, o.opsRepo);
     const pub = await catalog(o.publicRoot, o.publicCommit), ops = await catalog(o.opsRoot, o.opsCommit, true);
+    if (observeOnly) {
+      const due = await observeStalledMoves(o, pub.plan, ops.plan, ports, clock);
+      return report("none", due === undefined ? {} : { stallDueAtMs: due });
+    }
     const state = await readState(o, publicRefs, opsRefs, { reader, movers: true });
+    try {
+      const due = await observeStalledMoves(o, pub.plan, ops.plan, ports, clock);
+      if (due !== undefined) stalls = { stallDueAtMs: due };
+    } catch (error) {
+      void error;
+      stalls = { stallObservation: "failed" };
+      console.warn("move-task: catalog move stall observation failed");
+    }
     const open = [...(state.publicMoves ?? []).map(pr => ({ repository: o.publicRepo, number: pr.number, head: pr.headRefName })),
       ...(state.opsMoves ?? []).map(pr => ({ repository: o.opsRepo, number: pr.number, head: pr.headRefName }))];
     if (open.length > 0) return report("wait", { openMovePullRequests: open });
@@ -456,7 +577,7 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       }
       row("opened", { pull_request: pr.number });
       print(JSON.stringify({ step: planned.step, applied: true, id: lead.id, ...ids, repository, branch, commit, pullRequest: pr.number, url: pr.url,
-        publicCommit: o.publicCommit, opsCommit: o.opsCommit, reason: lead.reason ?? null, evidence }));
+        publicCommit: o.publicCommit, opsCommit: o.opsCommit, reason: lead.reason ?? null, evidence, ...stalls }));
       return 0;
     }
   } catch (error) {
