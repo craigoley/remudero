@@ -457,17 +457,24 @@ test("rotation keeps each model's latest calls and stops, so another model's tra
     written.push(durationRow(100 + 5 * i));
     if (i < 6) written.push(stoppedRow(150 + i));
   }
+  // A record-only judge's stops on the routed model, one marked and one known by its run's receipt.
+  written.push({ ...stoppedRow(170), step: shadowStop, run_id: "judge-marked", record_only: true },
+    { ...stoppedRow(175), step: shadowStop, run_id: "judge-legacy" }, { step: REVIEW_RECORDED_STEP, run_id: "judge-legacy", written: true });
   // The route moves to another model under sustained traffic: its calls, a record-only judge's stops and the posting
-  // host's stops each pass the 200-row quota, which once was shared by every model.
+  // host's stops each pass the 200-row quota, which once was shared by every model. Comparison reviews pinned to the
+  // routed model write its shadow stop step too, past the same quota.
   for (let i = 0; i < 250; i++) {
     written.push(durationRow(300 + (i % 7) * 3, "other"), stoppedRow(400 + (i % 5), "other"),
-      { ...stoppedRow(410 + (i % 3), "other"), step: shadowStop, record_only: true });
+      { ...stoppedRow(410 + (i % 3), "other"), step: shadowStop, record_only: true },
+      { ...stoppedRow(900), step: shadowStop, run_id: `comparison-${i}` });
   }
   const before = { routed: reviewerDurationTail(written, ROUTED, RECORD_ONLY_NAMES), other: reviewerDurationTail(written, "other", RECORD_ONLY_NAMES) };
   assert.equal(before.routed !== undefined && before.other !== undefined, true);
   const live = rotated(t, written);
   assert.equal(live.length < written.length, true, "setup sanity: the quotas trimmed the core");
-  assert.equal(live.filter(row => row.routed_model === ROUTED).length, 16, "rotation keeps the routed model's calls and stops");
+  assert.equal(live.filter(row => row.routed_model === ROUTED && !String(row.run_id).startsWith("comparison-")).length, 18,
+    "rotation keeps the routed model's calls and stops, and its judge's");
+  assert.equal(live.some(row => row.step === REVIEW_RECORDED_STEP && row.run_id === "judge-legacy"), true);
   assert.equal(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES), before.routed);
   assert.equal(reviewerDurationTail(live, "other", RECORD_ONLY_NAMES), before.other);
   // A model's stops older than every call it has left never train a bound by themselves.

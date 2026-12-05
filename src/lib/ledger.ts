@@ -1437,9 +1437,11 @@ const STOPPED_CYCLE_QUOTA_KEY = "daemon.restart_cycle#stopped";
 const PER_MODEL_QUOTA_STEPS: ReadonlySet<string> = new Set(["review.reviewer", "review.reviewer.tail_stopped", // reviewerDurationTail fits
   "shadow.review.reviewer", "shadow.review.reviewer.tail_stopped"]); // each model's own latest calls: one quota per routed model
 const MODEL_QUOTA_SEPARATOR = "\u0000";
-function restartCycleQuotaKey(p: { step?: string; json?: Record<string, unknown> }): string {
+function restartCycleQuotaKey(p: { step?: string; json?: Record<string, unknown> }, recordedRuns: ReadonlySet<unknown> = new Set()): string {
   const step = p.step ?? "";
-  if (PER_MODEL_QUOTA_STEPS.has(step) && typeof p.json?.routed_model === "string") return step + MODEL_QUOTA_SEPARATOR + p.json.routed_model;
+  const judged = p.json?.record_only === true || recordedRuns.has(p.json?.run_id); // a comparison shadow's rows never evict
+  if (PER_MODEL_QUOTA_STEPS.has(step) && typeof p.json?.routed_model === "string") return step + MODEL_QUOTA_SEPARATOR + p.json.routed_model +
+    (step.startsWith("shadow.") && judged ? MODEL_QUOTA_SEPARATOR + "judged" : ""); // a record-only judge's: separate quotas
   return step === "daemon.restart_cycle" && p.json?.kind !== undefined && p.json.kind !== "freshness"
     ? STOPPED_CYCLE_QUOTA_KEY : step;
 }
@@ -2556,8 +2558,9 @@ function rotateLedgerLocked(
   // decision/model-attribution step (review.posted: REVIEW_POSTED_RETAINED_ROWS), else unbounded.
   // sweep.disposed and the health, deploy and render steps carry their own bound. ──────────────
   const byStep = new Map<string, ParsedLedgerLine[]>();
+  const recordedRuns = new Set(candidates.flatMap((p) => p.step === "review.recorded" && typeof p.json?.run_id === "string" ? [p.json.run_id] : []));
   for (const p of candidates) {
-    const key = restartCycleQuotaKey(p);
+    const key = restartCycleQuotaKey(p, recordedRuns);
     const group = byStep.get(key) ?? [];
     group.push(p);
     byStep.set(key, group);
@@ -2575,7 +2578,7 @@ function rotateLedgerLocked(
   // W1-T14203: each PR with a kept sweep.disposed row keeps its first review_eligible row (re-entry key).
   const disposedPrs = new Set((byStep.get("sweep.disposed") ?? []).flatMap((p) =>
     (typeof p.json?.pr_number === "number" ? [String(p.json.pr_number)] : [])));
-  const legacyJudgeRuns = new Set([...byStep].flatMap(([key, group]) => key.startsWith("shadow.review.reviewer") // an unmarked
+  const legacyJudgeRuns = new Set([...byStep].flatMap(([key, group]) => key.startsWith("shadow.review.reviewer") && key.endsWith("judged") // an unmarked
     ? group.slice(-MAX_RETAINED_LINES_PER_STEP) : []).flatMap((p) => p.json?.record_only !== true && typeof p.json?.run_id === "string"
     ? [p.json.run_id] : [])); // record-only call counts by its run's receipt (reviewer-duration-tail.ts): keep the receipt with it
   for (const [key, group] of byStep.entries()) {
