@@ -1078,6 +1078,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // reviewerDurationTail (reviewer-duration-tail.ts) counts each duration-tail stop at the time it had run, so the bound
   // can move up while it stops runs. Rotation dropping these rows would fit the bound only to the calls under it again.
   "review.reviewer.tail_stopped",
+  // A record-only judge writes its reviewer calls and stops under the shadow names, and the same fit counts them.
+  "shadow.review.reviewer",
+  "shadow.review.reviewer.tail_stopped",
   "review.ran_from_healed_tree",
   // W1-T1017: W1-T322's ships-unwired advisory floor line. The deciding reader is not code — it is
   // the operator adjudicating W1-T323's advisory-versus-blocking flip against this exact corpus.

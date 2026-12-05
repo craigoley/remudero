@@ -30,21 +30,39 @@ export const REVIEWER_TAIL_RECENT_CALLS = 50;
 /** The row each duration-tail stop writes (src/cli/commands/review.ts) when it aborts the reviewer. */
 export const REVIEWER_TAIL_STOPPED_STEP = "review.reviewer.tail_stopped";
 
+/** Names a record-only judge's rows: they carry the shadow step name (W1-T15438), marked `record_only: true`, or, for a row
+ *  written before that mark, known by its run's own receipt row. A comparison shadow's rows are a diagnostic and are not
+ *  a review call of the model, so they never train the bound. */
+export type ReviewerTailRecordOnlyNames = { shadowStep: (step: string) => string; receiptStep: string };
+
 /** The gardener's three-sigma noise rule for a constant fit to one model's latest calls. A call the tail stopped is
  *  counted at the time it had run when stopped: it needed at least that long, and leaving it out fits the bound only to
- *  the calls that already fit under it, so it could never move up while it stops runs. */
-export function reviewerDurationTail(rows: readonly Record<string, unknown>[], model: string): number | undefined {
-  const durations = rows.flatMap((row) => {
+ *  the calls that already fit under it, so it could never move up while it stops runs. A record-only judge's calls count
+ *  like the posting host's. Stops older than the model's oldest completion still in the ledger are left out: rotation
+ *  keeps the newest rows of each step across every model, so once another model's completions push this model's out,
+ *  only its older stops would be left, and a fit to stops alone says nothing about what its reviews take now. */
+export function reviewerDurationTail(
+  rows: readonly Record<string, unknown>[], model: string, recordOnly?: ReviewerTailRecordOnlyNames,
+): number | undefined {
+  const recordedRuns = new Set(recordOnly === undefined ? [] : rows.flatMap((row) =>
+    row.step === recordOnly.receiptStep && typeof row.run_id === "string" ? [row.run_id] : []));
+  const judged = (row: Record<string, unknown>) => row.record_only === true || recordedRuns.has(row.run_id);
+  const isStep = (row: Record<string, unknown>, step: string) => row.step === step ||
+    (recordOnly !== undefined && row.step === recordOnly.shadowStep(step) && judged(row));
+  const calls = rows.flatMap((row) => {
     if (row.routed_model !== model) return [];
-    if (row.step === REVIEWER_TAIL_STOPPED_STEP) {
+    if (isStep(row, REVIEWER_TAIL_STOPPED_STEP)) {
       const stopped = row.observed_duration_ms;
-      return typeof stopped === "number" && Number.isFinite(stopped) && stopped > 0 ? [stopped] : [];
+      return typeof stopped === "number" && Number.isFinite(stopped) && stopped > 0 ? [{ ms: stopped, stopped: true }] : [];
     }
     const ms = row.worker_duration_ms;
-    return row.step === "review.reviewer" && row.subtype === "success" &&
+    return isStep(row, "review.reviewer") && row.subtype === "success" &&
       (row.verdict === undefined || row.verdict === "success") && row.worker_exit !== "signal" && !servedNoModel(row) &&
-      typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? [ms] : [];
-  }).slice(-REVIEWER_TAIL_RECENT_CALLS);
+      typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? [{ ms, stopped: false }] : [];
+  });
+  const firstCompletion = calls.findIndex((call) => !call.stopped);
+  const durations = (firstCompletion < 0 ? [] : calls.slice(firstCompletion))
+    .slice(-REVIEWER_TAIL_RECENT_CALLS).map((call) => call.ms);
   if (durations.length < MIN_POINTS) return undefined;
   const center = median(durations);
   const noise = 1.4826 * median(durations.map((ms) => Math.abs(ms - center)));

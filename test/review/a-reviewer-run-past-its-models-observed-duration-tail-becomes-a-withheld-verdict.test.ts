@@ -409,6 +409,62 @@ test("the bound is fit to the model's latest calls, so it follows what reviews t
   assert.equal(reviewerDurationTail([100, 100, 100, 300].map(ms => durationRow(ms)), ROUTED), 100);
 });
 
-test("ledger rotation keeps duration-tail stops, which the bound counts", () => {
-  assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(REVIEWER_TAIL_STOPPED_STEP), true);
+const RECORD_ONLY_NAMES = { shadowStep: (step: string) => reviewerShadowStep(step, true), receiptStep: REVIEW_RECORDED_STEP };
+
+test("a record-only judge's calls and stops train the bound, and a comparison shadow's do not", () => {
+  const shadowCall = reviewerShadowStep("review.reviewer", true);
+  const shadowStop = reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true);
+  const quiet = [100, 100, 100, 100].map(ms => durationRow(ms));
+  const judged = [150, 160, 170, 180].map((ms, i) => ({ ...stoppedRow(ms), step: shadowStop, run_id: `judge-${i}`, record_only: true }));
+  const expected = 125 + 3 * 1.4826 * 25;
+  assert.ok(Math.abs(reviewerDurationTail([...quiet, ...judged], ROUTED, RECORD_ONLY_NAMES)! - expected) < 1e-9);
+  // A judge's stop written before the `record_only` mark is known by its run's own receipt.
+  const legacy = judged.map(({ step, run_id, reason, routed_model, bound_ms, observed_duration_ms }) =>
+    ({ step, run_id, reason, routed_model, bound_ms, observed_duration_ms }));
+  const receipts = legacy.map(row => ({ step: REVIEW_RECORDED_STEP, run_id: row.run_id, written: true }));
+  assert.ok(Math.abs(reviewerDurationTail([...quiet, ...legacy, ...receipts], ROUTED, RECORD_ONLY_NAMES)! - expected) < 1e-9);
+  // A comparison shadow's calls and stops carry neither, and leave the bound where the posting host's calls put it.
+  const comparison = [...legacy, ...[900, 900, 900, 900].map(ms => ({ ...durationRow(ms), step: shadowCall, run_id: "comparison" }))];
+  assert.equal(reviewerDurationTail([...quiet, ...comparison], ROUTED, RECORD_ONLY_NAMES), 100);
+  // A record-only judge's completions count like the posting host's.
+  const judgedCalls = [200, 200, 200, 200].map(ms => ({ ...durationRow(ms), step: shadowCall, run_id: "judge", record_only: true }));
+  assert.equal(reviewerDurationTail(judgedCalls, ROUTED, RECORD_ONLY_NAMES), 200);
+  assert.equal(reviewerDurationTail(judgedCalls, ROUTED), undefined);
+});
+
+test("after a rotation, the bound is fit to the model's latest calls and never to its older stops alone", () => {
+  for (const step of [REVIEWER_TAIL_STOPPED_STEP, reviewerShadowStep("review.reviewer", true), reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true)]) {
+    assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(step), true, step);
+  }
+  const dir = mkdtempSync(join(tmpdir(), "rmd-tail-rotation-"));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  let n = 0;
+  const append = (row: Record<string, unknown>) =>
+    appendLedger(ledgerPath, { run_id: `run-${n++}`, task_id: "PR-21768", ...row } as LedgerLine, { ceilingBytes: Number.MAX_SAFE_INTEGER });
+  // The row runReview writes at a stop, as the posting host writes it.
+  const stop = (observed_duration_ms: number) => append({ step: REVIEWER_TAIL_STOPPED_STEP, reason: REASON, outcome: REASON,
+    head_sha: "c".repeat(40), provider: "codex", routed_model: ROUTED, selection_assignment_id: `assignment-${n}`,
+    bound_ms: 100, observed_duration_ms, prior_tail_stops: 0 });
+  try {
+    for (let i = 0; i < 10; i++) {
+      append(durationRow(100));
+      if (i < 6) stop(150);
+    }
+    // Another model takes the route for a while: its newer completions fill the step's retention cap.
+    for (let i = 0; i < 250; i++) append(durationRow(300, "other"));
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 1024 }).rotated, true);
+    const afterSwitch = readLedgerLines(ledgerPath);
+    assert.equal(afterSwitch.filter(row => row.step === REVIEWER_TAIL_STOPPED_STEP).length, 6, "rotation keeps the stops");
+    assert.equal(afterSwitch.some(row => row.step === "review.reviewer" && row.routed_model === ROUTED), false);
+    assert.equal(reviewerDurationTail(afterSwitch, ROUTED, RECORD_ONLY_NAMES), undefined, "older stops alone train nothing");
+    assert.equal(reviewerDurationTail(afterSwitch, "other", RECORD_ONLY_NAMES), 300);
+    // The route comes back: the model's new calls and stops set its bound, read from the rotated ledger.
+    for (const ms of [100, 110, 120, 130]) append(durationRow(ms));
+    stop(200);
+    stop(210);
+    const live = readLedgerLines(ledgerPath);
+    assert.ok(Math.abs(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES)! - (125 + 3 * 1.4826 * 20)) < 1e-9);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
