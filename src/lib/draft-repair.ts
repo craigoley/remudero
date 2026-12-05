@@ -3,7 +3,7 @@ import { isAbsolute, join } from "node:path";
 import { isMap, isScalar, isSeq, parseDocument, type Scalar, type YAMLMap } from "yaml";
 import { breMetacharsIn } from "./bre-metachars.js";
 import { isPlacedTestPath, type Task } from "./plan.js";
-import { grepProofTargetNamesNoFile } from "./review.js";
+import { grepProofTargetNamesNoFile, parseWhitelistedProof, type GrepProofTargetReader } from "./review.js";
 import { rule15FilingViolation, rulingVerifyViolation } from "./task-linter.js";
 
 /** While `state/DRAFT_AUTOFIX_OFF` exists the draft rung lints a drafted fragment as it came from the model, so every
@@ -22,6 +22,7 @@ export interface DraftRepairFacts {
   expectedTestPath: (title: string, files: readonly string[]) => string;
   /** True when the repo-relative path is a directory in the checkout, as the draft lint's `draft-directory-grep` reads it. */
   pathIsDirectory?: (path: string) => boolean;
+  grepProofTargetKind?: GrepProofTargetReader;
 }
 
 export interface DraftRepair {
@@ -121,8 +122,8 @@ const CODE_PUNCTUATION = /[(){}[\];=<>`"$\\|]/;
  *   unresolved name (`sequence`) is pattern text, and only after a sentence (words, no code punctuation) when the one
  *   declared file is a prose document; after a code fragment or aimed at a script (`FROM node: in Dockerfile` with
  *   `deploy/entrypoint.sh`), it is left for the redraft. Two candidates, or none, is no repair. Every declared file is a
- *   candidate, so an extensionless `deploy/Dockerfile` is never passed over for the other one; a chosen target the
- *   proof dialect refuses (no extension, review.ts R-12) is still no repair.
+ *   candidate, so an extensionless `deploy/Dockerfile` is never passed over for the other one. An extensionless
+ *   target needs confirmation from the checkout before it can be chosen.
  * - `grep-anchor`: a leading `^` and a trailing `$` are line anchors, which the draft lint blocks. Dropping them keeps
  *   every line the anchored pattern matched, so the proof still finds its text. Only applied when no other blocking
  *   metacharacter is left, since an escape needs the author's intent, and when the bare text does not read as an absence.
@@ -130,7 +131,7 @@ const CODE_PUNCTUATION = /[(){}[\];=<>`"$\\|]/;
 export function repairedGrepProof(
   proof: string,
   declaredFiles: readonly string[],
-  checkout: { pathIsDirectory?: (path: string) => boolean; pathExists?: (path: string) => boolean } = {},
+  checkout: Partial<Pick<DraftRepairFacts, "pathIsDirectory" | "pathExists" | "grepProofTargetKind">> = {},
 ): { proof: string; fixes: string[] } {
   const unchanged = { proof, fixes: [] };
   const m = /^(\s*grep:\s*)(.*?)\s*$/is.exec(proof);
@@ -159,8 +160,8 @@ export function repairedGrepProof(
     fixes.push("grep-target");
   } else {
     [pattern, path] = [split[1], split[2]];
-    if (isDirectory(path) || grepProofTargetNamesNoFile(path) !== undefined) {
-      if (path.includes("..") || path.includes("*") || isAbsolute(path)) return unchanged;
+    if (path.includes("..") || path.includes("*") || isAbsolute(path)) return unchanged;
+    if (isDirectory(path) || (grepProofTargetNamesNoFile(path) !== undefined && checkout.grepProofTargetKind?.(path) !== "file")) {
       if (!isDirectory(path) && checkout.pathExists?.(path.replace(/^\.\//, "")) === true) return unchanged;
       const dir = dirPrefix(path);
       const under = candidates.filter((f) => f.replace(/^\.\//, "").startsWith(dir));
@@ -169,7 +170,7 @@ export function repairedGrepProof(
       fixes.push("grep-target");
     }
   }
-  if (!GREP_BODY_WITH_PATH.test(`x in ${path}`) || grepProofTargetNamesNoFile(path) !== undefined) return unchanged;
+  if (!parseWhitelistedProof(`grep: x in ${path}`, undefined, checkout.grepProofTargetKind)) return unchanged;
   const blocking = breMetacharsIn(pattern).blocking;
   if (blocking.includes("^") || blocking.includes("$")) {
     let unanchored = pattern.startsWith("^") ? pattern.slice(1) : pattern;
@@ -314,7 +315,7 @@ export function repairDraftedFragment(
       }
     }
 
-    if (GREP_PROOF_CHECKS.some((c) => checks.has(c))) {
+    if (target["verify"] === "auto" && GREP_PROOF_CHECKS.some((c) => checks.has(c))) {
       const acceptance = node.get("acceptance", true);
       const acceptanceTarget = target["acceptance"];
       if (isSeq(acceptance) && Array.isArray(acceptanceTarget)) {
@@ -324,7 +325,7 @@ export function repairDraftedFragment(
           if (!isMap(criterion) || typeof criterionTarget !== "object" || criterionTarget === null) return;
           const proofNode = criterion.get("proof", true);
           if (!isScalar(proofNode) || typeof proofNode.value !== "string" || !proofNode.range) return;
-          const next = repairedGrepProof(proofNode.value, files, { pathIsDirectory: facts.pathIsDirectory, pathExists: facts.pathExists });
+          const next = repairedGrepProof(proofNode.value, files, facts);
           if (next.fixes.length === 0) return;
           replaceScalar(proofNode, next.proof, JSON.stringify(next.proof), criterionTarget, "proof");
           for (const fix of next.fixes) fixed.add(fix);
