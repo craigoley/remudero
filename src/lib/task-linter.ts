@@ -941,7 +941,7 @@ const BRE_WARNING_REMEDY: Readonly<Record<string, string>> = {
 // ── GREP-TARGET EXTENSIONLESS-FILE (W1-T3653) ───────────────────────────────
 // An injected blob/tree reader accepts extensionless files (hooks/pre-push, deploy/ scripts).
 // Without checkout facts, retain review.ts's pure has-an-extension heuristic. Directories and
-// absent paths still refuse with distinct remedies (W1-T3653).
+// absent extensionless paths refuse with distinct remedies; a dotted path parses as before.
 
 /** Searchable fallback label for callers without checkout facts, including repo-free tests. */
 export const GREP_TARGET_EXTENSIONLESS = "grep-target-extensionless-heuristic";

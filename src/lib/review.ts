@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
-import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 // Re-exported so a script already importing the proof dialect from here reaches the resolver through one import.
@@ -1527,13 +1527,14 @@ export function grepProofTargetNamesNoFile(path: string): string | undefined {
 export type GrepProofTargetKind = "file" | "directory" | "absent";
 export type GrepProofTargetReader = (repoRelPath: string) => GrepProofTargetKind | undefined;
 
+/** The checkout settles an extensionless target and refuses a directory; a dotted absent path stays the executor's. */
 export function grepProofTargetRefusal(path: string, readTargetKind?: GrepProofTargetReader): string | undefined {
   const kind = readTargetKind?.(path);
   if (kind === "file") return undefined;
   if (kind === "directory") {
     return `target \`${path}\` is a directory in this checkout — ${GREP_PROOF_FILE_TARGET_REQUIREMENT}`;
   }
-  if (kind === "absent") {
+  if (kind === "absent" && grepProofTargetNamesNoFile(path) !== undefined) {
     return `target \`${path}\` does not exist in this checkout — a \`grep:\` proof must name a FILE that is ` +
       "actually there; check the path for a typo (it is not being refused as a directory)";
   }
@@ -1553,21 +1554,6 @@ export function grepProofTargetKindAt(cwd: string, path: string): GrepProofTarge
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return "absent";
     return undefined; // Leave unreadable targets to the executor's usual diagnostics.
-  }
-}
-
-/** Resolve a grep target against a git tree. Base-proof parsing must use the base tree's target kind: an
- * extensionless path is a file only when that revision contains a blob at that path. */
-export function grepProofTargetKindAtTree(cwd: string, revision: string, path: string): GrepProofTargetKind | undefined {
-  try {
-    const rows = hostWorktreeGit(cwd, ["ls-tree", "-z", revision, "--", path], { env: { GIT_LITERAL_PATHSPECS: "1" } }).split("\0").filter(Boolean);
-    if (rows.length === 0) return "absent";
-    const type = rows[0].split("\t", 1)[0].split(" ")[1];
-    if (type === "blob") return "file";
-    if (type === "tree") return "directory";
-    return undefined;
-  } catch {
-    return undefined;
   }
 }
 
@@ -5278,13 +5264,7 @@ export function judgeCriterion(
   if (execCtx) {
     const headResolution = resolveProofTestPath(criterion.proof, execCtx.cwd, { target: execCtx.target });
     resolutionNote = headResolution.note ?? ambiguousResolutionNote(headResolution);
-    const readGrepTargetKind: GrepProofTargetReader = (path) => {
-      const kind = grepProofTargetKindAt(execCtx.cwd, path);
-      // Keep the existing executor verdict for dotted targets changed by the filing itself.
-      if (kind === "absent" && execCtx.planOnlyDiff && execCtx.diffFiles?.has(path) &&
-        grepProofTargetNamesNoFile(path) === undefined) return undefined;
-      return kind;
-    };
+    const readGrepTargetKind: GrepProofTargetReader = (path) => grepProofTargetKindAt(execCtx.cwd, path);
     const whitelisted = parseWhitelistedProof(headResolution.proof, execCtx.target, readGrepTargetKind);
     if (whitelisted) {
       whitelisted.proofText = criterion.proof;

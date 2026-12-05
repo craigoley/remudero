@@ -17,7 +17,7 @@ import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError, typ
 import { resolveTestPath, type TestPathResolverGit } from "./test-path-resolver.js";
 import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
-  grepProofTargetKindAt, grepProofTargetKindAtTree,
+  grepProofTargetKindAt,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
   execWhitelistedProof, type GrepProofTargetReader,
   proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
@@ -176,37 +176,9 @@ function grepOnlyBaseTargetsWithReader(
   return targets;
 }
 
-function lsTreeTargetKind(output: string): "file" | "directory" | "absent" | undefined {
-  if (!output) return "absent";
-  const type = output.split("\0")[0].split("\t", 1)[0].split(" ")[1];
-  if (type === "blob") return "file";
-  if (type === "tree") return "directory";
-  return undefined;
-}
-
-async function baseGrepTargetKinds(
-  criteria: ReadonlyArray<{ proof?: string }>, headDir: string, base: string,
-  git: (cwd: string, args: readonly string[], opts?: HostWorktreeGitOptions) => Promise<string>,
-): Promise<Map<string, "file" | "directory" | "absent">> {
-  const kinds = new Map<string, "file" | "directory" | "absent">();
-  const headReader = (path: string) => grepProofTargetKindAt(headDir, path);
-  const paths = new Set<string>();
-  for (const criterion of criteria) {
-    const parsed = criterion.proof ? parseWhitelistedProof(criterion.proof, undefined, headReader) : null;
-    if (parsed?.kind === "grep") paths.add(parsed.args[parsed.args.length - 1]);
-  }
-  for (const path of paths) {
-    try {
-      const kind = lsTreeTargetKind(await git(headDir, ["ls-tree", "-z", base, "--", path], {
-        ...BASE_PROOF_HERMETIC,
-        env: { ...BASE_PROOF_HERMETIC.env, GIT_LITERAL_PATHSPECS: "1" },
-      }));
-      if (kind !== undefined) kinds.set(path, kind);
-    } catch {
-      // A failed tree lookup leaves the parser on its checkout-free heuristic.
-    }
-  }
-  return kinds;
+/** The base re-runs the head's proof: the head checkout only ADMITS an extensionless file; all else parses as before. */
+function headFileTargetReader(headDir: string): GrepProofTargetReader {
+  return (path) => (grepProofTargetKindAt(headDir, path) === "file" ? "file" : undefined);
 }
 
 /** W1-T9860: the BASE tree resolves each cited test path in its own index, so a test that sat elsewhere at the base
@@ -252,9 +224,8 @@ function checkedOutBaseProof(dir: string, copied: Set<string>): BaseProofDir {
 function blobFallbackProof(
   baseCriteria: ReadonlyArray<{ proof?: string }>, repoDir: string, base: string, dir: string,
   showBlob: (rev: string, rel: string) => string, worktreeFailure: string,
-  targetKind?: GrepProofTargetReader,
+  readTargetKind: GrepProofTargetReader = headFileTargetReader(repoDir),
 ): BaseProofDir {
-  const readTargetKind = targetKind ?? ((path: string) => grepProofTargetKindAtTree(repoDir, base, path));
   const { written, unreadable } = materialiseBaseProofBlobs(baseCriteria, base, showBlob, (rel: string, contents: string) => {
     const dest = join(dir, rel);
     mkdirSync(dirname(dest), { recursive: true });
@@ -327,7 +298,8 @@ export function buildBaseProofDir(
     deps.changedTestFiles ?? ((headDir: string, base: string) => nameLines(hostWorktreeGit(headDir, addedTestArgs(base), BASE_PROOF_HERMETIC)));
   const copyFile = deps.copyFile ?? copyBaseFile;
 
-  if (!wantsBaseProof(criteria, (path) => grepProofTargetKindAt(headCheckoutDir, path))) return noBaseProof();
+  const readBaseTargetKind = headFileTargetReader(headCheckoutDir);
+  if (!wantsBaseProof(criteria, readBaseTargetKind)) return noBaseProof();
   let base: string;
   try {
     base = mergeBase(headCheckoutDir);
@@ -336,7 +308,6 @@ export function buildBaseProofDir(
   }
   if (!base) return noBaseProof();
   const baseCriteria = baseProofCriteria(criteria, headCheckoutDir, base);
-  const readBaseTargetKind = (path: string) => grepProofTargetKindAtTree(headCheckoutDir, base, path);
 
   const dir = makeDir();
   // A review whose every proof is a `grep:` reads the base blobs it names and checks nothing out: the
@@ -453,7 +424,8 @@ export async function buildBaseProofDirAsync(
   const git = hostWorktreeGitAsync;
   const makeDir = deps.makeDir ?? (() => mkdtempSync(join(tmpdir(), "rmd-proof-base-")));
   const explicitTree = deps.revision !== undefined || deps.overlay !== undefined;
-  if (!explicitTree && !wantsBaseProof(criteria, (path) => grepProofTargetKindAt(headCheckoutDir, path))) return noBaseProof();
+  const readBaseTargetKind = headFileTargetReader(headCheckoutDir);
+  if (!explicitTree && !wantsBaseProof(criteria, readBaseTargetKind)) return noBaseProof();
   let base: string;
   try {
     base = deps.revision ?? (await git(headCheckoutDir, MERGE_BASE_ARGS, BASE_PROOF_HERMETIC)).trim();
@@ -466,9 +438,6 @@ export async function buildBaseProofDirAsync(
   const addedTests = async (): Promise<string[]> => nameLines(await git(at, addedTestArgs(base), BASE_PROOF_HERMETIC));
 
   const dir = makeDir();
-  const baseTargetKinds = explicitTree ? new Map<string, "file" | "directory" | "absent">()
-    : await baseGrepTargetKinds(baseCriteria, headCheckoutDir, base, git);
-  const readBaseTargetKind = (path: string) => baseTargetKinds.get(path);
   const grepTargets = explicitTree ? undefined : grepOnlyBaseTargetsWithReader(baseCriteria, readBaseTargetKind);
   if (grepTargets !== undefined) {
     const scratch = mkdtempSync(join(tmpdir(), "rmd-proof-base-pass-"));

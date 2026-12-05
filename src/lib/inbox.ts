@@ -1359,7 +1359,7 @@ export function blockingLintMessages(
   // W1-T14310: the declaration is asked of a task exactly as the plan PR preflight asks it (run-task.ts lintPlanCommand):
   // one new, re-authored against its base-plan twin, or already declaring. A shadowed base task left as it was is not.
   const results = lint(merged, (task) => ({
-    ...draftProofOptions(filingOpts, task),
+    ...filingOpts,
     requireDesignInvariantDeclaration: designContractChanged(basePlan.byId.get(task.id), task) || declaresDesignInvariant(task),
   }), fragmentIds);
   const out: string[] = [];
@@ -2759,20 +2759,7 @@ export function draftShardSlug(title: string): string {
  *  A task with no title keeps the unknown-slug behaviour, as the writer files it under its id alone. */
 function draftSizingOptions(opts: LintOpts, task: import("./plan.js").Task): LintOpts {
   const slug = draftShardSlug(task.title);
-  const proofOpts = draftProofOptions(opts, task);
-  return task.title?.trim() && slug ? { ...proofOpts, duplicateSlug: slug } : proofOpts;
-}
-
-/** A draft may still name a dotted file it explicitly plans to create. */
-function draftProofOptions(opts: LintOpts, task: import("./plan.js").Task): LintOpts {
-  const readTarget = opts.grepProofTargetKind;
-  if (!readTarget) return opts;
-  return { ...opts, grepProofTargetKind: (path) => {
-    const kind = readTarget(path);
-    if (kind === "absent" && task.files?.includes(path) &&
-      (draftCreatedPaths(task).has(path) || path === draftExpectedTestPath(task.files, draftShardSlug(task.title)))) return undefined;
-    return kind;
-  } };
+  return task.title?.trim() && slug ? { ...opts, duplicateSlug: slug } : opts;
 }
 
 function draftGrepTargetReader(pathExists: DraftRepoFacts["moduleExists"], isDirectory: DraftRepoFacts["pathIsDirectory"]): LintOpts["grepProofTargetKind"] {

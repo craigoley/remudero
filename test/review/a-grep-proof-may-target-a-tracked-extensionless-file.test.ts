@@ -77,8 +77,7 @@ test("W1-T16045 criterion 1: review and draft lint use the checkout and repair c
 test("W1-T16045 criterion 2: checkout wording distinguishes non-files and the checkout-free heuristic still applies", async (t) => {
   for (const [path, wording] of [["src/lib", /is a directory in this checkout/],
     ["plan/tasks.d", /is a directory in this checkout/],
-    ["deploy/absent-Dockerfile", /does not exist in this checkout/],
-    ["deploy/absent-Dockerfile.txt", /does not exist in this checkout/]] as const) {
+    ["deploy/absent-Dockerfile", /does not exist in this checkout/]] as const) {
     await t.test(path, () => {
       const nonFileProof = `grep: FROM in ${path}`;
       let executions = 0;
@@ -91,6 +90,17 @@ test("W1-T16045 criterion 2: checkout wording distinguishes non-files and the ch
       assert.ok(lint(nonFileProof).some((violation) => wording.test(violation.message)));
     });
   }
+  await t.test("an absent dotted target is still the executor's to refuse, as before", () => {
+    const absentProof = "grep: FROM in deploy/absent-Dockerfile.txt";
+    let executions = 0;
+    const verdict = judgeCriterion({ claim: "the target names a base image", proof: absentProof }, new Set(), undefined, {
+      cwd: REPO_ROOT,
+      exec: () => { executions++; return "fail"; },
+    });
+    assert.equal(executions, 1);
+    assert.doesNotMatch(verdict.reason, /does not exist in this checkout/);
+    assert.ok(!lint(absentProof).some((violation) => /does not exist in this checkout/.test(violation.message)));
+  });
   assert.equal(parseWhitelistedProof(proof), null);
   assert.match(explainGrepProofRefusal(proof) ?? "", /names no file/);
   assert.equal(parseWhitelistedProof("grep: export in src/lib/review.ts")?.kind, "grep");
