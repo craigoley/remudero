@@ -401,7 +401,7 @@ import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGarden
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
-import { childGardenPassSpawn, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
+import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
 import type { SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
@@ -1956,7 +1956,7 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, dispatchesWithoutNewOwnedPr, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, dispatchesWithoutNewOwnedPr, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
 import { fleetAnswerAtHead, recordFleetAnswer } from "./lib/sweep.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, prAddedLinesFromPullFiles, failingSourceFilesFromCiFailures, failingTestFilesFromCiFailures, projectMergedTaskCandidates, actionableGateFailuresFromReasons, armOutcomeArmed, dispatchFixSpent, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, isFleetOwnedRunBranch, splitOpenPrOwnership, checksStateFromRollup, checksPendingSinceFromRollup, CI_GATE_CHECK_NAME, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, deriveDisposition, diffCoverageReport, fixCeilingInForce, fixDispatchBudget, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, renderClarificationQuestion, renderSweepSummary, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, runCreditBackfill, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, runSweep, runSweepLightPass, runLightPassReadyRefresh, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, withFullSweepRepairAdmission, redQualityGateNames, stillRedRequiredNames, terminalStateReason, toQuestionEntry, usableInstrumentEntanglementPaths, type ActionableGateFailure, type ArmedStalledPr, type CiFailure, type ClarificationQuestion, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MemoryGovernorResult, type MergeConflictEvidence, type OpenPrView, type PlanScopedFixRoundInput, type ReviewDispatchMode, type ReviewReuseInputs, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type PostReviewStallVerdict, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, type UncreditableHeadReason, ABSENT_REPUSH_CAP, DEFAULT_FIX_CLASSES, buildSweepEffects as buildSweepEffectsFromLib, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, currentPlanIneligibilityReason, defaultSweepGhRun, dispatchFixCatchOutcome, discriminateReviewReuse, discriminateReviewReuseAsync, escalationTaskIdFor, fixDispatchErrorClass, fixDispatchSignalDeath, fixHeadAcceptable, fixRungTaskFor, foreignHeadIsStuck, isDispatchedRunBranch, detectPostReviewStall, isCappedReviewOrphanEscalation, proofDiscriminationEvidenceFromCriteria, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, sweepArmTaskId, uncreditableHeadReason, planOnlyRunBranchReceipts, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, trackRepairLadder, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, type FixRoundBranchClaim, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
@@ -12849,11 +12849,10 @@ export { feedbackLandingSweepRungs };
  * Builds the {@link LandingReviewRequest} callback `daemonBoot` wires into `sweepFeedbackLanding`
  * (W1-T3990) — exported so its parse/dispatch/log behaviour is unit-testable without booting the
  * full daemon. Parses the PR number out of `prUrl`; an unparseable URL logs and returns without
- * calling `runReviewCommand` at all. Otherwise starts `runReviewCommand` (the SAME review command
- * the board sweep uses) and NEVER awaits it here — a non-zero exit code or a rejection each log
- * `feedback.landing_review.failed` on `log`, a settled zero exit code is silent (matching the
- * board sweep's own logging), and this function itself always returns synchronously, so a slow or
- * hung review can never block the landing/sweep loop that called it.
+ * calling `runReviewCommand` at all. Reusing an open landing PR can request review every poll.
+ * Keep one request per PR in flight so a repeated poll does not contend with its own review claim.
+ * The callback returns synchronously and releases the PR after settlement so later sweeps can retry.
+ * A non-zero exit code or a rejection logs `feedback.landing_review.failed`.
  * Falsifier: test/feedback-landing.test.ts's `makeLandingReviewRequest` cases.
  */
 export function makeLandingReviewRequest(
@@ -12861,18 +12860,21 @@ export function makeLandingReviewRequest(
   runReviewCommand: (prArg: string, rest: string[], deps: ReviewCommandDeps) => Promise<number>,
   repoSlug: string,
 ): LandingReviewRequest {
+  const reviewing = new Set<string>();
   return (prUrl) => {
-    const match = /\/pull\/(\d+)(?:[/?#].*)?$/.exec(prUrl.trim());
-    if (!match) {
+    const prNumber = /\/pull\/(\d+)(?:[/?#].*)?$/.exec(prUrl.trim())?.[1];
+    if (!prNumber) {
       log("feedback.landing_review.failed", { pr_url: prUrl, reason: "unparseable pull-request URL" });
       return;
     }
-    void runReviewCommand(match[1]!, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
+    if (reviewing.has(prNumber)) return;
+    reviewing.add(prNumber);
+    void runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
       (code) => {
         if (code !== 0) log("feedback.landing_review.failed", { pr_url: prUrl, exit_code: code });
       },
       (error) => log("feedback.landing_review.failed", { pr_url: prUrl, error: String((error as Error)?.message ?? error) }),
-    );
+    ).finally(() => reviewing.delete(prNumber));
   };
 }
 
@@ -19678,8 +19680,12 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
   let credited: CreditedMergedIds;
   try { credited = deps.creditedMergedIds(context.plan); }
   catch (error) { void error; deps.log?.("plan.reconcile.unknown", { reason: "credit-projection-unreadable" }); return undefined; }
-  const publicInput = buildPublicPlanReconcileInput({ ...deps, creditedMergedIds: () => credited });
-  if (!publicInput) return undefined;
+  const basePublicInput = buildPublicPlanReconcileInput({ ...deps, creditedMergedIds: () => credited });
+  if (!basePublicInput) return undefined;
+  const publicInput = {
+    ...basePublicInput,
+    ...protectInFlightCatalogMoves(basePublicInput, context.plan, context.inFlightMovedIds),
+  };
   const target = context.destination, pin = context.commit, ops = context.opsPlan;
   if (context.outcome !== "ok" || !target || !pin || !ops || ops.tasks.length === 0) return { ...publicInput, catalogOutcome: context.outcome };
   const sources = new Map<string, string>(), taskPaths = new Map<string, string>();
@@ -19719,9 +19725,7 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
     ...publicInput,
     catalogOutcome: "ok",
     // These are reducer rows, not source files or public serializers. Landing reads pinned source bytes above.
-    shards: [...publicInput.shards, ...ops.tasks.map(task => ({ taskId: task.id,
-      text: `- id: ${task.id}\n  status: ${task.status}\n${task.retirement ? "  retirement: retained\n" : ""}` }))],
-    isCreditedMerged: id => credited.has(id),
+    shards: [...publicInput.shards, ...ops.tasks.map(catalogStatusReconcileRow)],
     land: writes => {
       let landed = 0; const held: PlanReconcileHeld[] = [];
       const pub = writes.filter(write => !opsById.has(write.taskId)), selected = writes.filter(write => opsById.has(write.taskId));
@@ -30009,6 +30013,12 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // rate.ts's own measurement (W1-T4115); the costliest cause with no open task is
     // drafted as one, parked for a person.
     case "ci-friction": {
+      const gitAt = (checkout: string, timeout?: number): CiFrictionGit => (args) =>
+        execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout });
+      if (ctx.isSelf === false) {
+        const checkout = ctx.targetRoot ?? daemonTargetCheckoutRoot({ repo, isSelf: false }, config.root);
+        return ciFrictionShadowPass(stateDir, checkout, `${owner}/${repo}`, log, gitAt(checkout, 60_000));
+      }
       const d = deps("ci-friction", raiseDuplicate);
       let handFixes: ReturnType<typeof readCiFrictionHandFixes> | undefined;
       const sources: CiFrictionGardenSources = {
@@ -30016,7 +30026,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         handFixes: () => handFixes ??= readCiFrictionHandFixes(repoRoot, stateDir, owner, repo),
         gateFireRates: () => readGateFireRateReport(stateDir),
         planState: () => readCiFrictionPlanState(repoRoot),
-        ownerSearch: gitCiFrictionOwnerSearch((args) => execFileSync("git", ["-C", repoRoot, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })),
+        ownerSearch: gitCiFrictionOwnerSearch(gitAt(repoRoot)),
         mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         awaitReleases: true,
       };

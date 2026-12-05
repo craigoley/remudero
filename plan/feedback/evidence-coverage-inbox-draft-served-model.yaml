@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `inbox-draft`, field `servedModel`.
 
-  Coverage: 967/1110 joined worker calls (87.1%) in the trailing 7-day window;
+  Coverage: 905/1019 joined worker calls (88.8%) in the trailing 7-day window;
   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
   First seen: 2026-09-27T17:53:48.271Z.
@@ -50,6 +50,15 @@ raw: >-
 
   Evidence coverage reopened 2026-12-04T07:23:27.748Z: 87.1% (967/1110); window
   2026-11-27T07:23:27.748Z through 2026-12-04T07:23:27.748Z; overrides rejected.
+
+  Evidence coverage reopened 2026-12-04T14:23:35.605Z: 86.2% (893/1036); window
+  2026-11-27T14:23:35.605Z through 2026-12-04T14:23:35.605Z; overrides rejected.
+
+  Evidence coverage reopened 2026-12-04T21:04:19.538Z: 87.4% (906/1037); window
+  2026-11-27T21:04:19.538Z through 2026-12-04T21:04:19.538Z; overrides rejected.
+
+  Evidence coverage reopened 2026-12-05T04:12:13.837Z: 88.8% (905/1019); window
+  2026-11-28T04:12:13.837Z through 2026-12-05T04:12:13.837Z; overrides rejected.
 attachments: []
 origin: cli
 status: rejected
@@ -60,10 +69,10 @@ expansion: null
 submission_key: null
 thread_id: null
 answered_by: null
-evidence_coverage_last_reopened: "87.1"
+evidence_coverage_last_reopened: "88.8"
 evidence_coverage_revision:
   version: 1
-  mainSha: e17abdd4eeeef3464e99ace85257979547925f45
+  mainSha: 34dfe1e8eba4913fa177ddc2afe3f9039b4a7fe0
   expectedRecord: >
     id: evidence-coverage-inbox-draft-served-model
 
@@ -73,7 +82,7 @@ evidence_coverage_revision:
       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
       `inbox-draft`, field `servedModel`.
 
-      Coverage: 983/1126 joined worker calls (87.3%) in the trailing 7-day window;
+      Coverage: 906/1037 joined worker calls (87.4%) in the trailing 7-day window;
       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
       First seen: 2026-09-27T17:53:48.271Z.
@@ -116,6 +125,15 @@ evidence_coverage_revision:
 
       Evidence coverage reopened 2026-12-03T17:52:01.827Z: 88.5% (1073/1213); window
       2026-11-26T17:52:01.827Z through 2026-12-03T17:52:01.827Z; overrides rejected.
+
+      Evidence coverage reopened 2026-12-04T07:23:27.748Z: 87.1% (967/1110); window
+      2026-11-27T07:23:27.748Z through 2026-12-04T07:23:27.748Z; overrides rejected.
+
+      Evidence coverage reopened 2026-12-04T14:23:35.605Z: 86.2% (893/1036); window
+      2026-11-27T14:23:35.605Z through 2026-12-04T14:23:35.605Z; overrides rejected.
+
+      Evidence coverage reopened 2026-12-04T21:04:19.538Z: 87.4% (906/1037); window
+      2026-11-27T21:04:19.538Z through 2026-12-04T21:04:19.538Z; overrides rejected.
     attachments: []
 
     origin: cli
@@ -136,11 +154,11 @@ evidence_coverage_revision:
 
     answered_by: null
 
-    evidence_coverage_last_reopened: "88.5"
+    evidence_coverage_last_reopened: "87.4"
 
     evidence_coverage_revision:
       version: 1
-      mainSha: 953be2b0aec001769356a4811d6e038c796f3813
+      mainSha: 3d1d5537c5bbc02cc5086d55ccdcdf08ba8da366
       expectedRecord: >
         id: evidence-coverage-inbox-draft-served-model
 
@@ -150,7 +168,7 @@ evidence_coverage_revision:
           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
           `inbox-draft`, field `servedModel`.
 
-          Coverage: 1073/1213 joined worker calls (88.5%) in the trailing 7-day window;
+          Coverage: 893/1036 joined worker calls (86.2%) in the trailing 7-day window;
           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
           First seen: 2026-09-27T17:53:48.271Z.
@@ -193,11 +211,17 @@ evidence_coverage_revision:
 
           Evidence coverage reopened 2026-12-03T17:52:01.827Z: 88.5% (1073/1213); window
           2026-11-26T17:52:01.827Z through 2026-12-03T17:52:01.827Z; overrides rejected.
+
+          Evidence coverage reopened 2026-12-04T07:23:27.748Z: 87.1% (967/1110); window
+          2026-11-27T07:23:27.748Z through 2026-12-04T07:23:27.748Z; overrides rejected.
+
+          Evidence coverage reopened 2026-12-04T14:23:35.605Z: 86.2% (893/1036); window
+          2026-11-27T14:23:35.605Z through 2026-12-04T14:23:35.605Z; overrides rejected.
         attachments: []
 
         origin: cli
 
-        status: new
+        status: rejected
 
         reply_to: null
 
@@ -213,11 +237,11 @@ evidence_coverage_revision:
 
         answered_by: null
 
-        evidence_coverage_last_reopened: "88.5"
+        evidence_coverage_last_reopened: "86.2"
 
         evidence_coverage_revision:
           version: 1
-          mainSha: 741614e3f3fc04c4971a89ad18c391e7aa6cd4e9
+          mainSha: aecbc93df35d21dd9e4add28339e32b408d0709a
           expectedRecord: >
             id: evidence-coverage-inbox-draft-served-model
 
@@ -227,7 +251,7 @@ evidence_coverage_revision:
               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
               `inbox-draft`, field `servedModel`.
 
-              Coverage: 1135/1275 joined worker calls (89.0%) in the trailing 7-day window;
+              Coverage: 967/1110 joined worker calls (87.1%) in the trailing 7-day window;
               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
               First seen: 2026-09-27T17:53:48.271Z.
@@ -267,6 +291,12 @@ evidence_coverage_revision:
 
               Evidence coverage reopened 2026-12-03T10:31:18.169Z: 89.0% (1135/1275); window
               2026-11-26T10:31:18.169Z through 2026-12-03T10:31:18.169Z; overrides rejected.
+
+              Evidence coverage reopened 2026-12-03T17:52:01.827Z: 88.5% (1073/1213); window
+              2026-11-26T17:52:01.827Z through 2026-12-03T17:52:01.827Z; overrides rejected.
+
+              Evidence coverage reopened 2026-12-04T07:23:27.748Z: 87.1% (967/1110); window
+              2026-11-27T07:23:27.748Z through 2026-12-04T07:23:27.748Z; overrides rejected.
             attachments: []
 
             origin: cli
@@ -287,11 +317,11 @@ evidence_coverage_revision:
 
             answered_by: null
 
-            evidence_coverage_last_reopened: "89.0"
+            evidence_coverage_last_reopened: "87.1"
 
             evidence_coverage_revision:
               version: 1
-              mainSha: 874fad5cdf08a0db25eea4525207de71fcb4c141
+              mainSha: e17abdd4eeeef3464e99ace85257979547925f45
               expectedRecord: >
                 id: evidence-coverage-inbox-draft-served-model
 
@@ -301,7 +331,7 @@ evidence_coverage_revision:
                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                   `inbox-draft`, field `servedModel`.
 
-                  Coverage: 1707/1959 joined worker calls (87.1%) in the trailing 7-day window;
+                  Coverage: 983/1126 joined worker calls (87.3%) in the trailing 7-day window;
                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                   First seen: 2026-09-27T17:53:48.271Z.
@@ -338,6 +368,12 @@ evidence_coverage_revision:
 
                   Evidence coverage reopened 2026-12-01T19:56:47.357Z: 87.1% (1707/1959); window
                   2026-11-24T19:56:47.357Z through 2026-12-01T19:56:47.357Z; overrides rejected.
+
+                  Evidence coverage reopened 2026-12-03T10:31:18.169Z: 89.0% (1135/1275); window
+                  2026-11-26T10:31:18.169Z through 2026-12-03T10:31:18.169Z; overrides rejected.
+
+                  Evidence coverage reopened 2026-12-03T17:52:01.827Z: 88.5% (1073/1213); window
+                  2026-11-26T17:52:01.827Z through 2026-12-03T17:52:01.827Z; overrides rejected.
                 attachments: []
 
                 origin: cli
@@ -358,11 +394,11 @@ evidence_coverage_revision:
 
                 answered_by: null
 
-                evidence_coverage_last_reopened: "87.1"
+                evidence_coverage_last_reopened: "88.5"
 
                 evidence_coverage_revision:
                   version: 1
-                  mainSha: 67b86b353bde2fdefd39f2f0d2a954024161b08c
+                  mainSha: 953be2b0aec001769356a4811d6e038c796f3813
                   expectedRecord: >
                     id: evidence-coverage-inbox-draft-served-model
 
@@ -372,7 +408,7 @@ evidence_coverage_revision:
                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                       `inbox-draft`, field `servedModel`.
 
-                      Coverage: 1847/2099 joined worker calls (88.0%) in the trailing 7-day window;
+                      Coverage: 1073/1213 joined worker calls (88.5%) in the trailing 7-day window;
                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                       First seen: 2026-09-27T17:53:48.271Z.
@@ -406,11 +442,20 @@ evidence_coverage_revision:
 
                       Evidence coverage reopened 2026-12-01T13:14:06.423Z: 88.0% (1847/2099); window
                       2026-11-24T13:14:06.423Z through 2026-12-01T13:14:06.423Z; overrides rejected.
+
+                      Evidence coverage reopened 2026-12-01T19:56:47.357Z: 87.1% (1707/1959); window
+                      2026-11-24T19:56:47.357Z through 2026-12-01T19:56:47.357Z; overrides rejected.
+
+                      Evidence coverage reopened 2026-12-03T10:31:18.169Z: 89.0% (1135/1275); window
+                      2026-11-26T10:31:18.169Z through 2026-12-03T10:31:18.169Z; overrides rejected.
+
+                      Evidence coverage reopened 2026-12-03T17:52:01.827Z: 88.5% (1073/1213); window
+                      2026-11-26T17:52:01.827Z through 2026-12-03T17:52:01.827Z; overrides rejected.
                     attachments: []
 
                     origin: cli
 
-                    status: rejected
+                    status: new
 
                     reply_to: null
 
@@ -426,11 +471,11 @@ evidence_coverage_revision:
 
                     answered_by: null
 
-                    evidence_coverage_last_reopened: "88.0"
+                    evidence_coverage_last_reopened: "88.5"
 
                     evidence_coverage_revision:
                       version: 1
-                      mainSha: 83606ee49be1210cf73d0c097226ca246cad3e32
+                      mainSha: 741614e3f3fc04c4971a89ad18c391e7aa6cd4e9
                       expectedRecord: >
                         id: evidence-coverage-inbox-draft-served-model
 
@@ -440,7 +485,7 @@ evidence_coverage_revision:
                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                           `inbox-draft`, field `servedModel`.
 
-                          Coverage: 1835/2087 joined worker calls (87.9%) in the trailing 7-day window;
+                          Coverage: 1135/1275 joined worker calls (89.0%) in the trailing 7-day window;
                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                           First seen: 2026-09-27T17:53:48.271Z.
@@ -471,6 +516,15 @@ evidence_coverage_revision:
 
                           Evidence coverage reopened 2026-12-01T06:27:17.257Z: 87.9% (1835/2087); window
                           2026-11-24T06:27:17.257Z through 2026-12-01T06:27:17.257Z; overrides rejected.
+
+                          Evidence coverage reopened 2026-12-01T13:14:06.423Z: 88.0% (1847/2099); window
+                          2026-11-24T13:14:06.423Z through 2026-12-01T13:14:06.423Z; overrides rejected.
+
+                          Evidence coverage reopened 2026-12-01T19:56:47.357Z: 87.1% (1707/1959); window
+                          2026-11-24T19:56:47.357Z through 2026-12-01T19:56:47.357Z; overrides rejected.
+
+                          Evidence coverage reopened 2026-12-03T10:31:18.169Z: 89.0% (1135/1275); window
+                          2026-11-26T10:31:18.169Z through 2026-12-03T10:31:18.169Z; overrides rejected.
                         attachments: []
 
                         origin: cli
@@ -491,11 +545,11 @@ evidence_coverage_revision:
 
                         answered_by: null
 
-                        evidence_coverage_last_reopened: "87.9"
+                        evidence_coverage_last_reopened: "89.0"
 
                         evidence_coverage_revision:
                           version: 1
-                          mainSha: a0366d420e480c7400c91637179c35a73fe5eb12
+                          mainSha: 874fad5cdf08a0db25eea4525207de71fcb4c141
                           expectedRecord: >
                             id: evidence-coverage-inbox-draft-served-model
 
@@ -505,7 +559,7 @@ evidence_coverage_revision:
                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                               `inbox-draft`, field `servedModel`.
 
-                              Coverage: 1874/2124 joined worker calls (88.2%) in the trailing 7-day window;
+                              Coverage: 1707/1959 joined worker calls (87.1%) in the trailing 7-day window;
                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                               First seen: 2026-09-27T17:53:48.271Z.
@@ -533,6 +587,15 @@ evidence_coverage_revision:
 
                               Evidence coverage reopened 2026-11-30T15:17:43.464Z: 88.5% (1922/2172); window
                               2026-11-23T15:17:43.464Z through 2026-11-30T15:17:43.464Z; overrides rejected.
+
+                              Evidence coverage reopened 2026-12-01T06:27:17.257Z: 87.9% (1835/2087); window
+                              2026-11-24T06:27:17.257Z through 2026-12-01T06:27:17.257Z; overrides rejected.
+
+                              Evidence coverage reopened 2026-12-01T13:14:06.423Z: 88.0% (1847/2099); window
+                              2026-11-24T13:14:06.423Z through 2026-12-01T13:14:06.423Z; overrides rejected.
+
+                              Evidence coverage reopened 2026-12-01T19:56:47.357Z: 87.1% (1707/1959); window
+                              2026-11-24T19:56:47.357Z through 2026-12-01T19:56:47.357Z; overrides rejected.
                             attachments: []
 
                             origin: cli
@@ -553,11 +616,11 @@ evidence_coverage_revision:
 
                             answered_by: null
 
-                            evidence_coverage_last_reopened: "88.5"
+                            evidence_coverage_last_reopened: "87.1"
 
                             evidence_coverage_revision:
                               version: 1
-                              mainSha: 2e873a240737567ed30c97ca229913acb5b0675e
+                              mainSha: 67b86b353bde2fdefd39f2f0d2a954024161b08c
                               expectedRecord: >
                                 id: evidence-coverage-inbox-draft-served-model
 
@@ -567,7 +630,7 @@ evidence_coverage_revision:
                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                   `inbox-draft`, field `servedModel`.
 
-                                  Coverage: 1922/2172 joined worker calls (88.5%) in the trailing 7-day window;
+                                  Coverage: 1847/2099 joined worker calls (88.0%) in the trailing 7-day window;
                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                   First seen: 2026-09-27T17:53:48.271Z.
@@ -595,11 +658,17 @@ evidence_coverage_revision:
 
                                   Evidence coverage reopened 2026-11-30T15:17:43.464Z: 88.5% (1922/2172); window
                                   2026-11-23T15:17:43.464Z through 2026-11-30T15:17:43.464Z; overrides rejected.
+
+                                  Evidence coverage reopened 2026-12-01T06:27:17.257Z: 87.9% (1835/2087); window
+                                  2026-11-24T06:27:17.257Z through 2026-12-01T06:27:17.257Z; overrides rejected.
+
+                                  Evidence coverage reopened 2026-12-01T13:14:06.423Z: 88.0% (1847/2099); window
+                                  2026-11-24T13:14:06.423Z through 2026-12-01T13:14:06.423Z; overrides rejected.
                                 attachments: []
 
                                 origin: cli
 
-                                status: new
+                                status: rejected
 
                                 reply_to: null
 
@@ -615,11 +684,11 @@ evidence_coverage_revision:
 
                                 answered_by: null
 
-                                evidence_coverage_last_reopened: "88.5"
+                                evidence_coverage_last_reopened: "88.0"
 
                                 evidence_coverage_revision:
                                   version: 1
-                                  mainSha: cb71fc2a1cb315cc66d5e7b6840c06936858acdc
+                                  mainSha: 83606ee49be1210cf73d0c097226ca246cad3e32
                                   expectedRecord: >
                                     id: evidence-coverage-inbox-draft-served-model
 
@@ -629,7 +698,7 @@ evidence_coverage_revision:
                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                       `inbox-draft`, field `servedModel`.
 
-                                      Coverage: 1913/2163 joined worker calls (88.4%) in the trailing 7-day window;
+                                      Coverage: 1835/2087 joined worker calls (87.9%) in the trailing 7-day window;
                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                       First seen: 2026-09-27T17:53:48.271Z.
@@ -654,6 +723,12 @@ evidence_coverage_revision:
 
                                       Evidence coverage reopened 2026-11-30T06:52:15.825Z: 88.4% (1913/2163); window
                                       2026-11-23T06:52:15.825Z through 2026-11-30T06:52:15.825Z; overrides rejected.
+
+                                      Evidence coverage reopened 2026-11-30T15:17:43.464Z: 88.5% (1922/2172); window
+                                      2026-11-23T15:17:43.464Z through 2026-11-30T15:17:43.464Z; overrides rejected.
+
+                                      Evidence coverage reopened 2026-12-01T06:27:17.257Z: 87.9% (1835/2087); window
+                                      2026-11-24T06:27:17.257Z through 2026-12-01T06:27:17.257Z; overrides rejected.
                                     attachments: []
 
                                     origin: cli
@@ -674,11 +749,11 @@ evidence_coverage_revision:
 
                                     answered_by: null
 
-                                    evidence_coverage_last_reopened: "88.4"
+                                    evidence_coverage_last_reopened: "87.9"
 
                                     evidence_coverage_revision:
                                       version: 1
-                                      mainSha: 8fcdec01e542ec7d3b078ad17028d6c0cff6d009
+                                      mainSha: a0366d420e480c7400c91637179c35a73fe5eb12
                                       expectedRecord: >
                                         id: evidence-coverage-inbox-draft-served-model
 
@@ -688,7 +763,7 @@ evidence_coverage_revision:
                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                           `inbox-draft`, field `servedModel`.
 
-                                          Coverage: 1939/2190 joined worker calls (88.5%) in the trailing 7-day window;
+                                          Coverage: 1874/2124 joined worker calls (88.2%) in the trailing 7-day window;
                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                           First seen: 2026-09-27T17:53:48.271Z.
@@ -710,6 +785,12 @@ evidence_coverage_revision:
 
                                           Evidence coverage reopened 2026-11-30T00:03:43.725Z: 88.5% (1939/2190); window
                                           2026-11-23T00:03:43.725Z through 2026-11-30T00:03:43.725Z; overrides rejected.
+
+                                          Evidence coverage reopened 2026-11-30T06:52:15.825Z: 88.4% (1913/2163); window
+                                          2026-11-23T06:52:15.825Z through 2026-11-30T06:52:15.825Z; overrides rejected.
+
+                                          Evidence coverage reopened 2026-11-30T15:17:43.464Z: 88.5% (1922/2172); window
+                                          2026-11-23T15:17:43.464Z through 2026-11-30T15:17:43.464Z; overrides rejected.
                                         attachments: []
 
                                         origin: cli
@@ -734,7 +815,7 @@ evidence_coverage_revision:
 
                                         evidence_coverage_revision:
                                           version: 1
-                                          mainSha: c0ecb6fe77afb2137f2c6414c7c188254690ac31
+                                          mainSha: 2e873a240737567ed30c97ca229913acb5b0675e
                                           expectedRecord: >
                                             id: evidence-coverage-inbox-draft-served-model
 
@@ -744,7 +825,7 @@ evidence_coverage_revision:
                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                               `inbox-draft`, field `servedModel`.
 
-                                              Coverage: 1959/2190 joined worker calls (89.5%) in the trailing 7-day window;
+                                              Coverage: 1922/2172 joined worker calls (88.5%) in the trailing 7-day window;
                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                               First seen: 2026-09-27T17:53:48.271Z.
@@ -763,11 +844,20 @@ evidence_coverage_revision:
 
                                               Evidence coverage reopened 2026-11-29T05:07:01.435Z: 89.5% (2039/2279); window
                                               2026-11-22T05:07:01.435Z through 2026-11-29T05:07:01.435Z; overrides rejected.
+
+                                              Evidence coverage reopened 2026-11-30T00:03:43.725Z: 88.5% (1939/2190); window
+                                              2026-11-23T00:03:43.725Z through 2026-11-30T00:03:43.725Z; overrides rejected.
+
+                                              Evidence coverage reopened 2026-11-30T06:52:15.825Z: 88.4% (1913/2163); window
+                                              2026-11-23T06:52:15.825Z through 2026-11-30T06:52:15.825Z; overrides rejected.
+
+                                              Evidence coverage reopened 2026-11-30T15:17:43.464Z: 88.5% (1922/2172); window
+                                              2026-11-23T15:17:43.464Z through 2026-11-30T15:17:43.464Z; overrides rejected.
                                             attachments: []
 
                                             origin: cli
 
-                                            status: rejected
+                                            status: new
 
                                             reply_to: null
 
@@ -783,11 +873,11 @@ evidence_coverage_revision:
 
                                             answered_by: null
 
-                                            evidence_coverage_last_reopened: "89.5"
+                                            evidence_coverage_last_reopened: "88.5"
 
                                             evidence_coverage_revision:
                                               version: 1
-                                              mainSha: 6548df45ef04257c29668ae12e075bb4bb7b2471
+                                              mainSha: cb71fc2a1cb315cc66d5e7b6840c06936858acdc
                                               expectedRecord: >
                                                 id: evidence-coverage-inbox-draft-served-model
 
@@ -797,7 +887,7 @@ evidence_coverage_revision:
                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                   `inbox-draft`, field `servedModel`.
 
-                                                  Coverage: 1968/2204 joined worker calls (89.3%) in the trailing 7-day window;
+                                                  Coverage: 1913/2163 joined worker calls (88.4%) in the trailing 7-day window;
                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                   First seen: 2026-09-27T17:53:48.271Z.
@@ -816,11 +906,17 @@ evidence_coverage_revision:
 
                                                   Evidence coverage reopened 2026-11-29T05:07:01.435Z: 89.5% (2039/2279); window
                                                   2026-11-22T05:07:01.435Z through 2026-11-29T05:07:01.435Z; overrides rejected.
+
+                                                  Evidence coverage reopened 2026-11-30T00:03:43.725Z: 88.5% (1939/2190); window
+                                                  2026-11-23T00:03:43.725Z through 2026-11-30T00:03:43.725Z; overrides rejected.
+
+                                                  Evidence coverage reopened 2026-11-30T06:52:15.825Z: 88.4% (1913/2163); window
+                                                  2026-11-23T06:52:15.825Z through 2026-11-30T06:52:15.825Z; overrides rejected.
                                                 attachments: []
 
                                                 origin: cli
 
-                                                status: new
+                                                status: rejected
 
                                                 reply_to: null
 
@@ -836,11 +932,11 @@ evidence_coverage_revision:
 
                                                 answered_by: null
 
-                                                evidence_coverage_last_reopened: "89.5"
+                                                evidence_coverage_last_reopened: "88.4"
 
                                                 evidence_coverage_revision:
                                                   version: 1
-                                                  mainSha: fb6938cca8b4442cec7cff650ab9ae98e7d55bf1
+                                                  mainSha: 8fcdec01e542ec7d3b078ad17028d6c0cff6d009
                                                   expectedRecord: >
                                                     id: evidence-coverage-inbox-draft-served-model
 
@@ -850,7 +946,7 @@ evidence_coverage_revision:
                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                       `inbox-draft`, field `servedModel`.
 
-                                                      Coverage: 2039/2279 joined worker calls (89.5%) in the trailing 7-day window;
+                                                      Coverage: 1939/2190 joined worker calls (88.5%) in the trailing 7-day window;
                                                       below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                       First seen: 2026-09-27T17:53:48.271Z.
@@ -869,11 +965,14 @@ evidence_coverage_revision:
 
                                                       Evidence coverage reopened 2026-11-29T05:07:01.435Z: 89.5% (2039/2279); window
                                                       2026-11-22T05:07:01.435Z through 2026-11-29T05:07:01.435Z; overrides rejected.
+
+                                                      Evidence coverage reopened 2026-11-30T00:03:43.725Z: 88.5% (1939/2190); window
+                                                      2026-11-23T00:03:43.725Z through 2026-11-30T00:03:43.725Z; overrides rejected.
                                                     attachments: []
 
                                                     origin: cli
 
-                                                    status: new
+                                                    status: rejected
 
                                                     reply_to: null
 
@@ -889,11 +988,11 @@ evidence_coverage_revision:
 
                                                     answered_by: null
 
-                                                    evidence_coverage_last_reopened: "89.5"
+                                                    evidence_coverage_last_reopened: "88.5"
 
                                                     evidence_coverage_revision:
                                                       version: 1
-                                                      mainSha: 20f8c7bcaba1cfe061e429917ccc642c9cae37e5
+                                                      mainSha: c0ecb6fe77afb2137f2c6414c7c188254690ac31
                                                       expectedRecord: >
                                                         id: evidence-coverage-inbox-draft-served-model
 
@@ -903,7 +1002,7 @@ evidence_coverage_revision:
                                                           Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                           `inbox-draft`, field `servedModel`.
 
-                                                          Coverage: 2012/2253 joined worker calls (89.3%) in the trailing 7-day window;
+                                                          Coverage: 1959/2190 joined worker calls (89.5%) in the trailing 7-day window;
                                                           below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                           First seen: 2026-09-27T17:53:48.271Z.
@@ -919,6 +1018,9 @@ evidence_coverage_revision:
 
                                                           Evidence coverage reopened 2026-11-28T13:25:35.372Z: 88.0% (1935/2199); window
                                                           2026-11-21T13:25:35.372Z through 2026-11-28T13:25:35.372Z; overrides rejected.
+
+                                                          Evidence coverage reopened 2026-11-29T05:07:01.435Z: 89.5% (2039/2279); window
+                                                          2026-11-22T05:07:01.435Z through 2026-11-29T05:07:01.435Z; overrides rejected.
                                                         attachments: []
 
                                                         origin: cli
@@ -939,11 +1041,11 @@ evidence_coverage_revision:
 
                                                         answered_by: null
 
-                                                        evidence_coverage_last_reopened: "88.0"
+                                                        evidence_coverage_last_reopened: "89.5"
 
                                                         evidence_coverage_revision:
                                                           version: 1
-                                                          mainSha: 10cc1441947a602f7fde65fb3e48ddf84b84e55d
+                                                          mainSha: 6548df45ef04257c29668ae12e075bb4bb7b2471
                                                           expectedRecord: >
                                                             id: evidence-coverage-inbox-draft-served-model
 
@@ -953,7 +1055,7 @@ evidence_coverage_revision:
                                                               Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                               `inbox-draft`, field `servedModel`.
 
-                                                              Coverage: 1935/2199 joined worker calls (88.0%) in the trailing 7-day window;
+                                                              Coverage: 1968/2204 joined worker calls (89.3%) in the trailing 7-day window;
                                                               below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                               First seen: 2026-09-27T17:53:48.271Z.
@@ -969,6 +1071,9 @@ evidence_coverage_revision:
 
                                                               Evidence coverage reopened 2026-11-28T13:25:35.372Z: 88.0% (1935/2199); window
                                                               2026-11-21T13:25:35.372Z through 2026-11-28T13:25:35.372Z; overrides rejected.
+
+                                                              Evidence coverage reopened 2026-11-29T05:07:01.435Z: 89.5% (2039/2279); window
+                                                              2026-11-22T05:07:01.435Z through 2026-11-29T05:07:01.435Z; overrides rejected.
                                                             attachments: []
 
                                                             origin: cli
@@ -989,11 +1094,11 @@ evidence_coverage_revision:
 
                                                             answered_by: null
 
-                                                            evidence_coverage_last_reopened: "88.0"
+                                                            evidence_coverage_last_reopened: "89.5"
 
                                                             evidence_coverage_revision:
                                                               version: 1
-                                                              mainSha: b49448e4e82538c73c7b33d04d0b0f98f0c226a0
+                                                              mainSha: fb6938cca8b4442cec7cff650ab9ae98e7d55bf1
                                                               expectedRecord: >
                                                                 id: evidence-coverage-inbox-draft-served-model
 
@@ -1003,7 +1108,7 @@ evidence_coverage_revision:
                                                                   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                   `inbox-draft`, field `servedModel`.
 
-                                                                  Coverage: 1799/2110 joined worker calls (85.3%) in the trailing 7-day window;
+                                                                  Coverage: 2039/2279 joined worker calls (89.5%) in the trailing 7-day window;
                                                                   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                   First seen: 2026-09-27T17:53:48.271Z.
@@ -1016,11 +1121,17 @@ evidence_coverage_revision:
 
                                                                   Evidence coverage reopened 2026-11-28T06:02:52.270Z: 85.3% (1799/2110); window
                                                                   2026-11-21T06:02:52.270Z through 2026-11-28T06:02:52.270Z; overrides rejected.
+
+                                                                  Evidence coverage reopened 2026-11-28T13:25:35.372Z: 88.0% (1935/2199); window
+                                                                  2026-11-21T13:25:35.372Z through 2026-11-28T13:25:35.372Z; overrides rejected.
+
+                                                                  Evidence coverage reopened 2026-11-29T05:07:01.435Z: 89.5% (2039/2279); window
+                                                                  2026-11-22T05:07:01.435Z through 2026-11-29T05:07:01.435Z; overrides rejected.
                                                                 attachments: []
 
                                                                 origin: cli
 
-                                                                status: rejected
+                                                                status: new
 
                                                                 reply_to: null
 
@@ -1036,11 +1147,11 @@ evidence_coverage_revision:
 
                                                                 answered_by: null
 
-                                                                evidence_coverage_last_reopened: "85.3"
+                                                                evidence_coverage_last_reopened: "89.5"
 
                                                                 evidence_coverage_revision:
                                                                   version: 1
-                                                                  mainSha: 06f2e72d4b014105c8cb6aff381cd4d1a0abcbdb
+                                                                  mainSha: 20f8c7bcaba1cfe061e429917ccc642c9cae37e5
                                                                   expectedRecord: >
                                                                     id: evidence-coverage-inbox-draft-served-model
 
@@ -1050,8 +1161,8 @@ evidence_coverage_revision:
                                                                       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
                                                                       `inbox-draft`, field `servedModel`.
 
-                                                                      Coverage: 0/96 joined worker calls (0.0%) in the trailing 7-day window; the
-                                                                      field is absent: no row in the window records it.
+                                                                      Coverage: 2012/2253 joined worker calls (89.3%) in the trailing 7-day window;
+                                                                      below the field's 90.0% floor — a chronic gap no baseline excuses.
 
                                                                       First seen: 2026-09-27T17:53:48.271Z.
 
@@ -1060,6 +1171,12 @@ evidence_coverage_revision:
                                                                       lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
                                                                       reads), or record why this lane legitimately lacks it. The evidence-coverage
                                                                       gardener updates this entry in place while the gap persists.
+
+                                                                      Evidence coverage reopened 2026-11-28T06:02:52.270Z: 85.3% (1799/2110); window
+                                                                      2026-11-21T06:02:52.270Z through 2026-11-28T06:02:52.270Z; overrides rejected.
+
+                                                                      Evidence coverage reopened 2026-11-28T13:25:35.372Z: 88.0% (1935/2199); window
+                                                                      2026-11-21T13:25:35.372Z through 2026-11-28T13:25:35.372Z; overrides rejected.
                                                                     attachments: []
 
                                                                     origin: cli
@@ -1079,19 +1196,214 @@ evidence_coverage_revision:
                                                                     thread_id: null
 
                                                                     answered_by: null
+
+                                                                    evidence_coverage_last_reopened: "88.0"
+
+                                                                    evidence_coverage_revision:
+                                                                      version: 1
+                                                                      mainSha: 10cc1441947a602f7fde65fb3e48ddf84b84e55d
+                                                                      expectedRecord: >
+                                                                        id: evidence-coverage-inbox-draft-served-model
+
+                                                                        ts: 2026-09-27T17:53:52.249Z
+
+                                                                        raw: >-
+                                                                          Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                          `inbox-draft`, field `servedModel`.
+
+                                                                          Coverage: 1935/2199 joined worker calls (88.0%) in the trailing 7-day window;
+                                                                          below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                          First seen: 2026-09-27T17:53:48.271Z.
+
+
+                                                                          This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                          lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                          reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                          gardener updates this entry in place while the gap persists.
+
+                                                                          Evidence coverage reopened 2026-11-28T06:02:52.270Z: 85.3% (1799/2110); window
+                                                                          2026-11-21T06:02:52.270Z through 2026-11-28T06:02:52.270Z; overrides rejected.
+
+                                                                          Evidence coverage reopened 2026-11-28T13:25:35.372Z: 88.0% (1935/2199); window
+                                                                          2026-11-21T13:25:35.372Z through 2026-11-28T13:25:35.372Z; overrides rejected.
+                                                                        attachments: []
+
+                                                                        origin: cli
+
+                                                                        status: new
+
+                                                                        reply_to: null
+
+                                                                        proposal_pr: null
+
+                                                                        summary: null
+
+                                                                        expansion: null
+
+                                                                        submission_key: null
+
+                                                                        thread_id: null
+
+                                                                        answered_by: null
+
+                                                                        evidence_coverage_last_reopened: "88.0"
+
+                                                                        evidence_coverage_revision:
+                                                                          version: 1
+                                                                          mainSha: b49448e4e82538c73c7b33d04d0b0f98f0c226a0
+                                                                          expectedRecord: >
+                                                                            id: evidence-coverage-inbox-draft-served-model
+
+                                                                            ts: 2026-09-27T17:53:52.249Z
+
+                                                                            raw: >-
+                                                                              Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                              `inbox-draft`, field `servedModel`.
+
+                                                                              Coverage: 1799/2110 joined worker calls (85.3%) in the trailing 7-day window;
+                                                                              below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+                                                                              First seen: 2026-09-27T17:53:48.271Z.
+
+
+                                                                              This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                              lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                              reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                              gardener updates this entry in place while the gap persists.
+
+                                                                              Evidence coverage reopened 2026-11-28T06:02:52.270Z: 85.3% (1799/2110); window
+                                                                              2026-11-21T06:02:52.270Z through 2026-11-28T06:02:52.270Z; overrides rejected.
+                                                                            attachments: []
+
+                                                                            origin: cli
+
+                                                                            status: rejected
+
+                                                                            reply_to: null
+
+                                                                            proposal_pr: null
+
+                                                                            summary: null
+
+                                                                            expansion: null
+
+                                                                            submission_key: null
+
+                                                                            thread_id: null
+
+                                                                            answered_by: null
+
+                                                                            evidence_coverage_last_reopened: "85.3"
+
+                                                                            evidence_coverage_revision:
+                                                                              version: 1
+                                                                              mainSha: 06f2e72d4b014105c8cb6aff381cd4d1a0abcbdb
+                                                                              expectedRecord: >
+                                                                                id: evidence-coverage-inbox-draft-served-model
+
+                                                                                ts: 2026-09-27T17:53:52.249Z
+
+                                                                                raw: >-
+                                                                                  Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+                                                                                  `inbox-draft`, field `servedModel`.
+
+                                                                                  Coverage: 0/96 joined worker calls (0.0%) in the trailing 7-day window; the
+                                                                                  field is absent: no row in the window records it.
+
+                                                                                  First seen: 2026-09-27T17:53:48.271Z.
+
+
+                                                                                  This follow-up never gates a PR or blocks work. Restore the field at the
+                                                                                  lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+                                                                                  reads), or record why this lane legitimately lacks it. The evidence-coverage
+                                                                                  gardener updates this entry in place while the gap persists.
+                                                                                attachments: []
+
+                                                                                origin: cli
+
+                                                                                status: rejected
+
+                                                                                reply_to: null
+
+                                                                                proposal_pr: null
+
+                                                                                summary: null
+
+                                                                                expansion: null
+
+                                                                                submission_key: null
+
+                                                                                thread_id: null
+
+                                                                                answered_by: null
+                                                                              expectedPlan:
+                                                                                plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                                plan/tasks.d: 22dc57280c137a7f6d0c7e56a85471bd235998e1
+                                                                              measurement:
+                                                                                lane: inbox-draft
+                                                                                field: servedModel
+                                                                                observed: 1799
+                                                                                denominator: 2110
+                                                                                floor: 0.9
+                                                                                baseline: 0.9199663016006739
+                                                                                at: 2026-11-28T06:02:52.270Z
+                                                                                since: 2026-11-21T06:02:52.270Z
+                                                                                line: "Coverage: 1799/2110 joined worker calls (85.3%) in the trailing 7-day
+                                                                                  window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                                  excuses."
+                                                                              closure:
+                                                                                eligible: true
+                                                                                reason: rejected with a measured gap
+                                                                          expectedPlan:
+                                                                            plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                            plan/tasks.d: 22dc57280c137a7f6d0c7e56a85471bd235998e1
+                                                                          measurement:
+                                                                            lane: inbox-draft
+                                                                            field: servedModel
+                                                                            observed: 1935
+                                                                            denominator: 2199
+                                                                            floor: 0.9
+                                                                            baseline: 0.9199663016006739
+                                                                            at: 2026-11-28T13:25:35.372Z
+                                                                            since: 2026-11-21T13:25:35.372Z
+                                                                            line: "Coverage: 1935/2199 joined worker calls (88.0%) in the trailing 7-day
+                                                                              window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                              excuses."
+                                                                          closure:
+                                                                            eligible: true
+                                                                            reason: rejected with a measured gap
+                                                                      expectedPlan:
+                                                                        plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+                                                                        plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+                                                                      measurement:
+                                                                        lane: inbox-draft
+                                                                        field: servedModel
+                                                                        observed: 2012
+                                                                        denominator: 2253
+                                                                        floor: 0.9
+                                                                        baseline: 0.9199663016006739
+                                                                        at: 2026-11-28T21:39:51.696Z
+                                                                        since: 2026-11-21T21:39:51.696Z
+                                                                        line: "Coverage: 2012/2253 joined worker calls (89.3%) in the trailing 7-day
+                                                                          window; below the field's 90.0% floor — a chronic gap no baseline
+                                                                          excuses."
+                                                                      closure:
+                                                                        eligible: false
+                                                                        reason: record is open
                                                                   expectedPlan:
                                                                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                    plan/tasks.d: 22dc57280c137a7f6d0c7e56a85471bd235998e1
+                                                                    plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                                                   measurement:
                                                                     lane: inbox-draft
                                                                     field: servedModel
-                                                                    observed: 1799
-                                                                    denominator: 2110
+                                                                    observed: 2039
+                                                                    denominator: 2279
                                                                     floor: 0.9
                                                                     baseline: 0.9199663016006739
-                                                                    at: 2026-11-28T06:02:52.270Z
-                                                                    since: 2026-11-21T06:02:52.270Z
-                                                                    line: "Coverage: 1799/2110 joined worker calls (85.3%) in the trailing 7-day
+                                                                    at: 2026-11-29T05:07:01.435Z
+                                                                    since: 2026-11-22T05:07:01.435Z
+                                                                    line: "Coverage: 2039/2279 joined worker calls (89.5%) in the trailing 7-day
                                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                                       excuses."
                                                                   closure:
@@ -1099,35 +1411,35 @@ evidence_coverage_revision:
                                                                     reason: rejected with a measured gap
                                                               expectedPlan:
                                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                                                                plan/tasks.d: 22dc57280c137a7f6d0c7e56a85471bd235998e1
+                                                                plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                                               measurement:
                                                                 lane: inbox-draft
                                                                 field: servedModel
-                                                                observed: 1935
-                                                                denominator: 2199
+                                                                observed: 1968
+                                                                denominator: 2204
                                                                 floor: 0.9
                                                                 baseline: 0.9199663016006739
-                                                                at: 2026-11-28T13:25:35.372Z
-                                                                since: 2026-11-21T13:25:35.372Z
-                                                                line: "Coverage: 1935/2199 joined worker calls (88.0%) in the trailing 7-day
+                                                                at: 2026-11-29T11:39:43.373Z
+                                                                since: 2026-11-22T11:39:43.373Z
+                                                                line: "Coverage: 1968/2204 joined worker calls (89.3%) in the trailing 7-day
                                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                                   excuses."
                                                               closure:
-                                                                eligible: true
-                                                                reason: rejected with a measured gap
+                                                                eligible: false
+                                                                reason: record is open
                                                           expectedPlan:
                                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
                                                             plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                                           measurement:
                                                             lane: inbox-draft
                                                             field: servedModel
-                                                            observed: 2012
-                                                            denominator: 2253
+                                                            observed: 1959
+                                                            denominator: 2190
                                                             floor: 0.9
                                                             baseline: 0.9199663016006739
-                                                            at: 2026-11-28T21:39:51.696Z
-                                                            since: 2026-11-21T21:39:51.696Z
-                                                            line: "Coverage: 2012/2253 joined worker calls (89.3%) in the trailing 7-day
+                                                            at: 2026-11-29T17:40:58.551Z
+                                                            since: 2026-11-22T17:40:58.551Z
+                                                            line: "Coverage: 1959/2190 joined worker calls (89.5%) in the trailing 7-day
                                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                                               excuses."
                                                           closure:
@@ -1139,13 +1451,13 @@ evidence_coverage_revision:
                                                       measurement:
                                                         lane: inbox-draft
                                                         field: servedModel
-                                                        observed: 2039
-                                                        denominator: 2279
+                                                        observed: 1939
+                                                        denominator: 2190
                                                         floor: 0.9
                                                         baseline: 0.9199663016006739
-                                                        at: 2026-11-29T05:07:01.435Z
-                                                        since: 2026-11-22T05:07:01.435Z
-                                                        line: "Coverage: 2039/2279 joined worker calls (89.5%) in the trailing 7-day
+                                                        at: 2026-11-30T00:03:43.725Z
+                                                        since: 2026-11-23T00:03:43.725Z
+                                                        line: "Coverage: 1939/2190 joined worker calls (88.5%) in the trailing 7-day
                                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                                           excuses."
                                                       closure:
@@ -1157,67 +1469,67 @@ evidence_coverage_revision:
                                                   measurement:
                                                     lane: inbox-draft
                                                     field: servedModel
-                                                    observed: 1968
-                                                    denominator: 2204
+                                                    observed: 1913
+                                                    denominator: 2163
                                                     floor: 0.9
                                                     baseline: 0.9199663016006739
-                                                    at: 2026-11-29T11:39:43.373Z
-                                                    since: 2026-11-22T11:39:43.373Z
-                                                    line: "Coverage: 1968/2204 joined worker calls (89.3%) in the trailing 7-day
+                                                    at: 2026-11-30T06:52:15.825Z
+                                                    since: 2026-11-23T06:52:15.825Z
+                                                    line: "Coverage: 1913/2163 joined worker calls (88.4%) in the trailing 7-day
                                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                                       excuses."
                                                   closure:
-                                                    eligible: false
-                                                    reason: record is open
+                                                    eligible: true
+                                                    reason: rejected with a measured gap
                                               expectedPlan:
                                                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
                                                 plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                               measurement:
                                                 lane: inbox-draft
                                                 field: servedModel
-                                                observed: 1959
-                                                denominator: 2190
+                                                observed: 1922
+                                                denominator: 2172
                                                 floor: 0.9
                                                 baseline: 0.9199663016006739
-                                                at: 2026-11-29T17:40:58.551Z
-                                                since: 2026-11-22T17:40:58.551Z
-                                                line: "Coverage: 1959/2190 joined worker calls (89.5%) in the trailing 7-day
+                                                at: 2026-11-30T15:17:43.464Z
+                                                since: 2026-11-23T15:17:43.464Z
+                                                line: "Coverage: 1922/2172 joined worker calls (88.5%) in the trailing 7-day
                                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                                   excuses."
                                               closure:
-                                                eligible: false
-                                                reason: record is open
+                                                eligible: true
+                                                reason: rejected with a measured gap
                                           expectedPlan:
                                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
                                             plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                           measurement:
                                             lane: inbox-draft
                                             field: servedModel
-                                            observed: 1939
-                                            denominator: 2190
+                                            observed: 1874
+                                            denominator: 2124
                                             floor: 0.9
                                             baseline: 0.9199663016006739
-                                            at: 2026-11-30T00:03:43.725Z
-                                            since: 2026-11-23T00:03:43.725Z
-                                            line: "Coverage: 1939/2190 joined worker calls (88.5%) in the trailing 7-day
+                                            at: 2026-11-30T21:53:49.521Z
+                                            since: 2026-11-23T21:53:49.521Z
+                                            line: "Coverage: 1874/2124 joined worker calls (88.2%) in the trailing 7-day
                                               window; below the field's 90.0% floor — a chronic gap no baseline
                                               excuses."
                                           closure:
-                                            eligible: true
-                                            reason: rejected with a measured gap
+                                            eligible: false
+                                            reason: record is open
                                       expectedPlan:
                                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
                                         plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
                                       measurement:
                                         lane: inbox-draft
                                         field: servedModel
-                                        observed: 1913
-                                        denominator: 2163
+                                        observed: 1835
+                                        denominator: 2087
                                         floor: 0.9
                                         baseline: 0.9199663016006739
-                                        at: 2026-11-30T06:52:15.825Z
-                                        since: 2026-11-23T06:52:15.825Z
-                                        line: "Coverage: 1913/2163 joined worker calls (88.4%) in the trailing 7-day
+                                        at: 2026-12-01T06:27:17.257Z
+                                        since: 2026-11-24T06:27:17.257Z
+                                        line: "Coverage: 1835/2087 joined worker calls (87.9%) in the trailing 7-day
                                           window; below the field's 90.0% floor — a chronic gap no baseline
                                           excuses."
                                       closure:
@@ -1229,13 +1541,13 @@ evidence_coverage_revision:
                                   measurement:
                                     lane: inbox-draft
                                     field: servedModel
-                                    observed: 1922
-                                    denominator: 2172
+                                    observed: 1847
+                                    denominator: 2099
                                     floor: 0.9
                                     baseline: 0.9199663016006739
-                                    at: 2026-11-30T15:17:43.464Z
-                                    since: 2026-11-23T15:17:43.464Z
-                                    line: "Coverage: 1922/2172 joined worker calls (88.5%) in the trailing 7-day
+                                    at: 2026-12-01T13:14:06.423Z
+                                    since: 2026-11-24T13:14:06.423Z
+                                    line: "Coverage: 1847/2099 joined worker calls (88.0%) in the trailing 7-day
                                       window; below the field's 90.0% floor — a chronic gap no baseline
                                       excuses."
                                   closure:
@@ -1247,31 +1559,31 @@ evidence_coverage_revision:
                               measurement:
                                 lane: inbox-draft
                                 field: servedModel
-                                observed: 1874
-                                denominator: 2124
+                                observed: 1707
+                                denominator: 1959
                                 floor: 0.9
                                 baseline: 0.9199663016006739
-                                at: 2026-11-30T21:53:49.521Z
-                                since: 2026-11-23T21:53:49.521Z
-                                line: "Coverage: 1874/2124 joined worker calls (88.2%) in the trailing 7-day
+                                at: 2026-12-01T19:56:47.357Z
+                                since: 2026-11-24T19:56:47.357Z
+                                line: "Coverage: 1707/1959 joined worker calls (87.1%) in the trailing 7-day
                                   window; below the field's 90.0% floor — a chronic gap no baseline
                                   excuses."
                               closure:
-                                eligible: false
-                                reason: record is open
+                                eligible: true
+                                reason: rejected with a measured gap
                           expectedPlan:
                             plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                            plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+                            plan/tasks.d: b27708e6ebf8f4fa7e3995bdd17953eb4ca37414
                           measurement:
                             lane: inbox-draft
                             field: servedModel
-                            observed: 1835
-                            denominator: 2087
+                            observed: 1135
+                            denominator: 1275
                             floor: 0.9
                             baseline: 0.9199663016006739
-                            at: 2026-12-01T06:27:17.257Z
-                            since: 2026-11-24T06:27:17.257Z
-                            line: "Coverage: 1835/2087 joined worker calls (87.9%) in the trailing 7-day
+                            at: 2026-12-03T10:31:18.169Z
+                            since: 2026-11-26T10:31:18.169Z
+                            line: "Coverage: 1135/1275 joined worker calls (89.0%) in the trailing 7-day
                               window; below the field's 90.0% floor — a chronic gap no baseline
                               excuses."
                           closure:
@@ -1279,17 +1591,17 @@ evidence_coverage_revision:
                             reason: rejected with a measured gap
                       expectedPlan:
                         plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                        plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+                        plan/tasks.d: 69c1a920a144fcaf3bdb7d5ba11581e27b2550cb
                       measurement:
                         lane: inbox-draft
                         field: servedModel
-                        observed: 1847
-                        denominator: 2099
+                        observed: 1073
+                        denominator: 1213
                         floor: 0.9
                         baseline: 0.9199663016006739
-                        at: 2026-12-01T13:14:06.423Z
-                        since: 2026-11-24T13:14:06.423Z
-                        line: "Coverage: 1847/2099 joined worker calls (88.0%) in the trailing 7-day
+                        at: 2026-12-03T17:52:01.827Z
+                        since: 2026-11-26T17:52:01.827Z
+                        line: "Coverage: 1073/1213 joined worker calls (88.5%) in the trailing 7-day
                           window; below the field's 90.0% floor — a chronic gap no baseline
                           excuses."
                       closure:
@@ -1297,35 +1609,35 @@ evidence_coverage_revision:
                         reason: rejected with a measured gap
                   expectedPlan:
                     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                    plan/tasks.d: dc35090862409770ecd3aa75a068830920e4bb45
+                    plan/tasks.d: 69c1a920a144fcaf3bdb7d5ba11581e27b2550cb
                   measurement:
                     lane: inbox-draft
                     field: servedModel
-                    observed: 1707
-                    denominator: 1959
+                    observed: 983
+                    denominator: 1126
                     floor: 0.9
                     baseline: 0.9199663016006739
-                    at: 2026-12-01T19:56:47.357Z
-                    since: 2026-11-24T19:56:47.357Z
-                    line: "Coverage: 1707/1959 joined worker calls (87.1%) in the trailing 7-day
+                    at: 2026-12-04T00:48:57.268Z
+                    since: 2026-11-27T00:48:57.268Z
+                    line: "Coverage: 983/1126 joined worker calls (87.3%) in the trailing 7-day
                       window; below the field's 90.0% floor — a chronic gap no baseline
                       excuses."
                   closure:
-                    eligible: true
-                    reason: rejected with a measured gap
+                    eligible: false
+                    reason: record is open
               expectedPlan:
                 plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-                plan/tasks.d: b27708e6ebf8f4fa7e3995bdd17953eb4ca37414
+                plan/tasks.d: 69c1a920a144fcaf3bdb7d5ba11581e27b2550cb
               measurement:
                 lane: inbox-draft
                 field: servedModel
-                observed: 1135
-                denominator: 1275
+                observed: 967
+                denominator: 1110
                 floor: 0.9
                 baseline: 0.9199663016006739
-                at: 2026-12-03T10:31:18.169Z
-                since: 2026-11-26T10:31:18.169Z
-                line: "Coverage: 1135/1275 joined worker calls (89.0%) in the trailing 7-day
+                at: 2026-12-04T07:23:27.748Z
+                since: 2026-11-27T07:23:27.748Z
+                line: "Coverage: 967/1110 joined worker calls (87.1%) in the trailing 7-day
                   window; below the field's 90.0% floor — a chronic gap no baseline
                   excuses."
               closure:
@@ -1337,13 +1649,13 @@ evidence_coverage_revision:
           measurement:
             lane: inbox-draft
             field: servedModel
-            observed: 1073
-            denominator: 1213
+            observed: 893
+            denominator: 1036
             floor: 0.9
             baseline: 0.9199663016006739
-            at: 2026-12-03T17:52:01.827Z
-            since: 2026-11-26T17:52:01.827Z
-            line: "Coverage: 1073/1213 joined worker calls (88.5%) in the trailing 7-day
+            at: 2026-12-04T14:23:35.605Z
+            since: 2026-11-27T14:23:35.605Z
+            line: "Coverage: 893/1036 joined worker calls (86.2%) in the trailing 7-day
               window; below the field's 90.0% floor — a chronic gap no baseline
               excuses."
           closure:
@@ -1355,31 +1667,31 @@ evidence_coverage_revision:
       measurement:
         lane: inbox-draft
         field: servedModel
-        observed: 983
-        denominator: 1126
+        observed: 906
+        denominator: 1037
         floor: 0.9
         baseline: 0.9199663016006739
-        at: 2026-12-04T00:48:57.268Z
-        since: 2026-11-27T00:48:57.268Z
-        line: "Coverage: 983/1126 joined worker calls (87.3%) in the trailing 7-day
+        at: 2026-12-04T21:04:19.538Z
+        since: 2026-11-27T21:04:19.538Z
+        line: "Coverage: 906/1037 joined worker calls (87.4%) in the trailing 7-day
           window; below the field's 90.0% floor — a chronic gap no baseline
           excuses."
       closure:
-        eligible: false
-        reason: record is open
+        eligible: true
+        reason: rejected with a measured gap
   expectedPlan:
     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
     plan/tasks.d: 69c1a920a144fcaf3bdb7d5ba11581e27b2550cb
   measurement:
     lane: inbox-draft
     field: servedModel
-    observed: 967
-    denominator: 1110
+    observed: 905
+    denominator: 1019
     floor: 0.9
     baseline: 0.9199663016006739
-    at: 2026-12-04T07:23:27.748Z
-    since: 2026-11-27T07:23:27.748Z
-    line: "Coverage: 967/1110 joined worker calls (87.1%) in the trailing 7-day
+    at: 2026-12-05T04:12:13.837Z
+    since: 2026-11-28T04:12:13.837Z
+    line: "Coverage: 905/1019 joined worker calls (88.8%) in the trailing 7-day
       window; below the field's 90.0% floor — a chronic gap no baseline
       excuses."
   closure:

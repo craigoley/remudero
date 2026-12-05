@@ -197,23 +197,28 @@ function movingCatalogs(t: TestContext, moved: { public: FixtureStatus; ops: Fix
     const landedIn = (root: string) => calls.filter((call) => call.root === root).flatMap((call) => call.inputs.map((each) => each.relPath));
     return { report, public: landedIn(publicRoot), ops: landedIn(opsRoot) };
   };
-  return { fire };
+  /** The mover's removal step landing: the public original goes, so the id is no longer in flight. */
+  const removePublicCopy = (id: string) => rmSync(join(publicRoot, shardPath(id)));
+  return { fire, removePublicCopy };
 }
 
+// Operator ruling 2026-12-04 (W1-T14857 over W1-T14827): an in-flight moved id is counted in neither catalog's
+// drift and flips in neither catalog until its public removal lands. The mover's removal is bound to the public
+// original's bytes and an edited ops copy refuses as ops_copy_differs, so both copies stay byte-fixed meanwhile.
 for (const moved of [
   { public: "queued", ops: "queued" },
   { public: "queued", ops: "merged" },
   { public: "merged", ops: "queued" },
   { public: "merged", ops: "merged" },
 ] as const) {
-  test(`W1-T14827 criterion 1: a moved id (public ${moved.public}, ops ${moved.ops}) never joins the ops landing`, async (t) => {
+  test(`W1-T14827 criterion 1: a moved id (public ${moved.public}, ops ${moved.ops}) joins neither landing while in flight`, async (t) => {
     const catalogs = movingCatalogs(t, moved);
     const credited = new Set([MOVED_ID, PUBLIC_ID, OPS_ID]);
-    const publicDrift = moved.public === "queued" ? [MOVED_ID, PUBLIC_ID] : [PUBLIC_ID];
+    const publicDrift = [PUBLIC_ID];
 
     const first = await catalogs.fire(credited);
-    assert.deepEqual([...first.report.taskIds].sort(), [...publicDrift, OPS_ID], "each drifted id is counted once");
-    assert.deepEqual(first.public, publicDrift.map(shardPath), "the moved id's public record flips with the public group");
+    assert.deepEqual([...first.report.taskIds].sort(), [...publicDrift, OPS_ID], "the in-flight id is not counted as drifted");
+    assert.deepEqual(first.public, publicDrift.map(shardPath), "the moved id's public record is not flipped while in flight");
     assert.deepEqual(first.ops, [shardPath(OPS_ID)], "the other ops record lands; the in-flight ops copy is not written");
 
     const second = await catalogs.fire(credited);
@@ -222,33 +227,50 @@ for (const moved of [
   });
 }
 
-test("W1-T14827 criterion 1: a moved id's lost-credit re-queue stays with the public group", async (t) => {
+test("W1-T14827 criterion 1: a moved id's lost-credit re-queue waits for its public removal (ruling 2026-12-04)", async (t) => {
   const catalogs = movingCatalogs(t, { public: "merged", ops: "merged" });
   const credited = Object.assign(new Set([PUBLIC_ID, OPS_ID]), {
     requeue: [{ taskId: MOVED_ID, merged: false, creditOverride: { reason: "fixture revert", pr: 1 } }],
   });
   const first = await catalogs.fire(credited);
-  assert.deepEqual(first.report.requeued, [MOVED_ID]);
+  assert.equal(first.report.requeued, undefined, "no public re-queue of an in-flight id");
   assert.deepEqual(first.ops, [shardPath(OPS_ID)]);
-  // The public group decides the re-queue: it lands there, or the public lint names it as held (the ops lint is empty).
-  assert.ok(first.public.includes(shardPath(MOVED_ID)) || first.report.held?.some((held) => held.taskId === MOVED_ID),
+  // W1-T14857: neither copy is written; the public group lands only its own drift, and nothing names the id as held.
+  assert.ok(!first.public.includes(shardPath(MOVED_ID)) && !first.report.held?.some((held) => held.taskId === MOVED_ID),
     JSON.stringify({ report: first.report, public: first.public }));
 });
 
-test("W1-T14827 criterion 3: ten drifted ops records land beside an in-flight id the ops copy already reads merged", async (t) => {
+test("W1-T14827 criterion 3: ten drifted ops records land beside an in-flight id that neither catalog flips", async (t) => {
   const opsOnly = Array.from({ length: 10 }, (_, i) => `W1-T${900100 + i}`);
   const catalogs = movingCatalogs(t, { public: "queued", ops: "merged" }, opsOnly);
   const first = await catalogs.fire(new Set([MOVED_ID, ...opsOnly]));
-  assert.equal(first.report.drift, 11);
-  assert.deepEqual(first.public, [shardPath(MOVED_ID)]);
+  assert.equal(first.report.drift, 10, "the in-flight id is not in the drift count (W1-T14857)");
+  assert.deepEqual(first.public, []);
   assert.deepEqual(first.ops, opsOnly.map(shardPath));
 });
 
-test("W1-T14827 criterion 3: an ops catalog holding only in-flight copies leaves one drifted public record landing", async (t) => {
+test("W1-T14827 criterion 3: an ops catalog holding only in-flight copies has no drift and reports clear", async (t) => {
   const catalogs = movingCatalogs(t, { public: "queued", ops: "queued" }, []);
   const first = await catalogs.fire(new Set([MOVED_ID]));
-  assert.equal(first.report.status, "landed");
-  assert.deepEqual([first.public, first.ops], [[shardPath(MOVED_ID)], []]);
+  assert.equal(first.report.status, "clear", "W1-T14857: the in-flight id flips in neither catalog");
+  assert.deepEqual([first.public, first.ops], [[], []]);
+});
+
+test("W1-T14857: once the public removal lands the moved id's ops copy flips like any ops record", async (t) => {
+  const catalogs = movingCatalogs(t, { public: "queued", ops: "queued" }, []);
+  const credited = new Set([MOVED_ID]);
+  const inFlight = await catalogs.fire(credited);
+  assert.equal(inFlight.report.status, "clear", JSON.stringify(inFlight.report));
+
+  catalogs.removePublicCopy(MOVED_ID);
+  const lifted = await catalogs.fire(credited);
+  assert.equal(lifted.report.status, "landed", JSON.stringify(lifted.report));
+  assert.deepEqual([...lifted.report.taskIds], [MOVED_ID]);
+  assert.deepEqual([lifted.public, lifted.ops], [[], [shardPath(MOVED_ID)]], "the ops copy flips; no public shard is left");
+
+  const settled = await catalogs.fire(credited);
+  assert.equal(settled.report.status, "clear", JSON.stringify(settled.report));
+  assert.deepEqual([settled.public, settled.ops], [[], []]);
 });
 
 test("W1-T3970: production adapter's omitted land seam invokes the real local landing bridge", async () => {

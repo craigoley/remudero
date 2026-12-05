@@ -82,7 +82,7 @@ test("W1-T14448 criterion 1: ledger compaction keeps plan.move.janitor_step, pla
   assert.deepEqual(archived.find(row => row.run_id === "telemetry"), telemetry);
 });
 
-test("W1-T14448 criterion 2: a janitor created in a new process resumes the wait on the step pull request the last process opened, by a direct pull read before any dry run", async t => {
+test("W1-T14448 criterion 2: a resumed open step is read before its preview-only stall observation", async t => {
   const { path } = writeLedger([], { scope: t });
   // The process that opens the step: its janitor_step row goes to the ledger, and its next tick waits on the pull.
   const first = fakeMover(() => readReleaseLedgerLines(path));

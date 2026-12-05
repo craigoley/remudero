@@ -1,5 +1,6 @@
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
+import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
@@ -2997,16 +2998,27 @@ export function withSweepTaskReaders<Args extends unknown[], Result>(
   };
 }
 
-/** Use the daemon's selected catalog snapshot for the actual judge input and the child envelope's digest. */
-export function sweepPlanContext(publicPlan: Plan, stateDir: string): Plan {
+type SweepPlanContext = { judgePlan: Plan } & (
+  | { composition: Extract<ReturnType<typeof composeSecondaryPlan>, { outcome: "ok" }> }
+  | { unbound: string }
+);
+
+/** Use the selected catalog snapshot for the judge and the fix envelope. A last-good copy can bind the
+ *  envelope because the child checks the digest against its own canonical read. */
+export function sweepPlanContext(publicPlan: Plan, stateDir: string): SweepPlanContext {
+  const publicOnly = (unbound: string): SweepPlanContext => ({ judgePlan: publicPlan, unbound });
   const ops = sweepTaskReaders.getStore()?.opsCatalogForContract;
-  if (ops === undefined) return publicPlan;
+  if (ops === undefined) return publicOnly("ops_snapshot_missing");
   const destination = planDestinationRepository(stateDir);
-  if (destination.outcome !== "named" || ops.repository !== `${destination.owner}/${destination.repo}`) return publicPlan;
+  if (destination.outcome !== "named") return publicOnly(`ops_destination_${destination.outcome}`);
+  if (ops.repository !== `${destination.owner}/${destination.repo}`) return publicOnly("ops_destination_mismatch");
   const snapshot = ops.current();
-  if (snapshot?.outcome !== "ok" || snapshot.plan === undefined || snapshot.lastGood !== undefined) return publicPlan;
+  if (snapshot === undefined) return publicOnly("ops_snapshot_missing");
+  if (snapshot.outcome !== "ok") return publicOnly(`ops_snapshot_${snapshot.outcome}`);
+  if (snapshot.plan === undefined) return publicOnly("ops_snapshot_missing");
   const composition = composeSecondaryPlan(publicPlan, snapshot.plan);
-  return composition.outcome === "ok" ? composition.plan : publicPlan;
+  if (composition.outcome !== "ok") return publicOnly("ops_composition_malformed");
+  return { judgePlan: snapshot.lastGood === undefined ? composition.plan : publicPlan, composition };
 }
 
 function reviewExpediteReason(pr: OpenPrView): string | undefined {
@@ -5336,6 +5348,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (headRef.headRefOid !== pr.headSha) {
           if (evidence.resumeCi) return { roundNotRun: true, reason: "head moved before the CI handoff resumed" };
           if (evidence.conflictGardenRound) return { roundNotRun: true, reason: "head moved before the conflict round" };
+          if (pr.pendingAnswer?.scopeAmendmentRetry) return { roundNotRun: true, reason: "head moved before the scope amendment retry" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
             readPr: async () => deps.ghJsonImpl ? ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`])
@@ -8105,6 +8118,7 @@ export function decideReviewInFlight(
 
 /** W1-T15005: the deferral row a fix round writes when a review of its head is in flight. One shape for every site. */
 export const FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP = "sweep.fix_deferred_review_in_flight";
+export const FIX_CONTEXT_DEFERRED_STEP = "sweep.fix.context_unbound";
 
 function fixWaitReviewRun(refusal: string | undefined): string | undefined {
   return refusal?.match(/^fix round waits: review (.+?) of head /)?.[1];
@@ -9983,6 +9997,7 @@ export interface OpenPrView {
    *  at cap, so the answer re-arms the rung rather than immediately re-exhausting it. Wired
    *  end-to-end and tested, but nothing populates it today. */
   pendingAnswer?: { constraint: string; resetStrikeCounter?: boolean; spent?: true; contributions?: unknown[];
+    scopeAmendmentRetry?: { headSha: string; paths: readonly string[] };
     /** W1-T15393: the fleet's unstick judge wrote the newest part of the constraint ({@link UNSTICK_ANSWERED_STEP}). */
     fleetAnswered?: true };
   /** W1-T176 — true when the ledger already carries a refusal for this exact task/PR/head/body
@@ -19285,8 +19300,8 @@ export interface SweepDeps {
    *  Production wires {@link riskJudgeHandedOffHead}; omitted, such a head is held, never armed. */
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal) => Promise<HandedOffHeadJudgment>;
   planContextDigestFor?: (pr: OpenPrView) => string | undefined;
-  /** Ops fix envelopes bind to the entire task record, while the risk judge keeps its text-only key. */
-  fixTaskContextDigestFor?: (pr: OpenPrView) => string | undefined;
+  /** Bind a hosted fix to its task record, or name the branch that left the task unbound. */
+  fixTaskContextFor?: (pr: OpenPrView) => { digest: string | undefined } | { unbound: string };
   /** W1-T5523 — where that judgment runs: off the pass, capped and bounded. Omitted, the process-wide
    *  pool, so the dedup and the cap span every pass and both sweep entrypoints. */
   handedOffHeadJudgments?: HandedOffHeadJudgmentPool;
@@ -20058,6 +20073,9 @@ export function reviewWithheldLadder(
   const exhausted = withheld.exclusionUnhonoured ||
     (withheld.eligible !== undefined && withheld.eligible.every((provider) => tried.includes(provider)));
   if (!exhausted && tried.length === 0) return undefined;
+  // PR-21708: an input whose every withheld attempt was a duration-tail stop never holds. The next review of the same
+  // input doubles its own tail bound (and arms none at the clock bound), so re-admitting it converges on a verdict.
+  if (exhausted && onlyDurationTailStops(withheld.attempts)) return undefined;
   const named = withheld.attempts.map((attempt, i) => withheldAttemptText(attempt, i + 1)).join("; ");
   return {
     rung: exhausted ? 4 : 2, attempts: withheld.attempts, excludeProviders: tried,
@@ -23127,6 +23145,7 @@ export function consumeFixCiHandoff(
 interface DetachedFixClaim {
   fixKey: string; release: () => void; abandon: AbortController; control: DetachedFixControl;
   run: <T>(fn: () => T | Promise<T>) => Promise<T>;
+  hostedFix?: { host: DetachedWorkHost; digest?: string };
 }
 
 /** W1-T15482 — THE PASS'S FIX-CLAIM SCOPE. Every FIX@head claim a pass takes is registered here until `run` takes it
@@ -28528,14 +28547,38 @@ async function runSweepPinned(
     return { ok: true, release: () => claimedReviewKeys.delete(reviewKey) };
   }
 
+  function admitFixDispatch(pr: OpenPrView, claim: DetachedFixClaim, mayHost = true): string | undefined {
+    const host = installedWorkHost;
+    const hostable = mayHost && deps.detachFixWait === true && !deps.dryRun && host?.spawnFix !== undefined ? host : undefined;
+    const context = hostable === undefined ? undefined : deps.fixTaskContextFor?.(pr);
+    // W1-T16066: an unbindable hosted fix is deferred before admission; every other fix reads the mode under admission.
+    const unbound = context !== undefined && "unbound" in context ? context.unbound : undefined;
+    if (unbound !== undefined && hostable?.mode() === "on") {
+      claim.release();
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: FIX_CONTEXT_DEFERRED_STEP,
+        pr_number: pr.prNumber, head_sha: pr.headSha, reason: unbound });
+      return `fix context unbound (${unbound}) — re-derived next pass`;
+    }
+    const admission = claimFixAdmission?.(pr);
+    if (admission?.admitted === false) {
+      claim.release();
+      return admission.reason;
+    }
+    if (hostable !== undefined && unbound === undefined && hostable.mode() === "on") {
+      claim.hostedFix = { host: hostable, digest: context !== undefined && "digest" in context ? context.digest : undefined };
+    }
+  }
+
   /** W1-T5932 — {@link detachSweepAction} for a fix dispatch: a rejection, which `dispatchFix` raises only
    *  before its `fix.dispatch` row (W1-T1127), is ledgered so the next pass does not read it as dispatched. */
   /** W1-T9114 — a fix dispatch the installed host starts as a run child. SPAWNED BEFORE THE FIX-BRANCH CLAIM: nothing here takes it, the
    *  child takes its own through the native helper once it has rechecked the PR. What this pass held is the in-process mutex key,
    *  which the registry takes over (it holds until the child settles), so a restart waits for nothing it does not own. `false`: stay in process. */
   async function hostFixDispatch(pr: OpenPrView, evidence: FixDispatchEvidence, claim: DetachedFixClaim, dedupeKey?: string): Promise<boolean | string> {
-    const host = installedWorkHost;
-    if (deps.dryRun || host?.spawnFix === undefined || host.mode() !== "on") return false;
+    const hostedFix = claim.hostedFix;
+    if (hostedFix === undefined) return false;
+    const { host, digest } = hostedFix;
+    if (host.spawnFix === undefined) return false;
     let envelope: FixDispatchEnvelope;
     const capacityKey = fixCapacityKey(pr);
     const heldAdmission = deps.fixAdmissionLockDir === undefined ? undefined : fixAdmissionLocks.get(capacityKey);
@@ -28543,7 +28586,7 @@ async function runSweepPinned(
       envelope = buildFixDispatchEnvelope(pr, withDispatchCauseProgress(pr, evidence), { fixKey: claim.fixKey, decidedAtMs: deps.now?.() ?? systemClock.now(),
         admissionSinceMs: claim.control.admissionSinceMs, fixAdmissionLockDir: deps.fixAdmissionLockDir,
         ...(heldAdmission === undefined ? {} : { fixAdmissionOwner: heldAdmission.lock.owner }),
-        planContextDigest: (deps.fixTaskContextDigestFor ?? deps.planContextDigestFor)?.(pr), dedupeKey });
+        planContextDigest: deps.fixTaskContextFor === undefined ? deps.planContextDigestFor?.(pr) : digest, dedupeKey });
     } catch (error) {
       log("sweep.fix.child_envelope_refused", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });
       return false;
@@ -28719,11 +28762,8 @@ async function runSweepPinned(
     const claim = claimFixDispatch(pr, false, true);
     if (!claim.ok) return claim.reason;
     try {
-      const admission = claimFixAdmission?.(pr);
-      if (admission?.admitted === false) {
-        claim.release();
-        return admission.reason;
-      }
+      const refusal = admitFixDispatch(pr, claim);
+      if (refusal !== undefined) return refusal;
       const evidence: FixDispatchEvidence = { unmetCriteria: pr.unmetCriteria, resumeCi: { handoff, state },
         ...(state === "red" ? { ciFailures: pr.ciFailures ?? [] } : { proofDiscrimination: handoff.proofDiscrimination }) };
       const run = (onPhase?: DetachedFixPhaseObserver, decided = evidence) => claim.run(() => deps.dispatchFix(pr, decided, onPhase, claim.control));
@@ -28854,14 +28894,12 @@ async function runSweepPinned(
     };
   }
 
-  function admitConflictWorker(pr: OpenPrView, owned?: OwnedConflictHeadKind) {
+  function admitConflictWorker(pr: OpenPrView, owned: OwnedConflictHeadKind | undefined, mayHost: boolean) {
     const claim = claimFixDispatch(owned ? { ...pr, taskId: escalationTaskIdFor(pr) } : pr);
     if (!claim.ok) return claim;
     try {
-      const admission = claimFixAdmission?.(pr);
-      if (!admission || admission.admitted) return claim;
-      claim.release();
-      return { ok: false as const, reason: admission.reason };
+      const refusal = admitFixDispatch(pr, claim, mayHost);
+      return refusal === undefined ? claim : { ok: false as const, reason: refusal };
     } catch (error) {
       claim.release();
       throw error;
@@ -31292,11 +31330,10 @@ async function runSweepPinned(
                   standDownReason = fixClaim.reason;
                   break;
                 }
-                const fixAdmission = claimFixAdmission?.(pr);
-                if (fixAdmission && !fixAdmission.admitted) {
-                  fixClaim.release();
+                const admissionRefusal = admitFixDispatch(pr, fixClaim);
+                if (admissionRefusal !== undefined) {
                   acted = false;
-                  standDownReason = fixAdmission.reason;
+                  standDownReason = admissionRefusal;
                   break;
                 }
                 if (fixRoute.dispatchRow !== undefined) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: CODE_SCANNING_FIX_DISPATCH_STEP,
@@ -31811,11 +31848,10 @@ async function runSweepPinned(
                   standDownReason = codeqlClaim.reason;
                   break;
                 }
-                const codeqlAdmission = claimFixAdmission?.(pr);
-                if (codeqlAdmission && !codeqlAdmission.admitted) {
-                  codeqlClaim.release();
+                const admissionRefusal = admitFixDispatch(pr, codeqlClaim);
+                if (admissionRefusal !== undefined) {
                   acted = false;
-                  standDownReason = codeqlAdmission.reason;
+                  standDownReason = admissionRefusal;
                   break;
                 }
                 const dedupeKey = codeqlBlockerDedupeKey(pr, codeqlAlert);
@@ -31952,8 +31988,10 @@ async function runSweepPinned(
               }
               const roundHold = await readSweepPriorRoundHold(pr);
               const refusedSameRed = sameHeadRedFixRefusal(ledgerLines, pr);
-              const scopeAmendment = ledgerLines.findLast(row => row.task_id === pr.taskId && row.step === "fix.scope_amendment" &&
-                row.head_sha === pr.headSha && (row.pr_number === undefined || Number(row.pr_number) === pr.prNumber));
+              const sameScopeHead = (row: Record<string, unknown>) => row.task_id === pr.taskId && row.head_sha === pr.headSha &&
+                (row.pr_number === undefined || Number(row.pr_number) === pr.prNumber);
+              const scopeAmendmentIndex = ledgerLines.findLastIndex(row => row.step === "fix.scope_amendment" && sameScopeHead(row));
+              const scopeAmendment = ledgerLines[scopeAmendmentIndex];
               // W1-T13865: an amendment recorded only by its URL is found by that URL, and one no pr.terminal row
               // names (reconciliation discovers only pr_url rows) by its live merge time.
               const amendmentUrl = scopeAmendment?.amendment_url ?? scopeAmendment?.amendmentUrl;
@@ -31990,11 +32028,17 @@ async function runSweepPinned(
               if (scopeAmendment?.outcome === "refused") {
                 progressParkedReason = `scope-amendment-refused: ${scopeAmendment.reason}: ${scopeAmendment.detail}`;
               }
-              if (scopeAmendment?.outcome === "refused" && scopeAmendment.reason === "path-not-changed") {
-                const paths = Array.isArray(scopeAmendment.paths) ? scopeAmendment.paths.join(", ") : scopeAmendment.detail;
-                const constraint = `Scope amendment refused (path-not-changed): ${scopeAmendment.detail}; ` +
-                  `make the edit to ${paths} and leave it saved and uncommitted, then report NEEDS_SCOPE`;
+              // The writer puts the first untouched path in detail and the whole ask in paths.
+              const retryPaths = scopeAmendment?.outcome === "refused" && scopeAmendment.reason === "path-not-changed" &&
+                typeof scopeAmendment.detail === "string" && Array.isArray(scopeAmendment.paths) &&
+                scopeAmendment.paths.every((path): path is string => typeof path === "string") && scopeAmendment.paths.includes(scopeAmendment.detail) &&
+                !ledgerLines.slice(scopeAmendmentIndex + 1).some(row => row.step === "fix.dispatch" && sameScopeHead(row))
+                ? scopeAmendment.paths : undefined;
+              if (retryPaths !== undefined) {
+                const constraint = `Scope amendment refused (path-not-changed): ${retryPaths.join(", ")}; ` +
+                  `make the edit to ${retryPaths.join(", ")} and leave it saved and uncommitted, then report NEEDS_SCOPE`;
                 pr.pendingAnswer = { ...pr.pendingAnswer,
+                  scopeAmendmentRetry: { headSha: pr.headSha, paths: retryPaths },
                   constraint: [pr.pendingAnswer?.constraint, constraint].filter(Boolean).join("\n\n") };
               }
               // PR-13039: the fix rung stands down at a head whose round handed off NEEDS_DESIGN; the hold starts on
@@ -32575,7 +32619,9 @@ async function runSweepPinned(
               // the plan-only route below is the same evidence `planRepairEvidence` dispatches without a worker.
               const planOnlyRoute = deps.dispatchPlanOnlyRepair !== undefined && !proofRepairActive &&
                 (planShardRepairDue ? proofDiscrimination : staleProofs) !== undefined;
-              if (!planOnlyRoute && standDownForPriorRound(roundHold)) break;
+              // There is no amendment to wait for after path-not-changed. The next worker must leave the missing edits.
+              const canRetryScope = retryPaths !== undefined && roundHold?.hold === "NEEDS_SCOPE" && !proofRepairActive;
+              if (!planOnlyRoute && !canRetryScope && standDownForPriorRound(roundHold)) break;
               if (!planShardRepairDue && !proofRepairFlagRung && !await askProgress()) break;
               const stall = planShardRepairDue || proofRepairFlagRung ? undefined : await takeStallRemedy(pr, ledgerLines, policy, deps);
               if (stall?.kind === "hold") {
@@ -32601,16 +32647,15 @@ async function runSweepPinned(
               // no-worker exit AND after the per-PR mutex. A duplicate in-flight fix must not burn
               // one of this pass's host slots. A host refusal releases that mutex without invoking
               // dispatch, so it spends neither a worker nor a strike.
-              const fixAdmission = claimFixAdmission?.(pr);
-              if (fixAdmission && !fixAdmission.admitted) {
-                fixClaim.release();
+              const planRepairEvidence = proofRepairActive ? undefined : planShardRepairDue ? proofDiscrimination : staleProofs;
+              const admissionRefusal = admitFixDispatch(pr, fixClaim, !deps.dispatchPlanOnlyRepair || !planRepairEvidence);
+              if (admissionRefusal !== undefined) {
                 acted = false;
-                standDownReason = fixAdmission.reason;
+                standDownReason = admissionRefusal;
                 break;
               }
               // W1-T3390 — fires here, in place of `dispatchFix` below, once the disposition
               // decision above found the body budget spent and a plan-shard repair still owed.
-              const planRepairEvidence = proofRepairActive ? undefined : planShardRepairDue ? proofDiscrimination : staleProofs;
               if (deps.dispatchPlanOnlyRepair && planRepairEvidence) {
                 const dispatchPlanOnlyRepair = deps.dispatchPlanOnlyRepair;
                 if (progressDecision?.verdict === "change-approach") planRepairEvidence.progressApproach = progressDecision.approach;
@@ -32806,7 +32851,7 @@ async function runSweepPinned(
                 standDownReason = conflictedDeclineHold.reason;
                 break;
               }
-              const conflictedFixClaim = admitConflictWorker(pr, ownedRound?.kind);
+              const conflictedFixClaim = admitConflictWorker(pr, ownedRound?.kind, true);
               if (!conflictedFixClaim.ok) {
                 acted = false;
                 refusedFixHolder = "holder" in conflictedFixClaim ? conflictedFixClaim.holder : undefined;
@@ -34458,7 +34503,7 @@ async function runSweepPinned(
         // The gardener has already judged the previous round. The ordinary claim still owns
         // exact-head exclusion, history revalidation and the fix worker slot.
         const progressing = { ...observed, progressContinue: { reason: "the conflict gardener admitted one round" } };
-        const claim = admitConflictWorker(progressing, owned.kind);
+        const claim = admitConflictWorker(progressing, owned.kind, false);
         if (!claim.ok) return { outcome: "deferred", reason: claim.reason };
         const outcome = await claim.run(() => {
           if (tier === "wedge") settleOrphanedFixSeed(observed, stale.seed, rows);

@@ -11,7 +11,7 @@ import {
   gardenEffectsPath, gardenStatePath, initialGardenState, readGardenEffects, readGardenState, writeGardenEffects,
   type GardenAction, type GardenCheckout, type GardenEffect, type GardenerDeps, type GardenSpec,
 } from "./gardener.js";
-import { medianMs } from "./gardener-runtime.js";
+import { gardenLedgerDigests, medianMs, type GardenLedgerReadStats } from "./gardener-runtime.js";
 import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
 import { readIncidentLifecycleStore, type IncidentLifecycleRecord } from "./incident-lifecycle.js";
 import { JudgeWorkerFailedError } from "./issue-revalidation-garden.js";
@@ -120,6 +120,7 @@ const EVIDENCE_STEPS = [
   "run.start", "verdict", "verdict.merged", "review.posted", "backlog.scorecard", "sweep.disposed",
   "escalation.issue_opened", "escalation.auto_resolved", "escalation.superseded", "dispatch.cost_of_delay.ready",
 ] as const;
+const QUEUE_JUDGE_LEDGER_STEPS: readonly string[] = [...OWN_STEPS, ...EVIDENCE_STEPS, PACKS_LEFT_OUT_STEP];
 /** A read window, not a policy bound: how far back evidence rows are read. */
 const EVIDENCE_WINDOW_MS = 30 * 24 * 3_600_000;
 const HOUR_MS = 3_600_000;
@@ -727,7 +728,10 @@ export async function gitFilingDates(repoRoot: string): Promise<Map<string, numb
 
 // ── prompt ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
-const packLine = (p: EvidencePack): string => JSON.stringify({ id: p.id, title: p.title, priority: p.priority, pinned: p.pinned, facts: p.facts.map((f) => ({ ref: f.ref, text: f.text, source: f.source })) });
+const packLine = (p: EvidencePack): string => JSON.stringify({
+  id: p.id, title: p.title, priority: p.priority, pinned: p.pinned, facts: p.facts,
+  allowed_outcomes: { unblocks_tasks: p.dependents, ends_incidents: p.incidents, unsticks_prs: p.prs },
+});
 
 /** The packs one prompt can hold: those left out last pass first, then lowest priority number, stopping at the first that would pass the bound. */
 function fitJudgePrompt(packs: readonly EvidencePack[], records: readonly ClassRecordReport[], bound: BoundReport, maxChars: number, carried: ReadonlySet<string> = new Set()): { prompt: string; kept: EvidencePack[]; leftOut: EvidencePack[] } {
@@ -751,7 +755,7 @@ export function judgePrompt(packs: readonly EvidencePack[], records: readonly Cl
     "",
     `THE OPERATOR'S RULE, verbatim: ${COST_OF_DELAY_RULE}.`,
     "",
-    "Propose a move only where measured evidence shows the current priority misjudges what waiting costs. Cite evidence only by the `ref` values listed under that task; a ref not in its list is refused. Do not recall facts you were not given.",
+    "Propose at most one move per listed task, and only where measured evidence shows the current priority misjudges what waiting costs. Cite at least one exact `facts[].ref` from that task. Skip tasks without citable evidence.",
     "A priority an operator pinned (`pinned: true`) is never moved to a larger number: you may propose it and the operator is asked. You may raise it (a smaller number) like any task.",
     "Priority values are plain decimals in [0, 99] with at most two decimal places. A task held by something other than its rank (`held` in its facts) will not dispatch whatever its priority.",
     "",
@@ -759,7 +763,9 @@ export function judgePrompt(packs: readonly EvidencePack[], records: readonly Cl
     record,
     `Review cost: ${bound.reviewMinutesPerShard === null ? "unmeasured" : `${bound.reviewMinutesPerShard.toFixed(1)} min per shard (${bound.reviewCostSource})`}. Larger predicted changes are kept first when a pass must defer moves.`,
     "",
-    'Answer with ONE JSON object and nothing else: {"moves":[{"id":"<task id>","priority":<number>,"reason":"<one line>","evidence":["<ref>",...],"expected_cost_of_delay":<number >= 0>,"expected_outcome":{"unblocks_tasks":["<dependent id from this task\'s dependents fact>"],"ends_incidents":["<incident fingerprint>"],"unsticks_prs":[<pr number>],"starts_within":<hours until it starts, > 0>}}]}. An empty list is a valid answer.',
+    'Answer with one JSON object containing a "moves" array. Use {"moves":[]} if no move is justified.',
+    "Each move needs the task's exact string id, numeric priority, nonempty one-line reason, evidence array of ref strings, numeric expected_cost_of_delay (at least 0), and an expected_outcome object.",
+    "In expected_outcome, give starts_within as a positive number of hours. For unblocks_tasks, ends_incidents, and unsticks_prs, copy only justified values from the corresponding allowed_outcomes array on the same task, preserving their JSON types. Use [] for each field with no justified values.",
     "",
     "QUEUED TASKS, one JSON object per line:",
     ...packs.map(packLine),
@@ -1006,7 +1012,11 @@ export function applyQueueJudgeActions(
 const fmt = (n: number | null): string => (n === null ? "none" : String(n));
 
 /** The spec's sources: production readers over `deps`, each replaceable by `overrides`. */
-export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<QueueJudgeSources> = {}): QueueJudgeSources {
+export function buildQueueJudgeSources(
+  deps: GardenerDeps,
+  overrides: Partial<QueueJudgeSources> = {},
+  observeLedgerRead?: (stats: GardenLedgerReadStats) => void,
+): QueueJudgeSources {
   const clock = overrides.clock ?? deps.clock ?? systemClock;
   const sources: QueueJudgeSources = {
     repoRoot: deps.repoRoot,
@@ -1015,7 +1025,17 @@ export function buildQueueJudgeSources(deps: GardenerDeps, overrides: Partial<Qu
     plan: () => planInventory(deps.repoRoot, deps.stateDir),
     readShard: (rel) => readFileSync(join(deps.repoRoot, rel), "utf8"),
     ledger: (steps, sinceIso) => {
-      const read = readLedgerUnionRecordsSync(deps.stateDir, { step: steps, refuseIncomplete: true, ...(sinceIso ? { sinceTs: sinceIso } : {}) });
+      // The pass's three queries share one digest per rotation; each still applies its own window.
+      const known = steps.every(step => QUEUE_JUDGE_LEDGER_STEPS.includes(step));
+      const digests = gardenLedgerDigests(deps.stateDir, {
+        reducerVersion: "1", holder: known ? "queue-judge" : "queue-judge-other",
+        steps: known ? QUEUE_JUDGE_LEDGER_STEPS : steps,
+      });
+      const read = readLedgerUnionRecordsSync(deps.stateDir, {
+        step: steps, sinceTs: sinceIso, refuseIncomplete: true, rotationRecords: digests.rotationRecords,
+      }, digests.fs);
+      const ledgerRead = digests.done();
+      observeLedgerRead?.(ledgerRead);
       if (!read.ok) throw new Error(`queue judge: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },
@@ -1048,7 +1068,13 @@ export function queueJudgeGardenSpec(
   deps: GardenerDeps,
   overrides: Partial<QueueJudgeSources> = {},
 ): GardenSpec<QueueJudgeClass, QueueJudgeInventory, QueueJudgeAction, GardenCheckout> {
-  const sources = buildQueueJudgeSources(deps, overrides);
+  let ledgerRead: GardenLedgerReadStats | undefined;
+  const sources = buildQueueJudgeSources(deps, overrides, stats => {
+    ledgerRead = {
+      ledger_bytes_read: (ledgerRead?.ledger_bytes_read ?? 0) + stats.ledger_bytes_read,
+      ledger_rotations_parsed: (ledgerRead?.ledger_rotations_parsed ?? 0) + stats.ledger_rotations_parsed,
+    };
+  });
   const clock = sources.clock;
   return {
     name: QUEUE_JUDGE_NAME,
@@ -1063,7 +1089,10 @@ export function queueJudgeGardenSpec(
       return changed >= ranking.threshold ? `due:${changed}` : `quiet:${ranking.at}`;
     },
     inventory: () => { throw new Error("the queue judge asks its judge asynchronously: drive it with runGardenAsync"); },
-    inventoryAsync: () => queueJudgeInventory(sources, deps),
+    inventoryAsync: () => {
+      ledgerRead = undefined;
+      return queueJudgeInventory(sources, deps);
+    },
     fingerprint: (i) => `${i.signature}:${i.moves.length}`,
     unfinished: (i) => i.moves.length > 0,
     candidates: (i) => i.moves,
@@ -1072,7 +1101,7 @@ export function queueJudgeGardenSpec(
         open: i.open, asked: i.asked, skipped: i.skipped ?? null, moves: i.moves.length, shadowed: i.shadowed.map((a) => a.target), escalated: i.escalated,
         refused: i.refused.length, scored: i.scored.map((o) => `${o.task_id}:${o.verdict}`), acting: plan.acting,
         deferred: i.deferred.map((a) => ({ task_id: a.target, class: a.class, expected_cost_of_delay: a.expectedCostOfDelay })),
-        bound: i.bound ?? null, records: i.records,
+        bound: i.bound ?? null, records: i.records, ...ledgerRead,
       };
       if (i.asked) deps.log(QUEUE_JUDGE_SCORECARD_STEP, card);
       return card;

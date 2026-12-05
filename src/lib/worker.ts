@@ -1320,7 +1320,8 @@ export interface SpawnWorkerArgs {
     readCodex?: (
       config: Config,
       request: Pick<CodexCapacityDeps, "requestedModel" | "requestedEffort" | "forceRefresh" | "selectedModel" |
-        "preferredModel" | "reservePercent" | "capabilities" | "codexCapability" | "economyReason" | "headroomTiming">,
+        "preferredModel" | "reservePercent" | "capabilities" | "codexCapability" | "economyReason" | "headroomTiming" |
+        "taskId" | "preferenceSource">,
     ) => Promise<ProviderCapacity>;
     /** Test seam for the selected Codex spawn; production uses the real contained CLI adapter. */
     spawnCodex?: (
@@ -2135,7 +2136,10 @@ async function applyFixLearner(input: {
   const { args, learned, seed, capability, capabilities } = input;
   let capacities = input.capacities;
   const codexIndex = capacities.findIndex((capacity) => capacity.provider === "codex");
-  if (codexIndex >= 0 && capability && !input.codexPreference && (input.only ?? "codex") === "codex") {
+  // W1-T13447: a Sol trial task keeps its assigned Sol on a fix round, so the learner stands aside from its Codex model.
+  const solTrialTask = codexIndex >= 0 && capacities[codexIndex]!.modelDecision?.solModelTrial !== undefined
+    && "assignment" in capacities[codexIndex]!.modelDecision!.solModelTrial!;
+  if (codexIndex >= 0 && capability && !input.codexPreference && !solTrialTask && (input.only ?? "codex") === "codex") {
     const current = capacities[codexIndex];
     // W1-T6360: only arms the lane's current capability row mounts compete; with no rival to the served model, no draw.
     // W1-T13450: and only those AHEAD of the served model in that row; a trailing entry is an availability fallback.
@@ -2986,7 +2990,11 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
         requestedModel: args.model,
         requestedEffort: args.effort,
-        ...(preferred ? { preferredModel: preferred } : {}),
+        // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
+        // preference says whether it is the operator's console policy or the fix learner's re-read.
+        ...(args.taskId ? { taskId: args.taskId } : {}),
+        ...(preferred ? { preferredModel: preferred,
+          preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
         reservePercent,

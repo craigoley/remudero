@@ -8,16 +8,17 @@ import { isInPlanScope } from "./plan-architect.js";
 import {
   isDemonstrationProof,
   explainUnitTestProofRefusal,
-  GREP_PROOF_FILE_TARGET_REQUIREMENT,
-  grepProofTargetNamesNoFile,
+  grepProofTargetRefusal,
   grepProofCanOnlyCertifyComments,
   isDialectPrefixed,
   parseWhitelistedProof,
   registeredSuiteTarget,
   wrappedGrepPattern,
+  type GrepProofTargetReader,
   type NameFilterResolution,
   type WhitelistedProof,
 } from "./review.js";
+export { grepProofTargetRefusal, type GrepProofTargetKind } from "./review.js";
 import {
   COMPANION_PATH_CLASSES,
   GENERATED_LEDGER_CLASSES,
@@ -58,6 +59,7 @@ export type LintCheck =
   | "proof-grep-self-certifying"
   | "proof-grep-already-true"
   | "proof-grep-comment-only"
+  | "grep-proof-bare-identifier"
   | "proof-engine-divergence"
   | "proof-scope"
   | "proof-self-path"
@@ -788,7 +790,8 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
       return;
     }
 
-    const whitelisted = parseWhitelistedProof(proof, target);
+    const whitelisted = parseWhitelistedProof(proof, target)
+      ?? parseWhitelistedProof(proof, target, opts.grepProofTargetKind);
     if (whitelisted) {
       if (whitelisted.kind === "test" && whitelisted.nameFiltered && looksLikeNonTitleBody(whitelisted.label)) {
         violations.push({
@@ -903,6 +906,7 @@ export function proofResolvabilityViolations(
     const dialect = m[1]!.toLowerCase() as "unit test" | "grep";
     const body = m[2]!.trim();
     if (shapes.some((s) => s.dialect === dialect && s.pattern.test(body))) return; // resolvable
+    if (dialect === "grep" && opts.grepProofTargetKind && parseWhitelistedProof(proof, undefined, opts.grepProofTargetKind)) return;
     if (dialect === "unit test" && !looksLikeScenarioNarrative(body)) return; // a plausible single test title
     const claimHead = (c.claim ?? "").slice(0, 60);
     const head = trimmed.slice(0, 80) + (trimmed.length > 80 ? "…" : "");
@@ -939,35 +943,10 @@ const BRE_WARNING_REMEDY: Readonly<Record<string, string>> = {
 // ── GREP-TARGET EXTENSIONLESS-FILE (W1-T3653) ───────────────────────────────
 // An injected blob/tree reader accepts extensionless files (hooks/pre-push, deploy/ scripts).
 // Without checkout facts, retain review.ts's pure has-an-extension heuristic. Directories and
-// absent paths still refuse with distinct remedies (W1-T3653).
-
-/** {@link LintOpts.grepProofTargetKind}: file accepts; directory/absent refuse distinctly.
- *  Reader `undefined` means unresolved, falling back to the extension heuristic. */
-export type GrepProofTargetKind = "file" | "directory" | "absent";
+// absent extensionless paths refuse with distinct remedies; a dotted path parses as before.
 
 /** Searchable fallback label for callers without checkout facts, including repo-free tests. */
 export const GREP_TARGET_EXTENSIONLESS = "grep-target-extensionless-heuristic";
-
-/** Shared target refusal for {@link proofGrepSafetyViolations}; undefined accepts.
- *  W1-T3653: files accept regardless of extension; directory (R-12) and absent refuse distinctly.
- *  No reader/unresolved falls back to {@link grepProofTargetNamesNoFile}. */
-export function grepProofTargetRefusal(
-  path: string,
-  readTargetKind?: (repoRelPath: string) => GrepProofTargetKind | undefined,
-): string | undefined {
-  const kind = readTargetKind?.(path);
-  if (kind === "file") return undefined;
-  if (kind === "directory") {
-    return `target \`${path}\` is a directory in this checkout — ${GREP_PROOF_FILE_TARGET_REQUIREMENT}`;
-  }
-  if (kind === "absent") {
-    return (
-      `target \`${path}\` does not exist in this checkout — a \`grep:\` proof must name a FILE that is ` +
-      "actually there; check the path for a typo (it is not being refused as a directory)"
-    );
-  }
-  return grepProofTargetNamesNoFile(path); // GREP_TARGET_EXTENSIONLESS: no reader, or an unresolved path
-}
 
 /** Every criterion whose `grep:` proof carries an unescaped BRE metacharacter. */
 export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
@@ -978,8 +957,10 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
     if (!m) continue;
     // Match parseDialectGrep's trailing path split. No whole-body fallback: pathless proofs
     // cannot run; warning on them was spurious (W1-T66, W1-T90).
-    const split = m[1].match(/^([\s\S]*?)\s+in\s+(\S*[./]\S*)\s*$/i);
+    const pathClause = opts.grepProofTargetKind ? /^([\s\S]*?)\s+in\s+(\S+)\s*$/i : /^([\s\S]*?)\s+in\s+(\S*[./]\S*)\s*$/i;
+    const split = m[1].match(pathClause);
     if (!split) continue;
+    if (opts.grepProofTargetKind && (split[2].includes("..") || split[2].includes("*") || posix.isAbsolute(split[2]))) continue;
     const pattern = split[1].trim();
     if (!pattern) continue;
     const where = `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 56)}")`;
@@ -1248,6 +1229,32 @@ export function proofGrepWrappedPatternViolations(task: Task, opts: LintOpts = {
         "acceptance-author gate refuses this proof shape when the PR opens.",
     });
   });
+  return violations;
+}
+
+function proofGrepBareIdentifierViolations(task: Task, opts: LintOpts): LintViolation[] {
+  const { baseAcceptance } = opts;
+  if (!baseAcceptance) return [];
+  const current = task.acceptance ?? [];
+  const judged = new Set([
+    ...criteriaAdded(baseAcceptance, current),
+    ...criteriaProofChanged(baseAcceptance, current).map((pair) => pair.current),
+  ]);
+  const violations: LintViolation[] = [];
+  for (const [i, criterion] of current.entries()) {
+    if (!judged.has(criterion) || criterion.satisfied_by) continue;
+    const proof = parseWhitelistedProof(criterion.proof ?? "");
+    if (!proof || proof.authorSelectedArgv) continue;
+    const target = proofGrepPatternAndPath(proof);
+    if (!target || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(target.pattern)) continue;
+    violations.push({
+      check: "grep-proof-bare-identifier",
+      severity: "block",
+      message:
+        `criterion ${i + 1} \`grep: ${target.pattern} in ${target.path}\` uses a bare identifier that can match ` +
+        `inside a longer identifier. Use the call form \`${target.pattern}(\` or a word-bounded pattern.`,
+    });
+  }
   return violations;
 }
 
@@ -3821,7 +3828,7 @@ export interface LintOpts {
    *  its own sentence. Absent, or `undefined` for a given path, ⇒ the pure has-a-dot heuristic
    *  ({@link GREP_TARGET_EXTENSIONLESS}) decides exactly as before — this module never shells git
    *  itself. */
-  grepProofTargetKind?: (repoRelPath: string) => GrepProofTargetKind | undefined;
+  grepProofTargetKind?: GrepProofTargetReader;
   /** Recorded unbound-criterion count by path-form unit-test target. Absent ⇒
    *  {@link unboundCriterionViolations} reports warnings only; present ⇒ growth above the recorded
    *  per-file count blocks while at-or-below baseline remains advisory. */
@@ -3858,6 +3865,7 @@ const BUILD_VERIFICATION_CHECKS = new Set<LintCheck>([
   "proof-grep-self-certifying",
   "proof-grep-already-true",
   "proof-grep-comment-only",
+  "grep-proof-bare-identifier",
   "proof-engine-divergence",
   "proof-scope",
   "proof-self-path",
@@ -3985,7 +3993,7 @@ export function invariantSlugViolations(task: Task, opts: LintOpts = {}): LintVi
       continue;
     }
     const target = opts.taskRepoOwner === undefined ? undefined : { owner: opts.taskRepoOwner, repo: task.repo };
-    if (!parseWhitelistedProof(proof, target)) {
+    if (!parseWhitelistedProof(proof, target) && !parseWhitelistedProof(proof, target, opts.grepProofTargetKind)) {
       block(`acceptance claim invariant:${slug} needs an executable proof dialect even when satisfied_by supplies prior credit`);
     }
     const other = proofOwner.get(proof);
@@ -4079,6 +4087,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofGrepAlreadyTrueViolations(task, opts));
   violations.push(...proofGrepCommentOnlyViolations(task, opts));
   violations.push(...proofGrepWrappedPatternViolations(task, opts));
+  violations.push(...proofGrepBareIdentifierViolations(task, opts));
   violations.push(...proofUnitTestBaseWrapperViolations(task, opts));
   violations.push(...proofTestOnlyDiscriminationViolations(task));
   violations.push(...newShardRuleSuiteViolations(task, opts));
