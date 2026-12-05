@@ -8,8 +8,8 @@ import { configPath } from "#src/lib/config.js";
 import { rotateLedger } from "#src/lib/ledger.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { readLedgerUnionRawLinesAsync } from "#src/lib/ledger-union.js";
-import { MOVE_STEP, withMovedFromLine } from "#src/lib/plan-task-move.js";
-import { createPlanTaskMover, planTaskMovePorts, runPlanTaskMoveTick, type PlanTaskMover } from "#src/lib/plan-task-move-janitor.js";
+import { MOVE_STEP, movePlanTask, withMovedFromLine } from "#src/lib/plan-task-move.js";
+import { createPlanTaskMover, planTaskMovePorts, runPlanTaskMoveTick, type MovePin, type PlanTaskMover } from "#src/lib/plan-task-move-janitor.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
 import { moveWorld, OPS, PUBLIC, record, shard, type ModelPull, type MoveWorld } from "#test/helpers/plan-move-world.js";
@@ -136,8 +136,28 @@ test("W1-T16038 criterion 2: the backstop observation preserves the mover's step
   assert.equal(w.pulls.length, 2);
 });
 
+/** The production janitor's observation: `move-task --observe-stalls` in process at the tick's pin, on the fixture's
+ *  GitHub model and clock. It reads both catalogs and writes only a stall row; it never previews or opens a step. */
+async function observeAt(w: MoveWorld, pin: MovePin, at: number): Promise<void> {
+  for (const side of ["public", "ops"] as const) w.sides[side].clone.git("fetch", "--quiet", "origin");
+  const args = ["--public-root", w.pub.clone.dir, "--public-commit", pin.publicCommit, "--public-repo", pin.publicRepository,
+    "--ops-root", w.ops.clone.dir, "--ops-commit", pin.opsCommit, "--ops-repo", pin.ops.repository, "--observe-stalls"];
+  const previous = new Map(Object.keys(w.env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, w.env);
+  const lines: string[] = [];
+  let status: number;
+  try {
+    status = await movePlanTask(args, { ledger: row => assert.fail(`observation wrote a mover row: ${row.step}`),
+      graphql: async query => w.answer(query), clock: fixedClock(at), stallLedgerPath: ledgerPathFor({ root: w.root }),
+      print: line => { lines.push(line); } });
+  } finally {
+    for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+  assert.equal(status, 0, lines.join("\n"));
+}
+
 /** The daemon janitor over this world, created as a fresh process creates it, each mover run at `at()`. */
-function janitorAt(w: MoveWorld, at: () => number): PlanTaskMover {
+function janitorAt(w: MoveWorld, at: () => number, observed: number[]): PlanTaskMover {
   const on = { outcome: "on" as const, repository: OPS, checkoutDir: "" };
   return createPlanTaskMover({
     readSwitch: () => ({ move: on, dispatch: on }),
@@ -145,33 +165,76 @@ function janitorAt(w: MoveWorld, at: () => number): PlanTaskMover {
     readHeads: async ops => ({ ops, publicRepository: PUBLIC, publicCommit: w.main("public"), opsCommit: w.main("ops"),
       key: `${w.sides.public.origin.git("for-each-ref")}\n${w.sides.ops.origin.git("for-each-ref")}` }),
     move: async (_pin, apply) => { const run = await runAt(w, at(), apply); return { status: run.status, out: run.out }; },
-    observeStalls: async () => { await runAt(w, at(), false); },
+    // Counted only once the observation read completed: the janitor swallows a failed one.
+    observeStalls: async pin => { await observeAt(w, pin, at()); observed.push(at()); },
     readPull: async (_pin, _side, number) => ({ state: w.pulls.find(pr => pr.number === number)!.state === "OPEN" ? "OPEN" : "CLOSED" }),
     onMain: async () => true,
   });
 }
 
-test("W1-T16038 criterion 1: the janitor, standing down on a mover pull request left open past the bound, writes the stall row", async t => {
+test("W1-T16038 criterion 1: a removal the janitor opened, left open past the bound, writes exactly one stall row", async t => {
   const w = moveWorld(t, {});
-  const id = "W1-T1";
-  const move = await copy(w, [id], start);
-  assert.equal((await runAt(w, start + minute)).out.step, "remove");
-  assert.equal(w.pulls.at(-1)!.state, "OPEN", "the public removal stays open");
-  let now = start + day;
-  const janitor = janitorAt(w, () => now);
-  const rows: Array<{ step: string; reason: unknown }> = [];
-  const tick = () => runPlanTaskMoveTick({ opsDispatchHold: undefined, log: (step, data) => { rows.push({ step, reason: data.reason }); } }, janitor);
+  const ids = ["W1-T1", "W1-T2"];
+  const move = await copy(w, ids, start);
+  let now = start + minute;
+  const observed: number[] = [];
+  const janitor = janitorAt(w, () => now, observed);
+  const rows: Array<{ step: string } & Record<string, unknown>> = [];
+  const tick = () => runPlanTaskMoveTick({ opsDispatchHold: undefined, log: (step, data) => { rows.push({ step, ...data }); } }, janitor);
 
-  // Inside the bound (no finished moves: the 24-hour backstop) the janitor stands down and nothing is reported.
-  assert.deepEqual(await tick(), { outcome: "stand_down", reason: "mover_pull_request_open" });
-  assert.deepEqual(await stalled(w), []);
-  // Past the bound, the janitor observes independently while the remembered removal pull remains open.
-  w.pub.origin.git("update-ref", "refs/heads/fleet-churn", w.main("public"));
-  now = start + day + 1;
-  assert.deepEqual(await tick(), { outcome: "stand_down", reason: "mover_pull_request_open" });
-  assert.deepEqual(await stalled(w), [{ move_id: `${OPS}@${move}`, age_ms: day + 1, bound_ms: day, held_ids: [id], samples: 0 }]);
-  assert.deepEqual(rows, [{ step: "plan.move.stand_down", reason: "mover_pull_request_open" }], "one stand-down row, and no step taken");
-  assert.equal(w.pulls.length, 2);
+  // The janitor itself opens the public removal of the batch, so it remembers that pull request as its last step.
+  assert.deepEqual(await tick(), { outcome: "step", step: "remove" });
+  const removal = w.pulls.at(-1)!;
+  assert.deepEqual([removal.repository, removal.state, removal.files], ["public", "OPEN", ids.map(shard)]);
+  assert.deepEqual(janitor.memory.lastStep, { side: "public", number: removal.number });
+  assert.deepEqual(rows.map(row => [row.step, row.applied, row.pull_request]), [["plan.move.janitor_step", true, removal.number]]);
+
+  // Negative: inside the bound (no finished moves, so the 24-hour backstop), up to and at it, the open step is
+  // observed and no row is written.
+  for (const at of [start + 2 * minute, start + day]) {
+    now = at;
+    assert.deepEqual(await tick(), { outcome: "stand_down", reason: "mover_pull_request_open" });
+    assert.deepEqual(await stalled(w), [], `no stall row at ${at - start}ms`);
+  }
+  assert.deepEqual(observed, [start + 2 * minute, start + day], "the remembered open step was observed, completely, on each tick");
+
+  // Past the bound, the removal still open and both copies of each id still held: one row naming the move, its age,
+  // the bound and both held ids. Later ticks of the same crossing write no second row.
+  for (const at of [start + day + 1, start + day + minute, start + 2 * day]) {
+    now = at;
+    assert.deepEqual(await tick(), { outcome: "stand_down", reason: "mover_pull_request_open" });
+  }
+  assert.equal(observed.length, 5, "every tick past the bound observed too");
+  assert.deepEqual(await stalled(w), [{ move_id: `${OPS}@${move}`, age_ms: day + 1, bound_ms: day, held_ids: ids, samples: 0 }]);
+  assert.deepEqual(ids.map(id => [w.holds("public", id), w.holds("ops", id)]), ids.map(() => [true, true]), "both copies are still held");
+  assert.equal(removal.state, "OPEN");
+  assert.equal(w.pulls.length, 2, "the observation opened no step");
+  assert.deepEqual(rows.map(row => [row.step, row.reason ?? null]),
+    [["plan.move.janitor_step", null], ["plan.move.stand_down", "mover_pull_request_open"]], "one stand-down row, and no further step");
+});
+
+test("W1-T16038 criterion 1: every remembered step that holds the gate is observed before the janitor stands down", async () => {
+  const pin = { ops: { repository: OPS, checkoutDir: "/ops" }, publicRepository: PUBLIC,
+    publicCommit: "a".repeat(40), opsCommit: "b".repeat(40), key: "pinned" };
+  const on = { outcome: "on" as const, repository: OPS, checkoutDir: "/ops" };
+  const replies: Array<[string, () => Promise<{ state: "OPEN" } | { state: "CLOSED" } | { state: "MERGED"; mergeCommit: string }>, boolean]> = [
+    ["mover_pull_request_open", async () => ({ state: "OPEN" }), true],
+    ["last_step_unreadable", async () => { throw new Error("pull_request_unreadable"); }, true],
+    ["last_step_unverified", async () => ({ state: "MERGED", mergeCommit: "c".repeat(40) }), false],
+  ];
+  for (const [reason, readPull, onMain] of replies) {
+    let observations = 0, moves = 0;
+    const janitor = createPlanTaskMover({
+      readSwitch: () => ({ move: on, dispatch: on }), readOpsCatalog: () => "ok", readHeads: async () => pin,
+      move: async () => { moves++; return { status: 0, out: { step: "none" } }; },
+      observeStalls: async seen => { assert.equal(seen, pin); observations++; throw new Error("observation_failed"); },
+      readPull, onMain: async () => onMain,
+      readLedgerLines: () => [JSON.stringify({ step: "plan.move.janitor_step", applied: true, side: "public", pull_request: 7 })],
+    });
+    const outcome = await runPlanTaskMoveTick({ opsDispatchHold: undefined, log: () => undefined }, janitor);
+    assert.equal(outcome.outcome === "stand_down" && outcome.reason, reason);
+    assert.deepEqual([observations, moves], [1, 0], `${reason}: observed once, a failed observation changes nothing, no mover run`);
+  }
 });
 
 test("W1-T16038 criterion 1: the production janitor observes stalls without spawning another mover child", async () => {

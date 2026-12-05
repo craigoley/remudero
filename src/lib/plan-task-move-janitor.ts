@@ -9,7 +9,7 @@
  *   2. both mains, pinned: the ref listings of both repositories and their head commits;
  *   3. the step this janitor opened last: until GitHub reads its pull request merged into the pinned main, or closed,
  *      the janitor holds the step gate; GitHub's search can lag a new pull request, so it reads the pull directly.
- *      While that pull stays open, the read-only stall observer may report an in-flight move;
+ *      While that step holds the gate, the read-only stall observer may report an in-flight move;
  *   4. the mover's dry run at those heads (`movePlanTask` without --apply): WAIT, HELD, UNKNOWN or nothing to move
  *      stands down. A dry-run answer is kept until a ref of either repository moves, so a quiet pair of mains
  *      costs no repeated catalog read; an UNKNOWN answer is never kept;
@@ -199,12 +199,10 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
       enter("last_step");
       const last = await lastStepState(ports, pin, memory.lastStep);
       if (last.state !== "landed" && last.state !== "closed") {
-        // A remembered open step still holds the reconcile. Observe stalls independently, without
-        // asking the mover to preview or apply another step while its pull request is open.
-        if (last.state === "mover_pull_request_open") {
-          try { await ports.observeStalls?.(pin); }
-          catch (error) { void error; /* Observation cannot change the open-step stand-down. */ }
-        }
+        // W1-T16038: the step still holds the gate (open, unreadable or unverified) and the reconcile its ids, and this
+        // return skips the dry run whose read observes stalls. Observe first, read-only; never preview or apply here.
+        try { await ports.observeStalls?.(pin); }
+        catch (error) { void error; /* Observation cannot change the held-step stand-down. */ }
         return standDown(last.state, last.detail);
       }
       memory.lastStep = undefined;
