@@ -23145,7 +23145,7 @@ export function consumeFixCiHandoff(
 interface DetachedFixClaim {
   fixKey: string; release: () => void; abandon: AbortController; control: DetachedFixControl;
   run: <T>(fn: () => T | Promise<T>) => Promise<T>;
-  hostedFix?: { spawn: NonNullable<DetachedWorkHost["spawnFix"]>; digest?: string };
+  hostedFix?: { host: DetachedWorkHost; digest?: string };
 }
 
 /** W1-T15482 — THE PASS'S FIX-CLAIM SCOPE. Every FIX@head claim a pass takes is registered here until `run` takes it
@@ -28557,7 +28557,7 @@ async function runSweepPinned(
           pr_number: pr.prNumber, head_sha: pr.headSha, reason: context.unbound });
         return `fix context unbound (${context.unbound}) — re-derived next pass`;
       }
-      claim.hostedFix = { spawn: host.spawnFix.bind(host), digest: context?.digest };
+      claim.hostedFix = { host, digest: context?.digest };
     }
     const admission = claimFixAdmission?.(pr);
     if (admission?.admitted === false) {
@@ -28574,6 +28574,8 @@ async function runSweepPinned(
   async function hostFixDispatch(pr: OpenPrView, evidence: FixDispatchEvidence, claim: DetachedFixClaim, dedupeKey?: string): Promise<boolean | string> {
     const hostedFix = claim.hostedFix;
     if (hostedFix === undefined) return false;
+    const { host, digest } = hostedFix;
+    if (host.spawnFix === undefined) return false;
     let envelope: FixDispatchEnvelope;
     const capacityKey = fixCapacityKey(pr);
     const heldAdmission = deps.fixAdmissionLockDir === undefined ? undefined : fixAdmissionLocks.get(capacityKey);
@@ -28581,7 +28583,7 @@ async function runSweepPinned(
       envelope = buildFixDispatchEnvelope(pr, withDispatchCauseProgress(pr, evidence), { fixKey: claim.fixKey, decidedAtMs: deps.now?.() ?? systemClock.now(),
         admissionSinceMs: claim.control.admissionSinceMs, fixAdmissionLockDir: deps.fixAdmissionLockDir,
         ...(heldAdmission === undefined ? {} : { fixAdmissionOwner: heldAdmission.lock.owner }),
-        planContextDigest: deps.fixTaskContextFor === undefined ? deps.planContextDigestFor?.(pr) : hostedFix.digest, dedupeKey });
+        planContextDigest: deps.fixTaskContextFor === undefined ? deps.planContextDigestFor?.(pr) : digest, dedupeKey });
     } catch (error) {
       log("sweep.fix.child_envelope_refused", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String((error as Error)?.message ?? error) });
       return false;
@@ -28609,7 +28611,7 @@ async function runSweepPinned(
       } else if (deps.fixAdmissionLockDir !== undefined) releaseFixCapacity(pr);
       pendingFixLaunches.set(claim.fixKey, deps.now?.() ?? systemClock.now());
       const slot = heldAdmission?.flowSlot;
-      const launchHostedFix = () => hostedFix.spawn({ pr: { prNumber: pr.prNumber, headSha: pr.headSha, taskId: escalationTaskIdFor(pr) },
+      const launchHostedFix = () => host.spawnFix!({ pr: { prNumber: pr.prNumber, headSha: pr.headSha, taskId: escalationTaskIdFor(pr) },
         fixKey: claim.fixKey, envelope, onPending,
         beforeLaunch: slot && (async published => flowHold = await slot.start(() => sweepFlowLaunchHold(deps, policy, "fix", published))),
         reviewInFlight: () => {

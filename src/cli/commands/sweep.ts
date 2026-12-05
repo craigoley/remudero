@@ -31,6 +31,7 @@ import { createSweepStageWatch, escalatePostReviewStall, SWEEP_STAGE_STREAK_SLIC
 import { ghPrDiffAsync } from "../../lib/pr-diff.js";
 import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
+import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
 import { fixRebaseMergeFactsFromRest, ghUpdateBranch, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
@@ -1010,6 +1011,7 @@ function fixTaskContextDigestFor(context: ReturnType<typeof sweepPlanContext>, p
   return (pr) => {
     const { taskId } = pr;
     if (taskId === undefined || taskId === UNFILED_RUN_SENTINEL || publicPlan.byId.has(taskId)) return { digest: publicDigest(pr) };
+    if (usesUntaskedReviewMetadata(taskId, pr.headRefName ?? "")) return { digest: undefined };
     if ("unbound" in context) return { unbound: context.unbound };
     const task = context.composition.plan.byId.get(taskId);
     if (task !== undefined) return { digest: opsFixTaskContextDigest(task) };

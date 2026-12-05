@@ -53,7 +53,8 @@ function fixture(t: TestContext, { source = "served", publicSibling = false }: {
   const root = mkdtempSync(join(tmpdir(), "rmd-t16066-"));
   const stateDir = join(root, "state");
   mkdirSync(stateDir);
-  writeFileSync(join(stateDir, "plan-destination.json"), JSON.stringify({ repository: REPOSITORY, kinds: [] }));
+  const destinationPath = join(stateDir, "plan-destination.json");
+  writeFileSync(destinationPath, JSON.stringify({ repository: REPOSITORY, kinds: [] }));
   const publicPlan = planFor(PUBLIC);
   const opsPlan = planFor(OPS);
   const composed = composeSecondaryPlan(publicPlan, opsPlan);
@@ -132,6 +133,7 @@ function fixture(t: TestContext, { source = "served", publicSibling = false }: {
           treeEntries: 1, shards: 1, bytes: 64, passes: 1, fetchedObjects: [1], cachedObjects: 0,
         } },
       }, "fix-dispatch");
+      if (read.outcome === "absent") return { found: false };
       assert.equal(read.outcome, "found");
       const contextDigest = read.catalog === "ops" ? opsFixTaskContextDigest(read.plan.byId.get(taskId)!) :
         riskJudgePlanContextDigestFor(read.plan)({ taskId });
@@ -139,7 +141,7 @@ function fixture(t: TestContext, { source = "served", publicSibling = false }: {
         ...(read.catalog === "ops" ? { requiresContextDigest: true } : {}) };
     };
   }
-  return { sweep, catalog, rows, admitted, envelopes, opsPr, publicPlan, opsPlan, canonicalRead };
+  return { sweep, catalog, rows, admitted, envelopes, opsPr, publicPlan, opsPlan, canonicalRead, prs, destinationPath };
 }
 
 function childPorts(readTask: RecheckPorts["readTask"]): RecheckPorts {
@@ -202,6 +204,31 @@ test("an unbindable ops fix is deferred without a child", async (t) => {
     assert.equal(f.rows.findLast((row) => row.step === "sweep.full_tail")?.fix_context_unbound, 0);
     assert.deepEqual(f.admitted, [f.opsPr.prNumber]);
     assert.deepEqual(f.envelopes.map((envelope) => envelope.planContextDigest), [opsFixTaskContextDigest(f.opsPlan.byId.get(OPS)!)]);
+  });
+});
+
+test("generated lane and hand-fix PRs still dispatch without a plan record", async (t) => {
+  for (const reason of ["ops_task_missing", "ops_destination_off"]) await t.test(reason, async (t) => {
+    const f = fixture(t);
+    const otherOpsPlan = planFor("W1-T16067");
+    f.catalog.snapshot = { outcome: "ok", plan: otherOpsPlan };
+    if (reason === "ops_destination_off") rmSync(f.destinationPath);
+    const triage = prFor("TRIAGE-fb-1796439700000-755f93", 83);
+    const retro = { ...prFor("RETRO-1796439700000", 84), headRefName: "run-RETRO-1796439700000" };
+    const handFix = prFor("PR-85", 85);
+    f.prs.push(triage, retro, handFix);
+
+    await f.sweep();
+
+    assert.deepEqual(f.admitted, [83, 84, 85]);
+    assert.deepEqual(f.envelopes.map(({ pr }) => pr.taskId), [triage.taskId, retro.taskId, handFix.taskId]);
+    for (const envelope of f.envelopes) {
+      assert.equal(envelope.planContextDigest, undefined);
+      assert.deepEqual(await recheckFixDispatch(envelope, childPorts(f.canonicalRead(otherOpsPlan))), { ok: true });
+    }
+    assert.deepEqual(f.rows.filter((row) => row.step === "sweep.fix.context_unbound")
+      .map(({ pr_number, head_sha, reason }) => ({ pr_number, head_sha, reason })),
+    [{ pr_number: f.opsPr.prNumber, head_sha: HEAD, reason }]);
   });
 });
 
