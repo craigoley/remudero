@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { isMap, isScalar, isSeq, parseDocument, type Scalar, type YAMLMap } from "yaml";
+import { breMetacharsIn } from "./bre-metachars.js";
 import { isPlacedTestPath, type Task } from "./plan.js";
+import { grepProofTargetNamesNoFile } from "./review.js";
 import { rule15FilingViolation, rulingVerifyViolation } from "./task-linter.js";
 
 /** While `state/DRAFT_AUTOFIX_OFF` exists the draft rung lints a drafted fragment as it came from the model, so every
@@ -18,6 +20,8 @@ export interface DraftRepairFacts {
   pathExists: (path: string) => boolean;
   /** The slug-named new test the draft lint accepts for a task with this title and these files (placeTest's folder). */
   expectedTestPath: (title: string, files: readonly string[]) => string;
+  /** True when the repo-relative path is a directory in the checkout, as the draft lint's `draft-directory-grep` reads it. */
+  pathIsDirectory?: (path: string) => boolean;
 }
 
 export interface DraftRepair {
@@ -29,7 +33,14 @@ export interface DraftRepair {
 /** The lint checks whose remedy this module can compute. Every other check is left to a redraft. */
 export const AUTOFIXABLE_DRAFT_CHECKS: ReadonlySet<string> = new Set([
   "draft-placeholder-title", "draft-path-missing", "draft-test-unplaced", "shard-shape", "ruling-verify", "rule15-filing",
+  "proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep",
 ]);
+
+/** The checks a `grep:` proof with no file target, or with `^`/`$` anchors, raises; {@link repairedGrepProof} fixes them. */
+const GREP_PROOF_CHECKS: ReadonlyArray<string> = ["proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep"];
+
+/** review.ts DIALECT_GREP_PATH_RE: the pattern is everything before the last ` in <path>` whose path looks like one. */
+const GREP_BODY_WITH_PATH = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
 
 const NEW_TEST_PATH = /^test\/[\w./-]+\.test\.[mc]?[jt]s$/;
 const TITLE_ID_TOKEN = /\b(?:W\d+-T\d+|NEW-\d+)\b/g;
@@ -87,6 +98,93 @@ function bracketHoldsProse(title: string, start: number, end: number): boolean {
   return title.slice(open + 1, end + close).replace(TITLE_ID_TOKEN, "").replace(/[\s:;,|/\u2013\u2014-]/g, "").length > 0;
 }
 
+/** True when a `grep:` pattern reads as an absence ("x removed", "no `x`"), which the draft lint refuses because no file
+ *  holds that text. A markdown heading is the literal text of a line, so it never reads as one. */
+export function grepPatternReadsAsAbsence(pattern: string): boolean {
+  const text = pattern.trim();
+  if (/^#{1,6}\s/.test(text)) return false;
+  return /\s(?:not found|absent|no longer|is gone|removed)$/i.test(text) || /^(?:no|not)\s+["'`]/i.test(text);
+}
+
+/** A file whose text is prose, where a trailing `in <word>` is as likely the sentence as a search target. */
+const PROSE_DOCUMENT = /\.(?:md|markdown|mdx|txt|rst|adoc)$/i;
+/** Code punctuation: a pattern holding any is a code fragment, never a sentence. */
+const CODE_PUNCTUATION = /[(){}[\];=<>`"$\\|]/;
+
+/** A `grep:` proof with only the remedies its own text, the task's declared files and the checkout determine, and the
+ * fixes made:
+ * - `grep-target`: a proof with no `in <path>` clause gets the task's one declared file; one aimed at a directory, by
+ *   name or by the checkout, gets the one declared file under it. Only a path-shaped final word can be a target, so
+ *   `in enabledProviders");` is pattern text; a quoted or backticked name is still a name. A path-shaped `in <name>`
+ *   that names anything in the checkout, file or directory, is the author's target, since the original search may
+ *   match there (`id: NEW-1 in test`); a directory holding no declared file is then left for the redraft. Only an
+ *   unresolved name (`sequence`) is pattern text, and only after a sentence (words, no code punctuation) when the one
+ *   declared file is a prose document; after a code fragment or aimed at a script (`FROM node: in Dockerfile` with
+ *   `deploy/entrypoint.sh`), it is left for the redraft. Two candidates, or none, is no repair. Every declared file is a
+ *   candidate, so an extensionless `deploy/Dockerfile` is never passed over for the other one; a chosen target the
+ *   proof dialect refuses (no extension, review.ts R-12) is still no repair.
+ * - `grep-anchor`: a leading `^` and a trailing `$` are line anchors, which the draft lint blocks. Dropping them keeps
+ *   every line the anchored pattern matched, so the proof still finds its text. Only applied when no other blocking
+ *   metacharacter is left, since an escape needs the author's intent, and when the bare text does not read as an absence.
+ * Any other proof, and any other refusal (`..`, an absolute path, a glob), comes back unchanged. */
+export function repairedGrepProof(
+  proof: string,
+  declaredFiles: readonly string[],
+  checkout: { pathIsDirectory?: (path: string) => boolean; pathExists?: (path: string) => boolean } = {},
+): { proof: string; fixes: string[] } {
+  const unchanged = { proof, fixes: [] };
+  const m = /^(\s*grep:\s*)(.*?)\s*$/is.exec(proof);
+  if (!m || m[2].includes("\n")) return unchanged;
+  const isDirectory = (path: string) => path.endsWith("/") || checkout.pathIsDirectory?.(path.replace(/^\.\//, "").replace(/\/+$/, "")) === true;
+  const candidates = declaredFiles.filter((f) => !NEW_TEST_PATH.test(f) && !isDirectory(f));
+  const fixes: string[] = [];
+  let pattern: string;
+  let path: string;
+  const dialect = GREP_BODY_WITH_PATH.exec(m[2]);
+  const bare = dialect ? null : /^(.*?)\s+in\s+([`'"]?)([\w./-]+)\2$/i.exec(m[2]);
+  const split: readonly [string, string, string] | null = dialect ? [dialect[0], dialect[1], dialect[2]] : bare ? [bare[0], bare[1], bare[3]] : null;
+  const dirPrefix = (dir: string) => { const root = dir.replace(/^\.\//, "").replace(/\/+$/, ""); return root === "." || root === "" ? "" : `${root}/`; };
+  let named = true;
+  if (bare !== null && split !== null) {
+    const onDisk = isDirectory(split[2]) || checkout.pathExists?.(split[2].replace(/^\.\//, "")) === true;
+    if (!onDisk) {
+      const sentence = /\s/.test(split[1].trim()) && !CODE_PUNCTUATION.test(split[1]);
+      if (!sentence || candidates.length !== 1 || !PROSE_DOCUMENT.test(candidates[0])) return unchanged;
+      named = false;
+    }
+  }
+  if (!named || split === null) {
+    if (candidates.length !== 1 || m[2].trim() === "") return unchanged;
+    [pattern, path] = [m[2], candidates[0]];
+    fixes.push("grep-target");
+  } else {
+    [pattern, path] = [split[1], split[2]];
+    if (isDirectory(path) || grepProofTargetNamesNoFile(path) !== undefined) {
+      if (path.includes("..") || path.includes("*") || isAbsolute(path)) return unchanged;
+      if (!isDirectory(path) && checkout.pathExists?.(path.replace(/^\.\//, "")) === true) return unchanged;
+      const dir = dirPrefix(path);
+      const under = candidates.filter((f) => f.replace(/^\.\//, "").startsWith(dir));
+      if (under.length !== 1) return unchanged;
+      path = under[0];
+      fixes.push("grep-target");
+    }
+  }
+  if (!GREP_BODY_WITH_PATH.test(`x in ${path}`) || grepProofTargetNamesNoFile(path) !== undefined) return unchanged;
+  const blocking = breMetacharsIn(pattern).blocking;
+  if (blocking.includes("^") || blocking.includes("$")) {
+    let unanchored = pattern.startsWith("^") ? pattern.slice(1) : pattern;
+    // A final `$` after an even run of backslashes, none included, is unescaped: an anchor, not the text.
+    if (/(?<!\\)(?:\\\\)*\$$/.test(unanchored)) unanchored = unanchored.slice(0, -1);
+    if (unanchored !== pattern && unanchored.trim() !== "" && breMetacharsIn(unanchored).blocking.length === 0
+      && !grepPatternReadsAsAbsence(unanchored)) {
+      pattern = unanchored;
+      fixes.push("grep-anchor");
+    }
+  }
+  if (fixes.length === 0) return unchanged;
+  return { proof: `${m[1]}${pattern} in ${path}`, fixes };
+}
+
 /** True when THIS task, not merely some task of the fragment, raises a ruling-verify or rule15-filing the lint reported:
  *  the linter's own predicates on the task's own id, files, verify and status. */
 function raisesRecordCheck(target: Record<string, unknown>, id: string, files: readonly string[], checks: ReadonlySet<string>): boolean {
@@ -122,6 +220,8 @@ function pathPattern(path: string): RegExp {
  *   that declares a `.github/workflows/` path, the one exception the prompt and `draft-human-ask-repeated` allow.
  * - `ruling-verify` / `rule15-filing`: `verify: human`, only for a workflow-path task that itself raises the check, since the draft lint refuses
  *   `verify: human` everywhere else and the remedy left is a split no script can choose.
+ * - `proof-dialect` / `proof-resolvability` / `proof-grep-safety` / `draft-directory-grep`: each `grep:` proof gets the
+ *   target and anchor fixes of {@link repairedGrepProof}, the two most common causes of a redraft (2026-11-28..12-04).
  * Bytes outside the edited scalars are kept. A result that does not re-parse to exactly the intended change comes back
  * as the original fragment with nothing repaired.
  */
@@ -211,6 +311,25 @@ export function repairDraftedFragment(
       if (next !== undefined) {
         replaceScalar(verifyNode, next, next, target, "verify");
         repaired.push(`verify:${id}`);
+      }
+    }
+
+    if (GREP_PROOF_CHECKS.some((c) => checks.has(c))) {
+      const acceptance = node.get("acceptance", true);
+      const acceptanceTarget = target["acceptance"];
+      if (isSeq(acceptance) && Array.isArray(acceptanceTarget)) {
+        const fixed = new Set<string>();
+        acceptance.items.forEach((criterion, i) => {
+          const criterionTarget = acceptanceTarget[i] as Record<string, unknown>;
+          if (!isMap(criterion) || typeof criterionTarget !== "object" || criterionTarget === null) return;
+          const proofNode = criterion.get("proof", true);
+          if (!isScalar(proofNode) || typeof proofNode.value !== "string" || !proofNode.range) return;
+          const next = repairedGrepProof(proofNode.value, files, { pathIsDirectory: facts.pathIsDirectory, pathExists: facts.pathExists });
+          if (next.fixes.length === 0) return;
+          replaceScalar(proofNode, next.proof, JSON.stringify(next.proof), criterionTarget, "proof");
+          for (const fix of next.fixes) fixed.add(fix);
+        });
+        for (const fix of fixed) repaired.push(`${fix}:${id}`);
       }
     }
   }
