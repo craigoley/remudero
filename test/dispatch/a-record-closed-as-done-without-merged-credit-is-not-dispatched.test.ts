@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { curatedCandidates, nextRunnable, runnableCandidateIds, runnableCandidates, tallyDispatchFilters } from "#src/lib/drain.js";
+import { curatedCandidates, nextRunnable, runDrain, runnableCandidateIds, runnableCandidates, tallyDispatchFilters } from "#src/lib/drain.js";
+import { frontierFilterReason } from "#src/lib/panel-graph.js";
 import { loadPlanFromYaml, type Task } from "#src/lib/plan.js";
 import { assertLintClean, lintTask } from "#src/lib/task-linter.js";
 
@@ -17,7 +18,7 @@ function planWith(...records: Array<Pick<Task, "id" | "status"> & Partial<Task>>
   }))), "dispatch plan fixture");
 }
 
-test("W1-T16030 criterion 1: dispatch selectors refuse closed records without merge credit", () => {
+test("W1-T16030 criterion 1: dispatch selectors refuse closed records without merge credit", async () => {
   const plan = planWith(
     { id: "W1-T1", status: "done", verify: "human" },
     { id: "W1-T2", status: "merged" },
@@ -59,6 +60,24 @@ test("W1-T16030 criterion 1: dispatch selectors refuse closed records without me
   const named = { count: 5, ids: ["W1-T1", "W1-T2", "W1-T3", "W1-T4", "W1-T6"], truncated: 0 };
   assert.deepEqual(namedBy((opts) => runnableCandidates(plan, noCredit, 5, opts)), named);
   assert.deepEqual(namedBy((opts) => curatedCandidates(plan, ids, [], noCredit, ids.length, opts)), named);
+
+  // The serial curated drain (nextCurated) passes over the closed record and dispatches the queued one only.
+  const ran: string[] = [];
+  await runDrain(plan, {
+    refreshMerged: () => noCredit,
+    runOne: async (id) => {
+      ran.push(id);
+      return { taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" };
+    },
+  }, { curated: ["W1-T6", "W1-T5"], max: 2 });
+  assert.deepEqual(ran, ["W1-T5"]);
+
+  // The board names the refusal and its closing form.
+  const [closedTask] = alone.tasks;
+  assert.deepEqual(frontierFilterReason(alone, closedTask, "status-done-without-credit", noCredit), {
+    kind: "blocked",
+    reason: "status: done with no merged credit for W1-T6 — held; close it as blocked with a retirement",
+  });
 });
 
 test("W1-T16030 criterion 2: lint warns a done record without merged credit or a retirement", () => {
@@ -145,6 +164,16 @@ test("W1-T16030 criterion 3: a closed record keeps its lane, so queued selection
   const curatedOnMain = curatedCandidates(records("queued"), curated, [], noCredit, 2).map(({ id }) => id);
   assert.deepEqual(curatedOnMain, ["W1-T1", "W1-T2"]);
   assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), ["W1-T2"]);
+  // A record this drain already continued past is still named continued-this-pass when queued; a closed one is
+  // named once, as the closed record it is, and takes no slot (origin/main skipped it too).
+  const continued = tallyDispatchFilters();
+  const afterContinue = curatedCandidates(plan, curated, [], noCredit, 2, {
+    onFiltered: continued.onFiltered,
+    excludeIds: new Set(["W1-T1", "W1-T2"]),
+  });
+  assert.deepEqual(afterContinue.map(({ id }) => id), ["W1-T3", "W1-T4"]);
+  assert.deepEqual(continued.snapshot()["continued-this-pass"].ids, ["W1-T2"]);
+  assert.deepEqual(continued.snapshot()["status-done-without-credit"].ids, ["W1-T1"]);
 });
 
 test("W1-T16030 criterion 3: a closed record holds a lane only where origin/main would have picked it", () => {

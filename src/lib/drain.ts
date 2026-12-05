@@ -1518,7 +1518,7 @@ function nextCurated(
       opts.onFiltered?.(t, "status-done-without-credit");
       continue;
     }
-    if (curatedTaskSelectable(t, opts) && !hasClosedRecordStatus(t)) return t;
+    if (curatedTaskSelectable(t, opts)) return t;
   }
   return undefined;
 }
