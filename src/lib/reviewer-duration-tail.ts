@@ -1,4 +1,6 @@
+import { basename, dirname } from "node:path";
 import { median, MIN_POINTS, SIGNAL_SIGMAS } from "./host-resource-gardener.js";
+import { readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
 
 export const REVIEWER_DURATION_TAIL = "reviewer-duration-tail";
 
@@ -26,4 +28,91 @@ export function reviewerDurationTail(rows: readonly Record<string, unknown>[], m
   const center = median(durations);
   const noise = 1.4826 * median(durations.map((ms) => Math.abs(ms - center)));
   return center + SIGNAL_SIGMAS * noise;
+}
+
+/** PR-21708: the tail is blind to how large the reviewed change is, so a large PR overran it on every provider and held
+ *  until a new head was pushed (remudero-ops #2668, #2669, #2702, #2784). Each duration-tail stop already withheld at
+ *  this input doubles the bound. Once the doubled bound reaches the reviewer's own clock bound, no tail stop is armed
+ *  and the clock bound alone governs, so a repeat review of the same input always gets the room to finish. */
+export function escalatedReviewerTailBound(
+  tailMs: number | undefined, priorTailStops: number, clockBoundMs: number,
+): number | undefined {
+  if (tailMs === undefined) return undefined;
+  const boundMs = tailMs * 2 ** Math.max(0, priorTailStops);
+  return boundMs >= clockBoundMs ? undefined : boundMs;
+}
+
+/** Whether every withheld attempt at an input was a duration-tail stop: nothing a fix round or another provider can
+ *  change, only a longer bound, which the next review of that input arms itself. */
+export function onlyDurationTailStops(attempts: readonly { cause: string }[]): boolean {
+  return attempts.length > 0 && attempts.every((attempt) => attempt.cause === REVIEWER_DURATION_TAIL);
+}
+
+/** The steps a review reads to count its prior duration-tail stops: the posting host's withheld row, a record-only judge's
+ *  shadow row, that judge's run receipt, and the posted verdict that ends a withheld streak. */
+export function reviewerTailHistorySteps(shadowStep: string, receiptStep: string): string[] {
+  return ["review.posted", "review.semantic_incomplete", shadowStep, receiptStep];
+}
+
+/** PR-21708: a rotation can leave a withheld stop and its run receipt only in an archive (a host that rotated on a
+ *  retention list without them, before upgrading). Read this PR's rows of {@link reviewerTailHistorySteps} from the
+ *  archives cut within the PR's lifetime, drop any copy that live history still holds, and merge the rest into live by
+ *  time, so the count sees the PR's whole history in order. */
+export async function reviewerTailHistory(
+  ledgerPath: string,
+  liveRows: readonly Record<string, unknown>[],
+  prUrl: string,
+  steps: readonly string[],
+  opts: { prCreatedAt?: string; signal?: AbortSignal } = {},
+): Promise<Array<Record<string, unknown>>> {
+  const created = Date.parse(opts.prCreatedAt ?? "");
+  const wanted = new Set(steps);
+  const archived = await readLedgerUnionRecords(dirname(ledgerPath), {
+    step: [...wanted], includeLive: false, signal: opts.signal,
+    where: (row) => row.pr_url === prUrl && !(typeof row.ts === "string" && Date.parse(row.ts) < created),
+    selectRotation: (entry) => !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") < created),
+  });
+  const live = new Set(liveRows.flatMap((row) => typeof row.step === "string" && wanted.has(row.step) ? [JSON.stringify(row)] : []));
+  return mergedByTime(archived.filter((row) => !live.has(JSON.stringify(row))), liveRows);
+}
+
+/** Merges two histories, each already oldest first, by each row's `ts`, so a verdict that rotation retained in live keeps
+ *  its place before a newer stop that only an archive holds. A row with no readable `ts` from the archive goes first: the
+ *  archive holds what was cut before live began. */
+function mergedByTime(
+  archived: readonly Record<string, unknown>[], live: readonly Record<string, unknown>[],
+): Array<Record<string, unknown>> {
+  const at = (row: Record<string, unknown>): number => typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+  const older = archived.every((row) => Number.isFinite(at(row)))
+    ? archived.map((row, index) => ({ row, index })).sort((a, b) => at(a.row) - at(b.row) || a.index - b.index).map(({ row }) => row)
+    : [...archived];
+  const merged: Array<Record<string, unknown>> = [];
+  let a = 0;
+  let l = 0;
+  while (a < older.length || l < live.length) {
+    const archivedAt = a < older.length ? at(older[a]!) : Number.NaN;
+    const liveAt = l < live.length ? at(live[l]!) : Number.NaN;
+    const takeArchived = l >= live.length ||
+      (a < older.length && (!Number.isFinite(archivedAt) || !Number.isFinite(liveAt) || archivedAt <= liveAt));
+    merged.push(takeArchived ? older[a++]! : live[l++]!);
+  }
+  return merged;
+}
+
+/** PR-21708: the rows that count as withheld at a review input. A record-only judge writes its withheld row under the
+ *  shadow name (W1-T15438), so that row counts too, unless the posting host's own row for the same review attempt is
+ *  already there. A comparison shadow's row is a diagnostic run and never widens the real review's bound: a judge's row
+ *  carries `record_only`, and one written before that mark existed is known by its run's own receipt row, which a
+ *  comparison run never writes. */
+export function withheldReviewRows(
+  rows: readonly Record<string, unknown>[], shadowStep: string, receiptStep: string,
+): Array<Record<string, unknown>> {
+  const recordedRuns = new Set(rows.flatMap((row) =>
+    row.step === receiptStep && typeof row.run_id === "string" ? [row.run_id] : []));
+  const postedAttempts = new Set(rows.flatMap((row) =>
+    row.step === "review.semantic_incomplete" && typeof row.review_attempt_id === "string" ? [row.review_attempt_id] : []));
+  return rows.flatMap((row) => row.step !== shadowStep ? [row]
+    : row.record_only !== true && !(typeof row.run_id === "string" && recordedRuns.has(row.run_id)) ? []
+    : typeof row.review_attempt_id === "string" && postedAttempts.has(row.review_attempt_id) ? []
+    : [{ ...row, step: "review.semantic_incomplete" }]);
 }
