@@ -51,7 +51,7 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
   assert.deepEqual(shards.flat().sort(), ruleSuites().sort());
   const heads = shards.map(shard => shard[0]);
   const started: string[] = [];
-  const population = ruleSuites();
+  const population: string[] = ruleSuites();
   const failed = population.filter((_, index) => index === 0 || index === population.length - 1);
   assert.equal(await main(["--run", "--shard", "all"], undefined, 2,
     (_root: string, options: { concurrency: number; suites: string[]; runOrder: string[] }) => {
