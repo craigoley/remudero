@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { curatedCandidates, nextRunnable, runDrain, runnableCandidateIds, runnableCandidates, tallyDispatchFilters } from "#src/lib/drain.js";
-import { frontierFilterReason } from "#src/lib/panel-graph.js";
+import { buildPlanFrontier } from "#src/lib/panel-graph.js";
 import { loadPlanFromYaml, type Task } from "#src/lib/plan.js";
 import { assertLintClean, lintTask } from "#src/lib/task-linter.js";
 
@@ -72,12 +72,21 @@ test("W1-T16030 criterion 1: dispatch selectors refuse closed records without me
   }, { curated: ["W1-T6", "W1-T5"], max: 2 });
   assert.deepEqual(ran, ["W1-T5"]);
 
-  // The board names the refusal and its closing form.
-  const [closedTask] = alone.tasks;
-  assert.deepEqual(frontierFilterReason(alone, closedTask, "status-done-without-credit", noCredit), {
-    kind: "blocked",
-    reason: "status: done with no merged credit for W1-T6 — held; close it as blocked with a retirement",
-  });
+  // The operator's panel (GET /v1/plan/view's frontier) names the refusal and its closing form, through the
+  // dispatcher's own onFiltered — no row is handed to it. The queued record stays the dispatcher's next pick.
+  const frontier = buildPlanFrontier(planWith(
+    { id: "W1-T5", status: "queued" },
+    { id: "W1-T6", status: "done" },
+  ), noCredit, 5, []);
+  assert.deepEqual(frontier.map(({ id, runnable, reasonKind, reason }) => ({ id, runnable, reasonKind, reason })), [
+    { id: "W1-T5", runnable: true, reasonKind: "file-order", reason: "head of file order — the dispatcher's next pick" },
+    {
+      id: "W1-T6",
+      runnable: false,
+      reasonKind: "blocked",
+      reason: "status: done with no merged credit for W1-T6 — held; close it as blocked with a retirement",
+    },
+  ]);
 });
 
 test("W1-T16030 criterion 2: lint warns a done record without merged credit or a retirement", () => {
