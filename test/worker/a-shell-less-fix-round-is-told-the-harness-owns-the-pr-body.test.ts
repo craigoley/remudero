@@ -12,7 +12,9 @@ const round = {
 
 // Captured from the shell prompt before changing the ownership footer.
 const SHELL_PR_LINES = [
-  "Then: `git push origin HEAD` (no -u) — never force-push. Your PR body",
+  "Then COMMIT your edits on run-W1-T9-1795000000000 and do NOT push — never run `git push`. The harness",
+  "typechecks that commit, runs the suites that import what it changed, and pushes it only when",
+  "they pass. Your PR body",
   "- You may create or update the PR, but NEVER merge it or arm auto-merge. The orchestrator owns",
   "  that decision after CI and semantic review; stop after reporting the PR URL.",
   "must substantiate EVERY task acceptance",
@@ -69,7 +71,7 @@ test("W1-T15231 criterion 2: the shell PR footer and both rounds' outcome lines 
   assert.equal(harnessOutcomes.length, 5);
   for (const prompt of [renderFixPrompt(round), renderFixPrompt({ ...round, harnessCommits: false })]) {
     const lines = prompt.split("\n");
-    const start = lines.findIndex((line) => line.startsWith("Then: `git push origin HEAD`"));
+    const start = lines.findIndex((line) => line.startsWith("Then COMMIT your edits on "));
     const end = lines.findIndex((line) => line.startsWith("Anything you discover here"));
     assert.ok(start >= 0 && end > start, "the shell footer contains the PR-authoring section");
     assert.deepEqual(lines.slice(start, end), SHELL_PR_LINES);
