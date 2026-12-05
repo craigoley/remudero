@@ -36,7 +36,7 @@ import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filin
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
 import { placeTest } from "./test-placement.js";
-import { repairDraftedFragment } from "./draft-repair.js";
+import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { loadManagedRepos } from "./managed-repos.js";
@@ -2639,15 +2639,13 @@ function draftPlaceholderViolations(
  *  function-local on purpose: the negative-reachability ratchet counts module-scope `_RE` validators. */
 function draftAbsenceProofViolations(task: import("./plan.js").Task): DraftLintViolation[] {
   const splitPattern = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
-  const absenceSuffix = /\s(?:not found|absent|no longer|is gone|removed)$/i;
-  const absencePrefix = /^(?:no|not)\s+["'`]/i;
   const out: DraftLintViolation[] = [];
   for (const [i, criterion] of (task.acceptance ?? []).entries()) {
     const proof = typeof criterion.proof === "string" ? criterion.proof.trim() : "";
     const body = /^grep:\s*([\s\S]*)$/i.exec(proof)?.[1];
     if (body === undefined) continue;
     const pattern = (splitPattern.exec(body.trim())?.[1] ?? "").trim();
-    if (absenceSuffix.test(pattern) || absencePrefix.test(pattern)) {
+    if (grepPatternReadsAsAbsence(pattern)) {
       out.push({
         check: "draft-absence-proof",
         severity: "block",
@@ -2895,12 +2893,15 @@ export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: 
   facts?: DraftRepoFacts, autofix = true): RepairedDraftLint {
   const moduleExists = facts?.moduleExists ?? HARNESS_FACTS.moduleExists;
   const atBase = facts?.pathExistsAtBase ?? (moduleExists === HARNESS_FACTS.moduleExists ? HARNESS_FACTS.pathExistsAtBase! : () => false);
+  const isDirectory = facts?.pathIsDirectory
+    ?? ((path: string) => fs.statSync(resolvePath(HARNESS_ROOT, path), { throwIfNoEntry: false })?.isDirectory() === true);
   const lint = (yaml: string) => lintDraftedFragment(yaml, proposalId, stampLine, undefined, moduleExists,
-    facts?.readGrepProofFile ?? HARNESS_FACTS.readGrepProofFile, facts?.pathIsDirectory, atBase);
+    facts?.readGrepProofFile ?? HARNESS_FACTS.readGrepProofFile, isDirectory, atBase);
   const first = lint(fragmentYaml);
   if (!autofix || first.length === 0) return { fragmentYaml, violations: first, repaired: [] };
   const fixed = repairDraftedFragment(fragmentYaml, first, {
     pathExists: (path) => moduleExists(path) || atBase(path),
+    pathIsDirectory: isDirectory,
     expectedTestPath: (title, files) => draftExpectedTestPath(files, draftShardSlug(title)),
   });
   const approved = repairRatificationFragment(fixed.fragmentYaml, proposalId);
