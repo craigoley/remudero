@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { reviewerShadowStep } from "#src/lib/reviewer-health.js";
-import { escalatedReviewerTailBound, onlyDurationTailStops, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "#src/lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, onlyDurationTailStops, REVIEWER_TAIL_RECENT_CALLS, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "#src/lib/reviewer-duration-tail.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { REVIEW_RECORDED_STEP } from "#src/lib/review-record.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
@@ -15,6 +15,7 @@ import { withheldEvaluatorsForInput, reviewWithheldLadder } from "#src/lib/sweep
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { runReview } from "#test/helpers/run-task-test.js";
 
 const PR_URL = "https://github.com/acme/remudero/pull/14038";
@@ -372,4 +373,110 @@ test("a verdict rotation kept in live clears only the archived tail stops writte
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function stoppedRow(observed_duration_ms: unknown, routed_model = ROUTED) {
+  return { step: REVIEWER_TAIL_STOPPED_STEP, reason: REASON, routed_model, bound_ms: 100, observed_duration_ms };
+}
+
+test("a duration-tail stop counts at the time it had run, so a slowed host raises the bound instead of stopping every run", () => {
+  const quiet = [100, 100, 100, 100].map(ms => durationRow(ms));
+  assert.equal(reviewerDurationTail(quiet, ROUTED), 100);
+  // Four reviews of a slowed host were stopped past 100 ms. Left out, they would hold the bound at 100 for good.
+  const slowed = [...quiet, ...[150, 160, 170, 180].map(ms => stoppedRow(ms))];
+  assert.ok(Math.abs(reviewerDurationTail(slowed, ROUTED)! - (125 + 3 * 1.4826 * 25)) < 1e-9);
+  // Another model's stops, and a stop with no usable time, never train this bound.
+  const ignored = [...quiet, stoppedRow(5000, "other"), stoppedRow("150"), stoppedRow(Infinity), stoppedRow(-1), stoppedRow(undefined)];
+  assert.equal(reviewerDurationTail(ignored, ROUTED), 100);
+  // The stopped call's own review.reviewer row carries the tail verdict and is not counted a second time.
+  const once = [100, 100].map(ms => durationRow(ms));
+  assert.equal(reviewerDurationTail([...once, { ...durationRow(150), verdict: REASON }, stoppedRow(150)], ROUTED), undefined);
+});
+
+test("the bound is fit to the model's latest calls, so it follows what reviews take now", () => {
+  assert.equal(REVIEWER_TAIL_RECENT_CALLS, 50);
+  const recentMs = [180, 190, 200, 210, 220];
+  const recent = Array.from({ length: REVIEWER_TAIL_RECENT_CALLS }, (_, i) => [
+    durationRow(recentMs[i % recentMs.length]!),
+    durationRow(9000, "other"), // another model's calls take no place in this model's window
+  ]).flat();
+  const expected = 200 + 3 * 1.4826 * 10;
+  // Older calls at a quiet host's 100 ms, or a slow spell's 5000 ms, no longer move the bound.
+  for (const olderMs of [100, 5000]) {
+    const older = Array.from({ length: 200 }, () => durationRow(olderMs));
+    assert.ok(Math.abs(reviewerDurationTail([...older, ...recent], ROUTED)! - expected) < 1e-9);
+  }
+  // Fewer than the window counts every call.
+  assert.equal(reviewerDurationTail([100, 100, 100, 300].map(ms => durationRow(ms)), ROUTED), 100);
+});
+
+const RECORD_ONLY_NAMES = { shadowStep: (step: string) => reviewerShadowStep(step, true), receiptStep: REVIEW_RECORDED_STEP };
+
+test("a record-only judge's calls and stops train the bound, and a comparison shadow's do not", (t) => {
+  const shadowCall = reviewerShadowStep("review.reviewer", true);
+  const shadowStop = reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true);
+  const quiet = [100, 100, 100, 100].map(ms => durationRow(ms));
+  const judged = [150, 160, 170, 180].map((ms, i) => ({ ...stoppedRow(ms), step: shadowStop, run_id: `judge-${i}`, record_only: true }));
+  const expected = 125 + 3 * 1.4826 * 25;
+  assert.ok(Math.abs(reviewerDurationTail([...quiet, ...judged], ROUTED, RECORD_ONLY_NAMES)! - expected) < 1e-9);
+  // A judge's stop written before the `record_only` mark is known by its run's own receipt.
+  const legacy = judged.map(({ step, run_id, reason, routed_model, bound_ms, observed_duration_ms }) =>
+    ({ step, run_id, reason, routed_model, bound_ms, observed_duration_ms }));
+  const receipts = legacy.map(row => ({ step: REVIEW_RECORDED_STEP, run_id: row.run_id, written: true }));
+  assert.ok(Math.abs(reviewerDurationTail([...quiet, ...legacy, ...receipts], ROUTED, RECORD_ONLY_NAMES)! - expected) < 1e-9);
+  // A comparison shadow's calls and stops carry neither, and leave the bound where the posting host's calls put it.
+  const comparison = [...legacy, ...[900, 900, 900, 900].map(ms => ({ ...durationRow(ms), step: shadowCall, run_id: "comparison" }))];
+  assert.equal(reviewerDurationTail([...quiet, ...comparison], ROUTED, RECORD_ONLY_NAMES), 100);
+  // A record-only judge's completions count like the posting host's.
+  const judgedCalls = [200, 200, 200, 200].map(ms => ({ ...durationRow(ms), step: shadowCall, run_id: "judge", record_only: true }));
+  assert.equal(reviewerDurationTail(judgedCalls, ROUTED, RECORD_ONLY_NAMES), 200);
+  assert.equal(reviewerDurationTail(judgedCalls, ROUTED), undefined);
+  // A rotation keeps a legacy judge's receipts with its calls, though many newer plan-only receipts fill the receipt quota.
+  const written = [...quiet, ...legacy, ...receipts,
+    ...Array.from({ length: 250 }, (_, i) => ({ step: REVIEW_RECORDED_STEP, run_id: `plan-only-${i}`, written: true }))];
+  const live = rotated(t, written);
+  assert.equal(live.length < written.length, true, "setup sanity: the receipt quota trimmed the core");
+  assert.ok(Math.abs(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES)! - expected) < 1e-9);
+});
+
+/** Rotates `rows` with a ceiling just under the file, so only the per-step quotas trim the core and nothing is shed
+ *  by age, and reads the live ledger back. */
+function rotated(t: TestContext, rows: ReadonlyArray<Record<string, unknown>>): Record<string, unknown>[] {
+  const { path } = writeLedger(rows.map((row, n) => ({ run_id: `run-${n}`, task_id: "PR-21768", ...row })), { scope: t });
+  assert.equal(rotateLedger(path, { ceilingBytes: statSync(path).size - 1 }).rotated, true);
+  return readLedgerLines(path);
+}
+
+test("rotation keeps each model's latest calls and stops, so another model's traffic never moves its bound", (t) => {
+  for (const step of [REVIEWER_TAIL_STOPPED_STEP, reviewerShadowStep("review.reviewer", true), reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true)]) {
+    assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(step), true, step);
+  }
+  const shadowStop = reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true);
+  const written: Record<string, unknown>[] = [];
+  for (let i = 0; i < 10; i++) {
+    written.push(durationRow(100 + 5 * i));
+    if (i < 6) written.push(stoppedRow(150 + i));
+  }
+  // A record-only judge's stops on the routed model, one marked and one known by its run's receipt.
+  written.push({ ...stoppedRow(170), step: shadowStop, run_id: "judge-marked", record_only: true },
+    { ...stoppedRow(175), step: shadowStop, run_id: "judge-legacy" }, { step: REVIEW_RECORDED_STEP, run_id: "judge-legacy", written: true });
+  // The route moves to another model under sustained traffic: its calls, a record-only judge's stops and the posting
+  // host's stops each pass the 200-row quota, which once was shared by every model. Comparison reviews pinned to the
+  // routed model write its shadow stop step too, past the same quota.
+  for (let i = 0; i < 250; i++) {
+    written.push(durationRow(300 + (i % 7) * 3, "other"), stoppedRow(400 + (i % 5), "other"),
+      { ...stoppedRow(410 + (i % 3), "other"), step: shadowStop, record_only: true },
+      { ...stoppedRow(900), step: shadowStop, run_id: `comparison-${i}` });
+  }
+  const before = { routed: reviewerDurationTail(written, ROUTED, RECORD_ONLY_NAMES), other: reviewerDurationTail(written, "other", RECORD_ONLY_NAMES) };
+  assert.equal(before.routed !== undefined && before.other !== undefined, true);
+  const live = rotated(t, written);
+  assert.equal(live.length < written.length, true, "setup sanity: the quotas trimmed the core");
+  assert.equal(live.filter(row => row.routed_model === ROUTED && !String(row.run_id).startsWith("comparison-")).length, 18,
+    "rotation keeps the routed model's calls and stops, and its judge's");
+  assert.equal(live.some(row => row.step === REVIEW_RECORDED_STEP && row.run_id === "judge-legacy"), true);
+  assert.equal(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES), before.routed);
+  assert.equal(reviewerDurationTail(live, "other", RECORD_ONLY_NAMES), before.other);
+  // A model's stops older than every call it has left never train a bound by themselves.
+  assert.equal(reviewerDurationTail([stoppedRow(150), stoppedRow(160), stoppedRow(170), stoppedRow(180)], ROUTED), undefined);
 });
