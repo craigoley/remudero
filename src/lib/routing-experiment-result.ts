@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { fixedClock, systemClock } from "./clock.js";
+import { systemClock } from "./clock.js";
 import { twoProportionSampleSize } from "./eval-card.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
-import { experimentArmForTask, experimentTaskIdentity, ROUTING_EXPERIMENTS, type RoutingExperiment } from "./routing-experiments.js";
+import { evaluateSolModelExperiment, experimentArmForTask, experimentTaskIdentity, firstSolModelTerminalResult, registerSolModelExperiment,
+  requiredSolModelTasksPerArm, ROUTING_EXPERIMENTS, routingDayValid, type RoutingExperiment, type SolModelExperiment,
+  type SolModelExperimentResult } from "./routing-experiments.js";
 
 type Row = Record<string, unknown>;
 type Pipeline = "build" | "fix" | "review";
@@ -51,13 +53,12 @@ const median = (values: number[]): number | null => {
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 };
-const dayValid = (day: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(day)
-  && Number.isFinite(Date.parse(day)) && fixedClock(Date.parse(day)).iso().slice(0, 10) === day;
-
-export function requiredRoutingTasksPerArm(experiment: RoutingExperiment): number {
+export function requiredRoutingTasksPerArm(experiment: RoutingExperiment | SolModelExperiment,
+  pooled?: { successes: number; tasks: number }): number {
+  if ("kind" in experiment) return requiredSolModelTasksPerArm(experiment, pooled);
   const d = experiment.decision;
   if (!d || !(d.minimumDifference > 0 && d.minimumDifference < 1) || !(d.power > 0.5 && d.power < 1)
-    || !(d.confidence > 0.5 && d.confidence < 1) || !dayValid(d.stopOn) || d.stopOn < experiment.startedOn
+    || !(d.confidence > 0.5 && d.confidence < 1) || !routingDayValid(d.stopOn) || d.stopOn < experiment.startedOn
     || !Number.isInteger(experiment.minTasksPerArm) || experiment.minTasksPerArm < 1) {
     throw new Error(`invalid routing experiment decision: ${experiment.id}`);
   }
@@ -123,7 +124,7 @@ function terminalAssignmentId(row: Row): string {
 /** ITT estimates: each task has equal weight; retries remain inside its bootstrap cluster. */
 export function evaluateRoutingExperimentResult(input: Iterable<Row>, experiment: RoutingExperiment, today: string): RoutingExperimentResult {
   const requiredTasksPerArm = requiredRoutingTasksPerArm(experiment);
-  if (!dayValid(today)) throw new Error(`invalid routing result day: ${today}`);
+  if (!routingDayValid(today)) throw new Error(`invalid routing result day: ${today}`);
   const labels = Object.values(experiment.arms) as string[];
   if (labels.length !== 2 || labels[0] === labels[1]) throw new Error("routing result requires two distinct arms");
   const until = today < experiment.decision.stopOn ? today : experiment.decision.stopOn;
@@ -211,15 +212,28 @@ export function evaluateRoutingExperimentResult(input: Iterable<Row>, experiment
 }
 
 /** One UTC-day snapshot per experiment, including a terminal result unchanged on later days. */
+export function recordRoutingExperimentResults(opts: {
+  stateDir: string; today?: string; experiments: readonly RoutingExperiment[];
+}): Promise<RoutingExperimentResult[]>;
+export function recordRoutingExperimentResults(opts: {
+  stateDir: string; today?: string; experiments?: readonly RoutingExperiment[];
+}): Promise<Array<RoutingExperimentResult | SolModelExperimentResult>>;
 export async function recordRoutingExperimentResults(opts: {
   stateDir: string; today?: string; experiments?: readonly RoutingExperiment[];
-}): Promise<RoutingExperimentResult[]> {
+}): Promise<Array<RoutingExperimentResult | SolModelExperimentResult>> {
   const today = opts.today ?? systemClock.iso().slice(0, 10);
-  if (!dayValid(today)) throw new Error(`invalid routing result day: ${today}`);
-  const read = readLedgerUnionRecordsSync(opts.stateDir, { refuseIncomplete: true,
-    step: ["worker.assignment", "worker.attempt", "worker.done", "verdict", "verdict.merged", "fix.done", "review.posted", "pr.opened", "routing.experiment.result"] });
+  if (!routingDayValid(today)) throw new Error(`invalid routing result day: ${today}`);
+  const steps = ["worker.assignment", "worker.attempt", "worker.done", "verdict", "verdict.merged", "fix.done", "review.posted", "pr.opened", "routing.experiment.result"];
+  // run.start: the Sol trial keeps a no_pr or failed build open while a retry has started since (as routing-ab does).
+  if (!opts.experiments) steps.push("pr.terminal", "fix.dispatch", "fix.retrigger", "run.start", "codex_experiment.assignment", "codex_experiment.receipt", "codex_experiment.excluded");
+  const read = readLedgerUnionRecordsSync(opts.stateDir, { refuseIncomplete: true, step: steps });
   if (!read.ok) throw new Error(`routing result ledger unreadable: ${read.unread.join(", ")}`);
-  const recorded: RoutingExperimentResult[] = [];
+  const recorded: Array<RoutingExperimentResult | SolModelExperimentResult> = [];
+  const append = (result: RoutingExperimentResult | SolModelExperimentResult): void => {
+    appendLedger(join(opts.stateDir, LEDGER_FILENAME), { run_id: `ROUTING-RESULT-${result.id}-${today}`,
+      task_id: result.id, step: "routing.experiment.result", experiment_id: result.id, day: today, result });
+    recorded.push(result);
+  };
   for (const experiment of opts.experiments ?? ROUTING_EXPERIMENTS) {
     if (today < experiment.startedOn) continue;
     const prior = read.rows.filter(row => row.step === "routing.experiment.result" && row.experiment_id === experiment.id
@@ -227,9 +241,15 @@ export async function recordRoutingExperimentResults(opts: {
     if (prior.some(row => row.day === today)) continue;
     const terminal = prior.map(row => row.result as RoutingExperimentResult).find(result => result.status !== "running");
     const result = terminal ? { ...terminal, day: today } : evaluateRoutingExperimentResult(read.rows, experiment, today);
-    appendLedger(join(opts.stateDir, LEDGER_FILENAME), { run_id: `ROUTING-RESULT-${experiment.id}-${today}`,
-      task_id: experiment.id, step: "routing.experiment.result", experiment_id: experiment.id, day: today, result });
-    recorded.push(result);
+    append(result);
+  }
+  if (!opts.experiments) {
+    const solExperiment = registerSolModelExperiment(opts.stateDir, read.rows, today);
+    if (solExperiment && today >= solExperiment.startedOn && !read.rows.some(row =>
+      row.step === "routing.experiment.result" && row.experiment_id === solExperiment.id && row.day === today)) {
+      const terminal = firstSolModelTerminalResult(read.rows, today);
+      append(terminal ? { ...terminal, day: today } : evaluateSolModelExperiment(read.rows, solExperiment, today));
+    }
   }
   return recorded;
 }

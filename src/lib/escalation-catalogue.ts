@@ -1,10 +1,5 @@
 import { DISK_FAIL_BYTES, DISK_WARN_BYTES, humanBytes } from "./doctor.js";
-import {
-  classifyEndedDaemonProcesses, crashLoopRunOf, DAEMON_ABNORMAL_EXIT_STEP, DAEMON_CLEAN_EXIT_OBSERVED_STEP, learnedCleanLifetime,
-  type CrashLoopVerdict, type DaemonLifetimeRecord, type DaemonProcessEnd, type LearnedCleanLifetime, type LearnedCrashLoopSummary,
-  type ClaimStallClearedInfo, type ClaimStallInfo, type NoTaskStartedClearedInfo, type NoTaskStartedInfo, type StarvationCensus,
-  type StarvationClearedInfo, type TargetJobStallInfo,
-} from "./daemon.js";
+import type { IdleReasonBucket } from "./drain.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
 import { ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
@@ -16,9 +11,11 @@ import { DEFAULT_MAX_TASK_LIFETIME_DISPATCHES, readLedgerLines } from "./status.
 import type { EscalationTriageSlice, PostReviewStallVerdict } from "./sweep.js";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
-import { readFile } from "node:fs/promises";
+import { readFile, readlink } from "node:fs/promises";
+import { execFileRouted } from "./spawn-helper.js";
+import { readReviewHostObservation } from "./review-capacity.js";
 import { hostname } from "node:os";
-import { systemClock, type Clock } from "./clock.js";
+import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import {
   crashLoopStatusSpoolKey, deliveredEscalationUrl, spoolIssueAction, withdrawSpooledEscalation, withdrawSpooledIssueAction,
 } from "./host-escalation-spool.js";
@@ -224,6 +221,189 @@ export interface CrashSentinelCtx {
 
 const minutes = (ms: number): number => Math.round(ms / 60_000);
 const mib = (bytes: number): number => Math.round(bytes / (1024 * 1024));
+
+/** The breach verdict, carrying its own evidence — the densest window's boot timestamps and the threshold breached —
+ * so surfacing it never sends a human back to raw ledger timestamps, which is the exact labour this replaces. */
+export interface CrashLoopVerdict {
+  breached: boolean;
+  /** The densest `windowMs`-wide run of boots found, oldest first. */
+  windowBoots: string[];
+  windowMs: number;
+  maxBoots: number;
+}
+
+/** W1-T11421: the rows a daemon process writes when it ends on purpose. A fatal summary is not a clean exit, and a
+ *  supervisor's explicit failed exit overrides a summary. A process with no clean end before the next boot ended
+ *  abnormally: a heap abort (exit 134), a kill, or a crash. */
+export const DAEMON_CLEAN_EXIT_STEPS: ReadonlySet<string> = new Set([
+  "daemon.stop", "daemon.stop_drain.completed", "daemon.freshness_exit",
+  "daemon.freshness_drain.completed", "daemon.memory_exit", "daemon.memory_drain.completed", "daemon.signal_exit",
+]);
+/** One row per ended process, written by the boot after it. Both are retained across rotation: the live tail keeps only
+ *  the newest boot, so these rows are the instance's lifetime history. */
+export const DAEMON_ABNORMAL_EXIT_STEP = "daemon.crash.abnormal_exit";
+export const DAEMON_CLEAN_EXIT_OBSERVED_STEP = "daemon.clean_exit.observed";
+
+/** The last `daemon.memory` sample an ended process wrote. */
+export interface DaemonMemoryEvidence {
+  ts: string;
+  heapUsedBytes?: number;
+  heapLimitBytes?: number;
+  rssBytes?: number;
+}
+
+/** How one prior daemon process ended, derived from the boot-ledger tail. */
+export interface DaemonProcessEnd {
+  runId: string;
+  bootTs: string;
+  endedTs: string;
+  lifetimeMs: number;
+  /** Even a boot-only process ends at its own last row, never at a later restart. */
+  endedBasis: "last_row";
+  /** The clean-exit row it wrote, or undefined for an abnormal exit. */
+  cleanStep?: string;
+  lastMemory?: DaemonMemoryEvidence;
+  /** A heap-limit message from one of its rows, when the ledger holds one. V8's fatal stderr line is not one. */
+  heapLimitLine?: string;
+  exitCode?: number;
+  heapLimitBytes?: number;
+  /** W1-T14733: the stopDetail of the process's own daemon.summary, when it wrote one: what it stopped on. */
+  stopDetail?: string;
+}
+
+const finiteNumber = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+
+function memoryEvidenceOf(row: Record<string, unknown>): DaemonMemoryEvidence {
+  const heap = (row.heap ?? {}) as Record<string, unknown>;
+  const used = finiteNumber(heap.used_bytes);
+  const limit = finiteNumber(heap.limit_bytes);
+  const rss = finiteNumber(row.rss_bytes);
+  return {
+    ts: String(row.ts),
+    ...(used === undefined ? {} : { heapUsedBytes: used }),
+    ...(limit === undefined ? {} : { heapLimitBytes: limit }),
+    ...(rss === undefined ? {} : { rssBytes: rss }),
+  };
+}
+
+function heapLimitLineOf(row: Record<string, unknown>): string | undefined {
+  for (const value of Object.values(row)) {
+    if (typeof value === "string" && /heap limit/i.test(value)) return value.slice(0, 240);
+  }
+  return undefined;
+}
+
+/** Pure: every prior daemon process in `rows` that has ended and has no lifetime row yet, oldest first. Its lifetime
+ *  runs from its boot to its own newest row, including the boot itself. `currentBootTs` is the boot
+ *  doing the judging, so the newest prior process has a next boot too. Unparseable timestamps are dropped. */
+export function classifyEndedDaemonProcesses(
+  rows: ReadonlyArray<Record<string, unknown>>,
+  currentBootTs: string,
+): DaemonProcessEnd[] {
+  const judged = new Set<string>();
+  const boots: { runId: string; ts: string; ms: number }[] = [];
+  const perRun = new Map<string, { ms: number; row: Record<string, unknown> }[]>();
+  for (const row of rows) {
+    const step = row.step;
+    if ((step === DAEMON_ABNORMAL_EXIT_STEP || step === DAEMON_CLEAN_EXIT_OBSERVED_STEP) && typeof row.prior_run_id === "string") {
+      judged.add(row.prior_run_id);
+    }
+    const runId = row.run_id;
+    const ms = Date.parse(String(row.ts ?? ""));
+    if (typeof runId !== "string" || !runId.startsWith("DAEMON-") || !Number.isFinite(ms)) continue;
+    if (step === "daemon.boot") boots.push({ runId, ts: String(row.ts), ms });
+    const seen = perRun.get(runId) ?? [];
+    seen.push({ ms, row });
+    perRun.set(runId, seen);
+  }
+  const currentMs = Date.parse(currentBootTs);
+  boots.sort((a, b) => a.ms - b.ms);
+  const ended: DaemonProcessEnd[] = [];
+  boots.forEach((boot, i) => {
+    if (judged.has(boot.runId)) return;
+    judged.add(boot.runId);
+    const nextBoot = boots.slice(i + 1).find((b) => b.runId !== boot.runId);
+    const nextMs = nextBoot?.ms ?? currentMs;
+    if (!Number.isFinite(nextMs) || nextMs < boot.ms) return;
+    const own = (perRun.get(boot.runId) ?? []).filter((r) => r.ms >= boot.ms && r.ms <= nextMs).sort((a, b) => a.ms - b.ms);
+    const last = own[own.length - 1];
+    const exit = own.find(({ row }) => row.step === "daemon.process.exit")?.row;
+    const summary = own.find(({ row }) => row.step === "daemon.summary")?.row;
+    // When present, the supervisor receipt is authoritative regardless of summary or launcher rows.
+    // Without it, only stop reasons whose exit mapping is clean may teach clean lifetime history.
+    const cleanSummary = summary && ["stopped", "max_reached", "stale", "heap_pressure"].includes(String(summary.stopReason))
+      ? { row: summary } : undefined;
+    const clean = exit
+      ? (exit.clean_exit === true ? { row: exit } : undefined)
+      : (own.find(({ row }) => DAEMON_CLEAN_EXIT_STEPS.has(String(row.step))) ?? cleanSummary);
+    const memory = own.filter(({ row }) => row.step === "daemon.memory").at(-1)?.row;
+    const policy = (perRun.get(boot.runId) ?? []).filter(({ ms, row }) => ms <= nextMs && row.step === "daemon.memory_policy").at(-1)?.row;
+    const heapLine = own.filter(({ row }) => row.step !== DAEMON_ABNORMAL_EXIT_STEP)
+      .map(({ row }) => heapLimitLineOf(row)).filter(Boolean).at(-1);
+    const freshnessMarker = rows.find((r) => r.step === "daemon.boot" && r.run_id === nextBoot?.runId)?.priorExitReason === "freshness";
+    const freshness = freshnessMarker && (!exit || exit.clean_exit === true);
+    ended.push({
+      runId: boot.runId,
+      bootTs: boot.ts,
+      endedTs: String(last.row.ts),
+      lifetimeMs: last.ms - boot.ms,
+      endedBasis: "last_row",
+      ...(clean || freshness ? { cleanStep: freshness ? "daemon.freshness_exit" : String(clean!.row.step) } : {}),
+      ...(memory ? { lastMemory: memoryEvidenceOf(memory) } : {}),
+      ...(heapLine ? { heapLimitLine: heapLine } : {}),
+      exitCode: finiteNumber(exit?.exit_code),
+      heapLimitBytes: finiteNumber(policy?.heap_size_limit),
+      ...(typeof summary?.stopDetail === "string" ? { stopDetail: summary.stopDetail } : {}),
+    });
+  });
+  return ended;
+}
+
+/** The instance's learned clean lifetime: the median and p90 of how long its cleanly-ended processes lived. */
+export interface LearnedCleanLifetime {
+  medianMs: number;
+  p90Ms: number;
+  samples: number;
+}
+
+/** Pure: undefined below two clean lifetimes. One sample has no spread to learn from, so the caller keeps the window. */
+export function learnedCleanLifetime(cleanLifetimesMs: readonly number[]): LearnedCleanLifetime | undefined {
+  const usable = cleanLifetimesMs.filter((ms) => Number.isFinite(ms) && ms >= 0);
+  if (usable.length < 2) return undefined;
+  return { medianMs: quantileOf(usable, 0.5) as number, p90Ms: quantileOf(usable, 0.9) as number, samples: usable.length };
+}
+
+/** One ended process as the lifetime history records it. */
+export interface DaemonLifetimeRecord {
+  runId: string;
+  endedTs: string;
+  lifetimeMs: number;
+  clean: boolean;
+  /** W1-T14733: what an abnormal exit stopped on, when its summary said; null when it said nothing. */
+  stopDetail?: string | null;
+}
+
+/** Pure: the trailing run of abnormal exits, oldest first, each shorter than the learned median. A clean exit or a
+ *  process that lived the median or longer ends the run. A loop repeats, so a lone short exit is not yet one. */
+export function crashLoopRunOf(history: readonly DaemonLifetimeRecord[], learned: LearnedCleanLifetime): DaemonLifetimeRecord[] {
+  const ordered = [...history].sort((a, b) => Date.parse(a.endedTs) - Date.parse(b.endedTs));
+  const run: DaemonLifetimeRecord[] = [];
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const exit = ordered[i];
+    if (exit.clean || exit.lifetimeMs >= learned.medianMs) break;
+    run.unshift(exit);
+  }
+  return run;
+}
+
+/** What the boot's crash-loop sentinel decided, logged on `daemon.crashloop_check`. */
+export interface LearnedCrashLoopSummary {
+  basis: "learned";
+  learned: LearnedCleanLifetime;
+  runLength: number;
+  abnormalExits: number;
+  incident: "none" | "opened" | "updated" | "cleared" | "open" | "reescalated";
+}
 
 function lifetimeRowOf(end: DaemonProcessEnd, runId: string): Record<string, unknown> & { step: string; run_id: string; task_id: string } {
   const base = {
@@ -1087,6 +1267,90 @@ export async function deliverQuotaExhaustionLate(
   });
 }
 
+/** The recoverable-class subset of an idle tick's dispatch-filter tally: the classes that could clear
+ *  on their own, as opposed to already-merged, where the plan is done, or verify-not-auto, where
+ *  waiting never helps. `retired` is carried but excluded from the starved verdict, since a retired
+ *  task will never be built; it stays on the census so the count is legible (W1-T2474). Forensics: docs/forensics/daemon.md. */
+export interface StarvationCensus {
+  circuitBroken: IdleReasonBucket;
+  blocked: IdleReasonBucket;
+  unmetDeps: IdleReasonBucket;
+  retired: IdleReasonBucket;
+}
+
+/** The cleared half of a starvation episode: which of the two sites in `runDaemon` ended it, so the escalation can be
+ * closed with a reason rather than a bare "resolved". Only a dispatchable-task clear has a task to name. */
+export interface StarvationClearedInfo {
+  reason: "no-recoverable-blockers" | "dispatchable-task";
+  /** Present only for `reason: "dispatchable-task"` — the task whose eligibility ended the episode. */
+  taskId?: string;
+}
+
+/** W1-T13248: a fleet whose free slots went only to runs refused before spend, past the claim-silence bound. */
+export interface ClaimStallInfo {
+  taskId: string;
+  ref: string;
+  /** `pid@host` from the claim's anchor (the silence judge's report), or the held-by sha when only that is known. */
+  holder: string;
+  holderHost?: string;
+  /** The refusing claim's age: now minus its newest sign of life (fallback: minus its first refusal). */
+  claimAgeMs: number;
+  boundMs: number;
+  /** Which bound fired: the fleet's claim-to-verdict window, or the p90 of gaps between claim-passing runs. */
+  boundSource: "claim-silence-window" | "claim-pass-gap-p90";
+  samples: number;
+  lastSignOfLife?: string;
+  /** Consecutive refused-only ticks seen when the condition opened. */
+  refusedTicks: number;
+}
+
+/** W1-T14600: how long a managed-target job may wait for a lane of the core daemon before the operator is paged. A
+ *  BACKSTOP: the lane reservation admits the job; this fires only when that has not happened for an hour. */
+export const TARGET_JOB_STALL_BOUND_MS = 60 * 60_000;
+
+/** W1-T14600: a managed-target job deferred for capacity past {@link TARGET_JOB_STALL_BOUND_MS}, from its first deferral
+ *  in this process. `reason` is the deferral's own: no free lane, the enforced lane target, or the WIP budget. */
+export interface TargetJobStallInfo {
+  taskId: string;
+  origin: string;
+  repo: string;
+  deferredForMs: number;
+  reason: "no free lane" | "lane target" | "wip budget" | "lane reserved by another job" | "flow allocation";
+  inFlight: number;
+  /** The enforced lane target the deferral read; `null` when no lane governor enforces one. */
+  laneTarget: number | null;
+  wipBudget: number;
+}
+
+/** A claim-passing run (a `dispatch.claim` `created` row) is what ends a stall; the clear names it when known. */
+export interface ClaimStallClearedInfo {
+  taskId?: string;
+  runId?: string;
+}
+
+/** W1-T14608: the measured bound a no-start episode is judged by, and which rule gave it. */
+export interface NoTaskStartedBound {
+  boundMs: number;
+  source: "pick-gap-p90" | "claim-silence-window";
+  samples: number;
+}
+
+/** W1-T14608: what the no-start page reports, including the step that ended the newest tick. */
+export interface NoTaskStartedInfo extends NoTaskStartedBound {
+  ticksWithoutStart: number;
+  sinceLastStartMs: number;
+  lastStartAt: string;
+  freeLanes: number;
+  dispatchable: number;
+  endStep: string | null;
+}
+
+/** W1-T14608: the first task started after a no-start page. */
+export interface NoTaskStartedClearedInfo {
+  taskId: string;
+  sinceLastStartMs: number;
+}
+
 /**
 /**
  * Recon oper#queue-starvation-2026-08-03: the daemon's `onStarvation` hook, called on an idle tick
@@ -1235,6 +1499,283 @@ export function escalateStarvationCleared(
     delivered,
     ...(failure ? { failure } : {}),
   });
+}
+
+const HOST_HEADROOM_RECOVERED = "dispatch.host_headroom.recovered";
+const HOST_HEADROOM_ESCALATED = "dispatch.host_headroom.escalated";
+const HOST_HEADROOM_CLEARED = "dispatch.host_headroom.cleared";
+const HEADROOM_HISTORY_MS = 30 * 24 * 60 * 60_000;
+const HEADROOM_MIN_SAMPLES = 5;
+// BACKSTOP: the broad pre-change capacity checkpoint sample topped out at 34 minutes.
+const HEADROOM_FALLBACK_MS = 60 * 60_000;
+
+export interface HostHeadroomObservation {
+  reason: string;
+  freeLanes: number;
+  dispatchable: number;
+  evidence: Record<string, unknown>;
+}
+
+type CpuConsumer = { command: string; cwd?: string; cpu: number };
+
+export interface HostHeadroomPagePorts {
+  issues?: AsyncIssueGateway;
+  readHost?: typeof readReviewHostObservation;
+  readProcesses?: () => Promise<readonly CpuConsumer[]>;
+  /** The 30-day history read, once per process; a slow one is how a pass can outrun an observation. */
+  readHistory?: typeof ledgerRowsFor;
+}
+
+/** One snapshot, using comm rather than args. Cwd may disappear or be private by the time it is read. */
+export async function readHeadroomCpuConsumers(
+  stateDir: string,
+  ps = async () => (await execFileRouted("ps", ["-eo", "pid=,ppid=,pcpu=,comm="], {
+    timeout: 5_000, maxBuffer: 2 * 1024 * 1024,
+  })).stdout,
+  cwdOf = (pid: number) => readlink(`/proc/${pid}/cwd`),
+): Promise<CpuConsumer[]> {
+  const table = new Map<number, CpuConsumer & { parent: number }>();
+  for (const line of (await ps()).split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+(?:\.\d+)?)\s+(.+)$/.exec(line);
+    if (match) table.set(Number(match[1]), { parent: Number(match[2]), cpu: Number(match[3]), command: match[4]! });
+  }
+  const root = dirname(stateDir);
+  const fleetTree = (pid: number): boolean => {
+    for (const seen = new Set<number>(); pid > 0 && !seen.has(pid); pid = table.get(pid)?.parent ?? 0) {
+      if (pid === process.pid) return true;
+      seen.add(pid);
+    }
+    return false;
+  };
+  const consumers: CpuConsumer[] = [];
+  for (const [pid, { command, cpu }] of [...table].sort((a, b) => b[1].cpu - a[1].cpu)) {
+    if (cpu <= 0 || fleetTree(pid)) continue;
+    const cwd = await cwdOf(pid).catch((error: unknown) => {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EACCES" || code === "EPERM" || code === "ENOENT" || code === "ESRCH") return undefined;
+      throw error;
+    });
+    if (cwd === root || cwd?.startsWith(root + "/")) continue;
+    consumers.push({ command, cwd, cpu });
+    if (consumers.length === 5) break;
+  }
+  return consumers;
+}
+
+type HeadroomRow = Record<string, unknown>;
+type HeadroomSample = { ended: number; duration: number };
+
+function headroomAt(row: HeadroomRow): number {
+  return typeof row.at_ms === "number" ? row.at_ms : Date.parse(String(row.ts));
+}
+
+function headroomRunStart(row: HeadroomRow, repo: string): boolean {
+  return row.step === "run.start" && row.lane === "run-task" && row.repo === repo &&
+    (row.actor === "daemon" || row.actor === "run_child") &&
+    typeof row.run_id === "string" && typeof row.task_id === "string";
+}
+
+/** Legacy checkpoints borrow the cause from every matching log step. Corroborate with a measured
+ * admission refusal, and end the sample only when the same daemon offers a run that actually starts. */
+function legacyHeadroomSamples(rows: readonly HeadroomRow[], repository: string, repo: string): HeadroomSample[] {
+  const ownRuns = new Set<string>();
+  const targetBinding = new Set<unknown>();
+  const refusedAt = new Map<unknown, number>();
+  const holds = new Map<unknown, number>();
+  const offers = new Map<unknown, number>();
+  const samples: HeadroomSample[] = [];
+  for (const row of rows) {
+    const run = row.run_id;
+    const at = headroomAt(row);
+    if (row.step === "daemon.target" && row.gateway === repository && typeof run === "string") ownRuns.add(run);
+    if (headroomRunStart(row, repo)) {
+      const since = offers.get(row.task_id);
+      offers.delete(row.task_id);
+      if (since !== undefined && at > since) samples.push({ ended: at, duration: at - since });
+    }
+    if (typeof run !== "string" || !ownRuns.has(run)) continue;
+    if (row.step === "dispatch.lane_target") {
+      if (row.mode === "enforce" && ["host", "pressure", "cpu", "container"].includes(String(row.binding))) targetBinding.add(run);
+      else targetBinding.delete(run);
+    }
+    if ((row.step === "dispatch.lane_target_held" && targetBinding.has(run)) ||
+      (row.step === "daemon.memory_governor" && Number(row.observed_available_mib) < Number(row.memory_floor_mib)) ||
+      (row.step === "daemon.queue_governor" && row.held_by === "memory")) refusedAt.set(run, at);
+    if (row.step === "lane.idle_changed") {
+      if (Number(row.dispatchable) > 0 && Number(row.idle_slots) > 0 &&
+        Math.abs(at - (refusedAt.get(run) ?? -Infinity)) <= 1_000) {
+        if (!holds.has(run)) holds.set(run, at);
+      } else {
+        holds.delete(run);
+      }
+    }
+    if (row.step === "daemon.iteration") {
+      const since = holds.get(run);
+      holds.delete(run);
+      if (since !== undefined) offers.set(row.task, since);
+    }
+  }
+  return samples;
+}
+
+/** Compose from the daemon's existing target and ledger. Only a held tick can request a page. */
+export function createHostHeadroomPage(
+  ctx: { repository: string; ledgerPath: string },
+  ports: HostHeadroomPagePorts = {},
+) {
+  const [owner, repo] = ctx.repository.split("/") as [string, string];
+  const stateDir = dirname(ctx.ledgerPath);
+  const marker = (step: string, at: number, fields: HeadroomRow, taskId = "daemon") =>
+    appendLedger(ctx.ledgerPath, {
+      run_id: `DAEMON-host-headroom-${at}`, task_id: taskId,
+      repository: ctx.repository, step, at_ms: at, ...fields,
+    });
+  let episode: { since: number } | undefined;
+  let pending: { since: number; at: number; url: string | null } | undefined;
+  let history: HeadroomSample[] | undefined;
+  let closing: Promise<void> | undefined;
+  let restoring: Promise<void> | undefined;
+  const gateway = () => ports.issues ?? ghIssueGatewayAsync(owner, repo);
+
+  const recover = (rows: readonly HeadroomRow[]): Promise<void> | undefined => {
+    if (closing) return closing;
+    const opened = pending;
+    const since = opened?.at ?? episode?.since;
+    if (since === undefined) return undefined;
+    const start = rows.reduce<HeadroomRow | undefined>((first, row) => {
+      const at = headroomAt(row);
+      return headroomRunStart(row, repo) && at > since && (first === undefined || at < headroomAt(first)) ? row : first;
+    }, undefined);
+    if (start === undefined) return undefined;
+    const at = headroomAt(start);
+    const taskId = String(start.task_id);
+    const duration = at - (opened?.since ?? since);
+    history?.push({ ended: at, duration });
+    episode = undefined;
+    pending = undefined;
+    if (opened === undefined) {
+      marker(HOST_HEADROOM_RECOVERED, at, { duration_ms: duration, started_run_id: start.run_id });
+      return undefined;
+    }
+    const url = opened.url;
+    if (url === null) {
+      marker(HOST_HEADROOM_CLEARED, at, {
+        issue_url: null, delivered: false, failure: "issue delivery failed", hold_started_at_ms: opened.since,
+        started_run_id: start.run_id,
+      }, taskId);
+      return undefined;
+    }
+    closing = (async () => {
+      let failure: string | undefined;
+      try {
+        const issues = gateway();
+        if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
+        await issues.closeWithComment(url, `Dispatch resumed with ${taskId} (run ${start.run_id}). Closing this host headroom issue.`);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        failure = reason;
+      }
+      marker(HOST_HEADROOM_CLEARED, at, {
+        issue_url: url, delivered: failure === undefined, hold_started_at_ms: opened.since,
+        started_run_id: start.run_id, ...(failure === undefined ? {} : { failure }),
+      }, taskId);
+    })().finally(() => { closing = undefined; });
+    return closing;
+  };
+
+  const loadHistory = async (now: number): Promise<void> => {
+    if (history !== undefined) return;
+    const read = await (ports.readHistory ?? ledgerRowsFor)(stateDir, {
+      since: clockFromMillisFn(() => now - HEADROOM_HISTORY_MS).iso(),
+      steps: [HOST_HEADROOM_RECOVERED, HOST_HEADROOM_ESCALATED, HOST_HEADROOM_CLEARED, "run.start",
+        "daemon.target", "daemon.iteration", "lane.idle_changed", "dispatch.lane_target", "dispatch.lane_target_held",
+        "daemon.memory_governor", "daemon.queue_governor"],
+    }, { refuseIncomplete: true });
+    if (!read.ok) throw new Error(`host headroom history unreadable (${read.unread.length} ledger sources)`);
+    const own = read.rows.filter(row => row.repository === ctx.repository);
+    const firstRecorded = own.find(row => row.step === HOST_HEADROOM_RECOVERED || row.step === HOST_HEADROOM_ESCALATED);
+    history = legacyHeadroomSamples(read.rows.filter(row => firstRecorded === undefined || headroomAt(row) < headroomAt(firstRecorded)), ctx.repository, repo);
+    for (const row of own) {
+      const at = headroomAt(row);
+      if (row.step === HOST_HEADROOM_RECOVERED && typeof row.duration_ms === "number" && row.duration_ms > 0) {
+        history.push({ ended: at, duration: row.duration_ms });
+      } else if (row.step === HOST_HEADROOM_ESCALATED && typeof row.hold_started_at_ms === "number") {
+        pending = { since: row.hold_started_at_ms, at, url: typeof row.issue_url === "string" ? row.issue_url : null };
+      } else if (row.step === HOST_HEADROOM_CLEARED) {
+        const since = row.hold_started_at_ms;
+        if (typeof since === "number" && at > since) history.push({ ended: at, duration: at - since });
+        pending = undefined;
+      }
+    }
+    if (pending !== undefined) await recover(read.rows);
+  };
+
+  const restore = (now: number): Promise<void> => restoring ??= loadHistory(now).finally(() => { restoring = undefined; });
+
+  return {
+    restore,
+    /** Ends the current hold. Given the time the hold was found interrupted, a hold that began after it survives. */
+    interrupt: (at?: number) => { if (episode !== undefined && (at === undefined || episode.since <= at)) episode = undefined; },
+    armed: () => episode !== undefined || pending !== undefined,
+    recover,
+    async observe(at: number, observation: HostHeadroomObservation): Promise<void> {
+      if (observation.dispatchable <= 0 || observation.freeLanes <= 0) {
+        episode = undefined;
+        return;
+      }
+      const active = episode ??= { since: at };
+      await restore(at);
+      if (pending !== undefined || episode !== active) return;
+      const { since } = active;
+      history = history!.filter(sample => sample.ended >= at - HEADROOM_HISTORY_MS && sample.ended <= at);
+      const samples = history.length;
+      const learned = samples >= HEADROOM_MIN_SAMPLES;
+      const bound = learned ? quantileOf(history.map(sample => sample.duration), 0.9)! : HEADROOM_FALLBACK_MS;
+      const duration = at - since;
+      if (duration <= bound) return;
+
+      const host = (ports.readHost ?? readReviewHostObservation)();
+      const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
+      const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
+      let processes: string;
+      try {
+        const top = await (ports.readProcesses?.() ?? readHeadroomCpuConsumers(stateDir));
+        const cell = (s: string) => `\`${s.replace(/[\x00-\x1f\x7f`]/g, "?")}\``;
+        processes = top.map(process => `- ${cell(process.command)} (${process.cpu}% CPU), cwd ${process.cwd ? cell(process.cwd) : "unavailable"}`).join("\n")
+          || "No attributable consumers were visible.";
+      } catch (error) {
+        const reason = error instanceof Error ? error.name : "unknown error";
+        processes = `Process table read failed (${reason}).`;
+      }
+      const runId = `DAEMON-host-headroom-${at}`;
+      const issueUrl = await tryEscalateAsync({
+        class: "BLOCKED", taskId: `daemon-host-headroom-${since}`, runId,
+        summary: "Build lanes held for host headroom while tasks wait",
+        detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
+          `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
+            ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
+            : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
+          `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
+          `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
+          `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
+          `Memory PSI avg10 some ${value(host.memoryPsiSomeAvg10Pct)}%, MemAvailable ${value(host.memAvailableMib)} MiB.\n\n` +
+          `Top CPU consumers outside this fleet's process tree in the daemon's visible process table:\n${processes}`,
+        options: [
+          { label: "inspect the reported workload", detail: "Check the listed working directories and confirm which work can yield CPU." },
+          { label: "wait for dispatch to resume", detail: "The first subsequent build start closes this issue." },
+        ],
+        recommendation: "inspect the reported workload",
+        consequence: "Queued builds continue to wait while admission is held.",
+      }, { issues: gateway(), ledgerPath: ctx.ledgerPath, runId, triage: { mode: "shadow" } });
+      pending = { since, at, url: issueUrl };
+      marker(HOST_HEADROOM_ESCALATED, at, {
+        reason: observation.reason, hold_started_at_ms: since, duration_ms: duration,
+        free_lanes: observation.freeLanes, dispatchable: observation.dispatchable,
+        bound_ms: bound, bound_source: learned ? "p90" : "fallback", samples,
+        issue_url: issueUrl, delivered: issueUrl !== null,
+      });
+    },
+  };
 }
 
 /** W1-T13248: the ledger markers of the claim-stall page — one per open, one per clear. */

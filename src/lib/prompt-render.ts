@@ -443,6 +443,7 @@ export function renderFixPrompt(opts: {
   // enforcement can never name a different set. Omitted (or empty) renders no GATE REMEDY line —
   // never a guessed remedy.
   reachableRemedyFiles?: readonly RemedyFileForGate[];
+  scopeRetryPaths?: readonly string[];
   /** `renderSkillsPart` of the fix lane's selected skills; "", omitted, or a plan-gate round renders nothing. */
   skillsPart?: string;
 }): string {
@@ -583,6 +584,11 @@ export function renderFixPrompt(opts: {
   // Approved procedures for fix rounds, after the scope they work within and before the evidence.
   const skillsBlock = opts.skillsPart ? ["", opts.skillsPart, ""] : [];
   const footer = [
+    ...(opts.scopeRetryPaths === undefined ? [] : [
+      "",
+      `For this scope amendment retry, save edits to ${opts.scopeRetryPaths.join(", ")} in the worktree. ` +
+        `The declared scope above governs commits. Leave the edits uncommitted and report FIX_OUTCOME: NEEDS_SCOPE ${opts.scopeRetryPaths.join(",")}.`,
+    ]),
     "",
     "Report exactly one anchored `FIX_OUTCOME:` line before COMMIT_MESSAGE/PR_URL, choosing one outcome:",
     "FIX_OUTCOME: FIXED — the saved edits fix this head; name COMMIT_MESSAGE if you can.",
@@ -771,6 +777,23 @@ export function renderFixPrompt(opts: {
   if (mode === "ci-log") {
     const sameHeadReview = (opts.evidence.review?.unmetCriteria.length ?? 0) > 0 ? opts.evidence.review : undefined;
     const failures = opts.evidence.ciFailures ?? [];
+    // Compression pins protect executable tokens, so their remedy is confined to comments.
+    const compressionPinPaths = [...new Set(failures.flatMap((failure) => {
+      if (!/comment bytes must decrease/i.test(failure.logTail)) return [];
+      const fromArgument = [...failure.logTail.matchAll(/compressionPinBase\(\s*["']([^"']+)["']/g)]
+        .map((match) => match[1]!).find((path) => path.startsWith("src/") && path.endsWith(".ts"));
+      if (fromArgument) return [fromArgument];
+      const testFile = failure.logTail.match(/(?:^|[\s/])(?:test\/[^\s:'"]*\/)?compress-([A-Za-z0-9_-]+)\.test\.ts/);
+      if (!testFile) return [];
+      const encoded = testFile[1]!;
+      if (encoded.startsWith("src-lib-") && encoded.endsWith("-ts")) {
+        return [`src/lib/${encoded.slice("src-lib-".length, -3)}.ts`];
+      }
+      if (encoded.startsWith("src-cli-commands-") && encoded.endsWith("-ts")) {
+        return [`src/cli/commands/${encoded.slice("src-cli-commands-".length, -3)}.ts`];
+      }
+      return [];
+    }))].sort();
     // W1-T210: the check NAME and log tail both come from `gh run view
     // --log-failed` — attacker-influenceable CI output — so BOTH (never just
     // the tail) are neutralized against the fence marker and rendered INSIDE
@@ -827,6 +850,8 @@ export function renderFixPrompt(opts: {
         `criteria or task scope to chase a reviewer verdict here.`,
       ]),
       "",
+      ...compressionPinPaths.map((path) => `COMMENT COMPRESSION PIN: shorten or remove comments in ${path}; never change executable tokens.`),
+      ...(compressionPinPaths.length ? [""] : []),
       rendered,
       ...(sameHeadReview ? ["", "A review at this exact head also judged these criteria unmet — current, not stale:",
         renderUnmetCriteria(sameHeadReview)] : []),
