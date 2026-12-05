@@ -1075,10 +1075,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // PR-21708: a record-only run's receipt (review-record.ts REVIEW_RECORDED_STEP). A judge's withheld row written before
   // the `record_only` mark existed is told apart from a comparison shadow's only by its run's receipt, so it is kept too.
   "review.recorded",
-  // reviewerDurationTail (reviewer-duration-tail.ts) counts each duration-tail stop at the time it had run, so the bound
-  // can move up while it stops runs. Rotation dropping these rows would fit the bound only to the calls under it again.
+  // reviewerDurationTail fits stops and a record-only judge's shadow-named calls and stops too (reviewer-duration-tail.ts).
   "review.reviewer.tail_stopped",
-  // A record-only judge writes its reviewer calls and stops under the shadow names, and the same fit counts them.
   "shadow.review.reviewer",
   "shadow.review.reviewer.tail_stopped",
   "review.ran_from_healed_tree",
