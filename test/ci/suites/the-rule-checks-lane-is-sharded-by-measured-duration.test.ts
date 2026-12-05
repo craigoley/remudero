@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { parse } from "yaml";
+// @ts-expect-error the rule-suite runner is an executable JavaScript module
+import { main, ruleShardPlan, ruleSuites } from "#scripts/list-rule-suites.mjs";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
+
+const suiteFiles = ["test/light.test.ts", "test/big.test.ts", "test/middle.test.ts", "test/fresh.test.ts"];
+const manifest = { files: { "test/light.test.ts": 2, "test/old/big.test.ts": 9, "test/middle.test.ts": 6 } };
+
+test("W1-T9878: rule suites are assigned to shards by measured duration", () => {
+  // The moved big suite retains its unique basename history. The new suite weighs the median (6).
+  const { shards } = ruleShardPlan(suiteFiles, manifest, [12]);
+  assert.deepEqual(shards, [["test/big.test.ts", "test/light.test.ts"], ["test/fresh.test.ts", "test/middle.test.ts"]]);
+});
+
+test("W1-T9878: the shard count is derived from the measured target wall time", () => {
+  const short = ruleShardPlan(suiteFiles, manifest, [15, 6, 8]);
+  assert.equal(short.targetMs, 8);
+  assert.equal(short.shards.length, 3);
+  const long = ruleShardPlan(suiteFiles, manifest, [15, 9, 12]);
+  assert.equal(long.targetMs, 12);
+  assert.equal(long.shards.length, 2);
+  assert.throws(() => ruleShardPlan(suiteFiles, manifest, [0, NaN]), /no valid hosted wall-time/);
+});
+
+test("the CLI runs a complete partition and refuses invalid shard coordinates", async (t) => {
+  let count = 0;
+  const log = t.mock.method(console, "log", (value: number) => { count = value; });
+  t.mock.method(console, "error", () => {});
+  assert.equal(main(["--shard-count"]), 0);
+  assert.ok(Number.isInteger(count) && count > 0);
+  const shards: string[][] = [];
+  for (let index = 1; index <= count; index++) {
+    const status = await main(["--run", "--shard", `${index}/${count}`], undefined, 2,
+      (_root: string, { suites }: { suites: string[] }) => { shards.push(suites); return 0; });
+    assert.equal(status, 0);
+  }
+  assert.deepEqual(shards.flat().sort(), ruleSuites().sort());
+  assert.equal(main(["--run", "--shard", "missing"]), 2);
+  assert.equal(main(["--run", "--shard", `${count + 1}/${count}`]), 2);
+  const suiteRuns: string[] = [];
+  assert.equal(main(["--run", "--shard", `1/${count}`], (_file: string, args: string[]) => {
+    suiteRuns.push(args.at(-1)!);
+    return { status: 0 };
+  }), 0);
+  assert.deepEqual(suiteRuns, shards[0]);
+  assert.ok(log.mock.callCount() > 1);
+});
+
+function tempDir(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-rule-shards-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function fixture(t: TestContext) {
+  const dir = tempDir(t);
+  const root = join(dir, "repo");
+  const cache = join(dir, "snapshot");
+  mkdirSync(root);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
+  git("init", "-q");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  git("config", "commit.gpgsign", "false");
+  writeFileSync(join(root, "first"), "one");
+  git("add", "first");
+  git("commit", "-qm", "Initial tree");
+  return { root, cache, git };
+}
+
+test("W1-T9878: the repo snapshot is reused for one tree sha and rebuilt for another", (t) => {
+  const { root, cache, git } = fixture(t);
+  const firstKey = git("rev-parse", "HEAD^{tree}").trim() + ".json";
+  assert.deepEqual(repoSnapshot(root, cache).trackedFiles, ["first"]);
+  const firstInode = statSync(join(cache, firstKey)).ino;
+  assert.equal(repoSnapshot(root, cache).read("first").toString(), "one");
+  assert.equal(statSync(join(cache, firstKey)).ino, firstInode, "reuse the existing index file");
+  writeFileSync(join(root, "second"), "two");
+  git("add", "second");
+  git("commit", "-qm", "New tree");
+  assert.deepEqual(repoSnapshot(root, cache).trackedFiles, ["first", "second"]);
+  assert.deepEqual(readdirSync(cache).sort(), [firstKey, git("rev-parse", "HEAD^{tree}").trim() + ".json"].sort());
+});
+
+test("W1-T9878: a dirty worktree bypasses the snapshot cache", (t) => {
+  const { root, cache, git } = fixture(t);
+  assert.equal(repoSnapshot(root, cache).read("first").toString(), "one");
+  const prepared = readdirSync(cache);
+  writeFileSync(join(root, "first"), "changed");
+  writeFileSync(join(root, "second"), "staged only");
+  git("add", "second");
+  const snapshot = repoSnapshot(root, cache);
+  assert.deepEqual(snapshot.trackedFiles, ["first", "second"]);
+  assert.equal(snapshot.read("first").toString(), "changed");
+  assert.deepEqual(readdirSync(cache), prepared);
+});
+
+test("the required rule step runs every shard and retains failures from all waves", (t) => {
+  const dir = tempDir(t);
+  writeFileSync(join(dir, "node"), `#!/usr/bin/env bash
+case "$*" in
+  *--shard-count) echo 5 ;;
+  -p*) echo 3 ;;
+  *--shard*)
+    echo "observed $\{@: -1} at width $RMD_RULE_SUITE_CONCURRENCY"
+    if [[ "$\{@: -1}" == 2/5 ]]; then
+      echo 'rule-checks: failed suites: test/bad.test.ts'
+      exit 1
+    fi ;;
+  *) exit 98 ;;
+esac
+`, { mode: 0o755 });
+  const workflow = parse(readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8"));
+  const ruleStep = workflow.jobs.commitlint.steps.find((step: { id?: string }) => step.id === "rule-checks");
+  const run = spawnSync("bash", ["-e", "-c", ruleStep.run], {
+    cwd: REPO_ROOT,
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, RUNNER_TEMP: dir },
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 1, run.stderr);
+  const log = readFileSync(join(dir, "gate-reports/rule-checks.log"), "utf8");
+  assert.deepEqual(log.match(/^observed .+$/gm), [
+    "observed 1/5 at width 1", "observed 2/5 at width 1", "observed 3/5 at width 1",
+    "observed 4/5 at width 2", "observed 5/5 at width 1",
+  ]);
+  assert.match(log, /^rule-checks: failed suites: test\/bad\.test\.ts$/m);
+});
