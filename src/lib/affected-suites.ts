@@ -919,6 +919,20 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
       if (input.files.has(suite)) pathReaders.push(suite);
     }
   }
+  // Coverage recovery runs the retry wrapper in a child process. Keep the recorded shard inputs
+  // together so a change to the wrapper, shard configuration, or a neighboring fixture runs it.
+  const coverageRecovery = suitePath("test/a-coverage-recovery-never-greens-a-failing-run.test.ts");
+  const coverageRecoveryEdges = [
+    ".github/workflows/ci.yml",
+    "scripts/test-tier-manifest.mjs",
+    "scripts/test-with-retry.mjs",
+    suitePath("test/ci/suites/a-hung-coverage-test-fails-by-name.test.ts"),
+    "test/helpers/operator-agent-corpus.ts",
+    suitePath("test/operator-agent-gets-read-the-read-model.test.ts"),
+  ];
+  if (input.files.has(coverageRecovery) && coverageRecoveryEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(coverageRecovery);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
