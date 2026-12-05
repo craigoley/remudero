@@ -45,6 +45,7 @@ import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, rollupForAsync, type GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
+import { isSelfServeBaseline, judgeSelfServeRound, selfServeBaselinesForFailures, selfServedRemedies } from "../../lib/baseline-self-serve.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
 import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
@@ -3317,6 +3318,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       baselineDiffFiles, priorHead, nextHead,
       args => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { maxBuffer: 1 << 26 })));
   };
+  // A self-serve ledger this invocation offered or the PR already carries: the round's edit of it is judged before push.
+  const selfServeOffered = new Set<string>();
+  // A self-serve ledger a round of this invocation admitted and pushed: later rounds keep it reachable.
+  const selfServed = new Set<string>();
+  const selfServeRound = async (headSha: string | undefined) => {
+    const scope = [...selfServeOffered, ...(baselineDiffFiles ?? []).filter(isSelfServeBaseline)];
+    if (headSha === undefined || scope.length === 0) return { kind: "untouched" as const };
+    return await judgeSelfServeRound(
+      (args, input) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { input, maxBuffer: 1 << 26 }),
+      { priorHead: review.headSha, nextHead: headSha, declaredFiles: opts.task.files ?? [] });
+  };
   const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string): Promise<FixRungOutcome | "refused" | undefined> => {
     roundPushFailure = undefined;
     roundPushReceipt = undefined;
@@ -3341,8 +3353,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
     try {
       handedCheckEvidence = undefined;
+      const selfServe = await selfServeRound(headSha);
+      if (selfServe.kind === "admitted") {
+        deps.log("fix.baseline_self_served", { site, head_sha: headSha, pr_head_sha: review.headSha, path: selfServe.path,
+          removed_debt: selfServe.removedDebt, removed_record_only: selfServe.removedRecordOnly, recorded_steps: selfServe.recordedSteps });
+      } else if (selfServe.kind === "refused") {
+        throw new host.FixRoundPushError("run-error", selfServe.refusal, selfServe.refusal.text);
+      }
       const pushed = await push();
       if (isFixRoundPushReceipt(pushed)) roundPushReceipt = pushed;
+      if (selfServe.kind === "admitted") selfServed.add(selfServe.path);
       return undefined;
     } catch (e) {
       if (!(e instanceof host.FixRoundPushError)) throw e;
@@ -4348,11 +4368,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log("fix.remedy_path_execution", { prevention_execution: remedyExecution,
         run_id: opts.runId, repair_pr_url: opts.prUrl });
     } catch { /* A missing observation cannot change the repair's authority or result. */ }
+    const offeredSelfServe = selfServeBaselinesForFailures(currentCiFailures ?? []);
     const reachableRemedyFiles = [
       ...remedyFilesForFailingChecks((currentCiFailures ?? []).map((f) => f.name)),
       ...offeredCensusBaselines().map((path) => ({ path, job: "census-precheck" })),
+      ...offeredSelfServe,
+      ...selfServedRemedies(selfServed, offeredSelfServe),
       ...namedReachablePaths,
     ];
+    for (const file of reachableRemedyFiles) if (isSelfServeBaseline(file.path)) selfServeOffered.add(file.path);
     let unfiledGrant: Awaited<ReturnType<typeof unfiledGrantNow>>;
     try { unfiledGrant = await unfiledGrantNow(); }
     catch (error) {

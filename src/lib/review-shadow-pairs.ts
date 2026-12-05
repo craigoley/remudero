@@ -458,17 +458,37 @@ export const SHADOW_PAIR_READ_STEPS = ["review.posted", REVIEW_SHADOW_PAIR_STEP,
 const SHADOW_PAIR_STEPS = new Set(SHADOW_PAIR_READ_STEPS);
 let shadowPairRotations: LedgerRotationMemo | undefined;
 
+/** A `review.posted` row cut to the fields the pairing reads ({@link postedLiveReviewOf}, {@link latestModelOf}); every other
+ *  row is returned as it is. On 2026-12-05 the 15,662 posted rows of the union were 96% of the 85 MB the memo kept. */
+export function pairingRowOf(row: Row): Row {
+  if (row.step !== "review.posted") return row;
+  const out: Row = {};
+  for (const key of ["ts", "step", "state", "pr_url", "head_sha", "review_attempt_id"]) if (key in row) out[key] = row[key];
+  const provenance = row.evaluator_provenance;
+  if (provenance !== null && typeof provenance === "object") {
+    const { provider, requestedModel } = provenance as Row;
+    out.evaluator_provenance = { provider, requestedModel };
+  } else if ("evaluator_provenance" in row) out.evaluator_provenance = provenance;
+  const verdict = row.decision_verdict;
+  if (verdict !== null && typeof verdict === "object") {
+    const criteria = (verdict as Row).criteria;
+    out.decision_verdict = { criteria: Array.isArray(criteria)
+      ? criteria.map((c) => (c !== null && typeof c === "object" ? { claim: (c as Row).claim, met: (c as Row).met } : c)) : criteria };
+  } else if ("decision_verdict" in row) out.decision_verdict = verdict;
+  return out;
+}
+
 /** Every pairing row of the whole ledger union, archives included. An incomplete union throws: a pairing over a short
  *  history would start a second shadow of a head already paired, or score a pair twice.
  *  A rotation never changes once cut, so its pairing rows are kept from the first read and each later read parses only
  *  the live file. On 2026-12-04 each live review started two whole-union reads of 1.5 GB of archives, and three were
  *  in flight at once holding 96 MB of kept lines between them. */
 export async function readShadowPairRows(stateDir: string): Promise<Row[]> {
-  shadowPairRotations ??= createLedgerRotationMemo((rows) => rows.filter((row) => typeof row.step === "string" && SHADOW_PAIR_STEPS.has(row.step)),
-    { holder: "review-shadow-pairs", durableDigest: { reducerVersion: "1" }, writeRetention: appendLedger });
+  shadowPairRotations ??= createLedgerRotationMemo((rows) => rows.flatMap((row) => typeof row.step === "string" && SHADOW_PAIR_STEPS.has(row.step) ? [pairingRowOf(row)] : []),
+    { holder: "review-shadow-pairs", durableDigest: { reducerVersion: "2" }, writeRetention: appendLedger });
   const read = await readLedgerUnionRecordsMemoized(stateDir, shadowPairRotations, { step: SHADOW_PAIR_READ_STEPS, refuseIncomplete: true });
   if (!read.ok) throw new Error(`the ledger union under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
-  return read.rows.filter((row) => !Array.isArray(row));
+  return read.rows.flatMap((row) => Array.isArray(row) ? [] : [pairingRowOf(row)]);
 }
 
 /** The `rmd review` arguments of one shadow: the live review's pull request, shadow mode, the model pinned. Every other
