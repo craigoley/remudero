@@ -5,6 +5,7 @@ import fs, { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readBoundedProcessCwdCensus } from "#src/lib/process-cwd-census.js";
 import { reapStaleWorktrees, reapStaleWorktreesAsync, writeRunLock, type WorktreeReapOpts } from "#src/lib/worker.js";
 
 const reapers = [reapStaleWorktrees, reapStaleWorktreesAsync];
@@ -31,7 +32,17 @@ test("W1-T15026 a tree a live process works in is kept as live-cwd", { skip: !ex
     const exited = once(child, "exit");
     try {
       await once(child, "message");
-      const summary = await reap(alias, stale);
+      const processCwdCensus: NonNullable<WorktreeReapOpts["processCwdCensus"]> = (path) => {
+        let yielded = false;
+        return readBoundedProcessCwdCensus(realpathSync(path), {
+          readNextPid: () => {
+            if (yielded) return null;
+            yielded = true;
+            return String(child.pid);
+          },
+        });
+      };
+      const summary = await reap(alias, { ...stale, processCwdCensus });
       assert.deepEqual(summary.reaped, []);
       assert.deepEqual(summary.keptReasons, [{ name, reason: "live-cwd" }]);
       assert.equal(existsSync(f.entry), true);
