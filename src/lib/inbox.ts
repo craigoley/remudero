@@ -1359,7 +1359,7 @@ export function blockingLintMessages(
   // W1-T14310: the declaration is asked of a task exactly as the plan PR preflight asks it (run-task.ts lintPlanCommand):
   // one new, re-authored against its base-plan twin, or already declaring. A shadowed base task left as it was is not.
   const results = lint(merged, (task) => ({
-    ...filingOpts,
+    ...draftProofOptions(filingOpts, task),
     requireDesignInvariantDeclaration: designContractChanged(basePlan.byId.get(task.id), task) || declaresDesignInvariant(task),
   }), fragmentIds);
   const out: string[] = [];
@@ -2759,7 +2759,28 @@ export function draftShardSlug(title: string): string {
  *  A task with no title keeps the unknown-slug behaviour, as the writer files it under its id alone. */
 function draftSizingOptions(opts: LintOpts, task: import("./plan.js").Task): LintOpts {
   const slug = draftShardSlug(task.title);
-  return task.title?.trim() && slug ? { ...opts, duplicateSlug: slug } : opts;
+  const proofOpts = draftProofOptions(opts, task);
+  return task.title?.trim() && slug ? { ...proofOpts, duplicateSlug: slug } : proofOpts;
+}
+
+/** A draft may still name a dotted file it explicitly plans to create. */
+function draftProofOptions(opts: LintOpts, task: import("./plan.js").Task): LintOpts {
+  const readTarget = opts.grepProofTargetKind;
+  if (!readTarget) return opts;
+  return { ...opts, grepProofTargetKind: (path) => {
+    const kind = readTarget(path);
+    if (kind === "absent" && task.files?.includes(path) &&
+      (draftCreatedPaths(task).has(path) || path === draftExpectedTestPath(task.files, draftShardSlug(task.title)))) return undefined;
+    return kind;
+  } };
+}
+
+function draftGrepTargetReader(pathExists: DraftRepoFacts["moduleExists"], isDirectory: DraftRepoFacts["pathIsDirectory"]): LintOpts["grepProofTargetKind"] {
+  if (!isDirectory) return undefined;
+  return (path) => {
+    if (path.endsWith("/") || isDirectory(path)) return "directory";
+    return pathExists(path) ? "file" : "absent";
+  };
 }
 
 /** W1-T9039: every floor lints a drafted task as the push floor lints a task its diff adds. */
@@ -2767,7 +2788,9 @@ export function draftFilingLintOptions(facts: DraftRepoFacts, knownRepos?: Reado
   // W1-T14310: a drafted task is new, so the preflight asks it for its design-invariant declaration. `addedTaskIds` is
   // deliberately not set: a draft's `NEW-n` placeholder is minted at approve, and the option would refuse every draft.
   return { ...DRAFT_FILING_LINT_OPTIONS, requireDesignInvariantDeclaration: true, blockedDisposition: { baseTask: undefined }, baseAcceptance: [],
-    moduleExists: facts.moduleExists, readGrepProofFile: facts.readGrepProofFile, knownRepos };
+    moduleExists: facts.moduleExists, readGrepProofFile: facts.readGrepProofFile, knownRepos,
+    grepProofTargetKind: draftGrepTargetReader(facts.moduleExists, facts.pathIsDirectory),
+  };
 }
 
 /** The priority an operator-approved ratification files at when its draft names none. Dispatch sorts ascending and
@@ -2840,7 +2863,7 @@ export function lintDraftedFragment(
     return [{ check: "draft-parse", severity: "block", message: `fragment failed to parse — fix before re-emitting: ${String((e as Error)?.message ?? e)}` }];
   }
   const violations: DraftLintViolation[] = [];
-  const opts = draftFilingLintOptions({ moduleExists: pathExists, readGrepProofFile }, knownRepos);
+  const opts = draftFilingLintOptions({ moduleExists: pathExists, readGrepProofFile, pathIsDirectory }, knownRepos);
   const directory = (path: string): boolean => path.endsWith("/") || pathIsDirectory(path);
   const directoryGuidance = "; name the files the task changes, never a directory";
   for (const task of tasks) {
@@ -2895,13 +2918,15 @@ export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: 
   const atBase = facts?.pathExistsAtBase ?? (moduleExists === HARNESS_FACTS.moduleExists ? HARNESS_FACTS.pathExistsAtBase! : () => false);
   const isDirectory = facts?.pathIsDirectory
     ?? ((path: string) => fs.statSync(resolvePath(HARNESS_ROOT, path), { throwIfNoEntry: false })?.isDirectory() === true);
+  const readGrepProofFile = facts?.readGrepProofFile ?? HARNESS_FACTS.readGrepProofFile;
   const lint = (yaml: string) => lintDraftedFragment(yaml, proposalId, stampLine, undefined, moduleExists,
-    facts?.readGrepProofFile ?? HARNESS_FACTS.readGrepProofFile, isDirectory, atBase);
+    readGrepProofFile, isDirectory, atBase);
   const first = lint(fragmentYaml);
   if (!autofix || first.length === 0) return { fragmentYaml, violations: first, repaired: [] };
   const fixed = repairDraftedFragment(fragmentYaml, first, {
     pathExists: (path) => moduleExists(path) || atBase(path),
     pathIsDirectory: isDirectory,
+    grepProofTargetKind: draftGrepTargetReader(moduleExists, isDirectory),
     expectedTestPath: (title, files) => draftExpectedTestPath(files, draftShardSlug(title)),
   });
   const approved = repairRatificationFragment(fixed.fragmentYaml, proposalId);
