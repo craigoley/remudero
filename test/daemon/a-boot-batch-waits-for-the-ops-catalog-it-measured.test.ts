@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
@@ -7,8 +7,9 @@ import { gzipSync } from "node:zlib";
 import "#src/lib/live-analytics-snapshot-cache.js";
 import { OPS_CATALOG_REFRESHED_STEP, OPS_DISPATCH_SOURCE_REFRESH_MS } from "#src/cli/commands/daemon.js";
 import { runDaemon, type DaemonDeps, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
-import { checkSharedPause, checkSharedPauseFresh, consumeRestartInPlace, disposeSharedPauseRefresh, pauseDetail, requestPause,
-  requestRestartInPlace, requestStop, stopDetail, type SharedPauseGitDeps } from "#src/lib/fleet-control.js";
+import { checkSharedPause, checkSharedPauseFresh, consumeRestartInPlace, disposeSharedPauseRefresh, pauseDetail, prepareSharedPause,
+  realSharedPauseGitDeps, requestPause, requestRestartInPlace, requestStop, sharedPauseReadCache, sharedPauseRef, stopDetail,
+  type SharedPauseGitDeps } from "#src/lib/fleet-control.js";
 import type { PlanTaskMover } from "#src/lib/plan-task-move-janitor.js";
 import { drainDetachedSweepActions } from "#src/lib/sweep.js";
 import { appendLedger } from "#src/lib/ledger.js";
@@ -335,4 +336,30 @@ test("W1-T14707 criterion 3: the fresh shared PAUSE read awaits a read begun aft
   requestPause(root, "local fixture");
   assert.match(await checkSharedPauseFresh(root, deps) ?? "", /local fixture/);
   assert.equal(lsReads, 2);
+});
+
+test("W1-T14707 criterion 3: a post-wait PAUSE read bypasses the production host verdict cache", async t => {
+  const { dir: root } = ownedFixtureDir(t, "ops-wait-cached-pause");
+  const bin = join(root, "bin"), calls = join(root, "calls.log"), answerPath = join(root, "answer"), anchorPath = join(root, "anchor");
+  mkdirSync(bin);
+  writeFileSync(answerPath, "");
+  writeFileSync(anchorPath, "rmd-pause hold 42@other-host 2026-10-09T00:00:00Z\nsession: session-42\nreason: maintenance\nexpires: indefinite\n");
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nshift 2\necho "$*" >> "${calls}"\ncase "$1" in ls-remote) cat "${answerPath}";; cat-file) cat "${anchorPath}";; esac\n`);
+  chmodSync(join(bin, "git"), 0o755);
+  t.mock.property(process, "env", { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` });
+  const deps = realSharedPauseGitDeps(root, sharedPauseReadCache(root, { dir: join(root, "cache"), originUrl: "https://fixture.invalid/core.git" }));
+  t.after(() => disposeSharedPauseRefresh(deps));
+
+  await prepareSharedPause(root, deps);
+  const cache = sharedPauseReadCache(root, { dir: join(root, "cache"), originUrl: "https://fixture.invalid/core.git" })!;
+  assert.deepEqual(cache.read(), { status: 0, stdout: "" }, "the production host cache holds a clear pre-wait verdict");
+  writeFileSync(answerPath, `held-sha\t${sharedPauseRef()}\n`);
+  assert.equal(checkSharedPause(root, deps), undefined, "the ordinary read still serves the fresh host verdict");
+
+  assert.match(await checkSharedPauseFresh(root, deps) ?? "", /maintenance/,
+    "the fresh boundary reaches the changed remote despite the one-second cached clear verdict");
+  assert.deepEqual(cache.read(), { status: 0, stdout: `held-sha\t${sharedPauseRef()}\n` },
+    "the fresh remote observation replaces the stale shared host verdict");
+  const lsReads = readFileSync(calls, "utf8").split("\n").filter(line => line.startsWith(`ls-remote origin ${sharedPauseRef()}`));
+  assert.equal(lsReads.length, 2, "the post-wait check performs a second remote read");
 });
