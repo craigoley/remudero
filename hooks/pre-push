@@ -625,7 +625,13 @@ fi
 # MEASURED 2026-09-15..29: 14 of 40 reviewer-unmet fix rounds were a `unit test:` title no test carried. The script
 # reuses the reviewer's own resolver, spawns no test runner, blocks only on a title miss, and reports a grep miss.
 if has proof-resolve-precheck.mjs tsx; then
-  node --import "$tsx_loader" "$gate_root/scripts/proof-resolve-precheck.mjs" --base origin/main --head-ref "${head_ref:-}"
+  (
+    set -- --base origin/main --head-ref "${head_ref:-}"
+    if [ "${head_sha:-HEAD}" != "HEAD" ]; then
+      set -- "$@" --head-sha "$head_sha"
+    fi
+    node --import "$tsx_loader" "$gate_root/scripts/proof-resolve-precheck.mjs" "$@"
+  )
   rc=$?
   if [ "$rc" -eq 2 ]; then
     echo "pre-push: proof-resolve-precheck could not read this head — not blocking on an unreadable check" >&2
