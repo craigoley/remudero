@@ -648,7 +648,9 @@ export function renderFixPrompt(opts: {
         "your saved edits earn. Flag any body wording you think is wrong with an `action:` line under '## Follow-ups'.",
       ]
       : [
-        `Then: \`git push origin HEAD\` (no -u) — never force-push. Your PR body`,
+        `Then COMMIT your edits on ${opts.branch} and do NOT push — never run \`git push\`. The harness`,
+        `typechecks that commit, runs the suites that import what it changed, and pushes it only when`,
+        `they pass. Your PR body`,
         ...WORKER_PR_AUTHORITY_LINES,
         `must substantiate EVERY task acceptance`,
         `criterion, not only the ones fixed here — the review floor judges the body against the`,
@@ -720,7 +722,8 @@ export function renderFixPrompt(opts: {
           ]
         : [
             `Your target: MERGE origin/main into this SAME branch (${opts.branch})`,
-            `— never rebase, never force-push — resolve the conflicting file(s) below, then push.`,
+            `— never rebase, never force-push — resolve the conflicting file(s) below, then commit the`,
+            `merge WITHOUT pushing: the harness pushes it after its typecheck and affected-suite gates.`,
             `The changed head re-judges through the normal gate.`,
           ]),
       "",

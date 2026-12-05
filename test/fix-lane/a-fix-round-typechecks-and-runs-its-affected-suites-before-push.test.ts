@@ -5,6 +5,9 @@ import { test, type TestContext } from "node:test";
 
 import { runFixRung } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
+import { gitPushRunBranchAsync } from "#src/lib/git-push.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { renderFixPrompt, type FixEvidence } from "#src/lib/prompt-render.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -55,7 +58,7 @@ describe("adoption scan", () => {
 }
 
 async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fixture>) => void>,
-  options: { redAtStart?: boolean; hookFailsAfterStart?: boolean; budgetMs?: number } = {}) {
+  options: { redAtStart?: boolean; hookFailsAfterStart?: boolean; budgetMs?: number; workerOwned?: boolean } = {}) {
   const fx = fixture(t, options.redAtStart, options.hookFailsAfterStart);
   const rows: Array<Record<string, unknown> & { step: string }> = [];
   const pushes: string[] = [];
@@ -69,7 +72,7 @@ async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fi
   const result = await runFixRung({
     taskId, runId: "fix-preflight-fixture", task: { id: taskId, title: "repair the original check", files: [source, typedTest] },
     prUrl, branch, worktreePath: fx.repo.dir, initialSessionId: "initial", mount, settingsFile: join(fx.repo.dir, "settings.json"),
-    config: { root: fx.repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
+    config: { root: fx.repo.dir, ...(options.workerOwned ? {} : { workerProviders: { harnessCommitsFix: true } }) } as Config,
     budgetUsd: 10, strikeCap: edits.length, guardRoundHead: true, initialReview: review, fixPreflightBudgetMs: options.budgetMs,
     partialRepairTypecheck: { testSlot: { dir: join(fx.repo.dir, "state", "slots"), slots: 1, waitBoundMs: 1000,
       load: () => ({ cores: 4, load1: 0 }), memoryHeadroom: () => undefined } },
@@ -81,6 +84,12 @@ async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fi
         assert.ok(edit, "unexpected worker turn");
         prompts.push(String(prompt));
         edit(fx);
+        if (options.workerOwned) {
+          // A worker-owned round holds git: it commits, and it pushes exactly when its prompt tells it to.
+          fx.repo.git("add", "--", "src", "test");
+          fx.repo.git("commit", "-qm", "fix(ci): repair the original check");
+          if (String(prompt).includes("`git push origin HEAD`")) fx.repo.git("push", "-q", "origin", "HEAD");
+        }
         return {
           provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1, subtype: "success", isError: false, apiError: false,
           text: "REPORT:\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(ci): repair the original check", blocks: [], stderr: "",
@@ -91,10 +100,20 @@ async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fi
       readLiveState: async () => ({ ok: true, state: "OPEN" }),
       fetchPrBody: async () => `Remudero-Task: ${taskId}`,
       readRemoteBranchHead: async () => fx.remoteHead(),
-      push: (_dir, ref, sha, lease) => {
-        assert.equal(lease, fx.start);
+      readHeadShaForProvenance: () => fx.remoteHead(),
+      push: async (dir, ref, sha, lease) => {
         assert.equal(sha, fx.repo.git("rev-parse", "HEAD"));
-        fx.repo.git("push", "-q", `--force-with-lease=refs/heads/${ref}:${lease}`, "origin", `${sha}:refs/heads/${ref}`);
+        if (options.workerOwned) {
+          // The production leaf under pushFixRound: it pushes the worktree's HEAD after checking it is the round's commit.
+          assert.equal(lease, undefined);
+          await withLiveWritesAllowed(() => gitPushRunBranchAsync(dir, { expectedHeadSha: sha, exec: (_file, args) => {
+            assert.deepEqual(args.slice(0, 2), ["-C", dir]);
+            fx.repo.git(...args.slice(2));
+          } }));
+        } else {
+          assert.equal(lease, fx.start);
+          fx.repo.git("push", "-q", `--force-with-lease=refs/heads/${ref}:${lease}`, "origin", `${sha}:refs/heads/${ref}`);
+        }
         pushes.push(sha!);
         rows.push({ step: "fixture.push" });
       },
@@ -167,4 +186,29 @@ test("an exhausted affected-suite budget is logged before the original push proc
   assert.deepEqual(run.pushes, [run.remoteHead()]);
   const [preflight] = run.preflightRows;
   assert.deepEqual([preflight?.outcome, preflight?.reason], ["skipped", "affected-suite budget exhausted (0ms)"]);
+});
+
+test("W1-T16035 criterion 4: a worker-owned round is told not to push and only the gated harness push publishes", async t => {
+  const red = await runRound(t, [fx => fx.write(typedTest, "export const reviewed: string = 42;\n")], { workerOwned: true });
+  assert.equal(red.prompts.length, 1);
+  assert.doesNotMatch(red.prompts[0]!, /git push origin HEAD/);
+  assert.match(red.prompts[0]!, new RegExp(`COMMIT your edits on ${branch} and do NOT push`));
+  const workerCommit = red.repo.git("rev-parse", "HEAD");
+  assert.equal(red.repo.git("rev-parse", `${workerCommit}^`), red.start);
+  assert.deepEqual(red.pushes, []);
+  assert.equal(red.remoteHead(), red.start);
+  const refusal = red.rows.find(row => row.step === "fix.commit_refused");
+  assert.equal(refusal?.reason, "typecheck-red");
+  assert.equal(refusal.candidate_head_sha, workerCommit);
+  const green = await runRound(t, [fx => fx.writeSource("stored", 1)], { workerOwned: true });
+  assert.doesNotMatch(green.prompts[0]!, /git push origin HEAD/);
+  assert.deepEqual(green.pushes, [green.repo.git("rev-parse", "HEAD")]);
+  assert.equal(green.remoteHead(), green.pushes[0]);
+  assert.equal(green.repo.git("rev-parse", `${green.remoteHead()}^`), green.start);
+  assert.deepEqual(green.rows.filter(row => row.step === "fix.commit_refused"), []);
+  const conflict = renderFixPrompt({ task: { id: taskId, title: "repair the original check", files: [source] }, round: 1, branch,
+    evidence: { mergeConflict: { files: [{ path: source, oursDeleted: 1, theirsDeleted: 1 }], oursLog: "o", theirsLog: "t" } } as FixEvidence });
+  assert.match(conflict, /MODE: merge-conflict/);
+  assert.doesNotMatch(conflict, /git push origin HEAD|then push\b/);
+  assert.match(conflict, /resolve the conflicting file\(s\) below, then commit the\s+merge WITHOUT pushing/);
 });
