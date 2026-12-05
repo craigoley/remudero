@@ -1677,19 +1677,32 @@ jobs:
           report() {
             local check_name="$1"
             shift
-            local conclusion="success" title
+            local conclusion="success" title constituent outcome step_id
+            local cancelled_steps=""
             local attempt=1 error
             for constituent in "$@"; do
               outcome="${constituent##*=}"
-              if [ "$outcome" != "success" ] && [ "$outcome" != "skipped" ]; then
-                conclusion="failure"
-              fi
+              case "$outcome" in
+                success|skipped) ;;
+                cancelled)
+                  if [ "$conclusion" = "success" ]; then
+                    conclusion="cancelled"
+                  fi
+                  step_id="${constituent%=*}"
+                  [[ "$constituent" == *=* ]] || step_id="$check_name"
+                  cancelled_steps="${cancelled_steps:+$cancelled_steps, }$step_id"
+                  ;;
+                *) conclusion="failure" ;;
+              esac
             done
-            title="$(node scripts/bundled-gate-report.mjs "$check_name" "$@")" || title="$check_name"
-            [ -n "$title" ] || title="$check_name"
             if [ -n "$SETUP_FAILED" ]; then
               conclusion="failure"
               title="${check_name}: setup did not succeed (${SETUP_FAILED}), so no gate ran"
+            elif [ "$conclusion" = "cancelled" ]; then
+              title="Cancelled: $cancelled_steps"
+            else
+              title="$(node scripts/bundled-gate-report.mjs "$check_name" "$@")" || title="$check_name"
+              [ -n "$title" ] || title="$check_name"
             fi
             # W1-T14816: the post links the job that ran the steps, and a failing check carries its
             # steps' error lines as output[text], read from a file so the post's argv stays one line.

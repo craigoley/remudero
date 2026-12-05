@@ -401,7 +401,7 @@ import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGarden
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
-import { childGardenPassSpawn, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
+import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
 import type { SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
@@ -30013,6 +30013,12 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // rate.ts's own measurement (W1-T4115); the costliest cause with no open task is
     // drafted as one, parked for a person.
     case "ci-friction": {
+      const gitAt = (checkout: string, timeout?: number): CiFrictionGit => (args) =>
+        execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout });
+      if (ctx.isSelf === false) {
+        const checkout = ctx.targetRoot ?? daemonTargetCheckoutRoot({ repo, isSelf: false }, config.root);
+        return ciFrictionShadowPass(stateDir, checkout, `${owner}/${repo}`, log, gitAt(checkout, 60_000));
+      }
       const d = deps("ci-friction", raiseDuplicate);
       let handFixes: ReturnType<typeof readCiFrictionHandFixes> | undefined;
       const sources: CiFrictionGardenSources = {
@@ -30020,7 +30026,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         handFixes: () => handFixes ??= readCiFrictionHandFixes(repoRoot, stateDir, owner, repo),
         gateFireRates: () => readGateFireRateReport(stateDir),
         planState: () => readCiFrictionPlanState(repoRoot),
-        ownerSearch: gitCiFrictionOwnerSearch((args) => execFileSync("git", ["-C", repoRoot, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })),
+        ownerSearch: gitCiFrictionOwnerSearch(gitAt(repoRoot)),
         mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
         awaitReleases: true,
       };
