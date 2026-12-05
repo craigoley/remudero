@@ -55,7 +55,20 @@ test("W1-T16037 criterion 2: lint preserves other grep patterns and unchanged pr
   assert.equal(lintTask(task([inherited])).ok, true);
 });
 
-test("W1-T16037 criterion 3: guard grep criteria are outside this proof check", () => {
-  const result = lintTask(task([guardCriterion("relint_real_child_fixture_discriminates_head")]), { baseAcceptance: [] });
-  assert.equal(result.violations.some((finding) => finding.check === check), false);
+test("W1-T16037 criterion 3: a new or changed guard grep proof is judged like any other", () => {
+  const bare = guardCriterion("relint_real_child_fixture_discriminates_head");
+  const added = lintTask(task([bare]), { baseAcceptance: [] }).violations.filter((finding) => finding.check === check);
+  assert.equal(added.length, 1, "a new guard with a bare identifier is refused");
+  assert.ok(added[0]!.message.includes(bare.proof));
+
+  const changed = lintTask(task([bare]), { baseAcceptance: [guardCriterion("relint_real_child_fixture_discriminates_head(")] })
+    .violations.filter((finding) => finding.check === check);
+  assert.equal(changed.length, 1, "a guard whose proof changed to a bare identifier is refused");
+
+  for (const pattern of ["const relint_real_child_fixture_discriminates_head", "relint_real_child_fixture_discriminates_head("]) {
+    const result = lintTask(task([guardCriterion(pattern)]), { baseAcceptance: [] });
+    assert.equal(result.violations.some((finding) => finding.check === check), false, pattern);
+  }
+  const inherited = guardCriterion("inheritedReader");
+  assert.equal(lintTask(task([inherited]), { baseAcceptance: [{ ...inherited }] }).violations.some((finding) => finding.check === check), false);
 });
