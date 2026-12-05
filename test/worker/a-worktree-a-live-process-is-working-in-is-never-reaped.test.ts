@@ -30,7 +30,8 @@ function commOf(pid: number): string {
 
 test("W1-T15026 a tree a live process works in is kept as live-cwd", { skip: !existsSync("/proc/self/cwd") }, async (t) => {
   // Record what the host's full census answers, without asserting it: a host whose login session runs same-uid
-  // processes the census cannot read ((sd-pam), sshd sessions) answers unknown, and the log must say which pid.
+  // processes the census cannot read (sshd sessions, sudo children) answers unknown, and the log must say which pid.
+  // A verified user manager and its exactly-identified `(sd-pam)` helper are skipped, not unknown.
   let hostDetail: UnreadableCwdDetail | undefined;
   const hostCensus = readBoundedProcessCwdCensus(join(realpathSync(tmpdir()), "rmd-live-cwd-host-probe"), {
     onUnreadable: (detail) => { hostDetail = detail; },
@@ -115,7 +116,8 @@ test("W1-T15026 an undecidable census keeps the tree as cwd-unknown", async () =
           processCwdCensus: () => ({ state: "unknown", scanned: 0, reason }),
         });
         assert.deepEqual(summary.reaped, [], reason);
-        assert.deepEqual(summary.keptReasons, [{ name, reason: "cwd-unknown" }], reason);
+        // The keep row names the probe's own reason, so a host whose census never decides is diagnosable.
+        assert.deepEqual(summary.keptReasons, [{ name, reason: "cwd-unknown", error: reason }], reason);
         assert.equal(existsSync(f.entry), true);
       } finally {
         f.cleanup();
@@ -183,7 +185,7 @@ test("the default census removes on a host without a process table and keeps a f
       try {
         const summary = await reap(f.root, stale);
         assert.deepEqual(summary.reaped, code === "ENOENT" ? [name] : []);
-        assert.deepEqual(summary.keptReasons, code === "ENOENT" ? [] : [{ name, reason: "cwd-unknown" }]);
+        assert.deepEqual(summary.keptReasons, code === "ENOENT" ? [] : [{ name, reason: "cwd-unknown", error: "proc_unavailable" }]);
         assert.equal(existsSync(f.entry), code !== "ENOENT");
       } finally {
         mocked.mock.restore();

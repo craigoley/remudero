@@ -1,7 +1,8 @@
 // @not-a-rule-suite: a process-cwd utility fixture, not a CI rule suite
 // W1-T11659 — MEASURED on the Azure worker host: pid 1220, `/usr/lib/systemd/systemd --user`, uid 1000, PPID 1,
 // made the census answer `unknown` (`cwd_unreadable ... uid=same walk=reached_init`) for the whole owner recovery.
-// Only that exactly-identified manager is skipped; every other unreadable same-uid pid stays fail-closed.
+// Only that exactly-identified manager, and (W1-T15026) its exactly-identified `(sd-pam)` helper, are skipped;
+// every other unreadable same-uid pid stays fail-closed.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -100,6 +101,58 @@ test("an unreadable cwd under a manager-shaped parent is still unknown", () => {
   assert.equal(census.state, "unknown");
   assert.equal(seen[0]?.pid, 1300);
 });
+
+// W1-T15026: systemd renames the manager's PAM helper over the original argv area, so the kernel reports the
+// name padded with the zeroed remainder of `/usr/lib/systemd/systemd\0--user\0`.
+const PAM_HELPER_ARGV = `(sd-pam)${"\0".repeat(24)}`;
+
+function pamHelper(over: Partial<FakeProc> = {}): FakeProc {
+  return { errno: "EACCES", uid: UID, ppid: 1220, cmdline: PAM_HELPER_ARGV, cgroup: MANAGER_CGROUP, ...over };
+}
+
+test("W1-T15026 the verified manager's (sd-pam) helper is skipped and the census reaches clear", () => {
+  const seen: UnreadableCwdDetail[] = [];
+  const census = readBoundedProcessCwdCensus(OWNER, table({ "1220": manager(), "1221": pamHelper(), "40": { cwd: "/tmp" } }, seen));
+  assert.equal(census.state, "clear");
+  assert.equal(census.skippedUserManagers, 2);
+  assert.deepEqual(seen, []);
+});
+
+test("W1-T15026 a skipped (sd-pam) helper never hides a same-uid occupant", () => {
+  const census = readBoundedProcessCwdCensus(OWNER, table({
+    "1220": manager(),
+    "1221": pamHelper(),
+    "1300": { cwd: `${OWNER}/nested`, uid: UID, ppid: 1220 },
+  }));
+  assert.equal(census.state, "occupied");
+  assert.equal((census as { pid: number }).pid, 1300);
+});
+
+const PAM_HELPER_NEAR_MATCHES: Array<[string, Record<string, FakeProc>]> = [
+  ["renamed to something else", { "1220": manager(), "1221": pamHelper({ cmdline: "(sd-pam)x\0" }) }],
+  ["argv not padded with NULs", { "1220": manager(), "1221": pamHelper({ cmdline: "(sd-pam) --user" }) }],
+  ["unreadable cmdline", { "1220": manager(), "1221": pamHelper({ cmdline: "unreadable" }) }],
+  ["another cgroup", { "1220": manager(), "1221": pamHelper({ cgroup: `0::/user.slice/user-${UID}.slice/session-3.scope\n` }) }],
+  ["unreadable cgroup", { "1220": manager(), "1221": pamHelper({ cgroup: "unreadable" }) }],
+  // A higher parent pid, so the scan meets the helper first and the parent's own unreadability is not what answers.
+  ["parent is not a manager", { "1221": pamHelper({ ppid: 1500 }), "1500": manager({ cmdline: "bash\0" }) }],
+  ["parent is a near-match manager", {
+    "1221": pamHelper({ ppid: 1500 }), "1500": manager({ cmdline: "/usr/lib/systemd/systemd\0--system\0" }),
+  }],
+  ["parent on another uid", { "1220": manager({ uid: 0 }), "1221": pamHelper() }],
+  ["parent exited", { "1221": pamHelper() }],
+  ["parent is init", { "1221": pamHelper({ ppid: 1 }) }],
+  ["no PPid", { "1220": manager(), "1221": pamHelper({ ppid: undefined }) }],
+];
+
+for (const [label, procs] of PAM_HELPER_NEAR_MATCHES) {
+  test(`W1-T15026 a near-match (sd-pam) helper (${label}) stays unknown`, () => {
+    const seen: UnreadableCwdDetail[] = [];
+    const census = readBoundedProcessCwdCensus(OWNER, table(procs, seen));
+    assert.equal(census.state, "unknown");
+    assert.equal(seen[0]?.pid, 1221);
+  });
+}
 
 const NEAR_MATCHES: Array<[string, Partial<FakeProc>]> = [
   ["wrong argv flag", { cmdline: "/usr/lib/systemd/systemd\0--system\0" }],

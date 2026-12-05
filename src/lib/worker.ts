@@ -91,7 +91,9 @@ import {
   type CompactionFailure,
 } from "./compaction.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
-import { readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
+import {
+  describeProcessCwdProbe, readBoundedProcessCwdCensus, type ProcessCwdCensus, type UnreadableCwdDetail,
+} from "./process-cwd-census.js";
 import { pgrepFailureMeansZero } from "./deployer.js";
 import { isHolderStale, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { buildWorkerEnv, billingMode, type BillingMode } from "./env.js";
@@ -8445,7 +8447,18 @@ export type AsyncWorktreeReapOpts = Omit<WorktreeReapOpts, "onCandidate"> & {
   onCandidate?: (path: string) => void | Promise<void>;
 };
 
-function worktreeProcessCwdCensus(dir: string): ProcessCwdCensus | undefined {
+/** W1-T15026: an undecidable census names its probe (pid, errno, comm; never argv or cwd) on the `cwd-unknown` keep. */
+type ReaperCwdCensus = ProcessCwdCensus & { probe?: string };
+
+function processComm(pid: number): string {
+  try {
+    return readFileSync(join("/proc", String(pid), "comm"), "utf8").trim();
+  } catch (error) {
+    return `unreadable:${(error as NodeJS.ErrnoException)?.code ?? "unknown"}`;
+  }
+}
+
+function worktreeProcessCwdCensus(dir: string): ReaperCwdCensus | undefined {
   try {
     fs.statSync("/proc");
   } catch (error) {
@@ -8460,7 +8473,15 @@ function worktreeProcessCwdCensus(dir: string): ProcessCwdCensus | undefined {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  return readBoundedProcessCwdCensus(canonicalDir);
+  const seen: { detail?: UnreadableCwdDetail } = {};
+  const census = readBoundedProcessCwdCensus(canonicalDir, { onUnreadable: (detail) => { seen.detail = detail; } });
+  if (census.state !== "unknown") return census;
+  const probe = describeProcessCwdProbe(census, seen.detail) ?? census.reason;
+  return { ...census, probe: seen.detail ? `${probe} comm=${processComm(seen.detail.pid)}` : probe };
+}
+
+function cwdUnknownProbe(census: ReaperCwdCensus): string {
+  return census.probe ?? describeProcessCwdProbe(census) ?? census.state;
 }
 
 /** Same gates and removals as the synchronous reaper, awaiting observation before removal. */
@@ -8603,9 +8624,13 @@ function* worktreeReapPass(
           initializing = true;
         }
       }
-      const cwdCensus = (opts.processCwdCensus ?? worktreeProcessCwdCensus)(entryPath);
-      if (cwdCensus?.state === "occupied" || cwdCensus?.state === "unknown") {
-        keep(name, cwdCensus.state === "occupied" ? "live-cwd" : "cwd-unknown");
+      const cwdCensus: ReaperCwdCensus | undefined = (opts.processCwdCensus ?? worktreeProcessCwdCensus)(entryPath);
+      if (cwdCensus?.state === "occupied") {
+        keep(name, "live-cwd");
+        continue;
+      }
+      if (cwdCensus?.state === "unknown") {
+        keep(name, "cwd-unknown", cwdUnknownProbe(cwdCensus));
         continue;
       }
       if (!dryRun) {

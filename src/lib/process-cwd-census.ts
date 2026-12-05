@@ -82,6 +82,36 @@ function isVerifiedUserManager(
     && unified[0] === `0::/user.slice/user-${uid}.slice/user@${uid}.service/init.scope`;
 }
 
+/** W1-T15026: the manager's PAM session helper. systemd forks it before exec'ing `systemd --user`, renames it
+ *  `(sd-pam)` and drops to the user's uid without an exec, so its cwd is unreadable to that same uid. Like the
+ *  manager it is infrastructure, never a worker. Skipped only on exact identity: argv `(sd-pam)` (NUL-padded over the
+ *  original argv area), the manager's own `init.scope`, and a parent that is a verified manager of the same uid. */
+const USER_MANAGER_PAM_HELPER_CMDLINE = /^\(sd-pam\)\0*$/;
+
+function isVerifiedUserManagerPamHelper(
+  pid: string, status: string, uid: number, readStatus: (pid: string) => string,
+  readCmdline: (pid: string) => string, readCgroup: (pid: string) => string,
+): boolean {
+  const parent = statusField(status, "PPid");
+  if (parent === null || parent <= 1) return false;
+  let cmdline: string;
+  let cgroup: string;
+  let parentStatus: string;
+  try {
+    cmdline = readCmdline(pid);
+    cgroup = readCgroup(pid);
+    parentStatus = readStatus(String(parent));
+  } catch (identityError) {
+    // Unreadable identity is not identity: the caller keeps the fail-closed path.
+    void identityError;
+    return false;
+  }
+  if (!USER_MANAGER_PAM_HELPER_CMDLINE.test(cmdline)) return false;
+  const unified = cgroup.split("\n").filter((line) => line.startsWith("0::"));
+  if (unified.length !== 1 || unified[0] !== `0::/user.slice/user-${uid}.slice/user@${uid}.service/init.scope`) return false;
+  return statusField(parentStatus, "Uid") === uid && isVerifiedUserManager(String(parent), uid, readCmdline, readCgroup);
+}
+
 function errnoOf(e: unknown): string {
   const code = (e as NodeJS.ErrnoException | undefined)?.code;
   return typeof code === "string" && code ? code : "unknown";
@@ -179,6 +209,11 @@ export function readBoundedProcessCwdCensus(
         }
         // W1-T11659: the per-user systemd manager is infrastructure, not a worker; skip it only on exact identity.
         if (isVerifiedUserManager(entry, uid, readCmdline, readCgroup)) {
+          skippedUserManagers += 1;
+          continue;
+        }
+        // W1-T15026: its `(sd-pam)` helper is counted with it (one parent status read per unreadable pid).
+        if (isVerifiedUserManagerPamHelper(entry, status, uid, readStatus, readCmdline, readCgroup)) {
           skippedUserManagers += 1;
           continue;
         }
