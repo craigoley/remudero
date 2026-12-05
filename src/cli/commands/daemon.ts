@@ -2512,12 +2512,12 @@ export async function daemonCommand(
       : opsCatalogShadowFeed(createOpsCatalogShadowSource({ repository: shadowOpsCatalog }, deps.opsCatalogApi), opsClock);
     let fullRefreshes: number[];
     try {
-      const history = readLedgerUnionRecordsSync(dirname(ledgerPathFor(config)), {
+      const history = await readLedgerUnionRawLinesAsync(dirname(ledgerPathFor(config)), {
         step: OPS_CATALOG_REFRESHED_STEP, sinceTs: fixedClock(systemClock.now() - RESTART_HISTORY_WINDOW_MS).iso(),
         rotationWindowMs: RESTART_HISTORY_WINDOW_MS, refuseIncomplete: true,
       });
       if (!history.ok) throw new Error(`ops refresh history unreadable: ${[...history.unread, ...history.unclassified].join(", ")}`);
-      fullRefreshes = recentOpsFullRefreshes(history.rows);
+      fullRefreshes = recentOpsFullRefreshes(history.rawLines.map(line => JSON.parse(line) as Record<string, unknown>));
     } catch (error) {
       // Unreadable archive history cannot be treated as an empty sample; retain live evidence and name the loss.
       log("dispatch.ops_refresh_history_unreadable", { reason: String((error as Error)?.message ?? error).slice(0, 240) });
