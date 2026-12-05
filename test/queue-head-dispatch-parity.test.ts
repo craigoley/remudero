@@ -118,6 +118,7 @@ test("drain.ts: tallyDispatchFilters gives 'run-branch-already-pushed' its OWN b
     "operator-build",
     "retired",
     "run-branch-already-pushed",
+    "status-done-without-credit",
     "unmet-deps",
     "verify-not-auto",
   ]);
