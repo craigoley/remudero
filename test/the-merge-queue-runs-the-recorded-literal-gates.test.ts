@@ -184,7 +184,9 @@ function runJob(event: "merge_group" | "pull_request", failOn = "", actionOutcom
     });
     const ghCalls = checks.calls().slice(ghSeen).map((c) => `gh ${c}`);
     ghSeen += ghCalls.length;
-    result.calls.set(key, [...readFileSync(log, "utf8").split("\n").filter(Boolean), ...ghCalls]);
+    const calls = readFileSync(log, "utf8").split("\n").filter(Boolean)
+      .map((call) => call.replaceAll(`${dir}/light-gates-changed-files.txt`, "<runner-temp>/light-gates-changed-files.txt"));
+    result.calls.set(key, [...calls, ...ghCalls]);
     result.outcomes.set(key, r.status === 0 ? "success" : "failure");
     if (r.status !== 0 && step["continue-on-error"] !== true) result.failures.push(`${key}: ${r.stdout}${r.stderr}`);
     for (const line of readFileSync(output, "utf8").split("\n")) {
@@ -258,8 +260,8 @@ const PR_ARGV: Record<string, string[]> = {
     `git merge-base --is-ancestor ${QUEUE_BASE} refs/remotes/origin/main`,
     "git rev-parse --verify HEAD^1^{commit}", `git archive ${QUEUE_BASE}`,
   ],
-  classify: ["git diff --name-only HEAD^1...HEAD", "node scripts/diff-class.mjs --changed-files changed-files.txt"],
-  "rule-checks": ["node --import tsx scripts/list-rule-suites.mjs --run"],
+  classify: ["git diff --name-only HEAD^1...HEAD", "node scripts/diff-class.mjs --changed-files <runner-temp>/light-gates-changed-files.txt"],
+  "rule-checks": ["node --import tsx scripts/list-rule-suites.mjs --run --shard all"],
   "leak-grep": ["leak-grep.sh "],
   "learnings-budget-ratchet": ["npm run --silent learnings-budget-ratchet"],
   "claude-md-budget-ratchet": ["npm run --silent claude-md-budget-ratchet", "env BASE_SHA=HEAD^1"],

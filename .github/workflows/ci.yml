@@ -1386,17 +1386,19 @@ jobs:
       - name: Determine this diff's fast-lane class (shared by every path-scoped gate below — see each original job's own comment, compacted to docs/forensics/ci-yml.md, for why each is scoped the way it is)
         id: classify
         run: |
+          changed_files="$RUNNER_TEMP/light-gates-changed-files.txt"
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            git diff --name-only HEAD^1...HEAD > changed-files.txt || : > changed-files.txt
+            git diff --name-only HEAD^1...HEAD > "$changed_files" || : > "$changed_files"
           else
-            git diff --name-only "$GATE_BASE"...HEAD > changed-files.txt || : > changed-files.txt
+            git diff --name-only "$GATE_BASE"...HEAD > "$changed_files" || : > "$changed_files"
           fi
-          CLASS="$(node scripts/diff-class.mjs --changed-files changed-files.txt 2>diff-class.log)" || CLASS="SOURCE"
+          CLASS="$(node scripts/diff-class.mjs --changed-files "$changed_files" 2>diff-class.log)" || CLASS="SOURCE"
           case "$CLASS" in
             PLAN_ONLY|DOCS_ONLY|SOURCE) ;;
             *) CLASS="SOURCE" ;;
           esac
-          cat diff-class.log || true
+          mv diff-class.log "$RUNNER_TEMP/light-gates-diff-class.log"
+          cat "$RUNNER_TEMP/light-gates-diff-class.log" || true
           echo "class=${CLASS}" >> "$GITHUB_OUTPUT"
           echo "W1-T3512 fast-lane: this diff classifies as ${CLASS}."
       - name: Install (clean, from lockfile)
@@ -1417,7 +1419,8 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/gate-reports"
-          node --import tsx scripts/list-rule-suites.mjs --run 2>&1 | tee "$RUNNER_TEMP/gate-reports/rule-checks.log"
+          export RMD_RULE_REPO_SNAPSHOT="$RUNNER_TEMP/rule-repo-snapshot"
+          node --import tsx scripts/list-rule-suites.mjs --run --shard all 2>&1 | tee "$RUNNER_TEMP/gate-reports/rule-checks.log"
 
       - name: leak-grep (plaintext secret tripwire)
         id: leak-grep

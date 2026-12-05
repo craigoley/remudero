@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
 import type { AcceptanceCriterion } from "../src/lib/plan.js";
 import {
   ENFORCEMENT_DATA,
@@ -30,12 +30,6 @@ import {
  * contract: derive candidates from the LIVE TREE, excuse only via a REASONED exclusion, and never
  * let the derivation itself decide a verdict.
  */
-
-const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
-
-function git(args: string[]): string {
-  return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8" });
-}
 
 // A criterion the KEYWORD FLOOR can meet (free-prose proof echoed by the report), so every
 // verdict below is a capped SUCCESS — the only shape the carve-out actually governs. The
@@ -214,9 +208,13 @@ test("the rule-15 interaction is REAL but empty here: criteriaTampered needs a c
  * the same bounded honesty W1-T402's own derivation records about its one-level follow.
  */
 function deriveEnforcementDataCandidates(): string[] {
-  const tracked = git(["ls-files"]).split("\n").filter(Boolean);
-  const readers = tracked.filter((f) => /^(src|scripts)\//.test(f) && /\.(ts|mjs|cjs|js|sh)$/.test(f));
-  const corpus = readers.map((f) => readFileSync(join(REPO_ROOT, f), "utf8")).join("\n");
+  const snapshot = repoSnapshot(REPO_ROOT);
+  const tracked = snapshot.trackedFiles;
+  const isReader = (file: string) => /^(src|scripts)\//.test(file) && /\.(ts|mjs|cjs|js|sh)$/.test(file);
+  const readers = tracked.filter(isReader);
+  const liveReaders = execFileSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\0").filter(isReader);
+  assert.deepEqual(readers, liveReaders, "the cached reader population matches the live index");
+  const corpus = readers.map((f) => snapshot.read(f)).join("\n");
   return tracked
     .filter((f) => f.startsWith("plan/") && /\.(ya?ml|json)$/.test(f))
     .filter((f) => corpus.includes(f) || corpus.includes(basename(f)))
