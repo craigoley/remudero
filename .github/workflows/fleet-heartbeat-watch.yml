@@ -155,6 +155,15 @@ jobs:
           ! is_restart_spent "$(restart_verdict_of "daemon_verdict=live")" || fail "a beat with no restart_verdict line raised the restart arm"
           echo "self-check: restart arm raises a live 5 of 5 and an exited-134 5 of 5, and stays silent on every other reading"
 
+          # W1-T13163: the judging step uses this same predicate for code freshness.
+          is_code_stale() { case "$1" in beat_code_verdict=STALE|beat_code_verdict=STALE\ *) return 0 ;; "") [ "$2" -le "$threshold_s" ] ;; *) return 1 ;; esac; }
+          is_code_stale "beat_code_verdict=STALE — running an older script" 60 || fail "a STALE code verdict did not raise the code arm"
+          is_code_stale "" 60 || fail "a fresh beat without a code verdict did not raise the code arm"
+          ! is_code_stale "" "$(( threshold_s + 60 ))" || fail "a stale beat without a code verdict raised the code arm"
+          ! is_code_stale "beat_code_verdict=current" 60 || fail "a current code verdict raised the code arm"
+          ! is_code_stale "beat_code_verdict=unknown — cannot read the install head" 60 || fail "an unknown code verdict raised the code arm"
+          echo "self-check: the code arm raises STALE and fresh field-less beats"
+
           # (ii) the beat script parses, and reports the three states it exists to separate.
           bash -n scripts/fleet-heartbeat.sh || fail "scripts/fleet-heartbeat.sh does not parse"
           work=$(mktemp -d)
@@ -283,6 +292,8 @@ jobs:
           # line per watched host, beside heartbeat-state.tsv rather than inside it.
           : > heartbeat-restart.tsv
           restart_spent=0
+          : > heartbeat-code.tsv
+          code_stale=0
 
           # `supervisor_verdict` (W1-T2349) is judged FROM THE VALUE THE BEAT ITSELF PUBLISHED —
           # never re-derived from the ledger here, because this job cannot reach the host's
@@ -327,6 +338,7 @@ jobs:
           # record, `fleet-heartbeat:<branch>:restart`. `ok` resolves that record; `unlimited`,
           # `unknown`, `skipped`, `operator_stopped` and a missing line neither raise nor resolve.
           is_restart_spent() { case "$1" in AT_LIMIT*|STOPPED_RETRY_EXHAUSTED*) return 0 ;; *) return 1 ;; esac; }
+          is_code_stale() { case "$1" in beat_code_verdict=STALE|beat_code_verdict=STALE\ *) return 0 ;; "") [ "$2" -le "$threshold_s" ] ;; *) return 1 ;; esac; }
 
           # THE LOOP NEVER EXITS EARLY, IN EITHER DIRECTION, AND THAT IS THE FIX. A `break` or an
           # `exit 1` on the first stale branch would hide every host after it; an early success on
@@ -349,7 +361,11 @@ jobs:
             age_s=$(( $(date -u +%s) - beat_epoch ))
             age_m=$(( age_s / 60 ))
             subject=$(git log -1 --format=%s "origin/${branch}")
-            payload=$(git show "origin/${branch}:heartbeat.txt" 2>/dev/null || echo "(no heartbeat.txt on the branch)")
+            payload_read=yes
+            if ! payload=$(git show "origin/${branch}:heartbeat.txt" 2>/dev/null); then
+              payload="(no heartbeat.txt on the branch)"
+              payload_read=no
+            fi
             sup_verdict=$(printf '%s\n' "$payload" | sed -n 's/^supervisor_verdict=//p' | tail -n 1)
             dmn_verdict=$(printf '%s\n' "$payload" | sed -n 's/^daemon_verdict=//p' | tail -n 1)
             dsp_verdict=$(printf '%s\n' "$payload" | sed -n 's/^dispatch_verdict=//p' | tail -n 1)
@@ -357,6 +373,7 @@ jobs:
             crash_verdict=$(printf '%s\n' "$payload" | sed -n 's/^crash_loop_verdict=//p' | tail -n 1)
             reaper_verdict=$(printf '%s\n' "$payload" | sed -n 's/^session_reaper_verdict=//p' | tail -n 1)
             restart_verdict=$(printf '%s\n' "$payload" | sed -n 's/^restart_verdict=//p' | tail -n 1)
+            code_line=$(printf '%s\n' "$payload" | sed -n '/^beat_code_verdict=/p' | tail -n 1)
 
             # THE CONDITION LEADS THE REPORT, NAMED EXPLICITLY (design note vi) — this workflow's
             # issue title reads "the machine has stopped reporting", which is WRONG for a fresh
@@ -413,6 +430,29 @@ jobs:
             fi
             printf '%s\t%s\n' "$branch" "$restart_state" >> heartbeat-restart.tsv
 
+            # Code gets a separate record so it cannot replace a liveness finding or hide behind one.
+            if ! daemon_expected "$branch"; then
+              code_note="not judged — ${branch} is not in DAEMON_EXPECTED_BRANCHES"
+            elif [ "$payload_read" = "no" ]; then
+              code_note="not judged — heartbeat.txt could not be read"
+            elif is_code_stale "$code_line" "$age_s"; then
+              code_note="${code_line#beat_code_verdict=}"
+              code_note="${code_note:-STALE — a fresh beat has no beat_code_verdict field}"
+              printf '%s\t%s\n' "$branch" STALE >> heartbeat-code.tsv
+              code_stale=$(( code_stale + 1 ))
+              {
+                echo "── ${branch}: heartbeat code ──"
+                echo "Code verdict: ${code_note}"
+                echo "Liveness on the same beat: ${kind}."
+                printf '%s\n' "$payload" | sed -n '/^beat_script_path=/p; /^beat_script_blob=/p; /^install_root_head_sha=/p; /^install_script_blob=/p'
+              } > "heartbeat-code-${branch}.txt"
+            elif [ "$code_line" = "beat_code_verdict=current" ]; then
+              code_note="current"
+              printf '%s\t%s\n' "$branch" CURRENT >> heartbeat-code.tsv
+            else
+              code_note="no finding or resolution — ${code_line:-beat_code_verdict absent from a stale beat}"
+            fi
+
             # THE LAST BEAT'S PAYLOAD, NOT JUST ITS AGE. "No beat for 71 minutes" is half an answer;
             # "and the last one said the daemon had not polled in two hours", or "and the last one
             # said node_modules was empty", is the whole one — and it is the difference between
@@ -425,6 +465,7 @@ jobs:
               echo "Last beat was ${age_m} minute(s) ago (threshold: ${STALE_AFTER_MINUTES}m)."
               echo "Last beat subject: ${subject}"
               echo "Restart budget: ${restart_note}"
+              echo "Heartbeat code: ${code_note}"
               echo
               echo "Last beat payload:"
               echo "$payload"
@@ -476,8 +517,9 @@ jobs:
           cat heartbeat-report.txt
           echo "heartbeat-watch: ${watched} branch(es) watched, ${absent} not installed, ${stale} stale."
           echo "heartbeat-watch: ${restart_spent} host(s) with a spent restart budget."
-          # W1-T13177: a spent budget fails the run like every other finding, through the same check.
-          stale=$(( stale + restart_spent ))
+          echo "heartbeat-watch: ${code_stale} host(s) running stale heartbeat code."
+          # Both independent records contribute to the workflow verdict beside liveness.
+          stale=$(( stale + restart_spent + code_stale ))
           [ "$stale" -eq 0 ] || exit 1
 
       # ── W1-T3367: ONE DELIVERY OF RECORD PER HOST, NOT PER WORKFLOW ────────────────────────────
@@ -584,6 +626,25 @@ jobs:
             done < heartbeat-restart.tsv
           fi
 
+          # W1-T13163: the code record has its own source marker for both delivery and recovery.
+          if [ -f heartbeat-code.tsv ]; then
+            while IFS="$(printf '\t')" read -r branch code_state; do
+              case "$code_state" in
+                STALE)
+                  node scripts/needs-human-issue.mjs \
+                    --source "fleet-heartbeat:${branch}:code" \
+                    --title "fleet-heartbeat (${branch}): the beat runs stale code" \
+                    --body-file "heartbeat-code-${branch}.txt" \
+                    || echo "heartbeat-deliver: could not deliver the code record for ${branch}" >&2
+                  ;;
+                CURRENT)
+                  node scripts/needs-human-issue.mjs --resolved --source "fleet-heartbeat:${branch}:code" \
+                    || echo "heartbeat-deliver: could not resolve the code record for ${branch}" >&2
+                  ;;
+              esac
+            done < heartbeat-code.tsv
+          fi
+
           # RETIRE THE UNSCOPED RECORD, ONCE. Issues raised before this change carry
           # `<!-- needs-human:fleet-heartbeat -->`, which no scoped marker contains, so nothing
           # would ever close them and #4825 would sit open forever describing a host that now has
@@ -600,4 +661,5 @@ jobs:
             heartbeat-report.txt
             heartbeat-state.tsv
             heartbeat-branch-*.txt
+            heartbeat-code-*.txt
           if-no-files-found: ignore
