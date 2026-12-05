@@ -203,7 +203,7 @@ export function ruleShardPlan(suites, manifest, measurements) {
 
 function repoShardPlan(repoRoot) {
   const manifest = loadManifest(join(repoRoot, "scripts/test-tier-manifest.json"));
-  const samples = JSON.parse(readFileSync(join(repoRoot, "scripts/rule-checks-wall-time.json"), "utf8"));
+  const samples = JSON.parse(readFileSync(join(repoRoot, "scripts/rule-checks-wall-time-baseline.json"), "utf8"));
   const suites = ruleSuites(repoRoot);
   return { suites, ...ruleShardPlan(suites, manifest, samples.map(sample => sample.milliseconds)) };
 }
@@ -241,15 +241,16 @@ const USAGE = "usage: node --import tsx scripts/list-rule-suites.mjs [--list|--r
 /** The CLI: `--list` (the default) prints the population, `--run` executes it at a width that follows host
  *  pressure, starting from {@link ruleSuiteConcurrency}, or one at a time through an injected `run`, and
  *  `--measure-starts <n> [suite]` times `n` starts of one suite (the population's first when none is named). */
-export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurrently = runRuleSuitesConcurrently, pressure = ruleSuitePressure(), rerunAlone = ruleSuiteRerunsAlone(), refresh = {}) {
+export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurrently = runRuleSuitesConcurrently, pressure = ruleSuitePressure(), rerunAlone = ruleSuiteRerunsAlone(), options = {}) {
+  const loadShardPlan = options.loadShardPlan ?? repoShardPlan;
   if (argv.length === 1 && argv[0] === "--shard-count") {
-    console.log(repoShardPlan(root).shards.length);
+    console.log(loadShardPlan(root).shards.length);
     return 0;
   }
   if (argv[0] === "--run" && argv[1] === "--shard") {
     if (argv.length === 3 && argv[2] === "all") {
       if (process.env.RMD_RULE_REPO_SNAPSHOT) repoSnapshot(root);
-      const { shards, suites, targetMs } = repoShardPlan(root);
+      const { shards, suites, targetMs } = loadShardPlan(root);
       console.log(`rule-checks: running ${suites.length} suites in ${shards.length} shards (target ${targetMs} ms)`);
       const runOrder = interleaveShards(shards);
       if (run !== undefined || concurrency === 1) return runRuleSuites(root, run ?? spawnSync, undefined, suites, runOrder);
@@ -260,7 +261,7 @@ export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurr
       console.error(USAGE);
       return 2;
     }
-    const { shards } = repoShardPlan(root);
+    const { shards } = loadShardPlan(root);
     const suites = shards[Number(match[1]) - 1];
     if (Number(match[2]) !== shards.length || !suites?.length) {
       console.error(`rule-checks: shard ${argv[2]} does not exist in the ${shards.length}-shard plan`);
@@ -278,7 +279,7 @@ export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurr
     return measureSuiteStarts(Number(count), suite, { run: run ?? spawnSync });
   }
   if (argv.length === 1 && argv[0] === "--refresh-reads") {
-    const { repoRoot = root, suites = ruleSuites(repoRoot) } = refresh;
+    const { repoRoot = root, suites = ruleSuites(repoRoot) } = options;
     return recordRuleSuiteReads(repoRoot, suites, suiteArgs);
   }
   const scopeAt = argv.indexOf("--scope");

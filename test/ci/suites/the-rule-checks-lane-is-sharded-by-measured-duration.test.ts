@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
 // @ts-expect-error the rule-suite runner is an executable JavaScript module
-import { main, ruleShardPlan, ruleSuites, runRuleSuitesConcurrently } from "#scripts/list-rule-suites.mjs";
+import { main, ruleShardPlan, runRuleSuitesConcurrently } from "#scripts/list-rule-suites.mjs";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
@@ -31,6 +31,12 @@ test("W1-T9878: the shard count is derived from the measured target wall time", 
 });
 
 test("the CLI runs a complete partition and refuses invalid shard coordinates", async (t) => {
+  const liveCount = spawnSync(process.execPath, ["--import", "tsx", "scripts/list-rule-suites.mjs", "--shard-count"], {
+    cwd: REPO_ROOT, encoding: "utf8",
+  });
+  assert.equal(liveCount.status, 0, liveCount.stderr);
+  assert.match(liveCount.stdout.trim(), /^[1-9]\d*$/);
+
   const previousCache = process.env.RMD_RULE_REPO_SNAPSHOT;
   process.env.RMD_RULE_REPO_SNAPSHOT = tempDir(t);
   t.after(() => {
@@ -40,20 +46,23 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
   let count = 0;
   const log = t.mock.method(console, "log", (value: unknown) => { if (typeof value === "number") count = value; });
   const errorLog = t.mock.method(console, "error", () => {});
-  assert.equal(main(["--shard-count"]), 0);
-  assert.ok(Number.isInteger(count) && count > 0);
+  const population = suiteFiles.slice().sort();
+  const plan = { suites: population, ...ruleShardPlan(population, manifest, [8]) };
+  const cli = (args: string[], run?: unknown, runConcurrently?: unknown) =>
+    main(args, run, 2, runConcurrently, undefined, false, { loadShardPlan: () => plan });
+  assert.equal(cli(["--shard-count"]), 0);
+  assert.equal(count, 3);
   const shards: string[][] = [];
   for (let index = 1; index <= count; index++) {
-    const status = await main(["--run", "--shard", `${index}/${count}`], undefined, 2,
+    const status = await cli(["--run", "--shard", `${index}/${count}`], undefined,
       (_root: string, { suites }: { suites: string[] }) => { shards.push(suites); return 0; });
     assert.equal(status, 0);
   }
-  assert.deepEqual(shards.flat().sort(), ruleSuites().sort());
+  assert.deepEqual(shards.flat().sort(), population);
   const heads = shards.map(shard => shard[0]);
   const started: string[] = [];
-  const population: string[] = ruleSuites();
   const failed = population.filter((_, index) => index === 0 || index === population.length - 1);
-  assert.equal(await main(["--run", "--shard", "all"], undefined, 2,
+  assert.equal(await cli(["--run", "--shard", "all"], undefined,
     (_root: string, options: { concurrency: number; suites: string[]; runOrder: string[] }) => {
       assert.equal(options.concurrency, 2);
       assert.deepEqual(options.runOrder.slice(0, count), heads);
@@ -67,15 +76,15 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
   assert.deepEqual(started.slice().sort(), population.slice().sort());
   assert.deepEqual(errorLog.mock.calls.at(-1)?.arguments, [`rule-checks: failed suites: ${failed.join(" ")}`]);
   const serialAll: string[] = [];
-  assert.equal(main(["--run", "--shard", "all"], (_file: string, args: string[]) => {
+  assert.equal(cli(["--run", "--shard", "all"], (_file: string, args: string[]) => {
     serialAll.push(args.at(-1)!);
     return { status: 0 };
   }), 0);
   assert.deepEqual(serialAll.slice(0, count), heads);
-  assert.equal(main(["--run", "--shard", "missing"]), 2);
-  assert.equal(main(["--run", "--shard", `${count + 1}/${count}`]), 2);
+  assert.equal(cli(["--run", "--shard", "missing"]), 2);
+  assert.equal(cli(["--run", "--shard", `${count + 1}/${count}`]), 2);
   const suiteRuns: string[] = [];
-  assert.equal(main(["--run", "--shard", `1/${count}`], (_file: string, args: string[]) => {
+  assert.equal(cli(["--run", "--shard", `1/${count}`], (_file: string, args: string[]) => {
     suiteRuns.push(args.at(-1)!);
     return { status: 0 };
   }), 0);
