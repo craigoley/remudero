@@ -26,7 +26,7 @@ const at = (hours: number) => new Date(NOW + hours * 3_600_000).toISOString();
 const ACT: IssueRevalidationPolicy = { mode: "act", maxClosesPerPass: 5 };
 const consumer = { owner: "acme", repo: "consumer", isSelf: false };
 
-test("a managed repo runs the issue garden in shadow: only issue-revalidation is enabled off self, naming the target", () => {
+test("a managed repo runs the issue garden in shadow: per-target gardens are enabled off self, naming the target", () => {
   for (const name of REGISTERED_GARDEN_NAMES) {
     assert.equal(registeredGardenEnabled(name, false, {}), name === "flow" || name === "issue-revalidation", name);
     if (name !== "inbox") assert.equal(registeredGardenEnabled(name, true, {}), true, `${name} still runs on self`);
