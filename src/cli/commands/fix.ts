@@ -5634,10 +5634,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log("fix.scope_amendment", { outcome: "registration-admitted", paths: action.paths, head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
       return { kind: "commit" };
     };
+    const readWorkerPaths = () => hostWorktreeGitAsync(opts.worktreePath,
+      ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
     const decideRoundAction = async () => {
       ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
+      const attribution = await attributeRed(fixOutcome);
+      const hasInScopeEdits = attribution?.kind === "diff-cannot-reach" &&
+        (await readWorkerPaths())?.some((path) => fixDeclaredPaths.includes(path)) === true;
       return admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(fixOutcome, {
-        admitTests: admitFixTests, attribution: await attributeRed(fixOutcome),
+        admitTests: admitFixTests, attribution, hasInScopeEdits,
       })));
     };
     let fixAction = await decideRoundAction();
@@ -6263,8 +6268,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const rerouted = fixAction.rerouted;
       if (rerouted) {
-        const saved = await hostWorktreeGitAsync(opts.worktreePath, ["status", "--porcelain", "-z", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
-        deps.log("fix.scope_rerouted", { ...scopeReroutedFields(rerouted, fixReport, saved?.filter((path) => !fixDeclaredPaths.includes(path))), head_sha: priorHeadSha });
+        const saved = await readWorkerPaths();
+        deps.log("fix.scope_rerouted", { ...scopeReroutedFields(rerouted, fixReport, saved), head_sha: priorHeadSha });
         fixClaimFields.flake_claim_source = "scope-rerouted";
       }
       const spent = requeuedCheckKeysFromLedger((deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))());
