@@ -17,8 +17,8 @@ const input = (relPath: string) => ({
   relPath, content: "- id: W1-T97530\n  note: queued edit\n",
   claim: `apply the queued edit to ${relPath}`, proof: `grep: queued edit in ${relPath}`,
 });
-const check = (conclusion: string, startedAt?: string) => ({
-  name: "acceptance-author-gate", status: conclusion ? "COMPLETED" : startedAt ? "IN_PROGRESS" : "QUEUED", conclusion, startedAt,
+const check = (conclusion: string, startedAt?: string, createdAt?: string) => ({
+  name: "acceptance-author-gate", status: conclusion ? "COMPLETED" : startedAt ? "IN_PROGRESS" : "QUEUED", conclusion, startedAt, createdAt,
 });
 
 function landing(t: TestContext) {
@@ -114,8 +114,8 @@ test("W1-T16049 criterion 1: a missing check trigger rebuilds the waiting edits 
 
   const secondPush = epoch + 10 * minute;
   f.checks(() => [
-    check("", iso(epoch + 9 * minute)),
-    { ...check("", iso(epoch + 8 * minute)), name: "lint" },
+    check("", iso(epoch + 9 * minute), iso(epoch + 8 * minute)),
+    { ...check("", iso(epoch + 8 * minute), iso(epoch + 8 * minute)), name: "lint" },
   ]);
   assert.equal((await f.land(epoch + 9 * minute)).pushed, false, "the first registered checks are observed while CI is pending");
   f.checks(() => [check("FAILURE", iso(epoch + 9 * minute))]);
@@ -243,12 +243,13 @@ test("W1-T16049 criterion 1: the first read that sees a registered check times i
   });
 });
 
-test("W1-T16049 criterion 1: a check started between polls uses the earlier runner start, not the later read", async (t) => {
+test("W1-T16049 criterion 1: a check created and started between polls uses registration time, not runner start", async (t) => {
   const f = landing(t);
   assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
+  const createdAt = epoch + 20_000;
   const startedAt = epoch + 50_000;
-  f.checks(() => [check("", iso(startedAt))]);
-  assert.equal((await f.land(epoch + minute)).pushed, false, "the poll observes a check already started on a runner");
+  f.checks(() => [check("", iso(startedAt), iso(createdAt))]);
+  assert.equal((await f.land(epoch + minute)).pushed, false, "the check was created and started between polls");
 
   f.checks(() => [check("FAILURE", iso(startedAt))]);
   assert.equal((await f.land(epoch + 70_000, [paths[1]])).pushed, true, "the red landing is rebuilt as usual");
@@ -256,12 +257,11 @@ test("W1-T16049 criterion 1: a check started between polls uses the earlier runn
 
   f.checks(() => []);
   const expired = epoch + 70_000 + 90_000;
-  assert.equal((await f.land(expired)).pushed, false, "a 90-second-old head waits within the 110-second observed bound");
-  assert.equal((await f.land(epoch + 70_000 + 110_001)).pushed, true, "the head rebuilds just beyond the observed bound");
+  assert.equal((await f.land(expired)).pushed, true, "a 90-second-old head exceeds the 80-second registration bound");
   const row = f.rows.findLast(({ step }) => step === "task_files_landing.opened");
   assert.deepEqual(row?.rebuilt, {
     head_sha: stuck, checks: "none", failing_checks: [],
-    reason: "the head registered no checks after 110001 ms (bound 110000 ms from landing history)",
+    reason: "the head registered no checks after 90000 ms (bound 80000 ms from landing history)",
   });
 });
 

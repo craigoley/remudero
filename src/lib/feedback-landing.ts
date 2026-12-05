@@ -2860,7 +2860,7 @@ interface OpenLandingPr {
   createdAt?: string;
   statusCheckRollup?: Array<{
     name?: string; context?: string; status?: string; conclusion?: string; state?: string;
-    startedAt?: string; detailsUrl?: string;
+    createdAt?: string; startedAt?: string; detailsUrl?: string;
   }>;
 }
 
@@ -2925,11 +2925,11 @@ function* landingCheckTiming(
     }
     if (checks !== "none") {
       if (history.head === pr.headRefOid) return undefined; // Later attempts do not time the first check.
-      // This rollup does not expose check registration time. Use the earlier of the first read and
-      // the runner start when available; a start observed between polls is tighter evidence than the
-      // later read, while a queued check with no start is timed at its first read.
+      // A check can be created and start between polls. Its createdAt is registration evidence;
+      // startedAt includes runner queue time and would overstate the lane's trigger latency. When
+      // the rollup omits a usable creation time, the first poll is the conservative observation.
       const reported = pr.statusCheckRollup!.filter((check) => (check.name ?? check.context) !== "remudero-review")
-        .map((check) => Date.parse(check.startedAt ?? ""))
+        .map((check) => Date.parse(check.createdAt ?? ""))
         .filter((at) => at >= headMs && at <= now);
       const slowestMs = Math.max(slowest ?? 0, Math.min(now, ...reported) - headMs);
       mkdirSync(dirname(path), { recursive: true });
