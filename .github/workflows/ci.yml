@@ -1393,7 +1393,9 @@ jobs:
           else
             git diff --name-only "$GATE_BASE"...HEAD > "$changed_files" || : > "$changed_files"
           fi
-          CLASS="$(node scripts/diff-class.mjs --changed-files "$changed_files" 2>"$class_error")" || CLASS="SOURCE"
+          CLASS="$(node scripts/diff-class.mjs --changed-files "$changed_files" 2>diff-class.log)" || CLASS="SOURCE"
+          # W1-T9878: move the reason out of the checkout so rule-checks sees a clean tree and reuses its snapshot.
+          mv diff-class.log "$class_error" || : > "$class_error"
           case "$CLASS" in
             PLAN_ONLY|DOCS_ONLY|SOURCE) ;;
             *) CLASS="SOURCE" ;;

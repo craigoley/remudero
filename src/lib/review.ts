@@ -11728,6 +11728,11 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "scripts/test-tier-coverage-manifest.json":
     "the coverage lane's instrumented per-file duration ledger (W1-T5923) — DATA the coverage shard split " +
     "weighs, not rule logic, same shape as scripts/test-tier-manifest.json above",
+  "scripts/rule-checks-wall-time.json":
+    "VERIFIED NON-INSTRUMENT (W1-T9878) — hosted rule-checks step timings with their job IDs; DATA whose median " +
+    "scripts/list-rule-suites.mjs uses only to pick a shard COUNT. Every rule suite still runs in some shard " +
+    "and the aggregate verdict is unchanged, so an edit moves wall time, never what a gate measures — the " +
+    "same shape as scripts/test-tier-manifest.json above",
   // ── verified non-instrument: ops/dev tooling with no CI-gate role ──
   "scripts/check.mjs": "local dev convenience (`npm run check`), never invoked by any CI workflow",
   "scripts/typecheck.mjs":
