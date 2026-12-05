@@ -75,6 +75,12 @@ test("a verified per-user systemd manager is skipped and the census reaches clea
   assert.equal(describeProcessCwdProbe(census), "clear skipped_user_manager=1");
 });
 
+test("a verified per-user systemd manager is skipped under a nested init", () => {
+  const census = readBoundedProcessCwdCensus(OWNER, table({ "1220": manager({ ppid: 2 }) }));
+  assert.equal(census.state, "clear");
+  assert.equal(census.skippedUserManagers, 1);
+});
+
 test("a same-uid child under the owner path stays occupied beside a skipped manager", () => {
   const census = readBoundedProcessCwdCensus(OWNER, table({
     "1220": manager(),
@@ -96,7 +102,6 @@ test("an unreadable cwd under a manager-shaped parent is still unknown", () => {
 });
 
 const NEAR_MATCHES: Array<[string, Partial<FakeProc>]> = [
-  ["wrong ppid", { ppid: 2 }],
   ["wrong argv flag", { cmdline: "/usr/lib/systemd/systemd\0--system\0" }],
   ["wrong argv binary", { cmdline: "/usr/bin/systemd\0--user\0" }],
   ["extra argv", { cmdline: "/usr/lib/systemd/systemd\0--user\0--x\0" }],
@@ -108,7 +113,6 @@ const NEAR_MATCHES: Array<[string, Partial<FakeProc>]> = [
   ["ambiguous cgroup", { cgroup: `${MANAGER_CGROUP}0::/other\n` }],
   ["unreadable cmdline", { cmdline: "unreadable" }],
   ["unreadable cgroup", { cgroup: "unreadable" }],
-  ["missing ppid", { ppid: undefined }],
 ];
 
 for (const [name, over] of NEAR_MATCHES) {

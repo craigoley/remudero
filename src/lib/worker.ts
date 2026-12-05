@@ -91,6 +91,7 @@ import {
   type CompactionFailure,
 } from "./compaction.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
+import { readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
 import { pgrepFailureMeansZero } from "./deployer.js";
 import { isHolderStale, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { buildWorkerEnv, billingMode, type BillingMode } from "./env.js";
@@ -8118,6 +8119,8 @@ export type WorktreeKeepReason =
   | "review-ownership-unknown"
   /** A run lock naming a pid that is currently alive. */
   | "live-pid"
+  | "live-cwd"
+  | "cwd-unknown"
   /** Registered on a branch still live upstream (an open, unmerged PR). */
   | "live-branch"
   /** Recent file activity somewhere in the tree — the W1-T378 age gate. */
@@ -8233,6 +8236,8 @@ export interface WorktreeReapOpts {
   /** The tree-activity probe the age gate measures against. Injectable so a test asserts the boundary without a deep fixture
    * per case. Defaults to {@link newestActivityMs}, the REAL bounded walk, which the fixture-free tests drive (W1-T378). */
   newestActivity?: (dir: string) => { mtimeMs: number; complete: boolean };
+  /** Undefined means the host has no process table; an undecidable census must return `unknown`. */
+  processCwdCensus?: (dir: string) => ProcessCwdCensus | undefined;
   /** SURVEY ONLY when true: an entry that would be reaped is still recorded in `reaped` and `reapedLocks`, so a caller can
    * ledger exactly what it would reclaim, but nothing is removed from disk. Mirrors {@link reapStaleClones}'s own `dryRun`.
    * Default false, unchanged for every existing caller (W1-T406). */
@@ -8440,6 +8445,24 @@ export type AsyncWorktreeReapOpts = Omit<WorktreeReapOpts, "onCandidate"> & {
   onCandidate?: (path: string) => void | Promise<void>;
 };
 
+function worktreeProcessCwdCensus(dir: string): ProcessCwdCensus | undefined {
+  try {
+    fs.statSync("/proc");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    return { state: "unknown", scanned: 0, reason: "proc_unavailable" };
+  }
+  let canonicalDir: string;
+  try {
+    canonicalDir = realpathSync(dir);
+  } catch (error) {
+    // Another cleanup may have removed the tree after the reaper's first stat.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  return readBoundedProcessCwdCensus(canonicalDir);
+}
+
 /** Same gates and removals as the synchronous reaper, awaiting observation before removal. */
 export async function reapStaleWorktreesAsync(root: string, opts: AsyncWorktreeReapOpts = {}): Promise<WorktreeReapSummary> {
   const pass = worktreeReapPass(root, opts);
@@ -8579,6 +8602,11 @@ function* worktreeReapPass(
           }
           initializing = true;
         }
+      }
+      const cwdCensus = (opts.processCwdCensus ?? worktreeProcessCwdCensus)(entryPath);
+      if (cwdCensus?.state === "occupied" || cwdCensus?.state === "unknown") {
+        keep(name, cwdCensus.state === "occupied" ? "live-cwd" : "cwd-unknown");
+        continue;
       }
       if (!dryRun) {
         executeWorktreeRemoval(entryPath, removalPlan, initializing);
