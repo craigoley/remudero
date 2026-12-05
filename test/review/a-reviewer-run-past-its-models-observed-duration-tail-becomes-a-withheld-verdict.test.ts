@@ -15,6 +15,7 @@ import { withheldEvaluatorsForInput, reviewWithheldLadder } from "#src/lib/sweep
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { runReview } from "#test/helpers/run-task-test.js";
 
 const PR_URL = "https://github.com/acme/remudero/pull/14038";
@@ -411,7 +412,7 @@ test("the bound is fit to the model's latest calls, so it follows what reviews t
 
 const RECORD_ONLY_NAMES = { shadowStep: (step: string) => reviewerShadowStep(step, true), receiptStep: REVIEW_RECORDED_STEP };
 
-test("a record-only judge's calls and stops train the bound, and a comparison shadow's do not", () => {
+test("a record-only judge's calls and stops train the bound, and a comparison shadow's do not", (t) => {
   const shadowCall = reviewerShadowStep("review.reviewer", true);
   const shadowStop = reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true);
   const quiet = [100, 100, 100, 100].map(ms => durationRow(ms));
@@ -433,27 +434,20 @@ test("a record-only judge's calls and stops train the bound, and a comparison sh
   // A rotation keeps a legacy judge's receipts with its calls, though many newer plan-only receipts fill the receipt quota.
   const written = [...quiet, ...legacy, ...receipts,
     ...Array.from({ length: 250 }, (_, i) => ({ step: REVIEW_RECORDED_STEP, run_id: `plan-only-${i}`, written: true }))];
-  const live = rotatedLedger(written);
+  const live = rotated(t, written);
   assert.equal(live.length < written.length, true, "setup sanity: the receipt quota trimmed the core");
   assert.ok(Math.abs(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES)! - expected) < 1e-9);
 });
 
-/** Writes `rows` to a ledger, rotates it with a ceiling just under the file (so only the per-step quotas trim the core,
- *  and nothing is shed by age), and reads the live ledger back. */
-function rotatedLedger(rows: ReadonlyArray<Record<string, unknown>>): Record<string, unknown>[] {
-  const dir = mkdtempSync(join(tmpdir(), "rmd-tail-rotation-"));
-  const ledgerPath = join(dir, "ledger.ndjson");
-  try {
-    rows.forEach((row, n) => appendLedger(ledgerPath, { run_id: `run-${n}`, task_id: "PR-21768", ...row } as LedgerLine,
-      { ceilingBytes: Number.MAX_SAFE_INTEGER }));
-    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: statSync(ledgerPath).size - 1 }).rotated, true);
-    return readLedgerLines(ledgerPath);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+/** Rotates `rows` with a ceiling just under the file, so only the per-step quotas trim the core and nothing is shed
+ *  by age, and reads the live ledger back. */
+function rotated(t: TestContext, rows: ReadonlyArray<Record<string, unknown>>): Record<string, unknown>[] {
+  const { path } = writeLedger(rows.map((row, n) => ({ run_id: `run-${n}`, task_id: "PR-21768", ...row })), { scope: t });
+  assert.equal(rotateLedger(path, { ceilingBytes: statSync(path).size - 1 }).rotated, true);
+  return readLedgerLines(path);
 }
 
-test("rotation keeps each model's latest calls and stops, so another model's traffic never moves its bound", () => {
+test("rotation keeps each model's latest calls and stops, so another model's traffic never moves its bound", (t) => {
   for (const step of [REVIEWER_TAIL_STOPPED_STEP, reviewerShadowStep("review.reviewer", true), reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true)]) {
     assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(step), true, step);
   }
@@ -471,7 +465,7 @@ test("rotation keeps each model's latest calls and stops, so another model's tra
   }
   const before = { routed: reviewerDurationTail(written, ROUTED, RECORD_ONLY_NAMES), other: reviewerDurationTail(written, "other", RECORD_ONLY_NAMES) };
   assert.equal(before.routed !== undefined && before.other !== undefined, true);
-  const live = rotatedLedger(written);
+  const live = rotated(t, written);
   assert.equal(live.length < written.length, true, "setup sanity: the quotas trimmed the core");
   assert.equal(live.filter(row => row.routed_model === ROUTED).length, 16, "rotation keeps the routed model's calls and stops");
   assert.equal(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES), before.routed);
