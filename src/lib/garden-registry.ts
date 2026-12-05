@@ -18,11 +18,13 @@ import { redactProofOutput } from "./proofExecutor.js";
 import { RmdError } from "./errors.js";
 import { inboxGardenerMode } from "./inbox-retirement.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { homedir, setPriority as osSetPriority } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
+import { checkoutHeadStamp } from "./checkout-head.js";
+import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, gitCiFrictionOwnerSearch, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
@@ -30,9 +32,12 @@ import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
 import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
+import { readOriginMainSha } from "./inbox.js";
 import {
   ISSUE_REVALIDATION_FAILED_STEP, ISSUE_REVALIDATION_MIN_INTERVAL_MS, runIssueRevalidationGarden, type IssueRevalidationPolicy, type IssueRevalidationPorts,
 } from "./issue-revalidation-garden.js";
+import { ledgerRotationEntries, readLedgerUnionRawLinesAsync } from "./ledger-union.js";
+import { parseLedger } from "./retro.js";
 import { SCOUT_MIN_INTERVAL_MS } from "./scout-gardener.js";
 import {
   readCoverageShardLogsAsync, readSelectorShadowChangedPaths, readSelectorShadowRunsAsync, runSelectorShadowGardener,
@@ -94,7 +99,7 @@ type PacedGardenName = RegisteredGardenName | "conflict";
 
 /** Operator 2026-11-01 ("something that manages this running as a part of rmd on any repo its managing"): the
  *  gardens that also run on a non-self managed target, over THAT repository. Every other garden stays self-only. */
-export const PER_TARGET_GARDEN_NAMES: readonly RegisteredGardenName[] = ["flow", "issue-revalidation"];
+export const PER_TARGET_GARDEN_NAMES: readonly RegisteredGardenName[] = ["flow", "issue-revalidation", "ci-friction"];
 
 /** Disabled Inbox mode is represented consistently in starters, due probes and runtime health. */
 export function registeredGardenEnabled(name: RegisteredGardenName, isSelf: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -1026,6 +1031,42 @@ export function selectorShadowGardenPass(
     }
   };
   return Object.assign(pass, { due: () => gardenPacingDue(d.stateDir, "selector-shadow", { clock: d.clock }) });
+}
+
+/** An established ledger uses the shared rotation digests. A fresh instance may only have live rows. */
+async function readShadowCiFrictionLedger(stateDir: string) {
+  if (ledgerRotationEntries(readdirSync(stateDir), stateDir).length > 0) return readCiFrictionLedgerRecords(stateDir);
+  const stepNames = CI_FRICTION_LEDGER_STEPS.map((step) => JSON.stringify(step));
+  const read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true,
+    keep: (line) => line.includes('"head_sha"') || stepNames.some((step) => line.includes(step)) });
+  if (!read.ok) throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${read.unread.join(", ")}`);
+  return parseLedger(read.rawLines.join("\n"));
+}
+
+export function ciFrictionShadowPass(stateDir: string, checkout: string, repository: string, log: GardenerDeps["log"], git: CiFrictionGit): (() => Promise<void>) & { due: () => boolean } {
+  const name = "ci-friction";
+  const checkoutInput = (clock: Clock) => {
+    const main = readOriginMainSha(checkout);
+    return { ref: main ?? "HEAD", stamp: `${main ?? checkoutHeadStamp(checkout, clock)}:${gardenLedgerBucket(clock)}` };
+  };
+  const due = (inputs: string) => readGardenPacing(stateDir, name, repository)?.inputs !== inputs;
+  const pass = async (): Promise<void> => {
+    const clock = fixedClock(systemClock.now());
+    const { ref, stamp: inputs } = checkoutInput(clock);
+    if (!due(inputs)) return;
+    try {
+      const records = await readShadowCiFrictionLedger(stateDir);
+      const history = gitCiFrictionOwnerSearch(git, ref);
+      const rounds = withoutBirthRounds(ciFrictionRoundsFromLedger(records), history);
+      const priced = priceCiFrictionCauses(rounds, readGateFireRateReport(stateDir), clock.now());
+      log("ci-friction.scorecard", { repository, mode: "shadow", causes: priced.length,
+        total_minutes: Math.round(priced.reduce((total, cause) => total + cause.minutes, 0) * 10) / 10, priced });
+      recordGardenPacing(stateDir, name, true, { clock, inputs, repository });
+    } catch (error) {
+      log("ci-friction.gardener_failed", { repository, error: String((error as Error)?.message ?? error) });
+    }
+  };
+  return Object.assign(pass, { due: () => due(checkoutInput(systemClock).stamp) });
 }
 
 /** W1-T5904: one daily flow pass as the daemon builds it — the ledger union, GitHub's CI timings through

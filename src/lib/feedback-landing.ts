@@ -112,6 +112,8 @@ const FEEDBACK_PENDING_REL_DIR = "state/feedback-landing-pending";
 const TASK_FILES_PENDING_REL_DIR = "state/task-files-landing-pending";
 const TASK_FILES_REFUSED_REL_DIR = "state/task-files-landing-refused";
 const TASK_FILES_WAITING_REL_PATH = "state/task-files-landing-waiting.json";
+const TASK_FILES_CHECK_TIMING_REL_DIR = "state/task-files-landing-check-timing";
+const LANDING_MISSING_CHECK_FALLBACK_MS = 10 * 60_000; // DEFAULT_SWEEP_POLICY.absentCeilingMinutes
 /** W1-T13987: the record-intrinsic refusals the task-files landing remembers by blob, beside TASK_FILES_REFUSED_REL_DIR. */
 const TASK_FILES_REFUSAL_MEMORY_REL_PATH = "state/task-files-landing-refused-blobs.json";
 /** W1-T13987: how many remembered blobs the memory keeps; the oldest goes first. */
@@ -137,7 +139,8 @@ const LANDING_AUTHOR_EMAIL = "318611788+remudero-fleet[bot]@users.noreply.github
 type GitExec = (args: string[], opts?: { env?: NodeJS.ProcessEnv }) => string;
 type GhExec = (args: string[]) => string;
 type GitExecAsync = (args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<string>;
-type GhExecAsync = (args: string[]) => Promise<string>;
+/** `fresh` asks the read broker to revalidate rather than answer from its cache. */
+type GhExecAsync = (args: string[], read?: { fresh?: true }) => Promise<string>;
 export type LandingReviewRequest = (prUrl: string) => void | Promise<void>;
 
 export interface LandingRepository {
@@ -251,7 +254,7 @@ const isNetAsk = (ask: LandingAsk): ask is NetAsk => "runAsync" in ask;
 /** Every git and gh verb as a yieldable ask (W1-T5672 network, W1-T9638 local): awaited per poll, inline at boot. */
 interface LandingNet {
   git(args: string[], opts?: { env?: NodeJS.ProcessEnv }): NetSteps;
-  gh(args: string[]): NetSteps;
+  gh(args: string[], read?: { fresh?: true }): NetSteps;
 }
 
 function landingNet(git: GitExec, gh: GhExec, seam: { gitAsync?: GitExecAsync; ghAsync?: GhExecAsync } = {}): LandingNet {
@@ -263,11 +266,11 @@ function landingNet(git: GitExec, gh: GhExec, seam: { gitAsync?: GitExecAsync; g
         runAsync: () => (seam.gitAsync ? seam.gitAsync(args, opts) : Promise.resolve().then(() => git(args, opts))),
       }) as string;
     },
-    *gh(args) {
+    *gh(args, read) {
       return (yield {
         verb: "gh",
         run: () => gh(args),
-        runAsync: () => (seam.ghAsync ? seam.ghAsync(args) : Promise.resolve().then(() => gh(args))),
+        runAsync: () => (seam.ghAsync ? seam.ghAsync(args, read) : Promise.resolve().then(() => gh(args))),
       }) as string;
     },
   };
@@ -383,7 +386,7 @@ function defaultGitAsync(root: string): GitExecAsync {
 
 /** {@link defaultGh} through the paced, timeout-bound async transport (W1-T5672). */
 function defaultGhAsync(): GhExecAsync {
-  return (args) => ghTextAsync(args);
+  return (args, read) => ghTextAsync(args, read?.fresh === true ? { fresh: true } : {});
 }
 
 /** Remove only redundant untracked queue copies whose exact bytes are already readable from
@@ -2829,8 +2832,8 @@ function taskFilesCommitMessage(paths: string[]): string {
     TASK_FILES_LANDING_PR_TITLE,
     "",
     "Plan-only: each file is a machine-filed edit of a task file that main already holds.",
-    "The branch takes no push while its pull request is open and neither red nor conflicting;",
-    "a red or conflicting one is rebuilt from the waiting edits on current main (W1-T12199, W1-T13210).",
+    "An open pull request is rebuilt from the waiting edits on current main when its head is red,",
+    "conflicts with main, or stays without checks past the landing's observed wait bound.",
     "",
     ...paths.map((f) => `- ${f}`),
   ].join("\n");
@@ -2840,9 +2843,9 @@ function taskFilesPrBody(files: ReadonlyArray<Pick<StagedTaskFile, "claim" | "pr
   return [
     `Lands ${files.length} machine-filed edit(s) of task files in one pull request (W1-T12199).`,
     "",
-    "This branch takes no push while this pull request is open and neither red nor conflicting with main;",
-    "a red or conflicting one is rebuilt from the waiting edits on current main (W1-T13210). A later edit",
-    "waits in the state directory and goes into the next landing pull request or that rebuild.",
+    "The landing rebuilds this pull request from the waiting edits on current main if its head is red,",
+    "conflicts with main, or stays without checks past the landing's observed wait bound. A later edit",
+    "waits in the state directory for the next landing pull request or rebuild.",
     "",
     "## Acceptance",
     ...files.map((f) => `- ${f.claim} | ${f.proof}`),
@@ -2855,6 +2858,10 @@ interface OpenLandingPr {
   headRefOid?: string;
   mergeable?: string;
   createdAt?: string;
+  /**
+   * gh's export of the rollup: a CheckRun's startedAt is its runner start (zero time while queued); a StatusContext's
+   * startedAt is its createdAt. No entry carries a creation time of its own, so registration comes from the head's runs.
+   */
   statusCheckRollup?: Array<{ name?: string; context?: string; status?: string; conclusion?: string; state?: string; startedAt?: string; detailsUrl?: string }>;
 }
 
@@ -2899,6 +2906,54 @@ function landingPrChecks(pr: OpenLandingPr): LandingPrChecks {
   }
   const ok = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
   return { checks: [...latest.values()].every((c) => ok.has(stateOf(c))) ? "green" : "pending", failing: [] };
+}
+
+/** Learn from this landing branch's checked heads. The lander creates each commit just before pushing it. */
+function* landingCheckTiming(
+  net: LandingNet, opts: LandTaskFilesOpts, branch: string, repository: string | undefined,
+  pr: OpenLandingPr, checks: LandingPrChecks["checks"],
+): Generator<LandingAsk, { status: "stalled" | "unread"; reason: string } | undefined, AskReply> {
+  if (pr.headRefOid === undefined || checks === "unread" || checks === "conflicting") return undefined;
+  const path = join(opts.stateRoot, TASK_FILES_CHECK_TIMING_REL_DIR, `${branch}.json`);
+  try {
+    const headMs = Number((yield* net.git(["show", "-s", "--format=%ct", pr.headRefOid])).trim()) * 1000;
+    const now = (opts.clock ?? systemClock).now();
+    if (!Number.isSafeInteger(headMs) || headMs <= 0 || headMs > now) return undefined;
+
+    const history: { head?: string; slowestMs?: number } = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+    const slowest = history.slowestMs;
+    if (slowest !== undefined && (!Number.isSafeInteger(slowest) || slowest < 0)) {
+      throw new Error("the landing check latency stored on disk is invalid");
+    }
+    if (checks !== "none") {
+      if (history.head === pr.headRefOid) return undefined; // Later attempts do not time the first check.
+      // The rollup has no creation time for a check run, so a poll delay or daemon outage would widen the retained
+      // bound if this poll were the sample. A workflow run's created_at is when its checks registered; a reported
+      // startedAt (a status's creation, a check run's start) caps it. This poll stays the bound when GitHub reports neither.
+      const reported = pr.statusCheckRollup!.filter((check) => (check.name ?? check.context) !== "remudero-review")
+        .map((check) => Date.parse(check.startedAt ?? ""));
+      if (repository !== undefined) {
+        const listed = JSON.parse(yield* net.gh(["api", `repos/${repository}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`])) as
+          { workflow_runs?: Array<{ created_at?: string }> };
+        if (!Array.isArray(listed.workflow_runs)) throw new Error("the head's workflow runs were not listed");
+        reported.push(...listed.workflow_runs.map((run) => Date.parse(run.created_at ?? "")));
+      }
+      const registered = reported.filter((at) => at >= headMs && at <= now);
+      const slowestMs = Math.max(slowest ?? 0, Math.min(now, ...registered) - headMs);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(`${path}.${process.pid}.tmp`, `${JSON.stringify({ head: pr.headRefOid, slowestMs })}\n`, "utf8");
+      renameSync(`${path}.${process.pid}.tmp`, path);
+      return undefined;
+    }
+
+    const bound = slowest === undefined ? LANDING_MISSING_CHECK_FALLBACK_MS : slowest + Math.max(slowest, 60_000);
+    const age = now - headMs;
+    if (age <= bound) return undefined;
+    const basis = slowest === undefined ? "the sweep fallback" : "landing history";
+    return { status: "stalled", reason: `the head registered no checks after ${age} ms (bound ${bound} ms from ${basis})` };
+  } catch (e) {
+    return { status: "unread", reason: `cannot time the landing head: ${String((e as Error)?.message ?? e)}` };
+  }
 }
 
 /** W1-T13210: whether `state` differs from the last waiting state recorded for `branch`, recording it when it does. */
@@ -3401,8 +3456,7 @@ function* taskFilesLandingSteps(
         return reason; // the sealed path names it in its waiting row
       }
     };
-    /** W1-T13210: the open pull request this pass rebuilds, because its head is red or conflicts with main. */
-    let rebuilding: (OpenLandingPr & LandingPrChecks & { headRefOid: string; paths: ReadonlySet<string> }) | undefined;
+    let rebuilding: (OpenLandingPr & LandingPrChecks & { headRefOid: string; paths: ReadonlySet<string>; missingChecksReason: string | undefined }) | undefined;
     /**
      * W1-T13210: wait behind an open landing pull request, with one row for each change of what the lane waits on:
      * the pull request and its head, its checks, and how many edits wait. A row a pass would bury the change.
@@ -3469,11 +3523,13 @@ function* taskFilesLandingSteps(
       }
       return hold(`the plan destination gate failed and no file is set aside, so nothing is pushed: ${reason}`);
     };
-    // ── the seal: an open pull request that is neither red nor conflicting, or a listing that cannot be read, means no push ──
+    // The seal holds while an open pull request has no evidence that warrants a rebuild.
     const sealed = function* (): Generator<LandingAsk, TaskFilesLandingResult | undefined, AskReply> {
       let open: OpenLandingPr[];
       try {
-        open = JSON.parse(yield* net.gh(sealListingArgs(kind.prHead, landingRepoArgs(kind)))) as OpenLandingPr[];
+        // A cached listing could still show no checks, so the read that authorizes replacing that head is fresh.
+        const fresh = rebuilding?.missingChecksReason === undefined ? undefined : { fresh: true as const };
+        open = JSON.parse(yield* net.gh(sealListingArgs(kind.prHead, landingRepoArgs(kind)), fresh)) as OpenLandingPr[];
       } catch (e) {
         const reason = `the open pull requests of ${kind.branch} cannot be read, so the landing waits: ${String((e as Error)?.message ?? e)}`;
         return wait(reason);
@@ -3481,7 +3537,13 @@ function* taskFilesLandingSteps(
       const pr = open[0];
       if (rebuilding !== undefined) {
         // The second read of a rebuild: it goes on only while GitHub still shows the head this pass judged.
-        if (pr?.url === rebuilding.url && pr.headRefOid === rebuilding.headRefOid) return undefined;
+        if (pr?.url === rebuilding.url && pr.headRefOid === rebuilding.headRefOid) {
+          if (rebuilding.missingChecksReason === undefined) return undefined;
+          const judged = landingPrChecks(pr);
+          if (judged.checks === "none") return undefined;
+          const timing = yield* landingCheckTiming(net, opts, kind.branch, repository, pr, judged.checks);
+          return waitBehind(pr, judged, timing?.status === "unread" ? { reason: timing.reason } : {});
+        }
         if (pr === undefined) return hold(`${rebuilding.url} closed while its rebuild was built, so nothing is pushed`);
       }
       if (!pr) return undefined;
@@ -3491,9 +3553,14 @@ function* taskFilesLandingSteps(
       if (typeof held === "string") return wait(`the head of ${kind.branch} cannot be read, so no staged file counts as carried by ${pr.url}: ${held}`);
       result.landed = queued().map((f) => f.relPath).filter((p) => held.has(p));
       settle(pr.url, held);
-      if (rebuilding === undefined && (judged.checks === "red" || judged.checks === "conflicting") && pr.headRefOid !== undefined) {
-        rebuilding = { ...pr, ...judged, headRefOid: pr.headRefOid, paths: held };
-        return undefined;
+      if (rebuilding === undefined && pr.headRefOid !== undefined) {
+        const timing = yield* landingCheckTiming(net, opts, kind.branch, repository, pr, judged.checks);
+        const missingChecksReason = timing?.status === "stalled" ? timing.reason : undefined;
+        if (judged.checks === "red" || judged.checks === "conflicting" || missingChecksReason !== undefined) {
+          rebuilding = { ...pr, ...judged, headRefOid: pr.headRefOid, paths: held, missingChecksReason };
+          return undefined;
+        }
+        if (timing?.status === "unread") return waitBehind(pr, judged, { reason: timing.reason });
       }
       return waitBehind(pr, judged);
     };
@@ -3506,6 +3573,10 @@ function* taskFilesLandingSteps(
      */
     const nothingToRebuild = function* (): Generator<LandingAsk, TaskFilesLandingResult, AskReply> {
       if (rebuilding === undefined || queued().length > 0) return hold();
+      if (rebuilding.missingChecksReason !== undefined) {
+        const sealedAfter = yield* sealed();
+        if (sealedAfter) return sealedAfter;
+      }
       const reason = `every edit its head held has landed on main or been set aside, so nothing remains to land (W1-T13210)`;
       try {
         assertLiveWriteAllowed("gh-transport", `closing the landing PR ${rebuilding.url}`);
@@ -3515,13 +3586,14 @@ function* taskFilesLandingSteps(
       }
       opts.log?.("task_files_landing.closed", {
         branch: kind.branch, pr_url: rebuilding.url, head_sha: rebuilding.headRefOid, checks: rebuilding.checks, failing_checks: rebuilding.failing, reason,
+        ...(rebuilding.missingChecksReason === undefined ? {} : { rebuild_reason: rebuilding.missingChecksReason }),
       });
       result.prUrl = undefined;
       result.landed = [];
       return wait();
     };
 
-    // ── build the batch: a first landing, or the rebuild of a red or conflicting one on current main ──
+    // Build the first landing or its replacement on current main.
     const batch: Array<StagedTaskFile & { blob: string }> = [];
     const unreadablePaths = new Set<string>();
     for (const file of staged) {
@@ -3645,9 +3717,10 @@ function* taskFilesLandingSteps(
       return hold(`${kind.branch} is at ${tipSha ?? "no commit"}, not the head ${rebuilding.headRefOid} this rebuild replaces, so another writer has it`);
     }
     const sameTree = tipSha !== undefined && (yield* net.git(["rev-parse", `${tipSha}^{tree}`])).trim() === treeSha;
-    // W1-T13210: neither main nor the pending set changed, so a push would hand CI the same red tree again.
-    if (sameTree && rebuilding !== undefined) return waitBehind(rebuilding, rebuilding, { unchanged: true });
-    if (!sameTree) {
+    // A missing trigger needs a fresh SHA even when the tree is unchanged.
+    const retryMissingChecks = rebuilding?.missingChecksReason !== undefined;
+    if (sameTree && rebuilding !== undefined && !retryMissingChecks) return waitBehind(rebuilding, rebuilding, { unchanged: true });
+    if (!sameTree || retryMissingChecks) {
       const commitSha = yield* commitOf(treeSha, paths);
       assertLiveWriteAllowed("git-push", `pushing the ${kind.branch} branch`);
       try {
@@ -3672,7 +3745,10 @@ function* taskFilesLandingSteps(
     result.landed = paths;
     opts.log?.("task_files_landing.opened", {
       branch: kind.branch, pr_url: prUrl, files: paths, pushed: result.pushed,
-      ...(rebuilding === undefined ? {} : { rebuilt: { head_sha: rebuilding.headRefOid, checks: rebuilding.checks, failing_checks: rebuilding.failing } }),
+      ...(rebuilding === undefined ? {} : { rebuilt: {
+        head_sha: rebuilding.headRefOid, checks: rebuilding.checks, failing_checks: rebuilding.failing,
+        ...(retryMissingChecks ? { reason: rebuilding.missingChecksReason } : {}),
+      } }),
     });
     return wait(error);
   } catch (e) {
