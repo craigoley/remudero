@@ -732,6 +732,19 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(coverageMode) && files.some((f) => coverageModeEdges.includes(f))) {
     pathReaders.push(coverageMode);
   }
+  // W1-T13245: keep the truncated-report regression in the selection for changes to the shard and its tests.
+  const truncatedCoverage = suitePath("test/a-truncated-child-coverage-report-does-not-fail-an-all-pass-shard.test.ts");
+  const truncatedCoverageEdges = [
+    ".github/workflows/ci.yml",
+    "scripts/test-tier-manifest.mjs",
+    "scripts/test-with-retry.mjs",
+    suitePath("test/ci/suites/a-hung-coverage-test-fails-by-name.test.ts"),
+    "test/helpers/operator-agent-corpus.ts",
+    suitePath("test/operator-agent-gets-read-the-read-model.test.ts"),
+  ];
+  if (input.files.has(truncatedCoverage) && truncatedCoverageEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(truncatedCoverage);
+  }
   const nowViewRederives = suitePath("test/now-view-rederives-only-dirtied-tasks.test.ts");
   const nowViewRederivesEdges = [
     "src/lib/read-model-db.ts",
