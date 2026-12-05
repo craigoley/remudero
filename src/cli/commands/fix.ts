@@ -43,7 +43,7 @@ import { isSelfServeBaseline, judgeSelfServeRound, selfServeBaselinesForFailures
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
 import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
-import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, requestScopeAmendment, isUngrantableInstrumentPath, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
+import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, requestScopeAmendment, isUngrantableInstrumentPath, instrumentScopeForRound, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
 import { prUrlKey } from "../../lib/ledger-carry.js";
@@ -1664,6 +1664,8 @@ async function commitPartialScopeRepair(
   commit: (branch: string) => string | undefined,
   typecheckPorts: MergedTypecheckPorts = {},
   requireWholeDiff = false,
+  // W1-T16028: the instrument paths this exact candidate head may carry; every other instrument path stays blocked.
+  admitInstruments: (candidate: string) => Promise<readonly string[]> = async () => [],
 ): Promise<{ head?: string; paths?: string[]; blocked: string[]; typecheck?: PartialRepairTypecheck } | undefined> {
   const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, {
     maxBuffer: 1 << 26, env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "1" },
@@ -1687,9 +1689,10 @@ async function commitPartialScopeRepair(
       const candidate = commit(candidateBranch);
       if (candidate === undefined) return undefined;
       const changed = (await git(["diff", "--name-only", "--no-renames", "-z", base, candidate])).split("\0").filter(Boolean);
+      const admitted = changed.some(isUngrantableInstrumentPath) ? await admitInstruments(candidate) : [];
       const blocked = changed.filter((path) =>
         scopePaths.some((scopePath) => path === scopePath || path.startsWith(`${scopePath}/`)) ||
-        isWorkflowPath(path) || isUngrantableInstrumentPath(path));
+        isWorkflowPath(path) || (isUngrantableInstrumentPath(path) && !admitted.includes(path)));
       if (requireWholeDiff && blocked.length > 0) return { blocked };
       const registry = COMMAND_REGISTRY.path;
       // A worker-added verb depends on the refused registrations. Keep that registry edit with them.
@@ -5565,6 +5568,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let harnessCommittedSha: string | undefined;
     let harnessCommitLeftOut: readonly string[] = [];
     let ownRows: string[] = [];
+    // W1-T16028: instrument paths this round's exact STALE-removal judgment admitted; the harness may stage them.
+    let admittedInstrumentPaths: readonly string[] = [];
     const fixLeftEdits = () => (deps.worktreeHasUncommittedChanges ?? host.worktreeHasUncommittedChanges)(opts.worktreePath);
     const harnessCommit = (report: string, options: Pick<Parameters<typeof host.harnessCommitForShellLessWorker>[0], "subjectSource" | "derivedCommit" | "fixOutcome"> = {}, candidate?: { branch: string; base: string }) => {
       const refusal = renameRefusal ?? censusCheck?.refusal?.text;
@@ -5581,7 +5586,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         worktreePath: opts.worktreePath,
         // The prompt and pre-strike guard already permit repairs to the inherited PR diff.
         // Use that same captured baseline here; a worker's newly added paths never enter it.
-        declaredPaths: [...fixDeclaredPaths, ...ownRows],
+        declaredPaths: [...fixDeclaredPaths, ...ownRows, ...admittedInstrumentPaths],
         acceptance: opts.task.acceptance,
         admitTests: admitFixTests,
         ...options,
@@ -5711,8 +5716,52 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const derivedFirst = fixHarnessOwnsGit && (fixResult.provider ?? fixArgs.mountProvider) !== undefined && fixLeftEdits()
       ? roundDerivedCommit()
       : undefined;
+    // W1-T16028: a NEEDS_SCOPE that names only instrument paths is this round's own repair when its edit removes exactly
+    // the writeOnly entries the ratchet names STALE. The harness commits the saved edits on a private candidate, judges
+    // that exact candidate head (instrumentScopeForRound), and installs it only when admitted; else it escalates as before.
+    let staleRemoval: { head?: string; blocked: string[] } | undefined;
+    if (!retryRefusal && !scopeRepair && fixAction.kind === "scope-needed" && fixAction.paths.length > 0 &&
+        fixAction.paths.every(isUngrantableInstrumentPath) && fixAction.paths.some(isSelfServeBaseline) &&
+        roundStartSha !== undefined && currentMergeConflict === undefined &&
+        !unfiledScope && !proofRepairRound && renameRefusal === undefined && censusCheck?.refusal === undefined && !fixResult.isError) {
+      const paths = fixAction.paths;
+      const round = { worktreePath: opts.worktreePath, roundStartSha };
+      let verdict = await instrumentScopeForRound(paths, round);
+      let head: string | undefined;
+      if (verdict.blocked.length === 0) {
+        admittedInstrumentPaths = verdict.admitted;
+        try {
+          const base = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
+          head = (await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, [], (branch) => {
+            harnessCommit(fixReport, { fixOutcome: "FIXED", derivedCommit: roundDerivedCommit() }, { branch, base });
+            return harnessCommittedSha;
+          }, opts.partialRepairTypecheck, true, async (candidate) => {
+            verdict = await instrumentScopeForRound(paths, { ...round, headSha: candidate });
+            return verdict.admitted;
+          }))?.head;
+        } catch (error) {
+          verdict = { blocked: [...paths], admitted: [], reason: `the candidate could not be committed: ${String(error)}` };
+        }
+      }
+      staleRemoval = { head, blocked: head === undefined ? [...paths] : [] };
+      deps.log("fix.scope_amendment", { outcome: head === undefined ? "stale-removal-refused" : "stale-removal-admitted", paths,
+        head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId,
+        ...(head === undefined ? { reason: verdict.reason ?? harnessCommitRefusalReason ?? "the candidate kept another instrument edit" } : { candidate_sha: head }) });
+      if (head === undefined) {
+        // A refused judgment leaves the round exactly as it was: the private candidate was never installed.
+        admittedInstrumentPaths = [];
+        harnessCommittedSha = undefined;
+        harnessCommitLeftOut = [];
+        harnessCommitRefusalReason = undefined;
+      } else {
+        harnessCommittedSha = head;
+        for (const path of admittedInstrumentPaths) if (isSelfServeBaseline(path)) selfServeOffered.add(path);
+        fixAction = { kind: "commit" };
+        fixOutcome = { kind: "FIXED" };
+      }
+    }
     // A clean, verified merge already supplies the fix. Keep the census and rename refusals active.
-    const requiresCommit = !retryRefusal && (fixAction.kind === "legacy" || fixAction.kind === "commit") &&
+    const requiresCommit = !retryRefusal && (fixAction.kind === "legacy" || fixAction.kind === "commit") && staleRemoval?.head === undefined &&
       (scopeRepair?.kind !== "push-merge" || censusCheck?.refusal !== undefined || renameRefusal !== undefined);
     const firstOptions = outcomeCommitOptions();
     let harnessCommitCount = requiresCommit ? harnessCommit(fixReport, {
@@ -6396,7 +6445,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log("fix.scope_needed", { paths: fixAction.paths, head_sha: priorHeadSha,
         ...(fixAction.attribution ? { attribution: fixAction.attribution.kind, attribution_reason: fixAction.attribution.reason } : {}) });
       const workflowPaths = fixAction.paths.filter(isWorkflowPath);
-      const instrumentPaths = fixAction.paths.filter(isUngrantableInstrumentPath);
+      // W1-T16028: a round the STALE-removal judgment refused escalates exactly the paths that judgment blocked.
+      const instrumentPaths = staleRemoval?.blocked ?? fixAction.paths.filter(isUngrantableInstrumentPath);
       const paths = [...new Set(fixAction.paths)].sort();
       let landing: FixRoundLanding | undefined;
       let heldPaths: string[] = [];
