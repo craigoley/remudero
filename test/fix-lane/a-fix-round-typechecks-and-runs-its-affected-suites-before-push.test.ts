@@ -58,7 +58,8 @@ describe("adoption scan", () => {
 }
 
 async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fixture>) => void>,
-  options: { redAtStart?: boolean; hookFailsAfterStart?: boolean; budgetMs?: number; workerOwned?: boolean } = {}) {
+  options: { redAtStart?: boolean; hookFailsAfterStart?: boolean; budgetMs?: number; workerOwned?: boolean; outcome?: string;
+    staged?: string[] } = {}) {
   const fx = fixture(t, options.redAtStart, options.hookFailsAfterStart);
   const rows: Array<Record<string, unknown> & { step: string }> = [];
   const pushes: string[] = [];
@@ -86,13 +87,13 @@ async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fi
         edit(fx);
         if (options.workerOwned) {
           // A worker-owned round holds git: it commits, and it pushes exactly when its prompt tells it to.
-          fx.repo.git("add", "--", "src", "test");
+          fx.repo.git("add", "--", ...(options.staged ?? ["src", "test"]));
           fx.repo.git("commit", "-qm", "fix(ci): repair the original check");
           if (String(prompt).includes("`git push origin HEAD`")) fx.repo.git("push", "-q", "origin", "HEAD");
         }
         return {
           provider: "codex", sessionId: "fix", costUsd: 0, numTurns: 1, subtype: "success", isError: false, apiError: false,
-          text: "REPORT:\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(ci): repair the original check", blocks: [], stderr: "",
+          text: `REPORT:\nFIX_OUTCOME: ${options.outcome ?? "FIXED"}\nCOMMIT_MESSAGE: fix(ci): repair the original check`, blocks: [], stderr: "",
           permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "medium", qualitySuspect: false,
           tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [],
         } satisfies WorkerResult;
@@ -193,6 +194,9 @@ test("W1-T16035 criterion 4: a worker-owned round is told not to push and only t
   assert.equal(red.prompts.length, 1);
   assert.doesNotMatch(red.prompts[0]!, /git push origin HEAD/);
   assert.match(red.prompts[0]!, new RegExp(`COMMIT your edits on ${branch} and do NOT push`));
+  // Review c4: the same footer serves the pre-PR census rung, whose push runs the pre-push hook, not this lane's gates.
+  assert.match(red.prompts[0]!, /The harness\s+pushes your commit after its own pre-push checks\./);
+  assert.doesNotMatch(red.prompts[0]!, /runs the suites that import/);
   const workerCommit = red.repo.git("rev-parse", "HEAD");
   assert.equal(red.repo.git("rev-parse", `${workerCommit}^`), red.start);
   assert.deepEqual(red.pushes, []);
@@ -211,4 +215,54 @@ test("W1-T16035 criterion 4: a worker-owned round is told not to push and only t
   assert.match(conflict, /MODE: merge-conflict/);
   assert.doesNotMatch(conflict, /git push origin HEAD|then push\b/);
   assert.match(conflict, /resolve the conflicting file\(s\) below, then commit the\s+merge WITHOUT pushing/);
+});
+
+// Review c3: the worker-owned footer forbids the worker's push, so an exit that publishes only saved edits would strand
+// the commit the worker made. On origin/main the worker pushed that commit itself, before any harness gate.
+const needsDesign = "NEEDS_DESIGN the reviewer asks for a decision only the operator can make";
+const workflow = ".github/workflows/ci.yml";
+
+test("W1-T16035 criterion 4: a worker-owned NEEDS_DESIGN commit is published only through the gated harness push", async t => {
+  const green = await runRound(t, [fx => fx.writeSource("stored", 1)], { workerOwned: true, outcome: needsDesign });
+  assert.equal(green.result.outcome, "needs_design");
+  assert.deepEqual(green.pushes, [green.repo.git("rev-parse", "HEAD")], JSON.stringify(green.preflightRows));
+  assert.equal(green.remoteHead(), green.pushes[0]);
+  assert.equal(green.repo.git("rev-parse", `${green.remoteHead()}^`), green.start);
+  assert.deepEqual([green.preflightRows.at(-1)?.outcome, green.preflightRows.at(-1)?.suites], ["passed", 1]);
+  assert.equal(green.rows.find(row => row.step === "fix.needs_design")?.kept_head_sha, green.pushes[0]);
+  const red = await runRound(t, [fx => fx.write(typedTest, "export const reviewed: string = 42;\n")], { workerOwned: true, outcome: needsDesign });
+  assert.deepEqual(red.pushes, []);
+  assert.equal(red.remoteHead(), red.start);
+  const refusal = red.rows.find(row => row.step === "fix.commit_refused");
+  assert.equal(refusal?.reason, "typecheck-red");
+  assert.equal(refusal.candidate_head_sha, red.repo.git("rev-parse", "HEAD"));
+  const held = await runRound(t, [fx => {
+    fx.writeSource("stored", 1);
+    fx.write(workflow, "name: ci\n");
+  }], { workerOwned: true, outcome: needsDesign, staged: ["src", ".github"] });
+  assert.deepEqual(held.pushes, []);
+  const kept = held.rows.find(row => row.step === "fix.needs_design");
+  assert.deepEqual([kept?.kept_diff_outcome, kept?.kept_diff_reason], ["refused", `protected paths cannot be kept: ${workflow}`]);
+});
+
+test("W1-T16035 criterion 4: a worker-owned NEEDS_SCOPE commit is published only through the gated harness push", async t => {
+  const green = await runRound(t, [fx => fx.writeSource("stored", 1)], { workerOwned: true, outcome: `NEEDS_SCOPE ${workflow}` });
+  assert.equal(green.result.outcome, "stood_down");
+  assert.deepEqual(green.pushes, [green.repo.git("rev-parse", "HEAD")], JSON.stringify(green.preflightRows));
+  assert.equal(green.remoteHead(), green.pushes[0]);
+  assert.equal(green.repo.git("rev-parse", `${green.remoteHead()}^`), green.start);
+  assert.deepEqual([green.preflightRows.at(-1)?.outcome, green.preflightRows.at(-1)?.suites], ["passed", 1]);
+  assert.equal(green.rows.find(row => row.step === "fix.scope_amendment")?.head_sha, green.pushes[0]);
+  const red = await runRound(t, [fx => fx.writeSource("lost", 1)], { workerOwned: true, outcome: `NEEDS_SCOPE ${workflow}` });
+  assert.deepEqual(red.pushes, []);
+  assert.equal(red.remoteHead(), red.start);
+  assert.deepEqual([red.rows.find(row => row.step === "fix.commit_refused")?.reason], ["affected-suite-red"]);
+  // The scope route never publishes the paths it is asking scope for, whoever committed them.
+  const held = await runRound(t, [fx => {
+    fx.writeSource("stored", 1);
+    fx.write(workflow, "name: ci\n");
+  }], { workerOwned: true, outcome: `NEEDS_SCOPE ${workflow}`, staged: ["src", ".github"] });
+  assert.deepEqual(held.pushes, []);
+  assert.equal(held.remoteHead(), held.start);
+  assert.equal(held.rows.find(row => row.step === "fix.scope_amendment")?.head_sha, held.start);
 });

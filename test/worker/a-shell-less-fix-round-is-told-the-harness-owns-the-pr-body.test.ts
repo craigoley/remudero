@@ -13,8 +13,7 @@ const round = {
 // Captured from the shell prompt before changing the ownership footer.
 const SHELL_PR_LINES = [
   "Then COMMIT your edits on run-W1-T9-1795000000000 and do NOT push — never run `git push`. The harness",
-  "typechecks that commit, runs the suites that import what it changed, and pushes it only when",
-  "they pass. Your PR body",
+  "pushes your commit after its own pre-push checks. Your PR body",
   "- You may create or update the PR, but NEVER merge it or arm auto-merge. The orchestrator owns",
   "  that decision after CI and semantic review; stop after reporting the PR URL.",
   "must substantiate EVERY task acceptance",

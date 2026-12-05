@@ -648,9 +648,10 @@ export function renderFixPrompt(opts: {
         "your saved edits earn. Flag any body wording you think is wrong with an `action:` line under '## Follow-ups'.",
       ]
       : [
+        // W1-T16035: the gates differ by caller (the fix lane's typecheck and affected suites, the pre-PR census rung's
+        // pre-push hook), so the footer promises only that the harness pushes after its checks.
         `Then COMMIT your edits on ${opts.branch} and do NOT push — never run \`git push\`. The harness`,
-        `typechecks that commit, runs the suites that import what it changed, and pushes it only when`,
-        `they pass. Your PR body`,
+        `pushes your commit after its own pre-push checks. Your PR body`,
         ...WORKER_PR_AUTHORITY_LINES,
         `must substantiate EVERY task acceptance`,
         `criterion, not only the ones fixed here — the review floor judges the body against the`,

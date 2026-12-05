@@ -6372,6 +6372,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.say(`fix rung: strike ${attempt}/${opts.strikeCap} commit refused (${result.reason}) — ${result.detail}`);
       return true;
     };
+    // W1-T16035 review c3: a worker-owned round commits and leaves the push to the harness, so an exit that keeps only
+    // saved edits would strand the commit the worker made past this round's start (on origin/main the worker pushed it).
+    // Those exits take that commit as their candidate, behind the same gates; it never carries a protected path.
+    const workerOwnedCommit = async (): Promise<{ head: string; paths: string[] } | undefined> => {
+      if (fixHarnessOwnsGit || roundStartSha === undefined || (deps.commitsAhead ?? host.commitsAhead)(opts.worktreePath, roundStartSha) === 0) {
+        return undefined;
+      }
+      const head = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
+      const paths = (await hostWorktreeGitAsync(opts.worktreePath, ["diff", "--name-only", "--no-renames", "-z", roundStartSha, head]))
+        .split("\0").filter(Boolean);
+      return { head, paths };
+    };
     const logPushedRoundDone = (landing: FixRoundLanding, waitsNext: boolean): void => { // W1-T9618: only a landed round is FIXED; one that did not land spends no strike
       const pushedHeadSha = landing.landed ? landing.remoteHead ?? expectedHeadShaForPush : undefined;
       // W1-T13991: a round about to wait on CI for its own push keeps its claim through this row instead of releasing it,
@@ -6675,18 +6687,25 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const notLanded = (reason: string) => ({ fields: { kept_diff_outcome: "not_landed", kept_diff_reason: reason } });
         let candidate: string | undefined;
         try {
-          if (!fixLeftEdits()) return {};
+          const workerCommit = await workerOwnedCommit();
+          if (workerCommit === undefined && !fixLeftEdits()) return {};
           if (harnessCommitRefused) return refused(harnessCommitRefusalReason!);
-          const repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, [], (branch) => {
-            harnessCommit(fixReport, { fixOutcome: "NEEDS_DESIGN", derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) },
-              { branch, base });
-            // The harness may admit part of a mixed diff. Leave the entire candidate private in this route.
-            if (harnessCommitLeftOut.length > 0) {
-              harnessCommitRefusalReason = `edits outside the declared files: ${harnessCommitLeftOut.join(", ")}`;
-              return undefined;
-            }
-            return harnessCommittedSha;
-          }, opts.partialRepairTypecheck, true);
+          let repair: { head?: string; paths?: string[]; blocked: string[] } | undefined;
+          if (workerCommit !== undefined) {
+            const blocked = workerCommit.paths.filter(protectedScopePath);
+            repair = blocked.length > 0 ? { blocked } : { head: workerCommit.head, paths: workerCommit.paths, blocked };
+          } else {
+            repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, [], (branch) => {
+              harnessCommit(fixReport, { fixOutcome: "NEEDS_DESIGN", derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) },
+                { branch, base });
+              // The harness may admit part of a mixed diff. Leave the entire candidate private in this route.
+              if (harnessCommitLeftOut.length > 0) {
+                harnessCommitRefusalReason = `edits outside the declared files: ${harnessCommitLeftOut.join(", ")}`;
+                return undefined;
+              }
+              return harnessCommittedSha;
+            }, opts.partialRepairTypecheck, true);
+          }
           candidate = repair?.head;
           if (candidate === undefined) {
             return refused(repair ? `protected paths cannot be kept: ${repair.blocked.join(", ")}`
@@ -6699,7 +6718,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const assertionRefusal = await refuseRemovedProofAssertions(candidate);
           if (assertionRefusal) return { assertionRefusal };
           if (await refuseRedCandidate(candidate)) return {};
-          const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
+          // The worker's own commit is pushed as the strike push pushes it: unleased, from the worktree's HEAD.
+          const lease = workerCommit === undefined && opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
             candidate, "rung.needs_design");
           const landing = await roundLanding(candidate);
@@ -6779,14 +6799,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let landing: FixRoundLanding | undefined;
       let heldPaths: string[] = [];
       const pushScopeRepair = async (): Promise<string | FixRungOutcome | undefined> => {
-        if (roundStartSha === undefined || currentMergeConflict !== undefined || harnessCommitRefused || !fixLeftEdits()) return undefined;
+        if (roundStartSha === undefined || currentMergeConflict !== undefined || harnessCommitRefused) return undefined;
         const base = roundStartSha;
         let partialHead: string | undefined;
+        let workerCommit: Awaited<ReturnType<typeof workerOwnedCommit>>;
         try {
-          const repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, paths, (branch) => {
-            harnessCommit(fixReport, { ...firstOptions, derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) }, { branch, base });
-            return harnessCommittedSha;
-          }, opts.partialRepairTypecheck);
+          workerCommit = await workerOwnedCommit();
+          if (workerCommit === undefined && !fixLeftEdits()) return undefined;
+          // The worker's own commit is pushed whole or not at all: it never publishes a path this round asks scope for.
+          const workerBlocked = workerCommit?.paths.filter((path) => protectedScopePath(path) ||
+            paths.some((scopePath) => path === scopePath || path.startsWith(`${scopePath}/`)));
+          if (workerBlocked !== undefined && workerBlocked.length > 0) {
+            heldPaths = workerBlocked.filter((path) => !paths.includes(path)).sort();
+            deps.say(`fix rung: the worker's commit ${workerCommit!.head.slice(0, 12)} not pushed: it carries ${workerBlocked.join(", ")}`);
+            return undefined;
+          }
+          const repair = workerCommit !== undefined ? undefined
+            : await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, paths, (branch) => {
+              harnessCommit(fixReport, { ...firstOptions, derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) }, { branch, base });
+              return harnessCommittedSha;
+            }, opts.partialRepairTypecheck);
           if (repair) heldPaths = repair.blocked.filter((path) => !paths.includes(path)).sort();
           if (repair?.typecheck?.outcome === "fails") {
             deps.log("fix.partial_repair_refused", { round_id: roundId, head_sha: priorHeadSha, pr_number: prNumber,
@@ -6796,7 +6828,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             deps.log("fix.partial_repair_typecheck", { outcome: "skipped", round_id: roundId,
               head_sha: priorHeadSha, pr_number: prNumber, blocked_paths: repair.blocked, reason: repair.typecheck.reason });
           }
-          partialHead = repair?.head;
+          partialHead = workerCommit?.head ?? repair?.head;
           if (partialHead === undefined) return undefined;
           expectedHeadShaForPush = partialHead;
           renameRefusal = await checkRoundRename("HEAD");
@@ -6812,7 +6844,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             return undefined;
           }
           if (await refuseRedCandidate(candidate, repair?.typecheck)) return undefined;
-          const lease = opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
+          const lease = workerCommit === undefined && opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
             partialHead, "rung.strike");
           landing = await roundLanding(partialHead);
