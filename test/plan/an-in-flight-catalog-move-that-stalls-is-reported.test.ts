@@ -174,7 +174,7 @@ test("W1-T16038 criterion 1: the janitor, standing down on a mover pull request 
   assert.equal(w.pulls.length, 2);
 });
 
-test("W1-T16038 criterion 1: the production janitor port invokes the observation-only mover mode", async () => {
+test("W1-T16038 criterion 1: the production janitor observes stalls without spawning another mover child", async () => {
   const invocations: string[][] = [];
   const ports = planTaskMovePorts({ publicRoot: "/public", publicRepository: PUBLIC, readSwitch: () => ({ move: { outcome: "off" }, dispatch: { outcome: "off" } }),
     readOpsCatalog: () => undefined, cliEntry: "/repo/cli.js", exec: async (_file, args) => {
@@ -186,7 +186,5 @@ test("W1-T16038 criterion 1: the production janitor port invokes the observation
 
   await ports.observeStalls?.(pin);
 
-  assert.equal(invocations.length, 1);
-  assert.ok(invocations[0]!.includes("--observe-stalls"));
-  assert.ok(!invocations[0]!.includes("--apply"));
+  assert.equal(invocations.length, 0, "the open-step observer stays in the janitor process");
 });

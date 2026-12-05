@@ -29,6 +29,10 @@
 import { createHash } from "node:crypto";
 import { execFileRouted } from "./spawn-helper.js";
 import { ghJsonAsync } from "./github-transport.js";
+import { loadConfig } from "./config.js";
+import { appendLedger } from "./ledger.js";
+import { ledgerPathFor } from "./ledger-path.js";
+import { movePlanTask } from "./plan-task-move.js";
 import { gitReservationRunnerAsync } from "./task-id-reservation.js";
 
 export const PLAN_TASK_MOVE_ACTION = "plan-task-move";
@@ -349,8 +353,12 @@ export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
       const args = [...(host.execArgv ?? process.execArgv), host.cliEntry, "move-task",
         "--public-root", host.publicRoot, "--public-commit", pin.publicCommit, "--public-repo", pin.publicRepository,
         "--ops-root", pin.ops.checkoutDir, "--ops-commit", pin.opsCommit, "--ops-repo", pin.ops.repository, "--observe-stalls"];
-      await exec(process.execPath, args, { cwd: host.publicRoot, encoding: "utf8", timeout: PLAN_TASK_MOVE_CHILD_TIMEOUT_MS,
-        killSignal: "SIGKILL", maxBuffer: 1 << 24 });
+      // The janitor already owns this tick. Observe in-process so an open pull request does not
+      // add a second mover child (or bypass the last-step gate with a dry run).
+      await movePlanTask(args.slice(args.indexOf("move-task") + 1), {
+        ledger: row => appendLedger(ledgerPathFor(loadConfig()), row),
+        print: () => undefined,
+      });
     },
     readPull: async (pin, side, number) => {
       const row = await gh(["api", `repos/${side === "public" ? pin.publicRepository : pin.ops.repository}/pulls/${number}`]) as
