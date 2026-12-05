@@ -38,7 +38,7 @@ function fixture(t: TestContext) {
 
 async function fixRound(t: TestContext, after: string, options: {
   extraInstrument?: boolean; uncommittedReader?: boolean; harnessCommitsFix?: boolean; workerCommitsSource?: boolean;
-  omitCommitMessage?: boolean;
+  omitCommitMessage?: boolean; harnessCommitThrows?: boolean;
 } = {}) {
   const f = fixture(t);
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
@@ -59,6 +59,7 @@ async function fixRound(t: TestContext, after: string, options: {
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: f.repo.dir, reviewerMount: mount },
     escalationJudge: async () => ({ decision: "deliver", reason: "the operator owns instruments" }),
     deps: {
+      ...(options.harnessCommitThrows ? { harnessCommitForShellLessWorker: () => { throw new Error("the commit seam failed"); } } : {}),
       spawn: async () => {
         f.write(baseline, after);
         if (options.extraInstrument) f.write("scripts/another-baseline.json", "{\"changed\": true}\n");
@@ -155,6 +156,17 @@ test("an excluded source edit cannot justify removing debt from the committed ca
   assert.equal(f.rows.find(row => row.step === "fix.stood_down")?.site, "rung.instrument_scope");
   assert.deepEqual(f.pushes, []);
   assert.equal(f.issues.length, 1);
+});
+
+test("a candidate the harness cannot commit escalates as before, with the judgment's reason", async t => {
+  const f = await fixRound(t, tightened, { harnessCommitThrows: true });
+  assert.equal(f.outcome.outcome, "stood_down");
+  assert.equal(f.rows.find(row => row.step === "fix.stood_down")?.site, "rung.instrument_scope");
+  assert.deepEqual(f.pushes, []);
+  assert.equal(f.issues.length, 1);
+  assert.match(String(f.rows.find(row => row.step === "fix.scope_amendment" && row.outcome === "stale-removal-refused")?.reason),
+    /could not be committed: Error: the commit seam failed/);
+  assert.equal(f.repo.git("rev-parse", "HEAD"), f.head, "a refused candidate is never installed");
 });
 
 test("a worker that owns git may leave the admitted baseline for the harness to commit", async t => {
