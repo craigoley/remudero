@@ -17,8 +17,18 @@ const input = (relPath: string) => ({
   relPath, content: "- id: W1-T97530\n  note: queued edit\n",
   claim: `apply the queued edit to ${relPath}`, proof: `grep: queued edit in ${relPath}`,
 });
-const check = (conclusion: string, startedAt?: string, createdAt?: string) => ({
-  name: "acceptance-author-gate", status: conclusion ? "COMPLETED" : startedAt ? "IN_PROGRESS" : "QUEUED", conclusion, startedAt, createdAt,
+/** gh exports an unset GraphQL time as Go's zero time. */
+const unset = "0001-01-01T00:00:00Z";
+/** A CheckRun exactly as `gh pr list --json statusCheckRollup` exports it: a runner start, and no creation time. */
+const check = (conclusion: string, startedAt?: string) => ({
+  __typename: "CheckRun", name: "acceptance-author-gate", workflowName: "ci",
+  status: conclusion ? "COMPLETED" : startedAt ? "IN_PROGRESS" : "QUEUED", conclusion,
+  startedAt: startedAt ?? unset, completedAt: conclusion && startedAt ? startedAt : unset,
+  detailsUrl: "https://github.com/example/landing/actions/runs/7/job/8",
+});
+/** A StatusContext as gh exports it: its createdAt arrives named startedAt. */
+const status = (state: string, createdAt: string) => ({
+  __typename: "StatusContext", context: "acceptance-author-gate", state, targetUrl: "https://ci.example/build/1", startedAt: createdAt,
 });
 
 function landing(t: TestContext) {
@@ -37,6 +47,11 @@ function landing(t: TestContext) {
   let closed = false;
   let listedHead: string | undefined;
   let readChecks: () => unknown = () => [];
+  /** The workflow runs GitHub created for each head, as `actions/runs?head_sha=` lists them. */
+  const runs = new Map<string, Array<{ id: number; head_sha: string; event: string; created_at: string }>>();
+  const listRuns = (sha: string): unknown => ({ total_count: runs.get(sha)?.length ?? 0, workflow_runs: runs.get(sha) ?? [] });
+  let readRuns = listRuns;
+  const runReads: string[] = [];
   /** The Mac read broker's opaque cache: an unfresh listing returns the last one it stored. */
   let brokerCache: Map<string, string> | undefined;
   const listingReads: Array<"fresh" | "cached" | "live"> = [];
@@ -59,6 +74,11 @@ function landing(t: TestContext) {
       closed = true;
       return "";
     }
+    const runsOf = /^repos\/example\/landing\/actions\/runs\?head_sha=([0-9a-f]{40})&per_page=100$/.exec(args[1] ?? "");
+    if (args[0] === "api" && args.length === 2 && runsOf !== null) {
+      runReads.push(runsOf[1]!);
+      return JSON.stringify(readRuns(runsOf[1]!));
+    }
     assert.deepEqual(args.slice(0, 3), ["api", "-X", "PATCH"]);
     return "{}";
   };
@@ -76,7 +96,12 @@ function landing(t: TestContext) {
     return listed;
   };
   return {
-    dir, origin, clone, head, rows, listingReads,
+    dir, origin, clone, head, rows, listingReads, runReads,
+    /** GitHub created a workflow run for `sha` at `at`. */
+    registered: (sha: string, at: number) => {
+      runs.set(sha, [...runs.get(sha) ?? [], { id: runs.size + 1, head_sha: sha, event: "pull_request", created_at: iso(at) }]);
+    },
+    runsListing: (reader?: (sha: string) => unknown) => { readRuns = reader ?? listRuns; },
     broker: () => { brokerCache = new Map(); },
     checks: (reader: () => unknown) => { readChecks = reader; },
     conflict: () => { mergeable = "CONFLICTING"; },
@@ -111,18 +136,19 @@ test("W1-T16049 criterion 1: a missing check trigger rebuilds the waiting edits 
   const [first, second, third] = paths;
   const opened = await f.land(epoch, [first]);
   assert.equal(opened.pushed, true);
+  f.registered(f.head(), epoch + 8 * minute);
 
   const secondPush = epoch + 10 * minute;
   f.checks(() => [
-    check("", iso(epoch + 9 * minute), iso(epoch + 8 * minute)),
-    { ...check("", iso(epoch + 8 * minute), iso(epoch + 8 * minute)), name: "lint" },
+    check("", iso(epoch + 9 * minute)),
+    { ...check("", iso(epoch + 9 * minute + 30_000)), name: "lint" },
   ]);
-  assert.equal((await f.land(epoch + 9 * minute)).pushed, false, "the first registered checks are observed while CI is pending");
+  assert.equal((await f.land(epoch + 9 * minute)).pushed, false, "the checks are observed while CI is pending; their run registered them at eight minutes");
   f.checks(() => [check("FAILURE", iso(epoch + 9 * minute))]);
   assert.equal((await f.land(secondPush, [second])).pushed, true, "the slow landing was observed before its red head was replaced");
 
   const thirdPush = secondPush + 3 * minute;
-  f.checks(() => [{ context: "acceptance-author-gate", state: "FAILURE", startedAt: iso(secondPush + minute) }]);
+  f.checks(() => [status("FAILURE", iso(secondPush + minute))]);
   assert.equal((await f.land(thirdPush, [third])).pushed, true, "a faster landing contributes another sample");
   const stuck = f.head();
 
@@ -220,35 +246,38 @@ test("a stale landing closes with its reason once main already carries every que
   assert.match(String(closed?.rebuild_reason), /registered no checks.*sweep fallback/);
 });
 
-test("W1-T16049 criterion 1: the first read that sees a registered check times it, before the check starts on a runner", async (t) => {
+test("W1-T16049 criterion 1: a check first seen long after it registered is timed by its workflow run, not by the poll", async (t) => {
   const f = landing(t);
   assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
+  const first = f.head();
+  f.registered(first, epoch + 2 * minute);
   f.checks(() => [check("")]);
-  assert.equal((await f.land(epoch + 12 * minute)).pushed, false, "a queued check reports no start time and is still registered");
+  assert.equal((await f.land(epoch + 12 * minute)).pushed, false, "a delayed poll first sees the queued check, which reports no start");
+  assert.deepEqual(f.runReads, [first]);
   f.checks(() => [check("", iso(epoch + 13 * minute))]);
-  assert.equal((await f.land(epoch + 13 * minute)).pushed, false, "its later start adds the runner queue, not the registration");
+  assert.equal((await f.land(epoch + 13 * minute)).pushed, false, "its later start does not re-time the head");
+  assert.deepEqual(f.runReads, [first], "a timed head is not read again");
   f.checks(() => [check("FAILURE", iso(epoch + 13 * minute))]);
   const secondPush = epoch + 14 * minute;
   assert.equal((await f.land(secondPush, [paths[1]])).pushed, true);
   const stuck = f.head();
 
   f.checks(() => []);
-  assert.equal((await f.land(secondPush + 11 * minute)).pushed, false, "the observed registration replaces the sweep fallback");
-  assert.equal((await f.land(secondPush + 24 * minute)).pushed, false, "twelve observed minutes plus margin");
-  assert.equal((await f.land(secondPush + 24 * minute + 1)).pushed, true);
+  assert.equal((await f.land(secondPush + 4 * minute)).pushed, false, "two registered minutes plus margin, not the twelve-minute poll");
+  assert.equal((await f.land(secondPush + 4 * minute + 1)).pushed, true);
   const row = f.rows.findLast(({ step }) => step === "task_files_landing.opened");
   assert.deepEqual(row?.rebuilt, {
     head_sha: stuck, checks: "none", failing_checks: [],
-    reason: "the head registered no checks after 1440001 ms (bound 1440000 ms from landing history)",
+    reason: "the head registered no checks after 240001 ms (bound 240000 ms from landing history)",
   });
 });
 
-test("W1-T16049 criterion 1: a check created and started between polls uses registration time, not runner start", async (t) => {
+test("W1-T16049 criterion 1: a check created and started between polls uses its run's registration time, not runner start", async (t) => {
   const f = landing(t);
   assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
-  const createdAt = epoch + 20_000;
+  f.registered(f.head(), epoch + 20_000);
   const startedAt = epoch + 50_000;
-  f.checks(() => [check("", iso(startedAt), iso(createdAt))]);
+  f.checks(() => [check("", iso(startedAt))]);
   assert.equal((await f.land(epoch + minute)).pushed, false, "the check was created and started between polls");
 
   f.checks(() => [check("FAILURE", iso(startedAt))]);
@@ -263,6 +292,29 @@ test("W1-T16049 criterion 1: a check created and started between polls uses regi
     head_sha: stuck, checks: "none", failing_checks: [],
     reason: "the head registered no checks after 90000 ms (bound 80000 ms from landing history)",
   });
+});
+
+test("W1-T16049 criterion 1: an unlisted run read is named and retried, and a status created before every run caps the sample", async (t) => {
+  const f = landing(t);
+  assert.equal((await f.land(epoch, [paths[0]])).pushed, true);
+  const first = f.head();
+  f.runsListing(() => ({ message: "Server Error" }));
+  f.checks(() => [status("PENDING", iso(epoch + 3 * minute))]);
+  assert.equal((await f.land(epoch + 5 * minute)).pushed, false);
+  const unread = f.rows.findLast(({ step }) => step === "task_files_landing.waiting_on_pr");
+  assert.match(String(unread?.reason), /cannot time the landing head: the head's workflow runs were not listed/);
+
+  f.runsListing();
+  f.registered(first, epoch + 4 * minute);
+  assert.equal((await f.land(epoch + 6 * minute)).pushed, false, "the head is timed by the next read");
+  assert.deepEqual(f.runReads, [first, first]);
+  f.checks(() => [status("FAILURE", iso(epoch + 3 * minute))]);
+  const secondPush = epoch + 7 * minute;
+  assert.equal((await f.land(secondPush, [paths[1]])).pushed, true);
+
+  f.checks(() => []);
+  assert.equal((await f.land(secondPush + 6 * minute)).pushed, false, "three minutes from the status's creation plus margin");
+  assert.equal((await f.land(secondPush + 6 * minute + 1)).pushed, true);
 });
 
 test("W1-T16049 criterion 2: the final seal reads past the broker cache before it replaces or closes a head with no checks", async (t) => {

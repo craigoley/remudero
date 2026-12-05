@@ -2858,10 +2858,11 @@ interface OpenLandingPr {
   headRefOid?: string;
   mergeable?: string;
   createdAt?: string;
-  statusCheckRollup?: Array<{
-    name?: string; context?: string; status?: string; conclusion?: string; state?: string;
-    createdAt?: string; startedAt?: string; detailsUrl?: string;
-  }>;
+  /**
+   * gh's export of the rollup: a CheckRun's startedAt is its runner start (zero time while queued); a StatusContext's
+   * startedAt is its createdAt. No entry carries a creation time of its own, so registration comes from the head's runs.
+   */
+  statusCheckRollup?: Array<{ name?: string; context?: string; status?: string; conclusion?: string; state?: string; startedAt?: string; detailsUrl?: string }>;
 }
 
 /** W1-T13210: what the lane reads of an open landing pull request. "unread" when the listing did not report its checks. */
@@ -2909,7 +2910,8 @@ function landingPrChecks(pr: OpenLandingPr): LandingPrChecks {
 
 /** Learn from this landing branch's checked heads. The lander creates each commit just before pushing it. */
 function* landingCheckTiming(
-  net: LandingNet, opts: LandTaskFilesOpts, branch: string, pr: OpenLandingPr, checks: LandingPrChecks["checks"],
+  net: LandingNet, opts: LandTaskFilesOpts, branch: string, repository: string | undefined,
+  pr: OpenLandingPr, checks: LandingPrChecks["checks"],
 ): Generator<LandingAsk, { status: "stalled" | "unread"; reason: string } | undefined, AskReply> {
   if (pr.headRefOid === undefined || checks === "unread" || checks === "conflicting") return undefined;
   const path = join(opts.stateRoot, TASK_FILES_CHECK_TIMING_REL_DIR, `${branch}.json`);
@@ -2925,13 +2927,19 @@ function* landingCheckTiming(
     }
     if (checks !== "none") {
       if (history.head === pr.headRefOid) return undefined; // Later attempts do not time the first check.
-      // A check can be created and start between polls. Its createdAt is registration evidence;
-      // startedAt includes runner queue time and would overstate the lane's trigger latency. When
-      // the rollup omits a usable creation time, the first poll is the conservative observation.
+      // The rollup has no creation time for a check run, so a poll delay or daemon outage would widen the retained
+      // bound if this poll were the sample. A workflow run's created_at is when its checks registered; a reported
+      // startedAt (a status's creation, a check run's start) caps it. This poll stays the bound when GitHub reports neither.
       const reported = pr.statusCheckRollup!.filter((check) => (check.name ?? check.context) !== "remudero-review")
-        .map((check) => Date.parse(check.createdAt ?? ""))
-        .filter((at) => at >= headMs && at <= now);
-      const slowestMs = Math.max(slowest ?? 0, Math.min(now, ...reported) - headMs);
+        .map((check) => Date.parse(check.startedAt ?? ""));
+      if (repository !== undefined) {
+        const listed = JSON.parse(yield* net.gh(["api", `repos/${repository}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`])) as
+          { workflow_runs?: Array<{ created_at?: string }> };
+        if (!Array.isArray(listed.workflow_runs)) throw new Error("the head's workflow runs were not listed");
+        reported.push(...listed.workflow_runs.map((run) => Date.parse(run.created_at ?? "")));
+      }
+      const registered = reported.filter((at) => at >= headMs && at <= now);
+      const slowestMs = Math.max(slowest ?? 0, Math.min(now, ...registered) - headMs);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(`${path}.${process.pid}.tmp`, `${JSON.stringify({ head: pr.headRefOid, slowestMs })}\n`, "utf8");
       renameSync(`${path}.${process.pid}.tmp`, path);
@@ -3533,7 +3541,7 @@ function* taskFilesLandingSteps(
           if (rebuilding.missingChecksReason === undefined) return undefined;
           const judged = landingPrChecks(pr);
           if (judged.checks === "none") return undefined;
-          const timing = yield* landingCheckTiming(net, opts, kind.branch, pr, judged.checks);
+          const timing = yield* landingCheckTiming(net, opts, kind.branch, repository, pr, judged.checks);
           return waitBehind(pr, judged, timing?.status === "unread" ? { reason: timing.reason } : {});
         }
         if (pr === undefined) return hold(`${rebuilding.url} closed while its rebuild was built, so nothing is pushed`);
@@ -3546,7 +3554,7 @@ function* taskFilesLandingSteps(
       result.landed = queued().map((f) => f.relPath).filter((p) => held.has(p));
       settle(pr.url, held);
       if (rebuilding === undefined && pr.headRefOid !== undefined) {
-        const timing = yield* landingCheckTiming(net, opts, kind.branch, pr, judged.checks);
+        const timing = yield* landingCheckTiming(net, opts, kind.branch, repository, pr, judged.checks);
         const missingChecksReason = timing?.status === "stalled" ? timing.reason : undefined;
         if (judged.checks === "red" || judged.checks === "conflicting" || missingChecksReason !== undefined) {
           rebuilding = { ...pr, ...judged, headRefOid: pr.headRefOid, paths: held, missingChecksReason };
