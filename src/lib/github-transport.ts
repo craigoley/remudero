@@ -979,7 +979,7 @@ function ghCallSiteOutsideTransport(frames = Infinity): string {
   return ghCallSiteFromStack(stack, GH_TRANSPORT_FILE, join(dirname(GH_TRANSPORT_FILE), "..", ".."));
 }
 
-/** W1-T14807: the first repository frame outside the transport; node:, node_modules and outside-root frames skipped. */
+/** The first repository caller outside the transport and git-push's step drivers. */
 export function ghCallSiteFromStack(stack: string, transportFile: string, repoRoot: string): string {
   for (const line of stack.split("\n")) {
     const frame = /(?:^|[\s(])((?:file:\/\/)?\/[^\s()]+):(\d+):\d+\)?$/.exec(line);
@@ -988,6 +988,8 @@ export function ghCallSiteFromStack(stack: string, transportFile: string, repoRo
     if (file === transportFile) continue;
     const fromRoot = relative(repoRoot, file);
     if (fromRoot.startsWith("..") || isAbsolute(fromRoot) || fromRoot.split(sep).includes("node_modules")) continue;
+    if (fromRoot === join("src", "lib", "git-push.ts") &&
+      /^\s*at (?:async )?(?:runStepsAsync|runStepsSync|Object\.next) \(/.test(line)) continue;
     return `${fromRoot}:${frame[2]}`;
   }
   return "unknown";
