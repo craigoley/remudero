@@ -28,7 +28,8 @@
  *
  * W1-T16038: with or without --apply, a move in flight past the bound its finished moves set writes one local
  * plan_move.stalled row. The dry run observes too: it is the read the daemon janitor still makes while it stands down
- * on a wait or a hold, and that stand-down is where a stalled move sits.
+ * on a wait or a hold, and that stand-down is where a stalled move sits. `--observe-stalls` runs only the observation:
+ * the child the janitor spawns while its own last step holds the gate, where it makes no dry run.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -227,9 +228,10 @@ async function moveReceipts(root: string, pin: string, trailer: string): Promise
   });
 }
 
-async function observeStalledMoves(o: MigrationOptions, publicPlan: Plan, opsPlan: Plan, ports: MovePorts, clock: Clock): Promise<void> {
+/** Writes one row per held move past its bound; answers the epoch ms the earliest held move inside it will cross. */
+async function observeStalledMoves(o: MigrationOptions, publicPlan: Plan, opsPlan: Plan, ports: MovePorts, clock: Clock): Promise<number | undefined> {
   const shared = opsPlan.tasks.filter(task => publicPlan.byId.has(task.id));
-  if (shared.length === 0 || shared.some(task => !isInFlightCatalogMove(publicPlan.byId.get(task.id)!, task))) return;
+  if (shared.length === 0 || shared.some(task => !isInFlightCatalogMove(publicPlan.byId.get(task.id)!, task))) return undefined;
   const [copiesOnMain, removalsOnMain, ancestry] = await Promise.all([
     moveReceipts(o.opsRoot, o.opsCommit, MOVE_COPY_RECEIPT),
     moveReceipts(o.publicRoot, o.publicCommit, MOVED_TO_TRAILER),
@@ -264,14 +266,16 @@ async function observeStalledMoves(o: MigrationOptions, publicPlan: Plan, opsPla
   }
   const bound = durations.length < MIN_FINISHED_MOVES ? STALL_BACKSTOP_MS : quantileOf(durations, 0.9)!;
   const heldByMove = new Map<MoveCopy, string[]>();
+  let due: number | undefined;
   for (const task of shared) {
     const copy = copiesById.get(task.id)?.[0];
-    if (!copy || now - copy.at <= bound || !copy.members.some(member => member.id === task.id && member.path === task.sourcePath && member.source === task.moved_from)) continue;
+    if (!copy || !copy.members.some(member => member.id === task.id && member.path === task.sourcePath && member.source === task.moved_from)) continue;
+    if (now - copy.at <= bound) { due = Math.min(due ?? Infinity, copy.at + bound); continue; }
     const ids = heldByMove.get(copy) ?? [];
     ids.push(task.id);
     heldByMove.set(copy, ids);
   }
-  if (heldByMove.size === 0) return;
+  if (heldByMove.size === 0) return due;
 
   const ledger = ports.stallLedgerPath ?? ledgerPathFor(loadConfig());
   assertLedgerPathNotLive(ledger);
@@ -295,6 +299,7 @@ async function observeStalledMoves(o: MigrationOptions, publicPlan: Plan, opsPla
   } finally {
     release();
   }
+  return due;
 }
 
 /** What owns the public copy right now: a claim, a run branch, or an open pull request on the id or its record. */
@@ -394,17 +399,23 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
     return step === "unknown" ? 1 : 0;
   };
   let planned: PlannedStep;
+  // W1-T16038: the opened step's answer carries what its observation saw, so the janitor holding that step knows
+  // when the next crossing is due; a failed observation says so, and the janitor then observes on its next tick.
+  let stalls: Json = {};
   try {
     const publicRefs = await refs(o.publicRoot, o.publicRepo), opsRefs = await refs(o.opsRoot, o.opsRepo);
     const pub = await catalog(o.publicRoot, o.publicCommit), ops = await catalog(o.opsRoot, o.opsCommit, true);
     if (observeOnly) {
-      await observeStalledMoves(o, pub.plan, ops.plan, ports, clock);
-      return report("none");
+      const due = await observeStalledMoves(o, pub.plan, ops.plan, ports, clock);
+      return report("none", due === undefined ? {} : { stallDueAtMs: due });
     }
     const state = await readState(o, publicRefs, opsRefs, { reader, movers: true });
-    try { await observeStalledMoves(o, pub.plan, ops.plan, ports, clock); }
-    catch (error) {
+    try {
+      const due = await observeStalledMoves(o, pub.plan, ops.plan, ports, clock);
+      if (due !== undefined) stalls = { stallDueAtMs: due };
+    } catch (error) {
       void error;
+      stalls = { stallObservation: "failed" };
       console.warn("move-task: catalog move stall observation failed");
     }
     const open = [...(state.publicMoves ?? []).map(pr => ({ repository: o.publicRepo, number: pr.number, head: pr.headRefName })),
@@ -566,7 +577,7 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       }
       row("opened", { pull_request: pr.number });
       print(JSON.stringify({ step: planned.step, applied: true, id: lead.id, ...ids, repository, branch, commit, pullRequest: pr.number, url: pr.url,
-        publicCommit: o.publicCommit, opsCommit: o.opsCommit, reason: lead.reason ?? null, evidence }));
+        publicCommit: o.publicCommit, opsCommit: o.opsCommit, reason: lead.reason ?? null, evidence, ...stalls }));
       return 0;
     }
   } catch (error) {
