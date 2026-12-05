@@ -191,9 +191,8 @@ test("the nightly workflow is bounded, read-only and pinned", () => {
   for (const [jobId, job] of jobsOf(doc)) {
     const minutes = job["timeout-minutes"];
     assert.ok(typeof minutes === "number" && minutes > 0 && minutes <= 60, `${jobId} must bound its runtime (got ${minutes})`);
-    // W1-T5811: the one job that delivers a needs-human issue holds `issues: write`, and only it.
-    const delivers = (job.steps ?? []).some((s) => s.run?.includes("needs-human-issue.mjs"));
-    if (delivers) assert.deepEqual(job.permissions, { contents: "read", issues: "write" }, `${jobId} needs exactly issues: write`);
+    const stagesAlerts = (job.steps ?? []).some((s) => s.run?.includes("needs-human-issue.mjs"));
+    if (stagesAlerts) assert.deepEqual(job.permissions, { contents: "read" }, `${jobId} stages alerts with a read-only token`);
     else assert.equal(job.permissions, undefined, `${jobId} must not widen the read-only top-level permissions`);
     for (const s of job.steps ?? []) {
       if (s.uses === undefined) continue;

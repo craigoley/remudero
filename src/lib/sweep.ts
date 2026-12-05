@@ -398,6 +398,7 @@ import {
   type IssueGateway,
   type OpenIssue,
   operatorNotifyLogins,
+  escalationDestinationAt,
   prReferentFromIssueText,
   type EscalateDeps,
 } from "./escalate.js";
@@ -455,6 +456,7 @@ import {
 import { mutationVerdictRunIdsFromLedger, pullMutationVerdicts, readMutationVerdictZip } from "./mutation-verdict-pull.js";
 import { readWorkflowRunCompleted, workflowRunCompletedPath } from "./github-event-wake.js";
 import { artifactListingDue, FOLD_DEBT_PULL_ERROR_STEP, foldDebtRunIdsFromLedger, landFoldDebt, pullFoldDebtEntries, type ArtifactListingKind, type ArtifactListingState } from "./fold-debt-pull.js";
+import { ingestWorkflowAlerts } from "./workflow-alert-intake.js";
 import {
   REFUSAL_AMENDMENT_MAX_AGE_MS,
   REFUSAL_AMENDMENT_STEP,
@@ -2653,6 +2655,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readFleetState",
   "pullMutationVerdicts",
   "pullFoldDebt",
+  "pullWorkflowAlerts",
   "artifactListingDue", // W1-T14810
   "readStaleRedWorkflowRuns",
   "runStaleRedLocalRoute",
@@ -3157,6 +3160,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readFleetState"
   | "pullMutationVerdicts"
   | "pullFoldDebt"
+  | "pullWorkflowAlerts"
   | "artifactListingDue"
   | "readStaleRedWorkflowRuns"
   | "runStaleRedLocalRoute"
@@ -7091,6 +7095,25 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         listingRollbacks.get("fold_debt")?.(); // W1-T14810: as for the mutation-verdict listing above
         log(FOLD_DEBT_PULL_ERROR_STEP, { phase: "list", error: String((e as Error)?.message ?? e) });
         return [];
+      }
+    },
+
+    pullWorkflowAlerts: async () => {
+      if (repoMode !== "live" || repo !== "remudero" || repo !== localRepoName) return;
+      const stateDir = join(config.root, "state");
+      try {
+        const result = await ingestWorkflowAlerts({
+          owner, repo, stateDir, destination: escalationDestinationAt(stateDir),
+          readJson: (args) => paceGhEntryAsync(pacer, isGhRateLimitError, () => readJsonImpl(args, { fresh: true })),
+          readText: async (args) => (await paceGhEntryAsync(pacer, isGhRateLimitError, () => readBufferImpl(args))).toString("utf8"),
+          readZip: (args) => paceGhEntryAsync(pacer, isGhRateLimitError, () => readBufferImpl(args)),
+          makeIssues: issuesImpl && (() => issuesImpl),
+          log: (message) => console.error(message),
+        });
+        if (result.more) listingRollbacks.get("workflow_alert")?.();
+      } catch (error) {
+        listingRollbacks.get("workflow_alert")?.();
+        console.error("Workflow alert intake:", error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -19738,6 +19761,7 @@ export interface SweepDeps {
   pullMutationVerdicts?: (recorded: ReadonlySet<string>) => Promise<readonly Record<string, unknown>[]>;
   /** W1-T7853 — pulls the fold debt CI filed (see fold-debt-pull.ts); returns the rows to append. */
   pullFoldDebt?: (ingested: ReadonlySet<string>) => Promise<readonly Record<string, unknown>[]>;
+  pullWorkflowAlerts?: () => Promise<void>;
   /** W1-T14810 — whether this full pass lists `kind`'s artifacts (see fold-debt-pull.ts's
    *  `artifactListingDue`); a `true` stamps the listing. Omitted, every full pass lists, as before. */
   artifactListingDue?: (kind: ArtifactListingKind) => boolean;
@@ -28179,6 +28203,8 @@ async function runSweepPinned(
       log(FOLD_DEBT_PULL_ERROR_STEP, { phase: "ingest", error: String((e as Error)?.message ?? e) });
     }
   }
+  if (deps.pullWorkflowAlerts && !deps.dryRun && deps.repairAdmissionSurface !== "light" &&
+      (deps.artifactListingDue?.("workflow_alert") ?? true)) await deps.pullWorkflowAlerts();
 
   deps.markPrelude?.("fold_debt");
   if (endsForRestart("fold_debt")) return endedEarly();

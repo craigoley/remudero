@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { ghShim } from "./helpers/gh-shim.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // `scripts/**` is outside tsconfig's `include`; load the REAL modules through a dynamic specifier
 // so these assertions run against the files the workflow executes (the idiom of
@@ -105,12 +106,12 @@ function fakeGh(labelled: Array<{ number: number; body: string }>, all: Array<{ 
 
 test("W1-T5033: a cancelled sweep still reaches the delivery step", () => {
   const aggregate = stepBlock("Open or update a needs-human issue on drift");
-  assert.match(aggregate, /\n {8}if: \(failure\(\) \|\| cancelled\(\)\) && github\.event_name != 'pull_request'\n/);
+  assert.match(aggregate, /\n {8}if: \(failure\(\) \|\| cancelled\(\)\) && github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'\n/);
   assert.match(aggregate, /SWEEP_OUTCOME: \$\{\{ steps\.sweep\.outcome \}\}/, "the outcome rides env, never interpolated into the script");
   assert.match(aggregate, /--preamble/);
   assert.match(aggregate, /test -s sweep-report\.txt \|\|/, "the empty-report fallback is kept");
   const fanOut = stepBlock("Open one needs-human issue per NEW drifting suite");
-  assert.match(fanOut, /\n {8}if: failure\(\) && github\.event_name != 'pull_request'\n/);
+  assert.match(fanOut, /\n {8}if: failure\(\) && github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'\n/);
   assert.match(fanOut, /node scripts\/clock-sweep-deliver\.mjs --report sweep-report\.txt/);
   // the pull_request event stays excluded everywhere and the timeout backstop is untouched
   assert.ok(!/cancelled\(\)[^\n]*\n[^\n]*\n/.test(stepBlock("Upload the sweep report")), "the upload step is not conditioned on cancelled()");
@@ -259,7 +260,7 @@ test("W1-T5033: the shared one-thread-per-source delivery and its success-only r
   // the aggregate step still names the shared source, and the resolver is still success-only
   assert.match(stepBlock("Open or update a needs-human issue on drift"), /--source clock-sweep \\\n/);
   const resolver = stepBlock("Close this job's needs-human issue once it recovers");
-  assert.match(resolver, /\n {8}if: success\(\) && github\.event_name != 'pull_request'\n/);
+  assert.match(resolver, /\n {8}if: success\(\) && github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'\n/);
   assert.match(resolver, /--resolved --source clock-sweep/);
 });
 
@@ -286,7 +287,7 @@ test("W1-T5033: the CLI reads a real report and delivers through gh on PATH", ()
     writeFileSync(reportPath, report([{ name: "alpha-suite", fuse: 14 }]));
     const r = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "clock-sweep-deliver.mjs"), "--report", reportPath], {
       encoding: "utf8",
-      env: { ...process.env, PATH: `${shim.dir}:${process.env.PATH}`, RUN_URL: "https://github.com/o/r/actions/runs/9", RUN_WHEN: "schedule" },
+      env: { ...process.env, GITHUB_ACTIONS: "false", PATH: `${shim.dir}:${process.env.PATH}`, RUN_URL: "https://github.com/o/r/actions/runs/9", RUN_WHEN: "schedule" },
     });
     assert.equal(r.status, 0, r.stderr);
     const calls = shim.calls();
@@ -298,4 +299,31 @@ test("W1-T5033: the CLI reads a real report and delivers through gh on PATH", ()
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a hosted clock sweep stages each new drift without direct issue access", (t) => {
+  const { dir } = ownedFixtureDir(t, "clock-sweep-alerts");
+  const artifact = join(dir, "rmd-workflow-alerts.jsonl");
+  const reportText = report([{ name: "alpha-suite", fuse: 14 }, { name: "bravo-suite", fuse: 21 }]);
+  const errors: string[] = [];
+  const staged = deliverNewDrift({
+    reportText,
+    env: { RMD_WORKFLOW_ALERT_FILE: artifact, GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1" },
+    deliverFn: () => assert.fail("a hosted sweep cannot open an issue"),
+    log: () => {},
+    error: (error) => errors.push(error),
+  });
+  assert.equal(staged, 0);
+  assert.equal(errors.length, 0);
+  const rows = readFileSync(artifact, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line) as Delivered);
+  assert.deepEqual(rows.map((row) => row.source), ["clock-sweep:alpha-suite", "clock-sweep:bravo-suite"]);
+  for (const row of rows) assert.ok(row.body.startsWith(markerFor(row.source)));
+  assert.equal(deliverNewDrift({
+    reportText,
+    env: { GITHUB_ACTIONS: "true" },
+    deliverFn: () => assert.fail("invalid hosted configuration cannot use public issue delivery"),
+    error: (error) => errors.push(error),
+  }), 1);
+  assert.equal(errors.length, 2);
+  assert.ok(errors.every((error) => error.includes("requires an absolute artifact path, run id and attempt")));
 });
