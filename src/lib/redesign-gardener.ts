@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { isMap, isScalar, isSeq, parseDocument, stringify } from "yaml";
 
 import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain, satisfiedByMainFromRows, type BacklogDisposition } from "./backlog-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { resolveProofPathsAtTree } from "./check-proof.js";
 import { landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
@@ -18,7 +20,8 @@ import { grepProofHeldAt, planCheapFingerprint, planInventory, type PlanGardenOp
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
-import { INSTRUMENT_SURFACE, commentOnlyGrepProofRefusal, isDialectPrefixed } from "./review.js";
+import { BLOB_READ_OPTIONS, LS_TREE_OPTIONS, blobReadArgv, lsTreeArgv, lsTreeRows, materialiseBaseGrepTree } from "./proof-base-stale.js";
+import { INSTRUMENT_SURFACE, certainHeadRefusals, commentOnlyGrepProofRefusal, execWhitelistedProofAsync, isDialectPrefixed, parseWhitelistedProof, resolveNameFilteredCandidatesAsync } from "./review.js";
 import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
@@ -120,6 +123,8 @@ export interface RedesignCandidate {
   /** W1-T15489: the held PR and head a trailerless candidate was asked about, recorded on its verdict row so the sweep
    *  reads the Architect's answer against that exact head. Present only with `trailerless`. */
   held?: { prNumber: number; prUrl?: string; headSha: string };
+  /** Full heads from the qualifying sweep holds, including ordinary tasks with a shard. */
+  heldHeads?: string[];
 }
 
 export interface RedesignInventory {
@@ -146,6 +151,8 @@ export interface RedesignSources {
   /** A repo file's text at the Architect's head, or undefined when it is absent; lets the edit guard read a grep proof's
    *  target. Without it only a pattern that opens with a comment opener is judged. */
   readTarget?: (rel: string) => string | undefined;
+  /** Whether the current proof has a target at this commit; read failures throw, never mean absence. */
+  proofResolvesAt?: (proof: string, head: string) => boolean | Promise<boolean>;
   /** W1-T15406: reserves one task id for a split child against the branch its landing files from. Absent, no split lands. */
   mintTaskId?: GardenTaskIdMinter;
   prepareSplitMinter?: () => Promise<GardenTaskIdMinter>;
@@ -302,6 +309,7 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
   const open = new Map(plan.open.map((t) => [t.id, t]));
   const evidence = new Map<string, string[]>();
   const trailerless = new Map<string, NonNullable<RedesignCandidate["held"]>>();
+  const heldHeads = new Map<string, Set<string>>();
   const add = (id: string, line: string) => {
     if (!(open.has(id) && plan.shards.has(id) || trailerless.has(id))) return;
     const list = evidence.get(id) ?? [];
@@ -340,6 +348,11 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
     }
     if (now - heldSince < REDESIGN_AFTER_MS) continue;
     waiting.delete(`${holdId}#${row.pr_number}`);
+    if (typeof row.head_sha === "string" && row.head_sha.length > 0) {
+      const heads = heldHeads.get(holdId) ?? new Set<string>();
+      heads.add(row.head_sha);
+      heldHeads.set(holdId, heads);
+    }
     if (PR_KEY.test(holdId) && !open.has(holdId) && row.reason.includes(NEW_FINDINGS_MARKER)) {
       trailerless.set(holdId, { prNumber: row.pr_number as number, headSha: String(row.head_sha),
         ...(typeof row.pr_url === "string" ? { prUrl: row.pr_url } : {}) });
@@ -378,7 +391,9 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
     const marked = text.split("\n").some((line) => REDESIGN_MARKER_RE.exec(line)?.[1] === signature);
     const known = (key: string) => judged.has(key) || settled.has(key);
     if (!marked && !known(signature) && !keys.every(known)) {
-      out.push({ id, shard, text, evidence: lines, signature, keys, ...(pr ? { trailerless: true as const, held: held! } : {}) });
+      out.push({ id, shard, text, evidence: lines, signature, keys,
+        ...(heldHeads.has(id) ? { heldHeads: [...heldHeads.get(id)!] } : {}),
+        ...(pr ? { trailerless: true as const, held: held! } : {}) });
     }
   }
   return out.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
@@ -486,7 +501,10 @@ export function parseRedesignAnswer(text: string): Parsed {
 }
 
 /** Rule 16 and the operator's grants, checked in code: the reason an edit is refused, or undefined. */
-export function redesignEditRefusal(task: Task, edit: RedesignEdit, pathKind: (rel: string) => PathKind, readTarget?: (rel: string) => string | undefined): string | undefined {
+export function redesignEditRefusal(
+  task: Task, edit: RedesignEdit, pathKind: (rel: string) => PathKind, readTarget?: (rel: string) => string | undefined,
+  held?: { heads: readonly string[]; proofResolvesAt: (proof: string, head: string) => boolean },
+): string | undefined {
   const instruments = INSTRUMENT_SURFACE.map((re) => new RegExp(re));
   for (const path of edit.filesAdd) {
     // Only the canonical spelling is compared against the grant lists: ./deploy/x or src//lib/x would slip a prefix match.
@@ -503,6 +521,17 @@ export function redesignEditRefusal(task: Task, edit: RedesignEdit, pathKind: (r
     // W1-T11376: lint-plan's comment-only rule, applied before the edit is written, so a proof review can only grade executed_stale is a recorded refusal.
     const commentOnly = commentOnlyGrepProofRefusal(proof, readTarget);
     if (commentOnly !== undefined) return `criterion ${criterion}'s proof is refused: ${commentOnly}`;
+    const current = criteria[criterion - 1]!.proof;
+    if (current !== undefined && current !== proof && held !== undefined) {
+      for (const head of held.heads) {
+        try {
+          if (held.proofResolvesAt(current, head)) return `criterion ${criterion}'s proof already resolves at ${head}; it is not what held the PR`;
+        } catch (error) {
+          const reason = `criterion ${criterion}'s proof could not be resolved at ${head}: ${String(error)}`;
+          return reason;
+        }
+      }
+    }
   }
   if (edit.filesAdd.length === 0 && edit.proofs.length === 0 && task.amendment?.includes(edit.amendment)) return "the edit changes nothing";
   return undefined;
@@ -763,13 +792,32 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         reason: `a trailerless PR has no task record to ${parsed.verdict}: ${parsed.edit.reason}` };
     } else if (parsed.verdict === "amend") {
       const task = plan.open.find((t) => t.id === candidate.id)!;
-      const lint = (edit: RedesignEdit) => {
+      const lint = async (edit: RedesignEdit) => {
+        const invalid = redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget);
+        if (invalid !== undefined) return invalid;
         const dryRun = applyRedesignEdit(candidate.text, candidate.shard, edit, candidate.signature, "0000-00-00");
-        return redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget) ??
-          ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
+        const landingRefusal = "refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase);
+        const resolutions = new Map<string, boolean>();
+        for (const { criterion, proof } of edit.proofs) {
+          const current = task.acceptance![criterion - 1]!.proof;
+          if (current === undefined || current === proof) continue;
+          for (const head of candidate.heldHeads ?? []) {
+            try {
+              const resolve = sources.proofResolvesAt ?? ((p, h) => redesignProofResolvesAt(deps.repoRoot, p, h));
+              resolutions.set(`${head}\0${current}`, await resolve(current, head));
+            } catch (error) {
+              const reason = `criterion ${criterion}'s proof could not be resolved at ${head}: ${String(error)}`;
+              return [reason, landingRefusal].filter((message) => message !== undefined).join("\n");
+            }
+          }
+        }
+        return redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget, {
+          heads: candidate.heldHeads ?? [],
+          proofResolvesAt: (proof, head) => resolutions.get(`${head}\0${proof}`)!,
+        }) ?? landingRefusal;
       };
       let edit = parsed.edit;
-      let refused = lint(edit);
+      let refused = await lint(edit);
       if (refused !== undefined) {
         if (repairUsed) continue; // Leave this evidence eligible for a later pass.
         repairUsed = true;
@@ -787,7 +835,7 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           refused,
         ].join("\n")));
         if (repair.verdict === "amend") edit = repair.edit;
-        const repairRefusal = repair.verdict === "amend" ? lint(edit)
+        const repairRefusal = repair.verdict === "amend" ? await lint(edit)
           : `repair returned ${repair.verdict} (${"reason" in repair ? repair.reason : repair.edit.reason})`;
         refused = repairRefusal === undefined ? undefined : `Initial draft refused\n${refused}\nRepair refused\n${repairRefusal}`;
       }
@@ -835,11 +883,62 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
   return { candidates: candidates.length, actions, outcomes };
 }
 
+/** Read only the proof's targets from the held commit, then ask the reviewer's resolver without running tests. */
+async function redesignProofResolvesAt(root: string, proof: string, head: string): Promise<boolean> {
+  const [resolved] = await resolveProofPathsAtTree([{ proof }], root, head);
+  const readTree = async (paths: readonly string[], recursive: boolean) =>
+    lsTreeRows(await hostWorktreeGitAsync(root, lsTreeArgv(head, paths, recursive), LS_TREE_OPTIONS));
+  const syntactic = parseWhitelistedProof(resolved!.proof, undefined, () => "file");
+  const grepTarget = syntactic?.kind === "grep" && syntactic.args[0] === "-arn" ? syntactic.args[3] : undefined;
+  const grepEntry = grepTarget === undefined ? undefined : (await readTree([grepTarget], false))[0];
+  const parsed = parseWhitelistedProof(resolved!.proof, undefined, () =>
+    grepEntry === undefined ? "absent" : grepEntry.type === "tree" ? "directory" : "file");
+  if (parsed === null) return false;
+  let targets: string[];
+  if (parsed.kind === "test" && parsed.runner !== "vitest") {
+    if (parsed.nameFiltered) {
+      let hits: string;
+      try {
+        hits = await hostWorktreeGitAsync(root, ["grep", "-l", "-F", "-e", parsed.label, head, "--", ":(glob)test/**/*.test.ts", ":(exclude)test/mutants-*/**"]);
+      } catch (error) {
+        // Only git grep's no-match exit is absence. An unreadable commit reaches the edit guard's refusal.
+        if ((error as { code?: number }).code === 1) return false;
+        throw error;
+      }
+      targets = hits.trim().split("\n").map((hit) => hit.slice(head.length + 1));
+    } else targets = [parsed.label];
+  } else if (parsed.kind === "grep" && parsed.args[0] === "-arn" && parsed.args[1] === "--") {
+    targets = [parsed.args[3]!];
+  } else return false;
+  const dir = mkdtempSync(join(tmpdir(), "rmd-redesign-proof-"));
+  try {
+    const entries = await readTree(targets, true);
+    const parents = targets.flatMap((path) => path.split("/").slice(1).map((_, i) => path.split("/").slice(0, i + 1).join("/")));
+    const ancestors = parents.length === 0 ? [] : await readTree(parents, false);
+    const blobs = new Map(await Promise.all(entries.filter((entry) => entry.type === "blob" && entry.mode !== "120000").map(async (entry) =>
+      [entry.path, Buffer.from(await hostWorktreeGitAsync(root, blobReadArgv(head, entry.path), BLOB_READ_OPTIONS), "latin1")] as const)));
+    const tree = materialiseBaseGrepTree(root, head, targets, dir, {
+      listTree: (_cwd, _rev, paths, recursive) => (recursive ? entries : ancestors).filter((entry) =>
+        paths.some((path) => entry.path === path || recursive && entry.path.startsWith(`${path}/`))),
+      readBlob: (_cwd, _rev, path) => blobs.get(path)!,
+    });
+    if (tree.unreadable.length > 0 || tree.needsCheckout.length > 0) {
+      throw new Error(`held proof targets unreadable: ${[...tree.unreadable, ...tree.needsCheckout].join(", ")}`);
+    }
+    if (parsed.kind === "grep") return existsSync(join(dir, parsed.args[3]!)) && await execWhitelistedProofAsync(parsed, dir) === "pass";
+    if (parsed.nameFiltered && (await resolveNameFilteredCandidatesAsync(dir, parsed.label)).status !== "resolved") return false;
+    return certainHeadRefusals([{ claim: "held proof", proof: resolved!.proof }], dir).length === 0;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<RedesignSources> = {}, opsRead?: PlanOpsRead): RedesignSources {
   const ops = opsRead?.outcome === "ok" ? opsRead : undefined;
   const readPublicShard = overrides.readShard ?? ((rel) => readFileSync(join(deps.repoRoot, rel), "utf8"));
   const sources: Omit<RedesignSources, "settled"> = {
     clock: deps.clock ?? systemClock,
+    proofResolvesAt: (proof, head) => redesignProofResolvesAt(deps.repoRoot, proof, head),
     plan: () => {
       const inv = planInventory(deps.repoRoot, deps.stateDir, ops);
       if (inv.ops) inv.shards = new Map([...inv.shards, ...inv.ops.shards]);
