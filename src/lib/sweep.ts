@@ -28549,20 +28549,23 @@ async function runSweepPinned(
 
   function admitFixDispatch(pr: OpenPrView, claim: DetachedFixClaim, mayHost = true): string | undefined {
     const host = installedWorkHost;
-    if (mayHost && deps.detachFixWait && !deps.dryRun && host?.spawnFix !== undefined && host.mode() === "on") {
-      const context = deps.fixTaskContextFor?.(pr);
-      if (context !== undefined && "unbound" in context) {
-        claim.release();
-        appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: FIX_CONTEXT_DEFERRED_STEP,
-          pr_number: pr.prNumber, head_sha: pr.headSha, reason: context.unbound });
-        return `fix context unbound (${context.unbound}) — re-derived next pass`;
-      }
-      claim.hostedFix = { host, digest: context?.digest };
+    const hostable = mayHost && deps.detachFixWait === true && !deps.dryRun && host?.spawnFix !== undefined ? host : undefined;
+    const context = hostable === undefined ? undefined : deps.fixTaskContextFor?.(pr);
+    // W1-T16066: an unbindable hosted fix is deferred before admission; every other fix reads the mode under admission.
+    const unbound = context !== undefined && "unbound" in context ? context.unbound : undefined;
+    if (unbound !== undefined && hostable?.mode() === "on") {
+      claim.release();
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: FIX_CONTEXT_DEFERRED_STEP,
+        pr_number: pr.prNumber, head_sha: pr.headSha, reason: unbound });
+      return `fix context unbound (${unbound}) — re-derived next pass`;
     }
     const admission = claimFixAdmission?.(pr);
     if (admission?.admitted === false) {
       claim.release();
       return admission.reason;
+    }
+    if (hostable !== undefined && unbound === undefined && hostable.mode() === "on") {
+      claim.hostedFix = { host: hostable, digest: context !== undefined && "digest" in context ? context.digest : undefined };
     }
   }
 
