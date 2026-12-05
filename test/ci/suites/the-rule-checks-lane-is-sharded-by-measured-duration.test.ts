@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
 // @ts-expect-error the rule-suite runner is an executable JavaScript module
-import { main, ruleShardPlan, runRuleSuitesConcurrently } from "#scripts/list-rule-suites.mjs";
+import { main, ruleShardPlan, runRuleShards } from "#scripts/list-rule-suites.mjs";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
@@ -45,12 +45,12 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
   });
   let count = 0;
   const log = t.mock.method(console, "log", (value: unknown) => { if (typeof value === "number") count = value; });
-  const errorLog = t.mock.method(console, "error", () => {});
+  t.mock.method(console, "error", () => {});
   const population = ["test/alpha.test.ts", "test/big.test.ts", "test/fresh.test.ts", "test/middle.test.ts"];
   const timings = { files: { ...manifest.files, "test/alpha.test.ts": 2 } };
   const plan = { suites: population, ...ruleShardPlan(population, timings, [8]) };
-  const cli = (args: string[], run?: unknown, runConcurrently?: unknown) =>
-    main(args, run, 2, runConcurrently, undefined, false, { loadShardPlan: () => plan });
+  const cli = (args: string[], run?: unknown, runConcurrently?: unknown, startRuleShard?: unknown) =>
+    main(args, run, 2, runConcurrently, undefined, false, { loadShardPlan: () => plan, startRuleShard });
   assert.equal(cli(["--shard-count"]), 0);
   assert.equal(count, 3);
   const shards: string[][] = [];
@@ -60,29 +60,27 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
     assert.equal(status, 0);
   }
   assert.deepEqual(shards.flat().sort(), population);
-  const expectedOrder = ["test/big.test.ts", "test/middle.test.ts", "test/alpha.test.ts", "test/fresh.test.ts"];
-  assert.notDeepEqual(expectedOrder.slice(0, count), shards.map(shard => shard[0]), "the first wave does not front-load the heaviest suites");
-  const started: string[] = [];
+  const started: string[][] = [];
   const failed = population.filter((_, index) => index === 0 || index === population.length - 1);
-  assert.equal(await cli(["--run", "--shard", "all"], undefined,
-    (_root: string, options: { concurrency: number; suites: string[]; runOrder: string[] }) => {
-      assert.equal(options.concurrency, 2);
-      assert.deepEqual(options.runOrder, expectedOrder);
-      assert.deepEqual(options.runOrder.slice().sort(), options.suites.slice().sort());
-      return runRuleSuitesConcurrently(REPO_ROOT, { ...options, run: async (suite: string) => {
-        started.push(suite);
-        return { status: failed.includes(suite) ? 1 : 0 };
-      } });
-    }), 1);
-  assert.deepEqual(started, expectedOrder);
-  assert.deepEqual(started.slice().sort(), population.slice().sort());
-  assert.deepEqual(errorLog.mock.calls.at(-1)?.arguments, [`rule-checks: failed suites: ${failed.join(" ")}`]);
-  const serialAll: string[] = [];
-  assert.equal(cli(["--run", "--shard", "all"], (_file: string, args: string[]) => {
-    serialAll.push(args.at(-1)!);
-    return { status: 0 };
-  }), 0);
-  assert.deepEqual(serialAll, expectedOrder);
+  type ShardResult = { suite: string; ms: number; failure?: string };
+  const pending: Array<() => void> = [];
+  const runAll = cli(["--run", "--shard", "all"], undefined, undefined,
+    (_root: string, coordinate: string, suites: string[], report: (value: ShardResult) => void) => {
+      assert.equal(coordinate, `${started.length + 1}/${count}`);
+      started.push(suites);
+      return new Promise(resolve => pending.push(() => {
+        for (const suite of suites) report({ suite, ms: 1, failure: failed.includes(suite) ? "failed (1)" : undefined });
+        resolve({ status: Number(suites.some(suite => failed.includes(suite))) });
+      }));
+    });
+  assert.deepEqual(started, shards.slice(0, 2), "two complete shards start before either finishes");
+  pending[1]!();
+  await Promise.resolve();
+  assert.deepEqual(started, shards, "the next shard starts when a slot frees");
+  pending[2]!();
+  pending[0]!();
+  assert.equal(await runAll, 1);
+  assert.deepEqual(log.mock.calls.at(-1)?.arguments, [`rule-checks: failed suites: ${failed.join(" ")}`]);
   assert.equal(cli(["--run", "--shard", "missing"]), 2);
   assert.equal(cli(["--run", "--shard", `${count + 1}/${count}`]), 2);
   const suiteRuns: string[] = [];
@@ -92,6 +90,51 @@ test("the CLI runs a complete partition and refuses invalid shard coordinates", 
   }), 0);
   assert.deepEqual(suiteRuns, shards[0]);
   assert.ok(log.mock.callCount() > 1);
+});
+
+test("each rule shard is a separate process and relays complete suite reports", async (t) => {
+  const dir = tempDir(t);
+  const paths = ["a", "b", "c"].map(name => join(dir, `${name}.test.mjs`));
+  for (const [index, path] of paths.entries()) {
+    writeFileSync(path, `import { test } from 'node:test';\n` +
+      `test('shard fixture ${index}', () => { ${index === 1 ? "throw Error('red suite')" : ""} });\n`);
+  }
+  const [a, b, c] = paths;
+  const log = t.mock.method(console, "log", (_line: string) => {});
+  assert.equal(await runRuleShards(REPO_ROOT, { suites: paths, shards: [[c, a], [b]] }, 2), 1);
+  const written = log.mock.calls.map(call => call.arguments[0]);
+  const lines = written.flatMap(block => block.split("\n"));
+  assert.deepEqual(lines.slice(0, 2), [
+    "rule-checks: shard 1/2: starting 2 suites", "rule-checks: shard 2/2: starting 1 suites",
+  ]);
+  assert.ok(lines.indexOf(`rule-checks: ${a}`) < lines.indexOf(`rule-checks: ${c}`), "each shard uses its own path order");
+  assert.ok(lines.includes("rule-checks: shard 1/2: completed (passed)"));
+  assert.ok(lines.includes("rule-checks: shard 2/2: completed (failed)"));
+  const failedBlock = written.find(block => block.startsWith(`rule-checks: ${b}\n`));
+  assert.match(failedBlock ?? "", /✖ failing tests:[\s\S]*red suite[\s\S]*failed \(1\)$/);
+  assert.equal(written.at(-1), `rule-checks: failed suites: ${b}`);
+});
+
+test("an incomplete or cross-shard report cannot turn a zero exit into a green verdict", async (t) => {
+  const first = "test/first.test.ts";
+  const second = "test/second.test.ts";
+  const log = t.mock.method(console, "log", (_line: string) => {});
+  assert.equal(await runRuleShards(REPO_ROOT, { suites: [first, second], shards: [[first], [second]] }, 2,
+    async (_root: string, coordinate: string, _shard: string[], report: (value: { suite: string; ms: number; failure?: string }) => void) => {
+      if (coordinate === "1/2") {
+        report({ suite: second, ms: 1 });
+        return { status: 0 };
+      }
+      report({ suite: second, ms: 1, failure: "failed (1)" });
+      return { signal: "SIGTERM", output: "lost after reporting red\n" };
+    }), 2);
+  const lines = log.mock.calls.map(call => call.arguments[0]).flatMap(block => block.split("\n"));
+  assert.ok(lines.some(line => String(line).includes(`shard 1/2: unexpected result for ${second}`)));
+  assert.ok(lines.some(line => String(line).includes("shard 1/2: incomplete (0; 1 suites unfinished)")));
+  assert.ok(lines.some(line => String(line).includes("shard 2/2: incomplete (SIGTERM; 0 suites unfinished)")));
+  assert.ok(lines.includes("lost after reporting red"));
+  assert.ok(lines.includes(`rule-checks: ${second}: failed (1)`));
+  assert.ok(!lines.some(line => line.startsWith("rule-checks: failed suites:")), "a partial list must not be treated as exhaustive by the base probe");
 });
 
 function tempDir(t: TestContext): string {
@@ -136,7 +179,7 @@ test("W1-T9878: a dirty worktree bypasses the snapshot cache", (t) => {
   assert.deepEqual(readdirSync(cache), prepared);
 });
 
-test("the required rule step runs the shared shard pool and retains its failing verdict", (t) => {
+test("the required rule step runs the shard launcher and retains its failing verdict", (t) => {
   const dir = tempDir(t);
   writeFileSync(join(dir, "node"), `#!/usr/bin/env bash
 [[ "$*" == "--import tsx scripts/list-rule-suites.mjs --run --shard all" ]] || exit 98

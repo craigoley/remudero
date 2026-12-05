@@ -1420,6 +1420,7 @@ jobs:
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/gate-reports"
           export RMD_RULE_REPO_SNAPSHOT="$RUNNER_TEMP/rule-repo-snapshot"
+          # The launcher starts one --shard k/N process per partition and reports a combined verdict.
           node --import tsx scripts/list-rule-suites.mjs --run --shard all 2>&1 | tee "$RUNNER_TEMP/gate-reports/rule-checks.log"
 
       - name: leak-grep (plaintext secret tripwire)
