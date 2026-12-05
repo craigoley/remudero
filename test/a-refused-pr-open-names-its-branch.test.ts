@@ -266,7 +266,19 @@ test("W1-T15815: a worker blocked before it can commit keeps papercut details ou
   assert.doesNotMatch(JSON.stringify(rows), /private-(?:trial|target|outcome|remedy)/);
 });
 
-test("W1-T15815: a tool quota in a papercut does not shut the worker usage window", async () => {
+test("W1-T15815: a tool quota in a papercut does not shut the worker usage window", async (t: TestContext) => {
+  // The doesNotMatch checks below forbid "03:17" anywhere in the ledger rows, and every row carries a wall-clock
+  // `ts`. A CI run on 2026-12-05 wrote its rows at 03:17:30Z, so the papercut never leaked; the timestamps
+  // matched. Run this test's clock forward from noon UTC (still ticking, so deadlines elapse) so the only way
+  // "03:17" can reach a row is the papercut text leaking. Restored by t.after, so the assertions stay as on main.
+  const nativeDate = globalThis.Date;
+  const offsetMs = nativeDate.parse("2026-12-05T12:00:00.000Z") - nativeDate.now();
+  const shiftedNow = () => nativeDate.now() + offsetMs;
+  globalThis.Date = new Proxy(nativeDate, {
+    construct: (target, args, newTarget) => Reflect.construct(target, args.length ? args : [shiftedNow()], newTarget),
+    get: (target, property, receiver) => property === "now" ? shiftedNow : Reflect.get(target, property, receiver),
+  });
+  t.after(() => { globalThis.Date = nativeDate; });
   const text = [
     "REPORT: implementation reached its turn cap",
     "PAPERCUT: tool=git | happened=tool says you've hit your usage limit, resets 03:17 (UTC)",
