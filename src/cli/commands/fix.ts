@@ -5859,7 +5859,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         harnessCommittedSha = head;
         for (const path of admittedInstrumentPaths) if (isSelfServeBaseline(path)) selfServeOffered.add(path);
         fixAction = { kind: "commit" };
-        fixOutcome = { kind: "FIXED" };
+        outcome = { kind: "FIXED" }; // The installed candidate supplies the fix.
       }
     }
     // A clean, verified merge already supplies the fix. Keep the census and rename refusals active.
