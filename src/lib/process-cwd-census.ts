@@ -178,7 +178,7 @@ export function readBoundedProcessCwdCensus(
           continue;
         }
         // W1-T11659: the per-user systemd manager is infrastructure, not a worker; skip it only on exact identity.
-        if (statusField(status, "PPid") === 1 && isVerifiedUserManager(entry, uid, readCmdline, readCgroup)) {
+        if (isVerifiedUserManager(entry, uid, readCmdline, readCgroup)) {
           skippedUserManagers += 1;
           continue;
         }
