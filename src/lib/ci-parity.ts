@@ -3217,6 +3217,17 @@ const REGISTRY_CENSUS_SUITES: readonly KnownCensusSuite[] = [
     walks: ["test/"],
   },
   {
+    // Both fixture-copy suites import their test/ walk from scripts/fixture-copy-census.mjs.
+    job: "fixture-copy-census",
+    testFile: "test/fixture-copy-census.test.ts",
+    walks: ["test/"],
+  },
+  {
+    job: "fixture-copy-builder-census",
+    testFile: "test/rules/a-generic-or-async-fixture-builder-is-counted-by-the-fixture-copy-census.test.ts",
+    walks: ["test/"],
+  },
+  {
     // CLAUDE.md's OWN worked example for item (j) — "#2639 added one seamed policy read and reddened
     // test/config-reader-seams.test.ts ... that references nothing it touched." It walks src/ and
     // pins an EXACT count of unredirectable policy reads, so any file gaining one moves it; measured
