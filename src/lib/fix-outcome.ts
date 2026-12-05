@@ -12,10 +12,19 @@ export type FixOutcome =
 /** W1-T9561: a NEEDS_SCOPE the harness sent to the flake rerun, because the PR's diff cannot reach its red. */
 export type ScopeReroute = { paths: string[]; attribution: RedAttribution };
 
+/** The fix.done subtype of a round that stood down because the record at catalog main declares paths its own
+ *  contract lacked. That row keeps the round's contract revision, so a moved record never holds the head. */
+export const SCOPE_CONTRACT_MOVED_SUBTYPE = "scope_contract_moved";
+
+export type ScopeAtCatalogMain =
+  | { declared: string[]; undeclared: string[]; commit: string }
+  | { unreadable: string };
+
 export type FixOutcomeAction =
   | { kind: "legacy" | "commit" | "verify-base" }
   | { kind: "rerun-once"; rerouted?: ScopeReroute }
   | { kind: "scope-needed"; testPaths: string[]; paths: string[]; attribution?: RedAttribution }
+  | { kind: "scope-declared" | "scope-contract-moved"; paths: string[]; commit: string }
   | { kind: "hand-off"; reason: string };
 
 // The prompt lists each outcome as "FIX_OUTCOME: FLAKE — <what it means>", and workers echo that shape back.
@@ -44,7 +53,13 @@ export function anchoredFixOutcome(report: string): FixOutcome | undefined {
   return undefined;
 }
 
-export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: { admitTests: boolean; attribution?: RedAttribution }): FixOutcomeAction {
+export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
+  admitTests: boolean;
+  attribution?: RedAttribution;
+  declaredAtMain?: ScopeAtCatalogMain;
+  outsideRoundContract?: readonly string[];
+  hasInScopeEdits?: boolean;
+}): FixOutcomeAction {
   if (!outcome) return { kind: "legacy" };
   switch (outcome.kind) {
     case "FIXED": return { kind: "commit" };
@@ -53,11 +68,25 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
     case "NEEDS_DESIGN": return { kind: "hand-off", reason: outcome.reason };
     case "NEEDS_SCOPE": {
       const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/")) : [];
-      const paths = outcome.paths.filter((path) => !testPaths.includes(path));
+      let paths = outcome.paths.filter((path) => !testPaths.includes(path));
       if (paths.length === 0) return { kind: "commit" };
+      const atMain = facts.declaredAtMain;
+      const outsideRound = facts.outsideRoundContract;
+      if (atMain && "declared" in atMain && outsideRound !== undefined) {
+        const declared = paths.filter(path => atMain.declared.includes(path));
+        // A path still undeclared at main needs the amendment writer whatever else main now declares;
+        // a moved contract stands the round down only when nothing else is left to ask for.
+        if (declared.length < paths.length) paths = paths.filter(path => !declared.includes(path));
+        else {
+          const moved = declared.filter(path => outsideRound.includes(path));
+          return moved.length > 0
+            ? { kind: "scope-contract-moved", paths: moved, commit: atMain.commit }
+            : { kind: "scope-declared", paths, commit: atMain.commit };
+        }
+      }
       // W1-T9561: only evidence the diff cannot reach the red reroutes; `diff-reaches` and `unknown` keep the amendment.
-      return facts.attribution?.kind === "diff-cannot-reach"
-        ? { kind: "rerun-once", rerouted: { paths: outcome.paths, attribution: facts.attribution } }
+      return facts.attribution?.kind === "diff-cannot-reach" && !facts.hasInScopeEdits
+        ? { kind: "rerun-once", rerouted: { paths: outcome.paths.filter(path => paths.includes(path) || testPaths.includes(path)), attribution: facts.attribution } }
         : { kind: "scope-needed", testPaths, paths, ...(facts.attribution ? { attribution: facts.attribution } : {}) };
     }
   }

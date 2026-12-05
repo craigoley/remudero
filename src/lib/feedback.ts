@@ -25,6 +25,7 @@ import {
 } from "./feedback-landing.js";
 import type { JudgeMount, Mount, Mounts } from "./mounts.js";
 import { shadowJudgeCall } from "./judge-shadow.js";
+import { firstBalancedJsonObject } from "./model-answer-json.js";
 import { providerLessRiskJudgeMount, resolveRiskJudgeMount } from "./risk-judge.js";
 import { spawnWorker, WorkerNotStartedError, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
@@ -296,13 +297,7 @@ export function buildDecisionSummarySpawnArgs(opts: {
 
 /** The JSON object in a decision-summary reply, or `null` when it holds none. */
 function decisionSummaryJson(text: string): unknown {
-  const match = /\{[\s\S]*\}/.exec(text);
-  if (!match) return null;
-  try {
-    return JSON.parse(match[0]);
-  } catch {
-    return null;
-  }
+  return firstBalancedJsonObject(text, "headline");
 }
 
 /** Wire a real {@link SummarizeDeps.summarize} to an actual worker spawn — the production
@@ -487,12 +482,7 @@ export function buildFeedbackExpansionSpawnArgs(opts: {
   };
 }
 
-/** Wire a real {@link FeedbackExpanderDeps.expand} to an actual worker spawn — mirrors
- * {@link realDecisionSummarizer}. Untested by unit, like every real spawn in worker.ts.
- *
- * No production caller wires this yet — the testable seam ships first (W1-T313's own
- * precedent); `PanelGraphDeps.expandFeedback` stays optional, so `POST /v1/feedback/preview`
- * resolves `{ expansion: null }` today — documented fail-open, not a broken state. */
+/** Wire the console's feedback preview to the expansion worker. */
 export function realFeedbackExpander(opts: {
   mount: Mount;
   cwd: string;
@@ -504,13 +494,7 @@ export function realFeedbackExpander(opts: {
     const result: WorkerResult = await spawn(
       buildFeedbackExpansionSpawnArgs({ input, mount: opts.mount, cwd: opts.cwd, settingsFile: opts.settingsFile }),
     );
-    const match = /\{[\s\S]*\}/.exec(result.text);
-    if (!match) return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
-    }
+    return firstBalancedJsonObject(result.text, "claim");
   };
 }
 

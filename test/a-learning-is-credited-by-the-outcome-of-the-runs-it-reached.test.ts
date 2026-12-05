@@ -214,8 +214,8 @@ function deepFreeze<T>(value: T): T {
 /** The producer path of an implement dispatch (run-task-verb.ts's runTaskBody), over a real corpus on
  *  disk: the layered load, the real selector wrapped by `recordingSelectLearnings`, the production
  *  budget, draw count and run seed, then the producer's own `learningsInjectedRow`, appended with
- *  `appendLedger` and read back through the ledger union. 30 equal-strength ~430-char lines overflow
- *  the 8,148-char budget, so about 19 fit and the seeded draw decides which.
+ *  `appendLedger` and read back through the ledger union. Thirty equal-strength ~430-char entries
+ *  overflow the current production budget, so the seeded draw decides which fit.
  *  `userLayerCopyOf` also writes a user-overall layer holding a second, different copy of that id,
  *  whose glob the task never matches, as a real cross-layer corpus can. `userLayerIds` writes
  *  user-overall entries that DO match, as equal-strength rivals. An id that is also a project id is a
@@ -241,7 +241,7 @@ async function producerRun(
     const projectLines = project.map((id) => line(id, `${RAW_FACT_SENTINEL}-${id} ${"x".repeat(380)}`, PRODUCER_TASK_FILE));
     if (opts.oversized !== undefined) {
       project.push(opts.oversized);
-      projectLines.push(line(opts.oversized, `${RAW_FACT_SENTINEL}-${opts.oversized} ${"y".repeat(7700)}`, PRODUCER_TASK_FILE));
+      projectLines.push(line(opts.oversized, `${RAW_FACT_SENTINEL}-${opts.oversized} ${"y".repeat(DEFAULT_KNOWLEDGE_BUDGET_CHARS - 500)}`, PRODUCER_TASK_FILE));
     }
     writeFileSync(join(dir, "revision.yaml"), projectLines.join("\n") + "\n");
     const userIds = [...(opts.userLayerIds ?? [])];

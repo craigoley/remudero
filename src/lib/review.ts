@@ -1508,6 +1508,7 @@ function readsAsScenarioNarrative(body: string): boolean {
  *  boundary that itself looks like a path or glob, keeping a multi-word pattern intact while still splitting
  *  "... in src/lib/config.ts". No such boundary means no TARGET, and {@link parseDialectGrep} refuses it (W1-T219). */
 const DIALECT_GREP_PATH_RE = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
+const CHECKOUT_GREP_PATH_RE = /^(.*?)\s+in\s+(\S+)$/i;
 
 /** (R-12) The one-line statement of what a `grep:` proof may target, quoted verbatim by every surface that refuses a
  *  directory-shaped target — the parser, `rmd check-proof`'s refusal line, and the filing-time linter's
@@ -1516,32 +1517,70 @@ export const GREP_PROOF_FILE_TARGET_REQUIREMENT =
   "a `grep:` proof must name a FILE (a path whose final segment carries an extension, e.g. " +
   "src/lib/plan.ts) — a directory target is not a proof of anything specific";
 
-/** Does a `grep:` target NAME NO FILE — is it directory-shaped (R-12)? A directory proves nothing SPECIFIC: `grep: foo
- * in src` is W1-T219's refused whole-repo search wearing a path. THE RULE IS TEXTUAL BECAUSE THE PARSE IS PURE — the
- * final segment must carry an extension — so an extensionless FILE (`bin/rmd`) is refused too and a dotted DIRECTORY
- * (`plan/tasks.d`) is caught by {@link assertGrepTargetIsFile} instead. TRAP: `-r` made a directory target work at
- * head while the base check materialised a TREE LISTING as a FILE, grading `discriminates` (docs/forensics/review.md). */
+/** Without checkout facts, require a dot in the final segment. The executor still checks dotted directories. */
 export function grepProofTargetNamesNoFile(path: string): string | undefined {
   const finalSegment = path.replace(/\/+$/, "").split("/").pop() ?? "";
   if (finalSegment.includes(".")) return undefined;
   return `target \`${path}\` names no file — ${GREP_PROOF_FILE_TARGET_REQUIREMENT}`;
 }
 
+export type GrepProofTargetKind = "file" | "directory" | "absent";
+export type GrepProofTargetReader = (repoRelPath: string) => GrepProofTargetKind | undefined;
+
+/** The checkout accepts an extensionless file and refuses a directory or an absent target (W1-T3653). */
+export function grepProofTargetRefusal(path: string, readTargetKind?: GrepProofTargetReader): string | undefined {
+  const kind = readTargetKind?.(path);
+  if (kind === "file") return undefined;
+  if (kind === "directory") {
+    return `target \`${path}\` is a directory in this checkout — ${GREP_PROOF_FILE_TARGET_REQUIREMENT}`;
+  }
+  if (kind === "absent") {
+    return `target \`${path}\` does not exist in this checkout — a \`grep:\` proof must name a FILE that is ` +
+      "actually there; check the path for a typo (it is not being refused as a directory)";
+  }
+  return grepProofTargetNamesNoFile(path);
+}
+
+/** The parse's refusal: a dotted path the checkout lacks stays the executor's to grade, as before checkout facts. */
+function parsedGrepTargetRefusal(path: string, readTargetKind?: GrepProofTargetReader): string | undefined {
+  const kind = readTargetKind?.(path);
+  const parseKind = kind === "absent" && grepProofTargetNamesNoFile(path) === undefined ? undefined : kind;
+  return grepProofTargetRefusal(path, readTargetKind && (() => parseKind));
+}
+
+export function grepProofTargetKindAt(cwd: string, path: string): GrepProofTargetKind | undefined {
+  const root = realpathIfPresent(cwd);
+  if (root === undefined) return undefined;
+  try {
+    const target = realpathSync(join(root, path));
+    if (!isWithin(target, root)) return undefined;
+    const stat = statSync(target);
+    if (stat.isDirectory()) return "directory";
+    return stat.isFile() && !path.endsWith("/") ? "file" : "absent";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "absent";
+    return undefined; // Leave unreadable targets to the executor's usual diagnostics.
+  }
+}
+
 /** WHY a `grep:` proof body failed to parse, as one sentence for a human (R-12) — `undefined` when it parses or is not
  *  a `grep:` proof. `rmd check-proof` prints it beside its `parse: REFUSED` line, which used to name no cause. The
  *  parser still returns `null` and its callers still grade that as prose/`dialect-parse-error`. */
-export function explainGrepProofRefusal(proof: string): string | undefined {
-  const m = proof.trim().match(/^grep:\s*([\s\S]*)$/i);
+export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProofTargetReader): string | undefined {
+  const source = proof.trim();
+  const m = (matchesDialectPrefix(source) ? source : stripCodeSpan(source)).match(/^grep:\s*([\s\S]*)$/i);
   if (!m) return undefined;
   const trimmed = m[1].trim();
   if (!trimmed) return "empty `grep:` body — nothing to search for";
-  const withPath = trimmed.match(DIALECT_GREP_PATH_RE);
+  const withPath = trimmed.match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
   if (!withPath) return "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
   const path = withPath[2];
   if (path.includes("..")) return `target \`${path}\` traverses out of the checkout (\`..\`)`;
   if (isAbsolute(path)) return `target \`${path}\` is an absolute path — a proof may only read files the PR head contains`;
   if (path.includes("*")) return `target \`${path}\` carries a glob (\`*\`), which execFile never expands`;
-  return grepProofTargetNamesNoFile(path);
+  if (path === "-") return "target `-` would read standard input — name an explicit file";
+  return parsedGrepTargetRefusal(path, readTargetKind);
 }
 
 /** WHY a `unit test:` proof body failed to parse, as one sentence for a human — `undefined` when it
@@ -1595,10 +1634,10 @@ export function explainUnitTestProofRefusal(proof: string, target?: SuiteRegistr
   return undefined;
 }
 
-function parseDialectGrep(body: string): WhitelistedProof | null {
+function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader): WhitelistedProof | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
-  const withPath = trimmed.match(DIALECT_GREP_PATH_RE);
+  const withPath = trimmed.match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
   const pattern = (withPath ? withPath[1] : trimmed).trim();
   const path = withPath ? withPath[2] : undefined;
   // No shell-metacharacter check on `pattern` (W1-T128): it becomes a single argv element passed to execFile, never a
@@ -1620,10 +1659,8 @@ function parseDialectGrep(body: string): WhitelistedProof | null {
   if (isAbsolute(path)) return null;
   // No shell here (execFile) ⇒ no glob expansion: a literal '*' target can never resolve to a real file and would
   // always exit non-zero, silently manufacturing a spurious executed_fail. Refuse rather than run it.
-  if (path.includes("*")) return null;
-  // (R-12) A DIRECTORY-SHAPED target is refused — see {@link grepProofTargetNamesNoFile}. This parse has no cwd and so
-  // sees only the SHAPE; a real directory whose name carries a dot is refused in {@link assertGrepTargetIsFile}.
-  if (grepProofTargetNamesNoFile(path) !== undefined) return null;
+  if (path.includes("*") || path === "-") return null;
+  if (parsedGrepTargetRefusal(path, readTargetKind) !== undefined) return null;
   // `-r` is a no-op on a plain FILE target, kept only so the emitted argv stays byte-identical for every file proof
   // already written (test/proof-engine-declaration pins `["-arn", "--", pattern, path]`). `-a` makes the verdict
   // INDEPENDENT OF THE HOST'S GREP and can only widen. TRAP: without `-a` a NUL byte makes BSD grep exit 0 with
@@ -2154,7 +2191,7 @@ export function wrappedGrepPattern(proof: string): { delimiter: string; bare: st
   }
   return undefined;
 }
-export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarget): WhitelistedProof | null {
+export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarget, readGrepTargetKind?: GrepProofTargetReader): WhitelistedProof | null {
   // Parse a proof for a whitelisted, mechanically-executable shape; `null` for free prose or an unsafe shape, and the
   // caller then defers entirely to the keyword floor. House dialect (W1-T72) is checked FIRST and EXCLUSIVELY: a proof
   // with a dialect label never falls through to a legacy shape, or a dialect body that fails its own safety check —
@@ -2172,7 +2209,7 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   const testFile = dialectSource.match(DIALECT_TEST_FILE_RE);
   if (testFile) return parseTestTarget(testFile[1], target, true);
   const dialectGrep = dialectSource.match(DIALECT_GREP_RE);
-  if (dialectGrep) return parseDialectGrep(dialectGrep[1]);
+  if (dialectGrep) return parseDialectGrep(dialectGrep[1], readGrepTargetKind);
   const byteGrep = dialectSource.match(BYTE_GREP_DIALECT);
   if (byteGrep) {
     const match = /^(\S+)\s+in\s+(\S+)$/.exec(byteGrep[1]);
@@ -3999,7 +4036,8 @@ export function certainHeadRefusals(
     const proof = (c.proof ?? "").trim();
     // W1-T9860: a cited test path that moved is judged at its unique basename's file, as the reviewer judges it.
     const resolved = c.satisfied_by ? undefined : resolveProofTestPath(proof, cwd);
-    const w = resolved === undefined ? null : parseWhitelistedProof(resolved.proof);
+    const w = resolved === undefined ? null : parseWhitelistedProof(resolved.proof, undefined,
+      (path) => grepProofTargetKindAt(cwd, path));
     if (!w) continue;
     let why: string | undefined;
     let blocking = false;
@@ -4853,12 +4891,13 @@ export function materialiseBaseProofBlobs(
   baseRev: string,
   showBlob: (rev: string, repoRelPath: string) => string,
   writeBlob: (repoRelPath: string, contents: string) => void,
+  readTargetKind?: GrepProofTargetReader,
 ): { written: number; unreadable: string[] } {
   let written = 0;
   const unreadable: string[] = [];
   const seen = new Set<string>();
   for (const c of criteria) {
-    const parsed = c.proof ? parseWhitelistedProof(c.proof) : null;
+    const parsed = c.proof ? parseWhitelistedProof(c.proof, undefined, readTargetKind) : null;
     if (!parsed) continue;
     const repoRelPath = grepProofTargetPath(parsed);
     if (!repoRelPath || seen.has(repoRelPath)) continue;
@@ -5020,7 +5059,7 @@ function literalPresent(text: string, pattern: string, target: string): boolean 
 
 /** Why a failed dialect grep is a proof-form error rather than a missing change, or `undefined`. */
 export async function proofFormCorrection(proof: string, execCtx: ProofExecContext): Promise<string | undefined> {
-  const w = parseWhitelistedProof(proof, execCtx.target);
+  const w = parseWhitelistedProof(proof, execCtx.target, (path) => grepProofTargetKindAt(execCtx.cwd, path));
   const target = w ? dialectGrepTargetPath(w) : undefined;
   if (!w || target === undefined || execCtx.baseCwd === undefined || execCtx.baseUnreadablePaths?.has(target)) return undefined;
   const pattern = w.args[2];
@@ -5232,7 +5271,8 @@ export function judgeCriterion(
   if (execCtx) {
     const headResolution = resolveProofTestPath(criterion.proof, execCtx.cwd, { target: execCtx.target });
     resolutionNote = headResolution.note ?? ambiguousResolutionNote(headResolution);
-    const whitelisted = parseWhitelistedProof(headResolution.proof, execCtx.target);
+    const readGrepTargetKind: GrepProofTargetReader = (path) => grepProofTargetKindAt(execCtx.cwd, path);
+    const whitelisted = parseWhitelistedProof(headResolution.proof, execCtx.target, readGrepTargetKind);
     if (whitelisted) {
       whitelisted.proofText = criterion.proof;
       if (whitelisted.nameFiltered && whitelisted.runner === "vitest") {
@@ -5545,11 +5585,15 @@ export function judgeCriterion(
     } else if (isMalformedDialectProof(criterion.proof)) {
       // W1-T305: a proof declaring a dialect label (`grep:`/`unit test:`) that still failed to parse is an AUTHORING
       // ERROR, never silently the same bucket as a proof that read as ordinary prose from the start.
-      proofSkip = "dialect-parse-error";
-      reason =
-        `${reason} — NOTE: proof declares a dialect prefix (grep:/unit test:) but its body does ` +
-        `not parse into a runnable check (authoring error — malformed syntax, not free prose); ` +
-        `not executed, keyword floor applied`;
+      const grepRefusal = explainGrepProofRefusal(criterion.proof, readGrepTargetKind);
+      if (grepRefusal && parseWhitelistedProof(criterion.proof, execCtx.target)?.kind === "grep") {
+        // Dotted non-files previously reached the executor and produced this outcome.
+        proofExec = "exec_error";
+        proofSkip = "exec-error";
+      } else proofSkip = "dialect-parse-error";
+      const detail = grepRefusal ?? "malformed syntax, not free prose";
+      reason = `${reason} — NOTE: proof declares a dialect prefix (grep:/unit test:) but its body does ` +
+        `not parse into a runnable check (authoring error — ${detail}); not executed, keyword floor applied`;
     } else {
       proofSkip = "no-dialect";
     }
@@ -11674,6 +11718,7 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "full suite has run, so no edit to it can change what a CI gate measures. Promote it to INSTRUMENT_SURFACE when " +
     "W1-T4406 lets a selection skip suites.",
   "plan/tasks.yaml": "plan/task DATA, not gate logic",
+  "scripts/build-read-map.mjs": "Builds optional nightly suite-read evidence. No nightly coverage or test verdict reads its output.",
   "package-lock.json": "a dependency lockfile, not gate logic",
   "deploy/package.json": "the image's CLI manifest, an acr-build trigger input (IMAGE_BAKED_PATHS), not gate logic",
   "deploy/package-lock.json": "the image's CLI lockfile, an acr-build trigger input (IMAGE_BAKED_PATHS), not gate logic",

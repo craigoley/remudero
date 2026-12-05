@@ -77,15 +77,30 @@ test("W1-T15480 criterion 1: the container root removes a record whose sandbox n
     { rung: "container-root", pidNs: SANDBOX_NS, reason: `no process of this container is in ${SANDBOX_NS}` });
 });
 
-test("W1-T15480 criterion 1: the host projection reader drops the same record and charges nothing for it", (t) => {
+test("W1-T15480 criterion 1: the host projection reader drops the same record and charges nothing for it. W1-T16149: Linux host-projection pruning is exercised on every author host", (t) => {
   const f = fixture(t);
   const planted = f.plant(sandboxRecord());
   const live = f.plant(sandboxRecord({ pidNs: LIVE_SANDBOX_NS, label: "typecheck:preflight" }));
-  const read = readLiveStaticWork({ dir: f.dir, ...f.scanner });
+  const read = readLiveStaticWork({ dir: f.dir, ...f.scanner, platform: "linux" });
   assert.ok("records" in read, JSON.stringify(read));
   assert.deepEqual(read.records.map(r => r.label), ["typecheck:preflight"], "only the live sandbox's record is charged");
   assert.equal(existsSync(planted.path), false);
   assert.equal(readFileSync(live.path, "utf8"), live.text);
+});
+
+test("W1-T16149: Darwin host projection keeps foreign records without Linux scanning", (t) => {
+  const f = fixture(t);
+  const planted = f.plant(sandboxRecord());
+  const processStartScan = t.mock.fn(() => ({ complete: true as const, starts: new Set<string>() }));
+  const pidNamespaceListing = t.mock.fn(listing());
+  const read = readLiveStaticWork({ dir: f.dir, ...f.scanner, platform: "darwin", processStartScan, pidNamespaceListing });
+  assert.ok("records" in read, JSON.stringify(read));
+  assert.deepEqual(read.records.map(({ label, memoryBytes }) => ({ label, memoryBytes })), [
+    { label: "typecheck:npm", memoryBytes: 4 * GiB },
+  ]);
+  assert.equal(readFileSync(planted.path, "utf8"), planted.text);
+  assert.equal(processStartScan.mock.callCount(), 0);
+  assert.equal(pidNamespaceListing.mock.callCount(), 0);
 });
 
 test("W1-T15480 criterion 1: the real listing reads this process's own namespace", () => {

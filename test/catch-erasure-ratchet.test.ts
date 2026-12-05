@@ -394,7 +394,7 @@ const BASELINE_BARE_CATCH_COUNTS: Record<string, number> = {
   "src/lib/escalate.ts": 2,
   "src/lib/feedback-docket.ts": 1,
   "src/lib/feedback-landing.ts": 2,
-  "src/lib/feedback.ts": 5,
+  "src/lib/feedback.ts": 3,
   "src/lib/fleet-control.ts": 2,
   "src/lib/fs-race-safe.ts": 1,
   "src/lib/github-posture.ts": 2,
