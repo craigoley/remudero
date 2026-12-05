@@ -10,10 +10,6 @@
  * checks that cause redrafts from the newest of them.
  */
 
-/** The rows of one proposal's draft that its account folds in; every other step is ignored. Attempts and cost are not
- *  rows: {@link finalizeDraftAttempt} counts them once per spawn. */
-export const DRAFT_ACCOUNT_STEPS = ["inbox.draft_relint", "inbox.draft_autofixed", "inbox.draft_escalated"] as const;
-
 /** The parts of a worker result's receipt the account reads; a `WorkerResult` satisfies it. */
 interface DraftWorkerReceipt {
   isError: boolean;

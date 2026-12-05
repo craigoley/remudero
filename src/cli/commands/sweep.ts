@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { settleReaderAgreement } from "../../lib/sweep.js";
+import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement } from "../../lib/sweep.js";
 import { appendLedger, deriveLedgerActor } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { loadPlan, type Plan, type MergedResolver } from "../../lib/plan.js";
@@ -31,6 +31,7 @@ import { createSweepStageWatch, escalatePostReviewStall, SWEEP_STAGE_STREAK_SLIC
 import { ghPrDiffAsync } from "../../lib/pr-diff.js";
 import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
+import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
 import { fixRebaseMergeFactsFromRest, ghUpdateBranch, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
@@ -44,7 +45,7 @@ import type { FullPassServe } from "../../lib/read-plane.js";
 import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead } from "../../lib/light-pass-open-pr-list.js";
 import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSequence, buildCreditCandidates, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createOpenPrStageReuse, fetchCiFailuresAsync, type TickReadFacts } from "../../lib/tick-read-worker.js";
 import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
-import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
+import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { failureRecordingPoster, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
@@ -215,6 +216,7 @@ export function buildSweepEffects(
   | "close"
   | "withDependencyCloseFence"
   | "dispatchFix"
+  | "appendLine"
   | "escalate"
   | "fixOwnerReclaimableAtHold"
   | "readLiveState"
@@ -1004,11 +1006,16 @@ export function readInboxDraftBatchStartMs(path: string, nowMs: number): number 
   }
 }
 
-function fixTaskContextDigestFor(plan: Plan, publicPlan: Plan): NonNullable<SweepDeps["fixTaskContextDigestFor"]> {
-  const publicDigest = riskJudgePlanContextDigestFor(plan);
+function fixTaskContextDigestFor(context: ReturnType<typeof sweepPlanContext>, publicPlan: Plan): NonNullable<SweepDeps["fixTaskContextFor"]> {
+  const publicDigest = riskJudgePlanContextDigestFor(publicPlan);
   return (pr) => {
-    const task = pr.taskId === undefined ? undefined : plan.byId.get(pr.taskId);
-    return task !== undefined && !publicPlan.byId.has(task.id) ? opsFixTaskContextDigest(task) : publicDigest(pr);
+    const { taskId } = pr;
+    if (taskId === undefined || taskId === UNFILED_RUN_SENTINEL || publicPlan.byId.has(taskId)) return { digest: publicDigest(pr) };
+    if (usesUntaskedReviewMetadata(taskId, pr.headRefName ?? "")) return { digest: undefined };
+    if ("unbound" in context) return { unbound: context.unbound };
+    const task = context.composition.plan.byId.get(taskId);
+    if (task !== undefined) return { digest: opsFixTaskContextDigest(task) };
+    return { unbound: context.composition.held.has(taskId) ? "ops_task_held" : "ops_task_missing" };
   };
 }
 
@@ -1251,7 +1258,8 @@ export function buildSweepHook(
         reverifySummary.results.filter((r) => r.outcome === "redriven").map((r) => r.prNumber),
       );
       const prsForFixRung = openPrs.filter((pr) => !redrivenThisPass.has(pr.prNumber));
-      const plan = tickRead?.plan ?? planAccessor?.() ?? bootPlan;
+      const publicPlan = planAccessor?.() ?? bootPlan;
+      const plan = tickRead?.plan ?? publicPlan;
       const effects = buildSweepEffects({
         productionProgressJudge: true,
         owner: owner,
@@ -1295,13 +1303,21 @@ export function buildSweepHook(
       // array below is passed to the projection AND to `runCreditBackfill`, never rebuilt.
       const creditCandidates = await prelude.time("credit_candidates", () =>
         tickRead?.creditCandidates ?? sweepCreditCandidates(targetCheckoutRoot ?? repoRoot, owner, repo, plan, ledgerPath, log, boardGithub));
-      tail = createFullPreludeTimer(({ walk_reached, ...fields }) => log("sweep.full_tail", { ...fields, completed: walk_reached }));
+      let contextUnbound = 0;
+      const appendSweepRow = effects.appendLine ?? appendLedger;
+      tail = createFullPreludeTimer(({ walk_reached, ...fields }) => log("sweep.full_tail",
+        { ...fields, completed: walk_reached, fix_context_unbound: contextUnbound }));
       const timed = tail.time;
-      const judgePlan = sweepPlanContext(plan, join(config.root, "state"));
+      const context = sweepPlanContext(publicPlan, join(config.root, "state"));
+      const { judgePlan } = context;
       await timed("run_sweep", () => runSweep(
         projectMergedTaskCandidates(prsForFixRung, creditCandidates),
         withFullSweepRepairAdmission({
           ...effects,
+          appendLine: (path, row) => {
+            appendSweepRow(path, row);
+            if (row.step === FIX_CONTEXT_DEFERRED_STEP) contextUnbound++;
+          },
           readLiveStateAtAct: effects.readLiveState,
           // W1-T7734: a head that moved under this pass is re-read (paced) and re-derived in this pass.
           rereadPrAtAct: buildRereadPrAtAct(owner, repo, ledgerPath, {
@@ -1323,7 +1339,7 @@ export function buildSweepHook(
           reviewerCodeRecovery,
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
-          fixTaskContextDigestFor: fixTaskContextDigestFor(judgePlan, plan),
+          fixTaskContextFor: fixTaskContextDigestFor(context, publicPlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),
           // W1-T2584: closes review admission on the wall-clock timeout; W1-T3491 threads the
           // independent STOP/PAUSE worker-admission check. Direct/tests calls omit both and
@@ -1556,7 +1572,8 @@ export function buildSweepLightHook(
       const onLastGoodList = first.fallback || (first.source === "tick_read" && scope?.scope !== "boot");
       compares.retain(openPrs);
       const activePlan = planAccessor?.() ?? plan;
-      const judgePlan = sweepPlanContext(activePlan, join(config.root, "state"));
+      const context = sweepPlanContext(activePlan, join(config.root, "state"));
+      const { judgePlan } = context;
       const effects: Omit<SweepDeps, "ledgerPath" | "runId"> = timing.run(() => (io.effects ?? buildSweepEffects)({
         productionProgressJudge: true,
         owner: owner,
@@ -1630,7 +1647,7 @@ export function buildSweepLightHook(
           }),
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
-          fixTaskContextDigestFor: fixTaskContextDigestFor(judgePlan, activePlan),
+          fixTaskContextFor: fixTaskContextDigestFor(context, activePlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),
           ...headContractRefresh,
         }, policy)];
