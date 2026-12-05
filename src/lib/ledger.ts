@@ -1434,8 +1434,12 @@ export const MAX_RETAINED_LINES_PER_STEP = 200;
  *  prices no restart, so it takes its own MAX_RETAINED_LINES_PER_STEP quota within `daemon.restart_cycle` and never
  *  evicts a freshness sample the restart bounds read. A row with no `kind` predates it and is a freshness cycle. */
 const STOPPED_CYCLE_QUOTA_KEY = "daemon.restart_cycle#stopped";
+const PER_MODEL_QUOTA_STEPS: ReadonlySet<string> = new Set(["review.reviewer", "review.reviewer.tail_stopped", // reviewerDurationTail fits
+  "shadow.review.reviewer", "shadow.review.reviewer.tail_stopped"]); // each model's own latest calls: one quota per routed model
+const MODEL_QUOTA_SEPARATOR = "\u0000";
 function restartCycleQuotaKey(p: { step?: string; json?: Record<string, unknown> }): string {
   const step = p.step ?? "";
+  if (PER_MODEL_QUOTA_STEPS.has(step) && typeof p.json?.routed_model === "string") return step + MODEL_QUOTA_SEPARATOR + p.json.routed_model;
   return step === "daemon.restart_cycle" && p.json?.kind !== undefined && p.json.kind !== "freshness"
     ? STOPPED_CYCLE_QUOTA_KEY : step;
 }
@@ -2571,8 +2575,11 @@ function rotateLedgerLocked(
   // W1-T14203: each PR with a kept sweep.disposed row keeps its first review_eligible row (re-entry key).
   const disposedPrs = new Set((byStep.get("sweep.disposed") ?? []).flatMap((p) =>
     (typeof p.json?.pr_number === "number" ? [String(p.json.pr_number)] : [])));
+  const legacyJudgeRuns = new Set([...byStep].flatMap(([key, group]) => key.startsWith("shadow.review.reviewer") // an unmarked
+    ? group.slice(-MAX_RETAINED_LINES_PER_STEP) : []).flatMap((p) => p.json?.record_only !== true && typeof p.json?.run_id === "string"
+    ? [p.json.run_id] : [])); // record-only call counts by its run's receipt (reviewer-duration-tail.ts): keep the receipt with it
   for (const [key, group] of byStep.entries()) {
-    const step = key === STOPPED_CYCLE_QUOTA_KEY ? "daemon.restart_cycle" : key;
+    const step = key === STOPPED_CYCLE_QUOTA_KEY ? "daemon.restart_cycle" : key.split(MODEL_QUOTA_SEPARATOR)[0]!;
     if (
       step === "sweep.disposed" ||
       step === OPS_CATALOG_HOLD_STEP ||
@@ -2596,6 +2603,7 @@ function rotateLedgerLocked(
         if (disposedPrs.has(pr) && !seen.has(pr)) { seen.add(pr); rescued.add(p); } // W1-T14203
       }
     }
+    if (step === "review.recorded") for (const p of dropped) if (legacyJudgeRuns.has(String(p.json?.run_id))) rescued.add(p);
     archivedLineCount += excess - rescued.size;
     capped.push(...dropped.filter((p) => rescued.has(p)), ...group.slice(excess));
   }

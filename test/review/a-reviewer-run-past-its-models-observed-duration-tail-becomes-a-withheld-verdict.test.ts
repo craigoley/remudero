@@ -430,42 +430,52 @@ test("a record-only judge's calls and stops train the bound, and a comparison sh
   const judgedCalls = [200, 200, 200, 200].map(ms => ({ ...durationRow(ms), step: shadowCall, run_id: "judge", record_only: true }));
   assert.equal(reviewerDurationTail(judgedCalls, ROUTED, RECORD_ONLY_NAMES), 200);
   assert.equal(reviewerDurationTail(judgedCalls, ROUTED), undefined);
+  // A rotation keeps a legacy judge's receipts with its calls, though many newer plan-only receipts fill the receipt quota.
+  const written = [...quiet, ...legacy, ...receipts,
+    ...Array.from({ length: 250 }, (_, i) => ({ step: REVIEW_RECORDED_STEP, run_id: `plan-only-${i}`, written: true }))];
+  const live = rotatedLedger(written);
+  assert.equal(live.length < written.length, true, "setup sanity: the receipt quota trimmed the core");
+  assert.ok(Math.abs(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES)! - expected) < 1e-9);
 });
 
-test("after a rotation, the bound is fit to the model's latest calls and never to its older stops alone", () => {
-  for (const step of [REVIEWER_TAIL_STOPPED_STEP, reviewerShadowStep("review.reviewer", true), reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true)]) {
-    assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(step), true, step);
-  }
+/** Writes `rows` to a ledger, rotates it with a ceiling just under the file (so only the per-step quotas trim the core,
+ *  and nothing is shed by age), and reads the live ledger back. */
+function rotatedLedger(rows: ReadonlyArray<Record<string, unknown>>): Record<string, unknown>[] {
   const dir = mkdtempSync(join(tmpdir(), "rmd-tail-rotation-"));
   const ledgerPath = join(dir, "ledger.ndjson");
-  let n = 0;
-  const append = (row: Record<string, unknown>) =>
-    appendLedger(ledgerPath, { run_id: `run-${n++}`, task_id: "PR-21768", ...row } as LedgerLine, { ceilingBytes: Number.MAX_SAFE_INTEGER });
-  // The row runReview writes at a stop, as the posting host writes it.
-  const stop = (observed_duration_ms: number) => append({ step: REVIEWER_TAIL_STOPPED_STEP, reason: REASON, outcome: REASON,
-    head_sha: "c".repeat(40), provider: "codex", routed_model: ROUTED, selection_assignment_id: `assignment-${n}`,
-    bound_ms: 100, observed_duration_ms, prior_tail_stops: 0 });
   try {
-    for (let i = 0; i < 10; i++) {
-      append(durationRow(100));
-      if (i < 6) stop(150);
-    }
-    // Another model takes the route for a while: its newer completions fill the step's retention cap.
-    for (let i = 0; i < 250; i++) append(durationRow(300, "other"));
-    // A ceiling just under the file: the step cap trims the core, and nothing is shed by age.
+    rows.forEach((row, n) => appendLedger(ledgerPath, { run_id: `run-${n}`, task_id: "PR-21768", ...row } as LedgerLine,
+      { ceilingBytes: Number.MAX_SAFE_INTEGER }));
     assert.equal(rotateLedger(ledgerPath, { ceilingBytes: statSync(ledgerPath).size - 1 }).rotated, true);
-    const afterSwitch = readLedgerLines(ledgerPath);
-    assert.equal(afterSwitch.filter(row => row.step === REVIEWER_TAIL_STOPPED_STEP).length, 6, "rotation keeps the stops");
-    assert.equal(afterSwitch.some(row => row.step === "review.reviewer" && row.routed_model === ROUTED), false);
-    assert.equal(reviewerDurationTail(afterSwitch, ROUTED, RECORD_ONLY_NAMES), undefined, "older stops alone train nothing");
-    assert.equal(reviewerDurationTail(afterSwitch, "other", RECORD_ONLY_NAMES), 300);
-    // The route comes back: the model's new calls and stops set its bound, read from the rotated ledger.
-    for (const ms of [100, 110, 120, 130]) append(durationRow(ms));
-    stop(200);
-    stop(210);
-    const live = readLedgerLines(ledgerPath);
-    assert.ok(Math.abs(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES)! - (125 + 3 * 1.4826 * 20)) < 1e-9);
+    return readLedgerLines(ledgerPath);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("rotation keeps each model's latest calls and stops, so another model's traffic never moves its bound", () => {
+  for (const step of [REVIEWER_TAIL_STOPPED_STEP, reviewerShadowStep("review.reviewer", true), reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true)]) {
+    assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(step), true, step);
+  }
+  const shadowStop = reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true);
+  const written: Record<string, unknown>[] = [];
+  for (let i = 0; i < 10; i++) {
+    written.push(durationRow(100 + 5 * i));
+    if (i < 6) written.push(stoppedRow(150 + i));
+  }
+  // The route moves to another model under sustained traffic: its calls, a record-only judge's stops and the posting
+  // host's stops each pass the 200-row quota, which once was shared by every model.
+  for (let i = 0; i < 250; i++) {
+    written.push(durationRow(300 + (i % 7) * 3, "other"), stoppedRow(400 + (i % 5), "other"),
+      { ...stoppedRow(410 + (i % 3), "other"), step: shadowStop, record_only: true });
+  }
+  const before = { routed: reviewerDurationTail(written, ROUTED, RECORD_ONLY_NAMES), other: reviewerDurationTail(written, "other", RECORD_ONLY_NAMES) };
+  assert.equal(before.routed !== undefined && before.other !== undefined, true);
+  const live = rotatedLedger(written);
+  assert.equal(live.length < written.length, true, "setup sanity: the quotas trimmed the core");
+  assert.equal(live.filter(row => row.routed_model === ROUTED).length, 16, "rotation keeps the routed model's calls and stops");
+  assert.equal(reviewerDurationTail(live, ROUTED, RECORD_ONLY_NAMES), before.routed);
+  assert.equal(reviewerDurationTail(live, "other", RECORD_ONLY_NAMES), before.other);
+  // A model's stops older than every call it has left never train a bound by themselves.
+  assert.equal(reviewerDurationTail([stoppedRow(150), stoppedRow(160), stoppedRow(170), stoppedRow(180)], ROUTED), undefined);
 });
