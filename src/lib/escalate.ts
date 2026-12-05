@@ -150,6 +150,8 @@ export interface Escalation {
   /** W1-T3579: current authoritative taskContractRevision distinguishes newly authorized repairs
    *  on an unchanged head. Like head/cause, absent on either side preserves legacy dedup. */
   contractRevision?: string;
+  /** The task contract at issue birth, kept in the ledger's triage subject. */
+  recordedContractRevision?: string;
   /** W1-T313: summarizeEscalation's birth-time card, which opens the issue body. */
   decisionSummary?: DecisionSummary | null;
   /** W1-T2498: inaction consequence; missing is annotated, never held. Explicit `null` counts as
@@ -1660,6 +1662,7 @@ export function openEscalationStandDownReason(
   current?: { conflictEvidenceCaptured: boolean; baseSha?: string; conflictRound?: true },
   redCheckNames?: readonly string[],
   pendingAnswer?: { spent?: true; fleetAnswered?: true },
+  recordedContractRevision?: string,
 ): { reason: string } | undefined {
   // W1-T15393: a fleet answer never releases needs-human; that label is the operator's override.
   if (pendingAnswer && !pendingAnswer.spent && !pendingAnswer.fleetAnswered) return undefined;
@@ -1678,7 +1681,7 @@ export function openEscalationStandDownReason(
   // "stop fixing things", so both fail open.
   if (candidateHead === undefined || candidateHead !== headSha) return undefined;
   if (current?.conflictRound && escalationIssueCause(candidate.body) !== "conflict") return undefined;
-  const candidateRevision = escalationContractRevision(candidate.body);
+  const candidateRevision = escalationContractRevision(candidate.body) ?? recordedContractRevision;
   // W1-T3579: a genuine disagreement between the RECORDED and CURRENT contract revision means the
   // question this issue asked has since changed underneath it — re-admit rather than stand down.
   // Either side missing (a legacy issue, or a caller with no live task to hash) says nothing, so
