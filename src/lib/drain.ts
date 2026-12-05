@@ -820,10 +820,7 @@ function hasClosedRecordStatus(task: Task): boolean {
 
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
  *  Solo-ineligible tasks must never become concurrent candidates; guard order is load-bearing. */
-function isDispatchEligible(
-  plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts, onClosedRecord?: () => void,
-): boolean {
-  const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
+function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
   // THE FORMERLY-SILENT DECLINES. `opts.onFiltered` is observation ONLY — every `return false`
   // below is byte-identical to before, in the same order, so no task's dispatchability changes.
   if (isMerged(t.id)) {
@@ -837,13 +834,6 @@ function isDispatchEligible(
     opts.onFiltered?.(t, "already-merged");
     return false;
   }
-  // A closed status is never evidence of merge. Name it before verify, hold, dependency, or
-  // precondition guards so gardener-closed records cannot disappear under a different reason.
-  if (hasClosedRecordStatus(t)) {
-    opts.onFiltered?.(t, "status-done-without-credit");
-    onClosedRecord?.();
-    return false;
-  }
   // W1-T2675: THE CREDIT READ FAILED — refuse rather than guess. Placed immediately after the
   // already-merged arm because it answers the same question that arm just answered false to, and
   // ahead of every other filter because admitting a shipped task costs a full PR lifecycle to undo.
@@ -851,6 +841,20 @@ function isDispatchEligible(
     opts.onFiltered?.(t, "credit-indeterminate");
     return false;
   }
+  // W1-T16030: a closed status with no merged credit is never evidence of merge. It is NAMED here, once, so a
+  // gardener-closed record cannot disappear under a later guard's reason; the rest of the chain still answers
+  // exactly as on origin/main (quietly), because an eligible closed record keeps its lane there and the caller
+  // withholds it from dispatch (see `closed` in dispatchEligibleCandidates).
+  if (hasClosedRecordStatus(t)) {
+    opts.onFiltered?.(t, "status-done-without-credit");
+    return eligibleAfterCredit(plan, t, isMerged, { ...opts, onFiltered: undefined });
+  }
+  return eligibleAfterCredit(plan, t, isMerged, opts);
+}
+
+/** The rest of {@link isDispatchEligible}'s chain, after the credit reads; guard order is load-bearing. */
+function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
+  const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
   // CONTINUED THIS PASS (NON_HALTING_VERDICTS): a continued task is unmerged with an open PR, so
   // every later selection would offer it again — an unbounded re-dispatch inside one drain.
   // `isOpenPr` usually catches it but is optional; this guard needs no reads and cannot be omitted.
@@ -983,10 +987,9 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
   const inFlight = opts.inFlight ?? [];
   const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts);
   const expedite = applyExpediteLane(ordered, limit, inFlight, opts);
-  // W1-T16030: closed records reserve overlap when eligible, but never consume a dispatch slot.
-  const collected = packDisjointFirst(
-    expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts, closed,
-  )
+  // W1-T16030: origin/main's pack at the same lane budget, so every queued pick is unchanged; an eligible closed
+  // record keeps the lane and the overlap it held there, and is then withheld from dispatch.
+  const collected = packDisjointFirst(expedite.ordered, limit, opts.observedByTask ?? NO_OBSERVED_SCOPE, inFlight, opts)
     .filter((t) => !closed.has(t.id));
   // W1-T2397: observe, then dispatch anyway — the same placement `nextRunnable` uses, one level over,
   // so it cannot alter the batch. This is the DAEMON's selector: `runDaemon` calls this one.
@@ -1003,7 +1006,8 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
 
 /** The dispatcher's exact eligibility pass, before its disjoint lane packing. A read-only
  *  frontier needs membership for every task, not an N-lane pack of all N candidates.
-  *  `closed` (W1-T16030) names refused records; only eligible `done` records reserve overlap. */
+ *  `closed` (W1-T16030) names the eligible records whose status is closed with no merged credit: they stay in
+ *  `ordered` exactly where origin/main put them, and every caller withholds them from dispatch. */
 function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts, headOnly = false):
   { ordered: Task[]; closed: ReadonlySet<string> } {
   opts.beginSelectionPass?.();
@@ -1017,32 +1021,17 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
   const closed = new Set<string>();
   for (const t of dispatchOrder(plan.tasks, opts.dispatchValueContext, opts.resumableTaskIds)) {
     if (opts.expeditesOnly && declaredExpediteReason(t) === "") continue;
-    // isDispatchEligible refuses an uncredited closed record right after its one merged-credit read,
-    // and reports it here so eligible `done` records reserve overlap without consuming a lane.
-    let closedRecord = false;
-    if (isDispatchEligible(plan, t, isMerged, opts, () => { closedRecord = true; })) {
+    if (isDispatchEligible(plan, t, isMerged, opts)) {
       eligible.push(t);
-      if (stopAtFirst) break;
-    } else if (closedRecord) {
-      closed.add(t.id);
-      // Only reserve overlap for records that would pass the ordinary early guards. In particular,
-      // gardener-closed verify:human and held records must not occupy a lane that origin/main
-      // would offer to queued work.
-      if (t.status === "done" && closedRecordCanReserveLane(t, opts)) eligible.push(t);
+      // Eligible means no merged credit, so a closed status here is W1-T16030's uncredited closed record.
+      if (hasClosedRecordStatus(t)) closed.add(t.id);
+      else if (stopAtFirst) break;
     }
   }
   const context = redealFanoutOver(opts.dispatchValueContext, new Set(eligible.map((t) => t.id)));
   const ordered = applyMachineShare(dispatchOrder(eligible, context, opts.resumableTaskIds), opts);
   opts.onEligibleOrdered?.(ordered, context);
   return { ordered, closed };
-}
-
-function closedRecordCanReserveLane(task: Task, opts: NextRunnableOpts): boolean {
-  return task.dispatch_hold !== true &&
-    !operatorReleaseContractChanged(task) &&
-    (task.verify === "auto" || opts.releasedIds?.has(task.id) === true) &&
-    !(task.verify === "auto" && isRecordTask(task)) &&
-    workflowPaths(task).length === 0;
 }
 
 /** Every eligible id through the SAME predicate and filter callbacks as the dispatcher, without
@@ -1062,13 +1051,12 @@ export function runnableCandidateIds(plan: Plan, isMerged: MergedSet, opts: Next
 function packDisjointFirst(
   eligible: readonly Task[], limit: number, observedByTask: ObservedScopeByTask, inFlight: readonly Task[],
   reserve: PriorityReserveOpts = {},
-  nonConsumingIds: ReadonlySet<string> = new Set(),
 ): Task[] {
   const collected: Task[] = [];
   const inFlightIds = new Set(inFlight.map((t) => t.id));
   const remaining = eligible.filter((t) => !inFlightIds.has(t.id));
   const released = new Set<string>();
-  while (collected.filter((task) => !nonConsumingIds.has(task.id)).length < limit && remaining.length > 0) {
+  while (collected.length < limit && remaining.length > 0) {
     const occupied = [...inFlight, ...collected];
     // W1-T8514: a candidate skipped for overlap holds its files against STRICTLY lower-priority candidates.
     const waiting: Task[] = [];
@@ -1102,15 +1090,7 @@ function packDisjointFirst(
       waiting.push(candidate);
     }
     if (remaining.length === 0) break;
-    if (pickIndex === -1) {
-      const onlyClosedHolders = occupied.length > 0 && occupied.every((task) => nonConsumingIds.has(task.id));
-      if (onlyClosedHolders) {
-        // A closed record preserves overlap ordering, but cannot make an otherwise runnable task
-        // consume a lane when no disjoint candidate is available this pass.
-        break;
-      }
-      pickIndex = 0; // no disjoint candidate remains — fall back to dispatchOrder position
-    }
+    if (pickIndex === -1) pickIndex = 0; // no disjoint candidate remains — fall back to dispatchOrder position
     collected.push(remaining[pickIndex]);
     remaining.splice(pickIndex, 1);
   }
@@ -1609,22 +1589,26 @@ export function curatedCandidates(
   opts.beginSelectionPass?.();
   const done = new Set(attempted);
   const out: Task[] = [];
+  // W1-T16030: a closed record origin/main would have picked keeps its slot here, so the queued picks are
+  // origin/main's at the same budget; it is withheld from `out`, never dispatched.
+  const closedSlots = new Set<string>();
   for (const id of curated) {
-    if (out.length >= limit) break;
-    if (done.has(id) || out.some((t) => t.id === id)) continue;
+    if (out.length + closedSlots.size >= limit) break;
+    if (done.has(id) || out.some((t) => t.id === id) || closedSlots.has(id)) continue;
     if (isMerged(id)) continue;
     const t = plan.byId.get(id);
     if (!t) continue;
-    if (hasClosedRecordStatus(t)) {
-      opts.onFiltered?.(t, "status-done-without-credit");
+    const closedRecord = hasClosedRecordStatus(t);
+    if (closedRecord) opts.onFiltered?.(t, "status-done-without-credit");
+    // A closed record is named once, above; origin/main's checks then answer for it quietly.
+    const checks: NextRunnableOpts = closedRecord ? { ...opts, onFiltered: undefined } : opts;
+    if (checks.excludeIds?.has(id)) {
+      checks.onFiltered?.(t, "continued-this-pass");
       continue;
     }
-    if (opts.excludeIds?.has(id)) {
-      opts.onFiltered?.(t, "continued-this-pass");
-      continue;
-    }
-    if (!curatedTaskSelectable(t, opts)) continue;
-    out.push(t);
+    if (!curatedTaskSelectable(t, checks)) continue;
+    if (closedRecord) closedSlots.add(id);
+    else out.push(t);
   }
   return out;
 }

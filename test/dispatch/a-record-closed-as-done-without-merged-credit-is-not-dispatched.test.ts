@@ -24,14 +24,31 @@ test("W1-T16030 criterion 1: dispatch selectors refuse closed records without me
     { id: "W1-T3", status: "done", dispatch_hold: true },
     { id: "W1-T4", status: "merged", pr: 42 },
     { id: "W1-T5", status: "queued" },
+    // The ops W1-T13699/W1-T13598 shape origin/main dispatched: verify auto, no hold, nothing else refusing it.
+    { id: "W1-T6", status: "done" },
   );
   const ids = plan.tasks.map((task) => task.id);
   const noCredit = () => false;
+  // origin/main never read `status: done`, so the same record at `queued` is origin/main's answer: dispatchable.
+  const mainShape = planWith({ id: "W1-T6", status: "queued" });
+  assert.deepEqual(runnableCandidates(mainShape, noCredit, 5).map(({ id }) => id), ["W1-T6"]);
+  assert.equal(nextRunnable(mainShape, noCredit)?.id, "W1-T6");
+  const alone = planWith({ id: "W1-T6", status: "done" });
+  const aloneTally = tallyDispatchFilters();
+  assert.deepEqual(runnableCandidates(alone, noCredit, 5, { onFiltered: aloneTally.onFiltered }), []);
+  assert.equal(nextRunnable(alone, noCredit), undefined);
+  assert.deepEqual(runnableCandidateIds(alone, noCredit), new Set());
+  assert.deepEqual(curatedCandidates(alone, ["W1-T6"], [], noCredit, 5), []);
+  const aloneNamed = Object.entries(aloneTally.snapshot()).filter(([, bucket]) => bucket.count > 0);
+  assert.deepEqual(aloneNamed, [["status-done-without-credit", { count: 1, ids: ["W1-T6"], truncated: 0 }]],
+    "the eligible closed record is refused under exactly one name");
+
   assert.deepEqual(runnableCandidates(plan, noCredit, 5).map(({ id }) => id), ["W1-T5"]);
   assert.equal(nextRunnable(plan, noCredit)?.id, "W1-T5");
   assert.deepEqual(runnableCandidateIds(plan, noCredit), new Set(["W1-T5"]));
 
-  assert.deepEqual(curatedCandidates(plan, ids, [], noCredit, 5).map(({ id }) => id), ["W1-T5"]);
+  // A closed record origin/main's curated pass would pick keeps its slot, so the budget must cover every record.
+  assert.deepEqual(curatedCandidates(plan, ids, [], noCredit, ids.length).map(({ id }) => id), ["W1-T5"]);
 
   // onFiltered names the refusal once per pass, through the daemon's selector and the curated one.
   const namedBy = (select: (opts: { onFiltered: ReturnType<typeof tallyDispatchFilters>["onFiltered"] }) => unknown) => {
@@ -39,9 +56,9 @@ test("W1-T16030 criterion 1: dispatch selectors refuse closed records without me
     select({ onFiltered: tally.onFiltered });
     return tally.snapshot()["status-done-without-credit"];
   };
-  const named = { count: 4, ids: ["W1-T1", "W1-T2", "W1-T3", "W1-T4"], truncated: 0 };
+  const named = { count: 5, ids: ["W1-T1", "W1-T2", "W1-T3", "W1-T4", "W1-T6"], truncated: 0 };
   assert.deepEqual(namedBy((opts) => runnableCandidates(plan, noCredit, 5, opts)), named);
-  assert.deepEqual(namedBy((opts) => curatedCandidates(plan, ids, [], noCredit, 5, opts)), named);
+  assert.deepEqual(namedBy((opts) => curatedCandidates(plan, ids, [], noCredit, ids.length, opts)), named);
 });
 
 test("W1-T16030 criterion 2: lint warns a done record without merged credit or a retirement", () => {
@@ -104,7 +121,7 @@ test("W1-T16030 criterion 3: queued and credited records keep their existing fil
   assert.deepEqual(reasons["credit-indeterminate"].ids, ["W1-T6"]);
 });
 
-test("W1-T16030 criterion 3: a closed record keeps its lane, so queued selection matches origin/main on overlapping scopes", () => {
+test("W1-T16030 criterion 3: a closed record keeps its lane, so queued selection matches origin/main at the same lane budget", () => {
   const records = (closedStatus: Task["status"]) => planWith(
     { id: "W1-T1", status: closedStatus, files: ["src/lib/a.ts"] },
     { id: "W1-T2", status: "queued", files: ["src/lib/a.ts", "src/lib/b.ts"] },
@@ -112,25 +129,39 @@ test("W1-T16030 criterion 3: a closed record keeps its lane, so queued selection
     { id: "W1-T4", status: "queued", files: ["src/lib/d.ts"] },
   );
   const noCredit = () => false;
-  // origin/main never read `status: done`, so the same record at `queued` is origin/main's answer.
+  // origin/main never read `status: done`, so the same record at `queued` is origin/main's answer. The queued
+  // picks must be origin/main's picks without the closed record: no extra queued task in the closed record's lane.
   const onMain = runnableCandidates(records("queued"), noCredit, 2).map(({ id }) => id);
   assert.deepEqual(onMain, ["W1-T1", "W1-T3"]);
   const plan = records("done");
-  assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), ["W1-T3", "W1-T4"]);
+  assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), ["W1-T3"]);
+  for (const limit of [1, 3, 4]) {
+    const mainPicks = runnableCandidates(records("queued"), noCredit, limit).map(({ id }) => id);
+    assert.deepEqual(runnableCandidates(plan, noCredit, limit).map(({ id }) => id),
+      mainPicks.filter((id) => id !== "W1-T1"), `natural lanes at limit ${limit}`);
+  }
 
   const curated = plan.tasks.map(({ id }) => id);
   const curatedOnMain = curatedCandidates(records("queued"), curated, [], noCredit, 2).map(({ id }) => id);
   assert.deepEqual(curatedOnMain, ["W1-T1", "W1-T2"]);
-  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), ["W1-T2", "W1-T3"]);
+  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), ["W1-T2"]);
 });
 
-test("W1-T16030 criterion 3: ineligible closed records do not consume a natural or curated lane", () => {
-  const plan = planWith(
-    { id: "W1-T1", status: "done", verify: "human", files: ["src/lib/a.ts"] },
-    { id: "W1-T2", status: "merged", dispatch_hold: true, files: ["src/lib/b.ts"] },
+test("W1-T16030 criterion 3: a closed record holds a lane only where origin/main would have picked it", () => {
+  const records = (closedStatus: Task["status"]) => planWith(
+    { id: "W1-T1", status: closedStatus, verify: "human", files: ["src/lib/a.ts"] },
+    { id: "W1-T2", status: closedStatus === "queued" ? "queued" : "merged", dispatch_hold: true, files: ["src/lib/b.ts"] },
     { id: "W1-T3", status: "queued", files: ["src/lib/c.ts"] },
   );
   const noCredit = () => false;
+  const plan = records("done");
+  // Natural lanes: origin/main refuses verify:human and held records, so neither takes W1-T3's lane.
+  assert.deepEqual(runnableCandidates(records("queued"), noCredit, 1).map(({ id }) => id), ["W1-T3"]);
   assert.deepEqual(runnableCandidates(plan, noCredit, 1).map(({ id }) => id), ["W1-T3"]);
-  assert.deepEqual(curatedCandidates(plan, plan.tasks.map(({ id }) => id), [], noCredit, 1).map(({ id }) => id), ["W1-T3"]);
+  // Curated lanes: origin/main's curated pass reads neither verify nor hold, so it picks W1-T1 at limit 1. The
+  // closed record keeps that slot and is withheld; W1-T3 is not promoted into it.
+  const curated = plan.tasks.map(({ id }) => id);
+  assert.deepEqual(curatedCandidates(records("queued"), curated, [], noCredit, 1).map(({ id }) => id), ["W1-T1"]);
+  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 1).map(({ id }) => id), []);
+  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 3).map(({ id }) => id), ["W1-T3"]);
 });
