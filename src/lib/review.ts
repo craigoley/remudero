@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
-import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 // Re-exported so a script already importing the proof dialect from here reaches the resolver through one import.
@@ -1540,7 +1540,7 @@ export function grepProofTargetRefusal(path: string, readTargetKind?: GrepProofT
   return grepProofTargetNamesNoFile(path);
 }
 
-function grepProofTargetKindAt(cwd: string, path: string): GrepProofTargetKind | undefined {
+export function grepProofTargetKindAt(cwd: string, path: string): GrepProofTargetKind | undefined {
   const root = realpathIfPresent(cwd);
   if (root === undefined) return undefined;
   try {
@@ -1553,6 +1553,21 @@ function grepProofTargetKindAt(cwd: string, path: string): GrepProofTargetKind |
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return "absent";
     return undefined; // Leave unreadable targets to the executor's usual diagnostics.
+  }
+}
+
+/** Resolve a grep target against a git tree. Base-proof parsing must use the base tree's target kind: an
+ * extensionless path is a file only when that revision contains a blob at that path. */
+export function grepProofTargetKindAtTree(cwd: string, revision: string, path: string): GrepProofTargetKind | undefined {
+  try {
+    const rows = hostWorktreeGit(cwd, ["ls-tree", "-z", revision, "--", path], { env: { GIT_LITERAL_PATHSPECS: "1" } }).split("\0").filter(Boolean);
+    if (rows.length === 0) return "absent";
+    const type = rows[0].split("\t", 1)[0].split(" ")[1];
+    if (type === "blob") return "file";
+    if (type === "tree") return "directory";
+    return undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -4883,12 +4898,13 @@ export function materialiseBaseProofBlobs(
   baseRev: string,
   showBlob: (rev: string, repoRelPath: string) => string,
   writeBlob: (repoRelPath: string, contents: string) => void,
+  readTargetKind?: GrepProofTargetReader,
 ): { written: number; unreadable: string[] } {
   let written = 0;
   const unreadable: string[] = [];
   const seen = new Set<string>();
   for (const c of criteria) {
-    const parsed = c.proof ? parseWhitelistedProof(c.proof) : null;
+    const parsed = c.proof ? parseWhitelistedProof(c.proof, undefined, readTargetKind) : null;
     if (!parsed) continue;
     const repoRelPath = grepProofTargetPath(parsed);
     if (!repoRelPath || seen.has(repoRelPath)) continue;

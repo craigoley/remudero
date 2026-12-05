@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import * as inbox from "#src/lib/inbox.js";
+import { buildBaseProofDir } from "#src/lib/check-proof.js";
 import { execWhitelistedProof, explainGrepProofRefusal, judgeCriterion, judgeReviewAsync, parseWhitelistedProof } from "#src/lib/review.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const proposal = "P9";
@@ -90,4 +94,36 @@ test("W1-T16045 criterion 2: checkout wording distinguishes non-files and the ch
   assert.equal(parseWhitelistedProof(proof), null);
   assert.match(explainGrepProofRefusal(proof) ?? "", /names no file/);
   assert.equal(parseWhitelistedProof("grep: export in src/lib/review.ts")?.kind, "grep");
+});
+
+test("W1-T16045: a tracked extensionless grep match already at base is stale", () => {
+  const repo = gitRepo({ seedCommit: false, kind: "t16045-base" });
+  const { dir, git } = repo;
+  mkdirSync(join(dir, "deploy"), { recursive: true });
+  writeFileSync(join(dir, "deploy/Dockerfile"), "FROM alpine:3.20\n");
+  git("add", "-A");
+  git("commit", "--quiet", "-m", "base");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  writeFileSync(join(dir, "change.txt"), "a separate change\n");
+  git("add", "-A");
+  git("commit", "--quiet", "-m", "head");
+
+  const criterion = { claim: "the base image is alpine", proof };
+  const base = buildBaseProofDir([criterion], dir);
+  try {
+    assert.equal(base.baseIsGrepTree, true);
+    assert.equal(base.baseCheckoutDir && execFileSync("grep", ["-arn", "--", "FROM", "deploy/Dockerfile"], {
+      cwd: base.baseCheckoutDir, encoding: "utf8",
+    }).includes("FROM alpine:3.20"), true);
+    const verdict = judgeCriterion(criterion, new Set(), undefined, {
+      cwd: dir,
+      baseCwd: base.baseCheckoutDir,
+      baseIsCheckout: base.baseIsCheckout,
+      exec: (command, cwd) => execWhitelistedProof(command, cwd),
+    });
+    assert.equal(verdict.proof_exec, "executed_stale");
+  } finally {
+    if (base.baseCheckoutDir) rmSync(base.baseCheckoutDir, { recursive: true, force: true });
+    repo.cleanup();
+  }
 });
