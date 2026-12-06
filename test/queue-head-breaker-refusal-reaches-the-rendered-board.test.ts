@@ -260,6 +260,7 @@ test("drain.ts: tallyDispatchFilters's DispatchFilterReason-keyed record has eve
     "operator-build",
     "retired",
     "run-branch-already-pushed",
+    "status-done-without-credit",
     "unmet-deps",
     "verify-not-auto",
   ]);
