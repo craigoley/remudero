@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { buildRereadPrAtAct } from "#src/run-task.js";
+import { buildRereadPrAtAct } from "../helpers/run-task-test.js";
 
 const NOW = Date.now();
 const HEAD = "7481c5d0a1b2c3d4e5f60718293a4b5c6d7e8f90";
