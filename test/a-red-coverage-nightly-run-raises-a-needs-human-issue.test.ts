@@ -10,7 +10,7 @@
  * `--resolved --source` on the run that recovers.
  *
  * Each case drives the REAL step bodies from the workflow through bash, with a stub `gh` on PATH
- * and the repo's own scripts/, so the real needs-human-issue.mjs decides what to file. Each step's
+ * and the repo's own scripts/, so the real needs-human-issue.mjs records the alert. Each step's
  * real `if:` and `env:` are evaluated against the scenario's job results, so the wiring between
  * the merge job's `floor` output and the delivery job is under test too, not only the script.
  *
@@ -85,35 +85,26 @@ function evalIf(expr: string | undefined, ctx: Record<string, string>): boolean 
   return bare.split("||").some((any) => any.split("&&").every(atom));
 }
 
-/** `gh` is every recorded call's raw joined argv, joined by newlines (a body's own newlines survive). */
-type Run = { status: number; out: string; outputs: Record<string, string>; gh: string; dir: string };
+type Alert = { action: string; source: string; title: string; body: string };
+type Run = { status: number; out: string; outputs: Record<string, string>; alerts: Alert[]; dir: string };
 
 /**
  * Runs one real step body the way Actions does (`bash -e`, plus the body's own `set -o`) in a
- * scratch directory whose `scripts` is the repo's own. `gh` is the shared test/helpers shim, which
- * records every call and answers `issue list` with `openIssues`.
+ * scratch directory whose `scripts` is the repo's own. The `gh` shim records any attempted write.
  */
 function runStep(
   step: Step,
   ctx: Record<string, string>,
   setup: (dir: string) => void,
-  openIssues: Array<{ number: number; body: string; title: string }> = [],
   dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t5811-`)),
 ): Run {
   assert.ok(step.run, `${step.name} has no run: body`);
   assert.ok(!step.run.includes("${{"), `${step.name}: a run: body must read its inputs from env:, never interpolate an expression`);
   if (!existsSync(join(dir, "scripts"))) symlinkSync(join(REPO_ROOT, "scripts"), join(dir, "scripts"));
-  const gh = ghShim(
-    [
-      // One line, no backslash escapes: the shim's `/bin/sh` echo would expand a `\n` in a body.
-      { when: "issue list", stdout: JSON.stringify(openIssues) },
-      { when: "issue create", stdout: "https://github.com/craigoley/remudero/issues/9999" },
-    ],
-    { kind: "w1t5811-gh" },
-  );
+  const gh = ghShim([{ when: "issue", exit: 1 }], { parent: dir });
   setup(dir);
   const stepEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(step.env ?? {})) stepEnv[k] = resolveExpr(String(v), ctx);
+  for (const [k, v] of Object.entries(step.env ?? {})) stepEnv[k] = resolveExpr(String(v), { ...ctx, "runner.temp": dir });
   writeFileSync(join(dir, "step.sh"), step.run);
   const r = spawnSync("bash", ["--noprofile", "--norc", "-e", join(dir, "step.sh")], {
     cwd: dir,
@@ -123,6 +114,8 @@ function runStep(
       ...stepEnv,
       PATH: `${gh.dir}:${dirname(process.execPath)}:${process.env.PATH}`,
       GITHUB_OUTPUT: join(dir, "outputs.txt"),
+      GITHUB_RUN_ID: ctx["github.run_id"],
+      GITHUB_RUN_ATTEMPT: "1",
     },
   });
   const outputs: Record<string, string> = {};
@@ -131,9 +124,10 @@ function runStep(
     const eq = line.indexOf("=");
     if (eq > 0) outputs[line.slice(0, eq)] = line.slice(eq + 1);
   }
-  const calls = gh.calls().join("\n");
-  rmSync(gh.dir, { recursive: true, force: true });
-  return { status: r.status ?? -1, out: `${r.stdout}${r.stderr}`, outputs, gh: calls, dir };
+  assert.deepEqual(gh.calls(), [], "workflow alerts never call gh");
+  const alertPath = join(dir, "rmd-workflow-alerts.jsonl");
+  const alerts = existsSync(alertPath) ? readFileSync(alertPath, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line) as Alert) : [];
+  return { status: r.status ?? -1, out: `${r.stdout}${r.stderr}`, outputs, alerts, dir };
 }
 
 /** The `${{ }}` context of one scenario: the needs results plus the run identity every raiser passes. */
@@ -147,6 +141,7 @@ function context(shards: string, merge: string, floor: string): Record<string, s
     "github.repository": "craigoley/remudero",
     "github.run_id": "4242",
     "github.event_name": "schedule",
+    "github.ref": "refs/heads/main",
   };
 }
 
@@ -169,7 +164,6 @@ function shardArtifacts(exits: Array<number | null>) {
 function driveDelivery(
   ctx: Record<string, string>,
   exits: Array<number | null>,
-  openIssues: Array<{ number: number; body: string; title: string }> = [],
 ) {
   const [, job] = deliveryJob();
   const download = stepOf(job, (s) => (s.uses ?? "").startsWith("actions/download-artifact@"), "download");
@@ -180,24 +174,19 @@ function driveDelivery(
   const judged = runStep(verdictStep, ctx, downloaded ? shardArtifacts(exits) : () => {});
   assert.equal(judged.status, 0, judged.out);
   const stepCtx = { ...ctx, "steps.verdict.outputs.verdict": judged.outputs.verdict ?? "" };
-  const raised = evalIf(raise.if, stepCtx) ? runStep(raise, stepCtx, () => {}, openIssues, judged.dir) : undefined;
-  const resolved = evalIf(resolve.if, stepCtx) ? runStep(resolve, stepCtx, () => {}, openIssues, judged.dir) : undefined;
+  const raised = evalIf(raise.if, stepCtx) ? runStep(raise, stepCtx, () => {}, judged.dir) : undefined;
+  const resolved = evalIf(resolve.if, stepCtx) ? runStep(resolve, stepCtx, () => {}, judged.dir) : undefined;
   const result = { downloaded, verdict: judged.outputs.verdict, raised, resolved };
   rmSync(judged.dir, { recursive: true, force: true });
   return result;
 }
 
-/** The `gh issue create` call's text, from its first argument through its body; '' when none ran. */
-const created = (r: Run | undefined) => {
-  const log = r?.gh ?? "";
-  const at = log.indexOf("issue create ");
-  return at < 0 ? "" : log.slice(at);
-};
+const raisedBody = (r: Run | undefined) => r?.alerts.find((alert) => alert.action === "raise")?.body ?? "";
 
-test("W1-T5811: only the delivery job is granted issues: write, the top level stays read-only, and no pull_request event reaches it", () => {
+test("W1-T5811: the delivery job stages alerts with a read-only token and no pull_request event reaches it", () => {
   assert.deepEqual(doc.permissions, { contents: "read" }, "the top-level token stays least-privilege");
   const [deliveryId, job] = deliveryJob();
-  assert.deepEqual(job.permissions, { contents: "read", issues: "write" }, `${deliveryId} needs exactly issues: write to deliver`);
+  assert.deepEqual(job.permissions, { contents: "read" }, `${deliveryId} keeps its read-only token`);
   for (const [jobId, other] of Object.entries(doc.jobs)) {
     if (jobId !== deliveryId) assert.equal(other.permissions, undefined, `${jobId} must not widen the read-only token`);
   }
@@ -219,10 +208,10 @@ test("W1-T5811: a red shard raises one needs-human issue that names the red shar
   assert.equal(r.resolved, undefined, "a red run must never close the escalation");
   assert.ok(r.raised, "a red run must raise");
   assert.equal(r.raised.status, 0, r.raised.out);
-  const body = created(r.raised);
-  assert.ok(body, `expected gh issue create, got ${r.raised.gh}`);
-  // The title, the label, and the source marker leading the body, so the recovery can find it.
-  assert.ok(body.startsWith(`issue create --title coverage-nightly is failing --label needs-human --body ${MARKER}`), body);
+  const body = raisedBody(r.raised);
+  assert.equal(r.raised.alerts.length, 1);
+  assert.equal(r.raised.alerts[0]?.title, "coverage-nightly is failing");
+  assert.ok(body.startsWith(`${MARKER}\n`), body);
   assert.match(body, new RegExp(`shard 3/${NIGHTLY_SHARD_COUNT}: the instrumented suite was red \\(exit 1\\)`));
   assert.match(body, new RegExp(`shard 5/${NIGHTLY_SHARD_COUNT}: no artifact`));
   assert.doesNotMatch(body, new RegExp(`shard 1/${NIGHTLY_SHARD_COUNT}`), "a green shard is not named");
@@ -234,31 +223,31 @@ test("W1-T5811: a floor below the baseline raises, naming the floor", () => {
   const r = driveDelivery(context("success", "failure", "failure"), allGreen());
   assert.equal(r.verdict, "red");
   assert.equal(r.resolved, undefined);
-  const body = created(r.raised);
+  const body = raisedBody(r.raised);
   assert.match(body, /floor: the absolute-floor ratchet FAILED/);
   assert.doesNotMatch(body, /shard \d+\/\d+:/, "with every shard green, no shard is blamed");
 });
 
-test("W1-T5811: a second red night comments on the open issue instead of filing a duplicate", () => {
-  const open = [{ number: 777, body: `${MARKER} older night`, title: "coverage-nightly is failing" }];
-  const r = driveDelivery(context("success", "failure", "failure"), allGreen(), open);
-  assert.equal(created(r.raised), "", "no second issue");
-  assert.match(r.raised?.gh ?? "", /^issue comment 777 --body <!-- needs-human:coverage-nightly -->/m);
+test("W1-T5811: consecutive red nights carry the same source marker for daemon deduplication", () => {
+  const first = driveDelivery(context("success", "failure", "failure"), allGreen());
+  const second = driveDelivery(context("success", "failure", "failure"), allGreen());
+  for (const r of [first, second]) {
+    assert.equal(r.raised?.alerts.length, 1);
+    assert.ok(raisedBody(r.raised).startsWith(`${MARKER}\n`));
+  }
 });
 
-test("W1-T5811: a green run raises nothing and closes the open coverage-nightly escalation", () => {
-  const open = [
-    { number: 777, body: `${MARKER} older night`, title: "coverage-nightly is failing" },
-    { number: 778, body: "<!-- needs-human:mutation-nightly --> x", title: "mutation-nightly is failing" },
-  ];
-  const r = driveDelivery(context("success", "success", "success"), allGreen(), open);
+test("W1-T5811: a green run records a recovery for the coverage-nightly escalation", () => {
+  const r = driveDelivery(context("success", "success", "success"), allGreen());
   assert.equal(r.downloaded, false, "a green night downloads nothing it will not report");
   assert.equal(r.verdict, "green");
   assert.equal(r.raised, undefined, "a green night stays silent");
   assert.ok(r.resolved, "a green night must run the resolver");
   assert.equal(r.resolved.status, 0, r.resolved.out);
-  const acted = [...r.resolved.gh.matchAll(/^issue (comment|close) (\d+)/gm)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(acted, [["comment", "777"], ["close", "777"]], "only coverage-nightly's own thread is closed");
+  assert.equal(r.resolved.alerts.length, 1);
+  assert.equal(r.resolved.alerts[0]?.action, "resolve");
+  assert.equal(r.resolved.alerts[0]?.source, "coverage-nightly");
+  assert.ok(r.resolved.alerts[0]?.body.startsWith(`${MARKER}\n`));
 });
 
 test("W1-T5811: a judge that wrote no verdict still raises, never stays silent", () => {
@@ -268,7 +257,7 @@ test("W1-T5811: a judge that wrote no verdict still raises, never stays silent",
   assert.equal(evalIf(raise.if, ctx), true, "only a proven-green verdict may skip the raise");
   const r = runStep(raise, ctx, () => {});
   assert.equal(r.status, 0, r.out);
-  assert.match(created(r), /no report/, "the issue says the report is missing rather than filing nothing");
+  assert.match(raisedBody(r), /no report/, "the alert says the report is missing");
   rmSync(r.dir, { recursive: true, force: true });
 });
 

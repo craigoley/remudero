@@ -435,12 +435,12 @@ test("W1-T5102: the workflow runs the shard matrix and merges every shard", () =
 
 test("W1-T5102: the merge job delivers and resolves under the same guards as before", () => {
   const raise = step(REPORT_JOB, "Open or update a needs-human issue on drift");
-  assert.equal(raise.if, "(failure() || cancelled()) && github.event_name != 'pull_request'");
+  assert.equal(raise.if, "(failure() || cancelled()) && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'");
   assert.equal(raise.env?.SWEEP_OUTCOME, "${{ steps.sweep.outcome }}");
   assert.equal(raise.env?.SHARDS_RESULT, "${{ needs.clock-sweep.result }}");
-  assert.equal(step(REPORT_JOB, "Open one needs-human issue per NEW drifting suite").if, "failure() && github.event_name != 'pull_request'");
+  assert.equal(step(REPORT_JOB, "Open one needs-human issue per NEW drifting suite").if, "failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'");
   const resolve = step(REPORT_JOB, "Close this job's needs-human issue once it recovers");
-  assert.equal(resolve.if, "success() && github.event_name != 'pull_request'");
+  assert.equal(resolve.if, "success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'");
   // The resolver requires the shards to have succeeded THROUGH the merge step it follows: that step
   // exits 0 only when every shard uploaded a complete results file that agrees with the others
   // (the missing-shard and disagreement cases above), so success() here cannot outrun a failed shard.
@@ -448,7 +448,7 @@ test("W1-T5102: the merge job delivers and resolves under the same guards as bef
   assert.ok(at("Merge the shard reports and classify") < at("Close this job's needs-human issue once it recovers"));
   assert.equal(REPORT_JOB.steps.filter((s) => s.uses?.startsWith("actions/download-artifact@")).length, 1);
   assert.equal(step(REPORT_JOB, "Upload the sweep report").if, "always()");
-  assert.equal(REPORT_JOB.permissions?.issues, "write");
+  assert.equal(REPORT_JOB.permissions?.issues, undefined);
   for (const s of SHARD_JOB.steps) assert.ok(!/needs-human-issue|clock-sweep-deliver/.test(s.run ?? ""), `shard step "${s.name}" delivers nothing`);
 });
 
