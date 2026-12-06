@@ -16,14 +16,54 @@ function servedNoModel(row: Record<string, unknown>): boolean {
   return input === 0 && output === 0 && usageObserved && row.served_model == null;
 }
 
-/** The gardener's three-sigma noise rule for a constant fit to one model's successful durations. */
-export function reviewerDurationTail(rows: readonly Record<string, unknown>[], model: string): number | undefined {
-  const durations = rows.flatMap((row) => {
+/** How many of a model's latest calls the bound is fit to. MEASURED on the fleet's review status timelines: from the
+ *  merge of W1-T14038 (Dec 2 12:20 UTC) to Dec 5 14:00 UTC, 139 of 679 review runs (20%) were taken over as "owner
+ *  proven dead", against 19 of 915 (2%) in the four days before, and those runs held 24% of review lane time. The
+ *  remudero-ops withheld-verdict holds (#2668, #2702, #3032) name every withheld attempt in those chains
+ *  reviewer-duration-tail. A fit to the whole live ledger is fixed at what a quiet host takes, so when a burst slows
+ *  every review, the slow ones are stopped and rerun from the start, on the host that is already short of lanes.
+ *  A fit to the latest calls judges a run against what reviews take now. Simulated on lognormal durations (sigma 0.3 to
+ *  0.6) slowed to twice their time, a fit to 600 earlier calls stops 27% to 51% of runs, and a fit to the latest 50 with
+ *  stops counted stops 2% to 6%, the same as with no slowdown. */
+export const REVIEWER_TAIL_RECENT_CALLS = 50;
+
+/** The row each duration-tail stop writes (src/cli/commands/review.ts) when it aborts the reviewer. */
+export const REVIEWER_TAIL_STOPPED_STEP = "review.reviewer.tail_stopped";
+
+/** Names a record-only judge's rows: they carry the shadow step name (W1-T15438), marked `record_only: true`, or, for a row
+ *  written before that mark, known by its run's own receipt row. A comparison shadow's rows are a diagnostic and are not
+ *  a review call of the model, so they never train the bound. */
+export type ReviewerTailRecordOnlyNames = { shadowStep: (step: string) => string; receiptStep: string };
+
+/** The gardener's three-sigma noise rule for a constant fit to one model's latest calls. A call the tail stopped is
+ *  counted at the time it had run when stopped: it needed at least that long, and leaving it out fits the bound only to
+ *  the calls that already fit under it, so it could never move up while it stops runs. A record-only judge's calls count
+ *  like the posting host's. Stops older than the model's oldest completion still in the ledger are left out: rotation
+ *  keeps the newest rows of each step across every model, so once another model's completions push this model's out,
+ *  only its older stops would be left, and a fit to stops alone says nothing about what its reviews take now. */
+export function reviewerDurationTail(
+  rows: readonly Record<string, unknown>[], model: string, recordOnly?: ReviewerTailRecordOnlyNames,
+): number | undefined {
+  const recordedRuns = new Set(recordOnly === undefined ? [] : rows.flatMap((row) =>
+    row.step === recordOnly.receiptStep && typeof row.run_id === "string" ? [row.run_id] : []));
+  const judged = (row: Record<string, unknown>) => row.record_only === true ||
+    (typeof row.run_id === "string" && recordedRuns.has(row.run_id));
+  const isStep = (row: Record<string, unknown>, step: string) => row.step === step ||
+    (recordOnly !== undefined && row.step === recordOnly.shadowStep(step) && judged(row));
+  const calls = rows.flatMap((row) => {
+    if (row.routed_model !== model) return [];
+    if (isStep(row, REVIEWER_TAIL_STOPPED_STEP)) {
+      const stopped = row.observed_duration_ms;
+      return typeof stopped === "number" && Number.isFinite(stopped) && stopped > 0 ? [{ ms: stopped, stopped: true }] : [];
+    }
     const ms = row.worker_duration_ms;
-    return row.step === "review.reviewer" && row.routed_model === model && row.subtype === "success" &&
+    return isStep(row, "review.reviewer") && row.subtype === "success" &&
       (row.verdict === undefined || row.verdict === "success") && row.worker_exit !== "signal" && !servedNoModel(row) &&
-      typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? [ms] : [];
+      typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? [{ ms, stopped: false }] : [];
   });
+  const firstCompletion = calls.findIndex((call) => !call.stopped);
+  const durations = (firstCompletion < 0 ? [] : calls.slice(firstCompletion))
+    .slice(-REVIEWER_TAIL_RECENT_CALLS).map((call) => call.ms);
   if (durations.length < MIN_POINTS) return undefined;
   const center = median(durations);
   const noise = 1.4826 * median(durations.map((ms) => Math.abs(ms - center)));

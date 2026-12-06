@@ -182,8 +182,7 @@ test("W1-T15105 criterion 3: invariant:public-plan-otherwise — an ask naming a
   assert.equal(publicOnly.reads.referent, 0, "the Inbox pass read no catalog");
 });
 
-// A decline lapses on the public plan only (main's lapse rule, unchanged): an ops task's declined ask holds whatever its
-// ops dependency reads, so no ledger rotation or unnamed ops dependency can reopen it. Ops decline lapse is its own task.
+// Ops declines now read their dependencies as the verify-human judge does; the verbs still record the summary.
 const OPS_DEP = "W1-T5";
 const judgedAsk = (deps: 0 | 1): Proposal => ({ id: PARKED_ASK, evidenceAnchors: [],
   summary: `${OPS_PARKED} was filed \`verify: human\`.\nJudge provenance: decision=needs_operator; observed_state=${OPS_PARKED}:deps=${deps}:cited=0.\n\nA parked ask.` });
@@ -196,13 +195,18 @@ const declinedStates = async (deps: PanelGraphDeps) => [states(deps).get(PARKED_
 const recordedState = (ledgerPath: string) => readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean)
   .map(line => JSON.parse(line) as Record<string, unknown>).find(row => row.step === "panel.proposal_declined")?.observed_state;
 
-test("W1-T15105: an ops task's declined ask holds as main holds it, whatever its ops dependency reads", async (t) => {
+test("W1-T15105: an ops task's decline follows its dependency flag while the verb records the summary", async (t) => {
   const held = [{ state: "declined", reopenedBecause: undefined }, { state: "declined", reopenedBecause: undefined }];
   for (const [recorded, status] of [[0, "merged"], [1, "queued"], [0, "queued"], [1, "merged"]] as const) {
     const world = fixture(t, [judgedAsk(recorded)], dependsOn(OPS_DEP, status));
     appendFileSync(world.ledgerPath, declineRow(recorded));
     assert.ok(projectInboxPlan(world.deps, corePlan, undefined, () => [judgedAsk(recorded)]).askPlan.byId.has(OPS_PARKED), "the ask is judged on W1-T9");
-    assert.deepEqual(await declinedStates(world.deps), held, `recorded deps=${recorded}, W1-T5 ${status}: the decline holds`);
+    const results = await declinedStates(world.deps);
+    if (recorded === (status === "merged" ? 1 : 0)) assert.deepEqual(results, held, "an unchanged dependency flag holds");
+    else for (const result of results) {
+      assert.notEqual(result.state, "declined", `recorded deps=${recorded}, W1-T5 ${status}: the decline lapses`);
+      assert.ok(result.reopenedBecause);
+    }
   }
   // The decline verb records the state the ask was given on, as main does, and reads no catalog to do it.
   for (const wired of [true, false]) {

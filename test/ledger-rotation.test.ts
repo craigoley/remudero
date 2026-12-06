@@ -1,6 +1,6 @@
 // @census-reads: src/ test/ledger-rotation.test.ts — the ledger source it copies and mutates, and its own text.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   copyFileSync,
   cpSync,
@@ -37,8 +37,10 @@ import type { IssueGateway } from "#src/lib/escalate.js";
 import { isRatifiedInLedger } from "#src/lib/inbox.js";
 import { priorEscalatedAlertIds } from "#src/lib/ops.js";
 import { alreadyFiledForSignature } from "#src/lib/coverage-improvement.js";
-import { parseWhitelistedProof, narrowNameFilteredArgs } from "#src/lib/review.js";
+import { parseWhitelistedProof, narrowNameFilteredArgs, REVIEW_CLAIM_SETTLING_STEPS } from "#src/lib/review.js";
+import { pendingClaimHeldByAnotherRun } from "#src/cli/commands/review.js";
 import { verifyStalledTask, type StallEvidence } from "#src/lib/stall-verifier.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // ── W1-T209: "the ledger grows unbounded with no archival, and any rotation that hides a
 // decision-relevant line silently zeroes the dispatch breaker it also backs" (RECON R-9,
@@ -155,6 +157,53 @@ test("security decision receipts exported by the consumer belong to the live ret
     assert.equal(typeof step, "string", `${name} names a ledger receipt`);
     assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(step as string), `${step} is consumed by the live-only sweep and must survive rotation`);
   }
+});
+
+const reviewSettlements = [
+  { step: "review.stood_down", runId: "review-PR42-1" },
+  { step: "review.replay_input", runId: "review-PR42-2" },
+  { step: "review.skipped_closed_lifecycle", runId: "review-PR42-3" },
+] as const;
+const stillReviewing = "review-PR42-4";
+const reviewHead = "a".repeat(40);
+
+function rotateReviewClaims(t: TestContext) {
+  const ledgerPath = join(ownedFixtureDir(t, "review-claim-rotation").dir, "ledger.ndjson");
+  const notice = { task_id: "PR-42", head_sha: reviewHead };
+  const pending = [...reviewSettlements.map(({ runId }) => runId), stillReviewing]
+    .map(runId => ({ ...notice, step: "review.pending_posted", run_id: runId }));
+  const settlements = reviewSettlements.map(({ step, runId }) => ({ ...notice, step, run_id: runId }));
+  const noise = Array.from({ length: 250 }, (_, index) => noiseLine(index));
+  writeFileSync(ledgerPath, [...pending.map(row => JSON.stringify(row)), ...settlements.map(row => JSON.stringify(row)), ...noise].join("\n") + "\n");
+
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 2000 }).rotated, true);
+  return readLedgerLines(ledgerPath);
+}
+
+test("review settlement rows survive rotation when noise rows are evicted", (t) => {
+  const live = rotateReviewClaims(t);
+  assert.ok(live.some(row => row.step === "review.pending_posted" && row.run_id === stillReviewing));
+  assert.ok(!live.some(row => row.step === "ci.polling"), "the rotation must remove ordinary poll rows");
+  for (const { step, runId } of reviewSettlements) {
+    assert.ok(live.some(row => row.step === step && row.run_id === runId), `${step} must remain in the live ledger`);
+  }
+});
+
+test("a review run settled before rotation is not held by pendingClaimHeldByAnotherRun after rotation", (t) => {
+  const live = rotateReviewClaims(t);
+  const heldBy = (owner: string) => pendingClaimHeldByAnotherRun(
+    { posted: false, reason: `already pending (owned by run ${owner})` }, "review-PR42-5", live, reviewHead,
+  );
+  for (const { step, runId } of reviewSettlements) {
+    assert.equal(heldBy(runId), undefined, `${step} must settle the claim at this head`);
+  }
+  assert.match(heldBy(stillReviewing) ?? "", /holds this head's remudero-review claim/);
+});
+
+test("DECISION_RELEVANT_LEDGER_STEPS: derived from consumers for review claim settlement", () => {
+  const required = new Set(["review.pending_posted", ...REVIEW_CLAIM_SETTLING_STEPS, ...sweepModule.REVIEW_RUN_SETTLED_STEPS]);
+  assert.ok(required.has("review.replay_input"), "the deciding readers must expose the replay settlement step");
+  assert.deepEqual([...required].filter(step => !DECISION_RELEVANT_LEDGER_STEPS.has(step)), []);
 });
 
 // ── W1-T1017: `review.unwired_advisory` (W1-T322's SHIPS-UNWIRED advisory floor) was absent
