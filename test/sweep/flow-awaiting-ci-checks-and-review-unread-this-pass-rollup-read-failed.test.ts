@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { GhPaceFloorStandDownError } from "#src/lib/github-transport.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { buildRereadPrAtAct } from "#src/run-task.js";
@@ -107,7 +106,7 @@ test("W1-T13329: a rate-limit refusal ends this pass's re-reads", async () => {
   const asked: number[] = [];
   const run = await sweep([unread(401), unread(402)], () => async (pr) => {
     asked.push(pr.prNumber);
-    throw new GhPaceFloorStandDownError({ resource: "core", remaining: 0, limit: 5000 });
+    throw Object.assign(new Error("gh failed"), { status: 1, stderr: "gh: API rate limit exceeded (HTTP 403)" });
   });
   assert.deepEqual(asked, [401]);
   assert.equal(run.disposed(402)?.rollup_unreadable, true);
