@@ -977,7 +977,7 @@ export function rotationWindowExcludedThroughMs(stateDir: string, windowMs: numb
 
 /** The line-matching half every raw union read shares: the pattern, step and keep filters and the exact-line dedupe,
  *  accumulated into `rawLines` one buffer (or one slice of one) at a time. */
-function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawLines: string[]; scan: (buf: Buffer, start?: number, maxLines?: number) => number } {
+function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawLines: string[]; scan: (buf: Buffer, start?: number, maxLines?: number) => number; checkpoint: () => () => void } {
   const stepFilter = rawLineStepFilter(opts.step);
   const seen = new Set<string>();
   const rawLines: string[] = [];
@@ -1011,7 +1011,15 @@ function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawL
     }
     return start;
   };
-  return { rawLines, scan };
+  const checkpoint = (): (() => void) => {
+    const length = rawLines.length;
+    const bytes = kept.bytes;
+    return () => {
+      for (const line of rawLines.splice(length)) seen.delete(line);
+      kept.bytes = bytes;
+    };
+  };
+  return { rawLines, scan, checkpoint };
 }
 
 export function readLedgerUnionRawLinesSync(
@@ -1158,7 +1166,7 @@ export async function readLedgerUnionRawLinesAsync(
   // read for want of a manifest never reaches the caller.
   const keepInWindow = opts.keep;
   const site = memoCreationSite();
-  const { rawLines, scan } = rawLineCollector(maximumTs === undefined ? opts : {
+  const { rawLines, scan, checkpoint } = rawLineCollector(maximumTs === undefined ? opts : {
     ...opts,
     keep: (line: string) => (keepInWindow?.(line) ?? true) && lineStampedWithin(line, minimumTs, maximumTs),
   }, site);
@@ -1199,6 +1207,7 @@ export async function readLedgerUnionRawLinesAsync(
       }
     }
     let buf: Buffer | undefined;
+    const restore = checkpoint();
     try {
       if (entry.form === "gzip") filesRead += 1;
       if (entry.form === "gzip") await pipeline(nodeCreateReadStream(entry.path, { highWaterMark: 1 << 20 }), createGunzip({ chunkSize: 1 << 20 }), scanStream);
@@ -1206,6 +1215,7 @@ export async function readLedgerUnionRawLinesAsync(
       if (buf !== undefined) filesRead += 1;
     } catch {
       // deliberate: archive read failures are reported through unread rather than thrown, as the sync read does.
+      restore();
       unread.push(entry.path);
       return;
     }

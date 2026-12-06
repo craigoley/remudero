@@ -2443,12 +2443,15 @@ function isOpsCatalogTask({ catalog, sourcePath }: { catalog?: unknown; sourcePa
 }
 
 /** W1-T13958: `task` without a `sourcePath` the core head cannot hold. A core-catalog task's
- *  core plan shard path is kept (invariant core-task-source-kept). */
+ *  core plan shard path is kept (invariant core-task-source-kept).
+ *  W1-T16219: on the sweep and `rmd fix` paths the ops blob label is the task's ONLY ops marker, so dropping it must
+ *  keep the fact it carried: an ops task leaves with `catalog: "ops"`, or the in-round review treats it as public and
+ *  posts its derived reasons, inline notes and follow-ups on the public PR (W1-T12207). */
 export function withoutOpsCatalogSource<T extends object>(task: T): T {
   const { sourcePath, catalog } = task as T & { sourcePath?: unknown; catalog?: unknown };
-  if (!isOpsCatalogTask({ catalog, sourcePath }) || sourcePath === undefined) return task;
+  if (!isOpsCatalogTask({ catalog, sourcePath })) return task;
   const { sourcePath: _opsSourcePath, ...withoutSource } = task as T & { sourcePath?: unknown };
-  return withoutSource as T;
+  return { ...withoutSource, catalog: "ops" } as T;
 }
 
 export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
