@@ -36,7 +36,7 @@ test("W1-T16224 criterion 1: a fresh prime retires each idle, unreferenced, unop
   assert.equal(existsSync(join(dir, old)), false, "the idle seed is removed");
   assert.equal(existsSync(join(dir, fresh)), true, "the seed just primed stays");
   assert.equal(existsSync(join(dir, held)), true, "a seed a process holds open stays");
-  assert.deepEqual(JSON.parse(lines[0]!), { seed_retire: { retired: [join(dir, old)], kept: 2 } });
+  assert.deepEqual(JSON.parse(lines[0]!), { seed_retire: { retired: [join(dir, old)], kept: 2, reasons: { "used within six hours": 1, "open file or process": 1 } } });
 
   // the CLI's prime runs the sweep only after it installed a new seed
   const calls: string[] = [];
@@ -58,4 +58,29 @@ test("W1-T16224 criterion 2: a sweep that cannot run reports why and never fails
   assert.deepEqual(retireSeedsAfterPrime(dir, refused, undefined, (line: string) => lines.push(line)), []);
   assert.deepEqual(JSON.parse(lines[0]!), { seed_retire: { error: "not a dependency seed store" } });
   assert.equal(existsSync(join(dir, "a".repeat(64))), true);
+
+  // a sweep that runs but cannot judge a seed (no open-file scan) names that reason, not a bare count
+  lines.length = 0;
+  const noScan = () => { throw new Error("administrator open-file scan required"); };
+  assert.deepEqual(retireSeedsAfterPrime(dir, undefined, noScan, (line: string) => lines.push(line)), []);
+  assert.deepEqual(JSON.parse(lines[0]!), {
+    seed_retire: { retired: [], kept: 1, reasons: { "unverified: administrator open-file scan required": 1 } },
+  });
+  assert.equal(existsSync(join(dir, "a".repeat(64))), true, "an unjudged seed is kept");
+
+  // a non-Error throw still carries its reason, and an unwritable report never throws
+  lines.length = 0;
+  retireSeedsAfterPrime(dir, () => { throw "store busy"; }, undefined, (line: string) => lines.push(line));
+  assert.deepEqual(JSON.parse(lines[0]!), { seed_retire: { error: "store busy" } });
+  assert.deepEqual(retireSeedsAfterPrime(dir, refused, undefined, () => { throw new Error("EPIPE"); }), []);
+
+  // the CLI prime still exits 0 when its retire step throws, and says why on one stderr line
+  const out = console.log, err = console.error, errors: string[] = [];
+  console.log = () => {};
+  console.error = (line: string) => { errors.push(line); };
+  try {
+    const primed = { status: "materialized", key: "b".repeat(64), installed: true };
+    assert.equal(main(["prime", "/checkout", "--root", dir], { materialize: () => primed, retire: refused }), 0);
+  } finally { console.log = out; console.error = err; }
+  assert.deepEqual(errors.map(line => JSON.parse(line)), [{ seed_retire: { error: "not a dependency seed store" } }]);
 });

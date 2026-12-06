@@ -228,15 +228,20 @@ export function cleanupOwnedScratch(path, { owner, receipt, apply = false, isOpe
  * owner's own lsof in an owner-only store, else a fresh root scan), so the seed just primed always stays. Never
  * fails the prime: the outcome, or the reason it could not run, is one stderr line. */
 export function retireSeedsAfterPrime(root, sweep = sweepDependencySeeds, isOpen = seedIsOpen, report = line => console.error(line)) {
+  let line, retired = [];
   try {
     const results = sweep(root, { apply: true, isOpen });
-    const retired = results.filter(r => r.action === 'remove').map(r => r.seed);
-    report(JSON.stringify({ seed_retire: { retired, kept: results.length - retired.length } }));
-    return retired;
+    retired = results.filter(r => r.action === 'remove').map(r => r.seed);
+    // A seed the sweep could not judge (e.g. no open-file scan) is kept; its reason is the line's, not a bare count.
+    const reasons = {};
+    for (const r of results) if (r.action !== 'remove') reasons[r.reason] = (reasons[r.reason] ?? 0) + 1;
+    line = { seed_retire: { retired, kept: results.length - retired.length, reasons } };
   } catch (error) {
-    report(JSON.stringify({ seed_retire: { error: error.message } }));
-    return [];
+    line = { seed_retire: { error: error instanceof Error ? error.message : String(error) } };
   }
+  // The report is best-effort: a closed stderr must not fail the prime that already printed its result.
+  try { report(JSON.stringify(line)); } catch { /* the prime's own stdout line already carries its outcome */ }
+  return retired;
 }
 
 export function main(argv = process.argv.slice(2), { materialize = materializeDependencySeed, retire = retireSeedsAfterPrime } = {}) {
@@ -265,7 +270,9 @@ export function main(argv = process.argv.slice(2), { materialize = materializeDe
       root, sourceDir: flag('--source'), proof: args.includes('--proof'), requester: flag('--requester'),
     });
     console.log(JSON.stringify(primed));
-    if (primed.status === 'materialized' && primed.installed) retire(root);
+    if (primed.status === 'materialized' && primed.installed) {
+      try { retire(root); } catch (error) { console.error(JSON.stringify({ seed_retire: { error: error instanceof Error ? error.message : String(error) } })); }
+    }
   } else if (command === 'report') {
     if (args.includes('--apply')) throw new Error('report is read-only; --apply is not accepted');
     console.log(JSON.stringify(observeDependencySeedReuse(root), null, 2));
