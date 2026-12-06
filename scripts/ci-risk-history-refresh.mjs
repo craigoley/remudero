@@ -38,11 +38,17 @@ export function pullRequestKey(run, resolvePr = () => undefined, repo = undefine
   const source = run.head_repository?.full_name ?? "";
   const fork = source !== "" && source.toLowerCase() !== repo?.toLowerCase();
   const number = fork ? resolvePr(source, run.head_branch, run.created_at) : undefined;
+  if (number === AMBIGUOUS) return AMBIGUOUS;
   return number === undefined ? `${source}:${run.head_branch}` : `#${number}`;
 }
 
-/** Resolves a fork's head to the pull request open on it at a run's time: one `pulls?head=` listing per source and
- *  branch, the newest pull request created at or before the run. */
+/** What a resolver returns for a fork run that more than one pull request was open on (the same head against two
+ *  bases): GitHub attaches no number to a fork's run, so nothing says which one CI ran for. */
+export const AMBIGUOUS = Symbol("ambiguous fork run");
+
+/** Resolves a fork's head to the pull request open on it at a run's time (created at or before the run, and not
+ *  closed before it): one `pulls?head=` listing per source and branch. Two such pull requests make the run
+ *  {@link AMBIGUOUS}; none leaves it unresolved. */
 export function pullRequestResolver(repo, gh = ghApiJson) {
   const listed = new Map();
   return (source, branch, createdAt) => {
@@ -51,24 +57,29 @@ export function pullRequestResolver(repo, gh = ghApiJson) {
       const owner = encodeURIComponent(source.split("/")[0]);
       listed.set(key, gh(`repos/${repo}/pulls?state=all&head=${owner}:${encodeURIComponent(branch)}&per_page=100`));
     }
-    const opened = listed.get(key).filter((pr) => pr.created_at <= createdAt)
-      .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
-    return opened[0]?.number;
+    const open = listed.get(key).filter((pr) => pr.created_at <= createdAt && (pr.closed_at == null || pr.closed_at >= createdAt));
+    return open.length > 1 ? AMBIGUOUS : open[0]?.number;
   };
 }
 
-/** One entry per pull request (see {@link pullRequestKey}): its first run that passed or failed. */
+/** One entry per pull request (see {@link pullRequestKey}): its first run that passed or failed. A fork head with
+ *  any {@link AMBIGUOUS} run is dropped whole, since any of its pull requests' first runs may be the ambiguous one;
+ *  the result's `ambiguous` counts those heads. */
 export function firstDecidingRuns(runs, resolvePr = undefined, repo = undefined) {
   const byPullRequest = new Map();
+  const headOf = (run) => `${run.head_repository?.full_name ?? ""}:${run.head_branch}`;
+  const ambiguousHeads = new Set();
   for (const run of runs) {
     if (run.status !== "completed" || (run.conclusion !== "success" && run.conclusion !== "failure")) continue;
     const key = pullRequestKey(run, resolvePr, repo);
+    if (key === AMBIGUOUS) { ambiguousHeads.add(headOf(run)); continue; }
     const held = byPullRequest.get(key);
     if (held === undefined || run.created_at < held.created_at) byPullRequest.set(key, run);
   }
-  return [...byPullRequest.values()]
+  const firsts = [...byPullRequest.values()].filter((run) => !ambiguousHeads.has(headOf(run)))
     .map((run) => ({ branch: run.head_branch, sha: run.head_sha, createdAt: run.created_at, failed: run.conclusion === "failure" }))
     .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+  return Object.assign(firsts, { ambiguous: ambiguousHeads.size });
 }
 
 /** A labelled pull request's diff facts: the per-file counts W1-T16022 scores. */
@@ -184,6 +195,25 @@ export function fitWindow(prs) {
 
 const score = (fit, row) => 1 / (1 + Math.exp(-row.reduce((sum, v, i) => sum + v * fit.coefficients[i], fit.intercept)));
 
+/** Why this window cannot be fitted and measured, or undefined when it can: every logistic fit (the whole window's
+ *  newest 30%, and the newest 30% of the oldest 85% the time-split AUC fits) and the newest 15% it scores must hold
+ *  both a pass and a failure, or the intercept has no finite optimum and the AUC no meaning. */
+export function oneClassSlice(prs) {
+  const { older, newer } = aucSplit(prs);
+  const fitSlice = (window) => window.slice(Math.floor(window.length * 0.7));
+  for (const [name, slice] of [["the newest 30% the model is fitted on", fitSlice(prs)],
+    ["the newest 30% of the oldest 85% the time-split fit uses", fitSlice(older)], ["the newest 15% the time-split AUC scores", newer]]) {
+    const fails = slice.filter((pr) => pr.failed).length;
+    if (fails === 0 || fails === slice.length) return `${name} (${slice.length} pull requests) holds only ${fails === 0 ? "passes" : "failures"}`;
+  }
+  return undefined;
+}
+
+/** True when every number a candidate carries is finite. */
+export function finiteModel(model) {
+  return [model.prior, model.intercept, model.timeSplitAuc, ...model.coefficients].every(Number.isFinite);
+}
+
 /** The time-split AUC's halves: the oldest 85% it fits and the newest 15% it scores. */
 export function aucSplit(prs) {
   const cut = Math.floor(prs.length * AUC_TRAIN_SHARE);
@@ -275,8 +305,21 @@ export function landsOn(out, live) {
   return landingPath(out) === landingPath(live);
 }
 
+/** The worktree root holding `dir`, so the live model path is the same from any subfolder; `dir` itself when git
+ *  names none (not a checkout). */
+export function worktreeRoot(dir, git = gitOut) {
+  let top = "";
+  try {
+    top = String(git(dir, ["rev-parse", "--show-toplevel"]) ?? "").trim();
+  } catch {
+    // Not an erasure: outside a git checkout the --checkout folder is taken as given.
+    top = "";
+  }
+  return top === "" ? dir : top;
+}
+
 /** Runs the refresh and returns the exit code: 0 written; 2 bad usage, a candidate destination on the live model,
- *  too few pull requests, or a window whose newest 15% holds one class only. */
+ *  too few pull requests, a window with a one-class fit or holdout slice, or a fit that is not finite. */
 export function runRefresh(argv, io = {}) {
   const value = (flag, fallback) => { const at = argv.indexOf(flag); return at === -1 ? fallback : argv[at + 1]; };
   const known = new Set(["--days", "--repo", "--out", "--write", "--checkout"]);
@@ -288,7 +331,7 @@ export function runRefresh(argv, io = {}) {
     log(`usage: node --import tsx scripts/ci-risk-history-refresh.mjs [--days <n>] [--repo owner/name] [--out <file>] [--write] [--checkout <dir>]${bad ? ` (unexpected ${bad})` : ""}`);
     return 2;
   }
-  const checkout = value("--checkout", ".");
+  const checkout = worktreeRoot(value("--checkout", "."), io.git);
   const out = outArg === "" ? join(checkout, CANDIDATE_MODEL_PATH) : outArg;
   const live = join(checkout, LIVE_MODEL_PATH);
   if (landsOn(out, live)) {
@@ -300,7 +343,8 @@ export function runRefresh(argv, io = {}) {
   const runs = listWindowRuns(repo, days, now, io.gh);
   const prs = [];
   let skipped = 0;
-  for (const pr of firstDecidingRuns(runs, pullRequestResolver(repo, io.gh), repo)) {
+  const firsts = firstDecidingRuns(runs, pullRequestResolver(repo, io.gh), repo);
+  for (const pr of firsts) {
     const diff = headDiff(checkout, pr.sha, io.git);
     if (diff === undefined) skipped += 1; else prs.push(pullRequestFacts(pr, diff));
   }
@@ -309,17 +353,19 @@ export function runRefresh(argv, io = {}) {
     log(`ci-risk-history-refresh: too few pull requests to fit (${fails} failed, ${prs.length - fails} passed, ${skipped} skipped)`);
     return 2;
   }
-  const { newer } = aucSplit(prs);
-  const newerFails = newer.filter((pr) => pr.failed).length;
-  if (newerFails === 0 || newerFails === newer.length) {
-    log(`ci-risk-history-refresh: the newest 15% (${newer.length} pull requests) holds only ${newerFails === 0 ? "passes" : "failures"};`
-      + ` this window cannot yield a time-split AUC (${fails} failed, ${prs.length - fails} passed); widen --days`);
+  const oneClass = oneClassSlice(prs);
+  if (oneClass !== undefined) {
+    log(`ci-risk-history-refresh: ${oneClass}; this window cannot be fitted and measured (${fails} failed, ${prs.length - fails} passed); widen --days`);
     return 2;
   }
   const model = candidateModel(prs, now);
+  if (!finiteModel(model)) {
+    log(`ci-risk-history-refresh: the fit did not converge to finite values (intercept ${model.intercept}, AUC ${model.timeSplitAuc}); nothing written`);
+    return 2;
+  }
   writeFileSync(out, `${JSON.stringify(model, null, 1)}\n`);
   log(`ci-risk-history-refresh: ${model.version} from ${model.pullRequests} pull requests ${model.window.join("..")}`
-    + ` (${skipped} skipped), time-split AUC ${model.timeSplitAuc}; candidate ${out}`);
+    + ` (${skipped} skipped, ${firsts.ambiguous} ambiguous fork heads dropped), time-split AUC ${model.timeSplitAuc}; candidate ${out}`);
   if (argv.includes("--write")) {
     const { window, pullRequests, timeSplitAuc, ...fields } = model;
     writeFileSync(live, `${JSON.stringify(fields, null, 1)}\n`);

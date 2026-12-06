@@ -15,9 +15,14 @@ type Run = { head_branch: string; head_sha: string; created_at: string; status: 
 type FileLine = { path: string; added: number; deleted: number };
 type Pr = { branch: string; sha: string; createdAt: string; failed: boolean; files: FileLine[] };
 type Tables = { prior: number; paths: Record<string, number[]>; branches: Record<string, number[]> };
+type Resolve = (source: string, branch: string, createdAt: string) => number | symbol | undefined;
 interface RefreshModule {
-  firstDecidingRuns(runs: Run[], resolve?: (source: string, branch: string, createdAt: string) => number | undefined, repo?: string): Omit<Pr, "files">[];
-  pullRequestResolver(repo: string, gh?: (path: string) => unknown): (source: string, branch: string, createdAt: string) => number | undefined;
+  AMBIGUOUS: symbol;
+  firstDecidingRuns(runs: Run[], resolve?: Resolve, repo?: string): Omit<Pr, "files">[] & { ambiguous: number };
+  pullRequestResolver(repo: string, gh?: (path: string) => unknown): Resolve;
+  oneClassSlice(prs: Pr[]): string | undefined;
+  finiteModel(model: { prior: number; intercept: number; timeSplitAuc: number; coefficients: number[] }): boolean;
+  worktreeRoot(dir: string, git?: (checkout: string, args: string[]) => string): string;
   pullRequestFacts(pr: Omit<Pr, "files">, diff: string): Pr;
   historyTables(prs: Pr[]): Tables;
   featureRow(pr: Pr, tables: Tables): number[];
@@ -46,7 +51,7 @@ test("W1-T16041 criterion 1: the history table counts each pull request's first 
   // The first run that passed or failed labels the branch; cancelled, timed-out and running runs are passed over.
   const firsts = m.firstDecidingRuns([run("run-a", 3, "success"), run("run-a", 1, "cancelled"), run("run-a", 2, "failure"),
     run("codex-b", 4, "timed_out"), run("codex-b", 5, "success"), run("plan-c", 6, null, "in_progress"), run("plan-d", 7, "cancelled")]);
-  assert.deepEqual(firsts, [
+  assert.deepEqual([...firsts], [
     { branch: "run-a", sha: "run-a-2", createdAt: "2026-12-05T00:02:00Z", failed: true },
     { branch: "codex-b", sha: "codex-b-5", createdAt: "2026-12-05T00:05:00Z", failed: false },
   ]);
@@ -73,11 +78,26 @@ test("W1-T16041 criterion 1: the history table counts each pull request's first 
   const pullsAsked: string[] = [];
   const resolver = m.pullRequestResolver("o/r", (path) => {
     pullsAsked.push(path);
-    return [{ number: 3, created_at: "2026-12-05T00:09:00Z" }, { number: 4, created_at: "2026-12-05T00:11:30Z" }];
+    return [{ number: 3, created_at: "2026-12-05T00:09:00Z", closed_at: "2026-12-05T00:11:00Z" }, { number: 4, created_at: "2026-12-05T00:11:30Z", closed_at: null }];
   });
   assert.deepEqual([resolver("alice/remudero", "patch-1", "2026-12-05T00:10:00Z"), resolver("alice/remudero", "patch-1", "2026-12-05T00:12:00Z"),
     resolver("alice/remudero", "patch-1", "2026-12-05T00:08:00Z")], [3, 4, undefined]);
   assert.deepEqual(pullsAsked, ["repos/o/r/pulls?state=all&head=alice:patch-1&per_page=100"], "one listing per source and branch");
+
+  // One fork head open against two bases at once: GitHub names neither pull request on the run, so the run is
+  // ambiguous, and every run of that head is dropped and counted rather than credited to the wrong pull request.
+  // A pull request closed before a run is no longer open on it.
+  const twoBases = m.pullRequestResolver("o/r", (path) => !path.includes("head=carol:") ? [] : [{ number: 5, created_at: "2026-12-05T00:01:00Z", closed_at: null },
+    { number: 6, created_at: "2026-12-05T00:02:00Z", closed_at: null }, { number: 2, created_at: "2026-12-04T00:00:00Z", closed_at: "2026-12-04T01:00:00Z" }]);
+  assert.equal(twoBases("carol/remudero", "patch-1", "2026-12-05T00:01:30Z"), 5);
+  assert.equal(twoBases("carol/remudero", "patch-1", "2026-12-05T00:03:00Z"), m.AMBIGUOUS);
+  assert.equal(twoBases("carol/remudero", "patch-1", "2026-12-04T02:00:00Z"), undefined, "a closed pull request is not open on a later run");
+  const carol = (minute: number, conclusion: string): Run =>
+    ({ ...run("patch-1", minute, conclusion), head_repository: { full_name: "carol/remudero" }, pull_requests: [] });
+  const dropped = m.firstDecidingRuns([{ ...carol(1, "failure"), created_at: "2026-12-05T00:01:30Z" }, carol(3, "success"),
+    fork("bob", 4, "success")], twoBases, "o/r");
+  assert.deepEqual(dropped.map((pr) => pr.sha), ["patch-1-4"], "the ambiguous head's runs are all dropped; bob's head stays");
+  assert.equal(dropped.ambiguous, 1);
 
   // Six run- pull requests touch src/lib (two fail, one touching it twice counts once); four docs ones pass.
   const prs: Pr[] = [
@@ -138,6 +158,18 @@ test("W1-T16041 criterion 2: the fitter matches the reference L2 logistic fit on
   windowed.coefficients.forEach((c, i) => assert.ok(Math.abs(c - expected.coefficients[i]!) < 1e-9, `coefficient ${i}: ${c} vs ${expected.coefficients[i]}`));
   assert.ok(Math.abs(windowed.intercept - expected.intercept) < 1e-9);
   assert.ok(leaked.coefficients.some((c, i) => Math.abs(c - windowed.coefficients[i]!) > 1e-3), "a fit on whole-window tables differs");
+
+  // Every slice a fit or the AUC uses must hold both classes. After an outage (every run failing) and a recovery,
+  // the newest 15% holds both, but the newest 30% of the oldest 85% (the time-split fit's slice) holds only failures.
+  assert.equal(m.oneClassSlice(prs), undefined);
+  const outage = prs.map((pr, i) => ({ ...pr, failed: i < 50 ? i % 3 === 0 : i < 85 ? true : i % 2 === 0 }));
+  assert.match(m.oneClassSlice(outage) ?? "", /^the newest 30% of the oldest 85% the time-split fit uses \(26 pull requests\) holds only failures$/);
+  assert.match(m.oneClassSlice(prs.map((pr, i) => ({ ...pr, failed: i < 70 ? i % 2 === 0 : false }))) ?? "", /^the newest 30% the model is fitted on .* holds only passes$/);
+  assert.match(m.oneClassSlice(prs.map((pr, i) => ({ ...pr, failed: i < 85 ? i % 2 === 0 : true }))) ?? "", /^the newest 15% the time-split AUC scores \(15 pull requests\) holds only failures$/);
+  const finite = { prior: 0.2, intercept: 0.1, timeSplitAuc: 0.7, coefficients: [1, 2] };
+  assert.equal(m.finiteModel(finite), true);
+  assert.equal(m.finiteModel({ ...finite, intercept: Number.NaN }), false);
+  assert.equal(m.finiteModel({ ...finite, coefficients: [1, Number.POSITIVE_INFINITY] }), false);
 });
 
 test("W1-T16041 criterion 3: the refresh writes a dated candidate and leaves the live model file alone without --write", async (t) => {
@@ -169,7 +201,7 @@ test("W1-T16041 criterion 3: the refresh writes a dated candidate and leaves the
   assert.equal(candidate.coefficients.length, 7);
   assert.deepEqual(Object.keys(candidate.branches), ["docs", "run"]);
   assert.equal(readFileSync(livePath, "utf8"), "{\"version\":\"live\"}\n", "the live model is untouched without --write");
-  assert.match(lines[0]!, /from 120 pull requests 2026-12-04\.\.2026-12-05 \(0 skipped\), time-split AUC/);
+  assert.match(lines[0]!, /from 120 pull requests 2026-12-04\.\.2026-12-05 \(0 skipped, 0 ambiguous fork heads dropped\), time-split AUC/);
 
   // --write replaces the live file with the model fields only.
   assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--repo", "o/r", "--write"], { gh, git, now, log: () => {} }), 0);
@@ -218,16 +250,25 @@ test("W1-T16041 criterion 3: the refresh writes a dated candidate and leaves the
       assert.deepEqual(listed, [], "refused before any listing");
     }
   }
+  // From a subfolder of the checkout, the live model is still the worktree root's: git names the root, so a
+  // destination climbing out of scripts/ onto the live file is refused too.
+  mkdirSync(join(root, "scripts"));
+  const rootGit = (checkout: string, args: string[]) => (args[0] === "rev-parse" ? `${root}\n` : git(checkout, args));
+  const climbed: string[] = [];
+  assert.equal(m.runRefresh(["--days", "1", "--checkout", join(root, "scripts"), "--repo", "o/r", "--out", `${join(root, "scripts")}/../src/lib/ci-risk-model.json`],
+    { gh, git: rootGit, now, log: (l) => climbed.push(l) }), 2);
+  assert.match(climbed[0]!, /resolves to the live model/);
   assert.equal(readFileSync(livePath, "utf8"), liveBefore, "the live model is untouched by every refused destination");
   assert.equal(existsSync(join(fresh, m.LIVE_MODEL_PATH)), false, "no live model is created through a dangling link");
 
   // Enough of each class overall, but the newest 15% only passed: no AUC is possible, so nothing is written.
+  // (oneClassSlice's other slices are pinned in criterion 2.)
   const late = runs.map((r, i) => ({ ...r, conclusion: i < 100 && i % 4 === 0 ? "failure" : "success" }));
   const lateOut = join(root, "late.json");
   const lateLines: string[] = [];
   assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--repo", "o/r", "--out", lateOut],
     { gh: (path) => ({ workflow_runs: late.filter((r) => path.includes(`created=${r.created_at.slice(0, 10)}`)) }), git, now, log: (l) => lateLines.push(l) }), 2);
-  assert.match(lateLines[0]!, /the newest 15% \(18 pull requests\) holds only passes; this window cannot yield a time-split AUC \(25 failed, 95 passed\)/);
+  assert.match(lateLines[0]!, /the newest 15% the time-split AUC scores \(18 pull requests\) holds only passes; this window cannot be fitted and measured \(25 failed, 95 passed\)/);
   assert.equal(existsSync(lateOut), false);
 });
 
@@ -246,4 +287,9 @@ test("W1-T16041 the real git reader diffs exactly the run's head and skips a sha
   assert.equal(m.headDiff(repo, "0".repeat(40)), undefined, "an unfetchable sha is skipped");
   assert.match(m.gitOut(repo, ["rev-parse", "HEAD"]), new RegExp(head));
   assert.throws(() => m.ghApiJson("rate_limit", join(repo, "no-such-binary")), /ENOENT/);
+  // The real worktree-root reader names the checkout from a subfolder, and takes a folder outside any checkout as given.
+  mkdirSync(join(repo, "scripts"));
+  assert.equal(m.worktreeRoot(join(repo, "scripts")), git("rev-parse", "--show-toplevel"));
+  const outside = ownedFixtureDir(t, "ci-risk-refresh-outside").dir;
+  assert.equal(m.worktreeRoot(outside, () => { throw new Error("not a git repository"); }), outside);
 });
