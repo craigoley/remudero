@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parse } from "yaml";
 import { readCiGateRequiredChecks, type CiGateWorkflowReader } from "./ci-gate-required.js";
 import { fixedClock } from "./clock.js";
 import { checkCommitMessage, CONVENTIONAL_LIMITS } from "./commit-message.js";
@@ -302,6 +303,51 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
 }
 
 export type DependabotRetitleOutcome = "fits" | "retitled" | "failed" | "refused";
+
+export function retitleHoldsForRerun(workflowTexts: readonly string[]): boolean {
+  return workflowTexts.some((text) => {
+    const workflow = parse(text);
+    return ["pull_request", "pull_request_target"].some((event) => {
+      const types = workflow?.on?.[event]?.types;
+      return Array.isArray(types) && types.includes("edited");
+    });
+  });
+}
+
+export async function reconcileDependabotTitleForReview(
+  args: Parameters<typeof reconcileDependabotTitle>[0], workflowRoot: string,
+): Promise<{ outcome: DependabotRetitleOutcome; hold: boolean; title: string }> {
+  let title = args.title;
+  const outcome = await reconcileDependabotTitle({ ...args, retitle: async (fitted) => {
+    await args.retitle(fitted);
+    title = fitted;
+  } });
+  let hold = outcome === "failed";
+  if (outcome === "retitled") {
+    const directory = join(workflowRoot, ".github", "workflows");
+    try {
+      const texts = readdirSync(directory).filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+        .map((name) => readFileSync(join(directory, name), "utf8"));
+      hold = retitleHoldsForRerun(texts);
+    } catch (error) {
+      hold = true;
+      args.log("dep-review.retitle_failed", { pr_number: args.prNumber, head_sha: args.headSha,
+        phase: "workflow-read", path: directory, reason: String(error) });
+    }
+  }
+  return { outcome, hold, title };
+}
+
+/** The light pass pays for a dependency head's first decision only; later decisions stay on the full sweep. */
+export function lightPassActionable(
+  disposition: string,
+  pr: { prNumber: number; headSha: string; isDependabot?: boolean; autoMergeArmed?: boolean; reviewState: string },
+  rows: readonly Readonly<Record<string, unknown>>[],
+): boolean {
+  return disposition === "dep-review" && pr.isDependabot === true && pr.autoMergeArmed === true &&
+    pr.reviewState === "none" && !rows.some((row) => row.step === "dep-review.decided" &&
+      row.task_id === `dep-review-PR${pr.prNumber}` && row.head_sha === pr.headSha);
+}
 
 export async function reconcileDependabotTitle(args: {
   statePath: string;

@@ -81,6 +81,8 @@ function todaysArgs(h: Host, container: string): string[] {
     "-v", `${b}/remudero-coverage:/home/node/Remudero/.remudero-coverage`,
     "-v", `${b}/repos:/home/node/Remudero/repos`,
     "-v", `${b}/repos-coverage:/home/node/Remudero/repos/.remudero-coverage`,
+    "-v", `${b}/state-trees/proof-dependency-seeds:/home/node/Remudero/state/proof-dependency-seeds`,
+    "-v", `${b}/state-trees/daemon-slots:/home/node/Remudero/state/daemon-slots`,
     "-v", `${b}/read-model:/home/node/rmd-scratch/read-model`,
     "-v", `${b}/worker-homes:/home/node/rmd-scratch/worker-homes`,
     "-v", `${b}/containers/${container}/tmp:/tmp`,
@@ -139,7 +141,7 @@ test("W1-T9617: with the switch on the daemon checkout mount source is under the
   assert.equal(on.dirs[0], checkout, "the checkout dir is created and recorded like every other scratch dir");
   assert.match(on.note, /the code checkout at .*\/rmd\/rmd-state2\/remudero \(scratch-checkouts on\)/);
   assert.deepEqual(plan(h, "remudero-site-daemon").args.slice(0, 2), ["-v", `${checkout}:${CHECKOUT_DEST}`], "every build daemon, keyed by its own state dir");
-  assert.equal(plan(h, "remudero-daemon", { RMD_SCRATCH_CHECKOUTS: "off" }).args.length, 24, "RMD_SCRATCH_CHECKOUTS=off wins over the switch file");
+  assert.equal(plan(h, "remudero-daemon", { RMD_SCRATCH_CHECKOUTS: "off" }).args.length, 28, "RMD_SCRATCH_CHECKOUTS=off wins over the switch file");
   rmSync(h.env.RMD_SCRATCH_CHECKOUTS_SWITCH);
   assert.equal(plan(h, "remudero-daemon", { RMD_SCRATCH_CHECKOUTS: "on" }).args[1], `${checkout}:${CHECKOUT_DEST}`, "RMD_SCRATCH_CHECKOUTS=on turns it on without the file");
   writeFileSync(h.env.RMD_SCRATCH_CHECKOUTS_SWITCH, "");
@@ -379,7 +381,11 @@ test("W1-T9617: the ledger and state files stay on the state disk", (t) => {
     for (const line of on.binds.split("\n").filter(Boolean)) {
       const [src, dest] = line.split("\t");
       assert.ok(src.startsWith(`${h.scratch}/rmd/`), `${container}: every source is on scratch: ${src}`);
-      assert.ok(dest !== "/home/node/Remudero" && !dest.startsWith("/home/node/Remudero/state"), `${container}: never the state root or state/: ${dest}`);
+      // The one exception under state/: the rebuildable caches SCRATCH_STATE_TREES names, which the nightly backup
+      // already leaves out (test/ledger/rebuildable-state-trees-live-on-scratch.test.ts holds them to that).
+      const cache = ["/home/node/Remudero/state/proof-dependency-seeds", "/home/node/Remudero/state/daemon-slots"].includes(dest);
+      assert.ok(dest !== "/home/node/Remudero" && dest !== "/home/node/Remudero/state" && (cache || !dest.startsWith("/home/node/Remudero/state/")),
+        `${container}: never the state root, state/ or a state file: ${dest}`);
     }
   }
   const prepared = lib(h, `scratch_plan "$1" remudero-daemon && scratch_prepare && echo ok`, [h.state]);

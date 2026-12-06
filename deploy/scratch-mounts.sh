@@ -5,9 +5,10 @@
 #
 # INVARIANT: nothing authoritative moves. Only worktrees, the shared tmp, coverage scratch (the state
 # root's and repos/'s), managed repos (re-cloned on demand), the read model's DB files, the
-# per-spawn worker homes (made and reaped per spawn), each container's /tmp and the HOST-WIDE test
-# slots (one dir for every container and the host, src/lib/test-slot.ts) are bound here;
-# the ledger, lanes, plan and every state file, the read-model switch file included, stay put.
+# per-spawn worker homes (made and reaped per spawn), each container's /tmp, the HOST-WIDE test
+# slots (one dir for every container and the host, src/lib/test-slot.ts) and the rebuildable trees
+# under state/ that SCRATCH_STATE_TREES names are bound here; the ledger, lanes, plan and every
+# other state file, the read-model switch file included, stay put.
 # DARK until RMD_SCRATCH=on or the switch file exists; an unmounted or unwritable scratch root makes
 # the launch run exactly as before and say why. Falsifier: test/scratch-mounts.test.ts.
 #
@@ -43,6 +44,15 @@ SCRATCH_READ_MODEL_DEST="/home/node/rmd-scratch/read-model"
 SCRATCH_WORKER_HOME_DEST="/home/node/rmd-scratch/worker-homes"
 SCRATCH_TEST_SLOT_DEST="/home/node/rmd-scratch/test-slots"
 SCRATCH_MANIFEST_NAME=".scratch-mounts"
+# The trees under <state-dir>/state that are pure caches: the reviewer's lockfile-keyed proof installs
+# (src/lib/review.ts REVIEWER_PROOF_SEED_STORE) and the deploy slots' git checkouts with their reviewer
+# trees (src/lib/daemon-handoff.ts daemonSlotsDir). snapshotState already leaves both out of the
+# nightly backup (src/lib/ledger.ts STATE_BACKUP_EXCLUDED_RELPATHS), yet on the state disk they still
+# took its free space: on 2026-12-06 that backup refused, about 1.1 GB short. Each is bound from
+# <scratch>/rmd/<key>/state-trees/<rel>, so a deallocate empties it and its owner rebuilds it.
+# scratch_retire_state_trees then empties the copy left on the state disk under the mount point.
+SCRATCH_STATE_TREES="proof-dependency-seeds daemon-slots"
+SCRATCH_STATE_TREES_DEST="${SCRATCH_STATE_DEST}/state"
 
 scratch_root() { printf '%s' "${RMD_SCRATCH_ROOT:-/mnt/scratch}"; }
 
@@ -200,12 +210,14 @@ ${base}/tmp	${SCRATCH_STATE_DEST}/tmp
 ${base}/remudero-coverage	${SCRATCH_STATE_DEST}/.remudero-coverage
 ${base}/repos	${SCRATCH_STATE_DEST}/repos
 ${base}/repos-coverage	${SCRATCH_REPOS_COVERAGE_DEST}
+$(for rel in ${SCRATCH_STATE_TREES}; do printf '%s/state-trees/%s\t%s/%s\n' "${base}" "${rel}" "${SCRATCH_STATE_TREES_DEST}" "${rel}"; done)
 ${base}/read-model	${SCRATCH_READ_MODEL_DEST}
 ${base}/worker-homes	${SCRATCH_WORKER_HOME_DEST}
 ${SCRATCH_CONTAINER_TMP}	/tmp
 $(scratch_test_slot_dir)	${SCRATCH_TEST_SLOT_DEST}"
   local src dest
   while IFS='	' read -r src dest; do
+    [ -n "${src}" ] || continue
     SCRATCH_DIRS+=("${src}")
     SCRATCH_ARGS+=(-v "${src}:${dest}")
   done <<EOF
@@ -214,7 +226,7 @@ EOF
   SCRATCH_ARGS+=(-e "RMD_READ_MODEL_DB_DIR=${SCRATCH_STATE_DEST}/state:${SCRATCH_READ_MODEL_DEST}")
   SCRATCH_ARGS+=(-e "RMD_WORKER_HOME_DIR=${SCRATCH_STATE_DEST}:${SCRATCH_WORKER_HOME_DEST}")
   SCRATCH_ARGS+=(-e "RMD_TEST_SLOT_DIR=${SCRATCH_TEST_SLOT_DEST}")
-  SCRATCH_NOTE="on — worktrees, tmp, coverage, repos, the read model, worker homes and /tmp under ${base}; test slots shared at $(scratch_test_slot_dir)"
+  SCRATCH_NOTE="on — worktrees, tmp, coverage, repos, state/{${SCRATCH_STATE_TREES// /,}}, the read model, worker homes and /tmp under ${base}; test slots shared at $(scratch_test_slot_dir)"
   [ -z "${SCRATCH_CODE_DIR}" ] || SCRATCH_NOTE="${SCRATCH_NOTE}; the code checkout at ${SCRATCH_CODE_DIR} (scratch-checkouts on)"
   return 0
 }
@@ -297,6 +309,74 @@ scratch_fresh_tmp() {
   # Never fatal: a launch must not die after the old container is gone; scratch_prepare made it.
   rm -rf "${SCRATCH_CONTAINER_TMP}" 2>/dev/null || true
   mkdir -p "${SCRATCH_CONTAINER_TMP}" 2>/dev/null || true
+  return 0
+}
+
+# Empties the state-disk copy of each SCRATCH_STATE_TREES tree of <state-dir> once nothing reads it:
+# every running container that binds <state-dir> at the state root must also bind that tree from
+# under the scratch root, so the copy is hidden under the mount point in each of them. One that does
+# not (a launch from before the move, a switched-off plan, an ad-hoc `docker run`) keeps the copy,
+# and so do a docker that does not answer and a host with no such container. The directory itself
+# stays: it is the mount point. Prints one line per tree it judges and never fails its caller
+# (host-update.sh's nightly rung runs it before the snapshot's free-space check).
+# Falsifier: test/ledger/rebuildable-state-trees-live-on-scratch.test.ts.
+scratch_retire_state_trees() {
+  local state_dir="${1%/}" real ids id mounts src dest rel tree kb binders refused binds_root binds_tree
+  if ! real="$(cd "${state_dir}" 2>/dev/null && pwd -P)"; then
+    echo "scratch-mounts: retire — ${state_dir} is not a directory; nothing retired"
+    return 0
+  fi
+  if ! ids="$(docker ps -q 2>/dev/null)"; then
+    echo "scratch-mounts: retire — docker ps did not answer; nothing retired under ${real}"
+    return 0
+  fi
+  for rel in ${SCRATCH_STATE_TREES}; do
+    tree="${real}/state/${rel}"
+    if [ -L "${tree}" ] || [ ! -d "${tree}" ]; then continue; fi
+    binders=0
+    refused=""
+    for id in ${ids}; do
+      if ! mounts="$(docker inspect --format '{{range .Mounts}}{{.Source}}{{"\t"}}{{.Destination}}{{"\n"}}{{end}}' "${id}" 2>/dev/null)"; then
+        refused="container ${id} could not be inspected"
+        break
+      fi
+      binds_root=0
+      binds_tree=0
+      while IFS='	' read -r src dest; do
+        [ -n "${dest}" ] || continue
+        if [ "${dest}" = "${SCRATCH_STATE_DEST}" ] && [ "$(cd "${src}" 2>/dev/null && pwd -P)" = "${real}" ]; then binds_root=1; fi
+        if [ "${dest}" = "${SCRATCH_STATE_TREES_DEST}/${rel}" ]; then
+          case "${src}" in "$(scratch_root)/rmd/"*) binds_tree=1 ;; esac
+        fi
+      done <<MOUNTS
+${mounts}
+MOUNTS
+      [ "${binds_root}" -eq 1 ] || continue
+      binders=$((binders + 1))
+      if [ "${binds_tree}" -ne 1 ]; then
+        refused="container ${id} still reads state/${rel} from the state disk"
+        break
+      fi
+    done
+    if [ -n "${refused}" ]; then
+      echo "scratch-mounts: retire — kept ${tree}: ${refused}"
+      continue
+    fi
+    if [ "${binders}" -eq 0 ]; then
+      echo "scratch-mounts: retire — kept ${tree}: no running container binds ${real}"
+      continue
+    fi
+    [ -n "$(find "${tree}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] || continue
+    kb="$(du -sk "${tree}" 2>/dev/null | awk '{ print $1 }')"
+    # Seed generations are written read-only (src/lib/dependency-seeds.ts): make them removable first.
+    chmod -R u+w "${tree}" 2>/dev/null || true
+    find "${tree}" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+    if [ -z "$(find "${tree}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+      echo "scratch-mounts: retire — emptied ${tree} (${kb:-?} KiB; ${binders} container(s) bind it from scratch)"
+    else
+      echo "scratch-mounts: retire — could not fully empty ${tree}; $(du -sk "${tree}" 2>/dev/null | awk '{ print $1 }') KiB left"
+    fi
+  done
   return 0
 }
 

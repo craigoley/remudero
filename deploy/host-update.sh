@@ -1202,6 +1202,20 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
     fi
     snap_roots="$(printf '%s' "${snap_roots}" | awk 'NF && !seen[$0]++')"
   fi
+  # The rebuildable trees under state/ that deploy/scratch-mounts.sh binds from scratch leave a copy
+  # on the state disk, hidden under the mount point. It is emptied here, BEFORE any free-space check
+  # below, once every running container binding that root binds the tree from scratch (the same
+  # disk holds every root, so each root's retirement frees space for all of them). The installed
+  # restore copy may predate the function; then nothing is retired and the rung goes on.
+  RETIRE_SCRATCH_LIB="$(dirname "$0")/scratch-mounts.sh"
+  [ -r "${RETIRE_SCRATCH_LIB}" ] || RETIRE_SCRATCH_LIB="/usr/local/bin/rmd-scratch-mounts"
+  if [ "${DRY_RUN}" -eq 0 ] && [ -r "${RETIRE_SCRATCH_LIB}" ]; then
+    while IFS= read -r snap_root; do
+      [ -n "${snap_root}" ] || continue
+      ( . "${RETIRE_SCRATCH_LIB}" && if declare -F scratch_retire_state_trees >/dev/null; then scratch_retire_state_trees "${snap_root}"; fi ) 2>&1 \
+        | sed 's/^/host-update: /' || true
+    done <<<"${snap_roots}"
+  fi
   while IFS= read -r snap_root; do
     [ -n "${snap_root}" ] || continue
     snap_state="${snap_root}/state"

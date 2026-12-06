@@ -145,7 +145,7 @@ async function review(t: TestContext, samples: Sample[],
     const ladderInput = { prUrl: PR_URL, headSha, reviewInputDigest: incomplete[0]?.review_input_digest as string | undefined };
     const prior = withPriorWithhold && incomplete.length > 0
       ? [{ ...incomplete[0], run_id: "prior-withheld", reason: "required-semantic-error_codex" }] : [];
-    return { verdict, verdicts, spawns, aborted, incomplete, stopped, posted, rows,
+    return { verdict, verdicts, spawns, aborted, incomplete, stopped, posted, rows, headSha,
       withheld: withheldEvaluatorsForInput(ladderInput, rows).attempts,
       ladder: reviewWithheldLadder(ladderInput, [...prior, ...rows]) };
   } finally {
@@ -479,4 +479,15 @@ test("rotation keeps each model's latest calls and stops, so another model's tra
   assert.equal(reviewerDurationTail(live, "other", RECORD_ONLY_NAMES), before.other);
   // A model's stops older than every call it has left never train a bound by themselves.
   assert.equal(reviewerDurationTail([stoppedRow(150), stoppedRow(160), stoppedRow(170), stoppedRow(180)], ROUTED), undefined);
+});
+
+// W1-T16220 — the duration-tail stop wrote its review.reviewer row without the PR and head the other sites carry:
+// 32 of 887 core rows from 2026-12-03 to 2026-12-05 lacked pr_url and head_sha, 19 of them codex signal exits.
+test("W1-T16220 criterion 1: a duration-tail stop's review.reviewer row names its pull request and head", async (t) => {
+  const result = await review(t, [{ ms: 101 }], { withPriorWithhold: true });
+  const reviewer = result.rows.filter(row => row.step === "review.reviewer" && row.subtype === REASON);
+  assert.equal(reviewer.length, 1, "the tail stop wrote its reviewer row");
+  assert.equal(reviewer[0]!.pr_url, PR_URL);
+  assert.equal(reviewer[0]!.pr_number, 14038);
+  assert.equal(reviewer[0]!.head_sha, result.headSha);
 });
