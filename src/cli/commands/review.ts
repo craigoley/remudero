@@ -1745,10 +1745,14 @@ export async function runReview(host: ReviewCommandHost, args: {
   };
   reportPhase("setup");
   const { attributeWorkerStreamEvent, ledgeredNonDispatchSpawn, lintPlanForReview, readHeadShaRest, reviewPostedDescription } = host;
-  const { owner, repo, prUrl, task, report, log, say } = args;
+  const { owner, repo, prUrl, task, report, log: writeRow, say } = args;
   const laneSignal = currentReviewSignal();
   const signal = args.signal && laneSignal ? AbortSignal.any([args.signal, laneSignal]) : args.signal ?? laneSignal;
   const headSha = readHeadShaRest(prUrl);
+  // W1-T15782: every review.reviewer row this review writes names its pull request and head, whichever site writes it;
+  // the duration-tail stop's row was the one the per-site spreads missed (32 of 887 rows, 2026-12-03..05).
+  const log: typeof writeRow = (step, extra) =>
+    writeRow(step, step === "review.reviewer" ? { ...reviewerRowIdentity(prUrl, headSha), ...extra } : extra);
   const recorded = args.recordedDecision;
   let replayInput: ReviewReplayInput = args.reviewReplaySetupInput ?? {
     stage: "setup", plan_only: false, required_semantic: args.requireSemanticReview === true,
@@ -2403,7 +2407,6 @@ export async function runReview(host: ReviewCommandHost, args: {
         };
         log("review.reviewer", {
           // W1-T15782: the row names the pull request and head it reviewed, so it joins without its run_id.
-          ...reviewerRowIdentity(prUrl, headSha),
           session_id: reviewer.sessionId,
           subtype: reviewer.subtype,
           downgrades: semantic.filter((s) => s === false).length,
@@ -2472,8 +2475,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               // Calibration prices each reviewer call by summing `review.reviewer` rows carrying its attempt id.
               // Keep every semantic sample's actual worker cost in that same queryable population.
               log("review.reviewer", {
-                ...reviewerRowIdentity(prUrl, headSha),
-                session_id: extra.sessionId,
+                      session_id: extra.sessionId,
                 subtype: extra.subtype,
                 downgrades: extraSemantic.semantic.filter((vote) => vote === false).length,
                 unable: parseReviewerUnable(extraTranscript, criteria.length).filter((vote) => vote !== undefined).length,

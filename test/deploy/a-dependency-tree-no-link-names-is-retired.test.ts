@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { hashInstallInputs } from "#src/lib/install-hash.js";
 import { worktreeAdd } from "#src/lib/worker.js";
-import { DEPS_TREE_IDLE_MS, linkTargetsUnder, retireUnlinkedDependencyTrees, stampDependencyTreeUse } from "#src/lib/dependency-tree-retire.js";
+import { DEPS_RETIRE_SCAN_MARKER, DEPS_TREE_IDLE_MS, linkTargetsUnder, retireUnlinkedDependencyTrees, retireUnlinkedDependencyTreesAfterReuse, stampDependencyTreeUse } from "#src/lib/dependency-tree-retire.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 type LogLine = { step: string } & Record<string, unknown>;
@@ -172,4 +172,59 @@ test("W1-T15920 criterion 3: the link scan skips the deps root, .git and real no
 
   // stamping is advisory: a refused utimes never throws
   stampDependencyTreeUse(root, Date.now(), () => { throw new Error("EPERM"); });
+});
+
+test("W1-T16223 criterion 1: a reuse retires each older unlinked, unused tree of its package, with no new install", (t) => {
+  const root = newRoot(t);
+  const repoDir = satelliteUnderRoot(root, "remudero-site");
+  const first = join(root, "worktrees", "first");
+  worktreeAdd(repoDir, first, "run-first", "origin/main", {
+    log: () => {}, installDependencies: (dir) => mkdirSync(join(dir, "node_modules", "next"), { recursive: true }),
+  });
+  const current = hashInstallInputs(first);
+  rmSync(first, { recursive: true, force: true });
+  rmSync(join(root, "deps", "remudero-site", DEPS_RETIRE_SCAN_MARKER), { force: true });
+  const unlinked = tree(root, "remudero-site", hex("a"), 3 * 24 * HOUR);
+  const linked = tree(root, "remudero-site", hex("b"), 3 * 24 * HOUR);
+  mkdirSync(join(root, "worktrees", "held"), { recursive: true });
+  symlinkSync(join(linked, "node_modules"), join(root, "worktrees", "held", "node_modules"));
+
+  const logs: LogLine[] = [];
+  const install = (): void => { throw new Error("a reuse must not install"); };
+  worktreeAdd(repoDir, join(root, "worktrees", "reuse"), "run-reuse", "origin/main", { log: (step, x) => logs.push({ step, ...(x ?? {}) }), installDependencies: install });
+  assert.deepEqual(logs.filter((l) => l.step.startsWith("deps.")).map((l) => l.step), ["deps.reused", "deps.retired"]);
+  assert.equal(existsSync(unlinked), false, "the unlinked, unused tree is retired on reuse");
+  assert.equal(existsSync(linked), true, "a linked tree stays");
+  assert.equal(logs.find((l) => l.step === "deps.retired")?.kept, current);
+});
+
+test("W1-T16223 criterion 2: reuse-time retirement runs at most once per idle window, and an unreadable or unwritable marker keeps every tree", (t) => {
+  const recent = oneOld(t);
+  writeFileSync(join(recent.pkgDir, DEPS_RETIRE_SCAN_MARKER), "");
+  assert.deepEqual(retireUnlinkedDependencyTreesAfterReuse(recent.pkgDir, "pkg", hex("f"), { log: recent.log }), []);
+  assert.equal(existsSync(recent.old), true, "a scan inside the window is skipped");
+  assert.deepEqual(recent.logs, []);
+
+  const stale = oneOld(t);
+  const marker = join(stale.pkgDir, DEPS_RETIRE_SCAN_MARKER);
+  writeFileSync(marker, "");
+  const old = new Date(Date.now() - DEPS_TREE_IDLE_MS - HOUR);
+  utimesSync(marker, old, old);
+  assert.deepEqual(retireUnlinkedDependencyTreesAfterReuse(stale.pkgDir, "pkg", hex("f"), { log: stale.log }), [hex("a")]);
+  assert.ok(Date.now() - statSync(marker).mtimeMs < HOUR, "the marker is stamped");
+
+  const unreadable = oneOld(t);
+  const mtimeMs = (p: string): number => {
+    if (p.endsWith(DEPS_RETIRE_SCAN_MARKER)) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    return statSync(p).mtimeMs;
+  };
+  assert.deepEqual(retireUnlinkedDependencyTreesAfterReuse(unreadable.pkgDir, "pkg", hex("f"), { log: unreadable.log, mtimeMs }), []);
+  assert.equal(existsSync(unreadable.old), true);
+  assert.deepEqual(unreadable.logs.map((l) => [l.step, l.reason]), [["deps.retire_deferred", "its scan marker could not be read (EACCES)"]]);
+
+  const unwritable = oneOld(t);
+  const stampScan = (): void => { throw Object.assign(new Error("EROFS"), { code: "EROFS" }); };
+  assert.deepEqual(retireUnlinkedDependencyTreesAfterReuse(unwritable.pkgDir, "pkg", hex("f"), { log: unwritable.log, stampScan }), []);
+  assert.equal(existsSync(unwritable.old), true);
+  assert.deepEqual(unwritable.logs.map((l) => [l.step, l.reason]), [["deps.retire_deferred", "its scan marker could not be written (EROFS)"]]);
 });

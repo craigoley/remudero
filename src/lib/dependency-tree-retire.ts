@@ -34,6 +34,8 @@ export interface RetireIo {
   bytes: (dir: string) => number;
   /** Take an install lock: create the file exclusively, failing EEXIST while an install holds it. */
   takeLock: (path: string) => void;
+  /** Write the package folder's scan marker, so its mtime reads as the last reuse-time retirement. */
+  stampScan: (path: string) => void;
 }
 
 const realIo: RetireIo = {
@@ -45,6 +47,7 @@ const realIo: RetireIo = {
   rename: renameSync,
   bytes: () => 0,
   takeLock: (path) => writeFileSync(path, String(process.pid), { flag: "wx" }),
+  stampScan: (path) => writeFileSync(path, ""),
 };
 
 const errno = (e: unknown): string | undefined => (e as NodeJS.ErrnoException | null)?.code;
@@ -136,4 +139,31 @@ export function retireUnlinkedDependencyTrees(pkgDir: string, packageName: strin
     io.log("deps.retire_failed", { package: packageName, reason: String((e as Error)?.message ?? e) });
   }
   return removed;
+}
+
+/** W1-T16223: the file a reuse-time retirement writes in a package folder. Its mtime is when the last one ran. */
+export const DEPS_RETIRE_SCAN_MARKER = ".retire-scan";
+
+/** Retirement after a REUSE. An install is the only other trigger, and a package whose lockfile does not change never
+ *  installs: on 2026-12-06 the Azure host had written no deps.retired row in three days while six site trees from 11-19 to
+ *  11-23 (about 2.8 GB) waited. Runs at most once per {@link DEPS_TREE_IDLE_MS} per package, so the link scan does not
+ *  follow every reuse. A marker that cannot be read or written is ledgered and the trees stay. Returns the hashes removed. */
+export function retireUnlinkedDependencyTreesAfterReuse(pkgDir: string, packageName: string, keepHash: string, seams: Partial<RetireIo> = {}): string[] {
+  const io: RetireIo = { ...realIo, ...seams };
+  const marker = join(pkgDir, DEPS_RETIRE_SCAN_MARKER);
+  try {
+    if (io.clock.now() - io.mtimeMs(marker) < DEPS_TREE_IDLE_MS) return [];
+  } catch (e) {
+    if (errno(e) !== "ENOENT") {
+      io.log("deps.retire_deferred", { package: packageName, reason: `its scan marker could not be read (${errno(e) ?? String(e)})` });
+      return [];
+    }
+  }
+  try {
+    io.stampScan(marker);
+  } catch (e) {
+    io.log("deps.retire_deferred", { package: packageName, reason: `its scan marker could not be written (${errno(e) ?? String(e)})` });
+    return [];
+  }
+  return retireUnlinkedDependencyTrees(pkgDir, packageName, keepHash, seams);
 }
