@@ -16,7 +16,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -322,7 +322,7 @@ test("W1-T15950 the mutation gate still runs Stryker below the ci-gate wait cap"
   }
 });
 
-test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and refuses what it cannot split", async () => {
+test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and refuses what it cannot split", async (t) => {
   const script = join(repoRoot(), "scripts", "mutation-split.mjs");
   const outputs = (stdout: string) => Object.fromEntries(stdout.trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
   const ok = spawnSync(process.execPath, [script, MUTATED], { cwd: repoRoot(), encoding: "utf8" });
@@ -377,15 +377,24 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
   assert.throws(() => parseSpec("a.ts:1-2,a.ts:3-4"), /appears twice in one half/);
   assert.throws(() => parseSpec("a.ts:1-2,"), /is not a path or a path:start-end range/);
 
+  // Stryker crawls the project before filtering mutate paths. Other suites create and remove
+  // shadow checkouts during that crawl. Use the checked-in config and sources in a private project.
+  const OTHER = "src/lib/block-reason.ts";
+  const configDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-split-config-`));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  mkdirSync(join(configDir, "src/lib"), { recursive: true });
+  for (const file of ["stryker.conf.json", MUTATED, OTHER]) copyFileSync(join(repoRoot(), file), join(configDir, file));
+  writeFileSync(join(configDir, "src/lib/block-excluded.ts"), "export {};\n");
+  writeFileSync(join(configDir, "src/lib/background.ts"), "export {};\n");
+
   // --config: the halves come from every file stryker.conf.json mutates.
-  const fromConfig = spawnSync(process.execPath, [script, "--config", "stryker.conf.json"], { cwd: repoRoot(), encoding: "utf8" });
+  const fromConfig = spawnSync(process.execPath, [script, "--config", "stryker.conf.json"], { cwd: configDir, encoding: "utf8" });
   assert.equal(fromConfig.status, 0, fromConfig.stderr);
   assert.equal(fromConfig.stdout, ok.stdout, "the configured one-file set splits exactly as the file does");
-  const OTHER = "src/lib/block-reason.ts";
   // mutatedFiles asks Stryker's own ProjectReader, which reads from the current directory.
   const selected = async (mutate: unknown) => {
     const previous = process.cwd();
-    process.chdir(repoRoot());
+    process.chdir(configDir);
     try {
       return await mutatedFiles({ mutate });
     } finally {
@@ -401,8 +410,8 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
   const reAdded = await selected(["src/lib/block-*.ts", "!src/lib/block-*.ts", OTHER, MUTATED]);
   assert.deepEqual(reAdded, [OTHER, MUTATED].sort(), "a file excluded and then named again is mutated");
   const wideThenNarrow = await selected(["src/lib/b*.ts", "!src/lib/block-*.ts", OTHER, MUTATED]);
-  assert.ok(wideThenNarrow.includes(OTHER) && wideThenNarrow.includes(MUTATED), "the re-added file and the later file are both selected");
-  assert.ok(wideThenNarrow.filter((f) => f.startsWith("src/lib/block-")).length === 1, "the other excluded files stay excluded");
+  assert.deepEqual(wideThenNarrow, ["src/lib/background.ts", OTHER, MUTATED].sort(),
+    "the unrelated match stays, the explicit file returns, and the other excluded file stays excluded");
   for (const [mutate, why] of [
     [[], /non-empty list of paths or globs/],
     [undefined, /non-empty list of paths or globs/],
@@ -415,11 +424,10 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
 
   // The scope-widening path the mutation baseline documents (review of #21633): a second file in mutate is split
   // across the halves, never refused, and every mutant of both files lands in exactly one half.
-  const configDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}mutation-split-config-`));
-  try {
-    const wide = join(configDir, "stryker.conf.json");
+  {
+    const wide = join(configDir, "wide.json");
     writeFileSync(wide, JSON.stringify({ mutate: ["src/lib/block-*.ts", "!src/lib/block-*.ts", OTHER, MUTATED] }));
-    const split = spawnSync(process.execPath, [script, "--config", wide], { cwd: repoRoot(), encoding: "utf8" });
+    const split = spawnSync(process.execPath, [script, "--config", wide], { cwd: configDir, encoding: "utf8" });
     assert.equal(split.status, 0, split.stderr);
     const halvesOut = outputs(split.stdout);
     const first = parseSpec(halvesOut.first!);
@@ -435,11 +443,9 @@ test("W1-T15950 mutation-split: the CLI writes the split as GitHub outputs, and 
     assert.equal(Number(halvesOut.total), expected, "the total counts both files");
     const bad = join(configDir, "bad.json");
     writeFileSync(bad, JSON.stringify({ mutate: [`${MUTATED}:1-10`] }));
-    const refused = spawnSync(process.execPath, [script, "--config", bad], { cwd: repoRoot(), encoding: "utf8" });
+    const refused = spawnSync(process.execPath, [script, "--config", bad], { cwd: configDir, encoding: "utf8" });
     assert.equal(refused.status, 1);
     assert.match(refused.stderr, /carries a range of its own/);
-  } finally {
-    rmSync(configDir, { recursive: true, force: true });
   }
   // planSplit keeps whole files whole on either side of the cut.
   const two = [
