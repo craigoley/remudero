@@ -86,9 +86,10 @@ export const CLOCK_ARTIFACTS = new Map();
 const SWEEP_AGE_SURFACE_RE =
   /staleDays|livenessBound|MAX_AGE_MS|RETENTION_WINDOW|minIntervalMinutes|lastActivityAt|ageMs|resets_at|\bstale\b/;
 // Standalone sweep copies used by the shard CLI fixture carry only the original sweep files.
-const { AGED_FIELDS } = existsSync(new URL("./expiring-fixture-census.mjs", import.meta.url))
-  ? await import("./expiring-fixture-census.mjs")
-  : { AGED_FIELDS: [] };
+const fixtureCensus = existsSync(new URL("./expiring-fixture-census.mjs", import.meta.url))
+  ? await import("./expiring-fixture-census.mjs") : undefined;
+const { AGED_FIELDS = [] } = fixtureCensus ?? {};
+const { parseSync } = fixtureCensus === undefined ? {} : await import("@swc/core");
 // Match keys or bindings so census fields like `from` and `ts` do not match imports or paths.
 const AGE_SURFACE_RE = new RegExp([
   SWEEP_AGE_SURFACE_RE.source,
@@ -339,10 +340,97 @@ export function browserSuites(suites, read = readSuiteText) {
   return suites.filter((s) => BROWSER_RE.test(read(s)));
 }
 
+const CLOCK_BOUNDARY = /^(?:spawn(?:Sync)?|exec(?:File)?(?:Sync)?|fork|[fl]?stat(?:Sync)?)$/;
+const CLOCK_COMPARISON = /^(?:-|[<>]=?|[!=]==?)$/;
+
+function* syntaxNodes(node) {
+  if (node === null || typeof node !== "object") return;
+  if (typeof node.type === "string") yield node;
+  for (const child of Object.values(node)) yield* syntaxNodes(child);
+}
+
+const callName = (callee) => callee.type === "MemberExpression" ? callee.property.value : callee.value;
+const bindingKey = (node) => `${node.ctxt}:${node.value}`;
+
+function failingTestBodies(source, titles) {
+  if (parseSync === undefined || !source) return [];
+  const wanted = new Set(titles.filter(title => !title.endsWith(".test.ts")));
+  const found = new Map();
+  let file;
+  try { file = parseSync(source, { syntax: "typescript", target: "es2022", decorators: true }); }
+  catch (error) {
+    if (error.code !== "GenericFailure") throw error;
+    return [];
+  }
+  for (const node of syntaxNodes(file)) {
+    if (node.type !== "CallExpression") continue;
+    const name = callName(node.callee);
+    if (name !== "test" && name !== "it" && !(name === "only" && /^(?:test|it)$/.test(node.callee.object?.value ?? ""))) continue;
+    const [title, ...args] = node.arguments.map(arg => arg.expression);
+    if (title?.type !== "StringLiteral" || !wanted.has(title.value)) continue;
+    const callback = args.find(arg => arg.type === "ArrowFunctionExpression" || arg.type === "FunctionExpression");
+    if (callback) found.set(title.value, found.has(title.value) ? undefined : callback.body);
+  }
+  return found.size === wanted.size && [...found.values()].every(Boolean) ? [...found.values()] : [];
+}
+
+/** Identify the clock inputs of a comparison, following a test's local constant bindings. */
+function comparisonInputs(node, constants, seen = new Set()) {
+  let inputs = 0;
+  for (const part of syntaxNodes(node)) {
+    if (part.type === "StringLiteral" && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(part.value) && Number.isFinite(Date.parse(part.value))) inputs |= 1;
+    if ((part.type === "CallExpression" || part.type === "NewExpression") && !part.arguments?.length) {
+      const callee = part.callee;
+      const date = callee.type === "MemberExpression" && callName(callee) === "now" ? callee.object : callee;
+      if (date.type === "Identifier" && date.value === "Date" && date.ctxt === 1) inputs |= 2;
+    }
+    if (part.type !== "Identifier") continue;
+    const key = bindingKey(part);
+    if (!constants.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    inputs |= comparisonInputs(constants.get(key), constants, seen);
+  }
+  return inputs;
+}
+
+function testClockCause(body, source, suite) {
+  const nodes = [...syntaxNodes(body)];
+  const constants = new Map();
+  for (const node of nodes) {
+    if (node.type !== "VariableDeclaration" || node.kind !== "const") continue;
+    for (const { id, init } of node.declarations) if (id.type === "Identifier" && init) constants.set(bindingKey(id), init);
+  }
+  const comparesLiteral = nodes.some(node => node.type === "BinaryExpression" && CLOCK_COMPARISON.test(node.operator) && comparisonInputs(node, constants) === 3);
+  const clockBoundary = nodes.some(node => node.type === "CallExpression" && CLOCK_BOUNDARY.test(callName(node.callee)));
+  const dateLiteral = comparesLiteral || fixtureCensus.censusExpiringFixtures({
+    files: [`test/${suite}.test.ts`], readFile: () => source.subarray(body.span.start - 1, body.span.end - 1).toString(),
+    now: 0, thresholdDays: 0, marginDays: Infinity,
+  }).reported.length > 0;
+  if (dateLiteral && !clockBoundary) return "date-literal";
+  if (clockBoundary && !dateLiteral) return "clock-mismatch";
+  return undefined;
+}
+
+function shiftedFailureCause(source, titles, suite) {
+  const bytes = Buffer.from(source);
+  const causes = failingTestBodies(source, titles).map(body => testClockCause(body, bytes, suite));
+  return causes.every(cause => cause === causes[0]) ? causes[0] : undefined;
+}
+
 /** The report row for one drifting suite: its fuse bound, failing titles and first TAP detail. */
-export function describeDrift(row, run = runSuite) {
+export function describeDrift(row, run = runSuite, read = readSuiteText) {
   const output = row.output ?? "";
-  return { suite: row.suite, fuse: bisectFuse(row.suite, run), titles: failingTitles(output), detail: firstFailureDetail(output) };
+  const fuse = bisectFuse(row.suite, run);
+  const titles = failingTitles(output);
+  const cause = fuse === 0 ? undefined : shiftedFailureCause(read(row.suite), titles, row.suite);
+  return { suite: row.suite, fuse, titles, detail: firstFailureDetail(output), cause };
+}
+
+function likelyFix({ fuse, cause }) {
+  if (fuse === 0) return "the suite fails with no clock shift. Reproduce at +0 and inspect the ordinary failure before changing the fixture.";
+  if (cause === "date-literal") return "the fixture holds a DATE LITERAL compared against a real clock. Derive it at run time and assert its margin against the policy that judges it (PR #1116 is the shape).";
+  if (cause === "clock-mismatch") return "check the clock shared by the test and its child process, script or file system. Derive both timestamps from the same clock before interpreting the failure as a deadline.";
+  return "could not tell whether a date literal is being aged or a child process, script or file system uses a different clock. Inspect the failing assertion before filing a dated failure.";
 }
 
 /** The population header a single sweep, a shard and the W1-T5102 merge all print first. */
@@ -375,7 +463,7 @@ export function renderReport({ drift, newDrift, staleExclusions, unreached, brow
       out.push(fuse === 0 ? "    fails by      : +0 days - NOT CLOCK DRIFT: fails with no shift (a runner or environment defect, for example a missing browser)" : `    fails by      : +${fuse ?? SWEEP_SHIFT_DAYS} days from now${fuse ? "" : " (only at the full shift)"}`);
       for (const t of d.titles) out.push(`    failing test  : ${t}`);
       out.push(`    reproduce     : FK_SHIFT_DAYS=${fuse ?? SWEEP_SHIFT_DAYS} node --test --import tsx --import ./${SUITE_PRELOAD} --import scripts/clock-shift.mjs test/${d.suite}.test.ts`);
-      out.push(`    likely fix    : the fixture holds a DATE LITERAL compared against a real clock. Derive it at run time and assert its margin against the policy that judges it (PR #1116 is the shape).`);
+      out.push(`    likely fix    : ${likelyFix(d)}`);
       if (d.detail) {
         out.push(`    detail        :`);
         for (const line of d.detail.split("\n")) out.push(`      ${line}`);
@@ -511,7 +599,7 @@ export function main({
   const unreached = ordered.slice(done);
 
   if (sharded) {
-    const drift = [...results].filter(([s, r]) => r.failed && !isExcluded(artifacts, s)).map(([suite, r]) => describeDrift({ suite, ...r }, run));
+    const drift = [...results].filter(([s, r]) => r.failed && !isExcluded(artifacts, s)).map(([suite, r]) => describeDrift({ suite, ...r }, run, readSuite));
     writeJson(resultsOut, {
       version: 1, shard: shard.i, of: shard.n, candidates: candidates.length, runnable: runnable.length, order,
       elapsedMs: now() - started, ran: [...results.keys()], unreached,
@@ -525,7 +613,7 @@ export function main({
   const { drifted, newDrift, staleExclusions, ok: classified } = classifySweep(results, artifacts, ceiling, recorded);
   const browsers = browserSuites(runnable, readSuite);
   const ok = classified && unreached.length === 0 && browsers.length === 0 && problems.ambiguous.length === 0;
-  const drift = drifted.map((d) => describeDrift(d, run));
+  const drift = drifted.map((d) => describeDrift(d, run, readSuite));
   for (const line of renderReport({ drift, newDrift, staleExclusions, unreached, browsers, ceiling, ok, runnable, artifacts })) log(line);
   return ok ? 0 : 1;
 }
