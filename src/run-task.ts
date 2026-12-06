@@ -26165,13 +26165,15 @@ function replayedLifetimeLedgerLine(
 ): boolean {
   const recent = recentByStep.get(step) ?? { order: [], next: 0, seen: new Set<string>() };
   if (recent.seen.has(raw)) return true;
-  recent.seen.add(raw);
+  // A copy: `raw` is a slice of the whole ledger text it was read from, and keeping it kept that text (2026-12-06).
+  const line = Buffer.from(raw).toString();
+  recent.seen.add(line);
   if (recent.order.length < MAX_RETAINED_LINES_PER_STEP) {
-    recent.order.push(raw);
+    recent.order.push(line);
   } else {
     const evicted = recent.order[recent.next];
     if (evicted !== undefined) recent.seen.delete(evicted);
-    recent.order[recent.next] = raw;
+    recent.order[recent.next] = line;
     recent.next = (recent.next + 1) % MAX_RETAINED_LINES_PER_STEP;
   }
   recentByStep.set(step, recent);
