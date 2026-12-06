@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -532,4 +532,16 @@ test(`${PROOF}: W1-T16222 criterion 2: the free-space estimate leaves out every 
     assert.match(h.read().reason!, /not enough free space/);
     assert.equal(archivesOf(h.root).length, ARCHIVE_STAMPS.length);
   } finally { rmSync(h.dir, { recursive: true, force: true }); }
+  // A state past 2 GiB is counted in full: an awk that formats %d as a 32-bit int would cap it and admit the copy.
+  const k = fixture();
+  try {
+    seedArchives(k.root);
+    writeFileSync(join(k.root, "state", "big.bin"), "");
+    truncateSync(join(k.root, "state", "big.bin"), 3 * 1024 * MIB);
+    stubFreeSpace(k.dir, 2.5 * 1024 * 1024);
+    const big = k.rung("ok", { RMD_STATE_BACKUP_KEEP: "2" });
+    assert.equal(big.status, 1, big.stderr);
+    const need = Number(/needs about (\d+) bytes/.exec(k.read().reason!)?.[1]);
+    assert.ok(need > 3 * 1024 * MIB, `the estimate counts every byte of a 3 GiB file: ${need}`);
+  } finally { rmSync(k.dir, { recursive: true, force: true }); }
 });

@@ -1162,7 +1162,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
             if (!same) all += z
             if (!same || r !~ /^ledger\.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[^\/]*\.ndjson(\.gz)?$/) rot += z
           }
-          END { printf "%d %d\n", all + 0, rot + 0 }')" || return 1
+          END { printf "%.0f %.0f\n", all + 0, rot + 0 }')" || return 1
     # W1-T16222 — the host checkout and the snapshot image update independently. A rotation unchanged since the
     # newest archive is linked by every image; any other unchanged file only by an image that says so. Ask
     # the same cached image the copy will run (--pull never) before counting those files out.
