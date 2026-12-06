@@ -29522,8 +29522,14 @@ async function runSweepPinned(
     // W1-T6052: an old pending snapshot is not proof CI is still running. The arm reader
     // proves every required context on a fresh head; only that exact open head can clear it.
     const actNowMs = rederivedIndices.has(prIndex) ? passClockMs() : now;
+    // W1-T13561: recheck a held CI wait on its next pass, without waiting for the stale ceiling.
+    const pendingDisposition = pr.checksState === "pending" ? deriveDisposition(pr, policy, actNowMs) : undefined;
+    const previousCiWait = pr.isDraft !== true && pendingDisposition?.disposition === "wait" &&
+      pendingDisposition.blocker === "awaiting-ci" &&
+      ledgerLines.findLast(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
+        row.head_sha === pr.headSha)?.blocker === "awaiting-ci";
     if (pr.checksState === "pending" &&
-        (pendingAgeMinutes(pr, actNowMs) ?? 0) >= policy.pendingCeilingMinutes && deps.readArmFacts) {
+        ((pendingAgeMinutes(pr, actNowMs) ?? 0) >= policy.pendingCeilingMinutes || previousCiWait) && deps.readArmFacts) {
       try {
         const fresh = await deps.readArmFacts(pr);
         if (fresh?.prNumber === pr.prNumber && fresh.headSha === pr.headSha &&
