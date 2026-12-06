@@ -122,7 +122,7 @@ const daemonLoopSyncSpawnEdges = [
 ] as const;
 
 function daemonLoopSyncSpawnInput(): AffectedSuitesInput {
-  const files = new Map(daemonLoopSyncSpawnEdges.map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
+  const files = new Map<string, string>(daemonLoopSyncSpawnEdges.map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
   files.set(daemonLoopSyncSpawnSuite, readFileSync(join(REPO_ROOT, daemonLoopSyncSpawnSuite), "utf8"));
   return { files, pathReaders: [], packageRoot: REPO_ROOT };
 }
