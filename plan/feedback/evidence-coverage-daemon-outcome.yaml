@@ -17,7 +17,7 @@ raw: >-
   gardener updates this entry in place while the gap persists.
 attachments: []
 origin: cli
-status: new
+status: rejected
 reply_to: null
 proposal_pr: null
 summary: null
@@ -141,3 +141,4 @@ evidence_coverage_revision:
   closure:
     eligible: false
     reason: record is open
+answered_by: null
