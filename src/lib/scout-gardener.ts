@@ -133,6 +133,9 @@ export interface ScoutSources {
   mintTaskId: GardenTaskIdMinter;
   /** Open run PRs, read completely; a failed read must stop draft rewrites. */
   openRunTasks?: () => ReadonlySet<string>;
+  /** W1-T16172: of these record paths, those main holds unchanged since the given instant. Read off the loop by
+   *  `inventoryAsync`; absent, no record is shown to be a window old and none is retired as quiet. */
+  settledRecords?: (paths: readonly string[], sinceIso: string) => ReadonlySet<string>;
 }
 
 /** Rank only tracked source string literals, never paths guessed from the step name. */
@@ -447,7 +450,7 @@ export function scoutSurvival(
 }
 
 const unbuiltScout = (task: Task): boolean => task.status === "queued" &&
-  !task.retirement && task.origin?.startsWith("scout:") === true;
+  !task.retirement && task.origin?.startsWith("scout:") === true && !operatorRuled(task);
 const recentScoutSteps = (rows: readonly Record<string, unknown>[], nowMs: number): Set<unknown> =>
   new Set(rows.filter((r) => rowMs(r) >= nowMs - SCOUT_WINDOW_MS && rowMs(r) <= nowMs).map((r) => r.step));
 
@@ -473,7 +476,12 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const { outcome, tracked } = scoutSurvival(plan, merged, survivalRows, nowMs);
   const { rederive, left } = scoutDrafts(sources, plan, merged);
   const recent = recentScoutSteps(survivalRows, nowMs);
-  const quiet = plan.open.filter((t) => unbuiltScout(t) && plan.shards.has(t.id) && !recent.has(t.origin!.slice("scout:".length)));
+  const silent = plan.open.filter((t) => unbuiltScout(t) && plan.shards.has(t.id) && !recent.has(t.origin!.slice("scout:".length)));
+  // A filing is quiet only when its record, too, is a full window old: one filed or rewritten inside the
+  // window has not yet had the window to show its symptom, so it is never retired as absent.
+  const settled = silent.length === 0 || !sources.settledRecords ? new Set<string>()
+    : sources.settledRecords(silent.map((t) => plan.shards.get(t.id)!), iso(nowMs - SCOUT_WINDOW_MS));
+  const quiet = silent.filter((t) => settled.has(plan.shards.get(t.id)!));
   const active = quiet.length === 0 ? new Set<string>() : requireScoutRuns(sources);
   for (const task of quiet) {
     if (active.has(task.id)) continue;
@@ -541,6 +549,21 @@ export function scoutFilings(selected: readonly ScoutFilingSymptom[], mint: () =
     if (initial.refused !== undefined) return { symptom, taskId, ...initial };
     return { symptom, taskId, ...scoutShard(symptom, taskId, population, repoRoot) };
   });
+}
+
+/**
+ * W1-T16172: of `paths`, the records main holds that no main commit has changed since `sinceIso`. A record
+ * filed or rewritten since then, or one main does not hold, is absent: its age is not shown to be a window.
+ * Main's commit dates are its merge order, so the `--since` walk sees every change inside the window. A failed
+ * read rejects, as readMergedTasks throws, so an unreadable history never reads as an old record.
+ */
+export async function readSettledRecords(repoRoot: string, paths: readonly string[], sinceIso: string): Promise<Set<string>> {
+  const git = (args: string[]) => hostWorktreeGitAsync(repoRoot, args, { maxBuffer: 64 * 1024 * 1024 });
+  const ref = await git(["rev-parse", "--verify", "--quiet", "origin/main"]).then(() => "origin/main", () => "HEAD");
+  const held = (await git(["ls-tree", "-r", "-z", "--name-only", ref, "--", ...paths])).split("\0").filter(Boolean);
+  const changed = new Set((await git(["log", ref, `--since=${sinceIso}`, "--format=", "--name-only", "--", ...paths]))
+    .split("\n").map((line) => line.trim()).filter(Boolean));
+  return new Set(held.filter((path) => !changed.has(path)));
 }
 
 /** Tasks that reached main in `sinceIso..`, by their `Remudero-Task:` trailer, with the instant they merged. */
@@ -644,7 +667,11 @@ export function scoutGardenSpec(
       const plan = full.plan();
       const active = plan.open.some((task) => isTestOnlyScout(task) || (unbuiltScout(task) && plan.shards.has(task.id)))
         ? full.openRunTasks ? full.openRunTasks() : await openScoutRuns(full.repoRoot) : new Set<string>();
-      return scoutInventory({ ...full, plan: () => plan, openRunTasks: () => active });
+      const records = plan.open.flatMap((task) => unbuiltScout(task) && plan.shards.has(task.id) ? [plan.shards.get(task.id)!] : []);
+      const settled = full.settledRecords || records.length === 0 ? undefined
+        : await readSettledRecords(full.repoRoot, records, iso(clock.now() - SCOUT_WINDOW_MS));
+      return scoutInventory({ ...full, plan: () => plan, openRunTasks: () => active,
+        ...(settled ? { settledRecords: () => settled } : {}) });
     },
     fingerprint: (i) => `${i.selected.map((s) => `${s.step}:${s.total}`).join("|")}:${JSON.stringify(i.rederive)}:${i.budget}:${i.blocked}:${existsSync(deferredDrafts)}`,
     unfinished: (i) => i.selected.length > 0 || i.rederive.length > 0,
