@@ -1041,6 +1041,8 @@ export function frontierFilterReason(
       return held("continued earlier this drain pass — not re-offered until the next pass");
     case "run-branch-already-pushed":
       return held(`a run branch for ${task.id} is already pushed to origin — not re-dispatched while it stands`);
+    case "status-done-without-credit":
+      return held(`status: ${task.status} with no merged credit for ${task.id} — held; close it as blocked with a retirement`);
     case "unmet-deps": {
       const ids = unmetDependencies(plan, task, (t) => isMerged(t.id));
       return {

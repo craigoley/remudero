@@ -130,7 +130,8 @@ function bundledModule(file: string, line: number): string | undefined {
     try {
       readFileSync(file.startsWith("file:") ? fileURLToPath(file) : file, "utf8").split("\n").forEach((text, at) => {
         const source = BUNDLE_MODULE_HEADER.exec(text)?.[1];
-        if (source) found.push([at + 1, moduleName(source)]);
+        // A copy: a slice of the file's text would keep the whole bundle (40 MB on 2026-12-05) alive for the process.
+        if (source) found.push([at + 1, Buffer.from(moduleName(source)).toString()]);
       });
     } catch {
       // A file that cannot be read is no bundle this thread can see into: its frame keeps the file's own name.
