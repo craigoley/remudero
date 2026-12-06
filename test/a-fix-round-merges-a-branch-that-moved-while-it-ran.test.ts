@@ -64,8 +64,9 @@ test("a moved branch whose change conflicts with the round's edit is refused and
     const result = await reapplyFixRoundOnMovedTip({ wt: wt.dir, branch: "main", leaseBaseSha: base, committedSha: committed },
       realFixRoundReapplyPorts, (step, extra) => log.push({ step, ...(extra ?? {}) }));
     assert.equal(result.reapplied, false);
-    assert.deepEqual(log.map((row) => row.step), ["fix.round_reapply_refused"]);
-    assert.match(String(log[0]!.reason), /did not complete cleanly/);
+    // W1-T13123: a tip that already changed the round's lines supersedes the round; it is not a refusal.
+    assert.deepEqual(log.map((row) => row.step), ["fix.round_reapply_superseded"]);
+    assert.deepEqual(log[0]!.conflicted_paths, ["shared.txt"]);
     assert.equal(wt.git("rev-parse", "HEAD"), committed, "the round's commit is untouched");
     assert.equal(existsSync(join(wt.dir, wt.git("rev-parse", "--git-path", "MERGE_HEAD"))), false, "no merge is left half-done");
   } finally {
