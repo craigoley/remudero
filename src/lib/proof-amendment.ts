@@ -28,7 +28,7 @@ import { RmdError } from "./errors.js";
 import { execFileLoopBounded } from "./loop-bounded-child.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { execWhitelistedProof, INSTRUMENT_SURFACE, matchedLinesAreAllComments, parseWhitelistedProof, type WhitelistedProof } from "./review.js";
 import { quotedProofValue, shardProofLineCarries, type ProofDiscriminationEvidence } from "./sweep.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
@@ -40,6 +40,8 @@ import { isTaskShardName } from "./task-shard-name.js";
 import { mergeTargetFromPrUrl } from "./arm-auto-merge.js";
 import type { TaskFilesLandingResult, TaskFileInput } from "./feedback-landing.js";
 import type { PlanDestinationRepository, PlanDestinationRepositoryRead } from "./plan-destination.js";
+import { judgeStaleWriteOnlyRemoval, type InstrumentRound } from "./instrument-grant.js";
+import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 
 /** One worker-proposed replacement, parsed from the fix-rung report (see {@link
  *  parseProofAmendmentProposal}) or constructed directly by a test. `claim`/`oldProof` must be
@@ -640,6 +642,32 @@ export const SCOPE_GRANTABLE_INSTRUMENTS: ReadonlySet<string> = new Set(["stryke
 export function isUngrantableInstrumentPath(path: string): boolean {
   return !SCOPE_GRANTABLE_INSTRUMENTS.has(path) &&
     (INSTRUMENT_SURFACE.some((pattern) => new RegExp(pattern).test(path)) || /(?:-ratchet\.mjs|-baseline\.json)$/.test(path));
+}
+
+/** A round-local exception, never a path grant: every other instrument edit keeps its existing refusal. */
+export async function instrumentScopeForRound(paths: readonly string[], round: InstrumentRound): Promise<{
+  blocked: string[]; admitted: string[]; reason?: string;
+}> {
+  const blocked = paths.filter(isUngrantableInstrumentPath);
+  if (!blocked.includes(WRITE_ONLY_LEDGER_BASELINE)) return { blocked, admitted: [] };
+  let changed: string[];
+  try {
+    const tracked = await hostWorktreeGitAsync(round.worktreePath,
+      ["diff", "--name-only", "--no-renames", "-z", round.roundStartSha, ...(round.headSha === undefined ? [] : [round.headSha])]);
+    const untracked = round.headSha === undefined
+      ? await hostWorktreeGitAsync(round.worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"]) : "";
+    changed = `${tracked}\0${untracked}`.split("\0").filter(Boolean);
+  } catch (error) {
+    return { blocked, admitted: [], reason: `could not read the instrument diff: ${String(error)}` };
+  }
+  if (changed.some((path) => path !== WRITE_ONLY_LEDGER_BASELINE &&
+      (isUngrantableInstrumentPath(path) || SCOPE_GRANTABLE_INSTRUMENTS.has(path)))) {
+    return { blocked, admitted: [] };
+  }
+  const verdict = await judgeStaleWriteOnlyRemoval(round);
+  return verdict.admitted
+    ? { blocked: blocked.filter((path) => path !== WRITE_ONLY_LEDGER_BASELINE), admitted: [WRITE_ONLY_LEDGER_BASELINE] }
+    : { blocked, admitted: [], reason: verdict.reason };
 }
 
 function refuseScope(reason: string, detail: string): Extract<ScopeAmendmentOutcome, { kind: "refused" }> {

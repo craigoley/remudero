@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
 import { listRuleSuites } from "../src/lib/ci-parity.ts";
 import { lowPriorityCommand, pressureWidth, readHostPressure } from "../src/lib/test-slot.ts";
+import { repoSnapshot } from "../test/helpers/repo-snapshot.ts";
 import { isMainModule } from "./lib/argv.mjs";
 import { recordRuleSuiteReads, ruleSuiteShadowLine } from "./record-rule-suite-reads.mjs";
-import { boundedNodeTestArgs } from "./test-tier-manifest.mjs";
+import { balanceFilesByDuration, boundedNodeTestArgs, loadManifest, medianMeasuredDurationMs, weightedDurationMs } from "./test-tier-manifest.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -24,23 +27,23 @@ export const suiteCommand = (suite, repoRoot) => lowPriorityCommand(process.exec
 
 /** Record one suite's outcome; `true` when it failed. */
 function reportSuite(suite, result) {
-  if (result.error) {
-    console.error(`rule-checks: ${suite}: ${result.error.message}`);
-    return true;
-  }
-  if (result.status !== 0) {
-    console.error(`rule-checks: ${suite}: failed (${result.status ?? result.signal ?? "unknown status"})`);
-    return true;
-  }
-  return false;
+  const failure = suiteFailure(result);
+  if (failure === undefined) return false;
+  console.error(`rule-checks: ${suite}: ${failure}`);
+  return true;
+}
+
+function suiteFailure(result) {
+  if (result.error) return result.error.message;
+  if (result.status !== 0) return `failed (${result.status ?? result.signal ?? "unknown status"})`;
 }
 
 /** A failing run's last line names every failed suite, in population order (W1-T7848): the sweep's
  *  base-reproduction probe reads it. */
-function finish(suites, failedSet) {
+function finish(suites, failedSet, report = console.error) {
   const failed = suites.filter((suite) => failedSet.has(suite));
   if (failed.length === 0) return 0;
-  console.error(`rule-checks: failed suites: ${failed.join(" ")}`);
+  report(`rule-checks: failed suites: ${failed.join(" ")}`);
   return 1;
 }
 
@@ -54,12 +57,12 @@ export function timedSuiteRun(invoke, now = () => performance.now()) {
 }
 
 /** The one timing line per suite: stdout, so the stderr verdict lines and the closing line keep their place. */
-const reportTime = (suite, ms) => console.log(`rule-checks: ${suite}: ${ms} ms`);
+const timeLine = (suite, ms) => `rule-checks: ${suite}: ${ms} ms`;
+const reportTime = (suite, ms) => console.log(timeLine(suite, ms));
 
 /** Execute one file per child process, one at a time. Node's multi-file test runner may schedule files
  *  concurrently inside one runner; each suite here keeps a process of its own. */
-export function runRuleSuites(repoRoot = root, run = spawnSync, now) {
-  const suites = ruleSuites(repoRoot);
+export function runRuleSuites(repoRoot = root, run = spawnSync, now, suites = ruleSuites(repoRoot)) {
   const failed = new Set();
   for (const suite of suites) {
     console.log(`rule-checks: ${suite}`);
@@ -103,8 +106,7 @@ function samplePressure(pressure) {
  *  host is idle, down when it is busy, never below one; `concurrency` is only the width an unreadable sample keeps.
  *  With `rerunAlone` (W1-T12003), a suite that failed while another suite was in flight is run once more, alone,
  *  after the pass: green alone passes it, red alone fails it as before. A suite that already ran alone is not rerun. */
-export async function runRuleSuitesConcurrently(repoRoot = root, { concurrency = 1, run = spawnSuiteCaptured, write = (text) => process.stdout.write(text), pressure, now, rerunAlone = false } = {}) {
-  const suites = ruleSuites(repoRoot);
+export async function runRuleSuitesConcurrently(repoRoot = root, { concurrency = 1, run = spawnSuiteCaptured, write = (text) => process.stdout.write(text), pressure, now, rerunAlone = false, suites = ruleSuites(repoRoot) } = {}) {
   const failed = new Set();
   const running = new Set();
   const shared = new Set();
@@ -189,6 +191,106 @@ function median(sorted) {
   return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 }
 
+/** Use the same manifest fallback and longest-processing-time allocator as the test-tier lane. */
+export function ruleShardPlan(suites, manifest, measurements) {
+  const valid = measurements.filter(value => Number.isFinite(value) && value > 0).sort((a, b) => a - b);
+  if (valid.length === 0) throw new Error("rule-checks: no valid hosted wall-time measurements");
+  const targetMs = median(valid);
+  const fallbackMs = medianMeasuredDurationMs(manifest);
+  const totalMs = suites.reduce((sum, suite) => sum + weightedDurationMs(suite, manifest, fallbackMs), 0);
+  const shardCount = Math.max(1, Math.min(suites.length, Math.ceil(totalMs / targetMs)));
+  return { targetMs, shards: balanceFilesByDuration(suites, manifest, shardCount) };
+}
+
+function repoShardPlan(repoRoot) {
+  const manifest = loadManifest(join(repoRoot, "scripts/test-tier-manifest.json"));
+  const samples = JSON.parse(readFileSync(join(repoRoot, "scripts/rule-checks-wall-time-baseline.json"), "utf8"));
+  const suites = ruleSuites(repoRoot);
+  return { suites, ...ruleShardPlan(suites, manifest, samples.map(sample => sample.milliseconds)) };
+}
+
+/** Send each completed suite as a block so concurrent shard output never splits a spec report. */
+async function runShardChild() {
+  const suites = await new Promise(resolve => process.once("message", resolve));
+  let failed = false;
+  // Path order avoids starting the three most expensive censuses together on hosted runners.
+  for (const suite of [...suites].sort()) {
+    const { result, ms } = await timedSuiteRun(() => spawnSuiteCaptured(suite, root));
+    const failure = suiteFailure(result);
+    await new Promise((resolve, reject) => {
+      process.send({ suite, output: result.output, ms, failure }, error => error ? reject(error) : resolve());
+    });
+    failed ||= failure !== undefined;
+  }
+  process.disconnect();
+  return Number(failed);
+}
+
+function startRuleShard(repoRoot, coordinate, suites, report) {
+  return new Promise(resolve => {
+    const child = spawn(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), "--run", "--shard", coordinate], {
+      cwd: repoRoot,
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+    let sendError;
+    const chunks = [];
+    const output = () => Buffer.concat(chunks).toString();
+    child.stdout.on("data", chunk => chunks.push(chunk));
+    child.stderr.on("data", chunk => chunks.push(chunk));
+    child.on("message", report);
+    child.once("error", error => resolve({ error: error.message, output: output() }));
+    child.once("close", (status, signal) => resolve({ status, signal, error: sendError, output: output() }));
+    child.send(suites, error => { if (error) sendError = error.message; });
+  });
+}
+
+/** Each subprocess owns one shard and runs one suite at a time. Bound the number of active shards
+ * by the existing width, then emit one population-ordered verdict for the CI log reader. */
+export async function runRuleShards(repoRoot, { suites, shards }, concurrency, start = startRuleShard) {
+  let next = 0;
+  let incomplete = false;
+  const failed = new Set();
+  async function worker() {
+    while (next < shards.length) {
+      const index = next++;
+      const coordinate = `${index + 1}/${shards.length}`;
+      const shard = shards[index];
+      const remaining = new Set(shard);
+      let shardFailed = false;
+      console.log(`rule-checks: shard ${coordinate}: starting ${shard.length} suites`);
+      const { status, signal, error, output } = await start(repoRoot, coordinate, shard, ({ suite, output, ms, failure }) => {
+        if (!remaining.delete(suite)) {
+          console.log(`rule-checks: shard ${coordinate}: unexpected result for ${suite}`);
+          incomplete = true;
+          return;
+        }
+        // Use one stream and one write per spec block so tee receives it intact.
+        const lines = [`rule-checks: ${suite}`];
+        if (output) lines.push(output.replace(/\n$/, ""));
+        lines.push(timeLine(suite, ms));
+        if (failure !== undefined) {
+          lines.push(`rule-checks: ${suite}: ${failure}`);
+          failed.add(suite);
+          shardFailed = true;
+        }
+        console.log(lines.join("\n"));
+      });
+      if (output) console.log(`rule-checks: shard ${coordinate}: process output\n${output.replace(/\n$/, "")}`);
+      if (error || remaining.size > 0 || status !== Number(shardFailed)) {
+        console.log(`rule-checks: shard ${coordinate}: incomplete (${error ?? signal ?? status}; ${remaining.size} suites unfinished)`);
+        incomplete = true;
+      } else {
+        console.log(`rule-checks: shard ${coordinate}: completed (${shardFailed ? "failed" : "passed"})`);
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, shards.length) }, worker));
+  // The daemon treats a failed-suites footer as exhaustive when attributing a red to base.
+  if (incomplete) return 2;
+  return finish(suites, failed, console.log);
+}
+
 /** W1-T12401 — `--measure-starts <n> [suite]`: start one suite child `n` times, one after another, in the
  *  caller's environment (no `env` of its own, so a NODE_COMPILE_CACHE is measured only when the caller sets
  *  one), and print each start, then the median and the min and max. Exits 1 when any start fails. */
@@ -206,12 +308,39 @@ export function measureSuiteStarts(n, suite, { repoRoot = root, run = spawnSync,
   return failed ? 1 : 0;
 }
 
-const USAGE = "usage: node --import tsx scripts/list-rule-suites.mjs [--list|--run] | --measure-starts <n> [suite] | --refresh-reads | [--list|--run] --scope <base>";
+const USAGE = "usage: node --import tsx scripts/list-rule-suites.mjs [--list|--run] | --measure-starts <n> [suite] | --refresh-reads | [--list|--run] --scope <base> | --run --shard <k/N|all> | --shard-count";
 
 /** The CLI: `--list` (the default) prints the population, `--run` executes it at a width that follows host
  *  pressure, starting from {@link ruleSuiteConcurrency}, or one at a time through an injected `run`, and
  *  `--measure-starts <n> [suite]` times `n` starts of one suite (the population's first when none is named). */
-export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurrently = runRuleSuitesConcurrently, pressure = ruleSuitePressure(), rerunAlone = ruleSuiteRerunsAlone(), refresh = {}) {
+export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurrently = runRuleSuitesConcurrently, pressure = ruleSuitePressure(), rerunAlone = ruleSuiteRerunsAlone(), options = {}) {
+  const loadShardPlan = options.loadShardPlan ?? repoShardPlan;
+  if (argv.length === 1 && argv[0] === "--shard-count") {
+    console.log(loadShardPlan(root).shards.length);
+    return 0;
+  }
+  if (argv[0] === "--run" && argv[1] === "--shard") {
+    if (argv.length === 3 && argv[2] === "all") {
+      if (process.env.RMD_RULE_REPO_SNAPSHOT) repoSnapshot(root);
+      const plan = loadShardPlan(root);
+      const { shards, suites, targetMs } = plan;
+      console.log(`rule-checks: running ${suites.length} suites in ${shards.length} shards (target ${targetMs} ms)`);
+      return runRuleShards(root, plan, concurrency, options.startRuleShard);
+    }
+    const match = argv.length === 3 && /^([1-9]\d*)\/([1-9]\d*)$/.exec(argv[2]);
+    if (!match) {
+      console.error(USAGE);
+      return 2;
+    }
+    const { shards } = loadShardPlan(root);
+    const suites = shards[Number(match[1]) - 1];
+    if (Number(match[2]) !== shards.length || !suites?.length) {
+      console.error(`rule-checks: shard ${argv[2]} does not exist in the ${shards.length}-shard plan`);
+      return 2;
+    }
+    if (run !== undefined || concurrency === 1) return runRuleSuites(root, run ?? spawnSync, undefined, suites);
+    return runConcurrently(root, { concurrency, pressure, rerunAlone, suites });
+  }
   if (argv[0] === "--measure-starts") {
     const [, count, suite = ruleSuites()[0], ...extra] = argv;
     if (!/^[1-9]\d*$/.test(count ?? "") || extra.length > 0) {
@@ -221,7 +350,7 @@ export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurr
     return measureSuiteStarts(Number(count), suite, { run: run ?? spawnSync });
   }
   if (argv.length === 1 && argv[0] === "--refresh-reads") {
-    const { repoRoot = root, suites = ruleSuites(repoRoot) } = refresh;
+    const { repoRoot = root, suites = ruleSuites(repoRoot) } = options;
     return recordRuleSuiteReads(repoRoot, suites, suiteArgs);
   }
   const scopeAt = argv.indexOf("--scope");
@@ -245,4 +374,8 @@ export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurr
   return 0;
 }
 
-if (isMainModule(import.meta.url)) process.exitCode = await main(process.argv.slice(2));
+if (isMainModule(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const childShard = process.send && args[0] === "--run" && args[1] === "--shard" && /^[1-9]\d*\/[1-9]\d*$/.test(args[2]);
+  process.exitCode = await (childShard ? runShardChild() : main(args));
+}

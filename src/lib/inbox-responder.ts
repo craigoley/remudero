@@ -30,6 +30,7 @@ import {
   type ThreadMessage,
   type ThreadMessageExtra,
 } from "./inbox-thread.js";
+import { firstBalancedJsonObject } from "./model-answer-json.js";
 import type { Mount } from "./mounts.js";
 import { appendPanelLedger } from "./panel-actions.js";
 import { readLedgerLines } from "./status.js";
@@ -752,14 +753,7 @@ export function realThreadDecider(opts: {
     // W1-T14916: a reader that never started read nothing; the reply stays pending for the next answer.
     if (result.notStarted) throw new WorkerNotStartedError(result.notStarted);
     if (result.isError) return null;
-    const match = /\{[\s\S]*\}/.exec(result.text);
-    if (!match) return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      // deliberate: an unparseable answer is no answer; the keyword reading takes over.
-      return null;
-    }
+    return firstBalancedJsonObject(result.text, "action");
   };
 }
 
