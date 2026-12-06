@@ -750,6 +750,8 @@ function costOfDelayContext(
   if (!(pooledWaitMs > 0)) return { kind: "refused", reasons: ["no-wait-evidence"] };
   const costOfDelayTierWaits: TierWait[] = [];
   const unitByTier = new Map<number, number>();
+  // W1-T16221: the envelope of each tier with a measured wait of its own, in tier order; a pooled-only tier is left out.
+  const measuredUnits: Array<readonly [number, number]> = [];
   const tiers = [...byTier].sort(([a], [b]) => a - b).map(([key, sample]) => {
     const own = censoredMedianWaitMs(sample.events, sample.censored);
     return { key, sample, own: own !== undefined && own > 0 ? own : undefined, n: sample.events.length + sample.censored.length };
@@ -789,6 +791,7 @@ function costOfDelayContext(
     // A lower tier ages in the largest wait at or above it, so it never closes a gap faster than a higher tier waits.
     envelope = Math.max(envelope, waitMs);
     unitByTier.set(key, envelope);
+    if (own !== undefined) measuredUnits.push([key, envelope]);
   });
   // Priority weights the urgency (it is not a one-rank head start); an absent priority is the lowest tier.
   const open = tasks.filter(task => openIds.has(task.id)).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -798,7 +801,13 @@ function costOfDelayContext(
     const dated = filedAt !== undefined && Number.isFinite(filedAt) && filedAt <= nowMs;
     return [task.id, dated ? nowMs - filedAt : 0] as const;
   }));
-  const waits = new Map(open.map(task => [task.id, ageById.get(task.id)! / unitByTier.get(tierKey(task))!]));
+  // W1-T16221: the tier units come from started tasks and from open tasks not held on operator input, so a held
+  // record alone at its priority has no tier unit. It ages in the envelope of the nearest tier above it with a
+  // measured wait of its own (a pooled-only tier in between states no wait of its own), or the pooled wait with
+  // none above, instead of reading NaN and refusing the schedule for every task on that one record.
+  const unitOf = (key: number): number => unitByTier.get(key)
+    ?? measuredUnits.reduce((unit, [tier, ms]) => tier <= key ? ms : unit, pooledWaitMs);
+  const waits = new Map(open.map(task => [task.id, ageById.get(task.id)! / unitOf(tierKey(task))]));
   const dependents = dependentValue(open, tierOf, waits);
   const samples = [...ages].sort(([a], [b]) => a - b);
   const valid = samples.reduce((sum, [, tally]) => sum + tally.valid, 0);
@@ -843,7 +852,7 @@ function costOfDelayContext(
     passes.push({ id: task.id, tier: tierKey(task), blocked: task.depends_on.some(id => openIds.has(id)), pass0, passF });
     costOfDelayInputsByTaskId.set(task.id, Object.freeze({
       priority_head_start: 2 ** -tierOf(task), filing_age_ms: age,
-      median_wait_ms: unitByTier.get(tierKey(task)) as number, urgency, dependent_value, starts: counts.get(task.id) ?? 0,
+      median_wait_ms: unitOf(tierKey(task)), urgency, dependent_value, starts: counts.get(task.id) ?? 0,
     }));
   }
   const stridePassByTaskId = fanoutWithinTier(passes);

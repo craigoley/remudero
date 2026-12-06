@@ -314,6 +314,20 @@ case "$STATE_DIR" in /*) : ;; *) echo "install-host-units: FATAL — RMD_STATE_D
 . "${SCRIPT_DIR}/resource-policy.sh"
 DAEMON_NODE_OPTIONS="$(resource_policy_node_options "--max-old-space-size=${MAX_OLD_SPACE_MB}")"
 
+# SSH sessions and Docker's systemd scopes compete at user.slice vs system.slice. Use the
+# kernel's sibling weight when the CPU controller is active, or its default for a fresh host.
+if [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; then
+  system_cpu_weight="$(cat "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/cpu.weight" 2>/dev/null)" || system_cpu_weight=100
+  if [ "$system_cpu_weight" -le 1 ]; then
+    echo "install-host-units: FATAL -- system.slice cpu.weight=${system_cpu_weight} leaves no lower numeric session weight" >&2
+    exit 2
+  fi
+  SESSION_CPU_WEIGHT="$RMD_SESSION_CPU_WEIGHT"
+  if [ "$SESSION_CPU_WEIGHT" -ge "$system_cpu_weight" ] 2>/dev/null; then
+    SESSION_CPU_WEIGHT="$((system_cpu_weight - 1))"
+  fi
+fi
+
 # The install root installs only what main holds: a hand edit there went live unmerged on 2026-10-01
 # and blocked deploy-run. No optional locks, so a sudo run never writes a root-owned index.
 if [ "$MODE" = "install" ] && [ -d "${STATE_DIR}/daemon-install" ] && \
@@ -2593,7 +2607,7 @@ if [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; then
   # shellcheck source=deploy/resource-policy.sh
   . "${SCRIPT_DIR}/resource-policy.sh"
   SESSION_CPU_DROPIN="${UNIT_DIR}/user.slice.d/50-rmd-cap.conf"
-  SESSION_CPU_WANT="$(resource_policy_session_cpu_slice_dropin)"
+  SESSION_CPU_WANT="$(RMD_SESSION_CPU_WEIGHT="$SESSION_CPU_WEIGHT" resource_policy_session_cpu_slice_dropin)"
   SESSION_UID="${RMD_SERVICE_UID:-$(id -u "$SERVICE_USER" 2>/dev/null || true)}"
   case "$SESSION_UID" in
     ''|*[!0-9]*) echo "install-host-units: skipped session slice cap -- no uid for service user '${SERVICE_USER}'" ;;
@@ -2635,7 +2649,7 @@ if [ -n "$SESSION_CPU_DROPIN" ]; then
     echo "install-host-units: ok      $SESSION_CPU_DROPIN"
   elif [ "$MODE" = "check" ]; then
     if [ -e "$SESSION_CPU_DROPIN" ]; then
-      echo "install-host-units: DRIFTED $SESSION_CPU_DROPIN (want: CPUWeight=${RMD_SESSION_CPU_WEIGHT})"
+      echo "install-host-units: DRIFTED $SESSION_CPU_DROPIN (want: CPUWeight=${SESSION_CPU_WEIGHT})"
     else
       echo "install-host-units: MISSING $SESSION_CPU_DROPIN"
     fi
@@ -2647,7 +2661,7 @@ if [ -n "$SESSION_CPU_DROPIN" ]; then
     chmod 0644 "$tmp"
     mv -f "$tmp" "$SESSION_CPU_DROPIN"
     UNIT_CHANGED=1
-    echo "install-host-units: wrote   $SESSION_CPU_DROPIN (CPUWeight ${RMD_SESSION_CPU_WEIGHT} on user.slice)"
+    echo "install-host-units: wrote   $SESSION_CPU_DROPIN (CPUWeight ${SESSION_CPU_WEIGHT} on user.slice)"
   fi
 fi
 
@@ -2726,12 +2740,12 @@ fi
 
 if [ -n "$SESSION_CPU_DROPIN" ] && [ "$SYSTEMD_LIVE" = 1 ]; then
   live_cpu="$("$SYSTEMCTL" show user.slice -p CPUWeight --value 2>/dev/null || true)"
-  if [ "$live_cpu" = "$RMD_SESSION_CPU_WEIGHT" ]; then
-    echo "install-host-units: user.slice CPUWeight confirmed live at ${RMD_SESSION_CPU_WEIGHT}"
-  elif "$SYSTEMCTL" set-property --runtime user.slice "CPUWeight=${RMD_SESSION_CPU_WEIGHT}" 2>/dev/null; then
-    echo "install-host-units: user.slice CPUWeight read ${live_cpu:-unknown}; applied ${RMD_SESSION_CPU_WEIGHT} at runtime"
+  if [ "$live_cpu" = "$SESSION_CPU_WEIGHT" ]; then
+    echo "install-host-units: user.slice CPUWeight confirmed live at ${SESSION_CPU_WEIGHT}"
+  elif "$SYSTEMCTL" set-property --runtime user.slice "CPUWeight=${SESSION_CPU_WEIGHT}" 2>/dev/null; then
+    echo "install-host-units: user.slice CPUWeight read ${live_cpu:-unknown}; applied ${SESSION_CPU_WEIGHT} at runtime"
   else
-    echo "install-host-units: WARNING user.slice CPUWeight reads ${live_cpu:-unknown}, not ${RMD_SESSION_CPU_WEIGHT}; the file takes effect at the next boot" >&2
+    echo "install-host-units: WARNING user.slice CPUWeight reads ${live_cpu:-unknown}, not ${SESSION_CPU_WEIGHT}; the file takes effect at the next boot" >&2
   fi
 fi
 

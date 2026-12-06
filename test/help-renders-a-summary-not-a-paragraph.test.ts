@@ -165,7 +165,7 @@ test("pr-state help and argument validation dispatch before CLI housekeeping", a
 // inventory for a preflight argv in the pr-state dispatch test above.
 const BASELINE_COMMAND_NAMES = [
   "alert-fix", "approve", "authority", "autonomy-rate", "away", "benchmark-aa", "benchmark-paid-pilot", "board", "bundle", "caller-sweep", "case-file", "check-acceptance", "check-proof",
-  "census-membership", "ci-failures", "ci-learning", "claim", "correct", "coverage-improve", "daemon", "daemon-plist", "decisions", "decline", "dep-review",
+  "census-membership", "ci-failures", "ci-learning", "ci-risk-readout", "claim", "correct", "coverage-improve", "daemon", "daemon-plist", "decisions", "decline", "dep-review",
   "deploy", "deploy-plist", "deploy-run", "digest", "digest-plist", "doctor", "down", "drain",
   "emissions", "escalate", "feedback", "feedback-reconcile", "field-trials", "fix", "hand-runs",
   "hand-worktree",
@@ -233,6 +233,7 @@ const BASELINE_COMMAND_NAMES = [
 // `procedures` — a read-only census of the tool-call steps clean merged runs repeat, per task type — joins the registry.
 // W1-T12418: `judge-replay` — replays the judge corpora through one named model in one Message Batch — joins the registry.
 // W1-T10858: `cash-reconcile` — one UTC day of metered cash cost against an Azure actual-cost export — joins the registry.
+// W1-T16040: `ci-risk-readout` — the advisory first-CI risk rows scored against what CI then did — joins the registry.
 test("COMMANDS carries the reviewed command-name inventory", () => {
   // The reviewed edit is the NAME added to the list above, beside its line of provenance. No count
   // literal rides with it: two PRs each adding a verb raise the same number from the same base, git
