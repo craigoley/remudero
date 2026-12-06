@@ -60,3 +60,51 @@ test("test/worker-tool-lineage-outcomes.test.ts a contradictory tool identity pr
   assert.equal(rows[2].reason, "ambiguous-call-id");
   assert.equal(rows[2].result, "unknown");
 });
+
+test("tool error episode shadow requires continuous unique joined error evidence", () => {
+  const observer = createWorkerToolLineage({ provider: "codex", runId: "r" });
+  const observe = (raw: unknown) => observeWorkerToolLineage(observer, raw);
+  const command = (id: string, exit_code: number | undefined) => {
+    observe({ type: "item.started", item: { id, type: "command_execution" } });
+    observe({ type: "item.completed", item: { id, type: "command_execution", status: "completed", exit_code } });
+  };
+  observe({ type: "turn.started" });
+  command("error-1", 1);
+  observe({ type: "item.started", item: { id: "search", type: "web_search" } });
+  observe({ type: "item.completed", item: { id: "search", type: "web_search", status: "completed" } });
+  command("error-2", 1);
+  command("success", 0);
+  command("error-3", 1);
+  command("unknown", undefined);
+  command("error-4", 1);
+  observe({ type: "turn.completed" });
+  observe({ type: "turn.started" });
+  command("error-5", 1);
+  observe({ type: "item.started", item: { id: "late", type: "command_execution" } });
+  observe({ type: "turn.completed" });
+  observe({ type: "item.completed", item: { id: "late", type: "command_execution", status: "failed" } });
+  const summary = observer.finish("stream-ended");
+  assert.ok(summary);
+  assert.deepEqual(summary.byTool.command_execution, { successes: 1, errors: 5, errorEpisodes: 4, longestErrorEpisode: 2 });
+  assert.deepEqual(summary.byTool.web_search, { successes: 1, errors: 0, errorEpisodes: 0, longestErrorEpisode: 0 });
+  assert.equal(summary.eligibleResults, 7);
+  assert.equal(summary.excluded.unknown, 2);
+  assert.equal(summary.window.completeness, "incomplete");
+});
+
+test("tool error episode shadow preserves healthy repeated checks", () => {
+  const rows: WorkerToolReceipt[] = [];
+  const observer = createWorkerToolLineage({ provider: "claude", runId: "r", sink: row => rows.push(row) });
+  for (let id = 0; id < 24; id++) {
+    observeWorkerToolLineage(observer, { type: "assistant", message: { id: `turn-${Math.floor(id / 3)}`, content: [
+      { type: "tool_use", id: String(id), name: "Bash", input: { command: "npm run check" } },
+    ] } });
+    observeWorkerToolLineage(observer, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: String(id) }] } });
+  }
+  const summary = observer.finish("stream-ended");
+  assert.ok(summary);
+  assert.equal(rows.length, 48);
+  assert.equal(summary.eligibleResults, 24);
+  assert.deepEqual(summary.byTool, { Bash: { successes: 24, errors: 0, errorEpisodes: 0, longestErrorEpisode: 0 } });
+  assert.equal(summary.window.completeness, "complete");
+});

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { appendLedger } from "./ledger.js";
+import { appendLedgerWhole } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 
 // PRIMARY CONTROL: bound retained identities; exhaustion reports unknown rather than evicting joins.
@@ -158,6 +158,46 @@ function shellTextOf(value: unknown): string | undefined {
 type Delivery = { state: "unavailable" | "written" | "pending" }
   | { state: "failed"; reason: "sink-threw" | "normalization-threw"; errorClass: "TypeError" | "Error" | "non-error" };
 type Call = { turnId: string; tool: Tool; completed: boolean; ambiguous: boolean; commandKind?: ReviewerCommandKind };
+type JoinedOutcome = Exclude<Result, "unknown">;
+type ShadowResult = { call: Call; result: JoinedOutcome; segment: number };
+type ToolEpisodes = { successes: number; errors: number; errorEpisodes: number; longestErrorEpisode: number };
+
+function shadowExclusions() {
+  return { unknown: 0, duplicateUse: 0, duplicateResult: 0, replay: 0, orphan: 0, ambiguous: 0,
+    unsupported: 0, unfinished: 0, interrupted: 0, capacity: 0 };
+}
+
+type Exclusion = keyof ReturnType<typeof shadowExclusions>;
+type StreamEnd = "stream-ended" | "interrupted";
+export interface WorkerToolLineageShadow {
+  schemaVersion: 1;
+  authority: "observation-only";
+  provider: Provider;
+  streamId: string;
+  runId: string | null;
+  window: { scope: "stream"; end: StreamEnd; completeness: "complete" | "incomplete" };
+  delivery: Delivery;
+  eligibleResults: number;
+  byTool: Partial<Record<Tool, ToolEpisodes>>;
+  excluded: ReturnType<typeof shadowExclusions>;
+}
+
+type LineageLedgerRow = { step: "worker.tool_lineage"; tool_lineage: WorkerToolReceipt }
+  | { step: "worker.tool_lineage_shadow"; tool_lineage_shadow: WorkerToolLineageShadow };
+
+function exclusionFor(receipt: WorkerToolReceipt): Exclusion {
+  switch (receipt.reason) {
+    case "duplicate-use": return "duplicateUse";
+    case "duplicate-result": return "duplicateResult";
+    case "unmatched-result": return "orphan";
+    case "ambiguous-call-id": return "ambiguous";
+    case "stream-ended": return "unfinished";
+    case "interrupted": return "interrupted";
+    case "capacity-exceeded": return "capacity";
+    default: return "unsupported";
+  }
+}
+
 type Metadata = { kind: "use" | "result"; id: unknown; turnId?: unknown; name?: unknown; result?: Result; reason?: Reason;
   commandKind?: ReviewerCommandKind };
 
@@ -193,7 +233,14 @@ export class WorkerToolLineage {
   private readonly runId: string | null;
   private readonly calls = new Map<string, Map<string, Call>>();
   private callCount = 0;
+  // At most one retained result per call. Deferring the fold lets a later conflicting use invalidate its earlier join.
+  private readonly shadowResults: ShadowResult[] = [];
+  private readonly excluded = shadowExclusions();
+  private shadowTurn: string | null = null;
+  private shadowSegment = 0;
+  private pendingWrites = 0;
   private readonly sink?: WorkerToolLineageOptions["sink"];
+  private readonly append?: (line: LineageLedgerRow) => void;
   private codexTurn = 0;
   private codexTurnActive = false;
   private closed = false;
@@ -209,28 +256,63 @@ export class WorkerToolLineage {
     }
     this.runId = encoded(options.runId);
     const taskId = encoded(options.taskId);
-    this.sink = options.sink ?? (options.root ? receipt => appendLedger(join(options.root!, "state", LEDGER_FILENAME), {
-      run_id: this.runId ?? "unattributed",
-      task_id: taskId ?? "unattributed",
-      step: "worker.tool_lineage",
-      tool_lineage: receipt,
-    }) : undefined);
+    if (options.root && !options.sink) {
+      const path = join(options.root, "state", LEDGER_FILENAME);
+      const run_id = this.runId ?? "unattributed";
+      const task_id = taskId ?? "unattributed";
+      const append = (line: LineageLedgerRow) => {
+        if (!appendLedgerWhole(path, { run_id, task_id, ...line })) throw new Error("Incomplete worker lineage append");
+      };
+      this.append = append;
+      this.sink = receipt => append({ step: "worker.tool_lineage", tool_lineage: receipt });
+    } else this.sink = options.sink;
   }
 
-  private emit(fields: Pick<WorkerToolReceipt, "state"> & Partial<WorkerToolReceipt>): void {
+  private shadowGap(excluded?: Exclusion): void {
+    this.shadowSegment = this.shadowResults.length;
+    if (excluded) this.excluded[excluded]++;
+  }
+
+  private observeShadow(receipt: WorkerToolReceipt, evidence?: Call | "replay" | "unknown"): void {
+    if (evidence === "replay" || evidence === "unknown") {
+      this.shadowGap(evidence);
+      return;
+    }
+    if (receipt.state !== "attempt" && receipt.state !== "joined") {
+      this.shadowGap(exclusionFor(receipt));
+      return;
+    }
+    if (receipt.turnId !== this.shadowTurn) {
+      this.shadowTurn = receipt.turnId;
+      this.shadowGap();
+    }
+    if (receipt.tool === "other") {
+      this.shadowGap(receipt.state === "joined" ? "unsupported" : undefined);
+    } else if (evidence && receipt.result !== "unknown") {
+      this.shadowResults.push({ call: evidence, result: receipt.result, segment: this.shadowSegment });
+    } else if (receipt.state === "joined") this.shadowGap("unknown");
+  }
+
+  private emit(fields: Pick<WorkerToolReceipt, "state"> & Partial<WorkerToolReceipt>, evidence?: Call | "replay" | "unknown"): void {
     const receipt: WorkerToolReceipt = {
       provider: this.provider, streamId: this.streamId, runId: this.runId, turnId: null, callId: null,
       tool: "other", result: "unknown", admission: "unknown", taskOutcome: "unknown", ...fields,
     };
+    this.observeShadow(receipt, evidence);
     if (!this.sink) return;
     try {
       const pending = this.sink(receipt);
       if (pending instanceof Promise) {
+        this.pendingWrites++;
         if (this.delivery.state !== "failed") this.delivery = { state: "pending" };
         void pending.then(() => {
-          if (this.delivery.state !== "failed") this.delivery = { state: "written" };
-        }, error => { this.delivery = { state: "failed", reason: "sink-threw", errorClass: errorClass(error) }; });
-      } else if (this.delivery.state !== "failed") this.delivery = { state: "written" };
+          this.pendingWrites--;
+          if (this.pendingWrites === 0 && this.delivery.state !== "failed") this.delivery = { state: "written" };
+        }, error => {
+          this.pendingWrites--;
+          this.delivery = { state: "failed", reason: "sink-threw", errorClass: errorClass(error) };
+        });
+      } else if (this.pendingWrites === 0 && this.delivery.state !== "failed") this.delivery = { state: "written" };
     } catch (error) {
       this.delivery = { state: "failed", reason: "sink-threw", errorClass: errorClass(error) };
     }
@@ -253,13 +335,13 @@ export class WorkerToolLineage {
     return { commandKind: kind };
   }
 
-  private accept(meta: Metadata): void {
+  private accept(meta: Metadata, replay = false): void {
     const callId = encoded(meta.id);
     const turnId = encoded(meta.turnId);
     if (!this.runId || !callId || (meta.kind === "use" && !turnId)) {
       this.emit({ state: "unsupported", callId, turnId, tool: tool(meta.name),
         reason: !this.runId ? "missing-run-id" : !callId ? "missing-call-id" : "missing-turn-id",
-        ...(meta.kind === "use" ? this.counted(meta.commandKind) : {}) });
+        ...(meta.kind === "use" ? this.counted(meta.commandKind) : {}) }, replay ? "replay" : undefined);
       return;
     }
     const variants = this.calls.get(callId);
@@ -284,19 +366,19 @@ export class WorkerToolLineage {
       return;
     }
     if (meta.turnId === undefined && variants && variants.size > 1) {
-      this.emit({ state: "unsupported", callId, reason: "ambiguous-call-id" });
+      this.emit({ state: "unsupported", callId, reason: "ambiguous-call-id" }, replay ? "replay" : undefined);
     } else if (!existing || (meta.turnId !== undefined && existing.turnId !== turnId)) {
-      this.emit({ state: "orphan-result", runId: null, callId, reason: "unmatched-result" });
+      this.emit({ state: "orphan-result", runId: null, callId, reason: "unmatched-result" }, replay ? "replay" : undefined);
     } else if (existing.ambiguous) {
-      this.emit({ state: "unsupported", callId, reason: "ambiguous-call-id" });
+      this.emit({ state: "unsupported", callId, reason: "ambiguous-call-id" }, replay ? "replay" : undefined);
     } else if (existing.completed) {
       this.emit({ state: "duplicate", callId, turnId: existing.turnId, tool: existing.tool, reason: "duplicate-result",
-        ...kindOf(existing) });
+        ...kindOf(existing) }, replay ? "replay" : undefined);
     } else {
       existing.completed = true;
       this.emit({ state: "joined", callId, turnId: existing.turnId, tool: existing.tool,
         result: meta.result, ...(meta.result === "unknown" ? { reason: meta.reason ?? "malformed-outcome" } : {}),
-        ...kindOf(existing) });
+        ...kindOf(existing) }, replay ? "replay" : this.provider === "codex" && !turnId ? "unknown" : existing);
     }
   }
 
@@ -309,6 +391,8 @@ export class WorkerToolLineage {
       } else if (!event) {
         this.emit({ state: "unsupported", reason: "malformed-payload" });
       } else if (this.provider === "claude") {
+        if (event.type === "conversation_reset" || event.type === "result" ||
+            (event.type === "system" && event.subtype === "compact_boundary")) this.shadowGap();
         if (event.type !== "assistant" && event.type !== "user") return;
         const message = record(event.message);
         const content = message?.content;
@@ -323,16 +407,26 @@ export class WorkerToolLineage {
             this.accept({ kind: "use", id: block.id, turnId: message?.id, name: block.name,
               commandKind: block.name === "Bash" ? this.classify(record(block.input)?.command) : undefined });
           } else if (event.type === "user" && block?.type === "tool_result") {
-            this.accept({ kind: "result", id: block.tool_use_id, result: resultOf(block.is_error) });
+            this.accept({ kind: "result", id: block.tool_use_id, result: resultOf(block.is_error) }, event.isReplay === true);
           } else if (!block) this.emit({ state: "unsupported", reason: "malformed-payload" });
+          else if (typeof block.type !== "string" || block.type === "server_tool_use" ||
+              block.type.endsWith("_tool_result")) this.shadowGap("unsupported");
         }
       } else if (this.provider === "codex") {
-        if (event.type === "turn.started") { this.codexTurn++; this.codexTurnActive = true; }
-        if (event.type === "turn.completed" || event.type === "turn.failed") this.codexTurnActive = false;
+        if (event.type === "turn.started") { this.codexTurn++; this.codexTurnActive = true; this.shadowGap(); }
+        if (event.type === "turn.completed" || event.type === "turn.failed") {
+          this.codexTurnActive = false;
+          this.shadowGap(event.type === "turn.failed" ? "unknown" : undefined);
+        }
+        if (event.type === "thread.started") this.shadowGap();
+        if (event.type === "error") this.shadowGap("unknown");
         const item = record(event.item);
         if (event.type !== "item.started" && event.type !== "item.completed") return;
         if (!item) { this.emit({ state: "unsupported", reason: "malformed-payload" }); return; }
-        if (!["command_execution", "file_change", "web_search", "mcp_tool_call"].includes(item.type as string)) return;
+        if (!["command_execution", "file_change", "web_search", "mcp_tool_call"].includes(item.type as string)) {
+          if (item.type !== "agent_message" && item.type !== "reasoning") this.shadowGap("unsupported");
+          return;
+        }
         const turnId = this.codexTurnActive ? String(this.codexTurn) : undefined;
         const outcome = item.status === "failed" || record(item.error) ||
           (typeof item.exit_code === "number" && item.exit_code !== 0) ? "error"
@@ -349,7 +443,43 @@ export class WorkerToolLineage {
     }
   }
 
-  finish(reason: "stream-ended" | "interrupted"): void {
+  private summarize(reason: StreamEnd): WorkerToolLineageShadow {
+    // Fold in receipt order within each contiguous turn segment. Other tools can interleave without resetting a streak.
+    const byTool: WorkerToolLineageShadow["byTool"] = {};
+    const active = new Map<Tool, number>();
+    let segment = -1;
+    let eligibleResults = 0;
+    for (const observation of this.shadowResults) {
+      const { call, result } = observation;
+      if (segment !== observation.segment || call.ambiguous) active.clear();
+      segment = observation.segment;
+      if (call.ambiguous) {
+        this.excluded.ambiguous++;
+        continue;
+      }
+      eligibleResults++;
+      const stats = byTool[call.tool] ??= { successes: 0, errors: 0, errorEpisodes: 0, longestErrorEpisode: 0 };
+      if (result === "success") {
+        stats.successes++;
+        active.delete(call.tool);
+      } else {
+        const length = (active.get(call.tool) ?? 0) + 1;
+        active.set(call.tool, length);
+        stats.errors++;
+        if (length === 1) stats.errorEpisodes++;
+        stats.longestErrorEpisode = Math.max(stats.longestErrorEpisode, length);
+      }
+    }
+    const incomplete = reason === "interrupted" || !this.runId || this.provider === "unsupported" ||
+      this.delivery.state === "failed" || this.pendingWrites > 0 || Object.values(this.excluded).some(count => count > 0);
+    return {
+      schemaVersion: 1, authority: "observation-only", provider: this.provider, streamId: this.streamId, runId: this.runId,
+      window: { scope: "stream", end: reason, completeness: incomplete ? "incomplete" : "complete" },
+      delivery: this.delivery, eligibleResults, byTool, excluded: { ...this.excluded },
+    };
+  }
+
+  finish(reason: StreamEnd): WorkerToolLineageShadow | undefined {
     if (this.closed) return;
     this.closed = true;
     for (const [callId, turns] of this.calls) {
@@ -358,6 +488,16 @@ export class WorkerToolLineage {
       }
     }
     this.calls.clear();
+    const summary = this.summarize(reason);
+    this.shadowResults.length = 0;
+    try {
+      this.append?.({ step: "worker.tool_lineage_shadow", tool_lineage_shadow: summary });
+    } catch (error) {
+      this.delivery = { state: "failed", reason: "sink-threw", errorClass: errorClass(error) };
+      summary.delivery = this.delivery;
+      summary.window.completeness = "incomplete";
+    }
+    return summary;
   }
 }
 

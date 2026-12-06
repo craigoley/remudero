@@ -85,3 +85,43 @@ test("test/worker-tool-lineage-joins.test.ts an ID reused in explicit provider t
   assert.equal(rows[3].turnId, rows[0].turnId);
   assert.notEqual(rows[2].turnId, rows[3].turnId);
 });
+
+test("tool error episode shadow counts exclusions without inflating the streak", () => {
+  const rows: WorkerToolReceipt[] = [];
+  const options = { provider: "claude", runId: "r", sink: (receipt: WorkerToolReceipt) => rows.push(receipt) };
+  const observer = createWorkerToolLineage(options);
+  const restarted = createWorkerToolLineage(options);
+  const use = (id: string, name = "Read") => ({ type: "assistant", message: { id: "t", content: [{ type: "tool_use", id, name }] } });
+  const result = (id: string, isReplay = false) => ({ type: "user", isReplay, message: { content: [{ type: "tool_result", tool_use_id: id, is_error: true }] } });
+  const observe = (raw: unknown) => observeWorkerToolLineage(observer, raw);
+  const error = (id: string) => { observe(use(id)); observe(result(id)); };
+  error("first");
+  observe(use("first"));
+  error("second");
+  observe(result("first"));
+  error("third");
+  observe(result("orphan"));
+  error("fourth");
+  observe(use("replayed"));
+  observe(result("replayed", true));
+  error("fifth");
+  observe(null);
+  error("sixth");
+  error("conflict");
+  error("seventh");
+  observe(use("conflict", "Bash"));
+  observe(result("conflict"));
+  observeWorkerToolLineage(restarted, use("first"));
+  observeWorkerToolLineage(restarted, result("first"));
+  const summary = observer.finish("stream-ended");
+  const restartSummary = restarted.finish("stream-ended");
+  assert.ok(summary && restartSummary);
+  assert.deepEqual(summary.excluded, { unknown: 0, duplicateUse: 1, duplicateResult: 1, replay: 1, orphan: 1,
+    ambiguous: 3, unsupported: 1, unfinished: 0, interrupted: 0, capacity: 0 });
+  assert.deepEqual(summary.byTool.Read, { successes: 0, errors: 7, errorEpisodes: 7, longestErrorEpisode: 1 });
+  assert.equal(summary.eligibleResults, 7);
+  assert.equal(rows.filter(r => r.state === "joined").length, 10, "shadow exclusions preserve the existing lineage");
+  assert.notEqual(summary.streamId, restartSummary.streamId);
+  assert.equal(summary.runId, restartSummary.runId);
+  assert.equal(restartSummary.eligibleResults, 1);
+});
