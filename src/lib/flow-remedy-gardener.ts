@@ -16,7 +16,9 @@ import { createHash } from "node:crypto";
 import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { machineShardFilingRefusal, machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import { retirementReopensAt, type RetirementDated } from "./mechanical-rulings.js";
-import { newTestPath, parseTasksFromYaml } from "./plan.js";
+import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
+import { newTestPath, parseTasksFromYaml, type Plan } from "./plan.js";
+import { planDestinationRepository } from "./plan-destination.js";
 import { blockerOwnerModule, PR_BLOCKERS, type PrBlocker } from "./pr-blocker.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import type { LedgerRecord } from "./retro.js";
@@ -93,7 +95,7 @@ export interface LadderKind {
 }
 
 function flowCauseLabel(cause: string): string {
-  return cause.replace(/ \(round DAEMON-<sha>:<n>:<sha>\)$/, "");
+  return cause.replace(/ \(round (?:<run>|DAEMON-<sha>:<n>:<sha>)\)$/, "");
 }
 
 export const FLOW_LADDER: LadderKind = {
@@ -194,8 +196,16 @@ export function recordAdmissionFlowProposal(deps: GardenerDeps, action: FlowActi
 const originOf = (kind: LadderKind, key: string, rung: number) => `${kind.prefix}:${key}${rung > 1 ? `#r${rung}` : ""}`;
 const parseOrigin = (kind: LadderKind, origin: string) =>
   new RegExp(`^${kind.prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(.+?)(?:#r(\\d+))?$`).exec(origin);
+
+// The round suffix follows either run id. Stored origins can already have the old SHA and number placeholders.
+const FIX_RUN = /\b(?:DAEMON-(?:\d+\b|<sha>)|work-fix-dispatch-(?:[\w-]+?-(?:<sha>|<n>)-(?:[a-f0-9]{4}\b|<n>)|\w+(?:-\w+)*))(?::(?:\d+|<n>):(?:\d+\b|<sha>|<n>))?/g;
+const volatileReasonValues = (reason: string) => reason
+  .replace(FIX_RUN, "<run>")
+  .replace(/\bW\d+-T\d+\b/g, "<task>")
+  .replace(/(?<!\w)[+-]?\b\d+(?:\.\d+)?(ms|s|m|h|d)\b/g, "<n>$1")
+  .replace(/(?<![\w-])-(?=\d+(?:\.\d+)?\b|<n>)/g, "");
 /** Normalises a free-text reason into a class key: shas, PR numbers and counts collapse, the detail after " — " drops. */
-export const reasonClass = (reason: string) => reason.split(" — ")[0]!
+export const reasonClass = (reason: string) => volatileReasonValues(reason.split(" — ")[0]!)
   .replace(/\b[0-9a-f]{7,40}\b/gi, "<sha>")
   .replace(/\/pull\/\d+/g, "/pull/<n>").replace(/\b\d+(?:\.\d+)?\b/g, "<n>").trim();
 /** A recurring check and its observed red heads, read beside the sweep's disposition rows. */
@@ -240,7 +250,7 @@ export function readLadderRecords(stateDir: string, kind: LadderKind, steps: rea
   return read.rows as LedgerRecord[];
 }
 
-export function readLadderPlan(repoRoot: string, kind: LadderKind): CiFrictionPlanState {
+export function readLadderPlan(repoRoot: string, kind: LadderKind, opsPlan?: Plan): CiFrictionPlanState {
   const git = (args: string[]) => execFileSync("git", ["-C", repoRoot, ...args], {
     encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
   });
@@ -271,6 +281,14 @@ export function readLadderPlan(repoRoot: string, kind: LadderKind): CiFrictionPl
     } catch (error) {
       const reason = `${path}: ${String(error)}`;
       unreadable.push(reason);
+    }
+  }
+  if (opsPlan) {
+    const publicIds = new Set(tasks.map(task => task.id));
+    for (const task of opsPlan.tasks) {
+      if (publicIds.has(task.id) || !task.origin || !parseOrigin(kind, task.origin)) continue;
+      tasks.push({ id: task.id, origin: task.origin, status: task.status, retired: task.retirement !== undefined,
+        files: [...(task.files ?? [])] });
     }
   }
   const merges = bodyCreditedMergeTimes(git, "origin/main", tasks.map(task => task.id));
@@ -520,21 +538,38 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     .map(p => ({ ...p, thresholdHours: thresholds.get(p.key) }));
   const ladder: Inventory["ladder"] = [];
   let next: FlowAction | undefined;
+  const classifyOrigin = (origin: unknown) => {
+    const parsed = typeof origin === "string" ? parseOrigin(kind, origin) : undefined;
+    if (!parsed) return;
+    // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
+    const key = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
+    const rung = Number(parsed[2] ?? 1);
+    return { key, rung, origin: originOf(kind, key, rung) };
+  };
+  const siblings = tasks.flatMap(task => {
+    const classified = classifyOrigin(task.origin);
+    return classified ? [{ task, ...classified }] : [];
+  });
   // A filing PR the sweep recorded closed unmerged (`pr.terminal`, W1-T5318) holds nothing: its cause drafts again.
   const closedUnmerged = new Set(records.filter(r => r.step === PR_TERMINAL_STEP && r.state !== "merged").map(r => Number(r.pr_number)));
   const receipts = new Set(records.filter(r => r.step === kind.receiptStep && typeof r.pr_url === "string" && /\/pull\/\d+$/.test(r.pr_url)
       && !closedUnmerged.has(Number(/(\d+)$/.exec(r.pr_url)![1])))
-    .map(r => (r.next as { origin?: string } | undefined)?.origin).filter((s): s is string => typeof s === "string"));
-  const escalated = new Set(records.filter(r => r.step === kind.escalatedStep && typeof r.issue_url === "string").map(r => r.origin));
+    .map(r => classifyOrigin((r.next as { origin?: string } | undefined)?.origin)?.origin));
+  const escalated = new Set(records.filter(r => r.step === kind.escalatedStep && typeof r.issue_url === "string")
+    .map(r => classifyOrigin(r.origin)?.origin));
+  const terminalAt = (task: RetirementDated & CiFrictionRemedyTask) => Date.parse(task.mergedAt ?? task.reopensAt ?? "") || 0;
   for (const price of candidates) {
-    const mine = tasks.filter(t => parseOrigin(kind, t.origin)?.[1] === price.key);
-    const top = [...mine].sort((a, b) => Number(parseOrigin(kind, b.origin)?.[2] ?? 1) - Number(parseOrigin(kind, a.origin)?.[2] ?? 1))[0];
-    let rung = top ? Number(parseOrigin(kind, top.origin)?.[2] ?? 1) : 1;
+    const mine = siblings.filter(t => t.key === price.key);
+    const newest = mine.sort((a, b) => b.rung - a.rung || terminalAt(b.task) - terminalAt(a.task)
+      || b.task.id.localeCompare(a.task.id, undefined, { numeric: true }))[0];
+    const top = newest?.task;
+    let rung = newest?.rung ?? 1;
     let state = "draft";
     let effect: RemedyEffect | undefined;
     let prior: Prior | undefined;
     let unverifiable: string | undefined;
-    if (mine.some(t => !t.retired && !t.mergedAt)) state = "in_progress";
+    const openSibling = mine.some(({ task }) => !task.retired && !task.mergedAt);
+    if (openSibling) state = "in_progress";
     else if (top?.retired && !top.mergedAt) {
       const reopensAt = Date.parse(top.reopensAt ?? "");
       if (Number.isFinite(reopensAt) && charges.some(c => c.key === price.key && c.end > reopensAt)) { rung++; prior = { task: top }; }
@@ -548,7 +583,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
         // W1-T9060: ONE measurement for every ladder. An `unmeasurable` effect is never `resolved`: it keeps measuring, and
         // once the after-window is full it escalates "effect unverifiable" to a person.
         effect = kind.shadowAdmission ? admissionEffect(records, price.key, merge, now)
-          : measureRemedy(top, prHoursMetric(kind.name, kind.prefix, charges), merge, now).effect;
+          : measureRemedy({ id: top.id, origin: originOf(kind, price.key, rung) }, prHoursMetric(kind.name, kind.prefix, charges), merge, now).effect;
         const afterFull = now - merge >= CI_FRICTION_EFFECT_MAX_WINDOW_MS;
         state = effect.verdict === "credit" ? "resolved" : effect.verdict === "debit" ? "draft" : "measuring";
         if (effect.verdict === "unmeasurable" && afterFull) {
@@ -560,7 +595,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     }
     const origin = originOf(kind, price.key, rung);
     if (receipts.has(origin) && !mine.some(t => t.origin === origin)) state = "in_progress";
-    if (escalated.has(origin)) state = "escalated";
+    if (!openSibling && escalated.has(origin)) state = "escalated";
     if (state === "draft" && rung >= (kind.shadowAdmission ? 2 : CI_FRICTION_ESCALATE_RUNG)) state = "escalate";
     const causeEpisodes = !next && (state === "draft" || state === "escalate") ? eligible.filter(e => e.key === price.key) : undefined;
     const action: FlowAction | undefined = causeEpisodes ? {
@@ -754,10 +789,10 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
 /** W1-T5538: prices observed PR waits and files one admitted remedy for an unowned or uncleared cause. */
 export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): GardenSpec<"draft", Inventory, FlowAction, GardenCheckout> {
   const clock = deps.clock ?? systemClock;
-  const inventory = (fileable?: LadderFileable): Inventory => {
+  const inventory = (fileable?: LadderFileable, opsPlan?: Plan): Inventory => {
     const records = sources.ledgerRecords ? sources.ledgerRecords()
       : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, ...FLOW_ROUND_STEPS]);
-    const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER);
+    const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan);
     if (plan.degraded) deps.log("flow.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable?.length) throw new Error(`flow plan shards unreadable: ${plan.unreadable.join(", ")}`);
     // W1-T13524 criterion 2: an unowned PR's rows after its merge or close charge nothing, so its outcome is read too.
@@ -767,15 +802,36 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
   };
   const admission = sources.admission;
   const enabled = admission?.settings?.mode === "shadow" && admission.settings.disposition === "shadow";
-  return ladderGardenSpec(deps, {
+  const opsUnavailable = (reason: string): never => {
+    deps.log("flow.origins_degraded", { reason });
+    throw new Error(`flow ops catalog unreadable: ${reason}`);
+  };
+  const needsOpsRead = () => !sources.planState && planDestinationRepository(deps.stateDir).outcome !== "off";
+  const readOpsPlan = async (): Promise<Plan | undefined> => {
+    if (sources.planState) return;
+    const destination = planDestinationRepository(deps.stateDir);
+    if (destination.outcome === "off") return;
+    if (destination.outcome === "unreadable") return opsUnavailable("destination-unreadable");
+    const target = { repository: `${destination.owner}/${destination.repo}` };
+    const options = { stateDir: deps.stateDir };
+    const live = await readOpsCatalogSnapshotAsync(target, undefined, options);
+    if (live.outcome === "ok" && live.plan) return live.plan;
+    const kept = await readLastGoodOpsCatalogSnapshot(target, undefined, options);
+    if (kept.outcome !== "ok" || !kept.plan) return opsUnavailable(`ops-${live.outcome}`);
+    deps.log("flow.origins_degraded", { reason: `ops-${live.outcome}; using last good snapshot` });
+    return kept.plan;
+  };
+  const spec = ladderGardenSpec(deps, {
     kind: FLOW_LADDER, sources,
-    inventory,
-    ...(enabled ? { inventoryAsync: async (fileable?: LadderFileable): Promise<Inventory> => {
-      const ordinary = inventory(fileable);
+    inventory: fileable => needsOpsRead() ? opsUnavailable("ops-async-read-required") : inventory(fileable),
+    inventoryAsync: async fileable => {
+      const opsPlan = await readOpsPlan();
+      const ordinary = inventory(fileable, opsPlan);
+      if (!enabled) return ordinary;
       try {
         const report = await observeAdmissionFlow(deps, admission);
         const records = sources.ledgerRecords ? sources.ledgerRecords() : readLadderRecords(deps.stateDir, ADMISSION_FLOW_LADDER, [ADMISSION_FLOW_STEP]);
-        const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, ADMISSION_FLOW_LADDER);
+        const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, ADMISSION_FLOW_LADDER, opsPlan);
         if (plan.degraded || plan.unreadable?.length) throw new Error("admission-plan-unreadable");
         // The default plan status/trailer-only history cannot manufacture a build merge. A
         // bounded current PR window credits both the exact trailer and independent run branch;
@@ -794,6 +850,7 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
       } catch { // Admission evidence loss holds only its proposal; ordinary trusted flow remains available.
         deps.log("admission_flow.proposal_unknown", { reason: "admission-inventory-unreadable", permission: "not-granted" }); return ordinary;
       }
-    } } : {}),
+    },
   });
+  return { ...spec, get inventoryAsync() { return enabled || needsOpsRead() ? spec.inventoryAsync : undefined; } };
 }
