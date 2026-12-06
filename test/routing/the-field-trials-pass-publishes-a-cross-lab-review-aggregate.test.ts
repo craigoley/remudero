@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
-  CROSS_LAB_PREFERENCE_LIVE_AT, CROSS_LAB_REVIEW_MIN_FIRST_REVIEWS, CROSS_LAB_REVIEW_WINDOW_START, deriveCrossLabReviewInput, readCrossLabReviewLines,
+  CROSS_LAB_PREFERENCE_LIVE_AT, CROSS_LAB_REVIEW_MIN_FIRST_REVIEWS, deriveCrossLabReviewInput, readCrossLabReviewLines,
   type CrossLabReviewDerivation,
 } from "#src/lib/field-trials-cross-lab-review.js";
 import { crossLabReviewSource, type FieldTrialsConsent } from "#src/lib/field-trials-flow.js";
@@ -43,11 +43,11 @@ function posted(n: number, ts: string, state: string, provider: string, model: s
     evaluator_provenance: { provider, requestedModel: "alias", servedModel: model, effort: "high", sessionId: `s-${n}-${ts}` }, ...extra };
 }
 function reviewer(n: number, ts: string, provider: string, cost: { total?: number; notional?: number }, extra: Row = {}): Row {
-  return { step: "review.reviewer", ts, pr_url: pr(n), session_id: `s-${n}-${ts}`, provider, total_cost_usd: cost.total ?? 0,
+  return { step: "review.reviewer", ts, run_id: `review-PR${n}-1`, pr_url: pr(n), session_id: `s-${n}-${ts}`, provider, total_cost_usd: cost.total ?? 0,
     ...(cost.notional === undefined ? {} : { notional_cost_usd: cost.notional }), ...extra };
 }
-function preference(n: number, ts: string, labs: string[], exclude: string[], reason: string): Row {
-  return { step: "review.cross_lab_reviewer", ts, pr_url: pr(n), head_sha: head(n), author_labs: labs, sources: ["co-author"],
+function preference(n: number, ts: string, labs: string[], exclude: string[], reason: string, run = `review-PR${n}-1`): Row {
+  return { step: "review.cross_lab_reviewer", ts, run_id: run, pr_url: pr(n), head_sha: head(n), author_labs: labs, sources: ["co-author"],
     exclude_providers: exclude, reviewer_exclude_providers: exclude, reason };
 }
 
@@ -62,7 +62,7 @@ function ledger(): Row[] {
     rows.push(posted(n, ts, n <= 9 ? "success" : "failure", fellBack ? "claude" : "codex", fellBack ? SONNET : SOL));
     rows.push(reviewer(n, ts, fellBack ? "claude" : "codex", { total: 0, notional: 0.5 }, fellBack ? { exclusion_unhonoured: { reason: "no-eligible-alternative", excludedProviders: ["claude"] } } : {}));
     // A second, later review of the same PR is never its first review.
-    rows.push(posted(n, at(n * 10 + 5), "success", "codex", SOL));
+    rows.push(posted(n, at(n * 10 + 5), "success", "codex", SOL, { run_id: `review-PR${n}-2` }));
   }
   for (let n = 20; n <= 22; n += 1) {
     rows.push(preference(n, at(n * 10 - 1), ["openai"], ["codex"], "openai wrote this pull request (exact-head); prefers a reviewer that is not codex"));
@@ -164,7 +164,9 @@ async function importPass(t: TestContext, derivation: CrossLabReviewDerivation, 
 
 test("W1-T16225 criterion 1: the derivation writes the site's input with per writer lab and reviewer model first reviews, passes and dollars, and steering by reason", async (t) => {
   const { input, withheldRows } = derived(ledger());
-  assert.equal(input.windowStart, CROSS_LAB_REVIEW_WINDOW_START);
+  // The window the input reports is the instant the evidence filter starts at, as a literal.
+  assert.equal(input.windowStart, "2026-12-03T18:04:46.000Z");
+  assert.match(JSON.stringify(input), /"windowStart":"2026-12-03T18:04:46\.000Z"/);
   assert.equal(input.asOf, at(330), "as of the newest counted first review (PR 33), never the clock");
   // Eleven Claude-written PRs reached Sol first; nine passed. Subscription work is priced at its notional cost.
   assert.deepEqual(input.rows, [{ writerLab: "anthropic", reviewerLab: "openai", reviewerModel: SOL, firstReviews: 11, firstPasses: 9, costUsd: 5.5 }]);
@@ -244,6 +246,14 @@ test("W1-T16225 criterion 1: the window, writer, fallback, cohort and cutoff rul
   const fell = derived(marked).input;
   assert.deepEqual(fell.steering, { preferred: 15, crossLab: 13, sameLabFallback: 2 });
   assert.deepEqual(fell.steeringByReason, { steered: 15, callerExclusion: 2, mixedWriters: 1, unknownWriter: 1, fallback: 3 });
+
+  // A same-head re-review logs its own decision: it is counted, and its fallback joins by its own run, while the
+  // first-review row is untouched.
+  const rereviewed = [...ledger(), preference(2, at(25), ["anthropic"], [], "keeps the caller's exclusion (claude)", "review-PR2-2"),
+    reviewer(2, at(25), "claude", { total: 0.1 }, { run_id: "review-PR2-2", ...unhonoured })];
+  const again = derived(rereviewed).input;
+  assert.deepEqual(again.steeringByReason, { steered: 15, callerExclusion: 2, mixedWriters: 1, unknownWriter: 1, fallback: 2 });
+  assert.deepEqual(again.rows, derived(ledger()).input.rows);
 
   // One cutoff: a preference row after the newest counted first review is not yet evidence.
   const late = [...ledger(), preference(50, at(900), ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author); prefers a reviewer that is not claude")];

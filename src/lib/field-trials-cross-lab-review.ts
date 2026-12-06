@@ -18,8 +18,6 @@ import { CROSS_LAB_REVIEWER_STEP, labOfProvider, type ModelLab } from "./review-
 
 /** The site withholds a row under this many first reviews (remudero-site lib/cross-lab-review.ts MIN_FIRST_REVIEWS). */
 export const CROSS_LAB_REVIEW_MIN_FIRST_REVIEWS = 10;
-/** The site's fixed schema window start (CROSS_LAB_REVIEW_WINDOW_START): the day the preference shipped. */
-export const CROSS_LAB_REVIEW_WINDOW_START = "2026-12-03T00:00:00.000Z";
 /** The preference's first live instant: the core daemon booted onto #21630 then. No earlier review is counted. */
 export const CROSS_LAB_PREFERENCE_LIVE_AT = "2026-12-03T18:04:46.000Z";
 /** The ledger steps the derivation reads; the union reader skips every other step. */
@@ -48,7 +46,7 @@ export interface CrossLabSteeringByReason { steered: number; callerExclusion: nu
 
 export interface CrossLabReviewInput {
   asOf: string;
-  windowStart: typeof CROSS_LAB_REVIEW_WINDOW_START;
+  windowStart: typeof CROSS_LAB_PREFERENCE_LIVE_AT;
   /** The site's steering: preference applied, reached the other lab, fell back to the writer's lab. */
   steering: { preferred: number; crossLab: number; sameLabFallback: number };
   /** Core-side detail the site does not publish: every preference row by the class of its reason. */
@@ -104,33 +102,42 @@ const sessionOf = (row: Record<string, unknown>): string | undefined =>
  * the preference's first live instant ({@link CROSS_LAB_PREFERENCE_LIVE_AT}) count. Its writer cohort is the one the
  * preference row of THAT review's head named, so a later head another lab fixed never rewrites it. A cohort of one lab is
  * a published row; mixed and unknown writers form their own core-side cohorts under the same minimum. Its dollars are the
- * reviewer session's `review.reviewer` rows. A fallback is a preference row (steered or the caller's own exclusion) whose
- * answering reviewer row records `exclusion_unhonoured`. One evidence cutoff, the newest counted first review, bounds
+ * reviewer session's `review.reviewer` rows. Steering counts EVERY in-window preference row, a same-head re-review
+ * included, each joined to its own review run (`run_id`); a fallback is a decision (steered or the caller's own
+ * exclusion) whose run's reviewer row records `exclusion_unhonoured`. The window the input reports is the live instant
+ * the evidence filter uses. One evidence cutoff, the newest counted first review, bounds
  * the steering and is reported as asOf, so the same evidence derives the same bytes.
  */
 export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown>[]): CrossLabReviewDerivation {
   const posted = lines.filter(isJudgedReview).sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
   const firstByPr = new Map<string, Record<string, unknown>>();
-  const firstByHead = new Map<string, Record<string, unknown>>();
   for (const row of posted) {
     if (!firstByPr.has(String(row.pr_url))) firstByPr.set(String(row.pr_url), row);
-    if (!firstByHead.has(headKey(row))) firstByHead.set(headKey(row), row);
   }
+  // Every in-window preference row is one steering decision: a same-head re-review logs a new one.
+  const decisions = lines.filter((row) => row.step === CROSS_LAB_REVIEWER_STEP && str(row.ts) !== undefined
+    && String(row.ts) >= CROSS_LAB_PREFERENCE_LIVE_AT).sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+  // The first-review aggregation reads the head's first preference row: the one its first review answered.
   const preference = new Map<string, Record<string, unknown>>();
+  for (const row of decisions) if (!preference.has(headKey(row))) preference.set(headKey(row), row);
+  // A decision joins its own review run: that run's posted verdict and its reviewer rows.
+  const postedByRun = new Map<string, Record<string, unknown>>();
+  for (const row of posted) if (str(row.run_id) !== undefined && !postedByRun.has(String(row.run_id))) postedByRun.set(String(row.run_id), row);
+  const runUnhonoured = new Set<string>();
+  const runReviewerLab = new Map<string, ModelLab>();
   for (const row of lines) {
-    if (row.step !== CROSS_LAB_REVIEWER_STEP || str(row.ts) === undefined || String(row.ts) < CROSS_LAB_PREFERENCE_LIVE_AT) continue;
-    // The head's first preference row is the one its first review answered.
-    if (!preference.has(headKey(row))) preference.set(headKey(row), row);
+    if (row.step !== "review.reviewer" || str(row.run_id) === undefined) continue;
+    if (row.exclusion_unhonoured !== undefined && row.exclusion_unhonoured !== null) runUnhonoured.add(String(row.run_id));
+    const lab = labOfProvider(row.provider);
+    if (lab !== undefined) runReviewerLab.set(String(row.run_id), lab);
   }
   const sessionUsd = new Map<string, number>();
-  const unhonoured = new Set<string>();
   for (const row of lines) {
     if (row.step !== "review.reviewer") continue;
     const session = str(row.session_id);
     if (session === undefined) continue;
     // A subscription reviewer is priced at its notional cost, so no reviewer reads as free.
     sessionUsd.set(session, (sessionUsd.get(session) ?? 0) + (num(row.total_cost_usd) || num(row.notional_cost_usd)));
-    if (row.exclusion_unhonoured !== undefined && row.exclusion_unhonoured !== null) unhonoured.add(session);
   }
   const pools = new Map<string, CrossLabCohortInput>();
   const newest = new Map<string, string>();
@@ -171,23 +178,24 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
   const asOf = [...newest.values()].sort().at(-1)!;
   const steering = { preferred: 0, crossLab: 0, sameLabFallback: 0 };
   const steeringByReason: CrossLabSteeringByReason = { steered: 0, callerExclusion: 0, mixedWriters: 0, unknownWriter: 0, fallback: 0 };
-  for (const [key, pref] of preference) {
-    if (String(pref.ts) > asOf) continue;
-    const cls = reasonClass(pref);
+  for (const decision of decisions) {
+    if (String(decision.ts) > asOf) continue;
+    const cls = reasonClass(decision);
     if (cls !== undefined) steeringByReason[cls] += 1;
-    const review = firstByHead.get(key);
-    const fellBack = review !== undefined && unhonoured.has(sessionOf(review) ?? "");
+    const run = str(decision.run_id);
+    const fellBack = run !== undefined && runUnhonoured.has(run);
     if (fellBack) steeringByReason.fallback += 1;
     if (cls !== "steered") continue;
     steering.preferred += 1;
-    const writer = writerCohort(pref);
-    const reviewerLab = labOfProvider((review?.evaluator_provenance as Record<string, unknown> | undefined)?.provider);
-    if (review === undefined || reviewerLab === undefined) continue;
+    const review = run === undefined ? undefined : postedByRun.get(run);
+    const reviewerLab = labOfProvider((review?.evaluator_provenance as Record<string, unknown> | undefined)?.provider)
+      ?? (run === undefined ? undefined : runReviewerLab.get(run));
+    if (!fellBack && reviewerLab === undefined) continue;
     // The router honoured the exclusion only while the other lab had an eligible reviewer; the fallback is recorded.
-    if (fellBack || reviewerLab === writer) steering.sameLabFallback += 1;
+    if (fellBack || reviewerLab === writerCohort(decision)) steering.sameLabFallback += 1;
     else steering.crossLab += 1;
   }
-  return { state: "derived", input: { asOf, windowStart: CROSS_LAB_REVIEW_WINDOW_START, steering, steeringByReason, rows, cohorts }, withheldRows };
+  return { state: "derived", input: { asOf, windowStart: CROSS_LAB_PREFERENCE_LIVE_AT, steering, steeringByReason, rows, cohorts }, withheldRows };
 }
 
 /** The review rows one state directory's ledger union holds for {@link deriveCrossLabReviewInput}. */
