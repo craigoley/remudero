@@ -14897,6 +14897,34 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
   return selectDispositionRule(probe, policy, now).rule === ANSWER_REARM_RULE;
 }
 
+/** W1-T13329: the wait row's owner reads each unread PR once more, before the pass derives anything from its view.
+ *  A read that fails again keeps the unread view, so the PR still waits. A rate-limit refusal ends the re-reads:
+ *  every later one would spend the same exhausted budget. */
+async function rereadUnreadRollups(
+  openPrs: OpenPrView[], reread: SweepDeps["rereadPrAtAct"], stop: () => boolean,
+): Promise<{ openPrs: OpenPrView[]; rowFields: Map<number, Record<string, unknown>> }> {
+  const views = [...openPrs];
+  const rowFields = new Map<number, Record<string, unknown>>();
+  if (reread === undefined) return { openPrs: views, rowFields };
+  for (const [index, pr] of openPrs.entries()) {
+    if (pr.rollupUnreadable !== true) continue;
+    if (stop()) break;
+    try {
+      const fresh = await reread(pr);
+      if (fresh === undefined) rowFields.set(pr.prNumber, { rollup_reread_error: "the re-read found the PR no longer open" });
+      else if (fresh.rollupUnreadable !== true) {
+        views[index] = fresh;
+        rowFields.set(pr.prNumber, { rollup_reread: true });
+      }
+    } catch (error) {
+      // Not erased: the reason rides this PR's disposed row, and the unread view keeps it waiting.
+      rowFields.set(pr.prNumber, { rollup_reread_error: String((error as Error)?.message ?? error) });
+      if (isGhRateLimitError(error) || error instanceof GhPaceFloorStandDownError) break;
+    }
+  }
+  return { openPrs: views, rowFields };
+}
+
 export const DISPOSITION_RULES: readonly DispositionRule[] = [
   {
     // W1-T10832 — ONLY THE OWNER MERGES. Core's daily site import PR is published only by the owner merging
@@ -15026,7 +15054,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     // checks and review at "none", which the rows below read as zero check runs and no review: an
     // absent-checks re-push or a "checks none, review none" escalation of a PR whose checks exist.
     // Ordered before every row that reads checks or review, so the PR is never mergeable, never armed
-    // and never merged on this pass; the next pass reads the rollup again.
+    // and never merged on this pass. Only a view {@link rereadUnreadRollups} could not read reaches it.
     disposition: "wait",
     when: (pr) => pr.rollupUnreadable === true,
     blocker: "awaiting-ci",
@@ -26826,6 +26854,9 @@ async function runSweepPinned(
   // W1-T7736: the sweep never disposes, reviews, fixes or refreshes a merge-queue rehearsal's replay PR.
   for (const pr of openPrs.filter(isMergeQueueReplayPr)) log("sweep.replay_pr_excluded", { pr_number: pr.prNumber, head_ref: pr.headRefName });
   openPrs = openPrs.filter((pr) => !isMergeQueueReplayPr(pr));
+  const rollupRereads = await rereadUnreadRollups(openPrs, deps.dryRun ? undefined : deps.rereadPrAtAct,
+    () => deps.continueReviewAdmissions?.restartDecided?.() === true);
+  openPrs = rollupRereads.openPrs;
   const mergeBaseKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
   const judgmentPool = sweepJudgmentPool(deps);
   const mergeBases = strikeLadderMergeBases.get(deps.ledgerPath) ?? new Map<string, string>();
@@ -29324,6 +29355,7 @@ async function runSweepPinned(
         ...disposedMergeFacts(pr, ledgerLines, mainTipSha),
         // W1-T13195: this pass could not read the PR's check rollup, so its checks and review are unread.
         ...(pr.rollupUnreadable === true ? { rollup_unreadable: true } : {}),
+        ...rollupRereads.rowFields.get(pr.prNumber),
         ...conflictEvidenceRowFields(pr),
         ...(deduped ? { deduped: true } : {}),
         // W1-T7734: how old the view was when this PR was ACTED on — now minus the generation's publish
