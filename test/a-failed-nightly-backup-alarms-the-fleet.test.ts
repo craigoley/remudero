@@ -45,6 +45,7 @@ case "$1" in
     echo c0ffee ;;
   inspect) case "$*" in *.Source*) echo "$BACKUP_ROOT" ;; *) echo '/daemon|rmd-local:latest|/home/node/Remudero ' ;; esac ;;
   run)
+    case "$*" in *STATE_SNAPSHOT_LINKS_EVERY_UNCHANGED_FILE*) exit "\${BACKUP_LINKS_RC:-0}" ;; esac
     case "$BACKUP_MODE" in
       failed) echo 'image unavailable' >&2; exit 125 ;;
       silent) exit 0 ;;
@@ -521,4 +522,14 @@ test(`${PROOF}: W1-T16222 criterion 2: the free-space estimate leaves out every 
     assert.match(g.read().reason!, /not enough free space/);
     assert.equal(archivesOf(g.root).length, ARCHIVE_STAMPS.length);
   } finally { rmSync(g.dir, { recursive: true, force: true }); }
+  // A cached image that predates linking every unchanged file still copies them, so they count and the disk refuses.
+  const h = fixture();
+  try {
+    place(h.root, "same");
+    stubFreeSpace(h.dir, 65 * 1024);
+    const older = h.rung("ok", { RMD_STATE_BACKUP_KEEP: "2", BACKUP_LINKS_RC: "1" });
+    assert.equal(older.status, 1, older.stderr);
+    assert.match(h.read().reason!, /not enough free space/);
+    assert.equal(archivesOf(h.root).length, ARCHIVE_STAMPS.length);
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
 });

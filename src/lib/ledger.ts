@@ -2977,6 +2977,8 @@ function datedStateBackupDir(backupsRoot: string, now: Date): string {
   return join(backupsRoot, `state-backup.${stamp}`);
 }
 
+export const STATE_SNAPSHOT_LINKS_EVERY_UNCHANGED_FILE = true;
+
 /** Stage, verify from disk, then rename under backupsRoot, never inside stateDir.
  * Throw StateBackupError for empty copies, lost ledger/proposals, or malformed ledger lines;
  * opts.copy exposes the lost-file arm. W1-T5545: re-list to chase live rotations, refusing only

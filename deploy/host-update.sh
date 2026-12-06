@@ -1126,7 +1126,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
   # `find -printf` is GNU-only, so each file's mtime, size and path come from `stat`, probed once:
   # GNU stat accepts `-c`; BSD stat accepts `-f`.
   state_snapshot_estimate_bytes() {
-    local state="$1" backups="$2" total prev="" margin engine_glob="" i e rel name
+    local state="$1" backups="$2" image="$3" total sums prev="" margin engine_glob="" i e rel name
     local -a skip=() statcmd=(stat -f '%m %z %N')
     stat -c '%Y' "${state}" >/dev/null 2>&1 && statcmd=(stat -c '%Y %s %n')
     for ((i = 0; i < 64; i++)); do engine_glob="${engine_glob}[0-9a-f]"; done
@@ -1136,7 +1136,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
     # pin files and node_modules (a link is kept as a link; a real directory is copied). Anything else
     # there is left out of the archive, so it is left out of the estimate too.
     # An unreadable file is left out rather than failing the rung: the margin covers it.
-    total="$( {
+    sums="$( {
       if [ -n "${prev}" ]; then
         find "${backups}/${prev}" -type f -exec "${statcmd[@]}" {} + 2>/dev/null | sed 's/^/P /' || true
       fi
@@ -1158,10 +1158,21 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
           tag == "P" && index(p, proot) == 1 { prior[substr(p, length(proot) + 1)] = m " " z; next }
           tag == "S" && index(p, sroot) == 1 {
             r = substr(p, length(sroot) + 1)
-            if (r != "ledger.ndjson" && (r in prior) && prior[r] == m " " z) next
-            s += z
+            same = r != "ledger.ndjson" && (r in prior) && prior[r] == m " " z
+            if (!same) all += z
+            if (!same || r !~ /^ledger\.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[^\/]*\.ndjson(\.gz)?$/) rot += z
           }
-          END { printf "%d\n", s + 0 }')" || return 1
+          END { printf "%d %d\n", all + 0, rot + 0 }')" || return 1
+    # W1-T16222 — the host checkout and the snapshot image update independently. A rotation unchanged since the
+    # newest archive is linked by every image; any other unchanged file only by an image that says so. Ask
+    # the same cached image the copy will run (--pull never) before counting those files out.
+    total="${sums#* }"
+    if [ "${sums%% *}" != "${total}" ] && docker run --rm --pull never --network none --entrypoint node -w /app \
+        "${image}" --import tsx --input-type=module \
+        -e "import { STATE_SNAPSHOT_LINKS_EVERY_UNCHANGED_FILE as f } from '/app/src/lib/ledger.ts'; process.exit(f === true ? 0 : 3);" \
+        </dev/null >/dev/null 2>&1; then
+      total="${sums%% *}"
+    fi
     margin=$((total / 20))
     [ "${margin}" -ge 67108864 ] || margin=67108864
     printf '%d\n' "$((total + margin))"
@@ -1222,7 +1233,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
     # bytes snapshotState will copy (top-level rotations the newest archive holds at the same size are
     # hard-linked, not copied) plus a margin. Too little free space writes nothing, expires nothing
     # and fails the rung, so the existing archives stay and the alarm names both numbers.
-    if ! snap_need="$(state_snapshot_estimate_bytes "${snap_state}" "${snap_backups}")"; then
+    if ! snap_need="$(state_snapshot_estimate_bytes "${snap_state}" "${snap_backups}" "${STATE_SNAPSHOT_IMAGE}")"; then
       state_snapshot_fail "host-update: STATE SNAPSHOT FAILED — cannot estimate the size of ${snap_state}; nothing written."
       continue
     fi
