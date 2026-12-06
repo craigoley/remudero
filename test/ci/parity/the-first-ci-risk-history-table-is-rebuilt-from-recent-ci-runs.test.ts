@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -10,7 +10,7 @@ import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // scripts/** sits outside tsconfig's include, so the real module is loaded through a runtime import.
-type Run = { head_branch: string; head_sha: string; created_at: string; status: string; conclusion: string | null };
+type Run = { head_branch: string; head_sha: string; created_at: string; status: string; conclusion: string | null; pull_requests?: { number: number }[] };
 type FileLine = { path: string; added: number; deleted: number };
 type Pr = { branch: string; sha: string; createdAt: string; failed: boolean; files: FileLine[] };
 type Tables = { prior: number; paths: Record<string, number[]>; branches: Record<string, number[]> };
@@ -21,6 +21,8 @@ interface RefreshModule {
   featureRow(pr: Pr, tables: Tables): number[];
   fitL2Logistic(x: number[][], y: number[], c?: number): { coefficients: number[]; intercept: number };
   rocAuc(scores: number[], y: number[]): number;
+  fitWindow(prs: Pr[]): { coefficients: number[]; intercept: number };
+  candidateModel(prs: Pr[], now: Date): Record<string, unknown>;
   ghApiJson(path: string, bin?: string): unknown;
   gitOut(checkout: string, args: string[]): string;
   headDiff(checkout: string, sha: string, git?: (checkout: string, args: string[]) => string): string | undefined;
@@ -35,18 +37,30 @@ const diffOf = (files: FileLine[]) => files.map(({ path, added, deleted }) => [
   `diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, `@@ -1,${deleted} +1,${added} @@`,
   ...Array.from({ length: deleted }, (_, i) => `-old ${i}`), ...Array.from({ length: added }, (_, i) => `+new ${i}`),
 ].join("\n")).join("\n");
-const run = (branch: string, minute: number, conclusion: string | null, status = "completed"): Run =>
-  ({ head_branch: branch, head_sha: `${branch}-${minute}`, created_at: `2026-12-05T00:${String(minute).padStart(2, "0")}:00Z`, status, conclusion });
+const branchNumbers = new Map<string, number>();
+let nextPrNumber = 1;
+const run = (branch: string, minute: number, conclusion: string | null, status = "completed", prNumber?: number): Run => {
+  if (prNumber === undefined && !branchNumbers.has(branch)) branchNumbers.set(branch, nextPrNumber++);
+  return { head_branch: branch, head_sha: `${branch}-${minute}`, created_at: `2026-12-05T00:${String(minute).padStart(2, "0")}:00Z`, status, conclusion,
+    pull_requests: [{ number: prNumber ?? branchNumbers.get(branch)! }] };
+};
 
 test("W1-T16041 criterion 1: the history table counts each pull request's first non-cancelled CI run per path key and branch word", async () => {
   const m = await load();
-  // The first run that passed or failed labels the branch; cancelled, timed-out and running runs are passed over.
+  // The first run that passed or failed labels the PR; cancelled, timed-out and running runs are passed over.
   const firsts = m.firstDecidingRuns([run("run-a", 3, "success"), run("run-a", 1, "cancelled"), run("run-a", 2, "failure"),
     run("codex-b", 4, "timed_out"), run("codex-b", 5, "success"), run("plan-c", 6, null, "in_progress"), run("plan-d", 7, "cancelled")]);
   assert.deepEqual(firsts, [
-    { branch: "run-a", sha: "run-a-2", createdAt: "2026-12-05T00:02:00Z", failed: true },
-    { branch: "codex-b", sha: "codex-b-5", createdAt: "2026-12-05T00:05:00Z", failed: false },
+    { prNumber: 1, branch: "run-a", sha: "run-a-2", createdAt: "2026-12-05T00:02:00Z", failed: true },
+    { prNumber: 2, branch: "codex-b", sha: "codex-b-5", createdAt: "2026-12-05T00:05:00Z", failed: false },
   ]);
+
+  // Five forks can all use patch-1; they remain five PRs and contribute five failures to the shared key.
+  const forkRuns = Array.from({ length: 5 }, (_, i) => run("patch-1", 10 + i, "failure", "completed", 100 + i));
+  const forkPrs = m.firstDecidingRuns(forkRuns).map((pr) => m.pullRequestFacts(pr, diffOf([{ path: "src/shared/a.ts", added: 1, deleted: 0 }])));
+  assert.equal(forkPrs.length, 5);
+  assert.deepEqual(m.historyTables(forkPrs).paths, { "src/shared": [5, 5] });
+  assert.deepEqual(m.historyTables(forkPrs).branches, { patch: [5, 5] });
 
   // Six run- pull requests touch src/lib (two fail, one touching it twice counts once); four docs ones pass.
   const prs: Pr[] = [
@@ -87,6 +101,31 @@ test("W1-T16041 criterion 2: the fitter matches the reference L2 logistic fit on
   assert.equal(m.rocAuc([0.1, 0.9, 0.5, 0.5], [0, 1, 1, 0]), 0.875);
 });
 
+test("W1-T16041 criterion 2: fitWindow uses older path and branch frequencies and rejects a one-class fit slice", async () => {
+  const m = await load();
+  const makePr = (i: number, branch: string, path: string, failed: boolean): Pr => ({ branch, sha: `s${i}`,
+    createdAt: `2026-12-${String(i + 1).padStart(2, "0")}`, failed, files: [{ path, added: i + 1, deleted: i % 2 }] });
+  const prs = [
+    makePr(0, "run-alpha", "src/lib/a.ts", true), makePr(1, "run-alpha", "src/lib/a.ts", true),
+    makePr(2, "run-alpha", "src/lib/a.ts", true), makePr(3, "run-beta", "src/lib/a.ts", false),
+    makePr(4, "run-beta", "src/lib/a.ts", false), makePr(5, "docs/a", "docs/a.md", false),
+    makePr(6, "docs/b", "docs/a.md", false), makePr(7, "run-alpha", "src/lib/a.ts", false),
+    makePr(8, "run-alpha", "docs/a.md", true), makePr(9, "docs/c", "src/lib/a.ts", false),
+  ];
+  const older = prs.slice(0, 7);
+  const expectedTables = m.historyTables(older);
+  assert.deepEqual(expectedTables.paths, { "src/lib": [3, 5] });
+  assert.deepEqual(expectedTables.branches, { run: [3, 5] });
+  assert.deepEqual(m.historyTables(prs).paths, { "src/lib": [3, 7] });
+  assert.deepEqual(m.historyTables(prs).branches, { run: [4, 7] });
+  const newer = prs.slice(7);
+  const expected = m.fitL2Logistic(newer.map((pr) => m.featureRow(pr, expectedTables)), newer.map((pr) => Number(pr.failed)));
+  assert.deepEqual(m.fitWindow(prs), expected, "fitWindow features use only the oldest 70% frequency tables");
+  assert.throws(() => m.fitWindow(prs.map((pr, i) => ({ ...pr, failed: i < 7 }))), /newest 30% fit slice requires both/);
+  assert.throws(() => m.candidateModel(prs.map((pr, i) => ({ ...pr, failed: i < 8 })), new Date("2026-12-31T00:00:00Z")),
+    /newest 15% holdout requires both failed and passed/);
+});
+
 test("W1-T16041 criterion 3: the refresh writes a dated candidate and leaves the live model file alone without --write", async (t) => {
   const m = await load();
   const root = ownedFixtureDir(t, "ci-risk-refresh").dir;
@@ -96,7 +135,7 @@ test("W1-T16041 criterion 3: the refresh writes a dated candidate and leaves the
   // 120 pull requests over two days: run- heads touching src/lib fail one time in three, docs heads always pass.
   const runs: Run[] = Array.from({ length: 120 }, (_, i) => ({ head_branch: i % 2 === 0 ? `run-W1-T${i}-1` : `docs/p${i}`,
     head_sha: `sha${i}`, created_at: `2026-12-0${i < 60 ? 4 : 5}T${String(Math.floor((i % 60) / 6)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00Z`,
-    status: "completed", conclusion: i % 2 === 0 && i % 3 === 0 ? "failure" : "success" }));
+    status: "completed", conclusion: i % 2 === 0 && i % 3 === 0 ? "failure" : "success", pull_requests: [{ number: i + 1 }] }));
   const asked: string[] = [];
   const gh = (path: string) => { asked.push(path); return { workflow_runs: runs.filter((r) => path.includes(`created=${r.created_at.slice(0, 10)}`)) }; };
   const git = (_checkout: string, args: string[]) => {
@@ -122,6 +161,32 @@ test("W1-T16041 criterion 3: the refresh writes a dated candidate and leaves the
   assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--repo", "o/r", "--write"], { gh, git, now, log: () => {} }), 0);
   const written = m.readLiveModel(root);
   assert.deepEqual(Object.keys(written), ["version", "prior", "smoothing", "intercept", "coefficients", "paths", "branches"]);
+
+  // --out cannot alias the live model, even without --write or through an absolute path.
+  writeFileSync(livePath, "{\"version\":\"live\"}\n");
+  const rejected: string[] = [];
+  assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--repo", "o/r", "--out", livePath], { gh, git, now, log: (line) => rejected.push(line) }), 2);
+  assert.match(rejected[0]!, /candidate output must not resolve to the live model/);
+  assert.equal(readFileSync(livePath, "utf8"), "{\"version\":\"live\"}\n", "an output alias cannot replace the live model");
+  for (const [name, makeAlias] of [["symlink", symlinkSync], ["hard link", linkSync]] as const) {
+    const alias = join(root, `${name.replace(" ", "-")}-live.json`);
+    makeAlias(livePath, alias);
+    const aliasLog: string[] = [];
+    assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--repo", "o/r", "--out", alias],
+      { gh, git, now, log: (line) => aliasLog.push(line) }), 2, `${name} destination is refused`);
+    assert.match(aliasLog[0]!, /candidate output must not resolve to the live model/);
+    assert.equal(readFileSync(livePath, "utf8"), "{\"version\":\"live\"}\n");
+  }
+
+  // A sufficiently large window still cannot publish a null AUC when its newest 15% is all passes.
+  const noHoldoutFailures = runs.map((r, i) => ({ ...r, conclusion: i >= 102 ? "success" : i >= 80 && i < 92 ? "failure" : i >= 15 && i < 41 ? "failure" : "success" }));
+  const holdoutLogs: string[] = [];
+  const holdoutOut = join(root, "holdout.json");
+  const holdoutGh = (path: string) => ({ workflow_runs: noHoldoutFailures.filter((r) => path.includes(`created=${r.created_at.slice(0, 10)}`)) });
+  assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--repo", "o/r", "--out", holdoutOut],
+    { gh: holdoutGh, git, now, log: (line) => holdoutLogs.push(line) }), 2);
+  assert.match(holdoutLogs[0]!, /newest 15% holdout requires both failed and passed pull requests to report AUC/);
+  assert.equal(existsSync(holdoutOut), false, "a holdout without both classes writes no candidate");
 
   // Too few failures, bad arguments: nothing is written.
   const quiet: string[] = [];

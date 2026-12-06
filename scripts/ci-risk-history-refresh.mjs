@@ -6,15 +6,15 @@
 //
 //   node --import tsx scripts/ci-risk-history-refresh.mjs [--days 90] [--repo owner/name] [--out <file>] [--write]
 //
-// Label and diff follow the fitting set exactly: a pull request is one head branch of `pull_request` runs of the
-// CI workflow; its label is the first run that ended success or failure (cancelled, skipped and timed-out runs
-// are passed over), and its diff is `git diff origin/main...<that run's head sha>` in a full checkout.
+// Label and diff follow the fitting set exactly: a pull request is identified by its number in this source
+// repository's `pull_request` workflow runs; its label is its first run that ended success or failure (cancelled,
+// skipped and timed-out runs are passed over), and its diff is `git diff origin/main...<run head sha>`.
 //
 // FALSIFIER: test/ci/parity/the-first-ci-risk-history-table-is-rebuilt-from-recent-ci-runs.test.ts.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { ciRiskBranchKey, ciRiskPathKey } from "../src/lib/ci-risk.ts";
 import { changedFileLines } from "../src/lib/review-triage.ts";
 import { isMainModule } from "./lib/argv.mjs";
@@ -26,16 +26,18 @@ export const MIN_PULL_REQUESTS = 5;
 const SMOOTHING = 5;
 const DAY_MS = 86_400_000;
 
-/** One pull request per head branch: its first run that passed or failed, from `pull_request` runs. */
+/** One pull request per GitHub PR number: its first run that passed or failed, from `pull_request` runs. */
 export function firstDecidingRuns(runs) {
-  const byBranch = new Map();
+  const byPullRequest = new Map();
   for (const run of runs) {
     if (run.status !== "completed" || (run.conclusion !== "success" && run.conclusion !== "failure")) continue;
-    const held = byBranch.get(run.head_branch);
-    if (held === undefined || run.created_at < held.created_at) byBranch.set(run.head_branch, run);
+    for (const pr of run.pull_requests ?? []) {
+      const held = byPullRequest.get(pr.number);
+      if (held === undefined || run.created_at < held.run.created_at) byPullRequest.set(pr.number, { run, prNumber: pr.number });
+    }
   }
-  return [...byBranch.values()]
-    .map((run) => ({ branch: run.head_branch, sha: run.head_sha, createdAt: run.created_at, failed: run.conclusion === "failure" }))
+  return [...byPullRequest.values()]
+    .map(({ run, prNumber }) => ({ prNumber, branch: run.head_branch, sha: run.head_sha, createdAt: run.created_at, failed: run.conclusion === "failure" }))
     .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
 }
 
@@ -105,6 +107,9 @@ function solve(a, b) {
 /** L2 logistic regression by Newton's method: minimizes C * total log loss + ||w||^2 / 2 with an unpenalized
  *  intercept, the objective scikit-learn's LogisticRegression(C) minimizes. */
 export function fitL2Logistic(x, y, c = 1) {
+  if (y.length === 0 || !y.includes(0) || !y.includes(1)) {
+    throw new Error("L2 logistic fit requires both failed and passed pull requests");
+  }
   const d = x[0].length;
   let w = new Array(d + 1).fill(0);
   for (let iteration = 0; iteration < 100; iteration += 1) {
@@ -147,6 +152,9 @@ export function fitWindow(prs) {
   const cut = Math.floor(prs.length * 0.7);
   const tables = historyTables(prs.slice(0, cut));
   const rest = prs.slice(cut);
+  if (!rest.some((pr) => pr.failed) || !rest.some((pr) => !pr.failed)) {
+    throw new Error("newest 30% fit slice requires both failed and passed pull requests");
+  }
   return fitL2Logistic(rest.map((pr) => featureRow(pr, tables)), rest.map((pr) => (pr.failed ? 1 : 0)));
 }
 
@@ -158,6 +166,9 @@ export function candidateModel(prs, now) {
   const cut = Math.floor(prs.length * 0.85);
   const older = prs.slice(0, cut);
   const newer = prs.slice(cut);
+  if (!newer.some((pr) => pr.failed) || !newer.some((pr) => !pr.failed)) {
+    throw new Error("newest 15% holdout requires both failed and passed pull requests to report AUC");
+  }
   const splitFit = fitWindow(older);
   const splitTables = historyTables(older);
   const timeSplitAuc = rocAuc(newer.map((pr) => score(splitFit, featureRow(pr, splitTables))), newer.map((pr) => (pr.failed ? 1 : 0)));
@@ -220,7 +231,16 @@ export function headDiff(checkout, sha, git = gitOut) {
   return git(checkout, ["diff", `origin/main...${sha}`]);
 }
 
-/** Runs the refresh and returns the exit code: 0 written, 2 bad usage or too few pull requests. */
+const canonicalDestination = (path) => {
+  const absolute = resolve(path);
+  if (existsSync(absolute)) return realpathSync(absolute);
+  const parent = dirname(absolute);
+  return join(existsSync(parent) ? realpathSync(parent) : resolve(parent), basename(absolute));
+};
+const aliasesSameFile = (left, right) => canonicalDestination(left) === canonicalDestination(right)
+  || (existsSync(left) && existsSync(right) && statSync(left).dev === statSync(right).dev && statSync(left).ino === statSync(right).ino);
+
+/** Runs the refresh and returns the exit code: 0 written, 2 bad usage or insufficient history. */
 export function runRefresh(argv, io = {}) {
   const value = (flag, fallback) => { const at = argv.indexOf(flag); return at === -1 ? fallback : argv[at + 1]; };
   const known = new Set(["--days", "--repo", "--out", "--write", "--checkout"]);
@@ -245,13 +265,23 @@ export function runRefresh(argv, io = {}) {
     log(`ci-risk-history-refresh: too few pull requests to fit (${fails} failed, ${prs.length - fails} passed, ${skipped} skipped)`);
     return 2;
   }
-  const model = candidateModel(prs, now);
   const out = value("--out", join(checkout, CANDIDATE_MODEL_PATH));
+  const live = join(checkout, LIVE_MODEL_PATH);
+  if (aliasesSameFile(out, live)) {
+    log(`ci-risk-history-refresh: candidate output must not resolve to the live model (${live})`);
+    return 2;
+  }
+  let model;
+  try {
+    model = candidateModel(prs, now);
+  } catch (error) {
+    log(`ci-risk-history-refresh: cannot build candidate: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
   writeFileSync(out, `${JSON.stringify(model, null, 1)}\n`);
   log(`ci-risk-history-refresh: ${model.version} from ${model.pullRequests} pull requests ${model.window.join("..")}`
     + ` (${skipped} skipped), time-split AUC ${model.timeSplitAuc}; candidate ${out}`);
   if (argv.includes("--write")) {
-    const live = join(checkout, LIVE_MODEL_PATH);
     const { window, pullRequests, timeSplitAuc, ...fields } = model;
     writeFileSync(live, `${JSON.stringify(fields, null, 1)}\n`);
     log(`ci-risk-history-refresh: wrote ${live} (${window.join("..")}, ${pullRequests} pull requests, AUC ${timeSplitAuc}); regenerate W1-T16022 criterion 1's reference scores in the same PR`);
