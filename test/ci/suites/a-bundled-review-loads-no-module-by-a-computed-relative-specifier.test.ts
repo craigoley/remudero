@@ -42,35 +42,66 @@ function computedRelativeImports(text: string): string[] {
 function runtimeTypeScriptRequires(text: string, inactive?: { start: number; end: number }): string[] {
   const bundle = parse(text, { ecmaVersion: "latest", sourceType: "module" });
   const createRequireNames = new Set<string>();
+  const moduleNamespaces = new Set<string>();
   for (const statement of bundle.body) {
     if (statement.type !== "ImportDeclaration" || !["node:module", "module"].includes(String(statement.source.value))) continue;
     for (const specifier of statement.specifiers) {
-      if (specifier.type === "ImportSpecifier" && specifier.imported.type === "Identifier" && specifier.imported.name === "createRequire") {
+      if (specifier.type !== "ImportSpecifier") moduleNamespaces.add(specifier.local.name);
+      else if (specifier.imported.type === "Identifier" && specifier.imported.name === "createRequire") {
         createRequireNames.add(specifier.local.name);
       }
     }
   }
 
+  /** `createRequire(…)`, `ns.createRequire(…)` or `moduleDefault.createRequire(…)` from node:module. */
   function isCreateRequireCall(node: AnyNode | null | undefined): boolean {
-    return node?.type === "CallExpression" && node.callee.type === "Identifier" && createRequireNames.has(node.callee.name);
+    if (!node || node.type !== "CallExpression") return false;
+    const { callee } = node;
+    if (callee.type === "Identifier") return createRequireNames.has(callee.name);
+    return callee.type === "MemberExpression" && !callee.computed && callee.object.type === "Identifier" &&
+      moduleNamespaces.has(callee.object.name) && callee.property.type === "Identifier" && callee.property.name === "createRequire";
   }
 
-  // esbuild hoists require bindings used by wrapped ESM modules, then assigns them inside
-  // init_* functions. Collect those assignments for the whole bundle before checking calls.
-  const assignedRequireNames = new Set<string>();
-  function collectRequireAssignments(value: unknown): void {
+  // A require function reaches a call site by more than a declaration's initializer. esbuild hoists
+  // a wrapped (__esm) module's bindings as `var requireN;` and assigns `requireN = createRequire(…)`
+  // inside its init_* function; source may also alias one binding to another. One walk records
+  // every such edge, and a fixpoint over them names each binding that ends up holding a require.
+  type RequireEdge = { name: string; from: string | true; declared: boolean };
+  const edges: RequireEdge[] = [];
+  const sourceOf = (node: AnyNode | null | undefined): string | true | undefined => {
+    if (isCreateRequireCall(node)) return true;
+    if (!node || node.type !== "Identifier") return undefined;
+    return node.name === "require" || node.name === "__require" ? true : node.name;
+  };
+  function collectRequireEdges(value: unknown): void {
     if (Array.isArray(value)) {
-      for (const child of value) collectRequireAssignments(child);
+      for (const child of value) collectRequireEdges(child);
       return;
     }
     if (value === null || typeof value !== "object" || !("type" in value)) return;
     const node = value as AnyNode;
-    if (node.type === "AssignmentExpression" && node.left.type === "Identifier" && isCreateRequireCall(node.right)) {
-      assignedRequireNames.add(node.left.name);
+    if (node.type === "AssignmentExpression" && node.operator === "=" && node.left.type === "Identifier") {
+      const from = sourceOf(node.right);
+      if (from !== undefined) edges.push({ name: node.left.name, from, declared: false });
+    } else if (node.type === "VariableDeclarator" && node.id.type === "Identifier") {
+      const from = sourceOf(node.init);
+      if (from !== undefined) edges.push({ name: node.id.name, from, declared: true });
     }
-    for (const child of Object.values(node)) collectRequireAssignments(child);
+    for (const child of Object.values(node)) collectRequireEdges(child);
   }
-  collectRequireAssignments(bundle);
+  collectRequireEdges(bundle);
+  const requireValued = new Set<string>();
+  const assignedRequireNames = new Set<string>();
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const edge of edges) {
+      if (edge.from !== true && !requireValued.has(edge.from)) continue;
+      const before = requireValued.size + assignedRequireNames.size;
+      requireValued.add(edge.name);
+      if (!edge.declared) assignedRequireNames.add(edge.name);
+      if (requireValued.size + assignedRequireNames.size > before) grew = true;
+    }
+  }
 
   const found: string[] = [];
   type RequireBinding = (name: string) => boolean;
@@ -84,18 +115,21 @@ function runtimeTypeScriptRequires(text: string, inactive?: { start: number; end
     if (inactive && node.type === "FunctionDeclaration" && node.start === inactive.start && node.end === inactive.end) return;
     if (node.type === "Program" || node.type === "BlockStatement") {
       const locals = new Map<string, boolean>();
+      const outerBinding = isBoundRequire;
+      const lookup: RequireBinding = (name) => locals.get(name) ?? outerBinding(name);
       for (const statement of node.body) {
         if (statement.type !== "VariableDeclaration") continue;
         for (const declaration of statement.declarations) {
-          if (declaration.id.type === "Identifier") {
-            locals.set(declaration.id.name, isCreateRequireCall(declaration.init) || assignedRequireNames.has(declaration.id.name));
-          }
+          if (declaration.id.type !== "Identifier") continue;
+          const { init } = declaration;
+          const initialised = isCreateRequireCall(init) || (init?.type === "Identifier" &&
+            (init.name === "require" || init.name === "__require" || lookup(init.name)));
+          // A const holds only its initializer; a var or let may be assigned a require later (the hoisted __esm form).
+          locals.set(declaration.id.name,
+            initialised || (statement.kind !== "const" && assignedRequireNames.has(declaration.id.name)));
         }
       }
-      if (locals.size > 0) {
-        const outerBinding = isBoundRequire;
-        isBoundRequire = (name) => locals.get(name) ?? outerBinding(name);
-      }
+      if (locals.size > 0) isBoundRequire = lookup;
     }
     if (node.type === "CallExpression") {
       const { callee } = node;
@@ -166,6 +200,29 @@ test("W1-T16054 criterion 1: detects createRequire calls and external requires o
     import { createRequire } from "node:module";
     ${historicalLoad}
   `), ['requireFromRepo("./src/lib/feedback.ts")']);
+  // The class, not only esbuild's spelling: a require bound by a later assignment (the hoisted __esm
+  // form), an alias of one, and createRequire reached through a namespace or default import of
+  // node:module. A const that shadows the name with something else is not a require.
+  assert.deepEqual(runtimeTypeScriptRequires(`
+    import * as nodeModule from "node:module";
+    import moduleDefault from "module";
+    var requireLate, requireAlias;
+    function initLate() { requireLate = nodeModule.createRequire(here); requireAlias = requireLate; }
+    function load() {
+      const viaAlias = requireAlias;
+      requireLate("./src/lib/feedback.ts");
+      viaAlias("../src/lib/extensionless");
+      moduleDefault.createRequire(here)("./external.mts");
+    }
+    function shadowed() {
+      const requireLate = (path) => path;
+      requireLate("./src/lib/feedback.ts");
+    }
+  `), [
+    'requireLate("./src/lib/feedback.ts")',
+    'viaAlias("../src/lib/extensionless")',
+    'moduleDefault.createRequire(here)("./external.mts")',
+  ]);
   const result = await esbuild.build({
     stdin: { contents: `
       import { createRequire, createRequire as makeRequire } from "node:module";
@@ -201,8 +258,8 @@ test("W1-T16054 criterion 1: detects createRequire calls and external requires o
       }));
     } }],
   });
-  assert.match(wrapped.outputFiles[0]!.text, /require\w*\s*=\s*createRequire/,
-    "the control exercises esbuild's hoisted __esm assignment form");
+  assert.match(wrapped.outputFiles[0]!.text, /^[ \t]*require\w*\s*=\s*createRequire\w*\(/m,
+    "the control exercises esbuild's hoisted __esm assignment form (an assignment statement, not a declaration)");
   const wrappedHits = runtimeTypeScriptRequires(wrapped.outputFiles[0]!.text);
   assert.equal(wrappedHits.length, 1, `wrapped TypeScript require detected: ${wrappedHits.join(", ")}`);
   assert.match(wrappedHits[0]!, /\("\.\/src\/lib\/feedback\.ts"\)$/);
