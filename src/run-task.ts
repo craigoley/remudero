@@ -1407,7 +1407,7 @@ import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
 import { printedReviewTriageScores, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
-import { ciRiskCiReader, ciRiskReadout, ciRiskReadoutLines, readCiRiskRows } from "./lib/ci-risk-readout.js";
+import { ciRiskReadoutCommand } from "./lib/ci-risk-readout.js";
 import {
   PROGRESS_WATCHDOG_READ_STEPS,
   captureDiagnosticsBundle,
@@ -15777,32 +15777,6 @@ export function worktreeCommand(rest: string[], opts: { repoDir?: string } = {})
  * writer half (`handRunCensus`, wired into `runMeasurementCadenceReport`'s own cadence instead) —
  * printing a census must never itself propose a routine.
  */
-/** W1-T16040: `rmd ci-risk-readout` — scores the advisory `ci_risk.scored` rows against each head's first CI result.
- *  Read-only: it writes no ledger row. */
-export async function ciRiskReadoutCommand(rest: string[], opts: {
-  resolveStateDir?: () => string | undefined; readCi?: Parameters<typeof ciRiskReadout>[1]; out?: (line: string) => void;
-} = {}): Promise<number> {
-  const badArg = unknownArgError("ci-risk-readout", rest, ["--since"], ["--json"]);
-  const sinceAt = rest.indexOf("--since");
-  const sinceMs = sinceAt === -1 ? undefined : Date.parse(rest[sinceAt + 1] ?? "");
-  if (badArg || (sinceMs !== undefined && !Number.isFinite(sinceMs))) {
-    console.error(badArg ?? "rmd ci-risk-readout: --since needs an ISO date");
-    console.error(`usage: ${commandSyntax("ci-risk-readout")}`);
-    return 2;
-  }
-  const out = opts.out ?? ((line: string) => console.log(line));
-  const stateDir = (opts.resolveStateDir ?? instanceStateDirIfConfigured)();
-  if (stateDir === undefined) {
-    console.error("rmd ci-risk-readout: no instance config on this host, so no ledger to read");
-    return 1;
-  }
-  const readCi = opts.readCi ?? ((self) => ciRiskCiReader(self.owner, self.repo))(resolveOwnerRepo());
-  const readout = await ciRiskReadout(await readCiRiskRows(stateDir, sinceMs), readCi);
-  if (rest.includes("--json")) out(JSON.stringify(readout));
-  else for (const line of ciRiskReadoutLines(readout)) out(line);
-  return 0;
-}
-
 export function handRunsCommand(rest: string[], opts: { stateDir?: string } = {}): number {
   const badArg = unknownArgError("hand-runs", rest, [], []);
   if (badArg) {
@@ -46790,7 +46764,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["memory-lint", (rest) => memoryLintCommand(rest)],
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
-  ["ci-risk-readout", async (rest) => await ciRiskReadoutCommand(rest)],
+  ["ci-risk-readout", async (rest) => await ciRiskReadoutCommand(rest, { resolveStateDir: instanceStateDirIfConfigured, syntax: commandSyntax("ci-risk-readout") })],
   ["hand-runs", (rest) => handRunsCommand(rest)],
   ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],
