@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
-  CROSS_LAB_REVIEW_MIN_FIRST_REVIEWS, CROSS_LAB_REVIEW_WINDOW_START, deriveCrossLabReviewInput, readCrossLabReviewLines,
+  CROSS_LAB_PREFERENCE_LIVE_AT, CROSS_LAB_REVIEW_MIN_FIRST_REVIEWS, CROSS_LAB_REVIEW_WINDOW_START, deriveCrossLabReviewInput, readCrossLabReviewLines,
   type CrossLabReviewDerivation,
 } from "#src/lib/field-trials-cross-lab-review.js";
 import { crossLabReviewSource, type FieldTrialsConsent } from "#src/lib/field-trials-flow.js";
@@ -165,10 +165,11 @@ async function importPass(t: TestContext, derivation: CrossLabReviewDerivation, 
 test("W1-T16225 criterion 1: the derivation writes the site's input with per writer lab and reviewer model first reviews, passes and dollars, and steering by reason", async (t) => {
   const { input, withheldRows } = derived(ledger());
   assert.equal(input.windowStart, CROSS_LAB_REVIEW_WINDOW_START);
-  assert.equal(input.asOf, at(110), "as of the newest published first review, never the clock");
+  assert.equal(input.asOf, at(330), "as of the newest counted first review (PR 33), never the clock");
   // Eleven Claude-written PRs reached Sol first; nine passed. Subscription work is priced at its notional cost.
   assert.deepEqual(input.rows, [{ writerLab: "anthropic", reviewerLab: "openai", reviewerModel: SOL, firstReviews: 11, firstPasses: 9, costUsd: 5.5 }]);
-  assert.equal(withheldRows, 2, "the thin fallback row and the thin Codex-written row");
+  assert.equal(withheldRows, 4, "the thin fallback row, the thin Codex-written row, and the thin unknown and mixed cohorts");
+  assert.deepEqual(input.cohorts, [], "a mixed or unknown cohort under the minimum is withheld like any row");
   assert.deepEqual(input.steering, { preferred: 15, crossLab: 14, sameLabFallback: 1 });
   assert.deepEqual(input.steeringByReason, { steered: 15, callerExclusion: 1, mixedWriters: 1, unknownWriter: 1, fallback: 1 });
 
@@ -182,7 +183,7 @@ test("W1-T16225 criterion 1: the derivation writes the site's input with per wri
   assert.deepEqual([row.firstReviews, row.firstPasses, row.usdPerFirstReview], [11, 9, 0.5]);
   assert.ok(row.ciLow < 9 / 11 && row.ciHigh > 9 / 11);
   assert.ok("crossLabReview" in outcome && outcome.crossLabReview?.state === "written");
-  assert.match(rest.state.prs[0]!.body, /Cross-lab review: data\/cross-lab-review\.json derived by scripts\/derive-cross-lab-review\.mjs \(consent at 2026-10-27T23:59:59\.999Z; 2 row\(s\) withheld/);
+  assert.match(rest.state.prs[0]!.body, /Cross-lab review: data\/cross-lab-review\.json derived by scripts\/derive-cross-lab-review\.mjs \(consent at 2026-10-27T23:59:59\.999Z; 4 row\(s\) withheld/);
 });
 
 test("W1-T16225 criterion 2: invariant:aggregates-only — no pull request, head, task id, branch, reason or prompt enters the input, and thin rows are withheld", async () => {
@@ -201,12 +202,63 @@ test("W1-T16225 criterion 2: invariant:aggregates-only — no pull request, head
   // Only sources with a live aggregate consent contribute, and their receipts authorise the artifact.
   const consent: FieldTrialsConsent = { version: "field-trials-consent-v1", repos: [
     { repo: "craigoley/remudero", rights: "aggregate-opt-in", receipt: "owner-2026-10-27-core" },
-    { repo: "craigoley/remudero-console", rights: "aggregate-opt-in", receipt: "owner-2026-10-27-console", revoked: true }] };
+    { repo: "craigoley/remudero-console", rights: "aggregate-opt-in", receipt: "owner-2026-10-27-console", revoked: true },
+    { repo: "craigoley/remudero-site", rights: "aggregate-opt-in", receipt: "owner-2026-12-05-site" }] };
   const read: string[] = [];
   const source = await crossLabReviewSource({ consent, sources: [{ label: "core", repo: "craigoley/remudero", dir: "/core" },
-    { label: "console", repo: "craigoley/remudero-console", dir: "/console" }, { label: "site", repo: "craigoley/remudero-site", dir: undefined }],
+    { label: "console", repo: "craigoley/remudero-console", dir: "/console" }, { label: "site", repo: "craigoley/remudero-site", dir: "/site" }],
   readLines: async (dir) => { read.push(dir); return ledger(); } });
+  // Core's ledger under core's own receipt only: a satellite's live, later-dated grant neither adds rows nor moves the date.
   assert.deepEqual([source.receipts, read, source.derivation.state], [["owner-2026-10-27-core"], ["/core"], "derived"]);
+  // Without core's own grant nothing is read, whatever a satellite granted.
+  read.length = 0;
+  const satelliteOnly = await crossLabReviewSource({ consent: { ...consent, repos: consent.repos.slice(1) },
+    sources: [{ label: "core", repo: "craigoley/remudero", dir: "/core" }, { label: "site", repo: "craigoley/remudero-site", dir: "/site" }],
+    readLines: async (dir) => { read.push(dir); return ledger(); } });
+  assert.deepEqual([satelliteOnly.receipts, read, satelliteOnly.derivation.state], [[], [], "withheld"]);
+});
+
+test("W1-T16225 criterion 1: the window, writer, fallback, cohort and cutoff rules hold on their own evidence", () => {
+  // The preference went live when the core daemon booted onto #21630 at 18:04:46Z on 12-03.
+  assert.equal(CROSS_LAB_PREFERENCE_LIVE_AT, "2026-12-03T18:04:46.000Z");
+  const early: Row[] = [];
+  for (let n = 200; n < 210; n += 1) {
+    early.push(preference(n, "2026-12-03T18:04:45.000Z", ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author); prefers a reviewer that is not claude"));
+    early.push(posted(n, "2026-12-03T18:04:45.500Z", "success", "codex", "early-reviewer"));
+  }
+  assert.ok(!derived([...ledger(), ...early]).input.rows.some((row) => row.reviewerModel === "early-reviewer"), "before the live instant counts nothing");
+
+  // The writer is the one named for the first review's head: a later head another lab wrote never moves the PR.
+  const reheaded = ledger().flatMap((row) => row.pr_url === pr(1) && row.step === "review.posted" && row.ts !== at(10)
+    ? [{ ...row, head_sha: "f".repeat(40) }, preference(1, at(14), ["openai"], ["codex"], "openai wrote this pull request (exact-head)") as Row]
+    : [row]).map((row) => row.step === "review.cross_lab_reviewer" && row.ts === at(14) ? { ...row, head_sha: "f".repeat(40) } : row);
+  assert.deepEqual(derived(reheaded).input.rows.map((row) => [row.writerLab, row.firstReviews]), [["anthropic", 11]]);
+
+  // A fallback is the answering reviewer's exclusion_unhonoured, on a steered row or the caller's own exclusion,
+  // even when the reviewer that answered happens to be from another lab.
+  const unhonoured = { exclusion_unhonoured: { reason: "no-eligible-alternative", excludedProviders: ["claude"] } };
+  const marked = ledger().map((row) => row.step === "review.reviewer" && row.pr_url === pr(1) ? { ...row, ...unhonoured } : row);
+  marked.push(preference(40, at(340), ["openai"], [], "keeps the caller's exclusion (claude)"));
+  marked.push(posted(40, at(341), "success", "codex", SONNET.replace("claude", "gpt")));
+  marked.push(reviewer(40, at(341), "codex", { total: 0.1 }, unhonoured));
+  const fell = derived(marked).input;
+  assert.deepEqual(fell.steering, { preferred: 15, crossLab: 13, sameLabFallback: 2 });
+  assert.deepEqual(fell.steeringByReason, { steered: 15, callerExclusion: 2, mixedWriters: 1, unknownWriter: 1, fallback: 3 });
+
+  // One cutoff: a preference row after the newest counted first review is not yet evidence.
+  const late = [...ledger(), preference(50, at(900), ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author); prefers a reviewer that is not claude")];
+  assert.deepEqual([derived(late).input.asOf, derived(late).input.steering.preferred], [at(330), 15]);
+
+  // Mixed and unknown writers keep their own cohorts under the same minimum, never published as a lab.
+  const mixed: Row[] = [];
+  for (let n = 60; n < 70; n += 1) {
+    mixed.push(preference(n, at(n * 10 - 1), ["anthropic", "openai"], [], "writers from anthropic and openai both wrote this pull request"));
+    mixed.push(posted(n, at(n * 10), n < 65 ? "success" : "failure", "codex", SOL));
+    mixed.push(reviewer(n, at(n * 10), "codex", { total: 0.2 }));
+  }
+  const withMixed = derived([...ledger(), ...mixed]).input;
+  assert.deepEqual(withMixed.cohorts.map((row) => [row.writerLab, row.reviewerModel, row.firstReviews, row.firstPasses]), [["mixed", SOL, 10, 5]]);
+  assert.ok(withMixed.rows.every((row) => row.writerLab === "anthropic" || row.writerLab === "openai"));
 });
 
 test("W1-T16225 criterion 3: a reviewer model newly serving reviews appears in the next artifact with no hand step", () => {

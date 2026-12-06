@@ -38,7 +38,7 @@ import { quarantinedLedgerFingerprints } from "./field-trials-ledger-quarantine.
 import { loadConfig } from "./config.js";
 import { ghInteractiveRead } from "./github-transport.js";
 import { startInstallationTokenRefresh } from "./github-app.js";
-import { coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, type FieldNoteExport, type SiteCrossLabReviewSource,
+import { coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, VERIFIED_OUTCOME_SOURCE_REPO, type FieldNoteExport, type SiteCrossLabReviewSource,
   type SiteDecisionModelsSource, type SiteImportOutcome, type SiteRelease } from "./field-trials-site-import.js";
 import { decisionModelsTriageRequests, deriveDecisionModelsInput } from "./field-trials-decision-models.js";
 import { deriveCrossLabReviewInput, readCrossLabReviewLines } from "./field-trials-cross-lab-review.js";
@@ -1831,17 +1831,15 @@ export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlo
 }
 
 /**
- * W1-T16225: the Cross-lab review source of one pass: the review rows of the sources whose repository gave a live
- * aggregate consent, and those repositories' receipts. A source without consent contributes nothing.
+ * W1-T16225: the Cross-lab review source of one pass: core's own ledger only, under core's own live aggregate grant
+ * ({@link coreVerifiedOutcomeReceipts}). The preference is a core review-lane behaviour, so another repository's ledger
+ * or receipt never enters it; without a core grant the derivation reads nothing.
  */
 export async function crossLabReviewSource(args: { sources: readonly { label: string; repo: string; dir: string | undefined }[];
   consent: FieldTrialsConsent; readLines?: (dir: string) => Promise<Record<string, unknown>[]> }): Promise<SiteCrossLabReviewSource> {
-  const granted = args.consent.repos.filter((entry) => entry.rights === "aggregate-opt-in" && entry.revoked !== true);
-  const consenting = args.sources.filter((source) => granted.some((entry) => entry.repo.toLowerCase() === source.repo.toLowerCase()));
-  const receipts = granted.filter((entry) => consenting.some((source) => source.repo.toLowerCase() === entry.repo.toLowerCase()))
-    .map((entry) => entry.receipt);
-  const lines: Record<string, unknown>[] = [];
-  for (const source of consenting) if (source.dir !== undefined) lines.push(...await (args.readLines ?? readCrossLabReviewLines)(source.dir));
+  const receipts = coreVerifiedOutcomeReceipts(args.consent.repos);
+  const core = args.sources.find((source) => source.repo.toLowerCase() === VERIFIED_OUTCOME_SOURCE_REPO);
+  const lines = receipts.length > 0 && core?.dir !== undefined ? await (args.readLines ?? readCrossLabReviewLines)(core.dir) : [];
   return { receipts, derivation: deriveCrossLabReviewInput(lines) };
 }
 
