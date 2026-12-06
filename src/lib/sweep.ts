@@ -14897,7 +14897,7 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
   return selectDispositionRule(probe, policy, now).rule === ANSWER_REARM_RULE;
 }
 
-/** Read unread rollups and reviewed CI waits once more before deriving the pass's actions.
+/** Read unread rollups and eligible CI waits once more before deriving the pass's actions.
  *  A failed read keeps the original view. A rate-limit refusal ends the re-reads:
  *  every later one would spend the same exhausted budget. */
 async function rereadWaitingRollups(
@@ -14909,14 +14909,20 @@ async function rereadWaitingRollups(
   if (reread === undefined) return { openPrs: views, rowFields };
   for (const [index, pr] of openPrs.entries()) {
     const disposition = deriveDisposition(pr, policy, now);
-    const pendingCi = pr.checksState === "pending" && pr.reviewState === "success" &&
+    const waitingForCi = pr.checksState === "pending" &&
       disposition.disposition === "wait" && disposition.blocker === "awaiting-ci";
+    const reviewedCi = waitingForCi && pr.reviewState === "success";
+    const fourMinuteCi = waitingForCi && !reviewedCi && pr.isDraft !== true &&
+      policy.pendingCeilingMinutes === DEFAULT_SWEEP_POLICY.pendingCeilingMinutes &&
+      Math.floor(pendingAgeMinutes(pr, now) ?? 0) === 4;
+    const pendingCi = reviewedCi || fourMinuteCi;
     if (pr.rollupUnreadable !== true && !pendingCi) continue;
     if (stop()) break;
     try {
       const fresh = await reread(pr);
       if (fresh === undefined) rowFields.set(pr.prNumber, { rollup_reread_error: "the re-read found the PR no longer open" });
-      else if (fresh.rollupUnreadable !== true) {
+      else if (fresh.rollupUnreadable !== true && (!fourMinuteCi ||
+          (fresh.headSha === pr.headSha && fresh.checksState === "green" && fresh.requiredContextsUnreadable !== true))) {
         views[index] = fresh;
         rowFields.set(pr.prNumber, { rollup_reread: true, ...(pendingCi ? { pending_ci_reread: true } : {}) });
       }
