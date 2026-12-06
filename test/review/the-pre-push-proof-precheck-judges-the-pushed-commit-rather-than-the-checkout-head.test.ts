@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -120,15 +120,12 @@ test("the hook hands the precheck the sha it is pushing", t => {
     "--new-sha", f.sha, "--remote-url", "https://github.invalid/fixture/repo.git"]);
 });
 
-// Root ignores directory modes, so a read-only `.git/worktrees` cannot be made real for it.
-const readOnlyWorktrees = process.getuid?.() === 0 ? { skip: "root ignores directory permissions" } : {};
-
-test("W1-T16099 criterion 3: a pushed sha is judged where .git/worktrees is read-only", readOnlyWorktrees, t => {
+// A regular file where `.git/worktrees` belongs makes every `git worktree add` fail for any user, root included: the
+// same outcome a sandboxed worker's read-only `.git/worktrees` gives, without depending on directory modes.
+test("W1-T16099 criterion 3: the hook hands the precheck the sha it is pushing where .git/worktrees is read-only", t => {
   const f = fixture(t);
   const worktrees = join(f.repo.dir, ".git/worktrees");
-  mkdirSync(worktrees, { recursive: true });
-  chmodSync(worktrees, 0o555);
-  t.after(() => chmodSync(worktrees, 0o755));
+  writeFileSync(worktrees, "");
   const add = spawnSync("git", ["worktree", "add", "--detach", join(f.repo.dir, "..", "ro-probe"), f.sha], {
     cwd: f.repo.dir, encoding: "utf8",
   });
@@ -138,7 +135,7 @@ test("W1-T16099 criterion 3: a pushed sha is judged where .git/worktrees is read
   assert.equal(pushed.status, 0, pushed.stderr);
   assert.equal(pushed.stdout, `proof-resolve-precheck: OK -- 3 ${ID} criteria, none the reviewer is certain to refuse\n`);
   assert.equal(pushed.stderr, "");
-  assert.deepEqual(readdirSync(worktrees), [], "judging the pushed commit wrote nothing into the shared .git");
+  assert.equal(readFileSync(worktrees, "utf8"), "", "judging the pushed commit wrote nothing into the shared .git");
 
   // A title miss at the pushed commit still blocks (exit 1, not the non-blocking exit 2).
   f.repo.git("checkout", "-q", BRANCH);
@@ -149,7 +146,7 @@ test("W1-T16099 criterion 3: a pushed sha is judged where .git/worktrees is read
   const refused = f.run("--head-ref", BRANCH, "--head-sha", missing);
   assert.equal(refused.status, 1, refused.stderr);
   assert.match(refused.stderr, /the test file test\/review\/pushed-only\.test\.ts does not exist/);
-  assert.deepEqual(readdirSync(worktrees), []);
+  assert.equal(readFileSync(worktrees, "utf8"), "");
 });
 
 test("W1-T16099 criterion 3: a plain push of the checked-out commit gets no --head-sha", t => {
