@@ -45,7 +45,7 @@ import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
   settleSemanticSamples } from "../../lib/review-verdict-settle.js";
-import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
 import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLines, reviewReplayLedgerFields, unclassifiedDowngrades, type ReviewReplayInput, type ReviewOutcomeDecision } from "../../lib/review-outcome-class.js";
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -187,6 +187,9 @@ export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]):
 
 /** The run-id shape of a reviewer's own claim (`rmd review`'s `review-PR<n>-<ms>`, and the dependency reviewer's). */
 const REVIEWER_RUN_ID = /^(?:dep-)?review-PR\d+-/;
+/** The rows a record-only judge marks `record_only: true` under their shadow names: its withhold, which PR-21708 counts at
+ *  the input, and its reviewer calls and duration-tail stops, which train the duration tail. */
+const RECORD_ONLY_MARKED_STEPS = new Set(["review.semantic_incomplete", "review.reviewer", REVIEWER_TAIL_STOPPED_STEP]);
 
 /** W1-T14177 (INVARIANT one-live-review-owner) — postReviewPending's refusal because ANOTHER live REVIEWER holds this
  * head's claim. The run's latest claim or {@link REVIEW_RUN_SETTLED_STEPS} row decides whether it settled.
@@ -2238,6 +2241,8 @@ export async function runReview(host: ReviewCommandHost, args: {
         const tailHistory = await reviewerTailHistory(args.ledgerPath, reviewerHistory, prUrl,
           reviewerTailHistorySteps(shadowIncomplete, REVIEW_RECORDED_STEP), { prCreatedAt, signal });
         const withheldRows = withheldReviewRows(tailHistory, shadowIncomplete, REVIEW_RECORDED_STEP);
+        // A record-only judge's completions and stops train the duration tail like the posting host's own.
+        const reviewerTailRecordOnlyNames = { shadowStep: (step: string) => reviewerShadowStep(step, true), receiptStep: REVIEW_RECORDED_STEP };
         const priorTailStops = withheldEvaluatorsForInput({ prUrl, headSha, reviewInputDigest: inputDigest }, withheldRows)
           .attempts.filter((attempt) => attempt.cause === REVIEWER_DURATION_TAIL).length;
         const reviewerSpawn = args.reviewerSpawnWorker ?? ledgeredNonDispatchSpawn("review");
@@ -2262,7 +2267,8 @@ export async function runReview(host: ReviewCommandHost, args: {
                 clearTimeout(timer);
                 const model = assignment.selected.model;
                 const boundMs = model === undefined ? undefined
-                  : escalatedReviewerTailBound(reviewerDurationTail(reviewerHistory, model), priorTailStops, reviewerClockBoundMs);
+                  : escalatedReviewerTailBound(
+                    reviewerDurationTail(reviewerHistory, model, reviewerTailRecordOnlyNames), priorTailStops, reviewerClockBoundMs);
                 if (boundMs === undefined) return;
                 const startedAt = systemClock.now();
                 timer = setTimeout(() => {
@@ -3922,7 +3928,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       run_id: runId, task_id: reviewKey, step: step === REVIEW_RECORDED_STEP ? step : reviewerShadowStep(step, shadow), lane: "review",
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId, review_input_digest: inputDigest }), ...extra,
       // PR-21708: a record-only judge's withhold is a real review attempt; a comparison shadow's is only a diagnostic.
-      ...(recordOnlyPath !== undefined && step === "review.semantic_incomplete" ? { record_only: true } : {}),
+      // A record-only judge's reviewer calls train the duration tail (reviewerDurationTail); a comparison shadow's do not.
+      ...(recordOnlyPath !== undefined && RECORD_ONLY_MARKED_STEPS.has(step) ? { record_only: true } : {}),
       ...reviewerHealthRowFields(step, flagValue(rest, REVIEWER_INCIDENT_FLAG)) });
     if (step === REVIEW_RECORDED_STEP && !whole) {
       throw new Error(`the ${REVIEW_RECORDED_STEP} row was written short to ${ledgerPath}; it may be torn`);
