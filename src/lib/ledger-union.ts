@@ -1171,6 +1171,18 @@ export async function readLedgerUnionRawLinesAsync(
     }
   };
 
+  const scanStream = async (input: AsyncIterable<Buffer>): Promise<void> => {
+    let carry: Buffer | undefined;
+    for await (const chunk of input) {
+      const buf = carry === undefined ? chunk : Buffer.concat([carry, chunk]);
+      const last = buf.lastIndexOf(10);
+      if (last < 0) { carry = Buffer.from(buf); continue; }
+      await scanInSlices(buf.subarray(0, last + 1));
+      carry = last + 1 < buf.length ? Buffer.from(buf.subarray(last + 1)) : undefined;
+    }
+    if (carry !== undefined) await scanInSlices(carry);
+  };
+
   const readEntry = async (entry: LedgerCorpusEntry): Promise<void> => {
     if (maximumTs === undefined) {
       if (rotationBeforeWindow(entry, minimumTs)) return;
@@ -1186,17 +1198,18 @@ export async function readLedgerUnionRawLinesAsync(
         if (Date.parse(minTs ?? "") > maximumTs || (minimumTs !== undefined && Date.parse(maxTs ?? "") < minimumTs)) return;
       }
     }
-    let buf: Buffer;
+    let buf: Buffer | undefined;
     try {
-      const raw = await nodeReadFile(entry.path);
-      filesRead += 1;
-      buf = entry.form === "gzip" ? await gunzipAsync(raw) : raw;
+      if (entry.form === "gzip") filesRead += 1;
+      if (entry.form === "gzip") await pipeline(nodeCreateReadStream(entry.path, { highWaterMark: 1 << 20 }), createGunzip({ chunkSize: 1 << 20 }), scanStream);
+      else buf = await nodeReadFile(entry.path);
+      if (buf !== undefined) filesRead += 1;
     } catch {
       // deliberate: archive read failures are reported through unread rather than thrown, as the sync read does.
       unread.push(entry.path);
       return;
     }
-    await scanInSlices(buf);
+    if (buf !== undefined) await scanInSlices(buf);
   };
 
   const readLive = async (): Promise<void> => {
