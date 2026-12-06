@@ -750,6 +750,8 @@ function costOfDelayContext(
   if (!(pooledWaitMs > 0)) return { kind: "refused", reasons: ["no-wait-evidence"] };
   const costOfDelayTierWaits: TierWait[] = [];
   const unitByTier = new Map<number, number>();
+  // W1-T16221: the envelope of each tier with a measured wait of its own, in tier order; a pooled-only tier is left out.
+  const measuredUnits: Array<readonly [number, number]> = [];
   const tiers = [...byTier].sort(([a], [b]) => a - b).map(([key, sample]) => {
     const own = censoredMedianWaitMs(sample.events, sample.censored);
     return { key, sample, own: own !== undefined && own > 0 ? own : undefined, n: sample.events.length + sample.censored.length };
@@ -789,6 +791,7 @@ function costOfDelayContext(
     // A lower tier ages in the largest wait at or above it, so it never closes a gap faster than a higher tier waits.
     envelope = Math.max(envelope, waitMs);
     unitByTier.set(key, envelope);
+    if (own !== undefined) measuredUnits.push([key, envelope]);
   });
   // Priority weights the urgency (it is not a one-rank head start); an absent priority is the lowest tier.
   const open = tasks.filter(task => openIds.has(task.id)).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -799,12 +802,11 @@ function costOfDelayContext(
     return [task.id, dated ? nowMs - filedAt : 0] as const;
   }));
   // W1-T16221: the tier units come from started tasks and from open tasks not held on operator input, so a held
-  // record alone at its priority has no tier unit. It ages in the unit of the nearest measured tier above it (the
-  // same envelope a lower tier already takes), or the pooled wait with none above, instead of reading NaN and
-  // refusing the schedule for every task on that one record.
-  const measuredTiers = [...unitByTier].sort(([a], [b]) => a - b);
+  // record alone at its priority has no tier unit. It ages in the envelope of the nearest tier above it with a
+  // measured wait of its own (a pooled-only tier in between states no wait of its own), or the pooled wait with
+  // none above, instead of reading NaN and refusing the schedule for every task on that one record.
   const unitOf = (key: number): number => unitByTier.get(key)
-    ?? measuredTiers.reduce((unit, [tier, ms]) => tier <= key ? ms : unit, pooledWaitMs);
+    ?? measuredUnits.reduce((unit, [tier, ms]) => tier <= key ? ms : unit, pooledWaitMs);
   const waits = new Map(open.map(task => [task.id, ageById.get(task.id)! / unitOf(tierKey(task))]));
   const dependents = dependentValue(open, tierOf, waits);
   const samples = [...ages].sort(([a], [b]) => a - b);
