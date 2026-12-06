@@ -17,12 +17,109 @@
  * "tighter". The round would be granted only when EVERY requested path is additive.
  */
 import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { writeAtomic } from "./fs-race-safe.js";
+import { RATCHET_SOURCE_RE, readSrcAt, WRITE_ONLY_LEDGER_BASELINE, type SelfServeGit } from "./baseline-self-serve.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const INSTRUMENT_GRANT_SHADOW_STEP = "instrument_grant.shadow";
 export const INSTRUMENT_GRANT_SHADOW_DIR = "instrument-grant-shadow";
+
+export interface InstrumentRound {
+  worktreePath: string;
+  roundStartSha: string;
+  headSha?: string;
+}
+
+/** Remove array items while preserving every byte outside writeOnly, including the original JSON layout. */
+function withoutWriteOnlyEntries(text: string, removed: readonly string[]): string[] {
+  let depth = 0;
+  let open = -1;
+  for (const token of text.matchAll(/"(?:\\.|[^"\\])*"|[{}[\]]/g)) {
+    const value = token[0];
+    if (value.startsWith('"')) {
+      if (depth === 1 && JSON.parse(value) === "writeOnly" && /^\s*:\s*\[/.test(text.slice(token.index + value.length))) {
+        open = text.indexOf("[", token.index + value.length);
+      }
+      continue;
+    }
+    if (value === "{" || value === "[") depth++;
+    else {
+      if (open >= 0 && value === "]" && depth === 2) {
+        const content = text.slice(open + 1, token.index);
+        let previous = 0;
+        let kept = "";
+        for (const item of content.matchAll(/"(?:\\.|[^"\\])*"/g)) {
+          if (!removed.includes(JSON.parse(item[0]))) {
+            const prefix = content.slice(previous, item.index);
+            kept += (kept === "" ? prefix.replace(/^(\s*),/, "$1") : prefix) + item[0];
+          }
+          previous = item.index + item[0].length;
+        }
+        const suffix = text.slice(token.index + 1);
+        const expected = text.slice(0, open + 1) + kept + content.slice(previous) + "]" + suffix;
+        return kept === "" ? [expected, text.slice(0, open) + "[]" + suffix] : [expected];
+      }
+      depth--;
+    }
+  }
+  return [];
+}
+
+/** Judge the saved round, using the ratchet itself with the pre-edit debt list so removed STALE rows remain visible. */
+export async function judgeStaleWriteOnlyRemoval(round: InstrumentRound): Promise<
+  { admitted: true; removed: string[] } | { admitted: false; reason: string }
+> {
+  const refuse = (reason: string) => ({ admitted: false as const, reason });
+  const path = WRITE_ONLY_LEDGER_BASELINE;
+  const git: SelfServeGit = (args, input) => hostWorktreeGitAsync(round.worktreePath, args, { input, maxBuffer: 1 << 28 });
+  try {
+    const raw = await git(["diff", "--raw", "--no-abbrev", "--no-renames", round.roundStartSha,
+      ...(round.headSha === undefined ? [] : [round.headSha]), "--", path]);
+    if (!/^:100644 100644 [0-9a-f]+ [0-9a-f]+ M\t/.test(raw) ||
+        (round.headSha === undefined && !lstatSync(join(round.worktreePath, path)).isFile())) {
+      return refuse("the baseline must be an ordinary file edit with unchanged mode");
+    }
+    const before = await git(["show", `${round.roundStartSha}:${path}`]);
+    const after = round.headSha === undefined ? readFileSync(join(round.worktreePath, path), "utf8") :
+      await git(["show", `${round.headSha}:${path}`]);
+    // @ts-ignore the ratchet's executable module has no declaration file.
+    const { parseBaseline, baselineOrderViolations, scanLedgerSteps, ratchetVerdict } = await import("../../scripts/write-only-ledger-step-ratchet.mjs");
+    const baseline = parseBaseline(before, path) as { writeOnly: string[]; recordOnly: Record<string, string> };
+    const next = parseBaseline(after, path) as typeof baseline;
+    if (baselineOrderViolations(baseline).length > 0 || baselineOrderViolations(next).length > 0) return refuse("the baseline is unsorted");
+    const removed = baseline.writeOnly.filter((step) => !next.writeOnly.includes(step));
+    if (removed.length === 0) return refuse("no writeOnly entry was removed");
+    if (!withoutWriteOnlyEntries(before, removed).includes(after)) {
+      return refuse("the edit must only remove writeOnly entries, preserving the rest of the baseline");
+    }
+    let sources: { path: string; text: string }[];
+    if (round.headSha !== undefined) sources = await readSrcAt(git, round.headSha);
+    else {
+      const paths = (await git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src"]))
+        .split("\0").filter((p) => RATCHET_SOURCE_RE.test(p) && existsSync(join(round.worktreePath, p)));
+      sources = [...new Set(paths)].map((p) => ({ path: p, text: readFileSync(join(round.worktreePath, p), "utf8") }));
+    }
+    const scan = scanLedgerSteps(sources);
+    if (scan.emitted.size === 0) return refuse("the ratchet found no emitted ledger steps");
+    const base = (await git(["merge-base", "refs/remotes/origin/main", round.headSha ?? "HEAD"])).trim();
+    const baseBaseline = parseBaseline(await git(["show", `${base}:${path}`]), `${base}:${path}`);
+    let verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline });
+    const head = round.headSha ?? (await git(["rev-parse", "HEAD"])).trim();
+    if (base !== head && verdict.unrecorded.length + verdict.stale.length > 0) {
+      const baseWriteOnly = scanLedgerSteps(await readSrcAt(git, base)).writeOnly;
+      verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline, baseWriteOnly });
+    }
+    if (removed.length !== verdict.stale.length || !removed.every((step) => verdict.stale.includes(step))) {
+      return refuse("the removals are not exactly the ratchet's STALE list for this head");
+    }
+    return { admitted: true, removed };
+  } catch (error) {
+    return { admitted: false, reason: `could not measure the baseline removal: ${String((error as Error)?.message ?? error)}` };
+  }
+}
 
 export type InstrumentPathVerdict = "additive" | "modifies" | "absent";
 

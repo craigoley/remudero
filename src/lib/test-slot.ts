@@ -2871,7 +2871,7 @@ export interface LiveStaticWork { name: string; label: string; pid: number; proc
  * judges them (same host and namespace: the pid and its start; another: the boot id, or the lease). The host memory
  * projection charges each admitted one its unrealized peak. Absent directory: none. Unreadable: `unread`, said.
  */
-export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname" | "bootId" | "isPidAlive" | "pidNamespace" | "clock" | "processStartScan" | "pidNamespaceListing"> = {}):
+export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname" | "bootId" | "isPidAlive" | "pidNamespace" | "clock" | "platform" | "processStartScan" | "pidNamespaceListing"> = {}):
   { records: LiveStaticWork[] } | { unread: string } {
   const host = opts.hostname ?? hostname, bootId = opts.bootId ?? (() => readBootId());
   const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive, pidNamespace = opts.pidNamespace ?? (() => readPidNamespace());
@@ -2899,7 +2899,7 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
     }
     if (!held || !(typeof held.memoryBytes === "number" && held.memoryBytes > 0)) continue;
     if (testSlotHolderStale(held, now, { hostname: host, bootId, isPidAlive, pidNamespace })) continue;
-    if (process.platform === "linux" && !holderPidProbeable(held, { hostname: host, pidNamespace }) && held.bootId !== undefined &&
+    if ((opts.platform ?? process.platform) === "linux" && !holderPidProbeable(held, { hostname: host, pidNamespace }) && held.bootId !== undefined &&
       held.bootId === bootId() && /^proc:[0-9]+$/.test(held.processStart ?? "")) {
       foreign.push({ name, st, text: text!, held, memoryBytes: held.memoryBytes });
       continue;
