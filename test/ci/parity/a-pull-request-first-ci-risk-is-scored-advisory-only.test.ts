@@ -111,10 +111,11 @@ test("W1-T16022 criterion 2: a review records one ci_risk.scored row for the hea
   assert.equal(scored[0]!.extra.branch_key, "run");
   assert.equal(scored[0]!.extra.head_sha, HEAD);
   assert.equal(scored[0]!.extra.model, CI_RISK_MODEL.version);
-  // Advisory only: the step and its scorer are named by the module, its writer and the step registry, and nothing else.
+  // Advisory only: the step and its scorer are named by the module, its writer, the step registry and the read-only
+  // W1-T16040 readout (which writes no row and gates nothing) with its verb's help in run-task.ts, and nothing else.
   const readers = execFileSync("git", ["grep", "-l", "-e", "CI_RISK_SCORED_STEP", "-e", "ci_risk.scored", "-e", "ciRiskScoredRow", "-e", "scoreCiRisk", "--", "src"],
     { cwd: REPO_ROOT, encoding: "utf8" }).trim().split("\n").sort();
-  assert.deepEqual(readers, ["src/cli/commands/review.ts", "src/lib/ci-risk.ts", "src/lib/ledger-steps.ts"]);
+  assert.deepEqual(readers, ["src/cli/commands/review.ts", "src/lib/ci-risk-readout.ts", "src/lib/ci-risk.ts", "src/lib/ledger-steps.ts", "src/run-task.ts"]);
 });
 
 function git(cwd: string, ...args: string[]): string {
