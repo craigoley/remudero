@@ -1851,6 +1851,22 @@ there mean a daemon crash-looping under a watchdog that keeps papering over it.
 This installer does **not** start or stop the daemon. Bring it up with `~/rmd-relaunch.sh`, or let
 `rmd-fleet.service` do it at boot.
 
+#### CPU weight for SSH hand builds
+
+The host installer defaults to `CPUWeight=30` on `user.slice`, which contains the service user's
+SSH sessions. Docker's fleet scopes run under `system.slice`, normally at weight 100. The installer
+uses `RMD_SESSION_CPU_WEIGHT` when set and lowers the requested weight to one below `system.slice`
+if needed. A hand build yields to the fleet when both need CPU and can use the available CPU at full
+speed when there is no contention. The setting is a relative weight.
+
+Run these commands from a service-user SSH session to check the placement and weights.
+
+```sh
+systemd-cgls --no-pager
+systemctl show user.slice -p CPUWeight --value
+cat /sys/fs/cgroup/{user,system}.slice/cpu.weight
+```
+
 #### Serve and cloudflared self-heal (`deploy/edge-heal.sh`)
 
 The **core** launcher (no `--instance`, or `--instance core`) runs `deploy/edge-heal.sh` from
