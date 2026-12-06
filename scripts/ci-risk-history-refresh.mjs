@@ -7,7 +7,7 @@
 //   node --import tsx scripts/ci-risk-history-refresh.mjs [--days 90] [--repo owner/name] [--out <file>] [--write]
 //
 // Label and diff follow the fitting set exactly: a pull request is identified by its number in this source
-// repository's `pull_request` workflow runs; its label is its first run that ended success or failure (cancelled,
+// repository's `pull_request` workflow runs (a fork's run by its head repository and branch or sha); its label is its first run that ended success or failure (cancelled,
 // skipped and timed-out runs are passed over), and its diff is `git diff origin/main...<run head sha>`.
 //
 // FALSIFIER: test/ci/parity/the-first-ci-risk-history-table-is-rebuilt-from-recent-ci-runs.test.ts.
@@ -15,25 +15,60 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ciRiskBranchKey, ciRiskPathKey } from "../src/lib/ci-risk.ts";
 import { changedFileLines } from "../src/lib/review-triage.ts";
 import { isMainModule } from "./lib/argv.mjs";
 
 export const LIVE_MODEL_PATH = join("src", "lib", "ci-risk-model.json");
 export const CANDIDATE_MODEL_PATH = join("src", "lib", "ci-risk-model.candidate.json");
+/** The live model this script's own repository serves, whatever --checkout or working directory it runs with. */
+export const SCRIPT_LIVE_MODEL_PATH = fileURLToPath(new URL("../src/lib/ci-risk-model.json", import.meta.url));
 /** A table row needs this many pull requests; a rarer key reads the prior, as in W1-T16022. */
 export const MIN_PULL_REQUESTS = 5;
 const SMOOTHING = 5;
 const DAY_MS = 86_400_000;
 
+/** The newest 30% fit slice needs this many failed AND this many passed pull requests: a slice short of one class
+ *  has no finite unpenalized intercept, and a near-empty class fits noise. */
+export const MIN_FIT_CLASS = 5;
+
+const decides = (run) => run.status === "completed" && (run.conclusion === "success" || run.conclusion === "failure");
+const lower = (value) => (typeof value === "string" ? value.toLowerCase() : undefined);
+
+/** The PR numbers in `repo` a run belongs to. GitHub lists them on same-repository runs but leaves `pull_requests`
+ *  empty on runs from forks (and can list a fork's own PRs there), so a fork run is matched in `pulls` by its exact
+ *  head sha, else by head repository AND head branch to the newest PR opened by then: two forks' `patch-1` branches,
+ *  or one fork reusing `patch-1` for a later PR, stay separate pull requests. */
+export function runPullRequestNumbers(run, { repo, pulls = [] } = {}) {
+  const listed = (run.pull_requests ?? []).filter((pr) => repo === undefined || pr.base?.repo?.url === undefined
+    || lower(pr.base.repo.url).endsWith(`/repos/${lower(repo)}`)).map((pr) => pr.number);
+  if (listed.length > 0) return listed;
+  const exact = run.head_sha === undefined ? undefined : pulls.find((pull) => pull.head?.sha === run.head_sha);
+  if (exact !== undefined) return [exact.number];
+  const headRepo = lower(run.head_repository?.full_name);
+  let best;
+  for (const pull of pulls) {
+    if (headRepo === undefined || lower(pull.head?.repo?.full_name) !== headRepo || pull.head.ref !== run.head_branch) continue;
+    if (pull.created_at > run.created_at || (best !== undefined && pull.created_at <= best.created_at)) continue;
+    best = pull;
+  }
+  return best === undefined ? [] : [best.number];
+}
+
+/** Deciding runs (passed or failed) that match no pull request in `repo`; the refresh lists PRs only for these. */
+export function unmatchedRuns(runs, options = {}) {
+  return runs.filter((run) => decides(run) && runPullRequestNumbers(run, options).length === 0);
+}
+
 /** One pull request per GitHub PR number: its first run that passed or failed, from `pull_request` runs. */
-export function firstDecidingRuns(runs) {
+export function firstDecidingRuns(runs, options = {}) {
   const byPullRequest = new Map();
   for (const run of runs) {
-    if (run.status !== "completed" || (run.conclusion !== "success" && run.conclusion !== "failure")) continue;
-    for (const pr of run.pull_requests ?? []) {
-      const held = byPullRequest.get(pr.number);
-      if (held === undefined || run.created_at < held.run.created_at) byPullRequest.set(pr.number, { run, prNumber: pr.number });
+    if (!decides(run)) continue;
+    for (const number of runPullRequestNumbers(run, options)) {
+      const held = byPullRequest.get(number);
+      if (held === undefined || run.created_at < held.run.created_at) byPullRequest.set(number, { run, prNumber: number });
     }
   }
   return [...byPullRequest.values()]
@@ -112,6 +147,7 @@ export function fitL2Logistic(x, y, c = 1) {
   }
   const d = x[0].length;
   let w = new Array(d + 1).fill(0);
+  let lastStep = Infinity;
   for (let iteration = 0; iteration < 100; iteration += 1) {
     const grad = new Array(d + 1).fill(0);
     const hess = Array.from({ length: d + 1 }, () => new Array(d + 1).fill(0));
@@ -126,8 +162,10 @@ export function fitL2Logistic(x, y, c = 1) {
     for (let j = 0; j < d; j += 1) { grad[j] += w[j]; hess[j][j] += 1; }
     const step = solve(hess, grad);
     w = w.map((v, j) => v - step[j]);
-    if (Math.max(...step.map(Math.abs)) < 1e-12) break;
+    lastStep = Math.max(...step.map(Math.abs));
+    if (lastStep < 1e-12) break;
   }
+  if (!w.every(Number.isFinite) || !(lastStep < 1e-6)) throw new Error("L2 logistic fit did not converge to a finite optimum");
   return { coefficients: w.slice(0, d), intercept: w[d] };
 }
 
@@ -146,14 +184,21 @@ export function rocAuc(scores, y) {
   return wins / pairs;
 }
 
+/** Pull requests oldest first by their deciding run's time, whatever order the caller holds them in. */
+const byTime = (prs) => [...prs].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+
 /** W1-T16022's fit: tables from the oldest 70% of time-ordered pull requests, coefficients on the newest 30%, so
- *  no table counts a pull request it is fitted on. */
+ *  no table counts a pull request it is fitted on. The slice itself must hold {@link MIN_FIT_CLASS} of each class:
+ *  a window whose failures all predate a fix clears the whole-window minimum yet leaves nothing to fit. */
 export function fitWindow(prs) {
+  prs = byTime(prs);
   const cut = Math.floor(prs.length * 0.7);
   const tables = historyTables(prs.slice(0, cut));
   const rest = prs.slice(cut);
-  if (!rest.some((pr) => pr.failed) || !rest.some((pr) => !pr.failed)) {
-    throw new Error("newest 30% fit slice requires both failed and passed pull requests");
+  const failed = rest.filter((pr) => pr.failed).length;
+  if (failed < MIN_FIT_CLASS || rest.length - failed < MIN_FIT_CLASS) {
+    throw new Error(`newest 30% fit slice needs at least ${MIN_FIT_CLASS} failed and ${MIN_FIT_CLASS} passed pull requests`
+      + ` (${failed} failed, ${rest.length - failed} passed)`);
   }
   return fitL2Logistic(rest.map((pr) => featureRow(pr, tables)), rest.map((pr) => (pr.failed ? 1 : 0)));
 }
@@ -163,6 +208,7 @@ const score = (fit, row) => 1 / (1 + Math.exp(-row.reduce((sum, v, i) => sum + v
 /** The candidate model: tables and coefficients from the whole window, with a time-split AUC from fitting the
  *  oldest 85% and scoring the newest 15%. */
 export function candidateModel(prs, now) {
+  prs = byTime(prs);
   const cut = Math.floor(prs.length * 0.85);
   const older = prs.slice(0, cut);
   const newer = prs.slice(cut);
@@ -214,6 +260,17 @@ export function listWindowRuns(repo, days, now, gh = ghApiJson) {
   return runs;
 }
 
+/** The repository's pull requests, newest first, back to `since` (an ISO time): what fork runs are matched against. */
+export function listPullRequests(repo, since, gh = ghApiJson) {
+  const pulls = [];
+  for (let page = 1; page <= 100; page += 1) {
+    const body = gh(`repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=100&page=${page}`);
+    pulls.push(...body);
+    if (body.length < 100 || body.at(-1).created_at < since) break;
+  }
+  return pulls;
+}
+
 /** The diff of exactly `sha` against main, fetching the sha by name when the checkout lacks it; undefined when
  *  GitHub no longer serves it. */
 export function headDiff(checkout, sha, git = gitOut) {
@@ -252,23 +309,28 @@ export function runRefresh(argv, io = {}) {
     return 2;
   }
   const checkout = value("--checkout", ".");
+  const out = value("--out", join(checkout, CANDIDATE_MODEL_PATH));
+  const live = join(checkout, LIVE_MODEL_PATH);
+  // The candidate never lands on a live model: the checkout's, the one a relative path names from here, or the one
+  // this script's own repository serves. Only --write replaces a live model, and only the checkout's.
+  if ([live, LIVE_MODEL_PATH, SCRIPT_LIVE_MODEL_PATH].some((path) => aliasesSameFile(out, path))) {
+    log(`ci-risk-history-refresh: candidate output must not resolve to the live model (${out}); pass --write to replace ${live}`);
+    return 2;
+  }
   const now = io.now ?? new Date();
-  const runs = listWindowRuns(value("--repo", "craigoley/remudero"), days, now, io.gh);
+  const repo = value("--repo", "craigoley/remudero");
+  const runs = listWindowRuns(repo, days, now, io.gh);
+  const pulls = unmatchedRuns(runs, { repo }).length === 0 ? [] : listPullRequests(repo, new Date(now.getTime() - (days + 30) * DAY_MS).toISOString(), io.gh);
+  const unmatched = unmatchedRuns(runs, { repo, pulls }).length;
   const prs = [];
   let skipped = 0;
-  for (const pr of firstDecidingRuns(runs)) {
+  for (const pr of firstDecidingRuns(runs, { repo, pulls })) {
     const diff = headDiff(checkout, pr.sha, io.git);
     if (diff === undefined) skipped += 1; else prs.push(pullRequestFacts(pr, diff));
   }
   const fails = prs.filter((pr) => pr.failed).length;
   if (fails < 20 || prs.length - fails < 20) {
     log(`ci-risk-history-refresh: too few pull requests to fit (${fails} failed, ${prs.length - fails} passed, ${skipped} skipped)`);
-    return 2;
-  }
-  const out = value("--out", join(checkout, CANDIDATE_MODEL_PATH));
-  const live = join(checkout, LIVE_MODEL_PATH);
-  if (aliasesSameFile(out, live)) {
-    log(`ci-risk-history-refresh: candidate output must not resolve to the live model (${live})`);
     return 2;
   }
   let model;
@@ -280,7 +342,7 @@ export function runRefresh(argv, io = {}) {
   }
   writeFileSync(out, `${JSON.stringify(model, null, 1)}\n`);
   log(`ci-risk-history-refresh: ${model.version} from ${model.pullRequests} pull requests ${model.window.join("..")}`
-    + ` (${skipped} skipped), time-split AUC ${model.timeSplitAuc}; candidate ${out}`);
+    + ` (${skipped} skipped${unmatched > 0 ? `, ${unmatched} runs matched no pull request` : ""}), time-split AUC ${model.timeSplitAuc}; candidate ${out}`);
   if (argv.includes("--write")) {
     const { window, pullRequests, timeSplitAuc, ...fields } = model;
     writeFileSync(live, `${JSON.stringify(fields, null, 1)}\n`);
