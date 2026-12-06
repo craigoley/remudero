@@ -30,28 +30,30 @@ test("gzip archive read criterion 1: an archive's lines are read whole across ch
   }
 });
 
-test("gzip archive read criterion 2: reading an archive never holds its decompressed text whole", () => {
+test("gzip archive read criterion 2: an archive's buffers stay bounded by the read chunk, not by its decompressed size", () => {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}gzip-stream-`));
   try {
     // 128 MB of rows decompressed (a few hundred KB on disk), none kept: a whole-archive read holds all of it at once.
     const line = `${row(1, 1000)}\n`;
+    const lines = Math.ceil(128 * 2 ** 20 / line.length);
     writeFileSync(join(dir, "ledger.ndjson"), "");
-    writeFileSync(join(dir, "ledger.2026-12-05T01-00-00-000Z.ndjson.gz"), gzipSync(line.repeat(Math.ceil(128 * 2 ** 20 / line.length))));
+    writeFileSync(join(dir, "ledger.2026-12-05T01-00-00-000Z.ndjson.gz"), gzipSync(line.repeat(lines)));
     const script = join(dir, "measure.mts");
     writeFileSync(script, `
       import { readLedgerUnionRawLinesAsync } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "src/lib/ledger-union.ts")).href)};
       let peak = 0;
+      let seen = 0;
       const sample = () => { peak = Math.max(peak, process.memoryUsage().arrayBuffers); };
       const timer = setInterval(sample, 1);
       const before = process.memoryUsage().arrayBuffers;
-      const read = await readLedgerUnionRawLinesAsync(${JSON.stringify(dir)}, { keep: () => false });
+      const read = await readLedgerUnionRawLinesAsync(${JSON.stringify(dir)}, { keep: () => { seen += 1; return false; } });
       clearInterval(timer);
       sample();
-      console.log(JSON.stringify({ ok: read.ok, filesRead: read.filesRead, peak: peak - before }));
+      console.log(JSON.stringify({ ok: read.ok, seen, peak: peak - before }));
     `);
     const out = JSON.parse(execFileSync(process.execPath, ["--import", "tsx", script], { cwd: REPO_ROOT, encoding: "utf8" }));
     assert.equal(out.ok, true);
-    assert.ok(out.filesRead >= 1, "positive control: the archive was read");
+    assert.equal(out.seen, lines, "positive control: every archived row reached the scanner");
     assert.ok(out.peak < 32 * 2 ** 20, `reading the archive held ${(out.peak / 2 ** 20).toFixed(1)} MB of buffers at once`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
