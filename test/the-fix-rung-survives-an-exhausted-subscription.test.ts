@@ -50,9 +50,10 @@ test("a shell-less round is told the HARNESS commits, and is never asked to run 
   assert.doesNotMatch(p, /git push origin HEAD/, "asking a shell-less worker to push is the incoherence");
 });
 
-test("a Claude round still pushes for itself — the default is unchanged", () => {
+test("a Claude round commits for itself and leaves the push to the gated harness (W1-T16035)", () => {
   const p = renderFixPrompt({ ...promptOpts } as never);
-  assert.match(p, /git push origin HEAD/);
+  assert.doesNotMatch(p, /git push origin HEAD/);
+  assert.match(p, /COMMIT your edits on run-W1-T1-1 and do NOT push/);
   assert.doesNotMatch(p, /you have no shell/);
 });
 

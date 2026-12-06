@@ -1413,10 +1413,12 @@ function* directMergePreflightSteps(
   context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
   judged?: MergedRatchetJudgement,
   rereads = 0,
+  preArm?: PreArmReading,
 ): Steps<DirectMergePreflightDecision> {
   if (!deps.readMergeFacts || !deps.updateBranch) return { proceed: true };
+  const reused = rereads === 0 ? preArm : undefined;
 
-  let observedHead = priorHeadSha;
+  let observedHead = priorHeadSha ?? reused?.head;
   if ((observedHead === undefined || rereads > 0) && deps.headSha) {
     try {
       observedHead = yield* step(() => deps.headSha!(prUrl));
@@ -1447,7 +1449,7 @@ function* directMergePreflightSteps(
   let facts: ArmMergeFacts;
   let readError: string | undefined;
   try {
-    facts = yield* step(() => deps.readMergeFacts!(prUrl));
+    facts = reused ? reused.facts : yield* step(() => deps.readMergeFacts!(prUrl));
   } catch (e) {
     const failedRead = { error: String((e as Error)?.message ?? e) };
     facts = {};
@@ -1513,35 +1515,30 @@ function* directMergePreflightSteps(
   // went red. An overlap, a refresh-relevant path or an unread list refreshes instead.
   let planEvidence: Partial<DirectMergePreflightEvidence> = {};
   if (!behindBlocksThisMerge && (planTouch === undefined || planTouch === "untouched")) {
-    const ownReadings = deps.readOwnFiles ? yield* readOwnFilesOrError(prUrl, deps) : undefined;
-    const own = ownReadings === undefined ? undefined : mainChangedOwnFiles(ownReadings);
-    if (own === undefined) {
-      const held = yield* ratchetCollisionSteps(prUrl, deps, observedHead, baseEvidence, context, judged);
-      if ("hold" in held) return { proceed: false, result: held.hold };
-      return {
-        proceed: true,
-        evidence: { ...baseEvidence, ...(planTouch !== undefined ? { planTouch } : {}), remedy: "direct-merge", ...judgeEvidence(held.judge) },
-      };
-    }
-    planEvidence = { ...(planTouch !== undefined ? { planTouch } : {}), ...ownFilesEvidence(own, ownReadings) };
+    const own = yield* behindOwnFilesSteps(prUrl, deps, facts, baseEvidence,
+      { ...(planTouch !== undefined ? { planTouch } : {}) }, context);
+    if (!own.proceed) return own;
+    const held = yield* ratchetCollisionSteps(prUrl, deps, observedHead, baseEvidence, context, judged);
+    if ("hold" in held) return { proceed: false, result: held.hold };
+    return {
+      proceed: true,
+      evidence: { ...baseEvidence, ...(planTouch !== undefined ? { planTouch } : {}), remedy: "direct-merge", ...judgeEvidence(held.judge) },
+    };
   } else if (planTouch !== undefined) {
     // W1-T5748: A PLAN PR WHOSE MERGED PLAN IS SAFE MERGES AS-IS. A refresh costs ~15 min of checks
     // and review, and main moved faster than that all evening on 2026-10-04, so #9138 and #9155 were
     // re-headed again and again. Unsafe or unreadable: refresh, and past the bound escalate.
     const { decision: safety, readings } = yield* planMergeSafetySteps(prUrl, deps);
     if (safety.action === "merge") {
-      const ownReadings = readings?.ownFiles ?? (deps.readOwnFiles ? yield* readOwnFilesOrError(prUrl, deps) : undefined);
-      const own = ownReadings === undefined ? undefined : mainChangedOwnFiles(ownReadings);
-      if (own === undefined) {
-        const held = yield* ratchetCollisionSteps(prUrl, deps, observedHead, { ...baseEvidence, planTouch }, context, judged);
-        if ("hold" in held) return { proceed: false, result: held.hold };
-        deps.say(
-          `automerge.plan_pr_merge_safe (W1-T5748): basis=${safety.basis} behind_by=${facts.behindBy} plan_touch=${planTouch}` +
-            ` — merging the behind plan PR as-is: ${prUrl}`,
-        );
-        return { proceed: true, evidence: { ...baseEvidence, planTouch, planMergeSafe: safety.basis, remedy: "direct-merge", ...judgeEvidence(held.judge) } };
-      }
-      planEvidence = { planTouch, ...ownFilesEvidence(own, ownReadings) };
+      const own = yield* behindOwnFilesSteps(prUrl, deps, facts, baseEvidence, { planTouch }, context, readings?.ownFiles);
+      if (!own.proceed) return own;
+      const held = yield* ratchetCollisionSteps(prUrl, deps, observedHead, { ...baseEvidence, planTouch }, context, judged);
+      if ("hold" in held) return { proceed: false, result: held.hold };
+      deps.say(
+        `automerge.plan_pr_merge_safe (W1-T5748): basis=${safety.basis} behind_by=${facts.behindBy} plan_touch=${planTouch}` +
+          ` — merging the behind plan PR as-is: ${prUrl}`,
+      );
+      return { proceed: true, evidence: { ...baseEvidence, planTouch, planMergeSafe: safety.basis, remedy: "direct-merge", ...judgeEvidence(held.judge) } };
     }
     if (safety.action === "escalate") {
       const refreshedHeads = [...safety.heads, ...(observedHead !== undefined ? [observedHead] : [])];
@@ -1572,6 +1569,18 @@ function* directMergePreflightSteps(
     }
     if (safety.action === "refresh") planEvidence = { planTouch, reason: "plan_pr_behind", planMergeUnsafe: safety.why, ...gitStderrEvidence(readings) };
   }
+  return yield* updateBehindBranchSteps(prUrl, deps, baseEvidence, planEvidence, context);
+}
+
+function* updateBehindBranchSteps(
+  prUrl: string,
+  deps: DirectMergePreflightDeps,
+  baseEvidence: Partial<DirectMergePreflightEvidence>,
+  planEvidence: Partial<DirectMergePreflightEvidence>,
+  context: Pick<ArmAttemptResult, "error" | "rateLimit">,
+): Steps<DirectMergePreflightDecision> {
+  const observedHead = baseEvidence.priorHeadSha;
+  const planTouch = planEvidence.planTouch;
   // W1-T5921's one update per (PR, head): a refresh already asked of this head awaits its new head.
   if (planEvidence.reason === "main_changed_own_files" && observedHead !== undefined &&
       (deps.ledgerLines?.() ?? []).some((l) => l.step === "automerge.direct_merge_updated" && l.reason === "main_changed_own_files" &&
@@ -1595,7 +1604,7 @@ function* directMergePreflightSteps(
   };
   if (!update.ok) {
     deps.say(
-      `automerge.direct_merge_update_failed (W1-T2855): behind_by=${facts.behindBy}; ` +
+      `automerge.direct_merge_update_failed (W1-T2855): behind_by=${baseEvidence.behindBy}; ` +
         `${update.error ?? "update-branch returned ok=false"} — left unmerged: ${prUrl}`,
     );
     return {
@@ -1606,7 +1615,7 @@ function* directMergePreflightSteps(
 
   deps.say(
     `automerge.direct_merge_updated (W1-T2855): prior_head=${observedHead ?? "unknown"} ` +
-      `behind_by=${facts.behindBy}${planEvidence.reason !== undefined ? ` reason=${planEvidence.reason}` : ""}` +
+      `behind_by=${baseEvidence.behindBy}${planEvidence.reason !== undefined ? ` reason=${planEvidence.reason}` : ""}` +
       `${planTouch !== undefined ? ` plan_touch=${planTouch}` : ""}` +
       `${planEvidence.mainChangedOwnFiles?.length ? ` files=${planEvidence.mainChangedOwnFiles.join(",")}` : ""}` +
       ` — updated once; awaiting fresh checks and review: ${prUrl}`,
@@ -1615,6 +1624,92 @@ function* directMergePreflightSteps(
     proceed: false,
     result: { outcome: "direct-merge-updated", ...context, directMergePreflight },
   };
+}
+
+/** The same own-files rule fences a new arm and both merge-as-is branches. */
+function* ownFilesRefreshSteps(
+  prUrl: string,
+  deps: DirectMergePreflightDeps,
+  baseEvidence: Partial<DirectMergePreflightEvidence>,
+  evidence: Partial<DirectMergePreflightEvidence> = {},
+  context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
+  readings?: OwnFilesReadings,
+): Steps<DirectMergePreflightDecision> {
+  const ownReadings = readings ?? (deps.readOwnFiles ? yield* readOwnFilesOrError(prUrl, deps) : undefined);
+  const own = ownReadings === undefined ? undefined : mainChangedOwnFiles(ownReadings);
+  if (own === undefined) return { proceed: true };
+  if (baseEvidence.priorHeadSha === undefined && deps.headSha) {
+    try {
+      baseEvidence = { ...baseEvidence, priorHeadSha: yield* step(() => deps.headSha!(prUrl)) };
+    } catch (e) {
+      const error = String((e as Error)?.message ?? e);
+      deps.say(`automerge.direct_merge_preflight_head_unavailable (W1-T16152): ${error} — arm withheld: ${prUrl}`);
+      return { proceed: false, result: { outcome: "direct-merge-preflight-refused", ...context,
+        directMergePreflight: { ...baseEvidence, ...evidence, ...ownFilesEvidence(own, ownReadings), remedy: "retry-later", error } } };
+    }
+  }
+  return yield* updateBehindBranchSteps(prUrl, deps, baseEvidence, { ...evidence, ...ownFilesEvidence(own, ownReadings) }, context);
+}
+
+/** W1-T16152: share the W1-T9536 behind-only own-files rule between merge and arm preflights. */
+function* behindOwnFilesSteps(
+  prUrl: string,
+  deps: DirectMergePreflightDeps,
+  facts: ArmMergeFacts,
+  baseEvidence: Partial<DirectMergePreflightEvidence>,
+  evidence: Partial<DirectMergePreflightEvidence> = {},
+  context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
+  readings?: OwnFilesReadings,
+): Steps<DirectMergePreflightDecision> {
+  if (facts.behindBy === 0) return { proceed: true };
+  return yield* ownFilesRefreshSteps(prUrl, deps, baseEvidence, evidence, context, readings);
+}
+
+/** W1-T16152 — the head and merge facts the pre-arm rule read; the quota fallback's first preflight reuses them. */
+type PreArmReading = { head?: string; facts: ArmMergeFacts };
+
+/** W1-T16152: CI on an old base cannot authorize an arm over main's changes to the PR's files. */
+function* ownFilesBeforeArmSteps(
+  prUrl: string,
+  deps: DirectMergePreflightDeps,
+  priorHeadSha?: string,
+): Steps<{ proceed: true; reading?: PreArmReading } | { proceed: false; result: ArmAttemptResult }> {
+  if (!deps.readMergeFacts || !deps.updateBranch || !deps.readOwnFiles) return { proceed: true };
+  // Head, then facts: the direct-merge preflight's own read order, so its reuse spends no read.
+  let head = priorHeadSha;
+  if (head === undefined && deps.headSha) {
+    try {
+      head = yield* step(() => deps.headSha!(prUrl));
+    } catch (e) {
+      // A no-overlap arm never needed the head; a refresh reads it again and refuses if still unread.
+      deps.say(`automerge.direct_merge_preflight_head_unavailable (W1-T16152): ${String((e as Error)?.message ?? e)} ` +
+        `— read again only if a refresh needs it: ${prUrl}`);
+    }
+  }
+  const headEvidence = head !== undefined ? { priorHeadSha: head } : {};
+  let facts: ArmMergeFacts;
+  try {
+    facts = yield* step(() => deps.readMergeFacts!(prUrl));
+  } catch (e) {
+    const failedRead = { error: String((e as Error)?.message ?? e) };
+    deps.say(`automerge.direct_merge_preflight_refused (W1-T16152): ${failedRead.error} — arm withheld for a later pass: ${prUrl}`);
+    return { proceed: false, result: { outcome: "direct-merge-preflight-refused",
+      directMergePreflight: { ...headEvidence, remedy: "retry-later", error: failedRead.error } } };
+  }
+  const baseEvidence = { ...headEvidence,
+    ...(facts.behindBy !== undefined ? { behindBy: facts.behindBy } : {}),
+    ...(facts.mergeable !== undefined ? { mergeable: facts.mergeable } : {}) };
+  // Only behind_by decides: behind_by 0 arms as today, whatever mergeability GitHub has settled on.
+  if (!Number.isInteger(facts.behindBy) || Number(facts.behindBy) < 0) {
+    deps.say(`automerge.direct_merge_preflight_refused (W1-T16152): behind_by=${String(facts.behindBy)}; ` +
+      `merge facts are unreadable or inconsistent — arm withheld for a later pass: ${prUrl}`);
+    return { proceed: false, result: { outcome: "direct-merge-preflight-refused",
+      directMergePreflight: { ...baseEvidence, remedy: "retry-later" } } };
+  }
+  const reading: PreArmReading = { ...(head !== undefined ? { head } : {}), facts };
+  if (facts.behindBy === 0) return { proceed: true, reading };
+  const own = yield* ownFilesRefreshSteps(prUrl, deps, baseEvidence);
+  return own.proceed ? { proceed: true, reading } : own;
 }
 
 /** W1-T5472 — `undefined` only when no reader is wired; a reader that throws reads "unreadable". */
@@ -1945,6 +2040,12 @@ function* attemptArmSteps(
   // on the merge into main's tip before the arm.
   const judged = yield* ratchetCollisionSteps(prUrl, deps, priorHeadSha);
   if ("hold" in judged) return judged.hold;
+  let preArm: PreArmReading | undefined;
+  if (!deps.armStanding) {
+    const own = yield* ownFilesBeforeArmSteps(prUrl, deps, priorHeadSha);
+    if (!own.proceed) return own.result;
+    preArm = own.reading;
+  }
   try {
     yield* step(() => deps.contributorAdmission?.(prUrl, priorHeadSha));
     const heldBeforeWrite = yield* holdsBeforeWriteSteps(prUrl, deps);
@@ -1975,7 +2076,8 @@ function* attemptArmSteps(
           `${quota.bucket}, resets: ${quota.resetsAt}) — ${msg} — ${prUrl}`,
       );
       return yield* admittedDirectMergeSteps(prUrl, priorHeadSha, deps, function* () {
-      const preflight = yield* directMergePreflightSteps(prUrl, deps, priorHeadSha, { error: msg, rateLimit: quota }, judged.judge);
+      // W1-T16152: on an exhausted quota, the head and facts the pre-arm rule just read are not spent twice.
+      const preflight = yield* directMergePreflightSteps(prUrl, deps, priorHeadSha, { error: msg, rateLimit: quota }, judged.judge, 0, preArm);
       if (!preflight.proceed) return preflight.result;
       try {
         yield* step(() => deps.contributorAdmission?.(prUrl, priorHeadSha));

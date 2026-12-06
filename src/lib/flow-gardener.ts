@@ -3,7 +3,8 @@
  *
  * Once a UTC day it measures every PR merged in the last 24 h, per class (plan / code / gardener) and per
  * stage, from rows the fleet already writes plus GitHub's CI run timings, and compares each stage's p50
- * with the 7 days before. Stages: open->merged, CI wall clock, review-queue wait (sweep.review_eligible ->
+ * with the 7 days before. Stages: open->merged, CI wall clock, CI green to observed review eligibility,
+ * review-queue wait (sweep.review_eligible ->
  * sweep.review_admitted, split by `surface`), ready->merged (the later of the last green review and CI
  * green, to the merge; split by `arm_surface`, light|absent=full since W1-T5922), pushes, branch updates
  * and fix rounds per PR. It writes one `flow.report` row and a markdown summary, and files ONE plan task
@@ -40,7 +41,7 @@ export const FLOW_STATE_FILE = "flow-gardener.json";
 export const FLOW_REPORT_FILE = "flow-report.md";
 
 export type FlowClass = "plan" | "code" | "gardener";
-export const FLOW_STAGES = ["time_to_merge", "ci_wall_clock", "review_queue_wait", "ready_to_merged", "pushes", "branch_updates", "fix_rounds", "idle_reviews"] as const;
+export const FLOW_STAGES = ["time_to_merge", "ci_wall_clock", "ci_green_to_review_eligible", "review_queue_wait", "ready_to_merged", "pushes", "branch_updates", "fix_rounds", "idle_reviews"] as const;
 export type FlowStage = (typeof FLOW_STAGES)[number];
 const COUNT_STAGES: ReadonlySet<FlowStage> = new Set(["pushes", "branch_updates", "fix_rounds", "idle_reviews"]);
 
@@ -74,6 +75,7 @@ const SEED_SOURCE = "seed-2026-10-05";
 const STAGE_OWNER: Readonly<Record<FlowStage, string>> = {
   time_to_merge: "src/lib/sweep.ts",
   ci_wall_clock: ".github/workflows/ci.yml",
+  ci_green_to_review_eligible: "src/lib/sweep.ts",
   review_queue_wait: "src/lib/sweep.ts",
   ready_to_merged: "src/lib/sweep.ts",
   pushes: "src/lib/sweep.ts",
@@ -423,6 +425,73 @@ export function flowCiReader(
   };
 }
 
+type FlowCiGateReading = { headSha: string; completedMs: number | null };
+/** An absent member means the read could not establish complete evidence for that PR. */
+type ReadFlowCiGates = (prs: readonly number[]) => Promise<ReadonlyMap<number, FlowCiGateReading>>;
+// Bound both dimensions of a read, and omit an incomplete history instead of guessing its first success.
+const FLOW_CI_GATE_BATCH_SIZE = 20;
+const FLOW_CI_GATE_SUITE_LIMIT = 50;
+const FLOW_CI_GATE_RUN_LIMIT = 10;
+const GITHUB_ACTIONS_APP_ID = 15368;
+
+function completeCheckNodes(value: unknown): unknown[] | undefined {
+  const { nodes, totalCount } = object(value);
+  return Array.isArray(nodes) && totalCount === nodes.length ? nodes : undefined;
+}
+
+function firstCiGateCompletion(value: unknown): FlowCiGateReading | undefined {
+  const pr = object(value);
+  const headSha = pr.headRefOid;
+  const commitNodes = object(pr.commits).nodes;
+  if (typeof headSha !== "string" || headSha === "" || !Array.isArray(commitNodes) || commitNodes.length !== 1) return undefined;
+  const commit = object(object(commitNodes[0]).commit);
+  if (commit.oid !== headSha) return undefined;
+  const suites = completeCheckNodes(commit.checkSuites);
+  const opened = Date.parse(String(pr.createdAt));
+  if (suites === undefined || !Number.isFinite(opened)) return undefined;
+  let earliest = Infinity;
+  for (const candidate of suites) {
+    const suite = object(candidate);
+    if (object(suite.app).slug !== "github-actions") continue;
+    const workflowRun = object(suite.workflowRun);
+    if (!["CI", "CI gate"].includes(String(object(workflowRun.workflow).name))) continue;
+    if (!["pull_request", "pull_request_target", "workflow_dispatch"].includes(String(workflowRun.event))) continue;
+    const runs = completeCheckNodes(suite.checkRuns);
+    if (runs === undefined) return undefined;
+    for (const candidateRun of runs) {
+      const run = object(candidateRun);
+      if (run.name !== "ci-gate" || run.status !== "COMPLETED" || run.conclusion !== "SUCCESS") continue;
+      const completed = Date.parse(String(run.completedAt));
+      if (!Number.isFinite(completed)) return undefined;
+      if (completed >= opened) earliest = Math.min(earliest, completed);
+    }
+  }
+  return { headSha, completedMs: earliest === Infinity ? null : earliest };
+}
+
+/** Exact-head "ci-gate" check timestamps, read separately from workflow wall-clock timing. */
+export function flowCiGateReader(
+  owner: string, repo: string, readJson: (args: string[]) => Promise<unknown> = ghJsonAsync,
+): ReadFlowCiGates {
+  return async (numbers) => {
+    const suites = `(first:${FLOW_CI_GATE_SUITE_LIMIT},filterBy:{appId:${GITHUB_ACTIONS_APP_ID}})`;
+    const runs = `(first:${FLOW_CI_GATE_RUN_LIMIT},filterBy:{checkName:"ci-gate",checkType:ALL})`;
+    const fields = `createdAt headRefOid commits(last:1){nodes{commit{oid checkSuites${suites}{totalCount nodes{` +
+      `app{slug} workflowRun{event workflow{name}} checkRuns${runs}{totalCount nodes{name status conclusion completedAt}}}}}}}`;
+    const prs = numbers.map((number) => `pr${number}:pullRequest(number:${number}){${fields}}`).join(" ");
+    const response = object(await readJson(["api", "graphql", "-f",
+      `query=query{repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(repo)}){${prs}}}`]));
+    const repository = object(response.data).repository;
+    if ((Array.isArray(response.errors) && response.errors.length > 0) || !repository) throw new Error("flow: ci-gate history read failed");
+    const found = new Map<number, FlowCiGateReading>();
+    for (const number of numbers) {
+      const reading = firstCiGateCompletion(object(repository)[`pr${number}`]);
+      if (reading !== undefined) found.set(number, reading);
+    }
+    return found;
+  };
+}
+
 type FlowPlanTask = { id: string; origin?: string; status?: string; retirement?: string; superseded_by?: string };
 
 export interface FlowOpenQueuePr {
@@ -443,6 +512,7 @@ export interface FlowGardenSources {
   /** One batched repository census; never one GitHub read per PR. */
   readOpenQueue?: (window: { fromMs: number; toMs: number }) => Promise<FlowOpenQueueRead>;
   readCi?: (headSha: string) => Promise<FlowCiReading | undefined>;
+  readCiGates?: ReadFlowCiGates;
   planTasks?: () => FlowPlanTask[];
   /** Whether a superseding task has landed (W1-T9729). Absent: its `Remudero-Task:` trailer on the checkout's origin/main. */
   isLanded?: (taskId: string) => boolean | Promise<boolean>;
@@ -463,6 +533,7 @@ interface FlowPr {
   /** Reviews spent on an unchanged PR (W1-T9048), by the refresh path (`via`) that made the update. */
   idleReviews: Map<string, number>;
   reviewWait: Map<string, number>;
+  reviewEligibleByHead: ReadonlyMap<string, readonly number[]>;
   reviewedMs?: number;
   armedMs?: number;
   armSurface: "light" | "full";
@@ -534,14 +605,23 @@ export function flowPrs(rows: readonly Row[]): FlowPr[] {
     const plan = list.some((r) => r.plan_only === true || r.step === "review.plan_only_reviewed");
     const openedMs = opened ? tsOf(opened) : gardener ? tsOf(list[0]!) : undefined;
     const heads = list.filter((r) => typeof r.head_sha === "string" && tsOf(r) <= mergedMs).map((r) => r.head_sha as string);
+    const headSha = heads.at(-1);
     const taskId = typeof opened?.task_id === "string" ? opened.task_id : undefined;
     const reviewWait = new Map<string, number>();
+    const reviewEligibleByHead = new Map<string, number[]>();
     for (const eligible of list.filter((r) => r.step === "sweep.review_eligible" && typeof r.review_key === "string")) {
+      const eligibleMs = tsOf(eligible);
+      if (typeof eligible.head_sha === "string" && eligibleMs <= mergedMs) {
+        const times = reviewEligibleByHead.get(eligible.head_sha) ?? [];
+        times.push(eligibleMs);
+        reviewEligibleByHead.set(eligible.head_sha, times);
+      }
       const admitted = list.find((r) => r.step === "sweep.review_admitted" && r.review_key === eligible.review_key && tsOf(r) >= tsOf(eligible));
       if (!admitted) continue;
       const surface = String(admitted.surface ?? eligible.surface ?? "full");
       reviewWait.set(surface, (reviewWait.get(surface) ?? 0) + (tsOf(admitted) - tsOf(eligible)) / MIN_MS);
     }
+    for (const times of reviewEligibleByHead.values()) times.sort((a, b) => a - b);
     const reviewed = list.filter((r) => r.step === "review.posted" && r.state === "success" && tsOf(r) <= mergedMs).at(-1);
     const armed = list.find((r) => r.step === "automerge.armed");
     prs.push({
@@ -550,13 +630,14 @@ export function flowPrs(rows: readonly Row[]): FlowPr[] {
       ...(taskId === undefined ? {} : { taskId }),
       ...(openedMs === undefined ? {} : { openedMs }),
       mergedMs,
-      ...(heads.length === 0 ? {} : { headSha: heads.at(-1)! }),
+      ...(headSha === undefined ? {} : { headSha }),
       heads: new Set(heads).size,
       updates: list.filter((r) => r.step === "sweep.update_branch.updated").length,
       fixRounds: taskId === undefined || openedMs === undefined ? 0
         : (fixesByTask.get(taskId) ?? []).filter((ms) => ms >= openedMs && ms <= mergedMs).length,
       idleReviews: idleReviewsOf(list, taskId === undefined ? [] : fixPushesByTask.get(taskId) ?? [], mergedMs),
       reviewWait,
+      reviewEligibleByHead,
       ...(reviewed ? { reviewedMs: tsOf(reviewed) } : {}),
       ...(armed ? { armedMs: tsOf(armed) } : {}),
       armSurface: list.some((r) => r.arm_surface === "light") ? "light" : "full",
@@ -573,7 +654,10 @@ export interface FlowSample {
 }
 
 /** One sample per PR per stage (per surface where the stage splits); a stage with no reading has none. */
-export function flowSamples(prs: readonly FlowPr[], ci: (pr: FlowPr) => FlowCiReading | undefined): FlowSample[] {
+export function flowSamples(
+  prs: readonly FlowPr[], ci: (pr: FlowPr) => FlowCiReading | undefined,
+  ciGateGreen: (pr: FlowPr) => FlowCiGateReading | undefined = () => undefined,
+): FlowSample[] {
   const out: FlowSample[] = [];
   for (const pr of prs) {
     const add = (stage: FlowStage, surface: string, value: number) =>
@@ -581,6 +665,12 @@ export function flowSamples(prs: readonly FlowPr[], ci: (pr: FlowPr) => FlowCiRe
     const reading = ci(pr);
     if (pr.openedMs !== undefined) add("time_to_merge", "all", (pr.mergedMs - pr.openedMs) / MIN_MS);
     if (reading) add("ci_wall_clock", "all", reading.minutes);
+    const gate = ciGateGreen(pr);
+    if (gate !== undefined && gate.completedMs !== null) {
+      const completed = gate.completedMs;
+      const firstEligible = pr.reviewEligibleByHead.get(gate.headSha)?.find((time) => time >= completed);
+      if (firstEligible !== undefined) add("ci_green_to_review_eligible", "all", (firstEligible - completed) / MIN_MS);
+    }
     for (const [surface, wait] of pr.reviewWait) add("review_queue_wait", surface, wait);
     const greenMs = [pr.reviewedMs, reading?.doneMs].filter((ms): ms is number => ms !== undefined && ms <= pr.mergedMs);
     const readyMs = greenMs.length > 0 ? Math.max(...greenMs) : pr.armedMs;
@@ -867,6 +957,7 @@ export function openQueueShadow(
 interface FlowState {
   lastReportDay?: string;
   ci?: Record<string, { headSha: string; mergedMs: number; reading: FlowCiReading | null }>;
+  ciGates?: Record<string, FlowCiGateReading & { mergedMs: number }>;
   filed?: Record<string, { taskId: string; atMs: number }>;
   filings?: Array<{ day: string; key: string }>;
   openQueue?: { observedAtMs: number; windowDay?: string; window?: { fromMs: number; toMs: number }; reviewP50: number | null;
@@ -972,10 +1063,11 @@ export async function runFlowGardener(
   const cache = { ...(state.ci ?? {}) };
   const readCi = sources.readCi ?? (() => Promise.resolve(undefined));
   const budget = Math.min(opts.ghReadsPerPass ?? FLOW_GH_READS_PER_PASS_MAX, FLOW_GH_READS_PER_PASS_MAX);
+  const newestFirst = [...prs].sort((a, b) => b.mergedMs - a.mergedMs || a.number - b.number);
   let read = 0;
   let skipped = 0;
   const errors: Array<{ pr: number; error: string }> = [];
-  for (const pr of [...prs].sort((a, b) => b.mergedMs - a.mergedMs || a.number - b.number)) {
+  for (const pr of newestFirst) {
     if (pr.headSha === undefined || cache[pr.number]?.headSha === pr.headSha) continue;
     if (read >= budget) {
       skipped++;
@@ -986,6 +1078,26 @@ export async function runFlowGardener(
       cache[pr.number] = { headSha: pr.headSha, mergedMs: pr.mergedMs, reading: (await readCi(pr.headSha)) ?? null };
     } catch (e) {
       errors.push({ pr: pr.number, error: String((e as Error)?.message ?? e) });
+    }
+  }
+  const gates = { ...state.ciGates };
+  if (sources.readCiGates !== undefined) {
+    const pending = newestFirst.filter((pr) => {
+      const cached = gates[pr.number];
+      return positiveId(pr.number) && pr.reviewEligibleByHead.size > 0 &&
+        (cached === undefined || !pr.reviewEligibleByHead.has(cached.headSha));
+    }).slice(0, Math.max(0, budget));
+    for (let i = 0; i < pending.length; i += FLOW_CI_GATE_BATCH_SIZE) {
+      const batch = pending.slice(i, i + FLOW_CI_GATE_BATCH_SIZE);
+      try {
+        const completed = await sources.readCiGates(batch.map((pr) => pr.number));
+        for (const { number, mergedMs } of batch) {
+          const gate = completed.get(number);
+          if (gate !== undefined) gates[number] = { ...gate, mergedMs };
+        }
+      } catch (e) {
+        unreadable("ci-gate", { error: String((e as Error)?.message ?? e), prs: batch.map((pr) => pr.number) });
+      }
     }
   }
   let repair = openRepairUnknown("census-reader-unavailable");
@@ -1009,8 +1121,14 @@ export async function runFlowGardener(
   deps.log(FLOW_OPEN_REPAIR_AGES_STEP, repair);
   if (errors.length > 0) unreadable("github", { count: errors.length, first_error: errors[0]!.error, prs: errors.slice(0, 10).map((e) => e.pr) });
   for (const [n, entry] of Object.entries(cache)) if (entry.mergedMs <= nowMs - FLOW_READ_DAYS * DAY_MS) delete cache[n];
+  for (const [n, entry] of Object.entries(gates)) if (entry.mergedMs <= nowMs - FLOW_READ_DAYS * DAY_MS) delete gates[n];
 
-  const stats = flowStageStats(flowSamples(prs, (pr) => cache[pr.number]?.reading ?? undefined), nowMs);
+  const ledgerFrom = Date.parse(sinceIso);
+  const stats = flowStageStats(flowSamples(prs, (pr) => cache[pr.number]?.reading ?? undefined, (pr) => {
+    const gate = gates[pr.number];
+    // A gate older than the ledger window can have an earlier eligibility row outside the read.
+    return gate !== undefined && gate.completedMs !== null && gate.completedMs >= ledgerFrom ? gate : undefined;
+  }), nowMs);
   const regressed = stats.filter((s) => s.regressed).sort((a, b) =>
     (b.current!.p50 / Math.max(b.baseline!.p50, 1)) - (a.current!.p50 / Math.max(a.baseline!.p50, 1)) || a.key.localeCompare(b.key));
   const inWindow = (from: number, to: number) => prs.filter((pr) => pr.mergedMs > from && pr.mergedMs <= to).length;
@@ -1038,7 +1156,7 @@ export async function runFlowGardener(
   } else {
     filed = await fileRegressions(deps, sources, state, filings, { nowMs, day });
   }
-  const next: FlowState = { ...state, ci: cache, ...(filed.decided ? { lastReportDay: day } : {}) };
+  const next: FlowState = { ...state, ci: cache, ciGates: gates, ...(filed.decided ? { lastReportDay: day } : {}) };
   mkdirSync(outputDir, { recursive: true });
   writeAtomic(join(outputDir, FLOW_STATE_FILE), JSON.stringify(next) + "\n");
   return { ran: true, stats, filed: filed.keys };
