@@ -49,6 +49,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { createRequire, SourceMap, stripTypeScriptTypes } from "node:module";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { setImmediate as yieldReviewTurn } from "node:timers/promises";
@@ -2818,6 +2819,11 @@ const HEAL_IDENTITY = ["-c", "user.name=remudero reviewer-heal", "-c", "user.ema
 const healedMemo = new Map<string, { path: string; sha: string }>();
 const healedConflictMemo = new Map<string, { reason: string; paths: string[] }>();
 
+async function healedTreeIsDirectory(path: string): Promise<boolean> {
+  // Missing, unreadable and symlink paths all fail the proof required to borrow a healed tree.
+  return lstat(path).then((entry) => entry.isDirectory(), () => false);
+}
+
 /** Build (or reuse) the healed tree for `offendingSha` at origin/main. Never an old head, never an
  *  engine tree: every route here starts from origin/main. */
 export async function buildHealedReviewerTree(
@@ -2849,7 +2855,7 @@ export async function buildHealedReviewerTree(
       const head = (await treeGit(known.path, ["rev-parse", "HEAD"])).trim();
       const parent = (await treeGit(known.path, ["rev-parse", "HEAD^1"])).trim();
       const dirty = (await treeGit(known.path, ["status", "--porcelain", "-uno"])).trim();
-      if (head === known.sha && parent === originMainSha && dirty === "") {
+      if (head === known.sha && parent === originMainSha && dirty === "" && await healedTreeIsDirectory(known.path)) {
         return { state: "ready", path: known.path, sha: known.sha, originMainSha, patch, ...(opts.withPr === undefined ? {} : { withPr: opts.withPr }) };
       }
     } catch {
@@ -2874,6 +2880,11 @@ export async function buildHealedReviewerTree(
   } catch (error) {
     return { state: "unavailable", originMainSha, reason: `healed tree could not be cut: ${String((error as Error)?.message ?? error)}` };
   }
+  const missingAfterCut = async (): Promise<HealedTree> => {
+    await Promise.resolve().then(() => remove(tree)).catch(() => undefined /* deliberate: the reaper can retry cleanup */);
+    return { state: "unavailable", originMainSha, reason: "healed tree missing after cut" };
+  };
+  if (!await healedTreeIsDirectory(tree)) return missingAfterCut();
   try {
     if (opts.withPr === undefined) {
       await treeGit(tree, [...HEAL_IDENTITY, "revert", "--no-commit", ...mainline, offendingSha]);
@@ -2912,6 +2923,7 @@ export async function buildHealedReviewerTree(
     return { state: "conflict", originMainSha, paths, reason };
   }
   const sha = (await treeGit(tree, ["rev-parse", "HEAD"])).trim();
+  if (!await healedTreeIsDirectory(tree)) return missingAfterCut();
   healedMemo.set(key, { path: tree, sha });
   return { state: "ready", path: tree, sha, originMainSha, patch, ...(opts.withPr === undefined ? {} : { withPr: opts.withPr }) };
 }
