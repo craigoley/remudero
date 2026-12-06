@@ -222,7 +222,24 @@ export function cleanupOwnedScratch(path, { owner, receipt, apply = false, isOpe
   return result;
 }
 
-export function main(argv = process.argv.slice(2)) {
+/** W1-T16224: a prime that installs a NEW seed is when the store's older seeds can go. Nothing ran the sweep on a
+ * fleet host: on 2026-12-06 the Azure host held 7 core seeds (3.93 GB), 4 console seeds of 484 MB and 4 wreckterra
+ * seeds. The sweep removes only a seed idle six hours, referenced by no checkout and held open by no process (the
+ * owner's own lsof in an owner-only store, else a fresh root scan), so the seed just primed always stays. Never
+ * fails the prime: the outcome, or the reason it could not run, is one stderr line. */
+export function retireSeedsAfterPrime(root, sweep = sweepDependencySeeds, isOpen = seedIsOpen, report = line => console.error(line)) {
+  try {
+    const results = sweep(root, { apply: true, isOpen });
+    const retired = results.filter(r => r.action === 'remove').map(r => r.seed);
+    report(JSON.stringify({ seed_retire: { retired, kept: results.length - retired.length } }));
+    return retired;
+  } catch (error) {
+    report(JSON.stringify({ seed_retire: { error: error.message } }));
+    return [];
+  }
+}
+
+export function main(argv = process.argv.slice(2), { materialize = materializeDependencySeed, retire = retireSeedsAfterPrime } = {}) {
   const [command, ...args] = argv;
   const checkout = ['prime', 'allocate', 'cleanup'].includes(command) ? args.shift() : undefined;
   const flag = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
@@ -244,9 +261,11 @@ export function main(argv = process.argv.slice(2)) {
     catch (error) { if (error.code === 'EEXIST') throw new Error('existing seed configuration must be reviewed before replacing it'); throw error; }
     console.log(JSON.stringify({ config: file, root }));
   } else if (command === 'prime' && checkout) {
-    console.log(JSON.stringify(materializeDependencySeed(checkout, {
+    const primed = materialize(checkout, {
       root, sourceDir: flag('--source'), proof: args.includes('--proof'), requester: flag('--requester'),
-    })));
+    });
+    console.log(JSON.stringify(primed));
+    if (primed.status === 'materialized' && primed.installed) retire(root);
   } else if (command === 'report') {
     if (args.includes('--apply')) throw new Error('report is read-only; --apply is not accepted');
     console.log(JSON.stringify(observeDependencySeedReuse(root), null, 2));

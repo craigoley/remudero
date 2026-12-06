@@ -1,0 +1,61 @@
+/**
+ * W1-T16224: proof dependency seeds were never retired on a fleet host (2026-12-06: core 7 seeds 3.93 GB, console 4 of
+ * 484 MB, wreckterra 4). A prime that installs a new seed now sweeps its store; the sweep removes only a seed idle six
+ * hours, referenced by no checkout and held open by no process, and never fails the prime.
+ */
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+// @ts-expect-error -- standalone .mjs tool is outside tsconfig and has no declarations.
+import { main, retireSeedsAfterPrime } from "#scripts/dependency-seeds.mjs";
+
+/** A store with one seed last used `ageHours` ago per key. */
+function store(t: { after: (fn: () => void) => void }, ages: Record<string, number>) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-w1-t16224-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "seeds");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, ".rmd-dependency-seed-root.json"), '{"version":1}');
+  for (const [key, ageHours] of Object.entries(ages)) {
+    mkdirSync(join(dir, key, "consumers"), { recursive: true });
+    writeFileSync(join(dir, key, "ready.json"), JSON.stringify({ version: 1, key, lastUsed: Date.now() - ageHours * 3600_000 }));
+    chmodSync(join(dir, key), 0o755);
+  }
+  chmodSync(dir, 0o700);
+  return dir;
+}
+
+test("W1-T16224 criterion 1: a fresh prime retires each idle, unreferenced, unopened seed of its store and keeps the one it primed", (t) => {
+  const old = "a".repeat(64), fresh = "b".repeat(64), held = "c".repeat(64);
+  const dir = store(t, { [old]: 7 * 24, [fresh]: 0, [held]: 7 * 24 });
+  const lines: string[] = [];
+  const retired = retireSeedsAfterPrime(dir, undefined, (seed: string) => seed.endsWith(held), (line: string) => lines.push(line));
+  assert.deepEqual(retired, [join(dir, old)]);
+  assert.equal(existsSync(join(dir, old)), false, "the idle seed is removed");
+  assert.equal(existsSync(join(dir, fresh)), true, "the seed just primed stays");
+  assert.equal(existsSync(join(dir, held)), true, "a seed a process holds open stays");
+  assert.deepEqual(JSON.parse(lines[0]!), { seed_retire: { retired: [join(dir, old)], kept: 2 } });
+
+  // the CLI's prime runs the sweep only after it installed a new seed
+  const calls: string[] = [];
+  const retire = (root: string) => { calls.push(root); return []; };
+  const quiet = console.log;
+  console.log = () => {};
+  try {
+    for (const primed of [{ status: "present" }, { status: "materialized", key: fresh, installed: false }, { status: "materialized", key: fresh, installed: true }]) {
+      assert.equal(main(["prime", "/checkout", "--root", dir], { materialize: () => primed, retire }), 0);
+    }
+  } finally { console.log = quiet; }
+  assert.deepEqual(calls, [dir], "only the installing prime sweeps");
+});
+
+test("W1-T16224 criterion 2: a sweep that cannot run reports why and never fails the prime", (t) => {
+  const dir = store(t, { ["a".repeat(64)]: 7 * 24 });
+  const lines: string[] = [];
+  const refused = () => { throw new Error("not a dependency seed store"); };
+  assert.deepEqual(retireSeedsAfterPrime(dir, refused, undefined, (line: string) => lines.push(line)), []);
+  assert.deepEqual(JSON.parse(lines[0]!), { seed_retire: { error: "not a dependency seed store" } });
+  assert.equal(existsSync(join(dir, "a".repeat(64))), true);
+});
