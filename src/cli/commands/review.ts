@@ -1828,6 +1828,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       taskId: task.id,
       runId: args.runId,
       ledgerPath: args.ledgerPath,
+      signal,
       prUrl,
       reviewInputDigest: inputDigest,
       reviewEngineRevision: REVIEW_ENGINE_REVISION,
@@ -1850,6 +1851,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       };
     }
   } catch (e) {
+    signal?.throwIfAborted();
     log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
   }
   const readStatusHistory = args.readReviewStatusHistory ?? readSharedReviewStatusHistory;
@@ -2092,7 +2094,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // It posts no remudero-review verdict and writes one review.lane_aborted row. The pending status stays, so the
   // next sweep pass admits this head again through the ordinary post-review route. A lint that could not run for
   // any other reason does not stop here: it still withholds a plan-only PASS (invariant a-lint-that-never-ran-is-no-pass).
-  const laneAbortedResult = (phase: "plan-lint" | "posting", lint: PlanLintOutcome | undefined): ReviewRunResult | undefined => {
+  const laneAbortedResult = (phase: "proofs" | "reviewer" | "plan-lint" | "posting", lint?: PlanLintOutcome): ReviewRunResult | undefined => {
     const lintAborted = lint !== undefined && !lint.ran && lint.aborted === true;
     if (signal?.aborted !== true && !lintAborted) return undefined;
     const reason = lintAborted ? lint.reason : "lane signal aborted";
@@ -2134,6 +2136,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const hostedCiFilePassed = await reviewHostedCiFileEvidence({ owner, repo, headSha, criteria,
     headCheckoutDir: args.headCheckoutDir, log });
   const proofEvidence: Parameters<typeof preparedDecision.judge>[0] = {
+    signal,
     hostedCiFilePassed,
     diff,
     report,
@@ -2159,9 +2162,14 @@ export async function runReview(host: ReviewCommandHost, args: {
     moverRemoval: args.moverRemoval,
   };
   // The proofs run here when a reviewer follows, else in the binding judge below; either way the CPU work starts now.
+  const onProofAbort = (error: unknown): undefined => {
+    if (signal?.aborted === true && error === signal.reason) return undefined;
+    throw error;
+  };
   reportPhase("proofs");
   const preliminaryStartedAt = systemClock.now();
-  const preliminaryProofs = attemptReviewer ? await preparedDecision.judge(proofEvidence) : undefined;
+  const preliminaryProofs = attemptReviewer ? await preparedDecision.judge(proofEvidence).catch(onProofAbort) : undefined;
+  if (attemptReviewer && preliminaryProofs === undefined) return laneAbortedResult("proofs")!;
   const preliminaryProofMs = systemClock.now() - preliminaryStartedAt;
   let reviewerSubtype: string | undefined;
   let reviewerExit: WorkerResult["exit"];
@@ -2183,6 +2191,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (attemptReviewer) {
     // The proofs are done; the LLM judge waits on its provider, not this host's CPU (the binding judge after it reuses them).
     reportPhase("judge");
+    const abortedBeforeReviewer = laneAbortedResult("reviewer");
+    if (abortedBeforeReviewer !== undefined) return abortedBeforeReviewer;
     try {
       const reviewerHistory = priorReviewRows();
       const priorHeadFindings = priorHeadFindingsFromLedger(
@@ -2249,7 +2259,11 @@ export async function runReview(host: ReviewCommandHost, args: {
         // W1-T14146: every reviewer call, the judge's and its shadow's, carries the reviewed work, so its assignment
         // receipt records the plan task's class.
         const reviewedWork = reviewedTaskWork(task, replayInput);
-        const reviewerSpawnWithReceipt: typeof spawnWorker = (spawnArgs) => reviewerSpawn(withReceiptWork(spawnArgs, reviewedWork));
+        const reviewerSpawnWithReceipt: typeof spawnWorker = (spawnArgs) => {
+          signal?.throwIfAborted();
+          const workerSignal = signal && spawnArgs.signal ? AbortSignal.any([signal, spawnArgs.signal]) : signal ?? spawnArgs.signal;
+          return reviewerSpawn(withReceiptWork({ ...spawnArgs, signal: workerSignal }, reviewedWork));
+        };
         // The calibration case reports its total separately; its call rows supply that total.
         const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
         // W1-T4615: assigned before the provider call, so every later stream event names the routed model.
@@ -2291,7 +2305,7 @@ export async function runReview(host: ReviewCommandHost, args: {
             return result;
           } finally {
             clearTimeout(timer);
-            if (stop.signal.aborted) reapWorkerScratch(snapshot.cwd);
+            if (stop.signal.aborted || signal?.aborted) reapWorkerScratch(snapshot.cwd);
           }
         };
         // W1-T14037: the proofs the orchestrator recorded at this head; a reviewer command call that re-runs one is its own
@@ -2500,6 +2514,8 @@ export async function runReview(host: ReviewCommandHost, args: {
         reapWorkerScratch(snapshot.cwd);
       });
     } catch (e) {
+      const abortedAtReviewer = laneAbortedResult("reviewer");
+      if (abortedAtReviewer !== undefined) return abortedAtReviewer;
       if (e instanceof WorkerSpawnRetiredError) {
         await proofReuseRead; // settled before the stand-down, so no gh read outlives this review (it never rejects)
         return retiredStandDown(e.reason);
@@ -2590,7 +2606,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   phases.lint = systemClock.now();
   // W1-T13151 (invariant aborted-is-not-judged): a lane the restart drain aborted keeps running, and its lint
   // returned "lint-plan aborted". Judging that would post a binding FAILURE nothing judged (#18803, 2026-11-16).
-  const abortedAtLint = laneAbortedResult("plan-lint", planLint);
+  const abortedAtLint = planOnlySkip ? laneAbortedResult("plan-lint", planLint) : undefined;
   if (abortedAtLint !== undefined) return abortedAtLint;
   const computed = await preparedDecision.judge({
     ...proofEvidence, planLint, semantic, semanticClauses, reviewerUnable,
@@ -2600,7 +2616,8 @@ export async function runReview(host: ReviewCommandHost, args: {
     baseCheckoutDir: args.baseCheckoutDir,
     taskDeclaredFiles: task.files,
     openTaskIds: args.openTaskIds,
-  });
+  }).catch(onProofAbort);
+  if (computed === undefined) return laneAbortedResult("proofs")!;
   phases.judge = systemClock.now();
   if (comparison !== undefined && recorded === undefined) {
     log(PROOF_REUSE_SHADOW_STEP, { ...proofReuseLogRow(comparison, { ...proofReuseInput!, hostCriteria: computed.criteria,
@@ -3723,6 +3740,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     }
   }
   const { acceptedReviewAttemptId, materializeReviewWorktree, realDeps, reviewPostedDescription } = host;
+  const signal = currentReviewSignal();
   // W1-T11261: time every step before the first ledger row; a step that throws still records its elapsed time and error class.
   const commandStartedAt = systemClock.now();
   const startPhases: Record<string, unknown> = {};
@@ -4293,6 +4311,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         taskId: reviewKey,
         runId,
         ledgerPath,
+        signal,
         prUrl: view.url,
         reviewInputDigest: inputDigest,
         reviewEngineRevision: REVIEW_ENGINE_REVISION,
@@ -4305,8 +4324,10 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       if (claim?.headMoved !== undefined) headMovedBeforeClaim = `the head moved from ${view.headRefOid.replace(/[^0-9a-f]/gi, "")} to ${claim.headMoved.replace(/[^0-9a-f]/gi, "")}`;
       else if (claim !== undefined) claimHeld = pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
     } catch (e) {
+      signal?.throwIfAborted();
       log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
     }
+    signal?.throwIfAborted();
     // W1-T15389: a head write landed after this review read its view; the claim post refused the old head.
     if (headMovedBeforeClaim !== undefined) {
       log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: HEAD_WRITE_IN_FLIGHT,
