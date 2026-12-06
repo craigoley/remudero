@@ -148,7 +148,9 @@ test("an aborted review starts no further proofs", async (t) => {
     assert.deepEqual(readLedgerLines(ledgerPath).filter(row => row.step === "review.proof_phase").map(row => row.outcome), ["aborted"]);
   });
 
-  await t.test("the spawner kills a running proof child", async (t) => {
+  // The spawner arms no timeout here, so a broken abort would leave the child running: the subtest bound and the
+  // after hook end it, and the run reports red instead of hanging on a live child.
+  await t.test("the spawner kills a running proof child", { timeout: 60_000 }, async (t) => {
     useLocalProofChildren(t);
     const dir = ownedFixtureDir(t, "review-proof").dir;
     const ledgerPath = join(dir, "ledger.ndjson");
@@ -156,24 +158,43 @@ test("an aborted review starts no further proofs", async (t) => {
     writeFileSync(join(dir, "proof.txt"), "first\nsecond\n");
     registerReviewerCheckout(dir);
     const controller = new AbortController();
+    let pid: number | undefined;
+    t.after(() => {
+      controller.abort();
+      if (pid === undefined || !(pid > 0)) return;
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    });
     const spawn = asyncProofSpawnerWith(async () => ({ release() {} }));
+    const spawnErrors: unknown[] = [];
+    // The child publishes its pid by rename, so the file never exists half-written: an empty read would be pid 0,
+    // and process.kill(0, 0) signals this process group and succeeds whatever happened to the child.
+    const child = "const fs = require('node:fs'); fs.writeFileSync('proof.pid.tmp', String(process.pid)); " +
+      "fs.renameSync('proof.pid.tmp', 'proof.pid'); setInterval(() => {}, 1000)";
     const judge = judgeReviewAsync(criteria.slice(0, 1), {
       diff: "", report: "fixture", headCheckoutDir: dir, proofLedgerPath: ledgerPath, signal: controller.signal,
       asyncExecProof: async (proof, cwd) => {
         assert.equal(proof.signal, controller.signal);
-        await spawn(process.execPath, ["-e", `require('node:fs').writeFileSync('proof.pid', String(process.pid)); setInterval(() => {}, 1000)`],
-          cwd, 5000, undefined, proof.signal);
+        // A 0 ms limit arms no timeout of the spawner's own, so the lane's abort is the only thing that can end the child.
+        await spawn(process.execPath, ["-e", child], cwd, 0, undefined, proof.signal)
+          .catch((error: unknown) => { spawnErrors.push(error); throw error; });
         return "pass";
       },
     });
-    const rejected = assert.rejects(judge, error => error === controller.signal.reason);
-    for (let attempts = 0; attempts < 200 && !existsSync(pidPath); attempts++) await delay(10);
-    const abortedAt = performance.now();
+    let settled = false;
+    const rejected = assert.rejects(judge.finally(() => { settled = true; }), error => error === controller.signal.reason);
+    while (!settled && !existsSync(pidPath)) await delay(10);
+    assert.ok(existsSync(pidPath), "a real proof child started before the judge settled");
+    const childPid = Number(readFileSync(pidPath, "utf8"));
+    pid = childPid;
+    assert.ok(Number.isSafeInteger(childPid) && childPid > 0 && childPid !== process.pid, `the proof child's own pid: ${childPid}`);
     controller.abort();
     await rejected;
-    assert.ok(existsSync(pidPath), "a real proof child started");
-    assert.throws(() => process.kill(Number(readFileSync(pidPath, "utf8")), 0), { code: "ESRCH" });
-    assert.ok(performance.now() - abortedAt < 2500, "the child stopped before its 5 s timeout");
+    assert.deepEqual(spawnErrors, [controller.signal.reason], "the spawner ended the child on the lane's abort");
+    assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
     assert.deepEqual(readLedgerLines(ledgerPath).filter(row => row.step === "review.proof_phase").map(row => row.outcome), ["aborted"]);
   });
 });

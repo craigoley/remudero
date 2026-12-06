@@ -1851,7 +1851,9 @@ export async function runReview(host: ReviewCommandHost, args: {
       };
     }
   } catch (e) {
-    signal?.throwIfAborted();
+    // An aborted lane posted no pending (postReviewPending refused it) and is not thrown here: the proof phase, the
+    // reviewer start and the plan lint each read the same signal, and the first of them returns the lane-aborted
+    // result (W1-T13151 keeps its review.lane_aborted row; W1-T16176 starts no proof or reviewer).
     log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
   }
   const readStatusHistory = args.readReviewStatusHistory ?? readSharedReviewStatusHistory;
