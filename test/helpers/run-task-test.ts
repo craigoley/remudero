@@ -1,7 +1,12 @@
 import { runFixRung as runFixRungProduction } from "../../src/run-task.js";
+import type { MergedTypecheckPorts } from "#src/lib/merge-probe.js";
 
 export * from "../../src/run-task.js";
 export { runDiagnoseThenRetry } from "../../src/lib/classify.js";
+
+export const fixtureTypecheck: NonNullable<MergedTypecheckPorts["typecheck"]> = async () => ({
+  status: 0, output: "", timedOut: false,
+});
 
 /**
  * Legacy rung tests pin the pre-W1-T7096 stopping behaviour. They wire NO progress judge, so the rung
@@ -10,7 +15,14 @@ export { runDiagnoseThenRetry } from "../../src/lib/classify.js";
  * path inject their own `fixProgressJudge`.
  */
 export async function runFixRung(...args: Parameters<typeof runFixRungProduction>) {
-  return runFixRungProduction(...args);
+  const [options] = args;
+  return runFixRungProduction({
+    ...options,
+    partialRepairTypecheck: {
+      ...options.partialRepairTypecheck,
+      typecheck: options.partialRepairTypecheck?.typecheck ?? fixtureTypecheck,
+    },
+  });
 }
 
 /**
@@ -30,7 +42,7 @@ export const fixtureCeilingJudge: import("../../src/lib/fix-progress-judge.js").
 
 export async function runFixRungJudged(...args: Parameters<typeof runFixRungProduction>) {
   const [options] = args;
-  return runFixRungProduction({
+  return runFixRung({
     ...options,
     deps: { ...options.deps, fixProgressJudge: options.deps.fixProgressJudge ?? fixtureCeilingJudge },
   });

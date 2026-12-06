@@ -275,9 +275,9 @@ async function fixSuiteTap(root: string, suite: string, remaining: () => number,
 
 /** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
 async function checkFixRoundPreflight(worktree: string, start: string, head: string, budgetMs?: number,
-  scopeTypecheck?: PartialRepairTypecheck, testSlot?: MergedTypecheckPorts["testSlot"]): Promise<FixPreflightResult> {
+  scopeTypecheck?: PartialRepairTypecheck, typecheckPorts: MergedTypecheckPorts = {}): Promise<FixPreflightResult> {
   // A stripped scope repair already compares the publishable tree with the worker's full candidate.
-  const typecheck = scopeTypecheck ?? await typecheckPartialRepair(worktree, head, { testSlot });
+  const typecheck = scopeTypecheck ?? await typecheckPartialRepair(worktree, head, typecheckPorts);
   if (typecheck.outcome === "fails") return { outcome: "refused", reason: "typecheck-red", detail: typecheck.text };
   const typecheckSkip = typecheck.outcome === "skipped" ? { outcome: "skipped" as const, reason: typecheck.reason } : undefined;
   if (typecheckSkip && scopeTypecheck === undefined) return typecheckSkip;
@@ -6360,7 +6360,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const start = preflightRefusedBaseSha ?? roundStartHeadSha;
       if (!head || head === start) return false;
       const result = await checkFixRoundPreflight(opts.worktreePath, start, head, opts.fixPreflightBudgetMs,
-        scopeTypecheck, opts.partialRepairTypecheck?.testSlot);
+        scopeTypecheck, opts.partialRepairTypecheck);
       commitPreflight = { ...result, start_head_sha: start, head_sha: head };
       if (result.outcome === "skipped") deps.say(`fix rung: commit preflight skipped — ${result.reason}`);
       if (result.outcome !== "refused") return false;
