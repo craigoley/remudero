@@ -110,6 +110,55 @@ test("W1-T13245: the selector still selects every suite it selected before the r
   }
 });
 
+const daemonLoopSyncSpawnSuite = "test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts";
+const daemonLoopSyncSpawnEdges = [
+  "docs/cli-reference.md",
+  "docs/operator-guide.md",
+  "src/lib/bakeoff-trigger.ts",
+  "src/lib/cash-invoice-reconcile.ts",
+  "src/run-task.ts",
+  "test/help-renders-a-summary-not-a-paragraph.test.ts",
+  "test/routing/an-open-weight-lead-waits-for-a-reconciled-invoice.test.ts",
+] as const;
+
+function daemonLoopSyncSpawnInput(): AffectedSuitesInput {
+  const files = new Map(daemonLoopSyncSpawnEdges.map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
+  files.set(daemonLoopSyncSpawnSuite, readFileSync(join(REPO_ROOT, daemonLoopSyncSpawnSuite), "utf8"));
+  return { files, pathReaders: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T13341: the selector covers the recorded suite for every recorded edge", () => {
+  const input = daemonLoopSyncSpawnInput();
+  for (const edge of daemonLoopSyncSpawnEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(daemonLoopSyncSpawnSuite), `${edge} must select ${daemonLoopSyncSpawnSuite}`);
+  }
+});
+
+test("W1-T13341: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = daemonLoopSyncSpawnInput();
+  for (const edge of daemonLoopSyncSpawnEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.deepEqual(shadowRecord(selection, [daemonLoopSyncSpawnSuite], { [daemonLoopSyncSpawnSuite]: "failed" }).failures, [
+      { file: daemonLoopSyncSpawnSuite, floor: "selected", retry: "failed" },
+    ], edge);
+  }
+});
+
+test("W1-T13341: the selector still selects every suite it selected before the repair", () => {
+  const input = daemonLoopSyncSpawnInput();
+  const beforeRepair = new Map(input.files);
+  beforeRepair.delete(daemonLoopSyncSpawnSuite);
+  const priorInput = { ...input, files: beforeRepair };
+  for (const edge of daemonLoopSyncSpawnEdges) {
+    const prior = selectAffectedSuites([edge], priorInput);
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    for (const suite of prior.suites) assert.ok(selection.suites.includes(suite), `${edge} must keep selecting ${suite}`);
+  }
+});
+
 test("W1-T13247: the selector covers the recorded suite for every recorded edge", async (t) => {
   const input = coverageShardInput();
   for (const edge of coverageShardEdges) {
