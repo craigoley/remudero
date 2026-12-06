@@ -1266,6 +1266,7 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   mergeable?: string;
   remedy: "direct-merge" | "update-branch" | "retry-later" | "mergeability-unknown" | "operator" | "fix-lane";
   error?: string;
+  mergedBeforeUpdate?: boolean;
   /** W1-T5472 — set only when the plan-touch read ran (a behind PR GitHub would merge as-is). */
   planTouch?: PlanTouch;
   /** W1-T5472 — why a PR GitHub would merge as-is was updated instead; W1-T5748 — or held, past
@@ -1396,7 +1397,7 @@ function* armDetailedSteps(
  * armAutoMergeAtOpen} share the EXACT same completion logic rather than duplicating it.
  */
 type DirectMergePreflightDeps = Pick<ArmDeps<true>, "say"> &
-  Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "sleep" | "sleepSync">>;
+  Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "isMerged" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "sleep" | "sleepSync">>;
 
 type DirectMergePreflightDecision =
   | { proceed: true; evidence?: DirectMergePreflightEvidence }
@@ -1603,6 +1604,8 @@ function* updateBehindBranchSteps(
     ...(update.error !== undefined ? { error: update.error } : {}),
   };
   if (!update.ok) {
+    const merged = yield* mergedBeforeUpdateSteps(prUrl, deps, directMergePreflight, context);
+    if (merged) return { proceed: false, result: merged };
     deps.say(
       `automerge.direct_merge_update_failed (W1-T2855): behind_by=${baseEvidence.behindBy}; ` +
         `${update.error ?? "update-branch returned ok=false"} — left unmerged: ${prUrl}`,
@@ -1739,6 +1742,24 @@ function judgeEvidence(judge: MergedRatchetJudgement | undefined): Pick<DirectMe
 
 type RatchetCollision = { hold: ArmAttemptResult } | { judge?: MergedRatchetJudgement };
 
+function* mergedBeforeUpdateSteps(
+  prUrl: string,
+  deps: DirectMergePreflightDeps,
+  evidence: DirectMergePreflightEvidence,
+  context: Pick<ArmAttemptResult, "error" | "rateLimit">,
+): Steps<ArmAttemptResult | undefined> {
+  let merged: boolean | undefined;
+  try {
+    merged = yield* step(() => deps.isMerged?.(prUrl));
+  } catch (e) {
+    const reason = String((e as Error)?.message ?? e);
+    deps.say(`automerge.merge_state_unavailable (W1-T16173): ${reason} — merge unconfirmed: ${prUrl}`);
+  }
+  if (merged !== true) return undefined;
+  deps.say(`automerge.direct_merged (W1-T16173): merged before the update: ${prUrl}`);
+  return { outcome: "direct-merged", ...context, directMergePreflight: { ...evidence, mergedBeforeUpdate: true } };
+}
+
 /**
  * W1-T9962 — before an arm or a merge-as-is: the ceilings counted on the merge into main's tip. A
  * crossing or a stale lowering is neither armed nor merged; the branch is updated once per (PR, head)
@@ -1777,6 +1798,8 @@ function* ratchetCollisionSteps(
   }
   const directMergePreflight: DirectMergePreflightEvidence = { ...evidence, remedy: "update-branch", ...(update.error !== undefined ? { error: update.error } : {}) };
   if (!update.ok) {
+    const merged = yield* mergedBeforeUpdateSteps(prUrl, deps, directMergePreflight, context);
+    if (merged) return { hold: merged };
     deps.say(`automerge.direct_merge_update_failed (W1-T9962): ${judge.verdict} on main ${judge.mainSha ?? "unknown"}: ` +
       `${describeRatchetRows(judge)}; ${update.error ?? "update-branch returned ok=false"} — neither armed nor merged: ${prUrl}`);
     return { hold: { outcome: "direct-merge-update-failed", ...context, directMergePreflight } };

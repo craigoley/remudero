@@ -14897,7 +14897,7 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
   return selectDispositionRule(probe, policy, now).rule === ANSWER_REARM_RULE;
 }
 
-/** Read unread rollups and reviewed CI waits once more before deriving the pass's actions.
+/** Read unread rollups and CI waits once more before deriving the pass's actions.
  *  A failed read keeps the original view. A rate-limit refusal ends the re-reads:
  *  every later one would spend the same exhausted budget. */
 async function rereadWaitingRollups(
@@ -14909,7 +14909,8 @@ async function rereadWaitingRollups(
   if (reread === undefined) return { openPrs: views, rowFields };
   for (const [index, pr] of openPrs.entries()) {
     const disposition = deriveDisposition(pr, policy, now);
-    const pendingCi = pr.checksState === "pending" && pr.reviewState === "success" &&
+    const pendingCi = pr.checksState === "pending" && pr.isDraft !== true &&
+      (pr.reviewState === "success" || pr.reviewState === "pending") &&
       disposition.disposition === "wait" && disposition.blocker === "awaiting-ci";
     if (pr.rollupUnreadable !== true && !pendingCi) continue;
     if (stop()) break;
