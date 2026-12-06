@@ -126,7 +126,8 @@ test("W1-T16099 criterion 3: the hook hands the precheck the sha it is pushing w
   const f = fixture(t);
   const worktrees = join(f.repo.dir, ".git/worktrees");
   writeFileSync(worktrees, "");
-  const add = spawnSync("git", ["worktree", "add", "--detach", join(f.repo.dir, "..", "ro-probe"), f.sha], {
+  // The probe path sits INSIDE the fixture dir (W1-T5625): removing the fixture takes anything the probe could leave.
+  const add = spawnSync("git", ["worktree", "add", "--detach", join(f.repo.dir, "ro-probe"), f.sha], {
     cwd: f.repo.dir, encoding: "utf8",
   });
   assert.notEqual(add.status, 0, "the setup is genuine: git worktree add really fails here");
