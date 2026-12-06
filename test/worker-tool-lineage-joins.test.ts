@@ -85,3 +85,44 @@ test("test/worker-tool-lineage-joins.test.ts an ID reused in explicit provider t
   assert.equal(rows[3].turnId, rows[0].turnId);
   assert.notEqual(rows[2].turnId, rows[3].turnId);
 });
+
+test("tool error episode shadow isolates streams and never bridges a turn or restart", () => {
+  const options = { provider: "codex", runId: "same-run", sink: () => {} };
+  const first = createWorkerToolLineage(options);
+  const second = createWorkerToolLineage(options);
+  const start = (id: string) => ({ type: "item.started", item: { type: "command_execution", id } });
+  const fail = (id: string) => ({ type: "item.completed", item: { type: "command_execution", id, status: "failed" } });
+
+  first.observe({ type: "turn.started" });
+  first.observe(start("a"));
+  first.observe(fail("a"));
+  first.observe(start("late"));
+  second.observe({ type: "turn.started" });
+  second.observe(fail("late"));
+  second.observe(start("a"));
+  second.observe(fail("a"));
+
+  first.observe({ type: "turn.completed" });
+  first.observe(fail("late")); // outside a turn, the legacy receipt can still join
+  first.observe({ type: "turn.started" });
+  first.observe(start("b"));
+  first.observe(fail("b"));
+  first.observe(start("before-restart"));
+  first.observe({ type: "thread.started", thread_id: "replacement" });
+  first.observe(fail("before-restart"));
+  first.observe({ type: "turn.started" });
+  first.observe(start("c"));
+  first.observe(fail("c"));
+
+  const left = first.finish("stream-ended");
+  const right = second.finish("stream-ended");
+  assert.ok(left && right);
+  assert.equal(left.runId, right.runId);
+  assert.notEqual(left.streamId, right.streamId);
+  assert.equal(left.eligibleResults, 3);
+  assert.equal(right.eligibleResults, 1);
+  assert.deepEqual(left.tools[0]?.errorEpisodeLengths, []);
+  assert.deepEqual(right.tools[0]?.errorEpisodeLengths, []);
+  assert.equal(left.excluded.unknown, 2);
+  assert.equal(right.excluded.orphan, 1);
+});
