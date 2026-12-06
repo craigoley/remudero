@@ -250,9 +250,10 @@ function sweepOutput(fails: (days: number) => boolean, source = "", title = "a c
 }
 
 const likelyFix = (text: string): string => text.split("\n").find(line => /likely fix\s+:/.test(line)) ?? "";
+// Parsed as source by the diagnostic. The asserted deadline is a fixed date.
 const datedFixture = `test("expires from a fixed start", () => {
-  const start = Date.parse("2026-11-01T00:00:00.000Z");
-  assert.ok(Date.now() - start < 7 * DAY);
+  const deadline = Date.parse("2026-11-08T00:00:00.000Z");
+  assert.ok(Date.now() < deadline);
 });`;
 const childFixture = `test("compares a child clock", () => {
   const realNow = Number(execFileSync("node", ["-p", "Date.now()"], { encoding: "utf8" }));
@@ -283,7 +284,7 @@ test("clock-sweep advice keeps mixed or unmatched evidence uncertain and names o
   assert.match(missing, /could not tell.*date literal.*child process/i);
   const malformed = likelyFix(sweepOutput(days => days >= 7, 'test("truncated fixture", () => {', "truncated fixture"));
   assert.match(malformed, /could not tell.*date literal.*child process/i);
-  const mixed = datedFixture.replace("const start", 'execFileSync("node", ["-p", "Date.now()"]);\n  const start');
+  const mixed = datedFixture.replace("const deadline", 'execFileSync("node", ["-p", "Date.now()"]);\n  const deadline');
   assert.match(likelyFix(sweepOutput(days => days >= 7, mixed, "expires from a fixed start")), /could not tell.*date literal.*child process/i);
   const today = likelyFix(sweepOutput(() => true, source, "compares a child clock"));
   assert.match(today, /no clock shift/i);
