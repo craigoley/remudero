@@ -14897,33 +14897,49 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
   return selectDispositionRule(probe, policy, now).rule === ANSWER_REARM_RULE;
 }
 
-/** W1-T13329: the wait row's owner reads each unread PR once more, before the pass derives anything from its view.
+/** The wait row's owner reads each unread or ordinarily pending PR once more before deriving its disposition.
  *  A read that fails again keeps the unread view, so the PR still waits. A rate-limit refusal ends the re-reads:
  *  every later one would spend the same exhausted budget. */
-async function rereadUnreadRollups(
+async function rereadWaitingRollups(
   openPrs: OpenPrView[], reread: SweepDeps["rereadPrAtAct"], stop: () => boolean,
+  policy: SweepPolicy, now: number,
 ): Promise<{ openPrs: OpenPrView[]; rowFields: Map<number, Record<string, unknown>> }> {
   const views = [...openPrs];
   const rowFields = new Map<number, Record<string, unknown>>();
   if (reread === undefined) return { openPrs: views, rowFields };
   for (const [index, pr] of openPrs.entries()) {
-    if (pr.rollupUnreadable !== true) continue;
+    // Recheck a ten-minute wait without declaring healthy, running CI stalled.
+    const pendingWait = pr.rollupUnreadable !== true && (pendingAgeMinutes(pr, now) ?? 0) >= 10 &&
+      selectDispositionRule(pr, policy, now).rule === PENDING_CI_WAIT_RULE;
+    if (pr.rollupUnreadable !== true && !pendingWait) continue;
     if (stop()) break;
     try {
       const fresh = await reread(pr);
       if (fresh === undefined) rowFields.set(pr.prNumber, { rollup_reread_error: "the re-read found the PR no longer open" });
       else if (fresh.rollupUnreadable !== true) {
         views[index] = fresh;
-        rowFields.set(pr.prNumber, { rollup_reread: true });
+        rowFields.set(pr.prNumber, { rollup_reread: true, ...(pendingWait ? { ci_pending_reread: true } : {}) });
       }
     } catch (error) {
-      // Not erased: the reason rides this PR's disposed row, and the unread view keeps it waiting.
+      // The error rides this PR's disposed row; the prior view keeps the hold intact.
       rowFields.set(pr.prNumber, { rollup_reread_error: String((error as Error)?.message ?? error) });
       if (isGhRateLimitError(error) || error instanceof GhPaceFloorStandDownError) break;
     }
   }
   return { openPrs: views, rowFields };
 }
+
+const PENDING_CI_WAIT_RULE: DispositionRule = {
+  disposition: "wait",
+  blocker: "awaiting-ci",
+  when: (pr, policy, _ageDays, now) => {
+    if (pr.checksState !== "pending") return false;
+    const mins = pendingAgeMinutes(pr, now);
+    return mins !== undefined && mins < policy.pendingCeilingMinutes;
+  },
+  reason: (pr, policy, _ageDays, now) =>
+    `checks pending ${Math.floor(pendingAgeMinutes(pr, now) ?? 0)}m (< ${policy.pendingCeilingMinutes}m ceiling) — waiting, re-deriving next sweep`,
+};
 
 export const DISPOSITION_RULES: readonly DispositionRule[] = [
   {
@@ -15812,22 +15828,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
         : `checks pending ${Math.floor(pendingAgeMinutes(pr, now) ?? 0)}m, review never posted — ` +
           `running one exact-input review alongside CI through the bounded post-review lane`,
   },
-  {
-    // WAIT (W1-T114). Never reached with a FAILING review or red checks — rows 4-7 claimed those,
-    // so only checks-pending survives here. Requires a DATABLE age; undated pending falls through
-    // to the catch-all unchanged, the pre-W1-T114 behaviour for callers that never wired the
-    // timestamp.
-    // Why: ~24 of 30 open needs-human issues on 2026-07-19 were exactly this shape.
-    disposition: "wait",
-    blocker: "awaiting-ci",
-    when: (pr, policy, _ageDays, now) => {
-      if (pr.checksState !== "pending") return false;
-      const mins = pendingAgeMinutes(pr, now);
-      return mins !== undefined && mins < policy.pendingCeilingMinutes;
-    },
-    reason: (pr, policy, _ageDays, now) =>
-      `checks pending ${Math.floor(pendingAgeMinutes(pr, now) ?? 0)}m (< ${policy.pendingCeilingMinutes}m ceiling) — waiting, re-deriving next sweep`,
-  },
+  PENDING_CI_WAIT_RULE,
   {
     // STALE-PENDING (W1-T114): the SAME datable-pending shape as the row above, but the ceiling is
     // met or exceeded — a check stuck this long IS ambiguity, not merely in-flight. Uses the SAME
@@ -26854,8 +26855,8 @@ async function runSweepPinned(
   // W1-T7736: the sweep never disposes, reviews, fixes or refreshes a merge-queue rehearsal's replay PR.
   for (const pr of openPrs.filter(isMergeQueueReplayPr)) log("sweep.replay_pr_excluded", { pr_number: pr.prNumber, head_ref: pr.headRefName });
   openPrs = openPrs.filter((pr) => !isMergeQueueReplayPr(pr));
-  const rollupRereads = await rereadUnreadRollups(openPrs, deps.dryRun ? undefined : deps.rereadPrAtAct,
-    () => deps.continueReviewAdmissions?.restartDecided?.() === true);
+  const rollupRereads = await rereadWaitingRollups(openPrs, deps.dryRun ? undefined : deps.rereadPrAtAct,
+    () => deps.continueReviewAdmissions?.restartDecided?.() === true, policy, now);
   openPrs = rollupRereads.openPrs;
   const mergeBaseKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
   const judgmentPool = sweepJudgmentPool(deps);
