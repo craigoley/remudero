@@ -118,6 +118,7 @@ export interface TaskRiskRuling {
 
 export const TASK_TYPES = ["recon", "implement", "diagnose", "review", "manual"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
+export const TASK_VERIFY_MODES = ["auto", "human"] as const;
 
 export interface SymptomQuery {
   pattern: string;
@@ -162,7 +163,7 @@ export interface Task {
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
-  verify: "auto" | "human";
+  verify: (typeof TASK_VERIFY_MODES)[number];
   /** Risk band (second mount-routing axis, §9): resolves the run's mount via `resolveMount(type,
    *  risk)`. Absent ⇒ {@link DEFAULT_RISK}. Schema/CI/telemetry-touching tasks run `high`. */
   risk: TaskRisk;
@@ -900,6 +901,11 @@ export function parseTasksFromYaml(
     if (!TASK_RISKS.includes(risk)) {
       throw new PlanError(`task ${id}: invalid risk '${risk}' (must be ${TASK_RISKS.join("|")})`);
     }
+    const verify = (e.verify ?? "auto") as Task["verify"];
+    if (!TASK_VERIFY_MODES.includes(verify)) {
+      const kind = Array.isArray(verify) ? "list" : typeof verify === "object" ? "mapping" : typeof verify;
+      throw new PlanError(`task ${id}: invalid verify ${kind} (must be ${TASK_VERIFY_MODES.join("|")})`);
+    }
     const status = (e.status ?? "queued") as TaskStatus;
     if (!TASK_STATUSES.includes(status)) {
       throw new PlanError(`task ${id}: invalid status '${status}' (must be ${TASK_STATUSES.join("|")}; status is decorative/initial-state only — real merge-state is derived from GitHub, never written back here)`);
@@ -948,7 +954,7 @@ export function parseTasksFromYaml(
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")
         : undefined,
       type: type as TaskType,
-      verify: (e.verify as Task["verify"]) ?? "auto",
+      verify,
       risk,
       band_meaning: bandMeaning,
       priority: typeof e.priority === "number" ? e.priority : undefined,
