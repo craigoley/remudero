@@ -205,6 +205,8 @@ test("W1-T13278 criterion 1: on scratch, green owns its /tmp, checkout and gener
     { Source: `${base}/remudero-coverage`, Destination: "/home/node/Remudero/.remudero-coverage" },
     { Source: `${base}/repos`, Destination: "/home/node/Remudero/repos" },
     { Source: `${base}/repos-coverage`, Destination: "/home/node/Remudero/repos/.remudero-coverage" },
+    { Source: `${base}/state-trees/proof-dependency-seeds`, Destination: "/home/node/Remudero/state/proof-dependency-seeds" },
+    { Source: `${base}/state-trees/daemon-slots`, Destination: "/home/node/Remudero/state/daemon-slots" },
     { Source: `${base}/read-model`, Destination: "/home/node/rmd-scratch/read-model" },
     { Source: `${base}/worker-homes`, Destination: "/home/node/rmd-scratch/worker-homes" },
     { Source: tmp, Destination: "/tmp" },

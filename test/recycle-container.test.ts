@@ -2055,6 +2055,8 @@ test("a switched-on daemon recycle binds the rebuildable dirs to scratch and its
     [join(base, "remudero-coverage"), "/home/node/Remudero/.remudero-coverage"],
     [join(base, "repos"), "/home/node/Remudero/repos"],
     [join(base, "repos-coverage"), "/home/node/Remudero/repos/.remudero-coverage"],
+    [join(base, "state-trees", "proof-dependency-seeds"), "/home/node/Remudero/state/proof-dependency-seeds"],
+    [join(base, "state-trees", "daemon-slots"), "/home/node/Remudero/state/daemon-slots"],
     [join(base, "read-model"), "/home/node/rmd-scratch/read-model"],
     [join(base, "worker-homes"), "/home/node/rmd-scratch/worker-homes"],
     // W1-T6090: one host-wide dir, not per state key, so the runtime contract checks it too.

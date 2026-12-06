@@ -980,6 +980,29 @@ function enforceSubscriptionOnly(m: Mounts): void {
 }
 
 /** Load, parse, and validate `.remudero/mounts.yaml` from `path`. */
+/**
+ * W1-T15901: the mounts table under `primaryRoot` when it has one, otherwise the one under `fallbackRoot`. `rmd plan`
+ * reads a product checkout first and the instance install root second, because a product repository (remudero-site,
+ * oley-arcade) carries no `.remudero/` and the daemon runs that instance with the install root's table. Only a
+ * confirmed ABSENT primary table falls through: a malformed one, or a Tier Invariant violation, still throws. With
+ * neither present it throws {@link MountsMissingError} naming both paths.
+ */
+export function loadMountsWithFallback(primaryRoot: string, fallbackRoot: string, opts: MountsOptions = {}): Mounts {
+  const primary = mountsPath(primaryRoot);
+  try {
+    return loadMounts(primary, opts);
+  } catch (error) {
+    if (!(error instanceof MountsMissingError)) throw error;
+  }
+  const fallback = mountsPath(fallbackRoot);
+  try {
+    return loadMounts(fallback, opts);
+  } catch (error) {
+    if (error instanceof MountsMissingError) throw new MountsMissingError(`${primary} or ${fallback}`);
+    throw error;
+  }
+}
+
 export function loadMounts(path: string, opts: MountsOptions = {}): Mounts {
   let raw: unknown;
   try {

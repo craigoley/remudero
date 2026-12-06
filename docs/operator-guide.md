@@ -1386,6 +1386,8 @@ and the fleet launcher `install-host-units.sh` renders, which the watchdog conve
 | `tmp` | `/home/node/Remudero/tmp` |
 | `remudero-coverage` | `/home/node/Remudero/.remudero-coverage` |
 | `repos-coverage` (coverage scratch beside the managed checkouts) | `/home/node/Remudero/repos/.remudero-coverage` |
+| `state-trees/proof-dependency-seeds` (the reviewer's lockfile-keyed proof installs) | `/home/node/Remudero/state/proof-dependency-seeds` |
+| `state-trees/daemon-slots` (the deploy slots' checkouts and their reviewer trees) | `/home/node/Remudero/state/daemon-slots` |
 | `read-model` (DB files, pointer, generations) | `/home/node/rmd-scratch/read-model`, via `RMD_READ_MODEL_DB_DIR=/home/node/Remudero/state:/home/node/rmd-scratch/read-model` |
 | `worker-homes` (the per-spawn `worker-home-*` HOMEs, made and reaped per spawn) | `/home/node/rmd-scratch/worker-homes`, via `RMD_WORKER_HOME_DIR=/home/node/Remudero:/home/node/rmd-scratch/worker-homes` |
 | `containers/<name>/tmp` (emptied at each launch) | `/tmp` |
@@ -1396,7 +1398,10 @@ fleet user first, so docker never creates one as root and a rollback leaves it w
 switch is on.
 
 **Nothing authoritative moves.** The ledger, `repos/`, `lanes/`, the plan, `state/` files and the
-read-model switch file (`state/read-model/switches.json`) stay on `/mnt/rmd`. A deallocate wipes
+read-model switch file (`state/read-model/switches.json`) stay on `/mnt/rmd`. The two `state/` trees
+above are caches the nightly backup already leaves out (`STATE_BACKUP_EXCLUDED_RELPATHS`). The copy
+each left on `/mnt/rmd` is emptied by the nightly `host-update.sh --reclaim-only`, before its
+free-space check, once every running container that binds the state dir binds that tree from scratch. A deallocate wipes
 scratch. That is safe: worktrees and tmp are per run, and the read model rebuilds itself from the
 ledger on an empty directory (about 40 s of stale views). Each launch records its directories in
 `<state dir>/.scratch-mounts`, and docker's `ExecStartPre` re-creates them before docker restarts any
