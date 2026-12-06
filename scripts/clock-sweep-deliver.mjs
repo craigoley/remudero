@@ -13,7 +13,7 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { isMainModule } from "./lib/argv.mjs";
-import { buildBody, deliver, markerFor } from "./needs-human-issue.mjs";
+import { buildBody, deliver, isWorkflowAlertDelivery, markerFor, MAX_WORKFLOW_ALERT_BODY, stageWorkflowAlert } from "./needs-human-issue.mjs";
 
 const SUITE_LINE_RE = /^ {2}test\/([A-Za-z0-9._-]+)\.test\.ts\s*$/;
 
@@ -39,7 +39,7 @@ export function parseNewDrift(reportText) {
 }
 
 /** Pure. The delivery for one suite, built with needs-human-issue's own envelope. */
-export function issueFor(entry, { runUrl, when } = {}) {
+export function issueFor(entry, { runUrl, when, maxBody } = {}) {
   const source = `clock-sweep:${entry.suite}`;
   const title =
     entry.fuse === 0
@@ -49,17 +49,20 @@ export function issueFor(entry, { runUrl, when } = {}) {
     `Repair it one of two ways: derive the fixture at run time, or record the suite in driftingSuitesAtCapture in scripts/clock-sweep-baseline.json with a reason.`,
     `This issue is CLOSED BY THE FIXING PR; nothing closes it when a later sweep stops naming the suite.`,
   ].join("\n");
-  return { source, title, body: buildBody({ source, marker: markerFor(source), runUrl, log: entry.detail, when, preamble }) };
+  return { source, title, body: buildBody({ source, marker: markerFor(source), runUrl, log: entry.detail, when, preamble, maxBody }) };
 }
 
 /** Delivers every NEW drifting suite, continuing past a failed one so it cannot hide the rest. Returns the exit code. */
 export function deliverNewDrift({ reportText, deliverFn = deliver, env = process.env, log = console.log, error = console.error }) {
   let code = 0;
+  const workflow = isWorkflowAlertDelivery(env);
   for (const entry of parseNewDrift(reportText)) {
-    const issue = issueFor(entry, { runUrl: env.RUN_URL, when: env.RUN_WHEN });
+    const issue = issueFor(entry, { runUrl: env.RUN_URL, when: env.RUN_WHEN, maxBody: workflow ? MAX_WORKFLOW_ALERT_BODY : undefined });
     try {
-      const result = deliverFn({ ...issue, anyLabel: true });
-      log(`clock-sweep-deliver: ${entry.suite} -> ${result.action === "comment" ? `commented on #${result.number}` : `opened ${result.url}`}`);
+      const result = workflow ? stageWorkflowAlert({ ...issue, action: "raise" }, env) : deliverFn({ ...issue, anyLabel: true });
+      const delivery = result.action === "staged" ? "queued alert"
+        : result.action === "comment" ? `commented on #${result.number}` : `opened ${result.url}`;
+      log(`clock-sweep-deliver: ${entry.suite} -> ${delivery}`);
     } catch (err) {
       error(`clock-sweep-deliver: DELIVERY FAILED for ${entry.suite} -- ${err.message}`);
       code = 1;
