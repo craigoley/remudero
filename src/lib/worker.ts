@@ -57,7 +57,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { recordedWorktreeGitDir } from "./worktree-git.js";
-import { retireUnlinkedDependencyTrees, stampDependencyTreeUse } from "./dependency-tree-retire.js";
+import { retireUnlinkedDependencyTrees, retireUnlinkedDependencyTreesAfterReuse, stampDependencyTreeUse } from "./dependency-tree-retire.js";
 import { engineTreesRoot, isEngineTreeEntryName } from "./engine-paths.js";
 import { readPidNamespace, resolveTestSlotDir } from "./test-slot.js";
 import { performance } from "node:perf_hooks";
@@ -6391,6 +6391,10 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
   const reused = (): string => {
     opts.log?.("deps.reused", { package: packageName, hash, node_modules: treeNm });
     stampDependencyTreeUse(tree, now());
+    // W1-T16223: a lockfile that never changes never installs, so a reuse retires the package's older trees too.
+    retireUnlinkedDependencyTreesAfterReuse(pkgDir, packageName, hash, {
+      clock, bytes: dependencyTreeBytes, log: (step, fields) => opts.log?.(step, fields),
+    });
     return treeNm;
   };
   if (existsSync(treeNm)) return reused();
