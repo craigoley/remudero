@@ -29,7 +29,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
-import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
+import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiGateReader, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
 import { readOriginMainSha } from "./inbox.js";
@@ -1086,6 +1086,7 @@ export function flowGardenPass(
         logCandidate: (day: string, key: string, slowest: number[]) => deps.log(FLOW_WOULD_FILE_STEP, { day, mode: "shadow", key, slowest }),
       };
       await runFlowGardener(deps, { mintTaskId, readCi: flowCiReader(owner, repo, io.readJson),
+        readCiGates: flowCiGateReader(owner, repo, io.readJson),
         ...(queueReaderEnabled ? { readOpenQueue: flowOpenQueueReader(owner, repo, io.readJson, d.clock) } : {}), admission: io.admission }, { shadow });
     } catch (e) {
       deps.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
