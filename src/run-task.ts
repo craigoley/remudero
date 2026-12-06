@@ -1598,7 +1598,7 @@ import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, 
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
 import { classifyGrepZeroHit } from "./lib/grep-zero-cause.js";
-import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount, type Mounts } from "./lib/mounts.js";
+import { loadMounts, loadMountsWithFallback, mountsPath, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
 import { runFixSelfCheckWith, type FixSelfCheckRunArgs } from "./lib/fix-self-check.js";
 import { loadMountHeadroomCells, MountSweepChildError, resolveMountExplorationDispatch as exploreMount } from "./lib/mount-exploration.js";
 import {
@@ -37945,7 +37945,9 @@ export async function planCommand(
   const { owner, repo } = resolveOwnerRepo();
 
   // G-17 Tier Invariant: the plan Architect MUST outrank implement workers.
-  const mountsTable = loadMounts(mountsPath(repoRoot));
+  // W1-T15901: a product checkout carries no .remudero/, so the install root's table (the one the daemon runs this
+  // instance with) is the fallback.
+  const mountsTable = loadMountsWithFallback(repoRoot, resolveInstallRoot(config));
   const arch = architectModel(config, mountsTable);
   const wrk = workerModel(config);
   assertArchitectAboveWorker(arch, wrk); // throws (fail-closed) on violation
