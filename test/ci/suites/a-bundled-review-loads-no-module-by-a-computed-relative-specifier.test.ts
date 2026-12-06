@@ -55,6 +55,23 @@ function runtimeTypeScriptRequires(text: string, inactive?: { start: number; end
     return node?.type === "CallExpression" && node.callee.type === "Identifier" && createRequireNames.has(node.callee.name);
   }
 
+  // esbuild hoists require bindings used by wrapped ESM modules, then assigns them inside
+  // init_* functions. Collect those assignments for the whole bundle before checking calls.
+  const assignedRequireNames = new Set<string>();
+  function collectRequireAssignments(value: unknown): void {
+    if (Array.isArray(value)) {
+      for (const child of value) collectRequireAssignments(child);
+      return;
+    }
+    if (value === null || typeof value !== "object" || !("type" in value)) return;
+    const node = value as AnyNode;
+    if (node.type === "AssignmentExpression" && node.left.type === "Identifier" && isCreateRequireCall(node.right)) {
+      assignedRequireNames.add(node.left.name);
+    }
+    for (const child of Object.values(node)) collectRequireAssignments(child);
+  }
+  collectRequireAssignments(bundle);
+
   const found: string[] = [];
   type RequireBinding = (name: string) => boolean;
   function visit(value: unknown, isBoundRequire: RequireBinding): void {
@@ -71,7 +88,7 @@ function runtimeTypeScriptRequires(text: string, inactive?: { start: number; end
         if (statement.type !== "VariableDeclaration") continue;
         for (const declaration of statement.declarations) {
           if (declaration.id.type === "Identifier") {
-            locals.set(declaration.id.name, isCreateRequireCall(declaration.init));
+            locals.set(declaration.id.name, isCreateRequireCall(declaration.init) || assignedRequireNames.has(declaration.id.name));
           }
         }
       }
@@ -170,6 +187,25 @@ test("W1-T16054 criterion 1: detects createRequire calls and external requires o
     '__require("./external.mts")',
     '__require("./external.cts")',
   ]);
+
+  const wrapped = await esbuild.build({
+    stdin: { contents: `
+      export async function load() { return import("./lazy.js"); }
+    `, resolveDir: REPO_ROOT },
+    bundle: true, platform: "node", format: "esm", write: false,
+    plugins: [{ name: "lazy-control", setup(plugin) {
+      plugin.onResolve({ filter: /^\.\/lazy\.js$/ }, () => ({ path: "lazy", namespace: "lazy-control" }));
+      plugin.onLoad({ filter: /.*/, namespace: "lazy-control" }, () => ({
+        contents: `import { createRequire } from "node:module"; const requireFromRepo = createRequire(import.meta.url); export default requireFromRepo("./src/lib/feedback.ts");`,
+        loader: "js",
+      }));
+    } }],
+  });
+  assert.match(wrapped.outputFiles[0]!.text, /require\w*\s*=\s*createRequire/,
+    "the control exercises esbuild's hoisted __esm assignment form");
+  const wrappedHits = runtimeTypeScriptRequires(wrapped.outputFiles[0]!.text);
+  assert.equal(wrappedHits.length, 1, `wrapped TypeScript require detected: ${wrappedHits.join(", ")}`);
+  assert.match(wrappedHits[0]!, /\("\.\/src\/lib\/feedback\.ts"\)$/);
 });
 
 test("W1-T16054 criterion 2: allows TypeScript paths as data and checks every child-entry bundle", async () => {
