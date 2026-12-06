@@ -1059,8 +1059,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // status.ts's plan-only credit refusal reads it once rotation stops carrying a merged PR's review rows.
   PLAN_ONLY_REVIEW_MARKER_STEP,
   "review.post_refused",
-  // The review claim readers in review.ts and sweep.ts use these as settlement receipts.
-  // Dropping them while retaining review.pending_posted revives a finished run's claim.
+  // review.ts and sweep.ts need these receipts to settle claims retained by review.pending_posted.
   "review.stood_down",
   "review.replay_input",
   "review.skipped_closed_lifecycle",
@@ -1072,6 +1071,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "review.claim_repeated",
   // PR-13355: the stalled-stage backstop (sweep.ts) reads it; a review refusing at a head is no live owner.
   "review.semantic_setup_refused",
+  "review.task_metadata_recovered",
   // W1-T13380: the sweep retries a reviewer start failure once and holds a repeated one (sweep.ts reviewStartFailures).
   "review.semantic_incomplete",
   // PR-21708: a record-only judge writes its withheld verdict under the shadow name (W1-T15438); runReview counts the

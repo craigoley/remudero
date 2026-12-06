@@ -18,9 +18,9 @@ const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
 };
 
 // Comment floor at 70f5b3c4fa6ad2ed688b3b7edce8c6e9246aaf06:src/lib/ledger.ts, before compression.
-// Fingerprint token kinds, raw literal contents and preceding line breaks (ASI), including types.
 const BEFORE_COMMENT_LINES = 779;
 
+// Fingerprint token kinds, raw literal contents and preceding line breaks (ASI), including types.
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
   const scanner = createScanner(true, undefined, source);
   const tokens: Array<[SyntaxKind, string, boolean]> = [];
@@ -49,19 +49,23 @@ function emittedDigest(source: string): string {
   return createHash("sha256").update(code).digest("hex");
 }
 
-test("W1-T10998: comment compression preserves executable code", () => {
+test("ledger comment count stays below its pre-compression baseline", () => {
   const source = readFileSync(join(REPO_ROOT, "src/lib/ledger.ts"), "utf8");
   const { comments } = countCommentLines(source, "src/lib/ledger.ts");
   assert.ok(comments < BEFORE_COMMENT_LINES,
     `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
+});
+
+test("W1-T10998: comment compression preserves executable code", () => {
   const before = compressionPinBase("src/lib/ledger.ts", import.meta.url);
   if (before === undefined) return;
   // Only on the PR that adds this pin: later feature edits to the module stay free.
+  const source = readFileSync(join(REPO_ROOT, "src/lib/ledger.ts"), "utf8");
   assertSameTokens(executableTokens(source), executableTokens(before),
     "all PR-base executable tokens, literals and line-break boundaries must remain unchanged");
   assert.equal(emittedDigest(source), emittedDigest(before),
     "emitted JavaScript must preserve newline-sensitive behavior");
-  assert.ok(comments < countCommentLines(before, "src/lib/ledger.ts").comments,
+  assert.ok(countCommentLines(source, "src/lib/ledger.ts").comments < countCommentLines(before, "src/lib/ledger.ts").comments,
     "comment lines decrease from the PR base");
 });
 

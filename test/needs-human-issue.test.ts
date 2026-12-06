@@ -237,6 +237,7 @@ test("main reports the comment path distinctly, so a reader can tell a repeat ni
   const d = deliverRecorder({ action: "comment", number: 77, marker: markerFor("mutation-nightly") });
   const code = main({
     argv: ["--source", "mutation-nightly", "--title", "t"],
+    env: {},
     deliverFn: d.deliverFn,
     log: (m) => logs.push(m),
     error: () => {},
@@ -250,6 +251,7 @@ test("main exits 1 when delivery itself fails, so the job never looks green-adja
   const errs: string[] = [];
   const code = main({
     argv: ["--source", "mutation-nightly", "--title", "t"],
+    env: {},
     deliverFn: () => {
       throw new Error("HTTP 403");
     },

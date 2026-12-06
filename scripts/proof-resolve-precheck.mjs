@@ -24,7 +24,8 @@
  * Exit 0 clean or reported-only, 1 a blocking refusal, 2 could not read (the hook never blocks on 2).
  */
 import { spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configPath, loadConfig } from "../src/lib/config.js";
 import { loadPlanAtRef } from "../src/lib/plan.js";
@@ -33,6 +34,8 @@ import { CHECK_PROOF_EXIT, checkProofChildArgv } from "../src/lib/check-proof.js
 import { certainStaleProofs, certainStaleUnitTestProofs } from "../src/lib/proof-base-stale.js";
 import { taskIdFromRunBranch } from "../src/lib/status.js";
 import { findTaskInCatalogs } from "../src/lib/task-lookup.js";
+import { linkWorktreeNodeModules, worktreeRemove } from "../src/lib/worker.js";
+import { hostWorktreeGit } from "../src/lib/worktree-git.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { gitOrThrow } from "./lib/git.mjs";
 
@@ -145,6 +148,49 @@ async function criteriaAtHead(taskId, repoRoot, headSha) {
   return found.task?.acceptance ?? [];
 }
 
+/**
+ * A sandboxed worker's `.git/worktrees` can be read-only, so `git worktree add` fails there and the push would go
+ * unjudged (exit 2 is non-blocking). The fallback is a throwaway SHARED clone: it borrows the repository's objects
+ * through `objects/info/alternates` and writes nothing into the shared `.git`, yet stays a real git repo at `headSha`,
+ * so the stale-proof readers can still run in it. A hook's GIT_* variables are cleared so nothing is redirected.
+ */
+function cloneHeadTree(repoRoot, headSha, tree) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  const git = (cwd, args) => {
+    const run = spawnSync("git", args, { cwd, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    if (run.error) throw run.error;
+    if (run.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${(run.stderr ?? "").trim()}`);
+    return (run.stdout ?? "").trim();
+  };
+  const common = git(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  rmSync(tree, { recursive: true, force: true });
+  git(tmpdir(), ["clone", "--quiet", "--shared", "--no-checkout", common, tree]);
+  git(tree, ["-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", headSha]);
+}
+
+async function withHeadTree(repoRoot, headSha, judge) {
+  const tree = mkdtempSync(join(tmpdir(), "rmd-proof-pushed-head-"));
+  let added = false;
+  try {
+    try {
+      hostWorktreeGit(repoRoot, ["worktree", "add", "--detach", tree, headSha]);
+      added = true;
+    } catch (worktreeError) {
+      // .git/worktrees is not writable here: read the commit detached instead, and name both causes if that fails too.
+      try {
+        cloneHeadTree(repoRoot, headSha, tree);
+      } catch (cloneError) {
+        throw new Error(`${worktreeError.message}; shared-clone fallback: ${cloneError.message}`, { cause: cloneError });
+      }
+    }
+    if (statSync(join(repoRoot, "node_modules"), { throwIfNoEntry: false })) linkWorktreeNodeModules(repoRoot, tree);
+    return await judge(tree);
+  } finally {
+    if (added) worktreeRemove(repoRoot, tree);
+    else rmSync(tree, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const flag = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
@@ -152,15 +198,23 @@ async function main() {
   let verdict;
   try {
     const repoRoot = gitOrThrow(["rev-parse", "--show-toplevel"]);
-    const headSha = gitOrThrow(["rev-parse", "HEAD"]);
+    const pushedHead = flag("--head-sha");
+    const headSha = pushedHead
+      ? gitOrThrow(["rev-parse", "--verify", `${pushedHead}^{commit}`])
+      : gitOrThrow(["rev-parse", "HEAD"]);
+    const headRev = pushedHead ? headSha : "HEAD";
     verdict = await checkTaskProofs({
-      diff: gitOrThrow(["diff", `${base}...HEAD`]),
-      headRef: flag("--head-ref") || gitOrThrow(["rev-parse", "--abbrev-ref", "HEAD"]),
-      headMessage: gitOrThrow(["log", "-1", "--format=%B"]),
-    }, async (taskId) => proofVerdict(taskId, await criteriaAtHead(taskId, repoRoot, headSha), {
-      refusalsFor: (criteria) => certainHeadRefusals(criteria, repoRoot),
-      staleFor: (criteria) => staleProofsAt(criteria, repoRoot, gitOrThrow(["merge-base", base, "HEAD"])),
-    }));
+      diff: gitOrThrow(["diff", `${base}...${headRev}`]),
+      headRef: flag("--head-ref") || (pushedHead ? headSha : gitOrThrow(["rev-parse", "--abbrev-ref", "HEAD"])),
+      headMessage: gitOrThrow(["log", "-1", "--format=%B", ...(pushedHead ? [headSha] : [])]),
+    }, async (taskId) => {
+      const criteria = await criteriaAtHead(taskId, repoRoot, headSha);
+      const judge = (tree) => proofVerdict(taskId, criteria, {
+        refusalsFor: (c) => certainHeadRefusals(c, tree),
+        staleFor: (c) => staleProofsAt(c, tree, gitOrThrow(["merge-base", base, headRev])),
+      });
+      return pushedHead ? withHeadTree(repoRoot, headSha, judge) : judge(repoRoot);
+    });
   } catch (e) {
     console.error(`proof-resolve-precheck: could not read this head (${e.message}) -- NOT reporting clean`);
     return 2;

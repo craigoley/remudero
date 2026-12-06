@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { systemClock } from "./clock.js";
-import { writeAtomic } from "./fs-race-safe.js";
+import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerDigests, type GardenLedgerReadStats } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { loadReviewerHealthState, reviewerHealthStatePath } from "./reviewer-health.js";
@@ -261,6 +261,21 @@ export function refreshReviewReplaySample(options: { stateDir: string; root: str
   return sample;
 }
 
+function replayRefreshReason(committed: string | undefined, regenerated: string): string | undefined {
+  if (committed === undefined) return "committed review capture is missing";
+  if (committed === regenerated) return undefined;
+  const current = parseReviewReplaySample(regenerated).header;
+  let previous: ReviewReplaySample["header"];
+  try {
+    previous = parseReviewReplaySample(committed).header;
+  } catch (error) {
+    const reason = String((error as Error)?.message ?? error);
+    return `invalid committed review capture: ${reason.slice(0, 160)}`;
+  }
+  if (previous.digest === current.digest && JSON.stringify(previous.classes) === JSON.stringify(current.classes)) return undefined;
+  return "new recorded review inputs";
+}
+
 export function reviewReplayGardenSpec(deps: GardenerDeps, generatorRevision: () => string,
   options: { readLedger?: typeof readLedgerUnionRecordsSync } = {}):
   GardenSpec<"refresh", string, GardenAction<"refresh"> & { content: string }, GardenCheckout> {
@@ -272,9 +287,9 @@ export function reviewReplayGardenSpec(deps: GardenerDeps, generatorRevision: ()
     cheapFingerprint: () => `${generatorRevision()}:${gardenLedgerBucket(deps.clock ?? systemClock)}`,
     inventory, fingerprint: content => content,
     candidates: content => {
-      const path = join(deps.repoRoot, REVIEW_REPLAY_SAMPLE_PATH);
-      return existsSync(path) && readFileSync(path, "utf8") === content ? [] :
-        [{ class: "refresh", target: REVIEW_REPLAY_SAMPLE_PATH, reason: "new recorded review inputs", content }];
+      const committed = readFileIfExists(join(deps.repoRoot, REVIEW_REPLAY_SAMPLE_PATH));
+      const reason = replayRefreshReason(committed, content);
+      return reason === undefined ? [] : [{ class: "refresh", target: REVIEW_REPLAY_SAMPLE_PATH, reason, content }];
     },
     scorecard: (_content, plan) => ({ proposed: plan.actions.length, ...ledgerRead }),
     apply: (ws, plan) => {

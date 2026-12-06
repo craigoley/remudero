@@ -20,7 +20,7 @@ name: Coverage Nightly
 # DELIVERY (W1-T5811): a red run on a schedule nobody watches notifies no one, so the `notify` job
 # raises a needs-human issue through scripts/needs-human-issue.mjs, naming the red shard(s) or the
 # floor, and closes it with `--resolved` on the run that recovers -- the mechanism the other four
-# scheduled raisers use. That job alone holds `issues: write`.
+# scheduled raisers use. The daemon delivers the alert from the run artifact.
 on:
   schedule:
     # Nightly, off-peak, not on :00/:30 (codeql 04:17 Mon, osv 03:14, mutation 03:31).
@@ -370,11 +370,8 @@ jobs:
     # R-50: a checkout, at most one artifact download and two gh calls; the sibling raisers run in
     # well under a minute, and 15m bounds a hung download with headroom.
     timeout-minutes: 15
-    # Job-level permissions REPLACE the top-level block, so `contents: read` is restated; `issues:
-    # write` is the delivery's minimum, scoped to this job alone (Scorecard TokenPermissions).
     permissions:
       contents: read
-      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # No `npm ci`, as in fleet-heartbeat-watch.yml: scripts/needs-human-issue.mjs uses only node
@@ -439,9 +436,9 @@ jobs:
       # `!= 'green'`, not `== 'red'`: a judge that crashed wrote no verdict, and only a PROVEN green
       # run may stay silent (the W1-T130 degrade-loudly polarity).
       - name: Notify a human (the delivery of record -- see this workflow's header)
-        if: always() && steps.verdict.outputs.verdict != 'green'
+        if: always() && steps.verdict.outputs.verdict != 'green' && github.ref == 'refs/heads/main'
         env:
-          GH_TOKEN: ${{ github.token }}
+          RMD_WORKFLOW_ALERT_FILE: ${{ runner.temp }}/rmd-workflow-alerts.jsonl
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_WHEN: ${{ github.event_name }}
         run: |
@@ -456,11 +453,21 @@ jobs:
       # coverage-nightly issue is open, which is every ordinary night; it speaks only on the green
       # run that ends an escalation, and closes only the issue carrying this source's marker.
       - name: Close this job's needs-human issue once it recovers
-        if: success() && steps.verdict.outputs.verdict == 'green'
+        if: success() && steps.verdict.outputs.verdict == 'green' && github.ref == 'refs/heads/main'
         env:
-          GH_TOKEN: ${{ github.token }}
+          RMD_WORKFLOW_ALERT_FILE: ${{ runner.temp }}/rmd-workflow-alerts.jsonl
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_WHEN: ${{ github.event_name }}
         run: |
           set -euo pipefail
           node scripts/needs-human-issue.mjs --resolved --source coverage-nightly
+
+      - name: Upload queued workflow alerts
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rmd-workflow-alerts
+          path: ${{ runner.temp }}/rmd-workflow-alerts.jsonl
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: ignore

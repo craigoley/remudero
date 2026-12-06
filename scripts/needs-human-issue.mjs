@@ -27,8 +27,9 @@
 // Exits 0 when delivered. Exits 1 when delivery FAILED -- a failure to notify must itself be
 // loud, never a silent pass, or the job reports success while the human hears nothing.
 
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { isAbsolute } from 'node:path';
 import { isMainModule } from "./lib/argv.mjs";
 import { parseArgs } from 'node:util';
 
@@ -36,9 +37,15 @@ import { parseArgs } from 'node:util';
 // so the body is trimmed to fit rather than being rejected at the API boundary -- a delivery that
 // 422s is a delivery that did not happen.
 export const MAX_BODY = 65536;
+export const MAX_WORKFLOW_ALERT_BODY = 60000;
 
 export function markerFor(source) {
   return `<!-- needs-human:${source} -->`;
+}
+
+/** Hosted runs must stage alerts even when their artifact configuration is missing. */
+export function isWorkflowAlertDelivery(env) {
+  return env.GITHUB_ACTIONS === 'true' || Boolean(env.RMD_WORKFLOW_ALERT_FILE);
 }
 
 // Pure. Given the open issues already carrying the label, decide whether this run appends to an
@@ -107,7 +114,7 @@ export function truncateBody(body, max = MAX_BODY) {
 // mutant, and mutation-nightly reports over 27,000 survivors -- its captured log is orders of
 // magnitude past MAX_BODY, so the FIRST truncated delivery would have broken idempotency. Trimming
 // the log alone keeps the envelope -- marker, headline, run URL -- intact at any log size.
-export function buildBody({ source, marker, runUrl, log, when, preamble }) {
+export function buildBody({ source, marker, runUrl, log, when, preamble, maxBody = MAX_BODY }) {
   const render = (logText) =>
     [
       marker,
@@ -127,11 +134,31 @@ export function buildBody({ source, marker, runUrl, log, when, preamble }) {
       '</details>',
     ].join('\n');
 
-  const room = MAX_BODY - render('').length;
+  const room = maxBody - render('').length;
   const logText = truncateBody((log ?? '').trimEnd() || '(no output captured)', Math.max(0, room));
   // The outer call is a belt, not the mechanism: it only ever bites if the envelope itself were
   // grown past MAX_BODY, which no caller controls.
-  return truncateBody(render(logText));
+  return truncateBody(render(logText), maxBody);
+}
+
+/** Queue a scheduled workflow's observation in its artifact. The daemon owns issue delivery. */
+export function stageWorkflowAlert({ source, action, title, body }, env) {
+  const file = env.RMD_WORKFLOW_ALERT_FILE;
+  if (!file || !isAbsolute(file) || !/^[1-9]\d*$/.test(env.GITHUB_RUN_ID ?? '') || !/^[1-9]\d*$/.test(env.GITHUB_RUN_ATTEMPT ?? '')) {
+    throw new Error('workflow alert requires an absolute artifact path, run id and attempt');
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(source) || body.length > MAX_WORKFLOW_ALERT_BODY) {
+    throw new Error('workflow alert has an invalid source or oversized body');
+  }
+  const marker = markerFor(source);
+  appendFileSync(file, JSON.stringify({
+    version: 1, runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, source, action, title: title.slice(0, 256), body,
+  }) + '\n', { mode: 0o600 });
+  if (env.GITHUB_STEP_SUMMARY) {
+    const status = action === 'raise' ? '**Failure awaiting operator delivery**' : 'Recovery queued';
+    appendFileSync(env.GITHUB_STEP_SUMMARY, `- ${status} for \`${source}\`\n`);
+  }
+  return { action: 'staged', marker };
 }
 
 function ghJson(args, exec) {
@@ -230,6 +257,7 @@ export function main({
       resolved: { type: 'boolean', default: false },
     },
   });
+  const workflow = isWorkflowAlertDelivery(env);
 
   // The resolver needs only identity, so it is gated BEFORE the raise path's own arg check --
   // requiring --title to close an issue would make every green run pass a title it never uses.
@@ -239,7 +267,7 @@ export function main({
       return 1;
     }
     try {
-      const result = resolveFn({
+      const alert = {
         source: values.source,
         label: values.label,
         repo: values.repo,
@@ -249,9 +277,14 @@ export function main({
           runUrl: env.RUN_URL,
           when: env.RUN_WHEN,
         }),
-      });
+      };
+      const result = workflow
+        ? stageWorkflowAlert({ ...alert, action: 'resolve', title: `${values.source} recovered` }, env)
+        : resolveFn(alert);
       log(
-        result.action === 'close'
+        result.action === 'staged'
+          ? `needs-human-issue: queued recovery (marker ${result.marker})`
+          : result.action === 'close'
           ? `needs-human-issue: closed recovered issue #${result.number} (marker ${result.marker})`
           : `needs-human-issue: nothing to close (marker ${result.marker})`,
       );
@@ -274,18 +307,24 @@ export function main({
     log: values['body-file'] ? readFile(values['body-file']) : '',
     preamble: values.preamble,
     when: env.RUN_WHEN,
+    maxBody: workflow ? MAX_WORKFLOW_ALERT_BODY : MAX_BODY,
   });
 
   try {
-    const result = deliverFn({
+    const alert = {
       source: values.source,
       title: values.title,
       body,
       label: values.label,
       repo: values.repo,
-    });
+    };
+    const result = workflow
+      ? stageWorkflowAlert({ ...alert, action: 'raise' }, env)
+      : deliverFn(alert);
     log(
-      result.action === 'comment'
+      result.action === 'staged'
+        ? `needs-human-issue: queued alert (marker ${result.marker})`
+        : result.action === 'comment'
         ? `needs-human-issue: commented on existing issue #${result.number} (marker ${result.marker})`
         : `needs-human-issue: opened ${result.url}`,
     );

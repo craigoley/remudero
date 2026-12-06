@@ -398,6 +398,7 @@ import {
   type IssueGateway,
   type OpenIssue,
   operatorNotifyLogins,
+  escalationDestinationAt,
   prReferentFromIssueText,
   type EscalateDeps,
 } from "./escalate.js";
@@ -455,6 +456,7 @@ import {
 import { mutationVerdictRunIdsFromLedger, pullMutationVerdicts, readMutationVerdictZip } from "./mutation-verdict-pull.js";
 import { readWorkflowRunCompleted, workflowRunCompletedPath } from "./github-event-wake.js";
 import { artifactListingDue, FOLD_DEBT_PULL_ERROR_STEP, foldDebtRunIdsFromLedger, landFoldDebt, pullFoldDebtEntries, type ArtifactListingKind, type ArtifactListingState } from "./fold-debt-pull.js";
+import { ingestWorkflowAlerts } from "./workflow-alert-intake.js";
 import {
   REFUSAL_AMENDMENT_MAX_AGE_MS,
   REFUSAL_AMENDMENT_STEP,
@@ -2653,6 +2655,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readFleetState",
   "pullMutationVerdicts",
   "pullFoldDebt",
+  "pullWorkflowAlerts",
   "artifactListingDue", // W1-T14810
   "readStaleRedWorkflowRuns",
   "runStaleRedLocalRoute",
@@ -2966,6 +2969,13 @@ type SweepTaskReaders = Required<Pick<BuildSweepEffectsDeps, "reloadPlanForFixIm
 type ReviewExpedited = (pr: OpenPrView) => boolean;
 const sweepTaskReaders = new AsyncLocalStorage<SweepTaskReaders & { reviewExpedite?: (taskId: string) => string | undefined }>();
 
+function readBoundOpsCatalog(ops: SweepTaskReaders["opsCatalogForContract"] | undefined, stateDir: string) {
+  const snapshot = ops?.current();
+  if (ops === undefined || snapshot?.outcome !== "ok") return undefined;
+  const destination = planDestinationRepository(stateDir);
+  return destination.outcome === "named" && `${destination.owner}/${destination.repo}` === ops.repository ? snapshot : undefined;
+}
+
 // Match drain's expediteReason for daemon-shaped readers without introducing a dependency cycle.
 function taskReviewExpediteReason(task: Task): string | undefined {
   const declared = typeof task.expedite === "string" ? task.expedite.trim() : "";
@@ -3157,6 +3167,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readFleetState"
   | "pullMutationVerdicts"
   | "pullFoldDebt"
+  | "pullWorkflowAlerts"
   | "artifactListingDue"
   | "readStaleRedWorkflowRuns"
   | "runStaleRedLocalRoute"
@@ -3869,11 +3880,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     if (opsCatalogForContract !== undefined) {
       const publicTask = (reloadPlanForFixImpl?.() ?? plan).byId.get(taskId);
       if (publicTask !== undefined) return publicTask;
-      const snapshot = opsCatalogForContract.current();
-      if (snapshot?.outcome !== "ok") return undefined;
-      const destination = planDestinationRepository(join(config.root, "state"));
-      return destination.outcome === "named" && `${destination.owner}/${destination.repo}` === opsCatalogForContract.repository
-        ? snapshot.plan?.byId.get(taskId) : undefined;
+      return readBoundOpsCatalog(opsCatalogForContract, join(config.root, "state"))?.plan?.byId.get(taskId);
     }
     let task = plan.byId.get(taskId) ?? privateContractTasks.get(taskId);
     if (task === undefined) {
@@ -7091,6 +7098,25 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         listingRollbacks.get("fold_debt")?.(); // W1-T14810: as for the mutation-verdict listing above
         log(FOLD_DEBT_PULL_ERROR_STEP, { phase: "list", error: String((e as Error)?.message ?? e) });
         return [];
+      }
+    },
+
+    pullWorkflowAlerts: async () => {
+      if (repoMode !== "live" || repo !== "remudero" || repo !== localRepoName) return;
+      const stateDir = join(config.root, "state");
+      try {
+        const result = await ingestWorkflowAlerts({
+          owner, repo, stateDir, destination: escalationDestinationAt(stateDir),
+          readJson: (args) => paceGhEntryAsync(pacer, isGhRateLimitError, () => readJsonImpl(args, { fresh: true })),
+          readText: async (args) => (await paceGhEntryAsync(pacer, isGhRateLimitError, () => readBufferImpl(args))).toString("utf8"),
+          readZip: (args) => paceGhEntryAsync(pacer, isGhRateLimitError, () => readBufferImpl(args)),
+          makeIssues: issuesImpl && (() => issuesImpl),
+          log: (message) => console.error(message),
+        });
+        if (result.more) listingRollbacks.get("workflow_alert")?.();
+      } catch (error) {
+        listingRollbacks.get("workflow_alert")?.();
+        console.error("Workflow alert intake:", error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -12718,11 +12744,11 @@ function movedPublicScopeRound(lines: readonly Record<string, unknown>[], taskId
 async function headContractRefreshHistory(deps: Pick<SweepDeps, "ledgerPath" | "readHeadContractRefreshHistory">) {
   if (deps.readHeadContractRefreshHistory) return deps.readHeadContractRefreshHistory();
   headContractHistoryReader ??= createEscalationTriageHistoryReader({ parseAll: true, slice: {
-    holder: "sweep.head-contract-refresh", version: "2",
+    holder: "sweep.head-contract-refresh", version: "3",
     steps: [HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, CONTRACT_AMENDED_REFRESH_STEP, "fix.contract_hold", "fix.scope_amendment"],
     project: row => ({ step: row.step, task_id: row.task_id, pr_number: row.pr_number, head_sha: row.head_sha,
       contract_revision: row.contract_revision, outcome: row.outcome, kind: row.kind, pr_url: row.pr_url,
-      paths: row.paths, issue_url: row.issue_url }),
+      paths: row.paths, issue_url: row.issue_url, catalog: row.catalog, amendment_url: row.amendment_url }),
   } });
   const read = await headContractHistoryReader(dirname(deps.ledgerPath));
   // The incremental step reader only parses live lines that mention a tracked step or have
@@ -12753,11 +12779,30 @@ function headContractRefreshAttempted(lines: readonly Record<string, unknown>[],
     row.head_sha === pr.headSha && row.contract_revision === revision);
 }
 
+function opsScopeAmendmentRevision(
+  lines: readonly Record<string, unknown>[], pr: OpenPrView,
+  readCatalog: () => OpsCatalogShadowInput | undefined,
+): string | undefined {
+  if (pr.taskId === undefined) return undefined;
+  const amendments = lines.filter(row => row.step === "fix.scope_amendment" && row.catalog === "ops" && row.outcome === "created" &&
+    row.task_id === pr.taskId && row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
+  if (amendments.length === 0) return undefined;
+  const snapshot = readCatalog();
+  if (snapshot?.lastGood !== undefined) return undefined;
+  const files = snapshot?.plan?.byId.get(pr.taskId)?.files;
+  if (files === undefined) return undefined;
+  const row = amendments.findLast((row): row is { amendment_url: string; paths: string[] } =>
+    typeof row.amendment_url === "string" && row.amendment_url.length > 0 && Array.isArray(row.paths) &&
+    row.paths.length > 0 && row.paths.every(path => typeof path === "string" && files.includes(path)));
+  return row && createHash("sha256").update(JSON.stringify([row.amendment_url, [...new Set(row.paths)].sort()])).digest("hex");
+}
+
 /** One selected capability over the whole light snapshot; the generic fanout update port stays closed. */
 export async function lightPassHeadContractRefresh(
   prs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "readHeadContractRefreshHistory" | "readTaskContractRevision" | "updateBranch" | "log">,
-): Promise<Pick<SweepDeps, "headContractRefreshFor" | "headContractHoldEvidenceFor" | "readHeadContractRefreshHistory">> {
+): Promise<Pick<SweepDeps, "headContractRefreshFor" | "headContractHoldEvidenceFor" |
+  "headContractOpsScopeRefreshFor" | "readHeadContractRefreshHistory">> {
   if (!deps.updateBranch || headContractRefreshInFlight) return {};
   try {
     if (!prs.some(pr => pr.taskId !== undefined)) return {};
@@ -12776,10 +12821,27 @@ export async function lightPassHeadContractRefresh(
       const revision = standingOn !== undefined && pr.taskId !== undefined ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
       return standingOn !== undefined && revision !== undefined && revision !== standingOn ? [{ pr, revision }] : [];
     });
-    if (candidates.length === 0) return {};
     const selected = candidates.filter(({ pr, revision }) => !headContractRefreshAttempted(history.lines, pr, revision))
       .sort((a, b) => a.pr.prNumber - b.pr.prNumber)[0];
-    return selected === undefined ? {} : {
+    if (selected === undefined) {
+      // An ops amendment uses the slot only when the existing public selection has no pending refresh.
+      const ops = sweepTaskReaders.getStore()?.opsCatalogForContract;
+      const updateBranch = deps.updateBranch;
+      const opsRevisionFor = (pr: OpenPrView) =>
+        opsScopeAmendmentRevision(lines, pr, () => readBoundOpsCatalog(ops, dirname(deps.ledgerPath)));
+      for (const candidate of [...prs].sort((a, b) => a.prNumber - b.prNumber)) {
+        const revision = opsRevisionFor(candidate);
+        if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision)) continue;
+        return {
+          readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
+          headContractOpsScopeRefreshFor: pr => pr.prNumber === candidate.prNumber && pr.headSha === candidate.headSha &&
+            pr.taskId === candidate.taskId
+            ? { revision, updateBranch, isCurrent: () => opsRevisionFor(pr) === revision } : undefined,
+        };
+      }
+      return {};
+    }
+    return {
       readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
       headContractHoldEvidenceFor: pr => pr.prNumber === selected.pr.prNumber && pr.headSha === selected.pr.headSha &&
         pr.taskId === selected.pr.taskId && deps.readTaskContractRevision?.(pr.taskId!) === selected.revision
@@ -19263,6 +19325,8 @@ export interface SweepDeps {
   readTaskContractAtHead?: (pr: OpenPrView) => Promise<{ revision: string } | { unreadable: string }>;
   readTaskSemanticRevision?: (taskId: string) => string | undefined;
   headContractRefreshFor?: (pr: OpenPrView) => SweepDeps["updateBranch"];
+  headContractOpsScopeRefreshFor?: (pr: OpenPrView) =>
+    { revision: string; updateBranch: NonNullable<SweepDeps["updateBranch"]>; isCurrent: () => boolean } | undefined;
   /** Complete scoped hold evidence only for the selected light-pass contract capability. */
   headContractHoldEvidenceFor?: (pr: OpenPrView) => readonly Record<string, unknown>[] | undefined;
   readHeadContractRefreshHistory?: () => Promise<{ complete: boolean; lines: readonly Record<string, unknown>[] }>;
@@ -19738,6 +19802,7 @@ export interface SweepDeps {
   pullMutationVerdicts?: (recorded: ReadonlySet<string>) => Promise<readonly Record<string, unknown>[]>;
   /** W1-T7853 — pulls the fold debt CI filed (see fold-debt-pull.ts); returns the rows to append. */
   pullFoldDebt?: (ingested: ReadonlySet<string>) => Promise<readonly Record<string, unknown>[]>;
+  pullWorkflowAlerts?: () => Promise<void>;
   /** W1-T14810 — whether this full pass lists `kind`'s artifacts (see fold-debt-pull.ts's
    *  `artifactListingDue`); a `true` stamps the listing. Omitted, every full pass lists, as before. */
   artifactListingDue?: (kind: ArtifactListingKind) => boolean;
@@ -28179,6 +28244,8 @@ async function runSweepPinned(
       log(FOLD_DEBT_PULL_ERROR_STEP, { phase: "ingest", error: String((e as Error)?.message ?? e) });
     }
   }
+  if (deps.pullWorkflowAlerts && !deps.dryRun && deps.repairAdmissionSurface !== "light" &&
+      (deps.artifactListingDue?.("workflow_alert") ?? true)) await deps.pullWorkflowAlerts();
 
   deps.markPrelude?.("fold_debt");
   if (endsForRestart("fold_debt")) return endedEarly();
@@ -31078,7 +31145,7 @@ async function runSweepPinned(
     if (disposition === "conflicted") extraDisposedFields = { ...extraDisposedFields,
       ...conflictBlockedCost(pr, ledgerLines, deps.conflictDependents?.(pr) ?? 0, passClockMs()) };
     const selectedContractRefresh = async (
-      revision: string, action: () => Promise<string | undefined>,
+      revision: string, action: () => Promise<string | undefined>, isCurrent?: () => boolean,
     ): Promise<string | undefined> => {
       if (contractHoldRefreshSpent || headContractRefreshInFlight) return "another head-contract amendment owns the refresh";
       headContractRefreshInFlight = true;
@@ -31088,12 +31155,24 @@ async function runSweepPinned(
           return history.complete ? "head-contract amendment refresh already attempted — awaiting new evidence"
             : "head-contract refresh history unreadable — no refresh or fix admitted";
         }
+        if (isCurrent?.() === false) return "ops scope amendment declaration changed before refresh";
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: fixLedgerTaskIdFor(pr),
           step: HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
           contract_revision: revision });
         contractHoldRefreshSpent = true;
         return await action();
       } finally { headContractRefreshInFlight = false; }
+    };
+    const updateAmendedContract = async (
+      updateBranch: NonNullable<SweepDeps["updateBranch"]>, fields: Record<string, unknown>,
+    ): Promise<string> => {
+      let outcome: string;
+      recordForcedRefresh(deps, pr, "contract-amended"); // W1-T7735
+      try { outcome = await updateBranch(pr); }
+      catch (error) { outcome = `error: ${String(error)}`; }
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
+        step: CONTRACT_AMENDED_REFRESH_STEP, pr_number: pr.prNumber, head_sha: pr.headSha, ...fields, outcome });
+      return outcome;
     };
     const refreshAmendedContract = async (
       latched: readonly Record<string, unknown>[], inputKey?: string, observedRevision?: string,
@@ -31135,13 +31214,7 @@ async function runSweepPinned(
       if (!updateBranch) {
         return "task contract amended since this head was escalated — deferred to full sweep (update-branch not available on this pass)";
       }
-      let outcome: string;
-      recordForcedRefresh(deps, pr, "contract-amended"); // W1-T7735
-      try { outcome = await updateBranch(pr); }
-      catch (error) { outcome = `error: ${String(error)}`; }
-      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
-        step: CONTRACT_AMENDED_REFRESH_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
-        escalated_under: standingOn, contract_revision: current, outcome,
+      const outcome = await updateAmendedContract(updateBranch, { escalated_under: standingOn, contract_revision: current,
         ...(semantic === undefined ? {} : { escalated_under_semantic: semantic.standingOn, task_semantic_revision: currentSemantic }) });
       record(current);
       if (outcome === UPDATE_BRANCH_HELD_BY_REVIEW) {
@@ -31186,6 +31259,7 @@ async function runSweepPinned(
     const recoverUnsettledCi = ciHandoff !== undefined && !settled && isBlockedCi(pr) &&
       (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
         (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes);
+    const opsScopeRefresh = disposition === "blocked-fixable" ? deps.headContractOpsScopeRefreshFor?.(pr) : undefined;
     if (ciHandoff && handoffDisposition && !recoverUnsettledCi && !pr.isDraft && holdToWithdraw === undefined &&
         pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
         !pr.taskRetirement && queueMembership !== "queued") {
@@ -31207,7 +31281,7 @@ async function runSweepPinned(
           log("sweep.fix.dispatch_failed", { task_id: fixLedgerTaskIdFor(pr), pr_number: pr.prNumber, head_sha: pr.headSha, error: actionError });
         }
       }
-    } else if (acted) {
+    } else if (acted || (opsScopeRefresh !== undefined && !deps.dryRun)) {
       // W1-T254 — LIGHT-SWEEP RESTRICTION. `actionable` defaults to everything, so `rmd sweep` and
       // the full sweep are unchanged. The light ticker passes `d => d === "post-review"`, so every
       // other lane stands down here and is re-derived on the next full sweep, never dropped.
@@ -31269,6 +31343,17 @@ async function runSweepPinned(
             standDownReason = standDown;
             appendLine(deps.ledgerPath, { ...movedRow, ...(rereadError !== undefined ? { reread_error: rereadError } : {}),
               ...(rederivedPrs.has(pr.prNumber) ? { rederived: false, stand_down_reason: standDown } : {}) });
+          } else if (opsScopeRefresh !== undefined) {
+            // A scope-pending round still owns its dispatch key at this head. The refresh spends
+            // only its amendment attempt and leaves ordinary fix dispatch subject to that dedup.
+            acted = false;
+            spent = false;
+            const { revision, updateBranch, isCurrent } = opsScopeRefresh;
+            standDownReason = await selectedContractRefresh(revision, async () => {
+              const outcome = await updateAmendedContract(updateBranch, { contract_revision: revision });
+              acted = outcome === "updated" || outcome === "head-moved";
+              return `ops scope amendment declared in the catalog — branch refresh ${outcome}`;
+            }, isCurrent);
           } else switch (disposition) {
             case "mergeable": {
               // ARMING PARITY (see {@link decideSweepArm}): the run flow's capped refusal is

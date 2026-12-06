@@ -32,7 +32,7 @@ const ENTRY_FILE = /^(fold-debt-[A-Za-z0-9-]+-\d+)\.yaml$/;
 // listing is older than `recheckMs` (policy githubEventWake.artifactRecheckMs). The floor recovers a
 // missed delivery and is never a cap: a delivery always lists. A failed listing still throws.
 
-export type ArtifactListingKind = "fold_debt" | "mutation_verdict";
+export type ArtifactListingKind = "fold_debt" | "mutation_verdict" | "workflow_alert";
 
 /** When each kind was last listed, in epoch ms; the caller owns it so it outlives one poll's effects. */
 export type ArtifactListingState = Map<ArtifactListingKind, number>;

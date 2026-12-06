@@ -35,7 +35,8 @@ import { createHash } from "node:crypto";
 import { codeqlAlertsReadDue } from "./pr-blocker.js";
 import { planFilesIdentity } from "./thread-plan.js";
 import { isInPlanScope } from "./plan-architect.js";
-import { appendLedger } from "./ledger.js";
+import { appendLedger, appendLedgerWhole } from "./ledger.js";
+import { pullRequestOfUrl, readTaskDispatchHold } from "./task-dispatch-hold.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { classifyLogFetchFailure, logFetchRetryAtMs, readCheckRunOutputAsync } from "./ci-incidents.js";
 import { createSizedMemo } from "./ledger-union.js";
@@ -776,11 +777,68 @@ function reviewPostRefusedFor(
   );
 }
 
-/** W1-T13193 — the review setup refusals the running reviewer code wrote for this exact input (PR, head, body
- *  digest) since the PR's last `review.pending_posted` or `review.posted` row, grouped by reason. Only a group of
- *  {@link REVIEW_INPUT_ADMISSION_BACKSTOP} or more is returned, so one refusal, or refusals with different
- *  reasons, are retried. Rows of other reviewer code, another head or another digest never count. W1-T13838: a healed
- *  tree's sha (a `review.ran_from_healed_tree` row) counts as running code, since an open incident reviews from it. */
+const MISSING_REVIEW_METADATA = "head-task-metadata-unavailable";
+const REVIEW_METADATA_RECOVERED = "review.task_metadata_recovered";
+
+interface ReviewSetupRefusalState {
+  held: ReviewSetupRefusal | undefined;
+  withoutMissingMetadata: ReviewSetupRefusal | undefined;
+  recovery: "untried" | "recorded" | "refused";
+}
+
+/** W1-T13193 — group setup refusals by reason at the current PR, head, body digest and reviewer code.
+ * A genuine pending or terminal post starts a new episode. Refusals from a known healed tree count too. */
+function reviewSetupRefusalState(
+  ledger: ReadonlyArray<Record<string, unknown>>,
+  taskId: string,
+  prUrl: string,
+  headSha: string,
+  inputDigest: string,
+  runningReviewerCodeSha: string | null,
+): ReviewSetupRefusalState {
+  const groups = new Map<string, ReviewSetupRefusal>();
+  const healedShas = new Set<string>();
+  const pull = pullRequestOfUrl(prUrl);
+  const recoveryRepository = pull === undefined ? undefined : `${pull.owner}/${pull.repo}`.toLowerCase();
+  let recovery: ReviewSetupRefusalState["recovery"] = "untried";
+  for (const row of ledger) {
+    if (row.step === "review.ran_from_healed_tree" && typeof row.healed_sha === "string") healedShas.add(row.healed_sha);
+  }
+  for (const row of ledger) {
+    if ((row.step === "review.pending_posted" || row.step === "review.posted") && reviewRowNamesPr(row, taskId, prUrl)) {
+      groups.clear();
+      recovery = "untried";
+      continue;
+    }
+    if (row.head_sha !== headSha || row.review_input_digest !== inputDigest) continue;
+    if (row.step === REVIEW_METADATA_RECOVERED) {
+      // A concurrent observation cannot grant a fresh retry after the first one was refused.
+      if (recovery === "untried" && pull !== undefined && row.pr_number === pull.number &&
+          row.repository === recoveryRepository && row.task_id === taskId && row.reviewer_code_sha === runningReviewerCodeSha) {
+        recovery = "recorded";
+      }
+      continue;
+    }
+    if (row.step !== "review.semantic_setup_refused" || row.pr_url !== prUrl || typeof row.reason !== "string") continue;
+    const codeSha = typeof row.reviewer_code_sha === "string" ? row.reviewer_code_sha : null;
+    if (codeSha !== runningReviewerCodeSha && (codeSha === null || !healedShas.has(codeSha))) continue;
+    if (row.reason === MISSING_REVIEW_METADATA && recovery === "recorded") recovery = "refused";
+    const group = groups.get(row.reason) ?? { reason: row.reason, count: 0, reviewerCodeSha: runningReviewerCodeSha, runningReviewerCodeSha };
+    group.count++;
+    groups.set(row.reason, group);
+  }
+  let held: ReviewSetupRefusal | undefined;
+  let withoutMissingMetadata: ReviewSetupRefusal | undefined;
+  for (const group of groups.values()) {
+    if (group.count < REVIEW_INPUT_ADMISSION_BACKSTOP) continue;
+    if (held === undefined || group.count > held.count) held = group;
+    if (group.reason !== MISSING_REVIEW_METADATA && (withoutMissingMetadata === undefined || group.count > withoutMissingMetadata.count)) {
+      withoutMissingMetadata = group;
+    }
+  }
+  return { held, withoutMissingMetadata, recovery };
+}
+
 export function reviewSetupRefusalsFor(
   ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
@@ -789,29 +847,36 @@ export function reviewSetupRefusalsFor(
   inputDigest: string,
   runningReviewerCodeSha: string | null,
 ): ReviewSetupRefusal | undefined {
-  const groups = new Map<string, ReviewSetupRefusal>();
-  const healedShas = new Set<string>();
-  for (const row of ledger) {
-    if (row.step === "review.ran_from_healed_tree" && typeof row.healed_sha === "string") healedShas.add(row.healed_sha);
+  return reviewSetupRefusalState(ledger, taskId, prUrl, headSha, inputDigest, runningReviewerCodeSha).held;
+}
+
+async function readReviewMetadataRecovery(
+  ledgerPath: string,
+  subject: { taskId: string; pr: RawOpenPr; inputDigest: string; reviewerCodeSha: string | null; recorded: boolean },
+  repository: { owner: string; repo: string },
+  read: typeof readTaskDispatchHold,
+  log?: (step: string, fields: Record<string, unknown>) => void,
+): Promise<boolean> {
+  const { taskId, pr, inputDigest, reviewerCodeSha } = subject;
+  const pull = pullRequestOfUrl(pr.url);
+  const repositoryKey = `${repository.owner}/${repository.repo}`.toLowerCase();
+  if (pull === undefined || pull.number !== pr.number || `${pull.owner}/${pull.repo}`.toLowerCase() !== repositoryKey) return false;
+  try {
+    const result = await read(taskId, { stateDir: dirname(ledgerPath), repository, headRefName: pr.headRefName });
+    if (result.outcome !== "clear") return false;
+    if (subject.recorded) return true;
+    return appendLedgerWhole(ledgerPath, {
+      run_id: `sweep-review-metadata-${systemClock.now()}`, task_id: taskId, lane: "review",
+      step: REVIEW_METADATA_RECOVERED, reason: "the named task record is readable and its dispatch hold is clear",
+      repository: repositoryKey, pr_number: pr.number, head_sha: pr.headRefOid,
+      review_input_digest: inputDigest, reviewer_code_sha: reviewerCodeSha,
+    });
+  } catch (error) {
+    log?.("review.task_metadata_recovery_unavailable", {
+      repository: repositoryKey, pr_number: pr.number, head_sha: pr.headRefOid, reason: String(error),
+    });
+    return false;
   }
-  for (const row of ledger) {
-    if ((row.step === "review.pending_posted" || row.step === "review.posted") && reviewRowNamesPr(row, taskId, prUrl)) {
-      groups.clear();
-      continue;
-    }
-    if (row.step !== "review.semantic_setup_refused" || row.pr_url !== prUrl || row.head_sha !== headSha ||
-        row.review_input_digest !== inputDigest || typeof row.reason !== "string") continue;
-    const codeSha = typeof row.reviewer_code_sha === "string" ? row.reviewer_code_sha : null;
-    if (codeSha !== runningReviewerCodeSha && (codeSha === null || !healedShas.has(codeSha))) continue;
-    const group = groups.get(row.reason) ?? { reason: row.reason, count: 0, reviewerCodeSha: runningReviewerCodeSha, runningReviewerCodeSha };
-    group.count++;
-    groups.set(row.reason, group);
-  }
-  let held: ReviewSetupRefusal | undefined;
-  for (const group of groups.values()) {
-    if (group.count >= REVIEW_INPUT_ADMISSION_BACKSTOP && (held === undefined || group.count > held.count)) held = group;
-  }
-  return held;
 }
 
 /** Current-input retry/backoff facts: count only completed review.posted judgments matching
@@ -2301,6 +2366,7 @@ export function* openPrViewSteps(
     ciGateSource?: CiGateRequiredSource;
     log?: (step: string, fields: Record<string, unknown>) => void;
     fetchCiFailureEvidence?: typeof fetchCiFailures;
+    readReviewTaskHold?: typeof readTaskDispatchHold;
     /** Local-only owner probe; never performs a GitHub read. */
     assessPendingOwner?: (record: PendingReviewStatusRecord) => PendingReviewOwnerAssessment;
     /** Process-lifetime complete-read cache; the daemon owns one for all of its poll passes. */
@@ -2677,12 +2743,39 @@ export function* openPrViewSteps(
     }, false));
   lap("review_status_history");
 
-  const views: ClassifiedOpenPrView[] = raw.map((pr) => {
+  const reviewerCodeSha = loadedReviewerCodeSha();
+  const setupRefusalPrs = new Set(ledger.filter((row) => row.step === "review.semantic_setup_refused").map((row) => row.pr_url));
+  const reviewSubjects = raw.map((pr) => {
     const planFiling = planFilingClassifications.get(pr.number) ?? { isPlanFiling: false, source: "unreadable" as const };
-    // W1-T3505: thread the SAME classification this view stamps below into task-identity
-    // resolution, so a `github-files`-classified plan filing withholds its run-branch id exactly
-    // like an emitter-ledger-classified one already does — see resolveOpenPrTaskId's own doc.
     const taskId = resolveOpenPrTaskId(pr, planFiling.isPlanFiling);
+    const reviewLedgerKey = reviewLedgerKeyFor(taskId, pr.number);
+    const inputDigest = reviewInputDigest(pr.headRefOid, pr.body ?? "");
+    const refusal = setupRefusalPrs.has(pr.url)
+      ? reviewSetupRefusalState(ledger, reviewLedgerKey, pr.url, pr.headRefOid, inputDigest, reviewerCodeSha)
+      : undefined;
+    return { number: pr.number, pr, planFiling, taskId, reviewLedgerKey, inputDigest, refusal };
+  });
+  const recoveredMetadata = new Set<number>();
+  if (io.concurrent) {
+    const recoveryCandidates = reviewSubjects.flatMap((subject) => {
+      const { taskId, pr, refusal } = subject;
+      if (taskId === undefined || usesUntaskedReviewMetadata(taskId, pr.headRefName) ||
+          refusal?.held?.reason !== MISSING_REVIEW_METADATA || refusal.recovery === "refused") return [];
+      return [{ ...subject, taskId, reviewerCodeSha, recorded: refusal.recovery === "recorded" }];
+    }).slice(0, REVIEW_STATUS_HISTORY_READ_CAP);
+    const results = yield* perPrStageSteps(stageCtx, "review_metadata_recovery", recoveryCandidates,
+      function* (subject) {
+        return yield* step(() => readReviewMetadataRecovery(
+          ledgerPath, subject, { owner, repo }, deps.readReviewTaskHold ?? readTaskDispatchHold, deps.log,
+        ));
+      }, false);
+    recoveryCandidates.forEach((subject, i) => {
+      if (results[i]) recoveredMetadata.add(subject.number);
+    });
+  }
+  lap("review_metadata_recovery");
+  const views: ClassifiedOpenPrView[] = reviewSubjects.map((subject) => {
+    const { pr, planFiling, taskId, reviewLedgerKey, inputDigest, refusal } = subject;
     const taskRecord = taskId ? mainPlan?.byId.get(taskId) : undefined;
     // W1-T3585 — fail-closed on EVERY input this needs: an exact trailer-owned `taskId` (above), a
     // readable current plan that resolves it (`taskRecord`/`mainPlan`), AND a freshly-derived
@@ -2702,10 +2795,8 @@ export function* openPrViewSteps(
       resequence && resequence.unmetDependencies.length > 0 ? resequence.unmetDependencies : undefined;
     const fileObservation = planFilingFiles.get(pr.number);
     const observedFiles = fileObservation?.state === "complete" ? fileObservation.paths : undefined;
-    const reviewLedgerKey = reviewLedgerKeyFor(taskId, pr.number);
     // W1-T5866: the fix lane's rows for a run-unfiled PR are written under `PR-<n>` (fixRungTaskFor), so its strikes are READ there.
     const fixLedgerKey = taskId === undefined ? undefined : reviewLedgerKey;
-    const inputDigest = reviewInputDigest(pr.headRefOid, pr.body ?? "");
     const peers = isSupersessionOwnerTaskId(taskId) ? (byTask.get(taskId) ?? []) : [];
     const newest = peers.length ? Math.max(...peers) : pr.number;
     const supersededBy = newest > pr.number ? newest : undefined;
@@ -2936,7 +3027,7 @@ export function* openPrViewSteps(
       priorReviewAttemptsForInput: reviewAttempts.attempts,
       reviewInputLoop: reviewInputLoopFacts(ledger, pr.url, pr.headRefOid, inputDigest, reviewLedgerKey),
       // W1-T13193: the sweep runs each review in process, so this process's code sha is the next review's.
-      reviewSetupRefused: reviewSetupRefusalsFor(ledger, reviewLedgerKey, pr.url, pr.headRefOid, inputDigest, loadedReviewerCodeSha()),
+      reviewSetupRefused: recoveredMetadata.has(pr.number) ? refusal?.withoutMissingMetadata : refusal?.held,
       // Exact-input elapsed-time-backoff clock; see `reviewInputBackoffElapsed`.
       reviewInputLastAttemptAt: reviewAttempts.lastAttemptAt,
       reviewInputDigest: inputDigest,

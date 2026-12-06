@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT, repoRoot } from "#test/helpers/repo-root.js";
+import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
 import { assertInspected } from "#test/helpers/inspected-population.js";
 // @ts-expect-error the codemod is an executable JavaScript module
 import { SHAPES, analyzeSource, analyzeSources, rewriteSource, testFiles } from "#scripts/test-repo-root-codemod.mjs";
@@ -39,12 +40,13 @@ function sourcesAtBase(): Map<string, string> {
 }
 
 function currentSources(): Map<string, string> {
+  const snapshot = repoSnapshot(REPO_ROOT);
   const files: string[] = testFiles(REPO_ROOT);
-  const tracked = git("ls-files", "--", "test").split("\n").filter((p) =>
+  const tracked = snapshot.trackedFiles.filter((p) =>
     /^test\/.*\.test\.ts$/.test(p) && !/^test\/(helpers|setup|lib|fixtures)\//.test(p));
   const untracked = new Set(git("ls-files", "--others", "--", "test").split("\n"));
   assertInspected("root guard tracked tests", files.filter((p) => !untracked.has(p)).length, tracked.length);
-  return new Map(files.map((file) => [file, readFileSync(join(REPO_ROOT, file), "utf8")]));
+  return new Map(files.map((file) => [file, snapshot.read(file)]));
 }
 
 type Tree = { files: Set<string>; rooted: Set<string> };
