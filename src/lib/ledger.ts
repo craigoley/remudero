@@ -2934,7 +2934,7 @@ function liveStateCopier(previous: string | undefined, opts: SnapshotStateOption
       }
       try {
         const st = statSync(src);
-        const prior = previous !== undefined && isLedgerArchiveRelPath(rel) ? join(previous, rel) : undefined;
+        const prior = previous !== undefined ? join(previous, rel) : undefined;
         const priorSt = prior !== undefined && existsSync(prior) ? statSync(prior) : undefined;
         if (prior !== undefined && priorSt?.size === st.size && Math.abs(priorSt.mtimeMs - st.mtimeMs) < 1) {
           mkdirSync(dirname(dst), { recursive: true });
@@ -2976,6 +2976,8 @@ function datedStateBackupDir(backupsRoot: string, now: Date): string {
   const stamp = now.toISOString().replace(/[:.]/g, "-");
   return join(backupsRoot, `state-backup.${stamp}`);
 }
+
+export const STATE_SNAPSHOT_LINKS_EVERY_UNCHANGED_FILE = true;
 
 /** Stage, verify from disk, then rename under backupsRoot, never inside stateDir.
  * Throw StateBackupError for empty copies, lost ledger/proposals, or malformed ledger lines;

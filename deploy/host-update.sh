@@ -1118,44 +1118,61 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
   # there and not here fails CI instead of a night.
   STATE_BACKUP_EXCLUDED_RELPATHS="status.json engines/worktrees daemon-slots proof-dependency-seeds"
   # W1-T14396: the bytes one snapshot of <state> into <backups> needs. Every regular file the
-  # snapshot copies (every path above is left out, as a file or as a directory), minus
-  # each top-level ledger rotation the newest archive already holds at the same size (it is
-  # hard-linked, not copied), plus a margin of 5% and at least 64 MiB. Sizes come from `wc -c`,
-  # which reads the same on the host's GNU tools and on BSD.
+  # snapshot copies (every path above is left out, as a file or as a directory), minus each file the
+  # newest archive already holds at the same path, size and modification second (snapshotState
+  # hard-links it, W1-T16222), plus a margin of 5% and at least 64 MiB. The live ledger is always
+  # copied. snapshotState links only on a match to the millisecond, so a file this counts as linked
+  # and the copy does not is one rewritten inside that second; the margin covers it.
+  # `find -printf` is GNU-only, so each file's mtime, size and path come from `stat`, probed once:
+  # GNU stat accepts `-c`; BSD stat accepts `-f`.
   state_snapshot_estimate_bytes() {
-    local state="$1" backups="$2" total linked=0 prev="" f name size prior_size margin engine_glob="" i e rel
-    local -a skip=()
+    local state="$1" backups="$2" image="$3" total sums prev="" margin engine_glob="" i e rel name
+    local -a skip=() statcmd=(stat -f '%m %z %N')
+    stat -c '%Y' "${state}" >/dev/null 2>&1 && statcmd=(stat -c '%Y %s %n')
     for ((i = 0; i < 64; i++)); do engine_glob="${engine_glob}[0-9a-f]"; done
     for rel in ${STATE_BACKUP_EXCLUDED_RELPATHS}; do skip+=(! -path "${state}/${rel}" ! -path "${state}/${rel}/*"); done
+    prev="$(list_snapshots "${backups}" | tail -n 1)"
     # At each engine root (engines/<64 hex>/) snapshotState copies only the evidence: engine.json, the
     # pin files and node_modules (a link is kept as a link; a real directory is copied). Anything else
     # there is left out of the archive, so it is left out of the estimate too.
     # An unreadable file is left out rather than failing the rung: the margin covers it.
-    total="$( {
-      find "${state}" -type f "${skip[@]}" ! -path "${state}/engines/${engine_glob}/*" -exec wc -c {} + 2>/dev/null || true
-      for e in "${state}"/engines/${engine_glob}; do
-        [ -d "${e}" ] || continue
-        for name in engine.json package.json package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml; do
-          [ -f "${e}/${name}" ] && { wc -c "${e}/${name}" 2>/dev/null || true; }
+    sums="$( {
+      if [ -n "${prev}" ]; then
+        find "${backups}/${prev}" -type f -exec "${statcmd[@]}" {} + 2>/dev/null | sed 's/^/P /' || true
+      fi
+      {
+        find "${state}" -type f "${skip[@]}" ! -path "${state}/engines/${engine_glob}/*" -exec "${statcmd[@]}" {} + 2>/dev/null || true
+        for e in "${state}"/engines/${engine_glob}; do
+          [ -d "${e}" ] || continue
+          for name in engine.json package.json package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml; do
+            [ -f "${e}/${name}" ] && { "${statcmd[@]}" "${e}/${name}" 2>/dev/null || true; }
+          done
+          if [ -d "${e}/node_modules" ] && [ ! -L "${e}/node_modules" ]; then
+            find "${e}/node_modules" -type f -exec "${statcmd[@]}" {} + 2>/dev/null || true
+          fi
         done
-        if [ -d "${e}/node_modules" ] && [ ! -L "${e}/node_modules" ]; then
-          find "${e}/node_modules" -type f -exec wc -c {} + 2>/dev/null || true
-        fi
-      done
+      } | sed 's/^/S /'
       true; } \
-      | awk '$NF != "total" { s += $1 } END { printf "%d\n", s + 0 }')" || return 1
-    prev="$(list_snapshots "${backups}" | tail -n 1)"
-    if [ -n "${prev}" ]; then
-      for f in "${state}"/ledger.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*.ndjson "${state}"/ledger.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*.ndjson.gz; do
-        [ -f "${f}" ] || continue
-        name="${f##*/}"
-        [ -f "${backups}/${prev}/${name}" ] || continue
-        size="$(wc -c < "${f}" | tr -d ' ')" || continue
-        prior_size="$(wc -c < "${backups}/${prev}/${name}" | tr -d ' ')" || continue
-        [ "${size}" = "${prior_size}" ] && linked=$((linked + size))
-      done
+      | awk -v sroot="${state}/" -v proot="${backups}/${prev}/" '
+          { tag = $1; m = $2; z = $3; p = substr($0, length(tag) + length(m) + length(z) + 4) }
+          tag == "P" && index(p, proot) == 1 { prior[substr(p, length(proot) + 1)] = m " " z; next }
+          tag == "S" && index(p, sroot) == 1 {
+            r = substr(p, length(sroot) + 1)
+            same = r != "ledger.ndjson" && (r in prior) && prior[r] == m " " z
+            if (!same) all += z
+            if (!same || r !~ /^ledger\.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[^\/]*\.ndjson(\.gz)?$/) rot += z
+          }
+          END { printf "%d %d\n", all + 0, rot + 0 }')" || return 1
+    # W1-T16222 — the host checkout and the snapshot image update independently. A rotation unchanged since the
+    # newest archive is linked by every image; any other unchanged file only by an image that says so. Ask
+    # the same cached image the copy will run (--pull never) before counting those files out.
+    total="${sums#* }"
+    if [ "${sums%% *}" != "${total}" ] && docker run --rm --pull never --network none --entrypoint node -w /app \
+        "${image}" --import tsx --input-type=module \
+        -e "import { STATE_SNAPSHOT_LINKS_EVERY_UNCHANGED_FILE as f } from '/app/src/lib/ledger.ts'; process.exit(f === true ? 0 : 3);" \
+        </dev/null >/dev/null 2>&1; then
+      total="${sums%% *}"
     fi
-    total=$((total - linked))
     margin=$((total / 20))
     [ "${margin}" -ge 67108864 ] || margin=67108864
     printf '%d\n' "$((total + margin))"
@@ -1230,7 +1247,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
     # bytes snapshotState will copy (top-level rotations the newest archive holds at the same size are
     # hard-linked, not copied) plus a margin. Too little free space writes nothing, expires nothing
     # and fails the rung, so the existing archives stay and the alarm names both numbers.
-    if ! snap_need="$(state_snapshot_estimate_bytes "${snap_state}" "${snap_backups}")"; then
+    if ! snap_need="$(state_snapshot_estimate_bytes "${snap_state}" "${snap_backups}" "${STATE_SNAPSHOT_IMAGE}")"; then
       state_snapshot_fail "host-update: STATE SNAPSHOT FAILED — cannot estimate the size of ${snap_state}; nothing written."
       continue
     fi
@@ -1265,7 +1282,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
       continue
     fi
     echo "host-update: state snapshot — ${snap_backups}/${snap_name} verified"
-    echo "  ${snap_files} file(s): ${snap_linked} rotation(s) hard-linked to the previous archive," \
+    echo "  ${snap_files} file(s): ${snap_linked} unchanged file(s) hard-linked to the previous archive," \
       "${snap_vanished} removed by a live writer mid-copy, ${snap_trimmed} torn ledger byte(s) left out"
     STATE_SNAPSHOT_ARCHIVES+=("${snap_backups}/${snap_name}")
     snap_config="${snap_backups}/${snap_name}/container-config"

@@ -370,10 +370,14 @@ test("a second night hard-links the unchanged rotations, and expiring the first 
   writeFileSync(join(vol, "state", rotation), gzipSync(rows));
   const first = runRung("good", vol);
   assert.equal(first.status, 0, first.stderr);
-  assert.match(first.stdout, /0 rotation\(s\) hard-linked/, "control: the first night had nothing to link against");
+  assert.match(first.stdout, /0 unchanged file\(s\) hard-linked/, "control: the first night had nothing to link against");
   const second = runRung("good", vol);
   assert.equal(second.status, 0, second.stderr);
-  assert.match(second.stdout, /1 rotation\(s\) hard-linked to the previous archive/);
+  assert.match(
+    second.stdout,
+    /3 unchanged file\(s\) hard-linked to the previous archive/,
+    "the rotation, the proposals file and the lock are unchanged; the live ledger is always copied",
+  );
   const [a, b] = snapshotsIn(second.backups);
   assert.equal(statSync(join(second.backups, a, rotation)).ino, statSync(join(second.backups, b, rotation)).ino, "one inode, two archives");
 
