@@ -938,6 +938,21 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(coverageRecovery) && coverageRecoveryEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(coverageRecovery);
   }
+  // W1-T13341: coverage run 44027907042 (PR #19030) recorded a shard miss that its retry did not recover.
+  // Keep the daemon-loop synchronous-spawn audit selected for each source, docs, and test edge it exercises.
+  const daemonLoopSyncSpawn = suitePath("test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts");
+  const daemonLoopSyncSpawnEdges = [
+    "docs/cli-reference.md",
+    "docs/operator-guide.md",
+    "src/lib/bakeoff-trigger.ts",
+    "src/lib/cash-invoice-reconcile.ts",
+    "src/run-task.ts",
+    suitePath("test/help-renders-a-summary-not-a-paragraph.test.ts"),
+    suitePath("test/routing/an-open-weight-lead-waits-for-a-reconciled-invoice.test.ts"),
+  ];
+  if (input.files.has(daemonLoopSyncSpawn) && daemonLoopSyncSpawnEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(daemonLoopSyncSpawn);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
