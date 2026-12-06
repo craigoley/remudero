@@ -627,7 +627,9 @@ fi
 if has proof-resolve-precheck.mjs tsx; then
   (
     set -- --base origin/main --head-ref "${head_ref:-}"
-    if [ "${head_sha:-HEAD}" != "HEAD" ]; then
+    # A push of the checked-out commit is a plain push: no flag, so the precheck judges HEAD exactly as on origin/main.
+    checkout_sha="$(git rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null || true)"
+    if [ "${head_sha:-HEAD}" != "HEAD" ] && [ "$head_sha" != "$checkout_sha" ]; then
       set -- "$@" --head-sha "$head_sha"
     fi
     node --import "$tsx_loader" "$gate_root/scripts/proof-resolve-precheck.mjs" "$@"

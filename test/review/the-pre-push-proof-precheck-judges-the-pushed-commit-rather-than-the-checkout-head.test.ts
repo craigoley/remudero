@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -118,6 +118,58 @@ test("the hook hands the precheck the sha it is pushing", t => {
   invoke(`${f.sha} ${f.sha} refs/heads/${BRANCH} ${old}\n`);
   assert.deepEqual(JSON.parse(readFileSync(bodyArgs, "utf8")), ["--head-ref", BRANCH, "--old-sha", old,
     "--new-sha", f.sha, "--remote-url", "https://github.invalid/fixture/repo.git"]);
+});
+
+// Root ignores directory modes, so a read-only `.git/worktrees` cannot be made real for it.
+const readOnlyWorktrees = process.getuid?.() === 0 ? { skip: "root ignores directory permissions" } : {};
+
+test("W1-T16099 criterion 3: a pushed sha is judged where .git/worktrees is read-only", readOnlyWorktrees, t => {
+  const f = fixture(t);
+  const worktrees = join(f.repo.dir, ".git/worktrees");
+  mkdirSync(worktrees, { recursive: true });
+  chmodSync(worktrees, 0o555);
+  t.after(() => chmodSync(worktrees, 0o755));
+  const add = spawnSync("git", ["worktree", "add", "--detach", join(f.repo.dir, "..", "ro-probe"), f.sha], {
+    cwd: f.repo.dir, encoding: "utf8",
+  });
+  assert.notEqual(add.status, 0, "the setup is genuine: git worktree add really fails here");
+
+  const pushed = f.run("--head-ref", BRANCH, "--head-sha", f.sha);
+  assert.equal(pushed.status, 0, pushed.stderr);
+  assert.equal(pushed.stdout, `proof-resolve-precheck: OK -- 3 ${ID} criteria, none the reviewer is certain to refuse\n`);
+  assert.equal(pushed.stderr, "");
+  assert.deepEqual(readdirSync(worktrees), [], "judging the pushed commit wrote nothing into the shared .git");
+
+  // A title miss at the pushed commit still blocks (exit 1, not the non-blocking exit 2).
+  f.repo.git("checkout", "-q", BRANCH);
+  f.repo.git("rm", "-q", TARGET);
+  f.repo.git("commit", "-qm", `test: drop the pushed test\n\nRemudero-Task: ${ID}`);
+  const missing = f.repo.git("rev-parse", "HEAD");
+  f.repo.git("checkout", "-q", "main");
+  const refused = f.run("--head-ref", BRANCH, "--head-sha", missing);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /the test file test\/review\/pushed-only\.test\.ts does not exist/);
+  assert.deepEqual(readdirSync(worktrees), []);
+});
+
+test("W1-T16099 criterion 3: a plain push of the checked-out commit gets no --head-sha", t => {
+  const f = fixture(t);
+  const gate = ownedFixtureDir(t, "pushed-proof-plain-hook").dir;
+  for (const path of ["hooks", "scripts", "node_modules/tsx/dist"]) mkdirSync(join(gate, path), { recursive: true });
+  copyFileSync(join(REPO_ROOT, "hooks/pre-push"), join(gate, "hooks/pre-push"));
+  writeFileSync(join(gate, "node_modules/tsx/dist/loader.mjs"), "");
+  writeFileSync(join(gate, "scripts/proof-resolve-precheck.mjs"), 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+  const invoke = (sha: string, ref: string) => {
+    const run = spawnSync("sh", [join(gate, "hooks/pre-push"), "origin", "https://github.invalid/fixture/repo.git"], {
+      cwd: f.repo.dir, encoding: "utf8", input: `${sha} ${sha} refs/heads/${ref} ${"0".repeat(40)}\n`, timeout: 60_000,
+      env: { ...process.env, RMD_PREPUSH_GATES: "1", NODE_V8_COVERAGE: "" },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout.trim());
+  };
+  const checkedOut = f.repo.git("rev-parse", "HEAD");
+  assert.deepEqual(invoke(checkedOut, "main"), ["--base", "origin/main", "--head-ref", "main"]);
+  assert.deepEqual(invoke(f.sha, BRANCH), ["--base", "origin/main", "--head-ref", BRANCH, "--head-sha", f.sha]);
 });
 
 test("W1-T16099 criterion 3: no head-sha preserves the HEAD verdict lines", t => {

@@ -148,12 +148,41 @@ async function criteriaAtHead(taskId, repoRoot, headSha) {
   return found.task?.acceptance ?? [];
 }
 
+/**
+ * A sandboxed worker's `.git/worktrees` can be read-only, so `git worktree add` fails there and the push would go
+ * unjudged (exit 2 is non-blocking). The fallback is a throwaway SHARED clone: it borrows the repository's objects
+ * through `objects/info/alternates` and writes nothing into the shared `.git`, yet stays a real git repo at `headSha`,
+ * so the stale-proof readers can still run in it. A hook's GIT_* variables are cleared so nothing is redirected.
+ */
+function cloneHeadTree(repoRoot, headSha, tree) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  const git = (cwd, args) => {
+    const run = spawnSync("git", args, { cwd, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    if (run.error) throw run.error;
+    if (run.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${(run.stderr ?? "").trim()}`);
+    return (run.stdout ?? "").trim();
+  };
+  const common = git(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  rmSync(tree, { recursive: true, force: true });
+  git(tmpdir(), ["clone", "--quiet", "--shared", "--no-checkout", common, tree]);
+  git(tree, ["-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", headSha]);
+}
+
 async function withHeadTree(repoRoot, headSha, judge) {
   const tree = mkdtempSync(join(tmpdir(), "rmd-proof-pushed-head-"));
   let added = false;
   try {
-    hostWorktreeGit(repoRoot, ["worktree", "add", "--detach", tree, headSha]);
-    added = true;
+    try {
+      hostWorktreeGit(repoRoot, ["worktree", "add", "--detach", tree, headSha]);
+      added = true;
+    } catch (worktreeError) {
+      // .git/worktrees is not writable here: read the commit detached instead, and name both causes if that fails too.
+      try {
+        cloneHeadTree(repoRoot, headSha, tree);
+      } catch (cloneError) {
+        throw new Error(`${worktreeError.message}; shared-clone fallback: ${cloneError.message}`, { cause: cloneError });
+      }
+    }
     if (statSync(join(repoRoot, "node_modules"), { throwIfNoEntry: false })) linkWorktreeNodeModules(repoRoot, tree);
     return await judge(tree);
   } finally {
