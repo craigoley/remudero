@@ -206,6 +206,25 @@ test("W1-T16054 criterion 1: detects createRequire calls and external requires o
   const wrappedHits = runtimeTypeScriptRequires(wrapped.outputFiles[0]!.text);
   assert.equal(wrappedHits.length, 1, `wrapped TypeScript require detected: ${wrappedHits.join(", ")}`);
   assert.match(wrappedHits[0]!, /\("\.\/src\/lib\/feedback\.ts"\)$/);
+
+  // Reproduce the reviewed producer's real call site, changing only its emitted require argument.
+  // ci-parity.ts is bundled into run-task with a hoisted createRequire binding; this catches a
+  // detector that handles a synthetic wrapper but misses the producer used in #21618.
+  const dir = mkdtempSync(join(tmpdir(), "rmd-reviewed-producer-"));
+  try {
+    const manifest = await build.buildChildEntries({ outDir: dir, layoutDir: build.OUT_DIR, workers: [] });
+    const runTask = manifest.entries.find((entry) => entry.name === "run-task");
+    assert.ok(runTask, "the production run-task child entry is built");
+    const productionBundle = readFileSync(join(dir, runTask.bundle), "utf8");
+    const reviewedCall = /((?:__require|require\w*)\s*\(\s*)["']\.\.\/\.\.\/scripts\/pure-test-pool\.mjs["'](\s*\))/;
+    assert.match(productionBundle, reviewedCall, "the named producer call is present in the emitted bundle");
+    const mutatedProducer = productionBundle.replace(reviewedCall, '$1"../../src/lib/feedback.ts"$2');
+    assert.notEqual(mutatedProducer, productionBundle, "the producer's external require was mutated");
+    assert.ok(runtimeTypeScriptRequires(mutatedProducer).some((call) => call.includes("../../src/lib/feedback.ts")),
+      "the production createRequire result is tracked when an external require names TypeScript source");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("W1-T16054 criterion 2: allows TypeScript paths as data and checks every child-entry bundle", async () => {
