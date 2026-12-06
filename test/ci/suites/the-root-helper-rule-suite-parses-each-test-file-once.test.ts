@@ -52,7 +52,7 @@ function git(root: string, ...args: string[]): string {
 function fixtureRepo(t: { after: (fn: () => void) => void }, planted: string[] = []): string {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}root-helper-suite-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const file of ["package.json", SUITE, "test/helpers/repo-root.ts", "test/helpers/inspected-population.ts",
+  for (const file of ["package.json", SUITE, "test/helpers/repo-root.ts", "test/helpers/repo-snapshot.ts", "test/helpers/inspected-population.ts",
     "scripts/lib/argv.mjs", "scripts/lib/repo-root.mjs"]) {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     cpSync(join(REPO_ROOT, file), join(root, file));
