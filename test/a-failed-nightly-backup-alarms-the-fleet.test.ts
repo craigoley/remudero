@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -357,6 +357,9 @@ function seedArchives(root: string, rotation?: { name: string; bytes: number; pr
     writeFileSync(join(root, "state", rotation.name), Buffer.alloc(rotation.bytes, 97));
     const newest = join(root, "state-backups", `state-backup.${ARCHIVE_STAMPS[ARCHIVE_STAMPS.length - 1]}`);
     writeFileSync(join(newest, rotation.name), Buffer.alloc(rotation.priorBytes, 97));
+    // W1-T16222: the archive's copy keeps the source's mtime, as snapshotState's copy does.
+    const { mtime } = statSync(join(root, "state", rotation.name));
+    utimesSync(join(newest, rotation.name), mtime, mtime);
   }
 }
 
@@ -477,6 +480,41 @@ test(`${PROOF}: every path snapshotState leaves out is left out of the free-spac
   try {
     seedArchives(g.root);
     place(g.root, "sibling");
+    stubFreeSpace(g.dir, 65 * 1024);
+    const refused = g.rung("ok", { RMD_STATE_BACKUP_KEEP: "2" });
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(g.read().reason!, /not enough free space/);
+    assert.equal(archivesOf(g.root).length, ARCHIVE_STAMPS.length);
+  } finally { rmSync(g.dir, { recursive: true, force: true }); }
+});
+
+test(`${PROOF}: W1-T16222 criterion 2: the free-space estimate leaves out every file the newest archive holds at the same path, size and mtime`, () => {
+  const place = (root: string, priorMtime: "same" | "older") => {
+    seedArchives(root);
+    const newest = join(root, "state-backups", `state-backup.${ARCHIVE_STAMPS[ARCHIVE_STAMPS.length - 1]}`);
+    for (const rel of ["review-records/o/r/pr-1/aaaa.json", "cache/blob.bin"]) {
+      for (const base of [join(root, "state"), newest]) {
+        mkdirSync(join(base, rel, ".."), { recursive: true });
+        writeFileSync(join(base, rel), Buffer.alloc(4 * MIB, 100));
+      }
+      const { mtime } = statSync(join(root, "state", rel));
+      const prior = priorMtime === "same" ? mtime : new Date(mtime.getTime() - 3_600_000);
+      utimesSync(join(newest, rel), prior, prior);
+    }
+  };
+  const f = fixture();
+  try {
+    place(f.root, "same");
+    // 65 MiB free: the margin and the live ledger fit; either 4 MiB file counted would not.
+    stubFreeSpace(f.dir, 65 * 1024);
+    const r = f.rung("ok", { RMD_STATE_BACKUP_KEEP: "2" });
+    assert.equal(r.status, 0, `an unchanged file the newest archive holds is linked, not counted: ${r.stderr}`);
+    assert.equal(f.read().result, "ok");
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  // The same bytes at an older mtime are copied, so they count and the same disk refuses.
+  const g = fixture();
+  try {
+    place(g.root, "older");
     stubFreeSpace(g.dir, 65 * 1024);
     const refused = g.rung("ok", { RMD_STATE_BACKUP_KEEP: "2" });
     assert.equal(refused.status, 1, refused.stderr);

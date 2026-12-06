@@ -2934,7 +2934,7 @@ function liveStateCopier(previous: string | undefined, opts: SnapshotStateOption
       }
       try {
         const st = statSync(src);
-        const prior = previous !== undefined && isLedgerArchiveRelPath(rel) ? join(previous, rel) : undefined;
+        const prior = previous !== undefined ? join(previous, rel) : undefined;
         const priorSt = prior !== undefined && existsSync(prior) ? statSync(prior) : undefined;
         if (prior !== undefined && priorSt?.size === st.size && Math.abs(priorSt.mtimeMs - st.mtimeMs) < 1) {
           mkdirSync(dirname(dst), { recursive: true });
