@@ -56,6 +56,8 @@ test("the scratch plan binds only rebuildable paths and only when switched on ov
     "-v", `${base}/remudero-coverage:/home/node/Remudero/.remudero-coverage`,
     "-v", `${base}/repos:/home/node/Remudero/repos`,
     "-v", `${base}/repos-coverage:/home/node/Remudero/repos/.remudero-coverage`,
+    "-v", `${base}/state-trees/proof-dependency-seeds:/home/node/Remudero/state/proof-dependency-seeds`,
+    "-v", `${base}/state-trees/daemon-slots:/home/node/Remudero/state/daemon-slots`,
     "-v", `${base}/read-model:/home/node/rmd-scratch/read-model`,
     "-v", `${base}/worker-homes:/home/node/rmd-scratch/worker-homes`,
     "-v", `${base}/containers/remudero-serve/tmp:/tmp`,
@@ -69,7 +71,7 @@ test("the scratch plan binds only rebuildable paths and only when switched on ov
   rmSync(h.env.RMD_SCRATCH_SWITCH);
   assert.deepEqual(plan(h).args, [], "no switch file: dark, exactly today's launch");
   assert.match(plan(h).note, /^NOTE off/);
-  assert.deepEqual(plan(h, { RMD_SCRATCH: "on" }).args.length, 24, "RMD_SCRATCH=on turns it on without the file");
+  assert.deepEqual(plan(h, { RMD_SCRATCH: "on" }).args.length, 28, "RMD_SCRATCH=on turns it on without the file");
   assert.deepEqual(plan(h, { RMD_SCRATCH: "on", RMD_SCRATCH_MOUNTS_FILE: join(h.root, "absent") }).args, [], "a scratch root that is not mounted would put worktrees on the OS disk");
   assert.match(plan(h, { RMD_SCRATCH: "on", RMD_SCRATCH_MOUNTS_FILE: join(h.root, "absent") }).note, /is not a mounted filesystem/);
   writeFileSync(h.env.RMD_SCRATCH_SWITCH, "");
