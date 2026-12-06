@@ -84,7 +84,9 @@ export function seedIsOpen(seed, uid = process.getuid?.(), exec = execFileSync, 
     if (seen === undefined) throw new Error('administrator open-file scan required (or a seed store only its owner can enter)');
     return seen;
   }
-  try { return exec(process.platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof', ['-nP', '+D', seed], { encoding: 'utf8', timeout: 30_000 }).trim().length > 0; }
+  // stderr is captured, never inherited: macOS lsof warns on several lines about another account's private disk
+  // image, and a failed scan reaches its caller only as this error's message (W1-T16224).
+  try { return exec(process.platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof', ['-nP', '+D', seed], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().length > 0; }
   catch (error) { if (error.status === 1 && !error.stdout?.length && !error.stderr?.length) return false; throw error; }
 }
 

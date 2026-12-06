@@ -5,11 +5,13 @@
  */
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 // @ts-expect-error -- standalone .mjs tool is outside tsconfig and has no declarations.
 import { main, retireSeedsAfterPrime } from "#scripts/dependency-seeds.mjs";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /** A store with one seed last used `ageHours` ago per key. */
 function store(t: { after: (fn: () => void) => void }, ages: Record<string, number>) {
@@ -83,4 +85,26 @@ test("W1-T16224 criterion 2: a sweep that cannot run reports why and never fails
     assert.equal(main(["prime", "/checkout", "--root", dir], { materialize: () => primed, retire: refused }), 0);
   } finally { console.log = out; console.error = err; }
   assert.deepEqual(errors.map(line => JSON.parse(line)), [{ seed_retire: { error: "not a dependency seed store" } }]);
+});
+
+test("W1-T16224 criterion 2: a real open-file scan that fails with multiline warnings leaves exactly one retirement stderr line", (t) => {
+  const seed = "d".repeat(64);
+  const dir = store(t, { [seed]: 7 * 24 });
+  const bin = join(dir, "..", "bin");
+  mkdirSync(bin);
+  // a scanner that warns on several lines and finds nothing, as macOS lsof does beside another account's disk image
+  writeFileSync(join(bin, "lsof"), "#!/bin/sh\necho 'lsof: WARNING: cannot stat hfs file system /Volumes/x' >&2\necho '      Output information may be incomplete.' >&2\nexit 1\n", { mode: 0o755 });
+  const script = `const m = await import(${JSON.stringify(join(REPO_ROOT, "scripts/dependency-seeds.mjs"))}); m.retireSeedsAfterPrime(process.argv[1]);`;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, dir], {
+    cwd: REPO_ROOT, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+  });
+  assert.equal(child.status, 0, child.stderr);
+  const lines = child.stderr.split("\n").filter(Boolean);
+  assert.equal(lines.length, 1, `one stderr line, got: ${child.stderr}`);
+  const { seed_retire } = JSON.parse(lines[0]!);
+  assert.deepEqual(seed_retire.retired, []);
+  assert.equal(seed_retire.kept, 1);
+  const [reason] = Object.keys(seed_retire.reasons);
+  assert.match(reason!, /^unverified: .*WARNING/s, "the scan's warning is the kept seed's reason, inside the one line");
+  assert.equal(existsSync(join(dir, seed)), true, "a seed the scan could not clear is kept");
 });
