@@ -5,8 +5,8 @@ import { openLedgerUnion } from "./ledger-union.js";
 
 /**
  * W1-T16040: scores W1-T16022's advisory `ci_risk.scored` rows against what CI then did. Each head's newest scored
- * row is joined to the conclusion of that head's first CI workflow run that passed or failed. Read-only: it writes no ledger
- * row and nothing gates, routes or reviews on it.
+ * row is joined to the conclusion of that head's first CI workflow run that passed or failed. It writes no ledger row of its own
+ * (the dispatcher's cli.invoked row is every verb's) and nothing gates, routes or reviews on it.
  */
 
 /** What CI did at one head: its first deciding run's result, still running, or no deciding run at all. */
@@ -175,7 +175,7 @@ export function ciRiskReadoutLines(readout: CiRiskReadout): string[] {
 }
 
 /** `rmd ci-risk-readout [--since <iso>] [--json]` (wired in run-task.ts). Exit 0 printed, 1 no instance config, 2 bad
- *  usage. Read-only: it writes no ledger row. */
+ *  usage. It writes nothing of its own; the dispatcher's one cli.invoked row per invocation is every verb's. */
 export async function ciRiskReadoutCommand(rest: string[], opts: {
   resolveStateDir: () => string | undefined; syntax: string; resolveSelf: () => { owner: string; repo: string };
   readCi?: CiRiskCiReader; out?: (line: string) => void;

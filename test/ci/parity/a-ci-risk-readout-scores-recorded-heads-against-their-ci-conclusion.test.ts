@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -65,6 +65,7 @@ test("W1-T16040 criterion 1: the readout joins each scored head to its first com
   assert.deepEqual((await readCiRiskRows(root)).map((row) => row.head_sha), [sha(1), sha(2)]);
   assert.deepEqual((await readCiRiskRows(root, Date.parse("2026-12-04T00:00:00Z"))).map((row) => row.head_sha), [sha(2)]);
 
+  const ledgerBefore = readFileSync(join(root, "ledger.ndjson"), "utf8");
   const printed: string[] = [];
   const ok = await ciRiskReadoutCommand(["--since", "2026-12-04T00:00:00Z"], {
     resolveStateDir: () => root, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }), readCi: readerOf(new Map([[sha(2), { state: "passed" }]])), out: (line) => printed.push(line),
@@ -77,6 +78,7 @@ test("W1-T16040 criterion 1: the readout joins each scored head to its first com
   assert.equal(JSON.parse(json[0]!).counts.unreadErrors, 2);
   assert.equal(await ciRiskReadoutCommand(["--since", "soon"], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }) }), 2);
   assert.equal(await ciRiskReadoutCommand(["--bogus"], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }) }), 2);
+  assert.equal(readFileSync(join(root, "ledger.ndjson"), "utf8"), ledgerBefore, "the readout writes no ledger row of its own");
   assert.equal(await ciRiskReadoutCommand([], { resolveStateDir: () => undefined, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }) }), 1);
   // The real GitHub reader is built for the resolved repository; with no scored row it is never called.
   rmSync(join(root, "ledger.ndjson"));
