@@ -4,18 +4,27 @@
 // children failed every decision replay with ERR_MODULE_NOT_FOUND .../dist/child-entries/status.js, withholding
 // verdicts. The two modules' functions are now injected by the callers that already import them.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { parse, tokenizer, type AnyNode } from "acorn";
 import * as review from "#src/lib/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const requireFromHere = createRequire(import.meta.url);
+const { isMainModule } = requireFromHere("#scripts/lib/argv.mjs") as {
+  isMainModule(moduleUrl: string, argv1: string): boolean;
+};
 const build = requireFromHere(join(REPO_ROOT, "scripts", "build-child-entries.mjs")) as {
   CHILD_ENTRIES: readonly { name: string; source: string }[];
+  OUT_DIR: string;
+  buildChildEntries(options: { outDir: string; layoutDir: string; workers: string[] }): Promise<{
+    entries: { name: string; bundle: string }[];
+  }>;
 };
 const esbuild = requireFromHere("esbuild") as typeof import("esbuild");
 
@@ -30,7 +39,147 @@ function computedRelativeImports(text: string): string[] {
   return found;
 }
 
-test("no child-entry bundle loads a module by a computed relative specifier", async () => {
+function runtimeTypeScriptRequires(text: string, inactive?: { start: number; end: number }): string[] {
+  const bundle = parse(text, { ecmaVersion: "latest", sourceType: "module" });
+  const createRequireNames = new Set<string>();
+  for (const statement of bundle.body) {
+    if (statement.type !== "ImportDeclaration" || !["node:module", "module"].includes(String(statement.source.value))) continue;
+    for (const specifier of statement.specifiers) {
+      if (specifier.type === "ImportSpecifier" && specifier.imported.type === "Identifier" && specifier.imported.name === "createRequire") {
+        createRequireNames.add(specifier.local.name);
+      }
+    }
+  }
+
+  function isCreateRequireCall(node: AnyNode | null | undefined): boolean {
+    return node?.type === "CallExpression" && node.callee.type === "Identifier" && createRequireNames.has(node.callee.name);
+  }
+
+  const found: string[] = [];
+  type RequireBinding = (name: string) => boolean;
+  function visit(value: unknown, isBoundRequire: RequireBinding): void {
+    if (Array.isArray(value)) {
+      for (const child of value) visit(child, isBoundRequire);
+      return;
+    }
+    if (value === null || typeof value !== "object" || !("type" in value)) return;
+    const node = value as AnyNode;
+    if (inactive && node.type === "FunctionDeclaration" && node.start === inactive.start && node.end === inactive.end) return;
+    if (node.type === "Program" || node.type === "BlockStatement") {
+      const locals = new Map<string, boolean>();
+      for (const statement of node.body) {
+        if (statement.type !== "VariableDeclaration") continue;
+        for (const declaration of statement.declarations) {
+          if (declaration.id.type === "Identifier") {
+            locals.set(declaration.id.name, isCreateRequireCall(declaration.init));
+          }
+        }
+      }
+      if (locals.size > 0) {
+        const outerBinding = isBoundRequire;
+        isBoundRequire = (name) => locals.get(name) ?? outerBinding(name);
+      }
+    }
+    if (node.type === "CallExpression") {
+      const { callee } = node;
+      const [specifier] = node.arguments;
+      if (specifier?.type === "Literal" && typeof specifier.value === "string" &&
+          (/\.[cm]?ts$/.test(specifier.value) || /^\.\.?\/src\//.test(specifier.value))) {
+        // esbuild emits __require for a CommonJS require that remains external in an ESM bundle.
+        const namedRequire = callee.type === "Identifier" &&
+          (callee.name === "require" || callee.name === "__require" || isBoundRequire(callee.name));
+        if (namedRequire || isCreateRequireCall(callee)) found.push(text.slice(node.start, node.end));
+      }
+    }
+    for (const child of Object.values(node)) visit(child, isBoundRequire);
+  }
+  visit(bundle, () => false);
+  return found;
+}
+
+// The gate's standalone CLI can reach this fallback under tsx. In the actual bundle, its main-module
+// guard compares the gate's source URL to the child entry's source path, and the review call
+// supplies a non-null modules object. Check every emitted reference before marking the fallback inactive.
+function inactiveStandaloneLoader(text: string, source: string): { start: number; end: number } | undefined {
+  const fallback = /^function (loadOpsScopeReaderModules\d*)\(\) \{[\s\S]*?^\}/m.exec(text);
+  if (!fallback) return;
+  const loader = fallback[1]!;
+  const reader = "readOpsScopeAtMergeBase";
+  const main = new RegExp(`^function (main\\d*)\\([^\\n]*readOpsScope = ${reader} \\} = \\{\\}\\) \\{`, "m").exec(text)?.[1];
+  const gateUrl = /^ *(?:var )?(\w+) = new URL\("\.\.\/\.\.\/scripts\/acceptance-author-gate\.mjs", __rmd_bundle_url\)\.href;$/m.exec(text)?.[1];
+  const entryPath = join(REPO_ROOT, source);
+  const gateSourceUrl = pathToFileURL(join(REPO_ROOT, "scripts/acceptance-author-gate.mjs")).href;
+  const entryRelativePath = relative(join(REPO_ROOT, build.OUT_DIR), entryPath);
+  if (!main || !gateUrl || isMainModule(gateSourceUrl, entryPath) || !text.includes(
+    `\nprocess.argv[1] = __rmd_fileURLToPath(new URL(${JSON.stringify(entryRelativePath)}, __rmd_bundle_url));\n`,
+  )) return;
+
+  const references = new Map([[loader, [] as number[]], [reader, [] as number[]], [main, [] as number[]]]);
+  for (const token of tokenizer(text, { ecmaVersion: "latest", sourceType: "module" })) {
+    if (token.type.label === "name" && "value" in token && typeof token.value === "string") {
+      references.get(token.value)?.push(token.start);
+    }
+  }
+  function hasOnlyReferences(name: string, contexts: string[]): boolean {
+    const known = contexts.map((context) => new RegExp(context, "dm").exec(text)?.indices?.[1]?.[0]);
+    const actual = references.get(name)!;
+    return actual.length === known.length && actual.every((position) => known.includes(position));
+  }
+  if (hasOnlyReferences(loader, [
+    `^function (${loader})\\(\\)`, `__name\\((${loader}),`,
+    `^  return readOpsScopeFromSharedCatalog\\([^\\n]*, modules \\?\\? (${loader})\\(\\)\\);`,
+  ]) && hasOnlyReferences(reader, [
+    `^async function (${reader})\\([^\\n]*, modules\\) \\{`, `__name\\((${reader}),`,
+    `^function ${main}\\([^\\n]*readOpsScope = (${reader}) \\} = \\{\\}\\) \\{`,
+    `^  return (${reader})\\(\\n(?:    \\w+,\\n){5}    \\{[^\\n]+\\}\\n  \\);`,
+  ]) && hasOnlyReferences(main, [
+    `^function (${main})\\(`, `__name\\((${main}),`,
+    `^ *if \\(isMainModule\\(${gateUrl}\\)\\) \\{\\n +(${main})\\(process\\.argv\\.slice\\(2\\)\\);`,
+  ])) {
+    return { start: fallback.index, end: fallback.index + fallback[0].length };
+  }
+}
+
+test("W1-T16054 criterion 1: detects createRequire calls and external requires of TypeScript sources", async () => {
+  const historicalLoad = `
+    const requireFromRepo = createRequire(join(REPO_ROOT, "package.json"));
+    requireFromRepo("./src/lib/feedback.ts");
+  `;
+  assert.deepEqual(runtimeTypeScriptRequires(`
+    import { createRequire } from "node:module";
+    ${historicalLoad}
+  `), ['requireFromRepo("./src/lib/feedback.ts")']);
+  const result = await esbuild.build({
+    stdin: { contents: `
+      import { createRequire, createRequire as makeRequire } from "node:module";
+      ${historicalLoad}
+      makeRequire(join(REPO_ROOT, "package.json"))("./src/lib/feedback.ts");
+      makeRequire(import.meta.url)("../src/lib/extensionless");
+      require("./external.ts");
+      require("./external.mts");
+      require("./external.cts");
+    ` },
+    external: ["./external.ts", "./external.mts", "./external.cts"],
+    bundle: true, platform: "node", format: "esm", write: false,
+  });
+  assert.deepEqual(runtimeTypeScriptRequires(result.outputFiles[0]!.text), [
+    'requireFromRepo("./src/lib/feedback.ts")',
+    'makeRequire(join(REPO_ROOT, "package.json"))("./src/lib/feedback.ts")',
+    'makeRequire(import.meta.url)("../src/lib/extensionless")',
+    '__require("./external.ts")',
+    '__require("./external.mts")',
+    '__require("./external.cts")',
+  ]);
+});
+
+test("W1-T16054 criterion 2: allows TypeScript paths as data and checks every child-entry bundle", async () => {
+  assert.deepEqual(runtimeTypeScriptRequires(`
+    const message = 'Unable to run require("./src/lib/feedback.ts")';
+    const files = ["./src/lib/feedback.ts", "../src/lib/extensionless"];
+    spawn("node", ["--import", "tsx", "scripts/diff-class.mjs", "./src/lib/feedback.ts"]);
+    const scriptUrl = pathToFileURL(p).href;
+    await import(scriptUrl);
+  `), []);
   // Positive control: the detector sees the defect's own shape and passes an absolute, runtime-built URL.
   assert.deepEqual(computedRelativeImports('const statusModule = "./status.js";\nawait import(statusModule);'),
     ['statusModule = "./status.js"']);
@@ -38,15 +187,22 @@ test("no child-entry bundle loads a module by a computed relative specifier", as
   assert.ok(build.CHILD_ENTRIES.length > 0, "the build script names its child entries");
   const outdir = mkdtempSync(join(tmpdir(), "rmd-bundle-specifiers-"));
   try {
-    for (const entry of build.CHILD_ENTRIES) {
-      const result = await esbuild.build({
-        entryPoints: [join(REPO_ROOT, entry.source)], bundle: true, platform: "node", format: "esm",
-        packages: "external", write: false, logLevel: "silent", outdir,
-      });
-      const text = result.outputFiles.map((file) => file.text).join("\n");
+    const manifest = await build.buildChildEntries({ outDir: outdir, layoutDir: build.OUT_DIR, workers: [] });
+    assert.deepEqual(manifest.entries.map((entry) => entry.name), build.CHILD_ENTRIES.map((entry) => entry.name));
+    for (const [index, entry] of manifest.entries.entries()) {
+      const text = readFileSync(join(outdir, entry.bundle), "utf8");
+      const source = build.CHILD_ENTRIES[index]!.source;
       assert.ok(text.length > 0, `${entry.name} bundled`);
       assert.deepEqual(computedRelativeImports(text), [],
         `${entry.name}'s bundle resolves these relative to dist/child-entries/ at runtime, where no such module exists`);
+      const inactive = inactiveStandaloneLoader(text, source);
+      assert.deepEqual(runtimeTypeScriptRequires(text, inactive), [],
+        `${entry.name}'s bundle requires TypeScript source that is unavailable to the bundled child at runtime`);
+      if (inactive) {
+        const withoutModules = `${text}\nreadOpsScopeAtMergeBase("W1-T16054", "base", process.cwd());\n`;
+        assert.equal(inactiveStandaloneLoader(withoutModules, source), undefined,
+          "another caller that omits the static modules makes the standalone loader reachable");
+      }
     }
   } finally {
     rmSync(outdir, { recursive: true, force: true });
