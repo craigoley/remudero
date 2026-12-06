@@ -15,7 +15,7 @@ test("W1-T16030: a done record with no merged credit is held, where the same rec
     origin: "architect",
     files: ["src/lib/widget.ts"],
     acceptance: [{ claim: "Returns the widget", proof: "unit test: returns the widget" }],
-  }])), "dispatch plan fixture");
+  }]), "dispatch plan fixture");
   const noCredit = () => false;
   assert.deepEqual(runnableCandidates(planAt("queued"), noCredit, 5).map(({ id }) => id), ["W1-T1"]);
   const tally = tallyDispatchFilters();
