@@ -2,7 +2,6 @@ import { CI_RISK_SCORED_STEP } from "./ci-risk.js";
 import { unknownArgError } from "./cli-args.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { openLedgerUnion } from "./ledger-union.js";
-import { resolveOwnerRepo } from "./repo-location.js";
 
 /**
  * W1-T16040: scores W1-T16022's advisory `ci_risk.scored` rows against what CI then did. Each head's newest scored
@@ -178,7 +177,8 @@ export function ciRiskReadoutLines(readout: CiRiskReadout): string[] {
 /** `rmd ci-risk-readout [--since <iso>] [--json]` (wired in run-task.ts). Exit 0 printed, 1 no instance config, 2 bad
  *  usage. Read-only: it writes no ledger row. */
 export async function ciRiskReadoutCommand(rest: string[], opts: {
-  resolveStateDir: () => string | undefined; syntax: string; readCi?: CiRiskCiReader; out?: (line: string) => void;
+  resolveStateDir: () => string | undefined; syntax: string; resolveSelf: () => { owner: string; repo: string };
+  readCi?: CiRiskCiReader; out?: (line: string) => void;
 }): Promise<number> {
   const badArg = unknownArgError("ci-risk-readout", rest, ["--since"], ["--json"]);
   const sinceAt = rest.indexOf("--since");
@@ -194,7 +194,7 @@ export async function ciRiskReadoutCommand(rest: string[], opts: {
     console.error("rmd ci-risk-readout: no instance config on this host, so no ledger to read");
     return 1;
   }
-  const readCi = opts.readCi ?? ((self) => ciRiskCiReader(self.owner, self.repo))(resolveOwnerRepo());
+  const readCi = opts.readCi ?? ((self) => ciRiskCiReader(self.owner, self.repo))(opts.resolveSelf());
   const readout = await ciRiskReadout(await readCiRiskRows(stateDir, sinceMs), readCi);
   if (rest.includes("--json")) out(JSON.stringify(readout));
   else for (const line of ciRiskReadoutLines(readout)) out(line);

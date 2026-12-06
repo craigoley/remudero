@@ -67,20 +67,20 @@ test("W1-T16040 criterion 1: the readout joins each scored head to its first com
 
   const printed: string[] = [];
   const ok = await ciRiskReadoutCommand(["--since", "2026-12-04T00:00:00Z"], {
-    resolveStateDir: () => root, syntax: "rmd ci-risk-readout", readCi: readerOf(new Map([[sha(2), { state: "passed" }]])), out: (line) => printed.push(line),
+    resolveStateDir: () => root, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }), readCi: readerOf(new Map([[sha(2), { state: "passed" }]])), out: (line) => printed.push(line),
   });
   assert.equal(ok, 0);
   assert.match(printed[0]!, /1 heads \(1 scored, 0 diff unreadable\); CI passed 1, failed 0/);
   assert.match(printed.at(-1)!, /^insufficient: needs at least 20 failed and 20 passed heads; has 0 failed and 1 passed$/);
   const json: string[] = [];
-  assert.equal(await ciRiskReadoutCommand(["--json"], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout", readCi: readerOf(new Map()), out: (line) => json.push(line) }), 0);
+  assert.equal(await ciRiskReadoutCommand(["--json"], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }), readCi: readerOf(new Map()), out: (line) => json.push(line) }), 0);
   assert.equal(JSON.parse(json[0]!).counts.unreadErrors, 2);
-  assert.equal(await ciRiskReadoutCommand(["--since", "soon"], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout" }), 2);
-  assert.equal(await ciRiskReadoutCommand(["--bogus"], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout" }), 2);
-  assert.equal(await ciRiskReadoutCommand([], { resolveStateDir: () => undefined, syntax: "rmd ci-risk-readout" }), 1);
-  // The real GitHub reader is built from this checkout's remote; with no scored row it is never called.
+  assert.equal(await ciRiskReadoutCommand(["--since", "soon"], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }) }), 2);
+  assert.equal(await ciRiskReadoutCommand(["--bogus"], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }) }), 2);
+  assert.equal(await ciRiskReadoutCommand([], { resolveStateDir: () => undefined, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }) }), 1);
+  // The real GitHub reader is built for the resolved repository; with no scored row it is never called.
   rmSync(join(root, "ledger.ndjson"));
-  assert.equal(await ciRiskReadoutCommand([], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout", out: () => {} }), 0);
+  assert.equal(await ciRiskReadoutCommand([], { resolveStateDir: () => root, syntax: "rmd ci-risk-readout", resolveSelf: () => ({ owner: "o", repo: "r" }), out: () => {} }), 0);
 });
 
 test("W1-T16040 criterion 2: the readout reports AUC, top-decile failure rate and Brier, and says insufficient below 20 heads per class", async () => {
