@@ -1407,6 +1407,7 @@ import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
 import { printedReviewTriageScores, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
+import { ciRiskCiReader, ciRiskReadout, ciRiskReadoutLines, readCiRiskRows } from "./lib/ci-risk-readout.js";
 import {
   PROGRESS_WATCHDOG_READ_STEPS,
   captureDiagnosticsBundle,
@@ -15776,6 +15777,32 @@ export function worktreeCommand(rest: string[], opts: { repoDir?: string } = {})
  * writer half (`handRunCensus`, wired into `runMeasurementCadenceReport`'s own cadence instead) —
  * printing a census must never itself propose a routine.
  */
+/** W1-T16040: `rmd ci-risk-readout` — scores the advisory `ci_risk.scored` rows against each head's first CI result.
+ *  Read-only: it writes no ledger row. */
+export async function ciRiskReadoutCommand(rest: string[], opts: {
+  resolveStateDir?: () => string | undefined; readCi?: Parameters<typeof ciRiskReadout>[1]; out?: (line: string) => void;
+} = {}): Promise<number> {
+  const badArg = unknownArgError("ci-risk-readout", rest, ["--since"], ["--json"]);
+  const sinceAt = rest.indexOf("--since");
+  const sinceMs = sinceAt === -1 ? undefined : Date.parse(rest[sinceAt + 1] ?? "");
+  if (badArg || (sinceMs !== undefined && !Number.isFinite(sinceMs))) {
+    console.error(badArg ?? "rmd ci-risk-readout: --since needs an ISO date");
+    console.error(`usage: ${commandSyntax("ci-risk-readout")}`);
+    return 2;
+  }
+  const out = opts.out ?? ((line: string) => console.log(line));
+  const stateDir = (opts.resolveStateDir ?? instanceStateDirIfConfigured)();
+  if (stateDir === undefined) {
+    console.error("rmd ci-risk-readout: no instance config on this host, so no ledger to read");
+    return 1;
+  }
+  const readCi = opts.readCi ?? ((self) => ciRiskCiReader(self.owner, self.repo))(resolveOwnerRepo());
+  const readout = await ciRiskReadout(await readCiRiskRows(stateDir, sinceMs), readCi);
+  if (rest.includes("--json")) out(JSON.stringify(readout));
+  else for (const line of ciRiskReadoutLines(readout)) out(line);
+  return 0;
+}
+
 export function handRunsCommand(rest: string[], opts: { stateDir?: string } = {}): number {
   const badArg = unknownArgError("hand-runs", rest, [], []);
   if (badArg) {
@@ -45512,6 +45539,12 @@ const COMMANDS: readonly CommandSpec[] = [
     detail: "Phase 1 read model (the projector's per-instance node:sqlite store under <state>/read-model/). `rebuild` projects every rotation form of the instance's ledger (core's by default; another instance needs --ledger-dir) into a new generation file (<inst>.v<N>.g<gen>.sqlite), runs the consistency oracle over a closed window of --window-days (default 7) against the ledger union, checkpoints and closes the file, and only when the oracle agrees flips the <inst>.v<N>.current pointer (temp file, fsync, rename); no database file is ever renamed over one a connection holds open. It then fences the old generation's writer lease so a running worker reopens onto the new one, and deletes superseded generations only after a 10-minute grace with no live lease. A refused rebuild deletes its unpublished generation and leaves the pointer untouched. `status` prints each instance's current file and superseded generations, row counts (seen, fact, quarantine), generation, DB size, the lag of its newest applied row, core's live-file bytes behind, the lease holder and the last consistency outcome; --json for the raw shape. `switch projector on|off` or `switch <view> serve|shadow|off` writes <state>/read-model/switches.json atomically and appends a read_model.switch ledger row.",
   },
   {
+    name: "ci-risk-readout",
+    syntax: "rmd ci-risk-readout [--since <iso>] [--json]",
+    summary: "Score the advisory first-CI risk rows against what CI then did.",
+    detail: "W1-T16040: reads every ci_risk.scored row (W1-T16022) in the ledger union, keeps each head's newest scored row, and joins it to that head's first ci.yml run that is still going or ended success or failure, the label the history table was fitted on (a cancelled, skipped or timed-out run is passed over). It prints the heads counted apart (diff unreadable, CI still running, no CI run, CI unreadable), then AUC with a seeded 1,000-draw bootstrap interval, the top score decile's failure rate beside the base rate, and the Brier score; below 20 heads in either class it says insufficient. --since limits rows to that ISO time on; --json prints the raw shape. Read-only: no ledger row, no gate, no route. Exit 0 printed, 1 no instance config, 2 bad usage.",
+  },
+  {
     name: "hand-runs",
     syntax: "rmd hand-runs",
     summary: "Print which verb sequence the operator keeps hand-running, on demand.",
@@ -46757,6 +46790,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["memory-lint", (rest) => memoryLintCommand(rest)],
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
+  ["ci-risk-readout", async (rest) => await ciRiskReadoutCommand(rest)],
   ["hand-runs", (rest) => handRunsCommand(rest)],
   ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],

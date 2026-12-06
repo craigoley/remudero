@@ -54,6 +54,7 @@ usage:
   rmd benchmark-paid-pilot activate --request <request.json> --aa-report <aa-report.json> [--state-dir <dir>] [--json] | report --pilot <id> [--case-files <snapshot.json>] [--out <report.json>] [--state-dir <dir>] [--json] | pause|resume --pilot <id> [--note <text>] [--state-dir <dir>]   # Activate, report, pause or resume the approved $100/7-day paid pilot; only its paid arm pauses.
   rmd ledger-compact [--older-than <days> | --older-than-hours <hours>] [--max-sources <n>] [--dry-run]   # Compact one bounded window of old ledger rotations without losing a distinct row.
   rmd read-model rebuild [--instance <id>] [--ledger-dir <dir>] [--window-days <n>] | status [--json] | switch <projector|<view>> <mode>   # Rebuild, inspect or switch the serve read model projected from the ledger.
+  rmd ci-risk-readout [--since <iso>] [--json]   # Score the advisory first-CI risk rows against what CI then did.
   rmd hand-runs   # Print which verb sequence the operator keeps hand-running, on demand.
   rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores   # Ask one decision model one question set about one input, and print the row it wrote.
   rmd cash-reconcile --day <YYYY-MM-DD> --export <csv>   # Reconcile one UTC day of metered cash cost against an Azure actual-cost export.
@@ -546,6 +547,16 @@ rmd read-model rebuild [--instance <id>] [--ledger-dir <dir>] [--window-days <n>
 ```
 
 Phase 1 read model (the projector's per-instance node:sqlite store under <state>/read-model/). `rebuild` projects every rotation form of the instance's ledger (core's by default; another instance needs --ledger-dir) into a new generation file (<inst>.v<N>.g<gen>.sqlite), runs the consistency oracle over a closed window of --window-days (default 7) against the ledger union, checkpoints and closes the file, and only when the oracle agrees flips the <inst>.v<N>.current pointer (temp file, fsync, rename); no database file is ever renamed over one a connection holds open. It then fences the old generation's writer lease so a running worker reopens onto the new one, and deletes superseded generations only after a 10-minute grace with no live lease. A refused rebuild deletes its unpublished generation and leaves the pointer untouched. `status` prints each instance's current file and superseded generations, row counts (seen, fact, quarantine), generation, DB size, the lag of its newest applied row, core's live-file bytes behind, the lease holder and the last consistency outcome; --json for the raw shape. `switch projector on|off` or `switch <view> serve|shadow|off` writes <state>/read-model/switches.json atomically and appends a read_model.switch ledger row.
+
+### `rmd ci-risk-readout`
+
+Score the advisory first-CI risk rows against what CI then did.
+
+```
+rmd ci-risk-readout [--since <iso>] [--json]
+```
+
+W1-T16040: reads every ci_risk.scored row (W1-T16022) in the ledger union, keeps each head's newest scored row, and joins it to that head's first ci.yml run that is still going or ended success or failure, the label the history table was fitted on (a cancelled, skipped or timed-out run is passed over). It prints the heads counted apart (diff unreadable, CI still running, no CI run, CI unreadable), then AUC with a seeded 1,000-draw bootstrap interval, the top score decile's failure rate beside the base rate, and the Brier score; below 20 heads in either class it says insufficient. --since limits rows to that ISO time on; --json prints the raw shape. Read-only: no ledger row, no gate, no route. Exit 0 printed, 1 no instance config, 2 bad usage.
 
 ### `rmd hand-runs`
 
