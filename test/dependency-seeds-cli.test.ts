@@ -160,7 +160,7 @@ test("dependency seed CLI requires administrator scans and distinguishes no-open
   assert.equal(seedIsOpen("/seed", 0, exec), true);
   assert.equal(calls[0]?.[0], process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof");
   assert.deepEqual(calls[0]?.[1], ["-nP", "+D", "/seed"]);
-  assert.deepEqual(calls[0]?.[2], { encoding: "utf8", timeout: 30_000 });
+  assert.deepEqual(calls[0]?.[2], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
   assert.equal(seedIsOpen("/seed", 0, () => ""), false);
   assert.equal(seedIsOpen("/seed", 0, () => { throw Object.assign(new Error("none"), { status: 1, stdout: "", stderr: "" }); }), false);
   for (const evidence of [{ status: 2 }, { status: 1, stdout: "partial" }, { status: 1, stderr: "permission denied" }]) {
