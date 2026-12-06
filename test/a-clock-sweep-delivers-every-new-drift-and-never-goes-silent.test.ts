@@ -53,8 +53,21 @@ const sweepMod = (await import(scriptUrl("clock-sweep.mjs"))) as {
     touchedAt?: () => Map<string, number>;
     ceiling?: number;
     recorded?: string[];
+    readSuite?: (suite: string) => string;
+    writeJson?: (path: string, report: unknown) => void;
     log?: (m: string) => void;
     write?: (m: string) => void;
+  }) => number;
+};
+const aggregateSpecifier = "#scripts/clock-sweep-aggregate.mjs";
+const aggregateMod = (await import(aggregateSpecifier)) as {
+  main: (opts: {
+    argv: string[];
+    readFile: () => string;
+    derive: () => string[];
+    readSuite: () => string;
+    recorded: string[];
+    log: (m: string) => void;
   }) => number;
 };
 const { parseNewDrift, issueFor, deliverNewDrift, main: deliverMain } = deliverMod;
@@ -209,20 +222,74 @@ test("W1-T5033: a failed delivery exits 1, names the suite, and does not stop th
 });
 
 /** Capture what scripts/clock-sweep.mjs prints when `fails` decides which shifts fail. */
-function sweepOutput(fails: (days: number) => boolean): string {
+function sweepOutput(fails: (days: number) => boolean, source = "", title = "a case", sharded = false): string {
   const lines: string[] = [];
-  sweepMod.main({
-    argv: [],
-    derive: () => ["drifty"],
+  const derive = () => ["drifty"];
+  const readSuite = () => source;
+  let artifact: unknown;
+  const status = sweepMod.main({
+    argv: sharded ? ["--shard", "1/1", "--results-out", "fixture.json"] : [],
+    derive,
     touchedAt: () => new Map(),
-    run: (_s, days) => ({ failed: fails(days), output: fails(days) ? "not ok 1 - a case\n" : "" }),
+    run: (_s, days) => ({ failed: fails(days), output: fails(days) ? `not ok 1 - ${title}\n` : "" }),
     ceiling: 0,
     recorded: [],
+    readSuite,
+    writeJson: (_path, report) => { artifact = report; },
     log: (m) => lines.push(m),
     write: () => {},
   });
+  if (sharded) {
+    assert.equal(status, 0, "the shard records the failure and leaves the verdict to the aggregate");
+    assert.ok(artifact, "the shard produced its report");
+    assert.equal(aggregateMod.main({ argv: ["--dir", "fixture", "--shards", "1"],
+      readFile: () => JSON.stringify(artifact), derive, readSuite, recorded: [], log: (m) => lines.push(m),
+    }), 1);
+  }
   return lines.join("\n");
 }
+
+const likelyFix = (text: string): string => text.split("\n").find(line => /likely fix\s+:/.test(line)) ?? "";
+// Parsed as source by the diagnostic. The asserted deadline is a fixed date.
+const datedFixture = `test("expires from a fixed start", () => {
+  const deadline = Date.parse("2026-11-08T00:00:00.000Z");
+  assert.ok(Date.now() < deadline);
+});`;
+const childFixture = `test("compares a child clock", () => {
+  const realNow = Number(execFileSync("node", ["-p", "Date.now()"], { encoding: "utf8" }));
+  assert.ok(Math.abs(Date.now() - realNow) < DAY);
+});`;
+
+test("W1-T13358 criterion 1: a shifted child clock is named instead of an unrelated fixed date", () => {
+  const source = `${datedFixture}\n${childFixture}`;
+  for (const sharded of [false, true]) {
+    const hint = likelyFix(sweepOutput(days => days >= 7, source, "compares a child clock", sharded));
+    assert.match(hint, /child process.*script.*file system/i);
+    assert.doesNotMatch(hint, /date literal/i);
+  }
+  const filesystem = `test("uses file times", () => assert.ok(Date.now() - statSync(path).mtimeMs < DAY));`;
+  assert.match(likelyFix(sweepOutput(days => days >= 7, filesystem, "uses file times")), /file system/i);
+});
+
+test("W1-T13358 criterion 2: a failing comparison against a fixed date keeps the date-literal guidance", () => {
+  for (const sharded of [false, true]) {
+    const hint = likelyFix(sweepOutput(days => days >= 7, `${childFixture}\n${datedFixture}`, "expires from a fixed start", sharded));
+    assert.match(hint, /fixture holds a DATE LITERAL compared against a real clock/);
+  }
+});
+
+test("clock-sweep advice keeps mixed or unmatched evidence uncertain and names ordinary failures separately", () => {
+  const source = `${datedFixture}\n${childFixture}`;
+  const missing = likelyFix(sweepOutput(days => days >= 7, source, "a test outside the readable source"));
+  assert.match(missing, /could not tell.*date literal.*child process/i);
+  const malformed = likelyFix(sweepOutput(days => days >= 7, 'test("truncated fixture", () => {', "truncated fixture"));
+  assert.match(malformed, /could not tell.*date literal.*child process/i);
+  const mixed = datedFixture.replace("const deadline", 'execFileSync("node", ["-p", "Date.now()"]);\n  const deadline');
+  assert.match(likelyFix(sweepOutput(days => days >= 7, mixed, "expires from a fixed start")), /could not tell.*date literal.*child process/i);
+  const today = likelyFix(sweepOutput(() => true, source, "compares a child clock"));
+  assert.match(today, /no clock shift/i);
+  assert.doesNotMatch(today, /date literal/i);
+});
 
 test("W1-T5033: a failure at +0 days is reported as not clock drift", () => {
   const text = sweepOutput(() => true);
