@@ -29768,7 +29768,10 @@ async function runSweepPinned(
           `${due.runningImageSha.slice(0, 7)} is running now — re-reviewing the unchanged head once on it`;
       }
     }
+    // W1-T13535: a required check that is red already blocks the merge and belongs to the fix lane; a reviewer-code requeue
+    // here replaced its blocked-fixable disposition with a wait while the red went unowned.
     const codeAdvance = deps.reviewerCodeAdvance && !deps.dryRun && REVIEWER_CODE_REQUEUE_DISPOSITIONS.has(disposition) &&
+      !(disposition === "blocked-fixable" && isBlockedCi(pr)) &&
       (pr.checksState === "green" || pr.checksState === "pending") ? await reviewerCodeRequeue(pr, ledgerLines, deps.reviewerCodeAdvance,
       { ledgerPath: deps.ledgerPath, runId: deps.runId, ts: clockFromMillisFn(() => now).iso(), append: appendLine,
         admitting: deps.actionable?.("post-review") !== false && !deps.dryRun }) : undefined;
