@@ -39,6 +39,8 @@ import { defaultPreflightSpawn, type PreflightSpawn } from "./commit-message.js"
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { detectUsageLimitRefusal, type UsageLimitRefusal } from "./classify.js";
+import { resetBudget, windowHoursToReset, type ResetBudget } from "./expiring-budget.js";
+export { windowHoursToReset } from "./expiring-budget.js";
 import { fixedClock, loopAvailableDeadline, systemClock, type Clock } from "./clock.js";
 import { RmdError } from "./errors.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, recordedWorktreeGitDir } from "./worktree-git.js";
@@ -302,6 +304,7 @@ export interface ProviderCapacityWindow {
   name: string;
   usedPercent: number;
   resetsAt?: number | string;
+  windowDurationMins?: number;
 }
 
 export interface ProviderCapacity {
@@ -426,7 +429,7 @@ export interface ProviderSelection {
   provider: WorkerProviderId;
   capacity: ProviderCapacity;
   tightestRemainingPercent: number;
-  /** Squared usable headroom after reserve; present on every live selector result. */
+  /** Squared usable headroom, or squared usable headroom per hour in a reset-aware draw. */
   allocationWeight?: number;
   /** Intended share among the eligible providers at this decision point. */
   allocationSharePercent?: number;
@@ -434,6 +437,7 @@ export interface ProviderSelection {
   draw?: RoutingDraw;
   /** W1-T10382: present when no subscription had headroom and Codex credits carry this spawn. */
   lane?: ProviderLane;
+  resetAware?: Array<ResetBudget & { provider: WorkerProviderId }>;
 }
 
 export interface ProviderWindowConsumption {
@@ -641,16 +645,6 @@ export interface ProviderHeadroomTiming {
   policy: HeadroomPolicy;
 }
 
-// Human `/usage` reset text is not an instant, so it stays on the strict rung.
-const ISO_RESET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
-
-/** Hours to a reset given as ISO (claude) or epoch seconds (codex), else `null`. */
-export function windowHoursToReset(resetsAt: number | string | undefined, nowMs: number): number | null {
-  const resetMs = typeof resetsAt === "number" ? resetsAt * 1000
-    : typeof resetsAt === "string" && ISO_RESET.test(resetsAt.trim()) ? Date.parse(resetsAt.trim()) : Number.NaN;
-  return Number.isFinite(resetMs) && Number.isFinite(nowMs) ? (resetMs - nowMs) / 3_600_000 : null;
-}
-
 /** A window's admission ceiling: the flat reserve, unless its known future reset is on a rung above the
  * curve's catch-all (the final day), which then binds when higher. */
 export function windowReserveCeiling(window: Pick<ProviderCapacityWindow, "resetsAt">, reservePercent: number,
@@ -737,6 +731,7 @@ function resolveRoutingDraw(source: number | RoutingDrawSeed): { value: number; 
 
 /**
  * Select across eligible subscriptions in proportion to squared usable tight-window headroom.
+ * When measured headroom would expire, weigh it by the time left to spend it.
  * Unreadable providers and providers at the reserve boundary are excluded before weighting. The
  * pick is ONE draw over those weights (see {@link ROUTING_DRAW_METHOD}); a number is taken as the
  * drawn value itself, which is the test seam and the single-candidate path.
@@ -747,6 +742,7 @@ export function selectWorkerProvider(
   draw: number | RoutingDrawSeed = 0,
   mixing?: ProviderMixing,
   timing?: ProviderHeadroomTiming,
+  nowMs = timing?.nowMs,
 ): ProviderSelection {
   const admitted = capacities
     .map((capacity) => ({ capacity, lane: providerEligibility(capacity, reservePercent, timing) }))
@@ -766,6 +762,25 @@ export function selectWorkerProvider(
     })
     .sort((a, b) => b.tightestRemainingPercent - a.tightestRemainingPercent);
   if (eligible.length === 0) throw new ProviderCapacityBlockedError(capacities);
+  let resetAware: ProviderSelection["resetAware"];
+  if (nowMs !== undefined && headroom.length > 0) {
+    const budgets = eligible.map(({ provider, capacity }) => {
+      const window = providerAllocationWindows(capacity).reduce<ProviderCapacityWindow | undefined>((tightest, next) =>
+        !tightest || next.usedPercent > tightest.usedPercent ? next : tightest, undefined);
+      const measured = window?.windowDurationMins === undefined && window
+        ? capacity.windows.find((candidate) => candidate.name === window.name && candidate.resetsAt === window.resetsAt &&
+          candidate.usedPercent === window.usedPercent) ?? window
+        : window;
+      const budget = measured && resetBudget(measured, reservePercent, nowMs, { creditsLane: false });
+      return budget && { provider, ...budget };
+    });
+    if (budgets.every((budget) => budget !== undefined) && budgets.some((budget) => budget.leftAtReset > 0)) {
+      resetAware = budgets;
+      for (const [index, budget] of budgets.entries()) {
+        eligible[index].allocationWeight = (Math.max(1, budget.usableBudget) / budget.hoursToReset) ** 2;
+      }
+    }
+  }
   const headroomTotal = eligible.reduce((sum, item) => sum + item.allocationWeight, 0);
   const mixed = mixing ? mixedProbabilities(eligible, headroomTotal, mixing) : undefined;
   // The walk's weights ARE the probabilities when a mixing is present, else the headroom weights themselves.
@@ -787,6 +802,7 @@ export function selectWorkerProvider(
     walkWeight: walkWeight(item, index),
     allocationSharePercent: walkWeight(item, index) / totalWeight * 100,
     draw: recorded,
+    ...(resetAware ? { resetAware } : {}),
   }));
   // The walk's order moves no probability; an experiment fixes it so one task-keyed value reads as one arm.
   const rank = (provider: WorkerProviderId) => {
@@ -891,7 +907,13 @@ export function queuedUpgradeAllocation(
 }
 
 function claudeWeeklyWindows(weekly: readonly WeeklyWindow[]): ProviderCapacityWindow[] {
-  return weekly.map((window) => ({ name: `weekly (${window.label})`, usedPercent: window.percentUsed, resetsAt: window.resetsAt }));
+  return weekly.map((window) => ({ name: `weekly (${window.label})`, usedPercent: window.percentUsed,
+    resetsAt: window.resetsAt, windowDurationMins: 10_080 }));
+}
+
+function claudeAllocationWindows(weekly: ProviderCapacityWindow[]): ProviderCapacityWindow[] {
+  // The allocation projection keeps its existing shape. The physical window carries its duration.
+  return weekly.filter(validCapacityWindow).map(({ windowDurationMins: _duration, ...window }) => window);
 }
 
 export function claudeCapacityFromUsageCase(reading: SdkUsageCase, accountLabel?: string): ProviderCapacity {
@@ -900,7 +922,7 @@ export function claudeCapacityFromUsageCase(reading: SdkUsageCase, accountLabel?
     return { provider: "claude", readable: false, windows: [], detail: `capacity unreadable: ${reading.kind}` };
   }
   const windows = claudeWeeklyWindows(reading.weekly);
-  const valid = windows.filter(validCapacityWindow);
+  const valid = claudeAllocationWindows(windows);
   return {
     provider: "claude",
     readable: true,
@@ -920,7 +942,7 @@ export function claudeCapacityFromUsage(
     return claudeCapacityFromUsageCase({ kind: "weekly-only", weekly: snapshot.weekly, billingMode: snapshot.billingMode }, accountLabel);
   }
   const weeklyWindows = claudeWeeklyWindows(snapshot.weekly);
-  const validWeeklyWindows = weeklyWindows.filter(validCapacityWindow);
+  const validWeeklyWindows = claudeAllocationWindows(weeklyWindows);
   return {
     provider: "claude",
     readable: true,
@@ -928,7 +950,7 @@ export function claudeCapacityFromUsage(
     // rows never has to know which provider produced which format.
     ...(accountLabel ? { accountLabel } : {}),
     windows: [
-      { name: "session (5h)", usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt },
+      { name: "session (5h)", usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt, windowDurationMins: 300 },
       ...weeklyWindows,
     ],
     ...(validWeeklyWindows.length > 0 ? { allocationWindows: validWeeklyWindows } : {}),
@@ -1539,6 +1561,8 @@ function capacityFromBucket(bucket: CodexRateLimitBucket | undefined, accountLab
       name: `${label} ${kind}${duration}`,
       usedPercent: window.usedPercent,
       ...(typeof window.resetsAt === "number" || typeof window.resetsAt === "string" ? { resetsAt: window.resetsAt } : {}),
+      ...(typeof window.windowDurationMins === "number" && window.windowDurationMins > 0 && Number.isFinite(window.windowDurationMins)
+        ? { windowDurationMins: window.windowDurationMins } : {}),
     });
   }
   if (windows.length === 0) return { provider: "codex", readable: false, windows: [], detail: "no usable rate-limit windows" };

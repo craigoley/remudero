@@ -682,6 +682,7 @@ import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
+import { expiringBudgetAdmission } from "./lib/expiring-budget.js";
 import { selectedRegistryShadowMain } from "./selected-registry-shadow-main.js";
 import { recordEscalationIntakeOutcome } from "./lib/escalation-correspondence.js";
 import { readPlanBase } from "./lib/plan-base-reader.js";
@@ -26686,7 +26687,7 @@ function queueGovernorGateFor(
   now: () => number = Date.now,
   readQueuePressure: typeof productionFixPressure = productionFixPressure,
 ): QueueGovernorGate {
-  let admission: QueueGovernorResult | undefined;
+  let admission: (QueueGovernorResult & { expiringLanes?: number }) | undefined;
   let fixRounds: FixRoundReader | undefined;
   // W1-T13990: the dwell's fix rounds come from the ledger union, read off the loop; the live lines add newer rows, and
   // this process's fix registry adds the rounds it admitted that are still running.
@@ -26714,6 +26715,19 @@ function queueGovernorGateFor(
       adaptiveBound: adaptive.adaptiveBound,
       headroomFraction: adaptive.headroomFraction,
     });
+    const expiring = expiringBudgetAdmission(lines, nowMs, {
+      laneCount: policy.dispatchLanes, baseWipLimit: policy.wipLimit, ownedOpen: owned,
+      stuck: result.stuckOwnedCount ?? 0, windowMinutes: policy.queueGovernorFlowWindowMinutes,
+      hold: result.pressureHeld ? "queue-pressure-held" : result.tier !== "draining" ? "queue-not-draining" : undefined,
+    });
+    // Rotation can archive a cash assignment that still belongs to the live flow window.
+    const flowStart = nowMs - policy.queueGovernorFlowWindowMinutes * 60_000;
+    const rotatedInWindow = expiring.extraLanes > 0 && readdirSync(dirname(ledgerPath)).some((name) =>
+      Date.parse(rotationStampIso(name) ?? "") >= flowStart);
+    const extraLanes = rotatedInWindow ? 0 : expiring.extraLanes;
+    appendLedger(ledgerPath, { run_id: runId, task_id: "GOVERNOR", step: "dispatch.expiring_budget",
+      tier: result.tier, providers: expiring.providers, extra_lanes: extraLanes,
+      reason: rotatedInWindow ? "assignment-history-rotated" : expiring.reason });
     appendLedger(ledgerPath, { run_id: runId, task_id: "GOVERNOR", step: "dispatch_wip_observed",
       observed_open_count: owned, measured_bound: result.measuredBound, wip_limit: result.wipLimit,
       trailing_merged_count: flow.trailingMergedCount, trailing_opened_count: flow.trailingOpenedCount,
@@ -26725,7 +26739,7 @@ function queueGovernorGateFor(
       ...(adaptive.headroomFallback !== undefined ? { headroom_fallback: adaptive.headroomFallback } : {}),
       tier: result.tier, deferred: result.deferred });
     if (!result.deferred) {
-      admission = result;
+      admission = result.tier === "draining" ? { ...result, expiringLanes: extraLanes } : result;
       if (owned >= policy.wipLimit) {
         appendLedger(ledgerPath, {
           run_id: runId, task_id: "GOVERNOR", step: "dispatch_admitted_adaptive_wip",
@@ -26747,7 +26761,10 @@ function queueGovernorGateFor(
 
 /** The queue gate plus the reading behind its latest admission, which sizes the lane budget so a
  *  pass the adaptive bound admits is never sized to zero against the static `wipLimit`. */
-type QueueGovernorGate = (() => QueueGovernorResult | undefined) & { readAdmission: () => QueueGovernorResult | undefined; readFixRounds?: FixRoundReader };
+type QueueGovernorGate = (() => QueueGovernorResult | undefined) & {
+  readAdmission: () => (QueueGovernorResult & { expiringLanes?: number }) | undefined;
+  readFixRounds?: FixRoundReader;
+};
 
 /** W1-T3144 — bridge the complete open-board observation already made inside `projectPlan` to the
  * dispatch governor. Gateways without the optional batch method retain the historical projection

@@ -521,7 +521,7 @@ function providerExclusionCandidates(
   };
 }
 
-/** Apply the same exclusion rule as spawnWorker's auction so the no-alternative fallback stays testable. */
+/** Apply spawnWorker's exclusion rule and pass its decision clock to the auction. */
 export function selectWorkerProviderWithExclusions(
   capacities: ProviderCapacity[],
   policy: EffectiveProviderRoutingPolicy,
@@ -573,6 +573,7 @@ export interface WorkerSelectionAssignment {
     cash_deferred?: CashAdmissionDecision;
     tightestRemainingPercent?: number;
     allocationSharePercent?: number;
+    reset_aware?: ProviderSelection["resetAware"];
     preferenceBypass?: { provider: WorkerProviderId; reason: string };
     /** Present when the requested capability's declared preference governed an automatic auction. W1-T14298:
      * `stoodAside` names why it returned the spawn to the headroom auction instead. */
@@ -589,7 +590,7 @@ export interface WorkerSelectionAssignment {
     readable: boolean;
     model?: string;
     effort?: string;
-    windows: Array<{ name: string; usedPercent: number; resetsAt?: number | string }>;
+    windows: ProviderCapacity["windows"];
     modelDecision?: {
       requestedCapability: CodexModelTier;
       capabilityOverride?: NonNullable<ProviderCapacity["modelDecision"]>["capabilityOverride"];
@@ -1855,6 +1856,7 @@ function selectionCandidateSnapshot(capacity: ProviderCapacity): WorkerSelection
       name: window.name,
       usedPercent: window.usedPercent,
       ...(window.resetsAt !== undefined ? { resetsAt: window.resetsAt } : {}),
+      ...(window.windowDurationMins !== undefined ? { windowDurationMins: window.windowDurationMins } : {}),
     })),
     ...(decision
       ? {
@@ -1940,6 +1942,7 @@ export function workerSelectionAssignment(
       ...(input.selection?.allocationSharePercent !== undefined
         ? { allocationSharePercent: input.selection.allocationSharePercent }
         : {}),
+      ...(input.selection?.resetAware ? { reset_aware: input.selection.resetAware } : {}),
       ...(input.preferenceBypass ? { preferenceBypass: input.preferenceBypass } : {}),
       ...(input.capabilityPreference ? { capabilityPreference: input.capabilityPreference } : {}),
       ...(input.rolePreference ? { rolePreference: input.rolePreference } : {}),
