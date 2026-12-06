@@ -700,7 +700,6 @@ import {
   provisionInstallRoot,
   resolveInstallRoot,
   validateDeployStateRoot,
-  type InstallRootConfigLike,
 } from "./lib/install-root.js";
 import { buildStatusBoard, deriveDispatchCadence, deriveQueueHead, renderStatusBoardText, type ServiceName } from "./lib/status-board.js";
 import { readCoverageNightlySummary } from "./lib/coverage-nightly-intake.js";
@@ -1599,7 +1598,7 @@ import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, 
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
 import { classifyGrepZeroHit } from "./lib/grep-zero-cause.js";
-import { loadMounts, mountsPath, MountsMissingError, resolveMount, resolveMountForClass, type Mount, type Mounts } from "./lib/mounts.js";
+import { loadMounts, loadMountsWithFallback, mountsPath, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
 import { runFixSelfCheckWith, type FixSelfCheckRunArgs } from "./lib/fix-self-check.js";
 import { loadMountHeadroomCells, MountSweepChildError, resolveMountExplorationDispatch as exploreMount } from "./lib/mount-exploration.js";
 import {
@@ -37925,30 +37924,6 @@ const PLAN_WORKER_TOOLS = ["Read", "Write", "Edit", "Grep", "Glob", "WebSearch",
  */
 export const PLAN_MAX_NEW_TASKS = 5;
 
-/**
- * The mounts table `rmd plan` runs with (W1-T15901): the target checkout's own `.remudero/mounts.yaml`
- * when it has one, otherwise the instance install root's, which is the table the daemon already runs
- * this instance with. A product repository (remudero-site, oley-arcade) carries no `.remudero/`, so
- * reading only the checkout refused every operator plan there. Only a confirmed ABSENT checkout table
- * falls through: a malformed one, or a Tier Invariant violation, still throws as before. With neither
- * table present it refuses with {@link MountsMissingError} naming both paths.
- */
-export function planMountsTable(checkoutRoot: string, config: InstallRootConfigLike): Mounts {
-  const checkoutTable = mountsPath(checkoutRoot);
-  try {
-    return loadMounts(checkoutTable);
-  } catch (error) {
-    if (!(error instanceof MountsMissingError)) throw error;
-  }
-  const installTable = mountsPath(resolveInstallRoot(config));
-  try {
-    return loadMounts(installTable);
-  } catch (error) {
-    if (error instanceof MountsMissingError) throw new MountsMissingError(`${checkoutTable} or ${installTable}`);
-    throw error;
-  }
-}
-
 export async function planCommand(
   rest: string[],
   opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; lintPlanForReviewFn?: typeof lintPlanForReview;
@@ -37967,7 +37942,9 @@ export async function planCommand(
   const { owner, repo } = resolveOwnerRepo();
 
   // G-17 Tier Invariant: the plan Architect MUST outrank implement workers.
-  const mountsTable = planMountsTable(repoRoot, config);
+  // W1-T15901: a product checkout carries no .remudero/, so the install root's table (the one the daemon runs this
+  // instance with) is the fallback.
+  const mountsTable = loadMountsWithFallback(repoRoot, resolveInstallRoot(config));
   const arch = architectModel(config, mountsTable);
   const wrk = workerModel(config);
   assertArchitectAboveWorker(arch, wrk); // throws (fail-closed) on violation
