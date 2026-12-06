@@ -99,6 +99,7 @@ function fakeReadJson(routes: Record<string, unknown>): ((args: string[]) => Pro
 
 const CHECK_RUNS_PATH = checkRunsRestArgs(OWNER, REPO, SHA)[1];
 const COMBINED_STATUS_PATH = combinedStatusRestArgs(OWNER, REPO, SHA)[1];
+const WORKFLOW_ALERT_LIST = ["api", `repos/${OWNER}/${REPO}/actions/artifacts?name=rmd-workflow-alerts&per_page=100`, "--paginate"];
 
 /** The #2612 fixture (W1-T1275's own incident), over REST's snake_case wire shape: `ci-gate`
  *  concluded FAILURE, `coverage-ratchet` was cancelled then reached a LATER success. */
@@ -138,13 +139,14 @@ const STILL_RED_ROUTES = {
 };
 
 /** `buildSweepEffects` with every optional dep left at its default EXCEPT `log`, `ghRunImpl`,
- *  `readJsonImpl`, the issue gateway, and the stack reader (W1-T4903) — the same wiring gap
+ *  `readJsonImpl`, `readBufferImpl`, the issue gateway, and the stack reader (W1-T4903) — the same wiring gap
  *  `test/cancelled-required-check-requeue.test.ts`'s own GUARDED SITE tests already drive. */
 function buildEffects(
   ghRunImpl: (file: string, args: readonly string[]) => void,
   readJsonImpl: (args: string[]) => Promise<unknown>,
   log: (step: string, extra?: Record<string, unknown>) => void = () => {},
 ) {
+  const artifactReads: string[][] = [];
   const effects = buildSweepEffects({
     owner: OWNER,
     repo: REPO,
@@ -176,9 +178,15 @@ function buildEffects(
     readJsonImpl: readJsonImpl,
     // The sweep's mutation-verdict pull lists CI artifacts through ghJsonImpl; none exist here.
     ghJsonImpl: () => ({ artifacts: [] }),
+    readBufferImpl: async (args) => {
+      artifactReads.push(args);
+      assert.deepEqual(args, WORKFLOW_ALERT_LIST);
+      return Buffer.from('{"artifacts":[]}');
+    },
   });
   return {
     ...effects,
+    artifactReads,
     // This suite's PR fixtures are unstacked. Keep the newly consulted parent check offline,
     // just like the CI-gate REST and rerun dependencies above.
     stackPrerequisite: () => ({ state: "unstacked" as const, parentNumbers: [] }),
@@ -358,6 +366,7 @@ test("runSweep END TO END with the REAL buildSweepEffects wiring: a PR red only 
   );
 
   // acceptance 1 — the detector fired through the REAL, CLI-reachable wiring.
+  assert.deepEqual(effects.artifactReads, [WORKFLOW_ALERT_LIST], "the real sweep stays offline for its alert intake");
   assert.equal(captured.length, 1, `expected exactly one real gh rerun call, got ${JSON.stringify(captured)}`);
   assert.match(captured[0].join(" "), /actions\/jobs\/555555\/rerun/);
   assert.equal(summary.actions[0].disposition, "blocked-fixable", "the disposition itself is untouched");

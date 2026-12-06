@@ -44,11 +44,8 @@ jobs:
     # estimate above, with headroom so a real run is never truncated before its own verdict.
     # Why: the full measurement — docs/forensics/mutation-nightly-yml.md.
     timeout-minutes: 240
-    # Job-level permissions REPLACE the top-level block, so `contents: read` is restated; `issues:
-    # write` is the delivery step's minimum, scoped to this job alone (Scorecard TokenPermissions).
     permissions:
       contents: read
-      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -149,9 +146,9 @@ jobs:
       # Delivery. `if: failure()` so a green night stays silent -- a notifier that also fires on
       # success is one the reader learns to filter, which is the same gap again.
       - name: Notify a human (the delivery of record -- see this workflow's header)
-        if: failure()
+        if: failure() && github.ref == 'refs/heads/main'
         env:
-          GH_TOKEN: ${{ github.token }}
+          RMD_WORKFLOW_ALERT_FILE: ${{ runner.temp }}/rmd-workflow-alerts.jsonl
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_WHEN: ${{ github.event_name }}
         run: |
@@ -190,9 +187,9 @@ jobs:
       # a silent no-op in that case, which is every ordinary night. It speaks only on the run that
       # actually ends an escalation, which is the one green run a reader wants to hear about.
       - name: Close this job's needs-human issue once it recovers
-        if: success()
+        if: success() && github.ref == 'refs/heads/main'
         env:
-          GH_TOKEN: ${{ github.token }}
+          RMD_WORKFLOW_ALERT_FILE: ${{ runner.temp }}/rmd-workflow-alerts.jsonl
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_WHEN: ${{ github.event_name }}
         run: |
@@ -205,3 +202,13 @@ jobs:
           name: mutation-nightly-report
           path: reports/mutation/nightly
           retention-days: 14
+
+      - name: Upload queued workflow alerts
+        if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rmd-workflow-alerts
+          path: ${{ runner.temp }}/rmd-workflow-alerts.jsonl
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: ignore
