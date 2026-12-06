@@ -303,7 +303,7 @@ import type {
   ReviewEvidence,
   ReviewVerdict,
 } from "./review.js";
-import { DEP_REVIEW_ENGINE_REVISION, depReviewRowEngineRevision, readDepReviewHoldState, isDependabotAuthor, dependabotOwnRedSignal, dependabotReviewArgs, dependabotRefreshVerdict, type DependabotOwnRedSignal, type DependabotRefreshVerdict } from "./dep-review.js";
+import { lightPassActionable as depReviewLightPassActionable, DEP_REVIEW_ENGINE_REVISION, depReviewRowEngineRevision, readDepReviewHoldState, isDependabotAuthor, dependabotOwnRedSignal, dependabotReviewArgs, dependabotRefreshVerdict, type DependabotOwnRedSignal, type DependabotRefreshVerdict } from "./dep-review.js";
 import { DEP_REVIEW_REFUSED_ASK_RETIRED_STEP, retireDepReviewRefusedAsk } from "./dep-review.js";
 import { parseLedger } from "./retro.js";
 import {
@@ -14897,7 +14897,7 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
   return selectDispositionRule(probe, policy, now).rule === ANSWER_REARM_RULE;
 }
 
-/** Read unread rollups and reviewed CI waits once more before deriving the pass's actions.
+/** Read unread rollups and CI waits once more before deriving the pass's actions.
  *  A failed read keeps the original view. A rate-limit refusal ends the re-reads:
  *  every later one would spend the same exhausted budget. */
 async function rereadWaitingRollups(
@@ -14909,7 +14909,8 @@ async function rereadWaitingRollups(
   if (reread === undefined) return { openPrs: views, rowFields };
   for (const [index, pr] of openPrs.entries()) {
     const disposition = deriveDisposition(pr, policy, now);
-    const pendingCi = pr.checksState === "pending" && pr.reviewState === "success" &&
+    const pendingCi = pr.checksState === "pending" && pr.isDraft !== true &&
+      (pr.reviewState === "success" || pr.reviewState === "pending") &&
       disposition.disposition === "wait" && disposition.blocker === "awaiting-ci";
     if (pr.rollupUnreadable !== true && !pendingCi) continue;
     if (stop()) break;
@@ -19729,7 +19730,7 @@ export interface SweepDeps {
   /** W1-T254 — when supplied, gates which disposition may actually act THIS pass; one that fails
    *  the predicate stands down, still ledgered, never silently skipped. The light-sweep ticker
    *  admits only `post-review`, the deterministic sha-pinned re-post safe alongside a running task. */
-  actionable?: (d: Disposition) => boolean;
+  actionable?: (d: Disposition, pr?: OpenPrView) => boolean;
   /** W1-T2426 — WHY {@link SweepDeps.actionable} REFUSED, when the caller can say. That predicate is
    *  bare, so every disposition it gates recorded one generic sentence — not legible for a
    *  `post-review` that was eligible and merely lost this pass's admission. Consulted ONLY after a
@@ -28082,7 +28083,7 @@ async function runSweepPinned(
   const tryPlanMetadataRepair = async (pr: OpenPrView, prior: { repaired: boolean; reason: string }) => {
     const checks = metadataOnlyRed(pr), key = `${pr.prNumber}@${pr.headSha}@metadata`;
     if (prior.repaired || checks === undefined || !checks.includes("acceptance-author-gate") || !deps.repairMetadata || deps.dryRun ||
-        !(deps.actionable?.("blocked-fixable") ?? true) || planRepairHistory.has(key)) return prior;
+        !(deps.actionable?.("blocked-fixable", pr) ?? true) || planRepairHistory.has(key)) return prior;
     let result: MetadataRepairResult;
     try {
       result = await deps.repairMetadata(pr, checks);
@@ -29280,7 +29281,7 @@ async function runSweepPinned(
         (acted || deduped || actionError !== undefined || (pr.isPlanFiling === true && !pr.taskId)) ||
         // Ownerless stages still report immediately; the disposition owns repairs, waits and prior escalations.
         (blockerRow.blocker_owner === "NONE" && (acted || deduped || actionError !== undefined || disposition === "wait" ||
-          (standDownReason !== undefined && (deps.actionable?.(disposition) ?? true))));
+          (standDownReason !== undefined && (deps.actionable?.(disposition, pr) ?? true))));
       const stageStandDown = disposition === "stale" && acted ? "CLOSED" : standDownReason;
       await reportStuckStage(pr, blockerRow, repairStarted, stageStandDown, escalationHandled, shownReason);
     }
@@ -29522,8 +29523,14 @@ async function runSweepPinned(
     // W1-T6052: an old pending snapshot is not proof CI is still running. The arm reader
     // proves every required context on a fresh head; only that exact open head can clear it.
     const actNowMs = rederivedIndices.has(prIndex) ? passClockMs() : now;
+    // W1-T13561: recheck a held CI wait on its next pass, without waiting for the stale ceiling.
+    const pendingDisposition = pr.checksState === "pending" ? deriveDisposition(pr, policy, actNowMs) : undefined;
+    const previousCiWait = pr.isDraft !== true && pendingDisposition?.disposition === "wait" &&
+      pendingDisposition.blocker === "awaiting-ci" &&
+      ledgerLines.findLast(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
+        row.head_sha === pr.headSha)?.blocker === "awaiting-ci";
     if (pr.checksState === "pending" &&
-        (pendingAgeMinutes(pr, actNowMs) ?? 0) >= policy.pendingCeilingMinutes && deps.readArmFacts) {
+        ((pendingAgeMinutes(pr, actNowMs) ?? 0) >= policy.pendingCeilingMinutes || previousCiWait) && deps.readArmFacts) {
       try {
         const fresh = await deps.readArmFacts(pr);
         if (fresh?.prNumber === pr.prNumber && fresh.headSha === pr.headSha &&
@@ -29829,7 +29836,7 @@ async function runSweepPinned(
         let failure: string | undefined;
         let trailerReason = "head-identity-only red needs a trailer commit";
         if (deps.dryRun) trailerReason = "would judge and trailer the head-identity-only red";
-        else if (deps.repairAdmissionSurface === "light" || (deps.actionable && !deps.actionable("blocked-fixable"))) {
+        else if (deps.repairAdmissionSurface === "light" || (deps.actionable && !deps.actionable("blocked-fixable", pr))) {
           trailerReason = "identity trailer commit deferred to full sweep";
         } else if (rehomeFlights.has(key)) trailerReason = "identity trailer commit already in flight";
         else {
@@ -29933,7 +29940,7 @@ async function runSweepPinned(
     // W1-T10260: cancellations belong to the bounded job retry lane before any plan repair.
     if (disposition === "blocked-fixable" && isBlockedCi(pr) && pr.isPlanFiling === true &&
         (pr.cancelledRequiredChecks?.length ?? 0) > 0) {
-      let deferred = deps.dryRun ? "dry run" : !(deps.actionable?.("blocked-fixable") ?? true)
+      let deferred = deps.dryRun ? "dry run" : !(deps.actionable?.("blocked-fixable", pr) ?? true)
         ? deps.standDownReasonFor?.("blocked-fixable") ?? "deferred to full sweep (light pass)" : undefined;
       if (deferred === undefined && deps.liveCiRunForHead && await deps.liveCiRunForHead(pr))
         deferred = "a CI run for this head is still live";
@@ -30003,7 +30010,7 @@ async function runSweepPinned(
       const infra = classified.flatMap(({ failure, signature }) => signature && failure.jobId ? [{ failure, signature }] : []);
       if (infra.length > 0 && infra.length === classified.length) {
         const names = infra.map(({ failure }) => failure.name).join(", ");
-        const deferred = deps.dryRun ? "dry run" : !(deps.actionable?.("blocked-fixable") ?? true)
+        const deferred = deps.dryRun ? "dry run" : !(deps.actionable?.("blocked-fixable", pr) ?? true)
           ? deps.standDownReasonFor?.("blocked-fixable") ?? "deferred to full sweep (light pass)" : undefined;
         let blocker: PrBlocker = "awaiting-ci";
         if (deferred !== undefined) {
@@ -30158,7 +30165,7 @@ async function runSweepPinned(
       let filingWait: string | undefined;
       try {
         const filingRepair = await applyMissingTaskTrailerRepair(pr, {
-          canWrite: deps.repairAdmissionSurface !== "light" && (deps.actionable?.(disposition) ?? true),
+          canWrite: deps.repairAdmissionSurface !== "light" && (deps.actionable?.(disposition, pr) ?? true),
         });
         if (filingRepair.handled) filingWait = filingRepair.standDownReason;
       } catch (error) {
@@ -30178,7 +30185,7 @@ async function runSweepPinned(
         : staleCiGateTransition(await deps.readCiGateRollup(pr));
       const repair = pendingJudgment ? { repaired: true, reason: pendingJudgment }
         : planConflictRound ? { repaired: false, reason: "" }
-        : staleGate ? { repaired: true, reason: deps.dryRun || !(deps.actionable?.("blocked-fixable") ?? true)
+        : staleGate ? { repaired: true, reason: deps.dryRun || !(deps.actionable?.("blocked-fixable", pr) ?? true)
           ? "stale ci-gate verdict — its re-run waits for a full sweep pass"
           : await redriveStaleCiGate(deps, pr, staleGate, reaggregatedCiGateKeys) }
         : await tryPlanMetadataRepair(pr, await tryPlanRepair(pr));
@@ -30198,7 +30205,7 @@ async function runSweepPinned(
           repair.reason = `plan-scoped round waits on base red: ${base.check}`;
         }
         else if (deps.dryRun) repair.reason = "plan-scoped round deferred: dry run";
-        else if (!(deps.actionable?.("blocked-fixable") ?? true)) {
+        else if (!(deps.actionable?.("blocked-fixable", pr) ?? true)) {
           repair.reason = "plan-scoped round deferred to the full sweep (light pass)";
         }
         else if (workerAdmissionHoldReason(deps)) {
@@ -30663,7 +30670,7 @@ async function runSweepPinned(
       // (a light pass) records and compares too, and leaves the issue to a full pass.
       const observed = { bodyDigest: prBodyDigest(pr.body), redChecks: facts.redChecks,
         refusalLine: (check: string) => pr.ciFailures?.find(failure => failure.name === check)?.statusDescription,
-        ...((deps.actionable?.(disposition) ?? true)
+        ...((deps.actionable?.(disposition, pr) ?? true)
           ? { escalate: (text: string, remediesTried?: ReadonlyArray<{ remedy: string; count: number }>) => deps.escalate(pr, text,
             { ...renderClarificationQuestion(pr, text, pr.strikeHistory ?? []), ...(remediesTried?.length ? { remediesTried } : {}) }) } : {}),
         issueOpen: async () => (await readOpenEscalations()).some(issue => escalationHeadSha(issue.body) === pr.headSha &&
@@ -30797,7 +30804,7 @@ async function runSweepPinned(
         const hold = automergeHoldFromLedger(ledgerLines, pr.prNumber);
         if (hold && pr.autoMergeArmed === true) holdToWithdraw = hold;
         const armedByGitHub = pr.autoMergeArmed === true;
-        const mergeActionable = deps.actionable?.("mergeable") ?? true;
+        const mergeActionable = deps.actionable?.("mergeable", pr) ?? true;
         // W1-T5911: the operator's own arm or enqueue of the held head is its override; a hold outranks it.
         let handArmStands: string | undefined;
         if (refused && !armedByGitHub && deps.readArmTimeline && !deps.dryRun && mergeActionable) {
@@ -30881,7 +30888,7 @@ async function runSweepPinned(
         if (!idleEligible) clearIdle(pr);
         // W1-T5922: idle is measured between FULL passes; a light pass never completes one.
         if (idleEligible && !deps.dryRun && deps.repairAdmissionSurface !== "light" &&
-            (deps.actionable?.("mergeable") ?? true)) {
+            (deps.actionable?.("mergeable", pr) ?? true)) {
           armedIdleDue = idleHeads.get(pr.prNumber) === pr.headSha;
           if (armedIdleDue) {
             alreadyDone = false;
@@ -31018,6 +31025,11 @@ async function runSweepPinned(
         }
         break;
       case "dep-review":
+        // The light gate uses actual decision rows, even after a retitle copied an older head's outcome.
+        if (deps.repairAdmissionSurface === "light" && deps.actionable !== undefined) {
+          alreadyDone = false;
+          break;
+        }
         alreadyDone = prior.depReviewed.has(`${pr.prNumber}@${pr.headSha}`) && !depReviewDedupStandsAside(pr);
         // W1-T2427: names the TERMINAL-outcome dedup specifically, because a `hold` deliberately
         // does NOT dedup (see `priorActionsFromLedger`'s own dep-review arm) — so "deduped" here
@@ -31279,7 +31291,7 @@ async function runSweepPinned(
 
     // W1-T11171: a light pass that denies "conflicted" still lets in a conflict whose resolution needs no worker
     // (and that has not been attempted at this head and main), and only for that route.
-    const conflictGated = disposition === "conflicted" && deps.actionable !== undefined && !deps.actionable(disposition);
+    const conflictGated = disposition === "conflicted" && deps.actionable !== undefined && !deps.actionable(disposition, pr);
     const conflictNoWorkerOnly = acted && conflictGated && mainTipSha !== undefined &&
       (ownedConflictRounds.get(pr.prNumber)?.standDown !== undefined ||
       conflictNoWorkerMode(pr, ledgerLines, mainTipSha, deps.regenerateConflict !== undefined) !== undefined &&
@@ -31304,7 +31316,7 @@ async function runSweepPinned(
         !pr.taskRetirement && queueMembership !== "queued") {
       acted = false;
       standDownReason = !settled ? "waiting for CI on the handed-off fix head" : workerAdmissionHoldReason(deps);
-      if (settled && standDownReason === undefined && deps.actionable?.("blocked-fixable") === false) {
+      if (settled && standDownReason === undefined && deps.actionable?.("blocked-fixable", pr) === false) {
         standDownReason = deps.standDownReasonFor?.("blocked-fixable") ?? "CI handoff deferred by this pass";
       }
       if (settled && standDownReason === undefined) {
@@ -31324,7 +31336,7 @@ async function runSweepPinned(
       // W1-T254 — LIGHT-SWEEP RESTRICTION. `actionable` defaults to everything, so `rmd sweep` and
       // the full sweep are unchanged. The light ticker passes `d => d === "post-review"`, so every
       // other lane stands down here and is re-derived on the next full sweep, never dropped.
-      if (deps.actionable && !deps.actionable(disposition) && !conflictNoWorkerOnly) {
+      if (deps.actionable && !deps.actionable(disposition, pr) && !conflictNoWorkerOnly) {
         acted = false;
         // W1-T2426: the caller may name WHICH mechanism refused; absent, the generic sentence
         // every gated disposition has always recorded, unchanged.
@@ -35997,7 +36009,9 @@ async function runSweepLightPassCore(
   const admittedNumbers = spawning.map((p) => `#${p.prNumber}`).join(", ");
   const summaries = await Promise.all(
     openPrs.map((pr) => {
-      const baseActionable = deps.actionable;
+      const baseActionable: NonNullable<SweepDeps["actionable"]> = (d, current = pr) =>
+        d === "dep-review" ? depReviewLightPassActionable(d, current, readLedger(deps.ledgerPath))
+          : deps.actionable?.(d, current) ?? true;
       const baseStandDownReasonFor = deps.standDownReasonFor;
       // W1-T2379: `detachFixWait` is set on EVERY forwarded shape, admitted or not — the tick awaits this
       // pass whichever PR won the post-review admission, so the fix rung's CI wait leaves it on both branches.
@@ -36005,6 +36019,7 @@ async function runSweepLightPassCore(
         selectedNumbers.has(pr.prNumber) || outcomeDedupedNumbers.has(pr.prNumber)
           ? {
               ...deps,
+              actionable: baseActionable,
               sharedMemoryPass: memoryPass,
               stuckStagePeers: openPrs,
               detachFixWait: true,
@@ -36024,7 +36039,7 @@ async function runSweepLightPassCore(
               repairAdmissionTelemetry: repairAdmission.snapshot,
               selectAdaptiveReviewWidth: undefined,
               claimFixAdmission,
-              actionable: (d) => (isReviewLaneDisposition(d) ? false : baseActionable ? baseActionable(d) : true),
+              actionable: (d, current) => (isReviewLaneDisposition(d) ? false : baseActionable(d, current)),
               // W1-T2426: name the mechanism, not just the fact. A `post-review` refused HERE was
               // eligible and lost this pass's bounded admission — a different event from a lane the
               // light pass never runs, and both used to write the same sentence.
@@ -36057,9 +36072,9 @@ async function runSweepLightPassCore(
         let turnDecision: { stop: string | undefined } | undefined;
         const turnStopReason = (): string | undefined =>
           (turnDecision ??= { stop: planMergeStopReason(planMergeTurn.index, isHeldPlanPr) }).stop;
-        scopedDeps.actionable = (d) => d === "mergeable"
+        scopedDeps.actionable = (d, current) => d === "mergeable"
           ? turnStopReason() === undefined
-          : (laneActionable ? laneActionable(d) : true);
+          : (laneActionable ? laneActionable(d, current) : true);
         const laneReason = scopedDeps.standDownReasonFor;
         scopedDeps.standDownReasonFor = (d) => d === "mergeable"
           ? turnStopReason() ?? laneReason?.(d) : laneReason?.(d);
@@ -36094,11 +36109,11 @@ async function runSweepLightPassCore(
               ...(attempt.elapsedMs === undefined ? {} : { plan_merge_elapsed_ms: attempt.elapsedMs }) });
           } else append(path, line);
         };
-      } else if (pr.isPlanFiling === true && deps.actionable?.("mergeable") === true) {
+      } else if (pr.isPlanFiling === true && deps.actionable?.("mergeable", pr) === true) {
         // W1-T5922: the light pass arms code PRs; every other plan PR keeps the measured bound.
         const laneActionable = scopedDeps.actionable;
         const laneReason = scopedDeps.standDownReasonFor;
-        scopedDeps.actionable = (d) => d !== "mergeable" && (laneActionable ? laneActionable(d) : true);
+        scopedDeps.actionable = (d, current) => d !== "mergeable" && (laneActionable ? laneActionable(d, current) : true);
         scopedDeps.standDownReasonFor = (d) => d === "mergeable"
           ? planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass"
           : laneReason?.(d);

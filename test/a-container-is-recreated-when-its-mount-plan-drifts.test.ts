@@ -100,6 +100,8 @@ function liveInspect(f: Fixture, container: string, edit: (live: { Mounts: Recor
     [`${base}/remudero-coverage`, "/home/node/Remudero/.remudero-coverage"],
     [`${base}/repos`, "/home/node/Remudero/repos"],
     [`${base}/repos-coverage`, "/home/node/Remudero/repos/.remudero-coverage"],
+    [`${base}/state-trees/proof-dependency-seeds`, "/home/node/Remudero/state/proof-dependency-seeds"],
+    [`${base}/state-trees/daemon-slots`, "/home/node/Remudero/state/daemon-slots"],
     [`${base}/read-model`, "/home/node/rmd-scratch/read-model"],
     [`${base}/worker-homes`, "/home/node/rmd-scratch/worker-homes"],
     [`${base}/containers/${container}/tmp`, "/tmp"],

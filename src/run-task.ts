@@ -1598,7 +1598,7 @@ import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, 
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
 import { classifyGrepZeroHit } from "./lib/grep-zero-cause.js";
-import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount, type Mounts } from "./lib/mounts.js";
+import { loadMounts, loadMountsWithFallback, mountsPath, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
 import { runFixSelfCheckWith, type FixSelfCheckRunArgs } from "./lib/fix-self-check.js";
 import { loadMountHeadroomCells, MountSweepChildError, resolveMountExplorationDispatch as exploreMount } from "./lib/mount-exploration.js";
 import {
@@ -1920,7 +1920,7 @@ import {
   reconcileSupersededRedReruns,
   type DependabotActionsPort,
   type SupersededRerunOutcome,
-  reconcileDependabotTitle,
+  reconcileDependabotTitleForReview,
   depReviewRequiredReader,
   depReviewRequiredSetFrom,
   readDepReviewCiGateRequired,
@@ -13128,6 +13128,8 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: taskId, step, lane: "dep-review", ...extra });
   const proposalRoot = deps.root ?? repoRoot;
+  const requiredReader = depReviewRequiredReader({ repo, selfRepo: resolveOwnerRepo().repo, selfRoot: proposalRoot, configRoot: config.root,
+    readProtection: (b) => readRequiredStatusCheckContextsAsync(owner, repo, b, ghTextAsync) });
   const captureProposal = deps.captureMigrationFeedback ?? depReviewProposalCapture(
     deps.landingStateRoot ?? (deps.root === undefined ? undefined : config.root));
   const holdStatePath = join(dirname(ledgerPath), "dep-review-holds", owner, repo, `PR${view.number}.json`);
@@ -13163,20 +13165,19 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
       log("dep-review.node_pin_refused", { pr_url: view.url, head_sha: view.headRefOid, reason: sync.reason, detail: sync.detail });
     }
     const retitle = deps.prMutations?.retitle ?? defaultDepReviewRetitle;
-    const titled = await reconcileDependabotTitle({
+    const titled = await reconcileDependabotTitleForReview({
       statePath: holdStatePath, prNumber: view.number, headSha: view.headRefOid, title: view.title ?? "", body: view.body ?? "",
       retitle: (title) => retitle(view.url, title), log,
-    });
-    if (titled === "retitled" || titled === "failed") {
-      console.log(`### rmd dep-review PR #${view.number} — title over header-max-length, retitle ${titled}; holding for the re-run`);
+    }, requiredReader.source.root);
+    if (titled.hold) {
+      console.log(`### rmd dep-review PR #${view.number} — title over header-max-length, retitle ${titled.outcome}; holding for the re-run`);
       return 1;
     }
+    view.title = titled.title;
   }
 
   let selectedChecks = dedupeRollupByLatestAttempt(view.statusCheckRollup ?? []);
   // W1-T12940: ci-gate's REQUIRED list is the pull request's own repository's, never the daemon checkout's for a managed one.
-  const requiredReader = depReviewRequiredReader({ repo, selfRepo: resolveOwnerRepo().repo, selfRoot: proposalRoot, configRoot: config.root,
-    readProtection: (b) => readRequiredStatusCheckContextsAsync(owner, repo, b, ghTextAsync) });
   const requiredSource = requiredReader.source;
   const readRequired = deps.requiredChecks ?? (deps.gh === undefined ? requiredReader.read : undefined);
   const required: DepReviewRequired = readRequired ? await readRequired(view.baseRefName ?? "main") : { kind: "all-checks", fallback: "required-reader-not-injected" };
@@ -37942,7 +37943,9 @@ export async function planCommand(
   const { owner, repo } = resolveOwnerRepo();
 
   // G-17 Tier Invariant: the plan Architect MUST outrank implement workers.
-  const mountsTable = loadMounts(mountsPath(repoRoot));
+  // W1-T15901: a product checkout carries no .remudero/, so the install root's table (the one the daemon runs this
+  // instance with) is the fallback.
+  const mountsTable = loadMountsWithFallback(repoRoot, resolveInstallRoot(config));
   const arch = architectModel(config, mountsTable);
   const wrk = workerModel(config);
   assertArchitectAboveWorker(arch, wrk); // throws (fail-closed) on violation
