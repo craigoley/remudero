@@ -14,6 +14,7 @@ import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 // Re-exported so a script already importing the proof dialect from here reaches the resolver through one import.
 export { resolveTestPath };
 import { AsyncLocalStorage } from "node:async_hooks";
+import { addAbortListener } from "node:events";
 import { createRequire } from "node:module";
 import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statfsSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -837,6 +838,7 @@ export interface ReviewEvidence {
   /** The review's ledger and monotonic deadline for adaptive proof limits. */
   proofLedgerPath?: string;
   proofDeadlineMs?: number;
+  signal?: AbortSignal;
   /** W1-T3525: reuse caller-resolved owner/repo (e.g. resolveDaemonTarget, W1-T1062), never re-derive.
    * Absent retains the legacy unconditional two local suite roots. */
   target?: SuiteRegistryTarget;
@@ -1250,6 +1252,8 @@ export function detectTestTheater(diff: string): boolean {
 
 /** A proof shape the floor is willing to mechanically execute. */
 export interface WhitelistedProof {
+  /** Set by the proof scheduler so every async executor carries the lane's cancellation into the child. */
+  signal?: AbortSignal;
   kind: "test" | "grep" | "file-state";
   fileState?: FileStateCheck;
   requiredGrep?: WhitelistedProof;
@@ -2932,7 +2936,7 @@ function startCheckSync(child: PreparedProofChild, cwd: string): void {
   }
 }
 
-async function startCheckAsync(child: PreparedProofChild, cwd: string): Promise<void> {
+async function startCheckAsync(child: PreparedProofChild, cwd: string, signal?: AbortSignal): Promise<void> {
   if (!existsSync(cwd)) throw new ProofCwdMissingError(cwd);
   try {
     await execFileAsync(child.startCheck!.file, child.startCheck!.args, {
@@ -2940,8 +2944,10 @@ async function startCheckAsync(child: PreparedProofChild, cwd: string): Promise<
       env: { ...child.env, NODE_V8_COVERAGE: undefined },
       timeout: 10_000,
       killSignal: "SIGKILL",
+      signal,
     });
   } catch (error) {
+    signal?.throwIfAborted();
     throw new ProofSandboxUnavailableError(spawnFailureText(error), sandboxStartFailure(error, child.startCheck!.args));
   }
 }
@@ -3018,12 +3024,15 @@ function spawnPreparedProofSync(child: PreparedProofChild, cwd: string, timeoutM
 function execFileAsync(
   command: string,
   args: readonly string[],
-  options: { cwd: string; env?: NodeJS.ProcessEnv; timeout?: number; killSignal?: NodeJS.Signals; maxBuffer?: number },
+  options: { cwd: string; env?: NodeJS.ProcessEnv; timeout?: number; killSignal?: NodeJS.Signals; maxBuffer?: number; signal?: AbortSignal },
 ): Promise<string> {
-  const { timeout, killSignal, ...rest } = options;
+  const { timeout, killSignal, signal, ...rest } = options;
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const child = execFile(command, args as string[], { ...rest, encoding: "utf8" }, (execError, stdout, stderr) => {
       bound?.cancel();
+      abortListener?.[Symbol.dispose]();
+      if (signal?.aborted) return reject(signal.reason);
       const error = bound?.timedOut ? bound.timeoutError([command, ...args].join(" "), { stdout, stderr }) : execError;
       if (!error) return resolve(stdout);
       const code = (error as NodeJS.ErrnoException).code;
@@ -3036,12 +3045,13 @@ function execFileAsync(
       reject(failure);
     });
     const bound = timeout !== undefined && timeout > 0 ? boundChildByLoopTime(child, timeout, { killSignal }) : undefined;
+    const abortListener = signal && addAbortListener(signal, () => child.kill(killSignal));
   });
 }
 
 type TimedProofChild = (spawn: (timeoutMs: number) => Promise<string>) => Promise<string>;
 export type AsyncProofSpawner = (command: string, args: readonly string[], cwd: string, timeoutMs: number,
-  timedChild?: TimedProofChild) => Promise<string>;
+  timedChild?: TimedProofChild, signal?: AbortSignal) => Promise<string>;
 export type AsyncProofExecutor = (whitelisted: WhitelistedProof, cwd: string) => Promise<ReturnType<ProofExecutor>>;
 
 /** W1-T15002: CPU admission time this process's proof children spent waiting, read off their wait rows. */
@@ -3059,15 +3069,17 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
 
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). */
 export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): AsyncProofSpawner {
-  return async (command, args, cwd, timeoutMs, timedChild) => {
+  return async (command, args, cwd, timeoutMs, timedChild, signal) => {
+    signal?.throwIfAborted();
     const vitest = isVitestProofCommand(command, args);
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
     const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL) : undefined;
     try {
+      signal?.throwIfAborted();
       const admission = await admit();
       try {
-        return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild);
+        return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild, signal);
       } finally {
         admission.release();
       }
@@ -3078,15 +3090,17 @@ export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): 
 }
 
 async function spawnPreparedProofAsync(command: string, args: readonly string[], cwd: string, timeoutMs: number,
-  vitestSlot?: TestSlotLease, timedChild?: TimedProofChild): Promise<string> {
+  vitestSlot?: TestSlotLease, timedChild?: TimedProofChild, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const child = prepareProofChild(command, args, cwd, vitestSlot);
   try {
-    if (child.startCheck) await startCheckAsync(child, cwd);
+    if (child.startCheck) await startCheckAsync(child, cwd, signal);
     const spawn = (limit: number) => execFileAsync(child.file, child.args, {
       cwd,
       env: { ...child.env, NODE_V8_COVERAGE: undefined },
       timeout: limit,
       killSignal: "SIGKILL",
+      signal,
     });
     return await (timedChild ? timedChild(spawn) : spawn(timeoutMs));
   } finally {
@@ -4488,6 +4502,8 @@ export async function execWhitelistedProofAsync(
   spawn: AsyncProofSpawner = defaultAsyncProofSpawner,
   deps: ProofExecutionDeps = {},
 ): Promise<ReturnType<ProofExecutor>> {
+  const { signal } = whitelisted;
+  signal?.throwIfAborted();
   if (whitelisted.fileState) {
     return executeFileStateCheckAsync(whitelisted.fileState, cwd, proofTrackedGrep(whitelisted));
   }
@@ -4507,11 +4523,13 @@ export async function execWhitelistedProofAsync(
     args = [...args.slice(0, -1), ...scope];
   }
   if (whitelisted.kind === "test") {
+    signal?.throwIfAborted();
     const runner = checkoutRunnerPath(whitelisted, cwd);
     const installStartedMs = performance.now();
     const priming = ensureDepsAsync(cwd, runner, PROOF_TREE_PRIMING);
     const installing = npmCiPending.has(cwd);
     const primed = await priming;
+    signal?.throwIfAborted();
     if (installing) whitelisted.dependencyInstallMs = (whitelisted.dependencyInstallMs ?? 0) + performance.now() - installStartedMs;
     if (!primed) {
       throw new ProofRunnerUnavailableError(runner, refusedProofPrimes.get(cwd));
@@ -4522,6 +4540,7 @@ export async function execWhitelistedProofAsync(
       else await ensureBrowsersOnceAsync(cwd);
     }
   }
+  signal?.throwIfAborted();
   // Refuse unsafe targets before the child starts, as the synchronous executor does.
   if (whitelisted.kind === "grep") {
     assertGrepTargetsInsideCheckout(args, cwd);
@@ -4535,13 +4554,15 @@ export async function execWhitelistedProofAsync(
   let output: string | undefined;
   let failure: unknown;
   try {
-    output = await spawn(whitelisted.command, args, cwd, timeoutMs, timedProofChild(whitelisted, timeoutMs));
+    output = await spawn(whitelisted.command, args, cwd, timeoutMs, timedProofChild(whitelisted, timeoutMs), signal);
   } catch (error) {
+    signal?.throwIfAborted();
     // Replay the failed child result through the existing proof classifier below.
     failure = error;
   } finally {
     releaseOwnedCache(whitelisted, cache);
   }
+  signal?.throwIfAborted();
   try {
     const replay: ProofSpawner = () => {
       if (failure !== undefined) throw failure;
@@ -7452,16 +7473,18 @@ export interface ProofExecutionResult {
 /** W1-T14036: run a fold's pending executions, at most `slots` at once, and return them in the pending map's order. */
 export async function runPendingProofExecutions(
   pending: ReadonlyMap<string, { whitelisted: WhitelistedProof; cwd: string }>, asyncExec: AsyncProofExecutor, slots: number,
+  signal?: AbortSignal,
 ): Promise<ProofExecutionResult[]> {
   const entries = [...pending];
-  const results: ProofExecutionResult[] = new Array(entries.length);
+  const results: ProofExecutionResult[] = [];
   let next = 0;
   const worker = async (): Promise<void> => {
-    while (next < entries.length) {
+    while (next < entries.length && signal?.aborted !== true) {
       const index = next++;
       const [key, { whitelisted, cwd }] = entries[index]!;
       const startedMs = performance.now();
       delete whitelisted.dependencyInstallMs;
+      whitelisted.signal = signal;
       let observation: ProofObservation;
       try {
         const outcome = await asyncExec(whitelisted, cwd);
@@ -7501,6 +7524,7 @@ function primeBaseCheckoutEarly(
     } catch {
       // Not thrown: the head run reports its own install failure; this wait only orders the base install after it.
     }
+    if (evidence.signal?.aborted) return;
     try {
       await ensureDepsAsync(base, [...runners][0], PROOF_TREE_PRIMING);
     } catch (error) {
@@ -7554,7 +7578,7 @@ let proofPhases = 0;
 /** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut. */
 function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined, repository: string | undefined): {
   executions: (fold: number, slots: number, results: readonly ProofExecutionResult[]) => void;
-  phase: (folds: number, converged: boolean) => void;
+  phase: (folds: number, outcome: "converged" | "not_converged" | "aborted") => void;
 } {
   const head = evidence.headCheckoutDir!;
   const phase = `${process.pid}-${++proofPhases}`, startedMs = performance.now();
@@ -7580,8 +7604,9 @@ function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined
         slots, ...proofExecutionOutcome(observation),
       });
     },
-    phase: (folds, converged) => append({
-      step: PROOF_PHASE_STEP, outcome: converged ? "converged" : "not_converged", folds, executions, max_slots: maxSlots,
+    phase: (folds, outcome) => append({
+      step: PROOF_PHASE_STEP, outcome, folds, executions, max_slots: maxSlots,
+      ...(outcome === "aborted" ? { reason: "lane signal aborted" } : {}),
       total_ms: Math.round(performance.now() - startedMs),
     }),
   };
@@ -7592,7 +7617,11 @@ export async function judgeReviewAsync(
   criteria: AcceptanceCriterion[],
   evidence: ReviewEvidence,
 ): Promise<ReviewVerdict> {
-  if (!evidence.headCheckoutDir) return judgeReview(criteria, evidence);
+  const { signal } = evidence;
+  if (!evidence.headCheckoutDir) {
+    signal?.throwIfAborted();
+    return judgeReview(criteria, evidence);
+  }
   const deadlineMs = evidence.proofDeadlineMs ?? performance.now() + REVIEW_LOCK_TTL_MS;
   const repository = evidence.target && `${evidence.target.owner}/${evidence.target.repo}`.toLowerCase();
   const ledger = reviewerOwnedCheckouts.has(resolve(evidence.headCheckoutDir))
@@ -7603,6 +7632,12 @@ export async function judgeReviewAsync(
   const observed = new Map<string, ProofObservation>();
   const startRetried = new Set<string>();
   const recorder = proofPhaseRecorder(evidence, ledger, repository);
+  let folds = 0;
+  const checkAbort = (): void => {
+    if (signal?.aborted !== true) return;
+    recorder.phase(folds, "aborted");
+    signal.throwIfAborted();
+  };
   let basePriming: Promise<void> | undefined;
   const proofFormCorrections = new Map<string, string | undefined>();
   const missingExportNotes = new Map<string, string | undefined>();
@@ -7614,6 +7649,8 @@ export async function judgeReviewAsync(
   // No proof is launched until the existing judge asks for it, preserving filing carve-outs.
   // W1-T15100: each start-check re-run takes one more pass, so the bound counts them.
   for (let pass = 0; pass <= criteria.length * 3 + 1 + startRetried.size; pass++) {
+    checkAbort();
+    folds++;
     const pending = new Map<string, { whitelisted: WhitelistedProof; cwd: string }>();
     const replay: ProofExecutor = (whitelisted, cwd) => {
       const key = keyOf(whitelisted, cwd);
@@ -7636,7 +7673,8 @@ export async function judgeReviewAsync(
     const pendingForms = verdict.criteria.filter(c => c.proof_exec === "executed_fail" && !proofFormCorrections.has(c.proof));
     if (pending.size === 0 && pendingForms.length === 0) {
       await basePriming;
-      recorder.phase(pass + 1, true);
+      checkAbort();
+      recorder.phase(folds, "converged");
       return { ...verdict, ...proofSandboxRecord(unsandboxedBefore) };
     }
     const slots = pending.size > 1 ? proofExecutionSlots() : 1;
@@ -7649,10 +7687,12 @@ export async function judgeReviewAsync(
         }
       }
     }
-    const running = runPendingProofExecutions(pending, asyncExec, slots);
+    checkAbort();
+    const running = runPendingProofExecutions(pending, asyncExec, slots, signal);
     if (pass === 0) basePriming = primeBaseCheckoutEarly(pending, evidence);
     const results = await running;
     recorder.executions(pass, slots, results);
+    checkAbort();
     for (const { key, whitelisted, cwd, observation } of results) {
       // W1-T15100: a first failed sandbox start check is not kept, so the next pass requests the proof again; only a
       // repeat failure is folded as `sandbox_start_failed`.
@@ -7678,7 +7718,8 @@ export async function judgeReviewAsync(
     }
   }
   await basePriming;
-  recorder.phase(criteria.length * 3 + 2 + startRetried.size, false);
+  checkAbort();
+  recorder.phase(folds, "not_converged");
   throw new Error("async proof observations did not converge");
 }
 
@@ -8768,14 +8809,18 @@ const guardedRenewalScope = new AsyncLocalStorage<true>();
 /** W1-T15030: posts `status`, and on a 401 renews the token once and retries once. Undefined once a post lands; the
  *  second 401's message when GitHub refused the renewed token too. Any other failure is thrown, as before. */
 async function postRenewingOnce<S>(post: (status: S) => Promise<void> | void, status: S,
-  renewToken: (() => Promise<ReviewTokenRenewal>) | undefined): Promise<string | undefined> {
+  renewToken: (() => Promise<ReviewTokenRenewal>) | undefined, signal?: AbortSignal): Promise<string | undefined> {
   // W1-T15030: this is the stack's one renew-and-retry. Whatever poster wraps a raw postReviewStatus (the outbox replay,
   // catalogReviewPoster, failureRecordingPoster), its own W1-T15038 re-mint stays off while it runs in here.
-  const postOwned = () => guardedRenewalScope.run(true, async () => post(status));
+  const postOwned = () => guardedRenewalScope.run(true, async () => {
+    signal?.throwIfAborted();
+    await post(status);
+  });
   try {
     await postOwned();
     return undefined;
   } catch (first) {
+    signal?.throwIfAborted();
     if (!ghUnauthorizedError(first)) throw first;
   }
   await (renewToken ?? (() => renewReviewPublisherToken({ force: true })))();
@@ -8783,6 +8828,7 @@ async function postRenewingOnce<S>(post: (status: S) => Promise<void> | void, st
     await postOwned();
     return undefined;
   } catch (second) {
+    signal?.throwIfAborted();
     if (!ghUnauthorizedError(second)) throw second;
     return second instanceof Error ? second.message : String(second);
   }
@@ -13540,6 +13586,7 @@ export const POST_REVIEW_STATUS_BASE_DELAY_MS = 500;
 /** Injectable dependencies for {@link postReviewStatus}'s retry-with-backoff — the same DI shape classify.ts's
  * `DiagnoseThenRetryDeps` uses: optional, with real defaults, so tests override to avoid a real `gh` spawn. */
 export interface PostReviewStatusRetryOpts {
+  signal?: AbortSignal;
   /** Total attempts before giving up on a TRANSIENT error. Default {@link POST_REVIEW_STATUS_MAX_ATTEMPTS}. */
   maxAttempts?: number;
   /** Backoff before the NEXT attempt, given the just-failed attempt number (1-based). Default: exponential off {@link POST_REVIEW_STATUS_BASE_DELAY_MS}. */
@@ -13561,8 +13608,8 @@ export function isExpiredCredentialRefusal(text: string): boolean {
 
 /** W1-T9549 — the status POST {@link postReviewStatus} and the repair lease make by default, AWAITED over
  *  {@link ghTextAsync} with the poster's own env (the reviewer token), so a daemon review's post leaves the loop free. */
-export async function execGhStatusPostAsync(args: string[], env: NodeJS.ProcessEnv): Promise<void> {
-  await ghTextAsync(args, { env });
+export async function execGhStatusPostAsync(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
+  await ghTextAsync(args, { env, signal });
 }
 
 /** Exported, not just internal, so a unit test can PATH-stub `gh` and drive this exact real invocation directly — the
@@ -13613,17 +13660,20 @@ export async function postReviewStatus(
   const maxAttempts = retryOpts.maxAttempts ?? POST_REVIEW_STATUS_MAX_ATTEMPTS;
   const backoffMs = retryOpts.backoffMs ?? ((failedAttempt) => POST_REVIEW_STATUS_BASE_DELAY_MS * 2 ** (failedAttempt - 1));
   const sleep = retryOpts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const exec = retryOpts.exec ?? execGhStatusPostAsync;
+  const { signal } = retryOpts;
+  const exec = retryOpts.exec ?? ((args, env) => execGhStatusPostAsync(args, env, signal));
   // W1-T15030: inside the guarded publisher's one renew-and-retry this post makes no re-mint of its own.
   const reauth = retryOpts.reauth ?? (reviewerToken || !process.env.GH_APP_ID || guardedRenewalScope.getStore() === true
     ? undefined : async () => (await refreshReviewPublisherToken()).ok);
   let reauthed = false;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    signal?.throwIfAborted();
     try {
       await exec(args, env);
       return;
     } catch (e) {
+      signal?.throwIfAborted();
       // W1-T15038: an expired token is re-minted once and the post retried; a 401 after that is thrown as before.
       if (!reauthed && reauth && isExpiredCredentialRefusal(ghErrorText(e))) {
         reauthed = true;
@@ -14473,6 +14523,7 @@ export interface PostReviewStatusGuardedOpts {
   repo: string;
   sha: string;
   state: PostableReviewState;
+  signal?: AbortSignal;
   outboxBeforePost?: true;
   description?: string;
   /** The PR the lock/ledger key off — every real caller already keys its `review.posted` ledger lines by this same id
@@ -15022,8 +15073,9 @@ async function publishCappedHold(opts: PostReviewStatusGuardedOpts, verdict: Rev
 }
 
 async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, heldRetry?: HeldLintRetry): Promise<PostReviewStatusGuardedResult> {
+  const { signal } = opts;
   // W1-T15030: postRenewingOnce below owns the single 401 renewal; inside it this raw poster makes no re-mint of its own.
-  const post = opts.post ?? postReviewStatus;
+  const post = opts.post ?? ((status) => postReviewStatus(status, { signal }));
   const freshnessRefusal = reviewerCodePublicationRefusal(opts.state, opts.reviewerCodeFreshness);
   if (freshnessRefusal !== undefined) {
     const freshness = opts.reviewerCodeFreshness!;
@@ -15157,7 +15209,7 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
                     opts.reviewerCodeFreshness.codeSha,
                   )
                 : "remudero-review: conflicting verdicts for identical decision input — operator adjudication required",
-          }, opts.renewToken);
+          }, opts.renewToken, signal);
           if (unrenewable !== undefined) {
             appendLedger(opts.ledgerPath, {
               run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused", head_sha: opts.sha, attempted_state: "failure",
@@ -15169,6 +15221,7 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
           }
           return { posted: true, conflict: true, effectiveState: "failure", reason };
         } catch (error) {
+          signal?.throwIfAborted();
           appendLedger(opts.ledgerPath, {
             run_id: opts.runId, task_id: opts.taskId, step: "review.post_failed", head_sha: opts.sha,
             attempted_state: "failure", review_decision_digest: opts.reviewDecisionDigest, error: String(error),
@@ -15215,7 +15268,7 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
     try {
       const status = { owner: opts.owner, repo: opts.repo, sha: opts.sha, state: opts.state, description: statusDescription };
       {
-        const message = await postRenewingOnce(post, status, opts.renewToken);
+        const message = await postRenewingOnce(post, status, opts.renewToken, signal);
         if (message !== undefined) {
           appendLedger(opts.ledgerPath, {
             run_id: opts.runId, task_id: opts.taskId, step: "review.post_refused", head_sha: opts.sha,
@@ -15227,6 +15280,7 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
         }
       }
     } catch (e) {
+      signal?.throwIfAborted();
       // W1-T135 exhaustion path: ledger-and-continue, never crash the run.
       const message = e instanceof Error ? e.message : String(e);
       if (planLintRetryIdentity !== undefined) appendPlanLintRetryRow(opts.ledgerPath, planLintRetryIdentity, "post_failed", message);
@@ -15436,6 +15490,7 @@ export interface DrainReviewOutboxOpts {
   ledgerPath: string;
   prUrl: string;
   reviewInputDigest: string;
+  signal?: AbortSignal;
   fetchLifecycle: PostReviewStatusGuardedOpts["fetchLifecycle"];
   post?: PostReviewStatusGuardedOpts["post"];
   readReviewStatusHistory?: ReviewStatusHistoryReader;
@@ -15454,6 +15509,7 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
   let drained: ReviewOutboxDrainResult = { outcome: "none" };
   const prCoordinatesNotUrl = { owner: opts.owner, repo: opts.repo, pr_number: prLifecycleUrlTarget(opts.prUrl)?.number };
   for (const filed of readReviewOutbox(opts.ledgerPath, opts.prUrl)) {
+    opts.signal?.throwIfAborted();
     const { path } = filed;
     const entry = filed.unreadable ? undefined : filed.entry;
     const discard = (reason: string): void => {
@@ -15515,7 +15571,7 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
         continue;
       }
     }
-    const rawPost = opts.post ?? postReviewStatus;
+    const rawPost = opts.post ?? ((status) => postReviewStatus(status, { signal: opts.signal }));
     let threw = false;
     const result: PostReviewStatusGuardedResult = onGitHub ? { posted: true } : await postReviewStatusGuarded({
       reviewerCodeFreshness: code,
@@ -15531,7 +15587,7 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
         return state === "success" || state === "failure" || state === "pending" ? { state } : undefined;
       } }),
       readReviewStatusHistory: opts.readReviewStatusHistory,
-      fetchLifecycle: opts.fetchLifecycle, lockOpts: opts.lockOpts,
+      fetchLifecycle: opts.fetchLifecycle, lockOpts: opts.lockOpts, signal: opts.signal,
       post: async (status) => {
         try {
           await rawPost(status);
@@ -15628,6 +15684,7 @@ export interface PostReviewPendingOpts {
   prUrl?: string;
   reviewInputDigest?: string;
   reviewEngineRevision?: string;
+  signal?: AbortSignal;
   fetchLifecycle: () => PrLifecycleState | Promise<PrLifecycleState>;
   /**
    * W1-T15389: when the fresh lifecycle read names a head other than `sha`, post nothing and return `headMoved`: a
@@ -15677,7 +15734,9 @@ export interface PostReviewPendingResult {
  * readable age at/past TTL reclaims, naming the replaced run. Posted `run_id` supplies sweep.ts's
  * `OpenPrView.reviewPendingSince` staleness clock. */
 export async function postReviewPending(opts: PostReviewPendingOpts): Promise<PostReviewPendingResult> {
+  opts.signal?.throwIfAborted();
   const lifecycle = await readReviewLifecycle(opts.fetchLifecycle);
+  opts.signal?.throwIfAborted();
   if (lifecycle.merged || lifecycle.closed) {
     const closed = lifecycle.merged ? "merged" : "closed";
     const reason = `pr_${closed}`;
@@ -15695,7 +15754,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       owner: opts.owner, repo: opts.repo, sha: opts.sha, taskId: opts.taskId, runId: opts.runId,
       ledgerPath: opts.ledgerPath, prUrl: opts.prUrl, reviewInputDigest: opts.reviewInputDigest,
       fetchLifecycle: opts.fetchLifecycle, post: opts.post, readReviewStatusHistory: opts.readReviewStatusHistory,
-      commentDeps: opts.commentDeps, lockOpts: opts.lockOpts, judgeReviewerCode: opts.judgeReviewerCode,
+      commentDeps: opts.commentDeps, lockOpts: opts.lockOpts, judgeReviewerCode: opts.judgeReviewerCode, signal: opts.signal,
     });
     if (drained.outcome === "posted" || drained.outcome === "held") {
       return { posted: false, outbox: drained.outcome, reason: drained.reason };
@@ -15812,7 +15871,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       owner: opts.owner, repo: opts.repo, sha: opts.sha, taskId: opts.taskId, runId: opts.runId,
       ledgerPath: opts.ledgerPath, prUrl: opts.prUrl, reviewInputDigest: opts.reviewInputDigest,
       fetchLifecycle: opts.fetchLifecycle, post: opts.post, readReviewStatusHistory: opts.readReviewStatusHistory,
-      commentDeps: opts.commentDeps, lockOpts: opts.lockOpts, liveStatus, judgeReviewerCode: opts.judgeReviewerCode,
+      commentDeps: opts.commentDeps, lockOpts: opts.lockOpts, liveStatus, judgeReviewerCode: opts.judgeReviewerCode, signal: opts.signal,
     });
     if (settled.outcome === "posted" || settled.outcome === "held") {
       return { posted: false, outbox: settled.outcome, reason: settled.reason };
@@ -15832,11 +15891,13 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       : `remudero-review: review in progress (owned by run ${opts.runId})`
   ).slice(0, 140);
   const ownerIdentity = opts.ownerIdentity ?? { pid: process.pid, startedAt: new Date().toISOString() };
+  opts.signal?.throwIfAborted();
   const result = await postReviewStatusGuarded({
     owner: opts.owner,
     repo: opts.repo,
     sha: opts.sha,
     state: "pending",
+    signal: opts.signal,
     description,
     taskId: opts.taskId,
     // A pending attempt has, by construction, observed nothing yet — always `no_evidence`.
@@ -15851,6 +15912,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     ...(opts.renewToken === undefined ? {} : { renewToken: opts.renewToken }),
     lockOpts: opts.lockOpts,
   });
+  opts.signal?.throwIfAborted();
   if (result.posted) {
     const headHoldAnchored = opts.prUrl !== undefined &&
       sharedReviewHeadHolds.has(reviewHeadHoldPath(opts.prUrl, opts.sha, opts));
