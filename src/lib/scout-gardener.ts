@@ -84,14 +84,19 @@ export interface ScoutSymptom {
   total: number;
   /** Repo paths the rows themselves name in `file` or `module`, when they exist. */
   files: string[];
+  /** The five most frequent row explanations, normalized as bounded single-line data. */
+  reasons: string[];
   /** W1-T13208: `files` came from a merged investigation of this step, not from the rows. */
   investigated?: boolean;
 }
 
+type ScoutFilingSymptom = Omit<ScoutSymptom, "reasons"> & { reasons?: string[] };
+
 export interface ScoutAction extends GardenAction<ScoutClass> {
-  symptom: ScoutSymptom;
+  symptom: ScoutFilingSymptom;
   origin: string;
   draft?: { id: string; path: string; files: string[]; investigation?: boolean };
+  retire?: true;
 }
 
 export interface ScoutInventory {
@@ -286,6 +291,19 @@ function scoutDraftRewrite(original: string, draft: DraftSpec, paths: MachineSha
   return refused === undefined ? { text } : { refused };
 }
 
+function scoutRetirement(original: string, draft: DraftSpec, date: string, paths: MachineShardPaths): DraftRewrite {
+  const tasks = loadPlanFromYaml(original, draft.path).tasks;
+  const task = tasks[0];
+  if (tasks.length !== 1 || !task || task.id !== draft.id || task.origin !== draft.origin || !unbuiltScout(task)) return { skipped: true };
+  let lines = withoutRulingBlock(original.trimEnd().split("\n"));
+  lines = setField(lines, "status", ["  status: blocked"]);
+  lines = setField(lines, "retirement", [`  retirement: retired  # closed unbuilt ${date}: symptom absent 7d`], "attempts");
+  lines = setField(lines, "verify", ["  verify: human"]);
+  const text = lines.join("\n");
+  const refused = machineShardFilingRefusal(text, draft.path, paths);
+  return refused === undefined ? { text } : { refused };
+}
+
 /** W1-T13208: the queued fix drafts that declare only a test, by the reason each is left alone. */
 export interface ScoutLeftDrafts {
   total: number;
@@ -336,7 +354,7 @@ function scoutDrafts(sources: ScoutSources, plan: PlanInventory, merged: Readonl
       reason: files.length === 0
         ? `${task.id} declares only its test and its writer is not located; return it as an investigation to the machine-filing judge.`
         : `${task.id} declares only its test; return its writer scope to the machine-filing judge.`,
-      symptom: { step, older: 0, newer: 0, total: 0, files },
+      symptom: { step, older: 0, newer: 0, total: 0, files, reasons: [] },
       draft: { id: task.id, path: draft.path, files: draft.files, investigation: draft.investigation } }];
   });
   return { rederive, left };
@@ -357,15 +375,20 @@ const scoutWrote = (r: Record<string, unknown>): boolean => (r.gardener_origin a
 export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: number, fileExists: (path: string) => boolean): ScoutSymptom[] {
   const since = nowMs - SCOUT_WINDOW_MS;
   const mid = nowMs - SCOUT_WINDOW_MS / 2;
-  const by = new Map<string, { older: number; newer: number; files: Map<string, number> }>();
+  const by = new Map<string, { older: number; newer: number; files: Map<string, number>; reasons: Map<string, number> }>();
   for (const r of rows) {
     const step = r.step;
     const t = rowMs(r);
     if (typeof step !== "string" || !isFailureShapedStep(step) || !Number.isFinite(t) || t < since || t > nowMs || scoutWrote(r)) continue;
-    const e = by.get(step) ?? { older: 0, newer: 0, files: new Map<string, number>() };
+    const e = by.get(step) ?? { older: 0, newer: 0, files: new Map<string, number>(), reasons: new Map<string, number>() };
     if (t < mid) e.older += 1;
     else e.newer += 1;
     for (const f of rowFiles(r)) e.files.set(f, (e.files.get(f) ?? 0) + 1);
+    for (const value of [r.reason, r.error, r.last_error]) {
+      if (typeof value !== "string") continue;
+      const reason = value.replace(/\s+/g, " ").trim().slice(0, 200);
+      if (reason !== "") e.reasons.set(reason, (e.reasons.get(reason) ?? 0) + 1);
+    }
     by.set(step, e);
   }
   return [...by.entries()]
@@ -373,6 +396,7 @@ export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: n
     .map(([step, e]) => ({
       step, older: e.older, newer: e.newer, total: e.older + e.newer,
       files: [...e.files.entries()].filter(([f]) => fileExists(f)).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([f]) => f).slice(0, 3),
+      reasons: [...e.reasons.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 5).map(([reason]) => reason),
     }))
     .sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
 }
@@ -422,6 +446,11 @@ export function scoutSurvival(
   return { outcome: { trials, successes }, tracked };
 }
 
+const unbuiltScout = (task: Task): boolean => task.status === "queued" &&
+  !task.retirement && task.origin?.startsWith("scout:") === true;
+const recentScoutSteps = (rows: readonly Record<string, unknown>[], nowMs: number): Set<unknown> =>
+  new Set(rows.filter((r) => rowMs(r) >= nowMs - SCOUT_WINDOW_MS && rowMs(r) <= nowMs).map((r) => r.step));
+
 export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const nowMs = sources.clock.now();
   const plan = sources.plan();
@@ -443,6 +472,19 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const survivalRows = scoutSteps.length === 0 ? [] : sources.ledger(iso(nowMs - 4 * SCOUT_SURVIVAL_WINDOW_MS - SCOUT_SURVIVAL_WINDOW_MS), scoutSteps);
   const { outcome, tracked } = scoutSurvival(plan, merged, survivalRows, nowMs);
   const { rederive, left } = scoutDrafts(sources, plan, merged);
+  const recent = recentScoutSteps(survivalRows, nowMs);
+  const quiet = plan.open.filter((t) => unbuiltScout(t) && plan.shards.has(t.id) && !recent.has(t.origin!.slice("scout:".length)));
+  const active = quiet.length === 0 ? new Set<string>() : requireScoutRuns(sources);
+  for (const task of quiet) {
+    if (active.has(task.id)) continue;
+    const reason = `${task.id}: symptom absent 7d; close the unbuilt scout filing.`;
+    const existing = rederive.find((a) => a.draft?.id === task.id);
+    if (existing) { existing.retire = true; existing.reason = reason; continue; }
+    const step = task.origin!.slice("scout:".length);
+    rederive.push({ class: "file-uncovered-symptom", target: step, origin: task.origin!, retire: true, reason,
+      draft: { id: task.id, path: plan.shards.get(task.id)!, files: task.files ?? [] },
+      symptom: { step, older: 0, newer: 0, total: 0, files: task.files ?? [], reasons: [] } });
+  }
   return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.step)).map((s) => s.step), uncovered, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, survival: outcome, tracked };
 }
 
@@ -450,7 +492,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
 const scoutTestPath = (step: string, files: readonly string[]): string => newTestPath(`scout-${slug(step, 60).replace(/-+$/, "")}`, files, "scout-gardener");
 
 /** Render ONE uncovered symptom as a single-record shard; `refused` names the lint checks that blocked it. */
-export function scoutShard(symptom: ScoutSymptom, taskId: string, population: readonly number[], repoRoot?: string): { text: string; refused?: string } {
+export function scoutShard(symptom: ScoutFilingSymptom, taskId: string, population: readonly number[], repoRoot?: string): { text: string; refused?: string } {
   const files = symptom.files.length > 0 || repoRoot === undefined ? symptom.files : scoutWriters(repoRoot, symptom.step);
   const testPath = scoutTestPath(symptom.step, files);
   const recon = symptom.files.length === 0 && !symptom.investigated;
@@ -476,6 +518,7 @@ export function scoutShard(symptom: ScoutSymptom, taskId: string, population: re
       : `Filed by the scout gardener (W1-T5454). The scout measures this step again once the build merges and credits or debits its class by whether the rows stopped. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person.`,
     rationale: [
       `The ledger step ${symptom.step} carries a failure shape and landed rows in both halves of the trailing ${SCOUT_WINDOW_MS / 86_400_000} days: ${symptom.older} in the older half, ${symptom.newer} in the newer.`,
+      ...(symptom.reasons?.length ? [`The rows say: ${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
       "No queued task and no task merged in that window cites this step, and no gardener scorecard prices it.",
       ...(investigation ? [investigationLine(symptom.step)] : [
         symptom.investigated ? `A merged investigation of this step named its writer: ${files.join(", ")}. Start there.`
@@ -487,7 +530,7 @@ export function scoutShard(symptom: ScoutSymptom, taskId: string, population: re
 }
 
 /** The records one pass would file, as the pure core: ids are minted by the caller, one per symptom. */
-export function scoutFilings(selected: readonly ScoutSymptom[], mint: () => string, repoRoot?: string): Array<{ symptom: ScoutSymptom; taskId: string; text: string; refused?: string }> {
+export function scoutFilings(selected: readonly ScoutFilingSymptom[], mint: () => string, repoRoot?: string): Array<{ symptom: ScoutFilingSymptom; taskId: string; text: string; refused?: string }> {
   const population = selected.map((s) => s.total);
   const minted = new Set<string>();
   return selected.map((symptom) => {
@@ -557,11 +600,15 @@ export function scoutGardenSpec(
   const deferredDrafts = join(deps.stateDir, "scout-drafts-deferred");
   const preparedBatches = new WeakMap<GardenCheckout, ReturnType<typeof prepareBatch>>();
   function prepareBatch(ws: GardenCheckout, plan: GardenPlan<ScoutClass, ScoutAction>, active?: ReadonlySet<string>) {
-    const drafts = plan.actions.flatMap((a) => a.draft ? [{ ...a.draft, step: a.symptom.step, origin: a.origin }] : []);
+    const drafts = plan.actions.flatMap((a) => a.draft
+      ? [{ ...a.draft, step: a.symptom.step, origin: a.origin, retire: a.retire === true }] : []);
     const running = drafts.length === 0 ? new Set<string>() : active ?? requireScoutRuns(full);
-    const rewrites: Array<{ rel: string; step: string; origin: string; text: string }> = [];
+    const nowMs = clock.now();
+    const retiringSteps = drafts.filter((d) => d.retire).map((d) => d.step);
+    const recent = retiringSteps.length === 0 ? new Set() : recentScoutSteps(full.ledger(iso(nowMs - SCOUT_WINDOW_MS), retiringSteps), nowMs);
+    const rewrites: Array<{ rel: string; step: string; origin: string; text: string; retired?: boolean }> = [];
     for (const draft of drafts) {
-      if (running.has(draft.id)) continue;
+      if (running.has(draft.id) || (draft.retire && recent.has(draft.step))) continue;
       const path = join(ws.root, draft.path);
       if (!existsSync(path)) {
         deps.log("scout.record_refused", {
@@ -569,18 +616,21 @@ export function scoutGardenSpec(
         });
         continue;
       }
-      const rewrite = scoutDraftRewrite(readFileSync(path, "utf8"), draft, {
+      const original = readFileSync(path, "utf8");
+      const paths: MachineShardPaths = {
         pathExists: path => existsSync(join(ws.root, path)),
         pathExistsAtBase: path => existsSync(join(deps.repoRoot, path)),
-      });
+      };
+      const rewrite = draft.retire ? scoutRetirement(original, draft, iso(nowMs).slice(0, 10), paths)
+        : scoutDraftRewrite(original, draft, paths);
       if ("skipped" in rewrite) continue;
       if ("refused" in rewrite) {
         deps.log("scout.record_refused", { symptom_step: draft.step, refused_task_id: draft.id, reason: rewrite.refused });
         continue;
       }
-      rewrites.push({ rel: draft.path, step: draft.step, origin: draft.origin, text: rewrite.text + "\n" });
+      rewrites.push({ rel: draft.path, step: draft.step, origin: draft.origin, text: rewrite.text + "\n", retired: draft.retire });
     }
-    const preferRewrites = existsSync(deferredDrafts);
+    const preferRewrites = existsSync(deferredDrafts) || rewrites.some((rewrite) => rewrite.retired);
     const fresh = preferRewrites && rewrites.length > 0 ? [] : plan.actions.filter((a) => !a.draft);
     return { fresh, rewrites, preferRewrites };
   }
@@ -592,7 +642,7 @@ export function scoutGardenSpec(
     inventory: () => scoutInventory(full),
     inventoryAsync: async () => {
       const plan = full.plan();
-      const active = plan.open.some(isTestOnlyScout)
+      const active = plan.open.some((task) => isTestOnlyScout(task) || (unbuiltScout(task) && plan.shards.has(task.id)))
         ? full.openRunTasks ? full.openRunTasks() : await openScoutRuns(full.repoRoot) : new Set<string>();
       return scoutInventory({ ...full, plan: () => plan, openRunTasks: () => active });
     },
@@ -629,7 +679,7 @@ export function scoutGardenSpec(
       let index = 0;
       const filings = scoutFilings(fresh.map((a) => a.symptom), () => ids[index++]!, ws.root);
       const shardDir = join(resolveRepoLayout(ws.root).planDir, "tasks.d");
-      const written: Array<{ rel: string; step: string; origin: string }> = [];
+      const written: Array<{ rel: string; step: string; origin: string; retired?: boolean }> = [];
       for (const f of filings) {
         if (f.refused !== undefined) {
           deps.log("scout.record_refused", { symptom_step: f.symptom.step, refused_task_id: f.taskId, reason: f.refused });
@@ -650,14 +700,16 @@ export function scoutGardenSpec(
       if (written.length === 0) return undefined;
       return {
         paths: written.map((w) => w.rel),
-        title: `chore(plan): the scout gardener scopes ${written.length} recurring symptom(s)`,
+        title: `chore(plan): the scout gardener tends ${written.length} symptom filing(s)`,
         body: [
-          "The scout gardener (W1-T5454) files recurring failure-shaped ledger steps that no task or scorecard covers. Close this PR to decline them.",
+          "The scout gardener (W1-T5454) files uncovered recurring symptoms, scopes existing drafts, and retires unbuilt filings whose symptom was absent 7d. Close this PR to decline these edits.",
           "",
           ...written.map((w) => `- **${w.step}**: \`${w.rel}\``),
           "",
           "## Acceptance",
-          ...written.map((w) => `- claim: ${w.step} is filed as a parked, machine-judged task\n  proof: grep: ${w.origin} in ${w.rel}`),
+          ...written.map((w) => w.retired
+            ? `- claim: ${w.step} is retired because its symptom was absent 7d\n  proof: grep: retirement: retired in ${w.rel}`
+            : `- claim: ${w.step} is filed as a parked, machine-judged task\n  proof: grep: ${w.origin} in ${w.rel}`),
         ].join("\n"),
       };
     },
