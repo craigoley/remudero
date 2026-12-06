@@ -216,7 +216,7 @@ export interface OpenIssue {
  * {@link parseLabelledIssuesRest}. FALSIFIER: test/escalation-issue-list-rest.test.ts.
  * Why: docs/forensics/escalate.md. */
 export function labelledIssuesRestArgs(repoArg: string, label: string, state: "open" | "all"): string[] {
-  const q = `labels=${encodeURIComponent(label)}&state=${state}&per_page=100`;
+  const q = `${label ? `labels=${encodeURIComponent(label)}&` : ""}state=${state}&per_page=100`;
   return ["api", `repos/${repoArg}/issues?${q}`, "--paginate"];
 }
 

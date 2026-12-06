@@ -248,7 +248,7 @@ function deliver(t: TestContext, judged: Judged, open: OpenIssue[] = []): Delive
   const r = spawnSync("bash", [script], {
     cwd: judged.work,
     encoding: "utf8",
-    env: { ...process.env, PATH: `${shim.dir}:${dirname(process.execPath)}:${process.env.PATH ?? ""}` },
+    env: { ...process.env, GITHUB_ACTIONS: "false", PATH: `${shim.dir}:${dirname(process.execPath)}:${process.env.PATH ?? ""}` },
   });
   const calls: IssueCall[] = [];
   for (const line of shim.calls()) {
