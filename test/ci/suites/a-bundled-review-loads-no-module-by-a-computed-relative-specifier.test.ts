@@ -39,7 +39,14 @@ function computedRelativeImports(text: string): string[] {
   return found;
 }
 
-function runtimeTypeScriptRequires(text: string, inactive?: { start: number; end: number }): string[] {
+/**
+ * Each call in a bundle that loads TypeScript source at runtime. `followAssignments: false` is the
+ * reviewed head's detector (a require bound only by a declaration's initializer), kept so a fixture
+ * can show it reaches the assignment path that detector missed rather than a declaration it caught.
+ */
+function runtimeTypeScriptRequires(
+  text: string, inactive?: { start: number; end: number }, { followAssignments = true } = {},
+): string[] {
   const bundle = parse(text, { ecmaVersion: "latest", sourceType: "module" });
   const createRequireNames = new Set<string>();
   const moduleNamespaces = new Set<string>();
@@ -80,7 +87,7 @@ function runtimeTypeScriptRequires(text: string, inactive?: { start: number; end
     }
     if (value === null || typeof value !== "object" || !("type" in value)) return;
     const node = value as AnyNode;
-    if (node.type === "AssignmentExpression" && node.operator === "=" && node.left.type === "Identifier") {
+    if (followAssignments && node.type === "AssignmentExpression" && node.operator === "=" && node.left.type === "Identifier") {
       const from = sourceOf(node.right);
       if (from !== undefined) edges.push({ name: node.left.name, from, declared: false });
     } else if (node.type === "VariableDeclarator" && node.id.type === "Identifier") {
@@ -263,22 +270,38 @@ test("W1-T16054 criterion 1: detects createRequire calls and external requires o
   const wrappedHits = runtimeTypeScriptRequires(wrapped.outputFiles[0]!.text);
   assert.equal(wrappedHits.length, 1, `wrapped TypeScript require detected: ${wrappedHits.join(", ")}`);
   assert.match(wrappedHits[0]!, /\("\.\/src\/lib\/feedback\.ts"\)$/);
+  assert.deepEqual(runtimeTypeScriptRequires(wrapped.outputFiles[0]!.text, undefined, { followAssignments: false }), [],
+    "a detector that tracks only declarations misses the hoisted form, so this control discriminates");
 
-  // Reproduce the reviewed producer's real call site, changing only its emitted require argument.
-  // ci-parity.ts is bundled into run-task with a hoisted createRequire binding; this catches a
-  // detector that handles a synthetic wrapper but misses the producer used in #21618.
+  // The reviewed producer, from the real bundle: src/lib/ci-parity.ts:28's `const require =
+  // createRequire(import.meta.url)` is __esm-wrapped into run-task, so esbuild emits `var requireN;`
+  // and assigns `requireN = createRequire…(…)` inside init_ci_parity. Capture that binding from the
+  // emitted bundle, swap only its require argument to the #21618 path, and require that the census
+  // passes before the swap, the reviewed head's declaration-only detector misses it, and this one
+  // refuses exactly that call.
   const dir = mkdtempSync(join(tmpdir(), "rmd-reviewed-producer-"));
   try {
     const manifest = await build.buildChildEntries({ outDir: dir, layoutDir: build.OUT_DIR, workers: [] });
     const runTask = manifest.entries.find((entry) => entry.name === "run-task");
     assert.ok(runTask, "the production run-task child entry is built");
+    const source = build.CHILD_ENTRIES.find((entry) => entry.name === "run-task")!.source;
     const productionBundle = readFileSync(join(dir, runTask.bundle), "utf8");
-    const reviewedCall = /((?:__require|require\w*)\s*\(\s*)["']\.\.\/\.\.\/scripts\/pure-test-pool\.mjs["'](\s*\))/;
-    assert.match(productionBundle, reviewedCall, "the named producer call is present in the emitted bundle");
-    const mutatedProducer = productionBundle.replace(reviewedCall, '$1"../../src/lib/feedback.ts"$2');
-    assert.notEqual(mutatedProducer, productionBundle, "the producer's external require was mutated");
-    assert.ok(runtimeTypeScriptRequires(mutatedProducer).some((call) => call.includes("../../src/lib/feedback.ts")),
-      "the production createRequire result is tracked when an external require names TypeScript source");
+    const reviewedCall = /(?<![\w$.])(require[\w$]*)\(\s*"\.\.\/\.\.\/scripts\/pure-test-pool\.mjs"\s*\)/.exec(productionBundle);
+    assert.ok(reviewedCall, "ci-parity's createRequire result calls scripts/pure-test-pool.mjs in the emitted bundle");
+    const binding = reviewedCall[1]!;
+    assert.equal(productionBundle.split(reviewedCall[0]).length, 2, `${reviewedCall[0]} is one call site`);
+    const escaped = binding.replace(/\$/g, "\\$");
+    assert.match(productionBundle, new RegExp(`^[ \\t]*${escaped} = createRequire[\\w$]*\\(`, "m"),
+      `${binding} is bound by esbuild's hoisted assignment (the shape the review named)`);
+    const swapped = `${binding}("../../src/lib/feedback.ts")`;
+    const mutatedProducer = productionBundle.replace(reviewedCall[0], swapped);
+    const census = (text: string, options?: { followAssignments: boolean }) =>
+      runtimeTypeScriptRequires(text, inactiveStandaloneLoader(text, source), options);
+    assert.deepEqual(census(productionBundle), [], "the unswapped run-task bundle passes the census");
+    assert.deepEqual(census(mutatedProducer, { followAssignments: false }), [],
+      "reproduces the review: a declaration-only detector passes the swapped ci-parity require");
+    assert.deepEqual(census(mutatedProducer), [swapped],
+      "the census refuses ci-parity's createRequire result when it names TypeScript source");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
