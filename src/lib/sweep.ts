@@ -14897,27 +14897,31 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
   return selectDispositionRule(probe, policy, now).rule === ANSWER_REARM_RULE;
 }
 
-/** W1-T13329: the wait row's owner reads each unread PR once more, before the pass derives anything from its view.
- *  A read that fails again keeps the unread view, so the PR still waits. A rate-limit refusal ends the re-reads:
+/** Read unread rollups and reviewed CI waits once more before deriving the pass's actions.
+ *  A failed read keeps the original view. A rate-limit refusal ends the re-reads:
  *  every later one would spend the same exhausted budget. */
-async function rereadUnreadRollups(
+async function rereadWaitingRollups(
   openPrs: OpenPrView[], reread: SweepDeps["rereadPrAtAct"], stop: () => boolean,
+  policy: SweepPolicy, now: number,
 ): Promise<{ openPrs: OpenPrView[]; rowFields: Map<number, Record<string, unknown>> }> {
   const views = [...openPrs];
   const rowFields = new Map<number, Record<string, unknown>>();
   if (reread === undefined) return { openPrs: views, rowFields };
   for (const [index, pr] of openPrs.entries()) {
-    if (pr.rollupUnreadable !== true) continue;
+    const disposition = deriveDisposition(pr, policy, now);
+    const pendingCi = pr.checksState === "pending" && pr.reviewState === "success" &&
+      disposition.disposition === "wait" && disposition.blocker === "awaiting-ci";
+    if (pr.rollupUnreadable !== true && !pendingCi) continue;
     if (stop()) break;
     try {
       const fresh = await reread(pr);
       if (fresh === undefined) rowFields.set(pr.prNumber, { rollup_reread_error: "the re-read found the PR no longer open" });
       else if (fresh.rollupUnreadable !== true) {
         views[index] = fresh;
-        rowFields.set(pr.prNumber, { rollup_reread: true });
+        rowFields.set(pr.prNumber, { rollup_reread: true, ...(pendingCi ? { pending_ci_reread: true } : {}) });
       }
     } catch (error) {
-      // Not erased: the reason rides this PR's disposed row, and the unread view keeps it waiting.
+      // The reason rides this PR's disposed row; the original view keeps it waiting.
       rowFields.set(pr.prNumber, { rollup_reread_error: String((error as Error)?.message ?? error) });
       if (isGhRateLimitError(error) || error instanceof GhPaceFloorStandDownError) break;
     }
@@ -26854,8 +26858,8 @@ async function runSweepPinned(
   // W1-T7736: the sweep never disposes, reviews, fixes or refreshes a merge-queue rehearsal's replay PR.
   for (const pr of openPrs.filter(isMergeQueueReplayPr)) log("sweep.replay_pr_excluded", { pr_number: pr.prNumber, head_ref: pr.headRefName });
   openPrs = openPrs.filter((pr) => !isMergeQueueReplayPr(pr));
-  const rollupRereads = await rereadUnreadRollups(openPrs, deps.dryRun ? undefined : deps.rereadPrAtAct,
-    () => deps.continueReviewAdmissions?.restartDecided?.() === true);
+  const rollupRereads = await rereadWaitingRollups(openPrs, deps.dryRun ? undefined : deps.rereadPrAtAct,
+    () => deps.continueReviewAdmissions?.restartDecided?.() === true, policy, now);
   openPrs = rollupRereads.openPrs;
   const mergeBaseKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
   const judgmentPool = sweepJudgmentPool(deps);
