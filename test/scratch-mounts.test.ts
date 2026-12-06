@@ -152,7 +152,7 @@ test("an empty scratch disk after a deallocate is re-created at docker start and
   assert.equal(first.status, 0, first.out);
   assert.match(first.dockerRun, new RegExp(`-v ${base}/worktrees:/home/node/Remudero/worktrees .*-v ${base}/containers/remudero-daemon/tmp:/tmp -v ${h.scratch}/rmd/test-slots:/home/node/rmd-scratch/test-slots -e RMD_READ_MODEL_DB_DIR=`), first.dockerRun);
   const recorded = readFileSync(join(h.state, ".scratch-mounts"), "utf8").trim().split("\n");
-  assert.equal(recorded.length, 9);
+  assert.equal(recorded.length, 11);
 
   rmSync(join(h.scratch, "rmd"), { recursive: true, force: true });
   const restored = spawnSync("bash", [LIB, "--restore", h.state, join(h.root, "no-such-instance")], { encoding: "utf8", env: { ...process.env, ...h.env } });
@@ -166,7 +166,7 @@ test("an empty scratch disk after a deallocate is re-created at docker start and
   assert.equal(unmounted.status, 0, "a restore never fails docker");
   assert.equal(existsSync(join(h.scratch, "rmd")), false, "nothing is created on a scratch root that is not mounted");
   const guarded = spawnSync("bash", [LIB, "--restore", h.state], { encoding: "utf8", env: { ...process.env, ...h.env } });
-  assert.equal(guarded.stdout.match(/restored/g)?.length, 9, "only dirs under the scratch root, with no '..', are re-created");
+  assert.equal(guarded.stdout.match(/restored/g)?.length, 11, "only dirs under the scratch root, with no '..', are re-created");
   assert.equal(spawnSync("bash", [LIB], { encoding: "utf8" }).status, 2, "the CLI names its one verb");
 
   rmSync(join(h.scratch, "rmd"), { recursive: true, force: true });
