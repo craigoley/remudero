@@ -23,6 +23,7 @@ function harness(options: {
   own?: () => OwnFilesReadings;
   ledger?: Array<Record<string, unknown>>;
   cleanRefusal?: boolean;
+  armError?: string;
   update?: () => { ok: boolean; error?: string };
 } = {}) {
   const calls: string[] = [];
@@ -37,6 +38,7 @@ function harness(options: {
     armAuto: () => {
       calls.push("armAuto");
       if (options.cleanRefusal) throw new Error("Pull request is in clean status");
+      if (options.armError) throw new Error(options.armError);
     },
     mergeDirect: () => { calls.push("mergeDirect"); },
     disableAuto: () => { calls.push("disableAuto"); },
@@ -139,7 +141,34 @@ test("unread merge facts withhold an arm until the next pass", async () => {
   const result = await attemptArmAsync(PR, missingHead.asyncDeps);
   assert.equal(result.outcome, "direct-merge-preflight-refused");
   assert.equal(result.directMergePreflight?.error, "head unavailable");
-  assert.deepEqual(missingHead.calls, ["readMergeFacts", "readOwnFiles", "headSha"]);
+  assert.equal(result.directMergePreflight?.reason, "main_changed_own_files");
+  assert.deepEqual(missingHead.calls, ["headSha", "readMergeFacts", "readOwnFiles", "headSha"]);
+  assert.match(missingHead.said.join("\n"), /direct_merge_preflight_head_unavailable \(W1-T16152\): head unavailable — arm withheld/);
+});
+
+test("behind_by 0 arms as today even before GitHub settles mergeability", async () => {
+  for (const mergeable of ["UNKNOWN", "CONFLICTING", undefined]) {
+    const h = harness({ facts: () => ({ behindBy: 0, ...(mergeable !== undefined ? { mergeable } : {}) }) });
+    assert.equal((await attemptArmAsync(PR, h.asyncDeps, HEAD)).outcome, "armed", String(mergeable));
+    assert.deepEqual(h.calls, ["readMergeFacts", "armAuto"]);
+  }
+});
+
+test("the quota fallback's preflight reuses the pre-arm head and facts instead of reading them again", async () => {
+  for (const asyncDriver of [false, true]) {
+    for (const prior of [HEAD, undefined]) {
+      const h = harness({ facts: () => ({ ...BEHIND, behindBy: 0 }), armError: "API rate limit exceeded" });
+      const result = asyncDriver ? await attemptArmAsync(PR, h.asyncDeps, prior) : attemptArm(PR, h.deps, prior);
+      assert.equal(result.outcome, "direct-merged");
+      assert.equal(result.directMergePreflight?.remedy, "direct-merge");
+      assert.equal(result.directMergePreflight?.priorHeadSha, HEAD);
+      assert.equal(result.directMergePreflight?.behindBy, 0);
+      assert.deepEqual(h.calls, [...(prior === undefined ? ["headSha"] : []), "readMergeFacts", "armAuto", "mergeDirect"]);
+    }
+  }
+  const unsettled = harness({ facts: () => ({ behindBy: 0, mergeable: "CONFLICTING" }), armError: "API rate limit exceeded" });
+  assert.equal((await attemptArmAsync(PR, unsettled.asyncDeps, HEAD)).outcome, "direct-merge-preflight-refused");
+  assert.deepEqual(unsettled.calls, ["readMergeFacts", "armAuto"]);
 });
 
 test("refresh-relevant main changes also prevent an arm, and update failures remain visible", async () => {
@@ -183,7 +212,7 @@ test("W1-T16152 criterion 3: no-overlap-arms-unchanged and the clean-status fall
   }
   const noOverlap = harness({ head: () => { throw new Error("head unavailable"); } });
   assert.equal(attemptArm(PR, noOverlap.deps).outcome, "armed");
-  assert.deepEqual(noOverlap.calls, ["readMergeFacts", "readOwnFiles", "armAuto"]);
+  assert.deepEqual(noOverlap.calls, ["headSha", "readMergeFacts", "readOwnFiles", "armAuto"]);
 });
 
 test("merge-queue branches and an arm GitHub already holds retain their existing path", async () => {

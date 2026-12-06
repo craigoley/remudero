@@ -1857,7 +1857,8 @@ test(selectedContract
     { when: "/check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "completed", conclusion: "success" }] }) },
     { when: "/status", stdout: JSON.stringify({ statuses: [] }) },
     { when: "pulls/1/files", stdout: JSON.stringify([{ filename: "src/lib/daemon.ts" }]) },
-    { when: "api repos/owner/remudero/pulls/1", stdout: JSON.stringify({ number: 1, body: "Remudero-Task: T-SELECTED", state: "closed", merged: true, merged_at: new Date(now).toISOString(), mergeable_state: "clean", head: { sha: head } }) },
+    { when: "api repos/owner/remudero/compare/main...", stdout: JSON.stringify({ behind_by: 0 }) },
+    { when: "api repos/owner/remudero/pulls/1", stdout: JSON.stringify({ number: 1, body: "Remudero-Task: T-SELECTED", state: "closed", merged: true, merged_at: new Date(now).toISOString(), mergeable: true, mergeable_state: "clean", base: { ref: "main" }, head: { sha: head } }) },
   ], async (shim) => {
   const previous = { registry: process.env.RMD_INSTANCE_REGISTRY, name: process.env.RMD_INSTANCE_NAME };
   delete process.env.RMD_INSTANCE_REGISTRY; delete process.env.RMD_INSTANCE_NAME;
