@@ -1257,7 +1257,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
       continue
     fi
     echo "host-update: state snapshot — ${snap_backups}/${snap_name} verified"
-    echo "  ${snap_files} file(s): ${snap_linked} rotation(s) hard-linked to the previous archive," \
+    echo "  ${snap_files} file(s): ${snap_linked} unchanged file(s) hard-linked to the previous archive," \
       "${snap_vanished} removed by a live writer mid-copy, ${snap_trimmed} torn ledger byte(s) left out"
     STATE_SNAPSHOT_ARCHIVES+=("${snap_backups}/${snap_name}")
     snap_config="${snap_backups}/${snap_name}/container-config"
