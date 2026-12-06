@@ -7540,11 +7540,12 @@ async function proofDurationP90s(ledger: string, repository: string, proofs: Rea
 }
 
 /** A review.proof_execution row's outcome: a failed sandbox start check is `sandbox_start_failed` and carries bwrap's
- *  stderr, exit code, signal and each bind source's existence (W1-T15100); any other error is `error`. */
+ *  stderr, exit code, signal and each bind source's existence (W1-T15100); other errors carry their first line. */
 export function proofExecutionOutcome(observation: ProofObservation): Record<string, unknown> {
   if (!("error" in observation)) return { outcome: observation.outcome };
   const failure = sandboxStartFailureOf(observation.error);
-  if (failure === undefined) return { outcome: "error" };
+  if (failure === undefined) return { outcome: "error",
+    error: (observation.error instanceof Error ? observation.error.message : String(observation.error)).split(/[\r\n]/, 1)[0]!.slice(0, 200) };
   return { outcome: "sandbox_start_failed", sandbox_stderr: failure.stderr, sandbox_exit_code: failure.exitCode,
     sandbox_signal: failure.signal, sandbox_bind_sources: failure.bindSources };
 }
