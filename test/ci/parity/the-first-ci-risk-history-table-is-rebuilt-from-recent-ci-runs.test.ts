@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -10,16 +10,19 @@ import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // scripts/** sits outside tsconfig's include, so the real module is loaded through a runtime import.
-type Run = { head_branch: string; head_sha: string; created_at: string; status: string; conclusion: string | null };
+type Run = { head_branch: string; head_sha: string; created_at: string; status: string; conclusion: string | null;
+  head_repository?: { full_name: string } | null; pull_requests?: { number: number; head?: { ref: string } }[] };
 type FileLine = { path: string; added: number; deleted: number };
 type Pr = { branch: string; sha: string; createdAt: string; failed: boolean; files: FileLine[] };
 type Tables = { prior: number; paths: Record<string, number[]>; branches: Record<string, number[]> };
 interface RefreshModule {
-  firstDecidingRuns(runs: Run[]): Omit<Pr, "files">[];
+  firstDecidingRuns(runs: Run[], resolve?: (source: string, branch: string, createdAt: string) => number | undefined, repo?: string): Omit<Pr, "files">[];
+  pullRequestResolver(repo: string, gh?: (path: string) => unknown): (source: string, branch: string, createdAt: string) => number | undefined;
   pullRequestFacts(pr: Omit<Pr, "files">, diff: string): Pr;
   historyTables(prs: Pr[]): Tables;
   featureRow(pr: Pr, tables: Tables): number[];
   fitL2Logistic(x: number[][], y: number[], c?: number): { coefficients: number[]; intercept: number };
+  fitWindow(prs: Pr[]): { coefficients: number[]; intercept: number };
   rocAuc(scores: number[], y: number[]): number;
   ghApiJson(path: string, bin?: string): unknown;
   gitOut(checkout: string, args: string[]): string;
@@ -47,6 +50,34 @@ test("W1-T16041 criterion 1: the history table counts each pull request's first 
     { branch: "run-a", sha: "run-a-2", createdAt: "2026-12-05T00:02:00Z", failed: true },
     { branch: "codex-b", sha: "codex-b-5", createdAt: "2026-12-05T00:05:00Z", failed: false },
   ]);
+
+  // A pull request is its source repository and head branch, not the branch name alone: two forks' patch-1 heads
+  // are two pull requests, a fork reusing patch-1 for a second pull request resolves to that second number, and a
+  // number GitHub attached to the run splits a reused branch of this repository.
+  const fork = (owner: string, minute: number, conclusion: string): Run =>
+    ({ ...run("patch-1", minute, conclusion), head_repository: { full_name: `${owner}/remudero` }, pull_requests: [] });
+  const own = (minute: number, conclusion: string, number: number): Run =>
+    ({ ...run("feature", minute, conclusion), head_repository: { full_name: "o/r" }, pull_requests: [{ number, head: { ref: "feature" } }] });
+  const resolved: string[] = [];
+  const resolve = (source: string, branch: string, createdAt: string) => {
+    resolved.push(`${source} ${branch}`);
+    return source === "alice/remudero" ? (createdAt < "2026-12-05T00:11:00Z" ? 3 : 4) : undefined;
+  };
+  assert.deepEqual(m.firstDecidingRuns([fork("alice", 10, "failure"), fork("bob", 11, "success"), fork("alice", 12, "success"),
+    fork("alice", 13, "failure"), own(14, "failure", 7), own(15, "success", 9), own(16, "failure", 7)], resolve, "o/r").map((pr) => pr.sha), [
+    "patch-1-10", "patch-1-11", "patch-1-12", "feature-14", "feature-15",
+  ]);
+  assert.deepEqual([...new Set(resolved)], ["alice/remudero patch-1", "bob/remudero patch-1"], "only fork runs without an attached number are resolved");
+  assert.equal(m.firstDecidingRuns([fork("alice", 10, "failure"), fork("bob", 11, "success")]).length, 2,
+    "unresolved forks still split by source repository");
+  const pullsAsked: string[] = [];
+  const resolver = m.pullRequestResolver("o/r", (path) => {
+    pullsAsked.push(path);
+    return [{ number: 3, created_at: "2026-12-05T00:09:00Z" }, { number: 4, created_at: "2026-12-05T00:11:30Z" }];
+  });
+  assert.deepEqual([resolver("alice/remudero", "patch-1", "2026-12-05T00:10:00Z"), resolver("alice/remudero", "patch-1", "2026-12-05T00:12:00Z"),
+    resolver("alice/remudero", "patch-1", "2026-12-05T00:08:00Z")], [3, 4, undefined]);
+  assert.deepEqual(pullsAsked, ["repos/o/r/pulls?state=all&head=alice:patch-1&per_page=100"], "one listing per source and branch");
 
   // Six run- pull requests touch src/lib (two fail, one touching it twice counts once); four docs ones pass.
   const prs: Pr[] = [
@@ -85,6 +116,28 @@ test("W1-T16041 criterion 2: the fitter matches the reference L2 logistic fit on
   const shuffled = m.fitL2Logistic(x, y.map((_, i) => y[(i * 7) % 60]!));
   assert.ok(shuffled.coefficients.some((c, i) => Math.abs(c - fit.coefficients[i]!) > 1e-2));
   assert.equal(m.rocAuc([0.1, 0.9, 0.5, 0.5], [0, 1, 1, 0]), 0.875);
+
+  // fitWindow builds its tables from the oldest 70% only and fits the newest 30%. The path and branch failure
+  // rates flip across the split, so a fit whose tables also counted the newest 30% lands elsewhere.
+  const prs: Pr[] = Array.from({ length: 100 }, (_, i) => {
+    const run = i % 2 === 0;
+    const newer = i >= 70;
+    const failed = run ? (newer ? i % 5 !== 0 : i % 10 === 0) : (newer ? i % 10 === 1 : i % 5 === 1);
+    return m.pullRequestFacts({ branch: run ? `run-W1-T${i}-1` : `docs/p${i}`, sha: `s${i}`, createdAt: `2026-12-05T${String(i).padStart(4, "0")}`, failed },
+      diffOf([{ path: run ? "src/lib/x.ts" : "docs/g.md", added: 1 + (i % 7), deleted: i % 3 }]));
+  });
+  const older = m.historyTables(prs.slice(0, 70));
+  const whole = m.historyTables(prs);
+  assert.notDeepEqual(older.branches, whole.branches, "the fixture's branch rates differ across the split");
+  assert.notDeepEqual(older.paths, whole.paths, "the fixture's path rates differ across the split");
+  const newest = prs.slice(70);
+  const labels = newest.map((pr) => (pr.failed ? 1 : 0));
+  const expected = m.fitL2Logistic(newest.map((pr) => m.featureRow(pr, older)), labels);
+  const leaked = m.fitL2Logistic(newest.map((pr) => m.featureRow(pr, whole)), labels);
+  const windowed = m.fitWindow(prs);
+  windowed.coefficients.forEach((c, i) => assert.ok(Math.abs(c - expected.coefficients[i]!) < 1e-9, `coefficient ${i}: ${c} vs ${expected.coefficients[i]}`));
+  assert.ok(Math.abs(windowed.intercept - expected.intercept) < 1e-9);
+  assert.ok(leaked.coefficients.some((c, i) => Math.abs(c - windowed.coefficients[i]!) > 1e-3), "a fit on whole-window tables differs");
 });
 
 test("W1-T16041 criterion 3: the refresh writes a dated candidate and leaves the live model file alone without --write", async (t) => {
@@ -131,6 +184,51 @@ test("W1-T16041 criterion 3: the refresh writes a dated candidate and leaves the
   assert.equal(existsSync(out), false);
   assert.equal(m.runRefresh(["--bogus"], { log: () => {} }), 2);
   assert.equal(m.runRefresh(["--days", "0"], { log: () => {} }), 2);
+  assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--out"], { log: () => {} }), 2, "--out needs a value");
+
+  // Every fork's head is named patch-1: the refresh still sees 120 pull requests, resolving each through the pulls API.
+  const forkAsked: string[] = [];
+  const forkRuns = runs.map((r, i) => ({ ...r, head_branch: "patch-1", head_repository: { full_name: `u${i}/remudero` }, pull_requests: [] }));
+  const forkGh = (path: string) => {
+    forkAsked.push(path);
+    return path.includes("/pulls?") ? [] : { workflow_runs: forkRuns.filter((r) => path.includes(`created=${r.created_at.slice(0, 10)}`)) };
+  };
+  const forkOut = join(root, "forks.json");
+  assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--repo", "o/r", "--out", forkOut], { gh: forkGh, git, now, log: () => {} }), 0);
+  assert.equal(JSON.parse(readFileSync(forkOut, "utf8")).pullRequests, 120);
+  assert.ok(forkAsked.includes("repos/o/r/pulls?state=all&head=u0:patch-1&per_page=100"));
+
+  // A candidate destination that lands on the live model is refused before anything is listed or written, with or
+  // without --write: a symlink, a hard link, a symlinked folder, a dotted spelling, and a link to a live file not yet there.
+  const liveBefore = readFileSync(livePath, "utf8");
+  symlinkSync(livePath, join(root, "soft.json"));
+  linkSync(livePath, join(root, "hard.json"));
+  symlinkSync(join(root, "src", "lib"), join(root, "libdir"));
+  const fresh = join(root, "fresh");
+  mkdirSync(join(fresh, "src", "lib"), { recursive: true });
+  symlinkSync(join(fresh, m.LIVE_MODEL_PATH), join(fresh, "dangling.json"));
+  for (const [checkout, out] of [[root, join(root, "soft.json")], [root, join(root, "hard.json")], [root, join(root, "libdir", "ci-risk-model.json")],
+    [root, `${root}/src/lib/../lib/ci-risk-model.json`], [fresh, join(fresh, "dangling.json")]] as const) {
+    for (const extra of [[], ["--write"]]) {
+      const refused: string[] = [];
+      const listed: string[] = [];
+      assert.equal(m.runRefresh(["--days", "1", "--checkout", checkout, "--repo", "o/r", "--out", out, ...extra],
+        { gh: (path) => { listed.push(path); return gh(path); }, git, now, log: (l) => refused.push(l) }), 2, `${out} ${extra.join(" ")}`);
+      assert.match(refused[0]!, /--out .* resolves to the live model/);
+      assert.deepEqual(listed, [], "refused before any listing");
+    }
+  }
+  assert.equal(readFileSync(livePath, "utf8"), liveBefore, "the live model is untouched by every refused destination");
+  assert.equal(existsSync(join(fresh, m.LIVE_MODEL_PATH)), false, "no live model is created through a dangling link");
+
+  // Enough of each class overall, but the newest 15% only passed: no AUC is possible, so nothing is written.
+  const late = runs.map((r, i) => ({ ...r, conclusion: i < 100 && i % 4 === 0 ? "failure" : "success" }));
+  const lateOut = join(root, "late.json");
+  const lateLines: string[] = [];
+  assert.equal(m.runRefresh(["--days", "1", "--checkout", root, "--repo", "o/r", "--out", lateOut],
+    { gh: (path) => ({ workflow_runs: late.filter((r) => path.includes(`created=${r.created_at.slice(0, 10)}`)) }), git, now, log: (l) => lateLines.push(l) }), 2);
+  assert.match(lateLines[0]!, /the newest 15% \(18 pull requests\) holds only passes; this window cannot yield a time-split AUC \(25 failed, 95 passed\)/);
+  assert.equal(existsSync(lateOut), false);
 });
 
 test("W1-T16041 the real git reader diffs exactly the run's head and skips a sha GitHub no longer serves", async (t) => {

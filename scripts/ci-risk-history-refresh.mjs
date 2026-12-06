@@ -6,15 +6,16 @@
 //
 //   node --import tsx scripts/ci-risk-history-refresh.mjs [--days 90] [--repo owner/name] [--out <file>] [--write]
 //
-// Label and diff follow the fitting set exactly: a pull request is one head branch of `pull_request` runs of the
-// CI workflow; its label is the first run that ended success or failure (cancelled, skipped and timed-out runs
-// are passed over), and its diff is `git diff origin/main...<that run's head sha>` in a full checkout.
+// Label and diff follow the fitting set exactly: a pull request is one source repository's head branch of
+// `pull_request` runs of the CI workflow (a fork's run is resolved to its pull request number); its label is the
+// first run that ended success or failure (cancelled, skipped and timed-out runs are passed over), and its diff is
+// `git diff origin/main...<that run's head sha>` in a full checkout.
 //
 // FALSIFIER: test/ci/parity/the-first-ci-risk-history-table-is-rebuilt-from-recent-ci-runs.test.ts.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { ciRiskBranchKey, ciRiskPathKey } from "../src/lib/ci-risk.ts";
 import { changedFileLines } from "../src/lib/review-triage.ts";
 import { isMainModule } from "./lib/argv.mjs";
@@ -24,17 +25,48 @@ export const CANDIDATE_MODEL_PATH = join("src", "lib", "ci-risk-model.candidate.
 /** A table row needs this many pull requests; a rarer key reads the prior, as in W1-T16022. */
 export const MIN_PULL_REQUESTS = 5;
 const SMOOTHING = 5;
+/** The time-split AUC fits the oldest 85% of the window and scores the newest 15%. */
+const AUC_TRAIN_SHARE = 0.85;
 const DAY_MS = 86_400_000;
 
-/** One pull request per head branch: its first run that passed or failed, from `pull_request` runs. */
-export function firstDecidingRuns(runs) {
-  const byBranch = new Map();
+/** The pull request a run belongs to: the number GitHub attached to the run; else, for a fork's run (GitHub
+ *  attaches none), the number `resolvePr` finds for its source repository and head branch; else that source
+ *  repository and branch, so two forks' same-named branches never share one history entry. */
+export function pullRequestKey(run, resolvePr = () => undefined, repo = undefined) {
+  const attached = (run.pull_requests ?? []).find((pr) => pr.head?.ref === undefined || pr.head.ref === run.head_branch);
+  if (attached !== undefined) return `#${attached.number}`;
+  const source = run.head_repository?.full_name ?? "";
+  const fork = source !== "" && source.toLowerCase() !== repo?.toLowerCase();
+  const number = fork ? resolvePr(source, run.head_branch, run.created_at) : undefined;
+  return number === undefined ? `${source}:${run.head_branch}` : `#${number}`;
+}
+
+/** Resolves a fork's head to the pull request open on it at a run's time: one `pulls?head=` listing per source and
+ *  branch, the newest pull request created at or before the run. */
+export function pullRequestResolver(repo, gh = ghApiJson) {
+  const listed = new Map();
+  return (source, branch, createdAt) => {
+    const key = `${source}:${branch}`;
+    if (!listed.has(key)) {
+      const owner = encodeURIComponent(source.split("/")[0]);
+      listed.set(key, gh(`repos/${repo}/pulls?state=all&head=${owner}:${encodeURIComponent(branch)}&per_page=100`));
+    }
+    const opened = listed.get(key).filter((pr) => pr.created_at <= createdAt)
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+    return opened[0]?.number;
+  };
+}
+
+/** One entry per pull request (see {@link pullRequestKey}): its first run that passed or failed. */
+export function firstDecidingRuns(runs, resolvePr = undefined, repo = undefined) {
+  const byPullRequest = new Map();
   for (const run of runs) {
     if (run.status !== "completed" || (run.conclusion !== "success" && run.conclusion !== "failure")) continue;
-    const held = byBranch.get(run.head_branch);
-    if (held === undefined || run.created_at < held.created_at) byBranch.set(run.head_branch, run);
+    const key = pullRequestKey(run, resolvePr, repo);
+    const held = byPullRequest.get(key);
+    if (held === undefined || run.created_at < held.created_at) byPullRequest.set(key, run);
   }
-  return [...byBranch.values()]
+  return [...byPullRequest.values()]
     .map((run) => ({ branch: run.head_branch, sha: run.head_sha, createdAt: run.created_at, failed: run.conclusion === "failure" }))
     .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
 }
@@ -152,12 +184,16 @@ export function fitWindow(prs) {
 
 const score = (fit, row) => 1 / (1 + Math.exp(-row.reduce((sum, v, i) => sum + v * fit.coefficients[i], fit.intercept)));
 
+/** The time-split AUC's halves: the oldest 85% it fits and the newest 15% it scores. */
+export function aucSplit(prs) {
+  const cut = Math.floor(prs.length * AUC_TRAIN_SHARE);
+  return { older: prs.slice(0, cut), newer: prs.slice(cut) };
+}
+
 /** The candidate model: tables and coefficients from the whole window, with a time-split AUC from fitting the
  *  oldest 85% and scoring the newest 15%. */
 export function candidateModel(prs, now) {
-  const cut = Math.floor(prs.length * 0.85);
-  const older = prs.slice(0, cut);
-  const newer = prs.slice(cut);
+  const { older, newer } = aucSplit(prs);
   const splitFit = fitWindow(older);
   const splitTables = historyTables(older);
   const timeSplitAuc = rocAuc(newer.map((pr) => score(splitFit, featureRow(pr, splitTables))), newer.map((pr) => (pr.failed ? 1 : 0)));
@@ -220,23 +256,51 @@ export function headDiff(checkout, sha, git = gitOut) {
   return git(checkout, ["diff", `origin/main...${sha}`]);
 }
 
-/** Runs the refresh and returns the exit code: 0 written, 2 bad usage or too few pull requests. */
+/** Where a path really lands: symlinks followed through every folder, including a link whose target does not
+ *  exist yet. */
+export function landingPath(path, depth = 0) {
+  if (existsSync(path)) return realpathSync.native(path);
+  const parent = dirname(path);
+  if (depth < 40 && lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    return landingPath(resolve(parent, readlinkSync(path)), depth + 1);
+  }
+  return parent === path ? path : join(landingPath(parent, depth + 1), basename(path));
+}
+
+/** True when writing `out` would write `live`: the same landing path, or one file under two names (a hard link). */
+export function landsOn(out, live) {
+  const a = statSync(out, { throwIfNoEntry: false });
+  const b = statSync(live, { throwIfNoEntry: false });
+  if (a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino) return true;
+  return landingPath(out) === landingPath(live);
+}
+
+/** Runs the refresh and returns the exit code: 0 written; 2 bad usage, a candidate destination on the live model,
+ *  too few pull requests, or a window whose newest 15% holds one class only. */
 export function runRefresh(argv, io = {}) {
   const value = (flag, fallback) => { const at = argv.indexOf(flag); return at === -1 ? fallback : argv[at + 1]; };
   const known = new Set(["--days", "--repo", "--out", "--write", "--checkout"]);
   const days = Number(value("--days", "90"));
   const bad = argv.find((arg, i) => arg.startsWith("--") ? !known.has(arg) : !["--days", "--repo", "--out", "--checkout"].includes(argv[i - 1]));
   const log = io.log ?? ((line) => console.log(line));
-  if (bad !== undefined || !Number.isInteger(days) || days < 1) {
+  const outArg = value("--out", "");
+  if (bad !== undefined || !Number.isInteger(days) || days < 1 || outArg === undefined || outArg.startsWith("--")) {
     log(`usage: node --import tsx scripts/ci-risk-history-refresh.mjs [--days <n>] [--repo owner/name] [--out <file>] [--write] [--checkout <dir>]${bad ? ` (unexpected ${bad})` : ""}`);
     return 2;
   }
   const checkout = value("--checkout", ".");
+  const out = outArg === "" ? join(checkout, CANDIDATE_MODEL_PATH) : outArg;
+  const live = join(checkout, LIVE_MODEL_PATH);
+  if (landsOn(out, live)) {
+    log(`ci-risk-history-refresh: --out ${out} resolves to the live model ${live}; a candidate goes beside it, and only --write replaces it`);
+    return 2;
+  }
+  const repo = value("--repo", "craigoley/remudero");
   const now = io.now ?? new Date();
-  const runs = listWindowRuns(value("--repo", "craigoley/remudero"), days, now, io.gh);
+  const runs = listWindowRuns(repo, days, now, io.gh);
   const prs = [];
   let skipped = 0;
-  for (const pr of firstDecidingRuns(runs)) {
+  for (const pr of firstDecidingRuns(runs, pullRequestResolver(repo, io.gh), repo)) {
     const diff = headDiff(checkout, pr.sha, io.git);
     if (diff === undefined) skipped += 1; else prs.push(pullRequestFacts(pr, diff));
   }
@@ -245,13 +309,18 @@ export function runRefresh(argv, io = {}) {
     log(`ci-risk-history-refresh: too few pull requests to fit (${fails} failed, ${prs.length - fails} passed, ${skipped} skipped)`);
     return 2;
   }
+  const { newer } = aucSplit(prs);
+  const newerFails = newer.filter((pr) => pr.failed).length;
+  if (newerFails === 0 || newerFails === newer.length) {
+    log(`ci-risk-history-refresh: the newest 15% (${newer.length} pull requests) holds only ${newerFails === 0 ? "passes" : "failures"};`
+      + ` this window cannot yield a time-split AUC (${fails} failed, ${prs.length - fails} passed); widen --days`);
+    return 2;
+  }
   const model = candidateModel(prs, now);
-  const out = value("--out", join(checkout, CANDIDATE_MODEL_PATH));
   writeFileSync(out, `${JSON.stringify(model, null, 1)}\n`);
   log(`ci-risk-history-refresh: ${model.version} from ${model.pullRequests} pull requests ${model.window.join("..")}`
     + ` (${skipped} skipped), time-split AUC ${model.timeSplitAuc}; candidate ${out}`);
   if (argv.includes("--write")) {
-    const live = join(checkout, LIVE_MODEL_PATH);
     const { window, pullRequests, timeSplitAuc, ...fields } = model;
     writeFileSync(live, `${JSON.stringify(fields, null, 1)}\n`);
     log(`ci-risk-history-refresh: wrote ${live} (${window.join("..")}, ${pullRequests} pull requests, AUC ${timeSplitAuc}); regenerate W1-T16022 criterion 1's reference scores in the same PR`);
