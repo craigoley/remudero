@@ -44,7 +44,7 @@ export type CrossLabWriterCohort = ModelLab | "mixed" | "unknown";
 /** A core-side cohort row; mixed and unknown writers are kept here, never published as a lab. */
 export type CrossLabCohortInput = Omit<CrossLabReviewRowInput, "writerLab"> & { writerLab: CrossLabWriterCohort };
 
-/** Why each `review.cross_lab_reviewer` row added an exclusion or none (src/lib/review-cross-lab.ts reasons). */
+/** Each preference row by reason class (review-cross-lab.ts); `fallback` counts runs with an unhonoured exclusion. */
 export interface CrossLabSteeringByReason { steered: number; callerExclusion: number; mixedWriters: number; unknownWriter: number; fallback: number }
 
 const STEERING_REASONS = {
@@ -211,6 +211,7 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
       : reviewersByRun.get(run)?.filter((reviewer) => timeOf(reviewer) >= timeOf(pref))) ?? [];
     const unhonoured = reviewers.filter((reviewer) => reviewer.exclusion_unhonoured != null
       && timeOf(reviewer) >= timeOf(pref) && timeOf(reviewer) <= newest);
+    if (unhonoured.some((reviewer) => !fallbacks.has(reviewer))) steeringByReason.fallback += 1;
     for (const reviewer of unhonoured) fallbacks.add(reviewer);
     if (cls !== "steered") continue;
     steering.preferred += 1;
@@ -220,7 +221,6 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
     if (unhonoured.length > 0 || (reviewerLab !== undefined && reviewerLab === writer)) steering.sameLabFallback += 1;
     else if (reviewerLab !== undefined) steering.crossLab += 1;
   }
-  steeringByReason.fallback = fallbacks.size;
   const steeringRows = (Object.keys(STEERING_REASONS) as (keyof CrossLabSteeringByReason)[])
     .map((key) => ({ reason: STEERING_REASONS[key], count: steeringByReason[key] }));
   return { state: "derived", input: { asOf, windowStart: CROSS_LAB_REVIEW_WINDOW_START, steering, steeringByReason, steeringRows, rows, cohorts },

@@ -298,6 +298,8 @@ test("W1-T16225 criterion 1: same-head reruns contribute their own steering and 
     reviewer(n, at(722), "claude", { notional: 3 }, { ...kept, ...unhonoured, session_id: undefined }),
   ];
   const { input } = derived(lines);
+  assert.match(JSON.stringify(input), /"windowStart":"2026-12-03T18:04:46\.000Z"/, "the live instant, never midnight");
+  assert.doesNotMatch(JSON.stringify(input), /T00:00:00/);
   assert.equal(input.asOf, at(722));
   assert.deepEqual(input.rows, [{ writerLab: "anthropic", reviewerLab: "openai", reviewerModel: SOL,
     firstReviews: 12, firstPasses: 10, costUsd: 6.25, settledUsd: 6.25 }]);
@@ -307,7 +309,8 @@ test("W1-T16225 criterion 1: same-head reruns contribute their own steering and 
     { reason: "caller-exclusion", count: 2 },
     { reason: "mixed-writers", count: 1 },
     { reason: "unknown-writer", count: 1 },
-    { reason: "fallback", count: 4 },
+    // PR 12, the steered rerun and the caller-exclusion rerun: the kept run's two unhonoured samples are one fallback.
+    { reason: "fallback", count: 3 },
   ]);
 });
 
