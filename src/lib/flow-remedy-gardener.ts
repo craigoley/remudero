@@ -558,15 +558,18 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
   const escalated = new Set(records.filter(r => r.step === kind.escalatedStep && typeof r.issue_url === "string")
     .map(r => classifyOrigin(r.origin)?.origin));
   const terminalAt = (task: RetirementDated & CiFrictionRemedyTask) => Date.parse(task.mergedAt ?? task.reopensAt ?? "") || 0;
+  const undatedRetirement = (task: RetirementDated & CiFrictionRemedyTask) => task.retired && !task.mergedAt && terminalAt(task) === 0;
   for (const price of candidates) {
     const mine = siblings.filter(t => t.key === price.key);
     // One origin's own ladder keeps origin/main's top, its highest rung. Across origins that differ only in a volatile
     // value, the latest merge or retirement is top, so an older retired rung never outranks a newer merged sibling.
+    // A retirement with no date (every ops retirement) cannot be ordered by time: at a higher rung it stays top and holds.
     const ranked = mine.sort((a, b) => b.rung - a.rung || terminalAt(b.task) - terminalAt(a.task)
       || b.task.id.localeCompare(a.task.id, undefined, { numeric: true }));
-    const newest = ranked.filter((sibling, i) => ranked.findIndex(other => other.lineage === sibling.lineage) === i)
-      .sort((a, b) => terminalAt(b.task) - terminalAt(a.task) || b.rung - a.rung
-        || b.task.id.localeCompare(a.task.id, undefined, { numeric: true }))[0];
+    const lineageTops = ranked.filter((sibling, i) => ranked.findIndex(other => other.lineage === sibling.lineage) === i);
+    const latest = [...lineageTops].sort((a, b) => terminalAt(b.task) - terminalAt(a.task) || b.rung - a.rung
+      || b.task.id.localeCompare(a.task.id, undefined, { numeric: true }))[0];
+    const newest = lineageTops.find(sibling => latest && sibling.rung > latest.rung && undatedRetirement(sibling.task)) ?? latest;
     const top = newest?.task;
     let rung = newest?.rung ?? 1;
     let state = "draft";
@@ -791,21 +794,41 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
   };
 }
 
-/** W1-T16234: `task id -> merge time` from one window of merged public PRs: an exact `Remudero-Task:` line in the PR
- *  body, or a `run-<id>-<epoch>` head branch. The earliest merge wins, as in mergeCredit. A malformed answer throws. */
-function mergedPrCredits(response: unknown): Map<string, string> {
-  const nodes = (response as { data?: { repository?: { pullRequests?: { nodes?: unknown } } } } | null)?.data?.repository?.pullRequests?.nodes;
-  if ((response as { errors?: unknown } | null)?.errors !== undefined || !Array.isArray(nodes)) throw new Error("merged PR window unreadable");
+/** W1-T16234: `task id -> merge time` from merged public PRs: an exact `Remudero-Task:` line in the PR body, or a
+ *  `run-<id>-<epoch>` head branch. The earliest merge wins, as in mergeCredit. */
+function mergedPrCredits(nodes: readonly unknown[]): Map<string, string> {
   const credits = new Map<string, string>();
-  for (const node of nodes as Array<{ body?: unknown; headRefName?: unknown; mergedAt?: unknown }>) {
+  for (const node of nodes as ReadonlyArray<{ body?: unknown; headRefName?: unknown; mergedAt?: unknown } | null>) {
     const at = typeof node?.mergedAt === "string" ? Date.parse(node.mergedAt) : NaN;
     if (!Number.isFinite(at)) continue;
-    const trailers = [...String(node.body ?? "").matchAll(/^Remudero-Task:[ \t]*(W[0-9]+-T[0-9]+)[ \t]*$/gm)].map(match => match[1]!);
-    const branch = runBranchTaskId(String(node.headRefName ?? ""))?.taskId;
+    const trailers = [...String(node?.body ?? "").matchAll(/^Remudero-Task:[ \t]*(W[0-9]+-T[0-9]+)[ \t]*$/gm)].map(match => match[1]!);
+    const branch = runBranchTaskId(String(node?.headRefName ?? ""))?.taskId;
     for (const id of [...trailers, ...(branch ? [branch] : [])]) {
       const prior = credits.get(id);
-      if (prior === undefined || Date.parse(prior) > at) credits.set(id, node.mergedAt as string);
+      if (prior === undefined || Date.parse(prior) > at) credits.set(id, node!.mergedAt as string);
     }
+  }
+  return credits;
+}
+
+/** W1-T16234: each task id's merged public PRs, looked up by the id itself so no recent-PR window can age a credit out.
+ *  One GraphQL read per ten ids, two searches each: PRs whose body names the id, and PRs from a `run-<id>-` branch.
+ *  Search is a candidate list only; {@link mergedPrCredits} keeps the exact trailer or branch. A malformed answer throws. */
+async function lookupMergedPrCredits(owner: string, repo: string, ids: readonly string[]): Promise<Map<string, string>> {
+  const credits = new Map<string, string>();
+  const search = (alias: string, terms: string) => `${alias}:search(type:ISSUE,first:20,query:${JSON.stringify(`repo:${owner}/${repo} is:pr is:merged ${terms}`)}){nodes{...on PullRequest{body headRefName mergedAt}}}`;
+  for (let offset = 0; offset < ids.length; offset += 10) {
+    const batch = ids.slice(offset, offset + 10);
+    const query = `query{${batch.map((id, i) => `${search(`t${i}`, `in:body "${id}"`)} ${search(`h${i}`, `head:run-${id}-`)}`).join(" ")}}`;
+    const response = JSON.parse(await ghTextAsync(["api", "graphql", "-f", `query=${query}`], { timeout: 60_000 })) as { errors?: unknown; data?: Record<string, { nodes?: unknown } | null> } | null;
+    const data = response?.data;
+    if (response?.errors !== undefined || !data) throw new Error("merged PR lookup unreadable");
+    const nodes = batch.flatMap((_, i) => [`t${i}`, `h${i}`].flatMap(alias => {
+      const found = data[alias]?.nodes;
+      if (!Array.isArray(found)) throw new Error(`merged PR lookup ${alias} unreadable`);
+      return found as unknown[];
+    }));
+    for (const [id, at] of mergedPrCredits(nodes)) if (batch.includes(id)) credits.set(id, at);
   }
   return credits;
 }
@@ -845,15 +868,15 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
     deps.log("flow.origins_degraded", { reason: `ops-${live.outcome}; using last good snapshot` });
     return kept.plan;
   };
-  // An ops remedy's build lands in this public repository. A merge its squash body does not credit is read from the
-  // merged PR's exact trailer or run branch; an unreadable window credits nothing, so the remedy still holds its cause.
+  // An ops remedy's build lands in this public repository. A merge its squash body does not credit is looked up by the
+  // task's id: a merged PR's exact trailer or run branch. An unreadable lookup credits nothing; the remedy still holds.
   const creditOpsMerges = async (plan: CiFrictionPlanState, opsPlan: Plan): Promise<CiFrictionPlanState> => {
     const opsIds = new Set(opsPlan.tasks.map(task => task.id));
     const open = plan.tasks.filter(task => task.path === undefined && opsIds.has(task.id) && !task.retired && !task.mergedAt);
-    if (!open.length) return plan;
-    const query = `query{repository(owner:${JSON.stringify(sources.owner)},name:${JSON.stringify(sources.repo)}){pullRequests(first:100,states:MERGED,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{body headRefName mergedAt}}}}`;
+    const ids = open.map(task => task.id).filter(id => /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(id));
+    if (!ids.length) return plan;
     try {
-      const credits = mergedPrCredits(JSON.parse(await ghTextAsync(["api", "graphql", "-f", `query=${query}`], { timeout: 60_000 })));
+      const credits = await lookupMergedPrCredits(sources.owner, sources.repo, ids);
       for (const task of open) {
         const at = credits.get(task.id);
         if (at) task.mergedAt = at;

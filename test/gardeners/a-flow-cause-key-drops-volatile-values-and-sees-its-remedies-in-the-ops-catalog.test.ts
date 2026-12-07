@@ -99,7 +99,8 @@ const OPS_REPO_API = `repos/${REPOSITORY}`;
 
 type MergedPr = { body: string; headRefName: string; mergedAt: string };
 
-function opsRoutes(text: string, merged: MergedPr[] = []) {
+/** `merged` answers the per-id PR searches; `window` is a recent merged-PR window the lookup must not depend on. */
+function opsRoutes(text: string, merged: MergedPr[] = [], window: MergedPr[] = []) {
   const commit = "1".repeat(40), root = "2".repeat(40), plan = "3".repeat(40);
   const blob = createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
   const routes = {
@@ -110,7 +111,8 @@ function opsRoutes(text: string, merged: MergedPr[] = []) {
     [`${OPS_REPO_API}/git/trees/${plan}`]: { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] },
     [`${OPS_REPO_API}/git/blobs/${blob}`]: { sha: blob, encoding: "base64", size: Buffer.byteLength(text), content: Buffer.from(text).toString("base64") },
   };
-  return [{ when: "graphql", stdout: JSON.stringify({ data: { repository: { pullRequests: { nodes: merged } } } }) },
+  const searches = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [[`t${i}`, { nodes: i === 0 ? merged : [] }], [`h${i}`, { nodes: [] }]]).flat());
+  return [{ when: "graphql", stdout: JSON.stringify({ data: { repository: { pullRequests: { nodes: window } }, ...searches } }) },
     ...Object.entries(routes).reverse().map(([when, body]) => ({ when, stdout: JSON.stringify(body) }))];
 }
 
@@ -187,7 +189,7 @@ test("W1-T16234 criterion 3: an ops remedy is credited from its merged public PR
       [`own-red:${byBody}`]: "measuring", [`own-red:${byBranch}`]: "measuring", [`own-red:${byProse}`]: "in_progress" });
     assert.equal(credited.ladder.find(row => row.cause === `own-red:${byBranch}`)?.effect?.before.k, 2);
     assert.equal(credited.next, undefined);
-    assert.ok(shim.calls().some(call => call.includes("graphql") && call.includes("states:MERGED")));
+    assert.ok(shim.calls().some(call => call.includes("graphql") && call.includes("is:pr is:merged")));
 
     // An unreadable PR window credits nothing: every uncredited ops remedy still holds its cause.
     shim.addRoute({ when: "graphql", stderr: "HTTP 502 fixture refusal", exit: 1 });
@@ -195,6 +197,43 @@ test("W1-T16234 criterion 3: an ops remedy is credited from its merged public PR
     assert.deepEqual(Object.values(states(held)), ["in_progress", "in_progress", "in_progress"]);
     assert.equal(held.next, undefined);
     assert.deepEqual(logs.at(-1), { step: "flow.origins_degraded", reason: "ops-merge-credit-unreadable" });
+  });
+});
+
+test("W1-T16234 criterion 3: an undated ops retirement at a higher rung holds its cause over an older merged sibling", () => {
+  const rows = [disposed(1, ago(4), pending(10), "awaiting-ci"), disposed(1, ago(2), pending(10), "awaiting-ci"),
+    disposed(2, ago(1), pending(-3), "awaiting-ci"), disposed(2, ago(0), pending(-3), "awaiting-ci")];
+  const episodes = episodesOf(rows, new Map(), NOW).map(e => ({ ...e, eligible: true }));
+  const read = (tasks: Parameters<typeof ladderOf>[3]) => ladderOf(FLOW_LADDER, episodes, [], tasks, NOW);
+  // The r1 remedy merged under a minute value and measures a debit; the r2 remedy, filed under the normalised origin,
+  // was retired in the ops catalog, where a retirement carries no date.
+  const merged = { id: "W1-T9021", origin: oldOrigin, status: "merged", retired: false, files: [], mergedAt: ago(3) };
+  const retired = { id: "W1-T9022", origin: `flow-blocker:${pendingKey}#r2`, status: "blocked", retired: true, files: [] };
+  const held = read([merged, retired]);
+  assert.deepEqual(held.ladder.map(r => [r.cause, r.state, r.rung]), [[pendingKey, "retired", 2]]);
+  assert.equal(held.next, undefined);
+  // Dated before the merge, the same retirement yields to the merged sibling, whose debit drafts the next rung.
+  const dated = read([merged, { ...retired, reopensAt: ago(10) }]);
+  assert.deepEqual(dated.ladder.map(r => [r.cause, r.state, r.rung]), [[pendingKey, "draft", 2]]);
+});
+
+test("W1-T16234 criterion 3: an ops remedy merged before the recent PR window is still credited by its own id", async t => {
+  const byBody = "required checks red", byBranch = "lint-plan failed";
+  const { deps, read } = gardenFixture(t, [byBody, byBranch]);
+  writeFileSync(join(deps.stateDir, "plan-destination.json"), JSON.stringify({ repository: REPOSITORY, kinds: ["task"] }));
+  const at = ago(2, deps.clock!.now());
+  const recent = Array.from({ length: 100 }, (_, i) => ({ body: `fix: other ${i}`, headRefName: `run-W1-T5${i}-1796585527640`, mergedAt: at }));
+  const found = [
+    { body: "fix: land it\n\nRemudero-Task: W1-T9007\n", headRefName: "hand-9007", mergedAt: at },
+    { body: "fix: land it", headRefName: "run-W1-T9008-1796585527640", mergedAt: at },
+  ];
+  await withGhShim(opsRoutes(shard("W1-T9007", byBody) + shard("W1-T9008", byBranch), found, recent), async shim => {
+    const inv = await read();
+    assert.deepEqual(Object.fromEntries(inv.ladder.map(row => [row.cause, row.state])),
+      { [`own-red:${byBody}`]: "measuring", [`own-red:${byBranch}`]: "measuring" });
+    const lookups = shim.calls().filter(call => call.includes("graphql"));
+    assert.equal(lookups.length, 1);
+    assert.ok(lookups[0]!.includes('in:body \\"W1-T9007\\"') && lookups[0]!.includes("head:run-W1-T9008-"), lookups[0]);
   });
 });
 
