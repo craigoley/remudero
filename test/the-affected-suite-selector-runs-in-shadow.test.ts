@@ -1246,3 +1246,55 @@ test("W1-T9666: the ci-friction no-owner suite is selected for each recorded mis
     assert.ok(selection.suites.includes(suite), `${changed} must select ${suite} in the floor`);
   }
 });
+
+const codexSolSuite = "test/routing/the-codex-sol-seats-lead-with-gpt-6-2-sol.test.ts";
+const cashDeploymentSuite = "test/a-cash-deployment-is-priced-shaped-and-bounded.test.ts";
+const terraRouterSuite = "test/routing/terra61-router-switch.test.ts";
+// Capture the prior selections from this fixture before adding the Codex Sol edges.
+const codexSolEdges = [
+  { path: ".remudero/mounts.yaml", floor: [cashDeploymentSuite], narrow: [cashDeploymentSuite] },
+  { path: "src/lib/cash-responses.ts", floor: [cashDeploymentSuite, terraRouterSuite, codexSolSuite], narrow: [] },
+  { path: "src/lib/inbox-bakeoff.ts", floor: [terraRouterSuite], narrow: [] },
+  { path: "src/lib/worker-provider.ts", floor: [cashDeploymentSuite, terraRouterSuite, codexSolSuite], narrow: [] },
+  { path: "src/lib/worker.ts", floor: [terraRouterSuite], narrow: [] },
+  { path: cashDeploymentSuite, floor: [cashDeploymentSuite], narrow: [cashDeploymentSuite] },
+  { path: terraRouterSuite, floor: [terraRouterSuite], narrow: [terraRouterSuite] },
+];
+
+function codexSolSelectorInput(): AffectedSuitesInput {
+  const code = codexSolEdges.map(({ path }) => path).filter((path) => path.endsWith(".ts"));
+  const files = new Map([codexSolSuite, ...code].map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T13655: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = codexSolSelectorInput();
+  for (const { path } of codexSolEdges) {
+    await t.test(path, () => {
+      const selection = selectAffectedSuites([path], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.narrow?.includes(codexSolSuite));
+    });
+  }
+});
+
+test("W1-T13655: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = codexSolSelectorInput();
+  for (const { path } of codexSolEdges) {
+    await t.test(path, () => {
+      const selection = selectAffectedSuites([path], input);
+      const { failures } = shadowRecord(selection, [codexSolSuite], { [codexSolSuite]: "failed" });
+      assert.deepEqual(failures, [{ file: codexSolSuite, floor: "selected", narrow: "selected", retry: "failed" }]);
+    });
+  }
+});
+
+test("W1-T13655: the selector still selects every suite it selected before the repair", () => {
+  const input = codexSolSelectorInput();
+  for (const { path, floor, narrow } of codexSolEdges) {
+    const selection = selectAffectedSuites([path], input);
+    assert.equal(selection.fullRun, false, path);
+    for (const suite of floor) assert.ok(selection.suites.includes(suite), `${path} lost ${suite} from the floor`);
+    for (const suite of narrow) assert.ok(selection.narrow?.includes(suite), `${path} lost ${suite} from narrow`);
+  }
+});
