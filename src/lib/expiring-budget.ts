@@ -1,4 +1,5 @@
 import { median } from "./fix-round-economics.js";
+import { windowKind } from "./usage-telemetry.js";
 
 const HOUR_MS = 3_600_000;
 const ISO_RESET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
@@ -7,9 +8,16 @@ const WIP_BOUND_BACKSTOP_MULTIPLE = 3;
 const CASH_FALLBACK_RULES = new Set(["cash-fallback", "cash-opus-fallback", "cash-sonnet-fallback"]);
 
 interface ResetWindow {
+  name: string;
   usedPercent: number;
   resetsAt?: number | string;
-  windowDurationMins?: number;
+}
+
+/** A window's length in minutes, read from the name its reader gives it ("session (5h)", "weekly (…)",
+ *  "<model> primary 10080m"), so a capacity reading and its ledger snapshot keep their recorded shape. */
+export function windowDurationMinutes(name: string): number | undefined {
+  const { durationMs } = windowKind(name);
+  return durationMs === null ? undefined : durationMs / 60_000;
 }
 
 /** Hours to a reset given as ISO (Claude) or epoch seconds (Codex). Human reset text has no instant. */
@@ -34,8 +42,8 @@ function usableWindowBudget(window: ResetWindow, reservePercent: number, credits
 /** All budget and burn quantities use percentage points of the same quota window. */
 export function resetBudget(window: ResetWindow, reservePercent: number, nowMs: number, { creditsLane }: { creditsLane: boolean }): ResetBudget | undefined {
   const hoursToReset = windowHoursToReset(window.resetsAt, nowMs);
-  const duration = window.windowDurationMins;
-  if (hoursToReset === null || hoursToReset <= 0 || duration === undefined || !Number.isFinite(duration)) return undefined;
+  const duration = windowDurationMinutes(window.name);
+  if (hoursToReset === null || hoursToReset <= 0 || duration === undefined) return undefined;
   const elapsed = duration / 60 - hoursToReset;
   if (elapsed < 0 || (elapsed === 0 && window.usedPercent !== 0)) return undefined;
   const usableBudget = usableWindowBudget(window, reservePercent, creditsLane);
@@ -45,10 +53,9 @@ export function resetBudget(window: ResetWindow, reservePercent: number, nowMs: 
 
 type Row = Record<string, unknown>;
 type Subscription = "codex" | "claude";
-interface ObservedWindow extends ResetWindow { name: string }
 interface Reading {
   at: number;
-  windows: ObservedWindow[];
+  windows: ResetWindow[];
   readable: boolean;
   eligible: boolean;
   reservePercent: number | undefined;
@@ -105,24 +112,22 @@ function rowRecords(value: unknown): Row[] {
   return value.map(record).filter((entry) => entry !== undefined);
 }
 
-function observedWindows(value: unknown): ObservedWindow[] {
-  return rowRecords(value).flatMap(({ name, usedPercent, resetsAt, windowDurationMins }) => {
+function observedWindows(value: unknown): ResetWindow[] {
+  return rowRecords(value).flatMap(({ name, usedPercent, resetsAt }) => {
     const used = finite(usedPercent);
     if (typeof name !== "string" || used === undefined || used < 0 || used > 100) return [];
-    return [{ name, usedPercent: used, windowDurationMins: finite(windowDurationMins),
-      resetsAt: typeof resetsAt === "string" ? resetsAt : finite(resetsAt) }];
+    return [{ name, usedPercent: used, resetsAt: typeof resetsAt === "string" ? resetsAt : finite(resetsAt) }];
   });
 }
 
 interface Completion { runId: string; at: number; cost: number | undefined }
 
-function trailingBurn(window: ObservedWindow, latestAt: number, previous: Reading[], nowMs: number, sinceMs: number): number {
+function trailingBurn(window: ResetWindow, latestAt: number, previous: Reading[], nowMs: number, sinceMs: number): number {
   const hours = windowHoursToReset(window.resetsAt, nowMs);
   for (const reading of previous) {
     if (reading.at < sinceMs) break;
     if (reading.at >= latestAt || (!reading.readable && !reading.creditsLane)) continue;
     const earlier = reading.windows.find((candidate) => candidate.name === window.name &&
-      candidate.windowDurationMins === window.windowDurationMins &&
       windowHoursToReset(candidate.resetsAt, nowMs) === hours);
     if (earlier) return Math.max(0, window.usedPercent - earlier.usedPercent) * HOUR_MS / (latestAt - reading.at);
   }
@@ -133,7 +138,7 @@ function providerAdmission(provider: Subscription, readings: Reading[], claims: 
   completions: Map<number, Completion[]>, nowMs: number, sinceMs: number, opts: AdmissionOptions): ProviderBudgetEvidence {
   readings.reverse().sort((a, b) => b.at - a.at);
   const [latest, ...previous] = readings;
-  const window = latest.windows.reduce<ObservedWindow | undefined>((tightest, next) =>
+  const window = latest.windows.reduce<ResetWindow | undefined>((tightest, next) =>
     !tightest || next.usedPercent > tightest.usedPercent ? next : tightest, undefined);
   const reserve = opts.reservePercent ?? latest.reservePercent;
   const hours = windowHoursToReset(window?.resetsAt, nowMs);

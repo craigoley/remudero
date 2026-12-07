@@ -590,7 +590,7 @@ export interface WorkerSelectionAssignment {
     readable: boolean;
     model?: string;
     effort?: string;
-    windows: ProviderCapacity["windows"];
+    windows: Array<{ name: string; usedPercent: number; resetsAt?: number | string }>;
     modelDecision?: {
       requestedCapability: CodexModelTier;
       capabilityOverride?: NonNullable<ProviderCapacity["modelDecision"]>["capabilityOverride"];
@@ -1856,7 +1856,6 @@ function selectionCandidateSnapshot(capacity: ProviderCapacity): WorkerSelection
       name: window.name,
       usedPercent: window.usedPercent,
       ...(window.resetsAt !== undefined ? { resetsAt: window.resetsAt } : {}),
-      ...(window.windowDurationMins !== undefined ? { windowDurationMins: window.windowDurationMins } : {}),
     })),
     ...(decision
       ? {

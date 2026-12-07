@@ -304,7 +304,6 @@ export interface ProviderCapacityWindow {
   name: string;
   usedPercent: number;
   resetsAt?: number | string;
-  windowDurationMins?: number;
 }
 
 export interface ProviderCapacity {
@@ -767,11 +766,7 @@ export function selectWorkerProvider(
     const budgets = eligible.map(({ provider, capacity }) => {
       const window = providerAllocationWindows(capacity).reduce<ProviderCapacityWindow | undefined>((tightest, next) =>
         !tightest || next.usedPercent > tightest.usedPercent ? next : tightest, undefined);
-      const measured = window?.windowDurationMins === undefined && window
-        ? capacity.windows.find((candidate) => candidate.name === window.name && candidate.resetsAt === window.resetsAt &&
-          candidate.usedPercent === window.usedPercent) ?? window
-        : window;
-      const budget = measured && resetBudget(measured, reservePercent, nowMs, { creditsLane: false });
+      const budget = window && resetBudget(window, reservePercent, nowMs, { creditsLane: false });
       return budget && { provider, ...budget };
     });
     if (budgets.every((budget) => budget !== undefined) && budgets.some((budget) => budget.leftAtReset > 0)) {
@@ -907,13 +902,7 @@ export function queuedUpgradeAllocation(
 }
 
 function claudeWeeklyWindows(weekly: readonly WeeklyWindow[]): ProviderCapacityWindow[] {
-  return weekly.map((window) => ({ name: `weekly (${window.label})`, usedPercent: window.percentUsed,
-    resetsAt: window.resetsAt, windowDurationMins: 10_080 }));
-}
-
-function claudeAllocationWindows(weekly: ProviderCapacityWindow[]): ProviderCapacityWindow[] {
-  // The allocation projection keeps its existing shape. The physical window carries its duration.
-  return weekly.filter(validCapacityWindow).map(({ windowDurationMins: _duration, ...window }) => window);
+  return weekly.map((window) => ({ name: `weekly (${window.label})`, usedPercent: window.percentUsed, resetsAt: window.resetsAt }));
 }
 
 export function claudeCapacityFromUsageCase(reading: SdkUsageCase, accountLabel?: string): ProviderCapacity {
@@ -922,7 +911,7 @@ export function claudeCapacityFromUsageCase(reading: SdkUsageCase, accountLabel?
     return { provider: "claude", readable: false, windows: [], detail: `capacity unreadable: ${reading.kind}` };
   }
   const windows = claudeWeeklyWindows(reading.weekly);
-  const valid = claudeAllocationWindows(windows);
+  const valid = windows.filter(validCapacityWindow);
   return {
     provider: "claude",
     readable: true,
@@ -942,7 +931,7 @@ export function claudeCapacityFromUsage(
     return claudeCapacityFromUsageCase({ kind: "weekly-only", weekly: snapshot.weekly, billingMode: snapshot.billingMode }, accountLabel);
   }
   const weeklyWindows = claudeWeeklyWindows(snapshot.weekly);
-  const validWeeklyWindows = claudeAllocationWindows(weeklyWindows);
+  const validWeeklyWindows = weeklyWindows.filter(validCapacityWindow);
   return {
     provider: "claude",
     readable: true,
@@ -950,7 +939,7 @@ export function claudeCapacityFromUsage(
     // rows never has to know which provider produced which format.
     ...(accountLabel ? { accountLabel } : {}),
     windows: [
-      { name: "session (5h)", usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt, windowDurationMins: 300 },
+      { name: "session (5h)", usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt },
       ...weeklyWindows,
     ],
     ...(validWeeklyWindows.length > 0 ? { allocationWindows: validWeeklyWindows } : {}),
@@ -1561,8 +1550,6 @@ function capacityFromBucket(bucket: CodexRateLimitBucket | undefined, accountLab
       name: `${label} ${kind}${duration}`,
       usedPercent: window.usedPercent,
       ...(typeof window.resetsAt === "number" || typeof window.resetsAt === "string" ? { resetsAt: window.resetsAt } : {}),
-      ...(typeof window.windowDurationMins === "number" && window.windowDurationMins > 0 && Number.isFinite(window.windowDurationMins)
-        ? { windowDurationMins: window.windowDurationMins } : {}),
     });
   }
   if (windows.length === 0) return { provider: "codex", readable: false, windows: [], detail: "no usable rate-limit windows" };

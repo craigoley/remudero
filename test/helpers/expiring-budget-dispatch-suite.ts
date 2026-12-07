@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { runDaemon } from "#src/lib/daemon.js";
 import { laneDispatchBudget, type QueueAdmissionReading } from "#src/lib/drain.js";
-import { expiringBudgetAdmission } from "#src/lib/expiring-budget.js";
+import { expiringBudgetAdmission, windowDurationMinutes } from "#src/lib/expiring-budget.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { resolveProviderRoutingPolicy } from "#src/lib/provider-routing-policy.js";
@@ -25,9 +25,14 @@ const admissionOptions = { laneCount: 3, baseWipLimit: 10, ownedOpen: 25, stuck:
 const iso = (hourOffset: number) => new Date(now + hourOffset * HOUR_MS).toISOString();
 const spendable = { hasCredits: true, unlimited: false, balance: "38997.84" };
 
-function codex(usedPercent: number, hours: number, credits?: typeof spendable): ProviderCapacity {
+function codex(usedPercent: number, hours: number, credits?: typeof spendable, windowDurationMins: number | null = 10_080): ProviderCapacity {
   return codexCapacityFromRateLimits({ rateLimits: { credits,
-    primary: { usedPercent, resetsAt: (now + hours * HOUR_MS) / 1_000, windowDurationMins: 10_080 } } });
+    primary: { usedPercent, resetsAt: (now + hours * HOUR_MS) / 1_000, ...(windowDurationMins === null ? {} : { windowDurationMins }) } } });
+}
+
+// A window's duration is read from the name its reader gives it, so every recorded window keeps origin/main's keys.
+function assertRecordedShape(windows: ReadonlyArray<object>): void {
+  for (const window of windows) assert.deepEqual(Object.keys(window).filter((key) => !["name", "usedPercent", "resetsAt"].includes(key)), []);
 }
 
 function claude(percentUsed: number, hours: number): ProviderCapacity {
@@ -76,7 +81,9 @@ export function anExpiringBudgetWinsTheResetAwareDraw(t: TestContext): void {
   assert.ok(Math.abs((probability(result) ?? 0) - 0.978) < 0.001, `Codex probability was ${probability(result)}`);
   assert.equal(probability(selectWorkerProvider(readings, 5, 0.5)), 625 / 1_525);
   const { routing, candidates } = assignment(readings, result, 0, timing).worker_assignment;
-  assert.deepEqual(candidates.map(({ windows }) => windows[0].windowDurationMins), [10_080, 10_080]);
+  assert.deepEqual(candidates.map(({ windows }) => windowDurationMinutes(windows[0].name)), [10_080, 10_080]);
+  for (const reading of readings) assertRecordedShape(reading.windows);
+  for (const candidate of candidates) assertRecordedShape(candidate.windows);
   assert.deepEqual(routing.reset_aware?.map(({ provider, usableBudget, hoursToReset, burn, budgetPerHour }) =>
     [provider, usableBudget, hoursToReset, burn, budgetPerHour]), [
     ["claude", 30, 72, 65 / 96, 30 / 72], ["codex", 25, 9, 70 / 159, 25 / 9],
@@ -86,8 +93,12 @@ export function anExpiringBudgetWinsTheResetAwareDraw(t: TestContext): void {
 export function noExpiringBudgetKeepsTheOriginalRoutingBytes(): void {
   const withoutReset = codex(70, 9);
   delete withoutReset.windows[0].resetsAt;
-  const withoutDuration = codex(70, 9);
-  delete withoutDuration.windows[0].windowDurationMins;
+  const withoutDuration = codex(70, 9, undefined, null);
+  assert.equal(windowDurationMinutes(withoutDuration.windows[0].name), undefined);
+  const session = claudeCapacityFromUsage({ billingMode: "subscription", session: { percentUsed: 20, resetsAt: iso(2) },
+    weekly: [{ label: "all models", percentUsed: 25, resetsAt: iso(9) }] });
+  assert.deepEqual(session.windows.map(({ name }) => windowDurationMinutes(name)), [300, 10_080]);
+  assertRecordedShape(session.windows);
   const cases = [[codex(93, 9), claude(65, 72)], [withoutReset, claude(25, 9)], [withoutDuration, claude(25, 9)]];
   for (const readings of cases) {
     for (const draw of [0, 0.5, 0.999]) {
