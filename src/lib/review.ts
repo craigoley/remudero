@@ -1272,7 +1272,8 @@ export interface WhitelistedProof {
    *  always compiles to the fixed `["-arn", "--", pattern, path]` argv — BRE, author-unselectable — while the legacy
    *  shape passes an author's own flags, `-E` among them, through unexamined. `args` alone cannot tell them apart. */
   authorSelectedArgv?: boolean;
-  /** The default executor's actual `grep -arn` match lines for a passing house-dialect `grep:` proof, after any
+  minMatches?: number;
+  /** The default executor's actual `grep -arn` match lines for a house-dialect `grep:` proof, after any
    *  reviewer-owned filtering. Injected executors may omit it, keeping their pass/fail contract unchanged. */
   matchedLines?: string[];
   /** A checkout-local runner whose path must be resolved against the checkout being proved, never
@@ -1513,6 +1514,7 @@ function readsAsScenarioNarrative(body: string): boolean {
  *  "... in src/lib/config.ts". No such boundary means no TARGET, and {@link parseDialectGrep} refuses it (W1-T219). */
 const DIALECT_GREP_PATH_RE = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
 const CHECKOUT_GREP_PATH_RE = /^(.*?)\s+in\s+(\S+)$/i;
+export const GREP_MIN_MATCHES_RE = /\s+>=\s*(\d+)$/;
 
 /** (R-12) The one-line statement of what a `grep:` proof may target, quoted verbatim by every surface that refuses a
  *  directory-shaped target — the parser, `rmd check-proof`'s refusal line, and the filing-time linter's
@@ -1577,7 +1579,9 @@ export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProo
   if (!m) return undefined;
   const trimmed = m[1].trim();
   if (!trimmed) return "empty `grep:` body — nothing to search for";
-  const withPath = trimmed.match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
+  const minimum = GREP_MIN_MATCHES_RE.exec(trimmed);
+  if (minimum && Number(minimum[1]) === 0) return "the minimum match count must be a positive integer";
+  const withPath = trimmed.slice(0, minimum?.index).match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
   if (!withPath) return "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
   const path = withPath[2];
   if (path.includes("..")) return `target \`${path}\` traverses out of the checkout (\`..\`)`;
@@ -1641,7 +1645,10 @@ export function explainUnitTestProofRefusal(proof: string, target?: SuiteRegistr
 function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader): WhitelistedProof | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
-  const withPath = trimmed.match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
+  const minimum = GREP_MIN_MATCHES_RE.exec(trimmed);
+  const minMatches = minimum ? Number(minimum[1]) : undefined;
+  if (minMatches === 0) return null;
+  const withPath = trimmed.slice(0, minimum?.index).match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
   const pattern = (withPath ? withPath[1] : trimmed).trim();
   const path = withPath ? withPath[2] : undefined;
   // No shell-metacharacter check on `pattern` (W1-T128): it becomes a single argv element passed to execFile, never a
@@ -1670,7 +1677,12 @@ function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader):
   // INDEPENDENT OF THE HOST'S GREP and can only widen. TRAP: without `-a` a NUL byte makes BSD grep exit 0 with
   // "Binary file … matches" where ugrep exits 1, which `grep: export function callSiteViolations in
   // src/lib/task-linter.ts` (#1071) hit — that file being one of the two source files carrying a NUL byte.
-  return { kind: "grep", command: "grep", args: ["-arn", "--", pattern, path], label: `${pattern} in ${path}` };
+  const proof: WhitelistedProof = { kind: "grep", command: "grep", args: ["-arn", "--", pattern, path], label: `${pattern} in ${path}` };
+  if (minimum) {
+    proof.minMatches = minMatches;
+    proof.label += ` >= ${minimum[1]}`;
+  }
+  return proof;
 }
 
 /** The TARGET PATH of a HOUSE-dialect `grep:` proof, or `undefined` for any other shape (W1-T2737). {@link
@@ -2235,6 +2247,7 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
     if (match[3] === undefined) return proof;
     const requiredGrep = parseWhitelistedProof(match[3], target);
     if (check.kind === "absent" || check.rawPath !== undefined || !requiredGrep) return null;
+    if (requiredGrep.minMatches !== undefined) return null; // The tracked-blob matcher only checks for presence.
     const grepPath = requiredGrep.fileState?.path ?? dialectGrepTargetPath(requiredGrep);
     if (grepPath !== check.path) return null;
     return { ...proof, kind: "grep", requiredGrep };
@@ -4349,10 +4362,13 @@ export function execWhitelistedProof(
     const dialectPath = dialectGrepTargetPath(whitelisted);
     if (whitelisted.kind === "grep" && dialectPath !== undefined && dialectGrepSelfLineFilteringApplies(dialectPath)) {
       whitelisted.matchedLines = dialectGrepMatchedLinesExcludingSelfLine(whitelisted.args[2]!, dialectPath, stdout);
-      return whitelisted.matchedLines.length > 0 ? "pass" : recordFailure(0, stdout);
+      return whitelisted.matchedLines.length >= (whitelisted.minMatches ?? 1) ? "pass" : recordFailure(0, stdout);
     }
     if (whitelisted.kind === "grep" && dialectPath !== undefined) {
       whitelisted.matchedLines = dialectGrepOutputLines(stdout);
+      if (whitelisted.minMatches !== undefined && whitelisted.matchedLines.length < whitelisted.minMatches) {
+        return recordFailure(0, stdout);
+      }
     }
     return cacheAwareProofResult(whitelisted, "pass");
   } catch (e) {
@@ -4884,7 +4900,7 @@ function filingHeadForwardTarget(
   execCtx: ProofExecContext,
   outcome: "fail" | "no-match",
 ): string | undefined {
-  if (execCtx.planOnlyDiff !== true || execCtx.diffFiles === undefined) return undefined;
+  if (execCtx.planOnlyDiff !== true || execCtx.diffFiles === undefined || whitelisted.minMatches !== undefined) return undefined;
   // A test that RAN and failed may read the plan this diff edits, so only ABSENCE is excused for a test proof.
   if (whitelisted.kind === "test" && whitelisted.nameFiltered) return outcome === "no-match" ? "a test title" : undefined;
   const target = whitelisted.kind === "test" ? whitelisted.label : dialectGrepTargetPath(whitelisted);
@@ -5082,7 +5098,7 @@ function literalPresent(text: string, pattern: string, target: string): boolean 
 export async function proofFormCorrection(proof: string, execCtx: ProofExecContext): Promise<string | undefined> {
   const w = parseWhitelistedProof(proof, execCtx.target, (path) => grepProofTargetKindAt(execCtx.cwd, path));
   const target = w ? dialectGrepTargetPath(w) : undefined;
-  if (!w || target === undefined || execCtx.baseCwd === undefined || execCtx.baseUnreadablePaths?.has(target)) return undefined;
+  if (!w || w.minMatches !== undefined || target === undefined || execCtx.baseCwd === undefined || execCtx.baseUnreadablePaths?.has(target)) return undefined;
   const pattern = w.args[2];
   if (proofFormText(pattern).length < PROOF_FORM_MIN_NEEDLE) return undefined;
   const head = await readTargetInside(execCtx.cwd, target);
@@ -5334,7 +5350,7 @@ export function judgeCriterion(
       // branch below. `planOnlyDiff` is the filing-scope half; an UNDECLARED path falls to `filingTarget` below.
       const grepTarget = dialectGrepTargetPath(whitelisted);
       const grepForwardReferenceTarget =
-        filingScopeHead && grepTarget !== undefined && execCtx.forwardReferenceFiles?.has(grepTarget) === true
+        filingScopeHead && whitelisted.minMatches === undefined && grepTarget !== undefined && execCtx.forwardReferenceFiles?.has(grepTarget) === true
           ? grepTarget
           : undefined;
       if (foreignBuildTest || forwardReference) {
@@ -6836,12 +6852,12 @@ function planClassificationFiles(diff: string): string[] {
  * judgeCriterion} with one shared {@link ProofExecContext} that carried the RAW executor, so each criterion spawned
  * its proof again, and a passing proof is re-run against the merge base for staleness — N criteria citing one path
  * could cost 2N child processes (all six criteria of #3744 named the byte-identical proof). INVARIANT: the key is
- * checkout path plus executable plus exact argv, and `cwd` IS in the key, so a head and a merge-base observation can
+ * checkout path plus executable plus exact argv and any grep minimum, so a head and a merge-base observation can
  * never alias; the memo dies with the call, so this is NOT A CROSS-REVIEW CACHE, and a THROW IS AN OBSERVATION TOO. */
 export interface ProofExecutionMemo {
   /** The wrapped executor to hand {@link ProofExecContext.exec}. */
   exec: ProofExecutor;
-  /** Distinct (cwd, command, argv) triples actually executed — head and base counted separately. */
+  /** Distinct proofs actually executed, with head and base counted separately. */
   uniqueRuns: () => number;
   /** How many calls were answered from a prior observation instead of spawning. */
   reuses: () => number;
@@ -6859,7 +6875,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
   let reuses = 0;
   const keyOf = (w: WhitelistedProof, cwd: string): string =>
     // `cwd` FIRST and delimited: the head/base separation is the load-bearing half of this key.
-    JSON.stringify([cwd, w.command, [...w.args]]);
+    JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString()]);
   return {
     exec: (whitelisted, cwd) => {
       const key = keyOf(whitelisted, cwd);
@@ -6943,7 +6959,7 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
       // No cache identity is not a passing observation; let the executor report the actual failure.
       identity = "";
     }
-    const key = JSON.stringify([cwd, identity, whitelisted.command, [...whitelisted.args],
+    const key = JSON.stringify([cwd, identity, whitelisted.command, [...whitelisted.args], whitelisted.minMatches?.toString(),
       whitelisted.timing === undefined ? undefined : whitelisted.proofText]);
     let observation = identity ? observations.get(key) : undefined;
     if (!observation) {
@@ -7641,7 +7657,7 @@ export async function judgeReviewAsync(
   let basePriming: Promise<void> | undefined;
   const proofFormCorrections = new Map<string, string | undefined>();
   const missingExportNotes = new Map<string, string | undefined>();
-  const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args],
+  const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString(),
     w.kind === "test" && ledger !== undefined && repository !== undefined ? w.proofText : undefined]);
   const asyncExec = memoizeAsyncProofExecutor(evidence.asyncExecProof ??
     (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync), evidence.sampleLoad);
