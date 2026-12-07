@@ -44,15 +44,21 @@ function verifyError(id: string, kind: string): (error: unknown) => boolean {
   };
 }
 
+// The plan loaders' reading. A draft, shard lint or mover reads verify raw (the default), so its shape lint sees it.
+const refusing = (text: string, label: string) => parseTasksFromYaml(text, label, undefined, {}, "strict", "refuse");
+
 test("W1-T13460 criterion 1: invalid verify kinds refuse without record text and legal defaults stay unchanged", () => {
   for (const [kind, verify] of invalidValues) {
     const input = blob("input.yaml", record("TEST-T1", { verify }));
-    assert.throws(() => parseTasksFromYaml(input.text, input.label), verifyError("TEST-T1", kind));
+    assert.throws(() => refusing(input.text, input.label), verifyError("TEST-T1", kind));
+    assert.deepEqual(parseTasksFromYaml(input.text, input.label)[0]!.verify, verify, "the lint reading keeps the raw value");
   }
-  const omitted = parseTasksFromYaml(blob("valid.yaml", record("TEST-T1")).text, "valid.yaml")[0]!;
+  const omitted = refusing(blob("valid.yaml", record("TEST-T1")).text, "valid.yaml")[0]!;
   for (const verify of ["auto", "human", null]) {
-    const parsed = parseTasksFromYaml(blob("valid.yaml", record("TEST-T1", { verify })).text, "valid.yaml")[0]!;
+    const text = blob("valid.yaml", record("TEST-T1", { verify })).text;
+    const parsed = refusing(text, "valid.yaml")[0]!;
     assert.deepEqual(parsed, { ...omitted, verify: verify ?? "auto" });
+    assert.deepEqual(parseTasksFromYaml(text, "valid.yaml"), [parsed]);
   }
   assert.equal(omitted.verify, "auto");
 });

@@ -119,6 +119,10 @@ export interface TaskRiskRuling {
 export const TASK_TYPES = ["recon", "implement", "diagnose", "review", "manual"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 export const TASK_VERIFY_MODES = ["auto", "human"] as const;
+/** W1-T13460: how {@link parseTasksFromYaml} reads a `verify` outside {@link TASK_VERIFY_MODES}. The plan loaders
+ *  `refuse` it, so the quarantining loaders hold out its shard; a draft, shard lint or mover reads it `keep-raw`, so
+ *  `shardShapeViolations` reports it and the draft repair can reset it. */
+export type VerifyReading = "keep-raw" | "refuse";
 
 export interface SymptomQuery {
   pattern: string;
@@ -869,6 +873,11 @@ function detachStrings(node: unknown): unknown {
   return node;
 }
 
+/** W1-T13460: the plan loaders' parse, which refuses a verify outside auto|human ({@link VerifyReading}). */
+function parseRefusingBadVerify(text: string, sourceLabel: string, onDuplicate?: (id: string) => void): Task[] {
+  return parseTasksFromYaml(text, sourceLabel, onDuplicate, {}, "strict", "refuse");
+}
+
 function rejectDuplicateTaskId(id: string): never {
   throw new PlanError(`duplicate task id '${id}'`);
 }
@@ -881,6 +890,7 @@ export function parseTasksFromYaml(
   onDuplicate?: (id: string) => void,
   yamlOptions: Pick<DocumentOptions, "logLevel"> = {},
   dependencyMode: "strict" | "preserve-external" = "strict",
+  verifyReading: VerifyReading = "keep-raw",
 ): Task[] {
   let raw: unknown;
   try {
@@ -902,7 +912,7 @@ export function parseTasksFromYaml(
       throw new PlanError(`task ${id}: invalid risk '${risk}' (must be ${TASK_RISKS.join("|")})`);
     }
     const verify = (e.verify ?? "auto") as Task["verify"];
-    if (!TASK_VERIFY_MODES.includes(verify)) {
+    if (verifyReading === "refuse" && !TASK_VERIFY_MODES.includes(verify)) {
       const kind = Array.isArray(verify) ? "list" : typeof verify === "object" ? "mapping" : typeof verify;
       throw new PlanError(`task ${id}: invalid verify ${kind} (must be ${TASK_VERIFY_MODES.join("|")})`);
     }
@@ -1122,6 +1132,12 @@ export function loadPlan(
   return readMergedPlan(path, io, shardDir);
 }
 
+/** W1-T13460 — {@link loadPlan} for `lint-plan`: a verify outside auto|human is kept raw, so the lint reports it as a
+ *  shard-shape defect (WARN on a shard already on the base, BLOCK on a new one) instead of refusing the whole plan. */
+export function loadPlanKeepingRawVerify(path: string, io: FileIntegrityIO = defaultIntegrityIO): Plan {
+  return readMergedPlan(path, io, join(dirname(path), "tasks.d"), undefined, undefined, parseTasksFromYaml);
+}
+
 /**
  * W1-T13752 — {@link loadPlan} for a plan whose tasks may belong to another repository: a task for which
  * `keepsUnseenDependency` answers true keeps a depends_on id this plan does not hold, as the ops catalog's other
@@ -1134,7 +1150,7 @@ export function loadPlanKeepingUnseenDependencies(
   shardDir: string = join(dirname(path), "tasks.d"),
 ): Plan {
   const parse = (text: string, label: string, onDuplicate?: (id: string) => void) =>
-    parseTasksFromYaml(text, label, onDuplicate, {}, "preserve-external");
+    parseTasksFromYaml(text, label, onDuplicate, {}, "preserve-external", "refuse");
   return readMergedPlan(path, io, shardDir, undefined, undefined, parse,
     (tasks) => validatedPlan(tasks, "strict", keepsUnseenDependency));
 }
@@ -1203,7 +1219,7 @@ function cachedBlobParser(
   /** W1-T13969: answer a blob this path no longer pins from any parse of the same content kept by `retained`. */
   acrossRefs = false,
   /** W1-T15662: the parse a miss runs; a strict merge binds its YAML options and dependency mode here. */
-  parse: (text: string, label: string, onDuplicate?: (id: string) => void) => Task[] = parseTasksFromYaml,
+  parse: (text: string, label: string, onDuplicate?: (id: string) => void) => Task[] = parseRefusingBadVerify,
 ): typeof parseTasksFromYaml {
   return (text, label, onDuplicate) => {
     const path = pathForLabel(label);
@@ -1256,7 +1272,7 @@ export function mergePlanBlobsQuarantiningDuplicates(blobs: Array<{ label: strin
     blobs,
     (id, earlierLabel, laterLabel) => recordDuplicate(duplicateFiles, id, earlierLabel, laterLabel),
     (label, err, text) => invalid.push(...invalidShard(label, err, text)),
-    cache ? cachedBlobParser(cache, next, counts) : parseTasksFromYaml,
+    cache ? cachedBlobParser(cache, next, counts) : parseRefusingBadVerify,
   );
   const read = quarantineDuplicates(tasks, duplicateFiles, blobs[0]?.label ?? "plan", invalid, keepsUnseenDependency);
   if (cache) {
@@ -1273,7 +1289,7 @@ function invalidShard(file: string, err: PlanError, text: string): QuarantinedTa
   return (ids.length > 0 ? ids : [file]).map((id) => ({ id, files: [file], reason: "shard_invalid", error: err.message }));
 }
 
-function parseShard(text: string, file: string, onDuplicate: ((id: string) => void) | undefined, onInvalid: OnInvalidShard | undefined, parse: typeof parseTasksFromYaml = parseTasksFromYaml): Task[] {
+function parseShard(text: string, file: string, onDuplicate: ((id: string) => void) | undefined, onInvalid: OnInvalidShard | undefined, parse: typeof parseTasksFromYaml = parseRefusingBadVerify): Task[] {
   try {
     return parse(text, file, onDuplicate);
   } catch (err) {
@@ -1320,7 +1336,7 @@ function readMergedPlan(
   shardDir: string,
   onDuplicate?: (id: string, earlierPath: string | undefined, laterPath: string) => void,
   onInvalidShard?: OnInvalidShard,
-  parse: typeof parseTasksFromYaml = parseTasksFromYaml,
+  parse: typeof parseTasksFromYaml = parseRefusingBadVerify,
   validate: (tasks: Task[]) => Plan = validatedPlan,
 ): Plan {
   let text: string;
@@ -1650,10 +1666,14 @@ export function parseBlobBatch(raw: string, ref: string, relPaths: string[]): st
 export function mergePlanBlobs(
   blobs: Array<{ label: string; text: string }>,
   yamlOptions: Pick<DocumentOptions, "logLevel"> = {},
-  opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency; cache?: PlanBlobCache } = {},
+  opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency; cache?: PlanBlobCache;
+    /** W1-T13460: `keep-raw` only for a reader that judges each verify itself: the plan mover, lint-plan. */
+    verify?: VerifyReading } = {},
 ): Plan {
-  const parse = yamlOptions.logLevel === undefined && opts.dependencyMode === undefined ? parseTasksFromYaml
-    : (text: string, label: string, onDuplicate?: (id: string) => void) => parseTasksFromYaml(text, label, onDuplicate, yamlOptions, opts.dependencyMode);
+  const verify = opts.verify ?? "refuse";
+  const parse = yamlOptions.logLevel === undefined && opts.dependencyMode === undefined && verify === "refuse" ? parseRefusingBadVerify
+    : (text: string, label: string, onDuplicate?: (id: string) => void) =>
+      parseTasksFromYaml(text, label, onDuplicate, yamlOptions, opts.dependencyMode, verify);
   // W1-T15662: with a cache, a blob whose path and content are unchanged answers its last parse, so a new revision
   // parses only the blobs it changed. Duplicates and dependencies are still checked over the whole merge. The cache
   // must be bound to one set of YAML options and one dependency mode, as a revision store's own cache is.
@@ -1678,7 +1698,7 @@ function mergeBlobTasks(
   blobs: Array<{ label: string; text: string }>,
   onDuplicate?: (id: string, earlierLabel: string, laterLabel: string) => void,
   onInvalidShard?: OnInvalidShard,
-  parse: typeof parseTasksFromYaml = parseTasksFromYaml,
+  parse: typeof parseTasksFromYaml = parseRefusingBadVerify,
 ): Task[] {
   const tasks: Task[] = [];
   const labelOf = new Map<string, string>();

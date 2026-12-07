@@ -1,5 +1,5 @@
 import type { DocumentOptions } from "yaml";
-import { PlanBlobCache, mergePlanBlobs, mergePlanBlobsQuarantiningDuplicates, type KeepsUnseenDependency, type Plan, type QuarantinedTask } from "./plan.js";
+import { PlanBlobCache, mergePlanBlobs, mergePlanBlobsQuarantiningDuplicates, type KeepsUnseenDependency, type Plan, type QuarantinedTask, type VerifyReading } from "./plan.js";
 import { freezeReadGeneration } from "./read-plane.js";
 
 /** W1-T9763: `key` names the parsed identity; the primary uses `<tasks.yaml blob>:<tasks.d tree>`. */
@@ -25,7 +25,7 @@ export interface PlanRevisionStore {
  *  W1-T14712: `keepsUnseenDependency` reaches every merge, so a target's store keeps what its boot read keeps. */
 export function createPlanRevisionStore(
   opts: { retainLatest?: boolean; strict?: boolean; yamlLogLevel?: DocumentOptions["logLevel"]; dependencyMode?: "preserve-external";
-    keepsUnseenDependency?: KeepsUnseenDependency } = {},
+    keepsUnseenDependency?: KeepsUnseenDependency; verify?: VerifyReading } = {},
 ): PlanRevisionStore {
   const blobCache = new PlanBlobCache();
   // Bind the mode to this store, never an individual revision or the shared blob cache.
@@ -55,7 +55,7 @@ export function createPlanRevisionStore(
       if (already) return already;
       const read = opts.strict || dependencyMode === "preserve-external"
         ? { plan: mergePlanBlobs(blobs, opts.yamlLogLevel === undefined ? undefined : { logLevel: opts.yamlLogLevel },
-          { dependencyMode, keepsUnseenDependency: opts.keepsUnseenDependency, cache: blobCache }), quarantined: [] }
+          { dependencyMode, keepsUnseenDependency: opts.keepsUnseenDependency, cache: blobCache, verify: opts.verify }), quarantined: [] }
         : mergePlanBlobsQuarantiningDuplicates(blobs, blobCache, opts.keepsUnseenDependency);
       parsed++;
       freezeReadGeneration(read.plan);

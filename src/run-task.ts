@@ -1524,6 +1524,7 @@ import {
   releasedTaskIds,
   assertRunnable,
   loadPlan,
+  loadPlanKeepingRawVerify,
   loadPlanQuarantiningDuplicates,
   mergePlanBlobsQuarantiningDuplicates,
   type QuarantinedTask,
@@ -20159,7 +20160,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
   try {
     planRaw = readFileSync(planPath, "utf8");
     if (codeRootSelected === undefined) {
-      plan = loadPlan(planPath);
+      plan = loadPlanKeepingRawVerify(planPath); // W1-T13460: a bad verify is a shard-shape finding here
     } else {
       const headFiles = readPlanFiles(checkoutRoot, planRel);
       const codeFiles = readPlanFiles(codeRoot, planRel);
@@ -20234,12 +20235,12 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
       // #1820, went out by admin merge). So the PARSED comparison degrades and the RAW one carries
       // on: everything needing `oldPlan` is skipped (those sets are already `| undefined` and
       // guarded), while `rawChangedTaskIds` needs only the base's raw TEXT, so the changed-tasks
-      // scope survives. A broken HEAD plan still fails loudly earlier, at `loadPlan(planPath)`.
+      // scope survives. A broken HEAD plan still fails loudly earlier, at `loadPlanKeepingRawVerify(planPath)`.
       let oldPlan: Plan | undefined;
       let basePlanFiles: PlanFiles | undefined;
       try {
         if (planApart === undefined) {
-          oldPlan = loadPlan(tmpFile);
+          oldPlan = loadPlanKeepingRawVerify(tmpFile);
         } else {
           const tmpFiles = readPlanFiles(tmpDir, "tasks.yaml");
           basePlanFiles = new Map([...tmpFiles].map(([rel, text]) => [rel === "tasks.yaml" ? relPath : join(dirname(relPath), rel), text]));
