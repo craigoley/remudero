@@ -26,6 +26,9 @@ async function judge(t: TestContext, before: string, after: string, readers: Rec
 }
 
 const holding = (name: string) => `// reads no particular file\nconst pattern = /\\b${name}\\b/;\n`;
+// Fixture imports take the specifier as a value, so this file's own text carries no relative one (W1-T9864).
+const imports = (name: string, spec: string) => `import { ${name} } from ${JSON.stringify(spec)};`;
+const loads = (spec: string) => `import ${JSON.stringify(spec)};`;
 const refused = (old: string, next: string, ...at: string[]) =>
   `census-rename-dodge: ${old} → ${next} leaves an unchanged reader at ${at.join(", ")}`;
 
@@ -81,13 +84,13 @@ test("W1-T16289 criterion 3: a reader that names the renamed file still refuses 
     "test/by-path.test.ts": `const file = "${SOURCE}";\n${literal}`,
     "test/by-bare-path.test.ts": `const file = "src/lib/a";\n${literal}`,
     "test/by-specifier.test.ts": `import { drain } from "#src/lib/a.js";\n${literal}`,
-    "test/by-relative-specifier.test.ts": `import { drain } from "./a.js";\n${literal}`,
+    "test/by-relative-specifier.test.ts": `${imports("drain", "./a.js")}\n${literal}`,
     "test/by-joined-specifier.test.ts": `await import(["#src/lib", "a.js"].join("/"));\n${literal}`,
-    "test/by-extensionless-specifier.test.ts": `import { drain } from "../lib/a";\n${literal}`,
+    "test/by-extensionless-specifier.test.ts": `${imports("drain", "../lib/a")}\n${literal}`,
     "test/by-regex-path.test.ts": `const file = /lib\\/a\\.ts/;\n${literal}`,
   };
   const elsewhere = {
-    "test/other-file.test.ts": `import "#src/lib/alerts.js";\nimport "./data.js";\nimport "./b.a.js";\n${literal}`,
+    "test/other-file.test.ts": `${["#src/lib/alerts.js", "./data.js", "./b.a.js"].map(loads).join("\n")}\n${literal}`,
     "test/no-file.test.ts": `// a session, as a reader of nothing in particular\n${literal}`,
   };
   const { refusal } = await judge(t, drain("prs", "session"), drain("prs", "runId"), { ...naming, ...elsewhere });
@@ -141,7 +144,7 @@ test("only a parameter or a variable declared inside a function body is excused 
     "top-level const": "const old = 1;\nuse(old);",
     "exported const": "export const old = 1;",
     "top-level loop binding": "for (const old of list) use(old);",
-    "imported name": 'import { old } from "./b.js";\nexport function f() { use(old); }',
+    "imported name": `${imports("old", "./b.js")}\nexport function f() { use(old); }`,
     "global": "export function f() { use(old); }",
     "property access": "export function f(box) { use(box.old); }",
     "object key": "export function f() { return { old: 1 }; }",
