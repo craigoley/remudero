@@ -2533,6 +2533,8 @@ if [ "$FLEET_CRON" = 1 ]; then
 
   # The census: any line that is not one of the rows and still runs a repo script out of a checkout
   # that is not the converged install. Reported, never rewritten, so a hand-added line is visible.
+  FLEET_CD_RE='(^|[[:space:];])cd[[:space:]]+(/[^[:space:];&|]+)[[:space:]]*&&'
+  FLEET_REL_SCRIPT_RE='(^|[[:space:];&|])((scripts|deploy)/[^[:space:];&|"]+|bin/rmd)([[:space:];&|]|$)'
   while IFS= read -r fleet_line; do
     [ -n "$fleet_line" ] || continue
     fleet_is_row=0
@@ -2541,6 +2543,14 @@ if [ "$FLEET_CRON" = 1 ]; then
       case "$fleet_line" in *"$ROW_NEEDLE"*) fleet_is_row=1 ;; esac
     done
     [ "$fleet_is_row" = 0 ] || continue
+    # W1-T16304: `cd <checkout> && ... scripts/x` runs a repo script by a RELATIVE path, which the absolute-token
+    # scan below never sees (the hand-installed test-slot sweep ran a frozen clone for days that way). Such a line
+    # contributes `<checkout>/<relative path>` as one more candidate, judged exactly like an absolute one.
+    fleet_cd_cand=""
+    if [[ "$fleet_line" =~ $FLEET_CD_RE ]]; then
+      fleet_cd_dir="${BASH_REMATCH[2]%/}"
+      if [[ "$fleet_line" =~ $FLEET_REL_SCRIPT_RE ]]; then fleet_cd_cand="${fleet_cd_dir}/${BASH_REMATCH[2]}"; fi
+    fi
     while IFS= read -r fleet_cand; do
       fleet_co=""
       case "$fleet_cand" in
@@ -2556,7 +2566,7 @@ if [ "$FLEET_CRON" = 1 ]; then
       echo "install-host-units: DRIFTED ${fleet_cand} runs ${fleet_co} at ${fleet_sha:-unknown}, not the converged install ${FLEET_INSTALL}"
       if [ "$MODE" = "check" ]; then drift=$(( drift + 1 )); fi
       break
-    done < <(printf '%s\n' "$fleet_line" | grep -oE '/[^[:space:]="]+' || true)
+    done < <({ [ -z "$fleet_cd_cand" ] || printf '%s\n' "$fleet_cd_cand"; printf '%s\n' "$fleet_line" | grep -oE '/[^[:space:]="]+'; } || true)
   done < <(printf '%s\n' "$fleet_cron_now" | awk '!/^[[:space:]]*#/')
 
   # The field-trials refresh owns its own copy and line (deploy/install-field-trials-refresh.sh). It
