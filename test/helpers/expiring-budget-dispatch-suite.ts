@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { runDaemon } from "#src/lib/daemon.js";
 import { laneDispatchBudget, type QueueAdmissionReading } from "#src/lib/drain.js";
-import { expiringBudgetAdmission, windowDurationMinutes } from "#src/lib/expiring-budget.js";
+import { clockFromMillisFn } from "#src/lib/clock.js";
+import { createAssignmentHistoryReader, expiringBudgetAdmission, windowDurationMinutes } from "#src/lib/expiring-budget.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
+import { ledgerLivePath } from "#src/lib/ledger-union.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { resolveProviderRoutingPolicy } from "#src/lib/provider-routing-policy.js";
 import { readLedgerLines, type GitHub } from "#src/lib/status.js";
@@ -173,6 +175,16 @@ export function theNovemberSqueezeKeepsCreditsAndOneLane(): void {
   assert.equal(laneDispatchBudget({ laneCount: 3, queueAdmission: { ...drainingReading(), expiringLanes: admission.extraLanes } }), 1);
 }
 
+/** Rotation's shape: the moved rows go to an archive, the rest to a new live inode (W1-T13848 finding 2). */
+function rotateLedger(ledger: string, archiveName: string, moves: (row: Record<string, unknown>) => boolean, archived: object[] = []): void {
+  const rows = readLedgerLines(ledger);
+  const ndjson = (list: object[]) => list.map((row) => JSON.stringify(row)).join("\n") + "\n";
+  writeFileSync(join(dirname(ledger), archiveName), ndjson([...rows.filter(moves), ...archived]));
+  const next = `${ledger}.next`;
+  writeFileSync(next, ndjson(rows.filter((row) => !moves(row))));
+  renameSync(next, ledger);
+}
+
 export async function theGovernorRecordsItsExpiringBudgetEvidence(t: TestContext): Promise<void> {
   const root = makeTempDir("expiring-budget-governor");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -197,15 +209,32 @@ export async function theGovernorRecordsItsExpiringBudgetEvidence(t: TestContext
     readQueuePressure: (floorMib) => ({ availableMib: held ? 0 : 16_384, floorMib }),
     runDrain: async (_plan, deps) => {
       deps.refreshMerged();
-      assert.equal(deps.checkQueueGovernor?.(), undefined);
-      const admission = deps.readQueueAdmission?.();
-      assert.equal(admission?.tier, "draining");
-      assert.equal(laneDispatchBudget({ laneCount: 3, queueAdmission: admission }), 3);
-      const archive = join(root, "state", "ledger.2026-11-19T15-34-00-000Z.ndjson");
-      writeFileSync(archive, JSON.stringify({ step: "worker.assignment", ts: iso(-0.25),
-        worker_assignment: { selected: { provider: "cash" }, routing: { decision: { rule: "cash-fallback" } } } }) + "\n");
-      assert.equal(deps.checkQueueGovernor?.(), undefined);
-      assert.equal(laneDispatchBudget({ laneCount: 3, queueAdmission: deps.readQueueAdmission?.() }), 1);
+      const gate = deps.checkQueueGovernor as unknown as { settledAssignmentHistory(): Promise<void> };
+      const lanes = (): number => {
+        assert.equal(deps.checkQueueGovernor?.(), undefined);
+        const admission = deps.readQueueAdmission?.();
+        assert.equal(admission?.tier, "draining");
+        return laneDispatchBudget({ laneCount: 3, queueAdmission: admission });
+      };
+      // A consultation reads the union a consultation began; until one covers the live generation, the history is unread.
+      const settledLanes = async (): Promise<number[]> => {
+        const before = lanes();
+        await gate.settledAssignmentHistory();
+        const after = lanes();
+        await gate.settledAssignmentHistory();
+        return [before, after];
+      };
+      assert.deepEqual(await settledLanes(), [1, 3]);
+      // Rotation archives every worker.assignment, so the live file keeps no provider reading; the archive is read.
+      rotateLedger(ledger, "ledger.2026-11-19T15-49-00-000Z.ndjson", (row) => row.step === "worker.assignment");
+      assert.equal(readLedgerLines(ledger).filter((row) => row.step === "worker.assignment").length, 0);
+      assert.deepEqual(await settledLanes(), [1, 3]);
+      rotateLedger(ledger, "ledger.2026-11-19T15-49-00-001Z.ndjson", () => false, [{ step: "worker.assignment", ts: iso(-0.25),
+        worker_assignment: { selected: { provider: "cash" }, routing: { decision: { rule: "cash-fallback" } } } }]);
+      assert.deepEqual(await settledLanes(), [1, 1]);
+      writeFileSync(join(root, "state", "ledger.2026-11-19T15-49-00-002Z.ndjson.gz"), "not gzip\n");
+      rotateLedger(ledger, "ledger.2026-11-19T15-49-00-003Z.ndjson", () => false);
+      assert.deepEqual(await settledLanes(), [1, 1]);
       held = true;
       assert.equal(deps.checkQueueGovernor?.()?.pressureHeld, true);
       assert.equal(deps.readQueueAdmission?.(), undefined);
@@ -223,11 +252,14 @@ export async function theGovernorRecordsItsExpiringBudgetEvidence(t: TestContext
     } });
   assert.equal(code, 0);
   const rows = readLedgerLines(ledger).filter((row) => row.step === "dispatch.expiring_budget");
+  const unread = ["draining", 0, "assignment-history-unread"];
   assert.deepEqual(rows.map((row) => [row.tier, row.extra_lanes, row.reason]), [
-    ["draining", 2, "budget-left-at-reset"], ["draining", 0, "assignment-history-rotated"], ["draining", 0, "queue-pressure-held"],
+    unread, ["draining", 2, "budget-left-at-reset"], unread, ["draining", 2, "budget-left-at-reset"],
+    unread, ["draining", 0, "recent-cash-fallback"], unread, unread, ["draining", 0, "queue-pressure-held"],
     ["under_limit", 0, "queue-not-draining"], ["growing", 0, "queue-not-draining"],
   ]);
-  assert.deepEqual(rows[0].providers, [{
+  assert.deepEqual(rows[1].providers, rows[3].providers);
+  assert.deepEqual(rows[1].providers, [{
     provider: "codex", used_percent: 70, reserve_percent: 5, usable_budget: 25, resets_at: reading.windows[0].resetsAt,
     hours_to_reset: 9, burn: 70 / 159, burn_source: "window-average", budget_per_hour: 25 / 9,
     budget_left_at_reset: 25 - 70 / 159 * 9, credits_balance: null, credits_expiry_read: false, per_build_cost: 1,
@@ -292,4 +324,92 @@ export async function aDaemonLaneTargetOfOneBoundsTheExtraLanes(t: TestContext):
   }, { laneCount: 3, max: 3 });
   assert.equal(firstPassSettled, true);
   assert.equal(started.length, 1);
+}
+
+const FLOW_START = now - admissionOptions.windowMinutes * 60_000;
+
+/** A ledger directory holding `files` (name to rows), each row one NDJSON line. */
+function ledgerDirectory(t: TestContext, files: Record<string, object[]>): string {
+  const dir = makeTempDir("expiring-budget-history");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [name, rows] of Object.entries(files)) writeFileSync(join(dir, name), rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  return dir;
+}
+
+function codexAssignment(usedPercent: number, at: number) {
+  const reading = codex(usedPercent, 9);
+  return assignment([reading], selectWorkerProvider([reading]), at);
+}
+
+const cashAssignment = { step: "worker.assignment", ts: iso(-0.25),
+  worker_assignment: { selected: { provider: "cash" }, routing: { decision: { rule: "cash-fallback" } } } };
+
+async function settledHistory(dir: string, read?: Parameters<typeof createAssignmentHistoryReader>[1]["read"]) {
+  const reader = createAssignmentHistoryReader(dir, { clock: clockFromMillisFn(() => now), ...(read ? { read } : {}) });
+  const live = (): Record<string, unknown>[] => readLedgerLines(ledgerLivePath(dir));
+  assert.equal(reader.rowsFor(live(), FLOW_START), undefined, "nothing is read yet");
+  assert.equal(reader.rowsFor(live(), FLOW_START), undefined, "a read in flight is not a reading");
+  await reader.settled();
+  return { reader, live, rows: reader.rowsFor(live(), FLOW_START) };
+}
+
+export async function anInWindowRotationStillAdmitsFromItsArchivedAssignments(t: TestContext): Promise<void> {
+  const builds = measuredBuilds(codex(70, 9));
+  const latest = codexAssignment(70, -0.25);
+  const dir = ledgerDirectory(t, {
+    "ledger.2026-11-19T14-20-00-000Z.ndjson": [codexAssignment(65, -1.5)],
+    "ledger.2026-11-19T15-40-00-000Z.ndjson": [latest],
+    "ledger.ndjson": builds,
+  });
+  const { reader, live, rows } = await settledHistory(dir);
+  // Rotation keeps no worker.assignment live, so the live lines alone hold no provider reading.
+  assert.equal(expiringBudgetAdmission(live(), now, admissionOptions).reason, "no-provider-readings");
+  const admitted = expiringBudgetAdmission(rows ?? [], now, admissionOptions);
+  assert.deepEqual([admitted.extraLanes, admitted.reason, admitted.providers[0].used_percent], [2, "budget-left-at-reset", 70]);
+  // A live row the read already holds is counted once.
+  assert.equal(reader.rowsFor([...live(), latest], FLOW_START)?.filter((row) => row.step === "worker.assignment").length, 2);
+  await reader.settled();
+  // A read begun before the window asked for, one that reaches back less far, a rotation since the read and a rotation in
+  // progress are all unread.
+  assert.equal(reader.rowsFor(live(), now + 1), undefined);
+  await reader.settled();
+  assert.equal(reader.rowsFor(live(), FLOW_START), undefined);
+  await reader.settled();
+  const next = `${ledgerLivePath(dir)}.next`;
+  writeFileSync(next, builds.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  renameSync(next, ledgerLivePath(dir));
+  assert.equal(reader.rowsFor(live(), FLOW_START), undefined);
+  await reader.settled();
+  assert.equal(expiringBudgetAdmission(reader.rowsFor(live(), FLOW_START) ?? [], now, admissionOptions).extraLanes, 2);
+  await reader.settled();
+  const lock = `${ledgerLivePath(dir)}.rotate.lock`;
+  writeFileSync(lock, "");
+  assert.equal(reader.rowsFor(live(), FLOW_START), undefined, "a rotation in progress");
+  await reader.settled();
+  rmSync(lock);
+  assert.equal(reader.rowsFor(live(), FLOW_START), undefined, "no read has completed outside the rotation");
+  await reader.settled();
+  assert.equal(expiringBudgetAdmission(reader.rowsFor(live(), FLOW_START) ?? [], now, admissionOptions).extraLanes, 2);
+  await reader.settled();
+}
+
+export async function anArchivedCashFallbackOrAnUnreadRotationHoldsExtraLanes(t: TestContext): Promise<void> {
+  const builds = measuredBuilds(codex(70, 9));
+  const cash = ledgerDirectory(t, {
+    "ledger.2026-11-19T15-40-00-000Z.ndjson": [codexAssignment(70, -0.5), cashAssignment],
+    "ledger.ndjson": builds,
+  });
+  const held = expiringBudgetAdmission((await settledHistory(cash)).rows ?? [], now, admissionOptions);
+  assert.deepEqual([held.extraLanes, held.reason], [0, "recent-cash-fallback"]);
+  const unreadable = ledgerDirectory(t, {
+    "ledger.2026-11-19T15-40-00-000Z.ndjson": [codexAssignment(70, -0.5)],
+    "ledger.2026-11-19T15-45-00-000Z.ndjson.gz": [{ step: "worker.assignment", note: "not gzip" }],
+    "ledger.ndjson": builds,
+  });
+  assert.equal((await settledHistory(unreadable)).rows, undefined);
+  const noLive = ledgerDirectory(t, { "ledger.2026-11-19T15-40-00-000Z.ndjson": [codexAssignment(70, -0.5)] });
+  assert.equal((await settledHistory(noLive)).rows, undefined);
+  const readable = ledgerDirectory(t, { "ledger.ndjson": [codexAssignment(70, -0.5), ...builds] });
+  assert.equal((await settledHistory(readable, async () => { throw new Error("simulated read failure"); })).rows, undefined);
+  assert.equal((await settledHistory(readable, async () => undefined)).rows, undefined);
 }

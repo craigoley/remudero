@@ -1,4 +1,8 @@
+import { existsSync, statSync } from "node:fs";
+import { clockFromMillisFn, type Clock } from "./clock.js";
 import { median } from "./fix-round-economics.js";
+import { LEDGER_ROTATION_LOCK_SUFFIX } from "./ledger-path.js";
+import { ledgerLivePath, readLedgerUnionRecords } from "./ledger-union.js";
 import { windowKind } from "./usage-telemetry.js";
 
 const HOUR_MS = 3_600_000;
@@ -63,7 +67,7 @@ interface Reading {
   creditsBalance: number | null;
 }
 
-type QueueHold = "queue-not-draining" | "queue-pressure-held";
+type QueueHold = "queue-not-draining" | "queue-pressure-held" | "assignment-history-unread";
 interface AdmissionOptions {
   reservePercent?: number;
   laneCount: number;
@@ -235,4 +239,82 @@ export function expiringBudgetAdmission(lines: readonly Row[], nowMs: number, op
   const reason = hold ?? (extraLanes > 0 ? "budget-left-at-reset" : possible > 0 ? "no-extra-lane-room"
     : providers.length === 0 ? "no-provider-readings" : providers.length === 1 ? providers[0].reason : "no-provider-with-measured-expiring-budget");
   return { extraLanes, reason, providers };
+}
+
+const ASSIGNMENT_STEP = "worker.assignment";
+
+/** The `worker.assignment` rows stamped at or after a time in a ledger directory, or undefined when unread. */
+export type AssignmentHistoryRead = (stateDir: string, sinceMs: number) => Promise<ReadonlyArray<Row> | undefined>;
+
+/** Rotation keeps no `worker.assignment` row in the live file, so an assignment older than the last rotation is in an
+ *  archive alone. Undefined when a rotation, the live file or the directory could not be read: unread is never clean. */
+async function readAssignmentHistoryRows(stateDir: string, sinceMs: number): Promise<ReadonlyArray<Row> | undefined> {
+  let complete = true;
+  const unread = (): void => { complete = false; };
+  const rows = await readLedgerUnionRecords(stateDir, { since: clockFromMillisFn(() => sinceMs).iso(), step: ASSIGNMENT_STEP,
+    onUnreadArchive: unread, onUnreadLive: unread, onUnreadDirectory: unread });
+  return complete ? rows : undefined;
+}
+
+/** The flow window's assignment history over the ledger union, for a gate that answers synchronously. */
+export interface AssignmentHistoryReader {
+  /** The live `lines` joined with the newest completed union read of `worker.assignment` rows: rotations stamped in
+   *  the window and one window before it, so each provider's last reading before the window is there too. Undefined
+   *  while no completed read began inside the window on the live ledger generation still current. */
+  rowsFor(lines: readonly Row[], sinceMs: number): Row[] | undefined;
+  /** Settles when the read in flight does. */
+  settled(): Promise<void>;
+}
+
+/** W1-T13848: the union read runs off the loop, in the shape of W1-T13990's fix-round reader (src/lib/adaptive-wip.ts). */
+export function createAssignmentHistoryReader(stateDir: string, opts: { clock: Clock; read?: AssignmentHistoryRead }): AssignmentHistoryReader {
+  const read = opts.read ?? readAssignmentHistoryRows;
+  const livePath = ledgerLivePath(stateDir);
+  const liveGeneration = (): string | undefined => {
+    try {
+      // Rotation replaces the live inode under this lock, then drains late writes from the old inode.
+      if (existsSync(livePath + LEDGER_ROTATION_LOCK_SUFFIX)) return undefined;
+      const stat = statSync(livePath, { bigint: true });
+      return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+    } catch (error) {
+      void error; // An unreadable live identity cannot establish continuity.
+      return undefined;
+    }
+  };
+  let latest: { generation: string; startedAtMs: number; fromMs: number; rows: ReadonlyArray<Row> } | undefined;
+  let inFlight: Promise<void> | undefined;
+  let followUpSinceMs: number | undefined;
+  const start = (sinceMs: number): void => {
+    if (inFlight !== undefined) {
+      followUpSinceMs = Math.max(followUpSinceMs ?? sinceMs, sinceMs);
+      return;
+    }
+    const startedAtMs = opts.clock.now();
+    const lookbackSinceMs = sinceMs - Math.max(0, startedAtMs - sinceMs);
+    inFlight = Promise.resolve().then(async () => {
+      const generation = liveGeneration();
+      const rows = generation === undefined ? undefined : await read(stateDir, lookbackSinceMs);
+      latest = generation === undefined || rows === undefined ? undefined : { generation, startedAtMs, fromMs: lookbackSinceMs, rows };
+    }).catch((error: unknown) => {
+      void error; // A failed read is no reading, so the history is unread and the extra lanes are held.
+      latest = undefined;
+    }).finally(() => {
+      inFlight = undefined;
+      const next = followUpSinceMs;
+      followUpSinceMs = undefined;
+      if (next !== undefined && (latest === undefined || latest.startedAtMs < opts.clock.now())) start(next);
+    });
+  };
+  return {
+    rowsFor: (lines, sinceMs) => {
+      const snapshot = latest;
+      start(sinceMs);
+      // A rotation since the snapshot began may have archived rows missing from both inputs. Wait for the refresh.
+      if (snapshot === undefined || snapshot.startedAtMs < sinceMs || snapshot.fromMs > sinceMs ||
+        snapshot.generation !== liveGeneration()) return undefined;
+      const seen = new Set(snapshot.rows.map((row) => JSON.stringify(row)));
+      return [...snapshot.rows, ...lines.filter((line) => line.step !== ASSIGNMENT_STEP || !seen.has(JSON.stringify(line)))];
+    },
+    settled: async () => { while (inFlight !== undefined) await inFlight; },
+  };
 }
