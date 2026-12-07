@@ -6,6 +6,7 @@ import { runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
 import { checkCommitMessage, shapeCommitMessage } from "./commit-message.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
+import { TASK_TYPES } from "./plan.js";
 import type { Escalation, EscalationOption } from "./escalate.js";
 import { grillChoiceError, parseGrillFalsifier, parseGrillOptions, parseGrillRecommendation } from "./grill-choices.js";
 
@@ -243,6 +244,35 @@ function reservedIdsInstructions(reservedIds: string[]): string[] {
   ];
 }
 
+/**
+ * W1-T15902 — THE FILING RULES THIS LANE'S OWN LINT ENFORCES, stated before the first attempt. On 12-03 four expand runs
+ * on product repos refused after three attempts each, every attempt repeating the same blocking finding: a `type:` of
+ * `code`, an acceptance item with no `claim:`, a Rule 19 span at risk below high, a design with no INVARIANT line, and
+ * `unit test:` proofs naming `tests/...` paths. The relint loop returned each finding verbatim; the prompt never said
+ * the rule. The plan lane lints filed tasks with no target owner, so `unit test:` paths resolve only under core's own
+ * `test/` root: a product repo's `tests/` path is refused there, and a test TITLE is the form that parses everywhere.
+ * The linter is unchanged; this only states its rules up front.
+ */
+export const PLAN_FILING_RULES: readonly string[] = [
+  "=== FILING RULES — the plan lint REFUSES a filed task that breaks any of these ===",
+  `TASK TYPES: \`type:\` is a closed set: ${TASK_TYPES.join(" | ")}. Anything else (\`code\`, \`feature\`, \`test\`) fails the plan load.`,
+  "TASK RECORD SCHEMA: every new task carries id, title, repo, type, verify, files and acceptance (plus origin, status and",
+  "attempts as above). `acceptance:` is a LIST of mappings; each item is {claim: \"<non-empty string>\", proof: \"<dialect>: ...\"}",
+  "with an optional `kind: guard`. An item with no `claim:`, or a bare string in place of a mapping, fails the plan load.",
+  "RULE 19 SIZING: one concern per task. A task whose files: span two or more subsystems must be split into one task per",
+  "concern, or carry `risk: high` with `band_meaning: span`. A span at risk below high is refused.",
+  "DESIGN INVARIANTS: every `type: implement` task's `design:` holds one line `INVARIANT <slug>: <statement>` (slug: a-z, 0-9, -)",
+  "per prior behavior it keeps, or else the single line `NO-INVARIANTS: <reason>`. Each invariant claim needs its own distinct",
+  "executable proof: map each slug with exactly ONE acceptance claim containing `invariant:<slug>`, and never share one proof",
+  "between two invariants.",
+  "PROOF DIALECT BY REPOSITORY: in remudero (core), whose suite root is `test/` (node), the whole-file form",
+  "`unit test: test/<folder>/<name>.test.ts` works. In ANY OTHER repository (the product repos, whose suites live under",
+  "`tests/` and run on Vitest) a `unit test:` proof is a test TITLE, never a file path: write `unit test: <the exact title",
+  "of the test the build adds>`. This lane's lint resolves a test-file path only under core's `test/` root, so a",
+  "`tests/...` path is refused. `grep: <pattern> in <path>` works in every repository.",
+  "",
+];
+
 export function planArchitectPrompt(
   mode: PlanMode,
   brief: string,
@@ -282,6 +312,7 @@ export function planArchitectPrompt(
     // both add tasks, so a per-mode copy would be two copies that can drift. Verbatim from
     // proof-grammar.ts — see that module for why there is exactly one copy across both lanes.
     ...ACCEPTANCE_PROOF_GRAMMAR,
+    ...PLAN_FILING_RULES,
     // NEW TASK PLACEMENT (impl-FS defect 1). Spliced HERE, in the shared body, for the same reason
     // ACCEPTANCE_PROOF_GRAMMAR is directly above: `create` and `expand` both file new tasks, so a
     // per-mode copy would be two copies that can drift. `clarify` rewrites existing tasks and is

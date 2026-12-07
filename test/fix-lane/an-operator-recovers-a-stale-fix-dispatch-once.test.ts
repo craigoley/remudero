@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -23,6 +23,7 @@ import {
 import { fixRoundClaimId } from "#src/lib/sweep.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
 
@@ -204,6 +205,78 @@ async function authorized(w: World): Promise<string> {
   assert.equal(res.outcome, "authorized", JSON.stringify(res));
   return (res as Extract<RecoveryResult, { outcome: "authorized" }>).authorizationId;
 }
+
+test("W1-T13374 criterion 1: a FIFO or directory receipt is invalid without blocking", async (t) => {
+  if (process.env.RMD_RECEIPT_FIFO_TEST_CHILD === undefined) {
+    const scratch = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t13374-`));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    // A separate process bounds even a synchronous open stuck waiting for a FIFO writer.
+    const child = spawnSync(process.execPath, ["--test-reporter=tap", "--import", "tsx",
+      "--import", "./test/setup/tmp-hygiene.ts", "--test-name-pattern", "W1-T13374 criterion 1:",
+      "test/fix-lane/an-operator-recovers-a-stale-fix-dispatch-once.test.ts"], {
+      cwd: REPO_ROOT, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined, NODE_V8_COVERAGE: "",
+        RMD_RECEIPT_FIFO_TEST_CHILD: scratch },
+    });
+    assert.equal(child.error, undefined, `receipt read must finish within 10s: ${child.error}`);
+    assert.equal(child.status, 0, `${child.stdout}\n${child.stderr}`);
+    assert.match(child.stdout, /# tests 1\b/);
+    assert.match(child.stdout, /# pass 1\b/);
+    return;
+  }
+  // Isolate fixtures after module loading, so the TypeScript cache remains shared during startup.
+  process.env.TMPDIR = process.env.RMD_RECEIPT_FIFO_TEST_CHILD;
+  for (const kind of ["fifo", "directory"] as const) {
+    const w = makeWorld();
+    t.after(w.cleanup);
+    w.writePriorLock();
+    const id = await authorized(w);
+    assert.equal((await apply(w, id)).outcome, "released");
+    const path = join(w.stateDir, "pr-owner-recoveries", receiptFiles(w)[0]!);
+    w.rows.splice(w.rows.indexOf(receipts(w, "released")[0]!), 1);
+    rmSync(path);
+    if (kind === "fifo") {
+      execFileSync("mkfifo", ["-m", "600", path]);
+      assert.equal(lstatSync(path).isFIFO(), true);
+    } else mkdirSync(path, { mode: 0o600 });
+    const ledger = JSON.stringify(w.rows);
+    const gitCalls = w.gitCalls.length;
+    assert.deepEqual(await apply(w, id), {
+      outcome: "unknown", reason: "receipt file type, owner or mode mismatch",
+    }, kind);
+    assert.equal(JSON.stringify(w.rows), ledger, "invalid receipt writes no ledger row");
+    assert.equal(w.gitCalls.length, gitCalls, "invalid receipt does not start preservation");
+    assert.equal(existsSync(w.priorLockPath), false, "the recovery claim is released");
+  }
+});
+
+test("W1-T13374 criterion 2: a regular 0600 receipt replays verbatim and a symlink is refused", async (t) => {
+  const w = makeWorld();
+  t.after(w.cleanup);
+  w.writePriorLock();
+  const id = await authorized(w);
+  assert.equal((await apply(w, id)).outcome, "released");
+  const path = join(w.stateDir, "pr-owner-recoveries", receiptFiles(w)[0]!);
+  const bytes = readFileSync(path, "utf8");
+  assert.equal(lstatSync(path).isFile(), true);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  w.rows.splice(w.rows.indexOf(receipts(w, "released")[0]!), 1);
+  const ledger = JSON.stringify(w.rows);
+  const target = join(w.dir, "canonical-receipt.json");
+  renameSync(path, target);
+  symlinkSync(target, path);
+  const refused = await apply(w, id);
+  assert.equal(refused.outcome, "unknown");
+  assert.match((refused as { reason: string }).reason, /ELOOP/);
+  assert.equal(JSON.stringify(w.rows), ledger);
+  assert.equal(lstatSync(path).isSymbolicLink(), true);
+  assert.equal(readFileSync(target, "utf8"), bytes);
+  rmSync(path);
+  renameSync(target, path);
+  assert.deepEqual(await apply(w, id), { outcome: "released", receipt: JSON.parse(bytes), replayed: true });
+  assert.equal(readFileSync(path, "utf8"), bytes);
+  assert.equal(receipts(w, "released").length, 1);
+});
 
 async function recoveryFixture(t: TestContext, targetName: string) {
   const w = makeWorld();
