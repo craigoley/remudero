@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { reapStaleWorktrees } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { noProcessTableCensus } from "#test/helpers/no-process-table.js";
 
 function fixture() {
   const { dir, git } = gitRepo({ kind: "reap-initializing" });
@@ -19,7 +20,8 @@ function fixture() {
     if (reason !== undefined) writeFileSync(join(admin, "locked"), reason);
     return { name, path, admin };
   };
-  const reap = (dryRun = false) => reapStaleWorktrees(worktrees, { maxAgeMs: 0, dryRun });
+  const reap = (dryRun = false) =>
+    reapStaleWorktrees(worktrees, { maxAgeMs: 0, dryRun, processCwdCensus: noProcessTableCensus });
   return { root, repo, git, add, reap };
 }
 
