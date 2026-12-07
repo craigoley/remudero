@@ -104,13 +104,14 @@ const SUITE = /^test\/.*\.test\.ts$/;
 /** Where a changed declaration can name a symbol other suites reach: never test/. */
 const SYMBOL_SOURCE = /^(?:src|scripts|bin)\//;
 /** W1-T12506: the harness state directory, repo-relative; its layout never overrides it, so no file is read. */
-const STATE_DIR = resolveRepoLayout("", () => undefined).stateDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const STATE_DIR = resolveRepoLayout("", () => undefined).stateDir;
+const STATE_DIR_PATTERN = STATE_DIR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Areas the selector models: code the graph walks, and prose the path readers cover. */
-const MODELLED = new RegExp(`^(?:src|scripts|bin|test|docs|doctrine|plan|${STATE_DIR}|hooks|\\.github)/|^[^/]+\\.md$`);
+const MODELLED = new RegExp(`^(?:src|scripts|bin|test|docs|doctrine|plan|${STATE_DIR_PATTERN}|hooks|\\.github)/|^[^/]+\\.md$`);
 /** W1-T12506: a test/ code file that is not a suite, which the import graph walks to its importers. */
 const TEST_HELPER = /^test\/helpers\/.*\.(?:ts|mts|mjs|js|cjs)$/;
 /** W1-T12506: files no code imports, read by the suites that name them (and those the read map records). */
-const NAMED_BY_SUITES = new RegExp(`^(?:${STATE_DIR}|hooks|\\.github)/`);
+const NAMED_BY_SUITES = new RegExp(`^(?:${STATE_DIR_PATTERN}|hooks|\\.github)/`);
 const CONTRACT_FILE = /^(?:openapi\/daemon\.yaml|packages\/api-client\/src\/schema\.d\.ts)$/;
 
 /** The non-code files whose readers the read map OBSERVES: the contract, deploy and .github trees, and json. */
@@ -964,6 +965,19 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(triagePlanDeps) && triagePlanDepsEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(triagePlanDeps);
+  }
+  const codexSolSuite = suitePath("test/routing/the-codex-sol-seats-lead-with-gpt-6-2-sol.test.ts");
+  const codexSolEdges = [
+    `${STATE_DIR}/mounts.yaml`,
+    "src/lib/cash-responses.ts",
+    "src/lib/inbox-bakeoff.ts",
+    "src/lib/worker-provider.ts",
+    "src/lib/worker.ts",
+    suitePath("test/a-cash-deployment-is-priced-shaped-and-bounded.test.ts"),
+    suitePath("test/routing/terra61-router-switch.test.ts"),
+  ];
+  if (input.files.has(codexSolSuite) && codexSolEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(codexSolSuite);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
