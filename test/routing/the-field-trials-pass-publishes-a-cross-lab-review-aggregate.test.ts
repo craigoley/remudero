@@ -98,7 +98,7 @@ const wilson = (k, n, z = 1.96) => { const p = k / n, d = 1 + z * z / n, c = (p 
 const rows = input.rows.filter((row) => row.firstReviews >= 10).map(({ costUsd, ...row }) => { const [ciLow, ciHigh] = wilson(row.firstPasses, row.firstReviews);
   return { ...row, ciLow, ciHigh, usdPerFirstReview: costUsd === null || costUsd === 0 ? null : costUsd / row.firstReviews }; });
 writeFileSync(out, JSON.stringify(rows.length === 0 ? { schema: "cross-lab-review-v1", unpublished: true }
-  : { schema: "cross-lab-review-v1", windowStart: "2026-12-03T00:00:00.000Z", asOf: input.asOf, consent: { by: "owner", at: consentAt },
+  : { schema: "cross-lab-review-v1", windowStart: input.windowStart, asOf: input.asOf, consent: { by: "owner", at: consentAt },
     steering: input.steering, rows }, null, 2) + "\\n");
 `;
 
@@ -164,6 +164,7 @@ async function importPass(t: TestContext, derivation: CrossLabReviewDerivation, 
 
 test("W1-T16225 criterion 1: the derivation writes the site's input with per writer lab and reviewer model first reviews, passes and dollars, and steering by reason", async (t) => {
   const { input, withheldRows } = derived(ledger());
+  assert.equal(input.windowStart, "2026-12-03T18:04:46.000Z");
   assert.equal(input.windowStart, CROSS_LAB_REVIEW_WINDOW_START);
   assert.equal(input.asOf, at(330), "as of the newest counted first review (PR 33), never the clock");
   // Eleven Claude-written PRs reached Sol first; nine passed. Subscription work is priced at its notional cost.
@@ -177,8 +178,8 @@ test("W1-T16225 criterion 1: the derivation writes the site's input with per wri
   const { outcome, pushed, rest } = await importPass(t, { state: "derived", input, withheldRows });
   assert.equal(outcome.state, "staged", JSON.stringify(outcome));
   const artifact = JSON.parse(pushed.get(SITE_CROSS_LAB_REVIEW_FILE)!);
-  assert.deepEqual([artifact.schema, artifact.asOf, artifact.consent, artifact.steering],
-    ["cross-lab-review-v1", input.asOf, { by: "owner", at: CONSENT_AT }, input.steering]);
+  assert.deepEqual([artifact.schema, artifact.windowStart, artifact.asOf, artifact.consent, artifact.steering],
+    ["cross-lab-review-v1", "2026-12-03T18:04:46.000Z", input.asOf, { by: "owner", at: CONSENT_AT }, input.steering]);
   const row = artifact.rows[0];
   assert.deepEqual([row.firstReviews, row.firstPasses, row.usdPerFirstReview], [11, 9, 0.5]);
   assert.ok(row.ciLow < 9 / 11 && row.ciHigh > 9 / 11);
@@ -244,6 +245,18 @@ test("W1-T16225 criterion 1: the window, writer, fallback, cohort and cutoff rul
   const fell = derived(marked).input;
   assert.deepEqual(fell.steering, { preferred: 15, crossLab: 13, sameLabFallback: 2 });
   assert.deepEqual(fell.steeringByReason, { steered: 15, callerExclusion: 2, mixedWriters: 1, unknownWriter: 1, fallback: 3 });
+
+  // Every same-head rerun is counted independently, and fallback follows that rerun's reviewer session.
+  const rerunAt = at(14);
+  const rerun = [
+    preference(1, at(13), ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author); prefers a reviewer that is not claude"),
+    posted(1, rerunAt, "failure", "claude", SONNET),
+    reviewer(1, rerunAt, "claude", { total: 0 }, unhonoured),
+  ];
+  const withRerun = derived([...ledger(), ...rerun]).input;
+  assert.deepEqual(withRerun.rows, derived(ledger()).input.rows, "re-review does not change first-review pools");
+  assert.deepEqual(withRerun.steering, { preferred: 16, crossLab: 14, sameLabFallback: 2 });
+  assert.deepEqual(withRerun.steeringByReason, { steered: 16, callerExclusion: 1, mixedWriters: 1, unknownWriter: 1, fallback: 2 });
 
   // One cutoff: a preference row after the newest counted first review is not yet evidence.
   const late = [...ledger(), preference(50, at(900), ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author); prefers a reviewer that is not claude")];
