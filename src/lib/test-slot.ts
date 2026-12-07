@@ -1569,8 +1569,8 @@ export type ContainerCensus = { complete: true; ids: string[]; hostnames: string
 /**
  * The default census: `docker ps -aq --no-trunc`, then each container's configured hostname. W1-T16277: a container
  * that exits and is removed between the listing and `docker inspect` is reported by inspect as "no such object"; that
- * id is gone, not unknown, so it is dropped, and the listing is read once more: the census is complete only when every
- * id in the second listing was inspected. Any other failure, or an id first seen in the second listing, is incomplete.
+ * id is gone, not unknown, so it is dropped. The listing is then read once more on every path: the census is complete
+ * only when every id in the second listing was inspected. Any other failure, or an id first seen in the second listing, is incomplete.
  */
 export function dockerContainerCensus(run: (args: string[]) => string = args =>
   execFileSync("docker", args, { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] })): ContainerCensus {
@@ -1596,13 +1596,12 @@ export function dockerContainerCensus(run: (args: string[]) => string = args =>
       hostnames = lines(stdout);
     }
     if (hostnames.length !== ids.length) return { complete: false, reason: `docker inspect named ${hostnames.length} hostname(s) for ${ids.length} container(s)` };
-    if (ids.length < listed.length) {
-      const relisted = list();
-      if (relisted === undefined) return { complete: false, reason: "docker ps printed a line that is not a full container id" };
-      const inspected = new Set(ids);
-      const unseen = relisted.filter(id => !inspected.has(id));
-      if (unseen.length > 0) return { complete: false, reason: `docker ps listed ${unseen.length} container(s) that were not inspected` };
-    }
+    // W1-T16277: always re-read, so a container created during the inspect cannot hide behind a complete census.
+    const relisted = list();
+    if (relisted === undefined) return { complete: false, reason: "docker ps printed a line that is not a full container id" };
+    const inspected = new Set(ids);
+    const unseen = relisted.filter(id => !inspected.has(id));
+    if (unseen.length > 0) return { complete: false, reason: `docker ps listed ${unseen.length} container(s) that were not inspected` };
     return { complete: true, ids, hostnames };
   } catch (error) { return { complete: false, reason: `docker census failed: ${String(error)}` }; }
 }

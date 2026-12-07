@@ -87,11 +87,16 @@ test("a container exiting mid-census leaves the census complete and frees the go
 });
 
 test("any other docker inspect failure still keeps the slot", t => {
+  let clean = 0;
   const cases: { name: string; run: (args: string[]) => string; reason: RegExp }[] = [
     { name: "permission denied", run: docker({ stderr: "permission denied while trying to connect to the Docker daemon socket\n" }).run, reason: /docker census failed/ },
     { name: "no such object beside another error", run: docker({ stderr: `Error: No such object: ${id("ee")}\nError: context deadline exceeded\n` }).run, reason: /docker census failed/ },
     { name: "no stdout on the failure", run: docker({ stdout: undefined, stderr: `Error: No such object: ${id("ee")}\n` }).run, reason: /hostname|docker census failed/ },
     { name: "a container first seen in the second listing", run: docker({ relisted: [id("aa"), id("bb"), id("cc")] }).run, reason: /not inspected/ },
+    { name: "a container created while every listed id inspects cleanly", run: (args: string[]) => {
+      if (args[0] === "inspect") return "aa0000000000\nweb\n";
+      return clean++ === 0 ? `${id("aa")}\n${id("bb")}\n` : `${id("aa")}\n${id("bb")}\n${id("dd")}\n`;
+    }, reason: /not inspected/ },
     { name: "the second listing prints a bad line", run: docker({ relisted: ["short"] }).run, reason: /not a full container id/ },
     { name: "fewer hostnames than surviving ids", run: docker({ stdout: "aa0000000000\n" }).run, reason: /named 1 hostname\(s\) for 2/ },
   ];
