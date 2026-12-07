@@ -311,6 +311,31 @@ test("W1-T16225 criterion 1: same-head reruns contribute their own steering and 
   ]);
 });
 
+test("W1-T16225 criterion 1: first-review dollars include every semantic sample of the posting run", () => {
+  const lines: Row[] = [];
+  for (let n = 100; n < 110; n += 1) {
+    const start = n * 10;
+    const run = { run_id: `review-PR${n}-1`, head_sha: head(n) };
+    const post = posted(n, at(start + 4), "failure", "codex", SOL, run);
+    lines.push(
+      { ...preference(n, at(start), ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author)"), ...run },
+      reviewer(n, at(start + 1), "codex", { notional: 0.5 }, { ...run, served_model: SOL,
+        session_id: (post.evaluator_provenance as Row).sessionId }),
+      reviewer(n, at(start + 2), "codex", { total: 0.5, notional: 1 }, { ...run, served_model: SOL }),
+    );
+    if (n >= 105) lines.push(reviewer(n, at(start + 3), "codex", { notional: 0.5 }, { ...run, served_model: SOL }));
+    lines.push(post);
+  }
+  const rerun = { run_id: "review-PR100-2", head_sha: head(100) };
+  lines.push(
+    { ...preference(100, at(1200), ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author)"), ...rerun },
+    reviewer(100, at(1201), "codex", { total: 8 }, { ...rerun, served_model: SOL }),
+    posted(100, at(1201), "success", "codex", SOL, rerun),
+  );
+  assert.deepEqual(derived(lines).input.rows, [{ writerLab: "anthropic", reviewerLab: "openai", reviewerModel: SOL,
+    firstReviews: 10, firstPasses: 0, costUsd: 12.5, settledUsd: 12.5 }]);
+});
+
 test("W1-T16225 criterion 3: a reviewer model newly serving reviews appears in the next artifact with no hand step", () => {
   const before = derived(ledger()).input.rows.map((row) => row.reviewerModel);
   assert.ok(!before.includes("brand-new-reviewer-7"));

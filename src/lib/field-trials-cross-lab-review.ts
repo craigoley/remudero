@@ -112,9 +112,10 @@ const sessionOf = (row: Record<string, unknown>): string | undefined =>
  * A first review is the earliest judged `review.posted` of a pull request over its whole history; only first reviews from
  * the preference's first live instant ({@link CROSS_LAB_PREFERENCE_LIVE_AT}) count. Its writer cohort is the one the
  * preference row of THAT review's head named, so a later head another lab fixed never rewrites it. A cohort of one lab is
- * a published row; mixed and unknown writers form their own core-side cohorts under the same minimum. Its dollars are the
- * reviewer session's `review.reviewer` rows. Each run records its own preference and any unhonoured exclusions,
- * including runs that reuse a verdict or post nothing. The newest counted first review or answered run sets asOf.
+ * a published row; mixed and unknown writers form their own core-side cohorts under the same minimum. Its dollars include
+ * every reviewer sample of the posting run, with a session join for legacy rows. Each run records its own preference
+ * and any unhonoured exclusions, including runs that reuse a verdict or post nothing. The newest counted first
+ * review or answered run sets asOf.
  */
 export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown>[]): CrossLabReviewDerivation {
   const posted = lines.filter((row) => isJudgedReview(row) && Number.isFinite(timeOf(row)))
@@ -141,17 +142,16 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
   for (const row of lines) {
     const run = str(row.run_id);
     const pref = run === undefined ? undefined : preferenceByRun.get(run);
-    if (run !== undefined && pref !== undefined && timeOf(row) >= timeOf(pref)) {
-      if (row.step === "review.posted" || row.step === "review.reviewer") {
-        newest = Math.max(newest, timeOf(row));
-      }
-      if (row.step === "review.reviewer") {
-        const reviewers = reviewersByRun.get(run) ?? [];
-        reviewers.push(row);
-        reviewersByRun.set(run, reviewers);
-      }
+    const ts = timeOf(row);
+    if (pref !== undefined && ts >= timeOf(pref) && (row.step === "review.posted" || row.step === "review.reviewer")) {
+      newest = Math.max(newest, ts);
     }
     if (row.step !== "review.reviewer") continue;
+    if (run !== undefined && ts >= WINDOW_START_MS) {
+      const reviewers = reviewersByRun.get(run) ?? [];
+      reviewers.push(row);
+      reviewersByRun.set(run, reviewers);
+    }
     const session = str(row.session_id);
     if (session === undefined) continue;
     const reviewers = reviewersBySession.get(session) ?? [];
@@ -161,7 +161,8 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
   const pools = new Map<string, CrossLabCohortInput>();
   for (const row of firstByPr.values()) {
     if (timeOf(row) < WINDOW_START_MS) continue;
-    const pref = preferenceByRun.get(str(row.run_id) ?? "") ?? preference.get(headKey(row));
+    const run = str(row.run_id) ?? "";
+    const pref = preferenceByRun.get(run) ?? preference.get(headKey(row));
     if (pref === undefined || timeOf(pref) > timeOf(row)) continue;
     const writerLab = writerCohort(pref);
     const reviewers = (reviewersBySession.get(sessionOf(row) ?? "") ?? [])
@@ -176,7 +177,8 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
       reviewerModel, firstReviews: 0, firstPasses: 0, costUsd: null, settledUsd: null };
     pool.firstReviews += 1;
     if (row.state === "success") pool.firstPasses += 1;
-    const usd = reviewers.reduce((sum, reviewer) => sum + (num(reviewer.total_cost_usd) || num(reviewer.notional_cost_usd)), 0);
+    const samples = reviewersByRun.get(run) ?? reviewers;
+    const usd = samples.reduce((sum, sample) => sum + (num(sample.total_cost_usd) || num(sample.notional_cost_usd)), 0);
     if (usd > 0) pool.costUsd = pool.settledUsd = (pool.settledUsd ?? 0) + usd;
     pools.set(key, pool);
     newest = Math.max(newest, timeOf(row));
@@ -205,7 +207,8 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
     const run = str(pref.run_id);
     const legacyPost = run === undefined ? firstByHead.get(headKey(pref)) : undefined;
     const legacySession = legacyPost === undefined ? undefined : sessionOf(legacyPost);
-    const reviewers = (run === undefined ? reviewersBySession.get(legacySession ?? "") : reviewersByRun.get(run)) ?? [];
+    const reviewers = (run === undefined ? reviewersBySession.get(legacySession ?? "")
+      : reviewersByRun.get(run)?.filter((reviewer) => timeOf(reviewer) >= timeOf(pref))) ?? [];
     const unhonoured = reviewers.filter((reviewer) => reviewer.exclusion_unhonoured != null
       && timeOf(reviewer) >= timeOf(pref) && timeOf(reviewer) <= newest);
     for (const reviewer of unhonoured) fallbacks.add(reviewer);
