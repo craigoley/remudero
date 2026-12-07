@@ -4,12 +4,19 @@ import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { reviewAdvanceIsMaterial } from "#src/lib/self-sync.js";
 import { reapStaleWorktrees } from "#src/lib/worker.js";
 import { buildFreshTreeReviewRunner } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 // check-proof transplants the test into main. An absent new production module is an explicit
 // failing feature assertion; a real import/toolchain error on a present module still propagates.

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { existsSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import type { Config } from "../src/lib/config.js";
 import { readDiskFreeBytes, readDiskTotalBytes } from "../src/lib/daemon-health.js";
 import { makeTempDir } from "../src/lib/tmp.js";
@@ -15,6 +15,11 @@ import {
   writeRunLock,
 } from "../src/lib/worker.js";
 import { gitRepo } from "./helpers/git-repo.js";
+import { opendirWithoutProcessTable } from "./helpers/no-process-table.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 function fixture() {
   const root = makeTempDir("lane-census");
