@@ -20277,9 +20277,10 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
       // That precision buys the reverse case for free: a task moved from a shard INTO the monolith is
       // absent from the base monolith and trips, while the RIGHT migration (monolith -> shard) simply
       // leaves the set and never does.
-      const baseMonolithIds = new Set(parseTasksFromYaml(oldRaw, `${scopeBase}:${relPath}`).map((t) => t.id));
+      const baseMonolithIds = new Set(parseTasksFromYaml(oldRaw, `${scopeBase}:${relPath}`, undefined, {}, "strict",
+        "preserve-invalid").map((t) => t.id));
       const headMonolithRaw = readFileSync(planPath, "utf8");
-      const headMonolithIds = parseTasksFromYaml(headMonolithRaw, planPath).map((t) => t.id);
+      const headMonolithIds = parseTasksFromYaml(headMonolithRaw, planPath, undefined, {}, "strict", "preserve-invalid").map((t) => t.id);
       newMonolithIds = new Set(headMonolithIds.filter((id) => !baseMonolithIds.has(id)));
       // W1-T428: the RAW-TEXT union. `changedTaskIds` above compares PARSED tasks, and the parser
       // drops six fields the corpus uses — `design:` among them — so an instructions-only edit

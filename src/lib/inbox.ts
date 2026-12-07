@@ -4950,7 +4950,7 @@ export function relintRatificationFragment(fragmentYaml: string, proposalId: str
   if (!repaired.ok) return repaired;
   const violations: DraftLintViolation[] = [];
   try {
-    for (const task of parseTasksFromYaml(repaired.fragmentYaml, `approve ${proposalId}`)) {
+    for (const task of parseTasksFromYaml(repaired.fragmentYaml, `approve ${proposalId}`, undefined, {}, "strict", "preserve-invalid")) {
       violations.push(...filingBlockers(lintTask(task, draftSizingOptions(draftFilingLintOptions(facts), task)).violations, undefined, true));
     }
   } catch (error) {
@@ -4969,7 +4969,7 @@ function repairRatificationFragment(draftYaml: string, proposalId: string):
   const document = parseDocument(fragmentYaml);
   const tasks = isSeq(document.contents) ? document.contents.items : [];
   const parsed = (() => {
-    try { return parseTasksFromYaml(fragmentYaml, `approve ${proposalId}`); }
+    try { return parseTasksFromYaml(fragmentYaml, `approve ${proposalId}`, undefined, {}, "strict", "preserve-invalid"); }
     catch (error) { return { error: String((error as Error)?.message ?? error) }; }
   })();
   if (!Array.isArray(parsed)) return { ok: false, reason: `draft-parse: ${parsed.error}` };

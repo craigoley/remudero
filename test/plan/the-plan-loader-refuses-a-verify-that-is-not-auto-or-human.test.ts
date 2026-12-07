@@ -3,7 +3,9 @@ import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stringify } from "yaml";
-import { inboxDraftExampleFragmentYaml, lintDraftedFragment, lintDraftedFragmentWithRepair } from "#src/lib/inbox.js";
+import {
+  inboxDraftExampleFragmentYaml, lintDraftedFragment, lintDraftedFragmentWithRepair, relintRatificationFragment,
+} from "#src/lib/inbox.js";
 import { shardShapeViolations } from "#src/lib/task-linter.js";
 import {
   loadPlan, loadPlanQuarantiningDuplicates, mergePlanBlobs,
@@ -81,6 +83,15 @@ test("lint parsing preserves malformed verify values for shard-shape diagnostics
     assert.deepEqual(task.verify, verify, `${kind} stays available to lint`);
     assert.ok(shardShapeViolations(task).some(violation => violation.check === "shard-shape"),
       `${kind} reaches the shard-shape diagnostic`);
+
+    // The `rmd approve` relint is the same class of draft reader: it refuses on the shape, not a parse error.
+    const relinted = relintRatificationFragment(blob("approve.yaml", record("TEST-T1", { verify })).text, "P-verify");
+    assert.equal(relinted.ok, false, `${kind} is refused on the approve path`);
+    if (!relinted.ok) {
+      assert.match(relinted.reason, /\[shard-shape\] task TEST-T1: verify must be "auto" or "human"/,
+        `${kind} is named as a shard-shape defect on the approve path`);
+      assert.doesNotMatch(relinted.reason, /draft-parse/, `${kind} is not collapsed into draft-parse on the approve path`);
+    }
   }
 
   await withTempDir("lint-verify", dir => {
