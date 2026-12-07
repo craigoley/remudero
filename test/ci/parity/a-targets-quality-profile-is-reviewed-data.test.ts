@@ -25,9 +25,10 @@ function harnessWith(t: TestContext, file: unknown) {
   writeFileSync(join(root, DATA), JSON.stringify(file));
   return (body: string) => {
     const script = join(root, "probe.mts");
+    const lib = (module: string) => JSON.stringify(join(root, "src/lib", module));
     writeFileSync(script, `
-      import { resolveProjectPreflight } from "./src/lib/ci-project-preflight.ts";
-      import { parseWhitelistedProof, registeredSuiteTarget } from "./src/lib/review.ts";
+      import { resolveProjectPreflight } from ${lib("ci-project-preflight.ts")};
+      import { parseWhitelistedProof, registeredSuiteTarget } from ${lib("review.ts")};
       process.stdout.write(JSON.stringify((() => { ${body} })()));
     `);
     return JSON.parse(execFileSync(process.execPath, ["--import", "tsx", script], {
@@ -113,6 +114,13 @@ test("W1-T15818: console and wreckterra resolve the same commands as before the 
   assert.equal(resolveProjectPreflight(consoleBare, { ciParity: true }).kind, "unavailable");
   assert.equal(resolveProjectPreflight(checkout(t, "wreckterra", ["tsc", "vitest"])).kind, "unavailable");
   assert.equal(resolveProjectPreflight(REPO_ROOT).kind, "core");
+  // Where those commands now come from: one row each, with the coverage command and parity tools as fields.
+  const field = (repo: string) => {
+    const quality = targetProfileFor("craigoley", repo)?.preflight;
+    return quality?.kind === "consumer" ? { coverage: quality.coverage?.script, parity: quality.parity?.tools } : undefined;
+  };
+  assert.deepEqual(field("wreckterra"), { coverage: "test:coverage", parity: undefined });
+  assert.deepEqual(field("remudero-console"), { coverage: undefined, parity: ["next", "playwright"] });
 });
 
 test("W1-T15818: SUITE_REGISTRY entries are read from the profile file", (t) => {
