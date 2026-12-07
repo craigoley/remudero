@@ -11,6 +11,7 @@ import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarve
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
+import { targetProfileFor, targetProfiles, type SuiteRoot } from "./target-profiles.js";
 // Re-exported so a script already importing the proof dialect from here reaches the resolver through one import.
 export { resolveTestPath };
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1304,16 +1305,6 @@ export interface WhitelistedProof {
 
 const TEST_PATH_RE = /\btest\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?\b/;
 
-/** One declared suite root: where it lives, the runner that executes it, and (Vitest only) an
- *  optional FORCED `--config` path. Absent `configPath` means the runner finds its own config the
- *  ordinary way — remudero-site's Vitest is checkout-local and pinned, so its entry names none
- *  (W1-T3525's explicit instruction). W1-T4585 removed the retired apps/dashboard root. */
-interface SuiteRoot {
-  readonly root: string;
-  readonly runner: "node" | "vitest";
-  readonly configPath?: string;
-}
-
 /** A resolved canonical target repo — BOTH fields, never a bare name (W1-T1062's `isSelf` note: a
  *  repo-name match under the wrong owner is not the same target). Reused, never re-derived: this
  *  module accepts an ALREADY-RESOLVED target rather than re-parsing `--repo owner/name` itself. */
@@ -1323,37 +1314,22 @@ export interface SuiteRegistryTarget {
 }
 
 /**
- * W1-T3178 — THIS REPO'S OWN DECLARED SUITE ROOTS, AND THE RUNNER EACH IS EXECUTED BY. Anchored
- * `^test/` alone, every `apps/dashboard/**` path fell through to the bare-TITLE arm, resolved zero
- * tests and graded `not_executable` — the console redesign was uncertifiable by construction. PRESERVED
- * BYTE-FOR-BYTE by W1-T3525: this array's shape and argv are untouched, only the LOOKUP around it
- * changed from a flat list to a registry keyed on the resolved target.
+ * W1-T3178 — the roots a call naming NO target resolves to: this repo's own suite and the runner that executes it.
+ * W1-T3525 keeps this default independent of any registry lookup. Every named target, this repo included, is read
+ * from `contracts/target-profiles.json` (W1-T15818).
  */
-const SUITE_ROOTS = [{ root: "test/", runner: "node" }] as const;
+const SUITE_ROOTS: readonly SuiteRoot[] = [{ root: "test/", runner: "node" }];
 
-/** remudero-site (DECISIONS.md "W12-T1: THE SITE IS A SEPARATE REPOSITORY") — its own `tests/`
- *  root under its own checkout-local pinned Vitest, no forced config path. */
-const REMUDERO_SITE_SUITE_ROOTS: readonly SuiteRoot[] = [{ root: "tests/", runner: "vitest" }] as const;
-const REMUDERO_CONSOLE_SUITE_ROOTS: readonly SuiteRoot[] = [{ root: "tests/", runner: "vitest" }] as const;
-const WRECKTERRA_SUITE_ROOTS: readonly SuiteRoot[] = [{ root: "tests/", runner: "vitest" }] as const;
-
-/**
- * W1-T3525 — THE CLOSED SUITE REGISTRY, KEYED ON THE RESOLVED CANONICAL `owner/repo`. A third
- * hardcoded arm string-matched on a path prefix would repeat W1-T3178's exact mistake one repo
- * later and could never refuse an unregistered target; this registry can, because the KEY is the
- * target repo itself, not a path shape that any repo could coincidentally share.
- */
-const SUITE_REGISTRY: ReadonlyArray<SuiteRegistryTarget & { roots: readonly SuiteRoot[] }> = [
-  { owner: "craigoley", repo: "remudero", roots: SUITE_ROOTS },
-  { owner: "craigoley", repo: "remudero-site", roots: REMUDERO_SITE_SUITE_ROOTS },
-  { owner: "craigoley", repo: "remudero-console", roots: REMUDERO_CONSOLE_SUITE_ROOTS },
-  { owner: "craigoley", repo: "wreckterra", roots: WRECKTERRA_SUITE_ROOTS },
-];
+/** Whether `roots` is the default's shape, which takes the default's path matcher and node bare-title arm. */
+function isDefaultSuite(roots: readonly SuiteRoot[]): boolean {
+  const [only, ...rest] = roots;
+  return rest.length === 0 && only?.root === "test/" && only.runner === "node" && only.configPath === undefined;
+}
 
 /** W1-T14915 — the registered target carrying this repository name, read from the registry itself and never from a
  *  checkout's origin; `undefined` when no entry, or more than one, carries the name. */
 export function registeredSuiteTarget(repo: string): SuiteRegistryTarget | undefined {
-  const hits = SUITE_REGISTRY.filter((e) => e.repo === repo);
+  const hits = targetProfiles().filter((e) => e.repo === repo);
   return hits.length === 1 ? { owner: hits[0]!.owner, repo: hits[0]!.repo } : undefined;
 }
 
@@ -1375,7 +1351,7 @@ const VITEST_PATH_META = /[\[\]*?(){}\\]/;
  *  own roots exactly as the pre-registry flat array used to, unconditionally. */
 function suiteRootsFor(target: SuiteRegistryTarget | undefined): readonly SuiteRoot[] | undefined {
   if (!target) return SUITE_ROOTS;
-  return SUITE_REGISTRY.find((e) => e.owner === target.owner && e.repo === target.repo)?.roots;
+  return targetProfileFor(target.owner, target.repo)?.suiteRoots;
 }
 
 /** The suite root a declared path sits under, or `undefined` when it sits under none — within the
@@ -1395,7 +1371,7 @@ function suitePathExactRe(roots: readonly SuiteRoot[]): RegExp {
 /** The exact-path matcher for a resolved root set — the module-level literal for the default
  *  (remudero) roots, a freshly built one otherwise, so the hot path never allocates a new RegExp. */
 function suiteExactReFor(roots: readonly SuiteRoot[]): RegExp {
-  return roots === SUITE_ROOTS ? TEST_PATH_EXACT_RE : suitePathExactRe(roots);
+  return isDefaultSuite(roots) ? TEST_PATH_EXACT_RE : suitePathExactRe(roots);
 }
 
 /** The checkout's OWN Vitest CLI — same pinning argument as {@link pinnedPlaywrightCli}: `npx`
@@ -1998,7 +1974,7 @@ function matchedLineCommentContext(w: WhitelistedProof, cwd: string): MatchedLin
  *  shape verbatim) or a bare TEST NAME, name-filtered across the whole suite glob — against the
  *  suite roots the RESOLVED `target` repo has registered (W1-T3525). Omitted `target` is the LEGACY
  *  default (this repo, `craigoley/remudero`) and reproduces the pre-registry parse byte-for-byte;
- *  an explicit `target` absent from {@link SUITE_REGISTRY} refuses rather than inheriting either of
+ *  an explicit `target` with no profile row refuses rather than inheriting either of
  *  this repo's own arms. */
 function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile = false): WhitelistedProof | null {
   const trimmed = body.trim();
@@ -2047,7 +2023,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
   // name-filtered across this repo's own TEST_GLOB, exactly as before — a regression here re-grades
   // every proof in the corpus. Multi-runner disambiguation for THIS repo's own two roots is not this
   // task's concern.
-  if (roots === SUITE_ROOTS) {
+  if (isDefaultSuite(roots)) {
     // No shell-metacharacter check on a bare TEST NAME (W1-T128): it is one `--test-name-pattern` argv value passed to
     // execFile and this branch names no file, so there is no traversal or glob surface. TRAP (W1-T112 round 3): that
     // flag compiles its argument as a REGEX, so a title echoing real syntax becomes an unescaped CHARACTER CLASS and
