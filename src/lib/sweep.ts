@@ -277,6 +277,8 @@ import {
   reviewRowNamesPr,
   reviewLaneCancellation,
   reviewLanePr,
+  inReviewLane,
+  reviewLaneAdmittedAtMs,
   reviewTaskNarrative,
   REVIEW_REQUEUED_STEP,
   REVIEWER_CODE_ADVANCED,
@@ -3317,7 +3319,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // measured headroom. Never awaited by the lane and never thrown into it: a shadow publishes nothing and gates nothing.
   const pairAfterLiveReview = (pr: ReviewDispatchPr, mode: ReviewDispatchMode): void => {
     if (deps.pairAfterLiveReviewImpl === undefined || mode.kind !== "full-review" || workerSpawnRetiredBy() !== undefined) return;
-    deps.pairAfterLiveReviewImpl({ prUrl: pr.prUrl, headSha: pr.headSha });
+    // W1-T16175: no ceiling reclaims a shadow, so it keeps the live review's PR view and none of its admission.
+    inReviewLane({ ...reviewLanePr.getStore() }, undefined,
+      () => deps.pairAfterLiveReviewImpl?.({ prUrl: pr.prUrl, headSha: pr.headSha }));
   };
 
   const admission: AdmissionObserver = deps.contributorAdmissionImpl ?? ((target, action) =>
@@ -4370,8 +4374,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const reviewPr = pr.planFilingSource === "emitter-ledger" ? { ...pr, isPlanFiling: planLane } : pr;
         const flowLaunch = reviewFlowLaunchCheck.getStore();
         let launchHold: string | undefined;
+        const admittedAtMs = reviewLaneAdmittedAtMs();
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane,
+            ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
@@ -23936,6 +23942,8 @@ export interface DetachedWorkHost {
     reviewKey: string;
     reviewAttemptId: string | undefined;
     planLane?: boolean;
+    /** W1-T16175: when this review was admitted; the child's proofs bound their slot wait by it. */
+    admittedAtMs?: number;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
@@ -34099,7 +34107,7 @@ async function runSweepPinned(
       onPhase?.(value.slice(prefix.length));
     };
     return trackInFlightReview(
-      (registration) => reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt },
+      (registration) => inReviewLane({ prUrl: pr.prUrl, createdAt: pr.createdAt }, registration.admittedAtMs,
         () => runReview(job, registration, phase, beforeStart)), {
       taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),

@@ -1485,6 +1485,7 @@ export interface DetachedWorkChildHost {
     reviewKey: string;
     reviewAttemptId: string | undefined;
     planLane?: boolean;
+    admittedAtMs?: number;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
@@ -1957,7 +1958,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
   return {
     hosts: HOSTED_DETACHED_WORK_KINDS,
     mode,
-    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, beforeLaunch }) {
+    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, admittedAtMs, beforeLaunch }) {
       // W1-T11162: a plan-only filing is lint and grep proofs, so it never pays for a run child's start.
       if (pr.isPlanFiling === true) {
         log("review.placement", { pr_number: pr.prNumber, head_sha: pr.headSha, placement: "in-process", reason: "plan-only-filing" });
@@ -1968,6 +1969,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
         kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey,
         inputs: { repo: input.repo, ...(reviewAttemptId !== undefined ? { reviewAttemptId } : {}),
           ...(planLane === undefined ? {} : { planLane }),
+          ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
           ...(typeof pr.isPlanFiling === "boolean" ? { planOnlyFiling: pr.isPlanFiling } : {}),
           ...(pr.excludeProviders?.length ? { excludeProviders: [...pr.excludeProviders] } : {}) },
       };

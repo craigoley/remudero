@@ -7893,24 +7893,42 @@ export const reviewLaneCancellation = new AsyncLocalStorage<AbortSignal>();
 
 /** W1-T11340: the PR an admitting lane is reviewing, as that lane's open-PR view read it. sweep.ts runs each in-process
  *  review inside it, so the review's own lookups learn the PR's lifetime without another GitHub read. */
-export const reviewLanePr = new (class extends AsyncLocalStorage<{ prUrl: string; createdAt?: string }> {
-  // W1-T16175: sweep.ts enters this store in the turn it admits the review, so entry is the admission time.
-  override run<R, A extends unknown[]>(lane: { prUrl: string; createdAt?: string }, callback: (...args: A) => R, ...args: A): R {
-    reviewAdmittedAtMs.set(lane, systemClock.now());
-    return super.run(lane, callback, ...args);
-  }
-})();
+export const reviewLanePr = new AsyncLocalStorage<{ prUrl?: string; createdAt?: string }>();
+
+/** W1-T16175: when each lane's review was admitted, as the sweep's registry records it. */
 const reviewAdmittedAtMs = new WeakMap<object, number>();
 
+/** Run `run` inside `lane` with the admission it is handed: epoch ms, as a number or a child env's decimal text.
+ *  Anything else is no admission. */
+export function inReviewLane<R>(lane: { prUrl?: string; createdAt?: string }, admitted: unknown, run: () => R): R {
+  const entry = { ...lane };
+  const ms = typeof admitted === "string" && /^\d+$/.test(admitted) ? Number(admitted) : admitted;
+  if (typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0) reviewAdmittedAtMs.set(entry, ms);
+  return reviewLanePr.run(entry, run);
+}
+
+/** The admission of the review this call runs in, which a child process of that review must be handed. */
+export function reviewLaneAdmittedAtMs(): number | undefined {
+  const lane = reviewLanePr.getStore();
+  return lane && reviewAdmittedAtMs.get(lane);
+}
+
+/** A fresh-tree `rmd review` takes the admission its parent put in the env, once, so no grandchild inherits it. */
+export function inHandedReviewAdmission<R>(run: () => R): R {
+  const handed = process.env.RMD_REVIEW_ADMITTED_AT_MS;
+  if (handed === undefined) return run();
+  delete process.env.RMD_REVIEW_ADMITTED_AT_MS;
+  return inReviewLane({}, handed, run);
+}
+
 /** BACKSTOP (W1-T16175): the sweep's `pendingCeilingMinutes`, past which it reclaims a review that has not settled.
- *  review.ts cannot import sweep.ts, so a test holds the two equal. */
-export const REVIEW_PENDING_CEILING_MINUTES = 60;
+ *  review.ts cannot import sweep.ts; the task's suite derives its waits from the sweep's value. */
+const REVIEW_PENDING_CEILING_MINUTES = 60;
 
 /** The longest this review's proof may wait for a test slot and still run `timeoutMs` before the ceiling.
  *  Undefined outside an admitted review, which keeps the slot's default bound. */
 function reviewSlotWaitBoundMs(timeoutMs: number): number | undefined {
-  const lane = reviewLanePr.getStore();
-  const admittedAtMs = lane && reviewAdmittedAtMs.get(lane);
+  const admittedAtMs = reviewLaneAdmittedAtMs();
   if (admittedAtMs === undefined) return undefined;
   return Math.max(0, admittedAtMs + REVIEW_PENDING_CEILING_MINUTES * 60_000 - systemClock.now() - timeoutMs);
 }

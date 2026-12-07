@@ -1890,6 +1890,7 @@ import {
 import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, missingReviewReuseFact, priorPostedReviewRow, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError } from "./lib/review.js";
+import { inHandedReviewAdmission, inReviewLane, reviewLaneAdmittedAtMs } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
 import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
@@ -2411,7 +2412,9 @@ export function spawnRmdReviewForFreshTree(
       // W1-T4055: stderr is piped only to be TEED — every byte still reaches this process's stderr.
       stdio: ["inherit", "inherit", "pipe", "pipe"],
       // The child IS at origin/main, so a self-sync there is a refusal and a wasted fetch.
-      env: { ...parentEnv, RMD_SELF_SYNC_DONE: "1", ...(appConfigured ? { GH_TOKEN: "" } : {}) },
+      // W1-T16175: this review's own admission, or none: an inherited value is another review's.
+      env: { ...parentEnv, RMD_SELF_SYNC_DONE: "1", RMD_REVIEW_ADMITTED_AT_MS: reviewLaneAdmittedAtMs()?.toString(),
+        ...(appConfigured ? { GH_TOKEN: "" } : {}) },
     });
     let entryReport = "";
     (child.stdio[3] as import("node:stream").Readable).on("data", (chunk: Buffer) => {
@@ -12895,7 +12898,7 @@ export function reviewReplayCommand(rest: string[]): number {
 }
 
 async function reviewCommand(prArg: string, rest: string[] = [], deps: ReviewCommandDeps = {}): Promise<number> {
-  return reviewCommandFromModule(reviewCommandHost(), prArg, rest, deps);
+  return inHandedReviewAdmission(() => reviewCommandFromModule(reviewCommandHost(), prArg, rest, deps));
 }
 
 /**
@@ -47295,7 +47298,9 @@ export async function runDetachedWork(work: DetachedWorkSpec, ctx: { runId: stri
   const log = ports.log ?? ((step: string, extra?: Record<string, unknown>) => {
     appendLedger(ledgerPathFor(ports.config ?? loadConfig()), { run_id: ctx.runId, task_id: ctx.taskId, step, lane: "review", ...extra });
   });
-  return runDetachedReview(work, ctx, ports.reviewCommand ?? gatedDetachedReviewCommand(repoRoot, log));
+  // W1-T16175: the child holds no sweep lane, so it re-enters one with the admission its spec carries.
+  return inReviewLane({}, work.inputs?.admittedAtMs,
+    () => runDetachedReview(work, ctx, ports.reviewCommand ?? gatedDetachedReviewCommand(repoRoot, log)));
 }
 
 /** W1-T12824: the run child's review through the sweep's start check. A fresh start reading goes to publication with the
