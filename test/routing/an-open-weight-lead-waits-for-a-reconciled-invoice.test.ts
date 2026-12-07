@@ -191,7 +191,8 @@ test("cash invoice: an export with US dates is read, and one the price table can
   const result = reconcileCashInvoice({ day, accounts, receipts: [nano, deepseek], exportCsv: ["UsageDate,InstanceId,MeterName,CostInUsd",
     line("gpt-5-nano Inp glbl Tokens", 0.102), line("gpt-5-nano Outp glbl Tokens", 0.4), line("V4 Flash Inp glbl Tokens", 0.19),
     line("V4 Flash cached glbl Tokens", 0.028), line("V4 Flash Outp glbl Tokens", 0.51), line("V4 Flash Provisioned Hours", 3)].join("\n") });
-  assert.equal(verdictOf(result.verdicts, "DeepSeek-V4-Flash").verdict, "reconciled");
+  const flash = verdictOf(result.verdicts, "DeepSeek-V4-Flash");
+  assert.ok(flash.verdict === "unreconcilable" && flash.reason === "unclassified meter", "the deployment's own unplaced $3 holds it (W1-T14517)");
   assert.equal(result.unattributedExportRows, 1, "a meter that is neither input, cached nor output is billed to nobody");
   const refused = (exportCsv: string, why: RegExp) => assert.throws(() => reconcileCashInvoice({ day, receipts: [], exportCsv }), why);
   refused(`Date,ResourceId,MeterName,Cost,Currency\n${day},${resource()},V4 Flash Inp glbl Tokens,1,EUR\n`, /row 2 is billed in EUR, not USD/);
