@@ -2,12 +2,19 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
 import type { Config } from "#src/lib/config.js";
 import { enginePath, enginesRoot } from "#src/lib/engine-tree.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ADHOC_LANE_REAP_GRACE_MS, runAdhocLaneReapRung, unmanagedWorktreeLanes } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 /** Sets every entry's mtime to twice the lane grace, so age alone would remove it. */
 function age(path: string): void {

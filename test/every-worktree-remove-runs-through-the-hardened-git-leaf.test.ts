@@ -27,6 +27,7 @@ import type { Config } from "#src/lib/config.js";
 import type { OpenPrView } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+import { noProcessTableCensus } from "#test/helpers/no-process-table.js";
 
 let root: string;
 let decoy: GitRepo;
@@ -138,6 +139,7 @@ describe("a worktree removal is not redirected by an inherited GIT_DIR", () => {
         isPidAlive: () => false,
         maxAgeMs: 0,
         newestActivity: () => ({ mtimeMs: 0, complete: true }),
+        processCwdCensus: noProcessTableCensus,
         // The live-branch gate runs after the registration lookup and right before the removal plan executes.
         branchIsLiveUpstream: () => {
           process.env.GIT_DIR = join(decoy.dir, ".git");

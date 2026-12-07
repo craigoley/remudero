@@ -4323,7 +4323,7 @@ export type PlanFiles = ReadonlyMap<string, string>;
  *  other plan, so {@link assertDependenciesKnown} judges dependencies against both plans. */
 export function planFromFiles(files: PlanFiles, label: (rel: string) => string): Plan {
   const blobs = [...files].map(([rel, text]) => ({ label: label(rel), text }));
-  return mergePlanBlobs(blobs, {}, { dependencyMode: "preserve-external" });
+  return mergePlanBlobs(blobs, {}, { dependencyMode: "preserve-external", verify: "keep-raw" }); // W1-T13460: shard-shape judges verify
 }
 
 /** Refuses a dependency that no plan in `known` holds, with the message `loadPlan` gives. */

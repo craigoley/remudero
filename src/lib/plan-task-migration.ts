@@ -130,7 +130,8 @@ export async function catalog(root: string, commit: string, external = false):
     if (buffer.length !== file.size || bytes > MAX_CATALOG_BYTES || createHash("sha1").update(`blob ${buffer.length}\0`).update(buffer).digest("hex") !== file.blob) return unknown("catalog_unreadable");
     return { label: file.path, text };
   });
-  const store = createPlanRevisionStore({ strict: true, yamlLogLevel: "silent", ...(external ? { dependencyMode: "preserve-external" as const } : {}) });
+  // W1-T13460: keep a raw verify, so the ops-gate shape check refuses that one record (W1-T14424), never the whole read.
+  const store = createPlanRevisionStore({ strict: true, yamlLogLevel: "silent", verify: "keep-raw", ...(external ? { dependencyMode: "preserve-external" as const } : {}) });
   const plan = store.adopt({ key: commit, commit, repoDir: root, relPath: monolith }, blobs).plan;
   // The strict reader already parsed every task and bound its sourcePath. Reuse that provenance,
   // rather than parsing the whole catalog three times just to recover the same per-file identity.
