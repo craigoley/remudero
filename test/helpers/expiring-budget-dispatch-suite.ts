@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import type { TestContext } from "node:test";
 import { runDaemon } from "#src/lib/daemon.js";
 import { laneDispatchBudget, type QueueAdmissionReading } from "#src/lib/drain.js";
 import { expiringBudgetAdmission } from "#src/lib/expiring-budget.js";
@@ -63,7 +63,8 @@ function drainingReading(): QueueAdmissionReading {
   });
 }
 
-test("W1-T13848 criterion 1: an expiring weekly budget wins the reset-aware draw and records both weights", (t) => {
+/** The test file registers each case under its criterion name; this helper keeps the production imports. */
+export function expiringBudgetWinsResetAwareDraw(t: TestContext): void {
   const root = makeTempDir("reset-auction");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const readings = [codex(70, 9), claude(65, 72)];
@@ -81,9 +82,9 @@ test("W1-T13848 criterion 1: an expiring weekly budget wins the reset-aware draw
     [provider, usableBudget, hoursToReset, burn, budgetPerHour]), [
     ["claude", 30, 72, 65 / 96, 30 / 72], ["codex", 25, 9, 70 / 159, 25 / 9],
   ]);
-});
+}
 
-test("W1-T13848 criterion 2: no expiring budget, incomplete windows, and no clock preserve the original routing bytes", () => {
+export function noExpiringBudgetKeepsOriginalRouting(): void {
   const withoutReset = codex(70, 9);
   delete withoutReset.windows[0].resetsAt;
   const withoutDuration = codex(70, 9);
@@ -104,9 +105,9 @@ test("W1-T13848 criterion 2: no expiring budget, incomplete windows, and no cloc
     { provider: "claude", probability: 900 / 1525 }, { provider: "codex", probability: 625 / 1525 },
   ]);
   assert.equal(unclocked.resetAware, undefined);
-});
+}
 
-test("W1-T13848 criterion 3: reserve eligibility and credits-last still apply with reset-aware routing", () => {
+export function reserveAndCreditsLastStillApply(): void {
   const timing = workerHeadroomTiming(now);
   const claudeOverReserve = claude(96, 30);
   assert.throws(() => selectWorkerProvider([codex(97, 30), claudeOverReserve], 5, 0.5, undefined, timing), ProviderCapacityBlockedError);
@@ -118,9 +119,9 @@ test("W1-T13848 criterion 3: reserve eligibility and credits-last still apply wi
   const last = selectWorkerProvider([credits, claudeOverReserve], 5, 0.5, undefined, timing);
   assert.equal(last.lane, "codex-credits");
   assert.deepEqual(last.draw?.probabilities, [{ provider: "codex", probability: 1 }]);
-});
+}
 
-test("W1-T13848 criterion 4: a draining pass sizes extra lanes from measured spend and build length", () => {
+export function drainingPassSizesExtraLanes(): void {
   const reading = codex(70, 9);
   const rows = [...measuredBuilds(reading), assignment([reading], selectWorkerProvider([reading]))];
   const result = expiringBudgetAdmission(rows, now, admissionOptions);
@@ -133,9 +134,9 @@ test("W1-T13848 criterion 4: a draining pass sizes extra lanes from measured spe
   assert.equal(queueAdmission.tier, "draining");
   assert.equal(laneDispatchBudget({ laneCount: 3, queueAdmission }), 1);
   assert.equal(laneDispatchBudget({ laneCount: 3, queueAdmission: { ...queueAdmission, expiringLanes: result.extraLanes } }), 3);
-});
+}
 
-test("W1-T13848 criterion 5: the November squeeze picks credits and keeps one lane", () => {
+export function novemberSqueezeKeepsOneLane(): void {
   const reading = codex(97, 9.17, spendable);
   const readings = [reading, claude(95, 61)];
   const result = selectWorkerProvider(readings, 5, 0.5, undefined, flatTiming);
@@ -152,9 +153,9 @@ test("W1-T13848 criterion 5: the November squeeze picks credits and keeps one la
   assert.equal(evidence.usable_budget, 3);
   assert.equal(evidence.reason, "budget-spent-before-reset");
   assert.equal(laneDispatchBudget({ laneCount: 3, queueAdmission: { ...drainingReading(), expiringLanes: admission.extraLanes } }), 1);
-});
+}
 
-test("W1-T13848 criterion 6: the production gate records its evidence and reason on each consultation", async (t) => {
+export async function governorGateRecordsEachConsultation(t: TestContext): Promise<void> {
   const root = makeTempDir("expiring-budget-governor");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const config = { root, claudeBin: "/bin/true" };
@@ -215,9 +216,9 @@ test("W1-T13848 criterion 6: the production gate records its evidence and reason
     per_build_cost_source: "implement.done", build_length_hours: 0.5, build_length_source: "dispatch.claim-to-implement.done",
     extra_lanes: 2, reason: "budget-left-at-reset",
   }]);
-});
+}
 
-test("W1-T13848 criterion 8: recent cash fallback, the backstop and missing measurements prevent extra admission", () => {
+export function capsHoldExtraAdmissionAtZero(): void {
   const reading = codex(70, 9);
   const samples = measuredBuilds(reading);
   const source = assignment([reading], selectWorkerProvider([reading]));
@@ -237,9 +238,9 @@ test("W1-T13848 criterion 8: recent cash fallback, the backstop and missing meas
     const held = expiringBudgetAdmission([source, ...samples.filter(({ step }) => step !== omitted)], now, admissionOptions);
     assert.deepEqual([held.extraLanes, held.reason], [0, omitted === "implement.done" ? "per-build-cost-unmeasured" : "build-length-unmeasured"]);
   }
-});
+}
 
-test("W1-T13848 criterion 8: a daemon lane target of one bounds a draining admission with two extra lanes", async (t) => {
+export async function laneTargetOfOneBoundsDrainingAdmission(t: TestContext): Promise<void> {
   const root = makeTempDir("expiring-budget-lane-target");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const planPath = join(root, "tasks.yaml");
@@ -273,4 +274,4 @@ test("W1-T13848 criterion 8: a daemon lane target of one bounds a draining admis
   }, { laneCount: 3, max: 3 });
   assert.equal(firstPassSettled, true);
   assert.equal(started.length, 1);
-});
+}

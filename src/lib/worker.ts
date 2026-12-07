@@ -241,6 +241,7 @@ import {
   type CodexCompletionEvidence,
   buildWorkerCapabilityContract, type WorkerCapabilityContract,
   withObservedServedModel, forgetReturnedServedModel, observeReturnedServedModel,
+  providerWindowDurationMins,
 } from "./worker-provider.js";
 import {
   resolveProviderRoutingPolicy,
@@ -1852,12 +1853,15 @@ function selectionCandidateSnapshot(capacity: ProviderCapacity): WorkerSelection
     readable: capacity.readable,
     ...(capacity.model ? { model: capacity.model } : {}),
     ...(capacity.effort ? { effort: capacity.effort } : {}),
-    windows: capacity.windows.slice(0, 8).map((window) => ({
-      name: window.name,
-      usedPercent: window.usedPercent,
-      ...(window.resetsAt !== undefined ? { resetsAt: window.resetsAt } : {}),
-      ...(window.windowDurationMins !== undefined ? { windowDurationMins: window.windowDurationMins } : {}),
-    })),
+    windows: capacity.windows.slice(0, 8).map((window) => {
+      const windowDurationMins = providerWindowDurationMins(capacity.provider, window);
+      return {
+        name: window.name,
+        usedPercent: window.usedPercent,
+        ...(window.resetsAt !== undefined ? { resetsAt: window.resetsAt } : {}),
+        ...(windowDurationMins !== undefined ? { windowDurationMins } : {}),
+      };
+    }),
     ...(decision
       ? {
           modelDecision: {

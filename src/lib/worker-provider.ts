@@ -767,11 +767,8 @@ export function selectWorkerProvider(
     const budgets = eligible.map(({ provider, capacity }) => {
       const window = providerAllocationWindows(capacity).reduce<ProviderCapacityWindow | undefined>((tightest, next) =>
         !tightest || next.usedPercent > tightest.usedPercent ? next : tightest, undefined);
-      const measured = window?.windowDurationMins === undefined && window
-        ? capacity.windows.find((candidate) => candidate.name === window.name && candidate.resetsAt === window.resetsAt &&
-          candidate.usedPercent === window.usedPercent) ?? window
-        : window;
-      const budget = measured && resetBudget(measured, reservePercent, nowMs, { creditsLane: false });
+      const budget = window && resetBudget({ ...window, windowDurationMins: providerWindowDurationMins(provider, window) },
+        reservePercent, nowMs, { creditsLane: false });
       return budget && { provider, ...budget };
     });
     if (budgets.every((budget) => budget !== undefined) && budgets.some((budget) => budget.leftAtReset > 0)) {
@@ -906,14 +903,24 @@ export function queuedUpgradeAllocation(
   return allocateUpgrades(candidates, liveWindow);
 }
 
+const CLAUDE_SESSION_WINDOW = "session (5h)";
+const CLAUDE_WEEKLY_PREFIX = "weekly (";
+
+/** W1-T13848: Codex reports a window's duration; Claude's follows from the two window names its reader builds. */
+export function providerWindowDurationMins(provider: WorkerProviderId, window: ProviderCapacityWindow): number | undefined {
+  if (window.windowDurationMins !== undefined) return window.windowDurationMins;
+  if (provider !== "claude") return undefined;
+  if (window.name === CLAUDE_SESSION_WINDOW) return 300;
+  return window.name.startsWith(CLAUDE_WEEKLY_PREFIX) ? 10_080 : undefined;
+}
+
 function claudeWeeklyWindows(weekly: readonly WeeklyWindow[]): ProviderCapacityWindow[] {
-  return weekly.map((window) => ({ name: `weekly (${window.label})`, usedPercent: window.percentUsed,
-    resetsAt: window.resetsAt, windowDurationMins: 10_080 }));
+  return weekly.map((window) => ({ name: `${CLAUDE_WEEKLY_PREFIX}${window.label})`, usedPercent: window.percentUsed,
+    resetsAt: window.resetsAt }));
 }
 
 function claudeAllocationWindows(weekly: ProviderCapacityWindow[]): ProviderCapacityWindow[] {
-  // The allocation projection keeps its existing shape. The physical window carries its duration.
-  return weekly.filter(validCapacityWindow).map(({ windowDurationMins: _duration, ...window }) => window);
+  return weekly.filter(validCapacityWindow);
 }
 
 export function claudeCapacityFromUsageCase(reading: SdkUsageCase, accountLabel?: string): ProviderCapacity {
@@ -950,7 +957,7 @@ export function claudeCapacityFromUsage(
     // rows never has to know which provider produced which format.
     ...(accountLabel ? { accountLabel } : {}),
     windows: [
-      { name: "session (5h)", usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt, windowDurationMins: 300 },
+      { name: CLAUDE_SESSION_WINDOW, usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt },
       ...weeklyWindows,
     ],
     ...(validWeeklyWindows.length > 0 ? { allocationWindows: validWeeklyWindows } : {}),

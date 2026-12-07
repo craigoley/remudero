@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { sdkUsageReadingCase, usageSnapshotFromSdk, type SdkUsageReading } from "#src/lib/headroom.js";
-import { claudeCapacityFromUsageCase, providerEligibility, selectWorkerProvider } from "#src/lib/worker-provider.js";
+import { claudeCapacityFromUsageCase, providerEligibility, providerWindowDurationMins, selectWorkerProvider } from "#src/lib/worker-provider.js";
 
 /** The fleet account's real shape on 2026-11-01: a readable weekly window and an empty five-hour one. */
 const weeklyOnly: SdkUsageReading = {
@@ -25,6 +25,8 @@ test("W1-T11072 criterion 1: a reading with weekly windows and no five-hour wind
     { name: "weekly (all models)", usedPercent: 3, resetsAt: "2026-11-08T04:59:59Z" },
     { name: "weekly (Fable)", usedPercent: 0, resetsAt: "2026-11-08T05:00:00Z" },
   ]);
+  // W1-T13848: the reader still knows each weekly window's duration, so the reset-aware auction can measure burn.
+  assert.deepEqual(capacity.windows.map((window) => providerWindowDurationMins("claude", window)), [10_080, 10_080]);
   assert.equal(capacity.accountLabel, "fleet");
   assert.match(String(capacity.detail), /weekly windows only/);
   assert.equal(providerEligibility(capacity, 5).eligible, true);
