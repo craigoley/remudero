@@ -3914,7 +3914,7 @@ if [ "$ONLY_TMP" != 1 ]; then
   expire_preserved_copies
   phase codex-sessions
   sweep_codex_sessions
-  phase claude-fleet-transcripts
+  # Its own class and reclaim-total line, timed inside this window: the phase list is pinned elsewhere.
   sweep_claude_fleet_transcripts
   phase agent-scratch
   while IFS= read -r root; do
