@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { parse as parseYaml } from "yaml";
 import { findTaskInCatalogs, catalogTaskContract, type TaskLookupOptions } from "../../lib/task-lookup.js";
 import type { WorkerStreamEvent } from "../../lib/worker.js";
 import type { GhApiFetcher } from "../../lib/open-prs-rest.js";
@@ -57,10 +58,10 @@ import {
   landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
 } from "../../lib/feedback-landing.js";
 import { defaultOpsCatalogApi, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
-import { loadMounts, mountsPath, resolveMount, type Mount } from "../../lib/mounts.js";
+import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
-import type { ReviewTriagePullRequest } from "../../lib/review-triage.js";
+import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
@@ -107,7 +108,7 @@ export interface ReviewCommandHost {
     headCheckoutDir: string | undefined,
     git?: (cwd: string, args: string[]) => string | Promise<string>,
     run?: (argv: string[], options: { cwd: string; signal?: AbortSignal }) => Promise<CensusChildResult>,
-    options?: { signal?: AbortSignal; log?: (step: string, extra?: Record<string, unknown>) => void },
+    options?: { signal?: AbortSignal; log?: (step: string, extra?: Record<string, unknown>) => void; codeRoot?: string },
   ): Promise<PlanLintOutcome>;
   readonly liveWorkerRunIds: Set<string>;
   materializeReviewWorktree(config: Config, repoDir: string, prNumber: number, headSha: string, deps?: ReviewWorktreeDeps<string | Promise<string>, void | Promise<void>>): MaterializeReviewWorktreeResult | Promise<MaterializeReviewWorktreeResult>;
@@ -1708,6 +1709,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   judgeRubricFn?: typeof judgeRubric;
   /** W1-T4423: the plan-only lint seam; absent runs the real {@link lintPlanForReview}. */
   lintPlanForReviewFn?: ReviewCommandHost["lintPlanForReview"];
+  planLintCodeRoot?: string;
   /** W1-T322: open task IDs. Undefined makes SHIPS-UNWIRED markers ineligible.
    * See {@link "../../lib/review.js".ReviewEvidence.openTaskIds}. */
   openTaskIds?: ReadonlySet<string>;
@@ -2431,7 +2433,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           surface: "review", key: `${prUrl}:${headSha}:${decisionDigest}`,
           primaryMount: args.reviewerMount!, primaryDecision: candidateSemantic,
           primaryServedModel: reviewer.servedModel ?? reviewer.routedModel ?? null,
-          mounts: () => [args.reviewerMount!, resolveRiskJudgeMount(loadMounts(mountsPath(repoRoot)))],
+          mounts: () => [args.reviewerMount!, resolveRiskJudgeMount(reviewMounts(repoRoot, resolveInstallRoot(args.config)))],
           log,
           judge: async (mount) => {
             const shadow = args.account(await reviewerSpawnWithReceipt({
@@ -2606,7 +2608,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // W1-T4423: plan-only passes run lint-plan against the target repository's plan at that head.
   phases.lintStart = systemClock.now();
   const planLint = planOnlySkip ? await (args.lintPlanForReviewFn ?? lintPlanForReview)(args.headCheckoutDir,
-    undefined, undefined, { signal, log }) : undefined;
+    undefined, undefined, { signal, log, ...(args.planLintCodeRoot === undefined ? {} : { codeRoot: args.planLintCodeRoot }) }) : undefined;
   phases.lint = systemClock.now();
   // W1-T13151 (invariant aborted-is-not-judged): a lane the restart drain aborted keeps running, and its lint
   // returned "lint-plan aborted". Judging that would post a binding FAILURE nothing judged (#18803, 2026-11-16).
@@ -3412,6 +3414,14 @@ function ownerRepoEqual(a: { owner: string; repo: string }, b: { owner: string; 
   return a.owner === b.owner && a.repo === b.repo;
 }
 
+/** A satellite catalog holding this repository's tasks needs its public plan to resolve dependencies. */
+export function planLintCodeRootFor(args: {
+  satelliteTarget: boolean; reviewerRepository: string | undefined; headTaskRepos: readonly string[]; reviewerCheckout: string;
+}): string | undefined {
+  return args.satelliteTarget && args.reviewerRepository?.trim() &&
+    args.headTaskRepos.some(repo => taskTargetsRepo(repo, args.reviewerRepository)) ? args.reviewerCheckout : undefined;
+}
+
 export function resolveReviewSubjectCheckout(host: ReviewCommandHost, args: {
   config: Config;
   rest: string[];
@@ -4044,6 +4054,22 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // hold; the strict read threw on the first one and every task of that repository was refused review. Its own tasks stay strict.
   const keepsUnseenDependency = subjectCheckout.explicitTarget && subjectRepoDir !== repoRoot
     ? (task: { repo: string }) => !taskTargetsRepo(task.repo, `${owner}/${repo}`) : undefined;
+  let headTaskRepos: string[] = [];
+  if (keepsUnseenDependency && defaults !== undefined) {
+    try {
+      const repos = await hostWorktreeGitAsync(subjectRepoDir, ["grep", "-h", "^  repo:", view.headRefOid, "--", "plan/"]);
+      headTaskRepos = repos.split(/\r?\n/).flatMap(line => {
+        const repo = parseYaml(line)?.repo;
+        return typeof repo === "string" ? [repo] : [];
+      });
+    } catch (error) {
+      // No matches or an unreadable head selects nothing, retaining the original lint arguments.
+      void error;
+    }
+  }
+  const planLintCodeRoot = planLintCodeRootFor({ satelliteTarget: keepsUnseenDependency !== undefined,
+    reviewerRepository: defaults === undefined ? undefined : `${defaults.owner}/${defaults.repo}`,
+    headTaskRepos, reviewerCheckout: repoRoot });
   if (taskId) {
     const resolved = await resolvePlanCriteriaAtHeadAsync(body, subjectRepoDir, "plan/tasks.yaml", view.headRefOid, undefined,
       keepsUnseenDependency)
@@ -4213,7 +4239,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       }
     } else {
       try {
-        reviewerMount = resolveMount(loadMounts(mountsPath(repoRoot)), "reviewer", taskRisk);
+        reviewerMount = resolveMount(reviewMounts(repoRoot, resolveInstallRoot(config)), "reviewer", taskRisk);
         // W1-T12145: a calibration case pins the reviewer model under test; reviewerModelPin is undefined outside shadow.
         const pin = reviewerModelPin(rest);
         if (pin !== undefined) reviewerMount = { ...reviewerMount, provider: pin.provider, model: pin.model };
@@ -4427,6 +4453,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             // impl-BG: excludes dependabot heads from the post-verdict arm (the dep-review lane owns those).
             headRefName: view.headRefName,
             ...(keepsUnseenDependency ? { reservationHomeDir: repoRoot } : {}),
+            ...(planLintCodeRoot === undefined ? {} : { planLintCodeRoot }),
             task: {
               id: reviewKey,
               catalog: taskCatalog,
