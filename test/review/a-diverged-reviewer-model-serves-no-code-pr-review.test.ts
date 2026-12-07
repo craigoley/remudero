@@ -142,7 +142,8 @@ function judged(models: { routedModel?: string; servedModel?: string; reviewerRo
 
 const view = { prNumber: 21342, prUrl: PR_URL, taskId: "W1-T15342", reviewState: "pending", reviewPendingOwnerDead: true,
   reviewPendingSince: new Date(NOW - 20 * 60_000).toISOString(), checksState: "green", unmetCriteria: [], priorStrikes: 0,
-  lastActivityAt: "2026-11-30T19:00:00Z", headSha: HEAD, autoMergeArmed: false } as unknown as OpenPrView;
+  // expiring-fixture: exempt -- every sweep here runs on the pinned clock (now: () => NOW), never the real date.
+  lastActivityAt:"2026-11-30T19:00:00Z", headSha: HEAD, autoMergeArmed: false } as unknown as OpenPrView;
 
 /** The sweep's own dispatch over a fresh ledger holding `rows`: the PR it hands the reviewer and its sticky row. */
 async function sweep(ledgerPath: string, rows: Row[]): Promise<{ pr: ReviewDispatchPr; sticky: Row }> {
