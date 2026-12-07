@@ -8,6 +8,7 @@
  * (`excludeProviders`, src/lib/worker.ts), so no review ever waits for the earlier provider.
  */
 import { canonicalWorkerProviderId, isWorkerProviderId, WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config.js";
+import type { RefusedReviewerModel } from "./reviewer-model-incidents.js";
 
 /** The providers the review router auctions between. `cash` is mount-affinity only and the overflow fallback's last
  *  resort (src/lib/worker.ts), so an exclusion never names it: excluding it would drop that fallback. */
@@ -53,6 +54,14 @@ export function reviewJudgeOf(
   return undefined;
 }
 
+/** W1-T16314: the model that judged one `review.posted` row: the stamped routed model, else the served one, else the
+ *  same run's `review.reviewer` routed model. */
+function reviewModelOf(posted: Record<string, unknown>, reviewerOf: ReadonlyMap<unknown, Record<string, unknown>>): string | undefined {
+  const provenance = (posted.evaluator_provenance ?? undefined) as { routedModel?: unknown; servedModel?: unknown } | undefined;
+  return [provenance?.routedModel, provenance?.servedModel, reviewerOf.get(posted.run_id)?.routed_model]
+    .find((model): model is string => typeof model === "string" && model !== "");
+}
+
 /** W1-T15447 C5 — whether a torn history line may be this pull request's. A torn line keeps its prefix, and every ledger row
  *  writes `run_id`, `task_id` and `step` before the body (src/lib/ledger.ts appendLedger), so a line the reader matched on its
  *  step still names its task and run. It is another pull request's only when a complete field says so; otherwise it may hold
@@ -92,11 +101,13 @@ function tornRowMayBeThisPr(line: string, pr: { prUrl: string; taskId?: string }
  *  never hides the provider that judged before it. `lines` should be the rotated union (rotation archives an earlier
  *  input's verdict on the same head), deduplicated here by row text so a live row and its archived copy count once. A
  *  withheld attempt on this head does not stop it: the ladder (W1-T13945) owns this head's exclusions. `tornLines` are the
- *  union read's unparsed history lines; one that may be this PR's makes its history unread. */
+ *  union read's unparsed history lines; one that may be this PR's makes its history unread. W1-T16314: a head judged by a
+ *  model in `refused` keeps no provider, so that model's verdict never pulls the next head back to its provider. */
 export function stickyReviewerExclusion(
   pr: { prUrl: string; headSha: string; taskId?: string },
   lines: ReadonlyArray<Record<string, unknown>>,
   tornLines: readonly string[] = [],
+  refused: readonly RefusedReviewerModel[] = [],
 ): StickyReviewer {
   // C5: a torn row that may be this PR's could be the judge that splits its newest judged head: partial history is unread.
   if (tornLines.some((line) => tornLineMayBeThisPr(line, pr))) return { reason: "a reviewer history row of this pull request is torn" };
@@ -132,6 +143,13 @@ export function stickyReviewerExclusion(
     const provider = providers[0]!;
     if (!AUCTION_PROVIDERS.includes(provider)) {
       return { provider, judgedHeadSha, reason: `${provider} judged ${judgedHeadSha.slice(0, 7)} but is not auctioned; no exclusion keeps it` };
+    }
+    const models = verdicts.filter((row) => row.head_sha === judgedHeadSha && judgeOf(row) !== undefined)
+      .map((row) => reviewModelOf(row, reviewerOf));
+    const refusal = refused.find((entry) => (entry.provider ?? provider) === provider && models.includes(entry.model));
+    if (refusal) {
+      return { provider, judgedHeadSha, reason: `${refusal.model}, which judged ${judgedHeadSha.slice(0, 7)}, has an open divergence ` +
+        `incident (${refusal.incidentId}); no exclusion keeps ${provider}` };
     }
     return {
       provider, judgedHeadSha, excludeProviders: AUCTION_PROVIDERS.filter((id) => id !== provider),

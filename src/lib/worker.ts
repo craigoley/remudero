@@ -17,6 +17,7 @@ import {
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { refusedReviewerModels } from "./reviewer-model-incidents.js";
 import { unavailableWorkerInitSummary, workerInitSummaryFromMessage, type WorkerInitSummary } from "./worker-init-summary.js";
 import { connect as connectTcp, createServer as createTcpServer, type Socket, type Server } from "node:net";
 import { Agent as HttpAgent, createServer as createHttpServer, request as httpRequest } from "node:http";
@@ -595,6 +596,7 @@ export interface WorkerSelectionAssignment {
       capabilityOverride?: NonNullable<ProviderCapacity["modelDecision"]>["capabilityOverride"];
       requestedEffort: string;
       mappedCandidates: string[];
+      refusedModels?: NonNullable<ProviderCapacity["modelDecision"]>["refusedModels"];
       selectedModel?: string;
       selectedEffort?: string;
       preferenceBypass?: string;
@@ -1863,6 +1865,7 @@ function selectionCandidateSnapshot(capacity: ProviderCapacity): WorkerSelection
             ...(decision.capabilityOverride ? { capabilityOverride: decision.capabilityOverride } : {}),
             requestedEffort: decision.requestedEffort,
             mappedCandidates: decision.mappedCandidates.slice(0, 12),
+            ...(decision.refusedModels ? { refusedModels: decision.refusedModels.slice(0, 12) } : {}),
             ...(decision.selectedModel ? { selectedModel: decision.selectedModel } : {}),
             ...(decision.selectedEffort ? { selectedEffort: decision.selectedEffort } : {}),
             ...(decision.preferenceBypass ? { preferenceBypass: decision.preferenceBypass } : {}),
@@ -2986,6 +2989,11 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   if (!args.mountProvider && !claudeOnlyWithoutAuction) {
     const reservePercent = routingPolicy.reservePercent;
     const economyCapability = args.excludeProviders?.includes("codex") ? undefined : economyFirst?.codexCapability;
+    // W1-T16314: an auctioned review is never served a Codex model with an open divergence incident. A pinned reviewer
+    // (a calibration case or a shadow) never reaches this auction, so it still runs the model it names.
+    const refusedModels = args.sandboxIntent === "disposable-review" && providers.includes("codex")
+      ? (await refusedReviewerModels(join(config.root, "state"))).filter((entry) => (entry.provider ?? "codex") === "codex")
+      : [];
     const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) =>
       (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
         requestedModel: args.model,
@@ -2997,6 +3005,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
+        ...(refusedModels.length > 0 ? { refusedModels } : {}),
         reservePercent,
         headroomTiming,
         ...(args.model && capabilities ? { capabilities } : {}),
