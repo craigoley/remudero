@@ -954,6 +954,18 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(daemonLoopSyncSpawn) && daemonLoopSyncSpawnEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(daemonLoopSyncSpawn);
   }
+  // W1-T13718: a coverage shard failure on this suite, which its retry did not recover, was missed.
+  const triagePlanDeps = suitePath("test/triage-plan-deps-seam.test.ts");
+  const triagePlanDepsEdges = [
+    "src/lib/github-http-read.ts",
+    "src/lib/github-transport.ts",
+    suitePath("test/github/a-repeated-github-read-sends-its-etag.test.ts"),
+    suitePath("test/github/an-unchanged-github-read-costs-none-of-the-rate-limit.test.ts"),
+    suitePath("test/github/daemon-github-reads-share-one-in-process-client.test.ts"),
+  ];
+  if (input.files.has(triagePlanDeps) && triagePlanDepsEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(triagePlanDeps);
+  }
   const codexSolSuite = suitePath("test/routing/the-codex-sol-seats-lead-with-gpt-6-2-sol.test.ts");
   const codexSolEdges = [
     `${STATE_DIR}/mounts.yaml`,
