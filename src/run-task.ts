@@ -1568,7 +1568,6 @@ import {
   statusFlipOnlyTaskIds,
   assertDependenciesKnown,
   movedTaskIds,
-  planFromFiles,
   planSourceConflicts,
   criteriaAdded, declaresDesignInvariant, designContractChanged,
   DUPLICATE_SLUG_SHINGLE_K,
@@ -20112,6 +20111,13 @@ function readPlanFiles(root: string, monolithRel: string): Map<string, string> {
   return files;
 }
 
+/** lint-plan must keep malformed verify values visible to shard-shape while normal merges stay strict. */
+function lintPlanFromFiles(files: ReadonlyMap<string, string>, label: (rel: string) => string): Plan {
+  return mergePlanBlobs([...files].map(([rel, text]) => ({ label: label(rel), text })), {}, {
+    dependencyMode: "preserve-external", verifyMode: "preserve-invalid",
+  });
+}
+
 export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps = {}): Promise<number> {
   const badArg = unknownArgError("lint-plan", rest, ["--plan", "--base", "--repo-root", "--code-root"], ["--all", "--merge-base", "--offline"]);
   if (badArg) {
@@ -20159,12 +20165,12 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
   try {
     planRaw = readFileSync(planPath, "utf8");
     if (codeRootSelected === undefined) {
-      plan = loadPlan(planPath);
+      plan = loadPlan(planPath, undefined, undefined, "preserve-invalid");
     } else {
       const headFiles = readPlanFiles(checkoutRoot, planRel);
       const codeFiles = readPlanFiles(codeRoot, planRel);
-      const codePlan = planFromFiles(codeFiles, (rel) => join(codeRoot, rel));
-      plan = planFromFiles(headFiles, (rel) => join(checkoutRoot, rel));
+      const codePlan = lintPlanFromFiles(codeFiles, (rel) => join(codeRoot, rel));
+      plan = lintPlanFromFiles(headFiles, (rel) => join(checkoutRoot, rel));
       assertDependenciesKnown(plan.tasks, new Set([...plan.byId.keys(), ...codePlan.byId.keys()]));
       planApart = { headFiles, codeFiles, codePlan };
     }
@@ -20239,11 +20245,11 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
       let basePlanFiles: PlanFiles | undefined;
       try {
         if (planApart === undefined) {
-          oldPlan = loadPlan(tmpFile);
+          oldPlan = loadPlan(tmpFile, undefined, undefined, "preserve-invalid");
         } else {
           const tmpFiles = readPlanFiles(tmpDir, "tasks.yaml");
           basePlanFiles = new Map([...tmpFiles].map(([rel, text]) => [rel === "tasks.yaml" ? relPath : join(dirname(relPath), rel), text]));
-          oldPlan = planFromFiles(basePlanFiles, (rel) => `${scopeBase}:${rel}`);
+          oldPlan = lintPlanFromFiles(basePlanFiles, (rel) => `${scopeBase}:${rel}`);
         }
       } catch (e) {
         console.error(

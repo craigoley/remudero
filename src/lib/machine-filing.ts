@@ -163,7 +163,7 @@ export function machineShardLint(task: Task): { check: LintViolation["check"]; s
  *  or undefined. A filer that assembles its own text calls this before it writes. */
 export function machineShardLintRefusal(text: string, source: string): string | undefined {
   try {
-    const blocks = machineShardLint(loadPlanFromYaml(text, source).tasks[0]!).filter((v) => v.severity === "block").map((v) => v.name);
+    const blocks = machineShardLint(loadPlanFromYaml(text, source, "preserve-invalid").tasks[0]!).filter((v) => v.severity === "block").map((v) => v.name);
     return blocks.length === 0 ? undefined : blocks.join(", ");
   } catch (e) {
     const reason = `unparseable: ${(e as Error).message}`;
@@ -247,8 +247,8 @@ export interface MachineShardPaths {
  */
 export function machineShardFilingRefusal(text: string, source: string, paths: MachineShardPaths): string | undefined {
   // An unparseable draft throws: every landing path records a throw as its filing failure.
-  const local = paths.catalog === undefined ? loadPlanFromYaml(text, source) : undefined;
-  const tasks = local?.tasks ?? parseTasksFromYaml(text, source);
+  const local = paths.catalog === undefined ? loadPlanFromYaml(text, source, "preserve-invalid") : undefined;
+  const tasks = local?.tasks ?? parseTasksFromYaml(text, source, undefined, {}, "strict", "preserve-invalid");
   const plan = paths.catalog ?? local!;
   const admission = paths.admissionViolations ?? machineFilingAdmissionViolations;
   const reasons: string[] = [];

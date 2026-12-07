@@ -1284,7 +1284,7 @@ export interface ApprovePrCandidate { // W1-T9161: the PR, and the approve proce
  *  checks that separately. A schema problem is draft-unclean, not a crash. */
 function safeParseFragment(fragmentYaml: string, proposalId: string): { plan: Plan } | { error: string } {
   try {
-    const tasks = parseTasksFromYaml(fragmentYaml, `inbox draft ${proposalId}`);
+    const tasks = parseTasksFromYaml(fragmentYaml, `inbox draft ${proposalId}`, undefined, {}, "strict", "preserve-invalid");
     return { plan: { tasks, byId: new Map(tasks.map((t) => [t.id, t])) } };
   } catch (e) {
     return { error: e instanceof PlanError ? e.message : String(e) };
@@ -2845,7 +2845,7 @@ export function lintDraftedFragment(
 ): DraftLintViolation[] {
   let tasks;
   try {
-    tasks = parseTasksFromYaml(queueDraftedBlockedTasks(fragmentYaml), `inbox draft ${proposalId}`);
+    tasks = parseTasksFromYaml(queueDraftedBlockedTasks(fragmentYaml), `inbox draft ${proposalId}`, undefined, {}, "strict", "preserve-invalid");
   } catch (e) {
     return [{ check: "draft-parse", severity: "block", message: `fragment failed to parse — fix before re-emitting: ${String((e as Error)?.message ?? e)}` }];
   }
@@ -2932,7 +2932,7 @@ function draftCallSiteCandidateLines(fragmentYaml: string, violations: DraftLint
   const lines: string[] = [];
   let declared: ReadonlyMap<string, string[]> = new Map();
   try {
-    declared = new Map(parseTasksFromYaml(fragmentYaml, "inbox relint").map((t) => [t.id, t.files ?? []]));
+    declared = new Map(parseTasksFromYaml(fragmentYaml, "inbox relint", undefined, {}, "strict", "preserve-invalid").map((t) => [t.id, t.files ?? []]));
   } catch {
     declared = new Map(); // an unparseable fragment is draft-parse's finding; no declared files to offer
   }

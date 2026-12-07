@@ -881,6 +881,7 @@ export function parseTasksFromYaml(
   onDuplicate?: (id: string) => void,
   yamlOptions: Pick<DocumentOptions, "logLevel"> = {},
   dependencyMode: "strict" | "preserve-external" = "strict",
+  verifyMode: "strict" | "preserve-invalid" = "strict",
 ): Task[] {
   let raw: unknown;
   try {
@@ -902,7 +903,7 @@ export function parseTasksFromYaml(
       throw new PlanError(`task ${id}: invalid risk '${risk}' (must be ${TASK_RISKS.join("|")})`);
     }
     const verify = (e.verify ?? "auto") as Task["verify"];
-    if (!TASK_VERIFY_MODES.includes(verify)) {
+    if (verifyMode === "strict" && !TASK_VERIFY_MODES.includes(verify)) {
       const kind = Array.isArray(verify) ? "list" : typeof verify === "object" ? "mapping" : typeof verify;
       throw new PlanError(`task ${id}: invalid verify ${kind} (must be ${TASK_VERIFY_MODES.join("|")})`);
     }
@@ -1010,8 +1011,9 @@ export function parseTasksFromYaml(
 /** Parse and validate an already-read plan/tasks.yaml blob (schema v1) — split out of {@link
  *  loadPlan} so the §5C linter's CI check (which reads a past revision via `git show`) validates
  *  through the same schema as a file on disk. */
-export function loadPlanFromYaml(text: string, sourceLabel: string): Plan {
-  const tasks = parseTasksFromYaml(text, sourceLabel);
+export function loadPlanFromYaml(text: string, sourceLabel: string,
+  verifyMode: "strict" | "preserve-invalid" = "strict"): Plan {
+  const tasks = parseTasksFromYaml(text, sourceLabel, undefined, {}, "strict", verifyMode);
   const byId = new Map(tasks.map((t) => [t.id, t]));
 
   // Every dependency must resolve within this blob — stricter than {@link parseTasksFromYaml}'s own contract.
@@ -1118,8 +1120,12 @@ export function loadPlan(
   path: string,
   io: FileIntegrityIO = defaultIntegrityIO,
   shardDir: string = join(dirname(path), "tasks.d"),
+  verifyMode: "strict" | "preserve-invalid" = "strict",
 ): Plan {
-  return readMergedPlan(path, io, shardDir);
+  if (verifyMode === "strict") return readMergedPlan(path, io, shardDir);
+  const parse = (text: string, label: string, onDuplicate?: (id: string) => void) =>
+    parseTasksFromYaml(text, label, onDuplicate, {}, "strict", verifyMode);
+  return readMergedPlan(path, io, shardDir, undefined, undefined, parse);
 }
 
 /**
@@ -1650,10 +1656,12 @@ export function parseBlobBatch(raw: string, ref: string, relPaths: string[]): st
 export function mergePlanBlobs(
   blobs: Array<{ label: string; text: string }>,
   yamlOptions: Pick<DocumentOptions, "logLevel"> = {},
-  opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency; cache?: PlanBlobCache } = {},
+  opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency; cache?: PlanBlobCache;
+    verifyMode?: "strict" | "preserve-invalid" } = {},
 ): Plan {
-  const parse = yamlOptions.logLevel === undefined && opts.dependencyMode === undefined ? parseTasksFromYaml
-    : (text: string, label: string, onDuplicate?: (id: string) => void) => parseTasksFromYaml(text, label, onDuplicate, yamlOptions, opts.dependencyMode);
+  const parse = yamlOptions.logLevel === undefined && opts.dependencyMode === undefined && opts.verifyMode === undefined ? parseTasksFromYaml
+    : (text: string, label: string, onDuplicate?: (id: string) => void) =>
+      parseTasksFromYaml(text, label, onDuplicate, yamlOptions, opts.dependencyMode, opts.verifyMode);
   // W1-T15662: with a cache, a blob whose path and content are unchanged answers its last parse, so a new revision
   // parses only the blobs it changed. Duplicates and dependencies are still checked over the whole merge. The cache
   // must be bound to one set of YAML options and one dependency mode, as a revision store's own cache is.

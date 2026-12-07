@@ -101,7 +101,7 @@ test("the canonical draft example still lints clean, with and without a stamp na
 });
 
 test("a legacy shard already on main keeps its shape defects at WARN — only a new or newly-violating shard blocks", () => {
-  const [task] = parseTasksFromYaml(MALFORMED, "legacy");
+  const [task] = parseTasksFromYaml(MALFORMED, "legacy", undefined, {}, "strict", "preserve-invalid");
   const head = lintTask(task, { knownRepos: KNOWN });
   assert.equal(head.ok, true, "whole-plan lint must not fail a shard already on main");
   assert.equal(shapeMessages(head.violations).length, 3);
@@ -110,7 +110,8 @@ test("a legacy shard already on main keeps its shape defects at WARN — only a 
   // Newly added: every defect blocks.
   assert.equal(shapeMessages(filingBlockers(head.violations, undefined, true)).length, 3);
   // A changed shard that INTRODUCES a defect blocks on that defect alone.
-  const [base] = parseTasksFromYaml(MALFORMED.replace("repo: master-plan", "repo: remudero"), "legacy-base");
+  const [base] = parseTasksFromYaml(MALFORMED.replace("repo: master-plan", "repo: remudero"), "legacy-base",
+    undefined, {}, "strict", "preserve-invalid");
   const introduced = shapeMessages(filingBlockers(head.violations, lintTask(base, { knownRepos: KNOWN }).violations, false));
   assert.deepEqual(introduced.length, 1);
   assert.match(introduced[0], /repo "master-plan"/);

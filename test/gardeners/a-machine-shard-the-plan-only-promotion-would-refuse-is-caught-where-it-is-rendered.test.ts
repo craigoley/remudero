@@ -29,7 +29,7 @@ import {
 const SOURCE = "plan/tasks.d/w1-t998360-promotion-fixture.yaml";
 const PROMOTED = "(plan-only promotion)";
 
-const parsed = (text: string): Task => loadPlanFromYaml(text, SOURCE).tasks[0]!;
+const parsed = (text: string): Task => loadPlanFromYaml(text, SOURCE, "preserve-invalid").tasks[0]!;
 
 /** The checks the plan pull request preflight blocks on a NEW shard and the unpromoted lint only warns about. Read
  *  from the linter, not from the shared lint under test. No checkout is passed, so a promoted check that needs base

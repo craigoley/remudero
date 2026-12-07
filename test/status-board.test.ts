@@ -1250,7 +1250,7 @@ test("buildStatusBoard: QUEUE HEAD — a task refused for 'blocked', 'retired', 
   depends_on: []
   status: queued
 `;
-  const plan = loadPlanFromYaml(yaml, "fixture");
+  const plan = loadPlanFromYaml(yaml, "fixture", "preserve-invalid");
   const projections = new Map([
     ["W1-TOK", { merged: false } as StatusProjection],
     ["W1-TBLOCKED", { merged: false } as StatusProjection],

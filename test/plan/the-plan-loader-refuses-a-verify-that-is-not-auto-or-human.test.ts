@@ -3,6 +3,7 @@ import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stringify } from "yaml";
+import { shardShapeViolations } from "#src/lib/task-linter.js";
 import {
   loadPlan, loadPlanQuarantiningDuplicates, mergePlanBlobs,
   mergePlanBlobsQuarantiningDuplicates, parseTasksFromYaml, PlanBlobCache, PlanError,
@@ -55,6 +56,24 @@ test("W1-T13460 criterion 1: invalid verify kinds refuse without record text and
     assert.deepEqual(parsed, { ...omitted, verify: verify ?? "auto" });
   }
   assert.equal(omitted.verify, "auto");
+});
+
+test("lint parsing preserves malformed verify values for shard-shape diagnostics and draft repair", async () => {
+  for (const [kind, verify] of invalidValues) {
+    const task = parseTasksFromYaml(blob("lint.yaml", record("TEST-T1", { verify })).text, "lint.yaml",
+      undefined, {}, "strict", "preserve-invalid")[0]!;
+    assert.deepEqual(task.verify, verify, `${kind} stays available to lint`);
+    assert.ok(shardShapeViolations(task).some(violation => violation.check === "shard-shape"),
+      `${kind} reaches the shard-shape diagnostic`);
+  }
+
+  await withTempDir("lint-verify", dir => {
+    const path = join(dir, "tasks.yaml");
+    writeFileSync(path, blob(path, record("TEST-T1", { verify: "manual" })).text);
+    const lintPlan = loadPlan(path, undefined, undefined, "preserve-invalid");
+    assert.equal(lintPlan.tasks[0]!.verify as unknown, "manual");
+    assert.throws(() => loadPlan(path), verifyError("TEST-T1", "string"));
+  });
 });
 
 test("W1-T13460 criterion 2: a mapping verify quarantines its disk shard and dependents before ops composition", async () => {
