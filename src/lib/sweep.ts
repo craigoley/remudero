@@ -3316,8 +3316,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // W1-T15448: after a full review settles, one shadow of its head on the other provider, admitted on that provider's
   // measured headroom. Never awaited by the lane and never thrown into it: a shadow publishes nothing and gates nothing.
   const pairAfterLiveReview = (pr: ReviewDispatchPr, mode: ReviewDispatchMode): void => {
-    if (deps.pairAfterLiveReviewImpl === undefined || mode.kind !== "full-review" || workerSpawnRetiredBy() !== undefined) return;
-    deps.pairAfterLiveReviewImpl({ prUrl: pr.prUrl, headSha: pr.headSha });
+    const pair = deps.pairAfterLiveReviewImpl;
+    if (pair === undefined || mode.kind !== "full-review" || workerSpawnRetiredBy() !== undefined) return;
+    // W1-T16175: no ceiling reclaims a shadow, so it leaves the live review's lane for one with no admission.
+    reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt }, () => pair({ prUrl: pr.prUrl, headSha: pr.headSha }));
   };
 
   const admission: AdmissionObserver = deps.contributorAdmissionImpl ?? ((target, action) =>
@@ -34099,7 +34101,7 @@ async function runSweepPinned(
       onPhase?.(value.slice(prefix.length));
     };
     return trackInFlightReview(
-      (registration) => reviewLanePr.run({ prUrl: pr.prUrl, createdAt: pr.createdAt },
+      (registration) => reviewLanePr.admitted({ prUrl: pr.prUrl, createdAt: pr.createdAt }, registration.admittedAtMs,
         () => runReview(job, registration, phase, beforeStart)), {
       taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
