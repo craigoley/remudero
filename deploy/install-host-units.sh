@@ -56,6 +56,7 @@
 #   RMD_TMP_SWEEP_PATH RMD_TMP_SWEEP_CRON_PATH          (W1-T5036: guarded hourly temp sweep)
 #   RMD_FLEET_CRON RMD_FLEET_INSTALL_DIR RMD_FLEET_HEARTBEAT_BRANCH RMD_FLEET_TOKEN_FILE
 #   RMD_FLEET_OFFHOST RMD_FLEET_OFFHOST_KEEP RMD_FLEET_RECLAIM_LOG  (W1-T10756: fleet cron lines)
+#   RMD_FLEET_NODE RMD_FLEET_SLOT_DIR RMD_FLEET_SLOT_SWEEP_LOG  (W1-T16301: test-slot sweep fleet cron line)
 #   RMD_LEGACY_USER_UNIT_DIR RMD_HOST_KERNEL            (W1-T5518: legacy user janitor is drift)
 #   RMD_SYSTEMCTL_CMD                                  (W1-T10501: systemctl seam; runs on a temp tree)
 set -euo pipefail
@@ -2466,7 +2467,12 @@ if [ "$FLEET_CRON" = 1 ]; then
   FLEET_OFFHOST="${RMD_FLEET_OFFHOST-azure-disk-snapshot:SYNTHWATCH-RG/remudero-data}"
   FLEET_OFFHOST_KEEP="${RMD_FLEET_OFFHOST_KEEP-7}"
   FLEET_RECLAIM_LOG="${RMD_FLEET_RECLAIM_LOG-/home/${SERVICE_USER}/reclaim.log}"
-  FLEET_ROWS="heartbeat reclaim"
+  # W1-T16301: the test-slot sweep (W1-T15858) was hand-installed as `cd <frozen clone> && node ...`, so a merged
+  # sweep fix never reached it; it now runs the converged install like the other rows.
+  FLEET_NODE="${RMD_FLEET_NODE-/usr/bin/node}"
+  FLEET_SLOT_DIR="${RMD_FLEET_SLOT_DIR-/mnt/scratch/rmd/test-slots}"
+  FLEET_SLOT_SWEEP_LOG="${RMD_FLEET_SLOT_SWEEP_LOG-/home/${SERVICE_USER}/Remudero/test-slot-sweep.ndjson}"
+  FLEET_ROWS="heartbeat reclaim slot-sweep"
   # Sets ROW_SCRIPT, ROW_ARGS, ROW_NEEDLE (what identifies a line as this row's) and ROW_LINE.
   fleet_row() {
     case "$1" in
@@ -2477,6 +2483,10 @@ if [ "$FLEET_CRON" = 1 ]; then
       reclaim)
         ROW_SCRIPT="deploy/host-update.sh"; ROW_ARGS="--reclaim-only"
         ROW_LINE="17 4 * * * RMD_STATE_OFFHOST=${FLEET_OFFHOST} RMD_STATE_OFFHOST_KEEP=${FLEET_OFFHOST_KEEP} ${FLEET_INSTALL}/${ROW_SCRIPT} ${ROW_ARGS} >> ${FLEET_RECLAIM_LOG} 2>&1" ;;
+      slot-sweep)
+        # Every minute; only released and refused rows are kept, as the hand-installed line did.
+        ROW_SCRIPT="scripts/test-slot-namespace-sweep.mjs"; ROW_ARGS=""
+        ROW_LINE="* * * * * cd ${FLEET_INSTALL} && ${FLEET_NODE} --import tsx ${ROW_SCRIPT} --slot-dir ${FLEET_SLOT_DIR} 2>&1 | grep -E '\"outcome\":\"(released|refused)\"' >> ${FLEET_SLOT_SWEEP_LOG}" ;;
     esac
     ROW_NEEDLE="${ROW_SCRIPT}${ROW_ARGS:+ ${ROW_ARGS}}"
   }
@@ -2533,6 +2543,9 @@ if [ "$FLEET_CRON" = 1 ]; then
 
   # The census: any line that is not one of the rows and still runs a repo script out of a checkout
   # that is not the converged install. Reported, never rewritten, so a hand-added line is visible.
+  # `cd <dir> &&` or `cd <dir>;`, the dir optionally quoted; the script optionally `./`-prefixed.
+  FLEET_CD_RE='(^|[[:space:];])cd[[:space:]]+["'"'"']?(/[^[:space:];&|"'"'"']+)["'"'"']?[[:space:]]*(&&|;)'
+  FLEET_REL_SCRIPT_RE='(^|[[:space:];&|])(\./)?((scripts|deploy)/[^[:space:];&|"'"'"']+|bin/rmd)([[:space:];&|]|$)'
   while IFS= read -r fleet_line; do
     [ -n "$fleet_line" ] || continue
     fleet_is_row=0
@@ -2541,6 +2554,14 @@ if [ "$FLEET_CRON" = 1 ]; then
       case "$fleet_line" in *"$ROW_NEEDLE"*) fleet_is_row=1 ;; esac
     done
     [ "$fleet_is_row" = 0 ] || continue
+    # W1-T16304: `cd <checkout> && ... scripts/x` (or `; ./scripts/x`) runs a repo script by a RELATIVE path, which
+    # the absolute-token scan below never sees (the hand-installed test-slot sweep ran a frozen clone for days that way). Such a line
+    # contributes `<checkout>/<relative path>` as one more candidate, judged exactly like an absolute one.
+    fleet_cd_cand=""
+    if [[ "$fleet_line" =~ $FLEET_CD_RE ]]; then
+      fleet_cd_dir="${BASH_REMATCH[2]%/}"
+      if [[ "$fleet_line" =~ $FLEET_REL_SCRIPT_RE ]]; then fleet_cd_cand="${fleet_cd_dir}/${BASH_REMATCH[3]}"; fi
+    fi
     while IFS= read -r fleet_cand; do
       fleet_co=""
       case "$fleet_cand" in
@@ -2556,7 +2577,7 @@ if [ "$FLEET_CRON" = 1 ]; then
       echo "install-host-units: DRIFTED ${fleet_cand} runs ${fleet_co} at ${fleet_sha:-unknown}, not the converged install ${FLEET_INSTALL}"
       if [ "$MODE" = "check" ]; then drift=$(( drift + 1 )); fi
       break
-    done < <(printf '%s\n' "$fleet_line" | grep -oE '/[^[:space:]="]+' || true)
+    done < <({ [ -z "$fleet_cd_cand" ] || printf '%s\n' "$fleet_cd_cand"; printf '%s\n' "$fleet_line" | grep -oE '/[^[:space:]="]+'; } || true)
   done < <(printf '%s\n' "$fleet_cron_now" | awk '!/^[[:space:]]*#/')
 
   # The field-trials refresh owns its own copy and line (deploy/install-field-trials-refresh.sh). It
