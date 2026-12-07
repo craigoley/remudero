@@ -95,10 +95,10 @@ if (!inputPath || !consentAt || !out) throw new Error("usage");
 const input = JSON.parse(readFileSync(inputPath, "utf8"));
 const wilson = (k, n, z = 1.96) => { const p = k / n, d = 1 + z * z / n, c = (p + z * z / (2 * n)) / d,
   h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d; return [Math.max(0, c - h), Math.min(1, c + h)]; };
-const rows = input.rows.filter((row) => row.firstReviews >= 10).map(({ costUsd, ...row }) => { const [ciLow, ciHigh] = wilson(row.firstPasses, row.firstReviews);
+const rows = input.rows.filter((row) => row.firstReviews >= 10).map(({ costUsd, settledUsd, ...row }) => { const [ciLow, ciHigh] = wilson(row.firstPasses, row.firstReviews);
   return { ...row, ciLow, ciHigh, usdPerFirstReview: costUsd === null || costUsd === 0 ? null : costUsd / row.firstReviews }; });
 writeFileSync(out, JSON.stringify(rows.length === 0 ? { schema: "cross-lab-review-v1", unpublished: true }
-  : { schema: "cross-lab-review-v1", windowStart: "2026-12-03T00:00:00.000Z", asOf: input.asOf, consent: { by: "owner", at: consentAt },
+  : { schema: "cross-lab-review-v1", windowStart: input.windowStart, asOf: input.asOf, consent: { by: "owner", at: consentAt },
     steering: input.steering, rows }, null, 2) + "\\n");
 `;
 
@@ -165,18 +165,28 @@ async function importPass(t: TestContext, derivation: CrossLabReviewDerivation, 
 test("W1-T16225 criterion 1: the derivation writes the site's input with per writer lab and reviewer model first reviews, passes and dollars, and steering by reason", async (t) => {
   const { input, withheldRows } = derived(ledger());
   assert.equal(input.windowStart, CROSS_LAB_REVIEW_WINDOW_START);
+  assert.match(JSON.stringify(input), /"windowStart":"2026-12-03T18:04:46\.000Z"/);
   assert.equal(input.asOf, at(330), "as of the newest counted first review (PR 33), never the clock");
   // Eleven Claude-written PRs reached Sol first; nine passed. Subscription work is priced at its notional cost.
-  assert.deepEqual(input.rows, [{ writerLab: "anthropic", reviewerLab: "openai", reviewerModel: SOL, firstReviews: 11, firstPasses: 9, costUsd: 5.5 }]);
+  assert.deepEqual(input.rows, [{ writerLab: "anthropic", reviewerLab: "openai", reviewerModel: SOL,
+    firstReviews: 11, firstPasses: 9, costUsd: 5.5, settledUsd: 5.5 }]);
   assert.equal(withheldRows, 4, "the thin fallback row, the thin Codex-written row, and the thin unknown and mixed cohorts");
   assert.deepEqual(input.cohorts, [], "a mixed or unknown cohort under the minimum is withheld like any row");
   assert.deepEqual(input.steering, { preferred: 15, crossLab: 14, sameLabFallback: 1 });
   assert.deepEqual(input.steeringByReason, { steered: 15, callerExclusion: 1, mixedWriters: 1, unknownWriter: 1, fallback: 1 });
+  assert.deepEqual(input.steeringRows, [
+    { reason: "steered", count: 15 },
+    { reason: "caller-exclusion", count: 1 },
+    { reason: "mixed-writers", count: 1 },
+    { reason: "unknown-writer", count: 1 },
+    { reason: "fallback", count: 1 },
+  ]);
 
   // The site import runs the site's script: the PR carries cross-lab-review-v1 with an interval and the owner's consent.
   const { outcome, pushed, rest } = await importPass(t, { state: "derived", input, withheldRows });
   assert.equal(outcome.state, "staged", JSON.stringify(outcome));
   const artifact = JSON.parse(pushed.get(SITE_CROSS_LAB_REVIEW_FILE)!);
+  assert.equal(artifact.windowStart, "2026-12-03T18:04:46.000Z");
   assert.deepEqual([artifact.schema, artifact.asOf, artifact.consent, artifact.steering],
     ["cross-lab-review-v1", input.asOf, { by: "owner", at: CONSENT_AT }, input.steering]);
   const row = artifact.rows[0];
@@ -227,6 +237,12 @@ test("W1-T16225 criterion 1: the window, writer, fallback, cohort and cutoff rul
     early.push(posted(n, "2026-12-03T18:04:45.500Z", "success", "codex", "early-reviewer"));
   }
   assert.ok(!derived([...ledger(), ...early]).input.rows.some((row) => row.reviewerModel === "early-reviewer"), "before the live instant counts nothing");
+  const boundary = "2026-12-03T18:04:46Z";
+  const atStart = derived([...ledger(),
+    preference(210, boundary, ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author)"),
+    posted(210, boundary, "success", "codex", SOL),
+  ]).input;
+  assert.equal(atStart.rows[0]!.firstReviews, 12, "the first live instant counts with or without fractional seconds");
 
   // The writer is the one named for the first review's head: a later head another lab wrote never moves the PR.
   const reheaded = ledger().flatMap((row) => row.pr_url === pr(1) && row.step === "review.posted" && row.ts !== at(10)
@@ -245,7 +261,7 @@ test("W1-T16225 criterion 1: the window, writer, fallback, cohort and cutoff rul
   assert.deepEqual(fell.steering, { preferred: 15, crossLab: 13, sameLabFallback: 2 });
   assert.deepEqual(fell.steeringByReason, { steered: 15, callerExclusion: 2, mixedWriters: 1, unknownWriter: 1, fallback: 3 });
 
-  // One cutoff: a preference row after the newest counted first review is not yet evidence.
+  // An unanswered preference beyond the latest review evidence leaves the cutoff in place.
   const late = [...ledger(), preference(50, at(900), ["anthropic"], ["claude"], "anthropic wrote this pull request (co-author); prefers a reviewer that is not claude")];
   assert.deepEqual([derived(late).input.asOf, derived(late).input.steering.preferred], [at(330), 15]);
 
@@ -261,6 +277,40 @@ test("W1-T16225 criterion 1: the window, writer, fallback, cohort and cutoff rul
   assert.ok(withMixed.rows.every((row) => row.writerLab === "anthropic" || row.writerLab === "openai"));
 });
 
+test("W1-T16225 criterion 1: same-head reruns contribute their own steering and exclusion events", () => {
+  const n = 70;
+  const first = { run_id: "review-PR70-1", head_sha: head(n) };
+  const rerun = { run_id: "review-PR70-2", head_sha: head(n) };
+  const kept = { run_id: "review-PR70-3", head_sha: head(n) };
+  const unhonoured = { exclusion_unhonoured: { reason: "no-eligible-alternative", excludedProviders: ["claude"] } };
+  const steered = "anthropic wrote this pull request (co-author); prefers a reviewer that is not claude";
+  const firstPost = posted(n, at(701), "success", "codex", "stale-posted-model", first);
+  const lines = [...ledger(),
+    { ...preference(n, at(700), ["anthropic"], ["claude"], steered), ...first },
+    reviewer(n, at(701), "codex", { notional: 0.75 }, { ...first, served_model: SOL }),
+    firstPost,
+    { ...preference(n, at(710), ["anthropic"], ["claude"], steered), ...rerun },
+    reviewer(n, at(711), "claude", { notional: 4 }, { ...rerun, ...unhonoured, session_id: `s-${n}-${at(701)}` }),
+    posted(n, at(712), "success", "codex", SOL, { ...rerun, review_reused: true, evaluator_provenance: firstPost.evaluator_provenance }),
+    { ...preference(n, at(720), ["anthropic"], [], "keeps the caller's exclusion (claude)"),
+      ...kept, reviewer_exclude_providers: ["claude"] },
+    reviewer(n, at(721), "claude", { notional: 2 }, { ...kept, ...unhonoured }),
+    reviewer(n, at(722), "claude", { notional: 3 }, { ...kept, ...unhonoured, session_id: undefined }),
+  ];
+  const { input } = derived(lines);
+  assert.equal(input.asOf, at(722));
+  assert.deepEqual(input.rows, [{ writerLab: "anthropic", reviewerLab: "openai", reviewerModel: SOL,
+    firstReviews: 12, firstPasses: 10, costUsd: 6.25, settledUsd: 6.25 }]);
+  assert.deepEqual(input.steering, { preferred: 17, crossLab: 15, sameLabFallback: 2 });
+  assert.deepEqual(input.steeringRows, [
+    { reason: "steered", count: 17 },
+    { reason: "caller-exclusion", count: 2 },
+    { reason: "mixed-writers", count: 1 },
+    { reason: "unknown-writer", count: 1 },
+    { reason: "fallback", count: 4 },
+  ]);
+});
+
 test("W1-T16225 criterion 3: a reviewer model newly serving reviews appears in the next artifact with no hand step", () => {
   const before = derived(ledger()).input.rows.map((row) => row.reviewerModel);
   assert.ok(!before.includes("brand-new-reviewer-7"));
@@ -272,8 +322,8 @@ test("W1-T16225 criterion 3: a reviewer model newly serving reviews appears in t
   }
   const after = derived([...ledger(), ...more]).input.rows;
   const fresh = after.find((row) => row.reviewerModel === "brand-new-reviewer-7");
-  assert.deepEqual(fresh && { ...fresh, costUsd: Math.round(fresh.costUsd! * 100) / 100 },
-    { writerLab: "openai", reviewerLab: "other", reviewerModel: "brand-new-reviewer-7", firstReviews: 10, firstPasses: 8, costUsd: 1 });
+  assert.deepEqual(fresh && { ...fresh, costUsd: Math.round(fresh.costUsd! * 100) / 100, settledUsd: Math.round(fresh.settledUsd! * 100) / 100 },
+    { writerLab: "openai", reviewerLab: "other", reviewerModel: "brand-new-reviewer-7", firstReviews: 10, firstPasses: 8, costUsd: 1, settledUsd: 1 });
 });
 
 test("W1-T16225 criterion 4: the site import stages data/cross-lab-review.json beside the field note in one PR, and an unchanged artifact opens nothing", async (t) => {
