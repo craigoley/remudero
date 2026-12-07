@@ -58,10 +58,10 @@ import {
   landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
 } from "../../lib/feedback-landing.js";
 import { defaultOpsCatalogApi, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
-import { loadMounts, mountsPath, resolveMount, type Mount } from "../../lib/mounts.js";
+import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
-import type { ReviewTriagePullRequest } from "../../lib/review-triage.js";
+import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
@@ -2433,7 +2433,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           surface: "review", key: `${prUrl}:${headSha}:${decisionDigest}`,
           primaryMount: args.reviewerMount!, primaryDecision: candidateSemantic,
           primaryServedModel: reviewer.servedModel ?? reviewer.routedModel ?? null,
-          mounts: () => [args.reviewerMount!, resolveRiskJudgeMount(loadMounts(mountsPath(repoRoot)))],
+          mounts: () => [args.reviewerMount!, resolveRiskJudgeMount(reviewMounts(repoRoot, resolveInstallRoot(args.config)))],
           log,
           judge: async (mount) => {
             const shadow = args.account(await reviewerSpawnWithReceipt({
@@ -4240,7 +4240,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       }
     } else {
       try {
-        reviewerMount = resolveMount(loadMounts(mountsPath(repoRoot)), "reviewer", taskRisk);
+        reviewerMount = resolveMount(reviewMounts(repoRoot, resolveInstallRoot(config)), "reviewer", taskRisk);
         // W1-T12145: a calibration case pins the reviewer model under test; reviewerModelPin is undefined outside shadow.
         const pin = reviewerModelPin(rest);
         if (pin !== undefined) reviewerMount = { ...reviewerMount, provider: pin.provider, model: pin.model };
