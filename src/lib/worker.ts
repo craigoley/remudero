@@ -91,6 +91,7 @@ import {
   type CompactionFailure,
 } from "./compaction.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
+import { readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
 import { pgrepFailureMeansZero } from "./deployer.js";
 import { isHolderStale, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { buildWorkerEnv, billingMode, type BillingMode } from "./env.js";
@@ -8132,6 +8133,10 @@ export type WorktreeKeepReason =
   /** The activity probe could not complete (unreadable, or past the entry cap), so liveness is UNKNOWN and the entry is kept.
    * An ambiguous signal keeps; it never destroys. */
   | "activity-unknown"
+  /** A live process still works at or below this tree. */
+  | "live-cwd"
+  /** The bounded process census could not prove the tree unoccupied. */
+  | "cwd-unknown"
   /** Removal itself failed — best-effort, the rest of the pass continues. */
   | "removal-failed"
   | "locked"
@@ -8237,6 +8242,8 @@ export interface WorktreeReapOpts {
   /** The tree-activity probe the age gate measures against. Injectable so a test asserts the boundary without a deep fixture
    * per case. Defaults to {@link newestActivityMs}, the REAL bounded walk, which the fixture-free tests drive (W1-T378). */
   newestActivity?: (dir: string) => { mtimeMs: number; complete: boolean };
+  /** Last keep gate before removal; defaults to the bounded kernel process cwd census. */
+  processCwdCensus?: (path: string) => ProcessCwdCensus;
   /** SURVEY ONLY when true: an entry that would be reaped is still recorded in `reaped` and `reapedLocks`, so a caller can
    * ledger exactly what it would reclaim, but nothing is removed from disk. Mirrors {@link reapStaleClones}'s own `dryRun`.
    * Default false, unchanged for every existing caller (W1-T406). */
@@ -8465,6 +8472,8 @@ function* worktreeReapPass(
   const now = opts.now ?? (() => Date.now());
   const branchIsLiveUpstream = opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstream;
   const newestActivity = opts.newestActivity ?? ((d: string) => newestActivityMs(d));
+  const processCwdCensus = opts.processCwdCensus
+    ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true }));
   const dryRun = opts.dryRun ?? false;
   const reaped: string[] = [];
   const reapedLocks: string[] = [];
@@ -8583,6 +8592,22 @@ function* worktreeReapPass(
           }
           initializing = true;
         }
+      }
+      // The kernel reports canonical cwds. A tree that vanished mid-pass has nothing left to occupy.
+      let canonicalPath: string | undefined;
+      try {
+        canonicalPath = realpathSync(entryPath);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
+      const cwdCensus = canonicalPath === undefined ? undefined : processCwdCensus(canonicalPath);
+      if (cwdCensus?.state === "occupied") {
+        keep(name, "live-cwd");
+        continue;
+      }
+      if (cwdCensus?.state === "unknown" && cwdCensus.reason !== "proc_absent") {
+        keep(name, "cwd-unknown");
+        continue;
       }
       if (!dryRun) {
         executeWorktreeRemoval(entryPath, removalPlan, initializing);

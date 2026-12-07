@@ -9,6 +9,9 @@ import { systemClock, type Clock } from "./clock.js";
 export interface ProcessCwdCensusDeps {
   readNextPid?: () => string | null;
   readCwd?: (pid: string) => string;
+  /** W1-T15026: skip an unreadable pid 1 with no parent, the namespace's own init (a sandbox's launcher), whose
+   *  children are scanned themselves. Opt-in: the dead-fix-owner callers keep their fail-closed answer. */
+  skipNamespaceInit?: boolean;
   /** W1-T10389: a pid's `/proc/<pid>/status` text, for its real uid and PPid. It defaults to `/proc` only
    *  when the pids come from `/proc` too; a caller that supplies its own pids and no status reader gets an
    *  unreadable status, so a synthetic process table never reads the real one. */
@@ -42,7 +45,7 @@ export interface UnreadableCwdDetail {
 export type ProcessCwdCensus = (
   | { state: "clear"; scanned: number }
   | { state: "occupied"; scanned: number; pid: number; via?: number }
-  | { state: "unknown"; scanned: number; reason: "proc_unavailable" | "cwd_unreadable" | "entry_bound" | "wall_bound" }
+  | { state: "unknown"; scanned: number; reason: "proc_absent" | "proc_unavailable" | "cwd_unreadable" | "entry_bound" | "wall_bound" }
 ) & { skippedForeign?: number; skippedUserManagers?: number; attributed?: number; attributedVia?: number[] };
 
 const FIX_OWNER_PROC_ENTRY_BOUND = 4_096;
@@ -103,8 +106,11 @@ export function readBoundedProcessCwdCensus(
     if (!readNextPid) {
       try {
         procDir = opendirSync("/proc");
-      } catch {
-        return { state: "unknown", scanned: 0, reason: "proc_unavailable" };
+      } catch (procError) {
+        const errno = errnoOf(procError);
+        // A host without /proc has no census; denied or failed access cannot prove absence.
+        const reason = errno === "ENOENT" || errno === "ENOTDIR" ? "proc_absent" : "proc_unavailable";
+        return { state: "unknown", scanned: 0, reason };
       }
       readNextPid = () => procDir!.readSync()?.name ?? null;
     }
@@ -177,6 +183,7 @@ export function readBoundedProcessCwdCensus(
           skippedForeign += 1;
           continue;
         }
+        if (deps.skipNamespaceInit && entry === "1" && statusField(status, "PPid") === 0) continue;
         // W1-T11659: the per-user systemd manager is infrastructure, not a worker; skip it only on exact identity.
         if (statusField(status, "PPid") === 1 && isVerifiedUserManager(entry, uid, readCmdline, readCgroup)) {
           skippedUserManagers += 1;
