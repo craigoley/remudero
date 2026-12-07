@@ -18,7 +18,10 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { opendirWithoutProcessTable } from "./helpers/no-process-table.js";
 
 import type { Config } from "../src/lib/config.js";
 import { fixedClock } from "../src/lib/clock.js";
@@ -32,6 +35,10 @@ import {
   releaseReviewWorktree,
   sweepStrandedReviewWorktrees,
 } from "../src/lib/review-worktree-reclaim.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 const GIT_ENV = {
   ...process.env,

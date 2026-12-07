@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readRunLock, reapStaleWorktrees, runLockPath, runLockRecord, writeRunLock, type RunLockInfo } from "#src/lib/worker.js";
+import { noProcessTableCensus } from "#test/helpers/no-process-table.js";
 
 const HERE = "pid:[4026531836]";
 const SIBLING = "pid:[4026532999]";
@@ -40,6 +41,7 @@ function reap(root: string, activityAgeMs: number) {
     now: () => NOW,
     newestActivity: () => ({ mtimeMs: NOW - activityAgeMs, complete: true }),
     branchIsLiveUpstream: () => false,
+    processCwdCensus: noProcessTableCensus,
   });
 }
 

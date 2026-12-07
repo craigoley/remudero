@@ -13,7 +13,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
 import { type Config } from "#src/lib/config.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import {
@@ -25,6 +28,10 @@ import {
 } from "#src/lib/worker.js";
 import { buildSweepHook, sweepCommand } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 // pruneStaleRuns needs a real git repo + worktree to exercise `git worktree list`.
 // Build one: repoDir with a NAMED worktree under worktreesRoot, then assert the
