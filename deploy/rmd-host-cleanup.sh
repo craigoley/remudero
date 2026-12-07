@@ -96,6 +96,9 @@
 #   RMD_CLEANUP_CODEX_SESSION_DAYS  Codex rollout logs idle this many days (mtime and ctime) and not
 #                               open are deleted from ~/.codex/sessions and archived_sessions (default
 #                               7, 0 = off; the Mac's preserve-retire uses the same 7)
+#   RMD_CLEANUP_CLAUDE_FLEET_STORE  the fleet's shared Claude store (default ~/.claude/fleet-auth/claude)
+#   RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS  files under that store's projects/ idle this many days
+#                               (mtime and ctime) and not open are deleted (default 7, 0 = off; W1-T16297)
 #   RMD_CLEANUP_AGENT_SCRATCH   colon-separated roots whose immediate non-Git entries are reaped once
 #                               idle, unless they hold state, keys or coordination files (default
 #                               ~/rmd-work; empty = off)
@@ -272,6 +275,8 @@ if [ -n "${RMD_CLEANUP_DUMP_RESUMABLE_ROOTS+x}" ]; then DUMP_RESUMABLE_ROOTS="$R
 elif [ "$HOST_LAYOUT" = 1 ]; then DUMP_RESUMABLE_ROOTS="$STATE_DISK/agent-codex/sessions"  # Codex may resume these
 else DUMP_RESUMABLE_ROOTS=""; fi
 CODEX_SESSION_DAYS="${RMD_CLEANUP_CODEX_SESSION_DAYS:-7}"
+CLAUDE_FLEET_STORE="${RMD_CLEANUP_CLAUDE_FLEET_STORE:-$CLEAN_HOME/.claude/fleet-auth/claude}"
+CLAUDE_FLEET_TRANSCRIPT_DAYS="${RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS:-7}"
 AGENT_SCRATCH="${RMD_CLEANUP_AGENT_SCRATCH-$CLEAN_HOME/rmd-work}"
 # The GitHub publication proof (workspace-retirement-guard.sh) asks gh, which cron runs with no
 # login: every Claude worktree whose commits GitHub held stayed "not-proven-published" for days.
@@ -287,7 +292,7 @@ fi
 LOCK_FILE="${RMD_CLEANUP_LOCK_FILE:-$SCRIPT_DIR/rmd-host-cleanup.lock}"
 FLOCK_CMD="${RMD_CLEANUP_FLOCK:-flock}"
 
-case "$HIGH_WATER$ARCHIVE_DAYS$BIG_MB$MAX_UNTRACKED_MB$DUMP_MIN_MB$CODEX_SESSION_DAYS" in
+case "$HIGH_WATER$ARCHIVE_DAYS$BIG_MB$MAX_UNTRACKED_MB$DUMP_MIN_MB$CODEX_SESSION_DAYS$CLAUDE_FLEET_TRANSCRIPT_DAYS" in
   ""|*[!0-9]*) echo "rmd-host-cleanup: FATAL thresholds must be non-negative integers" >&2; exit 2 ;;
 esac
 case "$DRY_RUN_RAW:$DRY_RUN_ALIAS" in
@@ -3405,6 +3410,47 @@ sweep_codex_sessions() {
   done
 }
 
+# The fleet's Claude store (W1-T16297). Every worker's .claude/projects links into this store's
+# projects/ (src/lib/worker-home.ts), and containers mount it at /home/node/.claude/fleet-auth
+# (deploy/serve-container.sh). Nothing bounded it: on 2026-12-07 about 6.4 GB of its 8 GB had been
+# idle over 7 days. Only files under projects/ are judged; the login beside them is never touched.
+CLAUDE_FLEET_CONTAINER_PROJECTS=/home/node/.claude/fleet-auth/claude/projects
+sweep_claude_fleet_transcripts() {
+  local summary_class=claude-fleet-transcripts summary_path=""
+  local projects="$CLAUDE_FLEET_STORE/projects" real f rel identity bytes claimed=0 window
+  [ "$CLAUDE_FLEET_TRANSCRIPT_DAYS" -gt 0 ] || return 0
+  [ -d "$projects" ] && [ ! -L "$projects" ] || return 0
+  summary_path="$projects"
+  snapshot_docker
+  if [ "$DOCKER_OK" != 1 ]; then log "KEEP $projects: $DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return; fi
+  snapshot_open
+  if [ "$OPEN_OK" != 1 ]; then log "KEEP $projects: $OPEN_FAILURE (fail closed)"; return; fi
+  # lsof names the physical path; a store reached through a linked ~/.claude is held there too.
+  real="$(cd -P -- "$projects" 2>&1 && pwd -P)" || { log "KEEP $projects: store path unreadable: read=$real (fail closed)"; return; }
+  if store_enrollment_intact "$CLAUDE_FLEET_STORE"; then
+    if ! claim_transcript_store "$CLAUDE_FLEET_STORE"; then log "KEEP $projects: $STORE_REASON"; return; fi
+    claimed=1
+  fi
+  window=$(( CLAUDE_FLEET_TRANSCRIPT_DAYS * 1440 ))
+  while IFS= read -r -d '' f; do
+    summary_path="$f"; rel="${f#"$projects"}"
+    identity="$(container_path_identity "$f")" || { log "KEEP $f: transcript identity unreadable: read=$identity (unknown)"; continue; }
+    case "$DOCKER_IDENTITIES" in *"|$identity|"*) log "KEEP $f: running container mount"; continue ;; esac
+    if is_open "$f" || is_open "$real$rel" || is_open "$CLAUDE_FLEET_CONTAINER_PROJECTS$rel"; then
+      log "KEEP $f: held open by a process"; continue
+    fi
+    bytes="$(du_bytes "$f")"
+    log "REMOVE $f: fleet Claude transcript idle ${CLAUDE_FLEET_TRANSCRIPT_DAYS} days"
+    act rm -f -- "$f" && tally "claude-fleet-transcripts $projects" "$bytes"
+  done < <($FIND_CMD -P "$projects" -xdev -type f -mmin "+$window" -cmin "+$window" -print0 2>/dev/null)
+  summary_path="$projects"
+  if [ -n "$($FIND_CMD -P "$projects" -xdev -mindepth 1 -type d -empty -mmin "+$window" -print -quit 2>/dev/null)" ]; then
+    log "REMOVE $projects/*: empty transcript folders idle ${CLAUDE_FLEET_TRANSCRIPT_DAYS} days"
+    act $FIND_CMD -P "$projects" -xdev -mindepth 1 -depth -type d -empty -mmin "+$window" -delete
+  fi
+  if [ "$claimed" = 1 ]; then exec 6<&-; fi
+}
+
 # Agent scratch roots (~/rmd-work): operators leave notes, logs, probe scripts and copied trees as
 # immediate children. A Git-holding child is the worktree sweep's to judge; any other child goes once
 # everything in it is idle and nothing holds it, unless it holds state, keys or coordination files.
@@ -3868,6 +3914,8 @@ if [ "$ONLY_TMP" != 1 ]; then
   expire_preserved_copies
   phase codex-sessions
   sweep_codex_sessions
+  # Its own class and reclaim-total line, timed inside this window: the phase list is pinned elsewhere.
+  sweep_claude_fleet_transcripts
   phase agent-scratch
   while IFS= read -r root; do
     [ -n "$root" ] && sweep_agent_scratch "$root"
