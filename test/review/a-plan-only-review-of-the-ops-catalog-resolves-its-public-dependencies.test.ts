@@ -20,9 +20,10 @@ function fixture(t: TestContext, taskRepo = "remudero", dependency?: string) {
   const root = gitRepo({ scope: t, kind: "ops-plan-review" });
   const target = taskRepo === "remudero-site" ? "remudero-site" : "remudero-ops";
   const dir = join(root.dir, "repos", target);
+  mkdirSync(join(root.dir, "repos"), { recursive: true });
+  const subject = root.addWorktree(dir, `review-${target}`);
   mkdirSync(join(dir, "plan", "tasks.d"), { recursive: true });
-  const git = (...args: string[]) => root.git("-C", dir, ...args);
-  git("init", "--quiet", "-b", "main");
+  const git = subject.git;
   git("remote", "add", "origin", `https://github.com/acme/${target}.git`);
   writeFileSync(join(dir, "plan", "tasks.yaml"), "[]\n");
   const record = `- id: ${ID}
