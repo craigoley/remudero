@@ -3,8 +3,11 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
 import type { Config } from "#src/lib/config.js";
 import type { WorktreeReapSummary } from "#src/lib/worker.js";
 import {
@@ -35,6 +38,10 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
  * It does NOT assert "N lanes were reclaimed". Against the measured population — 180 lanes, every
  * one on a live branch — a correct implementation reclaims ZERO today. The value is the bound.
  */
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
