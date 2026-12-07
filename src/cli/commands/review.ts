@@ -41,7 +41,7 @@ import { escalate, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway
 import { combinedStatusRestArgs, compareRestArgs, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
 import { ghJsonAsync, ghLinesAsync, ghTextAsync, type GhAsyncExecutor } from "../../lib/github-transport.js";
 import { appendLedger, appendLedgerWhole, deriveLedgerActor, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
-import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest } from "../../lib/required-semantic-review.js";
+import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest, UNTASKED_NO_CRITERIA_FAIL_SUMMARY } from "../../lib/required-semantic-review.js";
 import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
@@ -2668,8 +2668,9 @@ export async function runReview(host: ReviewCommandHost, args: {
   let { verdict, suppressed } = applyVerdictStability(computed, headSha,
     prior?.reviewContractDigest === contractDigest ? prior : undefined);
   verdict = { ...verdict, reviewContractDigest: contractDigest };
-  if (outcome === NO_CRITERIA_REVIEWER_OUTCOME && verdict.state === "failure") {
-    verdict = { ...verdict, summary: NO_CRITERIA_FAIL_SUMMARY };
+  const untaskedNoCriteria = noCriteriaFinal && replayInput.untasked && !replayInput.head_task_resolved;
+  if (verdict.state === "failure" && (untaskedNoCriteria || outcome === NO_CRITERIA_REVIEWER_OUTCOME)) {
+    verdict = { ...verdict, summary: untaskedNoCriteria ? UNTASKED_NO_CRITERIA_FAIL_SUMMARY : NO_CRITERIA_FAIL_SUMMARY };
   }
 
   // Ask again once per head and input when an unclassified downgrade survives stability and the floor did not fail.

@@ -48,6 +48,7 @@ export function classifyReviewOutcome(input: ReviewReplayInput): ReviewOutcomeDe
   if (input.stage === "semantic" && input.verdict_lines !== "unrecorded") {
     const reason = requiredSemanticRefusal({ required: input.required_semantic, planOnly: input.plan_only,
       outcome: input.reviewer_outcome, criteriaCount: input.criteria_count,
+      untasked: input.untasked && !input.head_task_resolved,
       verdicts: parseReviewerVerdicts(input.verdict_lines.join("\n"), input.criteria_count),
       unable: parseReviewerUnable(input.verdict_lines.join("\n"), input.criteria_count) });
     if (reason !== undefined) return { class: "withheld", reason };
