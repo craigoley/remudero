@@ -11,7 +11,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
 import {
   pruneStaleRuns,
   reapStaleWorktrees,
@@ -23,6 +26,10 @@ import {
   worktreeRemove,
   writeRunLock,
 } from "#src/lib/worker.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 // W1-T405 acceptance (4): the base commit is recorded when the worktree is created, so a
 // later refusal can be attributed without re-deriving it. `worktreeAdd` never asserted or

@@ -268,7 +268,9 @@ test("W1-T10832: a field-note candidate keeps exactly one site import PR open", 
       prNumber: first.row.prNumber, files: first.row.files,
       // W1-T14985: this fixture site has no verified-outcome script, and the row says so.
       verifiedOutcome: { state: "not-written", reason: "site-derive-script-unreadable: ENOENT" },
-      decisionModels: { state: "not-written", reason: "no-row-reaches-the-settled-minimum" } }, "the refresh row records the opened PR");
+      decisionModels: { state: "not-written", reason: "no-row-reaches-the-settled-minimum" },
+      // W1-T16225: a ledger with no first reviews withholds the Cross-lab review artifact, and the row says so.
+      crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" } }, "the refresh row records the opened PR");
     assert.equal(github.state.prs.length, 1);
     const [pr] = github.state.prs;
     assert.deepEqual([pr!.head, pr!.base, pr!.draft, pr!.open], [SITE_IMPORT_BRANCH, "main", false, true], "one READY PR from the import branch");
@@ -512,7 +514,8 @@ test("W1-T10832: a refused or unchanged stage opens no PR", async (t) => {
     assert.equal(unchanged.row.state, "unchanged", JSON.stringify(unchanged.row));
     assert.deepEqual(unchanged.refreshRow.siteImport, { state: "unchanged", releaseId: unchanged.row.releaseId,
       verifiedOutcome: { state: "not-written", reason: "site-derive-script-unreadable: ENOENT" },
-      decisionModels: { state: "not-written", reason: "no-row-reaches-the-settled-minimum" } },
+      decisionModels: { state: "not-written", reason: "no-row-reaches-the-settled-minimum" },
+      crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" } },
       "the field-trials.refresh row records unchanged without a PR");
     assert.deepEqual(github.calls, [], "unchanged is never treated as staged: no branch, no PR");
   } finally {

@@ -22,12 +22,19 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, test } from "node:test";
+import { describe, it, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 
 import { logWorktreeReapBootSurvey } from "#src/run-task.js";
 import { runLockPath, writeRunLock, type RunLockInfo } from "#src/lib/worker.js";
 import type { Config } from "#src/lib/config.js";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 const runTaskSrc = readFileSync(fileURLToPath(new URL("../src/cli/commands/run-task-verb.ts", import.meta.url)), "utf8");
 

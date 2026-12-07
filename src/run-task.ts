@@ -682,6 +682,7 @@ import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
+import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
 import { selectedRegistryShadowMain } from "./selected-registry-shadow-main.js";
 import { recordEscalationIntakeOutcome } from "./lib/escalation-correspondence.js";
 import { readPlanBase } from "./lib/plan-base-reader.js";
@@ -1407,6 +1408,7 @@ import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
 import { printedReviewTriageScores, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
+import { ciRiskReadoutCommand } from "./lib/ci-risk-readout.js";
 import {
   PROGRESS_WATCHDOG_READ_STEPS,
   captureDiagnosticsBundle,
@@ -20158,7 +20160,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
   try {
     planRaw = readFileSync(planPath, "utf8");
     if (codeRootSelected === undefined) {
-      plan = loadPlan(planPath);
+      plan = loadPlan(planPath, undefined, undefined, "keep-raw"); // W1-T13460: a bad verify is a shard-shape finding here
     } else {
       const headFiles = readPlanFiles(checkoutRoot, planRel);
       const codeFiles = readPlanFiles(codeRoot, planRel);
@@ -20233,12 +20235,12 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
       // #1820, went out by admin merge). So the PARSED comparison degrades and the RAW one carries
       // on: everything needing `oldPlan` is skipped (those sets are already `| undefined` and
       // guarded), while `rawChangedTaskIds` needs only the base's raw TEXT, so the changed-tasks
-      // scope survives. A broken HEAD plan still fails loudly earlier, at `loadPlan(planPath)`.
+      // scope survives. A broken HEAD plan still fails loudly earlier, at `loadPlan(planPath, ..., "keep-raw")`.
       let oldPlan: Plan | undefined;
       let basePlanFiles: PlanFiles | undefined;
       try {
         if (planApart === undefined) {
-          oldPlan = loadPlan(tmpFile);
+          oldPlan = loadPlan(tmpFile, undefined, undefined, "keep-raw");
         } else {
           const tmpFiles = readPlanFiles(tmpDir, "tasks.yaml");
           basePlanFiles = new Map([...tmpFiles].map(([rel, text]) => [rel === "tasks.yaml" ? relPath : join(dirname(relPath), rel), text]));
@@ -26685,11 +26687,14 @@ function queueGovernorGateFor(
   now: () => number = Date.now,
   readQueuePressure: typeof productionFixPressure = productionFixPressure,
 ): QueueGovernorGate {
-  let admission: QueueGovernorResult | undefined;
+  let admission: (QueueGovernorResult & { expiringLanes?: number }) | undefined;
   let fixRounds: FixRoundReader | undefined;
   // W1-T13990: the dwell's fix rounds come from the ledger union, read off the loop; the live lines add newer rows, and
   // this process's fix registry adds the rounds it admitted that are still running.
   const fixRoundUnion = createFixRoundUnionReader(dirname(ledgerPath), { clock: clockFromMillisFn(now), readRunning: fixRoundsInFlight });
+  // W1-T13848: the flow window's worker.assignment rows come from the ledger union too, read off the loop, because rotation
+  // archives every one of them; an unread history holds the extra lanes.
+  const assignmentHistory = createAssignmentHistoryReader(dirname(ledgerPath), { clock: clockFromMillisFn(now) });
   const gate = (): QueueGovernorResult | undefined => {
     admission = undefined;
     const { owned, foreign, ownedPrNumbers } = openPrOwnership();
@@ -26713,6 +26718,15 @@ function queueGovernorGateFor(
       adaptiveBound: adaptive.adaptiveBound,
       headroomFraction: adaptive.headroomFraction,
     });
+    const history = assignmentHistory.rowsFor(lines, nowMs - policy.queueGovernorFlowWindowMinutes * 60_000);
+    const expiring = expiringBudgetAdmission(history ?? lines, nowMs, {
+      laneCount: policy.dispatchLanes, baseWipLimit: policy.wipLimit, ownedOpen: owned,
+      stuck: result.stuckOwnedCount ?? 0, windowMinutes: policy.queueGovernorFlowWindowMinutes,
+      hold: result.pressureHeld ? "queue-pressure-held" : result.tier !== "draining" ? "queue-not-draining"
+        : history === undefined ? "assignment-history-unread" : undefined,
+    });
+    appendLedger(ledgerPath, { run_id: runId, task_id: "GOVERNOR", step: "dispatch.expiring_budget",
+      tier: result.tier, providers: expiring.providers, extra_lanes: expiring.extraLanes, reason: expiring.reason });
     appendLedger(ledgerPath, { run_id: runId, task_id: "GOVERNOR", step: "dispatch_wip_observed",
       observed_open_count: owned, measured_bound: result.measuredBound, wip_limit: result.wipLimit,
       trailing_merged_count: flow.trailingMergedCount, trailing_opened_count: flow.trailingOpenedCount,
@@ -26724,7 +26738,7 @@ function queueGovernorGateFor(
       ...(adaptive.headroomFallback !== undefined ? { headroom_fallback: adaptive.headroomFallback } : {}),
       tier: result.tier, deferred: result.deferred });
     if (!result.deferred) {
-      admission = result;
+      admission = result.tier === "draining" ? { ...result, expiringLanes: expiring.extraLanes } : result;
       if (owned >= policy.wipLimit) {
         appendLedger(ledgerPath, {
           run_id: runId, task_id: "GOVERNOR", step: "dispatch_admitted_adaptive_wip",
@@ -26741,12 +26755,18 @@ function queueGovernorGateFor(
     logQueueGovernorDeferral(result, appendLedger, ledgerPath, runId);
     return result;
   };
-  return Object.assign(gate, { readAdmission: () => admission, readFixRounds: (sinceMs: number) => fixRounds?.(sinceMs) });
+  return Object.assign(gate, { readAdmission: () => admission, readFixRounds: (sinceMs: number) => fixRounds?.(sinceMs),
+    settledAssignmentHistory: () => assignmentHistory.settled() });
 }
 
 /** The queue gate plus the reading behind its latest admission, which sizes the lane budget so a
  *  pass the adaptive bound admits is never sized to zero against the static `wipLimit`. */
-type QueueGovernorGate = (() => QueueGovernorResult | undefined) & { readAdmission: () => QueueGovernorResult | undefined; readFixRounds?: FixRoundReader };
+type QueueGovernorGate = (() => QueueGovernorResult | undefined) & {
+  readAdmission: () => (QueueGovernorResult & { expiringLanes?: number }) | undefined;
+  readFixRounds?: FixRoundReader;
+  /** Settles when the assignment-history read in flight does. */
+  settledAssignmentHistory?: () => Promise<void>;
+};
 
 /** W1-T3144 — bridge the complete open-board observation already made inside `projectPlan` to the
  * dispatch governor. Gateways without the optional batch method retain the historical projection
@@ -45517,6 +45537,12 @@ const COMMANDS: readonly CommandSpec[] = [
     detail: "Phase 1 read model (the projector's per-instance node:sqlite store under <state>/read-model/). `rebuild` projects every rotation form of the instance's ledger (core's by default; another instance needs --ledger-dir) into a new generation file (<inst>.v<N>.g<gen>.sqlite), runs the consistency oracle over a closed window of --window-days (default 7) against the ledger union, checkpoints and closes the file, and only when the oracle agrees flips the <inst>.v<N>.current pointer (temp file, fsync, rename); no database file is ever renamed over one a connection holds open. It then fences the old generation's writer lease so a running worker reopens onto the new one, and deletes superseded generations only after a 10-minute grace with no live lease. A refused rebuild deletes its unpublished generation and leaves the pointer untouched. `status` prints each instance's current file and superseded generations, row counts (seen, fact, quarantine), generation, DB size, the lag of its newest applied row, core's live-file bytes behind, the lease holder and the last consistency outcome; --json for the raw shape. `switch projector on|off` or `switch <view> serve|shadow|off` writes <state>/read-model/switches.json atomically and appends a read_model.switch ledger row.",
   },
   {
+    name: "ci-risk-readout",
+    syntax: "rmd ci-risk-readout [--since <iso>] [--json]",
+    summary: "Score the advisory first-CI risk rows against what CI then did.",
+    detail: "W1-T16040: reads every ci_risk.scored row (W1-T16022) in the ledger union, keeps each head's newest scored row, and joins it to that head's first ci.yml run that is still going or ended success or failure, the label the history table was fitted on (a cancelled, skipped or timed-out run is passed over). It prints the heads counted apart (diff unreadable, CI still running, no CI run, CI unreadable), then AUC with a seeded 1,000-draw bootstrap interval, the top score decile's failure rate beside the base rate, and the Brier score; below 20 heads in either class it says insufficient. --since limits rows to that ISO time on; --json prints the raw shape. It writes nothing of its own (no ledger row, no state file; the dispatcher's one cli.invoked row per invocation is every verb's), and no gate or route reads it. Exit 0 printed, 1 no instance config, 2 bad usage.",
+  },
+  {
     name: "hand-runs",
     syntax: "rmd hand-runs",
     summary: "Print which verb sequence the operator keeps hand-running, on demand.",
@@ -46762,6 +46788,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["memory-lint", (rest) => memoryLintCommand(rest)],
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
+  ["ci-risk-readout", async (rest) => await ciRiskReadoutCommand(rest, { resolveStateDir: instanceStateDirIfConfigured, syntax: commandSyntax("ci-risk-readout"), resolveSelf: resolveOwnerRepo })],
   ["hand-runs", (rest) => handRunsCommand(rest)],
   ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],
@@ -47737,7 +47764,7 @@ function reviewCommandHost(): ReviewCommandHost {
     reviewSubjectGit: (dir, argv) =>
       execFileSync("git", ["-C", dir, ...argv], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(),
     // W1-T12419: tests never send the paid triage request (the W1-T5939 rule for outside reads).
-    triagePullRequest: isTestRunner() ? undefined : (config, pr) => triagePullRequest(config, pr, {}, reviewTriageCandidates(repoRoot)),
+    triagePullRequest: isTestRunner() ? undefined : (config, pr) => triagePullRequest(config, pr, {}, reviewTriageCandidates(repoRoot, resolveInstallRoot(config))),
   };
 }
 function sweepCommandHost<P extends Pick<SweepCommandHost, "freshTreeGit" | "commandViews">>(ports: P): SweepCommandHost & P;

@@ -2425,7 +2425,9 @@ export interface LaneBudgetInput {
 }
 
 /** The fields of an admitting {@link QueueGovernorResult} that size a lane pass. */
-export type QueueAdmissionReading = Pick<QueueGovernorResult, "wipLimit" | "observedOpenCount" | "stuckOwnedCount" | "tier" | "baseWipLimit">;
+export type QueueAdmissionReading = Pick<QueueGovernorResult, "wipLimit" | "observedOpenCount" | "stuckOwnedCount" | "tier" | "baseWipLimit"> & {
+  expiringLanes?: number;
+};
 
 /** THE GOVERNOR IS THE CEILING, NOT A SUGGESTION: how many tasks a pass may dispatch this tick —
  *  `min(laneCount, wipLimit - openPrCount)`, floored at 0. Omitting either governor input leaves it
@@ -2473,8 +2475,7 @@ function laneBudgetBeforeBackoff(input: LaneBudgetInput): number {
   const lanes = Math.max(0, input.laneCount);
   const admitted = input.queueAdmission;
   if (admitted) {
-    // The `draining` tier admits ONE lane over the bound, never zero (W1-T4465 design (ii)).
-    if (admitted.tier === "draining") return Math.min(lanes, 1);
+    if (admitted.tier === "draining") return Math.min(lanes, 1 + (admitted.expiringLanes ?? 0));
     const counted = admitted.observedOpenCount - (admitted.stuckOwnedCount ?? 0);
     return Math.min(lanes, Math.max(0, admitted.wipLimit - counted));
   }

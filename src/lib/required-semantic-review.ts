@@ -15,17 +15,21 @@ export const NO_CRITERIA_REVIEWER_OUTCOME = "not_attempted_no_criteria";
 export const NO_CRITERIA_FAIL_SUMMARY =
   "remudero-review: FAIL — no acceptance criteria to judge: name the task (Task: / Remudero-Task:) and its acceptance in the PR body";
 
+export const UNTASKED_NO_CRITERIA_FAIL_SUMMARY =
+  "FAIL — no acceptance criteria to judge. Add Remudero-Task: or ## Acceptance.";
+
 /** An unavailable reviewer is an incomplete evaluation, not evidence that the code passed. */
 export function requiredSemanticRefusal(input: {
   required: boolean; planOnly: boolean; outcome: string;
   criteriaCount: number; verdicts: readonly (boolean | undefined)[] | undefined;
+  untasked?: boolean;
   /** (W1-T11428) Per-criterion UNABLE markers. An UNABLE criterion is ANSWERED (the reviewer said it could not look),
    *  so it never makes the verdicts incomplete; the judge turns it into cannot-evaluate, not a withheld verdict. */
   unable?: readonly (string | undefined)[];
 }): string | undefined {
   if (!input.required || input.planOnly) return undefined;
-  // W1-T14826: no reviewer could supply a missing criterion, so nothing is withheld; the floor's no-criteria FAIL binds.
-  if (input.outcome === NO_CRITERIA_REVIEWER_OUTCOME && input.criteriaCount === 0) return undefined;
+  // A missing acceptance contract is a terminal failure at the floor, including when the outcome was bare not_attempted.
+  if (input.criteriaCount === 0 && (input.untasked === true || input.outcome === NO_CRITERIA_REVIEWER_OUTCOME)) return undefined;
   if (input.outcome !== "success") return `required-semantic-${input.outcome}`;
   if (input.criteriaCount <= 0 || input.verdicts === undefined || input.verdicts.length !== input.criteriaCount ||
       input.verdicts.some((value, i) => typeof value !== "boolean" && input.unable?.[i] === undefined)) {

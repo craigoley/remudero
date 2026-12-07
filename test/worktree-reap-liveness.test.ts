@@ -45,7 +45,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
 import {
   ACTIVITY_WALK_ENTRY_CAP,
   DEFAULT_PRUNE_GRACE_MS,
@@ -58,6 +61,10 @@ import {
 } from "#src/lib/worker.js";
 import { DEFAULT_LIVENESS_BOUND_MS } from "#src/lib/status.js";
 import type { Config } from "#src/lib/config.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 const MIN = 60_000;
 const ago = (mins: number) => new Date(Date.now() - mins * MIN);
