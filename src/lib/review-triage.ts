@@ -4,7 +4,7 @@ import {
 } from "./decision-model.js";
 import type { Config } from "./config.js";
 import { openLedgerUnion } from "./ledger-union.js";
-import { loadMounts, mountsPath, type DecisionCandidate } from "./mounts.js";
+import { loadMounts, loadMountsWithFallback, mountsPath, type DecisionCandidate, type Mounts } from "./mounts.js";
 import { INSTRUMENT_SURFACE } from "./review.js";
 import { decisionAnsweredTypedAnswers, scoreTypedAnswers, type TypedAnswerRow, type TypedAnswerScores } from "./typed-answer-scores.js";
 
@@ -86,9 +86,18 @@ export function reviewTriageInput(pr: ReviewTriagePullRequest): string {
     + JSON.stringify(evidence);
 }
 
-/** The decision_models rows of the checkout at `root`, in order: the candidates a triage asks. */
-export function reviewTriageCandidates(root: string): DecisionCandidate[] {
-  return Object.values(loadMounts(mountsPath(root)).decision_models ?? {});
+/**
+ * W1-T16244: the mounts table an operator review runs with: the checkout's own mounts table, else the install
+ * root's, as planCommand reads it (W1-T15901). A product checkout carries no mounts table, so `rmd plan`'s inline review
+ * of remudero-site #328 refused with MountsMissingError. With neither table the refusal names both paths.
+ */
+export function reviewMounts(root: string, fallbackRoot?: string): Mounts {
+  return fallbackRoot === undefined ? loadMounts(mountsPath(root)) : loadMountsWithFallback(root, fallbackRoot);
+}
+
+/** The decision_models rows of the checkout at `root` (else the install root's table), in order: the candidates a triage asks. */
+export function reviewTriageCandidates(root: string, fallbackRoot?: string): DecisionCandidate[] {
+  return Object.values(reviewMounts(root, fallbackRoot).decision_models ?? {});
 }
 
 /**

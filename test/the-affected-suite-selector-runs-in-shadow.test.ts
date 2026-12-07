@@ -1246,3 +1246,116 @@ test("W1-T9666: the ci-friction no-owner suite is selected for each recorded mis
     assert.ok(selection.suites.includes(suite), `${changed} must select ${suite} in the floor`);
   }
 });
+
+const triagePlanDepsSuite = "test/triage-plan-deps-seam.test.ts";
+const triagePlanDepsEdges = [
+  "src/lib/github-http-read.ts",
+  "src/lib/github-transport.ts",
+  "test/github/a-repeated-github-read-sends-its-etag.test.ts",
+  "test/github/an-unchanged-github-read-costs-none-of-the-rate-limit.test.ts",
+  "test/github/daemon-github-reads-share-one-in-process-client.test.ts",
+];
+/** The fixture tree plus the recorded suite and edges; the suite imports nothing, so only its rule selects it. */
+const triagePlanDepsFiles = (extra: Record<string, string> = {}) => new Map(Object.entries({
+  ...TREE,
+  [triagePlanDepsSuite]: "",
+  ...Object.fromEntries(triagePlanDepsEdges.map((edge) => [edge, "export {};\n"])),
+  ...extra,
+}));
+const selectTriagePlanDeps = (changed: string, files = triagePlanDepsFiles()) =>
+  selectAffectedSuites([changed], { files, pathReaders: [], symbolSuites: [] });
+
+test("W1-T13718: the selector covers the recorded suite for every recorded edge", () => {
+  for (const edge of triagePlanDepsEdges) {
+    const selection = selectTriagePlanDeps(edge);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(triagePlanDepsSuite), `${edge} must select the suite in the floor`);
+    assert.ok(selection.narrow?.includes(triagePlanDepsSuite), `${edge} must select the suite in the narrow arm`);
+  }
+  assert.ok(!selectTriagePlanDeps("src/a.ts").narrow?.includes(triagePlanDepsSuite), "an unrelated change must not select it");
+});
+
+test("W1-T13718: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  for (const edge of triagePlanDepsEdges) {
+    assert.deepEqual(shadowRecord(selectTriagePlanDeps(edge), [triagePlanDepsSuite]).failures, [
+      { file: triagePlanDepsSuite, floor: "selected", narrow: "selected" },
+    ], edge);
+  }
+});
+
+test("W1-T13718: the selector still selects every suite it selected before the repair", () => {
+  // An importer of both source edges, and the suite an earlier hand-written rule already ties to the transport.
+  const importer = "test/github-importer.test.ts";
+  const wallClock = "test/a-wall-clock-bound-declares-itself.test.ts";
+  const files = triagePlanDepsFiles({
+    "src/lib/github-http-read.ts": "export const read = 1;\n",
+    "src/lib/github-transport.ts": "export const transport = 1;\n",
+    [importer]: 'import "../src/lib/github-http-read.js";\nimport "../src/lib/github-transport.js";\n',
+    [wallClock]: "",
+  });
+  const withoutRepair = new Map(files);
+  withoutRepair.delete(triagePlanDepsSuite); // the rule is inert without its suite: the pre-repair selection
+  for (const edge of triagePlanDepsEdges) {
+    const before = selectTriagePlanDeps(edge, withoutRepair);
+    const after = selectTriagePlanDeps(edge, files);
+    const added = (suites: readonly string[]) => [...new Set([...suites, triagePlanDepsSuite])].sort();
+    assert.deepEqual(after.suites, added(before.suites), edge);
+    assert.deepEqual(after.narrow, added(before.narrow ?? []), edge);
+  }
+  assert.ok(selectTriagePlanDeps("src/lib/github-transport.ts", files).narrow?.includes(wallClock));
+  for (const edge of triagePlanDepsEdges.slice(0, 2)) {
+    assert.ok(selectTriagePlanDeps(edge, files).suites.includes(importer), edge);
+  }
+});
+
+const codexSolSuite = "test/routing/the-codex-sol-seats-lead-with-gpt-6-2-sol.test.ts";
+const cashDeploymentSuite = "test/a-cash-deployment-is-priced-shaped-and-bounded.test.ts";
+const terraRouterSuite = "test/routing/terra61-router-switch.test.ts";
+// Capture the prior selections from this fixture before adding the Codex Sol edges.
+const codexSolEdges = [
+  { path: ".remudero/mounts.yaml", floor: [cashDeploymentSuite], narrow: [cashDeploymentSuite] },
+  { path: "src/lib/cash-responses.ts", floor: [cashDeploymentSuite, terraRouterSuite, codexSolSuite], narrow: [] },
+  { path: "src/lib/inbox-bakeoff.ts", floor: [terraRouterSuite], narrow: [] },
+  { path: "src/lib/worker-provider.ts", floor: [cashDeploymentSuite, terraRouterSuite, codexSolSuite], narrow: [] },
+  { path: "src/lib/worker.ts", floor: [terraRouterSuite], narrow: [] },
+  { path: cashDeploymentSuite, floor: [cashDeploymentSuite], narrow: [cashDeploymentSuite] },
+  { path: terraRouterSuite, floor: [terraRouterSuite], narrow: [terraRouterSuite] },
+];
+
+function codexSolSelectorInput(): AffectedSuitesInput {
+  const code = codexSolEdges.map(({ path }) => path).filter((path) => path.endsWith(".ts"));
+  const files = new Map([codexSolSuite, ...code].map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T13655: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = codexSolSelectorInput();
+  for (const { path } of codexSolEdges) {
+    await t.test(path, () => {
+      const selection = selectAffectedSuites([path], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.narrow?.includes(codexSolSuite));
+    });
+  }
+});
+
+test("W1-T13655: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = codexSolSelectorInput();
+  for (const { path } of codexSolEdges) {
+    await t.test(path, () => {
+      const selection = selectAffectedSuites([path], input);
+      const { failures } = shadowRecord(selection, [codexSolSuite], { [codexSolSuite]: "failed" });
+      assert.deepEqual(failures, [{ file: codexSolSuite, floor: "selected", narrow: "selected", retry: "failed" }]);
+    });
+  }
+});
+
+test("W1-T13655: the selector still selects every suite it selected before the repair", () => {
+  const input = codexSolSelectorInput();
+  for (const { path, floor, narrow } of codexSolEdges) {
+    const selection = selectAffectedSuites([path], input);
+    assert.equal(selection.fullRun, false, path);
+    for (const suite of floor) assert.ok(selection.suites.includes(suite), `${path} lost ${suite} from the floor`);
+    for (const suite of narrow) assert.ok(selection.narrow?.includes(suite), `${path} lost ${suite} from narrow`);
+  }
+});
