@@ -1,12 +1,13 @@
 import { readFile as readTextFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
-import { tokenizer, tokTypes } from "acorn";
+import { parse, tokenizer, tokTypes, type AnyNode, type Pattern, type Program } from "acorn";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { CST, Parser } from "yaml";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
-type RenamePair = { old: string; next: string };
+/** `localTo` is set only when OLD was a function-local name wherever it was renamed: the repo paths of those files. */
+type RenamePair = { old: string; next: string; localTo?: readonly string[] };
 
 const STRING_LITERAL = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
 const SOURCE_TOKEN = new RegExp(`${STRING_LITERAL.source}|//[^\\n]*|/\\*[\\s\\S]*?\\*/|[A-Za-z_$][\\w$]*|\\s+|[^\\w\\s]`, "g");
@@ -144,7 +145,7 @@ const TYPE_KEYWORDS: ReadonlySet<SyntaxKind> = new Set([
 const VALUE_POSITION = /^(?:|\(|\[|,|=|\.|\?\.|\.\.\.|!|\?|;|\{|&&|\|\||\?\?|===?|!==?|\+|-|return|throw|await|yield|case|new|delete|void|typeof|in|of|const|let|var)$/;
 const CLOSERS: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{", ">": "<" };
 
-type NameToken = { text: string; name: "identifier" | "keyword" | false; typePosition: boolean };
+type NameToken = { text: string; name: "identifier" | "keyword" | false; typePosition: boolean; local?: boolean };
 
 /**
  * Whether each token sits in a type: inside `<…>`, inside a bracket opened in a type or after an annotation's `:`, on
@@ -266,7 +267,7 @@ export function renamePairs(diff: string): RenamePair[] {
 }
 
 function pairsInHunks(hunks: readonly SourceHunk[], before?: CodeByPath, after?: CodeByPath): RenamePair[] {
-  const pairs = new Map<string, RenamePair>();
+  const pairs = new Map<string, { pair: RenamePair; hunks: SourceHunk[] }>();
   const codeNames = (lines: readonly string[], numbers: readonly number[], source?: ReadonlyMap<number, NameToken[]>) =>
     lines.map((line, i) => {
       const tokens = source?.get(numbers[i]!) ?? nameTokens(line, false);
@@ -286,14 +287,155 @@ function pairsInHunks(hunks: readonly SourceHunk[], before?: CodeByPath, after?:
       const at = unmatched.findIndex((after) => (pair = renameTokenChange(before.tokens, after.tokens, true)) !== undefined);
       if (!pair) continue;
       unmatched.splice(at, 1);
-      pairs.set(pairKey(pair), pair);
+      const found = pairs.get(pairKey(pair)) ?? { pair, hunks: [] };
+      found.hunks.push(hunk);
+      pairs.set(pairKey(pair), found);
     }
   }
-  return [...pairs.values()];
+  return [...pairs.values()].map(({ pair, hunks: renamedIn }) => {
+    // Every removed use of OLD must be function-local at base. With no base tree, none is known to be.
+    const local = before !== undefined && renamedIn.every((hunk) =>
+      [...before.get(hunk.previousFile ?? hunk.file)!.values()].flat()
+        .every((token) => token.text !== pair.old || token.name === false || token.local === true));
+    return local ? { ...pair, localTo: [...new Set(renamedIn.flatMap((hunk) => [hunk.previousFile ?? hunk.file, hunk.file]))] } : pair;
+  });
+}
+
+type Scope = { parent?: Scope; inFunction: boolean; hoist?: Scope; names: Map<string, boolean> };
+
+/**
+ * Offsets of the identifiers that resolve to a parameter, or to a const, let, var, catch or loop binding declared inside
+ * a function body. Property, member, shorthand, import, export, function and class names are never recorded, and a source
+ * the parser cannot read answers none. TypeScript 7 ships no in-process parser, so acorn reads the type-stripped source.
+ */
+function functionLocalOffsets(path: string, source: string): Set<number> {
+  const offsets = new Set<number>();
+  if (!/\.[cm]?[jt]s$/i.test(path)) return offsets;
+  const code = /ts$/i.test(path) ? valueSyntax(source) : source;
+  if (code === undefined) return offsets;
+  let program: Program;
+  try {
+    program = parse(code, { ecmaVersion: "latest", sourceType: /\.c[jt]s$/i.test(path) ? "script" : "module" });
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return offsets; // Unread scope: every name in this file keeps the whole reader set.
+  }
+  const uses: Array<{ name: string; start: number; scope: Scope }> = [];
+  const child = (parent: Scope, inFunction = parent.inFunction): Scope => ({ parent, inFunction, hoist: parent.hoist, names: new Map() });
+  const bind = (pattern: Pattern, scope: Scope): void => {
+    if (pattern.type === "Identifier") scope.names.set(pattern.name, scope.inFunction);
+    else if (pattern.type === "ObjectPattern") {
+      for (const property of pattern.properties) bind(property.type === "RestElement" ? property.argument : property.value, scope);
+    } else if (pattern.type === "ArrayPattern") {
+      for (const element of pattern.elements) if (element) bind(element, scope);
+    } else if (pattern.type === "AssignmentPattern") bind(pattern.left, scope);
+    else if (pattern.type === "RestElement") bind(pattern.argument, scope);
+  };
+  const visitChildren = (node: AnyNode, scope: Scope): void => {
+    for (const value of Object.values(node).flat()) {
+      if (typeof (value as { type?: unknown } | null)?.type === "string") visit(value as AnyNode, scope);
+    }
+  };
+  const visit = (node: AnyNode, scope: Scope): void => {
+    switch (node.type) {
+      case "Identifier":
+        uses.push({ name: node.name, start: node.start, scope });
+        return;
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression": {
+        const own = child(scope, true);
+        own.hoist = own;
+        if (node.type !== "ArrowFunctionExpression" && node.id) {
+          (node.type === "FunctionDeclaration" ? scope : own).names.set(node.id.name, false);
+        }
+        for (const param of node.params) {
+          bind(param, own);
+          visit(param, own);
+        }
+        visit(node.body, own);
+        return;
+      }
+      case "ClassDeclaration":
+      case "ClassExpression": {
+        const own = child(scope);
+        if (node.id) (node.type === "ClassDeclaration" ? scope : own).names.set(node.id.name, false);
+        if (node.superClass) visit(node.superClass, own);
+        visit(node.body, own);
+        return;
+      }
+      case "VariableDeclaration":
+        for (const { id, init } of node.declarations) {
+          bind(id, node.kind === "var" ? scope.hoist! : scope);
+          visit(id, scope);
+          if (init) visit(init, scope);
+        }
+        return;
+      case "CatchClause": {
+        const own = child(scope);
+        if (node.param) {
+          bind(node.param, own);
+          visit(node.param, own);
+        }
+        visit(node.body, own);
+        return;
+      }
+      case "BlockStatement":
+      case "StaticBlock":
+      case "ForStatement":
+      case "ForInStatement":
+      case "ForOfStatement":
+      case "SwitchStatement":
+        visitChildren(node, child(scope));
+        return;
+      case "ImportDeclaration":
+        for (const specifier of node.specifiers) scope.names.set(specifier.local.name, false);
+        return;
+      case "MemberExpression":
+        visit(node.object, scope);
+        if (node.computed) visit(node.property, scope);
+        return;
+      case "Property":
+        // A shorthand spells a property name too, so only its default value is a use.
+        if (node.shorthand) {
+          if (node.value.type === "AssignmentPattern") visit(node.value.right, scope);
+          return;
+        }
+        if (node.computed) visit(node.key, scope);
+        visit(node.value, scope);
+        return;
+      case "MethodDefinition":
+      case "PropertyDefinition":
+        if (node.computed) visit(node.key, scope);
+        if (node.value) visit(node.value, scope);
+        return;
+      case "LabeledStatement":
+        visit(node.body, scope);
+        return;
+      case "BreakStatement":
+      case "ContinueStatement":
+      case "ExportSpecifier":
+      case "ExportAllDeclaration":
+      case "MetaProperty":
+        return;
+      default:
+        visitChildren(node, scope);
+    }
+  };
+  const top: Scope = { inFunction: false, names: new Map() };
+  top.hoist = top;
+  visit(program, top);
+  // Resolve after the walk, so a hoisted declaration owns the uses written above it.
+  for (const { name, start, scope } of uses) {
+    let owner: Scope | undefined = scope;
+    while (owner && !owner.names.has(name)) owner = owner.parent;
+    if (owner?.names.get(name)) offsets.add(start);
+  }
+  return offsets;
 }
 
 /** Project full-file tokens onto the changed Git lines. Portions of a multiline literal stay opaque. */
-function namesOnLines(path: string, source: string, changed: ReadonlySet<number>): Map<number, NameToken[]> {
+function namesOnLines(path: string, source: string, changed: ReadonlySet<number>, locals?: ReadonlySet<number>): Map<number, NameToken[]> {
   const { tokens, values } = producerTokens(path, source);
   const inferred = values === undefined ? typePositions(tokens) : undefined;
   const result = new Map<number, NameToken[]>();
@@ -309,7 +451,7 @@ function namesOnLines(path: string, source: string, changed: ReadonlySet<number>
         const from = Math.max(token.start, start), to = Math.min(tokenEnd, end);
         if (from >= to) continue;
         onLine.push(from === token.start && to === tokenEnd
-          ? classifyName(token, values, inferred?.[i] ?? false)
+          ? { ...classifyName(token, values, inferred?.[i] ?? false), local: locals?.has(token.start) }
           : { text: source.slice(from, to), name: false, typePosition: false });
       }
       result.set(index + 1, onLine);
@@ -332,12 +474,16 @@ async function renamePairsInTrees(diff: string, readBefore: ReadSource, readAfte
     }
   }
   // Read each changed source file once per side. Within a side, keep the Git reads sequential.
-  const load = async (side: typeof before, read: ReadSource): Promise<CodeByPath> => {
+  const load = async (side: typeof before, read: ReadSource, localsOf?: typeof functionLocalOffsets): Promise<CodeByPath> => {
     const result = new Map<string, Map<number, NameToken[]>>();
-    for (const [file, lines] of side) result.set(file, namesOnLines(file, await read(file), lines));
+    for (const [file, lines] of side) {
+      const source = await read(file);
+      result.set(file, namesOnLines(file, source, lines, localsOf?.(file, source)));
+    }
     return result;
   };
-  const [oldCode, newCode] = await Promise.all([load(before, readBefore), load(after, readAfter)]);
+  // Only the base tree says what scope OLD had.
+  const [oldCode, newCode] = await Promise.all([load(before, readBefore, functionLocalOffsets), load(after, readAfter)]);
   return pairsInHunks(hunks, oldCode, newCode);
 }
 
@@ -586,20 +732,38 @@ function literalLines(path: string, source: string, old: string): number[] {
   return [...lines];
 }
 
+const escapeRegex = (text: string): string => text.replace(/[\\^$.|?*+()[\]{}]/g, "\\$&");
+
+/**
+ * Whether a reader's text names one of these files: by repo path with or without its extension, or by file stem as an
+ * import specifier spells it (`./a.js`, `"a.js"`, `./a`). A regex literal's `\/` and `\.` read as `/` and `.`.
+ */
+function namesAnyPath(source: string, repoPaths: readonly string[]): boolean {
+  const text = source.replace(/\\+(?=[./])/g, "");
+  return repoPaths.some((path) => {
+    const bare = path.replace(/\.[^./]+$/, "");
+    const stem = escapeRegex(bare.slice(bare.lastIndexOf("/") + 1));
+    return new RegExp(`${escapeRegex(bare)}(?![\\w$-])|(?<![\\w$.-])${stem}\\.[cm]?[jt]sx?(?![\\w$])|/${stem}(?=["'\`])`).test(text);
+  });
+}
+
 export async function renameDodgeRefusal({ pairs, changedPaths, readFile, listReaders }: RenameDodgeInput): Promise<string | undefined> {
-  const locations = new Map<string, string[]>();
+  const locations = new Map<string, Array<{ at: string; source: string }>>();
   const refusals: string[] = [];
-  for (const { old, next } of pairs) {
+  for (const { old, next, localTo } of pairs) {
     let readers = locations.get(old);
     if (!readers) {
       readers = [];
       for (const path of await listReaders(old)) {
         if (changedPaths.has(path) || !/^(test|scripts)\//.test(path)) continue;
-        for (const line of literalLines(path, await readFile(path), old)) readers.push(`${path}:${line}`);
+        const source = await readFile(path);
+        for (const line of literalLines(path, source, old)) readers.push({ at: `${path}:${line}`, source });
       }
       locations.set(old, readers);
     }
-    if (readers.length > 0) refusals.push(`${old} → ${next} leaves an unchanged reader at ${readers.join(", ")}`);
+    // A function-local name is out of reach of a reader that never names its file.
+    const reaching = localTo ? readers.filter(({ source }) => namesAnyPath(source, localTo)) : readers;
+    if (reaching.length > 0) refusals.push(`${old} → ${next} leaves an unchanged reader at ${reaching.map(({ at }) => at).join(", ")}`);
   }
   return refusals.length === 0 ? undefined : `${CENSUS_RENAME_DODGE} ${refusals.join("; ")}`;
 }
@@ -609,7 +773,7 @@ export async function renameDodgeRefusal({ pairs, changedPaths, readFile, listRe
  * It is never narrower than {@link wholeNameAt}, so a short name reads only the files that may spell it whole.
  */
 function wholeNamePattern(old: string): string {
-  return `(^|[^A-Za-z0-9_$]|\\\\[A-Za-z])${old.replace(/[\\^$.|?*+()[\]{}]/g, "\\$&")}($|[^A-Za-z0-9_$])`;
+  return `(^|[^A-Za-z0-9_$]|\\\\[A-Za-z])${escapeRegex(old)}($|[^A-Za-z0-9_$])`;
 }
 
 type Git = (args: string[], input?: string) => Promise<string>;
