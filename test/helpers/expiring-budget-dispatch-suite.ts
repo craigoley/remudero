@@ -140,6 +140,14 @@ export function aDrainingPassSizesExtraLanesFromMeasuredSpend(): void {
   assert.equal(result.extraLanes, expected);
   assert.equal(result.providers[0].per_build_cost, 1);
   assert.equal(result.providers[0].build_length_hours, 0.5);
+  // A reading older than the flow window stands only until a newer one arrives, in whatever order the rows were read.
+  const stale = (usedPercent: number, at: number) => {
+    const old = codex(usedPercent, 9);
+    return assignment([old], selectWorkerProvider([old]), at);
+  };
+  assert.equal(expiringBudgetAdmission([stale(60, -3), stale(65, -2)], now, admissionOptions).providers[0].used_percent, 65);
+  const withHistory = expiringBudgetAdmission([stale(60, -3), stale(65, -2), ...rows, stale(62, -2.5)], now, admissionOptions);
+  assert.deepEqual([withHistory.extraLanes, withHistory.providers[0].used_percent], [expected, 70]);
   const queueAdmission = drainingReading();
   assert.equal(queueAdmission.tier, "draining");
   assert.equal(laneDispatchBudget({ laneCount: 3, queueAdmission }), 1);
