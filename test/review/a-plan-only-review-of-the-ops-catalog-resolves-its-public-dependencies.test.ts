@@ -13,6 +13,11 @@ import { withGhShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const ID = "OPS-T900001";
+// Each lint-plan child loads src/run-task.ts through tsx; under a loaded host one takes minutes
+// (test/plan/the-plan-lint-checks-a-plan-that-lives-apart-from-its-code.test.ts bounds its child at 240 s).
+// The test that runs two of them carries its own bound instead of the fast tier's 120 s default.
+const CHILD_TIMEOUT_MS = 240_000;
+const TWO_CHILDREN_TIMEOUT_MS = 2 * CHILD_TIMEOUT_MS + 120_000;
 const CLEAN: PlanLintOutcome = { ran: true, label: "fixture", checked: 0, violations: [] };
 function unexpected(): never { throw new Error("unexpected review dependency"); }
 
@@ -66,8 +71,8 @@ async function lintChild(f: ReturnType<typeof fixture>, codeRoot?: string) {
     "--repo-root", f.dir, "--plan", join(f.dir, "plan", "tasks.yaml"), "--base", f.base,
     ...(codeRoot === undefined ? [] : ["--code-root", codeRoot])];
   const result = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, argv, { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, RMD_SELF_SYNC_DONE: "1", XDG_CONFIG_HOME: f.root } });
+    const child = spawn(process.execPath, argv, { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"], timeout: CHILD_TIMEOUT_MS,
+      env:{ ...process.env, RMD_SELF_SYNC_DONE: "1", XDG_CONFIG_HOME: f.root } });
     let output = "";
     child.stdout.setEncoding("utf8").on("data", text => { output += text; });
     child.stderr.setEncoding("utf8").on("data", text => { output += text; });
@@ -147,7 +152,7 @@ test("a satellite plan-only review lints with the reviewer checkout as code root
     headTaskRepos: ["remudero-site", "remudero"], reviewerCheckout: REPO_ROOT }), REPO_ROOT);
 });
 
-test("an ops plan-only review whose record depends on a public task passes", async t => {
+test("an ops plan-only review whose record depends on a public task passes", { timeout: TWO_CHILDREN_TIMEOUT_MS }, async t => {
   const dependency = loadPlan(join(REPO_ROOT, "plan", "tasks.yaml")).tasks[0]!.id;
   const f = fixture(t, "remudero", dependency);
   // Materialization supplies the head plan to lint-plan; the command's earlier scan used the head object.
