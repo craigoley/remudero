@@ -1318,7 +1318,7 @@ export interface SuiteRegistryTarget {
  * W1-T3525 keeps this default independent of any registry lookup. Every named target, this repo included, is read
  * from `contracts/target-profiles.json` (W1-T15818).
  */
-const SUITE_ROOTS: readonly SuiteRoot[] = [{ root: "test/", runner: "node" }];
+const SUITE_ROOTS = [{ root: "test/", runner: "node" }] satisfies readonly SuiteRoot[];
 
 /** Whether `roots` is the default's shape, which takes the default's path matcher and node bare-title arm. */
 function isDefaultSuite(roots: readonly SuiteRoot[]): boolean {
