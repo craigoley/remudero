@@ -1566,14 +1566,43 @@ export function releaseTestSlotForOwner(path: string, request: OwnerReleaseReque
 /** Every container this host's docker daemon knows, running or stopped, or why that list is incomplete. */
 export type ContainerCensus = { complete: true; ids: string[]; hostnames: string[] } | { complete: false; reason: string };
 
-/** The default census: `docker ps -aq --no-trunc`, then each container's configured hostname. Any failure is incomplete. */
+/**
+ * The default census: `docker ps -aq --no-trunc`, then each container's configured hostname. W1-T16277: a container
+ * that exits and is removed between the listing and `docker inspect` is reported by inspect as "no such object"; that
+ * id is gone, not unknown, so it is dropped, and the listing is read once more: the census is complete only when every
+ * id in the second listing was inspected. Any other failure, or an id first seen in the second listing, is incomplete.
+ */
 export function dockerContainerCensus(run: (args: string[]) => string = args =>
   execFileSync("docker", args, { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] })): ContainerCensus {
-  try {
+  const list = (): string[] | undefined => {
     const ids = run(["ps", "-aq", "--no-trunc"]).split("\n").map(line => line.trim()).filter(Boolean);
-    if (!ids.every(id => /^[0-9a-f]{64}$/.test(id))) return { complete: false, reason: "docker ps printed a line that is not a full container id" };
-    const hostnames = ids.length === 0 ? [] : run(["inspect", "--format", "{{.Config.Hostname}}", ...ids]).split("\n").map(line => line.trim()).filter(Boolean);
+    return ids.every(id => /^[0-9a-f]{64}$/.test(id)) ? ids : undefined;
+  };
+  const lines = (text: string): string[] => text.split("\n").map(line => line.trim()).filter(Boolean);
+  try {
+    const listed = list();
+    if (listed === undefined) return { complete: false, reason: "docker ps printed a line that is not a full container id" };
+    let ids = listed;
+    let hostnames: string[];
+    try {
+      hostnames = ids.length === 0 ? [] : lines(run(["inspect", "--format", "{{.Config.Hostname}}", ...ids]));
+    } catch (error) {
+      const { stdout, stderr } = error as { stdout?: unknown; stderr?: unknown };
+      const errText = typeof stderr === "string" ? stderr : "";
+      const gone = new Set([...errText.matchAll(/no such object: ([0-9a-f]{64})\b/gi)].map(m => m[1]!.toLowerCase()));
+      const otherErrors = lines(errText).filter(line => !/no such object: [0-9a-f]{64}\b/i.test(line));
+      if (gone.size === 0 || otherErrors.length > 0 || typeof stdout !== "string") throw error;
+      ids = ids.filter(id => !gone.has(id));
+      hostnames = lines(stdout);
+    }
     if (hostnames.length !== ids.length) return { complete: false, reason: `docker inspect named ${hostnames.length} hostname(s) for ${ids.length} container(s)` };
+    if (ids.length < listed.length) {
+      const relisted = list();
+      if (relisted === undefined) return { complete: false, reason: "docker ps printed a line that is not a full container id" };
+      const inspected = new Set(ids);
+      const unseen = relisted.filter(id => !inspected.has(id));
+      if (unseen.length > 0) return { complete: false, reason: `docker ps listed ${unseen.length} container(s) that were not inspected` };
+    }
     return { complete: true, ids, hostnames };
   } catch (error) { return { complete: false, reason: `docker census failed: ${String(error)}` }; }
 }
