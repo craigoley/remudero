@@ -268,7 +268,8 @@ test("W1-T16314 criterion 5: with no open incident or an unreadable state file, 
   for (const [name, arrange] of states) {
     rmSync(path, { recursive: true, force: true });
     arrange();
-    assert.deepEqual(await refusedReviewerModels(stateDir), [], name);
+    // A plain array, not a promise: the sweep awaits nothing more, so its passes interleave as without this read.
+    assert.deepEqual(refusedReviewerModels(stateDir), [], name);
     const review = await spawn(root);
     assert.equal(review.model, DIVERGED, name);
     assert.equal(review.codexReads[0]?.refusedModels, undefined, name);

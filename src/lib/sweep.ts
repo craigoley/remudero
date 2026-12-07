@@ -33638,10 +33638,12 @@ async function runSweepPinned(
       // A run that names an exclusion keeps exactly that one; its row still records the history the sticky reader saw.
       // C5: the rotated union, read once a pass; when part of it is unread the review keeps no provider and the row says so.
       const history = await (stickyHistoryRead ??= readStickyReviewerHistory(deps.ledgerPath));
+      stickyRefusedRead ??= refusedReviewerModels(dirname(deps.ledgerPath)); // W1-T16314: a plain array while none is open,
+      const refused = Array.isArray(stickyRefusedRead) ? stickyRefusedRead : await stickyRefusedRead; // so no added yield
       const sticky = history === undefined
         ? { reason: "the reviewer history across ledger rotations is unread" } as ReturnType<typeof stickyReviewerExclusion>
         : stickyReviewerExclusion({ prUrl: pr.prUrl, headSha: pr.headSha, taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber) },
-          history.rows, history.torn, await (stickyRefusedRead ??= refusedReviewerModels(dirname(deps.ledgerPath))));
+          history.rows, history.torn, refused);
       const runExclusion = [...excludedProviders];
       if (runExclusion.length === 0) excludedProviders.push(...(sticky.excludeProviders ?? []));
       const stickyLine: LedgerLine = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: STICKY_REVIEWER_STEP,

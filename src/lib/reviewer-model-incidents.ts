@@ -6,7 +6,7 @@
  * A leaf: it reads the state file directly, never through reviewer-health.ts or reviewer-calibration.ts, which both
  * reach sweep.ts (an import cycle for worker.ts and sweep.ts).
  */
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ledgerRowsFor } from "./ledger-union.js";
 
@@ -28,10 +28,10 @@ const HEALTH_FILENAME = "reviewer-health.json";
 const CALIBRATION_RESULT_STEP = "review.calibration.result";
 
 /** The open model incidents. A missing file holds none; an unreadable one is logged and holds none. */
-async function openIncidents(stateDir: string): Promise<OpenIncident[]> {
+function openIncidents(stateDir: string): OpenIncident[] {
   let incidents: unknown;
   try {
-    incidents = (JSON.parse(await readFile(join(stateDir, HEALTH_FILENAME), "utf8")) as { modelIncidents?: unknown } | null)?.modelIncidents;
+    incidents = (JSON.parse(readFileSync(join(stateDir, HEALTH_FILENAME), "utf8")) as { modelIncidents?: unknown } | null)?.modelIncidents;
   } catch (error) {
     // Routing proceeds as with no incident; only a file that exists and cannot be read is worth a line.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -63,9 +63,17 @@ function decidesInFavour(row: Record<string, unknown>, incident: OpenIncident): 
   });
 }
 
-export async function refusedReviewerModels(stateDir: string): Promise<RefusedReviewerModel[]> {
-  const open = await openIncidents(stateDir);
-  if (open.length === 0) return [];
+/**
+ * A plain empty array, never a promise, while no incident is open: the sweep's dispatch walk then yields no more often
+ * than it did without this read, so concurrent passes interleave as before. Only an open incident reads the ledger.
+ */
+export function refusedReviewerModels(stateDir: string): RefusedReviewerModel[] | Promise<RefusedReviewerModel[]> {
+  const open = openIncidents(stateDir);
+  return open.length === 0 ? [] : undecidedIncidents(stateDir, open);
+}
+
+/** The open incidents no calibration result row has decided in the model's favour. */
+async function undecidedIncidents(stateDir: string, open: OpenIncident[]): Promise<RefusedReviewerModel[]> {
   const { rows, unread } = await ledgerRowsFor(stateDir, { steps: [CALIBRATION_RESULT_STEP] });
   // An unread file may hold the deciding row. Until it is read nothing lifts the refusal, and the line says why.
   if (unread.length > 0) console.error(JSON.stringify({ event: "worker.reviewer_model_calibration_unread", unread }));
