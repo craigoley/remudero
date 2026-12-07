@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import type { Config } from "#src/lib/config.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { reapStaleWorktrees, runAdhocLaneReapRung, writeRunLock } from "#src/lib/worker.js";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 function fixture() {
   const root = makeTempDir("async-lane-size");

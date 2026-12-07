@@ -16,11 +16,18 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 
 import type { Config } from "#src/lib/config.js";
 import type { WorktreeReapSummary } from "#src/lib/worker.js";
 import { logWorktreeReapBootSurvey } from "#src/run-task.js";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 const CONFIG = { root: "/nonexistent-repo-root-for-wiring-test" } as never;
 
