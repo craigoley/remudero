@@ -3,6 +3,7 @@ import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stringify } from "yaml";
+import { inboxDraftExampleFragmentYaml, lintDraftedFragment, lintDraftedFragmentWithRepair } from "#src/lib/inbox.js";
 import { shardShapeViolations } from "#src/lib/task-linter.js";
 import {
   loadPlan, loadPlanQuarantiningDuplicates, mergePlanBlobs,
@@ -49,6 +50,13 @@ test("W1-T13460 criterion 1: invalid verify kinds refuse without record text and
   for (const [kind, verify] of invalidValues) {
     const input = blob("input.yaml", record("TEST-T1", { verify }));
     assert.throws(() => parseTasksFromYaml(input.text, input.label), verifyError("TEST-T1", kind));
+
+    // The inbox draft producer must still get the raw value so its shard-shape lint can guide repair.
+    const draftViolations = lintDraftedFragment(input.text, "P-verify");
+    assert.ok(draftViolations.some(violation => violation.check === "shard-shape"),
+      `${kind} reaches inbox draft lint`);
+    assert.ok(!draftViolations.some(violation => violation.check === "draft-parse"),
+      `${kind} is not collapsed into draft-parse`);
   }
   const omitted = parseTasksFromYaml(blob("valid.yaml", record("TEST-T1")).text, "valid.yaml")[0]!;
   for (const verify of ["auto", "human", null]) {
@@ -56,6 +64,14 @@ test("W1-T13460 criterion 1: invalid verify kinds refuse without record text and
     assert.deepEqual(parsed, { ...omitted, verify: verify ?? "auto" });
   }
   assert.equal(omitted.verify, "auto");
+
+  // Reproduce the reported producer path: manual is linted, then repaired before the draft retries.
+  const dirtyDraft = inboxDraftExampleFragmentYaml().replace("verify: auto", "verify: manual");
+  assert.notEqual(dirtyDraft, inboxDraftExampleFragmentYaml(), "fixture: the example draft has verify: auto");
+  const repairedDraft = lintDraftedFragmentWithRepair(dirtyDraft, "P-verify", "STAMP: verify repair");
+  assert.ok(repairedDraft.violations.every(violation => violation.check !== "draft-parse"));
+  assert.ok(repairedDraft.repaired.includes("verify:NEW-1"), "the draft rung repairs the malformed verify");
+  assert.match(repairedDraft.fragmentYaml, /verify: auto/);
 });
 
 test("lint parsing preserves malformed verify values for shard-shape diagnostics and draft repair", async () => {
