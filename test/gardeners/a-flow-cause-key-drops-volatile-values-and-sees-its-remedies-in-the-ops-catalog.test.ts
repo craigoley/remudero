@@ -61,6 +61,25 @@ test("a sibling remedy under another minute value holds its cause", () => {
   assert.equal(read([], [{ step: FLOW_LADDER.escalatedStep, issue_url: "https://github.com/fixture/public/issues/100", origin: oldOrigin }]).ladder[0]?.state, "escalated");
 });
 
+test("W1-T16234 criterion 2: the latest terminal sibling under another minute value is top, not the highest rung", () => {
+  const rows = [disposed(1, ago(4), pending(10), "awaiting-ci"), disposed(1, ago(2), pending(10), "awaiting-ci"),
+    disposed(2, ago(1), pending(-3), "awaiting-ci"), disposed(2, ago(0), pending(-3), "awaiting-ci")];
+  const episodes = episodesOf(rows, new Map(), NOW).map(e => ({ ...e, eligible: true }));
+  const read = (tasks: Parameters<typeof ladderOf>[3]) => ladderOf(FLOW_LADDER, episodes, [], tasks, NOW);
+  const mergedLater = { id: "W1-T9011", origin: oldOrigin, status: "queued", retired: false, files: [], mergedAt: ago(2) };
+  const retiredEarlier = { id: "W1-T9010", origin: `flow-blocker:awaiting-ci:${pending(8)}#r2`, status: "blocked", retired: true,
+    files: [], reopensAt: ago(10) };
+  // The r2 sibling retired before the r1 sibling merged, so the merged one is measured; no rung-3 escalation follows.
+  const crossed = read([retiredEarlier, mergedLater]);
+  const row = crossed.ladder.find(r => r.cause === pendingKey);
+  assert.deepEqual([row?.state, row?.rung, row?.effect?.before.k], ["measuring", 1, 2]);
+  assert.equal(crossed.next, undefined);
+  // One origin's own ladder keeps origin/main's choice: its highest rung, here retired with no date, holds the cause.
+  const sameOrigin = read([{ ...retiredEarlier, origin: `${oldOrigin}#r2`, reopensAt: undefined }, mergedLater]);
+  assert.deepEqual(sameOrigin.ladder.map(r => [r.cause, r.state, r.rung]), [[pendingKey, "retired", 2]]);
+  assert.equal(sameOrigin.next, undefined);
+});
+
 function shard(id: string, reason: string, retired = false): string {
   return `- id: ${id}
   title: fixture remedy
@@ -78,7 +97,9 @@ ${retired ? "  retirement: retired\n" : ""}`;
 const REPOSITORY = "fixture/ops";
 const OPS_REPO_API = `repos/${REPOSITORY}`;
 
-function opsRoutes(text: string) {
+type MergedPr = { body: string; headRefName: string; mergedAt: string };
+
+function opsRoutes(text: string, merged: MergedPr[] = []) {
   const commit = "1".repeat(40), root = "2".repeat(40), plan = "3".repeat(40);
   const blob = createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
   const routes = {
@@ -89,7 +110,8 @@ function opsRoutes(text: string) {
     [`${OPS_REPO_API}/git/trees/${plan}`]: { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] },
     [`${OPS_REPO_API}/git/blobs/${blob}`]: { sha: blob, encoding: "base64", size: Buffer.byteLength(text), content: Buffer.from(text).toString("base64") },
   };
-  return Object.entries(routes).reverse().map(([when, body]) => ({ when, stdout: JSON.stringify(body) }));
+  return [{ when: "graphql", stdout: JSON.stringify({ data: { repository: { pullRequests: { nodes: merged } } } }) },
+    ...Object.entries(routes).reverse().map(([when, body]) => ({ when, stdout: JSON.stringify(body) }))];
 }
 
 function gardenFixture(t: TestContext, reasons: string[], publicShard?: string, mergedId?: string) {
@@ -144,6 +166,35 @@ test("an ops-held flow remedy holds its cause and an unreadable catalog drafts n
     writeFileSync(destination, "not JSON");
     await assert.rejects(async () => read(), /destination-unreadable/);
     assert.deepEqual(logs.at(-1), { step: "flow.origins_degraded", reason: "destination-unreadable" });
+  });
+});
+
+test("W1-T16234 criterion 3: an ops remedy is credited from its merged public PR's exact trailer or run branch", async t => {
+  const byBody = "required checks red", byBranch = "lint-plan failed", byProse = "proof-discrimination failed on <sha>";
+  const records = shard("W1-T9004", byBody) + shard("W1-T9005", byBranch) + shard("W1-T9006", byProse);
+  const { deps, logs, read } = gardenFixture(t, [byBody, byBranch, byProse]);
+  writeFileSync(join(deps.stateDir, "plan-destination.json"), JSON.stringify({ repository: REPOSITORY, kinds: ["task"] }));
+  const at = ago(2, deps.clock!.now());
+  const merged = [
+    { body: "fix: land it\n\nRemudero-Task: W1-T9004\n", headRefName: "hand-9004", mergedAt: at },
+    { body: "fix: land it", headRefName: "run-W1-T9005-1796585527640", mergedAt: at },
+    { body: "names W1-T9006 in prose\nRemudero-Task: W1-T90061\n", headRefName: "run-unfiled-1796585527640", mergedAt: at },
+  ];
+  await withGhShim(opsRoutes(records, merged), async shim => {
+    const states = (inv: Awaited<ReturnType<typeof read>>) => Object.fromEntries(inv.ladder.map(row => [row.cause, row.state]));
+    const credited = await read();
+    assert.deepEqual(states(credited), {
+      [`own-red:${byBody}`]: "measuring", [`own-red:${byBranch}`]: "measuring", [`own-red:${byProse}`]: "in_progress" });
+    assert.equal(credited.ladder.find(row => row.cause === `own-red:${byBranch}`)?.effect?.before.k, 2);
+    assert.equal(credited.next, undefined);
+    assert.ok(shim.calls().some(call => call.includes("graphql") && call.includes("states:MERGED")));
+
+    // An unreadable PR window credits nothing: every uncredited ops remedy still holds its cause.
+    shim.addRoute({ when: "graphql", stderr: "HTTP 502 fixture refusal", exit: 1 });
+    const held = await read();
+    assert.deepEqual(Object.values(states(held)), ["in_progress", "in_progress", "in_progress"]);
+    assert.equal(held.next, undefined);
+    assert.deepEqual(logs.at(-1), { step: "flow.origins_degraded", reason: "ops-merge-credit-unreadable" });
   });
 });
 

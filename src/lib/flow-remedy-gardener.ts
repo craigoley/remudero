@@ -7,10 +7,10 @@ import { bodyCreditedMergeTimes, ciFrictionRecordVerdict, ciFrictionRecencyWeigh
 import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, CI_FRICTION_ESCALATE_RUNG, type CiFrictionRemedyTask, type OwnerSearch, type RemedyEffect } from "./ci-friction-remedy.js";
 import type { Escalation } from "./escalate.js";
 import { rowPrNumber } from "./fix-progress-judge.js";
-import { measureRemedy, prHoursMetric, REMEDY_WIDENED_BEFORE_WINDOW_MS } from "./remedy-effect.js";
+import { measureRemedy, prHoursMetric, REMEDY_WIDENED_BEFORE_WINDOW_MS, runBranchTaskId } from "./remedy-effect.js";
 import { slug } from "./feedback-docket.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
-import { ghExec } from "./github-transport.js";
+import { ghExec, ghTextAsync } from "./github-transport.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { createHash } from "node:crypto";
 import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
@@ -544,7 +544,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
     const key = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
     const rung = Number(parsed[2] ?? 1);
-    return { key, rung, origin: originOf(kind, key, rung) };
+    return { key, rung, origin: originOf(kind, key, rung), lineage: parsed[1]! };
   };
   const siblings = tasks.flatMap(task => {
     const classified = classifyOrigin(task.origin);
@@ -560,8 +560,13 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
   const terminalAt = (task: RetirementDated & CiFrictionRemedyTask) => Date.parse(task.mergedAt ?? task.reopensAt ?? "") || 0;
   for (const price of candidates) {
     const mine = siblings.filter(t => t.key === price.key);
-    const newest = mine.sort((a, b) => b.rung - a.rung || terminalAt(b.task) - terminalAt(a.task)
-      || b.task.id.localeCompare(a.task.id, undefined, { numeric: true }))[0];
+    // One origin's own ladder keeps origin/main's top, its highest rung. Across origins that differ only in a volatile
+    // value, the latest merge or retirement is top, so an older retired rung never outranks a newer merged sibling.
+    const ranked = mine.sort((a, b) => b.rung - a.rung || terminalAt(b.task) - terminalAt(a.task)
+      || b.task.id.localeCompare(a.task.id, undefined, { numeric: true }));
+    const newest = ranked.filter((sibling, i) => ranked.findIndex(other => other.lineage === sibling.lineage) === i)
+      .sort((a, b) => terminalAt(b.task) - terminalAt(a.task) || b.rung - a.rung
+        || b.task.id.localeCompare(a.task.id, undefined, { numeric: true }))[0];
     const top = newest?.task;
     let rung = newest?.rung ?? 1;
     let state = "draft";
@@ -786,13 +791,32 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
   };
 }
 
+/** W1-T16234: `task id -> merge time` from one window of merged public PRs: an exact `Remudero-Task:` line in the PR
+ *  body, or a `run-<id>-<epoch>` head branch. The earliest merge wins, as in mergeCredit. A malformed answer throws. */
+function mergedPrCredits(response: unknown): Map<string, string> {
+  const nodes = (response as { data?: { repository?: { pullRequests?: { nodes?: unknown } } } } | null)?.data?.repository?.pullRequests?.nodes;
+  if ((response as { errors?: unknown } | null)?.errors !== undefined || !Array.isArray(nodes)) throw new Error("merged PR window unreadable");
+  const credits = new Map<string, string>();
+  for (const node of nodes as Array<{ body?: unknown; headRefName?: unknown; mergedAt?: unknown }>) {
+    const at = typeof node?.mergedAt === "string" ? Date.parse(node.mergedAt) : NaN;
+    if (!Number.isFinite(at)) continue;
+    const trailers = [...String(node.body ?? "").matchAll(/^Remudero-Task:[ \t]*(W[0-9]+-T[0-9]+)[ \t]*$/gm)].map(match => match[1]!);
+    const branch = runBranchTaskId(String(node.headRefName ?? ""))?.taskId;
+    for (const id of [...trailers, ...(branch ? [branch] : [])]) {
+      const prior = credits.get(id);
+      if (prior === undefined || Date.parse(prior) > at) credits.set(id, node.mergedAt as string);
+    }
+  }
+  return credits;
+}
+
 /** W1-T5538: prices observed PR waits and files one admitted remedy for an unowned or uncleared cause. */
 export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): GardenSpec<"draft", Inventory, FlowAction, GardenCheckout> {
   const clock = deps.clock ?? systemClock;
-  const inventory = (fileable?: LadderFileable, opsPlan?: Plan): Inventory => {
+  const inventory = (fileable?: LadderFileable, opsPlan?: Plan, opsRead?: CiFrictionPlanState): Inventory => {
     const records = sources.ledgerRecords ? sources.ledgerRecords()
       : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, ...FLOW_ROUND_STEPS]);
-    const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan);
+    const plan = opsRead ?? (sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan));
     if (plan.degraded) deps.log("flow.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable?.length) throw new Error(`flow plan shards unreadable: ${plan.unreadable.join(", ")}`);
     // W1-T13524 criterion 2: an unowned PR's rows after its merge or close charge nothing, so its outcome is read too.
@@ -821,12 +845,31 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
     deps.log("flow.origins_degraded", { reason: `ops-${live.outcome}; using last good snapshot` });
     return kept.plan;
   };
+  // An ops remedy's build lands in this public repository. A merge its squash body does not credit is read from the
+  // merged PR's exact trailer or run branch; an unreadable window credits nothing, so the remedy still holds its cause.
+  const creditOpsMerges = async (plan: CiFrictionPlanState, opsPlan: Plan): Promise<CiFrictionPlanState> => {
+    const opsIds = new Set(opsPlan.tasks.map(task => task.id));
+    const open = plan.tasks.filter(task => task.path === undefined && opsIds.has(task.id) && !task.retired && !task.mergedAt);
+    if (!open.length) return plan;
+    const query = `query{repository(owner:${JSON.stringify(sources.owner)},name:${JSON.stringify(sources.repo)}){pullRequests(first:100,states:MERGED,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{body headRefName mergedAt}}}}`;
+    try {
+      const credits = mergedPrCredits(JSON.parse(await ghTextAsync(["api", "graphql", "-f", `query=${query}`], { timeout: 60_000 })));
+      for (const task of open) {
+        const at = credits.get(task.id);
+        if (at) task.mergedAt = at;
+      }
+    } catch (error) {
+      deps.log("flow.origins_degraded", { reason: "ops-merge-credit-unreadable", error: String(error) });
+    }
+    return plan;
+  };
   const spec = ladderGardenSpec(deps, {
     kind: FLOW_LADDER, sources,
     inventory: fileable => needsOpsRead() ? opsUnavailable("ops-async-read-required") : inventory(fileable),
     inventoryAsync: async fileable => {
       const opsPlan = await readOpsPlan();
-      const ordinary = inventory(fileable, opsPlan);
+      const opsRead = opsPlan ? await creditOpsMerges(readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan), opsPlan) : undefined;
+      const ordinary = inventory(fileable, opsPlan, opsRead);
       if (!enabled) return ordinary;
       try {
         const report = await observeAdmissionFlow(deps, admission);
