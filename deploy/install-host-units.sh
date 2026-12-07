@@ -2533,8 +2533,9 @@ if [ "$FLEET_CRON" = 1 ]; then
 
   # The census: any line that is not one of the rows and still runs a repo script out of a checkout
   # that is not the converged install. Reported, never rewritten, so a hand-added line is visible.
-  FLEET_CD_RE='(^|[[:space:];])cd[[:space:]]+(/[^[:space:];&|]+)[[:space:]]*&&'
-  FLEET_REL_SCRIPT_RE='(^|[[:space:];&|])((scripts|deploy)/[^[:space:];&|"]+|bin/rmd)([[:space:];&|]|$)'
+  # `cd <dir> &&` or `cd <dir>;`, the dir optionally quoted; the script optionally `./`-prefixed.
+  FLEET_CD_RE='(^|[[:space:];])cd[[:space:]]+["'"'"']?(/[^[:space:];&|"'"'"']+)["'"'"']?[[:space:]]*(&&|;)'
+  FLEET_REL_SCRIPT_RE='(^|[[:space:];&|])(\./)?((scripts|deploy)/[^[:space:];&|"'"'"']+|bin/rmd)([[:space:];&|]|$)'
   while IFS= read -r fleet_line; do
     [ -n "$fleet_line" ] || continue
     fleet_is_row=0
@@ -2543,13 +2544,13 @@ if [ "$FLEET_CRON" = 1 ]; then
       case "$fleet_line" in *"$ROW_NEEDLE"*) fleet_is_row=1 ;; esac
     done
     [ "$fleet_is_row" = 0 ] || continue
-    # W1-T16304: `cd <checkout> && ... scripts/x` runs a repo script by a RELATIVE path, which the absolute-token
-    # scan below never sees (the hand-installed test-slot sweep ran a frozen clone for days that way). Such a line
+    # W1-T16304: `cd <checkout> && ... scripts/x` (or `; ./scripts/x`) runs a repo script by a RELATIVE path, which
+    # the absolute-token scan below never sees (the hand-installed test-slot sweep ran a frozen clone for days that way). Such a line
     # contributes `<checkout>/<relative path>` as one more candidate, judged exactly like an absolute one.
     fleet_cd_cand=""
     if [[ "$fleet_line" =~ $FLEET_CD_RE ]]; then
       fleet_cd_dir="${BASH_REMATCH[2]%/}"
-      if [[ "$fleet_line" =~ $FLEET_REL_SCRIPT_RE ]]; then fleet_cd_cand="${fleet_cd_dir}/${BASH_REMATCH[2]}"; fi
+      if [[ "$fleet_line" =~ $FLEET_REL_SCRIPT_RE ]]; then fleet_cd_cand="${fleet_cd_dir}/${BASH_REMATCH[3]}"; fi
     fi
     while IFS= read -r fleet_cand; do
       fleet_co=""

@@ -106,12 +106,20 @@ test("W1-T16304 criterion 1: a cd-into-checkout cron line reads drifted", () => 
     assert.equal(install.status, 0, install.stdout + install.stderr);
     assert.ok(f.cron().includes(extra), "the hand-added line is left exactly as it was");
 
-    // bin/rmd and deploy/ are repo scripts too.
-    for (const rel of ["bin/rmd status", "deploy/host-update.sh --print-daemon-run"]) {
-      converged(f, `5 5 * * * cd ${f.frozen}/ && ${rel}`);
+    // Every shape a hand line takes: `&&` or `;`, a quoted dir, a `./` prefix, bin/rmd and deploy/ scripts.
+    for (const tail of [
+      `cd ${f.frozen}/ && bin/rmd status`,
+      `cd ${f.frozen} && deploy/host-update.sh --print-daemon-run`,
+      `cd ${f.frozen}; ./scripts/some-job.sh`,
+      `cd "${f.frozen}" && bash ./deploy/some-job.sh`,
+      `cd ${f.frozen} && ./bin/rmd status`,
+      `cd '${f.frozen}';node scripts/x.mjs`,
+      `cd ${f.frozen} && node ./scripts/x.mjs`,
+    ]) {
+      converged(f, `5 5 * * * ${tail}`);
       const out = f.run([]);
-      assert.equal(out.status, 1, rel + "\n" + out.stdout);
-      assert.equal(censusLines(out.stdout, f.frozen).length, 1, rel + "\n" + out.stdout);
+      assert.equal(out.status, 1, tail + "\n" + out.stdout);
+      assert.equal(censusLines(out.stdout, f.frozen).length, 1, tail + "\n" + out.stdout);
     }
   } finally {
     f.cleanup();
