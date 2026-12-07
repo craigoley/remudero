@@ -203,11 +203,12 @@ const workerProofIo = {
 };
 
 type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
-type FixPreflightResult = { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
-  | ({ outcome: "refused" } & FixPreflightRefusal);
+type FixPreflightResult = { unconfirmed?: string[] } & (
+  { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
+  | ({ outcome: "refused" } & FixPreflightRefusal));
 
-/** The import graph used by author preflight, restricted to readers of the round's diff. */
-function fixAffectedSuites(root: string, tracked: string, changed: string[]): string[] {
+/** Select changed suites and importers of the diff, traversing only through test helpers. */
+export function fixAffectedSuites(root: string, tracked: string, changed: string[]): string[] {
   const files = new Map<string, string>();
   for (const path of tracked.split("\0")) {
     const file = join(root, path);
@@ -220,12 +221,18 @@ function fixAffectedSuites(root: string, tracked: string, changed: string[]): st
       }
     }
   }
-  const { importers } = buildAffectedSuitesGraph(files, changed, { root });
-  const reached = new Set(changed);
-  for (const path of reached) {
-    for (const importer of importers.get(path) ?? []) reached.add(importer);
+  const { importers, directImports } = buildAffectedSuitesGraph(files, changed, { root });
+  const affected = new Set(changed);
+  const traverse = new Set(changed);
+  for (const path of traverse) {
+    for (const importer of importers.get(path) ?? []) {
+      if (directImports.get(importer)?.has(path)) {
+        affected.add(importer);
+        if (importer.startsWith("test/helpers/")) traverse.add(importer);
+      }
+    }
   }
-  return [...reached].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path)).sort();
+  return [...affected].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path)).sort();
 }
 
 function passedFixTests(tap: string): Set<string> {
@@ -274,8 +281,8 @@ async function fixSuiteTap(root: string, suite: string, remaining: () => number,
 }
 
 /** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
-async function checkFixRoundPreflight(worktree: string, start: string, head: string, budgetMs?: number,
-  scopeTypecheck?: PartialRepairTypecheck, testSlot?: MergedTypecheckPorts["testSlot"]): Promise<FixPreflightResult> {
+async function checkFixRoundPreflight(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
+  budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, testSlot?: MergedTypecheckPorts["testSlot"]): Promise<FixPreflightResult> {
   // A stripped scope repair already compares the publishable tree with the worker's full candidate.
   const typecheck = scopeTypecheck ?? await typecheckPartialRepair(worktree, head, { testSlot });
   if (typecheck.outcome === "fails") return { outcome: "refused", reason: "typecheck-red", detail: typecheck.text };
@@ -302,6 +309,8 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   });
   let scratch: string | undefined;
   const trees: string[] = [];
+  const unconfirmed: string[] = [];
+  const confirmationFields = () => unconfirmed.length > 0 ? { unconfirmed } : {};
   try {
     const changed = (await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head, "--", "src", "scripts", "bin", "test"]))
       .split("\0").filter(path => /\.(?:ts|mts|mjs|js|cjs)$/.test(path));
@@ -320,6 +329,7 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     const candidate = await checkout("head", head);
     const tracked = await git(candidate, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]);
     const suites = fixAffectedSuites(candidate, tracked, changed);
+    if (suites.length > 0) onSuitesStart(suites.length);
     let baseline: string | undefined;
     let unmeasured: string | undefined;
     for (const suite of suites) {
@@ -344,16 +354,25 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       }
       const passed = passedFixTests(baseTap);
       for (const failing of failingTestsFromTap(baseTap, baseline)) passed.delete(failing.title);
-      const regressed = failures.find(test => test.fileLevel
+      const regressed = failures.filter(test => test.fileLevel
         ? /^# fail 0$/m.test(baseTap) && /^# cancelled 0$/m.test(baseTap) && /^# pass [1-9]\d*$/m.test(baseTap)
         : passed.has(test.title));
-      if (regressed) return { outcome: "refused", reason: "affected-suite-red", detail: `${suite} :: ${regressed.title}` };
+      if (regressed.length === 0) continue;
+
+      unconfirmed.push(suite);
+      const retryTap = await fixSuiteTap(candidate, suite, remaining, signal);
+      const retryFailures = /^# tests [1-9]\d*$/m.test(retryTap) ? failingTestsFromTap(retryTap, candidate) : [];
+      const confirmed = regressed.find(test => retryFailures.some(retry => retry.title === test.title && retry.fileLevel === test.fileLevel));
+      if (confirmed) {
+        unconfirmed.pop();
+        return { outcome: "refused", reason: "affected-suite-red", detail: `${suite} :: ${confirmed.title}`, ...confirmationFields() };
+      }
     }
-    if (unmeasured !== undefined) return { outcome: "skipped", reason: unmeasured };
-    return typecheckSkip ?? { outcome: "passed", suites: suites.length };
+    if (unmeasured !== undefined) return { outcome: "skipped", reason: unmeasured, ...confirmationFields() };
+    return { ...(typecheckSkip ?? { outcome: "passed", suites: suites.length }), ...confirmationFields() };
   } catch (error) {
     return { outcome: "skipped", reason: signal.aborted || error instanceof LoopBoundedChildTimeout || performance.now() >= deadline
-      ? budgetReason : `affected-suite check failed: ${String(error).slice(0, 500)}` };
+      ? budgetReason : `affected-suite check failed: ${String(error).slice(0, 500)}`, ...confirmationFields() };
   } finally {
     for (const dir of trees) {
       if (existsSync(join(dir, ".git"))) await hostWorktreeGitAsync(worktree, ["worktree", "remove", "--force", dir], {
@@ -6359,7 +6378,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // against the start before that commit so its newly red tests cannot become the retry's baseline.
       const start = preflightRefusedBaseSha ?? roundStartHeadSha;
       if (!head || head === start) return false;
-      const result = await checkFixRoundPreflight(opts.worktreePath, start, head, opts.fixPreflightBudgetMs,
+      const result = await checkFixRoundPreflight(opts.worktreePath, start, head,
+        suiteCount => deps.log("fix.preflight_started", { round_id: roundId, suite_count: suiteCount, head_sha: head, start_head_sha: start }),
+        opts.fixPreflightBudgetMs,
         scopeTypecheck, opts.partialRepairTypecheck?.testSlot);
       commitPreflight = { ...result, start_head_sha: start, head_sha: head };
       if (result.outcome === "skipped") deps.say(`fix rung: commit preflight skipped — ${result.reason}`);
