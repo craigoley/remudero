@@ -1359,3 +1359,48 @@ test("W1-T13655: the selector still selects every suite it selected before the r
     for (const suite of narrow) assert.ok(selection.narrow?.includes(suite), `${path} lost ${suite} from narrow`);
   }
 });
+
+const syncGitLeafSuite = "test/no-daemon-loop-path-calls-the-synchronous-worktree-git-leaf.test.ts";
+const syncGitLeafEdges = ["src/run-task.ts", "test/deploy-run-freshness-exempt.test.ts"];
+/** The fixture tree plus the recorded suite and edges; the suite imports nothing, so only its rule selects it. */
+const syncGitLeafFiles = (extra: Record<string, string> = {}) => new Map(Object.entries({
+  ...TREE,
+  [syncGitLeafSuite]: "",
+  ...Object.fromEntries(syncGitLeafEdges.map((edge) => [edge, "export {};\n"])),
+  ...extra,
+}));
+const selectSyncGitLeaf = (changed: string, files = syncGitLeafFiles()) =>
+  selectAffectedSuites([changed], { files, pathReaders: [], symbolSuites: [] });
+
+test("W1-T13796: the selector covers the recorded suite for every recorded edge", () => {
+  for (const edge of syncGitLeafEdges) {
+    const selection = selectSyncGitLeaf(edge);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(syncGitLeafSuite), `${edge} must select the suite in the floor`);
+  }
+  assert.ok(!selectSyncGitLeaf("src/a.ts").suites.includes(syncGitLeafSuite), "an unrelated change must not select it");
+});
+
+test("W1-T13796: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  for (const edge of syncGitLeafEdges) {
+    const { failures } = shadowRecord(selectSyncGitLeaf(edge), [syncGitLeafSuite], { [syncGitLeafSuite]: "failed" });
+    assert.deepEqual(failures, [{ file: syncGitLeafSuite, floor: "selected", narrow: "selected", retry: "failed" }], edge);
+  }
+});
+
+test("W1-T13796: the selector still selects every suite it selected before the repair", () => {
+  const importer = "test/run-task-importer.test.ts";
+  // Assembled so the graph scanner does not read this fixture as this file's own import of run-task.
+  const fixtureImport = ["import", JSON.stringify("../src/run-task.js")].join(" ");
+  const files = syncGitLeafFiles({ [importer]: `${fixtureImport};\n` });
+  const withoutRepair = new Map(files);
+  withoutRepair.delete(syncGitLeafSuite); // the rule is inert without its suite: the pre-repair selection
+  for (const edge of syncGitLeafEdges) {
+    const before = selectSyncGitLeaf(edge, withoutRepair);
+    const after = selectSyncGitLeaf(edge, files);
+    const added = (suites: readonly string[]) => [...new Set([...suites, syncGitLeafSuite])].sort();
+    assert.deepEqual(after.suites, added(before.suites), edge);
+    assert.deepEqual(after.narrow, added(before.narrow ?? []), edge);
+  }
+  assert.ok(selectSyncGitLeaf("src/run-task.ts", files).suites.includes(importer));
+});
