@@ -1128,14 +1128,13 @@ export function loadPlan(
   path: string,
   io: FileIntegrityIO = defaultIntegrityIO,
   shardDir: string = join(dirname(path), "tasks.d"),
+  // W1-T13460: `lint-plan` reads "keep-raw", so a verify outside auto|human is a shard-shape finding (WARN on a shard
+  // already on the base, BLOCK on a new one) instead of refusing the whole plan. Every other caller refuses it.
+  verify: VerifyReading = "refuse",
 ): Plan {
-  return readMergedPlan(path, io, shardDir);
-}
-
-/** W1-T13460 — {@link loadPlan} for `lint-plan`: a verify outside auto|human is kept raw, so the lint reports it as a
- *  shard-shape defect (WARN on a shard already on the base, BLOCK on a new one) instead of refusing the whole plan. */
-export function loadPlanKeepingRawVerify(path: string, io: FileIntegrityIO = defaultIntegrityIO): Plan {
-  return readMergedPlan(path, io, join(dirname(path), "tasks.d"), undefined, undefined, parseTasksFromYaml);
+  return verify === "keep-raw"
+    ? readMergedPlan(path, io, shardDir, undefined, undefined, parseTasksFromYaml)
+    : readMergedPlan(path, io, shardDir);
 }
 
 /**
