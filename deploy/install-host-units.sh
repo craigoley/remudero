@@ -56,6 +56,7 @@
 #   RMD_TMP_SWEEP_PATH RMD_TMP_SWEEP_CRON_PATH          (W1-T5036: guarded hourly temp sweep)
 #   RMD_FLEET_CRON RMD_FLEET_INSTALL_DIR RMD_FLEET_HEARTBEAT_BRANCH RMD_FLEET_TOKEN_FILE
 #   RMD_FLEET_OFFHOST RMD_FLEET_OFFHOST_KEEP RMD_FLEET_RECLAIM_LOG  (W1-T10756: fleet cron lines)
+#   RMD_FLEET_NODE RMD_FLEET_SLOT_DIR RMD_FLEET_SLOT_SWEEP_LOG  (W1-T16301: test-slot sweep fleet cron line)
 #   RMD_LEGACY_USER_UNIT_DIR RMD_HOST_KERNEL            (W1-T5518: legacy user janitor is drift)
 #   RMD_SYSTEMCTL_CMD                                  (W1-T10501: systemctl seam; runs on a temp tree)
 set -euo pipefail
@@ -2466,7 +2467,12 @@ if [ "$FLEET_CRON" = 1 ]; then
   FLEET_OFFHOST="${RMD_FLEET_OFFHOST-azure-disk-snapshot:SYNTHWATCH-RG/remudero-data}"
   FLEET_OFFHOST_KEEP="${RMD_FLEET_OFFHOST_KEEP-7}"
   FLEET_RECLAIM_LOG="${RMD_FLEET_RECLAIM_LOG-/home/${SERVICE_USER}/reclaim.log}"
-  FLEET_ROWS="heartbeat reclaim"
+  # W1-T16301: the test-slot sweep (W1-T15858) was hand-installed as `cd <frozen clone> && node ...`, so a merged
+  # sweep fix never reached it; it now runs the converged install like the other rows.
+  FLEET_NODE="${RMD_FLEET_NODE-/usr/bin/node}"
+  FLEET_SLOT_DIR="${RMD_FLEET_SLOT_DIR-/mnt/scratch/rmd/test-slots}"
+  FLEET_SLOT_SWEEP_LOG="${RMD_FLEET_SLOT_SWEEP_LOG-/home/${SERVICE_USER}/Remudero/test-slot-sweep.ndjson}"
+  FLEET_ROWS="heartbeat reclaim slot-sweep"
   # Sets ROW_SCRIPT, ROW_ARGS, ROW_NEEDLE (what identifies a line as this row's) and ROW_LINE.
   fleet_row() {
     case "$1" in
@@ -2477,6 +2483,10 @@ if [ "$FLEET_CRON" = 1 ]; then
       reclaim)
         ROW_SCRIPT="deploy/host-update.sh"; ROW_ARGS="--reclaim-only"
         ROW_LINE="17 4 * * * RMD_STATE_OFFHOST=${FLEET_OFFHOST} RMD_STATE_OFFHOST_KEEP=${FLEET_OFFHOST_KEEP} ${FLEET_INSTALL}/${ROW_SCRIPT} ${ROW_ARGS} >> ${FLEET_RECLAIM_LOG} 2>&1" ;;
+      slot-sweep)
+        # Every minute; only released and refused rows are kept, as the hand-installed line did.
+        ROW_SCRIPT="scripts/test-slot-namespace-sweep.mjs"; ROW_ARGS=""
+        ROW_LINE="* * * * * cd ${FLEET_INSTALL} && ${FLEET_NODE} --import tsx ${ROW_SCRIPT} --slot-dir ${FLEET_SLOT_DIR} 2>&1 | grep -E '\"outcome\":\"(released|refused)\"' >> ${FLEET_SLOT_SWEEP_LOG}" ;;
     esac
     ROW_NEEDLE="${ROW_SCRIPT}${ROW_ARGS:+ ${ROW_ARGS}}"
   }
