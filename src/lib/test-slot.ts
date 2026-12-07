@@ -195,10 +195,15 @@ export interface HostLoad {
   cores: number;
   /** The one-minute load average. */
   load1: number;
+  /** W1-T16278: PSI `some avg10` of /proc/pressure/cpu when it reads; {@link cpuAdmission} then follows it, not load1. */
+  cpuStallPercent?: number;
 }
 
-export function readHostLoad(): HostLoad {
-  return { cores: availableParallelism(), load1: loadavg()[0] ?? 0 };
+export function readHostLoad(readPressure: () => HostPressure | undefined = readHostPressure): HostLoad {
+  const load: HostLoad = { cores: availableParallelism(), load1: loadavg()[0] ?? 0 };
+  const stall = readPressure()?.cpuStallPercent;
+  if (stall !== undefined) load.cpuStallPercent = stall;
+  return load;
 }
 
 /** One host-pressure reading a run's width follows (W1-T11939); each field is undefined where it could not be read. */
@@ -372,7 +377,8 @@ export interface CpuAdmission {
   headroomCores: number;
   /** Worker counts the live holders were granted. */
   granted: number;
-  /** load1 less the holders' grants, floored at 0, so a test run is never counted twice. */
+  /** The busy cores less the holders' grants, floored at 0, so a test run is never counted twice. Busy cores are
+   *  cores x CPU stall share when PSI reads (W1-T16278), else load1. */
   nonTestLoad: number;
   /** Usable cores left after the grants and the non-test load; a run is admitted while this is at least 1. */
   left: number;
@@ -382,7 +388,13 @@ export interface CpuAdmission {
 
 export function cpuAdmission(load: HostLoad, granted: number, contenders = 1): CpuAdmission {
   const cores = Number.isFinite(load.cores) && load.cores >= 1 ? Math.floor(load.cores) : 1;
-  const busy = Number.isFinite(load.load1) && load.load1 > 0 ? Math.floor(load.load1) : 0;
+  // W1-T16278: load1 counts uninterruptible I/O waits and every cgroup's runnable queue, so on the busy Azure host it
+  // sat at 24-37 on 8 cores for hours while PSI read ~65% stall, and a one-worker review proof waited 6 h. Measured
+  // CPU pressure decides when it reads; load1 decides only where no pressure file is readable.
+  const stall = load.cpuStallPercent;
+  const busy = stall !== undefined && Number.isFinite(stall) && stall >= 0
+    ? Math.floor(cores * Math.min(stall, 100) / 100)
+    : Number.isFinite(load.load1) && load.load1 > 0 ? Math.floor(load.load1) : 0;
   const nonTestLoad = Math.max(0, busy - granted);
   const left = cores - TEST_RUN_HEADROOM_CORES - granted - nonTestLoad;
   const concurrency = testRunConcurrency({ cores: left + TEST_RUN_HEADROOM_CORES, load1: 0 }, contenders);
