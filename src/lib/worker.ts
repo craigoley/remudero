@@ -79,7 +79,7 @@ import {
   type Config,
   type WorkerProviderId,
 } from "./config.js";
-import { assertModelAllowed } from "./model-gate.js";
+import { assertModelAllowed, modelAllowed } from "./model-gate.js";
 import { cashTrialPinnedDeployment } from "./cash-trial.js";
 import { chooseDraftDeployment, recordDraftRouting, type DraftStats, type DraftChoice, type DraftOutcome } from "./draft-routing.js";
 import { cashAdmission, type CashAdmissionDecision } from "./cash-lane-billing.js";
@@ -3429,11 +3429,16 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
     // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
     // choosing Codex; capacity remains an auction-only concept.
+    // W1-T16298: a mount or pin naming a model the Codex table lists, and the model gate admits, runs that model.
+    const named = args.model !== undefined && modelAllowed(args.model, config) &&
+      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
+      ? { model: args.model, effort: args.effort }
+      : undefined;
     const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
       provider: "codex",
-      // W1-T4615: with no capacity selection, codexExecArgs runs the configured Codex model; the
-      // mount's own label (often a Claude alias) is the REQUEST, and stays in `requested.model`.
-      model: config.workerProviders?.codexModel ?? args.model,
+      // W1-T4615: for any other label (often a Claude alias) codexExecArgs runs the configured Codex
+      // model; the label is the REQUEST, and stays in `requested.model`.
+      model: named?.model ?? config.workerProviders?.codexModel ?? args.model,
       effort: args.effort,
       mode: "mount-affinity",
       selectionPath: "mount-affinity",
@@ -3443,7 +3448,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     });
     try {
       materializeWorkerHome({ workerHome, realHome });
-      const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config);
+      const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, named);
       result.promptChars = execution.prompt.length;
       result.continuation = execution.receipt;
       result.selectionAssignmentId = selectionAssignmentId;
