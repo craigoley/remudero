@@ -966,6 +966,12 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(triagePlanDeps) && triagePlanDepsEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(triagePlanDeps);
   }
+  // W1-T13796: coverage run 44475554512 (PR #19615) recorded a shard miss that its retry did not recover.
+  const syncGitLeaf = suitePath("test/no-daemon-loop-path-calls-the-synchronous-worktree-git-leaf.test.ts");
+  const syncGitLeafEdges = ["src/run-task.ts", suitePath("test/deploy-run-freshness-exempt.test.ts")];
+  if (input.files.has(syncGitLeaf) && syncGitLeafEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(syncGitLeaf);
+  }
   const codexSolSuite = suitePath("test/routing/the-codex-sol-seats-lead-with-gpt-6-2-sol.test.ts");
   const codexSolEdges = [
     `${STATE_DIR}/mounts.yaml`,

@@ -2061,6 +2061,8 @@ test("a switched-on daemon recycle binds the rebuildable dirs to scratch and its
     [join(base, "worker-homes"), "/home/node/rmd-scratch/worker-homes"],
     // W1-T6090: one host-wide dir, not per state key, so the runtime contract checks it too.
     [join(scratch.root, "rmd", "test-slots"), "/home/node/rmd-scratch/test-slots"],
+    // W1-T14483: its queue sibling, so a container waiter can file its arrival ticket.
+    [join(scratch.root, "rmd", "test-slots.queue"), "/home/node/rmd-scratch/test-slots.queue"],
     [join(base, "containers", "remudero-daemon", "tmp"), "/tmp"],
   ];
   const containerTmp = binds[binds.length - 1][0];

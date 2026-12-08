@@ -173,12 +173,13 @@ function fixture(t: { after: (fn: () => void) => void }) {
     [`${base}/worker-homes`, "/home/node/rmd-scratch/worker-homes"],
     [`${base}/containers/${SERVE_POLICY_CONTAINER}/tmp`, "/tmp"],
     [`${scratch}/rmd/test-slots`, SLOT],
+    [`${scratch}/rmd/test-slots.queue`, `${SLOT}.queue`],
   ];
   const inspect = (withSlot: boolean): string =>
     JSON.stringify({
       Mounts: [
         { Type: "bind", Source: state, Destination: "/home/node/Remudero", RW: true },
-        ...binds.filter(([, d]) => withSlot || d !== SLOT).map(([Source, Destination]) => ({ Type: "bind", Source, Destination, RW: true })),
+        ...binds.filter(([, d]) => withSlot || !d.startsWith(SLOT)).map(([Source, Destination]) => ({ Type: "bind", Source, Destination, RW: true })),
       ],
       Env: [
         "RMD_READ_MODEL_DB_DIR=/home/node/Remudero/state:/home/node/rmd-scratch/read-model",
@@ -204,7 +205,7 @@ test("the shipped serve wiring reads remudero-serve's binds against the shared s
   };
   const seams = realServePolicyDeps({ installPath: f.install, stateRoot: f.state }, exec);
   const before = seams.serveMountPlanDrift!();
-  assert.deepEqual(before?.map((d) => [d.target, d.actual]), [[SLOT, undefined], ["env RMD_TEST_SLOT_DIR", undefined]]);
+  assert.deepEqual(before?.map((d) => [d.target, d.actual]), [[SLOT, undefined], [`${SLOT}.queue`, undefined], ["env RMD_TEST_SLOT_DIR", undefined]]);
   assert.equal(before?.[0]?.expected, `${f.scratch}/rmd/test-slots`);
   assert.ok(calls.some((c) => c[0] === "docker" && c[2] === SERVE_POLICY_CONTAINER && c.at(-1)!.includes(".Mounts")), "inspects serve, not the daemon");
 
