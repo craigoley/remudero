@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer, connect } from "node:net";
 import { join } from "node:path";
@@ -722,20 +722,61 @@ test("a fresh default JSON read cannot join an ordinary in-flight broker read", 
 });
 
 
+/** A broker directory whose socket path is `bytes` long. Its last name ends in a two-byte character, so a
+ *  count of characters reads one short of the count of bytes. */
+function brokerDirWithSocketBytes(t: TestContext, bytes: number): string {
+  const parent = tmp(t, "length");
+  const padding = bytes - Buffer.byteLength(join(parent, "é", "broker.sock"));
+  return join(parent, `${"x".repeat(padding)}é`);
+}
+
+test("W1-T13212 criterion 1: a socket path past the platform capacity is refused with the path, its bytes and the limit", { timeout: 60_000 }, async (t) => {
+  const dir = brokerDirWithSocketBytes(t, MAX_UNIX_SOCKET_PATH_BYTES + 1);
+  await assert.rejects(serveGhReadBroker({ dir, broker: bootBroker(dir) }), {
+    message: `gh-broker: ${join(dir, "broker.sock")} is ${MAX_UNIX_SOCKET_PATH_BYTES + 1} bytes; `
+      + `a unix socket path holds at most ${MAX_UNIX_SOCKET_PATH_BYTES} here. Point the GitHub cache home at a shorter directory.`,
+  });
+});
+
+test("W1-T13212 criterion 3: a refusal for length keeps the file at the socket path and the directory mode, and writes no heartbeat", { timeout: 60_000 }, async (t) => {
+  const dir = brokerDirWithSocketBytes(t, MAX_UNIX_SOCKET_PATH_BYTES + 1);
+  mkdirSync(dir);
+  chmodSync(dir, 0o750);
+  writeFileSync(join(dir, "broker.sock"), "planted");
+  const broker = bootBroker(dir); // its boot makes cache/, so the listing is taken after it
+  const before = readdirSync(dir).sort();
+  await assert.rejects(serveGhReadBroker({ dir, broker }));
+  assert.deepEqual(readdirSync(dir).sort(), before, "no heartbeat and no other file");
+  assert.equal(readFileSync(join(dir, "broker.sock"), "utf8"), "planted");
+  assert.equal(statSync(dir).mode & 0o777, 0o750);
+});
+
+test("a socket path of exactly the platform capacity is served", { timeout: 60_000 }, async (t) => {
+  const dir = brokerDirWithSocketBytes(t, MAX_UNIX_SOCKET_PATH_BYTES);
+  const server = await serveGhReadBroker({ dir, broker: bootBroker(dir) });
+  t.after(() => server.close());
+  assert.equal(Buffer.byteLength(server.socketPath), MAX_UNIX_SOCKET_PATH_BYTES);
+  assert.equal(ghBrokerDirLive(dir), true);
+});
+
 test("a refused broker socket bind leaves no heartbeat timer keeping its process alive", (t) => {
-  const parent = tmp(t, "bind-failure");
-  const dir = join(parent, "x".repeat(180));
+  const dir = tmp(t, "bind-failure");
   const source = pathToFileURL(join(ROOT, "src/lib/gh-read-broker.ts")).href;
   const code = [
     'import assert from "node:assert/strict";',
+    'import { writeFileSync } from "node:fs";',
+    'import { Server } from "node:net";',
+    'import { mock } from "node:test";',
     `import { GhReadBroker, serveGhReadBroker } from ${JSON.stringify(source)};`,
     `const dir = ${JSON.stringify(dir)};`,
     // W1-T11789: the login lookup runs before the bind; every other upstream request would be a defect.
     'const broker = new GhReadBroker(dir, async (args) => { if (args[1] === "user") return { stdout: "octo\\n", stderr: "", exitCode: 0 }; throw new Error("no upstream request belongs to a failed bind"); });',
-    'await assert.rejects(serveGhReadBroker({ dir, broker }), /listen|ENAMETOOLONG|EINVAL/);',
+    'const listen = Server.prototype.listen;',
+    'mock.method(Server.prototype, "listen", function (path, ...args) { writeFileSync(path, "occupied"); return listen.call(this, path, ...args); });',
+    'await assert.rejects(serveGhReadBroker({ dir, broker }), { syscall: "listen" });',
     'console.log("broker-bind-refused");',
   ].join("\n");
-  // This child owns the deliberately invalid socket path; the timeout bounds the old leaked-timer falsifier.
+  // The child occupies its own socket path just before the real listen; the timeout bounds the old leaked-timer falsifier.
   const observed = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", code], {
     cwd: ROOT, encoding: "utf8", timeout: 10_000,
   });
