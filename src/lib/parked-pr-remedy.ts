@@ -122,7 +122,8 @@ export interface OpsBoundShard { commit: string; relPath: string }
  */
 export function boundOpsShard(found: { commit?: string; lastGood?: unknown; task: { sourcePath?: string } }): OpsBoundShard | undefined {
   const label = found.task.sourcePath;
-  if (found.lastGood !== undefined || found.commit === undefined || !label?.startsWith("tasks.d/")) return undefined;
+  if (found.lastGood !== undefined || found.commit === undefined) return undefined;
+  if (label === undefined || !label.startsWith("tasks.d/")) return undefined;
   return { commit: found.commit, relPath: posix.join(resolveRepoLayout("", () => undefined).planDir, label) };
 }
 
