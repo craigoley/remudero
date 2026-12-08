@@ -104,6 +104,9 @@
 #                               ~/rmd-work; empty = off)
 #   RMD_CLEANUP_WATCH_ROOTS     roots scanned for WATCH: lines (files >= WATCH_MB, never removed)
 #   RMD_CLEANUP_ONLY_TMP=1      run the guarded temporary-root and scratch sweeps
+#   RMD_CLEANUP_DERIVED_WORKTREES_ACT  0, empty or unset (default) only REPORTS what it would reclaim in the derived
+#                               worktrees: linked trees on RMD_CLEANUP_ROOT_FS, listed by a checkout the pass knows,
+#                               that no configured root or home-clone sweep judges. 1 acts on them (W1-T13396)
 #   RMD_CLEANUP_SCRATCH_ROOTS   colon-separated roots whose immediate scratch units are swept;
 #                               setting it is the explicit opt-in for a non-root pass
 #   RMD_CLEANUP_SCRATCH_PARENTS colon-separated parents kept while judging each child separately
@@ -317,6 +320,13 @@ case "$ONLY_TMP" in
   0|1) ;;
   *) echo "rmd-host-cleanup: FATAL RMD_CLEANUP_ONLY_TMP must be 0 or 1" >&2; exit 2 ;;
 esac
+DERIVED_ACT="${RMD_CLEANUP_DERIVED_WORKTREES_ACT:-0}"
+case "$DERIVED_ACT" in
+  0|1) ;;
+  *) echo "rmd-host-cleanup: FATAL RMD_CLEANUP_DERIVED_WORKTREES_ACT must be 0 or 1" >&2; exit 2 ;;
+esac
+# DERIVED_TREE: sweep_worktree is judging a derived tree. DERIVED_REPORT: that judgement is report-only.
+DERIVED_TREE=0; DERIVED_REPORT=0
 LOCK_WAIT_SECONDS="${RMD_CLEANUP_LOCK_WAIT_SECONDS:-}"
 if [ -z "$LOCK_WAIT_SECONDS" ]; then
   if [ "$ONLY_TMP" = 1 ]; then LOCK_WAIT_SECONDS=0; else LOCK_WAIT_SECONDS=1800; fi
@@ -417,6 +427,10 @@ summary_decision() {
   esac
 }
 log() {
+  # A report-only decision never reads as one that was carried out.
+  if [ "$DERIVED_REPORT" = 1 ]; then
+    case "$*" in "REMOVE "*|"PRUNE "*) set -- "DRYRUN would: $*" ;; esac
+  fi
   rmd_decision_record "$DECISION_LOG" "$*" || { echo 'REFUSE decision log unwritable' >&2; exit 2; }
   printf '%s\n' "$*"
   summary_decision "$*"
@@ -431,7 +445,7 @@ retention_window() {
 }
 fmt_minutes() { if [ $(( $1 % 60 )) = 0 ]; then printf '%s h' "$(( $1 / 60 ))"; else printf '%s min' "$1"; fi; }
 
-TALLY_KEYS=(); TALLY_BYTES=(); TALLY_COUNT=(); TALLY_N=0
+TALLY_KEYS=(); TALLY_BYTES=(); TALLY_COUNT=(); TALLY_WOULD=(); TALLY_N=0
 du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }'; }
 summary_reclaim() {
   local class="$1" bytes="$2" path="$3" kind="$4"
@@ -446,21 +460,24 @@ summary_reclaim() {
 tally() {
   local key="$1" bytes="${2:-0}" i=0
   case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
-  summary_reclaim "${key%% *}" "$bytes" "${3:-${summary_path:-}}" "${4:-whole}"
+  [ "$DERIVED_REPORT" = 1 ] || summary_reclaim "${key%% *}" "$bytes" "${3:-${summary_path:-}}" "${4:-whole}"
   while [ "$i" -lt "$TALLY_N" ]; do
-    if [ "${TALLY_KEYS[$i]}" = "$key" ]; then
+    if [ "${TALLY_KEYS[$i]}" = "$key" ] && [ "${TALLY_WOULD[$i]}" = "$DERIVED_REPORT" ]; then
       TALLY_BYTES[i]=$(( TALLY_BYTES[i] + bytes )); TALLY_COUNT[i]=$(( TALLY_COUNT[i] + 1 )); return
     fi
     i=$(( i + 1 ))
   done
-  TALLY_KEYS[TALLY_N]="$key"; TALLY_BYTES[TALLY_N]="$bytes"; TALLY_COUNT[TALLY_N]=1; TALLY_N=$(( TALLY_N + 1 ))
+  TALLY_KEYS[TALLY_N]="$key"; TALLY_BYTES[TALLY_N]="$bytes"; TALLY_COUNT[TALLY_N]=1; TALLY_WOULD[TALLY_N]="$DERIVED_REPORT"
+  TALLY_N=$(( TALLY_N + 1 ))
 }
 print_tallies() {
   local i=0 verb="reclaimed"
   [ "$DRY_RUN" = 1 ] && verb="would reclaim"
   [ "$TALLY_N" -gt 0 ] || { log "rmd-host-cleanup: reclaim-total: nothing to reclaim in any root this pass"; return; }
   while [ "$i" -lt "$TALLY_N" ]; do
-    log "rmd-host-cleanup: reclaim-total ${TALLY_KEYS[$i]}: $verb $(( TALLY_BYTES[i] / 1048576 )) MB (${TALLY_BYTES[$i]} bytes) in ${TALLY_COUNT[$i]} entries"
+    local said="$verb"
+    [ "${TALLY_WOULD[$i]}" = 0 ] || said="would reclaim"
+    log "rmd-host-cleanup: reclaim-total ${TALLY_KEYS[$i]}: $said $(( TALLY_BYTES[i] / 1048576 )) MB (${TALLY_BYTES[$i]} bytes) in ${TALLY_COUNT[$i]} entries"
     i=$(( i + 1 ))
   done
 }
@@ -898,38 +915,50 @@ clone_live_worktree() {
 # and never one holding a nested .git or a *.bundle.
 prune_held_worktree() {
   local summary_class=prune summary_path="$1"
-  local wt="$1" reason="$2" name tree found tracked bytes root_time
+  local wt="$1" reason="$2"
   log "KEEP $wt: $reason"
   is_worktree_idle "$wt" || return 0
   if is_open "$wt" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$wt"; then return 0; fi
+  if [ "$DERIVED_TREE" = 1 ] && ! derived_tree_safe "$wt"; then log "KEEP $wt: $DERIVED_REASON"; return 0; fi
+  prune_worktree_dependencies "$wt" "worktree kept for $reason"
+  return 0
+}
+# prune_worktree_dependencies <worktree> <why>: the caller has proved the tree idle, unheld and unmounted. Status 1
+# means a present node_modules or coverage was kept; DEPS_BYTES sums the ones taken.
+DEPS_BYTES=0
+prune_worktree_dependencies() {
+  local summary_class=prune summary_path="$1"
+  local wt="$1" why="$2" name tree found tracked bytes root_time kept=0
+  DEPS_BYTES=0
   for name in node_modules coverage; do
     tree="$wt/$name"
     [ -d "$tree" ] && [ ! -L "$tree" ] || continue
     if ! rgit "$wt" check-ignore -q -- "$name" 2>/dev/null || \
        ! tracked="$(rgit "$wt" ls-files -- "$name" 2>/dev/null)" || [ -n "$tracked" ]; then
-      log "KEEP $tree: Git does not confirm it is ignored and untracked"; continue
+      log "KEEP $tree: Git does not confirm it is ignored and untracked"; kept=1; continue
     fi
     if ! found="$(find "$tree" \( -name .git -o -name '*.bundle' \) -print -quit 2>/dev/null)" || [ -n "$found" ]; then
-      log "KEEP $tree: holds a bundle or repository, or its scan failed"; continue
+      log "KEEP $tree: holds a bundle or repository, or its scan failed"; kept=1; continue
     fi
-    if rmd_dependency_seed_risk "$tree" >/dev/null; then log "KEEP $tree: dependency seed"; continue; fi
+    if rmd_dependency_seed_risk "$tree" >/dev/null; then log "KEEP $tree: dependency seed"; kept=1; continue; fi
     if [ "$DRY_RUN" != 1 ]; then snapshot_open; snapshot_docker; fi
     if ! is_idle "$tree" || is_open "$tree" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$tree"; then
-      log "KEEP $tree: recent, active or unverified cache"; continue
+      log "KEEP $tree: recent, active or unverified cache"; kept=1; continue
     fi
     bytes="$(du_bytes "$tree")"
-    log "PRUNE $tree: ${bytes:-unknown} bytes, worktree kept for $reason"
+    log "PRUNE $tree: ${bytes:-unknown} bytes, $why"
     if [ "$DRY_RUN" = 1 ]; then
       act rm -rf -- "$tree"
       PRUNED_COUNT=$((PRUNED_COUNT + 1)); PRUNED_BYTES=$((PRUNED_BYTES + ${bytes:-0}))
       tally "prune ${wt%/*}" "$bytes" "$tree"
+      DEPS_BYTES=$((DEPS_BYTES + ${bytes:-0}))
       continue
     fi
     root_time="$(mktemp "${wt%/*}/.rmd-cleanup-mtime.XXXXXX" 2>/dev/null)" || {
-      log "KEEP $tree: cannot snapshot the worktree idle timestamp"; continue;
+      log "KEEP $tree: cannot snapshot the worktree idle timestamp"; kept=1; continue;
     }
     if ! touch -r "$wt" "$root_time" 2>/dev/null; then
-      rm -f -- "$root_time"; log "KEEP $tree: cannot snapshot the worktree idle timestamp"; continue
+      rm -f -- "$root_time"; log "KEEP $tree: cannot snapshot the worktree idle timestamp"; kept=1; continue
     fi
     if act rm -rf -- "$tree"; then
       # Removing a direct child changes the worktree root mtime. Keep its previous idle
@@ -937,9 +966,11 @@ prune_held_worktree() {
       touch -r "$root_time" "$wt" 2>/dev/null || log "NOTE $wt: could not restore its idle timestamp after pruning $name"
       PRUNED_COUNT=$((PRUNED_COUNT + 1)); PRUNED_BYTES=$((PRUNED_BYTES + ${bytes:-0}))
       tally "prune ${wt%/*}" "$bytes" "$tree"
-    fi
+      DEPS_BYTES=$((DEPS_BYTES + ${bytes:-0}))
+    else kept=1; fi
     rm -f -- "$root_time"
   done
+  return "$kept"
 }
 # W1-T14400: a keep declaration holds a worktree from retirement when it is on the worktree, on any folder above it
 # (its hand root included) or anywhere inside it, as on the Mac. `.rmd-janitor-keep` holds in any form;
@@ -1033,7 +1064,8 @@ sweep_worktree() {
   if [ "$orphaned" = 0 ] && [ -f "$gitdir/locked" ]; then prune_held_worktree "$wt" "Git worktree is locked"; return; fi
   # A clean linked worktree whose HEAD GitHub holds and whose pull requests are all merged or closed
   # has no work in progress for the six hours to protect (W1-T12256). Every other test still holds.
-  if [ -z "$HOME_LINKED_TREE" ] && [ "$orphaned" = 0 ] && [ "$kind" = "linked worktree" ] && worktree_clean "$wt" && worktree_ignored_safe "$wt" &&
+  # A derived tree always waits the window out (W1-T13396).
+  if [ -z "$HOME_LINKED_TREE" ] && [ "$DERIVED_TREE" = 0 ] && [ "$orphaned" = 0 ] && [ "$kind" = "linked worktree" ] && worktree_clean "$wt" && worktree_ignored_safe "$wt" &&
      worktree_saved "$wt" && head="$(rgit "$wt" rev-parse --verify HEAD 2>/dev/null)" &&
      rmd_commit_pulls_finished "$wt" "$head"; then
     finished=1
@@ -1108,7 +1140,16 @@ sweep_worktree() {
     fi
   fi
   if [ "$DRY_RUN" != 1 ] && ! audit_writable; then log "KEEP $wt: audit log unwritable ($AUDIT_LOG)"; return; fi
+  DEPS_BYTES=0
+  if [ "$DERIVED_TREE" = 1 ]; then
+    if ! derived_tree_safe "$wt"; then log "KEEP $wt: $DERIVED_REASON"; return; fi
+    if ! prune_worktree_dependencies "$wt" "dependencies first, before the worktree is removed"; then
+      log "KEEP $wt: a dependency folder was kept, so the worktree stays"; return
+    fi
+  fi
   bytes="$(du_bytes "$wt")"
+  # A dry run still holds the dependencies counted above.
+  if [ "$DRY_RUN" = 1 ] && [ -n "$bytes" ]; then bytes=$(( bytes > DEPS_BYTES ? bytes - DEPS_BYTES : 0 )); fi
   if [ "$finished" = 1 ]; then log "REMOVE $wt (linked worktree, pull request finished)"; else log "REMOVE $wt ($kind)"; fi
   if [ "$DRY_RUN" = 1 ]; then
     if [ "$kind" = "standalone clone" ]; then log "DRYRUN would: rm -rf -- $wt"
@@ -1477,6 +1518,148 @@ sweep_home_clone_worktrees() {
       retire_orphan_home_tree "$clone" "$d"
     done
   done < <(printf '%s\n' "$HOME_CLONES" | tr ':' '\n' | awk 'NF && !seen[$0]++')
+}
+# ── W1-T13396: derived worktrees ──
+# Hand trees on the root disk that nothing above visits. Every checkout the pass knows is asked for its worktree
+# list: the live and protected checkouts, and the repository of each tree seen under the roots and the .claude glob.
+# INVARIANT covered-roots-are-handled-as-today: a tree under any janitor root, one the home-clone sweep judges and a
+# live or protected checkout are never derived.
+DERIVED_NOTED=""
+derived_note() {   # remember the repository of a worktree this pass visits
+  local common
+  [ -e "$1/.git" ] || return 0
+  common="$(rgit "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+  DERIVED_NOTED="$DERIVED_NOTED${common%/.git}"$'\n'
+}
+# path_ids <colon list>: "|dev:ino|..." of the folders that exist, globs expanded, links followed.
+path_ids() {
+  local entry path id ids="|"
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in *[*?[]*) ;; *) [ -d "$entry" ] && id="$(container_path_identity "$entry")" && ids="$ids$id|"; continue ;; esac
+    for path in $entry; do [ -d "$path" ] && id="$(container_path_identity "$path")" && ids="$ids$id|"; done
+  done < <(printf '%s\n' "$1" | tr ':' '\n')
+  printf '%s\n' "$ids"
+}
+derived_under() {   # derived_under <path> <ids>: the path or a folder above it is one of the ids
+  local cursor="$1" id
+  while [ -n "$cursor" ]; do
+    if id="$(container_path_identity "$cursor")"; then case "$2" in *"|$id|"*) return 0 ;; esac; fi
+    [ "$cursor" = / ] && break
+    cursor="${cursor%/*}"; [ -n "$cursor" ] || cursor=/
+  done
+  return 1
+}
+derived_listing_valid() {   # a whole `git worktree list --porcelain` answer, or nothing
+  printf '%s\n' "$1" | awk '
+    function close_record() { if (open && !head) bad = 1; open = 0 }
+    $0 == "" { close_record(); next }
+    !open { if (index($0, "worktree /") != 1) bad = 1; open = 1; head = 0; seen = 1; next }
+    /^HEAD [0-9a-f]+$/ || $0 == "bare" { head = 1; next }
+    /^branch refs\// || $0 == "detached" || /^locked( |$)/ || /^prunable( |$)/ { next }
+    { bad = 1 }
+    END { close_record(); exit (bad || !seen) }'
+}
+DERIVED_TREES=(); DERIVED_LISTED=""; DERIVED_SOURCES=0
+derive_worktrees() {
+  local summary_class=derived summary_path=""
+  local checkout common id list line wt first covered held home="|" seen="|" taken root_fs tree_id tree_common
+  DERIVED_TREES=(); DERIVED_LISTED=""; DERIVED_SOURCES=0
+  covered="$(path_ids "$WORKTREE_ROOTS:$SCRATCH_ROOTS:$SCRATCH_PARENTS:$STATE_PARENTS:$PRESERVE_ROOTS:$AGENT_SCRATCH:$TMP_ROOTS:$SHADOWED_WORKTREE_ROOTS:$SERVE_GENS_ROOTS:$REVIEW_TMP_ROOTS:$CLEAN_HOME/*/.claude/worktrees")"
+  held="$(path_ids "$LIVE_CHECKOUTS:$PROTECTED_WORKTREE_ROOTS")"
+  # The home clones sweep_home_clone_worktrees judges (same test as there).
+  while IFS= read -r checkout; do
+    checkout="${checkout%/}"
+    [ -n "$checkout" ] && [ -d "$checkout/.git" ] && [ ! -L "$checkout" ] && [ ! -L "$checkout/.git" ] || continue
+    id="$(container_path_identity "$checkout/.git")" && home="$home$id|"
+  done < <(printf '%s\n' "$HOME_CLONES" | tr ':' '\n')
+  root_fs="$(fs_id "$ROOT_FS")"
+  while IFS= read -r checkout; do
+    checkout="${checkout%/}"
+    # A configured path that is no repository has no list to give.
+    [ -n "$checkout" ] && { [ -e "$checkout/.git" ] || [ -f "$checkout/HEAD" ]; } || continue
+    summary_path="$checkout"
+    if ! common="$(rgit "$checkout" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+       ! id="$(container_path_identity "$common")"; then
+      log "KEEP $checkout: worktree list unreadable; no derived worktrees taken from it"; continue
+    fi
+    case "$seen" in *"|$id|"*) continue ;; esac
+    if ! list="$(rgit "$checkout" worktree list --porcelain 2>/dev/null)"; then
+      log "KEEP $checkout: worktree list unreadable; no derived worktrees taken from it"; continue
+    fi
+    if ! derived_listing_valid "$list"; then
+      log "KEEP $checkout: worktree list malformed; no derived worktrees taken from it"; continue
+    fi
+    seen="$seen$id|"; first=1; taken=0
+    while IFS= read -r line; do
+      case "$line" in "worktree "*) ;; *) continue ;; esac
+      wt="${line#worktree }"
+      DERIVED_LISTED="$DERIVED_LISTED$wt"$'\n'
+      if [ "$first" = 1 ]; then first=0; continue; fi   # the repository's own checkout
+      case "$home" in *"|$id|"*) continue ;; esac
+      [ -d "$wt" ] || continue   # gone from this host
+      summary_path="$wt"
+      if [ -L "$wt" ]; then log "KEEP $wt: not a regular directory; not a derived worktree"; continue; fi
+      if tree_id="$(container_path_identity "$wt")"; then case "$held" in *"|$tree_id|"*) continue ;; esac; fi
+      derived_under "$wt" "$covered" && continue
+      if [ -z "$root_fs" ] || [ "$(fs_id "$wt")" != "$root_fs" ]; then
+        log "KEEP $wt: not on the filesystem of $ROOT_FS (or unknown); not a derived worktree"; continue
+      fi
+      if [ ! -f "$wt/.git" ] || [ -L "$wt/.git" ] ||
+         ! tree_common="$(rgit "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+         [ "$(container_path_identity "$tree_common")" != "$id" ]; then
+        log "KEEP $wt: Git metadata does not match its registration; not a derived worktree"; continue
+      fi
+      DERIVED_TREES+=("$wt"); taken=1
+    done <<< "$list"
+    DERIVED_SOURCES=$(( DERIVED_SOURCES + taken ))
+  done < <({ printf '%s\n' "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" | tr ':' '\n'; printf '%s' "$DERIVED_NOTED"; } | awk 'NF && !seen[$0]++')
+}
+# Every link in every tree the pass knows, node_modules included, read once and only when a derived tree needs it.
+DERIVED_LINKS=""; DERIVED_LINKS_DENIED=""; DERIVED_LINKS_OK=1; DERIVED_LINKS_TAKEN=0
+derived_links_snapshot() {
+  local root
+  [ "$DERIVED_LINKS_TAKEN" = 0 ] || return 0
+  DERIVED_LINKS_TAKEN=1
+  while IFS= read -r root; do
+    [ -d "$root" ] && [ ! -L "$root" ] || continue
+    if ! scan_links "$root" -xdev -name .git -prune -o -type l; then DERIVED_LINKS_OK=0; return 0; fi
+    DERIVED_LINKS="$DERIVED_LINKS$SCAN_OUT"; DERIVED_LINKS_DENIED="$DERIVED_LINKS_DENIED$SCAN_DENIED"
+  done < <({ printf '%s' "$DERIVED_LISTED"
+             printf '%s\n' "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" | tr ':' '\n'
+             for root in "$CLEAN_HOME"/*/.claude/worktrees; do printf '%s\n' "$root"; done; } |
+           sed 's#/*$##' | awk 'NF' | LC_ALL=C sort -u)
+}
+# INVARIANT doubt-keeps-the-dependencies: what a derived tree must pass before anything in it is taken.
+DERIVED_REASON=""
+derived_tree_safe() {
+  local wt="$1" name tree root_fs
+  root_fs="$(fs_id "$ROOT_FS")"
+  for name in node_modules coverage; do
+    tree="$wt/$name"
+    if [ -L "$tree" ]; then DERIVED_REASON="$name is a link"; return 1; fi
+    [ -d "$tree" ] || continue
+    if rmd_dependency_seed_risk "$tree" >/dev/null; then DERIVED_REASON="$name is a dependency seed"; return 1; fi
+    if [ "$(fs_id "$tree")" != "$root_fs" ]; then DERIVED_REASON="$name is on another filesystem"; return 1; fi
+  done
+  if ! retirement_payload_safe "$wt"; then DERIVED_REASON="nested repository or bundle found, or payload scan failed"; return 1; fi
+  derived_links_snapshot
+  # rmd_dependency_seed_risk knows seed markers only, not a plain folder another tree borrows by link.
+  local HELD_SEED_LINKS="$DERIVED_LINKS" HELD_SEED_LINKS_DENIED="$DERIVED_LINKS_DENIED" HELD_SEED_LINKS_OK="$DERIVED_LINKS_OK"
+  if ! held_unit_unreferenced "$wt" derived; then DERIVED_REASON="$SCRATCH_REASON"; return 1; fi
+}
+# One derived tree, judged by sweep_worktree. With the switch off, in its dry-run form with nothing counted as freed.
+judge_derived_worktree() {
+  if [ "$DERIVED_ACT" != 1 ]; then local DRY_RUN=1 DERIVED_REPORT=1 PRUNED_COUNT=0 PRUNED_BYTES=0; fi
+  DERIVED_TREE=1; sweep_worktree "$1"; DERIVED_TREE=0
+}
+sweep_derived_worktrees() {
+  local wt roots
+  derive_worktrees
+  roots="$(for wt in ${DERIVED_TREES[@]+"${DERIVED_TREES[@]}"}; do printf '%s\n' "${wt%/*}"; done |
+    awk '!seen[$0]++ { out = out (out == "" ? "" : ", ") $0 } END { print out }')"
+  log "derived-worktrees: ${#DERIVED_TREES[@]} tree(s) under ${roots:-none} from $DERIVED_SOURCES checkout(s)"
+  for wt in ${DERIVED_TREES[@]+"${DERIVED_TREES[@]}"}; do judge_derived_worktree "$wt"; done
 }
 # ── W1-T14972: regenerable caches ──
 # Each class is removed only when its owner's own proof says it is unused, and only once idle past the window:
@@ -3861,6 +4044,7 @@ if [ "$ONLY_TMP" != 1 ]; then
   phase worktrees
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue
+    derived_note "$wt"
     if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
     else sweep_worktree "$wt"; fi
   done
@@ -3869,6 +4053,7 @@ if [ "$ONLY_TMP" != 1 ]; then
     [ -n "$root" ] && [ -d "$root" ] || continue
     for wt in "$root"/*; do
       [ -d "$wt" ] || continue
+      derived_note "$wt"
       if is_protected_worktree "$wt"; then summary_class=sweep summary_path="$wt" log "KEEP $wt: protected by janitor configuration"
       else sweep_worktree "$wt"; fi
     done
@@ -3876,6 +4061,7 @@ if [ "$ONLY_TMP" != 1 ]; then
 
   phase home-clones
   sweep_home_clone_worktrees
+  sweep_derived_worktrees
   phase regenerable-caches
   sweep_regenerable_caches
   phase shadowed-roots

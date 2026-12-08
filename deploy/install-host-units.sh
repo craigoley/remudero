@@ -53,6 +53,7 @@
 #   RMD_GH_APP_PRIVATE_KEY_HOST_PATH                   optional explicit read-only file mount
 #   RMD_UNIT_DIR RMD_BIN_DIR RMD_LAUNCHER_PATH RMD_REVIVAL_LOG
 #   RMD_CLEANUP_PATH RMD_CLEANUP_LOG RMD_CRONTAB_CMD   (W1-T4770: root-disk janitor + cron)
+#   RMD_CLEANUP_DERIVED_WORKTREES_ACT=1                 (W1-T13396: carried into that cron line; off by default)
 #   RMD_TMP_SWEEP_PATH RMD_TMP_SWEEP_CRON_PATH          (W1-T5036: guarded hourly temp sweep)
 #   RMD_FLEET_CRON RMD_FLEET_INSTALL_DIR RMD_FLEET_HEARTBEAT_BRANCH RMD_FLEET_TOKEN_FILE
 #   RMD_FLEET_OFFHOST RMD_FLEET_OFFHOST_KEEP RMD_FLEET_RECLAIM_LOG  (W1-T10756: fleet cron lines)
@@ -2401,7 +2402,11 @@ if [ -n "$CLEANUP_PATH" ]; then
       drift=$(( drift + 1 ))
     fi
   done < <(printf '%s\n' "$CLEANUP_LIVE_CHECKOUTS" | tr ':' '\n')
-  CLEANUP_CRON_LINE="${CLEANUP_CRON_SCHEDULE} RMD_CLEANUP_WORKTREE_ROOTS=${CLEANUP_WORKTREE_ROOTS} RMD_CLEANUP_LIVE_CHECKOUTS=${CLEANUP_LIVE_CHECKOUTS} ${CLEANUP_PATH} >> ${CLEANUP_LOG} 2>&1"
+  # W1-T13396: acting on the derived worktrees is a host switch, written only when the installer's own environment
+  # holds 1. Without it the line is unchanged and the janitor only reports.
+  CLEANUP_DERIVED_ACT=""
+  if [ "${RMD_CLEANUP_DERIVED_WORKTREES_ACT-}" = 1 ]; then CLEANUP_DERIVED_ACT=" RMD_CLEANUP_DERIVED_WORKTREES_ACT=1"; fi
+  CLEANUP_CRON_LINE="${CLEANUP_CRON_SCHEDULE} RMD_CLEANUP_WORKTREE_ROOTS=${CLEANUP_WORKTREE_ROOTS} RMD_CLEANUP_LIVE_CHECKOUTS=${CLEANUP_LIVE_CHECKOUTS}${CLEANUP_DERIVED_ACT} ${CLEANUP_PATH} >> ${CLEANUP_LOG} 2>&1"
   cron_lines_for_janitor() { printf '%s\n' "$1" | grep -F -- "$CLEANUP_PATH" || true; }
   cron_without_janitor() { printf '%s\n' "$1" | grep -F -v -- "$CLEANUP_PATH" || true; }
 
