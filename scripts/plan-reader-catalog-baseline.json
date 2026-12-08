@@ -13,7 +13,7 @@
   { "file": "src/lib/field-trials-flow.ts", "catalog": "two-catalog", "reason": "The lesson inventory joins the local plan with the last verified ops catalog snapshot." },
   { "file": "src/lib/fix-lane-gardener.ts", "catalog": "gap", "reason": "The prompt-lesson shadow reads task types from the local plan, and its remedy ladder reads public shards at origin/main through readLadderPlan. Ops coverage is not filed for this gardener." },
   { "file": "src/lib/flow-gardener.ts", "catalog": "gap", "task": "W1-T14834" },
-  { "file": "src/lib/flow-remedy-gardener.ts", "catalog": "gap", "reason": "readLadderPlan lists the flow and admission ladders' remedy tasks from the public shards at origin/main only, so a remedy record held in the ops catalog is not seen. No task is filed for it yet." },
+  { "file": "src/lib/flow-remedy-gardener.ts", "catalog": "two-catalog", "reason": "The flow and admission remedy ladders read public shards and the plan destination's live or last good ops catalog." },
   { "file": "src/lib/gate-gardener.ts", "catalog": "gap", "task": "W1-T14834" },
   { "file": "src/lib/improvement-thread.ts", "catalog": "public-by-design", "reason": "The path check binds an improvement to the selected instance's repository plan." },
   { "file": "src/lib/inbox-gardener.ts", "catalog": "gap", "reason": "The persisted Inbox gardener classifies against its instance plan file. Its background report still lacks ops referents." },
