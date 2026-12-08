@@ -67,7 +67,7 @@ import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { FIX_MODE_RED_SOURCE, fixArmEvidence, fixRedKindOf, fixStoodAsideContextFields, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
-import { currentStallDepth, economicsRedSet, fixRoundEconomics, roundEconomicsFields, shadowRowsOfPr } from "../../lib/fix-round-economics.js";
+import { currentStallDepth, economicsGaps, economicsRedSet, fixRoundEconomics, roundEconomicsFields, shadowRowsOfPr } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -4267,7 +4267,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           stallDepth: currentStallDepth(rounds, dispatchRed) });
         if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
           ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
+        // W1-T16369: an unpriced round says which measure its ledger lacked, since a sweep fix child's output is discarded.
+        else deps.log("fix.round_economics_unmeasured", { pr_number: prNumber, head_sha: headSha, site, ...judgmentLink,
+          judged_verdict: decision.verdict, missing: economicsGaps(persisted), ledger_rows: persisted.length });
       } catch (error) {
+        try {
+          deps.log("fix.round_economics_unmeasured", { pr_number: prNumber, site, ...judgmentLink,
+            judged_verdict: decision.verdict, error: String(error) });
+        } catch {
+          // The ledger may be the failing filesystem; the say below still reports it where output is kept.
+        }
         try {
           deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
         } catch {
