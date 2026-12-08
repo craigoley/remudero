@@ -34,11 +34,12 @@ export interface DraftRepair {
 /** The lint checks whose remedy this module can compute. Every other check is left to a redraft. */
 export const AUTOFIXABLE_DRAFT_CHECKS: ReadonlySet<string> = new Set([
   "draft-placeholder-title", "draft-path-missing", "draft-test-unplaced", "shard-shape", "ruling-verify", "rule15-filing",
-  "proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep",
+  "proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep", "grep-proof-bare-identifier",
 ]);
 
 /** The checks a `grep:` proof with no file target, or with `^`/`$` anchors, raises; {@link repairedGrepProof} fixes them. */
-const GREP_PROOF_CHECKS: ReadonlyArray<string> = ["proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep"];
+const GREP_PROOF_CHECKS: ReadonlyArray<string> = ["proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep",
+  "grep-proof-bare-identifier"];
 
 /** review.ts DIALECT_GREP_PATH_RE: the pattern is everything before the last ` in <path>` whose path looks like one. */
 const GREP_BODY_WITH_PATH = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
@@ -186,6 +187,17 @@ export function repairedGrepProof(
   return { proof: `${m[1]}${pattern} in ${path}`, fixes };
 }
 
+/** A `grep:` proof whose whole pattern is a bare identifier, which `grep-proof-bare-identifier` blocks since it also
+ * matches inside a longer name, rewritten to the call form `name(` the lint names. Only when the task's own drafted
+ * text writes `name(` (a design line, a claim, another proof), so the call form is the author's, not a guess: a
+ * constant, a type or a heading word the draft never calls is left for the redraft. */
+export function callFormGrepProof(proof: string, taskText: string): string | undefined {
+  const m = /^(\s*grep:\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s+in\s+\S+\s*)$/i.exec(proof);
+  if (!m) return undefined;
+  const called = new RegExp(`(?<![A-Za-z0-9_$])${m[2].replace(/\$/g, "\\$")}\\(`);
+  return called.test(taskText) ? `${m[1]}${m[2]}(${m[3]}` : undefined;
+}
+
 /** True when THIS task, not merely some task of the fragment, raises a ruling-verify or rule15-filing the lint reported:
  *  the linter's own predicates on the task's own id, files, verify and status. */
 function raisesRecordCheck(target: Record<string, unknown>, id: string, files: readonly string[], checks: ReadonlySet<string>): boolean {
@@ -320,12 +332,15 @@ export function repairDraftedFragment(
       const acceptanceTarget = target["acceptance"];
       if (isSeq(acceptance) && Array.isArray(acceptanceTarget)) {
         const fixed = new Set<string>();
+        const taskText = node.range ? fragmentYaml.slice(node.range[0], node.range[1]) : "";
         acceptance.items.forEach((criterion, i) => {
           const criterionTarget = acceptanceTarget[i] as Record<string, unknown>;
           if (!isMap(criterion) || typeof criterionTarget !== "object" || criterionTarget === null) return;
           const proofNode = criterion.get("proof", true);
           if (!isScalar(proofNode) || typeof proofNode.value !== "string" || !proofNode.range) return;
-          const next = repairedGrepProof(proofNode.value, files, facts);
+          let next = repairedGrepProof(proofNode.value, files, facts);
+          const called = checks.has("grep-proof-bare-identifier") ? callFormGrepProof(next.proof, taskText) : undefined;
+          if (called !== undefined) next = { proof: called, fixes: [...next.fixes, "grep-call-form"] };
           if (next.fixes.length === 0) return;
           replaceScalar(proofNode, next.proof, JSON.stringify(next.proof), criterionTarget, "proof");
           for (const fix of next.fixes) fixed.add(fix);
