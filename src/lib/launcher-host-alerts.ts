@@ -64,7 +64,8 @@ export type LauncherAlertCondition =
   | "deploy-code-diverged"
   | "deploy-run-problem"
   | "tunnel-roll-failed"
-  | "host-node-behind";
+  | "host-node-behind"
+  | "install-checkout-deps-stale";
 
 interface ConditionSpec {
   persistingAt: number;
@@ -139,6 +140,16 @@ const SPECS: Record<LauncherAlertCondition, ConditionSpec> = {
       "read the `host-node:` lines in the watchdog's journal (rmd-fleet-watchdog.service) for why the converge could " +
       "not install the pinned nodejs package (NodeSource not yet publishing it, an apt failure), fix that, and the " +
       "next tick converges it",
+  },
+  // The watchdog fast-forwards the install checkout but installed nothing there, so on 2026-12-08 its
+  // node_modules dated from 2026-11-19 under a lockfile that had moved; its cron rows ran on that tree.
+  "install-checkout-deps-stale": {
+    ...REFUSAL_TIERS,
+    summary: (i) => `the install checkout for ${i} runs dependencies its lockfile no longer names: the staged install fails`,
+    recovered: "<state>/daemon-install/node_modules/.rmd-install-hash matching its package.json and package-lock.json",
+    remedy:
+      "read the `install deps` lines in the watchdog's journal (rmd-fleet-watchdog.service) for the npm failure, fix it " +
+      "(registry access, disk, the lockfile), and the next tick retries the staged install; the old tree keeps serving",
   },
 };
 

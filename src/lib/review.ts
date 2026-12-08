@@ -2472,6 +2472,13 @@ export class ProofCwdMissingError extends RmdError {
   }
 }
 
+/** W1-T16175: no test slot freed while the review still had time for the proof, so no child was started. */
+export class SlotWaitExceededError extends RmdError {
+  constructor(readonly waitMs: number) {
+    super("child_process", GENERIC_EXIT_CODE, `no test slot within ${waitMs}ms of the review's remaining time`, { waitMs });
+  }
+}
+
 let proofSandboxMemo: ProofSandboxStatus | undefined;
 let unsandboxedProofSpawns = 0;
 
@@ -3069,9 +3076,11 @@ export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): 
     const vitest = isVitestProofCommand(command, args);
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
-    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL) : undefined;
+    const waitBoundMs = vitest ? reviewSlotWaitBoundMs(timeoutMs) : undefined;
+    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs }) : undefined;
     try {
       signal?.throwIfAborted();
+      if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
       const admission = await admit();
       try {
         return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild, signal);
@@ -5522,6 +5531,10 @@ export function judgeCriterion(
             failureTail = proofFailureTail(e.loadOutput ?? "") || "(the proof printed nothing)";
             met = false;
             reason = `proof cannot-evaluate: test files failed to load after one toolchain refresh (${e.loadError})`;
+          } else if (e instanceof SlotWaitExceededError) {
+            // W1-T16175: nothing ran, so the keyword floor must not grade it, and it records no start load.
+            inconclusiveUnderLoad(`did not start (${e.message})`);
+            proofLoad = whitelisted.executionLoad && { start: {}, end: whitelisted.executionLoad.end };
           } else if (e instanceof ProofCwdMissingError) {
             // W1-T7822: the checkout was deleted under the proof; the sandbox is not the problem.
             proofExec = "not_executable";
@@ -7571,10 +7584,19 @@ async function proofDurationP90s(ledger: string, repository: string, proofs: Rea
  *  stderr, exit code, signal and each bind source's existence (W1-T15100); any other error is `error`. */
 export function proofExecutionOutcome(observation: ProofObservation): Record<string, unknown> {
   if (!("error" in observation)) return { outcome: observation.outcome };
-  const failure = sandboxStartFailureOf(observation.error);
+  const { error } = observation;
+  if (error instanceof SlotWaitExceededError) return { outcome: "slot_wait_exceeded", wait_ms: error.waitMs };
+  const failure = sandboxStartFailureOf(error);
   if (failure === undefined) return { outcome: "error" };
   return { outcome: "sandbox_start_failed", sandbox_stderr: failure.stderr, sandbox_exit_code: failure.exitCode,
     sandbox_signal: failure.signal, sandbox_bind_sources: failure.bindSources };
+}
+/** W1-T16175: the row's outcome fields, where an `error` row also says why: its error's first line. */
+function proofExecutionRowOutcome(observation: ProofObservation): Record<string, unknown> {
+  const fields = proofExecutionOutcome(observation);
+  if (!("error" in observation) || fields.outcome !== "error") return fields;
+  const message = observation.error instanceof Error ? observation.error.message : String(observation.error);
+  return { ...fields, error: message.split(/[\r\n\u2028\u2029]/, 1)[0]!.slice(0, 200) };
 }
 const PROOF_PHASE_STEP = "review.proof_phase";
 let proofPhases = 0;
@@ -7605,7 +7627,7 @@ function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined
         ...(whitelisted.executionDurationMs === undefined ? {} : {
           repository, proof_text: whitelisted.proofText, duration_ms: whitelisted.executionDurationMs,
         }),
-        slots, ...proofExecutionOutcome(observation),
+        slots, ...proofExecutionRowOutcome(observation),
       });
     },
     phase: (folds, outcome) => append({
@@ -7859,7 +7881,51 @@ export const reviewLaneCancellation = new AsyncLocalStorage<AbortSignal>();
 
 /** W1-T11340: the PR an admitting lane is reviewing, as that lane's open-PR view read it. sweep.ts runs each in-process
  *  review inside it, so the review's own lookups learn the PR's lifetime without another GitHub read. */
-export const reviewLanePr = new AsyncLocalStorage<{ prUrl: string; createdAt?: string }>();
+export const reviewLanePr = new (class extends AsyncLocalStorage<{ prUrl?: string; createdAt?: string }> {
+  /** W1-T16175: enter `lane` for a review its sweep admitted at `admittedAtMs` (a number, or its decimal text across a
+   *  process boundary). Anything else, like a plain `run`, carries no admission. */
+  admitted<R>(lane: { prUrl?: string; createdAt?: string }, admittedAtMs: unknown, callback: () => R): R {
+    const at = typeof admittedAtMs === "string" && /^\d+$/.test(admittedAtMs) ? Number(admittedAtMs) : admittedAtMs;
+    if (typeof at === "number" && Number.isSafeInteger(at) && at > 0) reviewAdmittedAtMs.set(lane, at);
+    return this.run(lane, callback);
+  }
+
+  admittedAtMs(): number | undefined {
+    const lane = this.getStore();
+    return lane && reviewAdmittedAtMs.get(lane);
+  }
+})();
+const reviewAdmittedAtMs = new WeakMap<object, number>();
+
+/** W1-T16175: how a parent hands a review's admission to the `rmd review` process it starts for that review. */
+const REVIEW_ADMITTED_AT_ENV = "RMD_REVIEW_ADMITTED_AT_MS";
+
+/** `env` for a review's child process: this review's admission, never one inherited from `env`. */
+export function reviewAdmissionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...env, [REVIEW_ADMITTED_AT_ENV]: reviewLanePr.admittedAtMs()?.toString() };
+}
+
+/** Run `review` under the admission this process was handed, read once and deleted so no proof child inherits it. */
+export function underHandedReviewAdmission<R>(review: () => R, env: NodeJS.ProcessEnv = process.env): R {
+  const handed = env[REVIEW_ADMITTED_AT_ENV];
+  if (handed === undefined) return review();
+  delete env[REVIEW_ADMITTED_AT_ENV];
+  return reviewLanePr.admitted({ ...reviewLanePr.getStore() }, handed, review);
+}
+
+/** BACKSTOP (W1-T16175): the sweep's `pendingCeilingMinutes`, past which it reclaims a review that has not settled.
+ *  review.ts cannot import sweep.ts, so a test holds the two equal. */
+export const REVIEW_PENDING_CEILING_MINUTES = 60;
+
+/** The longest this review's proof may wait for a test slot and still run `timeoutMs` before the ceiling.
+ *  Undefined outside an admitted review, which keeps the slot's default bound. */
+function reviewSlotWaitBoundMs(timeoutMs: number): number | undefined {
+  const admittedAtMs = reviewLanePr.admittedAtMs();
+  if (admittedAtMs === undefined) return undefined;
+  const now = systemClock.now();
+  // An admission read as later than now has used none of the ceiling, never less than none.
+  return Math.max(0, Math.min(admittedAtMs, now) + REVIEW_PENDING_CEILING_MINUTES * 60_000 - now - timeoutMs);
+}
 
 /** W1-T11340: where a prior-verdict lookup learns its PR's lifetime, and the cancellation it honors. */
 export interface PriorPostedReviewLookup {

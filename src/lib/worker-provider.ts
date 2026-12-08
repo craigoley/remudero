@@ -38,6 +38,7 @@ import { callerReachableSuites } from "./ci-parity.js";
 import { defaultPreflightSpawn, type PreflightSpawn } from "./commit-message.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
+import { DIVERGENCE_INCIDENT_REFUSAL, type RefusedReviewerModel } from "./reviewer-model-incidents.js";
 import { detectUsageLimitRefusal, type UsageLimitRefusal } from "./classify.js";
 import { resetBudget, windowHoursToReset, type ResetBudget } from "./expiring-budget.js";
 export { windowHoursToReset } from "./expiring-budget.js";
@@ -370,6 +371,13 @@ export type CodexModelIneligibleReason =
   | "below-reserve";
 export type CodexModelPreferenceBypassReason = CodexModelIneligibleReason | "not-visible";
 
+/** W1-T16314: a ladder model dropped for an open divergence incident. Kept out of {@link CodexModelIneligibleReason}:
+ *  the routing status parser accepts a closed list of reasons and drops a whole snapshot naming another. */
+export interface CodexModelRefusal {
+  reason: typeof DIVERGENCE_INCIDENT_REFUSAL;
+  incidentId: string;
+}
+
 export interface CodexModelPreference {
   capability: CodexModelTier;
   effort: string;
@@ -387,6 +395,8 @@ export interface CodexModelDecisionOption {
   windows: ProviderCapacityWindow[];
   reason?: CodexModelIneligibleReason;
   balancedTrialEligible?: true;
+  /** W1-T16314: why a ladder model reads `unmapped` here. */
+  refusal?: CodexModelRefusal;
   /** W1-T10382: eligible only because its credits carry it past the reserve. */
   lane?: ProviderLane;
 }
@@ -403,6 +413,8 @@ export interface CodexModelDecision {
   requestedEffort: string;
   mappedCandidates: string[];
   options: CodexModelDecisionOption[];
+  /** W1-T16314: the ladder models dropped from {@link mappedCandidates}. */
+  refusedModels?: Array<CodexModelRefusal & { model: string }>;
   selectedModel?: string;
   selectedEffort?: string;
   preferredModel?: string;
@@ -1682,7 +1694,8 @@ export function selectCodexModel(
   policy: { preferredModel?: CodexModelPreference; reservePercent?: number;
     switchback?: { window: VersionSwitchbackWindow; taskId: string; at: string };
     headroomTiming?: ProviderHeadroomTiming; codexCapability?: CodexModelTier;
-    economyReason?: EconomyFirstReason; taskId?: string; preferenceSource?: CodexPreferenceSource } = {},
+    economyReason?: EconomyFirstReason; taskId?: string; preferenceSource?: CodexPreferenceSource;
+    refusedModels?: readonly RefusedReviewerModel[] } = {},
 ): ProviderCapacity {
   const reading = rateLimits && typeof rateLimits === "object" ? rateLimits as CodexRateLimitResult : {};
   const visible = [...visibleCodexModels(models).values()];
@@ -1693,7 +1706,15 @@ export function selectCodexModel(
     ? [forced]
     : [...(config.workerProviders?.codexModels?.[tier] ?? codexCandidatesForCapability(capabilities, tier, requestedEffort))];
   // A human-gated model (Astra, Fable) is never a candidate without an operator approval.
-  const mappedCandidates = [...new Set(preferred)].filter((id) => modelAllowed(id, config));
+  const allowed = [...new Set(preferred)].filter((id) => modelAllowed(id, config));
+  // W1-T16314: an incident names the canonical model id, which a ladder entry may spell by its alias.
+  const refusedModels = allowed.flatMap((model) => {
+    const listed = visible.find((entry) => entry.id === model || entry.model === model);
+    const refusal = policy.refusedModels?.find((entry) => entry.model === model ||
+      (listed !== undefined && entry.model === canonicalCodexModelId(listed)));
+    return refusal ? [{ model, reason: DIVERGENCE_INCIDENT_REFUSAL, incidentId: refusal.incidentId }] : [];
+  });
+  const mappedCandidates = allowed.filter((id) => !refusedModels.some((refusal) => refusal.model === id));
   const candidates = mappedCandidates
     .map((id) => visible.find((model) => model.id === id || model.model === id))
     .filter((model): model is CodexModelInfo => model !== undefined);
@@ -1723,8 +1744,10 @@ export function selectCodexModel(
           : !quota.eligible
             ? "below-reserve"
             : undefined;
+    const refused = refusedModels.find((entry) => entry.model === model.id || entry.model === model.model);
     return {
       id: canonicalCodexModelId(model)!,
+      ...(refused ? { refusal: { reason: refused.reason, incidentId: refused.incidentId } } : {}),
       ...(safeCodexModelLabel(model.displayName) ? { displayName: safeCodexModelLabel(model.displayName) } : {}),
       supportedEfforts,
       accountDefault: model.isDefault === true,
@@ -1792,6 +1815,7 @@ export function selectCodexModel(
     requestedEffort: requestedEffortLabel,
     mappedCandidates: considered,
     options,
+    ...(refusedModels.length > 0 ? { refusedModels } : {}),
     ...(requestedModel ? { requestedModel } : {}),
     ...(scopedPreference ? { preferredModel: scopedPreference.model } : {}),
     ...(scopedPreference && policy.preferenceSource ? { preferenceSource: policy.preferenceSource } : {}),
@@ -1826,7 +1850,9 @@ export function selectCodexModel(
       provider: "codex",
       readable: false,
       windows: [],
-      detail: forced
+      detail: refusedModels.length > 0
+        ? `no ${tier} Codex model is left after refusing for an open divergence incident: ${refusedModels.map((r) => r.incidentId).join(", ")}`
+        : forced
         ? `configured Codex model is not available or eligible for this account: ${forced}`
         : `no account-visible Codex model is eligible for ${tier}/${requestedEffortLabel}`,
       modelDecision: decisionBase,
@@ -1912,6 +1938,8 @@ export interface CodexCapacityDeps {
   taskId?: string;
   /** Where preferredModel came from. */
   preferenceSource?: CodexPreferenceSource;
+  /** W1-T16314: models with an open divergence incident, which a review spawn must not be served. */
+  refusedModels?: readonly RefusedReviewerModel[];
   /** Explicit task context for an operator-registered version overlap. */
   switchback?: { window: VersionSwitchbackWindow; taskId: string; at: string };
   /** Injected capability ladder (W1-T2573); omitted, `.remudero/mounts.yaml` is loaded. */
@@ -2361,8 +2389,12 @@ function selectCodexRuntime(
       ...(deps.headroomTiming ? { headroomTiming: deps.headroomTiming } : {}),
       ...(deps.taskId ? { taskId: deps.taskId } : {}),
       ...(deps.preferredModel && deps.preferenceSource ? { preferenceSource: deps.preferenceSource } : {}),
+      ...(deps.refusedModels ? { refusedModels: deps.refusedModels } : {}),
     });
-  const capacity: ProviderCapacity = !deps.selectedModel && !read.readable && !read.exhausted
+  // W1-T16314: a ladder the refusal left with no visible model is a routing decision, not a failed probe.
+  const options = read.modelDecision?.options ?? [];
+  const refusedWhole = options.some((option) => option.refusal) && !options.some((option) => option.mapped);
+  const capacity: ProviderCapacity = !deps.selectedModel && !read.readable && !read.exhausted && !refusedWhole
     ? { ...read, probeFailure: "terminal" }
     : read;
   const selected = pooled && capacity.modelDecision
