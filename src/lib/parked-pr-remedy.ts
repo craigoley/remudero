@@ -145,7 +145,8 @@ export async function readOpsShardAtBoundCommit(checkoutDir: string, bound: OpsB
 /** W1-T14215: why an edit built on `read` must not land: ops main no longer holds those bytes, so it would undo main's. */
 export async function opsMainMovedSince(checkoutDir: string, read: ParkedPrShard, runGit: OpsCheckoutGit):
   Promise<string | undefined> {
-  const now = (await readOpsCheckoutAtMain(checkoutDir, { paths: [read.relPath] }, runGit)).files.get(read.relPath)?.text;
+  const dir = posix.dirname(read.relPath), file = posix.basename(read.relPath);
+  const now = (await readOpsCheckoutAtMain(checkoutDir, { dir, match: (name) => name === file }, runGit)).files.get(read.relPath)?.text;
   return now === read.text ? undefined
     : `ops main changed ${read.relPath} after the commit this edit was built on, so it is not landed; the next pass reads it again`;
 }
