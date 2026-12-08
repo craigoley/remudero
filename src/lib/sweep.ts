@@ -136,6 +136,7 @@ import {
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config, type WorkerProviderId, fixStrikeCap, overflowFallbackRefusal } from "./config.js";
 import { STICKY_REVIEWER_STEP, stickyReviewerExclusion } from "./review-sticky-provider.js";
+import { refusedReviewerModels } from "./reviewer-model-incidents.js";
 import { defaultGitCaptureAsync, gitPushEmptyCommit, gitPushRunBranchAsync, worktreePushExec, worktreePushExecAsync, runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
 import { ghExec, ghJson, ghJsonAsync, ghLinesAsync, ghTextAsync, GhPaceWouldBlockError, paceGhEntryAsync, type GhJsonReadOptions } from "./github-transport.js";
 import { readReviewEvidenceRecord } from "./review-evidence-record.js";
@@ -3064,17 +3065,19 @@ const primaryShadowEpisodeMemo = createLedgerRotationMemo(rows => rows.filter(is
 const STICKY_HISTORY_LINE = /"step":"review\.(?:posted|reviewer)"|^(?!.*"step":"[^"]*")|.\{"ts":"/;
 const isStickyHistoryRow = (row: Record<string, unknown>): boolean => row.step === "review.posted" || row.step === "review.reviewer";
 const stickyHistoryFields = (row: Record<string, unknown>): Record<string, unknown> => {
-  const provenance = row.evaluator_provenance as { provider?: unknown; sessionId?: unknown; servedModel?: unknown } | undefined;
+  const provenance = row.evaluator_provenance as { provider?: unknown; sessionId?: unknown; servedModel?: unknown; routedModel?: unknown } | undefined;
   return {
     ts: row.ts, step: row.step, run_id: row.run_id, pr_url: row.pr_url, head_sha: row.head_sha, state: row.state, provider: row.provider,
+    routed_model: row.routed_model, // W1-T16314: with the routed model below, who judged for the incident check
     review_reused: row.review_reused, review_discriminated: row.review_discriminated,
     // C1: the session and served model say whether a reviewer ran (reviewJudgeOf), so a deterministic post is no judge.
     ...(provenance === undefined || provenance === null ? {}
-      : { evaluator_provenance: { provider: provenance.provider, sessionId: provenance.sessionId, servedModel: provenance.servedModel } }),
+      : { evaluator_provenance: { provider: provenance.provider, sessionId: provenance.sessionId, servedModel: provenance.servedModel,
+        routedModel: provenance.routedModel } }),
   };
 };
 const stickyReviewerHistoryMemo = createLedgerRotationMemo(rows => rows.filter(isStickyHistoryRow).map(stickyHistoryFields), {
-  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v4" },
+  holder: "sweep-sticky-reviewer-history", durableDigest: { reducerVersion: "sticky-reviewer-history-v5" },
   pattern: STICKY_HISTORY_LINE, requireObjects: true,
 });
 /** The rotated union's sticky history and its torn history lines, or undefined when a file of it is unread: an unread
@@ -29126,6 +29129,7 @@ async function runSweepPinned(
     mode: ReviewDispatchMode;
   }> = [];
   let stickyHistoryRead: ReturnType<typeof readStickyReviewerHistory> | undefined;
+  let stickyRefusedRead: ReturnType<typeof refusedReviewerModels> | undefined;
   const hostGapReviews = new Map<string, readonly string[]>();
   /** W1-T9047 — decides a `discriminate-only` mode by main's reach and ledgers one
    *  `sweep.review_reuse_reach` row per decision, a failed read's reason included. */
@@ -33634,10 +33638,12 @@ async function runSweepPinned(
       // A run that names an exclusion keeps exactly that one; its row still records the history the sticky reader saw.
       // C5: the rotated union, read once a pass; when part of it is unread the review keeps no provider and the row says so.
       const history = await (stickyHistoryRead ??= readStickyReviewerHistory(deps.ledgerPath));
+      stickyRefusedRead ??= refusedReviewerModels(dirname(deps.ledgerPath)); // W1-T16314: a plain array while none is open,
+      const refused = Array.isArray(stickyRefusedRead) ? stickyRefusedRead : await stickyRefusedRead; // so no added yield
       const sticky = history === undefined
         ? { reason: "the reviewer history across ledger rotations is unread" } as ReturnType<typeof stickyReviewerExclusion>
         : stickyReviewerExclusion({ prUrl: pr.prUrl, headSha: pr.headSha, taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber) },
-          history.rows, history.torn);
+          history.rows, history.torn, refused);
       const runExclusion = [...excludedProviders];
       if (runExclusion.length === 0) excludedProviders.push(...(sticky.excludeProviders ?? []));
       const stickyLine: LedgerLine = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: STICKY_REVIEWER_STEP,
