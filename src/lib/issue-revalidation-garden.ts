@@ -629,6 +629,39 @@ export function stageStallResolution(
   };
 }
 
+// ── A head-scoped BLOCKED escalation (W1-T16374) ─────────────────────────────────────────────────
+
+/** The causes whose BLOCKED escalation describes one PR head only: a required check's red or cancellation is read at the
+ *  head it ran on, so a pushed head re-runs it and a red there files its own escalation. */
+const HEAD_SCOPED_BLOCKED_CAUSES = new Set(["ci"]);
+
+/** W1-T16374: a BLOCKED escalation about one PR head's CI is resolved once that PR's open head has moved off the head
+ *  in its `**Head:**` line. The task stays open while its PR does, so "the task is still open" says nothing about this
+ *  head's check; without this rule such an issue stayed open as still-true for as long as the PR did. `undefined` for any
+ *  other class or cause, an issue with no full head or PR, or a PR still at the reported head. PURE. */
+export function headMovedBlockedResolution(
+  issue: Pick<RevalidationIssue, "title" | "body">, openPrHead: RevalidationVerdict["openPrHead"],
+): RevalidationVerdict | undefined {
+  if (issueEscalationClass(issue) !== "BLOCKED" || !HEAD_SCOPED_BLOCKED_CAUSES.has(issueEscalationCause(issue) ?? "")) return undefined;
+  const head = escalationHeadSha(issue.body);
+  const pr = prReferentFromIssueText(issue.body) ?? prReferentFromIssueText(issue.title);
+  if (head === undefined || !FULL_SHA.test(head) || pr === undefined || openPrHead === undefined ||
+      openPrHead.prNumber !== pr || !FULL_SHA.test(openPrHead.sha) || openPrHead.sha === head) return undefined;
+  return {
+    verdict: "resolved",
+    reason: `the blocked CI escalation was reported at a head PR #${pr} has since moved off`,
+    citation: `PR #${pr} head is now ${openPrHead.sha}; this escalation was reported at ${head}`,
+  };
+}
+
+/** W1-T16374: a head-moved resolution is kept open only by a re-observation AT THE CURRENT HEAD: the fleet appends every
+ *  observation of the task's condition to its one open issue, so an append that names only the old head (or the issue's
+ *  own recent creation there) re-observes a condition the PR has moved past. */
+export function conditionReobservedAtHead(comments: readonly RevalidationComment[], head: string, nowMs: number): boolean {
+  return comments.some((c) => /observed the same condition/i.test(c.body ?? "") && (c.body ?? "").includes(head) &&
+    nowMs - Date.parse(c.updatedAt || c.createdAt) < ISSUE_REVALIDATION_REOBSERVED_WINDOW_MS);
+}
+
 // ── An answered escalation (W1-T14014) ───────────────────────────────────────────────────────────
 
 /** A question-store origin for an issue comment, as {@link import("./escalation-answers.js")} writes it. */
@@ -919,6 +952,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     let judged = false;
     let receiptSource: JudgeReceipt["source"] = "deterministic";
     let stageStallResolved = false;
+    let headMovedTo: string | undefined;
     const keptBy = superseded.get(issue.number);
     let answer: RevalidationVerdict | undefined;
     if (keptBy === undefined && escalationClass !== undefined && OPERATOR_OWNED_CLASSES.has(escalationClass) && answeredIssues.has(issue.number)) {
@@ -947,9 +981,14 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
       // a stale stall report by its head or a newer twin.
       const stall = verdict.verdict === "resolved" ? stageStallTerminalResolution(issue, verdict.terminalPr)
         : stageStallResolution(issue, issues, verdict.openPrHead, verdict.terminalPr);
+      const movedOff = stall === undefined && verdict.verdict !== "resolved"
+        ? headMovedBlockedResolution(issue, verdict.openPrHead) : undefined;
       if (stall !== undefined) {
         verdict = stall;
         stageStallResolved = true;
+      } else if (movedOff !== undefined) {
+        headMovedTo = verdict.openPrHead?.sha;
+        verdict = movedOff;
       }
     } else if (issueClass === "liveness") {
       verdict = ports.livenessVerdict((issueTaskId(issue) ?? "").replace(/-gardener-liveness$/, ""));
@@ -991,7 +1030,8 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
           }
         }
         spokeLast = operatorSpokeLast(comments, ports.operatorLogins, admins);
-        reobserved = escalationClass !== undefined && conditionReobserved(issue, comments, nowMs);
+        reobserved = escalationClass !== undefined && (headMovedTo !== undefined
+          ? conditionReobservedAtHead(comments, headMovedTo, nowMs) : conditionReobserved(issue, comments, nowMs));
       } catch (e) {
         ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "comments", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
       }
