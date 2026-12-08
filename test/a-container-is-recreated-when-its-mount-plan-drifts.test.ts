@@ -50,6 +50,7 @@ const tick: TriggerInputs = {
 
 const SLOT_DRIFT: MountPlanDrift[] = [
   { target: "/home/node/rmd-scratch/test-slots", expected: "/mnt/scratch/rmd/test-slots", actual: undefined },
+  { target: "/home/node/rmd-scratch/test-slots.queue", expected: "/mnt/scratch/rmd/test-slots.queue", actual: undefined },
   { target: "env RMD_TEST_SLOT_DIR", expected: "/home/node/rmd-scratch/test-slots", actual: undefined },
 ];
 
@@ -106,6 +107,7 @@ function liveInspect(f: Fixture, container: string, edit: (live: { Mounts: Recor
     [`${base}/worker-homes`, "/home/node/rmd-scratch/worker-homes"],
     [`${base}/containers/${container}/tmp`, "/tmp"],
     [`${f.scratch}/rmd/test-slots`, "/home/node/rmd-scratch/test-slots"],
+    [`${f.scratch}/rmd/test-slots.queue`, "/home/node/rmd-scratch/test-slots.queue"],
   ];
   const live = {
     Mounts: [
@@ -128,7 +130,7 @@ function liveInspect(f: Fixture, container: string, edit: (live: { Mounts: Recor
 /** A container launched before #9761: no test-slot bind and no RMD_TEST_SLOT_DIR. */
 function beforeTestSlots(f: Fixture, container: string): string {
   return liveInspect(f, container, (live) => {
-    live.Mounts = live.Mounts.filter((m) => m.Destination !== "/home/node/rmd-scratch/test-slots");
+    live.Mounts = live.Mounts.filter((m) => !String(m.Destination).startsWith("/home/node/rmd-scratch/test-slots"));
     live.Env = live.Env.filter((e) => !e.startsWith("RMD_TEST_SLOT_DIR="));
   });
 }
@@ -170,7 +172,7 @@ function withEnv<T>(vars: Record<string, string | undefined>, fn: () => T): T {
 test("a container missing a planned scratch bind is recycled with the drifted bind named", () => {
   const d = decideDeployTrigger({ ...tick, mountPlanDrift: SLOT_DRIFT });
   assert.equal(d.deploy, true, d.reason);
-  assert.match(d.reason, /^automatic mount-plan recycle: \/home\/node\/rmd-scratch\/test-slots expected=\/mnt\/scratch\/rmd\/test-slots actual=absent, env RMD_TEST_SLOT_DIR expected=/);
+  assert.match(d.reason, /^automatic mount-plan recycle: \/home\/node\/rmd-scratch\/test-slots expected=\/mnt\/scratch\/rmd\/test-slots actual=absent, \/home\/node\/rmd-scratch\/test-slots\.queue expected=\/mnt\/scratch\/rmd\/test-slots\.queue actual=absent, env RMD_TEST_SLOT_DIR expected=/);
 
   // CONTROL: the same tick with binds that MATCH is up-to-date — the drift is what decided.
   const matched = decideDeployTrigger({ ...tick, mountPlanDrift: [] });
@@ -260,6 +262,7 @@ test("the shipped reader finds the bind and variable a container launched before
   const drift = read(undefined, beforeTestSlots(f, IMAGE_SHA_CONTAINER));
   assert.deepEqual(drift, [
     { target: "/home/node/rmd-scratch/test-slots", expected: `${f.scratch}/rmd/test-slots`, actual: undefined },
+    { target: "/home/node/rmd-scratch/test-slots.queue", expected: `${f.scratch}/rmd/test-slots.queue`, actual: undefined },
     { target: "env RMD_TEST_SLOT_DIR", expected: "/home/node/rmd-scratch/test-slots", actual: undefined },
   ]);
   assert.deepEqual(inspected[0], ["inspect", IMAGE_SHA_CONTAINER, "--format", '{"Mounts":{{json .Mounts}},"Env":{{json .Config.Env}}}']);
@@ -313,7 +316,7 @@ test("an unreadable or disabled scratch plan never recycles a container to add o
     withEnv({ RMD_RESOURCE_POLICY_CONTAINER: undefined }, () => shippedReader(f, execWith(f, inspect, env))());
 
   // CONTROL: this very container reads drift with the plan on, so each UNKNOWN below is the cause.
-  assert.equal(read(() => lacking)?.length, 2);
+  assert.equal(read(() => lacking)?.length, 3);
 
   // DISABLED is "no desired binds", and that is UNKNOWN, not "recycle to remove them": a plan goes
   // off when the NVMe is briefly unmounted after a deallocate, and recycling then would move live
@@ -435,16 +438,17 @@ test("W1-T13289 criterion 2: a scratch-checkouts switch file on the host does no
     );
   const expected = [
     { target: "/home/node/rmd-scratch/test-slots", expected: `${f.scratch}/rmd/test-slots`, actual: undefined },
+    { target: "/home/node/rmd-scratch/test-slots.queue", expected: `${f.scratch}/rmd/test-slots.queue`, actual: undefined },
     { target: "env RMD_TEST_SLOT_DIR", expected: "/home/node/rmd-scratch/test-slots", actual: undefined },
   ];
 
-  // With a switch file present, exactly the 2 entries a container launched before the plan lacks:
+  // With a switch file present, exactly the 3 entries a container launched before the plan lacks:
   // no hot-checkout bind. The same as with no switch file named.
   assert.deepEqual(read({ RMD_SCRATCH_CHECKOUTS_SWITCH: switchFile }), expected);
   assert.deepEqual(read({}), expected);
 
   // CONTROL: lift the pin and the same switch file adds the hot-checkout bind, so the file is live
-  // and the pin is what holds the count at 2.
+  // and the pin is what holds the count at 3.
   const unpinned = read({ RMD_SCRATCH_CHECKOUTS: "auto", RMD_SCRATCH_CHECKOUTS_SWITCH: switchFile });
-  assert.equal(unpinned?.length, 3, JSON.stringify(unpinned));
+  assert.equal(unpinned?.length, 4, JSON.stringify(unpinned));
 });

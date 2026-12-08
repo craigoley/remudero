@@ -211,6 +211,7 @@ test("W1-T13278 criterion 1: on scratch, green owns its /tmp, checkout and gener
     { Source: `${base}/worker-homes`, Destination: "/home/node/rmd-scratch/worker-homes" },
     { Source: tmp, Destination: "/tmp" },
     { Source: join(f.scratch, "rmd", "test-slots"), Destination: "/home/node/rmd-scratch/test-slots" },
+    { Source: join(f.scratch, "rmd", "test-slots.queue"), Destination: "/home/node/rmd-scratch/test-slots.queue" },
   ], Env: [
     "RMD_READ_MODEL_DB_DIR=/home/node/Remudero/state:/home/node/rmd-scratch/read-model",
     "RMD_WORKER_HOME_DIR=/home/node/Remudero:/home/node/rmd-scratch/worker-homes",
