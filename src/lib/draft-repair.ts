@@ -194,8 +194,11 @@ export function repairedGrepProof(
 export function callFormGrepProof(proof: string, taskText: string): string | undefined {
   const m = /^(\s*grep:\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s+in\s+\S+\s*)$/i.exec(proof);
   if (!m) return undefined;
-  const called = new RegExp(`(?<![A-Za-z0-9_$])${m[2].replace(/\$/g, "\\$")}\\(`);
-  return called.test(taskText) ? `${m[1]}${m[2]}(${m[3]}` : undefined;
+  const name = m[2];
+  for (let at = taskText.indexOf(`${name}(`); at !== -1; at = taskText.indexOf(`${name}(`, at + 1)) {
+    if (at === 0 || !/[A-Za-z0-9_$]/.test(taskText[at - 1])) return `${m[1]}${name}(${m[3]}`;
+  }
+  return undefined;
 }
 
 /** True when THIS task, not merely some task of the fragment, raises a ruling-verify or rule15-filing the lint reported:
