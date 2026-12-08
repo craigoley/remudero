@@ -14,7 +14,7 @@ import { authorTestRunnerArgs } from "../../lib/test-run-timeout.js";
 import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
-import { assessRefreshClearance, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
+import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
@@ -53,6 +53,7 @@ import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requ
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
 import { prUrlKey } from "../../lib/ledger-carry.js";
+import { ledgerRowsFor } from "../../lib/ledger-union.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { systemClock } from "../../lib/clock.js";
 import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult } from "../../lib/fix-self-check.js";
@@ -74,7 +75,7 @@ import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockReg
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
-import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
+import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type RedBaseRefreshFacts, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
 import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-value.js";
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-retry.js";
@@ -2433,6 +2434,18 @@ export async function refreshInheritedCensusRefusal(input: InheritedCensusRefres
   }
 }
 
+/** W1-T14595: the suites a trial merge can answer for. Undefined when a red check names no failing test of its own,
+ *  since a passing suite says nothing about that check. */
+function mainFixProbeFiles(failures: readonly CiFailure[]): string[] | undefined {
+  const own = dropDerivativeAggregateCiFailure(failures);
+  const answerable = own.every((failure) => {
+    if (failingRuleSuitesFromCiFailures([failure]).length > 0) return true;
+    const tap = topLevelTapFailures(failure.logTail);
+    return tap.length > 0 && tap.every((block) => baseReproductionFiles([{ name: "", logTail: block.lines.join("\n") }]).length > 0);
+  });
+  return answerable && own.length > 0 ? baseReproductionFiles(own) : undefined;
+}
+
 /** W1-T12546: red failures read at a published head this rung's worktree already holds. */
 async function adoptableEvidenceHead(prUrl: string, head: string, readHead: () => Promise<string | undefined>,
   requiredContexts: Iterable<string> | undefined,
@@ -3369,6 +3382,58 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // worktree is now stale; the next level-triggered sweep reconstructs both CI and the checkout
   // at the new head. A failed/indeterminate read falls through to the ordinary fix rung.
   let baseRefreshChecked = false;
+  // W1-T14595: set when CI turns red on a head this rung pushed, so that new red is checked against main too.
+  let pushedRedAwaitsMainCheck = false;
+  const logMainAlreadyFixed = (headSha: string, mainSha: string, checks: string[], testFiles: string[]) =>
+    deps.log("fix.main_already_fixed", { pr_number: prNumber, head_sha: headSha, main_sha: mainSha, checks, test_files: testFiles });
+  /** W1-T14595: this PR's refresh rows, archives included, read off the daemon loop. */
+  const readRefreshRows = async (pr: number): Promise<ReadonlyArray<Record<string, unknown>>> => {
+    if (deps.ledgerLines) return deps.ledgerLines();
+    const read = await ledgerRowsFor(dirname(deps.ledgerPath), { prNumbers: [pr],
+      steps: ["fix.base_refreshed", "sweep.base_fixed.refresh", "sweep.base_red.refresh"] }, { refuseIncomplete: true });
+    if (!read.ok) throw new Error(`refresh history is incomplete: ${read.unread.join(", ")}`);
+    return read.rows;
+  };
+  /** W1-T14595: refresh, with no worker, when the failing suites pass with main merged into the head. Main's fix may
+   *  sit in a file the CI log never names, which {@link decideRedBaseRefresh}'s path match cannot see. */
+  const refreshWhenMainAlreadyFixes = async (facts: RedBaseRefreshFacts, headSha: string): Promise<FixRungOutcome | undefined> => {
+    const probeMerge = deps.reproduceFailingTestsOnMerge;
+    const failures = currentCiFailures ?? [];
+    const testFiles = mainFixProbeFiles(failures);
+    if (!probeMerge || !deps.updateBranch || prNumber === undefined || testFiles === undefined || !((facts.behindBy ?? 0) > 0)) return undefined;
+    const checks = [...new Set(failures.map((failure) => failure.name))];
+    // A refresh that already left this red is not repeated: the red is then the PR's own.
+    if (refreshedOnSameRed(refreshRecordsFromLedger(await readRefreshRows(prNumber)), prNumber, checks, testFiles)) return undefined;
+    const mainSha = await (deps.readMainTip ? deps.readMainTip() : host.mainTipViaGit(opts.worktreePath));
+    const probed = await probeMerge({ prNumber, headSha } as OpenPrView, testFiles, mainSha);
+    const verdict = probed.reason === undefined && probed.setup_error === undefined ? decideBaseReproduction(testFiles, probed) : "unrunnable";
+    // "clear" also grades an absent file; only suites that ran and passed show that main fixes the red.
+    const fixed = verdict === "clear" && probed.every((probe) => probe.outcome === "passes");
+    if (!fixed && verdict !== "reproduced") {
+      deps.log("fix.main_fix_unproven", { pr_number: prNumber, head_sha: headSha, main_sha: mainSha, verdict,
+        test_files: testFiles, files: [...probed], error: probed.setup_error ?? probed.reason });
+      return undefined;
+    }
+    const proven = fixed ? "pass" : "still fail";
+    deps.log(REFRESH_CLEARANCE_STEP, refreshClearanceFields(
+      { arm: "fix-rung", pr_number: prNumber, head_sha: headSha, main_sha: mainSha, checks, test_files: testFiles },
+      { refresh: fixed, evidence: "merged-probe", mergedVerdict: verdict, mergedFiles: [...probed],
+        reason: `the failing test files ${proven} on a trial merge with main` }));
+    if (!fixed) return undefined;
+    deps.log(REFRESH_DECIDED_STEP, forcedRefreshFields({ prNumber, headSha, forcedBy: "fix-base-refresh", nowMs: systemClock.now() }));
+    const updated = await deps.updateBranch(prNumber);
+    if (!updated.ok) {
+      deps.log("fix.base_refresh_failed", { strike: strikes + 1, pr_number: prNumber, behind_by: facts.behindBy,
+        main_sha: mainSha, error: updated.error ?? "no error reported" });
+      return undefined;
+    }
+    const reason = `base refresh requested before strike ${strikes + 1}: main ${mainSha} already fixes ${checks.join(", ")}`;
+    logMainAlreadyFixed(headSha, mainSha, checks, testFiles);
+    deps.log("fix.base_refreshed", { strike: strikes + 1, pr_number: prNumber, head_sha: headSha, main_sha: mainSha,
+      red_checks: checks, test_files: testFiles, behind_by: facts.behindBy, method: "merge", reason });
+    deps.say(`fix rung: BASE REFRESH requested with no strike spent — ${reason}: ${opts.prUrl}`);
+    return checkPreparationHold("base-refresh", headSha) ?? { outcome: "base_refreshed", review, strikes, retriggers, reason };
+  };
   // W1-T4693: the last census refusal of this rung's own push, and what a round does when its push did not
   // land. A census refusal becomes the next strike's ci-log evidence, as W1-T4656 feeds its first strike;
   // any other failure ends the rung. Neither waits on CI for a head that never landed.
@@ -3986,6 +4051,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // failing test or coverage path, a positive behind count, and a matching base change.
     // GitHub's update-branch is asynchronous. Return without a strike so the next sweep sees
     // the new head. A check still red after the refresh can take the ordinary strike.
+    // W1-T14595: a later round re-asks only the trial merge; the path match below stays once per invocation.
+    const recheckPushedRed = pushedRedAwaitsMainCheck && baseRefreshChecked;
+    pushedRedAwaitsMainCheck = false;
+    if (recheckPushedRed && currentMergeConflict === undefined && noReviewYet && prNumber !== undefined && deps.readRedBaseRefreshFacts) {
+      try {
+        const taken = await refreshWhenMainAlreadyFixes(await deps.readRedBaseRefreshFacts(prNumber), currentPrHeadSha);
+        if (taken) return taken;
+      } catch (e) {
+        deps.log("fix.base_refresh_read_error", { strike: strikes + 1, pr_number: prNumber, error: String((e as Error)?.message ?? e) });
+      }
+    }
     if (
       !baseRefreshChecked &&
       currentMergeConflict === undefined &&
@@ -4063,6 +4139,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               method: "merge",
               reason,
             });
+            // W1-T14595: name main's fix when the trial merge, not only a path match, showed it.
+            if (clearance?.mergedVerdict === "clear" && clearance.mergedFiles?.every((probe) => probe.outcome === "passes") &&
+                mainFixProbeFiles(currentCiFailures) !== undefined) {
+              logMainAlreadyFixed(review.headSha, refreshMainSha!, refreshChecks, refreshTestFiles);
+            }
             deps.say(`fix rung: BASE REFRESH requested with no strike spent — ${reason}: ${opts.prUrl}`);
             return checkPreparationHold("base-refresh", review.headSha) ??
               { outcome: "base_refreshed", review, strikes, retriggers, reason };
@@ -4074,6 +4155,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             matching_base_files: decision.matchingBaseFiles,
             error: updated.error ?? "no error reported",
           });
+        }
+        if (!decision.refresh) {
+          const taken = await refreshWhenMainAlreadyFixes(facts, currentPrHeadSha);
+          if (taken) return taken;
         }
       } catch (e) {
         deps.log("fix.base_refresh_read_error", {
@@ -7298,6 +7383,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // blocker). Refresh the failing-check content best-effort; a missing/
       // throwing fetchCiFailures still corrects the MODE via `noReviewYet`.
       noReviewYet = true;
+      pushedRedAwaitsMainCheck = host.ciGateState(ci) === "red";
       if (resumed?.failure === "check") {
         try {
           const { owner, repo } = opts.reviewBase;
