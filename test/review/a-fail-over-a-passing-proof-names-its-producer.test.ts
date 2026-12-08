@@ -63,7 +63,8 @@ test("W1-T16350 criterion 2: a FAIL over a passing proof records whether it name
   const cases: [string, RegExp][] = [
     [`REVIEW_VERDICT 1: FAIL (a) ${input}`, /named no PRODUCER/],
     [`REVIEW_VERDICT 1: FAIL (a) ${input}; PRODUCER src/lib/sweep.ts:refreshClosed`, /named no OCCURS/],
-    [`REVIEW_VERDICT 1: FAIL (a) ${input}; PRODUCER src/lib/absent.ts; OCCURS on every close`, /does not exist at the PR head/],
+    [`REVIEW_VERDICT 1: FAIL (a) ${input}; PRODUCER src/lib/absent.ts; OCCURS on every close`, /not a readable file at the PR head/],
+    [`REVIEW_VERDICT 1: FAIL (a) ${input}; PRODUCER src/lib; OCCURS on every close`, /not a readable file at the PR head/],
     [`REVIEW_VERDICT 1: FAIL (a) ${input}; PRODUCER src/lib/sweep.ts:noSuchSymbol; OCCURS on every close`, /not in that file/],
     [`REVIEW_VERDICT 1: FAIL (a) ${input}; PRODUCER src/lib/sweep.ts:999; OCCURS on every close`, /not in that file/],
     [`REVIEW_VERDICT 1: FAIL (a) ${input}; PRODUCER ../outside.ts; OCCURS on every close`, /not a path in the PR head/],

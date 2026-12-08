@@ -9628,11 +9628,11 @@ export function producerAnchorOf(clause: string | undefined, checkoutDir: string
   if (isAbsolute(rel) || !file.startsWith(root + pathSep)) return { anchored: false, why: `PRODUCER ${rel} is not a path in the PR head` };
   let text: string;
   try {
-    if (!statSync(file).isFile()) return { anchored: false, why: `PRODUCER ${rel} is not a file at the PR head` };
+    // One read, no stat first: a directory throws EISDIR here, so nothing can change between a check and the read.
     text = readFileSync(file, "utf8");
   } catch {
     // A producer the head cannot read is unanchored; the row names it, so the shadow readout can count it.
-    return { anchored: false, why: `PRODUCER ${rel} does not exist at the PR head` };
+    return { anchored: false, why: `PRODUCER ${rel} is not a readable file at the PR head` };
   }
   const at = producer[2];
   if (at !== undefined && /^\d+$/.test(at) ? text.split("\n").length < Number(at) : at !== undefined && !text.includes(at)) {
