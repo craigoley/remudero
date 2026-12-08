@@ -338,7 +338,14 @@ function checkout(paths = ["scripts/coverage-floor.mjs", "scripts/lib/argv.mjs",
 /** Runs a step body under bash with the gh shim and a `node` that records every call, runs the real
  *  node for the floor helper and inline `-e` reads, and answers the selector, manifest, runner and ratchet. */
 const workflowBash = bashWithMapfile();
-const needsMapfile = { skip: workflowBash === undefined ? "Bash 4+ with mapfile is unavailable" : false };
+const stepBash = workflowBash ?? "bash";
+/** The skip reason when `bash` reports a major version below 4, else false: an unreadable version runs and fails loudly. */
+function tooOldForStep(bash: string): string | false {
+  const found = spawnSync(bash, ["--noprofile", "--norc", "-c", 'printf "%s" "$BASH_VERSION"'], { encoding: "utf8", timeout: 5_000 }).stdout;
+  return Number.parseInt(found ?? "", 10) < 4 ? `the host's bash is too old: found ${found}, the step needs 4.0 or newer (mapfile)` : false;
+}
+// W1-T9310's shared host helper is not in the tree, so this keeps the suite's own skip form.
+const needsMapfile = { skip: tooOldForStep(stepBash) };
 
 function runStep(body: string, env: Record<string, string>, ghRoutes: GhShimRoute[] = [], cwd = checkout()) {
   const gh = ghShim(ghRoutes, { kind: "w1t5892-step-gh" });
@@ -360,7 +367,7 @@ esac
   chmodSync(join(bin, "git"), 0o755);
   writeFileSync(join(cwd, "changed-files.txt"), "src/a.ts\n");
   writeFileSync(join(cwd, "run.sh"), body);
-  const r = spawnSync(workflowBash ?? "bash", ["--noprofile", "--norc", "-e", join(cwd, "run.sh")], {
+  const r = spawnSync(stepBash, ["--noprofile", "--norc", "-e", join(cwd, "run.sh")], {
     cwd, encoding: "utf8",
     env: { PATH: `${bin}:${gh.dir}:${process.env.PATH}`, HOME: process.env.HOME ?? cwd, GITHUB_STEP_SUMMARY: join(cwd, "summary.md"),
       GITHUB_OUTPUT: join(cwd, "outputs.txt"), RUNNER_TEMP: cwd, CALL_LOG: join(cwd, "calls.log"), GITHUB_REPOSITORY: REPO, ...childClockEnv(), ...env },
@@ -368,6 +375,26 @@ esac
   const read = (f: string) => (existsSync(join(cwd, f)) ? readFileSync(join(cwd, f), "utf8") : "");
   return { status: r.status, out: r.stdout + r.stderr, calls: read("calls.log") + gh.calls().map((c) => `gh ${c}\n`).join(""), read, cwd };
 }
+
+/** A stand-in interpreter that answers the version read with `version`. */
+function bashReporting(version: string): string {
+  const path = join(tmp("bash"), "bash");
+  writeFileSync(path, `#!/bin/sh\nprintf '%s' '${version}'\n`, { mode: 0o755 });
+  return path;
+}
+
+test("W1-T13233 criterion 1: a bash older than 4 is reported with the version found and the version needed", () => {
+  assert.equal(tooOldForStep(bashReporting("3.2.57(1)-release")),
+    "the host's bash is too old: found 3.2.57(1)-release, the step needs 4.0 or newer (mapfile)");
+});
+
+test("W1-T13233 criterion 2: a bash of 4 or newer, or of unreadable version, skips no step test", () => {
+  for (const version of ["4.0.0(1)-release", "5.2.15(1)-release", "10.0.0(1)-release", ""]) {
+    assert.equal(tooOldForStep(bashReporting(version)), false, version);
+  }
+  assert.equal(tooOldForStep(join(tmp("no-bash"), "bash")), false, "a bash that cannot be spawned is a red, not a skip");
+  if (workflowBash !== undefined) assert.equal(needsMapfile.skip, false, `${workflowBash} runs the step`);
+});
 
 test("W1-T5892: the existing ledger prerequisite owns admission without adding a check name", () => {
   const owner = CI.jobs["coverage-ledger"]!;
