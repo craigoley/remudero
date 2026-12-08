@@ -2237,9 +2237,12 @@ provision_instance_engine() {
   fi
   if [ ! -e "$state" ]; then
     as_service_user mkdir "$state"
-    # One blank line is a ledger with no rows that still passes the launcher's non-empty volume check.
-    as_service_user sh -c 'printf "\n" > "$1"' sh "${state}/ledger.ndjson"
-    echo "install-host-units: created $state (empty ledger)"
+    # One JSON row: the launcher refuses an empty ledger volume, and the nightly state backup refuses
+    # a ledger line that is not JSON (ledger.ts assertStagedLedgerParses), so a blank line is no seed.
+    as_service_user sh -c 'printf "%s\n" "$2" > "$1"' sh "${state}/ledger.ndjson" \
+      "$(printf '{"ts":"%s","run_id":"INSTALL-HOST-UNITS","task_id":"HOST","step":"host.instance_provisioned","lane":"host","instance":"%s"}' \
+        "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$INSTANCE_NAME")"
+    echo "install-host-units: created $state (ledger seeded with one provisioning row)"
   fi
   if [ -e "$engine" ] || [ -L "$engine" ]; then
     echo "install-host-units: ok      $engine (existing; left as it is)"

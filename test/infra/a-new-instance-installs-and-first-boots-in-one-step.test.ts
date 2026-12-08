@@ -12,6 +12,7 @@ import { test, type TestContext } from "node:test";
 
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { snapshotState } from "#src/lib/ledger.js";
 
 const MANIFEST = { name: "engine-fixture", version: "1.0.0", workspaces: ["packages/*"] };
 const LOCK = {
@@ -123,7 +124,13 @@ test("W1-T14582: install creates the state dir and a primed daemon install for a
   const installed = f.run("--install");
   assert.equal(installed.status, 0, installed.stderr);
 
-  assert.equal(readFileSync(f.ledger, "utf8").trim(), "", "the new ledger holds no rows");
+  // The nightly state backup refuses a ledger line that does not parse; the new state dir must pass it.
+  const snapshot = snapshotState(dirname(f.ledger), join(f.stateDir, "backups"));
+  assert.ok(snapshot.entries.includes("ledger.ndjson"), "the state backup accepts the new instance's ledger");
+  const rows = readFileSync(f.ledger, "utf8").split("\n");
+  assert.equal(rows.pop(), "", "the seeded ledger ends with a newline");
+  assert.deepEqual(rows.map((row) => JSON.parse(row).step), ["host.instance_provisioned"], "one provisioning row, no blank line");
+  assert.equal(JSON.parse(rows[0]).instance, "fresh");
   const git = (...args: string[]) => f.seed.git("-C", f.engine, ...args);
   assert.equal(git("symbolic-ref", "--short", "HEAD"), "main", "the launcher converges only a checkout on main");
   assert.equal(git("rev-parse", "HEAD"), f.seed.git("rev-parse", "HEAD"));
