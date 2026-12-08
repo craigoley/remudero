@@ -25,9 +25,16 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 
 import { planWorktreeRemoval, reapStaleWorktrees } from "#src/lib/worker.js";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
+
+// The cwd gate is not this suite's subject, and the host's own processes must not decide it.
+mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+syncBuiltinESMExports();
 
 const GIT_ENV = {
   ...process.env,

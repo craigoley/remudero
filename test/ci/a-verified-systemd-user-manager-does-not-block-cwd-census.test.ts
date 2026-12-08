@@ -3,6 +3,8 @@
 // made the census answer `unknown` (`cwd_unreadable ... uid=same walk=reached_init`) for the whole owner recovery.
 // Only that exactly-identified manager is skipped; every other unreadable same-uid pid stays fail-closed.
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import {
   describeProcessCwdProbe,
@@ -133,4 +135,32 @@ test("a supplied process table with no identity readers never reads the real /pr
     ownUid: UID, clock: base.clock,
   });
   assert.equal(census.state, "unknown");
+});
+
+for (const errno of ["ENOENT", "ENOTDIR", "EACCES", "EIO"]) {
+  test(`opening the process table distinguishes absence from ${errno}`, (t) => {
+    t.mock.method(fs, "opendirSync", (path: string) => {
+      assert.equal(path, "/proc");
+      throw denied(errno);
+    });
+    syncBuiltinESMExports();
+    try {
+      const census = readBoundedProcessCwdCensus(OWNER);
+      const reason = errno === "ENOENT" || errno === "ENOTDIR" ? "proc_absent" : "proc_unavailable";
+      assert.deepEqual(census, {
+        state: "unknown", scanned: 0, reason,
+      });
+      assert.equal(describeProcessCwdProbe(census), reason);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+}
+
+test("a process table lost during enumeration is undecidable, not absent", () => {
+  const census = readBoundedProcessCwdCensus(OWNER, {
+    readNextPid: () => { throw denied("ENOENT"); },
+  });
+  assert.deepEqual(census, { state: "unknown", scanned: 0, reason: "proc_unavailable" });
 });
