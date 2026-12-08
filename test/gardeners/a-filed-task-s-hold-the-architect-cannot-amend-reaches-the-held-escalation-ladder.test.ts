@@ -17,7 +17,8 @@ const TASK = "W1-T15005";
 const PR_URL = `https://github.com/o/r/pull/${PR}`;
 const CLAIM = "two concurrent writers of one lease never both commit";
 const THREAT = "identity key: the lease id; single writer: the lease holder; lease on the last-read tip; locked re-read before write";
-const NOW = Date.parse("2026-12-01T00:00:00.000Z");
+// Stamped from the clock: the view's lastActivityAt is NOW, so a fixed date would age past sweep.staleDays.
+const NOW = Date.now();
 const SHARD = `plan/tasks.d/${TASK}-lease.yaml`;
 const TASK_RECORD = { id: TASK, title: "lease writers", status: "queued", acceptance: [{ claim: CLAIM, proof: "unit test: lease writers" }] };
 const SHARD_TEXT = `- id: ${TASK}\n  title: "lease writers"\n  status: queued\n`;
