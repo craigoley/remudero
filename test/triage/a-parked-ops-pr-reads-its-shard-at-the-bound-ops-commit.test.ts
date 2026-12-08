@@ -106,7 +106,7 @@ function host(t: TestContext, publicRecord = false) {
   ]));
   const staged = join(root, "state", "task-files-landing-pending", SHARD);
   const shows = () => git.filter((args) => args.includes("show") && args.at(-1)!.endsWith(`:${SHARD}`)).map((args) => args.at(-1));
-  return { root, publicDir, opsDir, pub, ops, writer, bound, served, advanceMain, git, options, read, amend, staged, shows };
+  return { root, publicDir, opsDir, pub, ops, writer, bound, served, advanceMain, git, options, effects, read, amend, staged, shows };
 }
 
 /** A commit with the same record that the ops origin never receives, so no fetch brings it to the checkout. */
@@ -137,6 +137,28 @@ test("W1-T14215 criterion 2: the refusal amendment reads the ops task file at th
   assert.ok(result?.outcome === "drafted" || result?.outcome === "waiting", JSON.stringify(result));
   assert.ok(h.shows().length > 0 && h.shows().every((ref) => ref === `${h.bound}:${SHARD}`), JSON.stringify(h.shows()));
   assert.equal(readFileSync(h.staged, "utf8").replace(/^\s*# .*\n/gm, ""), yaml("bound"));
+});
+
+test("W1-T14215 criterion 2: an amendment built on the bound commit does not land over a newer ops main", async (t) => {
+  const h = host(t);
+  h.advanceMain({ [SHARD]: yaml("later main") });
+  const [result] = await h.amend();
+  assert.equal(result?.outcome, "error", JSON.stringify(result));
+  assert.match(String(result.error), new RegExp(`ops main changed ${SHARD} after the commit this edit was built on`));
+  assert.deepEqual(h.shows().at(0), `${h.bound}:${SHARD}`, "the read itself is at the bound commit");
+  assert.equal(existsSync(h.staged), false);
+});
+
+test("W1-T14215 criterion 2: a parked remedy edit of a task file ops main changed since the read does not land", async (t) => {
+  const h = host(t);
+  const read = await h.read();
+  assert.ok(read.outcome === "read", JSON.stringify(read));
+  h.advanceMain({ [SHARD]: yaml("later main") });
+  const landed = await withLiveWritesAllowed(() => h.effects.parkedPr!.landTaskFiles(
+    [{ relPath: SHARD, content: yaml("edited"), claim: "fixture claim", proof: "unit test: fixture" }], read.target));
+  assert.match(String(landed.error), /ops main changed .* after the commit this edit was built on/);
+  assert.deepEqual([landed.staged, landed.refused], [[], []]);
+  assert.equal(existsSync(h.staged), false);
 });
 
 test("W1-T14215 criterion 2: a bound commit the ops checkout does not hold refuses both reads by name", async (t) => {

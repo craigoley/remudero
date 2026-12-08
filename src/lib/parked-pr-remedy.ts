@@ -142,6 +142,14 @@ export async function readOpsShardAtBoundCommit(checkoutDir: string, bound: OpsB
   return { relPath: bound.relPath, text: await runGit(["show", `${bound.commit}:${bound.relPath}`]) };
 }
 
+/** W1-T14215: why an edit built on `read` must not land: ops main no longer holds those bytes, so it would undo main's. */
+export async function opsMainMovedSince(checkoutDir: string, read: ParkedPrShard, runGit: OpsCheckoutGit):
+  Promise<string | undefined> {
+  const now = (await readOpsCheckoutAtMain(checkoutDir, { paths: [read.relPath] }, runGit)).files.get(read.relPath)?.text;
+  return now === read.text ? undefined
+    : `ops main changed ${read.relPath} after the commit this edit was built on, so it is not landed; the next pass reads it again`;
+}
+
 /** The file writes and the one GitHub write a remedy makes. The sweep's production effects wire each one. */
 export interface ParkedPrHost {
   /** The pull request's repository, for a plan filing with no task in either catalog. */

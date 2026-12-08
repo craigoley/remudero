@@ -473,7 +473,7 @@ import {
   type RefusalCandidate,
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
-import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
+import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
 export interface PriorPartialWork {
@@ -3933,9 +3933,21 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const planRepairGitAsync = (dir: string) => async (args: string[]) =>
     (deps.planRepairGitImpl ?? defaultGitCaptureAsync)("git", ["-C", dir, ...args]);
   // W1-T14215: an ops task file is read at its snapshot's bound commit; with no binding, at origin/main (W1-T14617).
-  const readOpsShard = (checkoutDir: string, taskId: string, bound: OpsBoundShard | undefined) => bound
-    ? readOpsShardAtBoundCommit(checkoutDir, bound, planRepairGitAsync(checkoutDir))
-    : readTaskShardAtMain(checkoutDir, taskId, planRepairGitAsync(checkoutDir));
+  const opsShardsRead = new Map<string, { relPath: string; text: string }>();
+  const readOpsShard = async (checkoutDir: string, taskId: string, bound: OpsBoundShard | undefined) => {
+    const shard = await (bound ? readOpsShardAtBoundCommit(checkoutDir, bound, planRepairGitAsync(checkoutDir))
+      : readTaskShardAtMain(checkoutDir, taskId, planRepairGitAsync(checkoutDir)));
+    if (shard) opsShardsRead.set(join(checkoutDir, shard.relPath), shard);
+    return shard;
+  };
+  const staleOpsEdit = async (checkoutDir: string, relPaths: readonly string[]) => {
+    for (const relPath of relPaths) {
+      const read = opsShardsRead.get(join(checkoutDir, relPath));
+      const moved = read && await opsMainMovedSince(checkoutDir, read, planRepairGitAsync(checkoutDir));
+      if (moved) return moved;
+    }
+    return undefined;
+  };
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
@@ -6650,6 +6662,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return listed.stdout.trim().split(/\s+/)[0] === anchor;
       },
       landTaskFiles: async (files, target) => {
+        const stale = await staleOpsEdit(target.checkoutDir, files.map((f) => f.relPath));
+        if (stale) return { error: stale, staged: [], refused: [] };
         const landed = await landTaskFilesAsync(target.checkoutDir, files, taskFilesLandingOpts(target));
         const error = landed.error ?? landed.refused[0]?.reason;
         const setAside = landed.setAside.filter(r => files.some(f => f.relPath === r.path));
@@ -6781,6 +6795,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
             nowIso: () => clockFromMillisFn(nowMsImpl).iso(),
             openAmendmentPr: async (input) => {
+              const stale = await staleOpsEdit(target.checkoutDir, [input.shardRelPath]);
+              if (stale) throw new Error(stale);
               const landing = await landTaskFilesAsync(
                 target.checkoutDir,
                 [{ relPath: input.shardRelPath, content: input.amendedText, claim: input.claim, proof: input.proof }],
