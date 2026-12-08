@@ -3334,6 +3334,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // authority: the reservation is minted from its plan, pushed to its origin, read back there and released there.
   // On the public instance it is repoDir itself, so the reservation runs exactly as before.
   const taskIdAuthority = { owner, repo: localRepoName, checkoutDir: entrypointRepoRoot } as const;
+  // W1-T14466: sweeping the plan destination, an id is reserved only through another (the public) repository's git.
+  const idReservationDir = (): string => {
+    const named = planDestinationRepository(join(config.root, "state"));
+    if (named.outcome === "named" && `${named.owner}/${named.repo}`.toLowerCase() === `${owner}/${repo}`.toLowerCase() &&
+        (localRepoName.toLowerCase() === repo.toLowerCase() || !existsSync(join(entrypointRepoRoot, ".git")))) {
+      throw new Error("public-reservation-git-unavailable: the sweep of the plan destination has no git of the public " +
+        "repository, so no task id is reserved (W1-T14466)");
+    }
+    return taskIdAuthority.checkoutDir;
+  };
   const publicTaskRepository = { owner, repo, checkoutDir: repoDir };
   const taskFileRepository = async (taskId: string, byId = plan.byId) => {
     const found = await findTaskInCatalogs(taskId, {
@@ -6618,14 +6628,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T13830: the reservation is awaited (W1-T13183), so its git runs off the daemon loop.
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
       reserveTaskId: (target, beforePush) => {
+        const checkoutDir = idReservationDir();
         const branch = landingIdentity({ family: "task-files", targetRepository: { owner: target.owner, repo: target.repo },
           sourceRepository: { owner: taskIdAuthority.owner, repo: taskIdAuthority.repo } }).branch;
-        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(taskIdAuthority.checkoutDir, branch, beforePush)
-          : reservePlanRepairTaskIdAsync(taskIdAuthority.checkoutDir, branch, undefined, log, beforePush);
+        return deps.planRepairReserveIdImpl ? deps.planRepairReserveIdImpl(checkoutDir, branch, beforePush)
+          : reservePlanRepairTaskIdAsync(checkoutDir, branch, undefined, log, beforePush);
       },
       // W1-T13944: the id is minted in the public repository, so its reservation ref is read there.
       reservationHeld: async (taskId, anchor) => {
-        const listed = await planRepairGitRunAsync(taskIdAuthority.checkoutDir)(["ls-remote", "origin", taskIdReservationRef(taskId)]);
+        const listed = await planRepairGitRunAsync(idReservationDir())(["ls-remote", "origin", taskIdReservationRef(taskId)]);
         // A failed listing says nothing about the ref: the split is refused and keeps the pending push for the next pass,
         // rather than reserve a second id beside one that may be held.
         if (listed.status !== 0) {
