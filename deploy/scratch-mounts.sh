@@ -43,6 +43,10 @@ SCRATCH_REPOS_COVERAGE_DEST="${SCRATCH_STATE_DEST}/repos/.remudero-coverage"
 SCRATCH_READ_MODEL_DEST="/home/node/rmd-scratch/read-model"
 SCRATCH_WORKER_HOME_DEST="/home/node/rmd-scratch/worker-homes"
 SCRATCH_TEST_SLOT_DEST="/home/node/rmd-scratch/test-slots"
+# W1-T14483: src/lib/test-slot-queue.ts keeps a waiter's ticket in the sibling <slot dir>.queue, outside
+# the slot dir on purpose. The container's /home/node/rmd-scratch is root-owned, so without this bind a
+# container waiter's mkdir failed with EACCES and it polled unqueued, losing the arrival order.
+SCRATCH_TEST_SLOT_QUEUE_DEST="${SCRATCH_TEST_SLOT_DEST}.queue"
 SCRATCH_MANIFEST_NAME=".scratch-mounts"
 # The trees under <state-dir>/state that are pure caches: the reviewer's lockfile-keyed proof installs
 # (src/lib/review.ts REVIEWER_PROOF_SEED_STORE) and the deploy slots' git checkouts with their reviewer
@@ -97,12 +101,16 @@ scratch_root_is_mounted() {
 # ONE directory for the whole host, not per state dir: every container and the host operator's own
 # runs (test-slot.ts resolves /mnt/scratch/rmd/test-slots) must see the same slot files.
 scratch_test_slot_dir() { printf '%s/rmd/test-slots' "$(scratch_root)"; }
+# W1-T14483: the slot dir's queue sibling, shared by the same uids on the same terms.
+scratch_test_slot_queue_dir() { printf '%s.queue' "$(scratch_test_slot_dir)"; }
+# True for either shared test-slot dir: the slot dir or its queue sibling.
+scratch_is_test_slot_dir() { [ "$1" = "$(scratch_test_slot_dir)" ] || [ "$1" = "$(scratch_test_slot_queue_dir)" ]; }
 
 # Every container user and the host operator reclaim each other's slot records, so the directory is
 # 0777 and NOT sticky (a sticky bit would stop one uid unlinking another's dead record). Never fatal.
 scratch_open_test_slots() {
   local dir="$1"
-  [ "${dir}" = "$(scratch_test_slot_dir)" ] || return 0
+  scratch_is_test_slot_dir "${dir}" || return 0
   chmod 0777 "${dir}" 2>/dev/null || true
   return 0
 }
@@ -214,7 +222,8 @@ $(for rel in ${SCRATCH_STATE_TREES}; do printf '%s/state-trees/%s\t%s/%s\n' "${b
 ${base}/read-model	${SCRATCH_READ_MODEL_DEST}
 ${base}/worker-homes	${SCRATCH_WORKER_HOME_DEST}
 ${SCRATCH_CONTAINER_TMP}	/tmp
-$(scratch_test_slot_dir)	${SCRATCH_TEST_SLOT_DEST}"
+$(scratch_test_slot_dir)	${SCRATCH_TEST_SLOT_DEST}
+$(scratch_test_slot_queue_dir)	${SCRATCH_TEST_SLOT_QUEUE_DEST}"
   local src dest
   while IFS='	' read -r src dest; do
     [ -n "${src}" ] || continue
@@ -265,7 +274,7 @@ scratch_prepare() {
   [ "${#SCRATCH_ARGS[@]}" -gt 0 ] || return 1
   local dir manifest tmp
   for dir in "${SCRATCH_DIRS[@]}"; do
-    if [ "${dir}" = "$(scratch_test_slot_dir)" ]; then
+    if scratch_is_test_slot_dir "${dir}"; then
       # Shared with other uids: one it cannot write degrades only the slot (test-slot.ts names
       # slot_unavailable), never the launch's other binds.
       mkdir -p "${dir}" 2>/dev/null || true

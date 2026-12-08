@@ -5880,6 +5880,9 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   the same IDs. Record the approval reference and checked task-record paths with the mapping.
   Until approval and these checks are complete, keep the candidate pending; missing, ambiguous,
   or placeholder IDs must not be treated as a completed mapping or dispatched as follow-on tasks.
+- P25-RATIFICATION-SCAFFOLD (W1-T15086) — initial plan ratification entry, awaiting operator review.
+  It records no approval. Background: P25, the ratification inbox (W1-T110, W1-T111).
+  - P25-RATIFICATION-SOURCE: followup:W1-T9267-1795514054103:2026-11-24T10:03:06.744Z:1
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
