@@ -468,14 +468,12 @@ import {
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
-  taskShardQuery,
   taskAwaitsAmendment,
   type RefusalAmendmentResult,
   type RefusalCandidate,
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
-import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
-import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
+import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
 export interface PriorPartialWork {
@@ -3351,10 +3349,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       ...(deps.readJsonImpl ? { api: (path: string) => readJsonImpl(["api", path]) } : {}),
     });
     if (found.outcome === "unreadable") return found;
-    if (found.catalog !== "ops") return { outcome: "resolved" as const, task: found.task, target: publicTaskRepository };
+    if (found.catalog !== "ops") {
+      return { outcome: "resolved" as const, task: found.task, target: publicTaskRepository, bound: undefined };
+    }
     const target = planDestinationRepository(join(config.root, "state"));
     if (target.outcome !== "named") return { outcome: "unreadable" as const, reason: "destination-unreadable" };
-    return { outcome: "resolved" as const, task: found.task, target };
+    return { outcome: "resolved" as const, task: found.task, target, bound: boundOpsShard(found) };
   };
   const pauseGit = fixDispatchPauseGitImpl ?? realSharedPauseGitDeps(repoDir);
   const daemonTaskReaders = sweepTaskReaders.getStore();
@@ -3932,6 +3932,22 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   const planRepairGitAsync = (dir: string) => async (args: string[]) =>
     (deps.planRepairGitImpl ?? defaultGitCaptureAsync)("git", ["-C", dir, ...args]);
+  // W1-T14215: an ops task file is read at its snapshot's bound commit; with no binding, at origin/main (W1-T14617).
+  const opsShardsRead = new Map<string, { relPath: string; text: string }>();
+  const readOpsShard = async (checkoutDir: string, taskId: string, bound: OpsBoundShard | undefined) => {
+    const shard = await (bound ? readOpsShardAtBoundCommit(checkoutDir, bound, planRepairGitAsync(checkoutDir))
+      : readTaskShardAtMain(checkoutDir, taskId, planRepairGitAsync(checkoutDir)));
+    if (shard) opsShardsRead.set(join(checkoutDir, shard.relPath), shard);
+    return shard;
+  };
+  const staleOpsEdit = async (checkoutDir: string, relPaths: readonly string[]) => {
+    for (const relPath of relPaths) {
+      const read = opsShardsRead.get(join(checkoutDir, relPath));
+      const moved = read && await opsMainMovedSince(checkoutDir, read, planRepairGitAsync(checkoutDir));
+      if (moved) return moved;
+    }
+    return undefined;
+  };
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
@@ -6613,15 +6629,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (resolution.outcome !== "resolved" || resolution.task === undefined || resolution.target === publicTaskRepository) {
           return readParkedPrShard(resolution, (checkoutDir) => readTaskShard(checkoutDir, taskId));
         }
-        // W1-T14617: an ops task file is read at the ops checkout's origin/main, never its boot-time working tree.
-        const { target } = resolution;
+        // W1-T14617: an ops task file is never read from the ops checkout's boot-time working tree.
+        const { target, bound } = resolution;
         try {
-          const [first] = (await readOpsCheckoutAtMain(target.checkoutDir, taskShardQuery(target.checkoutDir, taskId),
-            planRepairGitAsync(target.checkoutDir))).files;
-          return readParkedPrShard(resolution, () => first === undefined ? undefined : { relPath: first[0], text: first[1].text });
+          const shard = await readOpsShard(target.checkoutDir, taskId, bound);
+          return readParkedPrShard(resolution, () => shard);
         } catch (error) {
+          const at = bound ? `ops commit ${bound.commit}` : "origin/main";
           return { outcome: "refused", target,
-            reason: `the task file cannot be read at origin/main in ${target.owner}/${target.repo}: ${String((error as Error)?.message ?? error)}` };
+            reason: `the task file cannot be read at ${at} in ${target.owner}/${target.repo}: ${String((error as Error)?.message ?? error)}` };
         }
       },
       // Task ids are one global sequence: the id is minted in the public repository, held by the target's landing branch.
@@ -6646,6 +6662,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return listed.stdout.trim().split(/\s+/)[0] === anchor;
       },
       landTaskFiles: async (files, target) => {
+        const stale = await staleOpsEdit(target.checkoutDir, files.map((f) => f.relPath));
+        if (stale) return { error: stale, staged: [], refused: [] };
         const landed = await landTaskFilesAsync(target.checkoutDir, files, taskFilesLandingOpts(target));
         const error = landed.error ?? landed.refused[0]?.reason;
         const setAside = landed.setAside.filter(r => files.some(f => f.relPath === r.path));
@@ -6731,22 +6749,22 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           results.push({ ...base, outcome: "lookup_unreadable", code: resolved.reason });
           continue;
         }
-        const { task, target } = resolved;
+        const { task, target, bound } = resolved;
         if (!task || !taskAwaitsAmendment(task)) {
           results.push({ ...base, outcome: "task_closed" });
           continue;
         }
         const isPublic = target === publicTaskRepository;
-        let atMain: Awaited<ReturnType<typeof readTaskShardAtMain>>;
+        let opsShard: Awaited<ReturnType<typeof readOpsShard>>;
         if (!isPublic) {
           try {
-            atMain = await readTaskShardAtMain(target.checkoutDir, c.taskId, planRepairGitAsync(target.checkoutDir));
+            opsShard = await readOpsShard(target.checkoutDir, c.taskId, bound);
           } catch (e) {
             results.push({ ...base, outcome: "lookup_unreadable", code: "ops-shard-unreadable", error: String((e as Error)?.message ?? e) });
             continue;
           }
         }
-        const shardOf = (taskId: string) => isPublic ? readTaskShard(target.checkoutDir, taskId) : atMain;
+        const shardOf = (taskId: string) => isPublic ? readTaskShard(target.checkoutDir, taskId) : opsShard;
         if (c.scopeRefusal && taskContractRevision(task) !== c.scopeRefusal.revision) continue;
         try {
           holdTaskForRefusal(join(config.root, "state"), task, c.refusals, c.runId,
@@ -6777,6 +6795,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
             nowIso: () => clockFromMillisFn(nowMsImpl).iso(),
             openAmendmentPr: async (input) => {
+              const stale = await staleOpsEdit(target.checkoutDir, [input.shardRelPath]);
+              if (stale) throw new Error(stale);
               const landing = await landTaskFilesAsync(
                 target.checkoutDir,
                 [{ relPath: input.shardRelPath, content: input.amendedText, claim: input.claim, proof: input.proof }],
