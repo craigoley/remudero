@@ -393,7 +393,7 @@ test("W1-T14809: a light pass's own open-PR read skips the heads its last read k
     gh.reset();
     await lightPass(T0 + MINUTE);
     assert.deepEqual(gh.headReads(), [], "a quiet repository with fresh kept reads: zero head reads");
-    assert.deepEqual(takeHeadReadCounts(f.stateDir), { head_reads_made: 20, head_reads_skipped: 20 }, "its counts reach sweep.summary");
+    assert.deepEqual(takeHeadReadCounts(f.stateDir), { head_reads_made: 20, head_reads_skipped: 20, heads_in_view: 10 }, "its counts reach sweep.summary");
   } finally {
     f.cleanup();
   }
