@@ -272,10 +272,11 @@ export function fixAffectedSuites(root: string, tracked: string, changed: string
   const changedSet = new Set(changed);
   const readers = new Set<string>();
   for (const [path, text] of files) {
-    if (!/^test\/.*\.test\.ts$/.test(path) || affected.has(path)) continue;
+    // An importer that also reads a changed file as text ranks as a reader, ahead of plain importers.
+    if (!/^test\/.*\.test\.ts$/.test(path)) continue;
     if (sourceTextReaderOf(path, text, roots).walks.some(walk => changedSet.has(walk))) readers.add(path);
   }
-  const suites = [...affected, ...readers].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path));
+  const suites = [...new Set([...affected, ...readers])].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path));
   return rankFixSuites(suites, changedSet, readers, fixSuiteCosts(root));
 }
 
@@ -6517,6 +6518,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         scopeTypecheck, opts.partialRepairTypecheck?.testSlot);
       commitPreflight = { ...result, start_head_sha: start, head_sha: head };
       if (result.outcome === "skipped") deps.say(`fix rung: commit preflight skipped — ${result.reason}`);
+      if (result.outcome === "partial") deps.say(`fix rung: commit preflight partial — ${result.reason}; ran ${result.suites_ran} of ` +
+        `${result.suites_selected} suite(s), ${result.first_left_to_ci} onward left to CI`);
       if (result.outcome !== "refused") return false;
       preflightRefusal = result;
       preflightRefusedBaseSha = start;
