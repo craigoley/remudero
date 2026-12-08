@@ -1149,6 +1149,13 @@ MEM_LINES=""
 MEM_RUNTIME="${RMD_HEARTBEAT_DOCKER:-docker}"
 MEM_CONTAINERS="$("$MEM_RUNTIME" ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null | awk 'NF == 2 && $2 ~ /^remudero-.*daemon$/')" || MEM_CONTAINERS=""
 
+mem_cgroup_dir() {
+  local d
+  for d in "$MEM_CGROUP_ROOT/system.slice/docker-$1.scope" "$MEM_CGROUP_ROOT/docker/$1"; do
+    [ -r "$d/memory.high" ] && { printf '%s' "$d"; return 0; }
+  done
+}
+
 # Resolve only runtime mounts, never a registry's planned placement or the host install.
 # The longest destination wins: a code bind can override the parent state-volume bind.
 rmd_mounted_tree() {
@@ -1239,10 +1246,7 @@ $(printf '%s\n' "$MEM_STATE_DIRS" | awk -v n="$_mem_name" '$1 == n { count++; in
   END { if (count == 1 && repo != "-") print instance, repo }')
 EOF_MEM_TARGET
     registry_shadow_observe heartbeat "$_mem_instance" "$_mem_repo" host "$_mem_id|$_mem_name"
-    _mem_cg=""
-    for _d in "$MEM_CGROUP_ROOT/system.slice/docker-${_mem_id}.scope" "$MEM_CGROUP_ROOT/docker/${_mem_id}"; do
-      [ -r "$_d/memory.high" ] && { _mem_cg="$_d"; break; }
-    done
+    _mem_cg="$(mem_cgroup_dir "$_mem_id")"
     _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""
     if [ -n "$_mem_cg" ]; then
       _mem_high="$(cat "$_mem_cg/memory.high" 2>/dev/null)"
@@ -1323,6 +1327,51 @@ mem_interval_s=${MEM_DT:-unknown}${MEM_LINES}"
   fi
 fi
 [ -n "$MEM_LINES" ] || MEM_LINES="mem_source=unreadable"
+
+# W1-T15414: observation only. Sum finite memory.high over every running fleet container (serve
+# included), each cgroup once, beside host RAM read in the same pass. The sum is a known subtotal
+# unless fleet_memory_high_sample=complete. A failed container listing is unknown, never zero.
+FLEET_HIGH_NAMES=unknown; FLEET_HIGH_SUM=unknown; FLEET_HIGH_SAMPLE=unreadable
+FLEET_HIGH_FINITE=unknown; FLEET_HIGH_UNLIMITED=unknown; FLEET_HIGH_UNREADABLE=unknown
+if _fleet_ps="$("$MEM_RUNTIME" ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null)"; then
+  _fleet_names=""; _fleet_seen=" "; _fleet_bytes=0
+  FLEET_HIGH_FINITE=0; FLEET_HIGH_UNLIMITED=0; FLEET_HIGH_UNREADABLE=0
+  while read -r _fleet_id _fleet_name; do
+    case "$_fleet_name" in remudero-*) : ;; *) continue ;; esac
+    _fleet_cg="$(mem_cgroup_dir "$_fleet_id")"
+    _fleet_key="${_fleet_cg:-$_fleet_id}"
+    case "$_fleet_seen" in *" $_fleet_key "*) continue ;; esac
+    _fleet_seen="${_fleet_seen}${_fleet_key} "
+    _fleet_names="${_fleet_names:+${_fleet_names},}${_fleet_name}"
+    _fleet_high=""
+    [ -z "$_fleet_cg" ] || _fleet_high="$(cat "$_fleet_cg/memory.high" 2>/dev/null)"
+    case "$_fleet_high" in
+      max) FLEET_HIGH_UNLIMITED=$((FLEET_HIGH_UNLIMITED + 1)) ;;
+      ''|*[!0-9]*) FLEET_HIGH_UNREADABLE=$((FLEET_HIGH_UNREADABLE + 1)) ;;
+      *) FLEET_HIGH_FINITE=$((FLEET_HIGH_FINITE + 1)); _fleet_bytes=$((_fleet_bytes + _fleet_high)) ;;
+    esac
+  done <<EOF_FLEET_CONTAINERS
+$_fleet_ps
+EOF_FLEET_CONTAINERS
+  FLEET_HIGH_NAMES="${_fleet_names:-none}"
+  FLEET_HIGH_SUM=$((_fleet_bytes / 1048576))
+  if [ "$FLEET_HIGH_UNREADABLE" = 0 ]; then FLEET_HIGH_SAMPLE=complete; else FLEET_HIGH_SAMPLE=incomplete; fi
+fi
+host_mem_mib() { awk -v k="$1:" '$1 == k && $2 ~ /^[0-9]+$/ {printf "%d", $2 / 1024; exit}' "$MEMINFO" 2>/dev/null; }
+HOST_MEM_TOTAL="$(host_mem_mib MemTotal)"
+HOST_MEM_AVAILABLE="$(host_mem_mib MemAvailable)"
+# The launchers' own reserve, sourced in a subshell so the policy cannot touch this script's state.
+HOST_MEM_RESERVE="$(. "${INSTALL_DIR}/deploy/resource-policy.sh" >/dev/null 2>&1 && printf '%s' "$RMD_HOST_RESERVE_MIB")"
+case "$HOST_MEM_RESERVE" in ''|*[!0-9]*) HOST_MEM_RESERVE=unknown ;; esac
+FLEET_MEM_LINES="fleet_memory_high_containers=${FLEET_HIGH_NAMES}
+fleet_memory_high_sample=${FLEET_HIGH_SAMPLE}
+fleet_memory_high_finite_sum_mib=${FLEET_HIGH_SUM}
+fleet_memory_high_finite_count=${FLEET_HIGH_FINITE}
+fleet_memory_high_unlimited_count=${FLEET_HIGH_UNLIMITED}
+fleet_memory_high_unreadable_count=${FLEET_HIGH_UNREADABLE}
+host_memory_total_mib=${HOST_MEM_TOTAL:-unknown}
+host_memory_reserve_mib=${HOST_MEM_RESERVE}
+host_memory_available_mib=${HOST_MEM_AVAILABLE:-unknown}"
 
 LEDGER_BYTES="unknown"
 if [ -r "$LEDGER" ]; then
@@ -2029,7 +2078,8 @@ ${IO_LINES}"
 
 # Memory is APPENDED the same way: absent mem_ keys mean nothing was measured, never an idle cgroup.
 PAYLOAD="${PAYLOAD}
-${MEM_LINES}"
+${MEM_LINES}
+${FLEET_MEM_LINES}"
 
 # The subject line IS the phone-readable answer — it is what shows on the branch listing without
 # opening anything. Both verdicts ride in it, because the two failures it separates (a dead

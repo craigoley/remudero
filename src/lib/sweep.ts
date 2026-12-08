@@ -35682,7 +35682,8 @@ async function runSweepLightPassPinned(
     const aggregate: Record<string, unknown> = {};
     for (const fields of summaries) {
       for (const [key, value] of Object.entries(fields)) {
-        aggregate[key] = typeof value === "number" && Number.isFinite(value)
+        // W1-T15494: heads_in_view is a view, not a tally: two batches that saw the same heads keep the newest.
+        aggregate[key] = key !== "heads_in_view" && typeof value === "number" && Number.isFinite(value)
           ? ((typeof aggregate[key] === "number" ? aggregate[key] as number : 0) + value)
           : value;
       }

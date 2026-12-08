@@ -364,6 +364,8 @@ export interface ChangedHeadEntry {
 export interface HeadReadCounts {
   head_reads_made: number;
   head_reads_skipped: number;
+  /** W1-T15494: open PR heads in the newest list read (never summed); absent when no list was read. */
+  heads_in_view?: number;
   /** Why this sweep's skips were off, when they were: a failed ls-remote, or no recent delivery. */
   head_reads_unguarded?: string;
 }
@@ -470,6 +472,11 @@ export function createHeadReadGate(): HeadReadGate {
   };
 }
 
+/** One read's counts with the heads its open-PR list named; a list that was not read (`undefined`) is not zero heads. */
+export function withHeadsInView(counts: HeadReadCounts, prs: readonly Pick<OpenPrRest, "headRefOid">[] | undefined): HeadReadCounts {
+  return prs === undefined ? counts : { ...counts, heads_in_view: new Set(prs.map((pr) => pr.headRefOid)).size };
+}
+
 /** `state/github-head-reads.json`: the head-read counts since `sweep.summary` last took them. */
 export function headReadCountsPath(stateDir: string): string {
   return join(stateDir, "github-head-reads.json");
@@ -489,9 +496,11 @@ function readHeadReadCounts(path: string): HeadReadCounts | undefined {
 /** Adds one sweep's counts to the kept total. Observe-only: a failed write loses only these counts. */
 export function recordHeadReadCounts(stateDir: string, add: HeadReadCounts): void {
   const prior = readHeadReadCounts(headReadCountsPath(stateDir));
+  const inView = add.heads_in_view ?? prior?.heads_in_view;
   const next: HeadReadCounts = {
     head_reads_made: (prior?.head_reads_made ?? 0) + add.head_reads_made,
     head_reads_skipped: (prior?.head_reads_skipped ?? 0) + add.head_reads_skipped,
+    ...(inView === undefined ? {} : { heads_in_view: inView }),
     // The newest reason, else the one already kept: a later guarded tick never erases an ls-remote failure before it is reported.
     ...((add.head_reads_unguarded ?? prior?.head_reads_unguarded) !== undefined
       ? { head_reads_unguarded: add.head_reads_unguarded ?? prior?.head_reads_unguarded } : {}),
