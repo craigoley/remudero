@@ -3,14 +3,15 @@
 // Each count is written by a production open-PR read (the tick read producer, or a light pass's own read) and read
 // back from the sweep.summary row a real `runSweep` logs.
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { createGhCallPacer } from "#src/lib/github-transport.js";
 import { headReadCountsPath, takeHeadReadCounts, type GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { loadPlan } from "#src/lib/plan.js";
-import { runSweep } from "#src/lib/sweep.js";
+import { runSweep, runSweepLightPass, type OpenPrView } from "#src/lib/sweep.js";
 import {
   buildOpenPrViewsAsync, createHeadReadSweeper, createTickReadProducer, type TickReadOptions,
 } from "#src/lib/tick-read-worker.js";
@@ -135,6 +136,45 @@ test("W1-T15494 criterion 1: sweep.summary carries the open PR heads the read pl
     ...viewsSeams,
   });
   assert.deepEqual(headFields(await summaryRow(f)), { made: 8, skipped: 0, inView: 4 });
+});
+
+test("W1-T15494 criterion 1: a light pass keeps the newest heads in view when a read lands between its batches", async (t) => {
+  const f = tree(t);
+  const gh = openPrAnswers([1, 2, 3]);
+  const read = tickRead(f, gh);
+  await read();
+
+  const view = (prNumber: number, over: Partial<OpenPrView>): OpenPrView => ({
+    prNumber, prUrl: `https://github.com/o/r/pull/${prNumber}`, taskId: `PR-${prNumber}`, headSha: sha(prNumber),
+    headRefName: `run-PR-${prNumber}-1`, checksState: "green", reviewState: "success", unmetCriteria: [], priorStrikes: 0,
+    autoMergeArmed: false, lastActivityAt: new Date().toISOString(), ...over,
+  });
+  const outOfStrikes = view(2, { checksState: "red", reviewState: "pending", priorStrikes: 9,
+    redRequiredChecks: ["ci"], ciFailures: [{ name: "ci", logTail: "Error: the repair is still needed" }] });
+  const rows: Record<string, unknown>[] = [];
+  let landed = false;
+  const unused = () => assert.fail("this pass only escalates PR 2");
+  await runSweepLightPass([view(1, {}), outOfStrikes], {
+    ledgerPath: f.ledgerPath, runId: "t15494-light", arm: unused, close: unused, dispatchFix: unused,
+    // PR 2's batch stays open on its escalation until PR 1's has taken the counts, then another open-PR read lands.
+    escalate: async () => {
+      const deadline = Date.now() + 120_000;
+      while (existsSync(headReadCountsPath(f.stateDir))) {
+        assert.ok(Date.now() < deadline, "the first batch never took the counts");
+        await delay(10);
+      }
+      gh.state.open = [1, 2];
+      await read();
+      landed = true;
+    },
+    log: (step, extra = {}) => { if (step === "sweep.summary") rows.push(extra); },
+  });
+
+  assert.equal(landed, true, "positive control: the second read landed inside the pass");
+  assert.equal(existsSync(headReadCountsPath(f.stateDir)), false, "positive control: a later batch took the second read");
+  assert.equal(rows.length, 1, "one summary for the pass");
+  // The head reads add up across batches (3 heads read, then 2 skipped); the view is the newest list's, never 3 + 2.
+  assert.deepEqual(headFields(rows[0]!), { made: 6, skipped: 4, inView: 2 });
 });
 
 test("W1-T15494 criterion 2: no open PR writes heads_in_view 0, and an older recorded count parses without it", async (t) => {
