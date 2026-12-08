@@ -3429,7 +3429,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
     // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
     // choosing Codex; capacity remains an auction-only concept.
-    // W1-T16298: a mount or pin naming a model the Codex table lists, and the model gate admits, runs that model.
     const named = args.model !== undefined && modelAllowed(args.model, config) &&
       Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
       ? { model: args.model, effort: args.effort }
