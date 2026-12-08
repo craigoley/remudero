@@ -2616,6 +2616,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (abortedAtLint !== undefined) return abortedAtLint;
   const computed = await preparedDecision.judge({
     ...proofEvidence, planLint, semantic, semanticClauses, reviewerUnable,
+    // W1-T16350 (Craig, 2026-12-07): record whether a FAIL over a passing proof names its producer (shadow).
+    producerAnchor: true,
     diff, report,
     target: { owner, repo },
     headCheckoutDir: args.headCheckoutDir,
