@@ -30,6 +30,10 @@ export interface LoopDecision {
   /** W1-T15403: with the economics trigger, the expected worker time to merge by another round and by a rebuild. */
   expected_fix_ms?: number;
   expected_restructure_ms?: number;
+  /** W1-T16368: the red the PR's next round would be dispatched against, in the fix rung's red format, and the PR's
+   *  completed rounds in a row on it. Set on every decision. */
+  priced_red: string[];
+  stall_depth: number;
 }
 
 const object = (value: unknown): Row => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
@@ -111,10 +115,11 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
   }
   // W1-T15403: no fixed round count. Once the other triggers are silent, the PR loops when another fix round is
   // expected to cost more worker time to merge than rebuilding the task (W1-T15388), over the whole lane's ledger.
+  // W1-T16368: the red and stall depth are computed once, for every decision, so the shadow row names what it priced.
+  const priced = prPricedRed(input, currentCriteria === undefined ? failedClaims : new Set(currentCriteria.filter(c => !c.met).map(c => c.claim)),
+    reviewFailing);
   const economics = trigger === undefined && completed.size > 0
-    ? fixRoundEconomics(input.ledger, { completedRounds: completed.size,
-      stallDepth: prStallDepth(input, currentCriteria === undefined ? failedClaims : new Set(currentCriteria.filter(c => !c.met).map(c => c.claim)),
-        reviewFailing) })
+    ? fixRoundEconomics(input.ledger, { completedRounds: completed.size, stallDepth: priced.stallDepth })
     : undefined;
   if (economics?.decision === "restructure") trigger = "economics-restructure";
   if (!trigger) return undefined;
@@ -132,7 +137,7 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
     paths !== undefined && paths.length > 0 && paths.every(p => !protectedPath(p)) && input.pushThroughFollowUp !== true;
   const split = new Set(unmet.map(c => c.claim)).size >= 2 && (currentCriteria?.length ?? 0) >= 4 && new Set(paths).size >= 4;
   return { trigger, route: pushThrough ? "push-through" : split ? "split" : "close-and-rebuild",
-    unmet_classes: unmetClasses, tokens_spent: tokens,
+    unmet_classes: unmetClasses, tokens_spent: tokens, priced_red: priced.red, stall_depth: priced.stallDepth,
     ...(trigger === "economics-restructure" && economics ? { expected_fix_ms: economics.expectedFixMs,
       expected_restructure_ms: economics.expectedRestructureMs } : {}) };
 }
@@ -143,12 +148,12 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
  * current one, in the fix rung's mode order (prompt-render.ts FIX_MODE_RULES: a merge conflict, then CI, then the
  * review): never the latest dispatch's red, which a round that fixed CI or one claim has already left behind.
  */
-function prStallDepth(input: LoopDecisionInput, unmetClaims: ReadonlySet<string>, reviewFailing: boolean): number {
+function prPricedRed(input: LoopDecisionInput, unmetClaims: ReadonlySet<string>, reviewFailing: boolean): { red: string[]; stallDepth: number } {
   const taskId = input.taskId ?? `PR-${input.prNumber}`;
   const ledger = shadowRowsOfPr(input.ledger, input.prUrl, taskId);
-  const currentRed = nextRoundRed(input, ledger, unmetClaims, reviewFailing);
-  const { rounds } = buildFixProgressInput({ taskId, prNumber: input.prNumber, headSha: input.headSha, currentRed, ledger }, economicsRedSet);
-  return currentStallDepth(rounds, currentRed);
+  const red = nextRoundRed(input, ledger, unmetClaims, reviewFailing);
+  const { rounds } = buildFixProgressInput({ taskId, prNumber: input.prNumber, headSha: input.headSha, currentRed: red, ledger }, economicsRedSet);
+  return { red, stallDepth: currentStallDepth(rounds, red) };
 }
 
 /**
