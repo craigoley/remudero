@@ -8,7 +8,7 @@ import { basename, delimiter, join } from "node:path";
 import {
   buildFreshTreeReviewRunner,
   buildReviewerCodeFreshnessGate,
-  reviewCommand,
+  reviewVerb,
   spawnRmdReviewForFreshTree,
 } from "#src/run-task.js";
 import { reviewLanePr } from "#src/lib/review.js";
@@ -336,7 +336,7 @@ test("W1-T16175: rmd review runs under the admission it was handed and leaves no
   t.mock.method(console, "error", () => {});
   let admittedAtMs: number | undefined, leftInEnv: string | undefined;
   // The repository read is the command's first injected step; refusing it ends the review before any GitHub call.
-  const code = await reviewCommand("5883", [], { resolveOwnerRepo: () => {
+  const code = await reviewVerb("5883", [], { resolveOwnerRepo: () => {
     admittedAtMs = reviewLanePr.admittedAtMs();
     leftInEnv = process.env.RMD_REVIEW_ADMITTED_AT_MS;
     throw new Error("no origin");

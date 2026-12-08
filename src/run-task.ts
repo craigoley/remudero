@@ -12895,7 +12895,12 @@ export function reviewReplayCommand(rest: string[]): number {
 }
 
 async function reviewCommand(prArg: string, rest: string[] = [], deps: ReviewCommandDeps = {}): Promise<number> {
-  return underHandedReviewAdmission(() => reviewCommandFromModule(reviewCommandHost(), prArg, rest, deps));
+  return reviewCommandFromModule(reviewCommandHost(), prArg, rest, deps);
+}
+
+/** W1-T16175: the `rmd review` verb runs under the admission its parent handed it; reviewCommand stays a pure delegation (W1-T9339). */
+export function reviewVerb(prArg: string, rest: string[] = [], deps: ReviewCommandDeps = {}): Promise<number> {
+  return underHandedReviewAdmission(() => reviewCommand(prArg, rest, deps));
 }
 
 /**
@@ -46703,7 +46708,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
       }
       /* c8 ignore next 2 -- dispatch glue enters GitHub-backed reviewCommand; reviewCommand has injectable tests */
       await loadHeavyVerb("review");
-      return await withGhTransportFloor(() => reviewCommand(arg, operatorReviewArgs(rest.slice(1))));
+      return await withGhTransportFloor(() => reviewVerb(arg, operatorReviewArgs(rest.slice(1))));
     },
   ],
   ["merge-hold", (rest) => mergeHoldCommand(rest)],
