@@ -368,15 +368,9 @@ export async function readFieldTrialsLedger(stateDir: string, nowMs = systemCloc
   quarantine: ReadonlySet<string> = quarantinedLedgerFingerprints(),
   /** W1-T14837: time since the read began, so a row the daemon appended during a long read is not future-dated. */
   elapsedMs: () => number = monotonicSince(performance.now()),
-  readOnce: typeof readFieldTrialsLedgerOnce = readFieldTrialsLedgerOnce): Promise<FieldTrialsLedgerRead> {
-  const first = await readOnce(stateDir, nowMs, quarantine, elapsedMs);
-  if (first.unreadSources === 0) return first;
-  return readOnce(stateDir, nowMs, quarantine, elapsedMs);
-}
-
-/** One listing and one pass over the union; {@link readFieldTrialsLedger} retries it once on an unread source. */
-export async function readFieldTrialsLedgerOnce(stateDir: string, nowMs: number, quarantine: ReadonlySet<string>,
-  elapsedMs: () => number): Promise<FieldTrialsLedgerRead> {
+  /** W1-T16361: called after each attempt with its number (1 or 2) and result. */
+  onAttempt: (attempt: number, read: FieldTrialsLedgerRead) => void = () => {},
+  attempt = 1): Promise<FieldTrialsLedgerRead> {
   let names: string[];
   try { names = readdirSync(stateDir); }
   catch {
@@ -419,10 +413,12 @@ export async function readFieldTrialsLedgerOnce(stateDir: string, nowMs: number,
   })) void row;
   const partial = unreadSources > 0 ? "ledger-source-unreadable" : malformedRows > 0 ? "ledger-source-malformed"
     : invalidTimestampRows > 0 ? "ledger-source-invalid-timestamp" : futureRows > 0 ? "ledger-source-future-dated" : null;
-  return { state: partial ? "observed-partial" : "observed", reason: partial, forms, malformedRows, duplicateRows,
+  const read: FieldTrialsLedgerRead = { state: partial ? "observed-partial" : "observed", reason: partial, forms, malformedRows, duplicateRows,
     futureRows, invalidTimestampRows, unreadSources, newestTs, rows,
     ...(unreadArchives.length > 0 ? { unreadArchives } : {}),
     ...(quarantined.length > 0 ? { quarantinedRows: quarantined.length, quarantinedFingerprints: quarantined } : {}) };
+  onAttempt(attempt, read);
+  return unreadSources > 0 && attempt === 1 ? readFieldTrialsLedger(stateDir, nowMs, quarantine, elapsedMs, onAttempt, 2) : read;
 }
 
 export interface FieldTrialsSource {

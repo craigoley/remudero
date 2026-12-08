@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { readFieldTrialsLedger, readFieldTrialsLedgerOnce } from "#src/lib/field-trials-flow.js";
+import { readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const NOW = Date.parse("2026-12-08T06:00:00.000Z");
@@ -28,12 +28,10 @@ function stateDir(t: TestContext): string {
 test("W1-T16361 criterion 1: a rotated archive that vanishes during the read is retried once, and a clean retry reads as observed with every row", async (t) => {
   const dir = stateDir(t);
   let calls = 0;
-  const read = await readFieldTrialsLedger(dir, NOW, new Set(), () => 0, async (...args) => {
+  const read = await readFieldTrialsLedger(dir, NOW, new Set(), () => 0, (attempt) => {
     calls += 1;
-    const result = await readFieldTrialsLedgerOnce(...args);
     // The rotation finishes between the two reads: the listed archive is gone.
-    if (calls === 1) rmSync(join(dir, ARCHIVE));
-    return result;
+    if (attempt === 1) rmSync(join(dir, ARCHIVE));
   });
   assert.equal(calls, 2, "one retry");
   assert.deepEqual([read.state, read.reason, read.unreadSources, read.unreadArchives], ["observed", null, 0, undefined]);
@@ -43,14 +41,14 @@ test("W1-T16361 criterion 1: a rotated archive that vanishes during the read is 
 test("W1-T16361 criterion 2: invariant:partial-is-named — a source still unreadable after the retry reads as observed-partial with the unread archive named", async (t) => {
   const dir = stateDir(t);
   let calls = 0;
-  const read = await readFieldTrialsLedger(dir, NOW, new Set(), () => 0, async (...args) => { calls += 1; return readFieldTrialsLedgerOnce(...args); });
+  const read = await readFieldTrialsLedger(dir, NOW, new Set(), () => 0, () => { calls += 1; });
   assert.equal(calls, 2, "retried once, never more");
   assert.deepEqual([read.state, read.reason, read.unreadSources, read.unreadArchives],
     ["observed-partial", "ledger-source-unreadable", 1, [ARCHIVE]]);
   // A clean first read is never retried.
   rmSync(join(dir, ARCHIVE));
   calls = 0;
-  await readFieldTrialsLedger(dir, NOW, new Set(), () => 0, async (...args) => { calls += 1; return readFieldTrialsLedgerOnce(...args); });
+  await readFieldTrialsLedger(dir, NOW, new Set(), () => 0, () => { calls += 1; });
   assert.equal(calls, 1);
   // The default reader takes the same path.
   assert.equal((await readFieldTrialsLedger(dir, NOW, new Set())).state, "observed");
