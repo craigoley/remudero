@@ -756,7 +756,7 @@ test("a socket path of exactly the platform capacity is served", { timeout: 60_0
   const server = await serveGhReadBroker({ dir, broker: bootBroker(dir) });
   t.after(() => server.close());
   assert.equal(Buffer.byteLength(server.socketPath), MAX_UNIX_SOCKET_PATH_BYTES);
-  assert.equal(ghBrokerDirLive(dir), true);
+  assert.equal(ghBrokerDirLive(dir), server.socketPath, "a live heartbeat names the socket it serves");
 });
 
 test("a refused broker socket bind leaves no heartbeat timer keeping its process alive", (t) => {
