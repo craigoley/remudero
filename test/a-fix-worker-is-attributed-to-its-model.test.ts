@@ -24,6 +24,10 @@ import type { SpawnWorkerArgs, WorkerResult, WorkerSelectionAssignment } from ".
 
 const MOUNT: Mount = { model: "sonnet", effort: "high", maxTurns: 20, contextBudget: 120000 };
 
+// The strike's commit preflight typechecks `worktreePath` (this checkout) after waiting up to 45 minutes for a host
+// test slot, far past the per-test timeout. Refusing the slot makes the preflight record `skipped` at once.
+const NO_HOST_TYPECHECK = { testSlot: { privateParentPolicy: "require-entry-protection" as const } };
+
 function assignment(id: string): WorkerSelectionAssignment {
   return {
     version: 1,
@@ -101,6 +105,7 @@ function fixRung(opts: {
     strikeCap: 1,
     initialReview: failedReview(),
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: root, reviewerMount: MOUNT },
+    partialRepairTypecheck: NO_HOST_TYPECHECK,
     deps: {
       spawn: opts.wrap ? opts.wrap(recorded) : recorded,
       waitForCiGreen: async () => "green" as const,
@@ -149,6 +154,7 @@ test("W1-T4613: fix.done names the fix worker's own run id, assignment, provider
   assert.equal(done.cost_usd, 1.25);
   assert.equal(done.num_turns, 3);
   assert.equal(done.session_id, "fix-session");
+  assert.match((done.commit_preflight as { reason: string }).reason, /typecheck NOT_RUN/, "no host typecheck ran");
 
   // The same assignment + attempt receipt pair dispatch writes, joined to fix.done by both ids.
   const assigned = rung.lines.filter((l) => l.step === "worker.assignment");
