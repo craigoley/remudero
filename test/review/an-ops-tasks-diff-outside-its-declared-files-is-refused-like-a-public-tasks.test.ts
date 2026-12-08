@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { test, type TestContext } from "node:test";
-import { reviewCommand, runReview, opsReviewRecordForHead, opsScopeDecisionDigest, type OpsReviewRecord, type ReviewCommandHost } from "#src/cli/commands/review.js";
+import { pathToFileURL } from "node:url";
+import { reviewCommand, runReview, opsReviewRecordForHead, opsScopeDecisionDigest, readOpsScopeForReview, type OpsMergeBaseScope, type OpsReviewRecord, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import { judgeReview } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -15,12 +16,11 @@ import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, originWithClone } from "#test/helpe
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-type OpsScope = { outcome: "found"; files: readonly string[] } | { outcome: "unreadable" };
+type OpsScope = OpsMergeBaseScope;
 type OpsReader = (taskId: string, mergeBase: string, root: string) => OpsScope | Promise<OpsScope>;
 // @ts-expect-error The script is outside the repository's TypeScript project.
-const { main, readOpsScopeAtMergeBase } = await import("#scripts/acceptance-author-gate.mjs") as {
+const { main } = await import("#scripts/acceptance-author-gate.mjs") as {
   main: (argv: string[], options: { root: string; readOpsScope?: (taskId: string, mergeBase: string, root: string) => OpsScope | Promise<OpsScope> }) => Promise<void>;
-  readOpsScopeAtMergeBase: (taskId: string, mergeBase: string, root: string, stateDir: string, api?: (path: string) => Promise<unknown>) => Promise<OpsScope>;
 };
 
 const taskId = "W1-T900974";
@@ -209,7 +209,7 @@ test("W1-T14974 criterion 1: a shared catalog filing is enforced when the local 
   mkdirSync(join(f.root, "repos"), { recursive: true });
   symlinkSync(ops.dir, join(f.root, "repos", "ops"));
   const result = await check(t, f, (id, ancestor, root) =>
-    readOpsScopeAtMergeBase(id, ancestor, root, catalog.stateDir, catalog.api));
+    readOpsScopeForReview(id, ancestor, root, catalog.stateDir, catalog.api));
   assert.equal(result.code, 1, result.lines.join("\n"));
   assert.match(result.lines.join("\n"), /canonical-task-scope-exceeded.*scope: "b"\./);
   assert.ok(catalog.calls.some(path => path.startsWith("repos/fixture/ops/commits?")), "the production catalog reader selects history at the public merge base");
@@ -221,7 +221,7 @@ test("W1-T14974 criterion 2: an unavailable shared historical snapshot is named 
   const f = fixture(t);
   const catalog = sharedCatalog(f, undefined);
   const result = await check(t, f, (id, ancestor, root) =>
-    readOpsScopeAtMergeBase(id, ancestor, root, catalog.stateDir, catalog.api));
+    readOpsScopeForReview(id, ancestor, root, catalog.stateDir, catalog.api));
   assert.equal(result.code, 0);
   assert.equal(result.lines.length, 1);
   assert.match(result.lines[0], new RegExp(`\\b${taskId}\\b.*scope unenforced: ops record unreadable`));
@@ -230,8 +230,29 @@ test("W1-T14974 criterion 2: an unavailable shared historical snapshot is named 
 
 test("an unconfigured ops destination is unreadable, not verified absent", async t => {
   const f = fixture(t);
-  const result = await readOpsScopeAtMergeBase(taskId, f.ancestor, f.root, join(f.root, "empty-state"));
+  const result = await readOpsScopeForReview(taskId, f.ancestor, f.root, join(f.root, "empty-state"), undefined);
   assert.deepEqual(result, { outcome: "unreadable" });
+});
+
+// The gate's CLI loads its catalog modules with `require`. In a process that already holds the src graph as ESM that
+// compiles the graph again as CommonJS and plants `src/lib/<define:import.meta>` in coverage, which fails the shard
+// union of a narrowed coverage run. So the CLI's own loader runs only in this child, with coverage off.
+test("W1-T14974 criterion 1: the gate CLI's own catalog loader reads the record under tsx", t => {
+  const f = fixture(t);
+  const catalog = sharedCatalog(f, record("a"));
+  const gate = pathToFileURL(join(REPO_ROOT, "scripts", "acceptance-author-gate.mjs")).href;
+  const code = `import { readOpsScopeAtMergeBase } from ${JSON.stringify(gate)};
+const [prefix, commit, responses, root, mergeBase, stateDir] = JSON.parse(process.argv[1]);
+const served = new Map(responses);
+const api = async path => path === prefix + "/git/ref/heads/main" ? { object: { type: "commit", sha: commit } }
+  : path.startsWith(prefix + "/commits?") ? [{ sha: commit }] : served.get(path);
+console.log(JSON.stringify(await readOpsScopeAtMergeBase(${JSON.stringify(taskId)}, mergeBase, root, stateDir, api)));
+`;
+  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code,
+    JSON.stringify([catalog.prefix, catalog.commit, [...catalog.responses], f.root, f.ancestor, catalog.stateDir])],
+  { cwd: REPO_ROOT, env: { ...process.env, NODE_V8_COVERAGE: "" }, encoding: "utf8", timeout: 60_000 });
+  assert.equal(run.status, 0, run.stderr.slice(-800));
+  assert.deepEqual(JSON.parse(run.stdout.trim().split("\n").at(-1)!), { outcome: "found", files: ["a"] });
 });
 
 // `rmd review` runs from the run-task child-entry bundle under plain node (scripts/build-child-entries.mjs), where the
