@@ -1,0 +1,60 @@
+{
+  "manifest": "target-profiles",
+  "schemaVersion": "target-profiles-v1",
+  "description": "Core-owned, reviewed suite roots and quality profiles per target repository, read from the harness's own tree and never from a target checkout. A repository with no row refuses. A consumer profile is reviewed against that repository's package.json and .github/workflows/ci.yml, so a changed declaration there needs a reviewed change here.",
+  "targets": [
+    {
+      "owner": "craigoley",
+      "repo": "remudero",
+      "suiteRoots": [{ "root": "test/", "runner": "node" }],
+      "preflight": { "kind": "core" }
+    },
+    {
+      "owner": "craigoley",
+      "repo": "remudero-site",
+      "suiteRoots": [{ "root": "tests/", "runner": "vitest" }]
+    },
+    {
+      "owner": "craigoley",
+      "repo": "remudero-console",
+      "suiteRoots": [{ "root": "tests/", "runner": "vitest" }],
+      "preflight": {
+        "kind": "consumer",
+        "scripts": {
+          "typecheck": "tsc --noEmit",
+          "test:unit": "vitest run tests/unit",
+          "build": "next build",
+          "test:e2e": "playwright test"
+        },
+        "scriptArgs": { "test:unit": ["--", "--maxWorkers=1"] },
+        "checks": ["check-plan-dependencies", "check-core-contract-compatibility", "check-core-write-parity", "check-core-read-contract"],
+        "run": ["typecheck", "test:unit"],
+        "tools": ["tsc", "vitest"],
+        "parity": {
+          "run": ["build", "test:e2e"],
+          "tools": ["next", "playwright"],
+          "audit": ["audit", "--audit-level=high"]
+        }
+      }
+    },
+    {
+      "owner": "craigoley",
+      "repo": "wreckterra",
+      "suiteRoots": [{ "root": "tests/", "runner": "vitest" }],
+      "preflight": {
+        "kind": "consumer",
+        "scripts": {
+          "typecheck": "tsc --noEmit",
+          "test": "vitest run --maxWorkers=1",
+          "test:coverage": "vitest run --coverage --maxWorkers=1",
+          "build": "tsc --noEmit && vite build",
+          "security": "npm audit --audit-level=low"
+        },
+        "checks": [],
+        "run": ["typecheck", "test", "build", "security"],
+        "coverage": { "replaces": "test", "script": "test:coverage" },
+        "tools": ["tsc", "vitest", "vite"]
+      }
+    }
+  ]
+}

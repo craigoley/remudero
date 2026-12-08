@@ -27,6 +27,7 @@ import { homedir, tmpdir } from 'node:os';
 import { accountAuthorPhases } from './lib/author-phase-accounting.mjs';
 import { AUTHOR_WORKFLOW_CONTRACT_MAX_MS, AUTHOR_WORKFLOW_CONTRACT_SUITES, authorWorkflowContractInputs } from './lib/author-workflow-contract.mjs';
 import { evaluateHeadIdentityGate } from './head-identity-gate.mjs';
+import { changedPathsAtRange, commitTaskTrailersAtRange, evaluateCommitTrailerGate, planTaskFilesResolver } from './acceptance-author-gate.mjs';
 import { guardedAuthorEntry, MacAuthorCapacityRefusal, macAuthorMemorySeams, macAuthorRefusalReport, readMacAuthorAdmission } from './lib/mac-author-admission.mjs';
 import { readBoundedJsonFile } from './lib/coverage-disk-profile.mjs';
 import { scanRepo as scanCoverageBlanking } from './coverage-session-blanking-check.mjs';
@@ -645,6 +646,35 @@ export function authorPublicationIdentity({ headRef, headSha, baseSha, publicati
   }
 }
 
+/**
+ * W1-T14669 — judge the branch's commit trailers over `baseSha..headSha` as CI's squash-trailer-gate does.
+ * INVARIANT one-trailer-gate: the rule is evaluateCommitTrailerGate's alone. A range or task catalog that cannot be
+ * read is `unreadable`, never a pass. Commit messages and the catalog are read only when the gate asks for them.
+ */
+export function authorCommitTrailers({ root, headSha, baseSha }, git) {
+  const unreadable = (what) => ({ state: 'unreadable', message: `commit trailers NOT judged: ${what} could not be read` });
+  const changedPaths = changedPathsAtRange({ baseSha, headSha, root, git });
+  if (changedPaths === undefined) return unreadable(`the changed paths of ${baseSha}...${headSha}`);
+  let messagesUnread = false, catalog;
+  const asked = new Set();
+  const trailerCommits = { *[Symbol.iterator]() {
+    const read = commitTaskTrailersAtRange({ baseSha, headSha, root, git });
+    messagesUnread = read === undefined;
+    yield* read ?? [];
+  } };
+  const result = evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFilesForId: (taskId) => {
+    asked.add(taskId);
+    catalog ??= { filesFor: planTaskFilesResolver(root) };
+    return catalog.filesFor?.(taskId);
+  } });
+  if (messagesUnread) return unreadable(`the commit messages of ${baseSha}..${headSha}`);
+  if (catalog && !catalog.filesFor) {
+    return unreadable(`the task catalog (plan/tasks.yaml and its shards), needed for the files of ${[...asked].join(', ')},`);
+  }
+  return result.ok ? { state: 'passed', message: result.message }
+    : { state: 'refused', defect: result.defect, message: `${result.defect}: ${result.message}` };
+}
+
 /** W1-T10947: an unreadable profile is an UNKNOWN one (its reason kept), never an absent or a bounded one. */
 export function readAuthorProfile(root, path) {
   try { return readBoundedJsonFile(resolve(root, path)); }
@@ -1046,6 +1076,12 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
       throw new Error('coverage blanking refused before selection; see coverageBlankingPrecheck findings');
     }
     delete receipt.affectedTestsNotRunReason;
+    receipt.commitTrailers = authorCommitTrailers({ root, headSha: receipt.headSha, baseSha: receipt.baseSha }, git);
+    console.log(`commit trailers: ${receipt.commitTrailers.state}; ${receipt.commitTrailers.message}`);
+    if (receipt.commitTrailers.state !== 'passed') {
+      receipt.affectedTestsNotRunReason = `commit trailers ${receipt.commitTrailers.state}; no selection, dependency, census, heavy slot, static or test phase was started`;
+      throw new Error(receipt.commitTrailers.message);
+    }
     const selection = select(receipt.changedFiles, `${receipt.baseSha}...${receipt.headSha}`);
     // The narrow selection runs when it was computed and names a suite; else the floor; else all.
     const narrow = selection.fullRun ? undefined : selection.narrow;

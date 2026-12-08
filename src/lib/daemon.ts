@@ -27,7 +27,7 @@ import type { AutoTriageDecision } from "./auto-triage.js";
 import { startPlainBackfill, type PlainBackfillDeps } from "./inbox-plain.js";
 import { startRecommendationBackfill, type RecommendationBackfill } from "./inbox-recommendation.js";
 import { startFleetLane, triageFleetLaneAsync, type FleetLaneDeps } from "./fleet-lane.js";
-import type { Escalation } from "./escalate.js";
+import { escalateAsync, ghIssueGatewayAsync, splitConcatenatedJsonPages, type AsyncIssueGateway, type Escalation } from "./escalate.js";
 import {
   createHostHeadroomPage, TARGET_JOB_STALL_BOUND_MS,
   type ClaimStallClearedInfo, type ClaimStallInfo, type CrashLoopVerdict, type HostHeadroomPagePorts,
@@ -208,7 +208,7 @@ import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type C
 import { resolveReleases, closedUnmergedRunBranchRefs, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import { laneBudgetBackoff } from "./drain.js";
-import type { ProjectPlanPhases, StatusProjection } from "./status.js";
+import { readLedgerUnionBounded, type ProjectPlanPhases, type StatusProjection } from "./status.js";
 import { ENVIRONMENTAL_BLOCK_COOLDOWN_MS, INDEPENDENT_BLOCK_RELEASED_STEP, isEnvironmentalBlock, PRE_RESTORE_RUN_VERDICT_STAGES, type IndependentBlockRelease } from "./status.js";
 import { explainDispatchScore, openDependentFanout, type DispatchValueContext } from "./dispatch-value.js";
 import {
@@ -219,7 +219,7 @@ import {
   OPS_CATALOG_OUTCOMES, opsCatalogRefusalStage, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome, type OpsCatalogShadowInput,
   type OpsCatalogTarget,
 } from "./ops-catalog-source.js";
-import { ghJsonAsync, GhJsonUnreadableResponseError, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
+import { ghJsonAsync, ghTextAsync, GhJsonUnreadableResponseError, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
 import { watchReadBrokerHeartbeat, type ReadBrokerWatchState } from "./gh-read-broker-watch.js";
 // Type-only: retro.ts owns this shape, so the two hooks below never re-declare it (W1-T160).
 import type { RetroTriggerDecision } from "./retro.js";
@@ -238,7 +238,14 @@ import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUni
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_TIERS, CONFLICT_GARDEN_VERIFIED,
   conflictGardenGovernorVerdict, type ConflictGardenTier } from "./conflict-gardener-governor.js";
 import { conflictGardenPass } from "./garden-registry.js";
-import { deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
+import {
+  ALERT_SOURCES, alertFeedbackId, alertOriginId, buildAlertEscalation, codeScanningReadFailureKind, newCriticalAlerts,
+  normalizeCodeScanningAlert, normalizeDependabotAlert, normalizeSecretScanningAlert, priorEscalatedAlertIds, renderAlertRaw,
+  summarizeAlerts, type AlertSource, type RawAlert,
+} from "./ops.js";
+import { updateProposalRegistryAsync } from "./inbox.js";
+import { feedbackCaptured, stageFeedbackCaptureAsync } from "./feedback.js";
+import { appendLedger, deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
 import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRROR_FAILED_STEP } from "./review-reasons-mirror.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
@@ -1537,6 +1544,168 @@ export function decideAlertPoll(i: AlertPollInputs): AlertPollDecision {
   return { fire: true, reason: `last poll ${sinceMin.toFixed(1)}m ago — interval elapsed` };
 }
 
+export const ALERT_POLL_STEP = "ops.alert_poll";
+export const ALERT_POLL_MIN_INTERVAL_MINUTES = 360;
+
+/** The daemon's own target, as its inbox responder already binds it. */
+export interface AlertPollTarget {
+  repository: string;
+  ledgerPath: string;
+  inboxStateDir: string;
+}
+
+/** The `ops.alert_poll` row's fields. `counts` holds only the sources that were read: a failed read is never 0. */
+export interface AlertPollReport {
+  state: "ok" | "unreadable";
+  visibility: "public" | "private" | "unknown";
+  counts: Partial<Record<string, number>>;
+  unreadable: Array<{ source: string; reason: string }>;
+  sources_read: number;
+  escalated: number;
+  captured: number;
+  inbox_added: number;
+}
+
+let installedAlertPoll: DaemonDeps["alertPoll"];
+
+/** The composition root's alert poll, used when the deps carry none. Returns the uninstall (W1-T14551). */
+export function installDaemonAlertPoll(wiring: Pick<DaemonDeps, "alertPoll">): void {
+  installedAlertPoll = wiring.alertPoll;
+}
+
+/** The composition root names the engine checkout; a test also fakes GitHub. */
+export interface DaemonAlertPollPorts {
+  engine: () => { owner: string; repo: string };
+  engineRoot: string;
+  gh?: (args: string[]) => Promise<string>;
+  issues?: (owner: string, repo: string) => AsyncIssueGateway;
+}
+
+/** One source's open alerts. Anything but JSON arrays throws, so it is never counted as none. */
+async function readOpenAlerts(gh: (args: string[]) => Promise<string>, repository: string, source: AlertSource): Promise<RawAlert[]> {
+  const normalize = {
+    "code-scanning": normalizeCodeScanningAlert,
+    dependabot: normalizeDependabotAlert,
+    "secret-scanning": normalizeSecretScanningAlert,
+  }[source] as (row: unknown) => RawAlert;
+  const pages = splitConcatenatedJsonPages(await gh(["api", `repos/${repository}/${source}/alerts?state=open&per_page=100`, "--paginate"]));
+  if (pages.length === 0) throw new Error(`GitHub returned no ${source} response`);
+  return pages.flatMap((page) => {
+    const rows: unknown = JSON.parse(page);
+    if (!Array.isArray(rows)) throw new Error(`GitHub returned a non-array ${source} response`);
+    return rows.map(normalize);
+  }).filter((alert) => alert.state === "open");
+}
+
+/** An operator-owned Inbox item per new alert, in host state only. The ledger row keeps a settled item from returning. */
+async function recordAlertInboxItems(target: AlertPollTarget, owner: string, repo: string, alerts: RawAlert[], runId: string): Promise<number> {
+  const recorded = new Set(readLedgerUnionBounded(target.ledgerPath)
+    .filter((row) => row.step === "ops.alert_inbox").map((row) => row.proposal_id));
+  const fresh = alerts
+    .map((alert) => ({ alert, id: `security-alert:${alertFeedbackId(owner, repo, alert).slice("fb-alert-".length)}` }))
+    .filter((item) => !recorded.has(item.id));
+  if (fresh.length === 0) return 0;
+  await updateProposalRegistryAsync(join(target.inboxStateDir, "inbox-proposals.json"), (current) => {
+    const held = new Set(current.map((proposal) => proposal.id));
+    const added = fresh.filter((item) => !held.has(item.id))
+      .map((item) => ({ id: item.id, summary: renderAlertRaw(owner, repo, item.alert), evidenceAnchors: [] }));
+    return added.length === 0 ? null : [...current, ...added];
+  }, { maxWaitMs: 2_000 });
+  for (const { alert, id } of fresh) {
+    appendLedger(target.ledgerPath, { run_id: runId, task_id: "OPS", step: "ops.alert_inbox", proposal_id: id,
+      source: alert.source, alert_id: alert.id, severity: alert.severity });
+  }
+  return fresh.length;
+}
+
+/**
+ * `rmd ops`'s surface and capture, for the daemon's own target (W1-T14551). Only a repository read as private opens an
+ * issue: on a public one, or one whose visibility is unreadable, that would disclose an unfixed vulnerability. Feedback
+ * is captured only when the private target is this engine, since any other capture would land another repository's
+ * alert in the engine's plan. Nothing is reconciled: `rmd ops`'s reconciler is not scoped to one repository.
+ */
+export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonAlertPollPorts): Promise<AlertPollReport> {
+  const gh = ports.gh ?? ((args: string[]) => ghTextAsync(args, { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 }));
+  const [owner, repo] = target.repository.split("/") as [string, string];
+  const runId = `OPS-${systemClock.now()}`;
+  const counts: AlertPollReport["counts"] = {};
+  const unreadable: AlertPollReport["unreadable"] = [];
+  const open: RawAlert[] = [];
+  for (const source of ALERT_SOURCES) {
+    try {
+      const alerts = await readOpenAlerts(gh, target.repository, source);
+      counts[source] = alerts.length;
+      open.push(...alerts);
+    } catch (error) {
+      unreadable.push({ source, reason: codeScanningReadFailureKind(error) });
+    }
+  }
+  let visibility: AlertPollReport["visibility"] = "unknown";
+  try {
+    const meta = JSON.parse(await gh(["api", `repos/${target.repository}`])) as { private?: unknown };
+    if (typeof meta.private === "boolean") visibility = meta.private ? "private" : "public";
+  } catch (error) {
+    unreadable.push({ source: "visibility", reason: codeScanningReadFailureKind(error) });
+  }
+  const newCritical = newCriticalAlerts(open, priorEscalatedAlertIds(readLedgerUnionBounded(target.ledgerPath)));
+  let escalated = 0;
+  let captured = 0;
+  let inboxAdded = 0;
+  if (visibility !== "private") {
+    inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId);
+  } else {
+    for (const alert of newCritical) {
+      await escalateAsync(buildAlertEscalation(alert), {
+        issues: (ports.issues ?? ghIssueGatewayAsync)(owner, repo), ledgerPath: target.ledgerPath, runId,
+      });
+      escalated++;
+    }
+    const engine = ports.engine();
+    if (`${engine.owner}/${engine.repo}`.toLowerCase() !== target.repository.toLowerCase()) {
+      inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId);
+    } else {
+      const stateRoot = dirname(target.inboxStateDir);
+      for (const alert of open) {
+        const id = alertFeedbackId(owner, repo, alert);
+        if (feedbackCaptured(ports.engineRoot, id, stateRoot)) continue;
+        await stageFeedbackCaptureAsync(ports.engineRoot, stateRoot, { id, raw: renderAlertRaw(owner, repo, alert), origin: `alert#${alertOriginId(alert)}` });
+        captured++;
+      }
+    }
+  }
+  // The digest's block, written only for a complete read: a partial one would show the unread source as 0.
+  if (ALERT_SOURCES.every((source) => counts[source] !== undefined)) {
+    appendLedger(target.ledgerPath, { run_id: runId, task_id: "OPS", step: "ops.alerts_polled", owner, repo,
+      alerts: summarizeAlerts(open, systemClock.now()), new_critical_count: newCritical.length,
+      feedback_created: captured, feedback_reconciled: 0 });
+  }
+  return {
+    state: unreadable.length === 0 ? "ok" : "unreadable",
+    visibility,
+    counts,
+    unreadable,
+    sources_read: Object.keys(counts).length,
+    escalated,
+    captured,
+    inbox_added: inboxAdded,
+  };
+}
+
+/** The newest poll of `repository` that read at least one source. */
+function lastAlertPollIso(lines: readonly string[], repository: string): string | undefined {
+  let last: string | undefined;
+  for (const raw of lines) {
+    if (!raw.includes(ALERT_POLL_STEP)) continue;
+    try {
+      const row = JSON.parse(raw) as { step?: unknown; repo?: unknown; sources_read?: unknown; ts?: unknown };
+      if (row.step === ALERT_POLL_STEP && row.repo === repository && Number(row.sources_read) > 0 && typeof row.ts === "string") last = row.ts;
+    } catch (error) {
+      void error; // A torn row is no evidence of a poll; the worst case is one early repeat.
+    }
+  }
+  return last;
+}
+
 export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review") => boolean) & {
   workerAdmissionHold?: (kind?: "review") => string | undefined;
   restartDecided?: () => boolean;
@@ -2095,9 +2264,8 @@ export interface DaemonDeps {
    *  W1-T3618: may resolve a {@link SweepCycleOutcome} naming a mid-pass reviewer-code freshness
    *  discovery; `void` (every caller that predates that task) is unchanged and carries no signal. */
   sweep?: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> | SweepCycleOutcome | void;
-  /** Run one security-alert poll. Best-effort by the same contract as the reconciler: a throw costs one logged tick.
-   * Returns the poll's timestamp so the caller can persist the interval marker (W1-T462). */
-  alertPoll?: () => Promise<string | undefined> | string | undefined;
+  /** Poll the target's security alerts, on an idle tick past the interval. A throw costs one logged row (W1-T14551). */
+  alertPoll?: (target: AlertPollTarget) => Promise<AlertPollReport>;
   /** The same orphan sweep `daemonBoot` runs once at boot, wired here so it also runs once per poll
    *  iteration — a stray from a run that ended between polls is then found within one cycle.
    *  Best-effort. Optional (W1-T117 part ii). */
@@ -5049,6 +5217,28 @@ export async function runDaemon(
   const hostHeadroom = inbox && repository && ledgerReader
     ? createHostHeadroomPage({ repository, ledgerPath: inbox.ledgerPath }, deps.hostHeadroomPage)
     : undefined;
+  const alertPoll = deps.alertPoll ?? installedAlertPoll;
+  // Every attempt holds the interval in this process, so a read that always fails is not retried each tick.
+  let alertPollAttemptIso: string | undefined;
+  const pollAlertsWhenIdle = async (): Promise<void> => {
+    if (!alertPoll || !inbox || !repository) return;
+    try {
+      const now = clockFromDateFn(deps.now).date();
+      const decision = decideAlertPoll({
+        enabled: true,
+        idle: true,
+        now,
+        lastPollIso: alertPollAttemptIso ?? lastAlertPollIso(deps.readLedgerLines?.() ?? [], repository),
+        minIntervalMinutes: ALERT_POLL_MIN_INTERVAL_MINUTES,
+      });
+      if (!decision.fire) return;
+      alertPollAttemptIso = now.toISOString();
+      const report = await alertPoll({ repository, ledgerPath: inbox.ledgerPath, inboxStateDir: dirname(inbox.threadStorePath) });
+      log(ALERT_POLL_STEP, { repo: repository, ...report });
+    } catch (error) {
+      log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
+    }
+  };
   let headroomTick = 0;
   let lastHeadroomTick = 0;
   let headroomRecovery: Promise<void> | undefined;
@@ -10574,6 +10764,8 @@ export async function runDaemon(
         await held("stop_interphase_review_clock", stopInterphaseReviewClock());
         return held("stop_for_freshness", stopForFreshness(staleReviewerIdleFreshness));
       }
+      // Before the idle-starved exit, which a dedicated target daemon takes on the tick it runs dry.
+      await held("alert_poll", pollAlertsWhenIdle());
       // The ordinary zero-dispatch state also includes queue holds, failed credit reads, released
       // human tasks, and in-flight PR work. None is proof of an exhausted queue. The strict gate
       // below requires a complete PR observation and no structurally unblocked task.

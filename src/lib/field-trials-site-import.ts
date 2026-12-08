@@ -52,7 +52,8 @@ export type FieldNoteExport =
 export interface SiteRelease { releaseId: string; windowStart: string; windowEnd: string; sourceRepos: string[] }
 
 export type SiteImportOutcome =
-  | { state: "withheld"; reason: string }
+  | { state: "withheld"; reason: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
+      crossLabReview?: DecisionModelsWrite }
   | { state: "refused"; by: "exporter" | "site"; reason: string; releaseId?: string }
   | { state: "site-checkout-failed"; reason: string }
   | { state: "site-stage-mode-unavailable"; releaseId: string }
@@ -400,9 +401,49 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
     const released = readReleases(siteDir);
     if (typeof released === "string") return { state: "site-checkout-failed", reason: released };
     const exported = input.exportCandidate(released);
+    // The daily aggregates the site's own scripts derive; each rides in the one reviewed PR.
+    const deriveAggregates = () => {
+      // W1-T14985: the verified outcome, derived by the site's own script.
+      const verifiedOutcome = input.verifiedOutcome === undefined ? undefined
+        : deriveVerifiedOutcome(spawn, siteDir, input.verifiedOutcome, input.nowIso);
+      // W1-T15907: the Decision models artifact, derived by the site's own script.
+      const decisionModels = input.decisionModels === undefined ? undefined
+        : deriveDecisionModels(spawn, siteDir, workDir, input.decisionModels, input.nowIso);
+      // W1-T16225: the Cross-lab review artifact, derived by the site's own script.
+      const crossLabReview = input.crossLabReview === undefined ? undefined
+        : deriveCrossLabReview(spawn, siteDir, workDir, input.crossLabReview, input.nowIso);
+      const written = verifiedOutcome?.state === "written" || decisionModels?.state === "written" || crossLabReview?.state === "written";
+      return { written, verifiedOutcome, decisionModels, crossLabReview,
+        fields: { ...(verifiedOutcome === undefined ? {} : { verifiedOutcome }), ...(decisionModels === undefined ? {} : { decisionModels }),
+          ...(crossLabReview === undefined ? {} : { crossLabReview }) } };
+    };
+    const withAggregateLines = (head: string, aggregates: ReturnType<typeof deriveAggregates>): string => {
+      const lines = [aggregates.verifiedOutcome === undefined ? undefined : verifiedOutcomeLine(aggregates.verifiedOutcome),
+        aggregates.decisionModels === undefined ? undefined : decisionModelsLine(aggregates.decisionModels),
+        aggregates.crossLabReview === undefined ? undefined : crossLabReviewLine(aggregates.crossLabReview)];
+      return lines.reduce<string>((text, line) => line === undefined ? text : `${text.replace(/\n*$/, "\n")}${line}`, head);
+    };
+    const ship = async (releaseId: string, files: string[], summary: string, fields: object): Promise<SiteImportOutcome> => {
+      const proof = await (deps.writeProof ?? appWriteProof())(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
+      if (!proof.ok) return { state: "site-grant-missing", releaseId, reason: proof.reason, missing: proof.missing, grant: SITE_IMPORT_GRANT };
+      try { return { ...await publish(deps.fetch ?? siteTokenFetch(proof.token), siteDir, workDir, releaseId, files, summary), ...fields }; }
+      catch (error) {
+        const reason = String(error instanceof Error ? error.message : error);
+        return { state: "publish-failed", releaseId, reason, grant: SITE_IMPORT_GRANT };
+      }
+    };
     if (exported.state !== "candidate") {
-      return exported.state === "withheld" ? { state: "withheld", reason: exported.reason }
-        : { state: "refused", by: "exporter", reason: exported.reason };
+      if (exported.state === "refused") return { state: "refused", by: "exporter", reason: exported.reason };
+      // A day with no field note still refreshes the aggregates: they ship alone, and each says what it wrote or why not.
+      const aggregates = deriveAggregates();
+      if (!aggregates.written) return { state: "withheld", reason: exported.reason, ...aggregates.fields };
+      const files = await stagedFiles(siteDir);
+      if (files === "stage-reported-staged-but-changed-nothing") return { state: "withheld", reason: exported.reason, ...aggregates.fields };
+      const releaseId = `data-${input.nowIso.slice(0, 10)}`;
+      if (typeof files === "string") return { state: "stage-failed", releaseId, reason: files };
+      const summary = withAggregateLines(`## Daily field-trials data: ${releaseId}\n\n- No field note this pass (${exported.reason}).\n`
+        + "- Review: the owner merge of this PR is the review.\n", aggregates);
+      return await ship(releaseId, files, summary, aggregates.fields);
     }
     const releaseId = exported.note.releaseId;
     let script: string;
@@ -435,35 +476,16 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
       const noted = await stagedFiles(siteDir);
       if (typeof noted === "string") return { state: "stage-failed", releaseId, reason: noted };
     }
-    // W1-T14985: the verified outcome rides in the same reviewed PR, derived by the site's own script.
-    const verifiedOutcome = input.verifiedOutcome === undefined ? undefined
-      : deriveVerifiedOutcome(spawn, siteDir, input.verifiedOutcome, input.nowIso);
-    // W1-T15907: the Decision models artifact rides in the same PR, derived by the site's own script.
-    const decisionModels = input.decisionModels === undefined ? undefined
-      : deriveDecisionModels(spawn, siteDir, workDir, input.decisionModels, input.nowIso);
-    // W1-T16225: the Cross-lab review artifact rides in the same PR, derived by the site's own script.
-    const crossLabReview = input.crossLabReview === undefined ? undefined
-      : deriveCrossLabReview(spawn, siteDir, workDir, input.crossLabReview, input.nowIso);
-    const outcomeFields = { ...(verifiedOutcome === undefined ? {} : { verifiedOutcome }), ...(decisionModels === undefined ? {} : { decisionModels }),
-      ...(crossLabReview === undefined ? {} : { crossLabReview }) };
-    if (unchanged && verifiedOutcome?.state !== "written" && decisionModels?.state !== "written" && crossLabReview?.state !== "written") {
-      return { state: "unchanged", releaseId, ...outcomeFields };
-    }
+    const aggregates = deriveAggregates();
+    const outcomeFields = aggregates.fields;
+    if (unchanged && !aggregates.written) return { state: "unchanged", releaseId, ...outcomeFields };
     const files = await stagedFiles(siteDir);
     if (unchanged && files === "stage-reported-staged-but-changed-nothing") return { state: "unchanged", releaseId, ...outcomeFields };
     if (typeof files === "string") return { state: "stage-failed", releaseId, reason: files };
     const staged = unchanged ? `## Daily field-trials data: ${releaseId}\n\n- The field note is unchanged.\n`
       + "- Review: the owner merge of this PR is the review.\n" : readFileSync(summaryPath, "utf8");
-    const withOutcome = verifiedOutcome === undefined ? staged : `${staged.replace(/\n*$/, "\n")}${verifiedOutcomeLine(verifiedOutcome)}`;
-    const withDecisions = decisionModels === undefined ? withOutcome : `${withOutcome.replace(/\n*$/, "\n")}${decisionModelsLine(decisionModels)}`;
-    const summary = crossLabReview === undefined ? withDecisions : `${withDecisions.replace(/\n*$/, "\n")}${crossLabReviewLine(crossLabReview)}`;
-    const proof = await (deps.writeProof ?? appWriteProof())(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
-    if (!proof.ok) return { state: "site-grant-missing", releaseId, reason: proof.reason, missing: proof.missing, grant: SITE_IMPORT_GRANT };
-    try { return { ...await publish(deps.fetch ?? siteTokenFetch(proof.token), siteDir, workDir, releaseId, files, summary), ...outcomeFields }; }
-    catch (error) {
-      const reason = String(error instanceof Error ? error.message : error);
-      return { state: "publish-failed", releaseId, reason, grant: SITE_IMPORT_GRANT };
-    }
+    // Awaited here, so the finally below never removes the checkout under a pending publish.
+    return await ship(releaseId, files, withAggregateLines(staged, aggregates), outcomeFields);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

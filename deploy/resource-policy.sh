@@ -25,6 +25,7 @@ RMD_HOST_OVERHEAD_MIB="${RMD_HOST_OVERHEAD_MIB:-2048}"               # OS, cloud
 RMD_BUILD_SWAP_MIB="${RMD_BUILD_SWAP_MIB:-4096}"                     # a build container pages its OWN memory
 RMD_MIN_BUILD_CEILING_MIB="${RMD_MIN_BUILD_CEILING_MIB:-2048}"
 RMD_SERVE_MEMORY_LIMIT_MIB="${RMD_SERVE_MEMORY_LIMIT_MIB:-}"         # empty = the shared budget; set = operator override (0 = none)
+RMD_SITE_MEMORY_LIMIT_MIB="${RMD_SITE_MEMORY_LIMIT_MIB:-}"           # a positive integer = operator override of the site daemon's ceiling
 RMD_SERVE_SWAP_MIB="${RMD_SERVE_SWAP_MIB:-2048}"                     # operator ruling 2026-10-19 (was 1024: 95% full)
 RMD_SERVE_CPUS="${RMD_SERVE_CPUS:-}"                                 # empty = no CPU quota, weight only
 RMD_SERVE_CPU_SHARES="${RMD_SERVE_CPU_SHARES:-4096}"        # W1-T13293: 8x a build daemon (operator ruling 2026-11-17), never lower
@@ -566,6 +567,16 @@ resource_policy_build_args() {
   local total ceiling container="${1:-remudero-daemon}"
   # shellcheck disable=SC2034 # RP_HIGH_POLICY is read by the tuner and the drift check
   RP_HIGH="" RP_HIGH_POLICY="" RP_HIGH_LEARNED=""
+  # W1-T15298: the operator override replaces the shared budget for the site daemon alone, as serve's does.
+  if [ "${container}" = "${RMD_SITE_CONTAINER_NAME:-remudero-site-daemon}" ] && [[ "${RMD_SITE_MEMORY_LIMIT_MIB}" =~ ^[1-9][0-9]*$ ]]; then
+    ceiling="${RMD_SITE_MEMORY_LIMIT_MIB}"
+    RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
+    resource_policy_memory_high "${container}" "${ceiling}"
+    [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
+    RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
+    return 0
+  fi
   if ! total="$(resource_policy_mem_total_mib)" || [ -z "${total}" ]; then
     RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; NO memory ceiling — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}"
     return 0

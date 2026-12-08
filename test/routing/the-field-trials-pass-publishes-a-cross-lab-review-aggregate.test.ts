@@ -22,7 +22,7 @@ import {
 } from "#src/lib/field-trials-cross-lab-review.js";
 import { crossLabReviewSource, type FieldTrialsConsent } from "#src/lib/field-trials-flow.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
-import { SITE_CROSS_LAB_REVIEW_FILE, SITE_CROSS_LAB_REVIEW_SCRIPT, SITE_IMPORT_BRANCH, syncFieldNoteSiteImport } from "#src/lib/field-trials-site-import.js";
+import { SITE_CROSS_LAB_REVIEW_FILE, SITE_CROSS_LAB_REVIEW_SCRIPT, SITE_IMPORT_BRANCH, syncFieldNoteSiteImport, type SiteImportInput } from "#src/lib/field-trials-site-import.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -150,13 +150,14 @@ function siteRest() {
 
 const NOTE = { releaseId: "fn-2026-12-05-2026-12-06-abc", asOf: "2026-12-06T12:00:00.000Z" } as unknown as ModelFieldNoteBody;
 
-async function importPass(t: TestContext, derivation: CrossLabReviewDerivation, mode: "staged" | "unchanged" = "staged", committed?: string) {
+async function importPass(t: TestContext, derivation: CrossLabReviewDerivation, mode: "staged" | "unchanged" = "staged", committed?: string,
+  exported: ReturnType<SiteImportInput["exportCandidate"]> = { state: "candidate", note: NOTE }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t16225-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const site = siteFixture(t, mode, committed);
   const rest = siteRest();
   const outcome = await syncFieldNoteSiteImport({ workRoot: join(root, "work"), nowIso: NOW,
-    exportCandidate: () => ({ state: "candidate", note: NOTE }), crossLabReview: { derivation, receipts: RECEIPTS } },
+    exportCandidate: () => exported, crossLabReview: { derivation, receipts: RECEIPTS } },
   { siteUrl: site.url, fetch: rest.fetch, writeProof: async () => ({ ok: true }) });
   const pushed = new Map((rest.state.trees.at(-1)?.tree ?? []).map((entry) => [entry.path, entry.content]));
   return { outcome, pushed, rest };
@@ -315,4 +316,32 @@ test("W1-T16225: the default reader reads only the review steps from a real ledg
   const read = await readCrossLabReviewLines(dir);
   assert.ok(read.length > 0 && read.every((line) => ["review.posted", "review.reviewer", "review.cross_lab_reviewer"].includes(String(line.step))));
   assert.deepEqual(deriveCrossLabReviewInput(read), deriveCrossLabReviewInput(ledger()));
+});
+
+test("W1-T16360 criterion 1: a day with no field note still ships a changed aggregate, alone, in the one import PR", async (t) => {
+  const derivation = deriveCrossLabReviewInput(ledger());
+  const noNote = { state: "withheld", reason: "no-publishable-row" } as const;
+  const shipped = await importPass(t, derivation, "unchanged", "{}\n", noNote);
+  assert.equal(shipped.outcome.state, "staged", JSON.stringify(shipped.outcome));
+  assert.deepEqual([...shipped.pushed.keys()], [SITE_CROSS_LAB_REVIEW_FILE], "the aggregate rides alone; no field note is written");
+  assert.equal(shipped.rest.state.prs.length, 1);
+  assert.match(shipped.rest.state.prs[0]!.body, /No field note this pass \(no-publishable-row\)/);
+  assert.match(shipped.rest.state.prs[0]!.body, /Cross-lab review: data\/cross-lab-review\.json derived/);
+  assert.ok("releaseId" in shipped.outcome && shipped.outcome.releaseId === `data-${NOW.slice(0, 10)}`);
+});
+
+test("W1-T16360 criterion 2: a day with no field note records each aggregate's outcome, and an unchanged or withheld aggregate opens nothing", async (t) => {
+  const derivation = deriveCrossLabReviewInput(ledger());
+  const noNote = { state: "withheld", reason: "no-publishable-row" } as const;
+  const first = await importPass(t, derivation, "unchanged", "{}\n", noNote);
+  // The site already holds the same bytes: nothing to ship, the pass stays withheld and says the aggregate was written.
+  const same = await importPass(t, derivation, "unchanged", first.pushed.get(SITE_CROSS_LAB_REVIEW_FILE), noNote);
+  assert.equal(same.outcome.state, "withheld", JSON.stringify(same.outcome));
+  assert.equal(same.rest.state.prs.length, 0);
+  assert.ok("crossLabReview" in same.outcome && same.outcome.crossLabReview?.state === "written");
+  // Below the minimum: withheld, with the reason recorded instead of an absent key.
+  const thin = await importPass(t, { state: "withheld", reason: "no-row-reaches-the-first-review-minimum" }, "unchanged", undefined, noNote);
+  assert.deepEqual(thin.outcome, { state: "withheld", reason: "no-publishable-row",
+    crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" } });
+  assert.equal(thin.rest.state.prs.length, 0);
 });
