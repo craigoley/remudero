@@ -1438,6 +1438,41 @@ host_node_alert() {
   host_alert_raise host-node-behind "host node \${actual:-unavailable} is not the \$pin that \$CHECKOUT/.nvmrc pins\$held"
 }
 
+# THE INSTALL CHECKOUT'S DEPENDENCIES FOLLOW ITS LOCKFILE. converge_host_units fast-forwards \$CHECKOUT, and
+# the fleet cron rows and the Field Trials refresh run code from it, but nothing installed there: on 2026-12-08
+# its node_modules dated from 2026-11-19 under a lockfile that had moved since. The steady state spawns nothing:
+# the marker is compared in shell with the same sha256 hashInstallInputs takes (package.json, NUL,
+# package-lock.json). On a difference, scripts/install-checkout-refresh.mjs runs from the daemon's own tree
+# (fresh tsx) as the service user, and stagedInstall swaps a verified tree in; the old one serves until then.
+# A failed install raises install-checkout-deps-stale and the next changed tick retries; success clears it.
+install_checkout_deps() {
+  local want have code out rc=0 tmo=()
+  [ -f "\$CHECKOUT/package.json" ] || return 0
+  [ -L "\$CHECKOUT/node_modules" ] && return 0
+  want=\$({ cat "\$CHECKOUT/package.json" 2>/dev/null || :; printf '\\0'; cat "\$CHECKOUT/package-lock.json" 2>/dev/null || :; } | sha256sum | cut -d' ' -f1)
+  have=\$(cat "\$CHECKOUT/node_modules/.rmd-install-hash" 2>/dev/null || true)
+  if [ -n "\$want" ] && [ "\$want" = "\$have" ]; then
+    host_alert_clear install-checkout-deps-stale
+    return 0
+  fi
+  daemon_code_resolve 2>/dev/null || :
+  code="\${DAEMON_CODE:-\$STATE_DIR/remudero}"
+  if [ ! -f "\$code/scripts/install-checkout-refresh.mjs" ] || [ ! -x "\$code/node_modules/.bin/tsx" ]; then
+    echo "rmd-relaunch: install deps -- \$CHECKOUT is stale (\${have:-no marker} vs \$want), but \$code has no refresher yet; the next tick asks again."
+    return 0
+  fi
+  command -v timeout >/dev/null 2>&1 && tmo=(timeout 900)
+  out=\$(cd "\$code" && env RMD_SELF_SYNC_DONE=1 \${tmo[@]+"\${tmo[@]}"} node --import tsx scripts/install-checkout-refresh.mjs --repo "\$CHECKOUT" 2>&1) || rc=\$?
+  if [ "\$rc" -eq 0 ]; then
+    echo "rmd-relaunch: install deps -- \$(printf '%s\\n' "\$out" | grep -E '^\\{' | tail -n 1)"
+    host_alert_clear install-checkout-deps-stale
+    return 0
+  fi
+  echo "rmd-relaunch: install deps -- staged install in \$CHECKOUT failed (rc=\$rc); the old tree keeps serving: \$(printf '%s\\n' "\$out" | tail -n 1)" >&2
+  host_alert_raise install-checkout-deps-stale "staged install in \$CHECKOUT failed (rc=\$rc): \$(printf '%s\\n' "\$out" | tail -n 1 | cut -c1-300)"
+  return 0
+}
+
 # W1-T3269 — CONVERGE THIS HOST'S OWN UNITS, THE THIRD QUESTION THIS TICK ALREADY ASKS.
 #
 # The installer had NO automatic caller -- referenced only by its own test, the operator guide and a
@@ -1640,6 +1675,7 @@ $(render_serve_memory_tuning)
   # moment to rewrite its units -- the rule W1-T3245 applied to the recycle decision.
   [ "\$BOOT" -eq 0 ] && converge_host_units
   [ "\$BOOT" -eq 0 ] && host_node_alert
+  [ "\$BOOT" -eq 0 ] && install_checkout_deps
   [ "\$BOOT" -eq 1 ] || daemon_code_resolve
   if [ "\$BOOT" -eq 0 ] && [ ! -x "\$DAEMON_CODE/bin/rmd" ]; then
     # W1-T9617: a cold scratch checkout is still being cloned and installed by the entrypoint.

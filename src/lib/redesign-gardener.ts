@@ -856,8 +856,11 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
     // A judged signature is never asked again: new evidence (a new hold, a new pointer) is a new signature.
     // W1-T15489: a trailerless PR's verdict names the PR and head it answers, so the sweep consumes a GRILL at that head
     // only, and a superseded head's answer changes nothing.
-    const held = candidate.held === undefined ? {} : { pr_number: candidate.held.prNumber, head_sha: candidate.held.headSha,
-      ...(candidate.held.prUrl === undefined ? {} : { pr_url: candidate.held.prUrl }) };
+    // W1-T16375: a task-backed verdict names every held head it judged, so the sweep reads a refusal or a GRILL there.
+    const held = candidate.held === undefined
+      ? (candidate.heldHeads?.length ? { held_heads: [...candidate.heldHeads].sort() } : {})
+      : { pr_number: candidate.held.prNumber, head_sha: candidate.held.headSha,
+        ...(candidate.held.prUrl === undefined ? {} : { pr_url: candidate.held.prUrl }) };
     if (outcome.outcome !== "amend" && outcome.outcome !== "retire" && outcome.outcome !== "split") {
       deps.log(REDESIGN_JUDGED_STEP, { ...outcome, ...held, signature: candidate.signature, evidence_keys: candidate.keys });
     }

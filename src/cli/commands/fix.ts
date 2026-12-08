@@ -10,6 +10,7 @@ import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, proofChildEnv, proofSandboxArgv, proofSandboxStatus, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
+import { sourceTextReaderOf } from "../../lib/source-text-readers.js";
 import { authorTestRunnerArgs } from "../../lib/test-run-timeout.js";
 import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
@@ -66,7 +67,7 @@ import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
 import { FIX_MODE_RED_SOURCE, fixArmEvidence, fixRedKindOf, fixStoodAsideContextFields, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
-import { currentStallDepth, economicsRedSet, fixRoundEconomics, roundEconomicsFields, shadowRowsOfPr } from "../../lib/fix-round-economics.js";
+import { currentStallDepth, economicsGaps, economicsRedSet, fixRoundEconomics, roundEconomicsFields, shadowRowsOfPr } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
@@ -206,7 +207,40 @@ const workerProofIo = {
 type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
 type FixPreflightResult = { unconfirmed?: string[] } & (
   { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
+  | { outcome: "partial"; reason: string; suites_selected: number; suites_ran: number; first_left_to_ci: string }
   | ({ outcome: "refused" } & FixPreflightRefusal));
+
+/** W1-T16376: a preflight whose budget ended after it selected its suites says how far it got, so a reader can tell a
+ *  round that tested its likeliest suites from one that tested nothing. Before any selection it stays `skipped`. */
+export function budgetEndedFixPreflight(reason: string, suites: readonly string[], ran: number): FixPreflightResult {
+  if (suites.length === 0 || ran >= suites.length) return { outcome: "skipped", reason };
+  return { outcome: "partial", reason, suites_selected: suites.length, suites_ran: ran, first_left_to_ci: suites[ran]! };
+}
+
+/** W1-T16376: measured per-suite cost in ms (scripts/test-tier-manifest.json). An absent or unreadable manifest ranks
+ *  every importer as unmeasured, which keeps origin/main's path order; it never drops a suite. */
+function fixSuiteCosts(root: string): ReadonlyMap<string, number> {
+  const path = join(root, "scripts", "test-tier-manifest.json");
+  if (!existsSync(path)) return new Map();
+  let files: unknown;
+  try {
+    files = (JSON.parse(readFileSync(path, "utf8")) as { files?: unknown }).files;
+  } catch {
+    // Collapses a malformed manifest into "no measured costs": ranking only orders suites, so the same suites still run.
+    return new Map();
+  }
+  if (files === null || typeof files !== "object") return new Map();
+  return new Map(Object.entries(files).filter((entry): entry is [string, number] => typeof entry[1] === "number" && entry[1] >= 0));
+}
+
+/** W1-T16376: run order — suites the diff changes, then suites that read a changed file as text, then importers by
+ *  ascending measured cost (unmeasured last), each tier tie-broken by path. A budget then ends on the least likely. */
+export function rankFixSuites(suites: readonly string[], changed: ReadonlySet<string>, readers: ReadonlySet<string>,
+  costs: ReadonlyMap<string, number>): string[] {
+  const tier = (suite: string) => changed.has(suite) ? 0 : readers.has(suite) ? 1 : 2;
+  const cost = (suite: string) => costs.get(suite) ?? Number.POSITIVE_INFINITY;
+  return [...suites].sort((a, b) => tier(a) - tier(b) || (tier(a) === 2 ? cost(a) - cost(b) : 0) || (a < b ? -1 : a > b ? 1 : 0));
+}
 
 /** Select changed suites and importers of the diff, traversing only through test helpers. */
 export function fixAffectedSuites(root: string, tracked: string, changed: string[]): string[] {
@@ -233,7 +267,17 @@ export function fixAffectedSuites(root: string, tracked: string, changed: string
       }
     }
   }
-  return [...affected].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path)).sort();
+  // W1-T16376: a suite that reads a changed file as text never imports it, so the import graph cannot reach it.
+  const roots = new Set([...files.keys()].map(path => path.split("/")[0]!));
+  const changedSet = new Set(changed);
+  const readers = new Set<string>();
+  for (const [path, text] of files) {
+    // An importer that also reads a changed file as text ranks as a reader, ahead of plain importers.
+    if (!/^test\/.*\.test\.ts$/.test(path)) continue;
+    if (sourceTextReaderOf(path, text, roots).walks.some(walk => changedSet.has(walk))) readers.add(path);
+  }
+  const suites = [...new Set([...affected, ...readers])].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path));
+  return rankFixSuites(suites, changedSet, readers, fixSuiteCosts(root));
 }
 
 function passedFixTests(tap: string): Set<string> {
@@ -311,6 +355,8 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   let scratch: string | undefined;
   const trees: string[] = [];
   const unconfirmed: string[] = [];
+  let selected: readonly string[] = [];
+  let ran = 0;
   const confirmationFields = () => unconfirmed.length > 0 ? { unconfirmed } : {};
   try {
     const changed = (await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head, "--", "src", "scripts", "bin", "test"]))
@@ -331,9 +377,11 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     const tracked = await git(candidate, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]);
     const suites = fixAffectedSuites(candidate, tracked, changed);
     if (suites.length > 0) onSuitesStart(suites.length);
+    selected = suites;
     let baseline: string | undefined;
     let unmeasured: string | undefined;
-    for (const suite of suites) {
+    for (const [index, suite] of suites.entries()) {
+      ran = index;
       const tap = await fixSuiteTap(candidate, suite, remaining, signal);
       if (!/^# tests [1-9]\d*$/m.test(tap)) {
         unmeasured ??= `${suite} did not report a completed test run`;
@@ -372,8 +420,9 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     if (unmeasured !== undefined) return { outcome: "skipped", reason: unmeasured, ...confirmationFields() };
     return { ...(typecheckSkip ?? { outcome: "passed", suites: suites.length }), ...confirmationFields() };
   } catch (error) {
-    return { outcome: "skipped", reason: signal.aborted || error instanceof LoopBoundedChildTimeout || performance.now() >= deadline
-      ? budgetReason : `affected-suite check failed: ${String(error).slice(0, 500)}`, ...confirmationFields() };
+    const budgetEnded = signal.aborted || error instanceof LoopBoundedChildTimeout || performance.now() >= deadline;
+    if (budgetEnded) return { ...budgetEndedFixPreflight(budgetReason, selected, ran), ...confirmationFields() };
+    return { outcome: "skipped", reason: `affected-suite check failed: ${String(error).slice(0, 500)}`, ...confirmationFields() };
   } finally {
     for (const dir of trees) {
       if (existsSync(join(dir, ".git"))) await hostWorktreeGitAsync(worktree, ["worktree", "remove", "--force", dir], {
@@ -4218,7 +4267,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           stallDepth: currentStallDepth(rounds, dispatchRed) });
         if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
           ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
+        // W1-T16369: an unpriced round says which measure its ledger lacked, since a sweep fix child's output is discarded.
+        else deps.log("fix.round_economics_unmeasured", { pr_number: prNumber, head_sha: headSha, site, ...judgmentLink,
+          judged_verdict: decision.verdict, missing: economicsGaps(persisted), ledger_rows: persisted.length });
       } catch (error) {
+        try {
+          deps.log("fix.round_economics_unmeasured", { pr_number: prNumber, site, ...judgmentLink,
+            judged_verdict: decision.verdict, error: String(error) });
+        } catch {
+          // The ledger may be the failing filesystem; the say below still reports it where output is kept.
+        }
         try {
           deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
         } catch {
@@ -6469,6 +6527,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         scopeTypecheck, opts.partialRepairTypecheck?.testSlot);
       commitPreflight = { ...result, start_head_sha: start, head_sha: head };
       if (result.outcome === "skipped") deps.say(`fix rung: commit preflight skipped — ${result.reason}`);
+      if (result.outcome === "partial") deps.say(`fix rung: commit preflight partial — ${result.reason}; ran ${result.suites_ran} of ` +
+        `${result.suites_selected} suite(s), ${result.first_left_to_ci} onward left to CI`);
       if (result.outcome !== "refused") return false;
       preflightRefusal = result;
       preflightRefusedBaseSha = start;

@@ -366,6 +366,20 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
 }
 
 /**
+ * W1-T16369: the measures {@link fixRoundEconomics} needs that `rows` lack, in its own order: a PR round with a known red,
+ * a fix round duration, a build duration and a non-zero build merge share. Empty exactly when it prices.
+ */
+export function economicsGaps(rows: readonly Row[]): string[] {
+  const gaps: string[] = [];
+  if (![...prRounds(rows).values()].some(({ reds }) => reds.length > 0)) gaps.push("no-red-round");
+  const costs = laneCosts(rows);
+  if (costs.roundMs === undefined) gaps.push("round-ms");
+  if (costs.buildMs === undefined) gaps.push("build-ms");
+  if (!costs.buildMergeRate) gaps.push("build-merge-rate");
+  return gaps;
+}
+
+/**
  * The economics of a PR's next fix round over the lane's `rows`, given its completed rounds and its stall depth.
  * Undefined when the ledger holds no fix round, no build run, no round duration or no merged build: then nothing is
  * measured and the caller records nothing.
