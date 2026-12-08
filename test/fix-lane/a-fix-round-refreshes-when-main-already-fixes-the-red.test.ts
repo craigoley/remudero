@@ -8,6 +8,7 @@ import type { Mount } from "#src/lib/mounts.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 
 // W1-T14595: main's fix can sit in a file the CI log never names, so the exact-path refresh misses it and a fix
@@ -52,6 +53,8 @@ interface RungOpts {
   ci?: Array<"red" | "green">;
   /** The compare read throws from this call on. */
   factsThrowFrom?: number;
+  /** A ledger on disk, read by the rung's own readers in place of {@link ledger}. */
+  ledgerPath?: string;
 }
 
 async function rung(opts: RungOpts) {
@@ -77,8 +80,8 @@ async function rung(opts: RungOpts) {
       runReview: async () => review("success", "fixed-head"),
       push: () => events.push("push"),
       issues: {} as IssueGateway,
-      ledgerPath: "/tmp/w1-t14595-ledger.ndjson",
-      ledgerLines: () => opts.ledger ?? [],
+      ledgerPath: opts.ledgerPath ?? "/tmp/w1-t14595-ledger.ndjson",
+      ledgerLines: opts.ledgerPath === undefined ? () => opts.ledger ?? [] : undefined,
       log: (step: string, extra?: Row) => { events.push(step); logged.push({ step, extra }); },
       say: () => {},
       account: (result: WorkerResult) => result,
@@ -163,8 +166,27 @@ test("W1-T14595: a red that reproduces with main merged still gets a fix round",
   assert.equal(refused.row("fix.main_already_fixed"), undefined);
 });
 
+const refreshedBefore: Row = { step: "fix.base_refreshed", pr_number: PR, red_checks: [CHECK], test_files: [FILE] };
+
+test("W1-T14595: an earlier refresh is read from the ledger on disk, rotations included", async () => {
+  const empty = writeLedger();
+  const first = await rung({ merged: ["passes"], ledgerPath: empty.path });
+  assert.equal(first.outcome.outcome, "base_refreshed");
+
+  const rotated = writeLedger([], { rotations: [{ at: "2026-12-01T00:00:00.000Z", rows: [refreshedBefore] }] });
+  const repeat = await rung({ merged: ["passes"], ledgerPath: rotated.path });
+  assert.deepEqual(repeat.probes, []);
+  assert.equal(repeat.events.includes("update-branch"), false);
+  assert.ok(repeat.events.includes("spawn"));
+
+  // A history that cannot be read does not show this red is unrefreshed: the round proceeds.
+  const unread = await rung({ merged: ["passes"], ledgerPath: `${empty.dir}/missing/ledger.ndjson` });
+  assert.equal(unread.events.includes("update-branch"), false);
+  assert.ok(unread.events.includes("spawn"));
+  assert.match(String(unread.row("fix.base_refresh_read_error")?.error), /refresh history is incomplete/);
+});
+
 test("W1-T14595: no trial merge answers for a red it cannot prove main fixes", async () => {
-  const refreshedBefore: Row = { step: "fix.base_refreshed", pr_number: PR, red_checks: [CHECK], test_files: [FILE] };
   const cases: Array<[string, Partial<RungOpts>]> = [
     ["a refresh already left this red", { ledger: [refreshedBefore] }],
     ["the branch is not behind main", { behindBy: 0 }],

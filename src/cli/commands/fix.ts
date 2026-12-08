@@ -53,6 +53,7 @@ import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requ
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
 import { prUrlKey } from "../../lib/ledger-carry.js";
+import { ledgerRowsFor } from "../../lib/ledger-union.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { systemClock } from "../../lib/clock.js";
 import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult } from "../../lib/fix-self-check.js";
@@ -3385,6 +3386,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let pushedRedAwaitsMainCheck = false;
   const logMainAlreadyFixed = (headSha: string, mainSha: string, checks: string[], testFiles: string[]) =>
     deps.log("fix.main_already_fixed", { pr_number: prNumber, head_sha: headSha, main_sha: mainSha, checks, test_files: testFiles });
+  /** W1-T14595: this PR's refresh rows, archives included, read off the daemon loop. */
+  const readRefreshRows = async (pr: number): Promise<ReadonlyArray<Record<string, unknown>>> => {
+    if (deps.ledgerLines) return deps.ledgerLines();
+    const read = await ledgerRowsFor(dirname(deps.ledgerPath), { prNumbers: [pr],
+      steps: ["fix.base_refreshed", "sweep.base_fixed.refresh", "sweep.base_red.refresh"] }, { refuseIncomplete: true });
+    if (!read.ok) throw new Error(`refresh history is incomplete: ${read.unread.join(", ")}`);
+    return read.rows;
+  };
   /** W1-T14595: refresh, with no worker, when the failing suites pass with main merged into the head. Main's fix may
    *  sit in a file the CI log never names, which {@link decideRedBaseRefresh}'s path match cannot see. */
   const refreshWhenMainAlreadyFixes = async (facts: RedBaseRefreshFacts, headSha: string): Promise<FixRungOutcome | undefined> => {
@@ -3394,8 +3403,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (!probeMerge || !deps.updateBranch || prNumber === undefined || testFiles === undefined || !((facts.behindBy ?? 0) > 0)) return undefined;
     const checks = [...new Set(failures.map((failure) => failure.name))];
     // A refresh that already left this red is not repeated: the red is then the PR's own.
-    const records = refreshRecordsFromLedger((deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))());
-    if (refreshedOnSameRed(records, prNumber, checks, testFiles)) return undefined;
+    if (refreshedOnSameRed(refreshRecordsFromLedger(await readRefreshRows(prNumber)), prNumber, checks, testFiles)) return undefined;
     const mainSha = await (deps.readMainTip ? deps.readMainTip() : host.mainTipViaGit(opts.worktreePath));
     const probed = await probeMerge({ prNumber, headSha } as OpenPrView, testFiles, mainSha);
     const verdict = probed.reason === undefined && probed.setup_error === undefined ? decideBaseReproduction(testFiles, probed) : "unrunnable";
