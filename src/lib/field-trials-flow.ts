@@ -344,6 +344,8 @@ export interface FieldTrialsLedgerRead {
   /** Absent in historical v1 snapshots; absence is not a measured zero. */
   invalidTimestampRows?: number;
   unreadSources: number;
+  /** W1-T16361: the file names a read left unread, so a partial source says which. */
+  unreadArchives?: string[];
   newestTs: string | null;
   rows: FlowRow[];
 }
@@ -356,11 +358,19 @@ export function unavailableLedger(reason: string): FieldTrialsLedgerRead {
 /** Milliseconds since `start` on the monotonic clock. */
 const monotonicSince = (start: number) => (): number => performance.now() - start;
 
-/** The audited three-form union: every form counted, exact replayed lines counted as duplicates once. */
+/**
+ * The audited three-form union: every form counted, exact replayed lines counted as duplicates once.
+ *
+ * W1-T16361: a rotation during the read can list an archive and remove it before it is opened. The read is retried once
+ * from a fresh listing; only a source the retry also leaves unread is partial, and it names the archives it could not read.
+ */
 export async function readFieldTrialsLedger(stateDir: string, nowMs = systemClock.now(),
   quarantine: ReadonlySet<string> = quarantinedLedgerFingerprints(),
   /** W1-T14837: time since the read began, so a row the daemon appended during a long read is not future-dated. */
-  elapsedMs: () => number = monotonicSince(performance.now())): Promise<FieldTrialsLedgerRead> {
+  elapsedMs: () => number = monotonicSince(performance.now()),
+  /** W1-T16361: called after each attempt with its number (1 or 2) and result. */
+  onAttempt: (attempt: number, read: FieldTrialsLedgerRead) => void = () => {},
+  attempt = 1): Promise<FieldTrialsLedgerRead> {
   let names: string[];
   try { names = readdirSync(stateDir); }
   catch {
@@ -380,11 +390,12 @@ export async function readFieldTrialsLedger(stateDir: string, nowMs = systemCloc
   const quarantined: string[] = [];
   let invalidTimestampRows = 0;
   let unreadSources = 0;
+  const unreadArchives: string[] = [];
   let newestTs: string | null = null;
   for await (const row of openLedgerUnion(stateDir, {
     dedupe: false,
-    onUnreadArchive: () => { unreadSources += 1; },
-    onUnreadLive: () => { unreadSources += 1; },
+    onUnreadArchive: (path) => { unreadSources += 1; unreadArchives.push(basename(path)); },
+    onUnreadLive: (path) => { unreadSources += 1; unreadArchives.push(basename(path)); },
     onMalformedRow: () => { malformedRows += 1; },
     onAcceptedRecord: (accepted, raw) => {
       const fingerprint = fingerprintLedgerLine(raw);
@@ -402,9 +413,12 @@ export async function readFieldTrialsLedger(stateDir: string, nowMs = systemCloc
   })) void row;
   const partial = unreadSources > 0 ? "ledger-source-unreadable" : malformedRows > 0 ? "ledger-source-malformed"
     : invalidTimestampRows > 0 ? "ledger-source-invalid-timestamp" : futureRows > 0 ? "ledger-source-future-dated" : null;
-  return { state: partial ? "observed-partial" : "observed", reason: partial, forms, malformedRows, duplicateRows,
+  const read: FieldTrialsLedgerRead = { state: partial ? "observed-partial" : "observed", reason: partial, forms, malformedRows, duplicateRows,
     futureRows, invalidTimestampRows, unreadSources, newestTs, rows,
+    ...(unreadArchives.length > 0 ? { unreadArchives } : {}),
     ...(quarantined.length > 0 ? { quarantinedRows: quarantined.length, quarantinedFingerprints: quarantined } : {}) };
+  onAttempt(attempt, read);
+  return unreadSources > 0 && attempt === 1 ? readFieldTrialsLedger(stateDir, nowMs, quarantine, elapsedMs, onAttempt, 2) : read;
 }
 
 export interface FieldTrialsSource {
