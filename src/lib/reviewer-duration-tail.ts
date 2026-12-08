@@ -22,9 +22,10 @@ function servedNoModel(row: Record<string, unknown>): boolean {
  *  remudero-ops withheld-verdict holds (#2668, #2702, #3032) name every withheld attempt in those chains
  *  reviewer-duration-tail. A fit to the whole live ledger is fixed at what a quiet host takes, so when a burst slows
  *  every review, the slow ones are stopped and rerun from the start, on the host that is already short of lanes.
- *  A fit to the latest calls judges a run against what reviews take now. Simulated on lognormal durations (sigma 0.3 to
- *  0.6) slowed to twice their time, a fit to 600 earlier calls stops 27% to 51% of runs, and a fit to the latest 50 with
- *  stops counted stops 2% to 6%, the same as with no slowdown. */
+ *  A fit to the latest calls judges a run against what reviews take now. MEASURED, the durations are right-skewed and
+ *  their spread is a multiple, not a fixed number of ms: the log sd is 1.34 for sonnet and 0.40 for gpt-6.2-sol. A
+ *  three-sigma rule on raw ms puts a heavy-tailed model's bound near its median and stops its healthy slow reviews, so
+ *  the bound is fit to log durations, where that spread is symmetric. */
 export const REVIEWER_TAIL_RECENT_CALLS = 50;
 
 /** The row each duration-tail stop writes (src/cli/commands/review.ts) when it aborts the reviewer. */
@@ -35,7 +36,9 @@ export const REVIEWER_TAIL_STOPPED_STEP = "review.reviewer.tail_stopped";
  *  a review call of the model, so they never train the bound. */
 export type ReviewerTailRecordOnlyNames = { shadowStep: (step: string) => string; receiptStep: string };
 
-/** The gardener's three-sigma noise rule for a constant fit to one model's latest calls. A call the tail stopped is
+/** The gardener's three-sigma noise rule for a constant fit to one model's latest calls, taken on log durations: the
+ *  median times exp(three sigmas of the logs' MAD), never below the same rule on raw durations. A window with no spread
+ *  keeps exactly its median, since the plain median is scaled rather than exp of the median log. A call the tail stopped is
  *  counted at the time it had run when stopped: it needed at least that long, and leaving it out fits the bound only to
  *  the calls that already fit under it, so it could never move up while it stops runs. A record-only judge's calls count
  *  like the posting host's. Stops older than the model's oldest completion still in the ledger are left out: rotation
@@ -67,7 +70,10 @@ export function reviewerDurationTail(
   if (durations.length < MIN_POINTS) return undefined;
   const center = median(durations);
   const noise = 1.4826 * median(durations.map((ms) => Math.abs(ms - center)));
-  return center + SIGNAL_SIGMAS * noise;
+  const logs = durations.map((ms) => Math.log(ms));
+  const logCenter = median(logs);
+  const logNoise = 1.4826 * median(logs.map((ln) => Math.abs(ln - logCenter)));
+  return Math.max(center + SIGNAL_SIGMAS * noise, center * Math.exp(SIGNAL_SIGMAS * logNoise));
 }
 
 /** PR-21708: the tail is blind to how large the reviewed change is, so a large PR overran it on every provider and held
