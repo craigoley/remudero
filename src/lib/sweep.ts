@@ -22369,15 +22369,20 @@ export const HELD_ESCALATION_SLO_MS = 6 * 60 * 60_000;
  *  gardener's evidence (redesign-gardener.ts cuts the row's reason here), so the answer never re-asks the Architect. */
 export const REDESIGN_ANSWER_MARKER = " — redesign answer (W1-T15489): ";
 export const REDESIGN_GRILL_ESCALATION_FIELD = "redesign_grill_escalation";
+/** W1-T16375: the Architect answers that leave a task-backed hold with no amendment to wait for. */
+const REDESIGN_UNAMENDED_OUTCOMES: ReadonlySet<string> = new Set(["grill", "refused"]);
 const redesignHoldBase = (hold: string) => hold.split(REDESIGN_ANSWER_MARKER)[0]!;
 
 /** W1-T15489: the redesign Architect's verdict for a trailerless PR at its current head (the gardener's
  *  `redesign.judged` row, keyed `PR-<n>` and carrying the PR and head it was asked about). A GRILL outranks any other
  *  verdict at the head; otherwise the newest verdict is named. A verdict for a head the PR has moved off is not read. */
-export function redesignAnswerAtHead(rows: readonly Record<string, unknown>[], pr: Pick<OpenPrView, "prNumber" | "headSha">):
+export function redesignAnswerAtHead(rows: readonly Record<string, unknown>[],
+  pr: Pick<OpenPrView, "prNumber" | "headSha"> & { taskId?: string }):
   { outcome: string; reason: string; signature?: string; at?: string } | undefined {
-  const answers = rows.filter(row => row.step === "redesign.judged" && row.task_id === `PR-${pr.prNumber}` &&
-    row.pr_number === pr.prNumber && row.head_sha === pr.headSha && typeof row.outcome === "string");
+  // W1-T16375: a task-backed PR's verdict is keyed by its task and names every held head it was asked about.
+  const answers = rows.filter(row => row.step === "redesign.judged" && typeof row.outcome === "string" && (pr.taskId === undefined
+    ? row.task_id === `PR-${pr.prNumber}` && row.pr_number === pr.prNumber && row.head_sha === pr.headSha
+    : row.task_id === pr.taskId && Array.isArray(row.held_heads) && row.held_heads.includes(pr.headSha)));
   const row = answers.findLast(answer => answer.outcome === "grill") ?? answers.at(-1);
   if (row === undefined) return undefined;
   return { outcome: String(row.outcome), reason: typeof row.reason === "string" ? row.reason : "no reason recorded",
@@ -29672,7 +29677,10 @@ async function runSweepPinned(
       // W1-T15489, invariant:no-silent-hold: a trailerless PR's hold names the Architect's answer at this head, and a
       // GRILL moves it onto the held-escalation ladder: one needs-human escalation per head, then the SLO ladder. A
       // task-backed hold has a record to amend and keeps its routing.
-      const answer = pr.taskId === undefined ? redesignAnswerAtHead(ledgerLines, pr) : undefined;
+      // W1-T16375: a task-backed hold whose Architect could not amend its record (a refused edit or a GRILL) has no other
+      // exit, so it takes the same path: before this, three such PRs sat 3-8 h on a hold nothing would move (2026-12-08).
+      const found = redesignAnswerAtHead(ledgerLines, pr);
+      const answer = pr.taskId === undefined || (found !== undefined && REDESIGN_UNAMENDED_OUTCOMES.has(found.outcome)) ? found : undefined;
       if (answer === undefined) {
         await finalizeDisposition(prIndex, pr, "refused-escalate", hold, undefined, false, false, undefined,
           hold, undefined, undefined, false);
@@ -29682,7 +29690,7 @@ async function runSweepPinned(
       const answerFields = { redesign_answer_outcome: answer.outcome, redesign_answer_reason: answer.reason,
         ...(answer.signature === undefined ? {} : { redesign_answer_signature: answer.signature }),
         ...(answer.at === undefined ? {} : { redesign_answer_at: answer.at }) };
-      if (answer.outcome !== "grill") {
+      if (pr.taskId === undefined && answer.outcome !== "grill") {
         const kept = `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect's answer for PR #${pr.prNumber} at head ${short} ` +
           `was ${answer.outcome === "unparseable" ? "unparseable" : `"${answer.outcome}"`} (${answer.reason}), not a GRILL, ` +
           "so the hold stays and no escalation is opened";
@@ -29690,9 +29698,13 @@ async function runSweepPinned(
           kept, undefined, undefined, false, undefined, answerFields);
         return;
       }
-      const grilled = `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect answered GRILL for PR #${pr.prNumber} ` +
-        `(${pr.prUrl}) at head ${short}${answer.at === undefined ? "" : ` at ${answer.at}`}: it has no task record to amend, ` +
-        `so a person rebuilds or re-scopes it against this threat model: ${answer.reason}`;
+      const answeredAt = `(${pr.prUrl}) at head ${short}${answer.at === undefined ? "" : ` at ${answer.at}`}`;
+      const grilled = pr.taskId === undefined
+        ? `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect answered GRILL for PR #${pr.prNumber} ${answeredAt}: it has ` +
+          `no task record to amend, so a person rebuilds or re-scopes it against this threat model: ${answer.reason}`
+        : `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect ${answer.outcome === "grill" ? "answered GRILL" : "could not amend"} ` +
+          `${pr.taskId} for PR #${pr.prNumber} ${answeredAt}, so no amendment will release this hold and a person rebuilds or ` +
+          `re-scopes it: ${answer.reason}`;
       const delivered = ledgerLines.find(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
         row.head_sha === pr.headSha && row[REDESIGN_GRILL_ESCALATION_FIELD] === "delivered");
       if (delivered !== undefined) {
