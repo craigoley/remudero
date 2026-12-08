@@ -868,11 +868,13 @@ function rulingAsksOnlyDeclaredPaths(ledger: readonly Record<string, unknown>[],
     // The previous round of this run ends this one's rows.
     if (row.step === "fix.done" && row.task_id === done.task_id && row.run_id === runId) break;
     if (row.step !== "fix.scope_amendment" && row.step !== "fix.scope_needed") continue;
-    const inRound = row.round_id === undefined
-      ? runId !== undefined && row.run_id === runId && row.head_sha === done.head_sha : row.round_id === roundId;
+    const inRound = row.round_id === undefined ? runId !== undefined && row.run_id === runId &&
+      row.task_id === done.task_id && row.head_sha === done.head_sha : row.round_id === roundId;
     if (!inRound || !Array.isArray(row.paths)) continue;
     const certifies = row.outcome === "already-declared" || (row.outcome === "refused" && row.reason === "already-declared");
     for (const path of row.paths) (certifies ? declared : asked).add(String(path));
+    // Paths the writer was never asked for (untouched by the worker) were never shown declared.
+    if (Array.isArray(row.dropped_paths)) for (const path of row.dropped_paths) asked.add(String(path));
   }
   return declared.size > 0 && [...asked].every(path => declared.has(path));
 }

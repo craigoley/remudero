@@ -55,6 +55,9 @@ describe("test/fix-lane/a-needs-scope-ruling-for-declared-paths-holds-nothing.te
       { reason: "already-declared", paths: [DECLARED], dropped_paths: [UNDECLARED] });
     assert.equal(priorRoundHold(partly, facts)?.hold, "NEEDS_SCOPE",
       "the writer refused only the touched path; the dropped one was never shown declared");
+    const droppedOnly = partly.filter(row => row.step !== "fix.scope_needed");
+    assert.equal(priorRoundHold(droppedOnly, facts)?.hold, "NEEDS_SCOPE",
+      "a path the writer was never asked for keeps the ruling standing on its own row");
     const earlierDeclared = [...alreadyDeclared("R1", 90_000, [DECLARED]),
       ...scopeNeeded("R2", 30_000, [UNDECLARED], { reason: "path-not-changed", paths: [UNDECLARED] })];
     const hold = priorRoundHold(earlierDeclared, facts);
