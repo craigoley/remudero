@@ -264,11 +264,16 @@ function sweepReadsRefusalWindow(deps) {
 }
 
 const TRANSPARENT_EXPRESSIONS = new Set([
-  "ParenthesisExpression", "TsAsExpression", "TsTypeAssertion", "TsSatisfiesExpression", "TsNonNullExpression",
+  "ParenthesisExpression", "TsAsExpression", "TsTypeAssertion", "TsSatisfiesExpression", "TsNonNullExpression", "TsConstAssertion",
 ]);
 
 function bindingKey(identifier) {
   return `${identifier.ctxt}:${identifier.value}`;
+}
+
+function unwrapExpression(node) {
+  while (node && TRANSPARENT_EXPRESSIONS.has(node.type)) node = node.expression;
+  return node;
 }
 
 function resolveFixtureExpression(node, initializers) {
@@ -424,6 +429,14 @@ function parseClockBindings(text) {
     }
     return false;
   });
+  // A function above a file-level string constant still reads it when called, so position is no bar.
+  for (const statement of tree.body) {
+    const declaration = statement.type === "ExportDeclaration" ? statement.declaration : statement;
+    if (declaration.type !== "VariableDeclaration" || declaration.kind !== "const") continue;
+    for (const { init } of declaration.declarations) {
+      if (unwrapExpression(init)?.type === "StringLiteral") init.fileLevelString = true;
+    }
+  }
   return { bindings, properties };
 }
 
@@ -472,10 +485,11 @@ function evaluate(node, bindings, hops = 0) {
   if (!node || hops > MAX_ALIAS_HOPS) return undefined;
   if (node.type === "Identifier") {
     const init = bindings.get(bindingKey(node));
-    return init && init.span.end <= node.span.start ? evaluate(init, bindings, hops + 1) : undefined;
+    const readable = init && (init.fileLevelString || init.span.end <= node.span.start);
+    return readable ? evaluate(init, bindings, hops + 1) : undefined;
   }
   if (node.type === "NumericLiteral") return { value: node.value, type: "number", instant: false };
-  if (node.type === "ParenthesisExpression") return evaluate(node.expression, bindings, hops);
+  if (TRANSPARENT_EXPRESSIONS.has(node.type)) return evaluate(node.expression, bindings, hops);
   if (node.type !== "BinaryExpression") return fixedInstant(node, bindings, hops);
   const left = evaluate(node.left, bindings, hops + 1);
   const right = evaluate(node.right, bindings, hops + 1);
@@ -489,7 +503,8 @@ function evaluate(node, bindings, hops = 0) {
   return undefined;
 }
 
-function propertyInstant(node, bindings) {
+function propertyInstant(value, bindings) {
+  const node = unwrapExpression(value);
   if (!node) return undefined;
   if (node.type === "Identifier") return evaluate(node, bindings);
   if (node.type === "TemplateLiteral" && node.expressions.length === 1 && node.quasis.every(q => q.raw === "")) {

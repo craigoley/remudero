@@ -942,3 +942,64 @@ test("W1-T14578: the census bound is unchanged", () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+const NAMED_STAMP = "2026-11-14T16:41:24.000Z";
+const NAMED_CROSSING = Date.parse("2026-11-28T16:41:24.000Z");
+
+function namedCrossings(lines: string[]) {
+  const result = censusExpiringFixtures({
+    files: ["test/named.test.ts"], readFile: () => lines.join("\n"), now: Date.parse("2026-11-25T00:00:00Z"), thresholdDays: 14,
+  });
+  return result.reported.map((r) => [r.line, r.expiresAt]);
+}
+
+test("W1-T15287: a named string-constant stamp is measured like a literal one", () => {
+  const uses = ["const a = { updated_at: STAMP };", "const b = { lastActivityAt: STAMP };"];
+  const literal = namedCrossings(["", ...uses.map((line) => line.replace("STAMP", `"${NAMED_STAMP}"`))]);
+  assert.deepEqual(literal, [[2, NAMED_CROSSING], [3, NAMED_CROSSING]]);
+  for (const declaration of [
+    `const STAMP = "${NAMED_STAMP}";`,
+    `export const STAMP: string = "${NAMED_STAMP}";`,
+    `const STAMP = "${NAMED_STAMP}" as const;`,
+    `const STAMP = "${NAMED_STAMP}" satisfies string;`,
+    `const STAMP = <const>"${NAMED_STAMP}";`,
+  ]) {
+    assert.deepEqual(namedCrossings([declaration, ...uses]), literal, declaration);
+  }
+  assert.deepEqual(namedCrossings([`const STAMP = "${NAMED_STAMP}";`, "const a = { updated_at: STAMP as string };"]), [[2, NAMED_CROSSING]]);
+  // A helper above the declaration reads the same file-level constant once it is called.
+  for (const prefix of ["", "export "]) {
+    const helper = ["function row() {", "  return { updated_at: STAMP };", "}", `${prefix}const STAMP = "${NAMED_STAMP}";`];
+    assert.deepEqual(namedCrossings(helper), [[2, NAMED_CROSSING]], prefix);
+  }
+  // A shadowing parameter, a later block constant and a later `let` still resolve to nothing.
+  assert.deepEqual(namedCrossings(["const row = (STAMP: string) => ({ updated_at: STAMP });", `const STAMP = "${NAMED_STAMP}";`]), []);
+  assert.deepEqual(namedCrossings(["function row() {", "  return { updated_at: at };", `  const at = "${NAMED_STAMP}";`, "}"]), []);
+  assert.deepEqual(namedCrossings(["const row = () => ({ updated_at: STAMP });", `let STAMP = "${NAMED_STAMP}";`]), []);
+});
+
+test("W1-T15287: the 2026-11-14 STAMP fixture reports a crossing on 2026-11-28", () => {
+  const declaration = `const STAMP = "${NAMED_STAMP}";`;
+  const reply = [
+    "const fetch = (args: string[]) => {",
+    "  return { number: 18449, updated_at: STAMP, auto_merge: null };",
+    "};",
+  ];
+  // The shape as W1-T12702 wrote it, then with the constant moved below the mocked reply.
+  for (const [lines, line] of [[[declaration, ...reply], 3], [[...reply, declaration], 2]] as const) {
+    const found = namedCrossings([...lines]);
+    assert.deepEqual(found, [[line, NAMED_CROSSING]]);
+    assert.equal(new Date(found[0]![1]!).toISOString().slice(0, 10), "2026-11-28");
+  }
+});
+
+test("W1-T15287: literal and derived stamps report unchanged dates", () => {
+  assert.deepEqual(namedCrossings([
+    `const a = { updated_at: "${NAMED_STAMP}" };`,
+    `const AT = Date.parse("${NAMED_STAMP}");`,
+    "const b = { lastActivityAt: new Date(AT).toISOString() };",
+    "const c = { updatedAt: new Date((AT - 60_000)).toISOString() };",
+    "const DATE = new Date(AT);",
+    "const d = { updated_at: DATE.toISOString() };",
+  ]), [[1, NAMED_CROSSING], [3, NAMED_CROSSING], [4, NAMED_CROSSING - 60_000], [6, NAMED_CROSSING]]);
+});
