@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
+import { targetProfileFor } from "./target-profiles.js";
 import { commitlintStep, defaultPreflightSpawn, emitterChecksStep, type PreflightDeps } from "./commit-message.js";
 import { boundedSuiteLeaf, LOCAL_FULL_SUITE_TIMEOUT_MS, type CiParityStepResult } from "./ci-parity.js";
 import { acquireTestSlot, lowPriorityCommand, readMemoryHeadroom, testSlotExecutionAllowed, type TestSlotLease, type TestSlotOptions } from "./test-slot.js";
@@ -11,27 +12,6 @@ import { hostWorktreeGit } from "./worktree-git.js";
 
 const HARNESS_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 interface QualityCommand { name: string; file: string; args: string[] }
-interface ConsumerProfile {
-  scripts: Record<string, string>;
-  checks: string[];
-  tools: string[];
-  full: string[];
-}
-
-// Reviewed against each repository's package.json and .github/workflows/ci.yml. A changed
-// declaration needs a reviewed profile update; a package name never selects this table.
-const PROFILES: Readonly<Record<string, ConsumerProfile>> = {
-  "craigoley/remudero-console": {
-    scripts: { typecheck: "tsc --noEmit", "test:unit": "vitest run tests/unit", build: "next build", "test:e2e": "playwright test" },
-    checks: ["check-plan-dependencies", "check-core-contract-compatibility", "check-core-write-parity", "check-core-read-contract"],
-    tools: ["tsc", "vitest"], full: ["build", "test:e2e"],
-  },
-  "craigoley/wreckterra": {
-    scripts: { typecheck: "tsc --noEmit", test: "vitest run --maxWorkers=1", "test:coverage": "vitest run --coverage --maxWorkers=1", build: "tsc --noEmit && vite build", security: "npm audit --audit-level=low" },
-    checks: [], tools: ["tsc", "vitest", "vite"], full: [],
-  },
-};
-
 export type ProjectPreflight =
   | { kind: "core"; root: string; repository: string }
   | { kind: "consumer"; root: string; repository: string; harnessRoot: string; commands: QualityCommand[] }
@@ -49,11 +29,12 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
   try {
     const target = resolveOwnerRepoAt(root);
     repository = `${target.owner}/${target.repo}`;
-    if (repository === "craigoley/remudero") return { kind: "core", root, repository };
-    const profile = Object.hasOwn(PROFILES, repository) ? PROFILES[repository] : undefined;
-    if (!profile) throw new Error(`unregistered quality profile: ${repository}`);
+    const quality = targetProfileFor(target.owner, target.repo)?.preflight;
+    if (quality?.kind === "core") return { kind: "core", root, repository };
+    if (!quality) throw new Error(`unregistered quality profile: ${repository}`);
     if (options.proofs) throw new Error("consumer proof discrimination is unavailable in this preflight profile");
-    if (options.coverage && repository !== "craigoley/wreckterra") throw new Error("target declares no coverage command");
+    const { coverage, parity } = quality;
+    if (options.coverage && !coverage) throw new Error("target declares no coverage command");
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts?: Record<string, unknown> };
     const workflow = parseYaml(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as {
       jobs?: Record<string, { steps?: { run?: unknown }[] }>;
@@ -63,26 +44,26 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
     const requireDeclaration = (command: string) => {
       if (!declared.has(command)) throw new Error(`CI declaration missing: ${command}`);
     };
-    const names = repository === "craigoley/wreckterra"
-      ? ["typecheck", options.coverage || options.ciParity ? "test:coverage" : "test", "build", "security"]
-      : ["typecheck", "test:unit", ...(options.ciParity ? profile.full : [])];
-    const commands: QualityCommand[] = profile.checks.map(name => {
+    const instrumented = options.coverage || options.ciParity;
+    const names = [...quality.run.map(name => instrumented && name === coverage?.replaces ? coverage.script : name),
+      ...(options.ciParity ? parity?.run ?? [] : [])];
+    const commands: QualityCommand[] = quality.checks.map(name => {
       const path = `scripts/${name}.mjs`;
       accessSync(join(root, path), constants.R_OK);
       requireDeclaration(`node ${path}`);
       return { name, file: process.execPath, args: [join(root, path)] };
     });
     for (const name of names) {
-      if (pkg.scripts?.[name] !== profile.scripts[name]) throw new Error(`missing or changed target script: ${name}`);
-      // Wreckterra's default test is the uninstrumented form of CI's declared coverage run.
-      requireDeclaration(`npm run ${name === "test" ? "test:coverage" : name}`);
-      commands.push({ name, file: "npm", args: ["run", name, ...(name === "test:unit" ? ["--", "--maxWorkers=1"] : [])] });
+      if (pkg.scripts?.[name] !== quality.scripts[name]) throw new Error(`missing or changed target script: ${name}`);
+      // A replaced script is the uninstrumented form of CI's declared coverage run, so CI declares the latter.
+      requireDeclaration(`npm run ${name === coverage?.replaces ? coverage.script : name}`);
+      commands.push({ name, file: "npm", args: ["run", name, ...(quality.scriptArgs?.[name] ?? [])] });
     }
-    if (repository === "craigoley/remudero-console" && options.ciParity) {
-      requireDeclaration("npm audit --audit-level=high");
-      commands.push({ name: "security", file: "npm", args: ["audit", "--audit-level=high"] });
+    if (parity?.audit && options.ciParity) {
+      requireDeclaration(`npm ${parity.audit.join(" ")}`);
+      commands.push({ name: "security", file: "npm", args: [...parity.audit] });
     }
-    const tools = [...profile.tools, ...(repository === "craigoley/remudero-console" && options.ciParity ? ["next", "playwright"] : [])];
+    const tools = [...quality.tools, ...(options.ciParity ? parity?.tools ?? [] : [])];
     accessSync(join(root, "tsconfig.json"), constants.R_OK);
     for (const tool of tools) accessSync(join(root, "node_modules/.bin", tool), constants.X_OK);
     accessSync(join(HARNESS_ROOT, "node_modules/.bin/commitlint"), constants.R_OK);
