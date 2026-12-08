@@ -49,6 +49,7 @@ import { execFileRouted } from "./spawn-helper.js";
 import { keptOpsCatalogBlobsForChild } from "./ops-catalog-source.js";
 import type { ReviewerCodeFreshness } from "./self-sync.js";
 import { workerSpawnRetiredBy } from "./worker.js";
+import { reviewLanePr } from "./review.js";
 
 export const RUN_CHILD_SHADOW_STEP = "run_child.shadow";
 export const RUN_CHILD_SHADOW_SKIPPED_STEP = "run_child.shadow_skipped";
@@ -1665,13 +1666,15 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
     }
     excludeProviders = [...new Set(inputs.excludeProviders as WorkerProviderId[])];
   }
-  const code = await review(String(work.prNumber), typeof inputs.repo === "string" ? ["--repo", inputs.repo] : [], {
-    executionMode: "semantic",
-    ...(typeof inputs.planOnlyFiling === "boolean" ? { planOnlyFiling: inputs.planOnlyFiling } : {}),
-    ...(typeof inputs.reviewAttemptId === "string" ? { reviewAttemptId: inputs.reviewAttemptId } : {}),
-    ...(excludeProviders?.length ? { excludeProviders } : {}),
-    ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),
-  });
+  // W1-T16175: the sweep's admission, so this child's proofs stop waiting for a slot before the review's ceiling.
+  const code = await reviewLanePr.admitted({}, inputs.admittedAtMs, () =>
+    review(String(work.prNumber), typeof inputs.repo === "string" ? ["--repo", inputs.repo] : [], {
+      executionMode: "semantic",
+      ...(typeof inputs.planOnlyFiling === "boolean" ? { planOnlyFiling: inputs.planOnlyFiling } : {}),
+      ...(typeof inputs.reviewAttemptId === "string" ? { reviewAttemptId: inputs.reviewAttemptId } : {}),
+      ...(excludeProviders?.length ? { excludeProviders } : {}),
+      ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),
+    }));
   if (code !== 0) {
     throw Object.assign(new Error(`detached review of PR #${work.prNumber} exited with code ${code}`), {
       code: String(code), reasonClass: code === 2 ? "review_withheld" : "review_failed",
@@ -1964,9 +1967,12 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
         return undefined;
       }
       const current = mode();
+      // W1-T16175: the sweep calls this inside the review's lane; the child is another process, so the spec carries it.
+      const admittedAtMs = reviewLanePr.admittedAtMs();
       const work: DetachedWorkSpec = {
         kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey,
         inputs: { repo: input.repo, ...(reviewAttemptId !== undefined ? { reviewAttemptId } : {}),
+          ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
           ...(planLane === undefined ? {} : { planLane }),
           ...(typeof pr.isPlanFiling === "boolean" ? { planOnlyFiling: pr.isPlanFiling } : {}),
           ...(pr.excludeProviders?.length ? { excludeProviders: [...pr.excludeProviders] } : {}) },
