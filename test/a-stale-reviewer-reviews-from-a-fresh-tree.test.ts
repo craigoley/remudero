@@ -8,8 +8,10 @@ import { basename, delimiter, join } from "node:path";
 import {
   buildFreshTreeReviewRunner,
   buildReviewerCodeFreshnessGate,
+  reviewVerb,
   spawnRmdReviewForFreshTree,
 } from "#src/run-task.js";
+import { reviewLanePr } from "#src/lib/review.js";
 import { ReviewerWorktreeLeasedError } from "#src/lib/reviewer-worktree-lease.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -309,6 +311,37 @@ test("an App-backed fresh-tree review starts with a new token while a non-App re
   assert.equal(appEnv.GH_TOKEN, "inherited-installation-token", "the daemon's own token is untouched");
   const operatorEnv = { ...process.env, GH_TOKEN: "operator", GH_APP_ID: "", GH_APP_INSTALLATION_ID: "", GH_APP_PRIVATE_KEY_PATH: "" };
   assert.equal(await spawnRmdReviewForFreshTree(dir, ["operator"], undefined, operatorEnv), 0);
+});
+
+test("W1-T16175: a fresh-tree review process is handed its review's admission, never an inherited one", async (t) => {
+  const { dir } = ownedFixtureDir(t, "t16175-fresh-tree-admission");
+  mkdirSync(join(dir, "bin"), { recursive: true });
+  const wrapper = join(dir, "bin", "rmd");
+  writeFileSync(wrapper, '#!/usr/bin/env bash\n[ "${RMD_REVIEW_ADMITTED_AT_MS:-none}" = "$2" ]\n');
+  chmodSync(wrapper, 0o755);
+  const inherited = { ...process.env, RMD_REVIEW_ADMITTED_AT_MS: "1" };
+  const admitted = await reviewLanePr.admitted({}, 1_796_000_000_000, () =>
+    spawnRmdReviewForFreshTree(dir, ["1796000000000"], undefined, inherited));
+  assert.equal(admitted, 0, "the child reads the admitting review's time");
+  assert.equal(await spawnRmdReviewForFreshTree(dir, ["none"], undefined, inherited), 0, "an unadmitted parent hands none");
+});
+
+test("W1-T16175: rmd review runs under the admission it was handed and leaves none to inherit", async (t) => {
+  const before = process.env.RMD_REVIEW_ADMITTED_AT_MS;
+  t.after(() => {
+    if (before === undefined) delete process.env.RMD_REVIEW_ADMITTED_AT_MS;
+    else process.env.RMD_REVIEW_ADMITTED_AT_MS = before;
+  });
+  process.env.RMD_REVIEW_ADMITTED_AT_MS = "1796000000000";
+  t.mock.method(console, "error", () => {});
+  let admittedAtMs: number | undefined, leftInEnv: string | undefined;
+  // The repository read is the command's first injected step; refusing it ends the review before any GitHub call.
+  const code = await reviewVerb("5883", [], { resolveOwnerRepo: () => {
+    admittedAtMs = reviewLanePr.admittedAtMs();
+    leftInEnv = process.env.RMD_REVIEW_ADMITTED_AT_MS;
+    throw new Error("no origin");
+  } });
+  assert.deepEqual([code, admittedAtMs, leftInEnv], [1, 1_796_000_000_000, undefined]);
 });
 
 // ── W1-T14066 — A BUSY SHARED REVIEWER TREE: THE REVIEW CUTS ITS OWN TREE AT THE SAME SHA ────────

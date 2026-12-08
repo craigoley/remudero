@@ -59,6 +59,7 @@
 #   RMD_FLEET_NODE RMD_FLEET_SLOT_DIR RMD_FLEET_SLOT_SWEEP_LOG  (W1-T16301: test-slot sweep fleet cron line)
 #   RMD_LEGACY_USER_UNIT_DIR RMD_HOST_KERNEL            (W1-T5518: legacy user janitor is drift)
 #   RMD_SYSTEMCTL_CMD                                  (W1-T10501: systemctl seam; runs on a temp tree)
+#   RMD_ENGINE_BOOTSTRAP                               (W1-T14582: --instance state dir + daemon-install)
 set -euo pipefail
 
 registry_shadow_observe() { :; }
@@ -2250,6 +2251,58 @@ unit_file_changes() { # $1 = installed path, $2 = rendered text
   [ "$(effective_directives "$2")" != "$(effective_directives "$installed")" ]
 }
 
+as_service_user() {
+  if [ "$(id -un)" = "$SERVICE_USER" ]; then "$@"
+  else sudo -n -u "$SERVICE_USER" -H -- "$@"; fi
+}
+
+# W1-T14582: what a NEW instance needs before one launcher run can boot it. Only an ABSENT state
+# directory or engine checkout is created; an existing one is never replaced, reset or re-primed.
+provision_instance_engine() {
+  local state="${STATE_DIR}/state" engine="${STATE_DIR}/daemon-install" url path
+  if [ "$MODE" = check ]; then
+    for path in "$state" "$engine"; do
+      if [ -e "$path" ]; then echo "install-host-units: ok      $path"
+      else echo "install-host-units: MISSING $path"; drift=$(( drift + 1 )); fi
+    done
+    return 0
+  fi
+  if [ ! -d "$STATE_DIR" ]; then
+    if [ "$(id -u)" = 0 ]; then install -d -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
+    else as_service_user mkdir -p "$STATE_DIR"; fi
+  fi
+  if [ ! -e "$state" ]; then
+    as_service_user mkdir "$state"
+    # One JSON row: the launcher refuses an empty ledger volume, and the nightly state backup refuses
+    # a ledger line that is not JSON (ledger.ts assertStagedLedgerParses), so a blank line is no seed.
+    as_service_user sh -c 'printf "%s\n" "$2" > "$1"' sh "${state}/ledger.ndjson" \
+      "$(printf '{"ts":"%s","run_id":"INSTALL-HOST-UNITS","task_id":"HOST","step":"host.instance_provisioned","lane":"host","instance":"%s"}' \
+        "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$INSTANCE_NAME")"
+    echo "install-host-units: created $state (ledger seeded with one provisioning row)"
+  fi
+  if [ -e "$engine" ] || [ -L "$engine" ]; then
+    echo "install-host-units: ok      $engine (existing; left as it is)"
+    return 0
+  fi
+  if ! url="$(git -c safe.directory='*' -C "${SCRIPT_DIR}/.." remote get-url origin)"; then
+    echo "install-host-units: FATAL -- ${SCRIPT_DIR%/deploy} has no origin remote to clone ${engine} from." >&2
+    exit 2
+  fi
+  # A half-made checkout would read as existing on the next run, so this run removes its own.
+  trap 'rm -rf "$engine"; exit 130' INT TERM
+  if ! as_service_user git clone --quiet --branch main "$url" "$engine"; then
+    echo "install-host-units: FATAL -- could not clone origin/main into ${engine}." >&2
+    exit 2
+  fi
+  if ! as_service_user node "${engine}/scripts/dependency-seeds.mjs" prime "$engine" --proof; then
+    rm -rf "$engine"
+    echo "install-host-units: FATAL -- the proof install failed; removed the unprimed ${engine}, re-run --install." >&2
+    exit 2
+  fi
+  trap - INT TERM
+  echo "install-host-units: created $engine (origin/main, primed)"
+}
+
 drift=0
 # Resolve registry/default mount sources before capture can write private bytes, not only before observation.
 if [ -n "$registry_shadow_session" ]; then
@@ -2269,6 +2322,11 @@ if [ -n "$registry_shadow_session" ]; then
 fi
 registry_shadow_observe install "$INSTANCE_NAME" "${github_repo:-}" host "$STATE_DIR|$CONTAINER_NAME"
 converge_host_node
+# After the Node converge (the prime runs on it) and before any timer is enabled. Managed only where
+# real: the default host layout, or an explicit RMD_ENGINE_BOOTSTRAP=1.
+ENGINE_BOOTSTRAP="${RMD_ENGINE_BOOTSTRAP-}"
+if [ -z "$ENGINE_BOOTSTRAP" ] && [ "$UNIT_DIR" = "/etc/systemd/system" ]; then ENGINE_BOOTSTRAP=1; fi
+if [ -n "$INSTANCE_NAME" ] && [ "$ENGINE_BOOTSTRAP" = 1 ]; then provision_instance_engine; fi
 for row in $UNITS; do
   [ -n "$row" ] || continue
   path="${row%%:*}"; rest="${row#*:}"; fn="${rest%%:*}"; mode="${rest##*:}"

@@ -2,13 +2,27 @@ import assert from "node:assert/strict";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { instanceStateDir } from "#src/lib/feedback.js";
+import { defaultOpsCatalogApi } from "#src/lib/ops-catalog-source.js";
+import { planDestinationRepository } from "#src/lib/plan-destination.js";
+import { findTaskInCatalogs } from "#src/lib/task-lookup.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 /** The JavaScript gate has no declaration file. Keep its real import visible to test placement. */
 // @ts-expect-error The script is outside the repository's TypeScript project.
-const { main } = await import("#scripts/acceptance-author-gate.mjs") as {
-  main: (args: string[], options: { root: string }) => void;
+const { main, readOpsScopeAtMergeBase } = await import("#scripts/acceptance-author-gate.mjs") as {
+  main: (args: string[], options: { root: string; readOpsScope?: (taskId: string, mergeBase: string, root: string) => Promise<unknown> }) => void;
+  readOpsScopeAtMergeBase: (taskId: string, mergeBase: string, root: string, stateDir: string | undefined, api: undefined,
+    modules: Record<string, unknown>) => Promise<unknown>;
 };
+
+/** The gate's own merge-base ops reader, given the catalog modules this ESM suite already links. Its default loader
+ *  `require`s them, which in this process compiles the real src graph a second time as CommonJS and plants
+ *  `SF:src/lib/<define:import.meta>` in coverage; coverage-merge-ratchet then refuses whatever PR's shard ran this suite
+ *  (W1-T421). The reader is the same function the CLI runs; only how its modules are loaded differs. */
+const modules = { instanceStateDir, planDestinationRepository, findTaskInCatalogs, defaultOpsCatalogApi };
+const readOpsScope = (taskId: string, mergeBase: string, root: string) =>
+  readOpsScopeAtMergeBase(taskId, mergeBase, root, undefined, undefined, modules);
 
 // These are the actual merged path and canonical file populations at the
 // respective merge parents. Use small fixtures so the proof also runs on base.
@@ -152,7 +166,7 @@ function check(root: string, options: {
   console.log = report;
   console.error = report;
   try {
-    main(["--event-path", path], { root });
+    main(["--event-path", path], { root, readOpsScope });
     return { code: process.exitCode, message: messages.join("\n") };
   } finally {
     console.log = out;

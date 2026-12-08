@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { reviewCommand } from "#src/cli/commands/review.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
-import { reviewDecisionDigest } from "#src/lib/review.js";
+import { reviewDecisionDigest, reviewLanePr } from "#src/lib/review.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import type { Config } from "#src/lib/config.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
@@ -333,6 +333,29 @@ test("W1-T15448 a live PASS and fresh shadow FAIL yield a disagreement and a sco
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+test("W1-T16175: a shadow of an admitted review is handed no admission", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t16175-shadow-`));
+  try {
+    const live: Array<number | undefined> = [];
+    const shadow: Array<number | undefined> = [];
+    const effects = buildSweepEffects({
+      owner: "acme", repo: "remudero", localRepoName: "not-remudero", config: { root } as never, ledgerPath: join(root, "ledger.ndjson"), runId: "t16175-shadow",
+      plan: { tasks: [], byId: new Map() } as never,
+      log: () => {},
+      reviewerCodeFreshnessImpl: () => ({ status: "fresh" as const, codeSha: "c".repeat(40), originMainSha: "c".repeat(40), advance: "none" as const }),
+      reviewRunner: async () => { live.push(reviewLanePr.admittedAtMs()); return 0; },
+      pairAfterLiveReviewImpl: () => { shadow.push(reviewLanePr.admittedAtMs()); },
+    });
+    const pr = { prNumber: 41, prUrl: PR_URL, headSha: HEAD, reviewState: "none", checksState: "green", unmetCriteria: [], priorStrikes: 0,
+      lastActivityAt: "2026-12-01T05:00:00Z", autoMergeArmed: false, body: "" } as unknown as OpenPrView;
+    await reviewLanePr.admitted({ prUrl: PR_URL }, 1_796_000_000_000, () =>
+      withLiveWritesAllowed(() => effects.postReview!(pr, { kind: "full-review" })));
+    assert.deepEqual([live, shadow], [[1_796_000_000_000], [undefined]]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("W1-T15448 a shadow review starts on measured headroom and a skip names the short resource", async (t) => {

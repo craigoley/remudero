@@ -26,6 +26,9 @@ import {
 
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+// The strike's commit preflight typechecks `worktreePath` (this checkout) after waiting up to 45 minutes for a host
+// test slot, far past the per-test timeout. Refusing the slot makes the preflight record `skipped` at once.
+const NO_HOST_TYPECHECK = { testSlot: { privateParentPolicy: "require-entry-protection" as const } };
 
 function criterion(met: boolean): CriterionVerdict {
   return { claim: "the repair works", proof: "unit test", met, reason: met ? "" : "not yet", proof_exec: "not_executable" };
@@ -90,6 +93,7 @@ function baseOpts() {
       },
     ],
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: REPO_ROOT, reviewerMount: MOUNT },
+    partialRepairTypecheck: NO_HOST_TYPECHECK,
   };
 }
 
