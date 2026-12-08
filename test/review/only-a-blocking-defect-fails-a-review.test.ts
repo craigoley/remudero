@@ -31,12 +31,12 @@ test("W1-T15991 criterion 1: step 4 and the verdict contract each render the blo
   for (const input of [PROMPT_INPUT, { ...PROMPT_INPUT, evidencePath: "/x/input.json", proofEvidencePath: "/x/proofs.json" }]) {
     const prompt = review.buildReviewPrompt(input as never);
     assert.equal(count(prompt, rule), 1, "the prompt carries the rule once");
-    assert.ok(prompt.includes(`   ${review.LIKELIHOOD_BAR_RULE}\n   ${rule}\n5. `), "in step 4, right after the likelihood bar");
+    assert.ok(prompt.includes(`   ${review.LIKELIHOOD_BAR_RULE}\n   ${rule}\n   ${review.PRODUCER_ANCHOR_RULE}\n5. `), "in step 4, right after the likelihood bar");
   }
   for (const n of [1, 4]) {
     const contract = review.reviewerVerdictContract(n);
     assert.equal(count(contract, rule), 1, "the contract carries the rule once");
-    assert.ok(contract.includes(`\n${review.LIKELIHOOD_BAR_RULE}\n${rule}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`),
+    assert.ok(contract.includes(`\n${review.LIKELIHOOD_BAR_RULE}\n${rule}\n${review.PRODUCER_ANCHOR_RULE}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`),
       "in the class block, right after the likelihood bar and before the clause guidance");
   }
 });
@@ -58,8 +58,8 @@ test("W1-T15991 criterion 2: removing the rule leaves the contract and prompt as
   assert.ok(typeof rule === "string" && rule.length > 0, "the rule exists");
   assert.equal(contract.split(rule).length - 1, 1, "the contract carries the rule once, so removing it is one line");
   assert.equal(prompt.split(rule).length - 1, 1, "the prompt carries the rule once, so removing it is one line");
-  assert.ok(contract.replace(`${rule}\n`, "").includes(`\n${review.LIKELIHOOD_BAR_RULE}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`));
-  assert.ok(prompt.replace(`   ${rule}\n`, "").includes(`   ${review.LIKELIHOOD_BAR_RULE}\n5. `));
+  assert.ok(contract.replace(`${rule}\n`, "").includes(`\n${review.LIKELIHOOD_BAR_RULE}\n${review.PRODUCER_ANCHOR_RULE}\n\nON A FAIL, THE TEXT AFTER THE TOKEN`));
+  assert.ok(prompt.replace(`   ${rule}\n`, "").includes(`   ${review.LIKELIHOOD_BAR_RULE}\n   ${review.PRODUCER_ANCHOR_RULE}\n5. `));
 
   const blocking = "a PR GitHub reports closed (state=closed on every close) is refreshed at src/lib/sweep.ts:40 on the next pass";
   const bound = judged(t, `REVIEW_VERDICT 1: FAIL (a) ${blocking}`);

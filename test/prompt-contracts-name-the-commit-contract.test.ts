@@ -96,7 +96,8 @@ test("the machine-readable reviewer verdict contract matches its pinned text", (
   // W1-T15490, which adds LIKELIHOOD_BAR_RULE right after it, and for Craig's 2026-12-03 R1 ruling, which adds
   // BLOCKING_DEFECT_RULE right after that.
   // W1-T15274 clarifies the UNABLE exception when the orchestrator already ran a socket proof.
+  // W1-T16350 (Craig's 2026-12-07 ruling) adds PRODUCER_ANCHOR_RULE right after BLOCKING_DEFECT_RULE.
   const sha = (n: number) => createHash("sha256").update(reviewerVerdictContract(n), "utf8").digest("hex");
-  assert.equal(sha(1), "5c817768533e365f34fef8cd7b2157992d0f4c61143204ce708a115e8112f877");
-  assert.equal(sha(3), "a2dc201ff160e14df0bef2e0cc481f97152c2e9c5ea9286b294aabe1db519a0c");
+  assert.equal(sha(1), "9b1082f181324204fdb169a43d18b9e4507fa82e5ba49940931019f6ae414ce1");
+  assert.equal(sha(3), "560cc1d89af0988a72297db0495508b676c023488f54cb2eb8391f55cbbde649");
 });
