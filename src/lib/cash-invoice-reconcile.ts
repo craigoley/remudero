@@ -39,7 +39,9 @@ const METERS: readonly CashInvoiceMeter[] = ["input", "cached input", "output"];
  * starts with the normalised stem. Read from the Azure Retail Prices API meter names (2026-10-27). A wrong or
  * missing stem matches no rows, and the deployment then reads `unreconcilable: no export rows`, never `reconciled`.
  */
-const INVOICE_METER_STEMS: Readonly<Record<string, string>> = {
+const INVOICE_METER_STEMS: Readonly<Record<string, string | readonly string[]>> = {
+  // GPT-6 meters read "6-luna LongCo ...", without "gpt" (W1-T14517); the deployment id still matches.
+  "gpt-6-luna": ["gpt-6-luna", "6-luna"],
   "DeepSeek-V4-Flash": "V4 Flash",
   "DeepSeek-V4.1-Flash": "V4.1 Flash",
   "Kimi-K2.6": "K2.6",
@@ -62,13 +64,15 @@ export interface CashInvoiceDeploymentFigures {
   receipts: number;
   incompleteReceipts: number;
   exportRows: number;
+  /** Billed dollars on rows under this deployment's stem whose meter name names no meter. */
+  unclassifiedUsd: number;
   meters: CashInvoiceMeterFigure[];
 }
 
 export type CashInvoiceVerdict =
   | { verdict: "reconciled" }
   | { verdict: "diverged"; meter: CashInvoiceMeter; meteredUsd: number; billedUsd: number; divergence: number | null }
-  | { verdict: "unreconcilable"; reason: "no traffic" | "no control" | "no export rows" | "incomplete receipts" };
+  | { verdict: "unreconcilable"; reason: "no traffic" | "no control" | "no export rows" | "incomplete receipts" | "unclassified meter" };
 
 export type CashInvoiceDeploymentVerdict = CashInvoiceDeploymentFigures & CashInvoiceVerdict;
 
@@ -168,9 +172,14 @@ function parseCostExport(text: string): ExportRow[] {
   });
 }
 
+/** Azure abbreviates cached input as "Cd Inp" and a cache write as "Cd Wr". A write is input, as {@link meteredRow}
+ *  meters it. */
 function meterOf(meterName: string): CashInvoiceMeter | undefined {
-  const words = new Set(normalise(meterName).split(" "));
-  if (words.has("cached") || words.has("cache") || words.has("cchd")) return "cached input";
+  const ordered = normalise(meterName).split(" ");
+  const words = new Set(ordered);
+  const cd = (...next: string[]): boolean => ordered.some((word, at) => word === "cd" && next.includes(ordered[at + 1] ?? ""));
+  if (cd("wr", "write")) return "input";
+  if (cd("inp", "input") || words.has("cached") || words.has("cache") || words.has("cchd")) return "cached input";
   if (words.has("outp") || words.has("output") || words.has("out")) return "output";
   if (words.has("inp") || words.has("input") || words.has("in")) return "input";
   return undefined;
@@ -220,13 +229,16 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
       const split = meteredRow(deployment, price, row.tokens as Record<string, unknown>);
       for (const meter of METERS) metered[meter] += split[meter];
     }
-    const stem = normalise(INVOICE_METER_STEMS[deployment] ?? deployment);
+    const stems = [INVOICE_METER_STEMS[deployment] ?? deployment].flat().map(normalise);
     const account = input.accounts?.[deployment]?.toLowerCase();
     let exportRows = 0;
+    let unclassifiedUsd = 0;
     for (const row of exported) {
-      const meter = meterOf(row.meterName);
       const name = normalise(row.meterName);
-      if (!meter || !(name === stem || name.startsWith(`${stem} `)) || (account !== undefined && row.account !== account)) continue;
+      if (!stems.some((stem) => name === stem || name.startsWith(`${stem} `)) || (account !== undefined && row.account !== account)) continue;
+      const meter = meterOf(row.meterName);
+      // Left unclaimed: it stays in `unattributedExportRows` and never counts toward `exportRows`.
+      if (!meter) { unclassifiedUsd += row.costUsd; continue; }
       claimed.add(row);
       exportRows++;
       billed[meter] += row.costUsd;
@@ -235,7 +247,7 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
       meter, meteredUsd: metered[meter], billedUsd: billed[meter],
       divergence: metered[meter] > 0 ? Math.abs(billed[meter] - metered[meter]) / metered[meter] : null,
     }));
-    return { deployment, control: price.unbilledAzureOpenAi429 === true, receipts, incompleteReceipts, exportRows, meters };
+    return { deployment, control: price.unbilledAzureOpenAi429 === true, receipts, incompleteReceipts, exportRows, unclassifiedUsd, meters };
   });
   const traffic = (f: CashInvoiceDeploymentFigures): boolean => f.meters.some((m) => m.meteredUsd > 0);
   const controls = figures.filter((f) => f.control && traffic(f) && f.incompleteReceipts === 0 && f.exportRows > 0);
@@ -243,6 +255,7 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
   const spreads = controls.flatMap((f) => f.meters.flatMap((m) => m.divergence === null ? [] : [m.divergence]));
   const band = controls.length > 0 && spreads.length > 0 ? Math.max(...spreads) : null;
   const verdicts = figures.filter((f) => !f.control).map((f): CashInvoiceDeploymentVerdict => {
+    if (f.unclassifiedUsd !== 0) return { ...f, verdict: "unreconcilable", reason: "unclassified meter" };
     if (!traffic(f)) return { ...f, verdict: "unreconcilable", reason: "no traffic" };
     if (f.incompleteReceipts > 0) return { ...f, verdict: "unreconcilable", reason: "incomplete receipts" };
     if (f.exportRows === 0) return { ...f, verdict: "unreconcilable", reason: "no export rows" };

@@ -38,8 +38,11 @@ test("W1-T14038 criterion 1: the routed model's successful durations set its own
     { ...durationRow(1), step: "review.reviewer.rerun" },
     { ...durationRow(1), worker_duration_ms: "1" }, durationRow(Infinity), durationRow(-1),
   ];
-  assert.ok(Math.abs(reviewerDurationTail(supplied, ROUTED)! - (110 + 3 * 1.4826 * 20)) < 1e-9);
-  assert.equal(reviewerDurationTail(supplied, "other"), 1000 + 3 * 1.4826 * 50);
+  // W1-T16321: the larger of the raw-ms rule and the log-space rule, the median times exp(3 sigmas of the logs' MAD).
+  const routedLog = 110 * Math.exp(3 * 1.4826 * (Math.log(110) - Math.log(90)));
+  assert.ok(Math.abs(reviewerDurationTail(supplied, ROUTED)! - Math.max(110 + 3 * 1.4826 * 20, routedLog)) < 1e-9);
+  const otherLog = 1000 * Math.exp(3 * 1.4826 * ((Math.log(1100) - Math.log(1000)) / 2));
+  assert.ok(Math.abs(reviewerDurationTail(supplied, "other")! - Math.max(1000 + 3 * 1.4826 * 50, otherLog)) < 1e-9);
   assert.equal(reviewerDurationTail(supplied, "absent"), undefined);
   assert.equal(reviewerDurationTail(successful.slice(0, 3), ROUTED), undefined);
 });
@@ -384,7 +387,8 @@ test("a duration-tail stop counts at the time it had run, so a slowed host raise
   assert.equal(reviewerDurationTail(quiet, ROUTED), 100);
   // Four reviews of a slowed host were stopped past 100 ms. Left out, they would hold the bound at 100 for good.
   const slowed = [...quiet, ...[150, 160, 170, 180].map(ms => stoppedRow(ms))];
-  assert.ok(Math.abs(reviewerDurationTail(slowed, ROUTED)! - (125 + 3 * 1.4826 * 25)) < 1e-9);
+  const slowedLog = 125 * Math.exp(3 * 1.4826 * ((Math.log(150) - Math.log(100)) / 2));
+  assert.ok(Math.abs(reviewerDurationTail(slowed, ROUTED)! - Math.max(125 + 3 * 1.4826 * 25, slowedLog)) < 1e-9);
   // Another model's stops, and a stop with no usable time, never train this bound.
   const ignored = [...quiet, stoppedRow(5000, "other"), stoppedRow("150"), stoppedRow(Infinity), stoppedRow(-1), stoppedRow(undefined)];
   assert.equal(reviewerDurationTail(ignored, ROUTED), 100);
@@ -400,7 +404,7 @@ test("the bound is fit to the model's latest calls, so it follows what reviews t
     durationRow(recentMs[i % recentMs.length]!),
     durationRow(9000, "other"), // another model's calls take no place in this model's window
   ]).flat();
-  const expected = 200 + 3 * 1.4826 * 10;
+  const expected = Math.max(200 + 3 * 1.4826 * 10, 200 * Math.exp(3 * 1.4826 * (Math.log(200) - Math.log(190))));
   // Older calls at a quiet host's 100 ms, or a slow spell's 5000 ms, no longer move the bound.
   for (const olderMs of [100, 5000]) {
     const older = Array.from({ length: 200 }, () => durationRow(olderMs));
@@ -417,7 +421,7 @@ test("a record-only judge's calls and stops train the bound, and a comparison sh
   const shadowStop = reviewerShadowStep(REVIEWER_TAIL_STOPPED_STEP, true);
   const quiet = [100, 100, 100, 100].map(ms => durationRow(ms));
   const judged = [150, 160, 170, 180].map((ms, i) => ({ ...stoppedRow(ms), step: shadowStop, run_id: `judge-${i}`, record_only: true }));
-  const expected = 125 + 3 * 1.4826 * 25;
+  const expected = Math.max(125 + 3 * 1.4826 * 25, 125 * Math.exp(3 * 1.4826 * ((Math.log(150) - Math.log(100)) / 2)));
   assert.ok(Math.abs(reviewerDurationTail([...quiet, ...judged], ROUTED, RECORD_ONLY_NAMES)! - expected) < 1e-9);
   // A judge's stop written before the `record_only` mark is known by its run's own receipt.
   const legacy = judged.map(({ step, run_id, reason, routed_model, bound_ms, observed_duration_ms }) =>

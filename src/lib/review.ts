@@ -11,6 +11,7 @@ import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarve
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
+import { targetProfileFor, targetProfiles, type SuiteRoot } from "./target-profiles.js";
 // Re-exported so a script already importing the proof dialect from here reaches the resolver through one import.
 export { resolveTestPath };
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -800,6 +801,9 @@ export interface CriterionVerdict {
   downgrade_class?: DowngradeClass;
   /** W1-T13849: a (b) clause, beyond the claim: recorded as a follow-up finding, never a verdict. */
   followUp?: string;
+  /** W1-T16350 (SHADOW): on a reviewer FAIL over an observed executed_pass, whether its clause named a production
+   *  PRODUCER at the PR head and an OCCURS ({@link producerAnchorOf}). Recorded only; the verdict is unchanged. */
+  producer_anchor?: { anchored: true; path: string } | { anchored: false; why: string };
 }
 
 /** Distinct remedies: never-fetched is a healthy path that never asked; fetch-failed asked and failed. */
@@ -873,6 +877,9 @@ export interface ReviewEvidence {
    *  parseReviewerVerdictClauses}. Index-aligned, read ONLY where `semantic[i] === false`, and never a second reviewer
    *  call: captured off the SAME transcript {@link parseReviewerVerdicts} already parses. */
   semanticClauses?: (string | undefined)[];
+  /** W1-T16350: the production review sets this, so each FAIL over an observed executed_pass records whether it named
+   *  a PRODUCER at the PR head and an OCCURS ({@link producerAnchorOf}). Shadow only: no verdict changes. */
+  producerAnchor?: boolean;
   reviewerUnable?: (string | undefined)[];
   /** The checkout whitelisted proofs execute in — MUST be the PR HEAD sha, NEVER the operator's working checkout (HEAD
    *  DISCIPLINE, W1-T65). Absent ⇒ execution is skipped and the keyword floor is byte-identical to pre-W1-T65. */
@@ -1304,16 +1311,6 @@ export interface WhitelistedProof {
 
 const TEST_PATH_RE = /\btest\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?\b/;
 
-/** One declared suite root: where it lives, the runner that executes it, and (Vitest only) an
- *  optional FORCED `--config` path. Absent `configPath` means the runner finds its own config the
- *  ordinary way — remudero-site's Vitest is checkout-local and pinned, so its entry names none
- *  (W1-T3525's explicit instruction). W1-T4585 removed the retired apps/dashboard root. */
-interface SuiteRoot {
-  readonly root: string;
-  readonly runner: "node" | "vitest";
-  readonly configPath?: string;
-}
-
 /** A resolved canonical target repo — BOTH fields, never a bare name (W1-T1062's `isSelf` note: a
  *  repo-name match under the wrong owner is not the same target). Reused, never re-derived: this
  *  module accepts an ALREADY-RESOLVED target rather than re-parsing `--repo owner/name` itself. */
@@ -1323,37 +1320,22 @@ export interface SuiteRegistryTarget {
 }
 
 /**
- * W1-T3178 — THIS REPO'S OWN DECLARED SUITE ROOTS, AND THE RUNNER EACH IS EXECUTED BY. Anchored
- * `^test/` alone, every `apps/dashboard/**` path fell through to the bare-TITLE arm, resolved zero
- * tests and graded `not_executable` — the console redesign was uncertifiable by construction. PRESERVED
- * BYTE-FOR-BYTE by W1-T3525: this array's shape and argv are untouched, only the LOOKUP around it
- * changed from a flat list to a registry keyed on the resolved target.
+ * W1-T3178 — the roots a call naming NO target resolves to: this repo's own suite and the runner that executes it.
+ * W1-T3525 keeps this default independent of any registry lookup. Every named target, this repo included, is read
+ * from `contracts/target-profiles.json` (W1-T15818).
  */
-const SUITE_ROOTS = [{ root: "test/", runner: "node" }] as const;
+const SUITE_ROOTS = [{ root: "test/", runner: "node" }] satisfies readonly SuiteRoot[];
 
-/** remudero-site (DECISIONS.md "W12-T1: THE SITE IS A SEPARATE REPOSITORY") — its own `tests/`
- *  root under its own checkout-local pinned Vitest, no forced config path. */
-const REMUDERO_SITE_SUITE_ROOTS: readonly SuiteRoot[] = [{ root: "tests/", runner: "vitest" }] as const;
-const REMUDERO_CONSOLE_SUITE_ROOTS: readonly SuiteRoot[] = [{ root: "tests/", runner: "vitest" }] as const;
-const WRECKTERRA_SUITE_ROOTS: readonly SuiteRoot[] = [{ root: "tests/", runner: "vitest" }] as const;
-
-/**
- * W1-T3525 — THE CLOSED SUITE REGISTRY, KEYED ON THE RESOLVED CANONICAL `owner/repo`. A third
- * hardcoded arm string-matched on a path prefix would repeat W1-T3178's exact mistake one repo
- * later and could never refuse an unregistered target; this registry can, because the KEY is the
- * target repo itself, not a path shape that any repo could coincidentally share.
- */
-const SUITE_REGISTRY: ReadonlyArray<SuiteRegistryTarget & { roots: readonly SuiteRoot[] }> = [
-  { owner: "craigoley", repo: "remudero", roots: SUITE_ROOTS },
-  { owner: "craigoley", repo: "remudero-site", roots: REMUDERO_SITE_SUITE_ROOTS },
-  { owner: "craigoley", repo: "remudero-console", roots: REMUDERO_CONSOLE_SUITE_ROOTS },
-  { owner: "craigoley", repo: "wreckterra", roots: WRECKTERRA_SUITE_ROOTS },
-];
+/** Whether `roots` is the default's shape, which takes the default's path matcher and node bare-title arm. */
+function isDefaultSuite(roots: readonly SuiteRoot[]): boolean {
+  const [only, ...rest] = roots;
+  return rest.length === 0 && only?.root === "test/" && only.runner === "node" && only.configPath === undefined;
+}
 
 /** W1-T14915 — the registered target carrying this repository name, read from the registry itself and never from a
  *  checkout's origin; `undefined` when no entry, or more than one, carries the name. */
 export function registeredSuiteTarget(repo: string): SuiteRegistryTarget | undefined {
-  const hits = SUITE_REGISTRY.filter((e) => e.repo === repo);
+  const hits = targetProfiles().filter((e) => e.repo === repo);
   return hits.length === 1 ? { owner: hits[0]!.owner, repo: hits[0]!.repo } : undefined;
 }
 
@@ -1375,7 +1357,7 @@ const VITEST_PATH_META = /[\[\]*?(){}\\]/;
  *  own roots exactly as the pre-registry flat array used to, unconditionally. */
 function suiteRootsFor(target: SuiteRegistryTarget | undefined): readonly SuiteRoot[] | undefined {
   if (!target) return SUITE_ROOTS;
-  return SUITE_REGISTRY.find((e) => e.owner === target.owner && e.repo === target.repo)?.roots;
+  return targetProfileFor(target.owner, target.repo)?.suiteRoots;
 }
 
 /** The suite root a declared path sits under, or `undefined` when it sits under none — within the
@@ -1395,7 +1377,7 @@ function suitePathExactRe(roots: readonly SuiteRoot[]): RegExp {
 /** The exact-path matcher for a resolved root set — the module-level literal for the default
  *  (remudero) roots, a freshly built one otherwise, so the hot path never allocates a new RegExp. */
 function suiteExactReFor(roots: readonly SuiteRoot[]): RegExp {
-  return roots === SUITE_ROOTS ? TEST_PATH_EXACT_RE : suitePathExactRe(roots);
+  return isDefaultSuite(roots) ? TEST_PATH_EXACT_RE : suitePathExactRe(roots);
 }
 
 /** The checkout's OWN Vitest CLI — same pinning argument as {@link pinnedPlaywrightCli}: `npx`
@@ -1998,7 +1980,7 @@ function matchedLineCommentContext(w: WhitelistedProof, cwd: string): MatchedLin
  *  shape verbatim) or a bare TEST NAME, name-filtered across the whole suite glob — against the
  *  suite roots the RESOLVED `target` repo has registered (W1-T3525). Omitted `target` is the LEGACY
  *  default (this repo, `craigoley/remudero`) and reproduces the pre-registry parse byte-for-byte;
- *  an explicit `target` absent from {@link SUITE_REGISTRY} refuses rather than inheriting either of
+ *  an explicit `target` with no profile row refuses rather than inheriting either of
  *  this repo's own arms. */
 function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile = false): WhitelistedProof | null {
   const trimmed = body.trim();
@@ -2047,7 +2029,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
   // name-filtered across this repo's own TEST_GLOB, exactly as before — a regression here re-grades
   // every proof in the corpus. Multi-runner disambiguation for THIS repo's own two roots is not this
   // task's concern.
-  if (roots === SUITE_ROOTS) {
+  if (isDefaultSuite(roots)) {
     // No shell-metacharacter check on a bare TEST NAME (W1-T128): it is one `--test-name-pattern` argv value passed to
     // execFile and this branch names no file, so there is no traversal or glob surface. TRAP (W1-T112 round 3): that
     // flag compiles its argument as a REGEX, so a title echoing real syntax becomes an unescaped CHARACTER CLASS and
@@ -7198,9 +7180,15 @@ export function judgeReview(
       criterionRefusals[i],
       evidence.reviewerUnable?.[i],
     );
-    if (!filingUsesBuildCriteria || verdict.proof_exec !== "not_yet_built" || verdict.refusal !== undefined) return verdict;
+    // W1-T16350 (Craig, 2026-12-07), SHADOW: record whether a reviewer FAIL over an observed executed_pass names a
+    // production producer at the PR head and how often its input occurs. The verdict is unchanged until enforcement.
+    const anchored = !verdict.met && verdict.floorMet === true && verdict.proof_exec === "executed_pass" &&
+      evidence.semantic?.[i] === false && verdict.refusal === undefined && evidence.producerAnchor === true &&
+      evidence.headCheckoutDir !== undefined
+      ? { ...verdict, producer_anchor: producerAnchorOf(evidence.semanticClauses?.[i], evidence.headCheckoutDir) } : verdict;
+    if (!filingUsesBuildCriteria || anchored.proof_exec !== "not_yet_built" || anchored.refusal !== undefined) return anchored;
     return {
-      ...verdict,
+      ...anchored,
       notApplicableToFiling: true,
       reason: FILING_FORWARD_ADVISORY + ": this build proof is not applicable at the filing head. It runs on the build PR.",
     };
@@ -9657,6 +9645,44 @@ export const BLOCKING_DEFECT_RULE =
   `"low" and its remedy, so the author sees it as a note. An out-of-claim issue that breaks nothing on origin/main ` +
   `is (b).`;
 
+/** W1-T16350, Craig's 2026-12-07 ruling: a reviewer that overrides a proof that executed and passed must name the real
+ *  input. Measured 12-04..12-07: every unmet Sol criterion overrode an executed_pass, and 29 of 46 rested on an edge
+ *  case the reviewer built itself. Rendered after {@link BLOCKING_DEFECT_RULE} in step 4 and the verdict contract;
+ *  {@link judgeReview} records {@link producerAnchorOf}'s reading of each such FAIL as a shadow before it binds. */
+export const PRODUCER_ANCHOR_RULE =
+  `A FAIL on a criterion whose proof executed and passed must end its clause with "PRODUCER <repo path>[:<symbol>]; ` +
+  `OCCURS <how often ordinary operation reaches this input>", naming the production code at this PR head that emits ` +
+  `the failing input. If you cannot name both, the finding is not a blocking defect: emit PASS and a REVIEW_FOLLOW_UP ` +
+  `line.`;
+
+/** W1-T16350: whether a FAIL clause names a production producer that exists at the PR head, and how often ordinary
+ *  operation reaches its input. `checkoutDir` is the PR-head checkout; a path outside it, a missing file, a symbol the
+ *  file does not contain or a line past its end is unanchored. */
+export function producerAnchorOf(clause: string | undefined, checkoutDir: string):
+  { anchored: true; path: string } | { anchored: false; why: string } {
+  const producer = clause === undefined ? null : /\bPRODUCER\s*:?\s*`?([A-Za-z0-9_.][A-Za-z0-9_.\/-]*)(?::([A-Za-z0-9_$.]+))?`?/.exec(clause);
+  if (!producer) return { anchored: false, why: "the FAIL named no PRODUCER" };
+  const occurs = /\bOCCURS\s*:?\s*(\S.*)$/s.exec(clause!)?.[1]?.trim() ?? "";
+  if (occurs.replace(/[^A-Za-z0-9]/g, "").length < 3) return { anchored: false, why: "the FAIL named no OCCURS" };
+  const rel = producer[1]!.replace(/[.,;]+$/, "");
+  const root = resolve(checkoutDir);
+  const file = resolve(root, rel);
+  if (isAbsolute(rel) || !file.startsWith(root + pathSep)) return { anchored: false, why: `PRODUCER ${rel} is not a path in the PR head` };
+  let text: string;
+  try {
+    // One read, no stat first: a directory throws EISDIR here, so nothing can change between a check and the read.
+    text = readFileSync(file, "utf8");
+  } catch {
+    // A producer the head cannot read is unanchored; the row names it, so the shadow readout can count it.
+    return { anchored: false, why: `PRODUCER ${rel} is not a readable file at the PR head` };
+  }
+  const at = producer[2];
+  if (at !== undefined && /^\d+$/.test(at) ? text.split("\n").length < Number(at) : at !== undefined && !text.includes(at)) {
+    return { anchored: false, why: `PRODUCER ${rel}:${at} is not in that file at the PR head` };
+  }
+  return { anchored: true, path: rel };
+}
+
 /** Render the prompt for a FRESH-context REVIEW worker (acceptance #1/#3). The worker is read-only plus gh: it reads
  * the diff, the criteria and the implement REPORT, and verdicts each criterion against its proof. It does NOT post the
  * status — the deny-floor (W1-T203) refuses any status POST from a worker — so it emits `REVIEW_VERDICT` lines and the
@@ -9770,6 +9796,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     `   ${COUNTEREXAMPLE_PRODUCER_RULE}`,
     `   ${LIKELIHOOD_BAR_RULE}`,
     `   ${BLOCKING_DEFECT_RULE}`,
+    `   ${PRODUCER_ANCHOR_RULE}`,
     `5. ${REVIEW_PRODUCER_TRACE_LINES[0]}`,
     ...REVIEW_PRODUCER_TRACE_LINES.slice(1).map((line) => `   ${line}`),
     `6. Inspect the WIDENED PATHS closely for harmful behavior that makes a claim false:`,
@@ -9820,6 +9847,7 @@ export function reviewerVerdictContract(count: number): string {
     COUNTEREXAMPLE_PRODUCER_RULE,
     LIKELIHOOD_BAR_RULE,
     BLOCKING_DEFECT_RULE,
+    PRODUCER_ANCHOR_RULE,
     ``,
     `ON A FAIL, THE TEXT AFTER THE TOKEN IS THE WHOLE POINT. It is recorded verbatim`,
     `on that criterion's row and is the ONLY thing an author or operator ever sees`,
