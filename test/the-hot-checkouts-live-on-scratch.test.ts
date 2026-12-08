@@ -87,6 +87,7 @@ function todaysArgs(h: Host, container: string): string[] {
     "-v", `${b}/worker-homes:/home/node/rmd-scratch/worker-homes`,
     "-v", `${b}/containers/${container}/tmp:/tmp`,
     "-v", `${h.scratch}/rmd/test-slots:/home/node/rmd-scratch/test-slots`,
+    "-v", `${h.scratch}/rmd/test-slots.queue:/home/node/rmd-scratch/test-slots.queue`,
     "-e", "RMD_READ_MODEL_DB_DIR=/home/node/Remudero/state:/home/node/rmd-scratch/read-model",
     "-e", "RMD_WORKER_HOME_DIR=/home/node/Remudero:/home/node/rmd-scratch/worker-homes",
     "-e", "RMD_TEST_SLOT_DIR=/home/node/rmd-scratch/test-slots",
@@ -141,7 +142,7 @@ test("W1-T9617: with the switch on the daemon checkout mount source is under the
   assert.equal(on.dirs[0], checkout, "the checkout dir is created and recorded like every other scratch dir");
   assert.match(on.note, /the code checkout at .*\/rmd\/rmd-state2\/remudero \(scratch-checkouts on\)/);
   assert.deepEqual(plan(h, "remudero-site-daemon").args.slice(0, 2), ["-v", `${checkout}:${CHECKOUT_DEST}`], "every build daemon, keyed by its own state dir");
-  assert.equal(plan(h, "remudero-daemon", { RMD_SCRATCH_CHECKOUTS: "off" }).args.length, 28, "RMD_SCRATCH_CHECKOUTS=off wins over the switch file");
+  assert.equal(plan(h, "remudero-daemon", { RMD_SCRATCH_CHECKOUTS: "off" }).args.length, 30, "RMD_SCRATCH_CHECKOUTS=off wins over the switch file");
   rmSync(h.env.RMD_SCRATCH_CHECKOUTS_SWITCH);
   assert.equal(plan(h, "remudero-daemon", { RMD_SCRATCH_CHECKOUTS: "on" }).args[1], `${checkout}:${CHECKOUT_DEST}`, "RMD_SCRATCH_CHECKOUTS=on turns it on without the file");
   writeFileSync(h.env.RMD_SCRATCH_CHECKOUTS_SWITCH, "");
