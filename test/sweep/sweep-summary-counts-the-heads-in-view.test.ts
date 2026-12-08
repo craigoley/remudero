@@ -26,8 +26,8 @@ const pull = (number: number) => ({
   created_at: AT, updated_at: AT, draft: false, labels: [],
 });
 
-/** GitHub with `open` pull requests; `down` makes the open-PR list read fail. */
-function github(open: number[]) {
+/** The REST answers for `open` pull requests; `down` makes the open-PR list read fail. */
+function openPrAnswers(open: number[]) {
   const state = { open, down: false };
   const answer = (args: string[]): unknown => {
     const path = args.join(" ");
@@ -77,7 +77,7 @@ const viewsSeams = {
 };
 
 /** The tick read producer the read plane runs, over `gh`. */
-function tickRead(f: ReturnType<typeof tree>, gh: ReturnType<typeof github>) {
+function tickRead(f: ReturnType<typeof tree>, gh: ReturnType<typeof openPrAnswers>) {
   const options = {
     owner: "o", repo: "r", config: { root: f.root, claudeBin: process.execPath }, ledgerPath: f.ledgerPath, checkoutRoot: f.checkoutRoot,
   } as unknown as TickReadOptions;
@@ -105,7 +105,7 @@ const headFields = (row: Record<string, unknown>) =>
 
 test("W1-T15494 criterion 1: sweep.summary carries the open PR heads the read plane saw, beside its head reads", async (t) => {
   const f = tree(t);
-  const gh = github([1, 2, 3]);
+  const gh = openPrAnswers([1, 2, 3]);
   const read = tickRead(f, gh);
 
   await read();
@@ -128,7 +128,7 @@ test("W1-T15494 criterion 1: sweep.summary carries the open PR heads the read pl
   assert.equal("heads_in_view" in failed, false);
 
   // A light pass's own open-PR read records the same field.
-  const light = github([4, 5, 6, 7]);
+  const light = openPrAnswers([4, 5, 6, 7]);
   await buildOpenPrViewsAsync("o", "r", f.ledgerPath, {
     fetchAsync: light.read, ciGateSource: { repository: "o/r", checkoutRoot: f.checkoutRoot, isSelf: false },
     headReads: { sweeper: createHeadReadSweeper(), io: headReads(light.state.open) },
@@ -139,7 +139,7 @@ test("W1-T15494 criterion 1: sweep.summary carries the open PR heads the read pl
 
 test("W1-T15494 criterion 2: no open PR writes heads_in_view 0, and an older recorded count parses without it", async (t) => {
   const f = tree(t);
-  await tickRead(f, github([]))();
+  await tickRead(f, openPrAnswers([]))();
   assert.deepEqual(headFields(await summaryRow(f)), { made: 0, skipped: 0, inView: 0 });
 
   // The bytes the previous code kept on disk, still waiting for a summary when this code boots.
@@ -148,6 +148,6 @@ test("W1-T15494 criterion 2: no open PR writes heads_in_view 0, and an older rec
 
   // A new read adds onto an older count and gives it the field.
   writeFileSync(headReadCountsPath(f.stateDir), JSON.stringify({ head_reads_made: 20, head_reads_skipped: 3 }));
-  await tickRead(f, github([]))();
+  await tickRead(f, openPrAnswers([]))();
   assert.deepEqual(headFields(await summaryRow(f)), { made: 20, skipped: 3, inView: 0 });
 });
