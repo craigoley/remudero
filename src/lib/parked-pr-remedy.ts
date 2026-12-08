@@ -4,6 +4,7 @@ import { join, posix } from "node:path";
 import { isMap, isSeq, parseDocument, Scalar, stringify } from "yaml";
 
 import { stallLadderSpent, stallRemedyRows } from "./fix-progress-judge.js";
+import { readOpsCheckoutAtMain, type OpsCheckoutGit } from "./ops-checkout-at-main.js";
 import { isInPlanScope } from "./plan-scope.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import type { PrBlocker } from "./pr-blocker.js";
@@ -110,6 +111,34 @@ export function readParkedPrShard(resolution: ParkedPrResolution, read: (checkou
   return shard === undefined
     ? { outcome: "refused", reason: `the task file cannot be read in ${resolution.target.owner}/${resolution.target.repo}`, target: resolution.target }
     : { outcome: "read", shard, target: resolution.target };
+}
+
+/** W1-T14215: an ops task file as the ops snapshot is bound to it: the commit, and the file its record was parsed from. */
+export interface OpsBoundShard { commit: string; relPath: string }
+
+/**
+ * W1-T14215: the binding of an ops catalog hit. A record from tasks.yaml names no task file, and a last good snapshot
+ * (W1-T14564) is older than main, so an edit built on its bytes would land over main's: neither binds a commit.
+ */
+export function boundOpsShard(found: { commit?: string; lastGood?: unknown; task: { sourcePath?: string } }): OpsBoundShard | undefined {
+  const label = found.task.sourcePath;
+  if (found.lastGood !== undefined || found.commit === undefined || !label?.startsWith("tasks.d/")) return undefined;
+  return { commit: found.commit, relPath: posix.join(resolveRepoLayout("", () => undefined).planDir, label) };
+}
+
+/**
+ * W1-T14215: the task file at the bound commit in the ops checkout, after a fetch of its main; the working tree is never
+ * read. A failed fetch or show, or a commit the checkout does not hold, throws.
+ */
+export async function readOpsShardAtBoundCommit(checkoutDir: string, bound: OpsBoundShard, runGit: OpsCheckoutGit):
+  Promise<ParkedPrShard> {
+  await readOpsCheckoutAtMain(checkoutDir, { paths: [] }, runGit); // asks for no file: the fetch alone
+  try {
+    await runGit(["cat-file", "-e", `${bound.commit}^{commit}`]);
+  } catch (error) {
+    throw new Error(`the ops checkout cannot read the bound commit ${bound.commit}: ${String(error)}`, { cause: error });
+  }
+  return { relPath: bound.relPath, text: await runGit(["show", `${bound.commit}:${bound.relPath}`]) };
 }
 
 /** The file writes and the one GitHub write a remedy makes. The sweep's production effects wire each one. */
