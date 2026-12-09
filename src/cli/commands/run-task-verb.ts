@@ -7023,7 +7023,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
         hostWorktreeGit(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
       } catch (error) {
-        headRefError = String((error as Error)?.message ?? error);
+        const reason = String((error as Error)?.message ?? error);
+        headRefError = reason;
       }
       let issueUrl: string | undefined;
       let escalationError: string | undefined;
@@ -7031,7 +7032,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         issueUrl = await escalateAsync(externalDataEscalation({ taskId, runId, branch, fetchCommand }),
           { issues: opts.prOpenRefusalIssues ?? ghIssueGatewayAsync(owner, task.repo), ledgerPath, runId });
       } catch (error) {
-        escalationError = String((error as Error)?.message ?? error);
+        const reason = String((error as Error)?.message ?? error);
+        escalationError = reason;
       }
       log("verdict", {
         verdict: EXTERNAL_DATA_VERDICT,
