@@ -312,12 +312,17 @@ function expectationsOf(source: string, path: string): Expectation[] {
       const add = (subject: string, expected: readonly AnyNode[]) => found.push({ title: inner, subject, text,
         values: expected.flatMap((value) => [shapeOf(value), ...valuesOf(value, bindings)]) });
       const args = node.arguments as AnyNode[];
+      const [first, second] = args;
       if (expects) add(shapeOf(target), args);
       else if (method !== undefined && COMPARISONS.has(method)) {
         const message = /(?:throws|Throw|rejects|Reject)$/.test(method)
-          && (args[1]?.type === "TemplateLiteral" || (args[1]?.type === "Literal" && typeof args[1].value === "string"));
-        add(`${method} ${shapeOf(args[0])}`, message || !args[1] ? [] : [args[1]]);
-      } else if (method !== undefined) add(method, args.slice(0, 1));
+          && (second?.type === "TemplateLiteral" || (second?.type === "Literal" && typeof second.value === "string"));
+        // `strictEqual` is `equal` under the strict module, so re-spelling one cannot hide a new expected value.
+        add(`${method.replace("strictEqual", "equal").replace("StrictEqual", "Equal")} ${shapeOf(first)}`,
+          message || !second ? [] : [second]);
+      } else if (method === "ok" && first?.type === "BinaryExpression") {
+        add(`ok ${first.operator} ${shapeOf(first.left)}`, [first.right]);
+      } else if (method !== undefined) add(`${method} ${shapeOf(first)}`, []);
     }
     for (const child of childrenOf(node)) {
       walk(child, bindings, inner, node.type === "CallExpression" && child !== node.callee ? node.callee as AnyNode : undefined);
@@ -327,11 +332,12 @@ function expectationsOf(source: string, path: string): Expectation[] {
   return found;
 }
 
-const keeps = (after: Expectation, before: Expectation) => before.values.every((value) => after.values.includes(value));
+const keeps = (after: Expectation, before: Expectation) =>
+  after.subject === before.subject && before.values.every((value) => after.values.includes(value));
 const keyOf = (one: Expectation) => JSON.stringify([one.subject, one.values]);
 
-/** The assertions of `before` whose expected value `after` no longer holds. A re-spelled actual that keeps its expected
- *  value is not a change. Across a merge (`oldMain`→`newMain`) the change main made is main's, not the round's. */
+/** The assertions of `before` that `after` still makes with a different expected value. A deleted or added assertion is
+ *  not a changed value. Across a merge (`oldMain`→`newMain`) the change main made is main's, not the round's. */
 function changedExpectations(before: Expectation[], after: Expectation[], oldMain: Expectation[], newMain: Expectation[]): Expectation[] {
   const was = new Set(oldMain.map(keyOf)), now = new Set(newMain.map(keyOf));
   const merged = shapeOf([...was]) !== shapeOf([...now]);
@@ -343,12 +349,15 @@ function changedExpectations(before: Expectation[], after: Expectation[], oldMai
     if (at >= 0) left.splice(at, 1);
     return at >= 0;
   };
-  const missing = held.filter((one) => !take((other) => other.subject === one.subject && keeps(other, one)));
-  const rewritten = new Set(missing.filter((one) => take((other) => other.subject === one.subject)));
-  const gone = missing.filter((one) => rewritten.has(one) || !take((other) => keeps(other, one)));
+  // Unchanged in its own test first, so two tests holding one statement are told apart; then moved to another test.
+  const missing = held.filter((one) => !take((other) => other.title === one.title && keeps(other, one)))
+    .filter((one) => !take((other) => keeps(other, one)));
+  const titles = new Set(after.map((one) => one.title));
+  const rewritten = missing.filter((one) =>
+    take((other) => other.subject === one.subject && (other.title === one.title || !titles.has(one.title))));
   // A conflict resolved to text one side wrote itself is that side's expectation, not a new one.
   const sides = new Set([...before, ...newMain].map(keyOf).filter((key) => !was.has(key)));
-  return gone.filter((one) => !(merged && after.some((other) => other.subject === one.subject && sides.has(keyOf(other)))));
+  return rewritten.filter((one) => !(merged && after.some((other) => other.subject === one.subject && sides.has(keyOf(other)))));
 }
 
 /** The strings the answered review finding is made of. */
@@ -381,23 +390,24 @@ export async function readExpectationRewriteRefusal(
     const optional = (args: string[]) => git(args).then((out) => out.trim(), () => undefined /* deliberate: git exits 1 when the ref is absent */);
     const tip = await optional(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"]);
     const incoming = head ?? await optional(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) ?? base;
-    const mainAt = async (ref: string) => tip === undefined ? undefined : (await git(["merge-base", ref, tip])).trim();
+    // Unreadable main ancestry excuses nothing: the round is then compared with `base` alone.
+    const mainAt = async (ref: string) => tip === undefined ? undefined : await optional(["merge-base", ref, tip]);
     const [oldRef, newRef] = [await mainAt(base), await mainAt(incoming)];
     // A merge can undo main's change and leave a file as it was at `base`, so a merged main is diffed too.
-    const changed = new Map<string, { path: string; deleted: boolean }>();
+    const changed = new Map<string, string>();
     for (const rev of newRef !== undefined && newRef !== oldRef ? [base, newRef] : [base]) {
-      const status = (await git(["diff", "--name-status", "-z", "-M", "--diff-filter=DMR", rev, ...(head ? [head] : []), "--"])).split("\0");
+      const status = (await git(["diff", "--name-status", "-z", "-M", "--diff-filter=MR", rev, ...(head ? [head] : []), "--"])).split("\0");
       for (let i = 0; i + 1 < status.length;) {
         const kind = status[i++]!, from = status[i++]!, path = kind.startsWith("R") ? status[i++]! : from;
-        if (ASSERTION_TEST_FILE.test(from) && !changed.has(from)) changed.set(from, { path, deleted: kind === "D" });
+        if (ASSERTION_TEST_FILE.test(from) && ASSERTION_TEST_FILE.test(path) && !changed.has(from)) changed.set(from, path);
       }
     }
     const at = async (ref: string | undefined, path: string) => ref === undefined || !(await git(["ls-tree", ref, "--", path])).trim()
       ? [] : expectationsOf(await git(["show", `${ref}:${path}`]), path);
     const refused: string[] = [];
-    for (const [from, { path, deleted }] of changed) {
+    for (const [from, path] of changed) {
       try {
-        const after = deleted ? [] : head ? await at(head, path)
+        const after = head ? await at(head, path)
           : expectationsOf(await readFile(joinPath(worktree, path), "utf8"), path);
         const gone = changedExpectations(await at(base, from), after, await at(oldRef, from), await at(newRef, from))
           .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title));

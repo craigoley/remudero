@@ -133,7 +133,8 @@ async function fixRung(t: TestContext, over: { after?: string; proof?: string; c
         ahead: () => 1,
       }),
     },
-  }, { ...fixCommandHost(), readCiJobLog: async () => { jobReads++; return over.jobLog!(); } });
+  }, over.jobLog === undefined ? fixCommandHost()
+    : { ...fixCommandHost(), readCiJobLog: async () => { jobReads++; return over.jobLog!(); } });
   return { rows, prompts, pushes, outcome, jobReads: () => jobReads, base };
 }
 
@@ -151,7 +152,8 @@ test("W1-T15064 criterion 1: an all-inherited red step dispatches no source edit
   assert.equal(run.outcome.strikes, 0);
 
   // The same jobs at the same head are not read a second time.
-  const again = await fixRung(t, { ciLog: report(true, true), ledger: [{ step: "fix.round_skipped", task_id: TASK, jobs: "7" }] });
+  const again = await fixRung(t, { ciLog: report(true, true), jobLog: async () => full,
+    ledger: [{ step: "fix.round_skipped", task_id: TASK, jobs: "7" }] });
   assert.equal(again.jobReads(), 0);
   assert.deepEqual(again.prompts, []);
 });
@@ -180,6 +182,14 @@ test("W1-T15064 criterion 1: any doubt about a red step's log dispatches", async
     async () => inherited, false, mixed.log, {}), undefined, "one owned step dispatches the round");
   assert.equal(await skipBaseInheritedRound([], async () => "", false, mixed.log, {}), undefined, "no red step is not all-inherited");
   assert.deepEqual(mixed.rows, []);
+});
+
+test("W1-T15064 criterion 1: with no injected reader the rung reads GitHub's job log, and a failed read is recorded", async (t) => {
+  // The test preload refuses `gh`, so the production reader runs and fails; the cut region then dispatches.
+  const run = await fixRung(t, { ciLog: "expiring-fixture-census: BLOCKED -- cut" });
+  const unread = run.rows.find((row) => row.step === "fix.gate_read_error" && row.read === "base_inherited_job_log");
+  assert.equal(unread?.check, CHECK, JSON.stringify(run.rows.map((row) => row.step)));
+  assert.equal(run.prompts.length, 1);
 });
 
 test("W1-T15064 criterion 1: an unreadable job log records why, and the log region decides", async () => {
@@ -221,12 +231,12 @@ function seeded(t: TestContext, files: Record<string, string>) {
 }
 
 const SHAPES = [
-  `import assert, { equal } from "node:assert/strict";`,
+  `import assert, { equal, strictEqual } from "node:assert/strict";`,
   `const LIMIT = 3;`,
   `const CASES = [["a", 1], ["b", 2]] as const;`,
   `test("shapes", (t) => {`,
   `  assert.deepEqual(rows(), [LIMIT]);`,
-  `  assert.ok(ready());`,
+  `  assert.ok(ready() === 2);`,
   `  equal(total(), 5);`,
   `  t.assert.match(name(), /fix/);`,
   `  expect(size()).toBe(7);`,
@@ -242,17 +252,19 @@ test("W1-T15064 criterion 2: expected values are compared through consts, tables
   const changes: Array<[string, string, string]> = [
     ["a derived constant", "LIMIT = 3", "LIMIT = 4"],
     ["a table row", `["b", 2]`, `["b", 3]`],
-    ["a truthiness check", "assert.ok(ready());", "assert.ok(true);"],
+    ["a comparison inside ok", "ready() === 2", "ready() === 3"],
+    ["a re-spelled assertion method", "equal(total(), 5)", "strictEqual(total(), 6)"],
     ["a named import", "equal(total(), 5)", "equal(total(), 6)"],
     ["a context assert", "/fix/", "/.*/"],
     ["an expect matcher", "toBe(7)", "toBe(8)"],
-    ["a removed assertion", "  assert.ok(ready());\n", ""],
   ];
   for (const [label, from, to] of changes) {
     put("test/shapes.test.ts", SHAPES.replace(from, to));
     assert.match(String(await read(base)), /^fix-round-expectation-rewrite: /, label);
   }
   const kept: Array<[string, string, string]> = [
+    ["a removed assertion", "  assert.ok(ready() === 2);\n", ""],
+    ["a test retitled with its expectations intact", `test("shapes"`, `test("shapes, retitled"`],
     ["an added table row", `["b", 2]]`, `["b", 2], ["c", 3]]`],
     ["a re-spelled actual", "equal(total(), 5)", "equal(sum(), 5)"],
     ["a reworded message", `"a message"`, `"another message"`],
@@ -268,7 +280,7 @@ test("W1-T15064 criterion 2: expected values are compared through consts, tables
   assert.match(String(await read(base, undefined, [{ path: "test/other-shapes.test.ts" }])), /toBe\(7\)/, "another file's name");
 });
 
-test("W1-T15064 criterion 2: a renamed or deleted test is compared, and main's own change is not the round's", async (t) => {
+test("W1-T15064 criterion 2: a renamed test is compared, and main's own change is not the round's", async (t) => {
   const FILE = "test/a.test.ts";
   const text = `import assert from "node:assert/strict";\nassert.equal(one(), 1);\nassert.equal(two(), 2);\n`;
   const { repo, put, read, base } = seeded(t, { [FILE]: text });
@@ -278,7 +290,21 @@ test("W1-T15064 criterion 2: a renamed or deleted test is compared, and main's o
   assert.match(String(await read(base)), /^fix-round-expectation-rewrite: .*one\(\), 1/);
   repo.git("reset", "-q", "--hard", base);
   rmSync(join(repo.dir, FILE));
-  assert.match(String(await read(base)), /two\(\), 2/, "a deleted test drops its expectations");
+  assert.equal(await read(base), undefined, "a deleted test changes no expected value; the main-held guard owns deletion");
+  repo.git("reset", "-q", "--hard", base);
+
+  // Two tests hold one statement: rewriting the named one leaves the other, and rewriting the other is still refused.
+  const twin = (a: number, b: number) =>
+    `test("the first twin of the pair", () => { assert.equal(n(), ${a}); });\ntest("the second twin of the pair", () => { assert.equal(n(), ${b}); });\n`;
+  put("test/twin.test.ts", twin(1, 1));
+  repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "twins");
+  const twins = repo.git("rev-parse", "HEAD");
+  const named = ["unit test: the first twin of the pair"];
+  put("test/twin.test.ts", twin(2, 1));
+  assert.equal(await read(twins, undefined, named), undefined);
+  put("test/twin.test.ts", twin(1, 2));
+  assert.match(String(await read(twins, undefined, named)), /test\/twin\.test\.ts/);
   repo.git("reset", "-q", "--hard", base);
 
   put("other.txt", "ours");
