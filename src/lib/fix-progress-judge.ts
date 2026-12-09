@@ -855,6 +855,29 @@ const newestRoundIndex = (ledger: readonly Record<string, unknown>[], taskId: st
 export function priorRoundRuling(ledger: readonly Record<string, unknown>[], taskId: string | undefined, headSha: string): string | undefined {
   return stringValue(ledger[newestRoundIndex(ledger, taskId, headSha)]?.fix_outcome);
 }
+/** W1-T15900: true when the NEEDS_SCOPE round ending at `doneIndex` found every path it asked for already in the task's
+ *  files: fix.ts's own `already-declared` answer, or the amendment writer refusing the ask as `already-declared`. Any
+ *  other path a scope row of that round names keeps the ruling standing. A changed contract releases a hold anyway, so
+ *  the round's own reading of the files stands for the current one. */
+function rulingAsksOnlyDeclaredPaths(ledger: readonly Record<string, unknown>[], doneIndex: number): boolean {
+  const done = ledger[doneIndex]!;
+  const roundId = stringValue(done.round_id), runId = stringValue(done.run_id);
+  const declared = new Set<string>(), asked = new Set<string>();
+  for (let index = doneIndex - 1; index >= 0; index--) {
+    const row = ledger[index]!;
+    // The previous round of this run ends this one's rows.
+    if (row.step === "fix.done" && row.task_id === done.task_id && row.run_id === runId) break;
+    if (row.step !== "fix.scope_amendment" && row.step !== "fix.scope_needed") continue;
+    const inRound = row.round_id === undefined ? runId !== undefined && row.run_id === runId &&
+      row.task_id === done.task_id && row.head_sha === done.head_sha : row.round_id === roundId;
+    if (!inRound || !Array.isArray(row.paths)) continue;
+    const certifies = row.outcome === "already-declared" || (row.outcome === "refused" && row.reason === "already-declared");
+    for (const path of row.paths) (certifies ? declared : asked).add(String(path));
+    // Paths the writer was never asked for (untouched by the worker) were never shown declared.
+    if (Array.isArray(row.dropped_paths)) for (const path of row.dropped_paths) asked.add(String(path));
+  }
+  return declared.size > 0 && [...asked].every(path => declared.has(path));
+}
 export function priorRoundHold(ledger: readonly Record<string, unknown>[], facts: PriorRoundFacts): PriorRoundHold | undefined {
   if (facts.taskId === undefined) return undefined;
   const doneIndex = newestRoundIndex(ledger, facts.taskId, facts.headSha);
@@ -872,6 +895,8 @@ export function priorRoundHold(ledger: readonly Record<string, unknown>[], facts
     return { hold: "FLAKE", since, roundId, reason: `the last fix round at ${head} ruled FLAKE at ${since} and no required ` +
       "check has completed on this head since — no fix round until one does" };
   }
+  // W1-T15900: no amendment can grant scope the task already declares, so that ruling waits on nothing.
+  if (rulingAsksOnlyDeclaredPaths(ledger, doneIndex)) return undefined;
   const amendments = ledger.filter(row => row.step === "fix.scope_amendment" && row.task_id === facts.taskId);
   const amendmentKey = scopeAmendmentKey;
   const amendmentKeys = new Set(amendments.map(amendmentKey).filter(key => key !== undefined));

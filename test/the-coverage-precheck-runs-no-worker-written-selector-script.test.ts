@@ -125,7 +125,7 @@ test("the coverage precheck scopes a worker worktree with the harness selector a
       manifest: () => ({ thresholdMs: 10_000, files: { "test/census.test.ts": 100 } }),
     }));
     assert.equal(existsSync(fx.ranMarker), false, "the worktree's scripts/diff-class.mjs ran on the host");
-    assert.deepEqual(result, { outcome: "covered", reason: "1 scoped suite(s) cover every added src line", suites: 1 });
+    assert.deepEqual(result, { outcome: "covered", reason: "1 own and direct-importer suite(s) cover every added src line", suites: 1 });
     assert.ok(existsSync(fx.runnerEnv), "the worktree's coverage runner ran");
     const seen = JSON.parse(readFileSync(fx.runnerEnv, "utf8")) as Record<string, string>;
     for (const name of Object.keys(SECRETS)) assert.equal(seen[name], undefined, `${name} reached the worker's runner`);
