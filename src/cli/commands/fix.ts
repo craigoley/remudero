@@ -3368,7 +3368,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
   }
   const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false,
-    extra: { retry?: 1; dropped_paths?: string[] } = {}, pendingCatalog?: "ops",
+    extra: { retry?: 1; dropped_paths?: string[]; judged_on_request?: true } = {}, pendingCatalog?: "ops",
   ): Promise<ScopeAmendmentOutcome> => {
     let outcome: ScopeAmendmentOutcome;
     let catalog = pendingCatalog;
@@ -3377,7 +3377,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const trailers = [...body.matchAll(/^Remudero-Task:[ \t]*(\S+)[ \t]*$/gm)];
       const request: ScopeAmendmentRequest = { taskId: opts.taskId, prNumber: prNumber!, prUrl: opts.prUrl,
         headSha, paths, changedPaths, trailerTaskId: trailers.length === 1 ? trailers[0][1] : undefined,
-        headRef: opts.branch };
+        headRef: opts.branch, ...(extra.judged_on_request ? { mode: "judged-on-request" as const } : {}) };
       const params = {
         taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config,
         owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, prNumber: prNumber!,
@@ -7185,10 +7185,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             const changed = readWorkerChanged();
             // W1-T10900: requestScopeAmendment refuses the WHOLE ask when any one path is untouched by the worker's
             // diff (path-not-changed), and a refusal is not retried. Drop the untouched paths first and amend the
-            // rest; when nothing is touched the original ask stands, so the refusal stays named, not hidden.
+            // rest. W1-T15484: when nothing is touched yet, the ask is judged on the request (every other check applies)
+            // and opens one reviewed amendment, so the next round can edit the path.
             const touched = scopeAction.paths.filter((path) => changed.includes(path));
             const dropped = scopeAction.paths.filter((path) => !changed.includes(path));
-            if (touched.length === 0 || dropped.length === 0) return await amendScope(scopeAction.paths, changed, priorHeadSha, true, extra);
+            if (touched.length === 0) return await amendScope(scopeAction.paths, changed, priorHeadSha, true, { ...extra, judged_on_request: true });
+            if (dropped.length === 0) return await amendScope(scopeAction.paths, changed, priorHeadSha, true, extra);
             return await amendScope(touched, changed, priorHeadSha, true, { ...extra, dropped_paths: dropped });
           } catch (error) {
             const refused = { kind: "refused" as const, reason: "worker-diff-unreadable", detail: String(error) };
