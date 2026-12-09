@@ -45,6 +45,8 @@ const SHADOW_VERDICT_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEWER_SHADOW_VER
 /** `rmd review`'s row when a shadow pinned to a head finds its open pull request moved on: it judges nothing. */
 export const REVIEW_SHADOW_HEAD_MOVED_STEP = "review.shadow_head_moved";
 const SHADOW_HEAD_MOVED_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEW_SHADOW_HEAD_MOVED_STEP}`;
+/** `rmd review`'s row when its reviewer threw: its `error` says why a shadow gave no verdict. */
+const SHADOW_REVIEWER_ERROR_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}review.reviewer.error`;
 
 export type PairVerdict = "PASS" | "FAIL";
 
@@ -100,13 +102,16 @@ export function postedLiveReviewOf(row: Row): PostedLiveReview | undefined {
 /** The provider a live review on `provider` is shadowed on, or undefined when no pairing covers it. */
 export const shadowProviderOf = (provider: WorkerProviderId): WorkerProviderId | undefined => PAIRED_PROVIDER[provider];
 
-/** The model the newest live review on `provider` requested: the model a shadow on that provider is pinned to. */
+/** The model that served the newest live review on `provider` (routed, else served, else requested): a shadow's pin.
+ *  A live Codex review's requested model is its mount's Claude alias, which Codex cannot run. */
 export function latestModelOf(provider: WorkerProviderId, rows: readonly Row[]): string | undefined {
   let newest: { ts: string; model: string } | undefined;
   for (const row of rows) {
     if (row.step !== "review.posted" || typeof row.ts !== "string") continue;
-    const model = reviewedByModel(row);
-    if (model?.provider === provider && (newest === undefined || row.ts > newest.ts)) newest = { ts: row.ts, model: model.model };
+    const provenance = (row.evaluator_provenance ?? {}) as Row;
+    const model = [provenance.routedModel, provenance.servedModel, provenance.requestedModel]
+      .find((m): m is string => typeof m === "string" && m !== "");
+    if (provenance.provider === provider && model !== undefined && (newest === undefined || row.ts > newest.ts)) newest = { ts: row.ts, model };
   }
   return newest?.model;
 }
@@ -466,8 +471,9 @@ export function pairingRowOf(row: Row): Row {
   for (const key of ["ts", "step", "state", "pr_url", "head_sha", "review_attempt_id"]) if (key in row) out[key] = row[key];
   const provenance = row.evaluator_provenance;
   if (provenance !== null && typeof provenance === "object") {
-    const { provider, requestedModel } = provenance as Row;
-    out.evaluator_provenance = { provider, requestedModel };
+    const kept: Row = {};
+    for (const key of ["provider", "requestedModel", "routedModel", "servedModel"]) if (key in provenance) kept[key] = (provenance as Row)[key];
+    out.evaluator_provenance = kept;
   } else if ("evaluator_provenance" in row) out.evaluator_provenance = provenance;
   const verdict = row.decision_verdict;
   if (verdict !== null && typeof verdict === "object") {
@@ -485,7 +491,7 @@ export function pairingRowOf(row: Row): Row {
  *  in flight at once holding 96 MB of kept lines between them. */
 export async function readShadowPairRows(stateDir: string): Promise<Row[]> {
   shadowPairRotations ??= createLedgerRotationMemo((rows) => rows.flatMap((row) => typeof row.step === "string" && SHADOW_PAIR_STEPS.has(row.step) ? [pairingRowOf(row)] : []),
-    { holder: "review-shadow-pairs", durableDigest: { reducerVersion: "2" }, writeRetention: appendLedger });
+    { holder: "review-shadow-pairs", durableDigest: { reducerVersion: "3" }, writeRetention: appendLedger });
   const read = await readLedgerUnionRecordsMemoized(stateDir, shadowPairRotations, { step: SHADOW_PAIR_READ_STEPS, refuseIncomplete: true });
   if (!read.ok) throw new Error(`the ledger union under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
   return read.rows.flatMap((row) => Array.isArray(row) ? [] : [pairingRowOf(row)]);
@@ -533,7 +539,9 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; rep
       const code = await w.reviewCommand(String(prNumber), shadowReviewArgs(w.repo, model, live.headSha), {
         executionMode: "semantic", reviewAttemptId: attemptId, excludeProviders: WORKER_PROVIDER_IDS.filter((p) => p !== model.provider),
       });
-      return shadowReviewOutcome(live, model, await readCalibrationAttemptRows(stateDir, attemptId, sinceIso), { code });
+      const rows = await readCalibrationAttemptRows(stateDir, attemptId, sinceIso);
+      const failure = rows.findLast((r) => r.step === SHADOW_REVIEWER_ERROR_STEP)?.error;
+      return shadowReviewOutcome(live, model, rows, { code, ...(typeof failure === "string" ? { failure } : {}) });
     },
     log: (row) => appendLedger(w.ledgerPath, { run_id: w.runId, task_id: "REVIEWER-CALIBRATION", lane: "review", ...row, step: String(row.step) }),
     clock: systemClock,

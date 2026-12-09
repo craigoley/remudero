@@ -141,8 +141,9 @@ import {
   type RequiredCompanion,
   type PublishAbandonedFixOwnerAheadDeps,
   type FixRoundYield,
+  COVERAGE_BUILD_PUSH_SITE,
 } from "./cli/commands/run-task-verb.js";
-export { IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM, WORKER_ACTIVITY_LEDGER_STEP, WORKER_RUNAWAY_TURNS_LEDGER_STEP, FALLBACK_PUSH_EVIDENCE_ABSENT, ALREADY_SATISFIED_VERIFY_ATTEMPTS, ImplementBudgetBreach, PLAN_RECORD_ABSENT, RECON_MAX_TURNS, ManagedCheckoutRefreshRefusedError };
+export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM, WORKER_ACTIVITY_LEDGER_STEP, WORKER_RUNAWAY_TURNS_LEDGER_STEP, FALLBACK_PUSH_EVIDENCE_ABSENT, ALREADY_SATISFIED_VERIFY_ATTEMPTS, ImplementBudgetBreach, PLAN_RECORD_ABSENT, RECON_MAX_TURNS, ManagedCheckoutRefreshRefusedError };
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
 import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
@@ -11916,8 +11917,10 @@ export async function coveragePrecheck(wt: string, ports: CoveragePrecheckPorts 
       isUncovered: (output) => COVERAGE_UNCOVERED_HEADLINE.test(output),
       refusalText: coverageRefusalText,
       isMissingSf: (output) => COVERAGE_MISSING_SF.test(output),
-      rerun: site !== COVERAGE_FIX_PUSH_SITE ? undefined : async (suites, at) => {
+      // W1-T16405: the build's own push attributes a failure too; only the fix push refuses on it (coverageVerdictRefuses).
+      rerun: site !== COVERAGE_FIX_PUSH_SITE && site !== COVERAGE_BUILD_PUSH_SITE ? undefined : async (suites, at) => {
         const { boundMs } = boundOf(suites);
+        if (ports.rerun !== undefined) return ports.rerun(wt, suites, at, boundMs);
         if (at === "head") return { boundMs, r: await sandboxedCoverageNode(wt, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
         const tree = await (base ??= cutCoverageBase(wt));
         if (tree.reason !== undefined) return { boundMs, r: { status: null, output: "", timedOut: false, spawnError: tree.reason } };

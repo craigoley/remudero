@@ -23,6 +23,7 @@ import {
   narrowListing,
   type CoverageJudgement,
   type CoverageRun,
+  type SuiteRerun,
 } from "#src/lib/coverage-narrow.js";
 import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isolation.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
@@ -30,7 +31,9 @@ import type { GitHub } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs, WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import {
+  COVERAGE_BUILD_PUSH_SITE,
   coveragePrecheck,
+  coveragePushRefusal,
   pushFixRoundPrechecked,
   runTask,
   type CoveragePrecheckPorts,
@@ -354,4 +357,91 @@ test("W1-T5309: the fix rung's push stays advisory on an uncovered-narrow head",
     (wt, _branch, sha) => void pushed.push(`${wt}@${sha}`));
   assert.deepEqual(pushed, ["/w@abc"], "the fix round's head is pushed with no repair");
   assert.equal(logged[0]?.outcome, "uncovered-narrow");
+});
+
+// ── W1-T16405: the implement push names a failing suite of its own and repairs it once ──
+
+const FEATURE_SUITE = "test/feature.test.ts";
+const tapFailure = (file: string) =>
+  ["not ok 1 - adds two numbers", "  ---", "  duration_ms: 1.2", `  location: '/wt/${file}:3:1'`, "  failureType: 'testCodeFailure'", "  ..."].join("\n");
+const instrumentedFailure: CoverageRunResult = {
+  status: 1,
+  output: [tapFailure(FEATURE_SUITE), "diff-coverage-local: the instrumented suite exited 1 -- lcov was still checked above; this is a real test failure, not necessarily a coverage gap."].join("\n"),
+  timedOut: false,
+};
+const rerunFails: SuiteRerun = { boundMs: 5000, r: { status: 1, output: tapFailure(FEATURE_SUITE), timedOut: false } };
+const rerunPasses: SuiteRerun = { boundMs: 5000, r: { status: 0, output: "ok 1 - adds two numbers", timedOut: false } };
+
+/** The narrow pass's own suite fails at the head; the reach is 2000 suites, too wide to run. */
+function failingSuitePorts(reruns: { head: SuiteRerun; base: SuiteRerun }, first: CoverageRunResult = instrumentedFailure): { ports: CoveragePrecheckPorts; reruns: string[] } {
+  const asked: string[] = [];
+  return {
+    reruns: asked,
+    ports: {
+      changedFiles: () => ["src/feature.ts"],
+      narrow: async () => [FEATURE_SUITE],
+      select: () => offlineSelection(wide(2000)),
+      manifest: () => ({ thresholdMs: 5000, files: {} }),
+      run: () => first,
+      rerun: async (_wt, suites, at) => {
+        asked.push(`${at} ${suites.join(" ")}`);
+        return at === "head" ? reruns.head : reruns.base;
+      },
+    },
+  };
+}
+
+test("W1-T16405 criterion 1: at the build's push a narrow suite failing at the head both ways and passing at its merge base is tests-failed, never refused", async () => {
+  const { ports, reruns } = failingSuitePorts({ head: rerunFails, base: rerunPasses });
+  const result = await coveragePrecheck("/wt", ports, COVERAGE_BUILD_PUSH_SITE);
+  assert.equal(result.outcome, "tests-failed", `the failure is named, not unavailable: ${JSON.stringify(result)}`);
+  if (result.outcome !== "tests-failed") return;
+  assert.deepEqual(result.failing, [FEATURE_SUITE]);
+  assert.deepEqual(reruns, [`head ${FEATURE_SUITE}`, `merge-base ${FEATURE_SUITE}`]);
+  const logged: Array<Record<string, unknown> | undefined> = [];
+  assert.equal(coveragePushRefusal(result, (_s, extra) => void logged.push(extra), COVERAGE_BUILD_PUSH_SITE), undefined, "the build's push is never refused");
+  assert.deepEqual([logged[0]?.site, logged[0]?.outcome, logged[0]?.refused, logged[0]?.failing], [COVERAGE_BUILD_PUSH_SITE, "tests-failed", false, [FEATURE_SUITE]]);
+  // Control: with no site (as the build's push called it before), the same head reads unavailable and re-runs nothing.
+  const unsited = failingSuitePorts({ head: rerunFails, base: rerunPasses });
+  assert.equal((await coveragePrecheck("/wt", unsited.ports)).outcome, "unavailable");
+  assert.deepEqual(unsited.reruns, []);
+});
+
+test("W1-T16405 criterion 2: a failing suite at the build's push takes one repair attempt, then the branch pushes", async () => {
+  const stage = buildStage();
+  try {
+    const run = await drive(stage, failingSuitePorts({ head: rerunFails, base: rerunPasses }).ports);
+    assert.equal(run.error, undefined, `the run must not throw: ${String((run.error as Error)?.message)}`);
+    assert.equal(run.fixCalls.length, 1, "exactly one repair attempt, before any PR exists");
+    assert.ok(String(run.fixCalls[0]!.prompt).includes(`${FEATURE_SUITE}: adds two numbers`), "the worker is handed the failing suite and test");
+    assert.equal(stage.hookLog()[0], `accepted ${run.built[0]}`, "the repair changed nothing, and the head pushed anyway");
+    assert.deepEqual(rowsOf(run.rows, "push.coverage_precheck").map((r) => [r.site, r.outcome, r.refused]), [["fallback_push", "tests-failed", false]]);
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test("W1-T16405 criterion 3: a suite that cannot be judged at the build's push reads as before and takes no repair", async (t) => {
+  const cases: Array<{ name: string; head: SuiteRerun; base: SuiteRerun; first?: CoverageRunResult }> = [
+    { name: "passes its uninstrumented retry", head: rerunPasses, base: rerunPasses },
+    { name: "fails at the merge base too", head: rerunFails, base: rerunFails },
+    { name: "the merge-base run times out", head: rerunFails, base: { boundMs: 5000, r: { status: null, output: "", timedOut: true } } },
+    { name: "the instrumented run times out", head: rerunFails, base: rerunPasses, first: { status: null, output: "", timedOut: true } },
+  ];
+  for (const c of cases) {
+    await t.test(c.name, async () => {
+      const result = await coveragePrecheck("/wt", failingSuitePorts({ head: c.head, base: c.base }, c.first).ports, COVERAGE_BUILD_PUSH_SITE);
+      assert.equal(result.outcome, "unavailable", JSON.stringify(result));
+    });
+  }
+  const stage = buildStage();
+  try {
+    const run = await drive(stage, failingSuitePorts({ head: rerunPasses, base: rerunPasses }).ports);
+    assert.equal(run.error, undefined, `the run must not throw: ${String((run.error as Error)?.message)}`);
+    assert.equal(run.fixCalls.length, 0, "no repair for a suite that passes uninstrumented");
+    assert.equal(stage.hookLog()[0], `accepted ${run.built[0]}`);
+    assert.deepEqual(rowsOf(run.rows, "push.coverage_precheck").map((r) => [r.site, r.outcome]), [["fallback_push", "unavailable"]]);
+  } finally {
+    stage.cleanup();
+  }
 });

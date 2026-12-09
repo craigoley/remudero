@@ -90,7 +90,7 @@ import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
 import type { MergeConflictEvidence } from "../../lib/merge-state.js";
 import { runStepsAsync, runStepsSync, step } from "../../lib/git-push.js";
-import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
+import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS, judgeResolutionKeepsThePr, RESOLUTION_EMPTIED_DIFF_REASON } from "../../lib/fix-fence.js";
 import { assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { extractRefusal, refusalExcerptForNeedsDesign, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
@@ -3526,6 +3526,38 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       (args, input) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { input, maxBuffer: 1 << 26 }),
       { priorHead: review.headSha, nextHead: headSha, declaredFiles: opts.task.files ?? [] });
   };
+  // W1-T15466: every rung push is judged against the PR's head before the round, never the worktree's own start,
+  // which can already hold an unpushed emptied commit. An unreadable diff is named and pushes as before.
+  const refuseEmptiedDiff = async (headSha: string | undefined, site: string): Promise<FixRungOutcome | undefined> => {
+    if (headSha === undefined) return undefined;
+    const priorHead = currentPrHeadSha;
+    const verdict = await judgeResolutionKeepsThePr(
+      args => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }), { priorHead, nextHead: headSha });
+    if (verdict.kind === "unread") {
+      deps.log("fix.round_commits_read_error", { site: "rung.resolution_diff", head_sha: priorHead, error: verdict.error.slice(0, 500) });
+    }
+    if (verdict.kind !== "emptied") return undefined;
+    const reason = RESOLUTION_EMPTIED_DIFF_REASON;
+    roundCommentContext = undefined;
+    roundPushFailure = { landed: false, outcome: "refused", reason };
+    deps.log("fix.commit_refused", { site, head_sha: priorHead, candidate_head_sha: headSha, reason,
+      emptied_files: verdict.priorFiles.slice(0, COMMIT_REFUSED_PATH_CAP), emptied_file_count: verdict.priorFiles.length });
+    // The strike push writes its own fix.done; the generator push has no other.
+    if (site === "rung.generator_fix") deps.log("fix.done", { site, head_sha: priorHead, subtype: "commit_refused" });
+    const issueUrl = await escalateForTask({ class: "BLOCKED", taskId: opts.taskId, runId: opts.runId, headSha: priorHead,
+      cause: escalationCause(currentMergeConflict !== undefined, noReviewYet),
+      summary: `fix round would have emptied the PR's diff — ${opts.prUrl}`,
+      detail: `${opts.prUrl}: the round's head ${headSha} changes no file against main, while ${priorHead} changed ` +
+        `${verdict.priorFiles.length}. Nothing was pushed (${reason}). Files the PR would lose:\n\n` +
+        renderEscalationEvidence(verdict.priorFiles, (path) => `- ${path}`, true),
+      options: [{ label: "rebuild", detail: "rebuild the task's change on current main, then replace or close this PR." },
+        { label: "close", detail: "close the PR if main already carries its change." }],
+      recommendation: "rebuild" },
+      { issues: deps.escalationIssues ?? deps.issues, ledgerPath: deps.ledgerPath, runId: opts.runId, judge: escalationJudge });
+    deps.log("fix.exhausted", { strikes, issue_url: issueUrl, reason });
+    deps.say(`fix rung: push refused (${reason}) — escalated: ${issueUrl}`);
+    return { outcome: "escalated", review, strikes, retriggers, reason, issueUrl };
+  };
   const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string): Promise<FixRungOutcome | "refused" | undefined> => {
     roundPushFailure = undefined;
     roundPushReceipt = undefined;
@@ -3548,6 +3580,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.say(`fix rung: standing down before push — ${prePushStandDown.reason}`);
       return { outcome: "stood_down", review, strikes, retriggers, reason: prePushStandDown.reason, standDownReason: prePushStandDown.reason };
     }
+    const emptied = await refuseEmptiedDiff(headSha, site);
+    if (emptied) return emptied;
     try {
       handedCheckEvidence = undefined;
       const selfServe = await selfServeRound(headSha);
@@ -6565,6 +6599,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         logFixDoneRow(pushedHeadSha, undefined, landing,
           { ...kept, ci_wait_holds_claim: true, round_started_at_ms: fixRoundStartedAtMs });
         if (!pushedByThisRound(pushedHeadSha)) recordFixLearningsOutcome("no_push");
+      } else if (!landing.landed && landing.reason === RESOLUTION_EMPTIED_DIFF_REASON) {
+        // A commit refusal, not a failed push: the landing fields would rename the row `push_failed`.
+        logFixDone(undefined, "commit_refused", undefined, { fix_outcome: "NOT_LANDED", worker_fix_outcome: outcome?.kind ?? "unstated" });
       } else logFixDone(pushedHeadSha, undefined, landing);
       if (!landing.landed) deps.log("fix.strike_refunded", { strike: attempt, head_sha: priorHeadSha, reason: "push-not-landed", push_outcome: landing.outcome });
     };

@@ -50,7 +50,7 @@ test("shadow pair read criterion 2: a kept review.posted row holds only the fiel
     const rows = await readShadowPairRows(fx.dir);
     const expected = (head: string) => ({
       ts: full.ts, step: "review.posted", state: "failure", pr_url: full.pr_url, head_sha: head, review_attempt_id: "att-1",
-      evaluator_provenance: { provider: "codex", requestedModel: "m-1" }, decision_verdict: { criteria: [{ claim: "c1", met: false }] },
+      evaluator_provenance: { provider: "codex", requestedModel: "m-1", servedModel: "m-1-served" }, decision_verdict: { criteria: [{ claim: "c1", met: false }] },
     });
     assert.deepEqual(rows.sort((a, b) => String(a.head_sha).localeCompare(String(b.head_sha))), [expected("abc"), expected("live")]);
     assert.ok(postedLiveReviewOf(full) !== undefined, "positive control: the full row is a pairable live review");
