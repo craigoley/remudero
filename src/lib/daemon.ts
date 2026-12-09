@@ -203,6 +203,7 @@ import {
 } from "./arm-auto-merge.js";
 // Pure shared gate; dispatch-governor.ts explains why drain.ts cannot share it from here (W1-T342).
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
+import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
 import { assertRunnable, readTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
 import { resolveReleases, closedUnmergedRunBranchRefs, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
@@ -1813,6 +1814,8 @@ export interface DaemonDeps {
   /** W1-T11769: the origin/main commit of the primary plan, read once per tick. `undefined` means the commit is unknown. */
   primaryPlanCommit?: () => string | undefined;
   repositoryMaintenance?: (context: { activeLanes: number; disk: "healthy" | "low" | "unknown"; queueBusy: boolean }) => Promise<void>;
+  /** W1-T15897: plans the next tasks of a drained target. Absent: a drained daemon idles as before. */
+  drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
   /** Only a supervised dedicated daemon may exit into the shell's 30-minute zero-token probe. */
   idleStarvedSupervised?: boolean;
   /** Complete, readable target-repo PR board count; undefined or throw means unknown, never empty. */
@@ -5237,6 +5240,29 @@ export async function runDaemon(
       log(ALERT_POLL_STEP, { repo: repository, ...report });
     } catch (error) {
       log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
+    }
+  };
+  let drainedQueueSignature: string | undefined;
+  const logDrainedQueue = (row: Record<string, unknown>): void => {
+    const signature = JSON.stringify(row);
+    if (signature === drainedQueueSignature) return;
+    drainedQueueSignature = signature;
+    log("product_plan.drained_queue", { ...row, dispatchable: 0, open_prs: 0 });
+  };
+  /** Called with nothing dispatchable. True while its plan run is live or due, so the idle exit waits for it. */
+  const planDrainedQueue = async (planned: Plan, isMerged: MergedSet, admissionHold: () => string | undefined): Promise<boolean> => {
+    try {
+      // An unknown PR board or merge credit is not a drained queue.
+      if (deps.confirmedOpenPrCount?.() !== 0 || deps.pendingKicks?.().length || deps.pendingPrActions?.().length) return false;
+      if (planned.tasks.some((task) => deps.isCreditIndeterminate?.(task.id))) return false;
+      const merged = planned.tasks.filter((task) => isMerged(task.id)).map(({ id, title }) => ({ id, title }));
+      const { hold, repeat, ...row } = await deps.drainedQueuePlan!({ merged, admissionHold });
+      if (repeat) drainedQueueSignature = JSON.stringify(row);
+      else logDrainedQueue(row);
+      return hold;
+    } catch (error) {
+      logDrainedQueue({ instance: deps.targetRepo, outcome: "refused", reason: String((error as Error)?.message ?? error) });
+      return false;
     }
   };
   let headroomTick = 0;
@@ -10676,6 +10702,7 @@ export async function runDaemon(
       flushLifetimePressure();
       ticks++;
       log("daemon.idle", { tick: ticks, poll_interval_ms: pollIntervalMs });
+      let dispatchableNow: number;
       {
         // Dispatchable = queued and unmerged, less what eligibility filtered for a reason other than "already
         // merged" (which `isMerged` already removed). An estimate: it can only over-count, never hide work.
@@ -10685,7 +10712,7 @@ export async function runDaemon(
           0,
         );
         const queuedUnmerged = planForBatch.tasks.filter((t) => t.status === "queued" && !isMerged(t.id)).length;
-        const dispatchableNow = Math.max(0, queuedUnmerged - filtered);
+        dispatchableNow = Math.max(0, queuedUnmerged - filtered);
         // W1-T10423: empty selection with dispatchable work records its own refusal reason as the hold.
         if (dispatchableNow > 0 && idleLaneTickCause === undefined && idleLaneTickHold === undefined) {
           const refused: Record<string, number> = { "passed-over-for-overlap": tickPassedOver.size, "priority-deferred": tickDeferredForPriority.size, "open-pr": tickOpenPr.size };
@@ -10766,12 +10793,19 @@ export async function runDaemon(
       }
       // Before the idle-starved exit, which a dedicated target daemon takes on the tick it runs dry.
       await held("alert_poll", pollAlertsWhenIdle());
+      const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow === 0 && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
+        if (!spendThisTick) return "boot_cadences_deferred";
+        const admission = holdWorkerAdmission("drained_queue_plan");
+        if (admission) return admission.reason;
+        const verdict = checkDispatchGovernors(deps, dailyCostCeilingUsd);
+        return verdict && `governor:${verdict.kind}`;
+      }));
       // The ordinary zero-dispatch state also includes queue holds, failed credit reads, released
       // human tasks, and in-flight PR work. None is proof of an exhausted queue. The strict gate
       // below requires a complete PR observation and no structurally unblocked task.
       // Only a supervised dedicated instance takes this exit: the self-hosting daemon's other
       // cadences can generate work without a plan edit or a new PR.
-      if (deps.idleStarvedSupervised && !sweepLiveness.inFlight && deps.confirmedOpenPrCount && deps.isCreditIndeterminate && deps.readLedgerLines) {
+      if (deps.idleStarvedSupervised && !drainedPlanHolds && !sweepLiveness.inFlight && deps.confirmedOpenPrCount && deps.isCreditIndeterminate && deps.readLedgerLines) {
         try {
           const openCount = deps.confirmedOpenPrCount();
           if (openCount === 0 && !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
