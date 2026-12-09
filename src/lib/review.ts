@@ -1053,6 +1053,9 @@ export interface ReviewVerdict {
    *  unmarked entries never fire. Non-empty FORCES `state` to `"failure"`, and UNLIKE {@link unwiredAdvisories} it
    *  BLOCKS from day one. TRAP: #1302 appended a bare `## … RULING:` header in neither genre (#1303). */
   unprovenancedDecisionsEntries?: string[];
+  /** W1-T14672: every numeric test bound this diff weakened (finding `weakened-test-bound`), each with the PR body's
+   *  quoted measured `reason` when it states one. Present only when non-empty; one WITHOUT a reason FORCES failure. */
+  weakenedTestBounds?: WeakenedTestBound[];
   /** W1-T4389: ids this diff ADDS that `origin/main` declares in ANOTHER plan file; non-empty FORCES failure. */
   taskIdCollisions?: TaskIdCollision[];
   /** W1-T4414: added ids whose reservation is absent, held by another branch, or unreadable; non-empty FORCES failure. */
@@ -6758,6 +6761,157 @@ function unwiredAdvisoriesFor(
   return { advisories: out, reachabilityScanned };
 }
 
+// ── Weakened test bounds (W1-T14672) ───────────────────────────────────────
+
+/** One numeric bound a diff WEAKENED inside an existing test: a lower bound lowered, an upper bound raised, or a
+ *  timeout raised. `file`/`line` locate the NEW line; `reason` is the PR body's quoted measured reason, when it
+ *  states one for exactly this bound. Wreckterra #28: a fix round took 0.9 to 0.7 and 120 s to 360 s, and review
+ *  passed 5/5 because nothing read the bar itself. */
+export interface WeakenedTestBound {
+  file: string;
+  line: number;
+  kind: "assertion" | "timeout";
+  matcher: string;
+  oldValue: number;
+  newValue: number;
+  reason?: string;
+}
+
+const BOUND_NUM = String.raw`(?:\d[\d_]*(?:\.\d+)?|\.\d+)`;
+const BOUND_NUM_EXPR = String.raw`${BOUND_NUM}(?:\s*\*\s*${BOUND_NUM})*`;
+const BOUND_MATCHER_RE = new RegExp(
+  String.raw`\.(toBeGreaterThanOrEqual|toBeGreaterThan|toBeLessThanOrEqual|toBeLessThan)\(\s*(-?${BOUND_NUM})\s*\)`, "g");
+const BOUND_COMPARE_RE = new RegExp(
+  String.raw`(?<![=<>!-])(>=|<=|>|<)(?![=>])\s*(-?${BOUND_NUM})(?=\s*(?:[,)]|&&|\|\|))`, "g");
+const BOUND_TIMEOUT_RE = new RegExp(String.raw`[tT]imeout(?:Ms)?\s*[:(=]\s*(${BOUND_NUM_EXPR})`, "g");
+const BOUND_TIMEOUT_ARG_RE = new RegExp(String.raw`^\s*\}\s*,\s*(${BOUND_NUM_EXPR})\s*\)\s*;?\s*$`);
+
+interface BoundMatch { kind: "assertion" | "timeout"; matcher: string; value: number; start: number; end: number; lower: boolean }
+
+const boundValue = (text: string): number =>
+  text.split("*").reduce((product, part) => product * Number(part.replace(/_/g, "").trim()), 1);
+
+/** Every bound on one line, ordered by position. An assertion's matcher says which side is the weak one. */
+function boundsOnLine(text: string): BoundMatch[] {
+  const found: BoundMatch[] = [];
+  const at = (m: RegExpExecArray, group: number): { start: number; end: number } => {
+    const start = m.index + m[0].lastIndexOf(m[group]!);
+    return { start, end: start + m[group]!.length };
+  };
+  for (const m of text.matchAll(BOUND_MATCHER_RE)) {
+    found.push({ kind: "assertion", matcher: m[1]!, value: boundValue(m[2]!), ...at(m, 2), lower: m[1]!.startsWith("toBeGreater") });
+  }
+  if (/\bassert\b/.test(text)) {
+    for (const m of text.matchAll(BOUND_COMPARE_RE)) {
+      found.push({ kind: "assertion", matcher: m[1]!, value: boundValue(m[2]!), ...at(m, 2), lower: m[1]!.startsWith(">") });
+    }
+  }
+  for (const m of text.matchAll(BOUND_TIMEOUT_RE)) {
+    found.push({ kind: "timeout", matcher: "timeout", value: boundValue(m[1]!), ...at(m, 1), lower: false });
+  }
+  const arg = BOUND_TIMEOUT_ARG_RE.exec(text);
+  if (arg) found.push({ kind: "timeout", matcher: "timeout", value: boundValue(arg[1]!), ...at(arg, 1), lower: false });
+  return found.sort((a, b) => a.start - b.start);
+}
+
+/** The line with each bound's number masked: two lines with one template differ only in their bound values. */
+function boundTemplate(text: string, bounds: BoundMatch[]): string {
+  let out = "";
+  let from = 0;
+  for (const b of bounds) {
+    out += text.slice(from, b.start) + "#";
+    from = b.end;
+  }
+  return (out + text.slice(from)).trim();
+}
+
+/** W1-T14672 INVARIANT a-lowered-bar-is-named: each numeric bound this diff weakens in an EXISTING test line, as a
+ * REMOVED line and an ADDED line in one change block whose text differs only in the bound's value. A new test has no
+ * removed twin and a tightened bound is the other direction, so neither is ever named. Only test files are read. */
+export function weakenedTestBoundsInDiff(diff: string): WeakenedTestBound[] {
+  const out: WeakenedTestBound[] = [];
+  let file = "";
+  let oldLeft = 0;
+  let newLeft = 0;
+  let newLine = 0;
+  let dels: string[] = [];
+  let adds: { text: string; line: number }[] = [];
+  const flush = (): void => {
+    if (isTestPath(file) && !isFixtureDataPath(file)) {
+      const pending = dels.map((text) => ({ text, bounds: boundsOnLine(text) })).filter((d) => d.bounds.length > 0);
+      for (const add of adds) {
+        const bounds = boundsOnLine(add.text);
+        if (bounds.length === 0) continue;
+        const template = boundTemplate(add.text, bounds);
+        const twin = pending.findIndex((d) => boundTemplate(d.text, d.bounds) === template);
+        if (twin < 0) continue;
+        const old = pending.splice(twin, 1)[0]!.bounds;
+        bounds.forEach((b, i) => {
+          const was = old[i]!.value;
+          if (b.kind === "timeout" ? b.value > was : b.lower ? b.value < was : b.value > was) {
+            out.push({ file, line: add.line, kind: b.kind, matcher: b.matcher, oldValue: was, newValue: b.value });
+          }
+        });
+      }
+    }
+    dels = [];
+    adds = [];
+  };
+  for (const raw of diff.split("\n")) {
+    if (oldLeft <= 0 && newLeft <= 0) {
+      flush();
+      if (raw.startsWith("diff --git")) {
+        file = diffGitHeaderPaths(raw)?.[1] ?? "";
+      } else if (raw.startsWith("+++ ")) {
+        const target = raw.slice(4).trim();
+        if (target !== "/dev/null" && !target.startsWith('"')) file = target.replace(/^b\//, "");
+      } else {
+        const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(raw);
+        if (hunk) {
+          oldLeft = hunk[1] === undefined ? 1 : Number(hunk[1]);
+          newLeft = hunk[3] === undefined ? 1 : Number(hunk[3]);
+          newLine = Number(hunk[2]);
+        }
+      }
+      continue;
+    }
+    if (raw.startsWith("\\")) continue;
+    if (raw.startsWith("-")) {
+      dels.push(raw.slice(1));
+      oldLeft--;
+    } else if (raw.startsWith("+")) {
+      adds.push({ text: raw.slice(1), line: newLine++ });
+      newLeft--;
+    } else {
+      flush();
+      oldLeft--;
+      newLeft--;
+      newLine++;
+    }
+  }
+  flush();
+  return out;
+}
+
+/** A body line `Weakened-Test-Bound: <file>:<line> — <reason>` stating why the OLD bound was wrong. The reason must
+ *  be a measurement: at least three words and a digit, so "CI is slow" never clears it. */
+const WEAKENED_BOUND_REASON_RE = /^\s*(?:[-*]\s+)?weakened-test-bound:\s*(\S+?)\s*(?:[—–-]+\s+|\s+)(.+?)\s*$/i;
+
+/** {@link weakenedTestBoundsInDiff}, each annotated with the quoted measured reason the report states for it. */
+export function weakenedTestBoundFindings(diff: string, report: string): WeakenedTestBound[] {
+  const bounds = weakenedTestBoundsInDiff(diff);
+  if (bounds.length === 0) return bounds;
+  const reasons = new Map<string, string>();
+  for (const line of report.split("\n")) {
+    const m = WEAKENED_BOUND_REASON_RE.exec(line);
+    if (m && /\d/.test(m[2]!) && m[2]!.split(/\s+/).length >= 3) reasons.set(m[1]!, m[2]!);
+  }
+  return bounds.map((b) => {
+    const reason = reasons.get(`${b.file}:${b.line}`);
+    return reason === undefined ? b : { ...b, reason };
+  });
+}
+
 // ── DECISIONS.md entry provenance floor (W1-T352) ──────────────────────────
 
 /** The one file this floor watches — never any other markdown file's headers. */
@@ -7254,6 +7408,9 @@ export function judgeReview(
   // W1-T352 (DECISIONS.md entry provenance floor): see {@link ReviewVerdict.unprovenancedDecisionsEntries}'s doc —
   // BLOCKING, unlike the W1-T322 advisory floor computed right below it.
   const unprovenancedDecisionsEntries = decisionsEntryProvenanceViolations(evidence.diff);
+  // W1-T14672: a lowered bar is named; one with no measured reason in the body fails the review.
+  const weakenedTestBounds = weakenedTestBoundFindings(evidence.diff, evidence.report);
+  const weakenedUnexplained = weakenedTestBounds.filter((b) => b.reason === undefined);
 
   // W1-T322 (SHIPS-UNWIRED advisory floor): computed alongside the structural checks above but folded into NEITHER
   // `state` NOR `floorState` below — see {@link ReviewVerdict.unwiredAdvisories}'s doc (until W1-T323's measured flip).
@@ -7301,7 +7458,8 @@ export function judgeReview(
     idOwnershipFails ||
     changesetContradictions.length > 0 ||
     refusalContradictions.length > 0 ||
-    unprovenancedDecisionsEntries.length > 0;
+    unprovenancedDecisionsEntries.length > 0 ||
+    weakenedUnexplained.length > 0;
   // W1-T4414: an unreadable reservation is never a pass; alone, it is WITHHELD rather than posted.
   const state: ReviewState = cannotEvaluate ? "pending" : failsWithoutUnknown || idOwnershipUnknown ? "failure"
     : inconclusiveLoad ? "pending" : "success";
@@ -7329,7 +7487,8 @@ export function judgeReview(
     idOwnership.length > 0 ||
     changesetContradictions.length > 0 ||
     refusalContradictions.length > 0 ||
-    unprovenancedDecisionsEntries.length > 0
+    unprovenancedDecisionsEntries.length > 0 ||
+    weakenedUnexplained.length > 0
       ? "failure"
       : inconclusiveLoad ? "pending" : "success";
 
@@ -7369,7 +7528,8 @@ export function judgeReview(
   // degradation for a PR with nothing executable to point at. W1-T2221: `planOnly` is consulted BEFORE `capped`, so a
   // plan-only diff whose declared proof path happened to resolve and RUN still reaches that summary.
   const structuralFailure = noCriteria || criteriaTampered || idCollisions.length > 0 || idOwnership.length > 0 ||
-    changesetContradictions.length > 0 || refusalContradictions.length > 0 || unprovenancedDecisionsEntries.length > 0;
+    changesetContradictions.length > 0 || refusalContradictions.length > 0 || unprovenancedDecisionsEntries.length > 0 ||
+    weakenedUnexplained.length > 0;
   const onlyPlanLintFailed = unmetForState.length === 0 && !testTheater && !structuralFailure;
   const generalFailureSummary = failSummary(
     visibleCriteria(unmetForState).map((v) => v.claim),
@@ -7383,6 +7543,7 @@ export function judgeReview(
     refusalContradictions,
     idCollisions,
     idOwnership,
+    weakenedUnexplained,
   );
   const summary =
     state === "pending"
@@ -7447,6 +7608,7 @@ export function judgeReview(
       ? { instrumentPaths: instrumentEntanglement.instrumentPaths, srcPaths: instrumentEntanglement.srcPaths }
       : undefined,
     unprovenancedDecisionsEntries,
+    ...(weakenedTestBounds.length > 0 ? { weakenedTestBounds } : {}),
     taskIdCollisions: idCollisions,
     taskIdOwnership: idOwnership,
     ...(idOwnershipUnknown && !failsWithoutUnknown ? { taskIdOwnershipWithheld: summary } : {}),
@@ -9489,6 +9651,7 @@ export function failSummary(
   refusalContradictions: RefusalContradiction[] = [],
   idCollisions: TaskIdCollision[] = [], // W1-T4389: LAST so positional callers are unchanged
   idOwnership: TaskIdOwnershipFinding[] = [], // W1-T4414: after it, for the same reason
+  weakenedTestBounds: WeakenedTestBound[] = [], // W1-T14672: LAST, same reason
 ): string {
   if (noCriteria) return `${FAIL_PREFIX}no acceptance criteria to judge (fail closed)`;
   if (criteriaTampered) {
@@ -9553,6 +9716,14 @@ export function failSummary(
       `${FAIL_PREFIX}DECISIONS.md entry added with no provenance mark: "${first}"${more} — needs ` +
       `"Chosen (RECOMMENDED, auto)" or an operator-attribution line (e.g. "Operator-authored")`
     );
+  }
+  if (weakenedTestBounds.length > 0) {
+    const first = weakenedTestBounds[0]!;
+    const more = weakenedTestBounds.length > 1 ? ` (+${weakenedTestBounds.length - 1} more)` : "";
+    const tail = `${more} — body needs a measured reason`;
+    const head = `${FAIL_PREFIX}weakened-test-bound `;
+    const named = `${first.file.slice(first.file.lastIndexOf("/") + 1)}:${first.line} ${first.matcher} ${first.oldValue}->${first.newValue}`;
+    return `${head}${clipTo(named, STATUS_DESC_MAX - head.length - tail.length)}${tail}`;
   }
   if (unmetClaims.length === 0 && hiddenUnmetCount > 0) {
     return (
