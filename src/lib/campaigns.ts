@@ -1,0 +1,128 @@
+/**
+ * W1-T15819 — a campaign record fans ONE spec out into one task per selected managed repo (MASTER-PLAN §3A).
+ *
+ * A campaign names an id, a spec, an acceptance template, a selector over `.remudero/managed-repos.json` and a per-repo
+ * opt-out. {@link resolveCampaignRepos} turns that into the managed repos it selects, minus the opt-outs.
+ *
+ * SHADOW FIRST: {@link campaignShadowPass} resolves the selector and records what it WOULD file — one ledger row and one
+ * digest naming every per-repo shard, with whether the repo has a row in `contracts/target-profiles.json` — and files
+ * nothing. This module has no filing path at all; promotion to real filing is a separate, later task after one shadow
+ * week. It loosens no gate and adds no cap.
+ */
+import { join } from "node:path";
+import { z } from "zod";
+import { appendLedger, type LedgerLine } from "./ledger.js";
+import { loadManagedRepos, type ManagedRepo } from "./managed-repos.js";
+import { targetProfileFor } from "./target-profiles.js";
+
+const text = z.string().min(1);
+const repoName = z.string().regex(/^[^/\s]+\/[^/\s]+$/, 'expected "owner/repo"');
+
+/** Which managed repos a campaign selects. Neither key present selects every managed repo; otherwise a repo is selected
+ *  when its owner is in `owners` OR its `owner/repo` is in `repos`. A listed repo that is not managed is never selected. */
+const selector = z.strictObject({
+  owners: z.array(text).optional(),
+  repos: z.array(repoName).optional(),
+});
+
+const campaignRecord = z.strictObject({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, "campaign id: lower-case letters, digits and hyphens"),
+  spec: text,
+  /** The acceptance template each per-repo shard inherits. */
+  acceptance: text,
+  selector,
+  /** `owner/repo` entries that never receive a shard, however the selector reads. */
+  optOut: z.array(repoName).default([]),
+});
+
+export type CampaignSelector = z.infer<typeof selector>;
+export type CampaignRecord = z.infer<typeof campaignRecord>;
+
+/** Validate a campaign record; an invalid one throws, and nothing downstream reads a half-valid campaign. */
+export function parseCampaign(input: unknown): CampaignRecord {
+  return campaignRecord.parse(input);
+}
+
+export const repoKey = (r: ManagedRepo): string => `${r.owner}/${r.repo}`;
+
+export interface CampaignSelection {
+  /** Selected and not opted out, in managed-repos.json order. */
+  repos: ManagedRepo[];
+  /** Selected by the selector but removed by the opt-out, in managed-repos.json order. */
+  optedOut: ManagedRepo[];
+}
+
+/** The managed repos a campaign selects, minus its opt-outs. `managed` is `.remudero/managed-repos.json`'s set. */
+export function resolveCampaignRepos(campaign: CampaignRecord, managed: readonly ManagedRepo[]): CampaignSelection {
+  const { owners, repos } = campaign.selector;
+  const all = owners === undefined && repos === undefined;
+  const selected = managed.filter((m) => all || (owners ?? []).includes(m.owner) || (repos ?? []).includes(repoKey(m)));
+  const out = new Set(campaign.optOut);
+  return {
+    repos: selected.filter((m) => !out.has(repoKey(m))),
+    optedOut: selected.filter((m) => out.has(repoKey(m))),
+  };
+}
+
+/** The shard a campaign would file for one repo. */
+export interface CampaignShard {
+  repo: string;
+  /** The deterministic id the shard would carry: `<campaign id>:<owner>/<repo>`. */
+  shard: string;
+  /** Whether `contracts/target-profiles.json` has a row for the repo. A repo with none would be refused at preflight. */
+  hasProfile: boolean;
+}
+
+export interface CampaignShadowResult {
+  campaignId: string;
+  shards: CampaignShard[];
+  optedOut: string[];
+  digest: string;
+  /** Always 0: a shadow pass has no filing path. */
+  filed: 0;
+}
+
+export interface CampaignShadowDeps {
+  /** The state root whose `state/ledger.ndjson` takes the row. */
+  root: string;
+  managed?: readonly ManagedRepo[];
+  hasProfile?: (r: ManagedRepo) => boolean;
+  append?: (path: string, line: LedgerLine) => void;
+  now?: () => number;
+}
+
+/** The plain-text digest of a shadow pass: one line per shard it would file. */
+export function campaignDigest(campaignId: string, shards: readonly CampaignShard[], optedOut: readonly string[]): string {
+  const lines = shards.map((s) => `  would file ${s.shard} (${s.hasProfile ? "profile row" : "no profile row"})`);
+  const head = `campaign ${campaignId} (shadow): ${shards.length} shard(s) would be filed, 0 filed`;
+  return [head, ...lines, ...(optedOut.length > 0 ? [`  opted out: ${optedOut.join(", ")}`] : [])].join("\n");
+}
+
+/**
+ * One shadow pass: resolve the selector, then write ONE ledger row and return the digest naming each shard it would
+ * file. It files nothing: no task, branch, shard file or pull request is created.
+ */
+export function campaignShadowPass(campaign: CampaignRecord, deps: CampaignShadowDeps): CampaignShadowResult {
+  const managed = deps.managed ?? loadManagedRepos(deps.root);
+  const hasProfile = deps.hasProfile ?? ((r: ManagedRepo) => targetProfileFor(r.owner, r.repo) !== undefined);
+  const append = deps.append ?? ((path: string, line: LedgerLine) => appendLedger(path, line));
+  const at = (deps.now ?? Date.now)();
+  const selection = resolveCampaignRepos(campaign, managed);
+  const shards = selection.repos.map((r): CampaignShard => ({
+    repo: repoKey(r), shard: `${campaign.id}:${repoKey(r)}`, hasProfile: hasProfile(r),
+  }));
+  const optedOut = selection.optedOut.map(repoKey);
+  const digest = campaignDigest(campaign.id, shards, optedOut);
+  append(join(deps.root, "state", "ledger.ndjson"), {
+    run_id: `campaign-${campaign.id}-${at}`,
+    task_id: `campaign:${campaign.id}`,
+    step: "campaign.shadow_pass",
+    campaign_id: campaign.id,
+    mode: "shadow",
+    shards,
+    opted_out: optedOut,
+    filed: 0,
+    digest,
+  });
+  return { campaignId: campaign.id, shards, optedOut, digest, filed: 0 };
+}
