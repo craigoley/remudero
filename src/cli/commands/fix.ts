@@ -3800,7 +3800,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         for (const { name } of added) everRedCiCheckNames.add(name);
       }
     }
-    const holdLedgerRows = [...(deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), ...roundRows];
+    const loopLedgerRows = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+    const holdLedgerRows = [...loopLedgerRows, ...roundRows];
     const redesignHold = holdLedgerRows.findLast(row => row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE &&
       row.task_id === opts.taskId && row.repair_pr_url === opts.prUrl && row.head_sha === currentPrHeadSha &&
       typeof row.reason === "string" && row.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON));
@@ -4376,7 +4377,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     } else if (!consultedThisRound && opts.progressDecision && !sweepJudgmentPriced) {
       // W1-T16416: the sweep judged this first round before dispatch, so the rung prices it once, linked to that judgment.
       sweepJudgmentPriced = true;
-      const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+      // The round's opening ledger read: a second synchronous scan here would block the daemon loop.
+      const persisted = loopLedgerRows;
       const ledger = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
         row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
       const judged = persisted.findLast(row => row.step === "fix.progress_judged" && row.pr_number === prNumber &&
