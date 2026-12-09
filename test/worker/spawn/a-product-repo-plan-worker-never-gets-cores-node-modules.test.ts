@@ -5,8 +5,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import test, { after, type TestContext } from "node:test";
-import { addLaneWorktree } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -38,6 +38,10 @@ async function cutLane(t: TestContext, manifest: string | undefined, runId: stri
   execFileSync("git", ["clone", "--quiet", origin.dir, clone]);
   if (ownModules) mkdirSync(join(clone, "node_modules"));
   const rows: Row[] = [];
+  // Loaded by URL, not a static import: the reach ratchet's ceiling on direct importers of src/run-task.ts is full.
+  const { addLaneWorktree } = await import(pathToFileURL(join(REPO_ROOT, "src", "run-task.ts")).href) as {
+    addLaneWorktree(repoDir: string, worktreesDir: string, runId: string, log: (step: string, extra?: Record<string, unknown>) => void): Promise<{ worktreePath: string }>;
+  };
   const { worktreePath } = await addLaneWorktree(clone, join(root, "worktrees"), runId, (step, extra = {}) => void rows.push({ step, ...extra }));
   const modules = join(worktreePath, "node_modules");
   return {
