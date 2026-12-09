@@ -57,7 +57,8 @@ test("a draft that is clean on its first attempt writes an account of one attemp
   const accounts = events.filter((e) => e.step === "inbox.draft_account");
   assert.equal(accounts.length, 1, "one account row per drafted proposal");
   assert.deepEqual(accounts[0].extra, { proposal_id: "P9", draft_input_key: accounts[0].extra?.draft_input_key, outcome: "clean",
-    attempts: 1, relints: 0, autofixed: 0, escalated: false, first_try_clean: true, cost_usd: 0.25, relint_checks: {}, unresolved_checks: [] });
+    attempts: 1, relints: 0, autofixed: 0, escalated: false, first_try_clean: true, cost_usd: 0.25, relint_checks: {}, unresolved_checks: [],
+    tokens: 0, model_attempts: { "gpt-6-luna": 1 }, model_cost_usd: { "gpt-6-luna": 0.25 }, model_tokens: { "gpt-6-luna": 0 } });
   assert.equal(typeof accounts[0].extra?.draft_input_key, "string");
 });
 
@@ -104,7 +105,8 @@ test("a draft account folds only the rung's own rows and writes nothing for a pr
   observeDraftAccount(accounts, "inbox.draft_relint", { checks: ["sizing"] });
   const row = draftAccountRow(accounts.get("P1"), "P1", "k", { ok: false });
   assert.deepEqual(row, { proposal_id: "P1", draft_input_key: "k", outcome: "failed", attempts: 2, relints: 1, autofixed: 1,
-    escalated: true, first_try_clean: false, cost_usd: 0.1, relint_checks: { sizing: 1 }, unresolved_checks: [] });
+    escalated: true, first_try_clean: false, cost_usd: 0.1, relint_checks: { sizing: 1 }, unresolved_checks: [],
+    tokens: 0, model_attempts: { "gpt-6-luna": 2 }, model_cost_usd: { "gpt-6-luna": 0.1 }, model_tokens: { "gpt-6-luna": 0 } });
   assert.equal(draftAccountRow(accounts.get("P1"), "P1", "k", { ok: false, cashDeferred: true })?.outcome, "deferred");
   observeDraftAccount(accounts, "inbox.draft_relint", { proposal_id: "P2" });
   assert.equal(draftAccountRow(accounts.get("P2"), "P2", "k", { ok: true }), undefined, "no attempt, no account");
@@ -163,7 +165,8 @@ test("cash transport evidence controls attempts and rescue redraft attribution",
   assert.equal(escalation?.checks, undefined, "a rescue after a cash pre-transport refusal is the first request, not a redraft");
   assert.deepEqual(accountOf(events), { proposal_id: "P9", draft_input_key: accountOf(events)?.draft_input_key, outcome: "clean",
     attempts: 1, relints: 0, autofixed: 0, escalated: true, first_try_clean: true, cost_usd: 0.5, relint_checks: {},
-    unresolved_checks: [] });
+    unresolved_checks: [], tokens: 0, model_attempts: { "gpt-6-luna": 1 }, model_cost_usd: { "gpt-6-luna": 0.5 },
+    model_tokens: { "gpt-6-luna": 0 } });
 
   const cashAnswer = await rung({ spawn: async () => ({ ...worker(answer(BASE), 0), provider: "cash",
     requestEfforts: [{ provenance: "adapter-fetch-call", transport: "chat-completions", parameter: "reasoning_effort",
@@ -201,7 +204,8 @@ test("a rescue standing in for a cash request the daily cap refused before trans
     "the refused request produced no fragment, so the rescue names no check");
   assert.deepEqual(accountOf(first), { proposal_id: "P9", draft_input_key: accountOf(first)?.draft_input_key, outcome: "clean",
     attempts: 1, relints: 0, autofixed: 0, escalated: true, first_try_clean: true, cost_usd: 0.5, relint_checks: {},
-    unresolved_checks: [] }, "the rescue answered the first request that ran: one attempt, clean on the first try");
+    unresolved_checks: [], tokens: 0, model_attempts: { "gpt-6-luna": 1 }, model_cost_usd: { "gpt-6-luna": 0.5 },
+    model_tokens: { "gpt-6-luna": 0 } }, "the rescue answered the first request that ran: one attempt, clean on the first try");
 
   const corrective = await cashCapThenRescue([UNFIXABLE]);
   const checks = corrective.find((e) => e.step === "inbox.draft_relint")?.extra?.checks as string[];

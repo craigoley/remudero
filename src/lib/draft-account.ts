@@ -21,6 +21,8 @@ interface DraftWorkerReceipt {
   costUsd: number;
   tokens: { input: number; output: number; cacheRead: number; cacheCreation: number };
   servedModel?: string | null;
+  routedModel?: string | null;
+  model?: string | null;
   sessionId: string;
   text: string;
   blocks: readonly unknown[];
@@ -59,6 +61,26 @@ export interface DraftAccount {
   firstAttempt?: number;
   /** Whether the newest spawn ran a request: only a draft a request produced can cause a redraft. */
   lastRan?: boolean;
+  /** Per model that ran a request: the attempts it answered, its cost and its tokens, so the beat can say why an attempt costs more. */
+  models: Record<string, DraftModelSpend>;
+}
+
+export interface DraftModelSpend { attempts: number; costUsd: number; tokens: number }
+
+/** The model a receipt names (served, else routed, else requested), in the plain characters the beat parses. */
+export function draftModelKey(receipt: DraftWorkerReceipt, deployment?: string): string {
+  const name = receipt.servedModel ?? receipt.routedModel ?? receipt.model ?? deployment ?? receipt.provider ?? "";
+  return name.replace(/[^A-Za-z0-9._/-]/g, "_").slice(0, 80) || "unknown";
+}
+
+/** Every token a receipt reports: input, output, cache reads and cache writes. */
+function receiptTokens(receipt: DraftWorkerReceipt): number {
+  const t = receipt.tokens;
+  return [t.input, t.output, t.cacheRead, t.cacheCreation].reduce((sum, n) => sum + (Number.isFinite(n) && n > 0 ? n : 0), 0);
+}
+
+function spend(models: Record<string, DraftModelSpend>, model: string): DraftModelSpend {
+  return models[model] ??= { attempts: 0, costUsd: 0, tokens: 0 };
 }
 
 export type DraftAccounts = Map<string, DraftAccount>;
@@ -66,7 +88,7 @@ export type DraftAccounts = Map<string, DraftAccount>;
 function account(accounts: DraftAccounts, proposalId: string): DraftAccount {
   let found = accounts.get(proposalId);
   if (!found) {
-    found = { attempts: 0, relints: 0, autofixed: 0, escalated: false, costUsd: 0, relintChecks: {} };
+    found = { attempts: 0, relints: 0, autofixed: 0, escalated: false, costUsd: 0, relintChecks: {}, models: {} };
     accounts.set(proposalId, found);
   }
   return found;
@@ -80,15 +102,21 @@ function redraft(found: DraftAccount, extra: Record<string, unknown> | undefined
 }
 
 /** The cash ladder rungs one spawn ran before it fell through to another deployment. */
-export interface DraftFallthrough { ran: boolean; costUsd: number }
+export interface DraftFallthrough { ran: boolean; costUsd: number; models?: Record<string, DraftModelSpend>; lastModel?: string }
 
-export const draftFallthrough = (): DraftFallthrough => ({ ran: false, costUsd: 0 });
+export const draftFallthrough = (): DraftFallthrough => ({ ran: false, costUsd: 0, models: {} });
 
 /** A rung that fell through still ran its request and spent its cost, which the spawn's own result omits. */
-export function observeDraftFallback(fallthrough: DraftFallthrough, result: DraftWorkerReceipt): void {
+export function observeDraftFallback(fallthrough: DraftFallthrough, result: DraftWorkerReceipt, deployment?: string): void {
   if (draftWorkerRanNoRequest(result)) return;
   fallthrough.ran = true;
-  if (Number.isFinite(result.costUsd) && result.costUsd > 0) fallthrough.costUsd += result.costUsd;
+  const model = fallthrough.lastModel = draftModelKey(result, deployment);
+  const used = spend(fallthrough.models ??= {}, model);
+  used.tokens += receiptTokens(result);
+  if (Number.isFinite(result.costUsd) && result.costUsd > 0) {
+    fallthrough.costUsd += result.costUsd;
+    used.costUsd += result.costUsd;
+  }
 }
 
 /**
@@ -105,6 +133,19 @@ export function finalizeDraftAttempt(accounts: DraftAccounts, proposalId: string
   if (!found.lastRan) return;
   found.attempts++;
   found.costUsd += (fallthrough?.costUsd ?? 0) + (answered && Number.isFinite(worker.costUsd) ? worker.costUsd : 0);
+  // The attempt belongs to the model that answered, else to the last rung that ran; each rung's cost and tokens to its own model.
+  for (const [model, used] of Object.entries(fallthrough?.models ?? {})) {
+    const into = spend(found.models, model);
+    into.costUsd += used.costUsd;
+    into.tokens += used.tokens;
+  }
+  const answeredBy = answered ? draftModelKey(worker) : fallthrough?.lastModel ?? "unknown";
+  const into = spend(found.models, answeredBy);
+  into.attempts++;
+  if (answered) {
+    if (Number.isFinite(worker.costUsd) && worker.costUsd > 0) into.costUsd += worker.costUsd;
+    into.tokens += receiptTokens(worker);
+  }
 }
 
 /** Folds one ledger row the draft rung wrote into its proposal's account. */
@@ -154,5 +195,9 @@ export function draftAccountRow(found: DraftAccount | undefined, proposalId: str
     cost_usd: Math.round(found.costUsd * 1e6) / 1e6,
     relint_checks: found.relintChecks,
     unresolved_checks: unresolved,
+    tokens: Object.values(found.models).reduce((sum, used) => sum + used.tokens, 0),
+    model_attempts: Object.fromEntries(Object.entries(found.models).map(([m, used]) => [m, used.attempts])),
+    model_cost_usd: Object.fromEntries(Object.entries(found.models).map(([m, used]) => [m, Math.round(used.costUsd * 1e6) / 1e6])),
+    model_tokens: Object.fromEntries(Object.entries(found.models).map(([m, used]) => [m, used.tokens])),
   };
 }

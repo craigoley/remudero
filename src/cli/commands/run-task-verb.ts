@@ -45,6 +45,7 @@ import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
 import type { Tier } from "../../lib/tier.js";
 import { routeSpecialists, taskMetadataFromPrinciples } from "../../lib/specialist-panel.js";
+import { EXTERNAL_DATA_REASON, EXTERNAL_DATA_VERDICT, externalDataEscalation, externalDataRunResult, parseExternalDataUnreachable } from "../../lib/block-reason.js";
 import { type DaemonFreshness, type WorkerBoundaryCheckpoint, keptRunHeadRef, pendingWorkerBoundaryHandoffs, unpushedRunHeadKeptRow } from "../../lib/daemon.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup } from "../../lib/worker-containment.js";
 import { sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "../../lib/tmp.js";
@@ -6846,7 +6847,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── DECISION_REQUEST → auto-choose RECOMMENDED → resume (§4).
     const decision = parseDecisionRequest(fullText(impl));
-    if (decision && !parseReport(fullText(impl))?.prUrl) {
+    if (decision && !parseReport(fullText(impl))?.prUrl && !parseExternalDataUnreachable(fullText(impl))) {
       const chosen = decision.recommended ?? decision.options[0] ?? "(first option)";
       // W1-T32: decision-record hygiene. Every DECISION_REQUEST is auto-chosen and
       // ledgered — that never changes — but only decisions worth a human's
@@ -6943,6 +6944,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const checkpointStops: CheckpointStop[] = [];
     let checkpointJudge: FixProgressJudge | undefined;
     for (; !resumeAtPreopen;) {
+      // W1-T14671: a worker that stopped for data it cannot fetch is never resumed to finish without it.
+      if (parseExternalDataUnreachable(fullText(impl))) break;
       const tipSubject = lastCommitSubject(worktreePath);
       const roundReport = parseReport(fullText(impl));
       const roundTip = classifyRoundTip({
@@ -7005,6 +7008,54 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const continueFail = failOnWorkerError(impl, "implement.continued");
       if (continueFail) return continueFail;
     }
+
+    // W1-T14671: a build that could not fetch its task's data ends here: before any harness commit, push or PR.
+    // Its branch and worktree stay, and the escalation names the fetch command for a host that has network.
+    const endIfDataUnreachable = async (): Promise<RunResult | undefined> => {
+      const blocked = parseExternalDataUnreachable(fullText(impl));
+      if (!blocked) return undefined;
+      const fetchCommand = scrubGitCredentialText(blocked.fetchCommand);
+      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
+      const keptHead = keptHeadOfFailedRun();
+      let headSha: string | undefined;
+      let headRefError: string | undefined;
+      try {
+        headSha = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim();
+        await hostWorktreeGitAsync(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
+      } catch (error) {
+        const reason = String((error as Error)?.message ?? error);
+        headRefError = reason;
+      }
+      let issueUrl: string | undefined;
+      let escalationError: string | undefined;
+      try {
+        issueUrl = await escalateAsync(externalDataEscalation({ taskId, runId, branch, fetchCommand }),
+          { issues: opts.prOpenRefusalIssues ?? ghIssueGatewayAsync(owner, task.repo), ledgerPath, runId });
+      } catch (error) {
+        const reason = String((error as Error)?.message ?? error);
+        escalationError = reason;
+      }
+      log("verdict", {
+        verdict: EXTERNAL_DATA_VERDICT,
+        reason: EXTERNAL_DATA_REASON,
+        fetch_command: fetchCommand,
+        branch,
+        worktree: worktreePath,
+        ...(headSha ? { head_sha: headSha } : {}),
+        ...(issueUrl ? { issue_url: issueUrl } : {}),
+        ...(headRefError ? { head_ref_error: headRefError } : {}),
+        ...(escalationError ? { escalation_error: escalationError } : {}),
+        cost_usd: costUsd,
+        billing_mode: billingMode(impl.childEnvKeys),
+        account_label: impl.accountLabel,
+        ...terminalVerdictFields(impl),
+      });
+      keepFailedRunHead(keptHead, EXTERNAL_DATA_REASON);
+      say(`verdict: ${EXTERNAL_DATA_VERDICT} — fetch on a host with network: ${fetchCommand} · branch ${branch} kept, worktree ${worktreePath}`);
+      return externalDataRunResult({ taskId, runId, merged: false, costUsd });
+    };
+    const dataUnreachable = await endIfDataUnreachable();
+    if (dataUnreachable) return dataUnreachable;
 
     // The harness runs the fast gate itself before opening the PR; a failing step goes back to the worker once.
     const gateHistory = { stateDir: dirname(ledgerPath), readRows: () => readPreopenGateRows(dirname(ledgerPath)) };
@@ -7083,6 +7134,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
     }
 
+    // W1-T14671: the gate's repair turn can be the one that finds the data unreachable.
+    const dataUnreachableAfterGate = await endIfDataUnreachable();
+    if (dataUnreachableAfterGate) return dataUnreachableAfterGate;
+
     // W1-T15527: the reviewer's own check on the local change, before the PR opens; uncleared criteria go back to the builder.
     let selfCheckWorkerFail: RunResult | undefined;
     await maybeRunImplementSelfCheck({
@@ -7111,6 +7166,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       },
     });
     if (selfCheckWorkerFail) return selfCheckWorkerFail;
+    const dataUnreachableAfterSelfCheck = await endIfDataUnreachable();
+    if (dataUnreachableAfterSelfCheck) return dataUnreachableAfterSelfCheck;
 
     if (!parseReport(fullText(impl))?.prUrl) {
       const workerYield = await yieldAtWorkerBoundary("worker", "pushing");
