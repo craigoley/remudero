@@ -7013,18 +7013,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
       const keptHead = keptHeadOfFailedRun();
       let headSha: string | undefined;
+      let headRefError: string | undefined;
       try {
         headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
         hostWorktreeGit(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
       } catch (error) {
-        log("external_data.head_ref_failed", { branch, error: String((error as Error)?.message ?? error) });
+        headRefError = String((error as Error)?.message ?? error);
       }
       let issueUrl: string | undefined;
+      let escalationError: string | undefined;
       try {
         issueUrl = await escalateAsync(externalDataEscalation({ taskId, runId, branch, fetchCommand }),
           { issues: opts.prOpenRefusalIssues ?? ghIssueGatewayAsync(owner, task.repo), ledgerPath, runId });
       } catch (error) {
-        log("external_data.escalation_failed", { fetch_command: fetchCommand, error: String((error as Error)?.message ?? error) });
+        escalationError = String((error as Error)?.message ?? error);
       }
       log("verdict", {
         verdict: EXTERNAL_DATA_VERDICT,
@@ -7034,6 +7036,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         worktree: worktreePath,
         ...(headSha ? { head_sha: headSha } : {}),
         ...(issueUrl ? { issue_url: issueUrl } : {}),
+        ...(headRefError ? { head_ref_error: headRefError } : {}),
+        ...(escalationError ? { escalation_error: escalationError } : {}),
         cost_usd: costUsd,
         billing_mode: billingMode(impl.childEnvKeys),
         account_label: impl.accountLabel,

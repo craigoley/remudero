@@ -8,17 +8,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { runTask } from "#src/run-task.js";
 import { parseExternalDataUnreachable } from "#src/lib/block-reason.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import type { Task } from "#src/lib/plan.js";
 import { renderImplementPrompt } from "#src/lib/prompt-render.js";
 import { inventedInputs, preparePromisedReviewDecision } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { runTask } from "#test/helpers/run-task-test.js";
 
 const TASK_ID = "W1-T991467";
 const FETCH = "curl -fsSL https://agency.example/readings.csv -o data/stations.csv";
@@ -164,10 +163,8 @@ test("W1-T14671: a failed escalation or kept ref still ends the run blocked and 
     issues: { create: () => { throw new Error("fixture: issue create refused"); } },
   });
   assertBlocked(seen);
-  const escalation = seen.rows.find((row) => row.step === "external_data.escalation_failed");
-  assert.equal(escalation?.fetch_command, FETCH);
-  assert.match(String(escalation?.error), /issue create refused/);
-  assert.equal(typeof seen.rows.find((row) => row.step === "external_data.head_ref_failed")?.error, "string");
+  assert.match(String(seen.verdict.escalation_error), /issue create refused/);
+  assert.equal(typeof seen.verdict.head_ref_error, "string");
   assert.equal(seen.verdict.issue_url, undefined);
 });
 
@@ -183,9 +180,9 @@ test("W1-T14671: a self-check continuation that cannot fetch the data also stops
 });
 
 test("W1-T14671: only a task that speaks of fetching is sent the rule", () => {
-  const task: Task = { id: TASK_ID, title: "render the board", repo: "remudero", depends_on: [], type: "implement",
+  const task: Parameters<typeof renderImplementPrompt>[0] = { id: TASK_ID, title: "render the board", repo: "remudero", depends_on: [], type: "implement",
     risk: "high", verify: "auto", status: "queued", attempts: 0 };
-  const told = (extra: Partial<Task>) => renderImplementPrompt({ ...task, ...extra }, "", "RUN").includes("no-invented-inputs");
+  const told = (extra: Partial<typeof task>) => renderImplementPrompt({ ...task, ...extra }, "", "RUN").includes("no-invented-inputs");
   assert.equal(told({}), false);
   assert.equal(told({ design: "Commit the pinned\nsnapshot of station readings." }), true);
   assert.equal(told({ amendment: "Download the agency file first." }), true);

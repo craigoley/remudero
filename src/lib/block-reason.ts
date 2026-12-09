@@ -54,7 +54,6 @@
 import { INITIAL_RETRY_STATE, planRetry, type FailureClass, type RetryState } from "./classify.js";
 import { transitiveDependents, type Plan } from "./plan.js";
 import type { RunResult } from "./run-result.js";
-import type { Escalation } from "./escalate.js";
 
 export { INITIAL_RETRY_STATE, type RetryState };
 
@@ -96,12 +95,13 @@ export function externalDataRunResult(run: Omit<RunResult, "verdict">): RunResul
   return { ...run, verdict: EXTERNAL_DATA_VERDICT as string as RunResult["verdict"] };
 }
 
-/** What a person is asked to do: run the named command on a host that has network. */
+/** What a person is asked to do: run the named command on a host that has network. No `Escalation` annotation:
+ *  importing escalate.ts, even for its type, closes an import cycle through review.ts; the caller type-checks it. */
 export function externalDataEscalation(
   blocked: { taskId: string; runId: string; branch: string; fetchCommand: string },
-): Escalation {
+) {
   return {
-    class: "MANUAL",
+    class: "MANUAL" as const,
     taskId: blocked.taskId,
     runId: blocked.runId,
     summary: `${blocked.taskId} cannot fetch its data (${EXTERNAL_DATA_REASON})`,
