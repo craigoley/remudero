@@ -1,6 +1,7 @@
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 import { execFileRouted } from "./spawn-helper.js";
+import { namesFetchedData, speaksOfFetching } from "./block-reason.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
@@ -820,6 +821,8 @@ export type PromisedFollowUpObservation =
   | { state: "unknown"; reason: string; cause?: "promise-harvest-incomplete" };
 
 export interface ReviewEvidence {
+  /** W1-T14671: the head-resolved task design and amendment, which say what data is fetched and whether a stand-in may stand. */
+  taskNarrative?: { design?: string; amendment?: string };
   /** True when the criteria were loaded from the task record, even if it declares no files. */
   criteriaFromTaskRecord?: boolean;
   /** The filed repository owns build proofs even when the filing itself is in the ops catalog. */
@@ -6638,6 +6641,7 @@ export async function preparePromisedReviewDecision(args: {
       const verdict = await judgeReviewAsync([...input.acceptance], {
         ...evidence, diff: input.diff, report: input.report, implementationReport: input.implementationReport,
         headCheckoutDir, promisedFollowUpObservation: observation,
+        taskNarrative: reviewTaskNarrative(input),
         priorInconclusiveLoads, priorInconclusiveStartLoads,
         proofLedgerPath: ledgerPath, proofDeadlineMs,
         ...(useDefault ? { asyncExecProof: defaultProofExecutor } : {}),
@@ -7109,6 +7113,72 @@ function diffIsOnlyTheDeletionsOf(diff: string, paths: readonly string[]): boole
     !lines.some((line) => /^\+(?!\+\+ )/.test(line)) && !lines.some((line) => /^(?:new file mode|rename |copy |old mode|new mode)/.test(line));
 }
 
+// ── W1-T14671: invariant no-invented-inputs ─────────────────────────────────────────────────────
+// A build that could not fetch its task's data must stop, never commit a made-up copy. This reads only what the
+// diff and the task SAY: the task names data it fetches, and an added data file's own header or notice calls it made up.
+const STAND_IN_ALLOWED = /\bstand[- ]?ins? (?:is |are )?(?:acceptable|allowed|permitted)\b|\b(?:may|can) (?:commit|use|ship) a (?:clearly )?labell?ed stand[- ]?in\b/i;
+const STAND_IN_REFUSED = /\b(?:no|never|not|may say)\b.{0,60}?\bstand[- ]?in/i;
+const MADE_UP = /(?<![\w])(?<!\b(?:not|never|no) (?:a |an )?)(?:stand[- ]?in|synthetic(?:ally)?|(?:auto-?)?generated)(?![\w])/i;
+const MADE_UP_FLAG = /^\s*\{?\s*["']?_?(?:is_?)?(?:synthetic(?:_?data)?|stand_?in|generated)["']?\s*[:=]\s*true\b/i;
+const COMMENT_LINE = /^\s*(?:#|\/\/|\/\*|\*|<!--|--|;)/;
+const NOTICE_KEY = /^(?: {0,2}|\t)\{?\s*["']?_*(?:notice|note|comment|header|provenance|source|description|disclaimer|warning)["']?\s*[:=]/i;
+const DATA_FILE = /\.(?:json|jsonl|ndjson|csv|tsv|psv|geojson|topojson|xml|yaml|yml|txt|dat|sql)$/i;
+const DATA_DIR = /(?:^|\/)(?:data|datasets?|snapshots?|extracts?|corpus|fixtures)\//i;
+const NOTICE_FILE = /(?:^|\/)(?:NOTICE|README)[^/]*$|\.notice$/i;
+/** Paths a build writes about itself: test inputs, the plan, CI and generated ledgers. A path the task names is still judged. */
+const NOT_FETCHED_DATA = /^(?:test|plan|\.github)\/|^scripts\/[^/]*\.json$|(?:^|\/)(?:package(?:-lock)?|tsconfig[^/]*)\.json$|^(?:docs\/docs-index|learnings\/index)\.json$/;
+const HEADER_LINES = 40;
+
+function sentencesOf(text: string): string[] {
+  return text.replace(/\s+/g, " ").split(/(?<=[.;!?]) /);
+}
+
+/** True when these lines (a file's first added lines) mark their own content as made up. */
+function marksItselfMadeUp(path: string, lines: readonly string[]): boolean {
+  const prose = !/\.(?:json|jsonl|ndjson|geojson|topojson|yaml|yml)$/i.test(path);
+  return lines.slice(0, HEADER_LINES).some((line, index) => MADE_UP_FLAG.test(line) ||
+    ((COMMENT_LINE.test(line) || NOTICE_KEY.test(line) || (prose && index < 5 && !/[,\t|]/.test(line))) && MADE_UP.test(line)));
+}
+
+/** The added data files that stand in for data the task names as fetched; empty when the design allows a stand-in. */
+export function inventedInputs(
+  diff: string,
+  criteria: readonly Pick<AcceptanceCriterion, "claim">[],
+  narrative: { design?: string; amendment?: string } | undefined,
+): string[] {
+  const design = [narrative?.design, narrative?.amendment].flatMap((text) => sentencesOf(text ?? ""));
+  // Read clause by clause: the "not" of "if the API is not reachable, ..." does not refuse the allowance after it.
+  const clauses = design.flatMap((s) => s.split(/[,:()]| — /));
+  if (clauses.some((c) => STAND_IN_ALLOWED.test(c) && !STAND_IN_REFUSED.test(c))) return [];
+  const task = [...design, ...criteria.flatMap((c) => sentencesOf(c.claim))];
+  const namesData = task.some(namesFetchedData);
+  const fetching = task.filter(speaksOfFetching);
+  const added = new Map<string, string[]>();
+  for (const line of walkDiff(diff)) {
+    if (line.kind !== "add") continue;
+    const lines = added.get(line.file);
+    if (lines) lines.push(line.text);
+    else added.set(line.file, [line.text]);
+  }
+  const folder = (path: string) => path.slice(0, path.lastIndexOf("/") + 1);
+  const notices = [...added].filter(([path]) => NOTICE_FILE.test(path) || /\.md$/i.test(path));
+  return [...added].filter(([path, lines]) => {
+    if (NOTICE_FILE.test(path)) return false;
+    const name = path.slice(folder(path).length);
+    const named = fetching.some((s) => s.includes(path) || s.includes(name));
+    if (!named && !(namesData && !NOT_FETCHED_DATA.test(path) && (DATA_FILE.test(path) || DATA_DIR.test(path)))) return false;
+    if (marksItselfMadeUp(path, lines)) return true;
+    // Its notice: `<file>.notice`/`<file>.md`, or a NOTICE/README beside it that names it or sits in its data folder.
+    const stem = path.replace(/\.[^./]+$/, "");
+    return notices.some(([notice, text]) => {
+      const own = [`${path}.notice`, `${path}.md`, `${stem}.notice`, `${stem}.md`].includes(notice);
+      const beside = NOTICE_FILE.test(notice) && folder(notice) === folder(path) &&
+        (DATA_DIR.test(path) || text.some((line) => line.includes(name)));
+      return (own || beside) && text.slice(0, HEADER_LINES).some((line) => MADE_UP.test(line));
+    });
+  }).map(([path]) => path).sort();
+}
+
 export function judgeReview(
   criteria: AcceptanceCriterion[],
   evidence: ReviewEvidence,
@@ -7210,6 +7280,11 @@ export function judgeReview(
   if (evidence.canonicalScopeRefusal) {
     verdicts.push({ claim: "the diff stays inside the task's declared files", proof: "", met: false, floorMet: false,
       reason: `${evidence.canonicalScopeRefusal.defect}: ${evidence.canonicalScopeRefusal.message}`, proof_exec: "not_executable" });
+  }
+  for (const path of inventedInputs(evidence.diff, criteria, evidence.taskNarrative)) {
+    verdicts.push({ claim: `invented-input: ${path}`, proof: "", met: false, floorMet: false, proof_exec: "not_executable",
+      reason: `invented-input: ${path} adds data the task names as fetched, and its own header or notice marks it as a stand-in. ` +
+        `Commit the fetched data, or stop and report the command that fetches it.` });
   }
   const testTheater = detectTestTheater(evidence.diff);
 

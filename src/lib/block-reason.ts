@@ -57,6 +57,66 @@ import type { RunResult } from "./run-result.js";
 
 export { INITIAL_RETRY_STATE, type RetryState };
 
+// ── W1-T14671: a build that cannot fetch the data its task names stops and asks for it ───────────
+/** The run verdict of that stop. Never transient, never fixable: no rung here can reach the data. */
+export const EXTERNAL_DATA_VERDICT = "blocked_external_data";
+export const EXTERNAL_DATA_REASON = "external-data-unreachable";
+/** The anchored report line a worker ends on; `prompt-render.ts` tells every implement worker about it. */
+export const EXTERNAL_DATA_REPORT_KEY = "EXTERNAL_DATA_UNREACHABLE";
+
+const FETCH_WORD = /\b(?:fetch(?:es|ed|ing)?|download(?:s|ed|ing)?)\b/i;
+const FETCHED_DATA = [
+  /\bpinned (?:data )?snapshot\b/i,
+  /\bAPI extract\b/i,
+  /\b(?:fetch(?:es|ed|ing)?|download(?:s|ed|ing)?)\b.{0,120}?\b(?:data|data ?sets?|snapshots?|extracts?|corpus|dumps?)\b/i,
+  /\b(?:data|data ?sets?|snapshots?|extracts?|corpus|dumps?)\b.{0,120}?\b(?:fetched|downloaded)\b/i,
+];
+
+/** True when this task sentence names external data the build must fetch. */
+export function namesFetchedData(sentence: string): boolean {
+  return FETCHED_DATA.some((pattern) => pattern.test(sentence));
+}
+
+/** The wider test. The prompt and review share it, so every task review can hold to the rule was told it. */
+export function speaksOfFetching(text: string): boolean {
+  const flat = text.replace(/\s+/g, " ");
+  return FETCH_WORD.test(flat) || namesFetchedData(flat);
+}
+
+/** The fetch command a worker's report names, or undefined. The contract's own `<...>` placeholder is no command. */
+export function parseExternalDataUnreachable(report: string): { fetchCommand: string } | undefined {
+  const last = [...report.matchAll(new RegExp(`^[ \\t]*${EXTERNAL_DATA_REPORT_KEY}:[ \\t]*(.*)$`, "gm"))].at(-1);
+  const fetchCommand = (last?.[1] ?? "").trim().replace(/^`(.*)`$/, "$1").trim();
+  return fetchCommand && !fetchCommand.startsWith("<") ? { fetchCommand } : undefined;
+}
+
+/** The blocked run's result. `RunResult`'s union does not list this verdict yet, so the one widening cast is here. */
+export function externalDataRunResult(run: Omit<RunResult, "verdict">): RunResult {
+  return { ...run, verdict: EXTERNAL_DATA_VERDICT as string as RunResult["verdict"] };
+}
+
+/** What a person is asked to do: run the named command on a host that has network. No `Escalation` annotation:
+ *  importing escalate.ts, even for its type, closes an import cycle through review.ts; the caller type-checks it. */
+export function externalDataEscalation(
+  blocked: { taskId: string; runId: string; branch: string; fetchCommand: string },
+) {
+  return {
+    class: "MANUAL" as const,
+    taskId: blocked.taskId,
+    runId: blocked.runId,
+    summary: `${blocked.taskId} cannot fetch its data (${EXTERNAL_DATA_REASON})`,
+    detail:
+      `The build could not fetch the external data its task names, so it stopped and committed no data in its place.\n\n` +
+      `Run this on a host that has network:\n\n    ${blocked.fetchCommand}\n\nBranch kept: ${blocked.branch}`,
+    options: [
+      { label: "fetch-and-redispatch", detail: `run \`${blocked.fetchCommand}\` on a host with network, supply the data, then re-dispatch` },
+      { label: "allow-a-stand-in", detail: "amend the task design to say a labelled stand-in is acceptable, then re-dispatch" },
+    ],
+    recommendation: "fetch-and-redispatch",
+    consequence: "the task stays blocked until its data is supplied or its design allows a labelled stand-in",
+  };
+}
+
 /**
  * The verdict -> W1-T7 {@link FailureClass} mapping. `blocked_transient` is
  * the ONLY verdict run-task.ts's worker-level retry loop ever produces for a
@@ -83,7 +143,7 @@ export function verdictFailureClass(verdict: RunResult["verdict"]): FailureClass
  * naming unmet criteria (the SAME gate's review-failure branch). Every
  * OTHER non-transient verdict (`blocked_budget`/`blocked_containment`/
  * `blocked_isolation`/`blocked_inflight`/`blocked_git_fetch`/
- * `blocked_illformed`/`no_pr`/`pr_attribution_failed`/`failed`/bare
+ * `blocked_illformed`/`blocked_external_data`/`no_pr`/`pr_attribution_failed`/`failed`/bare
  * `blocked`) names an environmental or ambiguous failure with no nameable
  * criterion the rung could act on — never fixable, matching the sweep's own
  * `blocked-ambiguous` default-escalate row for the identical reason.
