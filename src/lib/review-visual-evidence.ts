@@ -14,6 +14,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { systemClock } from "./clock.js";
 
 /** The two widths an operator reads a rendered page at: phone and laptop. Fixed so runs compare. */
 export const VISUAL_WIDTHS = [390, 1440] as const;
@@ -169,14 +170,14 @@ export function visualEvidenceLines(evidence: VisualEvidence | undefined): strin
 }
 
 async function waitForServer(url: string, timeoutMs: number, stop: AbortSignal): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = systemClock.now() + timeoutMs;
   for (;;) {
     stop.throwIfAborted();
     try {
       await fetch(url, { signal: AbortSignal.timeout(2_000) });
       return;
     } catch (error) {
-      if (Date.now() >= deadline) throw new Error(`the preview did not answer ${url} within ${timeoutMs} ms: ${error instanceof Error ? error.message : String(error)}`);
+      if (systemClock.now() >= deadline) throw new Error(`the preview did not answer ${url} within ${timeoutMs} ms: ${error instanceof Error ? error.message : String(error)}`);
       await new Promise((r) => setTimeout(r, 250));
     }
   }
