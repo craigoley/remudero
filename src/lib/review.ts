@@ -1,6 +1,7 @@
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 import { execFileRouted } from "./spawn-helper.js";
+import { namesFetchedData, speaksOfFetching } from "./block-reason.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
@@ -7115,13 +7116,6 @@ function diffIsOnlyTheDeletionsOf(diff: string, paths: readonly string[]): boole
 // ── W1-T14671: invariant no-invented-inputs ─────────────────────────────────────────────────────
 // A build that could not fetch its task's data must stop, never commit a made-up copy. This reads only what the
 // diff and the task SAY: the task names data it fetches, and an added data file's own header or notice calls it made up.
-const FETCH_WORD = /\b(?:fetch(?:es|ed|ing)?|download(?:s|ed|ing)?)\b/i;
-const FETCHED_DATA = [
-  /\bpinned (?:data )?snapshot\b/i,
-  /\bAPI extract\b/i,
-  /\b(?:fetch(?:es|ed|ing)?|download(?:s|ed|ing)?)\b.{0,120}?\b(?:data|data ?sets?|snapshots?|extracts?|corpus|dumps?)\b/i,
-  /\b(?:data|data ?sets?|snapshots?|extracts?|corpus|dumps?)\b.{0,120}?\b(?:fetched|downloaded)\b/i,
-];
 const STAND_IN_ALLOWED = /\bstand[- ]?ins? (?:is |are )?(?:acceptable|allowed|permitted)\b|\b(?:may|can) (?:commit|use|ship) a (?:clearly )?labell?ed stand[- ]?in\b/i;
 const STAND_IN_REFUSED = /\b(?:no|never|not|may say)\b.{0,60}?\bstand[- ]?in/i;
 const MADE_UP = /(?<![\w])(?<!\b(?:not|never|no) (?:a |an )?)(?:stand[- ]?in|synthetic(?:ally)?|(?:auto-?)?generated)(?![\w])/i;
@@ -7153,10 +7147,12 @@ export function inventedInputs(
   narrative: { design?: string; amendment?: string } | undefined,
 ): string[] {
   const design = [narrative?.design, narrative?.amendment].flatMap((text) => sentencesOf(text ?? ""));
-  if (design.some((s) => STAND_IN_ALLOWED.test(s) && !STAND_IN_REFUSED.test(s))) return [];
+  // Read clause by clause: the "not" of "if the API is not reachable, ..." does not refuse the allowance after it.
+  const clauses = design.flatMap((s) => s.split(/[,:()]| — /));
+  if (clauses.some((c) => STAND_IN_ALLOWED.test(c) && !STAND_IN_REFUSED.test(c))) return [];
   const task = [...design, ...criteria.flatMap((c) => sentencesOf(c.claim))];
-  const namesFetchedData = task.some((s) => FETCHED_DATA.some((pattern) => pattern.test(s)));
-  const fetching = task.filter((s) => FETCH_WORD.test(s) || FETCHED_DATA.some((pattern) => pattern.test(s)));
+  const namesData = task.some(namesFetchedData);
+  const fetching = task.filter(speaksOfFetching);
   const added = new Map<string, string[]>();
   for (const line of walkDiff(diff)) {
     if (line.kind !== "add") continue;
@@ -7170,7 +7166,7 @@ export function inventedInputs(
     if (NOTICE_FILE.test(path)) return false;
     const name = path.slice(folder(path).length);
     const named = fetching.some((s) => s.includes(path) || s.includes(name));
-    if (!named && !(namesFetchedData && !NOT_FETCHED_DATA.test(path) && (DATA_FILE.test(path) || DATA_DIR.test(path)))) return false;
+    if (!named && !(namesData && !NOT_FETCHED_DATA.test(path) && (DATA_FILE.test(path) || DATA_DIR.test(path)))) return false;
     if (marksItselfMadeUp(path, lines)) return true;
     // Its notice: `<file>.notice`/`<file>.md`, or a NOTICE/README beside it that names it or sits in its data folder.
     const stem = path.replace(/\.[^./]+$/, "");

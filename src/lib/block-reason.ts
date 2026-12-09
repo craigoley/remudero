@@ -65,6 +65,25 @@ export const EXTERNAL_DATA_REASON = "external-data-unreachable";
 /** The anchored report line a worker ends on; `prompt-render.ts` tells every implement worker about it. */
 export const EXTERNAL_DATA_REPORT_KEY = "EXTERNAL_DATA_UNREACHABLE";
 
+const FETCH_WORD = /\b(?:fetch(?:es|ed|ing)?|download(?:s|ed|ing)?)\b/i;
+const FETCHED_DATA = [
+  /\bpinned (?:data )?snapshot\b/i,
+  /\bAPI extract\b/i,
+  /\b(?:fetch(?:es|ed|ing)?|download(?:s|ed|ing)?)\b.{0,120}?\b(?:data|data ?sets?|snapshots?|extracts?|corpus|dumps?)\b/i,
+  /\b(?:data|data ?sets?|snapshots?|extracts?|corpus|dumps?)\b.{0,120}?\b(?:fetched|downloaded)\b/i,
+];
+
+/** True when this task sentence names external data the build must fetch. */
+export function namesFetchedData(sentence: string): boolean {
+  return FETCHED_DATA.some((pattern) => pattern.test(sentence));
+}
+
+/** The wider test. The prompt and review share it, so every task review can hold to the rule was told it. */
+export function speaksOfFetching(text: string): boolean {
+  const flat = text.replace(/\s+/g, " ");
+  return FETCH_WORD.test(flat) || namesFetchedData(flat);
+}
+
 /** The fetch command a worker's report names, or undefined. The contract's own `<...>` placeholder is no command. */
 export function parseExternalDataUnreachable(report: string): { fetchCommand: string } | undefined {
   const last = [...report.matchAll(new RegExp(`^[ \\t]*${EXTERNAL_DATA_REPORT_KEY}:[ \\t]*(.*)$`, "gm"))].at(-1);

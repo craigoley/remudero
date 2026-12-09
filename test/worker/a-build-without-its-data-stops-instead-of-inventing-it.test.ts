@@ -12,6 +12,8 @@ import { runTask } from "#src/run-task.js";
 import { parseExternalDataUnreachable } from "#src/lib/block-reason.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import type { Task } from "#src/lib/plan.js";
+import { renderImplementPrompt } from "#src/lib/prompt-render.js";
 import { inventedInputs, preparePromisedReviewDecision } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult, spawnWorker } from "#src/lib/worker.js";
@@ -180,6 +182,16 @@ test("W1-T14671: a self-check continuation that cannot fetch the data also stops
   assertBlocked(seen);
 });
 
+test("W1-T14671: only a task that speaks of fetching is sent the rule", () => {
+  const task: Task = { id: TASK_ID, title: "render the board", repo: "remudero", depends_on: [], type: "implement",
+    risk: "high", verify: "auto", status: "queued", attempts: 0 };
+  const told = (extra: Partial<Task>) => renderImplementPrompt({ ...task, ...extra }, "", "RUN").includes("no-invented-inputs");
+  assert.equal(told({}), false);
+  assert.equal(told({ design: "Commit the pinned\nsnapshot of station readings." }), true);
+  assert.equal(told({ amendment: "Download the agency file first." }), true);
+  assert.equal(told({ acceptance: [{ claim: "the API extract is committed", proof: "grep: a in b.csv" }] }), true);
+});
+
 test("W1-T14671: the contract's own placeholder is not a fetch command", () => {
   assert.equal(parseExternalDataUnreachable("EXTERNAL_DATA_UNREACHABLE: <the exact fetch command, on one line>"), undefined);
   assert.equal(parseExternalDataUnreachable("it never says EXTERNAL_DATA_UNREACHABLE: mid-line"), undefined);
@@ -227,6 +239,8 @@ test("W1-T14671: a task that allows a stand-in passes review", async () => {
   const verdict = await judged(`${DESIGN} A labelled stand-in is acceptable while the API is down.`, STAND_IN);
   assert.equal(verdict.state, "success");
   assert.equal(verdict.criteria.some((c) => c.claim.startsWith("invented-input")), false);
+  const conditional = await judged(`${DESIGN} If the API is not reachable, a labelled stand-in is acceptable.`, STAND_IN);
+  assert.equal(conditional.state, "success", "a negation in the condition does not refuse the allowance");
   const refused = await judged(`${DESIGN} No stand-in is acceptable.`, STAND_IN);
   assert.equal(refused.state, "failure", "a design that refuses a stand-in does not allow one");
 });
