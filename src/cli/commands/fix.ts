@@ -62,7 +62,8 @@ import { observeFeedbackInputs, type AdmissionObserver } from "../../lib/contrib
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { fixLaneBenchmarkWork } from "../../lib/benchmark-run.js";
-import { captureCiRemedyComponent, recordCiRemedyExecution, upsertCiRemedyRoundComment, type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
+import { captureCiRemedyComponent, EXPECTATION_REWRITE, readExpectationRewriteRefusal, recordCiRemedyExecution, skipBaseInheritedRound,
+  upsertCiRemedyRoundComment, type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
@@ -98,7 +99,7 @@ import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/r
 import type { CriterionRefusalClass } from "../../lib/review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
-import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
+import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, defaultCiJobLogFetchAsync, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
 
 // Functions kept in the entrypoint arrive through this seam, as in DaemonCommandHost.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -171,6 +172,8 @@ export interface FixCommandHost {
   readonly workerCreatedCurrentHead: RunTaskCommandHost["workerCreatedCurrentHead"];
   readonly worktreeHasUncommittedChanges: RunTaskCommandHost["worktreeHasUncommittedChanges"];
   readonly runFixSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
+  /** W1-T15064: a failing check's complete job log; absent (as in production), GitHub's job-log endpoint is read. */
+  readonly readCiJobLog?: (owner: string, repo: string, jobId: string) => Promise<string>;
 }
 
 /**
@@ -2767,6 +2770,7 @@ function changeRefusalInstruction(reason: string): string | undefined {
   if (reason.startsWith("census-rename-dodge:")) return "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.";
   if (reason.startsWith(INVARIANT_DROP)) return "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.";
   if (reason.startsWith(ASSERTION_DROP)) return "never remove or change an assertion origin/main's copy of a test holds; it states what main proves. Fix the code until the assertion passes, add a new assertion beside it, or report NEEDS_DESIGN naming the assertion if the finding needs it changed.";
+  if (reason.startsWith(EXPECTATION_REWRITE)) return "never change a test's expected value unless the review finding you are answering names that test; restore the expectation and fix the code, or report NEEDS_DESIGN naming the assertion.";
   return undefined;
 }
 
@@ -3051,13 +3055,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const roundRows: Record<string, unknown>[] = [];
   let renameDodgeBaseSha: string | undefined;
   let preflightRefusedBaseSha: string | undefined;
-  const renameDodgeAt = async (base: string, head?: "HEAD") => {
+  const renameDodgeAt = async (base: string, head?: "HEAD", answered?: unknown) => {
     const input = await readRenameDodgeRound(opts.worktreePath, base, head);
     // W1-T15553: a round that removes or changes a main-held assertion is refused by the same commit and push hook.
     // The PR's own acceptance proof files are exempt: the reviewer judges them, and a round may sharpen them (W1-T15206).
     return (input && await renameDodgeRefusal(input)) ?? await readAssertionDropRefusal(opts.worktreePath, base, head,
       (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []))
-      ?? await readInvariantDropRefusal(opts.worktreePath, base, head);
+      ?? await readInvariantDropRefusal(opts.worktreePath, base, head)
+      // W1-T15064: no round rewrites a test expectation unless the review finding it answers names that test.
+      ?? await readExpectationRewriteRefusal((args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
+        opts.worktreePath, base, head, answered,
+        (error) => deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error }));
   };
   const readHostedProofs: HostedFixProofReader = opts.hostedProofReader ?? ((headSha, proofs) =>
     readHostedFixProofResults({ owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, headSha, proofs }));
@@ -5475,6 +5483,23 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { ...evidenceBase, priorPartialWork: opts.priorPartialWork }
         : evidenceBase;
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
+    // W1-T15064: a red step the base already carries is not this PR's to repair, so no worker edits source for it.
+    if (fixMode === "ci-log" && !evidence.review) {
+      const jobs = (currentCiFailures ?? []).map((f) => f.jobId ?? f.name).sort().join(",");
+      const steps = await skipBaseInheritedRound(currentCiFailures ?? [],
+        (jobId) => (host.readCiJobLog ?? defaultCiJobLogFetchAsync)(opts.reviewBase.owner, opts.reviewBase.repo, jobId),
+        roundLedger.some((row) => row.step === "fix.round_skipped" && row.task_id === opts.taskId &&
+          row.head_sha === priorHeadSha && row.jobs === jobs),
+        deps.log, { site: "rung.strike", strike: attempt, head_sha: priorHeadSha, jobs });
+      if (steps) {
+        const reason = "base_inherited";
+        const read = await readStandDownChecks(priorHeadSha);
+        deps.log("fix.stood_down", { site: "rung.strike", strike: attempt, reason, steps,
+          ...fixRungInputFields({ checksState: read.checksState }), ...fixRungRedCheckFields(read.redChecks) });
+        deps.say(`fix rung: every red step (${steps.join(", ")}) is inherited from the base — no source edit dispatched`);
+        return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
+      }
+    }
     const priorReproduction = pendingReproduction?.reviewedHead === priorHeadSha ? pendingReproduction : undefined;
     // An amended scope round may target a conflict or CI failure while this head still has a review to reproduce.
     const reproductionUnmet = fixMode === "reviewer-unmet" ? rawUnmet
@@ -5982,7 +6007,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let censusCheck = await checkRoundCensus();
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
-      return base === undefined ? undefined : renameDodgeAt(base, head);
+      return base === undefined ? undefined : renameDodgeAt(base, head,
+        [evidence.review?.unmetCriteria, evidence.review?.findings, evidence.actionableGateFailures, evidence.proofDiscrimination]);
     };
     let renameRefusal = await checkRoundRename();
     // W1-T15498: a refused change is answered once in the worker's own session, so it costs a turn, not a strike. The

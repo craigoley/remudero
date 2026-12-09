@@ -1,5 +1,10 @@
 /** Private component execution, separate from whole-fix adoption and causal efficacy. */
 import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
+import { basename, join as joinPath } from "node:path";
+import { parse, type AnyNode } from "acorn";
+import { ASSERTION_TEST_FILE } from "./fix-round-assertion-drop.js";
 import { systemClock } from "./clock.js";
 import { captureImportedModule, importedModuleOf, type ImportedModuleEvidence } from "./prevention-source-evidence.js";
 import { fileURLToPath } from "node:url";
@@ -162,4 +167,260 @@ export function ciRemedyExecutionReport(rows: readonly ExecutionRow[], asOf: str
   return { state: items.length ? "observed-partial" : "unavailable", reason: !time(asOf) ? "invalid-observation-time"
     : items.length ? "component-execution-only-retention-uncertified" : "no-qualified-component-execution",
     omittedInvocations: omitted.size, records: items };
+}
+
+/** W1-T15064: the marker scripts/expiring-fixture-census.mjs prints on a crossing the base already carries. */
+const BASE_INHERITED_MARKER = "[inherited from the base -- NOT this diff]";
+const CENSUS_HEADLINE = /^expiring-fixture-census: (?:BLOCKED|CLEAR|OK) -- /;
+const CROSSINGS_HEADLINE = /^expiring-fixture-census: BLOCKED -- (\d+) fixture\(s\) CROSS /;
+const CROSSING_LINE = /^\s*- \S+:\d+\s.*\sgoes red\s/;
+/** A red the base never owns: a census population drop, a failed test, a type error. */
+const OTHER_RED = /^\s*- \S+: measured \d+ stamp\(s\), recorded \d+ \(|^\s*not ok \d|^\s*✖ |\berror TS\d+/;
+const EXIT_ANNOTATION = /^Process completed with exit code \d+\.?$/;
+const LOG_PREFIX = /^[^\t\n]*\t[^\t\n]*\t\S+ ?|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?/;
+const ANSI_ESCAPE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+
+/** True when one failing step's log is the census's crossing report and the base owns every crossing in it. Any doubt
+ *  is false: a report shorter than the count it states, an unmarked crossing, or another red beside it. */
+function censusRedIsInherited(log: string): boolean {
+  const lines: string[] = [], errorHeads: string[] = [], exitScripts: string[] = [];
+  let script: string[] = [], inScript = false;
+  for (const raw of log.split(/\r?\n/)) {
+    const line = raw.replace(ANSI_ESCAPE, "").replace(LOG_PREFIX, "");
+    if (line.startsWith("##[group]Run ")) [script, inScript] = [[line.slice("##[group]Run ".length)], true];
+    else if (line === "##[endgroup]") inScript = false;
+    else if (inScript) script.push(line);
+    const annotation = /^(?:##\[error\]|::error(?: [^:]*)?::)(.*)$/.exec(line);
+    if (!annotation) { lines.push(line); continue; }
+    const decoded = annotation[1]!.replace(/%0D/g, "\r").replace(/%0A/g, "\n").replace(/%25/g, "%").split(/\r?\n/);
+    errorHeads.push(decoded[0]!);
+    if (EXIT_ANNOTATION.test(decoded[0]!)) exitScripts.push(script.join("\n"));
+    lines.push(...decoded);
+  }
+  const counts = new Set(lines.filter((line) => CENSUS_HEADLINE.test(line)).map((line) => CROSSINGS_HEADLINE.exec(line)?.[1]));
+  const crossings = new Set(lines.filter((line) => CROSSING_LINE.test(line)).map((line) => line.trim()));
+  return counts.size === 1 && Number([...counts][0]) === crossings.size && crossings.size > 0
+    && [...crossings].every((line) => line.includes(BASE_INHERITED_MARKER))
+    && !lines.some((line) => OTHER_RED.test(line))
+    && errorHeads.every((head) => CROSSINGS_HEADLINE.test(head) || EXIT_ANNOTATION.test(head))
+    && exitScripts.length <= 1 && exitScripts.every((run) => /\bnode\s+scripts\/expiring-fixture-census\.mjs\b/.test(run));
+}
+
+export interface RedStep { name: string; logTail: string; jobId?: string }
+
+/** W1-T15064: when every red step a round would answer is base-inherited, writes `fix.round_skipped` and returns the
+ *  step names; undefined means the round dispatches. A census step is judged on its COMPLETE job log, because `logTail`
+ *  keeps only a region of it; a log that cannot be read leaves the region. `alreadySkipped` is a head whose same jobs
+ *  were already judged, so their logs are not read twice. */
+export async function skipBaseInheritedRound(failures: readonly RedStep[], readJobLog: (jobId: string) => Promise<string>,
+  alreadySkipped: boolean, log: (step: string, extra?: Record<string, unknown>) => void,
+  row: Record<string, unknown>): Promise<string[] | undefined> {
+  if (failures.length === 0) return undefined;
+  for (const failure of alreadySkipped ? [] : failures) {
+    let text = failure.logTail;
+    if (failure.jobId !== undefined && text.includes("expiring-fixture-census:")) {
+      try {
+        text = await readJobLog(failure.jobId);
+      } catch (error) {
+        log("fix.gate_read_error", { ...row, read: "base_inherited_job_log", check: failure.name, error: String(error) });
+      }
+    }
+    if (!censusRedIsInherited(text)) return undefined;
+  }
+  const steps = [...new Set(failures.map((failure) => failure.name))];
+  log("fix.round_skipped", { ...row, reason: "base_inherited", steps });
+  return steps;
+}
+
+export const EXPECTATION_REWRITE = "fix-round-expectation-rewrite:";
+
+/** Assertions whose second argument is the expected value; `throws` and `rejects` take a string there as a message. */
+const COMPARISONS = new Set(["equal", "notEqual", "strictEqual", "notStrictEqual", "deepEqual", "notDeepEqual", "deepStrictEqual",
+  "notDeepStrictEqual", "partialDeepStrictEqual", "match", "doesNotMatch", "throws", "doesNotThrow", "rejects", "doesNotReject"]);
+
+/** One assertion: what it checks (`subject`), the values it expects (`values`), and where it sits. */
+interface Expectation { title: string; subject: string; values: string[]; text: string }
+/** What a name is computed from; `table` marks a loop or callback binding, whose rows are compared one by one. */
+type Bindings = Map<string, { from: AnyNode; table: boolean } | undefined>;
+
+const shapeOf = (node: unknown): string => JSON.stringify(node,
+  (key, value) => ["start", "end", "raw"].includes(key) ? undefined : typeof value === "bigint" ? String(value) : value) ?? "";
+const childrenOf = (node: AnyNode): AnyNode[] => Object.entries(node).flatMap(([key, value]) =>
+  // A property name after `.`, or an object key, is not a read of a binding.
+  (key === "property" && node.type === "MemberExpression" && !node.computed) || (key === "key" && node.type === "Property" && !node.computed)
+    ? [] : (Array.isArray(value) ? value : [value]).filter((child): child is AnyNode => typeof child?.type === "string"));
+const namesIn = (node: AnyNode): string[] => node.type === "Identifier" ? [node.name] : childrenOf(node).flatMap(namesIn);
+
+/** The expected value and everything it is computed from: `const want = 2`, a table row, a constant derived from one. */
+function valuesOf(node: AnyNode, bindings: Bindings, seen = new Set<string>()): string[] {
+  return namesIn(node).flatMap((name) => {
+    const bound = bindings.get(name);
+    if (!bound || seen.has(name)) return [];
+    seen.add(name);
+    const direct = bound.from.type === "Identifier" ? bindings.get(bound.from.name)?.from : bound.from;
+    // A table's rows stand alone, so a row the round adds keeps every expectation the table already stated.
+    if (bound.table && direct?.type === "ArrayExpression") return [...direct.elements.map(shapeOf), ...valuesOf(direct, bindings, seen)];
+    return [shapeOf(bound.from), ...valuesOf(bound.from, bindings, seen)];
+  });
+}
+
+/** Every assertion in a test file: `assert(…)`, `assert.x(…)`, `t.assert.x(…)`, a named `node:assert` import and
+ *  `expect(…).x(…)`. The failure message is not part of it. */
+function expectationsOf(source: string, path: string): Expectation[] {
+  const js = /\.[cm]?ts$/.test(path) ? stripTypeScriptTypes(source, { mode: "strip" }) : source;
+  const program = parse(js, { ecmaVersion: "latest", sourceType: "module" });
+  const imported = new Map<string, string>();
+  for (const node of program.body) {
+    if (node.type !== "ImportDeclaration" || !/^(?:node:)?assert(?:\/strict)?$/.test(String(node.source.value))) continue;
+    for (const spec of node.specifiers) {
+      if (spec.type === "ImportSpecifier" && spec.imported.type === "Identifier") imported.set(spec.local.name, spec.imported.name);
+    }
+  }
+  const found: Expectation[] = [];
+  const walk = (node: AnyNode, outer: Bindings, title: string, callee?: AnyNode): void => {
+    let bindings = outer;
+    const bind = (pattern: AnyNode, from: AnyNode | null | undefined, table = false) => {
+      for (const name of namesIn(pattern)) bindings.set(name, from ? { from, table } : undefined);
+    };
+    if (node.type === "Program" || node.type === "BlockStatement") {
+      bindings = new Map(outer);
+      for (const statement of node.body) {
+        const declared = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+        if (declared?.type === "VariableDeclaration") for (const one of declared.declarations) bind(one.id, one.init);
+      }
+    } else if (node.type === "ForOfStatement" || node.type === "ForInStatement") {
+      bindings = new Map(outer);
+      bind(node.left.type === "VariableDeclaration" ? node.left.declarations[0]!.id : node.left, node.right, true);
+    } else if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression" || node.type === "FunctionDeclaration") {
+      bindings = new Map(outer);
+      for (const param of node.params) bind(param, callee?.type === "MemberExpression" ? callee.object as AnyNode : undefined, true);
+    }
+    let inner = title;
+    if (node.type === "CallExpression") {
+      const target = node.callee;
+      const [label] = node.arguments;
+      const verb = target.type === "Identifier" ? target.name : "";
+      if (["test", "it", "describe", "suite"].includes(verb) && label?.type === "Literal") inner = `${title} ${String(label.value)}`.trim();
+      const member = target.type === "MemberExpression" && target.property.type === "Identifier" ? target.property.name : undefined;
+      let receiver: AnyNode = target as AnyNode;
+      while (receiver.type === "MemberExpression") receiver = receiver.object as AnyNode;
+      const onAssert = target.type === "MemberExpression" && (receiver.type === "Identifier" && receiver.name === "assert"
+        || (target.object.type === "MemberExpression" && target.object.property.type === "Identifier" && target.object.property.name === "assert"));
+      const method = onAssert ? member : verb === "assert" ? "ok" : imported.get(verb);
+      const expects = receiver.type === "CallExpression" && receiver.callee.type === "Identifier" && receiver.callee.name === "expect";
+      const text = js.slice(node.start, node.end).replace(/\s+/g, " ");
+      const add = (subject: string, expected: readonly AnyNode[]) => found.push({ title: inner, subject, text,
+        values: expected.flatMap((value) => [shapeOf(value), ...valuesOf(value, bindings)]) });
+      const args = node.arguments as AnyNode[];
+      const [first, second] = args;
+      if (expects) add(shapeOf(target), args);
+      else if (method !== undefined && COMPARISONS.has(method)) {
+        const message = /(?:throws|Throw|rejects|Reject)$/.test(method)
+          && (second?.type === "TemplateLiteral" || (second?.type === "Literal" && typeof second.value === "string"));
+        // `strictEqual` is `equal` under the strict module, so re-spelling one cannot hide a new expected value.
+        add(`${method.replace("strictEqual", "equal").replace("StrictEqual", "Equal")} ${shapeOf(first)}`,
+          message || !second ? [] : [second]);
+      } else if (method === "ok" && first?.type === "BinaryExpression") {
+        add(`ok ${first.operator} ${shapeOf(first.left)}`, [first.right]);
+      } else if (method !== undefined) add(`${method} ${shapeOf(first)}`, []);
+    }
+    for (const child of childrenOf(node)) {
+      walk(child, bindings, inner, node.type === "CallExpression" && child !== node.callee ? node.callee as AnyNode : undefined);
+    }
+  };
+  walk(program, new Map(), "");
+  return found;
+}
+
+const keeps = (after: Expectation, before: Expectation) =>
+  after.subject === before.subject && before.values.every((value) => after.values.includes(value));
+const keyOf = (one: Expectation) => JSON.stringify([one.subject, one.values]);
+
+/** The assertions of `before` that `after` still makes with a different expected value. A deleted or added assertion is
+ *  not a changed value. Across a merge (`oldMain`→`newMain`) the change main made is main's, not the round's. */
+function changedExpectations(before: Expectation[], after: Expectation[], oldMain: Expectation[], newMain: Expectation[]): Expectation[] {
+  const was = new Set(oldMain.map(keyOf)), now = new Set(newMain.map(keyOf));
+  const merged = shapeOf([...was]) !== shapeOf([...now]);
+  const held = [...before.filter((one) => !was.has(keyOf(one)) || now.has(keyOf(one))),
+    ...(merged && oldMain.length > 0 ? newMain.filter((one) => !was.has(keyOf(one))) : [])];
+  const left = [...after];
+  const take = (match: (one: Expectation) => boolean): boolean => {
+    const at = left.findIndex(match);
+    if (at >= 0) left.splice(at, 1);
+    return at >= 0;
+  };
+  // Unchanged in its own test first, so two tests holding one statement are told apart; then moved to another test.
+  const missing = held.filter((one) => !take((other) => other.title === one.title && keeps(other, one)))
+    .filter((one) => !take((other) => keeps(other, one)));
+  const titles = new Set(after.map((one) => one.title));
+  const rewritten = missing.filter((one) =>
+    take((other) => other.subject === one.subject && (other.title === one.title || !titles.has(one.title))));
+  // A conflict resolved to text one side wrote itself is that side's expectation, not a new one.
+  const sides = new Set([...before, ...newMain].map(keyOf).filter((key) => !was.has(key)));
+  return rewritten.filter((one) => !(merged && after.some((other) => other.subject === one.subject && sides.has(keyOf(other)))));
+}
+
+/** The strings the answered review finding is made of. */
+const stringsIn = (value: unknown): string[] => typeof value === "string" ? [value]
+  : value !== null && typeof value === "object" ? Object.values(value).flatMap(stringsIn) : [];
+
+/** True when the finding names the test: its file by path or file name, or its title, as a `unit test:` proof does. */
+function findingNames(finding: readonly string[], path: string, title: string): boolean {
+  const file = new RegExp(`(?<![\\w.-])${basename(path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`);
+  return finding.some((text) => {
+    const proof = /^\s*unit test:\s*(.+?)\s*$/i.exec(text.replace(/`/g, ""))?.[1];
+    // A bare title counts only when it is long enough to be a title and not an ordinary word in the finding.
+    return file.test(text) || (title !== "" && ((proof !== undefined && title.includes(proof)) || (title.length >= 24 && text.includes(title))));
+  });
+}
+
+/**
+ * W1-T15064 INVARIANT a-round-never-rewrites-a-test-expectation-unasked: the refusal for a round that changed an
+ * existing test's expected value in a test `answered` (the review finding it answers) does not name, or undefined.
+ * The round runs from `base` to `head`, or to the worktree. A diff or file that cannot be read reports to `unread`
+ * and lets the round continue; W1-T15067 makes that fail closed.
+ */
+export async function readExpectationRewriteRefusal(
+  git: (args: string[]) => Promise<string>, worktree: string, base: string, head: "HEAD" | undefined, answered: unknown,
+  unread: (error: string) => void,
+): Promise<string | undefined> {
+  const reason = (error: unknown) => { unread(String(error)); return undefined; };
+  const finding = stringsIn(answered);
+  try {
+    const optional = (args: string[]) => git(args).then((out) => out.trim(), () => undefined /* deliberate: git exits 1 when the ref is absent */);
+    const tip = await optional(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"]);
+    const incoming = head ?? await optional(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) ?? base;
+    // Unreadable main ancestry excuses nothing: the round is then compared with `base` alone.
+    const mainAt = async (ref: string) => tip === undefined ? undefined : await optional(["merge-base", ref, tip]);
+    const [oldRef, newRef] = [await mainAt(base), await mainAt(incoming)];
+    // A merge can undo main's change and leave a file as it was at `base`, so a merged main is diffed too.
+    const changed = new Map<string, string>();
+    for (const rev of newRef !== undefined && newRef !== oldRef ? [base, newRef] : [base]) {
+      const status = (await git(["diff", "--name-status", "-z", "-M", "--diff-filter=MR", rev, ...(head ? [head] : []), "--"])).split("\0");
+      for (let i = 0; i + 1 < status.length;) {
+        const kind = status[i++]!, from = status[i++]!, path = kind.startsWith("R") ? status[i++]! : from;
+        if (ASSERTION_TEST_FILE.test(from) && ASSERTION_TEST_FILE.test(path) && !changed.has(from)) changed.set(from, path);
+      }
+    }
+    const at = async (ref: string | undefined, path: string) => ref === undefined || !(await git(["ls-tree", ref, "--", path])).trim()
+      ? [] : expectationsOf(await git(["show", `${ref}:${path}`]), path);
+    const refused: string[] = [];
+    for (const [from, path] of changed) {
+      try {
+        const after = head ? await at(head, path)
+          : expectationsOf(await readFile(joinPath(worktree, path), "utf8"), path);
+        const gone = changedExpectations(await at(base, from), after, await at(oldRef, from), await at(newRef, from))
+          .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title));
+        refused.push(...gone.map((one) => `${from}: "${one.text}"`));
+      } catch (error) {
+        // An unreadable file is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
+        reason(`${path}: ${String(error)}`);
+      }
+    }
+    return refused.length === 0 ? undefined
+      : `${EXPECTATION_REWRITE} the round changes a test's expected value the answered finding does not name at ${refused.join("; ")}`;
+  } catch (error) {
+    // An unreadable diff is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
+    return reason(error);
+  }
 }
