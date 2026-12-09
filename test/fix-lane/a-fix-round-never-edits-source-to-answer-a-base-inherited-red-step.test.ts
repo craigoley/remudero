@@ -17,7 +17,10 @@ import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { allowGhRefusals } from "#test/setup/tmp-hygiene.js";
 import { fixCommandHost, harnessCommitForShellLessWorker } from "#test/helpers/run-task-test.js";
+
+allowGhRefusals("the production job-log reader shells out to gh; one test drives it on purpose and asserts the recorded read failure");
 
 // `scripts/**` sits outside tsconfig's `include`, so the real census is loaded through a computed specifier.
 const { formatReport } = await import(pathToFileURL(join(REPO_ROOT, "scripts/expiring-fixture-census.mjs")).href);
