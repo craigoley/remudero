@@ -9,8 +9,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { buildReviewPrompt, reviewVisualEvidence } from "#src/lib/review.js";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import {
-  declaredPreviewSurface, playwrightCaptureSide, visualEvidenceLines, VISUAL_WIDTHS, type SideCapturer,
+  captureRoutes, declaredPreviewSurface, makeCapturer, playwrightCaptureSide, visualEvidenceLines, VISUAL_WIDTHS,
+  type CaptureBrowser, type CapturePage, type CaptureRequest, type SideCapturer,
 } from "#src/lib/review-visual-evidence.js";
 
 const CONFIG = {
@@ -159,6 +162,142 @@ test("W1-T15816: a repo with no preview surface reviews as before", async () => 
     assert.doesNotMatch(promptFor(), /RENDERED EVIDENCE/);
     assert.deepEqual(visualEvidenceLines(undefined), []);
   } finally {
+    done();
+  }
+});
+
+const SURFACE = declaredPreviewSurface(CONFIG)!;
+
+/** A browser double that records each call, writes a real image on screenshot, and fails a goto naming `failOn`. */
+function fakeBrowser(log: string[], failOn?: string): CaptureBrowser {
+  return {
+    async newPage({ viewport }) {
+      const page: CapturePage = {
+        async goto(url) {
+          log.push(`goto ${url} @${viewport.width}x${viewport.height}`);
+          if (failOn !== undefined && url.endsWith(failOn)) throw new Error("boom");
+        },
+        async screenshot({ path, fullPage }) {
+          log.push(`screenshot fullPage=${fullPage}`);
+          writeFileSync(path, "png-bytes");
+        },
+        async close() {
+          log.push("page.close");
+        },
+      };
+      return page;
+    },
+    async close() {
+      log.push("browser.close");
+    },
+  };
+}
+
+/** A real loopback server standing in for a served preview, and a port nothing listens on. */
+async function loopback(): Promise<{ url: string; deadUrl: string; stop: () => Promise<void> }> {
+  const listen = (server: Server): Promise<number> =>
+    new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
+  const live = createServer((_req, res) => res.end("ok"));
+  const gone = createServer();
+  const [livePort, gonePort] = [await listen(live), await listen(gone)];
+  await new Promise((resolve) => gone.close(resolve));
+  return {
+    url: `http://127.0.0.1:${livePort}`, deadUrl: `http://127.0.0.1:${gonePort}`,
+    stop: () => new Promise((resolve) => live.close(resolve)),
+  };
+}
+
+const IDLE_PREVIEW = [process.execPath, "-e", "setInterval(() => {}, 1000)"];
+
+function requestFor(dir: string, surface = SURFACE, routes = ["/console"]): CaptureRequest {
+  return { side: "head", checkoutDir: dir, surface, routes, widths: VISUAL_WIDTHS, outDir: dir };
+}
+
+test("W1-T15816: captureRoutes screenshots each route and width and records a failing page as unmeasured", async () => {
+  const { dir, done } = scratch();
+  try {
+    const log: string[] = [];
+    const rows = await captureRoutes(fakeBrowser(log, "/about"), requestFor(dir, SURFACE, ["/console", "/about"]));
+    assert.deepEqual(rows.map((r) => `${r.route}@${r.width}:${r.outcome.measured}`),
+      ["/console@390:true", "/console@1440:true", "/about@390:false", "/about@1440:false"]);
+    for (const r of rows.slice(0, 2)) assert.ok(r.outcome.measured && existsSync(r.outcome.file));
+    for (const r of rows.slice(2)) assert.ok(!r.outcome.measured && r.outcome.reason === "screenshot failed: boom");
+    assert.ok(log.includes("goto http://127.0.0.1:4173/console @390x900"));
+    assert.ok(log.includes("goto http://127.0.0.1:4173/console @1440x900"));
+    assert.equal(log.filter((l) => l === "screenshot fullPage=true").length, 2, "only the pages that loaded were shot");
+    assert.equal(log.filter((l) => l === "page.close").length, 4, "every page is closed, failed or not");
+  } finally {
+    done();
+  }
+});
+
+test("W1-T15816: a capturer serves the preview, captures it and always closes the browser", async () => {
+  const { dir, done } = scratch();
+  const server = await loopback();
+  try {
+    const surface = { ...SURFACE, command: IDLE_PREVIEW, url: server.url };
+    const log: string[] = [];
+    const rows = await makeCapturer(async () => fakeBrowser(log))(requestFor(dir, surface));
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((r) => r.outcome.measured));
+    assert.deepEqual(log.slice(-1), ["browser.close"]);
+    // A launch that fails rejects with its own message; the served process is still stopped, so this test can end.
+    await assert.rejects(
+      makeCapturer(async () => { throw new Error("no chromium here"); })(requestFor(dir, surface)),
+      /no chromium here/,
+    );
+    // A browser that fails inside a capture still closes.
+    const closing: string[] = [];
+    const broken: CaptureBrowser = { ...fakeBrowser(closing), newPage: async () => { throw new Error("page refused"); } };
+    await assert.rejects(makeCapturer(async () => broken)(requestFor(dir, surface)), /page refused/);
+    assert.deepEqual(closing, ["browser.close"]);
+  } finally {
+    await server.stop();
+    done();
+  }
+});
+
+test("W1-T15816: a preview that exits early or never answers rejects before any browser starts", async () => {
+  const { dir, done } = scratch();
+  const server = await loopback();
+  try {
+    let launched = false;
+    const launch = async (): Promise<CaptureBrowser> => {
+      launched = true;
+      return fakeBrowser([]);
+    };
+    await assert.rejects(
+      makeCapturer(launch)(requestFor(dir, { ...SURFACE, command: [process.execPath, "-e", "0"], url: server.deadUrl })),
+      /exited early/,
+    );
+    await assert.rejects(
+      makeCapturer(launch)(requestFor(dir, { ...SURFACE, command: IDLE_PREVIEW, url: server.deadUrl, startTimeoutMs: 300 })),
+      /did not answer/,
+    );
+    assert.equal(launched, false);
+  } finally {
+    await server.stop();
+    done();
+  }
+});
+
+test("W1-T15816: the real chromium capturer returns images or a named failure for a served preview", { timeout: 120_000 }, async () => {
+  const { dir, done } = scratch();
+  const server = await loopback();
+  try {
+    const surface = { ...SURFACE, command: IDLE_PREVIEW, url: server.url };
+    const outcome = await playwrightCaptureSide(requestFor(dir, surface)).then((rows) => rows, (error: Error) => error);
+    if (outcome instanceof Error) {
+      assert.ok(outcome.message.length > 0, "a host without a browser rejects with a reason the caller records");
+    } else {
+      assert.equal(outcome.length, 2);
+      for (const row of outcome) {
+        if (row.outcome.measured) assert.ok(existsSync(row.outcome.file));
+        else assert.ok(row.outcome.reason.length > 0);
+      }
+    }
+  } finally {
+    await server.stop();
     done();
   }
 });

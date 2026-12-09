@@ -183,9 +183,56 @@ async function waitForServer(url: string, timeoutMs: number, stop: AbortSignal):
   }
 }
 
-/** The production capturer: serve the checkout with the declared argv, drive Playwright's Chromium at each route and
- *  width, and always stop the server. Every failure throws, and the caller records it as unmeasured. */
-export const playwrightCaptureSide: SideCapturer = async (request) => {
+/** The slice of a Playwright page the capturer drives. */
+export interface CapturePage {
+  goto(url: string, options: { waitUntil: "load"; timeout: number }): Promise<unknown>;
+  screenshot(options: { path: string; fullPage: boolean }): Promise<unknown>;
+  close(): Promise<void>;
+}
+
+/** The slice of a Playwright browser the capturer drives. */
+export interface CaptureBrowser {
+  newPage(options: { viewport: { width: number; height: number } }): Promise<CapturePage>;
+  close(): Promise<void>;
+}
+
+/** Starts a browser; the default is Playwright's Chromium. */
+export type BrowserLauncher = () => Promise<CaptureBrowser>;
+
+const launchChromium: BrowserLauncher = async () => (await import("playwright")).chromium.launch({ args: ["--no-sandbox"] });
+
+/** Screenshot every route at every width in one browser. A page that fails is an unmeasured row, never a throw, and
+ *  every page is closed. */
+export async function captureRoutes(browser: CaptureBrowser, request: CaptureRequest): Promise<VisualCapture[]> {
+  const out: VisualCapture[] = [];
+  for (const route of request.routes) {
+    for (const width of request.widths) {
+      const target = join(request.outDir, fileName(request.side, route, width));
+      const page = await browser.newPage({ viewport: { width, height: 900 } });
+      try {
+        await page.goto(request.surface.url + route, { waitUntil: "load", timeout: 30_000 });
+        await page.screenshot({ path: target, fullPage: true });
+        out.push({ route, side: request.side, width, outcome: { measured: true, file: target } });
+      } catch (error) {
+        out.push({ route, side: request.side, width, outcome: { measured: false, reason: `screenshot failed: ${error instanceof Error ? error.message : String(error)}` } });
+      } finally {
+        await page.close();
+      }
+    }
+  }
+  return out;
+}
+
+/** Serve the checkout with the declared argv, capture it with `launch`'s browser, and always stop the server and the
+ *  browser. Every failure throws, and the caller records it as unmeasured. */
+export function makeCapturer(launch: BrowserLauncher = launchChromium): SideCapturer {
+  return (request) => serveAndCapture(request, launch);
+}
+
+/** The production capturer: Playwright's Chromium over the declared preview. */
+export const playwrightCaptureSide: SideCapturer = makeCapturer();
+
+async function serveAndCapture(request: CaptureRequest, launch: BrowserLauncher): Promise<VisualCapture[]> {
   const [file, ...argv] = request.surface.command;
   const server = spawn(file!, argv, { cwd: request.checkoutDir, stdio: "ignore" });
   // Both promises resolve to an Error (never reject), so the loser of the race can never be an unhandled rejection.
@@ -199,26 +246,9 @@ export const playwrightCaptureSide: SideCapturer = async (request) => {
       .then((): Error | undefined => undefined, (error: Error) => error);
     const notReady = await Promise.race([ready, died]);
     if (notReady !== undefined) throw notReady;
-    const { chromium } = await import("playwright");
-    const browser = await chromium.launch();
+    const browser = await launch();
     try {
-      const out: VisualCapture[] = [];
-      for (const route of request.routes) {
-        for (const width of request.widths) {
-          const target = join(request.outDir, fileName(request.side, route, width));
-          const page = await browser.newPage({ viewport: { width, height: 900 } });
-          try {
-            await page.goto(request.surface.url + route, { waitUntil: "load", timeout: 30_000 });
-            await page.screenshot({ path: target, fullPage: true });
-            out.push({ route, side: request.side, width, outcome: { measured: true, file: target } });
-          } catch (error) {
-            out.push({ route, side: request.side, width, outcome: { measured: false, reason: `screenshot failed: ${error instanceof Error ? error.message : String(error)}` } });
-          } finally {
-            await page.close();
-          }
-        }
-      }
-      return out;
+      return await captureRoutes(browser, request);
     } finally {
       await browser.close();
     }
@@ -226,4 +256,4 @@ export const playwrightCaptureSide: SideCapturer = async (request) => {
     stopWaiting.abort();
     server.kill("SIGTERM");
   }
-};
+}
