@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,17 +7,18 @@ import { computeBoardSnapshot, createBoardSnapshotCache, type BoardDeps } from "
 import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import { computeGlanceSpend, glanceSpendScanCount } from "#src/lib/glance.js";
-import { createLedgerDayRowsReader, isLedgerDayCostRow, LEDGER_DAY_ROW_FIELDS, ledgerDayRowsLastRead, ledgerDayRowsMemoSize, readLedgerDayRows } from "#src/lib/ledger-day-rows.js";
+import { createLedgerDayRowsReader, isLedgerDayCostRow, LEDGER_DAY_ROW_FIELDS, ledgerDayRowsMemoSize, readLedgerDayRows } from "#src/lib/ledger-day-rows.js";
 import { readLedgerUnionRecordsSync, realLedgerFs } from "#src/lib/ledger-union.js";
 import { loadDefaultPolicy } from "#src/lib/policy.js";
 import { readSkillEvalSpendFit } from "#src/lib/skill-eval-command.js";
 import { noteLedgerGeneration, readLedgerLines, type GitHub } from "#src/lib/status.js";
 import { checkCostGovernor, DEFAULT_SWEEP_POLICY, deriveDayCostUsd, deriveDayUnpricedRows, deriveWeekCostUsd } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { costGovernorGateFor } from "#src/run-task.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 // W1-T14632: today's cost is read from every rotation cut today and the live file, not the live file alone.
+// The governor-gate proofs (criteria 2 and 6, and the gate half of criterion 5) are in test/cost-governor.test.ts: a
+// suite that imports src/run-task.ts joins the affected-suite reach ceiling, and this one reads the day rows without it.
 
 const NOW_MS = Date.parse("2026-11-24T12:00:00.000Z");
 const today = (hhmm: string): string => `2026-11-24T${hhmm}:00.000Z`;
@@ -70,8 +71,6 @@ function unionRows(stateDir: string): Array<Record<string, unknown>> {
 }
 
 const liveRows = (fixture: DayFixture): Array<Record<string, unknown>> => [...readLedgerLines(fixture.livePath)];
-const stepRows = (fixture: DayFixture, step: string): Array<Record<string, unknown>> =>
-  liveRows(fixture).filter((row) => row.step === step);
 
 const GITHUB = {
   prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => "",
@@ -115,30 +114,6 @@ test("W1-T14632 criterion 1: the day reader returns today's rows from every rota
   assert.equal(deriveDayUnpricedRows(day.rows, NOW_MS), 2);
 });
 
-test("W1-T14632 criterion 2: the cost governor defers on today's cost across rotations when the live file alone is under the ceiling", (t) => {
-  const fixture = dayFixture();
-  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
-  // The live file alone is $25: origin/main's governor read only it, and would have dispatched under $50.
-  assert.equal(deriveDayCostUsd(liveRows(fixture), NOW_MS), 25);
-  const unionDayCost = deriveDayCostUsd(unionRows(fixture.stateDir), NOW_MS);
-  assert.equal(unionDayCost, 95);
-
-  const gate = costGovernorGateFor(fixture.livePath, "GOVERNOR-RUN", () => NOW_MS);
-  const result = gate(50);
-  assert.ok(result, "a union day cost at the ceiling defers");
-  assert.equal(result.deferred, true);
-  assert.equal(result.observedDayCostUsd, unionDayCost);
-  assert.equal(result.unpricedRows, 2);
-  const deferred = stepRows(fixture, "dispatch_deferred_budget");
-  assert.equal(deferred.length, 1);
-  assert.equal(deferred[0]!.observed_day_cost_usd, unionDayCost);
-  assert.equal(deferred[0]!.daily_cost_ceiling_usd, 50);
-  const uncertain = stepRows(fixture, "cost_governor.uncertain");
-  assert.equal(uncertain.length, 1);
-  assert.equal(uncertain[0]!.known_day_cost_usd, unionDayCost);
-  assert.equal(uncertain[0]!.unpriced_rows, deriveDayUnpricedRows(unionRows(fixture.stateDir), NOW_MS));
-});
-
 test("W1-T14632 criterion 3: the skill-eval spend fit reads today's cost and unpriced rows across rotations", (t) => {
   const fixture = dayFixture();
   t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
@@ -160,14 +135,8 @@ test("W1-T14632 criterion 4: the board's glance spend today sums every rotation 
 });
 
 test("W1-T14632 criterion 5: invariant:a-day-under-the-ceiling-dispatches-as-today", (t) => {
-  // A union day cost under the ceiling: no deferral and no deferral row.
-  const under = dayFixture({ unpriced: false });
-  t.after(() => rmSync(under.root, { recursive: true, force: true }));
-  assert.equal(costGovernorGateFor(under.livePath, "GOVERNOR-RUN", () => NOW_MS)(500), undefined);
-  assert.deepEqual(stepRows(under, "dispatch_deferred_budget"), []);
-  assert.deepEqual(stepRows(under, "cost_governor.uncertain"), []);
-
-  // No rotation: every figure is origin/main's, the same function over readLedgerLines of the live file.
+  // The gate's half (a day under the ceiling dispatches, no deferral row; no rotation, origin/main's governor figures)
+  // is in test/cost-governor.test.ts. Here: no rotation, and every other reader's figure is origin/main's.
   const live = dayFixture({ rotations: false });
   t.after(() => rmSync(live.root, { recursive: true, force: true }));
   live.config = { root: live.root } as Config;
@@ -177,10 +146,6 @@ test("W1-T14632 criterion 5: invariant:a-day-under-the-ceiling-dispatches-as-tod
   const originUnpriced = deriveDayUnpricedRows(origin, NOW_MS);
   assert.equal(originCost, 25);
   assert.equal(originUnpriced, 1);
-  const blocked = costGovernorGateFor(live.livePath, "GOVERNOR-RUN", () => NOW_MS)(0)!;
-  assert.deepEqual(blocked, checkCostGovernor(originCost, { ...DEFAULT_SWEEP_POLICY, dailyCostCeilingUsd: 0 }, originUnpriced));
-  assert.equal(stepRows(live, "cost_governor.uncertain")[0]!.known_day_cost_usd, originCost);
-  assert.equal(stepRows(live, "cost_governor.uncertain")[0]!.unpriced_rows, originUnpriced);
   const fit = readSkillEvalSpendFit(live.config, { billing: "subscription", model: "m" }, fixedClock(NOW_MS), loadDefaultPolicy());
   assert.equal(fit.dayCostUsd, originCost);
   assert.equal(fit.unpricedRows, originUnpriced);
@@ -193,50 +158,6 @@ test("W1-T14632 criterion 5: invariant:a-day-under-the-ceiling-dispatches-as-tod
     { deferred: true, observedDayCostUsd: 95, ceilingUsd: 50, unpricedRows: 2, costState: "uncertain" });
   assert.deepEqual(checkCostGovernor(49.99, { ...DEFAULT_SWEEP_POLICY, dailyCostCeilingUsd: 50 }),
     { deferred: false, observedDayCostUsd: 49.99, ceilingUsd: 50 });
-});
-
-test("W1-T14632 criterion 6: invariant:the-tick-read-stays-incremental", (t) => {
-  const fixture = dayFixture({ unpriced: false });
-  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
-  const gate = costGovernorGateFor(fixture.livePath, "GOVERNOR-RUN", () => NOW_MS);
-  const liveSize = statSync(fixture.livePath).size;
-
-  assert.equal(gate(1000), undefined);
-  const first = ledgerDayRowsLastRead()!;
-  assert.deepEqual(first.rotationsLoaded, [MORNING_ROTATION, DAWN_ROTATION]);
-  assert.equal(first.liveBytesRead, liveSize);
-  assert.equal(readLedgerDayRows(fixture.stateDir, NOW_MS).read.unchanged, true, "the governor's read is the process reader");
-
-  // An unchanged ledger: no rotation opened, no live byte read.
-  assert.equal(gate(1000), undefined);
-  const again = ledgerDayRowsLastRead()!;
-  assert.equal(again.unchanged, true);
-  assert.deepEqual(again.rotationsLoaded, []);
-  assert.equal(again.liveBytesRead, 0);
-  assert.equal(again.anchorBytesRead, 0);
-
-  // Live growth: only the appended bytes (beyond a bounded anchor proving the earlier bytes unchanged).
-  const appended = ndjson([{ ts: today("11:10"), run_id: "R5", task_id: "W1-T5", step: "verdict", cost_usd: 7 }]);
-  appendFileSync(fixture.livePath, appended);
-  const grown = gate(0)!;
-  assert.equal(grown.observedDayCostUsd, 95 + 7);
-  const growth = ledgerDayRowsLastRead()!;
-  assert.deepEqual(growth.rotationsLoaded, []);
-  assert.equal(growth.liveBytesRead, Buffer.byteLength(appended));
-  assert.ok(growth.anchorBytesRead > 0 && growth.anchorBytesRead <= 64);
-
-  // A rotation cut after the first consultation: read once, its rows counted once.
-  const cutName = "ledger.2026-11-24T11-59-00-000Z.ndjson";
-  renameSync(fixture.livePath, join(fixture.stateDir, cutName));
-  writeFileSync(fixture.livePath, ndjson([{ ts: today("11:59"), run_id: "R6", task_id: "W1-T6", step: "verdict", cost_usd: 3 }]));
-  const cut = gate(0)!;
-  const expected = deriveDayCostUsd(unionRows(fixture.stateDir), NOW_MS);
-  assert.equal(expected, 95 + 7 + 3);
-  assert.equal(cut.observedDayCostUsd, expected, "the rotated live rows are counted once, from their rotation");
-  assert.deepEqual(ledgerDayRowsLastRead()!.rotationsLoaded, [cutName]);
-  gate(0);
-  assert.deepEqual(ledgerDayRowsLastRead()!.rotationsLoaded, [], "each rotation is parsed at most once per process");
-  assert.ok(readFileSync(fixture.livePath, "utf8").includes("dispatch_deferred_budget"));
 });
 
 test("W1-T14632 criterion 7: invariant:other-cost-readers-unchanged", (t) => {
