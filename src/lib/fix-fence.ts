@@ -68,3 +68,33 @@ export const FIX_CASH_TOOLS: readonly string[] = ["Read", "Write", "Edit", "Grep
  * itself, and the harness then read a clean tree and discarded that commit.
  */
 export const FIX_WORKER_TOOLS_HARNESS_COMMITS: string[] = FIX_WORKER_TOOLS.filter((tool) => tool !== "Bash");
+
+/** W1-T15466: the `fix.commit_refused` reason for a candidate head that would leave its PR with no changed file. */
+export const RESOLUTION_EMPTIED_DIFF_REASON = "resolution-emptied-diff";
+
+/** `unread` is its own answer: git could not say, which is neither "kept" nor "emptied". */
+export type ResolutionDiffVerdict =
+  | { kind: "kept" }
+  | { kind: "emptied"; priorFiles: string[] }
+  | { kind: "unread"; error: string };
+
+/**
+ * INVARIANT resolution-keeps-the-pr (W1-T15466): a push never turns a non-empty PR diff into an empty one.
+ * Each head is compared with its own merge base with main, by name only. A PR already empty stays "kept".
+ */
+export async function judgeResolutionKeepsThePr(
+  git: (args: string[]) => Promise<string>,
+  heads: { priorHead: string; nextHead: string },
+): Promise<ResolutionDiffVerdict> {
+  const changedFiles = async (head: string): Promise<string[]> => {
+    const base = (await git(["merge-base", "refs/remotes/origin/main", head])).trim();
+    return (await git(["diff", "--name-only", "--no-renames", "-z", base, head])).split("\0").filter(Boolean);
+  };
+  try {
+    if ((await changedFiles(heads.nextHead)).length > 0) return { kind: "kept" };
+    const priorFiles = await changedFiles(heads.priorHead);
+    return priorFiles.length > 0 ? { kind: "emptied", priorFiles } : { kind: "kept" };
+  } catch (error) {
+    return { kind: "unread", error: String(error) };
+  }
+}
