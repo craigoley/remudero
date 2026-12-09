@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { buildReviewPrompt, reviewVisualEvidence } from "#src/lib/review.js";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
+import { validateConfigShape, ConfigShapeError } from "#src/lib/config-schema.js";
 import {
   captureRoutes, declaredPreviewSurface, makeCapturer, playwrightCaptureSide, visualEvidenceLines, VISUAL_WIDTHS,
   type CaptureBrowser, type CapturePage, type CaptureRequest, type SideCapturer,
@@ -166,6 +167,37 @@ test("W1-T15816: a repo with no preview surface reviews as before", async () => 
   }
 });
 
+test("W1-T15816: a config declaring a preview surface passes the production shape check and reaches the capture", async () => {
+  const base = { claudeBin: "/usr/bin/claude", root: "/tmp/root" };
+  const loaded = validateConfigShape({ ...base, ...CONFIG }, "config.json");
+  assert.deepEqual(declaredPreviewSurface(loaded)?.routes.map((r) => r.route), ["/", "/console", "/about"]);
+  const { dir, done } = scratch();
+  try {
+    const evidence = await reviewVisualEvidence({
+      diff: diffOf("site/about.html"), config: loaded, outDir: join(dir, "shots"),
+      headCheckoutDir: "/checkouts/head", baseCheckoutDir: "/checkouts/base", capture: writingCapturer([]),
+    });
+    assert.deepEqual([...new Set(evidence?.captures.map((c) => c.route))], ["/about"]);
+  } finally {
+    done();
+  }
+  const refused = (previewSurface: unknown): string[] => {
+    try {
+      validateConfigShape({ ...base, previewSurface }, "config.json");
+    } catch (error) {
+      assert.ok(error instanceof ConfigShapeError);
+      return error.issues.map((i) => i.path);
+    }
+    return [];
+  };
+  assert.deepEqual(refused({ ...CONFIG.previewSurface, extra: 1 }), ["previewSurface.extra"]);
+  assert.deepEqual(refused({ ...CONFIG.previewSurface, url: "not a url" }), ["previewSurface.url"]);
+  assert.deepEqual(refused({ ...CONFIG.previewSurface, command: [] }), ["previewSurface.command"]);
+  assert.deepEqual(refused({ ...CONFIG.previewSurface, routes: [{ route: "no-slash", paths: ["a"] }] }), ["previewSurface.routes[0].route"]);
+  assert.deepEqual(refused({ ...CONFIG.previewSurface, routes: [] }), ["previewSurface.routes"]);
+  assert.deepEqual(refused("yes"), ["previewSurface"]);
+});
+
 const SURFACE = declaredPreviewSurface(CONFIG)!;
 
 /** A browser double that records each call, writes a real image on screenshot, and fails a goto naming `failOn`. */
@@ -193,17 +225,27 @@ function fakeBrowser(log: string[], failOn?: string): CaptureBrowser {
   };
 }
 
-/** A real loopback server standing in for a served preview, and a port nothing listens on. */
+/** A real loopback server standing in for a served preview, and a second one that accepts connections but never
+ *  answers. The silent one cannot be a freed port: a port closed here can be taken by any other process before the
+ *  test connects, and then something answers. */
 async function loopback(): Promise<{ url: string; deadUrl: string; stop: () => Promise<void> }> {
   const listen = (server: Server): Promise<number> =>
     new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
   const live = createServer((_req, res) => res.end("ok"));
-  const gone = createServer();
-  const [livePort, gonePort] = [await listen(live), await listen(gone)];
-  await new Promise((resolve) => gone.close(resolve));
+  const sockets = new Set<Socket>();
+  const silent = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => undefined);
+  });
+  const [livePort, silentPort] = [await listen(live), await listen(silent)];
+  const close = (server: Server): Promise<void> => new Promise((resolve) => server.close(() => resolve()));
   return {
-    url: `http://127.0.0.1:${livePort}`, deadUrl: `http://127.0.0.1:${gonePort}`,
-    stop: () => new Promise((resolve) => live.close(resolve)),
+    url: `http://127.0.0.1:${livePort}`, deadUrl: `http://127.0.0.1:${silentPort}`,
+    stop: async () => {
+      for (const socket of sockets) socket.destroy();
+      await Promise.all([close(live), close(silent)]);
+    },
   };
 }
 
