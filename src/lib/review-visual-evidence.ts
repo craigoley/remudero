@@ -97,11 +97,13 @@ export function touchedRoutes(surface: PreviewSurface, changedPaths: readonly st
 const fileName = (side: VisualSide, route: string, width: number): string =>
   `${side}-${route.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "root"}-${width}.png`;
 
-const hasContent = (file: string): boolean => {
+/** Why a reported image file is not a measurement: missing, empty or unreadable; undefined when it holds bytes. */
+const imageProblem = (file: string): string | undefined => {
   try {
-    return statSync(file).size > 0;
-  } catch {
-    return false;
+    return statSync(file).size > 0 ? undefined : "the capture reported a file that is missing or empty";
+  } catch (error) {
+    // A stat that fails is a capture that cannot be shown: the code is carried into the unmeasured reason.
+    return `the capture reported a file that is missing or empty (${(error as NodeJS.ErrnoException).code ?? "unreadable"})`;
   }
 };
 
@@ -132,6 +134,7 @@ export async function collectVisualEvidence(args: {
         mkdirSync(args.outDir, { recursive: true });
         got = await capture({ side, checkoutDir, surface, routes, widths: VISUAL_WIDTHS, outDir: args.outDir });
       } catch (error) {
+        // The capturer's failure is carried into every unmeasured row for this side, never swallowed.
         failure = `capture failed: ${error instanceof Error ? error.message : String(error)}`;
       }
     }
@@ -139,7 +142,8 @@ export async function collectVisualEvidence(args: {
       for (const width of VISUAL_WIDTHS) {
         const row = got.find((c) => c.side === side && c.route === route && c.width === width);
         if (row?.outcome.measured === true) {
-          captures.push(hasContent(row.outcome.file) ? row : unmeasured(route, width, "the capture reported a file that is missing or empty"));
+          const problem = imageProblem(row.outcome.file);
+          captures.push(problem === undefined ? row : unmeasured(route, width, problem));
         } else {
           const reason = row?.outcome.measured === false ? row.outcome.reason : (failure ?? "the capturer returned no capture for this route and width");
           captures.push(unmeasured(route, width, reason));
@@ -183,16 +187,17 @@ async function waitForServer(url: string, timeoutMs: number, stop: AbortSignal):
 export const playwrightCaptureSide: SideCapturer = async (request) => {
   const [file, ...argv] = request.surface.command;
   const server = spawn(file!, argv, { cwd: request.checkoutDir, stdio: "ignore" });
-  const died = new Promise<never>((_, reject) => {
-    server.once("error", (e) => reject(new Error(`the preview command could not start: ${e.message}`)));
-    server.once("exit", (code) => reject(new Error(`the preview command exited early with ${code}`)));
+  // Both promises resolve to an Error (never reject), so the loser of the race can never be an unhandled rejection.
+  const died = new Promise<Error>((resolve) => {
+    server.once("error", (e) => resolve(new Error(`the preview command could not start: ${e.message}`)));
+    server.once("exit", (code) => resolve(new Error(`the preview command exited early with ${code}`)));
   });
-  died.catch(() => undefined);
   const stopWaiting = new AbortController();
   try {
-    const ready = waitForServer(request.surface.url, request.surface.startTimeoutMs ?? 60_000, stopWaiting.signal);
-    ready.catch(() => undefined);
-    await Promise.race([ready, died]);
+    const ready = waitForServer(request.surface.url, request.surface.startTimeoutMs ?? 60_000, stopWaiting.signal)
+      .then((): Error | undefined => undefined, (error: Error) => error);
+    const notReady = await Promise.race([ready, died]);
+    if (notReady !== undefined) throw notReady;
     const { chromium } = await import("playwright");
     const browser = await chromium.launch();
     try {
