@@ -53,7 +53,10 @@ import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
 import { censusRunDirs } from "../../lib/run-child-contract.js";
 import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequence, resolveReleasedIds, runDrain, targetPlanRevisionStore, type DrainDeps, type MergedSet, type OpenPrCheck } from "../../lib/drain.js";
-import { fileTargetJobStore, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
+import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
+import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
+import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
+import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
 import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
@@ -154,6 +157,53 @@ import { type TickReadOptions, startTickReadWorker, tickReadWorkerUrl, fetchCiFa
 /** The adapter supplies run-task-local functions and values (W1-T9333). cli-no-run-task prevents a HANDLERS cycle. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type HostFn = (...args: any[]) => any;
+
+/**
+ * W1-T15897: the drained-queue planner of a dedicated, managed target. The core daemon, a dry run, a fixed `--plan` and
+ * an unmanaged repository get none. Only products saved under THIS daemon's own root take the product route.
+ */
+export function daemonDrainedQueueDeps(ctx: {
+  target: { owner: string; repo: string; isSelf: boolean; dryRun?: boolean };
+  explicitPlan: boolean;
+  engineRoot: string;
+  root: string;
+  checkout: string;
+  ledgerPath: string;
+  operatorUserIds: () => readonly string[];
+  gateway: RatifyCliHandle;
+  expandGateway: (spawnExpand: ReturnType<typeof planExpandSpawn>) => RatifyCliHandle;
+  /** Test seams for the product operation's GitHub reads; production omits them. */
+  operation?: Partial<ProductPlanOperationOptions>;
+}): Pick<DaemonDeps, "drainedQueuePlan"> {
+  const { target } = ctx;
+  if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
+  const wanted = `${target.owner}/${target.repo}`.toLowerCase();
+  try {
+    if (!loadManagedRepos(ctx.engineRoot).some((entry) => `${entry.owner}/${entry.repo}`.toLowerCase() === wanted)) return {};
+  } catch (error) {
+    // Enrolment is unknown, so nothing is planned; the drained queue's own row carries why.
+    const reason = `managed_set_unreadable: ${String((error as Error)?.message ?? error)}`;
+    return { drainedQueuePlan: async () => ({ instance: `${target.owner}/${target.repo}`, outcome: "refused", reason, hold: false }) };
+  }
+  const repository = { owner: target.owner, name: target.repo };
+  const operations = new ProductPlanOperationService({
+    root: ctx.root, provider: ghProductRepositoryProvider(), target: ghProductBuildTarget({ repoRoot: ctx.engineRoot }),
+    bootstrapConfirmed, gateway: ctx.gateway, ledgerPath: ctx.ledgerPath,
+    checkout: async (subject, head) => {
+      await refreshProductPlanCheckout(ctx.checkout, subject, head, join(ctx.root, "state", `managed-checkout-${subject.name}.lock`));
+      return verifyProductPlanCheckout(ctx.checkout, subject, head);
+    },
+    ...ctx.operation,
+  });
+  return {
+    drainedQueuePlan: drainedQueuePlanner({
+      repository, stateDir: join(ctx.root, "state"), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
+      findProduct: () => findRegisteredProduct(ctx.root, ctx.operatorUserIds().map((id) => `operator:${id}`), repository),
+      proposeProduct: (actor, command, nextTasks) => operations.execute(actor, command, nextTasks),
+      gateway: ctx.gateway, expand: ctx.expandGateway(planExpandSpawn()),
+    }),
+  };
+}
 
 export function daemonImprovementActionDeps(stateDir: string, gateway: RatifyCliGateway) {
   return {
@@ -3022,6 +3072,12 @@ export async function daemonCommand(
         // through its normal assertRunnable-gated path and honouring "drain now".
         // W1-T10615: only the kicks addressed to THIS daemon's target, each cleared by its exact marker.
         ...daemonKickPort(config.root, target),
+        ...daemonDrainedQueueDeps({
+          target, explicitPlan: flagValue(rest, "--plan") !== undefined, engineRoot: effectiveRepoRoot, root: config.root,
+          checkout: targetCheckoutRoot, ledgerPath, gateway: fleetRatify,
+          operatorUserIds: () => (config.serve?.operatorIdentity ?? operatorIdentityFromFile())?.operatorUserIds ?? [],
+          expandGateway: (spawnExpand) => fleetRatifyGateway(repoRoot, join(config.root, "state", "logs"), ledgerPath, { spawn: spawnExpand }),
+        }),
         // W1-T10799: only the CORE daemon owns a bounded native job for a managed target with no daemon of its own.
         ...(target.isSelf ? {
           ...daemonTargetJobPort(config.root, target),
