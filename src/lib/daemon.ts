@@ -183,6 +183,7 @@ import {
   abandonDetachedSweepAction,
   drainInFlightReviews,
   holdReviewIntake,
+  inFlightPassReviewCount,
   inFlightReviewCount,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
@@ -3486,7 +3487,7 @@ export function startInterphaseReviewClock(
           }
           const paused = scope === "pause" ? deps.checkPause?.() : undefined;
 
-          const reviewOnly = scope !== undefined || (!repairTurnDue && (activePasses.size > 0 || inFlightReviewCount() > 0));
+          const reviewOnly = scope !== undefined || (!repairTurnDue && (activePasses.size > 0 || inFlightPassReviewCount() > 0));
           const trigger = eventWakePending ? "github-event" : repairTurnDue && elapsedMs < pollIntervalMs ? "repair-turn" : "interval";
           eventWakePending = false;
           elapsedMs = 0;
