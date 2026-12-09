@@ -413,12 +413,14 @@ export async function readExpectationRewriteRefusal(
           .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title));
         refused.push(...gone.map((one) => `${from}: "${one.text}"`));
       } catch (error) {
+        // An unreadable file is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
         reason(`${path}: ${String(error)}`);
       }
     }
     return refused.length === 0 ? undefined
       : `${EXPECTATION_REWRITE} the round changes a test's expected value the answered finding does not name at ${refused.join("; ")}`;
   } catch (error) {
+    // An unreadable diff is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
     return reason(error);
   }
 }
