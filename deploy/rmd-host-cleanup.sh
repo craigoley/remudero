@@ -99,6 +99,17 @@
 #   RMD_CLEANUP_CLAUDE_FLEET_STORE  the fleet's shared Claude store (default ~/.claude/fleet-auth/claude)
 #   RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS  files under that store's projects/ idle this many days
 #                               (mtime and ctime) and not open are deleted (default 7, 0 = off; W1-T16297)
+#   RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT  W1-T15017: when set, the fleet's Claude transcripts are ARCHIVED
+#                               there instead of deleted (unset = the deletion above). Refused, with nothing moved,
+#                               when its disk is the state disk, the scratch disk, or a store's own disk. Each
+#                               store gets <root>/<active|older>/{MANIFEST,store-id,resume-gap,resume-history,files/}.
+#                               The idle window per store is twice the largest resume gap learned from
+#                               modification times, never under 14 days. Only an ENROLLED store (the writer lock of
+#                               W1-T15446) is touched, under that lock's exclusive claim through removal, and only
+#                               while every cgroup named by RMD_CLEANUP_CLAUDE_WRITER_CGROUPS is empty.
+#   RMD_CLEANUP_CLAUDE_FLEET_OLDER_STORE  the earlier store, judged independently of the active one
+#                               (default ~/.claude-fleet); RMD_CLEANUP_CLAUDE_WRITER_CGROUPS  colon-separated
+#                               cgroup directories whose cgroup.procs (and descendants') must all be empty
 #   RMD_CLEANUP_AGENT_SCRATCH   colon-separated roots whose immediate non-Git entries are reaped once
 #                               idle, unless they hold state, keys or coordination files (default
 #                               ~/rmd-work; empty = off)
@@ -280,6 +291,12 @@ else DUMP_RESUMABLE_ROOTS=""; fi
 CODEX_SESSION_DAYS="${RMD_CLEANUP_CODEX_SESSION_DAYS:-7}"
 CLAUDE_FLEET_STORE="${RMD_CLEANUP_CLAUDE_FLEET_STORE:-$CLEAN_HOME/.claude/fleet-auth/claude}"
 CLAUDE_FLEET_TRANSCRIPT_DAYS="${RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS:-7}"
+# W1-T15017: where the fleet's idle transcripts are archived to (empty = the W1-T16297 deletion), the older store
+# beside the active one, and the cgroups that hold every guarded transcript writer.
+CLAUDE_FLEET_ARCHIVE_ROOT="${RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT:-}"
+CLAUDE_FLEET_OLDER_STORE="${RMD_CLEANUP_CLAUDE_FLEET_OLDER_STORE-$CLEAN_HOME/.claude-fleet}"
+CLAUDE_WRITER_CGROUPS="${RMD_CLEANUP_CLAUDE_WRITER_CGROUPS:-}"
+FLEET_ARCHIVE_FLOOR_MINUTES=$(( 14 * 1440 ))
 AGENT_SCRATCH="${RMD_CLEANUP_AGENT_SCRATCH-$CLEAN_HOME/rmd-work}"
 # The GitHub publication proof (workspace-retirement-guard.sh) asks gh, which cron runs with no
 # login: every Claude worktree whose commits GitHub held stayed "not-proven-published" for days.
@@ -3593,6 +3610,197 @@ sweep_codex_sessions() {
   done
 }
 
+# ── W1-T15017: idle fleet transcripts are ARCHIVED off the state disk, never deleted ──
+# Each store (active, older) is judged on its own: its own resume history, window, receipt identity and
+# MANIFEST under <archive root>/<label>/. Nothing moves unless the archive root is on another disk than the
+# state disk, scratch storage and the store, the store is enrolled (W1-T15446) with its exclusive claim
+# held on fd 6, and every protected writer cgroup is empty. A source is removed only after its copy is
+# byte-verified, synced and listed in the private MANIFEST, and is revalidated under the claim.
+FLEET_ARCHIVE_DIR=""
+FLEET_GAP_SECONDS=0
+fleet_file_sig() { stat -c '%s:%Y:%d:%i' -- "$1" 2>/dev/null || stat -f '%z:%m:%d:%i' -- "$1" 2>/dev/null; }
+fleet_sync() { sync -- "$1" 2>/dev/null || sync; }
+fleet_sha256() {
+  local out
+  if command -v sha256sum >/dev/null 2>&1; then out="$(sha256sum -- "$1" 2>/dev/null)" || return 1
+  elif command -v shasum >/dev/null 2>&1; then out="$(shasum -a 256 -- "$1" 2>/dev/null)" || return 1
+  else return 1; fi
+  printf '%s\n' "${out%% *}"
+}
+fleet_archive_root_verified() {
+  local root="${CLAUDE_FLEET_ARCHIVE_ROOT%/}" probe arch state scratch
+  FLEET_ARCHIVE_DIR=""
+  case "$root" in
+    /?*) ;;
+    *) log "REFUSE claude fleet archive: root '$CLAUDE_FLEET_ARCHIVE_ROOT' is not an absolute path (nothing moved)"; return 1 ;;
+  esac
+  if [ -L "$root" ]; then log "REFUSE claude fleet archive: root $root is a symlink (nothing moved)"; return 1; fi
+  probe="$root"
+  while [ ! -e "$probe" ] && [ "$probe" != / ] && [ "$probe" != . ]; do probe="$(dirname "$probe")"; done
+  arch="$(fs_id "$probe")"; state="$(fs_id "$STATE_DISK")"; scratch="$(fs_id "$SCRATCH_DISK")"
+  if [ -z "$arch" ] || [ -z "$state" ] || [ -z "$scratch" ]; then
+    log "REFUSE claude fleet archive: cannot determine the disk of $root, $STATE_DISK or $SCRATCH_DISK (nothing moved)"; return 1
+  fi
+  if [ "$arch" = "$state" ]; then
+    log "REFUSE claude fleet archive: root $root is on the state disk $STATE_DISK — it frees nothing there (nothing moved)"; return 1
+  fi
+  if [ "$arch" = "$scratch" ]; then
+    log "REFUSE claude fleet archive: root $root is on scratch storage $SCRATCH_DISK, which a deallocate wipes (nothing moved)"; return 1
+  fi
+  FLEET_ARCHIVE_DIR="$root"
+}
+# 0 only when every configured writer cgroup, and every cgroup beneath it, lists no process: a detached
+# descendant that closed its inherited lock descriptor is still a member of its writer's cgroup.
+fleet_writer_cgroups_empty() {
+  local cg procs content seen=0
+  if [ -z "$CLAUDE_WRITER_CGROUPS" ]; then STORE_REASON="no protected writer cgroup is named, so a writer outside the lock cannot be excluded"; return 1; fi
+  while IFS= read -r cg; do
+    [ -n "$cg" ] || continue
+    if [ ! -d "$cg" ] || [ -L "$cg" ]; then STORE_REASON="protected writer cgroup $cg is unreadable"; return 1; fi
+    while IFS= read -r -d '' procs; do
+      seen=1
+      content="$(cat -- "$procs" 2>/dev/null)" || { STORE_REASON="protected writer cgroup member list $procs is unreadable"; return 1; }
+      if [ -n "$content" ]; then STORE_REASON="a writer process is still in protected cgroup $cg"; return 1; fi
+    done < <(find -P "$cg" -name cgroup.procs -print0 2>/dev/null)
+  done < <(printf '%s\n' "$CLAUDE_WRITER_CGROUPS" | tr ':' '\n')
+  if [ "$seen" != 1 ]; then STORE_REASON="no protected writer cgroup lists its members"; return 1; fi
+}
+# Learn the largest gap between a transcript's last observed modification time and its next one. Sets
+# FLEET_GAP_SECONDS; a dry run reads the history and writes nothing. Returns 1, leaving the history as it
+# was, when the walk or the stored history could not be read in full.
+fleet_observe_resumes() {
+  local dir="$1" projects="$2" obs history="$1/resume-history" oldgap=0 out newhist=/dev/null
+  if [ -e "$dir/resume-gap" ]; then
+    oldgap="$(cat -- "$dir/resume-gap" 2>/dev/null)" || return 1
+    case "$oldgap" in ""|*[!0-9]*) return 1 ;; esac
+  fi
+  [ -e "$history" ] || history=/dev/null
+  obs="$($FIND_CMD -P "$projects" -xdev -type f -exec stat -c '%Y %n' -- {} + 2>/dev/null)" || return 1
+  if [ "$DRY_RUN" != 1 ]; then newhist="$dir/resume-history.new"; rm -f -- "$newhist"; fi
+  out="$(printf '%s\n' "$obs" | awk -v old="$oldgap" -v outfile="$newhist" -v prior="$history" '
+    BEGIN { max = old + 0 }
+    FILENAME == prior { i = index($0, "\t"); if (i > 0) seen[substr($0, i + 1)] = substr($0, 1, i - 1) + 0; next }
+    { i = index($0, " "); if (i < 2) next; m = substr($0, 1, i - 1) + 0; p = substr($0, i + 1)
+      if (m <= 0 || p == "") next
+      if ((p in seen) && m > seen[p] && m - seen[p] > max) max = m - seen[p]
+      printf "%s\t%s\n", m, p > outfile }
+    END { print max }' "$history" -)" || return 1
+  case "$out" in ""|*[!0-9]*) return 1 ;; esac
+  FLEET_GAP_SECONDS="$out"
+  if [ "$DRY_RUN" != 1 ]; then
+    [ -e "$newhist" ] || : > "$newhist" || return 1
+    chmod 600 "$newhist" && mv -f -- "$newhist" "$dir/resume-history" || return 1
+    printf '%s\n' "$out" > "$dir/resume-gap.new" && chmod 600 "$dir/resume-gap.new" &&
+      mv -f -- "$dir/resume-gap.new" "$dir/resume-gap" || return 1
+  fi
+}
+# One verified move. The claim on fd 6 is held by the caller from before the copy to after the removal.
+fleet_archive_file() {
+  local label="$1" store="$2" projects="$3" sdir="$4" window="$5" f="$6"
+  local manifest="$sdir/MANIFEST" rel dest part pre post digest bytes stamp
+  rel="${f#"$projects"/}"; dest="$sdir/files/$rel"
+  pre="$(fleet_file_sig "$f")" || { log "KEEP $f: transcript unreadable (unknown)"; return; }
+  [ ! -e "$dest" ] || dest="$dest.${pre#*:}"
+  bytes="$(du_bytes "$f")"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "DRYRUN would: archive $f to $dest"; tally "claude-fleet-archive $projects" "$bytes"; return
+  fi
+  part="$dest.partial.$$"
+  if ! { ( umask 077; mkdir -p -- "$(dirname -- "$dest")" ) && cp -p -- "$f" "$part" && chmod 600 -- "$part" &&
+         cmp -s -- "$f" "$part" && [ "$(fleet_file_sig "$f")" = "$pre" ]; }; then
+    rm -f -- "$part"; log "KEEP $f: the $label archive copy did not verify against the original"; return
+  fi
+  if ! digest="$(fleet_sha256 "$part")" || ! mv -f -- "$part" "$dest"; then
+    rm -f -- "$part" "$dest"; log "KEEP $f: the $label archive copy could not be recorded"; return
+  fi
+  stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if ! fleet_sync "$dest" || ! { ( umask 077; printf 'ARCHIVED\t%s\t%s\t%s\t%s\t%s\t%s\n' "$stamp" "$digest" "${pre%%:*}" "$rel" "$dest" "$label" >> "$manifest" ) ; } ||
+     ! fleet_sync "$manifest"; then
+    rm -f -- "$dest"; log "KEEP $f: the $label archive MANIFEST could not be written and synced"; return
+  fi
+  post="$(fleet_file_sig "$f")" || post=""
+  if [ "$post" != "$pre" ] || [ -n "$($FIND_CMD "$f" \( -mmin "-$window" -o -cmin "-$window" \) -print -quit 2>/dev/null)" ] ||
+     ! cmp -s -- "$f" "$dest" || ! store_enrollment_intact "$store" || [ ! "$store/$TRANSCRIPT_WRITER_LOCK" -ef /dev/fd/6 ] ||
+     ! fleet_writer_cgroups_empty; then
+    ( umask 077; printf 'RETAINED\t%s\t%s\t%s\t%s\n' "$stamp" "$rel" "$dest" "$label" >> "$manifest" ); fleet_sync "$manifest"
+    rm -f -- "$dest"; log "KEEP $f: changed or writer-held after its $label archive copy was listed"; return
+  fi
+  log "ARCHIVE $f -> $dest: fleet Claude transcript idle past its $label window"
+  if act rm -f -- "$f"; then tally "claude-fleet-archive $projects" "$bytes"
+  else
+    ( umask 077; printf 'RETAINED\t%s\t%s\t%s\t%s\n' "$stamp" "$rel" "$dest" "$label" >> "$manifest" ); fleet_sync "$manifest"
+    rm -f -- "$dest"
+  fi
+}
+# The store's claim is held from before its idle files are listed to after the last removal.
+fleet_archive_claimed_store() {
+  local label="$1" store="$2" projects="$3" real="$4" ident="$5"
+  local sdir="$FLEET_ARCHIVE_DIR/$label" f rel identity window gap_minutes
+  summary_path="$projects"
+  if ! fleet_writer_cgroups_empty; then log "KEEP $projects: $STORE_REASON"; return; fi
+  if [ "$DRY_RUN" != 1 ]; then
+    ( umask 077; mkdir -p -- "$sdir/files" ) || { log "KEEP $projects: the $label archive folder cannot be created"; return; }
+    [ -e "$sdir/store-id" ] || { ( umask 077; printf '%s\n' "$ident" > "$sdir/store-id" ) && fleet_sync "$sdir/store-id"; } ||
+      { log "KEEP $projects: the $label archive receipt identity cannot be written"; return; }
+  fi
+  if ! fleet_observe_resumes "$sdir" "$projects"; then
+    log "KEEP $projects: modification times or the $label resume history are unreadable (unknown)"; return
+  fi
+  gap_minutes=$(( (2 * FLEET_GAP_SECONDS + 59) / 60 )); window="$FLEET_ARCHIVE_FLOOR_MINUTES"
+  [ "$gap_minutes" -le "$window" ] || window="$gap_minutes"
+  while IFS= read -r -d '' f; do
+    summary_path="$f"; rel="${f#"$projects"}"
+    identity="$(container_path_identity "$f")" || { log "KEEP $f: transcript identity unreadable: read=$identity (unknown)"; continue; }
+    case "$DOCKER_IDENTITIES" in *"|$identity|"*) log "KEEP $f: running container mount"; continue ;; esac
+    if is_open "$f" || is_open "$real$rel" || { [ "$label" = active ] && is_open "$CLAUDE_FLEET_CONTAINER_PROJECTS$rel"; }; then
+      log "KEEP $f: held open by a process"; continue
+    fi
+    fleet_archive_file "$label" "$store" "$projects" "$sdir" "$window" "$f"
+  done < <($FIND_CMD -P "$projects" -xdev -type f -mmin "+$window" -cmin "+$window" -print0 2>/dev/null)
+  summary_path="$projects"
+  if [ -n "$($FIND_CMD -P "$projects" -xdev -mindepth 1 -type d -empty -mmin "+$window" -print -quit 2>/dev/null)" ]; then
+    log "REMOVE $projects/*: empty transcript folders idle past their $label window"
+    act $FIND_CMD -P "$projects" -xdev -mindepth 1 -depth -type d -empty -mmin "+$window" -delete
+  fi
+}
+fleet_archive_store() {
+  local label="$1" store="$2" projects="$2/projects" real ident src_dev arch_dev scratch_dev held
+  [ -d "$store" ] && [ ! -L "$store" ] && [ -d "$projects" ] && [ ! -L "$projects" ] || return 0
+  summary_path="$projects"
+  real="$(cd -P -- "$projects" 2>&1 && pwd -P)" || { log "KEEP $projects: store path unreadable: read=$real (fail closed)"; return; }
+  ident="$(container_path_identity "$store")" || { log "KEEP $projects: store identity unreadable: read=$ident (unknown)"; return; }
+  case "$real/" in "$FLEET_ARCHIVE_DIR"/*) log "KEEP $projects: the archive root is inside the store"; return ;; esac
+  case "$FLEET_ARCHIVE_DIR/" in "$real"/*|"${store%/}"/*) log "KEEP $projects: the archive root is inside the store"; return ;; esac
+  src_dev="$(fs_id "$projects")"; arch_dev="$(fs_id "${FLEET_ARCHIVE_DIR}")"
+  [ -n "$arch_dev" ] || arch_dev="$(fs_id "$(dirname -- "$FLEET_ARCHIVE_DIR")")"
+  scratch_dev="$(fs_id "$SCRATCH_DISK")"
+  if [ -z "$src_dev" ] || [ -z "$arch_dev" ]; then log "KEEP $projects: the disk of the store or its archive is unreadable (unknown)"; return; fi
+  if [ "$src_dev" = "$arch_dev" ]; then log "KEEP $projects: the store shares a disk with the archive root"; return; fi
+  if [ "$src_dev" = "$scratch_dev" ]; then log "KEEP $projects: the store is on scratch storage"; return; fi
+  if [ -e "$FLEET_ARCHIVE_DIR/$label/store-id" ]; then
+    held="$(cat -- "$FLEET_ARCHIVE_DIR/$label/store-id" 2>/dev/null)" || { log "KEEP $projects: the $label receipt identity is unreadable (unknown)"; return; }
+    if [ "$held" != "$ident" ]; then log "KEEP $projects: the $label archive receipts belong to another store ($held, not $ident)"; return; fi
+  fi
+  if ! claim_transcript_store "$store"; then log "KEEP $projects: $STORE_REASON"; return; fi
+  fleet_archive_claimed_store "$label" "$store" "$projects" "$real" "$ident"
+  exec 6<&-
+}
+sweep_claude_fleet_archive() {
+  local summary_class=claude-fleet-archive summary_path="$CLAUDE_FLEET_STORE/projects" active older
+  fleet_archive_root_verified || return 0
+  snapshot_docker
+  if [ "$DOCKER_OK" != 1 ]; then log "KEEP $summary_path: $DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return; fi
+  snapshot_open
+  if [ "$OPEN_OK" != 1 ]; then log "KEEP $summary_path: $OPEN_FAILURE (fail closed)"; return; fi
+  fleet_archive_store active "$CLAUDE_FLEET_STORE"
+  if [ -n "$CLAUDE_FLEET_OLDER_STORE" ]; then
+    active="$(container_path_identity "$CLAUDE_FLEET_STORE" 2>/dev/null)" || active=""
+    older="$(container_path_identity "$CLAUDE_FLEET_OLDER_STORE" 2>/dev/null)" || older=""
+    if [ -n "$older" ] && [ "$older" = "$active" ]; then summary_path="$CLAUDE_FLEET_OLDER_STORE/projects" log "KEEP $summary_path: the older store is the active store"
+    else fleet_archive_store older "$CLAUDE_FLEET_OLDER_STORE"; fi
+  fi
+}
+
 # The fleet's Claude store (W1-T16297). Every worker's .claude/projects links into this store's
 # projects/ (src/lib/worker-home.ts), and containers mount it at /home/node/.claude/fleet-auth
 # (deploy/serve-container.sh). Nothing bounded it: on 2026-12-07 about 6.4 GB of its 8 GB had been
@@ -3602,6 +3810,8 @@ sweep_claude_fleet_transcripts() {
   local summary_class=claude-fleet-transcripts summary_path=""
   local projects="$CLAUDE_FLEET_STORE/projects" real f rel identity bytes claimed=0 window
   [ "$CLAUDE_FLEET_TRANSCRIPT_DAYS" -gt 0 ] || return 0
+  # W1-T15017: with an archive root named, idle transcripts are archived under their own rules, never deleted.
+  if [ -n "$CLAUDE_FLEET_ARCHIVE_ROOT" ]; then sweep_claude_fleet_archive; return 0; fi
   [ -d "$projects" ] && [ ! -L "$projects" ] || return 0
   summary_path="$projects"
   snapshot_docker

@@ -23651,6 +23651,17 @@ export function inFlightReviewCount(): number {
   return inFlightReviewRuns.size;
 }
 
+/** The kind a feedback-landing PR's review registers under (makeLandingReviewRequest, src/run-task.ts). It runs beside the
+ *  light passes, not in one of their lanes, so the restart drain waits for it but the review clock does not. */
+export const LANDING_REVIEW_KIND = "landing-review";
+
+/** In-process reviews a light pass's lanes own: every one but a {@link LANDING_REVIEW_KIND} review. */
+export function inFlightPassReviewCount(): number {
+  let count = 0;
+  for (const review of inFlightReviewRuns.values()) if (review.kind !== LANDING_REVIEW_KIND) count++;
+  return count;
+}
+
 function planReviewInFlight(pr: Pick<OpenPrView, "prNumber" | "headSha">): boolean {
   const sameHead = (review: Pick<ReviewRegistration, "prNumber" | "headSha">): boolean =>
     review.prNumber === pr.prNumber && review.headSha === pr.headSha;

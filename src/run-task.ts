@@ -201,6 +201,7 @@ import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
 import { observeLightPassReviewEligibility } from "./lib/sweep.js";
 import { fixRoundClaimId } from "./lib/sweep.js";
 import { trackInboxDraftBatch } from "./lib/sweep.js";
+import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
   applyStaleFixDispatchRecovery,
   authorizeStaleFixDispatchRecovery,
@@ -12858,13 +12859,16 @@ export { feedbackLandingSweepRungs };
  * calling `runReviewCommand` at all. Reusing an open landing PR can request review every poll.
  * Keep one request per PR in flight so a repeated poll does not contend with its own review claim.
  * The callback returns synchronously and releases the PR after settlement so later sweeps can retry.
- * A non-zero exit code or a rejection logs `feedback.landing_review.failed`.
+ * A non-zero exit code or a rejection logs `feedback.landing_review.failed`. The review is registered with
+ * {@link trackInFlightReview} as a {@link LANDING_REVIEW_KIND}, so a restart drains or counts it and the sweep's pending
+ * ceiling can abort it.
  * Falsifier: test/feedback-landing.test.ts's `makeLandingReviewRequest` cases.
  */
 export function makeLandingReviewRequest(
   log: (step: string, extra?: Record<string, unknown>) => unknown,
   runReviewCommand: (prArg: string, rest: string[], deps: ReviewCommandDeps) => Promise<number>,
   repoSlug: string,
+  track: typeof trackInFlightReview = trackInFlightReview,
 ): LandingReviewRequest {
   const reviewing = new Set<string>();
   return (prUrl) => {
@@ -12875,12 +12879,16 @@ export function makeLandingReviewRequest(
     }
     if (reviewing.has(prNumber)) return;
     reviewing.add(prNumber);
-    void runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
+    // The review runs in this process, so it registers where the restart drain and the sweep's pending ceiling look:
+    // unregistered, a freshness exit killed it mid-run with nothing counted, and its claim held the PR until a takeover.
+    void track(() => runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
       (code) => {
         if (code !== 0) log("feedback.landing_review.failed", { pr_url: prUrl, exit_code: code });
       },
-      (error) => log("feedback.landing_review.failed", { pr_url: prUrl, error: String((error as Error)?.message ?? error) }),
-    ).finally(() => reviewing.delete(prNumber));
+      (error) => {
+        log("feedback.landing_review.failed", { pr_url: prUrl, error: String((error as Error)?.message ?? error) });
+      },
+    ), { prNumber: Number(prNumber), kind: LANDING_REVIEW_KIND }).finally(() => reviewing.delete(prNumber));
   };
 }
 
