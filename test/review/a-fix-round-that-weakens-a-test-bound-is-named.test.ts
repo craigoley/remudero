@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AcceptanceCriterion } from "#src/lib/plan.js";
 import {
-  BOUND_COMPARE_RE, BOUND_MATCHER_RE, BOUND_TIMEOUT_ARG_RE, BOUND_TIMEOUT_RE, WEAKENED_BOUND_REASON_RE,
+  WEAKENING_COMPARE_RE, WEAKENING_MATCHER_RE, WEAKENING_WAIT_ARG_RE, WEAKENING_WAIT_RE, WEAKENING_REASON_RE,
   failSummary, judgeReview, weakenedTestBoundFindings, weakenedTestBoundsInDiff,
 } from "#src/lib/review.js";
 
@@ -106,14 +106,14 @@ test("W1-T14672: failSummary names the first bound and counts the rest inside th
 });
 
 test("W1-T14672: each bound pattern accepts its own shape and refuses a near miss", () => {
-  assert.equal(BOUND_MATCHER_RE.test("expect(x).toBeLessThan(0.5)"), true);
-  assert.equal(BOUND_MATCHER_RE.test("expect(x).toBeLessThan(limit)"), false);
-  assert.equal(BOUND_COMPARE_RE.test("assert.ok(x >= 0.9)"), true);
-  assert.equal(BOUND_COMPARE_RE.test("assert.ok(fn => 3)"), false);
-  assert.equal(BOUND_TIMEOUT_RE.test("run({ timeout: 120_000 })"), true);
-  assert.equal(BOUND_TIMEOUT_RE.test("setTimeout(fn, 500)"), false);
-  assert.equal(BOUND_TIMEOUT_ARG_RE.test("}, 120000);"), true);
-  assert.equal(BOUND_TIMEOUT_ARG_RE.test("}, retries);"), false);
-  assert.equal(WEAKENED_BOUND_REASON_RE.test("Weakened-Test-Bound: a.test.ts:3 — p95 was 0.78 over 20 runs"), true);
-  assert.equal(WEAKENED_BOUND_REASON_RE.test("The bound was weakened"), false);
+  assert.equal(WEAKENING_MATCHER_RE.test("expect(x).toBeLessThan(0.5)"), true);
+  assert.equal(WEAKENING_MATCHER_RE.test("expect(x).toBeLessThan(limit)"), false);
+  assert.equal(WEAKENING_COMPARE_RE.test("assert.ok(x >= 0.9)"), true);
+  assert.equal(WEAKENING_COMPARE_RE.test("assert.ok(fn => 3)"), false);
+  assert.equal(WEAKENING_WAIT_RE.test("run({ timeout: 120_000 })"), true);
+  assert.equal(WEAKENING_WAIT_RE.test("setTimeout(fn, 500)"), false);
+  assert.equal(WEAKENING_WAIT_ARG_RE.test("}, 120000);"), true);
+  assert.equal(WEAKENING_WAIT_ARG_RE.test("}, retries);"), false);
+  assert.equal(WEAKENING_REASON_RE.test("Weakened-Test-Bound: a.test.ts:3 — p95 was 0.78 over 20 runs"), true);
+  assert.equal(WEAKENING_REASON_RE.test("The bound was weakened"), false);
 });
