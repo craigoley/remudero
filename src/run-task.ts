@@ -267,6 +267,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { ledgerDayRowsMemoSize, readLedgerDayRows } from "./lib/ledger-day-rows.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
 import {
@@ -26685,9 +26686,10 @@ export function costGovernorGateFor(
     // Capture one instant for the whole consultation: a re-read after midnight
     // would put the same ledger snapshot in a different UTC day window.
     const consultationNow = now();
-    const lines = readLedgerLines(ledgerPath);
-    const dayCostUsd = deriveDayCostUsd(lines, consultationNow);
-    const unpricedRows = deriveDayUnpricedRows(lines, consultationNow);
+    // W1-T14632: every rotation cut today and the live file, read incrementally (ledger-read-intent: union).
+    const { rows } = readLedgerDayRows(dirname(ledgerPath), consultationNow);
+    const dayCostUsd = deriveDayCostUsd(rows, consultationNow);
+    const unpricedRows = deriveDayUnpricedRows(rows, consultationNow);
     const policy = dailyCostCeilingUsd === undefined ? DEFAULT_SWEEP_POLICY : { ...DEFAULT_SWEEP_POLICY, dailyCostCeilingUsd };
     const result = checkCostGovernor(dayCostUsd, policy, unpricedRows);
     const uncertainty = JSON.stringify([fixedClock(consultationNow).iso().slice(0, 10), dayCostUsd, unpricedRows]);
@@ -30602,6 +30604,7 @@ export function daemonMemoryTelemetryReader(
       bootHeadSha,
       memoSizes: () => ({
         dispatchSelectionLedgerUnion: dispatchSelectionLedgerUnion.size(),
+        ledgerDayRows: ledgerDayRowsMemoSize(),
         terminalUnionScans: terminalUnionScans.size(),
         mergeLogEvidenceByRoot: mergeLogEvidenceByRoot.size(),
         dispatchFilingCache: dispatchFilingCache.size(),

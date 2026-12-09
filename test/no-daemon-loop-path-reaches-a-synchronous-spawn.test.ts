@@ -279,7 +279,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   buildSweepEffects: 10,
   buildSweepLightHook: 2,
   closeRecoveredEscalation: 1,
-  costGovernorGateFor: 1,
   createIncrementalLedgerUnion: 2,
   createLiveLedgerTail: 3,
   daemonBreakerRunbookHost: 1,
