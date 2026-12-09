@@ -27,6 +27,8 @@ import {
   type WipeTestFactorEffect,
 } from "./measurement-cadence.js";
 import type { WipeTestPair } from "./wipe-test.js";
+import { CHARS_PER_TOKEN, renderTokenWasteReport, reportTokenWaste } from "./token-waste.js";
+import { fixedClock, systemClock } from "./clock.js";
 
 /**
  * The daily digest (W1-T8): interrupts collapse into one daily message (MASTER-PLAN §4) instead
@@ -283,9 +285,8 @@ export function measureKnowledgeBudgetPressure(
   };
 }
 
-/** English-text heuristic for pricing the marginal cap increase: ~4 characters per token. A
- *  deliberately coarse approximation, not a model-specific tokenizer count. */
-export const CHARS_PER_TOKEN = 4;
+/** The ~4 characters per token heuristic that prices the marginal cap increase below. */
+export { CHARS_PER_TOKEN };
 
 /** Below this many p90 dropped chars, the pressure is trivial — less than one typical dropped
  *  fact line — so it is not worth pricing a raise over. */
@@ -972,7 +973,7 @@ export interface DigestWindowRead {
 export function readDigestWindow(
   ledgerPath: string,
   sinceIso: string,
-  opts: { maxArchives?: number; maxRows?: number; fs?: LedgerGrepFsDeps } = {},
+  opts: { maxArchives?: number; maxRows?: number; fs?: LedgerGrepFsDeps; keep?: (row: LedgerLine) => boolean } = {},
 ): DigestWindowRead {
   const fs = opts.fs ?? realDigestFs;
   const cap = opts.maxArchives ?? DIGEST_MAX_ARCHIVES;
@@ -1012,6 +1013,7 @@ export function readDigestWindow(
         continue; // a torn line is skipped, exactly as `readLedgerLines` already skips one
       }
       if (typeof parsed.ts !== "string" || (parsed.ts as string) < sinceIso) continue;
+      if (opts.keep && !opts.keep(parsed)) continue; // before retention, so a narrow reader stays small
       if (seen.has(line)) continue;
       if (lines.length >= rowCap) { rowsTruncated++; continue; }
       seen.add(line);
@@ -1337,6 +1339,36 @@ export function inboxNotifyChannel(root: string): NotifyChannel {
   };
 }
 
+// ── W1-T15817: the weekly token-waste section. Report only: its output is text in the digest, and
+// its one write is the marker that keeps it weekly. See token-waste.ts.
+
+const TOKEN_WASTE_INTERVAL_MINUTES = 7 * 24 * 60;
+
+/** The week's runs, newest first, measured from their transcripts and rendered per task class.
+ *  Empty when the weekly interval has not passed or no run started in the week. */
+function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date): string[] {
+  const due = decideMeasurementCadence({
+    policy: { enabled: true, minIntervalMinutes: TOKEN_WASTE_INTERVAL_MINUTES, maxPerDay: 1, escalate: false },
+    marker: readMeasurementCadenceMarker(markerPath),
+    now,
+  });
+  if (!due.fire) return [];
+  const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
+  const read = readDigestWindow(ledgerPath, sinceIso, { keep: (row) => row.step === "run.start" });
+  const runs = new Map<string, string>();
+  for (const row of [...read.lines].reverse()) {
+    if (typeof row.run_id === "string") runs.set(row.run_id, typeof row.task_class === "string" ? row.task_class : "unknown");
+  }
+  if (runs.size === 0) return [];
+  const report = reportTokenWaste([...runs].map(([runId, taskClass]) => ({ runId, taskClass })));
+  const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
+  return [
+    `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,
+    ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
+    ...renderTokenWasteReport(report),
+  ];
+}
+
 // ── The producer: Law 5, unconditionally — the digest files nothing, mints nothing, and spawns
 // no worker to judge a task.
 
@@ -1369,8 +1401,14 @@ export function runDigestCadenceReport(opts: {
   const deterministicItems = digestSummaryToDeterministicItems(summary, opts.sinceIso);
   const itemLines = renderDigestCadenceItems([...deterministicItems, ...(opts.suggestions ?? [])]);
   const retroLines = retros.map((r) => `retro cited: ${r.taskId}${r.prUrl ? ` — ${r.prUrl}` : ""}`);
-  const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines].join("\n");
+  const wasteMarkerPath = join(dirname(opts.ledgerPath), "last-token-waste-report.json");
+  const now = systemClock.date();
+  const wasteLines = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now);
+  const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...wasteLines].join("\n");
   const unavailable = opts.deps.channel.unavailable?.();
   notify(text, opts.deps);
+  if (wasteLines.length > 0 && unavailable === undefined) {
+    recordMeasurementCadenceFire(wasteMarkerPath, now, TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000);
+  }
   return { text, channelName: opts.deps.channelName ?? "imessage", delivered: unavailable === undefined };
 }
