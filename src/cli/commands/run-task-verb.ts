@@ -60,7 +60,7 @@ import { probeMerge, type MergedTypecheckPorts } from "../../lib/merge-probe.js"
 import { recordDecision, recordDecisionAsync, type LandFeedbackAsyncOpts } from "../../lib/feedback-landing.js";
 import { resolvePlanDestination } from "../../lib/plan-destination.js";
 import { preflightFailureNotice, preflightSummaryPath } from "../../lib/ci-parity.js";
-import { coverageNarrowSuites, type CoverageRun, type CoverageVerdict } from "../../lib/coverage-narrow.js";
+import { coverageNarrowSuites, type CoverageRun, type CoverageVerdict, type SuiteRerun } from "../../lib/coverage-narrow.js";
 import { buildAffectedSuitesGraph, type AffectedSelection } from "../../lib/affected-suites.js";
 import { consumeSourceSizeFollowup, classifySourceSizeSummary, type ConsumeSourceSizeFollowupArgs, type ConsumeSourceSizeFollowupResult } from "../../lib/source-size-followup.js";
 import { decideGatePosture, type GatePostureDecision, type GatePostureFinding, type GatePostureRuntime } from "../../lib/gate-posture.js";
@@ -578,7 +578,7 @@ export interface RunTaskCommandHost {
   readonly checkFixCensusSnapshotAsync: (root: string, path: string | undefined, log: (step: string, extra?: Record<string, unknown>) => void, run?: CensusChildRunner<Promise<CensusChildResult>>) => Promise<{ refusal?: CensusPushRefusal; unmeasured?: string } | undefined>;
   readonly FixRoundPushError: new (pushCause: RunErrorCause, refusal: CensusPushRefusal | undefined, detail: string) => RmdError & { readonly pushCause: RunErrorCause; readonly refusal: CensusPushRefusal | undefined; readonly detail: string };
   readonly pushFixRound: (wt: string, branch: string, expectedHeadSha?: string, priorHeadSha?: string, deps?: Pick<PushRunBranchAsyncOpts, "capture" | "exec"> & { mergedTypecheck?: MergedTypecheckPorts; ownedSessionGuard?: { prHeadSha: string; verifyOwnership: () => Promise<string | undefined> } }) => Promise<FixRoundPushReceipt>;
-  readonly coveragePrecheck: (wt: string, ports?: CoveragePrecheckPorts) => Promise<CoveragePrecheck>;
+  readonly coveragePrecheck: (wt: string, ports?: CoveragePrecheckPorts, site?: string) => Promise<CoveragePrecheck>;
   readonly coveragePushRefusal: (result: CoveragePrecheck, log: (step: string, extra?: Record<string, unknown>) => void, site: string) => CensusPushRefusal | undefined;
   readonly pushFixRoundPrechecked: (log: (step: string, extra?: Record<string, unknown>) => void, wt: string, branch: string, expectedHeadSha?: string, ports?: CoveragePrecheckPorts, push?: (wt: string, branch: string, expectedHeadSha?: string, priorHeadSha?: string) => unknown, priorHeadSha?: string, reapply?: { ports?: FixRoundReapplyPorts; attempted?: boolean }, guard?: { prHeadSha: string; verifyOwnership: () => Promise<string | undefined> }) => Promise<unknown>;
   readonly repairRetroAcceptanceBlock: (prUrl: string, log: (step: string, extra?: Record<string, unknown>) => void, deps?: {
@@ -1204,7 +1204,12 @@ export type CoveragePrecheckPorts = {
   maxOutputBytes?: number;
   /** W1-T5227: the head's files (against origin/main) still holding a conflict marker. */
   conflictMarkers?: (wt: string) => string[];
+  /** W1-T16405: one uninstrumented re-run of failing suites at the head or its merge base; default sandboxed node. */
+  rerun?: (wt: string, suites: string[], at: "head" | "merge-base", boundMs: number) => Promise<SuiteRerun>;
 };
+
+/** W1-T16405: the implement build's own push site. A `tests-failed` verdict here is named, never refused. */
+export const COVERAGE_BUILD_PUSH_SITE = "fallback_push";
 
 export type CensusPushRungOutcome =
   | { outcome: "cleared"; strikes: number; remedy: "code-change" | "baseline-row"; baselineFiles: string[]; catalogFiles?: string[] }
@@ -7416,8 +7421,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       dropTierRowsBeforePush(worktreePath, log);
       // W1-T4797: CI's diff-coverage, scoped, BEFORE the push. `uncovered` goes to the bounded repair rung with
       // CI's own uncovered lines; `covered` and `unavailable` (ledgered with its reason) push as before.
-      const precheck = await coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo });
-      const coverageRefusal = coveragePushRefusal(precheck, log, "fallback_push");
+      const precheck = await coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo }, COVERAGE_BUILD_PUSH_SITE);
+      const coverageRefusal = coveragePushRefusal(precheck, log, COVERAGE_BUILD_PUSH_SITE);
       // W1-T5309: an `uncovered-narrow` gap refuses nothing. The worker gets ONE pre-PR repair with the narrow pass's
       // lines, then the push below proceeds whatever that attempt did; CI's coverage-ratchet stays the authority.
       if (precheck.outcome === "uncovered-narrow") {
@@ -7428,6 +7433,17 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           spawn: trackRepairLadder(spawn, { config, log }), account, log, say, recheck: async () => undefined,
         }).catch((error: unknown) => ({ outcome: "error", reason: String((error as Error)?.message ?? error) }));
         say(`coverage: one advisory repair for an uncovered-narrow head ended ${advisory.outcome}; pushing as before`);
+      }
+      // W1-T16405: a suite of the diff's own that fails at this head, uninstrumented too, and passes at its merge base
+      // gets the same ONE pre-PR repair. The push proceeds whatever it did: CI stays the authority.
+      if (precheck.outcome === "tests-failed") {
+        const advisory = await repairCensusRefusedPush({
+          refusal: { text: `${COVERAGE_PUSH_CHECK}: a selected suite fails at this head and passes at its merge base (advisory; the push proceeds after this one attempt) —\n${precheck.text}`, censuses: ["selected-suite"], offeredBaselines: [] },
+          task, runId, worktreePath, branch, resumeSessionId: impl.sessionId, resumeSessionProvider: impl.provider, mount: fixMount,
+          settingsFile, config: { ...config, fixStrikeCap: 1 }, budgetUsd, ledgerPath, spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
+          spawn: trackRepairLadder(spawn, { config, log }), account, log, say, recheck: async () => undefined,
+        }).catch((error: unknown) => ({ outcome: "error", reason: String((error as Error)?.message ?? error) }));
+        say(`coverage: one advisory repair for a failing selected suite ended ${advisory.outcome}; pushing as before`);
       }
       try {
         if (coverageRefusal) throw new FixRoundPushError("run-error", coverageRefusal, coverageRefusal.text);
