@@ -9852,7 +9852,7 @@ export interface ReviewPromptInput {
 export function reviewVisualEvidence(args: {
   diff: string; config: unknown; outDir: string; headCheckoutDir?: string; baseCheckoutDir?: string; capture?: SideCapturer;
 }): Promise<VisualEvidence | undefined> {
-  return collectVisualEvidence({ ...args, changedPaths: changedFiles(walkDiff(args.diff)) });
+  return collectVisualEvidence({ ...args, changedPaths: reviewScopeContext(args.diff, undefined).changedFiles });
 }
 
 /** W1-T15530: review step 5, the producer trace. Shared with the implement prompt's reviewer_rubric part, so the
