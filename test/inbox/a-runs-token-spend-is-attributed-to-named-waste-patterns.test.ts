@@ -1,0 +1,189 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { runDigestCadenceReport } from "#src/lib/digest.js";
+import { measureRunWaste, renderTokenWasteReport, reportTokenWaste, type RunWaste, type WasteTag } from "#src/lib/token-waste.js";
+
+type Row = Record<string, unknown>;
+
+function tmp(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-token-waste-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const at = (minute: number) => `2026-12-01T00:${String(minute).padStart(2, "0")}:00.000Z`;
+
+function turn(id: string, minute: number, usage: [number, number, number], opts: { model?: string; reads?: string[]; ttl?: "1h" } = {}): Row {
+  const [input, read, written] = usage;
+  return {
+    type: "assistant",
+    timestamp: at(minute),
+    message: {
+      id,
+      model: opts.model ?? "claude-sonnet-5-5",
+      usage: {
+        input_tokens: input,
+        cache_read_input_tokens: read,
+        cache_creation_input_tokens: written,
+        cache_creation: opts.ttl ? { ephemeral_1h_input_tokens: written } : { ephemeral_5m_input_tokens: written },
+      },
+      content: (opts.reads ?? []).map((callId) => ({ type: "tool_use", id: callId, name: "Read", input: { file_path: "/a.ts" } })),
+    },
+  };
+}
+
+function result(callId: string, content: unknown): Row {
+  return { type: "user", message: { content: [{ type: "tool_result", tool_use_id: callId, content }] } };
+}
+
+const jsonl = (rows: Row[]) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+
+const BIG = "x".repeat(40_000); // 10,000 estimated tokens
+
+function wastefulRows(model?: string): Row[] {
+  const first = turn("m1", 0, [100, 0, 20_000], { model, reads: ["r1"] });
+  return [
+    first,
+    first, // one request is written as several rows sharing its id: counted once
+    result("r1", BIG),
+    turn("m2", 1, [5, 20_100, 10_000], { model, reads: ["r2"] }),
+    result("r2", [{ type: "text", text: BIG }]),
+    turn("m3", 11, [5, 0, 40_000], { model }),
+    turn("m4", 12, [5, 40_005, 0], { model }),
+  ];
+}
+
+function tags(run: RunWaste): WasteTag[] {
+  assert.equal(run.state, "measured");
+  return run.state === "measured" ? run.tags : [];
+}
+
+const close = (actual: number | null | undefined, expected: number) =>
+  assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+
+test("W1-T15817: each named waste pattern is tagged with its tokens and cost", () => {
+  const run = measureRunWaste("R", [jsonl(wastefulRows()) + "{torn"]);
+  assert.equal(run.state === "measured" && run.turns, 4);
+  const of = (pattern: string) => tags(run).filter((t) => t.pattern === pattern);
+
+  // Sonnet 5.5: $2 input, $0.10 cache read, $4 cache write per million.
+  const [preload] = of("preload");
+  assert.equal(preload.tokens, 20_100);
+  close(preload.costUsd, (100 * 2 + 20_000 * 4) / 1e6);
+
+  const [gap, ...moreGaps] = of("cache-rewrite-after-gap");
+  assert.equal(moreGaps.length, 0);
+  assert.equal(gap.tokens, 30_105, "only what was already in context was written again");
+  close(gap.costUsd, (30_105 * 4) / 1e6);
+
+  const large = of("large-tool-result");
+  assert.deepEqual(large.map((t) => t.tokens), [20_000, 10_000]);
+  close(large[0].costUsd, (20_000 * 0.1) / 1e6);
+  close(large[1].costUsd, (10_000 * 0.1) / 1e6);
+
+  const [repeat, ...moreRepeats] = of("repeat-file-read");
+  assert.equal(moreRepeats.length, 0, "the first read is not waste");
+  assert.equal(repeat.tokens, 10_000);
+  close(repeat.costUsd, (10_000 * 4) / 1e6);
+});
+
+test("an unpriced model is never costed at zero, and a row with no cache-read rate is marked an upper bound", () => {
+  const unpriced = tags(measureRunWaste("R", [jsonl(wastefulRows("claude-unlisted-9"))]));
+  assert.ok(unpriced.length > 0 && unpriced.every((t) => t.costUsd === null && t.tokens > 0));
+
+  const opus = tags(measureRunWaste("R", [jsonl(wastefulRows("claude-opus-5-5"))]));
+  const large = opus.find((t) => t.pattern === "large-tool-result");
+  assert.equal(large?.upperBound, true);
+  close(large?.costUsd, (20_000 * 4) / 1e6);
+});
+
+test("a one-hour cache outlives a ten minute gap, and a compaction ends what stays in context", () => {
+  const rows = [
+    turn("m1", 0, [5, 0, 20_000], { ttl: "1h", reads: ["r1"] }),
+    result("r1", BIG),
+    turn("m2", 11, [5, 20_000, 12_000], { reads: ["r2"] }),
+    { type: "system", subtype: "compact_boundary" },
+    result("r2", BIG),
+    { ...turn("side", 12, [5, 0, 90_000]), isSidechain: true },
+    turn("m3", 12, [5, 100, 100]),
+  ];
+  const found = tags(measureRunWaste("R", [jsonl(rows)]));
+  assert.deepEqual(found.map((t) => t.pattern), ["preload"], "no spike, nothing carried past the compaction, no repeat across it");
+});
+
+test("W1-T15817: a run with no per-turn usage is unmeasured", (t) => {
+  const noUsage = jsonl([
+    { type: "assistant", timestamp: at(0), message: { id: "m1", model: "claude-sonnet-5-5", content: [] } },
+    turn("synthetic", 1, [0, 0, 0]),
+    { type: "result", usage: { input_tokens: 500 } },
+  ]);
+  assert.deepEqual(measureRunWaste("R", [noUsage]), { runId: "R", state: "unmeasured", reason: "transcript carries no per-turn usage" });
+  assert.deepEqual(measureRunWaste("R", []), { runId: "R", state: "unmeasured", reason: "no transcript" });
+
+  const store = tmp(t);
+  mkdirSync(join(store, "-w-run-R-1"));
+  writeFileSync(join(store, "-w-run-R-1", "s.jsonl"), noUsage);
+  mkdirSync(join(store, "-w-run-R-2", "dir.jsonl"), { recursive: true }); // reading it fails
+  const report = reportTokenWaste(
+    [{ runId: "R-1", taskClass: "src" }, { runId: "R-2", taskClass: "src" }, { runId: "R-3", taskClass: "src" }],
+    { transcriptsDir: store },
+  );
+  assert.deepEqual(report.runs.map((r) => r.state), ["unmeasured", "unmeasured", "unmeasured"]);
+  assert.deepEqual(renderTokenWasteReport(report), [
+    "  src: unmeasured, 3 run(s) (transcript carries no per-turn usage, transcript unreadable, no transcript)",
+  ]);
+
+  const capped = reportTokenWaste([{ runId: "R-1", taskClass: "src" }], { transcriptsDir: store, maxBytes: 1 });
+  assert.match(renderTokenWasteReport(capped)[0], /unmeasured, 1 run\(s\) \(past the transcript byte cap\)/);
+  const absent = reportTokenWaste([{ runId: "R-1", taskClass: "src" }], { transcriptsDir: join(store, "absent") });
+  assert.match(renderTokenWasteReport(absent)[0], /unmeasured, 1 run\(s\) \(transcript store unreadable\)/);
+});
+
+test("W1-T15817: the waste digest reports per class and never acts", (t) => {
+  const home = tmp(t);
+  const priorHome = process.env.HOME;
+  process.env.HOME = home; // the production default store, resolved from the real HOME rule
+  t.after(() => {
+    process.env.HOME = priorHome;
+  });
+  const transcript = (runId: string, rows: Row[]) => {
+    const dir = join(home, ".claude", "projects", `-srv-worktrees-run-${runId}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "session.jsonl"), jsonl(rows));
+  };
+  transcript("W1-T1-100", wastefulRows());
+  transcript("W1-T2-200", wastefulRows("claude-unlisted-9"));
+
+  const state = join(tmp(t), "state");
+  mkdirSync(state);
+  const ledgerPath = join(state, "ledger.ndjson");
+  const ts = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const start = (run_id: string, task_class: string) => ({ ts, step: "run.start", run_id, task_id: run_id, task_class });
+  writeFileSync(ledgerPath, jsonl([start("W1-T1-100", "src"), start("W1-T2-200", "docs"), start("W1-T3-300", "plan-lint")]));
+
+  const sent: string[] = [];
+  const fire = () =>
+    runDigestCadenceReport({
+      ledgerPath,
+      sinceIso: ts,
+      deps: { channel: { send: (m) => sent.push(m) }, ledgerPath, runId: "DIGEST-1", taskId: "DIGEST" },
+    });
+  const { text } = fire();
+  assert.equal(sent[0], text);
+  assert.match(text, /token waste by task class, week since .*report only/);
+  assert.match(text, / {2}src: 1 run\(s\) measured, 0 unmeasured — large-tool-result 2x ~30000 tok \$0\.0030; /);
+  assert.match(text, /repeat-file-read 1x ~10000 tok \$0\.0400/);
+  assert.match(text, / {2}docs: 1 run\(s\) measured, 0 unmeasured — large-tool-result 2x ~30000 tok 2 unpriced; /);
+  assert.match(text, / {2}plan-lint: unmeasured, 1 run\(s\) \(no transcript\)/);
+
+  // Never acts: past the fixture rows the ledger gains the send receipt only, and state/ the weekly marker.
+  const steps = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => (JSON.parse(l) as Row).step);
+  assert.deepEqual(steps.slice(3), ["notify.sent"]);
+  assert.deepEqual(readdirSync(state).sort(), ["last-token-waste-report.json", "ledger.ndjson"]);
+
+  assert.doesNotMatch(fire().text, /token waste/, "weekly: the next digest of the same week omits it");
+});

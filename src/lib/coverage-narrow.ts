@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildAffectedSuitesGraph } from "./affected-suites.js";
 import { parseCiFailingTests } from "./ci-incidents.js";
+import { sourceTextReaderOf } from "./source-text-readers.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /** W1-T5309 — the source files CI's diff-coverage gate judges (scripts/diff-coverage.mjs `changedSourceFiles`):
@@ -29,13 +30,15 @@ const TEST_FILE = /^test\/.*\.test\.ts$/;
 export interface NarrowGroups {
   own: readonly string[];
   importers: ReadonlyMap<string, readonly string[]>;
+  /** W1-T16406: each changed src file's source-text readers (exact-file walks), which import nothing from it. */
+  readers?: ReadonlyMap<string, readonly string[]>;
 }
 
 const NARROW_GROUPS = new WeakMap<readonly string[], NarrowGroups>();
 
 /** The narrow listing {@link coverageNarrowSuites} returns: the union of `groups`, sorted, carrying its groups. */
 export function narrowListing(groups: NarrowGroups): string[] {
-  const suites = [...new Set([...groups.own, ...[...groups.importers.values()].flat()])].sort();
+  const suites = [...new Set([...groups.own, ...[...groups.importers.values()].flat(), ...[...(groups.readers?.values() ?? [])].flat()])].sort();
   NARROW_GROUPS.set(suites, groups);
   return suites;
 }
@@ -73,14 +76,20 @@ export async function coverageNarrowSuites(wt: string, changed: string[]): Promi
   const own = changed.filter((f) => TEST_FILE.test(f) && existsSync(join(wt, f)));
   if (srcChanged.length === 0 && own.length === 0) return [];
   const files = new Map<string, string>();
-  for (const f of (await hostWorktreeGitAsync(wt, ["ls-files", "--", "test"], { maxBuffer: 1 << 26 })).split("\n").map((l) => l.trim())) {
+  const tracked = (await hostWorktreeGitAsync(wt, ["ls-files"], { maxBuffer: 1 << 26 })).split("\n").map((l) => l.trim()).filter(Boolean);
+  for (const f of tracked) {
     if (!TEST_FILE.test(f) || !existsSync(join(wt, f))) continue;
     files.set(f, readFileSync(join(wt, f), "utf8"));
   }
   // W1-T10820: the aliases come from the measured worktree's own package.json, never this module's checkout.
   const { directImports } = buildAffectedSuitesGraph(files, srcChanged, { root: wt });
   const importers = new Map(srcChanged.map((s) => [s, [...files.keys()].filter((f) => directImports.get(f)?.has(s)).sort()]));
-  return narrowListing({ own, importers });
+  // W1-T16406: a suite that reads a changed src file as text imports nothing from it, so only its read can join it,
+  // as W1-T16376 joins it for the fix preflight: exact-file walks only.
+  const roots = new Set(tracked.map((f) => f.split("/")[0]!));
+  const walks = new Map([...files].map(([f, text]) => [f, sourceTextReaderOf(f, text, roots).walks] as const));
+  const readers = new Map(srcChanged.map((s) => [s, [...walks].filter(([, w]) => w.includes(s)).map(([f]) => f).sort()]));
+  return narrowListing({ own, importers, readers });
 }
 
 /** The suites one narrow run spawns, and the changed source files whose every direct-importer suite is among them. */
@@ -109,9 +118,20 @@ function narrowRun(narrow: readonly string[], ceiling: number): NarrowRun | unde
       const own = groups.importers.get(f)!;
       if (own.length > 0 && !own.some((s) => suites.has(s))) suites.add(own[0]!);
     }
-    if (suites.size <= ceiling) return { suites: [...suites].sort(), measured };
+    if (suites.size <= ceiling) return { suites: withReaders(suites, groups, ceiling), measured };
   }
   return undefined;
+}
+
+/** W1-T16406: a cut run adds each changed file's whole reader group that still fits, smallest first. A reader never
+ *  displaces an importer group: it only fills the room the importer groups left. */
+function withReaders(suites: Set<string>, groups: NarrowGroups, ceiling: number): string[] {
+  const byFile = [...(groups.readers ?? new Map<string, readonly string[]>())].sort(([a, x], [b, y]) => x.length - y.length || a.localeCompare(b));
+  for (const [, readers] of byFile) {
+    const added = readers.filter((r) => !suites.has(r));
+    if (added.length > 0 && suites.size + added.length <= ceiling) for (const r of added) suites.add(r);
+  }
+  return [...suites].sort();
 }
 
 /** The refusal text with only the listed lines of `measured` files kept; undefined when none is left. */
