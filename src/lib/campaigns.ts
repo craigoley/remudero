@@ -12,6 +12,7 @@
 import { join } from "node:path";
 import { z } from "zod";
 import { appendLedger, type LedgerLine } from "./ledger.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
 import { loadManagedRepos, type ManagedRepo } from "./managed-repos.js";
 import { targetProfileFor } from "./target-profiles.js";
 
@@ -83,7 +84,7 @@ export interface CampaignShadowResult {
 }
 
 export interface CampaignShadowDeps {
-  /** The state root whose `state/ledger.ndjson` takes the row. */
+  /** The state root whose live ledger under `state/` takes the row. */
   root: string;
   managed?: readonly ManagedRepo[];
   hasProfile?: (r: ManagedRepo) => boolean;
@@ -113,7 +114,7 @@ export function campaignShadowPass(campaign: CampaignRecord, deps: CampaignShado
   }));
   const optedOut = selection.optedOut.map(repoKey);
   const digest = campaignDigest(campaign.id, shards, optedOut);
-  append(join(deps.root, "state", "ledger.ndjson"), {
+  append(join(deps.root, "state", LEDGER_FILENAME), {
     run_id: `campaign-${campaign.id}-${at}`,
     task_id: `campaign:${campaign.id}`,
     step: "campaign.shadow_pass",

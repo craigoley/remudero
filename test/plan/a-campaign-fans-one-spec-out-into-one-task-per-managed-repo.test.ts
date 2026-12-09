@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { campaignProgress } from "#src/lib/campaign-progress.js";
 import { campaignShadowPass, parseCampaign, resolveCampaignRepos } from "#src/lib/campaigns.js";
+import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 
 const MANAGED = ["acme/site", "acme/console", "beta/game", "beta/arcade"];
@@ -61,7 +62,7 @@ test("W1-T15819: a shadow campaign pass names the shards it would file and files
     }
 
     // Exactly one ledger row, carrying the same shards and digest.
-    const rows = readFileSync(join(w.root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const rows = readFileSync(join(w.root, "state", LEDGER_FILENAME), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(rows.length, 1);
     assert.equal(rows[0].step, "campaign.shadow_pass");
     assert.equal(rows[0].campaign_id, "coverage-raise");
@@ -72,7 +73,7 @@ test("W1-T15819: a shadow campaign pass names the shards it would file and files
 
     // Nothing else was written: no plan shard, branch record or task file under the root.
     assert.deepEqual(readdirSync(w.root).sort(), [".remudero", "state"]);
-    assert.deepEqual(readdirSync(join(w.root, "state")), ["ledger.ndjson"]);
+    assert.deepEqual(readdirSync(join(w.root, "state")), [LEDGER_FILENAME]);
     assert.equal(existsSync(join(w.root, "plan")), false);
   } finally { w.dispose(); }
 });
