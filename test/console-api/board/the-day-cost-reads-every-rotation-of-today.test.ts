@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,7 +8,7 @@ import { computeBoardSnapshot, createBoardSnapshotCache, type BoardDeps } from "
 import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import { computeGlanceSpend, glanceSpendScanCount } from "#src/lib/glance.js";
-import { createLedgerDayRowsReader, isLedgerDayCostRow, LEDGER_DAY_ROW_FIELDS, ledgerDayRowsLastRead, readLedgerDayRows } from "#src/lib/ledger-day-rows.js";
+import { createLedgerDayRowsReader, isLedgerDayCostRow, LEDGER_DAY_ROW_FIELDS, ledgerDayRowsLastRead, ledgerDayRowsMemoSize, readLedgerDayRows } from "#src/lib/ledger-day-rows.js";
 import { readLedgerUnionRecordsSync, realLedgerFs } from "#src/lib/ledger-union.js";
 import { loadDefaultPolicy } from "#src/lib/policy.js";
 import { readSkillEvalSpendFit } from "#src/lib/skill-eval-command.js";
@@ -272,3 +272,68 @@ test("W1-T14632 criterion 7: invariant:other-cost-readers-unchanged", (t) => {
   assert.deepEqual({ ...first, spendTodayUsd: plain.spendTodayUsd }, plain);
   assert.equal(plain.spendTodayUsd, deriveDayCostUsd([...lines], NOW_MS));
 });
+
+test("W1-T14632: the day reader's edges: torn, unterminated and rewritten live lines, unreadable files and a new day", (t) => {
+  const fixture = dayFixture({ unpriced: false });
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  const reader = createLedgerDayRowsReader("day-rows-edges");
+  const cost = (nowMs = NOW_MS) => deriveDayCostUsd(reader(fixture.stateDir, nowMs).rows, nowMs);
+  assert.equal(cost(), 95);
+
+  // A torn line is skipped; an unterminated last line counts now and is not counted twice once it ends.
+  appendFileSync(fixture.livePath, "{not json\n");
+  appendFileSync(fixture.livePath, JSON.stringify({ ts: today("11:20"), run_id: "R7", step: "verdict", cost_usd: 1 }));
+  assert.equal(cost(), 96);
+  appendFileSync(fixture.livePath, "\n");
+  assert.equal(cost(), 96);
+
+  // A rewrite in place (same inode, earlier bytes changed) is read again from the start.
+  const rewritten = ndjson([{ ts: today("11:00"), run_id: "R8", task_id: "W1-T8", step: "verdict", cost_usd: 2 }]);
+  writeFileSync(fixture.livePath, rewritten + " ".repeat(readFileSync(fixture.livePath).length));
+  assert.equal(cost(), 70 + 5 + 2, "the rotations' R1 R2 R4 and the rewritten live file's R8");
+  assert.equal(reader.lastRead()!.liveBytesRead, statSync(fixture.livePath).size);
+
+  // An unstattable in-day rotation is named unread, the rest still counts, and the answer is never cached.
+  const dangling = "ledger.2026-11-24T09-00-00-000Z.ndjson";
+  symlinkSync(join(fixture.stateDir, "missing-target"), join(fixture.stateDir, dangling));
+  assert.equal(cost(), 77);
+  assert.deepEqual(reader.lastRead()!.unread, [dangling]);
+  reader(fixture.stateDir, NOW_MS);
+  assert.equal(reader.lastRead()!.unchanged, false);
+  rmSync(join(fixture.stateDir, dangling));
+
+  // A new UTC day drops yesterday's rotations unopened and keeps only the new day's rows.
+  assert.equal(cost(Date.parse("2026-11-25T01:00:00.000Z")), 0);
+  assert.deepEqual(reader.lastRead()!.rotations, []);
+  assert.ok(reader.size().entries > 0, "the live file's rows are held");
+
+  // No live file: no rows from it, and no live state.
+  rmSync(fixture.livePath);
+  assert.equal(cost(), 70 + 5);
+
+  // An unreadable live file throws, as readLedgerLines does, rather than answering a partial day.
+  mkdirSync(fixture.livePath);
+  assert.throws(() => reader(fixture.stateDir, NOW_MS), /EISDIR/);
+  rmSync(fixture.livePath, { recursive: true });
+});
+
+test("W1-T14632: an unstattable live file is read but never answered from the last read", (t) => {
+  const fixture = dayFixture({ unpriced: false });
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  const reader = createLedgerDayRowsReader("day-rows-unstattable-live", {
+    ...realLedgerFs,
+    statSync: (path) => {
+      if (path === fixture.livePath) throw Object.assign(new Error("EACCES: stat refused"), { code: "EACCES" });
+      return realLedgerFs.statSync(path);
+    },
+  });
+  assert.equal(deriveDayCostUsd(reader(fixture.stateDir, NOW_MS).rows, NOW_MS), 95);
+  assert.equal(deriveDayCostUsd(reader(fixture.stateDir, NOW_MS).rows, NOW_MS), 95);
+  assert.equal(reader.lastRead()!.unchanged, false);
+  assert.equal(ledgerDayRowsMemoSizeIsMeasured(), true);
+});
+
+function ledgerDayRowsMemoSizeIsMeasured(): boolean {
+  const size = ledgerDayRowsMemoSize();
+  return Number.isSafeInteger(size.entries) && size.entries > 0 && size.approx_bytes > 0;
+}

@@ -22,6 +22,8 @@ import { utcDayWindowMs } from "./time-window.js";
  * its durable digest, else parsed) and kept while it is in the day; the live file is read from where the last call
  * stopped while its inode holds and the 64 bytes before that point are unchanged. The union itself (order, replay
  * dedupe by exact line, `unread`) is createIncrementalLedgerUnion's pass-through read, handed these two hooks.
+ * An unreadable rotation is named in `read.unread` and its rows are missing; an unreadable live file throws, as
+ * readLedgerLines does.
  */
 
 /** The fields the day reductions read (deriveDayCostUsd, deriveDayUnpricedRows, deriveDayUnpricedSpendBound). */
@@ -189,7 +191,18 @@ export function createLedgerDayRowsReader(holder: string, fsDeps: LedgerGrepFsDe
       kept.set(entry.path, { key, read: records, size: rowsSize(records.rows) });
       return records;
     };
+    let liveError: unknown;
     const liveRecords = (path: string): LedgerRotationRecords => {
+      try {
+        return readLive(path);
+      } catch (error) {
+        // The union counts a failed live read as unread and goes on; this reader rethrows it below, as a whole-file
+        // read of the live file (readLedgerLines) throws, so a caller never takes a partial day for the whole one.
+        liveError = error;
+        throw error;
+      }
+    };
+    const readLive = (path: string): LedgerRotationRecords => {
       const fd = openSync(path, "r");
       try {
         const stat = fstatSync(fd);
@@ -231,6 +244,10 @@ export function createLedgerDayRowsReader(holder: string, fsDeps: LedgerGrepFsDe
         return true;
       },
     });
+    if (liveError !== undefined) {
+      state.live = undefined;
+      throw liveError;
+    }
     state.rotations = kept;
     const rows: Array<Record<string, unknown>> = [];
     for (const row of result.rows) {

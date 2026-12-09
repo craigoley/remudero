@@ -74,6 +74,8 @@ export function glanceSpendScanCount(): number {
  * over the SAME `lines` — never a second, independently-derived total; their VALUE is exactly
  * what this function returned before W1-T2240 — only `channel`/`sessionSpendUsd` are new, and
  * `sessionSpendUsd` is unconditionally `null` (see {@link GlanceSpend}).
+ * W1-T14632: given `dayRows` (today's rows across every rotation, readLedgerDayRows), `spendTodayUsd` is
+ * {@link deriveDayCostUsd} over them instead; every other figure is still over `lines`.
  */
 export function computeGlanceSpend(lines: ReadonlyArray<Record<string, unknown>>, now: number,
   dayRows?: ReadonlyArray<Record<string, unknown>>): GlanceSpend {
