@@ -24473,21 +24473,46 @@ export function runCitationStampPass(opts: {
   }
 }
 
+/** W1-T15903: the package a tree names; `undefined` when it names none or cannot be read, so it never passes for core. */
+function lanePackageName(dir: string): string | undefined {
+  try {
+    const { name } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { name?: unknown };
+    return typeof name === "string" ? name : undefined;
+  } catch (error) {
+    void error; // absent or unparseable: not provably core
+    return undefined;
+  }
+}
+
 // Cuts a lane's `run-<runId>` worktree branch, ledgering a failed add before rethrowing
 // (W1-T2528) — shared by retro/triage/plan. Defined AFTER runTask (not beside `nextLaneEpochMs`):
 // tests static-scan for the FIRST `worktreeAdd(...` match to prove runTask's own guards precede it.
+// W1-T15903: only a core worktree may fall back to this install's node_modules; another repo links its own or none.
 export async function addLaneWorktree(
   repoDir: string, worktreesRoot: string, runId: string, log: (step: string, extra?: Record<string, unknown>) => void,
 ): Promise<{ branch: string; worktreePath: string }> {
   const branch = `run-${runId}`;
   const worktreePath = join(worktreesRoot, branch);
+  let targetHasNone = false;
+  // Read after the add, when the worktree's own package.json says which repository this lane is in.
+  const resolveSource = (target: string): string | undefined => {
+    const core = lanePackageName(PUBLIC_CHECKOUT);
+    if (core !== undefined && lanePackageName(worktreePath) === core) return resolveNodeModulesSource(target);
+    const own = join(target, "node_modules");
+    targetHasNone = !existsSync(own);
+    return targetHasNone ? undefined : own;
+  };
   try {
     // W1-T2621: thread the caller's own ledger through — `worktreeAdd` now emits the
     // `worktree.add` three-way base reading itself; see its doc in lib/worker.ts.
-    await addLockedRunWorktreeAsync(repoDir, worktreePath, branch, "origin/main", runId, log);
+    await addLockedRunWorktreeAsync(repoDir, worktreePath, branch, "origin/main", runId, log, { resolveSource });
   } catch (e) {
     log("worktree.add_failed", { branch, error: String((e as Error)?.message ?? e) });
     throw e;
+  }
+  // A configured dependency seed may still have built the target's own tree, so the row reads the disk.
+  if (targetHasNone && !existsSync(join(worktreePath, "node_modules"))) {
+    log("worktree.node_modules_skipped", { lane: runId.split("-")[0]!.toLowerCase(), reason: "target-has-none" });
   }
   return { branch, worktreePath };
 }
@@ -24567,11 +24592,12 @@ export function addLockedRunWorktree(
 export async function addLockedRunWorktreeAsync(
   repoDir: string, worktreePath: string, branch: string, base: string, runId: string,
   log: (step: string, extra?: Record<string, unknown>) => void,
+  provision: { resolveSource?: (repoDir: string) => string | undefined } = {},
 ): Promise<void> {
   mkdirSync(worktreePath, { recursive: true });
   claimRunLock(worktreePath, runId); // W1-T9153: the same claim as the sync add
   try {
-    await worktreeAddAsync(repoDir, worktreePath, branch, base, { log });
+    await worktreeAddAsync(repoDir, worktreePath, branch, base, { log, ...provision });
   } catch (e) {
     removeRunLock(worktreePath);
     throw e;
