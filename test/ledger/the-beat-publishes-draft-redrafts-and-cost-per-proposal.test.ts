@@ -12,7 +12,8 @@ import { rotateLedger } from "#src/lib/ledger.js";
 import { runBeat } from "#test/helpers/fleet-heartbeat-harness.js";
 
 type Account = { proposal_id?: string; draft_input_key?: string; outcome?: string; attempts?: number; relints?: number; autofixed?: number; escalated?: boolean;
-  first_try_clean?: boolean; cost_usd?: number; relint_checks?: Record<string, number> };
+  first_try_clean?: boolean; cost_usd?: number; relint_checks?: Record<string, number>; tokens?: number;
+  model_attempts?: Record<string, number>; model_cost_usd?: Record<string, number>; model_tokens?: Record<string, number> };
 const ACCOUNT = (ts: string, account: Account): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_account",
   proposal_id: `p-${ts}`, draft_input_key: "k", outcome: "clean", attempts: 1, relints: 0, autofixed: 0, escalated: false,
   first_try_clean: true, cost_usd: 0, relint_checks: {}, unresolved_checks: [], ...account });
@@ -48,6 +49,25 @@ test("the beat publishes attempts, redrafts, clean rates, cost and the top redra
   assert.equal(field(none, "draft_quality_verdict"), "collecting — 0 of 100 drafted proposals");
   assert.equal(field(none, "draft_quality_since"), "none");
   assert.equal(field(none, "draft_quality_attempts_per_proposal"), undefined, "no account rows means no rates, never 0");
+  assert.equal(field(published, "draft_quality_cost_per_attempt_usd"), undefined, "rows without per-model spend publish no per-attempt keys");
+  assert.equal(field(published, "draft_quality_model_mix"), undefined);
+});
+
+test("the beat publishes cost and tokens per attempt and the model mix from the rows that carry them", () => {
+  const published = runBeat({ ledger: [
+    ACCOUNT("2026-12-09T00:00:00.000Z", { attempts: 3, cost_usd: 0.9 }),
+    ACCOUNT("2026-12-09T01:00:00.000Z", { attempts: 2, relints: 1, first_try_clean: false, cost_usd: 0.5, tokens: 3_000_000,
+      model_attempts: { "gpt-6-luna": 1, "claude-test-large": 1 }, model_cost_usd: { "gpt-6-luna": 0.1, "claude-test-large": 0.4 },
+      model_tokens: { "gpt-6-luna": 1_000_000, "claude-test-large": 2_000_000 } }),
+    ACCOUNT("2026-12-09T02:00:00.000Z", { attempts: 2, cost_usd: 0.3, tokens: 1_500_000,
+      model_attempts: { "gpt-6-luna": 2, "openai/gpt-oss-120b": 0 }, model_cost_usd: { "gpt-6-luna": 0.25, "openai/gpt-oss-120b": 0.05 },
+      model_tokens: { "gpt-6-luna": 1_200_000, "openai/gpt-oss-120b": 300_000 } }),
+  ] }).published;
+  assert.equal(field(published, "draft_quality_cost_per_proposal_usd"), "0.5667", "every row still counts toward cost per proposal");
+  assert.equal(field(published, "draft_quality_cost_per_attempt_usd"), "0.2000", "only rows with per-model spend: $0.80 over 4 attempts");
+  assert.equal(field(published, "draft_quality_tokens_per_attempt"), "1125000");
+  assert.equal(field(published, "draft_quality_model_mix"), "gpt-6-luna:3:0.1167:733333,claude-test-large:1:0.4000:2000000",
+    "model:attempts:cost per attempt:tokens per attempt, most attempts first; a rung that answered nothing has no attempt to divide by");
 });
 
 test("the beat measures only the newest 100 drafted proposals", () => {

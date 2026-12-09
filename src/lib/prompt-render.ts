@@ -8,6 +8,7 @@ import {
   GH_PR_EDIT_FALLBACK_LINES,
 } from "./compaction.js";
 import { selfServeBaselinePromptLine } from "./baseline-self-serve.js";
+import { EXTERNAL_DATA_REPORT_KEY, speaksOfFetching } from "./block-reason.js";
 import type { CapabilityReceipt } from "./capability-grant.js";
 import { GENERATED_LEDGER_CLASSES, isCompanionPath } from "./companion-paths.js";
 import type { RemedyFileForGate } from "./ci-parity.js";
@@ -1427,6 +1428,17 @@ export function implementPromptParts(
   ];
 }
 
+/** W1-T14671: the rule an implement worker is held to when its data cannot be fetched. Sent only to a task that
+ *  speaks of fetching, so every other prompt keeps its bytes. */
+export const NO_INVENTED_INPUTS_LINES: readonly string[] = [
+  "# EXTERNAL DATA (invariant no-invented-inputs)",
+  "- When the task names external data you must fetch (a pinned snapshot, a download, an API extract) and",
+  "  you cannot fetch it, STOP. Never write or commit generated, synthetic or stand-in data in its place,",
+  "  and open no PR. Only a task design that says a labelled stand-in is acceptable allows one.",
+  "- End your REPORT with this line, naming the exact command that fetches the data on a host with network:",
+  `  \`${EXTERNAL_DATA_REPORT_KEY}: <the exact fetch command, on one line>\``,
+];
+
 /**
  * The rendered prompt AND the part array it was rendered from, together.
  *
@@ -1494,6 +1506,8 @@ export function renderImplementPromptWithParts(
     partValue("task_body"),
     "",
     ONE_TEST_SUITE_AT_A_TIME_LINE,
+    ...(speaksOfFetching([task.title, task.design, task.amendment, ...(task.acceptance ?? []).map((c) => c.claim)].join("\n"))
+      ? NO_INVENTED_INPUTS_LINES : []),
     // Shared verbatim with the post-compaction ANCHOR (compaction.ts,
     // MASTER-PLAN §8B / W1-T36) — ONE source of literal text so the anchor
     // re-injected after a compaction is provably byte-identical to what the
