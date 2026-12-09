@@ -97,6 +97,7 @@ import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { extractRefusal, refusalExcerptForNeedsDesign, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
 import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/refusal-amendment.js";
 import type { CriterionRefusalClass } from "../../lib/review.js";
+import { fixHoldFromLedger, describeHoldSetter } from "../../lib/review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
 import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, defaultCiJobLogFetchAsync, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
@@ -3577,6 +3578,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log("fix.commit_refused", { site, head_sha: review.headSha, reason: filingRefusal });
       if (site !== "rung.needs_design") deps.log("fix.done", { site, head_sha: review.headSha, subtype: "commit_refused" });
       return { outcome: "stood_down", review, strikes, retriggers, reason: filingRefusal, standDownReason: filingRefusal };
+    }
+    // W1-T15591: a per-PR fix hold engaged after this round started is read again just before the push.
+    const pushHold = prNumber === undefined ? undefined
+      : fixHoldFromLedger((deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), prNumber);
+    if (pushHold) {
+      const holdReason = `per-pr-fix-hold: fix hold on #${prNumber} by ${describeHoldSetter(pushHold)}: ${pushHold.reason}`;
+      roundCommentContext = undefined;
+      roundPushFailure = { landed: false, outcome: "refused", reason: holdReason };
+      deps.log("fix.commit_refused", { site, head_sha: review.headSha, candidate_head_sha: headSha, reason: "per-pr-fix-hold", detail: holdReason });
+      if (site !== "rung.needs_design") deps.log("fix.done", { site, head_sha: review.headSha, subtype: "commit_refused" });
+      return { outcome: "stood_down", review, strikes, retriggers, reason: holdReason, standDownReason: holdReason };
     }
     // W1-T14750: the PR may have merged or closed while the worker ran; such a round gets no push, no round comment and
     // no CI spend. The round never landed, so it spends no strike. An unreadable state fails open (W1-T177).
