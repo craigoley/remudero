@@ -323,9 +323,18 @@ export function suiteVerdicts(suites, root = process.cwd(), width = suites.lengt
   });
 }
 
+/**
+ * INVARIANT pool-leaves-a-core-free: the default suite-pool width is the host core count less one,
+ * never below one — the width the coverage shards already run at (COVERAGE_SHARD_WORKERS), so the
+ * daemon-heavy suites never start with every core taken. A hedge, not a measured cause.
+ */
+export function ratchetPoolWidth(cores = availableParallelism()) {
+  return Math.max(1, cores - 1);
+}
+
 /** {@link suiteVerdicts} for a synchronous caller: one child node runs the pool and prints the
  *  verdicts. Output that is not that verdict list is a run that proves nothing — `undefined` each. */
-export function suitesFailTogether(suites, root = REPO_ROOT, width = availableParallelism()) {
+export function suitesFailTogether(suites, root = REPO_ROOT, width = ratchetPoolWidth()) {
   const res = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--suite-verdicts", String(width), ...suites], {
     cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024,
   });
@@ -521,7 +530,7 @@ function measure(argv, io, getScratch) {
   const suitesOf = io.suites ?? (() => ciReadingSuites(root));
   // An injected runSuite is asked one suite at a time, as before; the real one runs a batch at once.
   const batches = io.runSuite === undefined
-    ? prefetchingRunner(io.runBatch ?? suitesFailTogether, io.width ?? availableParallelism())
+    ? prefetchingRunner(io.runBatch ?? suitesFailTogether, io.width ?? ratchetPoolWidth())
     : undefined;
   const runSuite = (suite, suites) => (batches ? batches.run(suite, suites, getScratch(suites)) : io.runSuite(suite, getScratch(suites)));
   const freshTree = (measureTree) => {

@@ -10,7 +10,11 @@
 // no real mutation run, no real git call — the same testability argument the sibling suite
 // (test/a-ci-skip-guard-can-fire-unconditionally.test.ts) already makes for this file's `io` seam.
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 // @ts-expect-error — this executable .mjs intentionally has no declaration output; the complete
 // seam consumed by this TypeScript suite is declared immediately below rather than left as any.
@@ -40,8 +44,10 @@ const {
   inheritedGuardReason,
   classifyGuard,
   prefetchingRunner,
+  ratchetPoolWidth,
 } = workflowGuard as {
   main(argv: string[], io: Record<string, unknown>): number;
+  ratchetPoolWidth(cores?: number): number;
   classifyGuard(
     guard: SkipGuard,
     original: string,
@@ -347,4 +353,49 @@ test("a guard mutation batch member with no verdict is unmeasured, never green",
   const widths: number[] = [];
   prefetchingRunner((batch, _root, width) => (widths.push(width), batch.map(() => ({ failed: false }))), 0).run("test/a.test.ts", ["test/a.test.ts"], "/scratch");
   assert.deepEqual(widths, [1], "a width below one still runs one suite at a time");
+});
+
+// ── the pool leaves one core free, as the coverage shards do ───────────────────────────────────
+
+test("ratchetPoolWidth returns one less than the core count and never less than one", () => {
+  assert.equal(ratchetPoolWidth(4), 3, "the 4-vCPU runner runs three suites at once");
+  assert.equal(ratchetPoolWidth(8), 7);
+  assert.equal(ratchetPoolWidth(2), 1);
+  assert.equal(ratchetPoolWidth(1), 1, "a single core still runs one suite");
+  assert.equal(ratchetPoolWidth(0), 1, "a nonsense core count never yields a pool of nothing");
+  assert.equal(ratchetPoolWidth(), Math.max(1, availableParallelism() - 1), "omitted, it reads the host's own core count");
+});
+
+test("the default suite-pool width is the host core count less one", () => {
+  // main only reaches the real pool through a scratch copy, which is a git worktree of `root`.
+  const repo = gitRepo({ kind: "pool-width" });
+  try {
+    const root = repo.dir;
+    mkdirSync(join(root, "node_modules"), { recursive: true });
+    mkdirSync(join(root, ".github/workflows"), { recursive: true });
+    writeFileSync(join(root, ".gitignore"), "node_modules\n");
+    writeFileSync(join(root, ".github/workflows/ci.yml"), "x\n");
+    repo.git("add", ".");
+    repo.git("commit", "--quiet", "-m", "fixture");
+    const ci = "jobs:\n  j:\n    steps:\n      - run: |\n          if [ \"$A\" ]; then\n            exit 0\n          fi\n";
+    const widths: number[] = [];
+    const logs: string[] = [];
+    const code = main([], {
+      root,
+      scratchParent: tmpdir(),
+      readCi: () => ci,
+      readBaseline: () => ({ guards: { 'j#1: if [ "$A" ]; then': { reason: "fixture" } } }),
+      suites: () => ["test/a.test.ts", "test/b.test.ts"],
+      runBatch: (batch: string[], _root: string, width: number) => (widths.push(width), batch.map(() => ({ failed: false }))),
+      resolveMergeBase: () => "0".repeat(40),
+      readCiAtBase: () => ci,
+      writeBaseline: () => {},
+      log: (m: string) => void logs.push(m),
+      err: (m: string) => assert.fail(m),
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(widths, [Math.max(1, availableParallelism() - 1)], "no io.width: the pool runs at the cores less one");
+  } finally {
+    repo.cleanup();
+  }
 });
