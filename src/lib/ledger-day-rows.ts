@@ -1,5 +1,6 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { basename } from "node:path";
+import { fixedClock } from "./clock.js";
 import {
   approximateMemoBytes, createIncrementalLedgerUnion, fingerprintLedgerLine, ledgerLivePath, ledgerRotationDigests,
   listedLedgerFiles, realLedgerFs, rotationStampIso, rotationStatKey,
@@ -132,7 +133,7 @@ export function createLedgerDayRowsReader(holder: string, fsDeps: LedgerGrepFsDe
 
   const read = (stateDir: string, nowMs: number): LedgerDayRows => {
     const [dayStartMs, dayEndMs] = utcDayWindowMs(nowMs);
-    const dayStart = new Date(dayStartMs).toISOString();
+    const dayStart = fixedClock(dayStartMs).iso();
     const state: DayState = states.get(stateDir) ?? { rotations: new Map() };
     states.set(stateDir, state);
     const inDay = (entry: LedgerCorpusEntry): boolean => !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") <= dayStartMs);

@@ -3,7 +3,6 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { gzipSync } from "node:zlib";
 import { computeBoardSnapshot, createBoardSnapshotCache, type BoardDeps } from "#src/lib/board.js";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
@@ -16,6 +15,7 @@ import { noteLedgerGeneration, readLedgerLines, type GitHub } from "#src/lib/sta
 import { checkCostGovernor, DEFAULT_SWEEP_POLICY, deriveDayCostUsd, deriveDayUnpricedRows, deriveWeekCostUsd } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { costGovernorGateFor } from "#src/run-task.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 // W1-T14632: today's cost is read from every rotation cut today and the live file, not the live file alone.
 
@@ -38,32 +38,30 @@ interface DayFixture { root: string; stateDir: string; livePath: string; config:
 function dayFixture(opts: { unpriced?: boolean; rotations?: boolean } = {}): DayFixture {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}day-cost-rotations-`));
   const stateDir = join(root, "state");
-  mkdirSync(stateDir, { recursive: true });
   const unpriced = opts.unpriced !== false;
-  if (opts.rotations !== false) {
-    writeFileSync(join(stateDir, YESTERDAY_ROTATION), gzipSync(ndjson([
+  const rotations = opts.rotations === false ? [] : [
+    { at: "2026-11-23T23:59:59.000Z", gz: true, rows: [
       { ts: yesterday("20:00"), run_id: "Y1", task_id: "W1-T9", step: "verdict", cost_usd: 1000 },
-    ])));
-    writeFileSync(join(stateDir, MORNING_ROTATION), gzipSync(ndjson([
+    ] },
+    { at: "2026-11-24T03:00:00.000Z", gz: true, rows: [
       { ts: yesterday("23:59"), run_id: "Y2", task_id: "W1-T8", step: "verdict", cost_usd: 500 },
       { ts: today("00:10"), run_id: "R1", task_id: "W1-T1", step: "run.start" },
       { ts: today("00:10"), run_id: "R1", task_id: "W1-T1", step: "verdict", verdict: "merged", cost_usd: 40 },
       ...(unpriced ? [{ ts: today("00:10"), run_id: "J1", task_id: "J", step: "risk_judge.decision", model: "judge" }] : []),
-    ])));
-    writeFileSync(join(stateDir, DAWN_ROTATION), gzipSync(ndjson([
+    ] },
+    { at: "2026-11-24T06:00:00.000Z", gz: true, rows: [
       { ts: today("05:00"), run_id: "R2", task_id: "W1-T2", step: "verdict", verdict: "no_pr", cost_usd: 30 },
       // A model named under a step no list declares is produced spend: the reader keeps it whatever its step.
       ...(unpriced ? [{ ts: today("05:00"), run_id: "CAL1", task_id: "CALIBRATION", step: "review.calibration.case", model: "reviewer" }] : []),
       REPLAYED,
-    ])));
-  }
-  const livePath = join(stateDir, "ledger.ndjson");
-  writeFileSync(livePath, ndjson([
+    ] },
+  ];
+  const fixture = writeLedger([
     REPLAYED,
     { ts: today("11:00"), run_id: "R3", task_id: "W1-T3", step: "implement.done", model: "sonnet", total_cost_usd: 20 },
     { ts: today("11:00"), run_id: "R3", task_id: "W1-T3", step: "verdict", verdict: "merged", cost_usd: 20 },
-  ]));
-  return { root, stateDir, livePath, config: { root } as Config };
+  ], { dir: stateDir, rotations });
+  return { root, stateDir, livePath: fixture.path, config: { root } as Config };
 }
 
 /** The plain union (every rotation, replay-deduped), the reference the day reader must agree with. */
@@ -72,7 +70,7 @@ function unionRows(stateDir: string): Array<Record<string, unknown>> {
 }
 
 const liveRows = (fixture: DayFixture): Array<Record<string, unknown>> => [...readLedgerLines(fixture.livePath)];
-const ledgerSteps = (fixture: DayFixture, step: string): Array<Record<string, unknown>> =>
+const stepRows = (fixture: DayFixture, step: string): Array<Record<string, unknown>> =>
   liveRows(fixture).filter((row) => row.step === step);
 
 const GITHUB = {
@@ -131,11 +129,11 @@ test("W1-T14632 criterion 2: the cost governor defers on today's cost across rot
   assert.equal(result.deferred, true);
   assert.equal(result.observedDayCostUsd, unionDayCost);
   assert.equal(result.unpricedRows, 2);
-  const deferred = ledgerSteps(fixture, "dispatch_deferred_budget");
+  const deferred = stepRows(fixture, "dispatch_deferred_budget");
   assert.equal(deferred.length, 1);
   assert.equal(deferred[0]!.observed_day_cost_usd, unionDayCost);
   assert.equal(deferred[0]!.daily_cost_ceiling_usd, 50);
-  const uncertain = ledgerSteps(fixture, "cost_governor.uncertain");
+  const uncertain = stepRows(fixture, "cost_governor.uncertain");
   assert.equal(uncertain.length, 1);
   assert.equal(uncertain[0]!.known_day_cost_usd, unionDayCost);
   assert.equal(uncertain[0]!.unpriced_rows, deriveDayUnpricedRows(unionRows(fixture.stateDir), NOW_MS));
@@ -166,8 +164,8 @@ test("W1-T14632 criterion 5: invariant:a-day-under-the-ceiling-dispatches-as-tod
   const under = dayFixture({ unpriced: false });
   t.after(() => rmSync(under.root, { recursive: true, force: true }));
   assert.equal(costGovernorGateFor(under.livePath, "GOVERNOR-RUN", () => NOW_MS)(500), undefined);
-  assert.deepEqual(ledgerSteps(under, "dispatch_deferred_budget"), []);
-  assert.deepEqual(ledgerSteps(under, "cost_governor.uncertain"), []);
+  assert.deepEqual(stepRows(under, "dispatch_deferred_budget"), []);
+  assert.deepEqual(stepRows(under, "cost_governor.uncertain"), []);
 
   // No rotation: every figure is origin/main's, the same function over readLedgerLines of the live file.
   const live = dayFixture({ rotations: false });
@@ -181,8 +179,8 @@ test("W1-T14632 criterion 5: invariant:a-day-under-the-ceiling-dispatches-as-tod
   assert.equal(originUnpriced, 1);
   const blocked = costGovernorGateFor(live.livePath, "GOVERNOR-RUN", () => NOW_MS)(0)!;
   assert.deepEqual(blocked, checkCostGovernor(originCost, { ...DEFAULT_SWEEP_POLICY, dailyCostCeilingUsd: 0 }, originUnpriced));
-  assert.equal(ledgerSteps(live, "cost_governor.uncertain")[0]!.known_day_cost_usd, originCost);
-  assert.equal(ledgerSteps(live, "cost_governor.uncertain")[0]!.unpriced_rows, originUnpriced);
+  assert.equal(stepRows(live, "cost_governor.uncertain")[0]!.known_day_cost_usd, originCost);
+  assert.equal(stepRows(live, "cost_governor.uncertain")[0]!.unpriced_rows, originUnpriced);
   const fit = readSkillEvalSpendFit(live.config, { billing: "subscription", model: "m" }, fixedClock(NOW_MS), loadDefaultPolicy());
   assert.equal(fit.dayCostUsd, originCost);
   assert.equal(fit.unpricedRows, originUnpriced);
@@ -330,10 +328,10 @@ test("W1-T14632: an unstattable live file is read but never answered from the la
   assert.equal(deriveDayCostUsd(reader(fixture.stateDir, NOW_MS).rows, NOW_MS), 95);
   assert.equal(deriveDayCostUsd(reader(fixture.stateDir, NOW_MS).rows, NOW_MS), 95);
   assert.equal(reader.lastRead()!.unchanged, false);
-  assert.equal(ledgerDayRowsMemoSizeIsMeasured(), true);
+  assert.equal(processReaderIsMeasured(), true);
 });
 
-function ledgerDayRowsMemoSizeIsMeasured(): boolean {
+function processReaderIsMeasured(): boolean {
   const size = ledgerDayRowsMemoSize();
   return Number.isSafeInteger(size.entries) && size.entries > 0 && size.approx_bytes > 0;
 }
