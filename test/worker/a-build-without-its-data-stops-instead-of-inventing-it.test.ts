@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { parseExternalDataUnreachable } from "#src/lib/block-reason.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { renderImplementPrompt } from "#src/lib/prompt-render.js";
+import { renderImplementPrompt, renderImplementPromptWithParts } from "#src/lib/prompt-render.js";
 import { inventedInputs, preparePromisedReviewDecision } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult, spawnWorker } from "#src/lib/worker.js";
@@ -187,6 +187,15 @@ test("W1-T14671: only a task that speaks of fetching is sent the rule", () => {
   assert.equal(told({ design: "Commit the pinned\nsnapshot of station readings." }), true);
   assert.equal(told({ amendment: "Download the agency file first." }), true);
   assert.equal(told({ acceptance: [{ claim: "the API extract is committed", proof: "grep: a in b.csv" }] }), true);
+});
+
+test("W1-T14671: renderImplementPromptWithParts carries the rule in the prompt it returns", () => {
+  const task: Parameters<typeof renderImplementPromptWithParts>[0] = { id: TASK_ID, title: "render the board", repo: "remudero", depends_on: [],
+    type: "implement", risk: "high", verify: "auto", status: "queued", attempts: 0, design: "Commit the pinned snapshot of station readings." };
+  const { prompt } = renderImplementPromptWithParts(task, "", "RUN");
+  assert.ok(prompt.includes("no-invented-inputs"));
+  assert.ok(prompt.includes("EXTERNAL_DATA_UNREACHABLE"));
+  assert.equal(prompt, renderImplementPrompt(task, "", "RUN"));
 });
 
 test("W1-T14671: the contract's own placeholder is not a fetch command", () => {

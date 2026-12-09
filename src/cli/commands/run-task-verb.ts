@@ -7020,8 +7020,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       let headSha: string | undefined;
       let headRefError: string | undefined;
       try {
-        headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
-        hostWorktreeGit(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
+        headSha = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim();
+        await hostWorktreeGitAsync(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
       } catch (error) {
         const reason = String((error as Error)?.message ?? error);
         headRefError = reason;
