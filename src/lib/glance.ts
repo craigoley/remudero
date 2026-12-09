@@ -75,7 +75,15 @@ export function glanceSpendScanCount(): number {
  * what this function returned before W1-T2240 — only `channel`/`sessionSpendUsd` are new, and
  * `sessionSpendUsd` is unconditionally `null` (see {@link GlanceSpend}).
  */
-export function computeGlanceSpend(lines: ReadonlyArray<Record<string, unknown>>, now: number): GlanceSpend {
+export function computeGlanceSpend(lines: ReadonlyArray<Record<string, unknown>>, now: number,
+  dayRows?: ReadonlyArray<Record<string, unknown>>): GlanceSpend {
+  const spend = glanceSpendOverLines(lines, now);
+  // W1-T14632: today's rows from every rotation of the day, when the caller read them; the week figure and the
+  // memo over `lines` are unchanged.
+  return dayRows === undefined ? spend : { ...spend, spendTodayUsd: deriveDayCostUsd(dayRows, now) };
+}
+
+function glanceSpendOverLines(lines: ReadonlyArray<Record<string, unknown>>, now: number): GlanceSpend {
   const [dayStart, dayEnd] = utcDayWindowMs(now);
   const [weekStart] = utcWeekWindowMs(now);
   const generation = ledgerGenerationOf(lines);
