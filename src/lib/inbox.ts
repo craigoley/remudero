@@ -3096,7 +3096,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
                   return fit;
                 }, paidCashDeployments: paidDeployments,
                 onCashFallback: (deployment, result) => {
-                  observeDraftFallback(fallthrough, result);
+                  observeDraftFallback(fallthrough, result, deployment);
                   if (result.provider === "cash") observeCashDraftRequests(requestHistory, result);
                   if (draftHasPaidCashWork(result) && !paidDeployments.includes(deployment)) paidDeployments.push(deployment);
                 } } : {}),

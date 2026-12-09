@@ -1878,6 +1878,15 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
     }
     return ""
   }
+  # Adds a flat {"model":number} map of one row into an array keyed by model.
+  function fold(row, key, into,   body, k, i, parts, name, v) {
+    if (!match(row, "\"" key "\":\\{[^}]*\\}")) return
+    body = substr(row, RSTART + length(key) + 4, RLENGTH - length(key) - 5); k = split(body, parts, ",")
+    for (i = 1; i <= k; i++) if (match(parts[i], /^"[A-Za-z0-9._\/-]+":-?[0-9.eE+-]+$/)) {
+      name = parts[i]; sub(/^"/, "", name); sub(/".*/, "", name)
+      v = parts[i]; sub(/.*":/, "", v); into[name] += v + 0
+    }
+  }
   { rows[NR] = $0 }
   END {
     for (r = NR; r >= 1; r--) {
@@ -1891,7 +1900,9 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
         if (row ~ /"outcome":"clean"/) clean++
       }
       since = ts
-      attempts += num(row, "attempts"); relints += num(row, "relints"); cost += num(row, "cost_usd")
+      attempts += num(row, "attempts"); relints += num(row, "relints"); cost += num(row, "cost_usd"); tokens += num(row, "tokens")
+      if (row ~ /"tokens":/) { priced += num(row, "attempts"); pricedcost += num(row, "cost_usd") }
+      fold(row, "model_attempts", mattempts); fold(row, "model_cost_usd", mcost); fold(row, "model_tokens", mtokens)
       if (input == newest[key]) firstclean[key] = (row ~ /"first_try_clean":true/)
       if (num(row, "autofixed") > 0) fixed[key] = 1
       if (row ~ /"escalated":true/) escalated[key] = 1
@@ -1911,6 +1922,19 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
     printf "attempts_per_proposal=%.2f\nredrafts_per_proposal=%.2f\n", attempts / n, relints / n
     printf "first_try_clean_pct=%.1f\nclean_pct=%.1f\nautofix_pct=%.1f\nescalated_pct=%.1f\n", 100 * first / n, 100 * clean / n, 100 * nfixed / n, 100 * nescalated / n
     printf "cost_per_proposal_usd=%.4f\n", cost / n
+    # Per attempt, over the rows that carry tokens and per-model spend (2026-12-09 on): why an attempt costs more is
+    # either a pricier model mix or more tokens per attempt, and the beat now says which.
+    if (priced > 0) {
+      printf "cost_per_attempt_usd=%.4f\ntokens_per_attempt=%d\n", pricedcost / priced, tokens / priced
+      mix = ""
+      for (j = 0; j < 5; j++) {
+        best = ""; bestc = 0
+        for (name in mattempts) if (mattempts[name] > bestc || (mattempts[name] == bestc && name < best)) { best = name; bestc = mattempts[name] }
+        if (best == "") break
+        mix = mix (mix == "" ? "" : ",") sprintf("%s:%d:%.4f:%d", best, bestc, mcost[best] / bestc, mtokens[best] / bestc); delete mattempts[best]
+      }
+      printf "model_mix=%s\n", (mix == "" ? "none" : mix)
+    }
     top = ""
     for (j = 0; j < 5; j++) {
       best = ""; bestc = 0
@@ -2032,6 +2056,14 @@ if [ "${DRAFT_QUALITY_N:-0}" -gt 0 ]; then
   for key in attempts_per_proposal redrafts_per_proposal first_try_clean_pct clean_pct autofix_pct escalated_pct cost_per_proposal_usd top_checks; do
     PAYLOAD="${PAYLOAD}
 draft_quality_${key}=$(draft_quality_now "$key")"
+  done
+  # Absent, never zero, until a row in the window carries per-model spend.
+  for key in cost_per_attempt_usd tokens_per_attempt model_mix; do
+    value="$(draft_quality_now "$key")"
+    if [ -n "$value" ]; then
+      PAYLOAD="${PAYLOAD}
+draft_quality_${key}=${value}"
+    fi
   done
 fi
 # Absent, never zero, as supervisor_last_age_s below: no inbox.draft_batch row means no age.
