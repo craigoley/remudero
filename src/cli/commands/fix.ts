@@ -3105,6 +3105,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const retriggerCap = opts.retriggerCap ?? DEFAULT_FIX_RETRIGGER_CAP;
   let judgedStop: { loop: string; reason: string; judged?: boolean } | undefined;
   let consultedThisRound = false;
+  let sweepJudgmentPriced = false;
   let progressApproach = opts.progressApproach;
   let progressRoundReason: string | undefined;
   let pendingReproduction: { reviewedHead: string; decision: FixReproductionDecision;
@@ -4263,6 +4264,35 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       currentMergeConflict === undefined ? review.headSha : currentPinnedSha ?? review.headSha);
     if (heldAfterRefresh) return heldAfterRefresh;
 
+    // W1-T16416: every judged round is priced, whether the rung judged it or the sweep judged it before dispatch.
+    const priceRound = (persisted: ReadonlyArray<Record<string, unknown>>, ledger: ReadonlyArray<Record<string, unknown>>, site: string, headSha: string,
+      conflictRed: string[], judgmentLink: { input_key?: string; judged_at?: string }, verdict: FixProgressResult["verdict"]): void => {
+      try {
+        const dispatchRed = currentMergeConflict !== undefined ? conflictRed : noReviewYet
+          ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name)
+          : visibleCriteria(criteriaForDispatch()).filter(c => !c.met).map(c => `review:${c.claim}`);
+        const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger: shadowRowsOfPr(ledger, opts.prUrl, opts.taskId) }, economicsRedSet);
+        const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
+          stallDepth: currentStallDepth(rounds, dispatchRed) });
+        if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
+          ...judgmentLink, ...roundEconomicsFields(economics, verdict) });
+        // W1-T16369: an unpriced round says which measure its ledger lacked, since a sweep fix child's output is discarded.
+        else deps.log("fix.round_economics_unmeasured", { pr_number: prNumber, head_sha: headSha, site, ...judgmentLink,
+          judged_verdict: verdict, missing: economicsGaps(persisted), ledger_rows: persisted.length });
+      } catch (error) {
+        try {
+          deps.log("fix.round_economics_unmeasured", { pr_number: prNumber, site, ...judgmentLink,
+            judged_verdict: verdict, error: String(error) });
+        } catch {
+          // The ledger may be the failing filesystem; the say below still reports it where output is kept.
+        }
+        try {
+          deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
+        } catch {
+          // Output and ledger may share the same failing filesystem. The original judgment still applies.
+        }
+      }
+    };
     if (!consultedThisRound && (roundRows.some(row => row.step === "fix.dispatch" || row.step === "fix.retrigger") || !opts.progressDecision)) {
       const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
       const ledger = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
@@ -4300,31 +4330,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const redesign = newFindingsRedesignReason(decision, input.signals);
         if (redesign !== undefined) return standDownForRedesign(redesign);
       }
-      try {
-        const dispatchRed = currentMergeConflict !== undefined ? currentRed : noReviewYet
-          ? dropDerivativeAggregateCiFailure(currentCiFailures ?? []).map(f => f.name)
-          : visibleCriteria(criteriaForDispatch()).filter(c => !c.met).map(c => `review:${c.claim}`);
-        const { rounds } = buildShadowFixProgressInput({ taskId: opts.taskId, prNumber, headSha, currentRed: dispatchRed, ledger: shadowRowsOfPr(ledger, opts.prUrl, opts.taskId) }, economicsRedSet);
-        const economics = fixRoundEconomics(persisted, { completedRounds: rounds.filter(r => r.completed).length,
-          stallDepth: currentStallDepth(rounds, dispatchRed) });
-        if (economics) deps.log("fix.round_economics", { pr_number: prNumber, head_sha: headSha, site,
-          ...judgmentLink, ...roundEconomicsFields(economics, decision.verdict) });
-        // W1-T16369: an unpriced round says which measure its ledger lacked, since a sweep fix child's output is discarded.
-        else deps.log("fix.round_economics_unmeasured", { pr_number: prNumber, head_sha: headSha, site, ...judgmentLink,
-          judged_verdict: decision.verdict, missing: economicsGaps(persisted), ledger_rows: persisted.length });
-      } catch (error) {
-        try {
-          deps.log("fix.round_economics_unmeasured", { pr_number: prNumber, site, ...judgmentLink,
-            judged_verdict: decision.verdict, error: String(error) });
-        } catch {
-          // The ledger may be the failing filesystem; the say below still reports it where output is kept.
-        }
-        try {
-          deps.say(`fix rung: could not record shadow economics for ${opts.prUrl}: ${String(error)}`);
-        } catch {
-          // Output and ledger may share the same failing filesystem. The original judgment still applies.
-        }
-      }
+      priceRound(persisted, ledger, site, headSha, currentRed, judgmentLink, decision.verdict);
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
         const loop = `fix progress loop: ${decision.loop} — ${decision.reason}`;
@@ -4367,6 +4373,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return { outcome: "escalated", review, strikes, retriggers, reason: loop, issueUrl };
       }
       progressApproach = decision.verdict === "change-approach" ? decision.approach : undefined;
+    } else if (!consultedThisRound && opts.progressDecision && !sweepJudgmentPriced) {
+      // W1-T16416: the sweep judged this first round before dispatch, so the rung prices it once, linked to that judgment.
+      sweepJudgmentPriced = true;
+      const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+      const ledger = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
+        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
+      const judged = persisted.findLast(row => row.step === "fix.progress_judged" && row.pr_number === prNumber &&
+        row.verdict === opts.progressDecision?.verdict);
+      const judgmentLink = { ...(typeof judged?.input_key === "string" ? { input_key: judged.input_key } : {}),
+        ...(typeof judged?.judged_at === "string" ? { judged_at: judged.judged_at } : {}) };
+      const conflictRed = (conflictedFilePaths(currentMergeConflict) ?? []).map(path => `conflict:${path}`);
+      priceRound(persisted, ledger, typeof judged?.site === "string" ? judged.site : "fix-strike",
+        currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha,
+        conflictRed, judgmentLink, opts.progressDecision.verdict);
     }
 
     // Repair acceptance-author-gate metadata before any commit or strike (W1-T2272). The
