@@ -9,8 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { buildReviewPrompt, reviewVisualEvidence } from "#src/lib/review.js";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import { createServer } from "node:http";
+import { createServer as createTcpServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { validateConfigShape, ConfigShapeError } from "#src/lib/config-schema.js";
 import {
   captureRoutes, declaredPreviewSurface, makeCapturer, playwrightCaptureSide, visualEvidenceLines, VISUAL_WIDTHS,
@@ -233,7 +233,9 @@ async function loopback(): Promise<{ url: string; deadUrl: string; stop: () => P
     new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
   const live = createServer((_req, res) => res.end("ok"));
   const sockets = new Set<Socket>();
-  const silent = createServer((socket) => {
+  // A raw TCP listener: it accepts every connection and never writes a byte, so a request to it neither fails fast
+  // nor answers — it hangs until the caller's own timeout, which is what an unanswering preview looks like.
+  const silent = createTcpServer((socket: Socket) => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => undefined);
