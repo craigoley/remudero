@@ -54,6 +54,7 @@ import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPr
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
 import { configPath } from "./config.js";
+import { collectVisualEvidence, visualEvidenceLines, type SideCapturer, type VisualEvidence } from "./review-visual-evidence.js";
 import { proofTestRunnerArgs } from "./test-run-timeout.js";
 import {
   COMPANION_PATH_CLASSES,
@@ -9842,6 +9843,16 @@ export interface ReviewPromptInput {
   evidencePath?: string;
   /** Orchestrator-owned preliminary execution facts; never a semantic or merge verdict. */
   proofEvidencePath?: string;
+  /** W1-T15816: harness-captured base/head screenshots ({@link reviewVisualEvidence}); absent for a repo with no preview surface. */
+  visualEvidence?: VisualEvidence;
+}
+
+/** W1-T15816: the screenshots the harness captures for the routes a diff touches, or undefined when `config` declares no
+ *  preview surface. Evidence for {@link ReviewPromptInput.visualEvidence} only: nothing here reaches {@link judgeReview}. */
+export function reviewVisualEvidence(args: {
+  diff: string; config: unknown; outDir: string; headCheckoutDir?: string; baseCheckoutDir?: string; capture?: SideCapturer;
+}): Promise<VisualEvidence | undefined> {
+  return collectVisualEvidence({ ...args, changedPaths: changedFiles(walkDiff(args.diff)) });
 }
 
 /** W1-T15530: review step 5, the producer trace. Shared with the implement prompt's reviewer_rubric part, so the
@@ -9990,6 +10001,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       "substantiate a claim if its implementation violates an explicit preservation constraint.",
       "Name the affected criterion, exact constraint and changed behavior in a (c) FAIL; do not invent criteria.",
     ] : []),
+    ...visualEvidenceLines(input.visualEvidence),
     ``,
     `Do this:`,
     ...(input.evidencePath === undefined ? [
