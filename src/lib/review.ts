@@ -6779,12 +6779,13 @@ export interface WeakenedTestBound {
 
 const BOUND_NUM = String.raw`(?:\d[\d_]*(?:\.\d+)?|\.\d+)`;
 const BOUND_NUM_EXPR = String.raw`${BOUND_NUM}(?:\s*\*\s*${BOUND_NUM})*`;
-const BOUND_MATCHER_RE = new RegExp(
-  String.raw`\.(toBeGreaterThanOrEqual|toBeGreaterThan|toBeLessThanOrEqual|toBeLessThan)\(\s*(-?${BOUND_NUM})\s*\)`, "g");
-const BOUND_COMPARE_RE = new RegExp(
-  String.raw`(?<![=<>!-])(>=|<=|>|<)(?![=>])\s*(-?${BOUND_NUM})(?=\s*(?:[,)]|&&|\|\|))`, "g");
-const BOUND_TIMEOUT_RE = new RegExp(String.raw`[tT]imeout(?:Ms)?\s*[:(=]\s*(${BOUND_NUM_EXPR})`, "g");
-const BOUND_TIMEOUT_ARG_RE = new RegExp(String.raw`^\s*\}\s*,\s*(${BOUND_NUM_EXPR})\s*\)\s*;?\s*$`);
+export const BOUND_MATCHER_RE = new RegExp(
+  String.raw`\.(toBeGreaterThanOrEqual|toBeGreaterThan|toBeLessThanOrEqual|toBeLessThan)\(\s*(-?${BOUND_NUM})\s*\)`);
+export const BOUND_COMPARE_RE = new RegExp(
+  String.raw`(?<![=<>!-])(>=|<=|>|<)(?![=>])\s*(-?${BOUND_NUM})(?=\s*(?:[,)]|&&|\|\|))`);
+export const BOUND_TIMEOUT_RE = new RegExp(String.raw`[tT]imeout(?:Ms)?\s*[:(=]\s*(${BOUND_NUM_EXPR})`);
+export const BOUND_TIMEOUT_ARG_RE = new RegExp(String.raw`^\s*\}\s*,\s*(${BOUND_NUM_EXPR})\s*\)\s*;?\s*$`);
+const everywhere = (re: RegExp): RegExp => new RegExp(re.source, "g");
 
 interface BoundMatch { kind: "assertion" | "timeout"; matcher: string; value: number; start: number; end: number; lower: boolean }
 
@@ -6798,15 +6799,15 @@ function boundsOnLine(text: string): BoundMatch[] {
     const start = m.index + m[0].lastIndexOf(m[group]!);
     return { start, end: start + m[group]!.length };
   };
-  for (const m of text.matchAll(BOUND_MATCHER_RE)) {
+  for (const m of text.matchAll(everywhere(BOUND_MATCHER_RE))) {
     found.push({ kind: "assertion", matcher: m[1]!, value: boundValue(m[2]!), ...at(m, 2), lower: m[1]!.startsWith("toBeGreater") });
   }
   if (/\bassert\b/.test(text)) {
-    for (const m of text.matchAll(BOUND_COMPARE_RE)) {
+    for (const m of text.matchAll(everywhere(BOUND_COMPARE_RE))) {
       found.push({ kind: "assertion", matcher: m[1]!, value: boundValue(m[2]!), ...at(m, 2), lower: m[1]!.startsWith(">") });
     }
   }
-  for (const m of text.matchAll(BOUND_TIMEOUT_RE)) {
+  for (const m of text.matchAll(everywhere(BOUND_TIMEOUT_RE))) {
     found.push({ kind: "timeout", matcher: "timeout", value: boundValue(m[1]!), ...at(m, 1), lower: false });
   }
   const arg = BOUND_TIMEOUT_ARG_RE.exec(text);
@@ -6895,7 +6896,7 @@ export function weakenedTestBoundsInDiff(diff: string): WeakenedTestBound[] {
 
 /** A body line `Weakened-Test-Bound: <file>:<line> — <reason>` stating why the OLD bound was wrong. The reason must
  *  be a measurement: at least three words and a digit, so "CI is slow" never clears it. */
-const WEAKENED_BOUND_REASON_RE = /^\s*(?:[-*]\s+)?weakened-test-bound:\s*(\S+?)\s*(?:[—–-]+\s+|\s+)(.+?)\s*$/i;
+export const WEAKENED_BOUND_REASON_RE = /^\s*(?:[-*]\s+)?weakened-test-bound:\s*(\S+?)\s*(?:[—–-]+\s+|\s+)(.+?)\s*$/i;
 
 /** {@link weakenedTestBoundsInDiff}, each annotated with the quoted measured reason the report states for it. */
 export function weakenedTestBoundFindings(diff: string, report: string): WeakenedTestBound[] {
