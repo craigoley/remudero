@@ -328,7 +328,7 @@ test("W1-T15277 criterion 2: a moved contract stands down and a mixed ask carrie
   const asked = await movedAndMissing.round([kept], [[shared, extra]]);
   assert.ok(!movedAndMissing.rows.some(row => row.site === "rung.scope_contract_moved"), asked.reason);
   assert.deepEqual(movedAndMissing.scopeCalls, [[extra]]);
-  assert.deepEqual(movedAndMissing.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [extra]);
+  assert.deepEqual(movedAndMissing.scopeRows().find(row => row.judged_on_request === true)?.paths, [extra]);
   await movedAndMissing.round([kept], [[shared, extra]], {}, kept, [kept, extra]);
   assert.ok(movedAndMissing.issues[0]?.body?.includes(extra));
   assert.ok(!movedAndMissing.issues[0]?.body?.includes(shared));
@@ -368,7 +368,7 @@ test("W1-T15277 criterion 4: unknown scope and open unanswered questions retain 
   const unreadable = fixture(t, [kept, shared], "public");
   unreadable.repo.git("update-ref", "-d", "refs/remotes/origin/main");
   await unreadable.round([kept], [[shared]]);
-  assert.deepEqual(unreadable.scopeRows().find(row => row.reason === "path-not-changed")?.paths, [shared]);
+  assert.deepEqual(unreadable.scopeRows().find(row => row.judged_on_request === true)?.paths, [shared]);
 
   const f = fixture(t, [kept]);
   await f.round([kept], [[shared]], { scopeDeclaredAtCatalogMain: async () => ({ unreadable: "fixture read refused" }) },

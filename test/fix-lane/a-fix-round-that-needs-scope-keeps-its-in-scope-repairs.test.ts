@@ -203,37 +203,18 @@ test("W1-T13377 criterion 2: a blocked-only edit or a moved head leaves the remo
   assert.match(String(moved.rows.find((row) => row.step === "implement.harness_commit_refused")?.reason), /branch moved/);
 });
 
-test("a path-not-changed refusal after a partial repair is carried to the repaired head instead of escalated", async () => {
+test("an untouched ask after a partial repair is judged on the request, never refused path-not-changed", async () => {
+  // W1-T15484: nothing in the ask was edited, so the writer judges it on the request; here the catalog has no shard.
   const { start, head, pushes, rows, issues, result } = await fixScope(refused, { [declared]: repair });
   assert.equal(result.outcome, "stood_down");
   assert.equal(pushes, 1);
   assert.notEqual(head, start);
-  assert.equal(issues.length, 0);
   const scopeRows = rows.filter((row) => row.step === "fix.scope_amendment");
-  assert.ok(scopeRows.some((row) => row.head_sha === start && row.outcome === "refused" && row.reason === "path-not-changed"));
-  assert.ok(!scopeRows.some((row) => String(row.outcome).endsWith("-escalated")));
-  const carried = scopeRows.at(-1);
-  assert.equal(carried?.outcome, "refused");
-  assert.equal(carried?.reason, "path-not-changed");
-  assert.equal(carried?.detail, refused);
-  assert.deepEqual(carried?.paths, [refused]);
-  assert.equal(carried?.head_sha, head);
-  assert.equal(carried?.carried_from, start);
-  assert.equal(rows.find((row) => row.step === "fix.done")?.pushed_head_sha, head);
-});
-
-test("a path-not-changed refusal already carried to this head escalates after the next partial repair", async () => {
-  const { start, head, pushes, rows, issues, result } = await fixScope(refused, { [declared]: repair }, undefined, (at) => [{
-    step: "fix.scope_amendment", outcome: "refused", reason: "path-not-changed", detail: refused, paths: [refused],
-    head_sha: at, carried_from: "0".repeat(40),
-  }]);
-  assert.equal(result.outcome, "stood_down");
-  assert.equal(pushes, 1);
-  assert.notEqual(head, start);
+  assert.ok(!scopeRows.some((row) => row.reason === "path-not-changed"));
+  assert.equal(scopeRows.find((row) => row.head_sha === start)?.judged_on_request, true);
+  assert.equal(scopeRows.find((row) => row.head_sha === start)?.reason, "shard-not-found");
+  assert.ok(!scopeRows.some((row) => row.carried_from !== undefined));
   assert.equal(issues.length, 1);
   assert.ok(issues[0].includes(refused));
-  const escalated = rows.findLast((row) => row.step === "fix.scope_amendment");
-  assert.equal(escalated?.outcome, "refused-escalated");
-  assert.equal(escalated?.head_sha, head);
-  assert.ok(!rows.some((row) => row.step === "fix.scope_amendment" && row.head_sha === head && row.carried_from !== undefined));
+  assert.equal(rows.find((row) => row.step === "fix.done")?.pushed_head_sha, head);
 });

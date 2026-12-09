@@ -156,7 +156,10 @@ test("a refused fix round records the amendment reason and detail in the judge's
         model: "sonnet", effort: "medium", compactionEvents: [], qualitySuspect: false, modelUsage: {},
         provider: "codex" } as WorkerResult),
       fetchPrBody: async () => `Remudero-Task: ${taskId}`,
-      scopeAmendmentWritePorts: { lookupIdentity: () => undefined, probeExisting: () => undefined } as unknown as ProofAmendmentWritePorts,
+      // W1-T15484: an untouched path is judged on the request, so the refusal here is the shard already declaring it.
+      scopeAmendmentWritePorts: { repoDir: repo.dir, lookupIdentity: () => undefined, probeExisting: () => undefined,
+        findShard: () => ({ path: `plan/tasks.d/${taskId}.yaml`, text: `- id: ${taskId}\n  files: [src/existing.ts, ${path}]\n` }),
+      } as unknown as ProofAmendmentWritePorts,
       push: () => assert.fail("no edit to push"), waitForCiGreen: async () => assert.fail("no new head"),
       runReview: async () => review,
       issues: { create: () => assert.fail("refusal returns to the sweep"), listOpen: () => [], comment: () => {} },
@@ -164,9 +167,9 @@ test("a refused fix round records the amendment reason and detail in the judge's
       log: (step, extra) => { rows.push({ step, task_id: taskId, ...extra }); }, say: () => {}, account: r => r,
     },
   });
-  assert.equal(rows.findLast(row => row.step === "fix.scope_amendment")?.reason, "path-not-changed");
+  assert.equal(rows.findLast(row => row.step === "fix.scope_amendment")?.reason, "already-declared");
   assert.match(String(rows.findLast(row => row.step === "fix.commit_refused")?.reason),
-    /path-not-changed: src\/lib\/scout-gardener.ts/);
+    /already-declared: all requested paths are already in files/);
 });
 
 function machineShard(scout = false, flow = false): string {
