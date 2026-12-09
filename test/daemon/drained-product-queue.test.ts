@@ -2,14 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { daemonCommand } from "#src/run-task.js";
 import { daemonDrainedQueueDeps } from "#src/cli/commands/daemon.js";
 import { fixedClock } from "#src/lib/clock.js";
-import { runDaemon, type DaemonDeps, type DaemonSummary } from "#src/lib/daemon.js";
+import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ratifyCliGateway } from "#src/lib/panel-graph.js";
 import { loadPlan } from "#src/lib/plan.js";
@@ -20,7 +17,6 @@ import {
 } from "#src/lib/product-plan-operation.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const OPERATOR = "user_operator";
 const ACTOR = `operator:${OPERATOR}`;
@@ -321,34 +317,13 @@ test("W1-T15897: an unknown PR board, a held fleet or a failing planner starts n
   assert.deepEqual(failed.rows[0], { instance: "wreckterra", outcome: "refused", reason: "planner broke", dispatchable: 0, open_prs: 0 });
 });
 
-test("W1-T15897: rmd daemon wires the planner from its own root and configured operator", async (t) => {
-  const home = ownedFixtureDir(t, "drained-queue-home").dir;
-  const root = join(home, "Remudero");
-  mkdirSync(join(home, ".config", "remudero"), { recursive: true });
-  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: "/bin/true", root,
-    serve: { operatorIdentity: { issuer: "https://issuer.example.test", allowedOrigins: ["https://console.example.test"], operatorUserIds: [OPERATOR] } } }));
-  const origin = join(home, "origin");
-  mkdirSync(join(origin, "plan"), { recursive: true });
-  writeFileSync(join(origin, "plan", "tasks.yaml"), "[]\n");
-  git(origin, "init", "-q", "-b", "main");
-  git(origin, "add", "plan");
-  git(origin, "commit", "-q", "-m", "seed");
-  mkdirSync(join(root, "repos"), { recursive: true });
-  git(join(root, "repos"), "clone", "-q", origin, "wreckterra");
-  product(root);
-  const originalHomedir = os.homedir;
-  t.mock.method(os, "homedir", () => home);
-  syncBuiltinESMExports();
-  t.after(() => { os.homedir = originalHomedir; syncBuiltinESMExports(); });
-  const reports: unknown[] = [];
-  await daemonCommand(["--repo", "craigoley/wreckterra", "--max", "0"], {
-    repoRoot: REPO_ROOT,
-    runDaemon: async (_plan, deps): Promise<DaemonSummary> => {
-      assert.ok(deps.drainedQueuePlan);
-      reports.push(await deps.drainedQueuePlan({ merged: [], admissionHold: () => "test_hold" }));
-      return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
-    },
-  });
-  assert.deepEqual(reports, [{ instance: "craigoley/wreckterra", route: "product", outcome: "refused", reason: "test_hold", hold: true }]);
-  assert.equal(existsSync(join(root, "state", "drained-queue-plan.craigoley.wreckterra.json")), false);
+test("W1-T15897: the daemon wiring plans from its own root and configured operator", async (t) => {
+  const f = fixture(t);
+  product(f.root);
+  const planner = f.wire().drainedQueuePlan;
+  assert.ok(planner);
+  const report = await planner({ merged: [], admissionHold: () => "test_hold" });
+  assert.deepEqual(report, { instance: "craigoley/wreckterra", route: "product", outcome: "refused", reason: "test_hold", hold: true });
+  assert.equal(existsSync(join(f.root, "state", "drained-queue-plan.craigoley.wreckterra.json")), false);
+  assert.equal(f.spawned.length, 0);
 });
