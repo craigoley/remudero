@@ -411,6 +411,20 @@ const WHOLE_TITLES: readonly string[] = [
 ];
 assert.deepEqual(DRIFTING.map(wholeTitle), WHOLE_TITLES, "each whole-suite title is written out in DRIFTING's order");
 
+/**
+ * W1-T15158: the whole-suite pool starts when this file loads, not when the first whole-suite test asks. On the
+ * 4-vCPU test-slow-shard (4/7) (2026-12-08) the `dispatch/product-plan-operation` whole-suite test hit the 180 s
+ * per-test timeout while the slow shard's other files loaded the host. Its two isolated shards run one after
+ * another, only once every sibling child of the pool has drained, and the test that awaits them is the last of the
+ * fifteen: the pool did not begin until the 15 pinned tests had all finished, so that whole tail landed inside one
+ * test's clock. Starting the pool at load overlaps it with the pinned phase (the host-wide slots still cap the
+ * combined children at one per core, so peak load is unchanged), and by the time the whole-suite tests run, most
+ * children are done. The per-test timeout is NOT raised: no profile was available to justify it, so the bound is
+ * the work this test waits on, not the budget. `runShift` requests only the suites whose own whole-suite title this
+ * run selects, so a proof that names one pinned test, one group or one other suite still spawns no extra child.
+ */
+pools.set(`${SWEEP_SHIFT_DAYS}:whole`, runShift(SWEEP_SHIFT_DAYS, true, wholeTitle));
+
 for (const suite of DRIFTING) {
   test(pinnedTitle(suite), async () => {
     assert.equal(verdict(await runOf(7, suite)), "pass", `${suite.file} passes 7 days from now`);
