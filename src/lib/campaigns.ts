@@ -1,7 +1,7 @@
 /**
  * W1-T15819 — a campaign record fans ONE spec out into one task per selected managed repo (MASTER-PLAN §3A).
  *
- * A campaign names an id, a spec, an acceptance template, a selector over `.remudero/managed-repos.json` and a per-repo
+ * A campaign names an id, a spec, an acceptance template, a selector over the managed-repos file and a per-repo
  * opt-out. {@link resolveCampaignRepos} turns that into the managed repos it selects, minus the opt-outs.
  *
  * SHADOW FIRST: {@link campaignShadowPass} resolves the selector and records what it WOULD file — one ledger row and one
@@ -11,6 +11,7 @@
  */
 import { join } from "node:path";
 import { z } from "zod";
+import { systemClock, type Clock } from "./clock.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { loadManagedRepos, type ManagedRepo } from "./managed-repos.js";
@@ -53,7 +54,7 @@ export interface CampaignSelection {
   optedOut: ManagedRepo[];
 }
 
-/** The managed repos a campaign selects, minus its opt-outs. `managed` is `.remudero/managed-repos.json`'s set. */
+/** The managed repos a campaign selects, minus its opt-outs. `managed` is the managed-repos file's set. */
 export function resolveCampaignRepos(campaign: CampaignRecord, managed: readonly ManagedRepo[]): CampaignSelection {
   const { owners, repos } = campaign.selector;
   const all = owners === undefined && repos === undefined;
@@ -83,13 +84,13 @@ export interface CampaignShadowResult {
   filed: 0;
 }
 
-export interface CampaignShadowDeps {
+export interface CampaignShadowPorts {
   /** The state root whose live ledger under `state/` takes the row. */
   root: string;
   managed?: readonly ManagedRepo[];
   hasProfile?: (r: ManagedRepo) => boolean;
   append?: (path: string, line: LedgerLine) => void;
-  now?: () => number;
+  clock?: Clock;
 }
 
 /** The plain-text digest of a shadow pass: one line per shard it would file. */
@@ -103,11 +104,11 @@ export function campaignDigest(campaignId: string, shards: readonly CampaignShar
  * One shadow pass: resolve the selector, then write ONE ledger row and return the digest naming each shard it would
  * file. It files nothing: no task, branch, shard file or pull request is created.
  */
-export function campaignShadowPass(campaign: CampaignRecord, deps: CampaignShadowDeps): CampaignShadowResult {
+export function campaignShadowPass(campaign: CampaignRecord, deps: CampaignShadowPorts): CampaignShadowResult {
   const managed = deps.managed ?? loadManagedRepos(deps.root);
   const hasProfile = deps.hasProfile ?? ((r: ManagedRepo) => targetProfileFor(r.owner, r.repo) !== undefined);
   const append = deps.append ?? ((path: string, line: LedgerLine) => appendLedger(path, line));
-  const at = (deps.now ?? Date.now)();
+  const at = (deps.clock ?? systemClock).now();
   const selection = resolveCampaignRepos(campaign, managed);
   const shards = selection.repos.map((r): CampaignShard => ({
     repo: repoKey(r), shard: `${campaign.id}:${repoKey(r)}`, hasProfile: hasProfile(r),

@@ -48,7 +48,7 @@ test("W1-T15819: a shadow campaign pass names the shards it would file and files
   try {
     const campaign = spec({ selector: { owners: ["acme", "beta"] }, optOut: ["beta/arcade"] });
     const hasProfile = (r: { owner: string; repo: string }) => r.repo === "site";
-    const result = campaignShadowPass(campaign, { root: w.root, hasProfile, now: () => 1_700_000_000_000 });
+    const result = campaignShadowPass(campaign, { root: w.root, hasProfile, clock: { now: () => 1_700_000_000_000, date: () => new Date(1_700_000_000_000), iso: () => new Date(1_700_000_000_000).toISOString() } });
 
     assert.deepEqual(result.shards, [
       { repo: "acme/site", shard: "coverage-raise:acme/site", hasProfile: true },
