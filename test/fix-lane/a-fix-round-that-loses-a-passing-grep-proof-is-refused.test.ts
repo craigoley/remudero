@@ -3,7 +3,8 @@
  * before it commits or pushes.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -79,6 +80,16 @@ test("W1-T16295 criterion 3: a round that amends the proof to a pattern and path
   assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF], amend(`unit test: W1-T9 criterion 1`)), lost,
     "a non-grep amendment answers nothing");
   assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF], "REPORT with no amendment"), lost);
+});
+
+test("W1-T16295 criterion 2: a worktree whose .git entry is gone answers no refusal, leaving it to the scope and push guards", async (t) => {
+  const { repo, put, base } = seeded(t, "anchor-unreadable");
+  put(TEST_FILE, MOVED_OUT);
+  // POSITIVE CONTROL: the intact worktree refuses the same move.
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF]), lost);
+  const bare = mkdtempSync(join(tmpdir(), "proof-anchor-no-git-"));
+  t.after(() => rmSync(bare, { recursive: true, force: true }));
+  assert.equal(await readProofAnchorRefusal(bare, base, undefined, [PROOF]), undefined);
 });
 
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };

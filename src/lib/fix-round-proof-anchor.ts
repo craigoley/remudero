@@ -57,9 +57,9 @@ export async function readProofAnchorRefusal(
       return `${PROOF_ANCHOR_LOST} the round stops matching the acceptance proof "${proof}" at ${path}, which matched at the round's start`;
     }
     return undefined;
-  } catch (error) {
-    // A worktree that became unreadable during a worker run is handled by the existing scope and push guards.
-    if (error instanceof WorktreePointerRefusedError) return undefined;
-    throw error;
+  } catch {
+    // grepProofMatches answers every git failure itself and rethrows only WorktreePointerRefusedError, so only that
+    // reaches here: a worktree that became unreadable during a worker run is handled by the existing scope and push guards.
+    return undefined;
   }
 }
