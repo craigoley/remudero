@@ -53,6 +53,8 @@ export interface CorpusTaskSpec {
   type: string;
   verify: string;
   files: readonly string[];
+  /** Where the task's plan shard was read from (`Task.sourcePath`); the miner pins its promises from this path. */
+  shardPath?: string;
 }
 
 /** One held-out proof: the task's own scorer, kept beside the golden and never inside it. */
@@ -73,6 +75,8 @@ export interface GoldenCorpusItem {
   creditSource: MergeCredit["source"];
   proofs: HeldOutProof[];
   spec?: CorpusTaskSpec;
+  /** The plan shard path the source task was read from; absent means its promises are unknown (W1-T15069). */
+  shardPath?: string;
   freshness: { ageDays: number; postCutoff?: boolean };
   heldOut: true;
 }
@@ -193,6 +197,7 @@ export function deriveGoldenCorpus(input: GoldenCorpusInput): { items: GoldenCor
       creditSource: credit.source,
       proofs: criteria.map((c) => ({ claim: c.claim ?? "", proof: c.proof, holdout: c.holdout === true })),
       ...(spec ? { spec: { type: spec.type, verify: spec.verify, files: [...spec.files] } } : {}),
+      ...(spec?.shardPath ? { shardPath: spec.shardPath } : {}),
       freshness: {
         ageDays: Math.floor((input.nowMs - Date.parse(mergedAt)) / DAY_MS),
         ...(cutoff !== undefined ? { postCutoff: mergedAt > cutoff } : {}),

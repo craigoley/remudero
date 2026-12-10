@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisedFollowUps } from "./promised-follow-ups.js";
 import { execWhitelistedProof, parseWhitelistedProof, resolveProofTestPath, type ProofExecutor, type WhitelistedProof } from "./review.js";
 
 const PILOT_SIZE = 30;
@@ -10,6 +11,8 @@ const PILOT_SIZE = 30;
 /** Only the corpus fields the miner reads; the corpus may depend on this module without a cycle. */
 interface SyntheticSourceItem {
   readonly taskId: string;
+  /** The plan shard the source task was read from; absent means its promises cannot be pinned. */
+  readonly shardPath?: string;
   readonly headSha?: string;
   readonly prUrl?: string;
   readonly spec?: { readonly type: string; readonly verify: string; readonly files: readonly string[] };
@@ -30,6 +33,12 @@ export interface SyntheticTaskRecord {
   readonly grading: { readonly main: "pass"; readonly candidate: "fail" };
   /** The scorer stays inside this sealed record, never in a production task shard. */
   readonly proofs: SyntheticSourceItem["proofs"];
+  /**
+   * INVARIANT synthetic-promise-is-the-sealed-record: the follow-ups the source task's design promised, pinned from
+   * its shard blob at {@link mergedSha}. The reviewer reads these and no plan shard. `undefined` is UNKNOWN (no shard
+   * path, or the blob was unreadable at that sha), never an empty list.
+   */
+  readonly promises?: readonly { readonly path: string; readonly text: string }[];
 }
 
 export interface SyntheticPilotReport {
@@ -63,6 +72,17 @@ function mergedCommit(repoDir: string, mainSha: string, item: SyntheticSourceIte
   if (item.headSha && spawnSync("git", ["-C", repoDir, "merge-base", "--is-ancestor", item.headSha, mainSha],
     { stdio: "ignore" }).status === 0) return item.headSha;
   return undefined;
+}
+
+/** The source task's promises at the merged sha, or `undefined` (unknown) when the shard cannot be read there. */
+function pinnedPromises(repoDir: string, mergedSha: string, item: SyntheticSourceItem): SyntheticTaskRecord["promises"] {
+  const path = item.shardPath?.match(/(?:^|[:/])(plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml))$/)?.[1];
+  if (path === undefined) return undefined;
+  let shown: string;
+  try { shown = git(repoDir, ["show", `${mergedSha}:${path}`]); }
+  catch { return undefined; /* the shard is unreadable at the merged sha: promises are unknown, not empty */ }
+  return Object.freeze(promisedFollowUps([path], () => shown).filter((promise) => promise.taskId === item.taskId)
+    .map((promise) => Object.freeze({ path: promise.path, text: promise.text })));
 }
 
 function isNonTestPath(path: string): boolean {
@@ -133,12 +153,14 @@ export function mineSyntheticTasks(items: readonly SyntheticSourceItem[], option
         reject(candidateGrade.outcome === "pass" ? "proof stayed green after reversal" : `candidate proof was unmeasurable: ${candidateGrade.reason}`);
         continue;
       }
+      const promises = pinnedPromises(options.repoDir, mergedSha, item);
       kept.push(Object.freeze({ id: `synthetic-${item.taskId}-${mainSha.slice(0, 12)}`,
         sealed: true, dispatchable: false, sourceTaskId: item.taskId,
         ...(item.prUrl ? { sourcePrUrl: item.prUrl } : {}),
         ...(item.spec ? { spec: Object.freeze({ ...item.spec, files: Object.freeze([...item.spec.files]) }) } : {}),
         mainSha, mergedSha, reversePatch, grading: Object.freeze({ main: "pass", candidate: "fail" }),
-        proofs: Object.freeze(item.proofs.map((proof) => Object.freeze({ ...proof }))) }));
+        proofs: Object.freeze(item.proofs.map((proof) => Object.freeze({ ...proof }))),
+        ...(promises ? { promises } : {}) }));
     } catch (error) {
       reject(`candidate could not be measured: ${error instanceof Error ? error.message : String(error)}`);
     } finally {

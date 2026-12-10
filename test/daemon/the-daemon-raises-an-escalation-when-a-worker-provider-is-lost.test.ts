@@ -16,6 +16,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { daemonCommand } from "#test/helpers/run-task-daemon.js";
+import { setProcessEnv } from "#test/helpers/process-env.js";
 
 type Row = Record<string, unknown>;
 function deploymentReply(url: string | URL | Request, available: readonly string[]): Response {
@@ -81,7 +82,7 @@ test("W1-T12175 criterion 1: each start snapshots enabled providers and reachabl
     assert.ok(init.signal instanceof AbortSignal);
     return deploymentReply(url, ["deployment-b", "deployment-a"]);
   });
-  t.mock.property(process, "env", { ...process.env, RMD_OPENWEIGHT_API_KEY: "fixture-key" });
+  setProcessEnv(t, { RMD_OPENWEIGHT_API_KEY: "fixture-key" });
   const config = { workerProviders: { enabled: ["claude", "codex", "cash"] as const,
     cashEndpoint: "https://fixture.openai.azure.com", cashDeploymentEndpoints: {
       "deployment-a": { endpoint: "https://fixture.openai.azure.com", keyEnv: "RMD_OPENWEIGHT_API_KEY" },
@@ -105,7 +106,7 @@ test(`W1-T12175 criterion 2: a lost ${removal} escalates with unchanged two-acco
   const f = fixture(t);
   const primary = "https://primary.openai.azure.com";
   const secondary = "https://secondary.openai.azure.com";
-  t.mock.property(process, "env", { ...process.env, RMD_OPENWEIGHT_API_KEY: "primary-key",
+  setProcessEnv(t, { RMD_OPENWEIGHT_API_KEY: "primary-key",
     RMD_CASH_SECONDARY_API_KEY: "secondary-key" });
   let missing = false;
   let secondaryChecks = 0;
@@ -145,7 +146,7 @@ test("W1-T12175 criterion 2: one escalation includes absent and unreadable prior
   const f = fixture(t);
   const endpointA = "https://account-a.openai.azure.com";
   const endpointB = "https://account-b.openai.azure.com";
-  t.mock.property(process, "env", { ...process.env,
+  setProcessEnv(t, {
     RMD_CASH_ACCOUNT_A_KEY: "account-a-key", RMD_CASH_ACCOUNT_B_KEY: "account-b-key" });
   let missingA = false;
   let offlineB = false;
@@ -187,7 +188,7 @@ test("confirmed deployments in a partial prior snapshot remain comparable", asyn
   const f = fixture(t);
   const names = ["deployment-a", "deployment-b", "deployment-c"];
   const endpoints = Object.fromEntries(names.map((name) => [name, `https://${name}.openai.azure.com`])) as Record<string, string>;
-  t.mock.property(process, "env", { ...process.env,
+  setProcessEnv(t, {
     RMD_CASH_A_KEY: "a-key", RMD_CASH_B_KEY: "b-key", RMD_CASH_C_KEY: "c-key" });
   let missingA = false;
   t.mock.method(globalThis, "fetch", async (url: string | URL | Request) => {
@@ -349,7 +350,7 @@ test("W1-T12175 criterion 2: an unreadable cash account escalates previously rea
   const config = { workerProviders: { enabled: ["claude", "cash"] as ("claude" | "cash")[],
     cashEndpoint: "https://fixture.openai.azure.com" } };
   const previous = await f.start(config, ["deployment-a"]);
-  t.mock.property(process, "env", { ...process.env, RMD_OPENWEIGHT_API_KEY: "fixture-key" });
+  setProcessEnv(t, { RMD_OPENWEIGHT_API_KEY: "fixture-key" });
   t.mock.method(globalThis, "fetch", async () => new Response("offline", { status: 503 }));
   await f.start(config);
   assert.equal(f.rows().at(-1)?.cash_read, "unreadable");
@@ -363,7 +364,7 @@ test("a validation response also returned for absent deployments is not reachabi
   const config = { workerProviders: { enabled: ["claude", "cash"] as ("claude" | "cash")[],
     cashEndpoint: "https://fixture.openai.azure.com" } };
   const previous = await f.start(config, ["deployment-a"]);
-  t.mock.property(process, "env", { ...process.env, RMD_OPENWEIGHT_API_KEY: "fixture-key" });
+  setProcessEnv(t, { RMD_OPENWEIGHT_API_KEY: "fixture-key" });
   t.mock.method(globalThis, "fetch", async () => Response.json({ error: { param: "messages" } }, { status: 400 }));
   await f.start(config);
   assert.equal(f.rows().at(-1)?.cash_read, "unreadable");
@@ -377,7 +378,7 @@ for (const credential of [undefined, "", "rejected"] as const) {
 test(`W1-T12175 criterion 2: cash credential ${credential === undefined ? "removal" : credential || "emptying"} raises one loss escalation`, async (t) => {
   const f = fixture(t);
   const keyEnv = "RMD_CASH_FIXTURE_API_KEY";
-  t.mock.property(process, "env", { ...process.env, [keyEnv]: "fixture-key" });
+  setProcessEnv(t, { [keyEnv]: "fixture-key" });
   const transport = t.mock.method(globalThis, "fetch", async (url: string | URL | Request) =>
     process.env[keyEnv] === "rejected" ? new Response("unauthorized", { status: 401 }) :
       deploymentReply(url, ["deployment-a", "deployment-b"]));
@@ -414,7 +415,7 @@ test(`W1-T12175 criterion 2: cash credential ${credential === undefined ? "remov
 test("W1-T12175 criterion 2: losing the Foundry credential escalates every previously reachable deployment", async (t) => {
   const f = fixture(t);
   const names = Object.keys(FOUNDRY_CLAUDE_PRICES).sort();
-  t.mock.property(process, "env", { ...process.env,
+  setProcessEnv(t, {
     [FOUNDRY_CLAUDE_API_KEY_ENV]: "fixture-foundry-key",
     [FOUNDRY_CLAUDE_ENDPOINT_ENV]: "https://fixture.foundry.azure.com/anthropic" });
   const transport = t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
@@ -446,7 +447,7 @@ test("Foundry Claude deployments are probed through the Anthropic adapter and lo
   const f = fixture(t);
   const names = Object.keys(FOUNDRY_CLAUDE_PRICES).sort();
   const missing = new Set<string>();
-  t.mock.property(process, "env", { ...process.env,
+  setProcessEnv(t, {
     [FOUNDRY_CLAUDE_API_KEY_ENV]: "fixture-foundry-key",
     [FOUNDRY_CLAUDE_ENDPOINT_ENV]: "https://fixture.foundry.azure.com/anthropic" });
   t.mock.method(globalThis, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
@@ -482,7 +483,7 @@ test("missing cash credentials and ambiguous deployment replies stay diagnostic"
   const config = { workerProviders: { enabled: ["cash"] as "cash"[], cashDeploymentEndpoints: {
     "deployment-a": { endpoint: "https://fixture.openai.azure.com", keyEnv: "RMD_CASH_FIXTURE_API_KEY" },
   } } };
-  t.mock.property(process, "env", { ...process.env, RMD_CASH_FIXTURE_API_KEY: undefined });
+  setProcessEnv(t, { RMD_CASH_FIXTURE_API_KEY: undefined });
   const transport = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not send without a key"); });
   await f.start(config);
   assert.equal(transport.mock.callCount(), 0);
@@ -507,7 +508,7 @@ test("cash deployment checks share a deadline and an expired check still writes 
   const f = fixture(t);
   const signal = AbortSignal.abort(new Error("fixture: startup check deadline"));
   const timeout = t.mock.method(AbortSignal, "timeout", () => signal);
-  t.mock.property(process, "env", { ...process.env, RMD_OPENWEIGHT_API_KEY: "fixture-key" });
+  setProcessEnv(t, { RMD_OPENWEIGHT_API_KEY: "fixture-key" });
   t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
     assert.ok(init?.signal);
     assert.equal(init?.signal, signal);
@@ -528,7 +529,7 @@ test(`W1-T12175 criterion ${unreadable ? 5 : 6}: the daemon enters its loop afte
   mkdirSync(home);
   const shim = ghShim([{ when: "", exit: 1, stderr: "fixture: GitHub unavailable" }]);
   t.after(() => rmSync(shim.dir, { recursive: true, force: true }));
-  t.mock.property(process, "env", { ...process.env, HOME: home, PATH: `${shim.dir}:${process.env.PATH}` });
+  setProcessEnv(t, { HOME: home, PATH: `${shim.dir}:${process.env.PATH}` });
   const plan = join(f.root, "tasks.yaml");
   writeFileSync(plan, "[]\n");
   if (unreadable) appendLedger(f.path, { run_id: "earlier", task_id: "DAEMON", step: "daemon.worker_providers", enabled_providers: null });

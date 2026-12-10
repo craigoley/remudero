@@ -23,6 +23,7 @@ import { readRequiredStatusCheckContextsAsync } from "#src/lib/status.js";
 import { discriminateReviewReuse } from "#src/lib/sweep.js";
 import { fixedClock, systemClock } from "#src/lib/clock.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+import { restoreProcessEnv } from "#test/helpers/process-env.js";
 
 /**
  * W1-T4423 — A CONSUMER FILING PASSED REVIEW AS "GATED BY LINT-PLAN" WHEN NO LINT-PLAN RAN.
@@ -264,7 +265,7 @@ interface SeedOptions {
 /** One process-wide credential: the exchange is faked, and the publisher proof it leaves is the real one. */
 async function usablePublisher(t: TestContext): Promise<void> {
   const saved = { ...process.env };
-  t.after(() => { process.env = saved; });
+  t.after(() => { restoreProcessEnv(saved); });
   delete process.env.REMUDERO_REVIEWER_TOKEN;
   delete process.env.REMUDERO_REVIEWER_LOGIN;
   process.env.GH_APP_ID = "42";
