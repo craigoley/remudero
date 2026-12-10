@@ -110,6 +110,17 @@ for pattern in "$state"/KICK_REQUESTED-* "$state"/PR_ACTION_REQUESTED-*; do
   if [ -e "$pattern" ]; then exit 10; fi
 done
 [ ! -e "$state/DRAIN_REQUESTED" ] || exit 10
+# A graceful restart request that arrived after this sleep began is work: only the full daemon
+# consumes it on boot, so a parked supervisor wakes it onto its current engine.
+if [ -e "$state/RESTART_REQUESTED" ]; then
+  restart_rc=0
+  run_bounded node -e '
+    const fs = require("node:fs");
+    const [path, since] = process.argv.slice(1);
+    process.exit(fs.statSync(path).mtimeMs > Date.parse(since) ? 10 : 0);
+  ' "$state/RESTART_REQUESTED" "$since" || restart_rc=$?
+  if [ "$restart_rc" -eq 10 ]; then exit 10; fi
+fi
 watch_rc=0
 run_bounded node -e '
   const fs = require("node:fs");
