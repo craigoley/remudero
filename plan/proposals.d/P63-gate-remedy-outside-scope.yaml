@@ -1,0 +1,11 @@
+# P63 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R39: five tasks named the unreachable scripts/source-size-baseline.json. R123: W1-T15816 needs a coverage-test
+# entry its scope forbids.
+id: P63
+title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
+status: open
+falsifier: 'grep: remedy in src/lib/fix-test-scope.ts'
+source: 'R39 mint; DEBT (8) shares its scope-admission half'

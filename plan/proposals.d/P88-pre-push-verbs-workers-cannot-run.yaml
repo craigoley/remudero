@@ -1,0 +1,10 @@
+# P88 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: W1-T15816, W1-T16242, W1-T16238, W1-T16299, W1-T16295 and W1-T15495 report tsx IPC EPERM or no shell.
+id: P88
+title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
+status: open
+falsifier: 'grep: shellLessRound in src/lib/compaction.ts'
+source: 'R99 mint; DEBT (18)'

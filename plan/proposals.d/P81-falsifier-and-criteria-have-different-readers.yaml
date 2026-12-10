@@ -1,0 +1,11 @@
+# P81 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy: refuse at filing time a record whose falsifier can close a criterion it asserts, or give the reviewer
+# the falsifier.
+id: P81
+title: 'A task record''s falsifier and its acceptance criteria are read by different readers, and only one gates'
+status: open
+falsifier: 'grep: falsifierClosesCriterion in src/lib/task-linter.ts'
+source: 'R58 mint; DEBT (11)'

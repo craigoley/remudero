@@ -1,0 +1,10 @@
+# P60 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Kill trigger: three consecutive cycles with no task holding two merged trailered candidates.
+id: P60
+title: 'The ownership assert picks one candidate PR, so a correct rejection ends the search before the right PR is read'
+status: open
+falsifier: 'grep: allOwnedCandidates in src/lib/status.ts'
+source: 'R36 mint'

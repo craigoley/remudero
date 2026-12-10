@@ -1,0 +1,10 @@
+# P87 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123 is UNEXAMINED on 32 lines a tenth time.
+id: P87
+title: 'The plan-state truth rung''s extractor ends a clause only at an em dash or semicolon, never at a sentence'
+status: open
+falsifier: 'grep: CLAUSE_SPLIT_RE = /[—;.] in src/lib/retro.ts'
+source: 'R96 mint; DEBT (17)'

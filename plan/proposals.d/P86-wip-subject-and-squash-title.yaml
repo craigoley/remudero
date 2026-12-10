@@ -1,0 +1,10 @@
+# P86 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: R122's plan-sync #20644 merged as `chore(plan): regenerate docs/ORIENTATION.md`.
+id: P86
+title: 'The squash subject comes from the last commit, not the task record, and no check refuses a wip type or scope'
+status: open
+falsifier: 'grep: wip in .github/workflows/ci-gate.yml'
+source: 'R95 mint; DEBT (16)'

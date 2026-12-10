@@ -1,0 +1,11 @@
+# P73 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: calibration reads 11 merged over 23 implement runs; closure reads 29 src merges; SHIPPED union reads 29;
+# implement verdict rows price $89.11 over 48 rows against $43.211 over 23.
+id: P73
+title: 'A published total is smaller than one of its own members, and nothing checks'
+status: open
+falsifier: 'grep: total >= in src/lib/retro.ts'
+source: 'R50 mint'

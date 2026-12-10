@@ -1,0 +1,11 @@
+# P51 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Every candidate but W1-T2298 (#2942) turned out to be a straddler. Its members belong to P64 and the TASK G
+# line.
+id: P51
+title: 'Code merged from canonical run-* branches whose runs appear nowhere (folded)'
+status: superseded
+falsifier: 'grep: straddl in src/lib/retro.ts'
+source: 'R26 mint; folded into TASK L by R35, then TASK L into P59/P64'

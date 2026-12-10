@@ -1,0 +1,11 @@
+# P76 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: no coded failure; `failed`x1, `handed_off`x11 and `incomplete`x17 unmapped. Ledger-credit rescues are
+# still outside the merge-state join.
+id: P76
+title: 'The failure taxonomy is a one-to-one rename of the verdict column, so it adds no information'
+status: open
+falsifier: 'grep: verdict: handed_off in plan/mast-mapping.yaml'
+source: 'R53 mint; DEBT (1)'

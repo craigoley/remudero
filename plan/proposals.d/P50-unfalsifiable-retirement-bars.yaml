@@ -1,0 +1,11 @@
+# P50 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# TASK M: clause (i) shipped (W1-T1281, #2685, four observed states); (ii) a state histogram beside the trend
+# count, (iii)-(iv) re-arm bars in those words, remain open.
+id: P50
+title: 'A retirement bar written in a vocabulary its own instrument cannot emit is unfalsifiable'
+status: open
+falsifier: 'grep: observedStateHistogram in src/lib/retro.ts'
+source: 'R24 mint'

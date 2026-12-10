@@ -23,6 +23,17 @@ export interface OpenWeightReadPage {
   next_offset?: number;
   total_lines?: number;
   lines?: string;
+  /** Present only when one line was longer than a page: that line's number. The page holds its start,
+   *  cut back to a whole character, and the rest of the line is not read. */
+  truncated_line?: number;
+}
+
+/** The first `max` bytes of `text`, backed off so no UTF-8 character is split. */
+function utf8Prefix(text: string, max: number): string {
+  const bytes = Buffer.from(text, "utf8");
+  let cut = Math.min(max, bytes.length);
+  while (cut > 0 && cut < bytes.length && (bytes[cut]! & 0xc0) === 0x80) cut--;
+  return bytes.subarray(0, cut).toString("utf8");
 }
 
 function lineNumber(raw: unknown, name: string, fallback: number): number {
@@ -47,12 +58,14 @@ export async function openWeightReadPage(path: string, offset: unknown, limit: u
   const total = lines.length;
   const page: string[] = [];
   let bytes = 0;
+  let truncated: number | undefined;
   for (let index = start - 1; index < total && page.length < wanted; index++) {
     const line = `${lines[index]!}\n`;
     const size = Buffer.byteLength(line, "utf8");
     // A single line longer than a page is cut rather than skipped, so a read always moves forward.
     if (page.length === 0 && size > OPENWEIGHT_READ_PAGE_BYTES) {
-      page.push(Buffer.from(line, "utf8").subarray(0, OPENWEIGHT_READ_PAGE_BYTES).toString("utf8"));
+      page.push(utf8Prefix(line, OPENWEIGHT_READ_PAGE_BYTES));
+      truncated = index + 1;
       break;
     }
     if (bytes + size > OPENWEIGHT_READ_PAGE_BYTES) break;
@@ -65,5 +78,6 @@ export async function openWeightReadPage(path: string, offset: unknown, limit: u
     total_lines: total,
     lines: page.length === 0 ? "none" : `${start}-${end}`,
     ...(end < total ? { next_offset: end + 1 } : {}),
+    ...(truncated === undefined ? {} : { truncated_line: truncated }),
   };
 }

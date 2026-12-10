@@ -1,0 +1,10 @@
+# P83 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123 coherence: 190 disagreements over 5,350 shards, the same count as R122 over 463 fewer shards.
+id: P83
+title: 'A machine filing lane writes shards the id convention cannot see and re-files one edge per head'
+status: open
+falsifier: 'grep: shardSlugFromPath in src/lib/selector-shadow-gardener.ts'
+source: 'R84 mint; DEBT (13)'

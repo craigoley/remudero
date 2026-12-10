@@ -1,0 +1,10 @@
+# P64 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Ten of R40's eighteen uncredited merges had no run behind them. DR-24 is its rule.
+id: P64
+title: 'A run-<id>-<epochMs> branch is not evidence that a run existed'
+status: open
+falsifier: 'grep: runlessBranch in src/lib/retro.ts'
+source: 'R40 mint'
