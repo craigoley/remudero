@@ -6442,9 +6442,18 @@ export function reviewScopeContext(
 export async function observePromisedFollowUps(args: {
   diff: string; headSha: string; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string };
+  /** W1-T15069: a synthetic task's sealed record. Its pinned promises are the only source; no plan shard is read. */
+  synthetic?: { readonly id: string; readonly promises?: readonly { readonly path: string; readonly text: string }[] };
   runGit?: (args: string[], stdin?: string) => Promise<string>;
 }): Promise<PromisedFollowUpObservation> {
   const empty: PromisedFollowUpObservation = { state: "complete", promised: [], planRecords: [] };
+  if (args.synthetic !== undefined) {
+    if (args.synthetic.id !== args.task.id) {
+      return { state: "unknown", reason: `sealed synthetic record ${args.synthetic.id} is not task ${args.task.id}` };
+    }
+    if (args.synthetic.promises === undefined) return { state: "unknown", reason: "sealed synthetic record pins no promises" };
+    return { state: "complete", promised: args.synthetic.promises.map(promise => ({ path: promise.path, text: promise.text, taskId: args.task.id })), planRecords: [] };
+  }
   const paths = changedFiles(walkDiff(args.diff)).filter(path => /^docs\/adr\/[^/]+\.md$/.test(path));
   const taskPath = args.task.sourcePath?.match(/(?:^|[:/])(plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml))$/)?.[1];
   if (paths.length === 0 && args.task.sourcePath === undefined) return empty;
