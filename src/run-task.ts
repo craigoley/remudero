@@ -297,6 +297,7 @@ import {
 // the runtime specifier below on its emitted `.js` form.
 import { LEDGER_FILENAME, ledgerPathFor, nextLaneEpochMs } from "./lib/ledger-path.js";
 export { LEDGER_FILENAME, ledgerPathFor, nextLaneEpochMs };
+import { formatTail } from "./lib/proofExecutor.js";
 import { ledgerCompactCommand, type LedgerCompactCommandDeps } from "./lib/ledger-compact.js";
 import { compactLedgerInWorker } from "./lib/ledger-compact-worker.js";
 import { readModelCommand } from "./lib/read-model-cli.js";
@@ -20129,7 +20130,15 @@ export async function lintPlanForReview(
     if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
     if (result.status === null) return { ran: false, reason: "lint-plan exited without a status" };
     const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/);
-    return planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
+    const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
+    if (outcome.ran) return outcome;
+    // W1-T11225: a lint that ran but printed no summary carries its own cause, redacted and bounded.
+    const tail = formatTail(result.stdout, result.stderr, 20, 2000);
+    options.log?.("review.plan_lint_unreadable", { exit_status: result.status, signal: result.signal ?? null, output_tail: tail });
+    const lastLine = tail.split("\n").reverse().find((l) => l.trim() !== "")?.trim().slice(0, 160);
+    return lastLine && /^lint-plan exited \d+ with no summary$/.test(outcome.reason)
+      ? { ...outcome, reason: `${outcome.reason}; it printed: ${lastLine}` }
+      : outcome;
   } catch (e) {
     return { ran: false, reason: `lint-plan threw: ${String((e as Error).message).split("\n")[0]}` };
   }

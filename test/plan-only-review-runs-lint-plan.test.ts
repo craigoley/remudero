@@ -804,3 +804,20 @@ test("W1-T11390: without a request the terminal still replays", async (t) => {
   assert.equal(noCheckout.kind, "replay");
   assert.deepEqual(f.retryRows(), []);
 });
+
+test("W1-T11225 criterion 1: a lint with no summary ledgers its redacted tail and names its last line", async () => {
+  const { repo } = consumerWithFiling(CLEAN_FILING);
+  const rows: Array<[string, Record<string, unknown> | undefined]> = [];
+  const secret = "ghp_" + "a".repeat(36);
+  const run = async () => ({ status: 3, signal: null, stdout: `boot\ntoken ${secret}\n`, stderr: "boom: it died\n\n" });
+  const out = await lintPlanForReview(repo.dir, async (_cwd, args) => (args[0] === "merge-base" ? "abc123\n" : ""), run as never,
+    { log: (step, extra) => rows.push([step, extra]) });
+  assert.deepEqual(out, { ran: false, reason: "lint-plan exited 3 with no summary; it printed: boom: it died" });
+  const row = rows.find(([s]) => s === "review.plan_lint_unreadable");
+  assert.ok(row, "one row ledgered");
+  assert.equal(row[1]?.exit_status, 3);
+  assert.ok(!JSON.stringify(rows).includes(secret), "secret never reaches the row");
+  const silent = await lintPlanForReview(repo.dir, async (_c, a) => (a[0] === "merge-base" ? "abc123\n" : ""),
+    (async () => ({ status: 3, signal: null, stdout: "", stderr: "" })) as never);
+  assert.deepEqual(silent, { ran: false, reason: "lint-plan exited 3 with no summary" });
+});
