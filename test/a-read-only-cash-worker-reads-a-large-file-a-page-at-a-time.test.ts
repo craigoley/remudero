@@ -57,6 +57,7 @@ test("limit bounds a page by lines, a bad offset is refused, and an over-long li
   const cut = await openWeightReadPage(wide, undefined, undefined);
   assert.equal(Buffer.byteLength(cut.content), OPENWEIGHT_READ_PAGE_BYTES);
   assert.equal(cut.next_offset, 2);
+  assert.equal(cut.truncated_line, 1, "the page says which line it cut");
   assert.deepEqual(await openWeightReadPage(wide, "2", undefined), { content: "end\n", total_lines: 2, lines: "2-2" });
 });
 
@@ -95,4 +96,16 @@ test("a worker that cannot write pages a large read; one that can write still re
   const writer = await readBack(["Read", "Write", "Edit"]);
   assert.doesNotMatch(writer, /next_offset/);
   assert.match(writer, /line 04000/, "a worker that can write gets the whole file");
+});
+
+test("an over-long line is cut on a whole character and the page names the line it cut", async (t) => {
+  const path = join(dir(t), "generated.json");
+  // Two bytes then three-byte characters: 65,534 is not a multiple of 3, so the limit lands inside one.
+  writeFileSync(path, `ab${"\u20ac".repeat(OPENWEIGHT_READ_PAGE_BYTES)}\nend\n`);
+  const page = await openWeightReadPage(path, undefined, undefined);
+  assert.ok(!page.content.includes("\ufffd"), "no character is split into a replacement character");
+  assert.equal(page.content, `ab${"\u20ac".repeat(Math.floor((OPENWEIGHT_READ_PAGE_BYTES - 2) / 3))}`);
+  assert.equal(page.truncated_line, 1);
+  assert.equal(page.next_offset, 2);
+  assert.equal((await openWeightReadPage(path, "2", undefined)).truncated_line, undefined);
 });
