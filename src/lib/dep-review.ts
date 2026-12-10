@@ -2256,6 +2256,8 @@ interface DependabotOwnRedRecord {
   firstSeenMs: number;
   lastSeenMs: number;
   feedbackId?: string;
+  /** W1-T16490: the paths the Dependabot head changes, so a sibling folded into a proposal names its files too. */
+  changedFiles?: string[];
 }
 
 interface DependabotOwnRedProposal { feedbackId: string; submissionKey: string; bumps: string[]; prNumbers: number[]; filedAtMs: number }
@@ -2373,14 +2375,17 @@ export function renderDepReviewOwnRedFeedback(args: {
   basis: "main-passes" | "survived-refresh" | "outside-allowlist";
   bumps: readonly DependabotOwnRedBump[];
   redChecks: readonly string[];
-  siblings: ReadonlyArray<{ prNumber: number; bumps: readonly DependabotOwnRedBump[] }>;
+  siblings: ReadonlyArray<{ prNumber: number; bumps: readonly DependabotOwnRedBump[]; changedFiles?: readonly string[] }>;
   offendingFiles?: readonly string[];
+  /** W1-T16490: the paths this head changes; each folded sibling carries its own. */
+  changedFiles?: readonly string[];
   /** Every red check and status on the head ({@link redCheckEvidence}); absent renders none. */
   evidence?: readonly DepReviewRedEvidence[];
   /** The operator ask a version-refusing verdict opened ({@link buildDepReviewRefusedPathEscalation}). */
   escalationUrl?: string;
 }): string {
   const refusing = versionRefusingVerdicts(args.evidence ?? []);
+  const changed = [...new Set([...(args.changedFiles ?? []), ...args.siblings.flatMap((s) => s.changedFiles ?? [])])].sort();
   return [
     `Land the dependency bump(s) of Dependabot PR #${args.prNumber}, whose red is its own: ${args.title}`,
     "",
@@ -2416,6 +2421,13 @@ export function renderDepReviewOwnRedFeedback(args: {
     ...(args.evidence?.length ? ["Red checks and statuses on this head, required and advisory:", ...args.evidence.map(redEvidenceLine)] : []),
     `Sibling Dependabot PRs folded in: ${args.siblings.length === 0 ? "none"
       : args.siblings.map((s) => `#${s.prNumber} (${s.bumps.map(ownRedBumpText).join(", ")})`).join("; ")}`,
+    ...(changed.length > 0 ? [
+      "",
+      // W1-T16490: triage has no diff of its own, so it guessed files: for W1-T16465 (#21941) and W1-T16464 (#21942).
+      "Files the Dependabot head(s) change. The owned task's files: must declare every one of these, plus each",
+      "test file the red names, and no path that does not exist unless the task creates it:",
+      ...changed.map((path) => `- ${path}`),
+    ] : []),
     "",
     "Dependabot proposal body:",
     "",
@@ -2427,7 +2439,8 @@ function isOwnRedRecord(r: unknown): r is DependabotOwnRedRecord {
   const o = r as DependabotOwnRedRecord | null;
   return !!o && typeof o.headSha === "string" && Array.isArray(o.bumps) && Array.isArray(o.redChecks) &&
     typeof o.firstSeenMs === "number" && typeof o.lastSeenMs === "number" &&
-    (o.feedbackId === undefined || typeof o.feedbackId === "string");
+    (o.feedbackId === undefined || typeof o.feedbackId === "string") &&
+    (o.changedFiles === undefined || (Array.isArray(o.changedFiles) && o.changedFiles.every((f) => typeof f === "string")));
 }
 
 function readOwnRedProposals(path: string): DependabotOwnRedProposal[] {
@@ -2442,8 +2455,8 @@ function readOwnRedProposals(path: string): DependabotOwnRedProposal[] {
 }
 
 /** Siblings held own-red on their current head since this head was first seen; an unreadable one is not named. */
-function ownRedSiblings(dir: string, prNumber: number, sinceMs: number): Array<{ prNumber: number; bumps: DependabotOwnRedBump[] }> {
-  const siblings: Array<{ prNumber: number; bumps: DependabotOwnRedBump[] }> = [];
+function ownRedSiblings(dir: string, prNumber: number, sinceMs: number): Array<{ prNumber: number; bumps: DependabotOwnRedBump[]; changedFiles?: string[] }> {
+  const siblings: Array<{ prNumber: number; bumps: DependabotOwnRedBump[]; changedFiles?: string[] }> = [];
   for (const name of readdirSync(dir).sort()) {
     const m = /^PR(\d+)\.json$/.exec(name);
     if (!m || Number(m[1]) === prNumber) continue;
@@ -2457,7 +2470,7 @@ function ownRedSiblings(dir: string, prNumber: number, sinceMs: number): Array<{
     const own = state?.ownRed;
     if (isOwnRedRecord(own) && own.headSha === state.headSha && state.heldSinceMs !== null &&
         own.feedbackId === undefined && own.lastSeenMs >= sinceMs) {
-      siblings.push({ prNumber: Number(m[1]), bumps: own.bumps });
+      siblings.push({ prNumber: Number(m[1]), bumps: own.bumps, ...(own.changedFiles ? { changedFiles: own.changedFiles } : {}) });
     }
   }
   return siblings;
@@ -2478,6 +2491,8 @@ export function reconcileDependabotOwnRed(args: {
   result: DepReviewResult;
   signal: DependabotOwnRedSignal | undefined;
   nowMs: number;
+  /** W1-T16490: the paths the head changes ({@link changedFilesInDiff}); absent renders no file list. */
+  changedFiles?: readonly string[];
   capture: (args: { raw: string; submissionKey: string }) => { id: string };
   log: (step: string, extra: Record<string, unknown>) => void;
 }): DependabotOwnRedOutcome {
@@ -2501,6 +2516,7 @@ export function reconcileDependabotOwnRed(args: {
   const record: DependabotOwnRedRecord = prior ?? { headSha: args.headSha, bumps, redChecks: args.result.redChecks, firstSeenMs: args.nowMs, lastSeenMs: args.nowMs };
   record.lastSeenMs = args.nowMs;
   record.redChecks = args.result.redChecks;
+  if (args.changedFiles !== undefined) record.changedFiles = [...args.changedFiles];
   state.ownRed = record;
   save();
   if (prior === undefined) {
