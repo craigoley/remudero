@@ -35,7 +35,10 @@ async function* walk(dir: string): AsyncGenerator<string> {
 
 /** The files under `scope`, a contained directory or file; `undefined` when nothing is there. */
 async function filesUnder(scope: string): Promise<AsyncGenerator<string> | undefined> {
-  const info = await stat(scope).catch(() => undefined);
+  const info = await stat(scope).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+    throw error;
+  });
   if (info?.isDirectory()) return walk(scope);
   if (info?.isFile()) return (async function* () { yield scope; })();
   return undefined;
