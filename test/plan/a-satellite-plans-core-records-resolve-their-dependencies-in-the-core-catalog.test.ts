@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 import {
   codeCatalogReadCountForTests,
@@ -36,14 +37,14 @@ function git(root: string, ...args: string[]): void {
 }
 
 /** A checkout whose origin is `origin` (no network: `git remote add` only), holding `tasks` as its plan, committed. */
-function checkout(parent: string, name: string, origin: string | undefined, tasks: string[]): string {
-  const root = join(parent, name);
+function checkout(name: string, origin: string | undefined, tasks: string[]): string {
+  const repo = gitRepo({ kind: `code-catalog-${name}` });
+  const root = repo.dir;
   mkdirSync(join(root, "plan"), { recursive: true });
   writeFileSync(join(root, "plan", "tasks.yaml"), tasks.join("\n"));
-  execFileSync("git", ["init", "-q", root], { stdio: "ignore" });
-  if (origin !== undefined) git(root, "remote", "add", "origin", origin);
-  git(root, "add", "-A");
-  git(root, "commit", "-q", "-m", "plan");
+  if (origin !== undefined) repo.addRemote("origin", origin);
+  repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "plan");
   return root;
 }
 
@@ -53,8 +54,8 @@ let satelliteRoot: string;
 
 beforeEach(() => {
   scratch = mkdtempSync(join(tmpdir(), "rmd-code-catalog-"));
-  codeRoot = checkout(scratch, "code", "https://github.com/owner/remudero.git", [record(DEP, "remudero")]);
-  satelliteRoot = checkout(scratch, "satellite", "https://github.com/owner/remudero-ops.git",
+  codeRoot = checkout("code", "https://github.com/owner/remudero.git", [record(DEP, "remudero")]);
+  satelliteRoot = checkout("satellite", "https://github.com/owner/remudero-ops.git",
     [record(CORE, "remudero", [DEP])]);
   resetCodeCatalogRootForTests(codeRoot);
 });
@@ -126,11 +127,11 @@ test("W1-T16243 criterion 4: the code catalog is read once per stamp", () => {
 
 test("W1-T16243 criterion 5: own-repository reads, unreadable origins, other repos and kept dependencies are unchanged", async () => {
   // The code checkout's own repository: a plan whose origin names it.
-  const own = checkout(scratch, "own", "git@github.com:owner/remudero.git", [record(CORE, "remudero", [DEP])]);
+  const own = checkout("own", "git@github.com:owner/remudero.git", [record(CORE, "remudero", [DEP])]);
   refusal(() => loadPlan(planPath(own)));
   refusal(() => loadPlanAtRef(own, "plan/tasks.yaml", "HEAD"));
   // No readable origin (a temp fixture).
-  const bare = checkout(scratch, "bare", undefined, [record(CORE, "remudero", [DEP])]);
+  const bare = checkout("bare", undefined, [record(CORE, "remudero", [DEP])]);
   refusal(() => loadPlan(planPath(bare)));
   // A satellite task of the satellite's own repository, or of a third one.
   for (const repo of ["remudero-ops", "owner/remudero-ops", "someone-else"]) {
