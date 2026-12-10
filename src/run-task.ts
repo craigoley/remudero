@@ -7319,9 +7319,23 @@ function fleetIssueGatewayAsync(): AsyncIssueGateway {
   return ghIssueGatewayAsync(self.owner, self.repo);
 }
 
-/** The daemon's drain of what host-side code spooled because it could not post (host-escalation-spool.ts). */
-export function escalationSpoolDrainWiring(config: Config, clock: Clock = systemClock): ReturnType<typeof escalationSpoolDrain> {
-  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues: fleetIssueGatewayAsync, clock });
+/** W1-T16312 — the gateway for the issue a spooled close or comment names: its own repository, whatever the host's
+ *  escalation route (a host with none still holds an issue it was told to close). A URL that is not a github.com
+ *  issue URL throws, so the entry stays spooled with its drain_failed row and no `gh` runs. */
+function spooledIssueGatewayAt(exec?: (args: string[]) => Promise<string>): (url: string) => AsyncIssueGateway {
+  return (url) => {
+    const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/\d+$/.exec(url);
+    if (!m) throw new Error(`spooled issue URL is not a github.com issue URL: ${url.slice(0, 200)}`);
+    const repository = `${m[1]}/${m[2]}`;
+    return ghIssueGatewayAsync(m[1]!, m[2]!, { destination: () => ({ outcome: "named", repository }), scopeToCodeRepository: false, ...(exec ? { exec } : {}) });
+  };
+}
+
+/** The daemon's drain of what host-side code spooled because it could not post (host-escalation-spool.ts).
+ *  `exec` injects the `gh` transport (tests); production passes none. */
+export function escalationSpoolDrainWiring(config: Config, clock: Clock = systemClock, exec?: (args: string[]) => Promise<string>): ReturnType<typeof escalationSpoolDrain> {
+  const issues = exec ? (): AsyncIssueGateway => { const self = resolveOwnerRepo(); return ghIssueGatewayAsync(self.owner, self.repo, { exec }); } : fleetIssueGatewayAsync;
+  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues, clock }, spooledIssueGatewayAt(exec));
 }
 
 /** The daemon's live-edit ladder (live-edit-ladder.ts): its own tree and the install tree, escalating

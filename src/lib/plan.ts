@@ -6,6 +6,7 @@ import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml, type DocumentOptions } from "yaml";
 import { RmdError } from "./errors.js";
+import { resolveOwnerRepoAt } from "./owner-repo.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -1336,7 +1337,7 @@ function readMergedPlan(
   onDuplicate?: (id: string, earlierPath: string | undefined, laterPath: string) => void,
   onInvalidShard?: OnInvalidShard,
   parse: typeof parseTasksFromYaml = parseRefusingBadVerify,
-  validate: (tasks: Task[]) => Plan = validatedPlan,
+  validate: (tasks: Task[]) => Plan = (tasks) => validatedPlan(tasks, "strict", undefined, dirname(dirname(path))),
 ): Plan {
   let text: string;
   try {
@@ -1386,17 +1387,86 @@ function assertSupersededByResolves(t: Task, byId: ReadonlyMap<string, Task>): v
 export type KeepsUnseenDependency = (task: Task) => boolean;
 
 function validatedPlan(tasks: Task[], dependencyMode: "strict" | "preserve-external" = "strict",
-  keepsUnseenDependency?: KeepsUnseenDependency): Plan {
+  keepsUnseenDependency?: KeepsUnseenDependency, planRoot?: string): Plan {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   // Ordinary plans resolve locally; only the explicit ops mode defers to cross-catalog composition.
   for (const t of tasks) {
     for (const dep of t.depends_on) {
-      if (dependencyMode !== "preserve-external" && !byId.has(dep) && keepsUnseenDependency?.(t) !== true) {
+      if (dependencyMode !== "preserve-external" && !byId.has(dep) && keepsUnseenDependency?.(t) !== true
+        && !(keepsUnseenDependency === undefined && planRoot !== undefined && codeCatalogHolds(planRoot, t, dep))) {
         throw new PlanError(`task ${t.id}: depends_on unknown task '${dep}'`);
       }
     }    assertSupersededByResolves(t, byId);
   }
   return { tasks, byId };
+}
+
+/** W1-T16243: the checkout this module runs from (two levels above it, as PRECONDITION_RMD_BIN reads it). */
+const DEFAULT_CODE_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+let codeRoot = DEFAULT_CODE_ROOT;
+let codeCatalogReads = 0;
+let codeCatalogMemo: { root: string; stamp: string; ids: ReadonlySet<string> } | undefined;
+
+/** Test seam: point the code checkout at a fixture (or, with no argument, restore the default) and drop the held read. */
+export function resetCodeCatalogRootForTests(root: string = DEFAULT_CODE_ROOT): void {
+  codeRoot = root;
+  codeCatalogReads = 0;
+  codeCatalogMemo = undefined;
+}
+
+/** Test seam: how many times the code checkout's plan has been read since the last reset. */
+export function codeCatalogReadCountForTests(): number {
+  return codeCatalogReads;
+}
+
+function mtimeStamp(path: string): string {
+  try {
+    return String(statSync(path).mtimeMs);
+  } catch {
+    // deliberate: an absent tasks.d is part of the stamp; the plan read itself reports an unreadable monolith.
+    return "absent";
+  }
+}
+
+/** The ids of the code checkout's own plan, held for the stamp of its monolith and tasks.d. A read that throws is not held. */
+function codeCatalogIds(root: string): ReadonlySet<string> {
+  const planDir = join(root, "plan");
+  const stamp = `${mtimeStamp(join(planDir, "tasks.yaml"))}+${mtimeStamp(join(planDir, "tasks.d"))}`;
+  if (codeCatalogMemo?.root === root && codeCatalogMemo.stamp === stamp) return codeCatalogMemo.ids;
+  codeCatalogReads++;
+  // `() => true` never reaches codeCatalogHolds (a keepsUnseenDependency read skips it), so this cannot recurse.
+  const ids = new Set(loadPlanKeepingUnseenDependencies(join(planDir, "tasks.yaml"), () => true).byId.keys());
+  codeCatalogMemo = { root, stamp, ids };
+  return ids;
+}
+
+/**
+ * W1-T16243 — true only for a core record (its repo names the code checkout's repository) read from a checkout of a
+ * DIFFERENT repository (a satellite such as the ops catalog) whose depends_on id only the code checkout's plan holds.
+ * Any failure to resolve either origin or to read the code plan answers false, so the caller's original PlanError stands.
+ */
+function codeCatalogHolds(planRoot: string, task: Task, dep: string): boolean {
+  if (typeof task.repo !== "string" || task.repo.trim() === "") return false;
+  let own: { owner: string; repo: string };
+  let code: { owner: string; repo: string };
+  try {
+    code = resolveOwnerRepoAt(codeRoot);
+    own = resolveOwnerRepoAt(planRoot);
+  } catch (error) {
+    // deliberate: no resolvable origin (a temp fixture) is no satellite; the unknown-dependency PlanError stands.
+    void error;
+    return false;
+  }
+  const name = (v: string): string => v.trim().replace(/\/+$/, "").split("/").pop()!.toLowerCase();
+  if (name(task.repo) !== code.repo.toLowerCase()) return false;
+  if (`${own.owner}/${own.repo}`.toLowerCase() === `${code.owner}/${code.repo}`.toLowerCase()) return false;
+  try {
+    return codeCatalogIds(codeRoot).has(dep);
+  } catch (error) {
+    // deliberate: an unreadable code plan is never read as empty; the original PlanError is thrown instead.
+    void error;
+    return false;
+  }
 }
 
 /** W1-T2922: load `layout.planMonolith` with shards from `layout.planDir/tasks.d`, never its dirname.
@@ -1444,7 +1514,7 @@ export function loadPlanAtRef(
   } catch (err) {
     throw new PlanError(`cannot read plan shard at ${ref} in ${repoRoot}: ${String(err)}`);
   }
-  return mergePlanBlobs(withShardBlobs(blobs, ref, shardRelPaths, shardBlobs));
+  return mergePlanBlobs(withShardBlobs(blobs, ref, shardRelPaths, shardBlobs), {}, { planRoot: repoRoot });
 }
 
 /** The shard paths `git ls-tree --name-only` listed: yaml only, sorted. Shared by {@link loadPlanAtRef} and its awaited form. */
@@ -1516,7 +1586,7 @@ export async function loadPlanAtRefAsync(
   } catch (err) {
     throw new PlanError(`cannot read plan shard at ${ref} in ${repoRoot}: ${String(err)}`);
   }
-  return mergePlanBlobsReusingParses(withShardBlobs(blobs, ref, shardRelPaths, shardBlobs), parseCache, keepsUnseenDependency);
+  return mergePlanBlobsReusingParses(withShardBlobs(blobs, ref, shardRelPaths, shardBlobs), parseCache, keepsUnseenDependency, repoRoot);
 }
 
 const planAtRefParseCaches = new Map<string, PlanBlobCache>();
@@ -1532,12 +1602,12 @@ function planAtRefParseCache(planRelPath: string): PlanBlobCache {
 /** W1-T13969: {@link mergePlanBlobs} under its default parse, answering each blob whose content `cache` holds from that
  *  parse. MEASURED 2026-11-20: re-parsing every shard on each load held the daemon loop 85.5 s in a day. */
 function mergePlanBlobsReusingParses(blobs: Array<{ label: string; text: string }>, cache: PlanBlobCache,
-  keepsUnseenDependency?: KeepsUnseenDependency): Plan {
+  keepsUnseenDependency?: KeepsUnseenDependency, planRoot?: string): Plan {
   const next = new Map<string, CachedPlanBlob>();
   const counts = { parsedBlobs: 0, reusedBlobs: 0 };
   try {
     const plan = validatedPlan(mergeBlobTasks(blobs, undefined, undefined,
-      cachedBlobParser(cache, next, counts, undefined, true)), undefined, keepsUnseenDependency);
+      cachedBlobParser(cache, next, counts, undefined, true)), undefined, keepsUnseenDependency, planRoot);
     cache.entries = next;
     Object.assign(cache, counts);
     return plan;
@@ -1666,6 +1736,8 @@ export function mergePlanBlobs(
   blobs: Array<{ label: string; text: string }>,
   yamlOptions: Pick<DocumentOptions, "logLevel"> = {},
   opts: { dependencyMode?: "preserve-external"; keepsUnseenDependency?: KeepsUnseenDependency; cache?: PlanBlobCache;
+    /** W1-T16243: the checkout the blobs were read from, so a satellite's core record resolves in the code catalog. */
+    planRoot?: string;
     /** W1-T13460: `keep-raw` only for a reader that judges each verify itself: the plan mover, lint-plan. */
     verify?: VerifyReading } = {},
 ): Plan {
@@ -1676,14 +1748,14 @@ export function mergePlanBlobs(
   // W1-T15662: with a cache, a blob whose path and content are unchanged answers its last parse, so a new revision
   // parses only the blobs it changed. Duplicates and dependencies are still checked over the whole merge. The cache
   // must be bound to one set of YAML options and one dependency mode, as a revision store's own cache is.
-  if (!opts.cache) return validatedPlan(mergeBlobTasks(blobs, undefined, undefined, parse), opts.dependencyMode, opts.keepsUnseenDependency);
+  if (!opts.cache) return validatedPlan(mergeBlobTasks(blobs, undefined, undefined, parse), opts.dependencyMode, opts.keepsUnseenDependency, opts.planRoot);
   const next = new Map<string, CachedPlanBlob>();
   const counts = { parsedBlobs: 0, reusedBlobs: 0 };
   let merged = false;
   try {
     const tasks = mergeBlobTasks(blobs, undefined, undefined, cachedBlobParser(opts.cache, next, counts, undefined, false, parse));
     merged = true;
-    return validatedPlan(tasks, opts.dependencyMode, opts.keepsUnseenDependency);
+    return validatedPlan(tasks, opts.dependencyMode, opts.keepsUnseenDependency, opts.planRoot);
   } finally {
     // Each entry is one blob's own parse, valid whatever validation decided. A merge that read every blob holds exactly
     // this revision's paths; one that stopped at a bad blob keeps the paths it never reached.

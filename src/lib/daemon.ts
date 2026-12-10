@@ -7979,20 +7979,20 @@ export async function runDaemon(
   let buildDemandSinceMs: number | undefined;
   const noteBuildDemandSince = (sinceMs: number | undefined): void => { buildDemandSinceMs = sinceMs; recordBuildDemandSince(sinceMs); };
   const stampBuildDemand = (): void => noteBuildDemandSince(buildDemandSinceMs ?? daemonClock.now());
-  // W1-T14608: every task start ends the episode; a paged episode is cleared without holding the start up.
+  // W1-T14608: every task start ends the episode; every page the ledger holds open is cleared without holding the start up.
   const noteTaskStart = (taskId: string): void => {
     noteBuildDemandSince(undefined);
     if (noStart === undefined) return;
     const nowMs = daemonClock.now();
     const sinceLastStartMs = Math.max(0, nowMs - (noStart.lastStartMs ?? nowMs));
-    const paged = noStart.paged;
     if (noStart.tick !== undefined) noStart.tick.started = true;
     noStart.lastStartMs = nowMs;
     noStart.ticks = 0;
     noStart.paged = false;
     noStart.bound = undefined;
     const clear = deps.onNoTaskStartedCleared;
-    if (!paged || clear === undefined) return;
+    // W1-T16313: whether or not this process paged — the ledger, not memory, says which pages are open.
+    if (clear === undefined) return;
     void (async () => {
       try { await clear({ taskId, sinceLastStartMs }); }
       catch (error) { log("daemon.escalation.failed", { task: "daemon", error: String((error as Error)?.message ?? error) }); }
