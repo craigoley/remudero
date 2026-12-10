@@ -1,0 +1,10 @@
+# P65 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Its CHANGED-FILES CLASSIFIER is the one release condition of the mount-table freeze, and it has not shipped.
+id: P65
+title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
+status: open
+falsifier: 'grep: changedFiles in src/lib/retro.ts'
+source: 'R41 mint; the mount freeze''s release condition'

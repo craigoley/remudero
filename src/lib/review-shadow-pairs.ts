@@ -304,13 +304,27 @@ export function scorePair(pair: ShadowPair, history: PairHistory): PairDecision 
   if (kinds.has("reverted")) return { decided: true, right: "FAIL", basis: "reverted" };
   if (kinds.has("followup_fixed")) return { decided: true, right: "FAIL", basis: "followup_fixed" };
   if (kinds.has("clean")) return { decided: true, right: "PASS", basis: "merged-clean" };
-  const failed = new Set([...pair.live.criteria, ...pair.shadow.criteria].filter((c) => !c.met).map((c) => c.claim));
+  const failed = bothSidesFailedClaims(pair);
   for (const later of history.laterReviews) {
     if (later.prUrl !== pair.prUrl || later.headSha === pair.headSha || later.ts <= pair.startedAt) continue;
     const fixed = later.criteria.find((c) => c.met && failed.has(c.claim));
     if (fixed !== undefined) return { decided: true, right: "FAIL", basis: "later-head-fixed", claim: fixed.claim };
   }
-  return { decided: false, reason: failed.size === 0 ? "both reviews passed and the head has no merge outcome yet" : "no later head fixed a failed criterion and the head has no merge outcome yet" };
+  const anyFailed = [...pair.live.criteria, ...pair.shadow.criteria].some((c) => !c.met);
+  if (!anyFailed) return { decided: false, reason: "both reviews passed and the head has no merge outcome yet" };
+  return {
+    decided: false,
+    reason: failed.size === 0
+      ? "the reviews disagree on every failed criterion, so only the head's merge outcome decides it, and it has none yet"
+      : "no later head fixed a criterion both reviews failed and the head has no merge outcome yet",
+  };
+}
+
+/** The claims the live and shadow reviews BOTH failed at the paired head: a later head meeting one of these fixed what
+ *  both saw. A claim only one side failed is a disagreement, which a later head's merge cannot settle. */
+function bothSidesFailedClaims(pair: ShadowPair): Set<string> {
+  const shadowFailed = new Set(pair.shadow.criteria.filter((c) => !c.met).map((c) => c.claim));
+  return new Set(pair.live.criteria.filter((c) => !c.met && shadowFailed.has(c.claim)).map((c) => c.claim));
 }
 
 /** The scored row for a decided pair. */
@@ -330,8 +344,19 @@ export function scoredPairRow(pair: ShadowPair, decision: Extract<PairDecision, 
 export function pairScores(rows: readonly Row[]): CalibrationModelScore[] {
   const runs: CalibrationRun[] = [];
   const models = new Map<string, CalibrationModel>();
+  const pairsByHead = new Map<string, ShadowPair>();
+  for (const row of rows) {
+    const pair = shadowPairFromRow(row);
+    if (pair !== undefined) pairsByHead.set(`${pair.prUrl}\0${pair.headSha}`, pair);
+  }
   for (const row of rows) {
     if (row.step !== REVIEW_SHADOW_PAIR_SCORED_STEP || (row.right !== "PASS" && row.right !== "FAIL")) continue;
+    if (row.basis === "later-head-fixed") {
+      // A later-head-fixed row written while one side met the claim decided a disagreement the head's merge outcome
+      // alone decides: it counts for neither model. A row with no matching pair row is counted as before.
+      const pair = pairsByHead.get(`${String(row.pr_url)}\0${String(row.head_sha)}`);
+      if (pair !== undefined && !(typeof row.claim === "string" && bothSidesFailedClaims(pair).has(row.claim))) continue;
+    }
     for (const s of [row.live, row.shadow]) {
       if (s === null || typeof s !== "object") continue;
       const { provider, model, verdict } = s as Row;
