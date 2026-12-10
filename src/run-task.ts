@@ -1732,7 +1732,7 @@ import {
 import { buildBundle, renderBundle, verifyBundlePolicyProposalsPin } from "./lib/bundle.js";
 import { parse as parseYaml, parseDocument, isSeq, isMap, isScalar, stringify as stringifyYaml } from "yaml";
 import { ContainmentError, probeContainment, type ProbeExecutor } from "./lib/containment.js";
-import { OPENWEIGHT_FUNCTIONS, ProviderCapacityBlockedError, assertOpenWeightToolBoundary, providerEligibility, type ProviderCapacity } from "./lib/worker-provider.js";
+import { OPENWEIGHT_FUNCTIONS, ProviderCapacityBlockedError, assertOpenWeightToolBoundary, providerEligibility, readCodexCapacity, type ProviderCapacity } from "./lib/worker-provider.js";
 import { IsolationError, probeIsolation, type ProbeExecutor as IsolationProbeExecutor } from "./lib/isolation.js";
 import {
   buildExportBundle,
@@ -23417,12 +23417,17 @@ export function splitReviewerCalibrationRows(rows: ReadonlyArray<Record<string, 
  *  from the daemon loop: a case is an `rmd review` child of this checkout, with no tree cut and no git on the loop. */
 export function buildReviewerCalibrationPorts(config: Config, clock: Clock): ReviewerCalibrationPorts {
   const runId = `REVIEWER-CALIBRATION-${clock.now()}`;
+  const reservePercent = resolveProviderRoutingPolicy(config.root, config).reservePercent;
   return calibrationPorts({
     stateDir: join(config.root, "state"), clock, config, checkoutDir: repoRoot,
     spawnReview: spawnRmdReviewForFreshTree, ownStartFlag: JUDGE_AT_OWN_START_FLAG, optionFlags: reviewOptionFlags,
     readUsage: readUsageSnapshotPreferSdk, splitPriorRows: splitReviewerCalibrationRows,
     log: (row) => appendLedger(ledgerPathFor(config), { run_id: runId, task_id: "REVIEWER-CALIBRATION", lane: "measurement-cadence", ...row, step: String(row.step) }),
     cashCaseReserveUsd: REVIEWER_CALIBRATION_CASH_RESERVE_USD, casesPerPass: REVIEWER_CALIBRATION_CASES_PER_PASS,
+    // W1-T16293: a model under an open divergence incident is admitted on its provider's headroom over the routing reserve.
+    readCapacity: (cfg, provider) => provider === "codex" ? readCodexCapacity(cfg, { reservePercent })
+      : provider === "claude" ? readClaudeProviderCapacity(cfg) : Promise.resolve(undefined),
+    reservePercent, headroomTiming: () => workerHeadroomTiming(clock.now()),
   });
 }
 
