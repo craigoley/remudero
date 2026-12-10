@@ -330,9 +330,9 @@ async function fixSuiteTap(root: string, suite: string, remaining: () => number,
 
 /** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
 async function checkFixRoundPreflight(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
-  budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, testSlot?: MergedTypecheckPorts["testSlot"]): Promise<FixPreflightResult> {
+  budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, typecheckPorts: MergedTypecheckPorts = {}): Promise<FixPreflightResult> {
   // A stripped scope repair already compares the publishable tree with the worker's full candidate.
-  const typecheck = scopeTypecheck ?? await typecheckPartialRepair(worktree, head, { testSlot });
+  const typecheck = scopeTypecheck ?? await typecheckPartialRepair(worktree, head, typecheckPorts);
   if (typecheck.outcome === "fails") return { outcome: "refused", reason: "typecheck-red", detail: typecheck.text };
   const typecheckSkip = typecheck.outcome === "skipped" ? { outcome: "skipped" as const, reason: typecheck.reason } : undefined;
   if (typecheckSkip && scopeTypecheck === undefined) return typecheckSkip;
@@ -6606,7 +6606,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const result = await checkFixRoundPreflight(opts.worktreePath, start, head,
         suiteCount => deps.log("fix.preflight_started", { round_id: roundId, suite_count: suiteCount, head_sha: head, start_head_sha: start }),
         opts.fixPreflightBudgetMs,
-        scopeTypecheck, opts.partialRepairTypecheck?.testSlot);
+        scopeTypecheck, opts.partialRepairTypecheck);
       commitPreflight = { ...result, start_head_sha: start, head_sha: head };
       if (result.outcome === "skipped") deps.say(`fix rung: commit preflight skipped — ${result.reason}`);
       if (result.outcome === "partial") deps.say(`fix rung: commit preflight partial — ${result.reason}; ran ${result.suites_ran} of ` +
