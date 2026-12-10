@@ -12,6 +12,7 @@ import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { daemonCommand } from "#test/helpers/run-task-daemon.js";
+import { setProcessEnv } from "#test/helpers/process-env.js";
 
 const REPOSITORY = "private-fixture/ops-fixture";
 const OTHER_REPOSITORY = "private-other/ops-other";
@@ -58,7 +59,7 @@ function fixture(t: TestContext) {
     [`${prefix}/git/blobs/${blob}`, { sha: blob, encoding: "base64", size: Buffer.byteLength(OPS_PLAN), content: Buffer.from(OPS_PLAN).toString("base64") }],
   ]);
   const shim = ghShim([{ when: "", exit: 97 }], { kind: "live-ops-flag", parent: home });
-  t.mock.property(process, "env", { ...process.env, HOME: home, PATH: `${shim.dir}:${process.env.PATH ?? ""}` });
+  setProcessEnv(t, { HOME: home, PATH: `${shim.dir}:${process.env.PATH ?? ""}` });
   t.mock.timers.enable({ apis: ["setInterval"] });
   let now = Date.now();
   const advance = async () => {

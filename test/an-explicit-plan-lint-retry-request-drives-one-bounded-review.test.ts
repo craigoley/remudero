@@ -11,6 +11,7 @@ import { reviewOptionFlags, reviewOptionsFromFlags, runReview } from "#test/help
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { restoreProcessEnv } from "#test/helpers/process-env.js";
 
 const FLAG = "--plan-lint-retry";
 const PR = "https://github.com/acme/portal/pull/133";
@@ -19,7 +20,7 @@ const CLEAN: PlanLintOutcome = { ran: true, label: "fixture", checked: 1, violat
 
 async function fixture(t: TestContext) {
   const savedEnv = { ...process.env };
-  t.after(() => { process.env = savedEnv; });
+  t.after(() => { restoreProcessEnv(savedEnv); });
   delete process.env.REMUDERO_REVIEWER_TOKEN;
   delete process.env.REMUDERO_REVIEWER_LOGIN;
   process.env.GH_APP_ID = "42";
