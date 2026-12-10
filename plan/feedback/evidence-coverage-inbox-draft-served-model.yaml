@@ -76,10 +76,33 @@ raw: >-
   2026-11-30T03:32:46.993Z through 2026-12-07T03:32:46.993Z; overrides rejected.
 attachments: []
 origin: cli
-status: new
+status: proposed
 reply_to: null
 proposal_pr: null
-summary: null
+summary:
+  headline: Inbox-draft servedModel evidence coverage stuck below 90% floor for weeks
+  what_happened: The inbox-draft lane's servedModel field is joined on only 86.1%
+    of worker calls over the trailing 7 days, under the 90% floor, and it has
+    reopened repeatedly with no sign of recovery. The gap is chronic and does
+    not block any PR or work.
+  decision: Restore servedModel at the inbox-draft ledger write site in
+    src/lib/benchmark-evidence.ts, or record why this lane legitimately lacks
+    the field.
+  options:
+    - label: Restore the field at the ledger write site
+      consequence: Coverage should recover above the 90% floor and the recurring
+        reopen notices should stop.
+      intent: approve
+    - label: Record why this lane legitimately lacks servedModel
+      consequence: The gap is documented as expected for inbox-draft, and future
+        reopen alerts for this lane are closed out.
+      intent: keep
+    - label: Defer and leave the entry open
+      consequence: The gardener keeps updating this entry in place and the chronic gap
+        stays unresolved.
+      intent: decline
+  if_nothing_happens: The gardener keeps reopening this entry with current
+    coverage numbers, and the gap persists.
 expansion: null
 submission_key: null
 thread_id: null
