@@ -13,6 +13,7 @@ import type { Config } from "#src/lib/config.js";
 import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "#src/lib/fix-round-proof-anchor.js";
 import type { Mount } from "#src/lib/mounts.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { fixCommandHost, harnessCommitForShellLessWorker } from "#test/helpers/run-task-test.js";
@@ -87,7 +88,7 @@ test("W1-T16295 criterion 2: a worktree whose .git entry is gone answers no refu
   put(TEST_FILE, MOVED_OUT);
   // POSITIVE CONTROL: the intact worktree refuses the same move.
   assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF]), lost);
-  const bare = mkdtempSync(join(tmpdir(), "proof-anchor-no-git-"));
+  const bare = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}proof-anchor-no-git-`));
   t.after(() => rmSync(bare, { recursive: true, force: true }));
   assert.equal(await readProofAnchorRefusal(bare, base, undefined, [PROOF]), undefined);
 });
