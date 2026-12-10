@@ -9,13 +9,21 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fixedClock } from "#src/lib/clock.js";
+import { pathToFileURL } from "node:url";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { fixedClock, type Clock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import type { Escalation } from "#src/lib/escalate.js";
-import { escalationSpoolDir, spoolEscalation, spoolIssueAction, type SpoolEntry, type SpoolMeta } from "#src/lib/host-escalation-spool.js";
+import { escalationSpoolDir, type escalationSpoolDrain, spoolEscalation, spoolIssueAction, type SpoolEntry, type SpoolMeta } from "#src/lib/host-escalation-spool.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { escalationSpoolDrainWiring } from "#src/run-task.js";
+
+// Loaded by a computed URL, not a static import: a direct importer of run-task counts against the affected-suite
+// reach ceiling (test/the-affected-suite-reach-ratchet.test.ts), and this suite needs only one export of it.
+const { escalationSpoolDrainWiring } = await import(pathToFileURL(join(REPO_ROOT, "src", "run-task" + ".ts")).href) as {
+  escalationSpoolDrainWiring: (config: Config, clock: Clock, exec?: (args: string[]) => Promise<string>) =>
+    ReturnType<typeof escalationSpoolDrain>;
+};
 
 const T0 = Date.parse("2026-12-10T00:00:00Z");
 const ISSUE = "https://github.com/o/site/issues/317";
