@@ -1,0 +1,189 @@
+/**
+ * W1-T16295: a fix round whose candidate stops matching a grep proof that matched at the round's start is refused
+ * before it commits or pushes.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { runFixRung } from "#src/cli/commands/fix.js";
+import type { Config } from "#src/lib/config.js";
+import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "#src/lib/fix-round-proof-anchor.js";
+import type { Mount } from "#src/lib/mounts.js";
+import type { ReviewVerdict } from "#src/lib/review.js";
+import type { WorkerResult } from "#src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { fixCommandHost, harnessCommitForShellLessWorker } from "#test/helpers/run-task-test.js";
+
+const TASK = "W1-T9";
+const PROOF = "grep: W1-T9 criterion 1 in test/a.test.ts";
+const TEST_FILE = "test/a.test.ts";
+const HELPER = "test/helpers/a-suite.ts";
+const PROOF_BLOCK = [`test("W1-T9 criterion 1: the proof", () => {`, `  assert.equal(proven(), 1);`, `});`, ``].join("\n");
+const NEIGHBOUR = [`test("a neighbour", () => {`, `  assert.equal(other(), 1);`, `});`, ``].join("\n");
+const BEFORE = `import assert from "node:assert/strict";\n${PROOF_BLOCK}${NEIGHBOUR}`;
+const MOVED_OUT = `import assert from "node:assert/strict";\n${NEIGHBOUR}`;
+const lost = `${PROOF_ANCHOR_LOST} the round stops matching the acceptance proof "${PROOF}" at ${TEST_FILE}, which matched at the round's start`;
+
+function seeded(t: TestContext, kind: string) {
+  const repo = gitRepo({ scope: t, kind });
+  const put = (path: string, text: string) => {
+    mkdirSync(join(repo.dir, path, ".."), { recursive: true });
+    writeFileSync(join(repo.dir, path), text);
+  };
+  put(TEST_FILE, BEFORE);
+  repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "seed the proof test");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  repo.git("checkout", "-q", "-b", "run");
+  return { repo, put, base: repo.git("rev-parse", "HEAD") };
+}
+
+test("W1-T16295 criterion 1: a round that moves the proof's test out of its file is refused, naming the proof and the path", async (t) => {
+  const { repo, put, base } = seeded(t, "anchor-lost");
+  put(TEST_FILE, MOVED_OUT);
+  put(HELPER, PROOF_BLOCK);
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF]), lost, "in the worktree");
+  repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "fix: move the proof test");
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, "HEAD", [PROOF]), lost, "once committed");
+  assert.ok(lost.startsWith("fix-round-proof-anchor-lost:"));
+});
+
+test("W1-T16295 criterion 2: an edit that keeps the matched line, a proof that never matched, and a non-grep proof commit as before", async (t) => {
+  const { repo, put, base } = seeded(t, "anchor-kept");
+  // POSITIVE CONTROL: the same repo refuses the real move.
+  put(TEST_FILE, MOVED_OUT);
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF]), lost);
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, ["unit test: W1-T9 criterion 1"]), undefined, "a unit test proof");
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, ["prose proof"]), undefined, "prose");
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, ["grep: W1-T9 criterion 7 in test/a.test.ts"]), undefined,
+    "a grep proof that did not match at the round's start");
+  assert.equal(await readProofAnchorRefusal(repo.dir, "head-a", undefined, [PROOF]), undefined, "a symbolic base names no tree");
+  put(TEST_FILE, BEFORE.replace("proven(), 1", "proven(), 2"));
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF]), undefined, "an edit keeping the line");
+  repo.git("commit", "-q", "-am", "fix: sharpen");
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, "HEAD", [PROOF]), undefined, "committed");
+});
+
+test("W1-T16295 criterion 3: a round that amends the proof to a pattern and path that match at its candidate is not refused", async (t) => {
+  const { repo, put, base } = seeded(t, "anchor-amended");
+  put(TEST_FILE, MOVED_OUT);
+  put(HELPER, PROOF_BLOCK);
+  const amend = (newProof: string) => ["REPORT", "PROOF_AMENDMENT:", "1. claim: the proof holds", `   old_proof: ${PROOF}`,
+    `   new_proof: ${newProof}`].join("\n");
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF], amend(`grep: W1-T9 criterion 1 in ${HELPER}`)), undefined);
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF], amend(`grep: W1-T9 criterion 1 in test/missing.test.ts`)), lost,
+    "an amendment that does not match at the candidate answers nothing");
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF], amend(`unit test: W1-T9 criterion 1`)), lost,
+    "a non-grep amendment answers nothing");
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [PROOF], "REPORT with no amendment"), lost);
+});
+
+const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
+type Row = Record<string, unknown> & { step: string };
+
+function review(headSha: string, met: boolean): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
+  return { headSha, reviewerOutcome: met ? "pass" : "failure", state: met ? "success" : "failure",
+    summary: met ? "fixed" : "blocked", testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
+    criteria: [{ claim: "the proof holds", proof: PROOF, met, reason: "proof", proof_exec: "not_executable" }] };
+}
+
+/** One fix rung through the real runFixRung: the worker writes `files` and the harness commits them. */
+async function fixRung(t: TestContext, files: Readonly<Record<string, string>>) {
+  const branch = `run-${TASK}-1`;
+  const repo = gitRepo({ scope: t, branch, kind: "anchor-rung" });
+  const put = (path: string, text: string) => {
+    mkdirSync(join(repo.dir, path, ".."), { recursive: true });
+    writeFileSync(join(repo.dir, path), text);
+  };
+  put(TEST_FILE, BEFORE);
+  repo.git("add", "-A");
+  repo.git("commit", "-m", "seed the proof test");
+  const base = repo.git("rev-parse", "HEAD");
+  repo.git("update-ref", "refs/remotes/origin/main", base);
+  const rows: Row[] = [];
+  const prompts: string[] = [];
+  const pushes: string[] = [];
+  const harnessCommits: string[] = [];
+  await runFixRung({
+    taskId: TASK, runId: "anchor-run", task: { id: TASK, title: "answer the finding", files: [TEST_FILE, HELPER],
+      acceptance: [{ claim: "the proof holds", proof: PROOF }] },
+    prUrl: "https://github.com/craigoley/remudero/pull/21343", branch, worktreePath: repo.dir,
+    initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
+    config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
+    budgetUsd: 10, strikeCap: 2, initialReview: review(base, false),
+    reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
+    deps: {
+      spawn: async (args) => {
+        prompts.push(String(args.prompt));
+        if (prompts.length === 1) for (const [path, text] of Object.entries(files)) put(path, text);
+        return {
+          sessionId: "anchor-session", provider: "claude", costUsd: 1, numTurns: 1,
+          text: "REPORT\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(review): answer the finding",
+          blocks: [], stderr: "", subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+          model: MOUNT.model, effort: MOUNT.effort, tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+        } satisfies WorkerResult;
+      },
+      fetchPrBody: async () => "REPORT",
+      readLiveState: async () => ({ ok: true, state: "OPEN" }),
+      waitForCiGreen: async () => "green",
+      runReview: async () => review(repo.git("rev-parse", "HEAD"), true),
+      push: (_cwd: string, _branch: string, sha?: string) => { pushes.push(String(sha)); },
+      readRemoteBranchHead: async () => pushes.at(-1) ?? base,
+      readHeadShaForProvenance: () => pushes.at(-1) ?? base,
+      upsertFixRoundComment: async () => ({ action: "created", commentId: 1 }),
+      issues: { create: () => "https://github.com/craigoley/remudero/issues/1", listOpen: () => [], comment: () => {} },
+      ledgerPath: join(repo.dir, "ledger.ndjson"),
+      ledgerLines: () => rows,
+      log: (step: string, extra?: Record<string, unknown>) =>
+        rows.push({ step, task_id: TASK, run_id: "anchor-run", ts: new Date().toISOString(), ...extra }),
+      say: () => {}, account: (result: WorkerResult) => result,
+      harnessCommitForShellLessWorker: (input) => harnessCommitForShellLessWorker(input, {
+        commit: () => {
+          repo.git("add", "-A");
+          if (!repo.git("diff", "--cached", "--name-only")) return { committed: false, undeclared: [] };
+          repo.git("commit", "-m", "fix(review): answer the finding");
+          const sha = repo.git("rev-parse", "HEAD");
+          harnessCommits.push(sha);
+          return { committed: true, sha, undeclared: [] };
+        },
+        ahead: () => 1,
+      }),
+    },
+  }, fixCommandHost());
+  return { rows, prompts, pushes, harnessCommits };
+}
+
+test("W1-T16295 criterion 1: the commit and push hook refuses the move, pushes nothing and tells the next strike to keep the line", async (t) => {
+  const run = await fixRung(t, { [TEST_FILE]: MOVED_OUT, [HELPER]: PROOF_BLOCK });
+  assert.deepEqual(run.pushes, [], "nothing is pushed");
+  assert.deepEqual(run.harnessCommits, [], "the harness commits nothing");
+  const refusals = run.rows.filter((row) => row.step === "fix.commit_refused");
+  assert.ok(refusals.length >= 1, JSON.stringify(run.rows.map((row) => row.step)));
+  for (const row of refusals) assert.equal(row.reason, lost);
+  assert.match(run.prompts[1] ?? "", /keep the line each acceptance grep proof matches/);
+});
+
+test("W1-T16295 criterion 2: a round that edits the proof's file and keeps its line commits and pushes as before", async (t) => {
+  const run = await fixRung(t, { [TEST_FILE]: BEFORE.replace("proven(), 1", "proven(), 2") });
+  assert.equal(run.harnessCommits.length, 1, JSON.stringify(run.rows.map((row) => row.step)));
+  assert.deepEqual(run.pushes, run.harnessCommits);
+  assert.equal(run.rows.some((row) => row.step === "fix.commit_refused"), false);
+});
+
+test("W1-T16295 criterion 4: with the proof still matching, the hook answers the assertion-drop refusal it always did", async (t) => {
+  // The round keeps the proof's line and rewrites a main-held neighbour assertion: today's refusal, unchanged.
+  const run = await fixRung(t, { [TEST_FILE]: BEFORE.replace("other(), 1", "other(), 2") });
+  assert.deepEqual(run.pushes, []);
+  const refusals = run.rows.filter((row) => row.step === "fix.commit_refused");
+  assert.ok(refusals.length >= 1, JSON.stringify(run.rows.map((row) => row.step)));
+  for (const row of refusals) assert.match(String(row.reason), /^fix-round-assertion-drop: .*other\(\), 1/);
+  // And a round that both loses the anchor and drops the assertion still meets the earlier gate first.
+  const both = await fixRung(t, { [TEST_FILE]: MOVED_OUT.replace("other(), 1", "other(), 2"), [HELPER]: PROOF_BLOCK });
+  for (const row of both.rows.filter((entry) => entry.step === "fix.commit_refused")) {
+    assert.match(String(row.reason), /^fix-round-assertion-drop: /);
+  }
+});

@@ -20,6 +20,7 @@ import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, rea
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
+import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "../../lib/fix-round-proof-anchor.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
@@ -2770,6 +2771,7 @@ function changeRefusalInstruction(reason: string): string | undefined {
   if (reason.startsWith("census-rename-dodge:")) return "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.";
   if (reason.startsWith(INVARIANT_DROP)) return "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.";
   if (reason.startsWith(ASSERTION_DROP)) return "never remove or change an assertion origin/main's copy of a test holds; it states what main proves. Fix the code until the assertion passes, add a new assertion beside it, or report NEEDS_DESIGN naming the assertion if the finding needs it changed.";
+  if (reason.startsWith(PROOF_ANCHOR_LOST)) return "keep the line each acceptance grep proof matches in the file the proof names; edit it in place instead of moving it, or amend the proof in your report's PROOF_AMENDMENT block with a pattern and path that match your tree.";
   if (reason.startsWith(EXPECTATION_REWRITE)) return "never change a test's expected value unless the review finding you are answering names that test; restore the expectation and fix the code, or report NEEDS_DESIGN naming the assertion.";
   return undefined;
 }
@@ -3055,7 +3057,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const roundRows: Record<string, unknown>[] = [];
   let renameDodgeBaseSha: string | undefined;
   let preflightRefusedBaseSha: string | undefined;
-  const renameDodgeAt = async (base: string, head?: "HEAD", answered?: unknown) => {
+  const renameDodgeAt = async (base: string, head?: "HEAD", answered?: unknown, report?: string) => {
     const input = await readRenameDodgeRound(opts.worktreePath, base, head);
     // W1-T15553: a round that removes or changes a main-held assertion is refused by the same commit and push hook.
     // The PR's own acceptance proof files are exempt: the reviewer judges them, and a round may sharpen them (W1-T15206).
@@ -3065,7 +3067,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // W1-T15064: no round rewrites a test expectation unless the review finding it answers names that test.
       ?? await readExpectationRewriteRefusal((args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
         opts.worktreePath, base, head, answered,
-        (error) => deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error }));
+        (error) => deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error }))
+      // W1-T16295: a round that stops matching a grep proof that matched at its start, without amending it, is refused.
+      ?? await readProofAnchorRefusal(opts.worktreePath, base, head,
+        (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []), report);
   };
   const readHostedProofs: HostedFixProofReader = opts.hostedProofReader ?? ((headSha, proofs) =>
     readHostedFixProofResults({ owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, headSha, proofs }));
@@ -6027,10 +6032,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const checkRoundCensus = async () => host.checkFixCensusSnapshotAsync(opts.worktreePath, await censusSnapshotForCheck(opts.worktreePath,
       censusSnapshotPath, currentMergeConflict !== undefined, deps.writeFixCensusSnapshot, deps.log), deps.log);
     let censusCheck = await checkRoundCensus();
+    // W1-T16295: the report text a proof amendment is read from, extended by each answered turn below.
+    let proofAnchorReport = workerTranscript(fixResult);
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
       return base === undefined ? undefined : renameDodgeAt(base, head,
-        [evidence.review?.unmetCriteria, evidence.review?.findings, evidence.actionableGateFailures, evidence.proofDiscrimination]);
+        [evidence.review?.unmetCriteria, evidence.review?.findings, evidence.actionableGateFailures, evidence.proofDiscrimination],
+        proofAnchorReport);
     };
     let renameRefusal = await checkRoundRename();
     // W1-T15498: a refused change is answered once in the worker's own session, so it costs a turn, not a strike. The
@@ -6184,6 +6192,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           retryRefusal = censusCheck?.refusal;
           censusRetry = retryRefusal === undefined ? "cleared" : "still-refused";
           fixReport = `${fixReport}\n${workerTranscript(answer)}`;
+          proofAnchorReport = fixReport;
           outcome = anchoredFixOutcome(fixReport);
           fixAction = await decideRoundAction();
           if (censusRetry === "cleared") harnessCommitRefusalReason = renameRefusal = await checkRoundRename();
@@ -6325,6 +6334,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         harnessCommitUndeclared = [];
         // The last outcome in the resumed report can explicitly authorize a derived subject.
         const answeredReport = `${fixReport}\n${workerTranscript(answer)}`;
+        proofAnchorReport = answeredReport;
         outcome = anchoredFixOutcome(answeredReport);
         fixAction = await decideRoundAction();
         if (["legacy", "commit"].includes(fixAction.kind)) {
