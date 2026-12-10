@@ -12,6 +12,7 @@ import { FOUNDRY_CLAUDE_API_KEY_ENV, FOUNDRY_CLAUDE_ENDPOINT_ENV } from "#src/li
 import type { Escalation } from "#src/lib/escalate.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { setProcessEnv } from "#test/helpers/process-env.js";
 
 type Row = Record<string, unknown>;
 const PRIMARY = "https://primary.openai.azure.com";
@@ -41,10 +42,8 @@ function scenario(t: TestContext) {
   const slot = () => new Date(Date.now() + ++ticks * 1000).toISOString();
   let deadline = new AbortController();
   const modes: Record<string, Mode> = {};
-  const env: NodeJS.ProcessEnv = { ...process.env, RMD_OPENWEIGHT_API_KEY: "primary-key", RMD_CASH_SECONDARY_API_KEY: "secondary-key" };
-  delete env[FOUNDRY_CLAUDE_ENDPOINT_ENV];
-  delete env[FOUNDRY_CLAUDE_API_KEY_ENV];
-  t.mock.property(process, "env", env);
+  setProcessEnv(t, { RMD_OPENWEIGHT_API_KEY: "primary-key", RMD_CASH_SECONDARY_API_KEY: "secondary-key",
+    [FOUNDRY_CLAUDE_ENDPOINT_ENV]: undefined, [FOUNDRY_CLAUDE_API_KEY_ENV]: undefined });
   t.mock.method(AbortSignal, "timeout", () => deadline.signal);
   t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));

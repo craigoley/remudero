@@ -23,6 +23,7 @@ import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
 import { clockFromIsoFn, fixedClock } from "#src/lib/clock.js";
 import { terminalVerdictFields } from "#src/run-task.js";
 import type { WorkerResult } from "#src/lib/worker.js";
+import { setProcessEnv } from "#test/helpers/process-env.js";
 
 function tmpStateDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -575,7 +576,7 @@ test("W1-T13376 criterion 1: deriveAnalyticsSnapshotFromStream does not retain a
 test("W1-T13057 pins the cause of the intermittent failure", (t) => {
   const coverageDir = tmpStateDir("rmd-analytics-heap-coverage-");
   t.after(() => rmSync(coverageDir, { recursive: true, force: true }));
-  t.mock.property(process, "env", { ...process.env, NODE_V8_COVERAGE: coverageDir });
+  setProcessEnv(t, { NODE_V8_COVERAGE: coverageDir });
 
   const run = runAnalyticsHeapChild(false);
   assert.ifError(run.error);

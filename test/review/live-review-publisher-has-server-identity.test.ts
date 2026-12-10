@@ -7,6 +7,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { postReviewStatusGuarded, readReviewStatusEntry, resolveReviewProvenance } from "#src/lib/review.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { readRequiredStatusCheckContextsAsync } from "#src/lib/status.js";
+import { restoreProcessEnv } from "#test/helpers/process-env.js";
 
 const SHA = "1234567890abcdef1234567890abcdef12345678";
 const combined = (state = "success") => ({ statuses: [{ context: "remudero-review", state }] });
@@ -91,7 +92,7 @@ test("the default publisher reader confirms the existing review without rejudgin
     { when: "api graphql", stdout: JSON.stringify(response()) },
     { when: "", stderr: "unexpected identity fixture read", exit: 1 },
   ]);
-  t.after(() => { process.env = savedEnv; rmSync(shim.dir, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { restoreProcessEnv(savedEnv); rmSync(shim.dir, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   process.env.PATH = `${shim.dir}:${process.env.PATH}`;
   delete process.env.REMUDERO_REVIEWER_TOKEN;
   delete process.env.REMUDERO_REVIEWER_LOGIN;
