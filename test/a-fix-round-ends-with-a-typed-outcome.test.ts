@@ -162,6 +162,10 @@ test("W1-T5532: NEEDS_DESIGN and non-test NEEDS_SCOPE leave the round with a nam
   assert.equal((await runFixRung(design.run)).outcome, "needs_design");
   assert.equal(design.counts().spawns, 1);
   const scope = fixture("REPORT\nFIX_OUTCOME: NEEDS_SCOPE src/other.ts");
+  // W1-T15484: an untouched path is judged on the request and reaches the amendment writer, so this
+  // shard-less fixture refuses offline instead of reaching the real gh.
+  scope.run.deps.scopeAmendmentWritePorts = { repoDir: scope.repo.dir, findShard: () => undefined,
+    lookupIdentity: () => undefined, probeExisting: () => undefined } as unknown as NonNullable<typeof scope.run.deps.scopeAmendmentWritePorts>;
   await runFixRung(scope.run);
   assert.deepEqual(scope.rows.find((r) => r.step === "fix.scope_needed")?.paths, ["src/other.ts"]);
   assert.match(String(scope.rows.find((r) => r.step === "fix.commit_refused")?.scope_amendment_detail), /src\/other.ts/);

@@ -624,6 +624,9 @@ export interface ScopeAmendmentRequest {
   readonly headRef?: string;
   readonly paths: readonly string[];
   readonly changedPaths: readonly string[];
+  /** W1-T15484: "judged-on-request" skips ONLY the changed-path check, for a fix round whose diff touches none of the
+   *  requested paths yet. Every other check and the reviewed amendment PR are unchanged; a build-kind ask ignores it. */
+  readonly mode?: "judged-on-request";
 }
 
 export type ScopeAmendmentOutcome = Exclude<ProofAmendmentOutcome, { kind: "ineligible" } | { kind: "refused" }> |
@@ -709,7 +712,7 @@ function prepareScopeRequest(request: ScopeAmendmentRequest, deps: Pick<ProofAme
     if (path.startsWith("plan/")) return refuse("plan-path", path);
     if (isUngrantableInstrumentPath(path)) return refuse("instrument-path", path);
     if (path.startsWith("test/")) return refuse("test-path", path);
-    if (!request.changedPaths.includes(path)) return refuse("path-not-changed", path);
+    if (!(request.mode === "judged-on-request" && !build) && !request.changedPaths.includes(path)) return refuse("path-not-changed", path);
   }
   const digest = createHash("sha256").update(paths.join("\0")).digest("hex").slice(0, 20);
   const key = build ? `scope:${request.taskId}:build:${request.headRef}:${digest}` : `scope:${request.taskId}:${request.prNumber}:${digest}`;

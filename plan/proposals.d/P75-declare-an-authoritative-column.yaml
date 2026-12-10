@@ -1,0 +1,11 @@
+# P75 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# No column was declared and no code changed. Lesson kept: write a kill trigger over the artifact that must exist,
+# not over a reading. The disagreement lives on in P47 and P73.
+id: P75
+title: 'Declare one authoritative merge column (closed, trigger-only)'
+status: refuted
+falsifier: 'grep: authoritative in src/lib/retro.ts'
+source: 'R52 mint; closed 2026-09-15 by its own kill trigger'

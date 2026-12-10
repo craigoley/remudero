@@ -10,6 +10,7 @@ import { reviewCommand, reviewAttemptsForInput, type ReviewRunResult } from "#sr
 import type { Config } from "#src/lib/config.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { readRequiredStatusCheckContextsAsync } from "#src/lib/status.js";
+import { restoreProcessEnv } from "#test/helpers/process-env.js";
 
 const HEAD = "1234567890abcdef1234567890abcdef12345678";
 const PR = "https://github.com/acme/portal/pull/8";
@@ -27,7 +28,7 @@ function fixture(t: TestContext) {
   const savedEnv = { ...process.env };
   const shim = ghShim([{ when: "", stderr: "fixture: publishing credential unreadable", exit: 1 }]);
   t.after(() => {
-    process.env = savedEnv;
+    restoreProcessEnv(savedEnv);
     rmSync(shim.dir, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   });

@@ -25,6 +25,7 @@ import { spawnWorker } from "#src/lib/worker.js";
 import { ghJsonAsync } from "#src/lib/github-transport.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { restoreProcessEnv } from "#test/helpers/process-env.js";
 
 const SHA = "14902000c0de000000000000000000000000000ab";
 const PR_URL = "https://github.com/acme/remudero-ops/pull/910";
@@ -146,7 +147,7 @@ test("W1-T14902 criterion 3: invariant:an-unread-hold-holds", async (t) => {
 /** One process-wide credential: the App exchange is faked, and the publisher proof it leaves is the real one. */
 async function usablePublisher(t: TestContext): Promise<void> {
   const saved = { ...process.env };
-  t.after(() => { process.env = saved; });
+  t.after(() => { restoreProcessEnv(saved); });
   delete process.env.REMUDERO_REVIEWER_TOKEN;
   delete process.env.REMUDERO_REVIEWER_LOGIN;
   Object.assign(process.env, { GH_APP_ID: "42", GH_APP_INSTALLATION_ID: "7", GH_APP_PRIVATE_KEY_PATH: "/fixture/key" });

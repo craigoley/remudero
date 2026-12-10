@@ -36,7 +36,7 @@ import {
   FOUNDRY_CLAUDE_PRICES,
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
-import { writeProviderRoutingStatus, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
+import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
 import { readOpsPrJobLog } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
@@ -215,11 +215,17 @@ export function daemonImprovementActionDeps(stateDir: string, gateway: RatifyCli
   };
 }
 
+/**
+ * W1-T16315: a deployment reads reachable, confirmed absent, unreadable, or TIMED OUT. Only a probe whose failure ran with
+ * the shared startup signal already aborted is timed out; every other failure keeps its old reading.
+ */
 async function reachableCashDeployments(config: Config, priorDeployments: string[] = []): Promise<{
-  deployments: string[]; unreadableDeployments: string[]; confirmedAbsentDeployments: string[]; errors: string[];
+  deployments: string[]; unreadableDeployments: string[]; timedOutDeployments: string[];
+  confirmedAbsentDeployments: string[]; errors: string[];
 }> {
   const deployments: string[] = [];
   const unreadableDeployments = new Set<string>();
+  const timedOutDeployments = new Set<string>();
   const confirmedAbsentDeployments = new Set<string>();
   const errors = new Set<string>();
   const priorOpenWeightDeployments = priorDeployments.filter((name) => !Object.hasOwn(FOUNDRY_CLAUDE_PRICES, name));
@@ -228,6 +234,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
     ...Object.keys(config.workerProviders?.cashDeploymentEndpoints ?? {}), ...priorOpenWeightDeployments])];
   // PRIMARY CONTROL: all account controls and deployment checks share one startup deadline.
   const signal = AbortSignal.timeout(GATEWAY_FETCH_TIMEOUT_MS);
+  const unread = (name: string) => (signal.aborted ? timedOutDeployments : unreadableDeployments).add(name);
   const controls = new Map<string, Promise<boolean>>();
   const probe = async (endpoint: string, key: string, name: string) => {
     const base = endpoint.endsWith("/") ? endpoint : `${endpoint}/`;
@@ -271,7 +278,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
       throw new Error(`deployment check returned HTTP ${reply.status} (${reply.error?.code ?? "unknown error"})`);
     } catch (error) {
       const reason = String(error);
-      unreadableDeployments.add(name);
+      unread(name);
       errors.add(`cash deployment ${name}: ${reason}`);
     }
   }));
@@ -322,13 +329,13 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
             throw new Error(`Foundry deployment check returned HTTP ${reply.status} (${reply.error?.code ?? reply.error?.type ?? "unknown error"})`);
           } catch (error) {
             const reason = String(error);
-            unreadableDeployments.add(name);
+            unread(name);
             errors.add(`Foundry Claude deployment ${name}: ${reason}`);
           }
         }
       } catch (error) {
         const reason = String(error);
-        for (const name of Object.keys(FOUNDRY_CLAUDE_PRICES)) unreadableDeployments.add(name);
+        for (const name of Object.keys(FOUNDRY_CLAUDE_PRICES)) unread(name);
         errors.add(`Foundry Claude endpoint: ${reason}`);
       }
     }
@@ -336,9 +343,34 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
   return {
     deployments: deployments.sort(),
     unreadableDeployments: [...unreadableDeployments].sort(),
+    timedOutDeployments: [...timedOutDeployments].sort(),
     confirmedAbsentDeployments: [...confirmedAbsentDeployments].sort(),
     errors: [...errors].sort(),
   };
+}
+
+/** W1-T15495: the page for an enabled provider whose capacity stayed unreadable past the bound; one per provider and outage. */
+export function providerUnreadableEscalation(due: ProviderReadabilityDue): Escalation {
+  const minutes = Math.round(due.unreadableMs / 60_000);
+  const fix = `Fix ${due.provider}`;
+  return {
+    class: "MANUAL",
+    taskId: `PROVIDER-UNREADABLE:${due.provider}:${due.firstUnreadableAt}`,
+    summary: `Worker provider ${due.provider} capacity unreadable for ${minutes} min (${due.reason})`,
+    detail: `Provider: ${due.provider}. Reason class: ${due.reason}. First unreadable: ${due.firstUnreadableAt}. ` +
+      `Unreadable for ${minutes} min as of the latest reading. Fix: ${due.fix}`,
+    options: [
+      { label: fix, detail: due.fix, kind: { type: "operator-only" } },
+      { label: "Confirm the provider is meant to be down", detail: "Close this escalation, or disable the provider in the routing policy.", kind: { type: "operator-only" } },
+    ],
+    recommendation: fix,
+    consequence: `Work routes to the remaining providers until ${due.provider} reads again; the daemon writes provider.readable_restored when it does.`,
+  };
+}
+
+/** W1-T16315: the deployments the previous start recorded as unconfirmed; a row without the field reads as none. */
+function previousUnconfirmed(previous: Record<string, unknown> | undefined): string[] {
+  return Array.isArray(previous?.cash_unconfirmed_deployments) ? previous.cash_unconfirmed_deployments as string[] : [];
 }
 
 export async function recordWorkerProvidersAtStart(opts: {
@@ -364,10 +396,12 @@ export async function recordWorkerProvidersAtStart(opts: {
     previous = read.rows.filter((row) => row.step === step).sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)))[0];
     const previousCashUnreadableValid = previous?.cash_unreadable_deployments === undefined ||
       (Array.isArray(previous.cash_unreadable_deployments) && previous.cash_unreadable_deployments.every((name) => typeof name === "string"));
+    const previousCashUnconfirmedValid = previous?.cash_unconfirmed_deployments === undefined ||
+      (Array.isArray(previous.cash_unconfirmed_deployments) && previous.cash_unconfirmed_deployments.every((name) => typeof name === "string"));
     if (previous && (typeof previous.ts !== "string" || !Number.isFinite(Date.parse(previous.ts)) ||
       !Array.isArray(previous.enabled_providers) || !previous.enabled_providers.every(isWorkerProviderId) ||
       !Array.isArray(previous.cash_deployments) || !previous.cash_deployments.every((name) => typeof name === "string") ||
-      !previousCashUnreadableValid)) {
+      !previousCashUnreadableValid || !previousCashUnconfirmedValid)) {
       throw new Error("provider startup history contains a malformed snapshot");
     }
   } catch (error) {
@@ -378,6 +412,7 @@ export async function recordWorkerProvidersAtStart(opts: {
   let cash: string[] = [];
   let cashUnreadable: string[] = [];
   let cashConfirmedAbsent: string[] = [];
+  let cashTimedOut: string[] = [];
   const cashErrors: string[] = [];
   if (enabled.includes("cash")) {
     // New partial snapshots still carry positively confirmed reachable IDs in cash_deployments;
@@ -385,17 +420,23 @@ export async function recordWorkerProvidersAtStart(opts: {
     const previousCashComparable = previous?.cash_read === "readable" ||
       Array.isArray(previous?.cash_unreadable_deployments);
     const priorCash = previousCashComparable && Array.isArray(previous?.cash_deployments)
-      ? previous.cash_deployments as string[] : [];
+      ? [...new Set([...previous.cash_deployments as string[], ...previousUnconfirmed(previous)])] : [];
     const reading = await reachableCashDeployments(opts.config, priorCash);
     cash = reading.deployments;
     cashUnreadable = reading.unreadableDeployments;
     cashConfirmedAbsent = reading.confirmedAbsentDeployments;
+    cashTimedOut = reading.timedOutDeployments;
     cashErrors.push(...reading.errors);
   }
+  // Unconfirmed: known at the previous start (reachable or itself unconfirmed) and timed out at this one.
+  const knownBefore = previous && (previous.cash_read === "readable" || Array.isArray(previous.cash_unreadable_deployments))
+    ? new Set([...previous.cash_deployments as string[], ...previousUnconfirmed(previous)]) : new Set<string>();
+  const cashUnconfirmed = cashTimedOut.filter((name) => knownBefore.has(name));
   const comparison = comparisonReason ? "skipped" : previous ? "compared" : "first-start";
   opts.log(step, { ts: opts.at, config_file: file, enabled_providers: enabled,
     cash_deployments: cash, cash_read: cashErrors.length ? "unreadable" : "readable",
     cash_unreadable_deployments: cashUnreadable,
+    cash_unconfirmed_deployments: cashUnconfirmed,
     cash_confirmed_absent_deployments: cashConfirmedAbsent,
     ...(cashErrors.length ? { cash_read_error: cashErrors.join("; ") } : {}),
     comparison, ...(comparisonReason ? { comparison_reason: comparisonReason } : {}),
@@ -405,18 +446,25 @@ export async function recordWorkerProvidersAtStart(opts: {
   const lost = lostWorkerProviders(earlier, enabled);
   const previousCashComparable = previous.cash_read === "readable" ||
     Array.isArray(previous.cash_unreadable_deployments);
+  const earlierUnconfirmed = previousUnconfirmed(previous);
+  const twice: string[] = [];
   if (previousCashComparable) {
-    lost.push(...lostWorkerProviders(previous.cash_deployments as string[], cash)
-      .map((name) => `cash:${name}`));
+    const lostCash = lostWorkerProviders([...(previous.cash_deployments as string[]), ...earlierUnconfirmed], cash);
+    for (const name of lostCash) {
+      if (!cashTimedOut.includes(name)) lost.push(`cash:${name}`);
+      else if (earlierUnconfirmed.includes(name)) { lost.push(`cash:${name}`); twice.push(`cash:${name}`); }
+    }
   }
   if (lost.length === 0) return;
-  const priorSet = [...earlier, ...(previous.cash_deployments as string[]).map((name) => `cash:${name}`)].sort();
+  const priorSet = [...earlier, ...[...new Set([...(previous.cash_deployments as string[]), ...earlierUnconfirmed])]
+    .map((name) => `cash:${name}`)].sort();
   const key = createHash("sha256").update(JSON.stringify([priorSet, lost.sort()])).digest("hex");
   const restore = "Restore the provider configuration";
   try {
     await opts.raise({ class: "MANUAL", taskId: `DAEMON-PROVIDERS:${key}`,
       summary: `Worker providers lost at startup: ${lost.join(", ")}`,
       detail: `Lost: ${lost.join(", ")}. Config file: ${file}. Last start with these providers: ${previous.ts}. ` +
+        (twice.length ? `Unconfirmed at two starts in a row (the startup probe timed out at both): ${twice.join(", ")}. ` : "") +
         "An intentional removal also raises this escalation; close it if the removal was intended.",
       options: [
         { label: restore, detail: `Check ${file} and restore the missing providers and cash deployment access.`, kind: { type: "operator-only" } },
@@ -3054,9 +3102,13 @@ export async function daemonCommand(
         // Running dispatches finish first (test/daemon-freshness-wiring.test.ts). Dirty checkouts can defer
         // every refresh (2026-10-11). This same read drains the host-escalation spool and tags pending commits
         // with their Remudero-Task trailers for expedited work (W1-T14360).
-        checkFreshness: testRunnerOnItsOwnCheckout(repoRoot)
+        // W1-T15495: the same read carries the provider-readability watch; it reports and changes no routing input.
+        checkFreshness: withProviderReadabilityWatch(testRunnerOnItsOwnCheckout(repoRoot)
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), escalationSpoolDrainWiring(config)),
+          () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
+            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)) }),
+          { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
         // W1-T10919: read main's tree directly; a config-only fetch need not reset the consumer checkout.

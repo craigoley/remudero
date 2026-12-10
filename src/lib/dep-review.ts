@@ -5,12 +5,12 @@ import { parse } from "yaml";
 import { readCiGateRequiredChecks, type CiGateWorkflowReader } from "./ci-gate-required.js";
 import { fixedClock } from "./clock.js";
 import { checkCommitMessage, CONVENTIONAL_LIMITS } from "./commit-message.js";
-import { escalate, escalationTaskId, type AsyncIssueGateway, type Escalation, type EscalateDeps } from "./escalate.js";
+import { escalate, escalationTaskId, operatorNotifyLogins, type AsyncIssueGateway, type Escalation, type EscalateDeps } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { NEEDS_HUMAN_LABEL } from "./poll-interval.js";
 import { openLedgerUnion, rotationBeforeTime, type LedgerUnionStreamIO } from "./ledger-union.js";
 import { REVIEW_CONTEXT } from "./review.js";
-import { checkRunsRestArgs, combinedStatusRestArgs, jobsForRunRestArgs, rollupFromRest, runsForHeadRestArgs, singlePrRestArgs, type GhApiFetcher } from "./open-prs-rest.js";
+import { checkRunsRestArgs, combinedStatusRestArgs, jobsForRunRestArgs, rollupFromRest, runsForHeadRestArgs, singlePrRestArgs, type GhApiFetcher, type RestRollupEntry } from "./open-prs-rest.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/plan-index.ts imports its sibling.
 import { planNodePin } from "../../scripts/node-pin-follows-the-image.mjs";
 // @ts-expect-error — pure ESM companion shared with the dependency-free producer; tsconfig includes TS only.
@@ -856,6 +856,41 @@ export interface DepReviewCheck {
   /** A commit STATUS's one-line verdict, which the PR view's StatusContext carries (for example
    *  security-merge-policy's `blocked: <reason>`). A CheckRun has none. */
   description?: string;
+  /** W1-T16242: the advisory ids a red dependency scan's failure annotations name, read for the selected head only. */
+  introducedAdvisories?: readonly string[];
+}
+
+/** W1-T16242: a check run whose name carries the `osv` token, such as `Dependency scan / osv-scan`. */
+export const DEPENDENCY_SCAN_CHECK = /(^|[^a-z])osv([^a-z]|$)/i;
+
+const ADVISORY_ID_PATTERNS: readonly RegExp[] = [
+  /osv\.dev\/(?:vulnerability\/)?([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)/gi,
+  /\b(GHSA(?:-[a-z0-9]{4}){3})\b/gi,
+  /\b(CVE-\d{4}-\d{4,})\b/gi,
+];
+
+function normalizeAdvisoryId(id: string): string {
+  const cut = id.indexOf("-");
+  const prefix = id.slice(0, cut).toUpperCase(), rest = id.slice(cut + 1);
+  return `${prefix}-${prefix === "GHSA" ? rest.toLowerCase() : rest.toUpperCase()}`;
+}
+
+/** W1-T16242: the advisory ids named by failure-level annotations (message and title), as osv.dev links and bare
+ *  GHSA-/CVE- tokens, deduped and sorted. Warning and notice annotations name no new advisory. */
+export function introducedAdvisoryIds(annotations: readonly unknown[]): string[] {
+  const ids = new Set<string>();
+  for (const annotation of annotations) {
+    if (annotation === null || typeof annotation !== "object") continue;
+    const row = annotation as Record<string, unknown>;
+    if (String(row.annotation_level ?? "").toLowerCase() !== "failure") continue;
+    for (const text of [row.message, row.title]) {
+      if (typeof text !== "string") continue;
+      for (const pattern of ADVISORY_ID_PATTERNS) {
+        for (const match of text.matchAll(pattern)) ids.add(normalizeAdvisoryId(match[1]));
+      }
+    }
+  }
+  return [...ids].sort();
 }
 
 export interface DepReviewSelectedHead {
@@ -866,7 +901,7 @@ export interface DepReviewSelectedHead {
 }
 
 export type DepReviewChecksObservation =
-  | { kind: "observed"; checks: ReturnType<typeof rollupFromRest> }
+  | { kind: "observed"; checks: Array<RestRollupEntry & { introducedAdvisories?: readonly string[] }> }
   | { kind: "unknown"; reason: string };
 
 export async function readSelectedDepReviewChecks(
@@ -943,10 +978,29 @@ export async function readSelectedDepReviewChecks(
         entry.workflowId = run.workflow_id as number;
       }
     }
+    stage = "dependency_scan_annotations";
+    for (let index = 0; index < checks.length; index++) {
+      const check = checks[index], entry = rollup[index] as RestRollupEntry & { introducedAdvisories?: readonly string[] };
+      if (!RED_CONCLUSIONS.has(String(entry.conclusion ?? "").toUpperCase()) || !DEPENDENCY_SCAN_CHECK.test(String(check.name))) continue;
+      const annotations: unknown[] = [];
+      try {
+        const pageSize = 100, maxPages = 50;
+        for (let page = 1; ; page++) {
+          const rows = await read(["api", `repos/${owner}/${repo}/check-runs/${check.id}/annotations?per_page=${pageSize}&page=${page}`]);
+          if (!Array.isArray(rows) || page > maxPages) return unknown("dependency_scan_annotations_unreadable");
+          annotations.push(...rows);
+          if (rows.length < pageSize) break;
+        }
+      } catch (error) {
+        void error; // an unreadable annotation list is unknown evidence, never an empty advisory list
+        return unknown("dependency_scan_annotations_unreadable");
+      }
+      entry.introducedAdvisories = introducedAdvisoryIds(annotations);
+    }
     stage = "selected_pr_recheck";
     const final = pull(await read(singlePrRestArgs(owner, repo, target.number)));
     if (!final || final.prId !== first.prId || final.repoId !== first.repoId) return unknown("selected_target_changed_during_read");
-    return { kind: "observed", checks: rollup };
+    return { kind: "observed", checks: rollup as Array<RestRollupEntry & { introducedAdvisories?: readonly string[] }> };
   } catch (error) {
     void error; // JSON/transport/shape failures remain explicit unknown; never an empty success or external effect.
     return unknown(`selected_evidence_read_failed:${stage}`);
@@ -994,6 +1048,20 @@ export function splitRedChecks(checks: DepReviewCheck[], required?: DepReviewReq
   if (required?.kind !== "required") return { holding: red, advisory: [] };
   const names = new Set(required.names);
   return { holding: red.filter((name) => names.has(name)), advisory: [...new Set(red.filter((name) => !names.has(name)))].sort() };
+}
+
+/** W1-T16242: the advisory reds that are red dependency scans (an `osv`-token name) naming at least one introduced
+ *  advisory id, keyed by check. Any other red, and a scan with no ids, is not here and decides as it always did. */
+export function introducedAdvisoriesByCheck(checks: readonly DepReviewCheck[], advisory: readonly string[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const c of checks) {
+    const name = c.name ?? c.context ?? "unknown";
+    const ids = c.introducedAdvisories ?? [];
+    if (!advisory.includes(name) || !DEPENDENCY_SCAN_CHECK.test(name) || ids.length === 0 ||
+        !RED_CONCLUSIONS.has(String(c.conclusion ?? c.state ?? "").toUpperCase())) continue;
+    out[name] = [...new Set([...(out[name] ?? []), ...ids])].sort();
+  }
+  return out;
 }
 
 /** One red check or status on a head, as an owned-build proposal or an operator ask must name it. */
@@ -1127,6 +1195,8 @@ export interface DepReviewResult {
   judgedAgainst?: "required" | "all-checks";
   requiredFallback?: string;
   acceptedPinFiles?: DepReviewAcceptedPinFile[]; // W1-T12369: present only when not empty
+  /** W1-T16242: each red dependency scan outside the required set that names new advisories, with its ids; present only when not empty. */
+  introducedAdvisories?: Record<string, string[]>;
 }
 
 /**
@@ -1144,6 +1214,8 @@ export function decideDepReview(input: DepReviewInput): DepReviewResult {
     ? acceptedTestPinFiles(input.title, input.body, input.diff, outside) : [];
   const offending = outside.filter((file) => !acceptedPinFiles.some((accepted) => accepted.file === file));
   const { holding: red, advisory: advisoryRed } = splitRedChecks(input.checks, input.required);
+  const introduced = introducedAdvisoriesByCheck(input.checks, advisoryRed);
+  const introducedNames = Object.keys(introduced).sort();
   const judged: Pick<DepReviewResult, "advisoryRed" | "judgedAgainst" | "requiredFallback" | "acceptedPinFiles"> = {
     ...(input.required?.kind === "required"
       ? { advisoryRed, judgedAgainst: "required" as const }
@@ -1207,16 +1279,22 @@ export function decideDepReview(input: DepReviewInput): DepReviewResult {
           : "semver level could not be determined from the PR title/body — fail closed, treated like a major",
     };
   }
-  if (red.length > 0) {
+  if (red.length > 0 || introducedNames.length > 0) {
     return {
       decision: "hold",
       semverLevel,
       pinOnly,
       offendingFiles: offending,
-      redChecks: red,
+      redChecks: [...red, ...introducedNames],
       migrationBumps,
       ...judged,
-      reason: `required check(s) not green: ${red.join(", ")}`,
+      ...(introducedNames.length > 0
+        ? { advisoryRed: advisoryRed.filter((name) => introduced[name] === undefined), introducedAdvisories: introduced }
+        : {}),
+      reason: [
+        ...(red.length > 0 ? [`required check(s) not green: ${red.join(", ")}`] : []),
+        ...introducedNames.map((name) => `dependency scan reports a vulnerability this bump introduces: ${name} (${introduced[name].join(", ")})`),
+      ].join("; "),
     };
   }
   return {
@@ -1315,10 +1393,46 @@ export function buildDepReviewEscalation(args: {
   title: string;
   body: string;
   semverLevel: SemverLevel;
-  hold?: { headSha: string; redChecks: string[]; advisoryRed?: string[]; refresh?: DependabotRefreshRecord; progress?: string };
+  hold?: { headSha: string; redChecks: string[]; advisoryRed?: string[]; refresh?: DependabotRefreshRecord; progress?: string;
+    /** W1-T16242: the red dependency scans that name advisories this bump introduces, and who to mention. */
+    introducedAdvisories?: Record<string, string[]>; operatorLogins?: readonly string[] };
 }): Escalation {
   if (args.hold) {
     const refresh = args.hold.refresh;
+    const introduced = Object.entries(args.hold.introducedAdvisories ?? {});
+    if (introduced.length > 0) {
+      const mentions = operatorNotifyLogins(args.hold.operatorLogins).map((login) => `@${login}`);
+      const required = args.hold.redChecks.filter((name) => !introduced.some(([check]) => check === name));
+      return {
+        class: "BLOCKED",
+        taskId: `dep-review-hold-PR${args.prNumber}`,
+        headSha: args.hold.headSha,
+        cause: "ci",
+        summary: `Dependency scan reports a vulnerability this bump introduces: ${args.title}`,
+        detail: [
+          ...(mentions.length > 0 ? [`${mentions.join(" ")} — operator decision needed.`] : []),
+          `Dependabot PR ${args.prUrl} is held on head ${args.hold.headSha}.`,
+          `Bump: ${args.title}.`,
+          ...introduced.flatMap(([check, ids]) => [
+            `Check: ${check}. The scan compared this head with its base, and these advisories are new:`,
+            ...ids.map((id) => `- ${id} https://osv.dev/${id}`),
+          ]),
+          ...(required.length > 0 ? [`Also red: ${required.join(", ")}.`] : []),
+          ...(args.hold.advisoryRed?.length ? [`Advisory red, not holding (still visible on the PR): ${args.hold.advisoryRed.join(", ")}.`] : []),
+          ...(refresh === undefined ? [] : refreshEscalationLines(refresh)),
+          ...(args.hold.progress === undefined ? [] : [args.hold.progress]),
+          `Choose one: wait for a patched release, ignore this version through Dependabot,`,
+          `or accept the advisory and merge the PR by hand. Never loosen, ignore or skip the scan.`,
+        ].join("\n"),
+        options: [{
+          label: "decide the bump",
+          detail: "repository operator: wait for a patched release, ignore this version through Dependabot, or accept the advisory and merge by hand",
+          kind: { type: "operator-only" },
+        }],
+        recommendation: "decide the bump",
+        consequence: "The dependency PR remains held while its dependency scan names a new advisory.",
+      };
+    }
     return {
       class: "BLOCKED",
       taskId: `dep-review-hold-PR${args.prNumber}`,
@@ -1517,6 +1631,8 @@ export async function reconcileDepReviewHold(args: {
   checks?: readonly (DepReviewCheck & { checkRunId?: number; workflowRunId?: number; externalId?: string;
     startedAt?: string; completedAt?: string; detailsUrl?: string })[];
   proposalProgress?: (feedbackId: string) => DepReviewProposalProgress | Promise<DepReviewProposalProgress>;
+  /** W1-T16242: `config.operatorGithubLogins`, mentioned on the ask a new advisory opens. */
+  operatorLogins?: readonly string[];
   escalationDeps: () => EscalateDeps;
   log: (step: string, extra: Record<string, unknown>) => void;
 }): Promise<void> {
@@ -1579,6 +1695,21 @@ export async function reconcileDepReviewHold(args: {
   }
   state.progress = { fingerprint, lastChangedMs: prior?.fingerprint === fingerprint ? prior.lastChangedMs : args.nowMs, remedies };
   save();
+  const introduced = args.result.introducedAdvisories;
+  if (introduced !== undefined && Object.keys(introduced).length > 0 && !state.asks.some(ask => ask.headSha === args.headSha)) {
+    // W1-T16242: a new advisory is the operator's decision, not a CI repair, so the ask opens at once, not after the stall.
+    const issueUrl = escalate(buildDepReviewEscalation({
+      ...args,
+      semverLevel: args.result.semverLevel,
+      hold: { headSha: args.headSha, redChecks: args.result.redChecks, advisoryRed: args.result.advisoryRed, ...refreshFor(state, args.headSha),
+        introducedAdvisories: introduced, operatorLogins: args.operatorLogins },
+    }), args.escalationDeps());
+    if (!issueUrl) throw new Error("dependency hold escalation not delivered; retry after the issue read recovers");
+    state.asks.push({ headSha: args.headSha, issueUrl, retired: false });
+    save();
+    args.log("dep-review.hold_escalated", { issue_url: issueUrl, head_sha: args.headSha, red_checks: args.result.redChecks, introduced_advisories: introduced });
+    return;
+  }
   if (prior?.fingerprint !== fingerprint || state.asks.some(ask => ask.headSha === args.headSha) ||
       refresh?.issueUrl || state.deliveredRemedyAsks?.[args.headSha]) return;
   const gaps = recoveredHoldGaps(args.statePath, state);
@@ -1606,8 +1737,8 @@ export const DEPENDABOT_REBASE_COMMAND = "@dependabot rebase";
 export const DEPENDABOT_RECREATE_COMMAND = "@dependabot recreate";
 
 /** decideBaseRed would refresh the head, or every failing test file passes at main's tip (W1-T6405). */
-export type DependabotRefreshCause = "base-red-recovered" | "fixed-on-main";
-export const DEPENDABOT_REFRESH_CAUSES: readonly DependabotRefreshCause[] = ["base-red-recovered", "fixed-on-main"];
+export type DependabotRefreshCause = "base-red-recovered" | "fixed-on-main" | "test-changed-on-main";
+export const DEPENDABOT_REFRESH_CAUSES: readonly DependabotRefreshCause[] = ["base-red-recovered", "fixed-on-main", "test-changed-on-main"];
 
 export interface DependabotRefreshRecord {
   headSha: string;
@@ -1670,11 +1801,16 @@ export type DependabotRefreshVerdict =
 export function dependabotRefreshVerdict(
   baseRed: { kind: "own" } | { kind: "wait" | "refresh"; check: string },
   fixedOnMainFiles: readonly string[] | undefined,
+  testChangedOnMainFiles?: readonly string[],
 ): DependabotRefreshVerdict {
   if (baseRed.kind === "wait") return { kind: "wait", check: baseRed.check };
   if (baseRed.kind === "refresh") return { kind: "request", cause: "base-red-recovered", check: baseRed.check };
   if (fixedOnMainFiles !== undefined && fixedOnMainFiles.length > 0) {
     return { kind: "request", cause: "fixed-on-main", check: fixedOnMainFiles.join(", ") };
+  }
+  // W1-T16237 — main changed every failing test file since this head: the red may be the old spec's.
+  if (testChangedOnMainFiles !== undefined && testChangedOnMainFiles.length > 0) {
+    return { kind: "request", cause: "test-changed-on-main", check: testChangedOnMainFiles.join(", ") };
   }
   return { kind: "own" };
 }
@@ -2120,6 +2256,8 @@ interface DependabotOwnRedRecord {
   firstSeenMs: number;
   lastSeenMs: number;
   feedbackId?: string;
+  /** W1-T16490: the paths the Dependabot head changes, so a sibling folded into a proposal names its files too. */
+  changedFiles?: string[];
 }
 
 interface DependabotOwnRedProposal { feedbackId: string; submissionKey: string; bumps: string[]; prNumbers: number[]; filedAtMs: number }
@@ -2237,14 +2375,17 @@ export function renderDepReviewOwnRedFeedback(args: {
   basis: "main-passes" | "survived-refresh" | "outside-allowlist";
   bumps: readonly DependabotOwnRedBump[];
   redChecks: readonly string[];
-  siblings: ReadonlyArray<{ prNumber: number; bumps: readonly DependabotOwnRedBump[] }>;
+  siblings: ReadonlyArray<{ prNumber: number; bumps: readonly DependabotOwnRedBump[]; changedFiles?: readonly string[] }>;
   offendingFiles?: readonly string[];
+  /** W1-T16490: the paths this head changes; each folded sibling carries its own. */
+  changedFiles?: readonly string[];
   /** Every red check and status on the head ({@link redCheckEvidence}); absent renders none. */
   evidence?: readonly DepReviewRedEvidence[];
   /** The operator ask a version-refusing verdict opened ({@link buildDepReviewRefusedPathEscalation}). */
   escalationUrl?: string;
 }): string {
   const refusing = versionRefusingVerdicts(args.evidence ?? []);
+  const changed = [...new Set([...(args.changedFiles ?? []), ...args.siblings.flatMap((s) => s.changedFiles ?? [])])].sort();
   return [
     `Land the dependency bump(s) of Dependabot PR #${args.prNumber}, whose red is its own: ${args.title}`,
     "",
@@ -2280,6 +2421,13 @@ export function renderDepReviewOwnRedFeedback(args: {
     ...(args.evidence?.length ? ["Red checks and statuses on this head, required and advisory:", ...args.evidence.map(redEvidenceLine)] : []),
     `Sibling Dependabot PRs folded in: ${args.siblings.length === 0 ? "none"
       : args.siblings.map((s) => `#${s.prNumber} (${s.bumps.map(ownRedBumpText).join(", ")})`).join("; ")}`,
+    ...(changed.length > 0 ? [
+      "",
+      // W1-T16490: triage has no diff of its own, so it guessed files: for W1-T16465 (#21941) and W1-T16464 (#21942).
+      "Files the Dependabot head(s) change. The owned task's files: must declare every one of these, plus each",
+      "test file the red names, and no path that does not exist unless the task creates it:",
+      ...changed.map((path) => `- ${path}`),
+    ] : []),
     "",
     "Dependabot proposal body:",
     "",
@@ -2291,7 +2439,8 @@ function isOwnRedRecord(r: unknown): r is DependabotOwnRedRecord {
   const o = r as DependabotOwnRedRecord | null;
   return !!o && typeof o.headSha === "string" && Array.isArray(o.bumps) && Array.isArray(o.redChecks) &&
     typeof o.firstSeenMs === "number" && typeof o.lastSeenMs === "number" &&
-    (o.feedbackId === undefined || typeof o.feedbackId === "string");
+    (o.feedbackId === undefined || typeof o.feedbackId === "string") &&
+    (o.changedFiles === undefined || (Array.isArray(o.changedFiles) && o.changedFiles.every((f) => typeof f === "string")));
 }
 
 function readOwnRedProposals(path: string): DependabotOwnRedProposal[] {
@@ -2306,8 +2455,8 @@ function readOwnRedProposals(path: string): DependabotOwnRedProposal[] {
 }
 
 /** Siblings held own-red on their current head since this head was first seen; an unreadable one is not named. */
-function ownRedSiblings(dir: string, prNumber: number, sinceMs: number): Array<{ prNumber: number; bumps: DependabotOwnRedBump[] }> {
-  const siblings: Array<{ prNumber: number; bumps: DependabotOwnRedBump[] }> = [];
+function ownRedSiblings(dir: string, prNumber: number, sinceMs: number): Array<{ prNumber: number; bumps: DependabotOwnRedBump[]; changedFiles?: string[] }> {
+  const siblings: Array<{ prNumber: number; bumps: DependabotOwnRedBump[]; changedFiles?: string[] }> = [];
   for (const name of readdirSync(dir).sort()) {
     const m = /^PR(\d+)\.json$/.exec(name);
     if (!m || Number(m[1]) === prNumber) continue;
@@ -2321,7 +2470,7 @@ function ownRedSiblings(dir: string, prNumber: number, sinceMs: number): Array<{
     const own = state?.ownRed;
     if (isOwnRedRecord(own) && own.headSha === state.headSha && state.heldSinceMs !== null &&
         own.feedbackId === undefined && own.lastSeenMs >= sinceMs) {
-      siblings.push({ prNumber: Number(m[1]), bumps: own.bumps });
+      siblings.push({ prNumber: Number(m[1]), bumps: own.bumps, ...(own.changedFiles ? { changedFiles: own.changedFiles } : {}) });
     }
   }
   return siblings;
@@ -2342,10 +2491,15 @@ export function reconcileDependabotOwnRed(args: {
   result: DepReviewResult;
   signal: DependabotOwnRedSignal | undefined;
   nowMs: number;
+  /** W1-T16490: the paths the head changes ({@link changedFilesInDiff}); absent renders no file list. */
+  changedFiles?: readonly string[];
   capture: (args: { raw: string; submissionKey: string }) => { id: string };
   log: (step: string, extra: Record<string, unknown>) => void;
 }): DependabotOwnRedOutcome {
   if (args.result.decision !== "hold" || args.result.redChecks.length === 0 || args.signal === undefined) return "none";
+  // W1-T16242: no owned build can clear an introduced vulnerability without not making the move or loosening the scan.
+  const introducedScans = args.result.introducedAdvisories ?? {};
+  if (args.result.redChecks.every((name) => introducedScans[name] !== undefined)) return "none";
   const state = readRefreshState(args.statePath, args.headSha) as DepReviewHoldState & { ownRed?: unknown };
   if (state.ownRed !== undefined && !isOwnRedRecord(state.ownRed)) throw new Error("invalid dependency own-red state; refusing to file a duplicate");
   const survived = (state.refreshes ?? []).some((r) => r.delivered && r.headSha !== args.headSha && r.cause !== DEPENDABOT_STALE_EVENT_CAUSE);
@@ -2362,6 +2516,7 @@ export function reconcileDependabotOwnRed(args: {
   const record: DependabotOwnRedRecord = prior ?? { headSha: args.headSha, bumps, redChecks: args.result.redChecks, firstSeenMs: args.nowMs, lastSeenMs: args.nowMs };
   record.lastSeenMs = args.nowMs;
   record.redChecks = args.result.redChecks;
+  if (args.changedFiles !== undefined) record.changedFiles = [...args.changedFiles];
   state.ownRed = record;
   save();
   if (prior === undefined) {

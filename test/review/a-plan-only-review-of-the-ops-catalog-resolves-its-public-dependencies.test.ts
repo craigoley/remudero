@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -157,7 +157,12 @@ test("an ops plan-only review whose record depends on a public task passes", { t
   const f = fixture(t, "remudero", dependency);
   // Materialization supplies the head plan to lint-plan; the command's earlier scan used the head object.
   writeFileSync(f.path, f.record.replace("status: queued", "status: done"));
+  // W1-T16243: an origin naming another repository now resolves a core record's dependency in the running code
+  // checkout's plan on its own, so the "without --code-root" control reads the checkout with its origin out of reach.
+  const origin = `https://github.com/acme/${f.target}.git`;
+  execFileSync("git", ["-C", f.dir, "remote", "set-url", "origin", "no-owner-name-segment"], { stdio: "ignore" });
   const baseline = await lintChild(f);
+  execFileSync("git", ["-C", f.dir, "remote", "set-url", "origin", origin], { stdio: "ignore" });
   assert.equal(baseline.code, 2, baseline.output);
   assert.ok(baseline.output.includes(`task ${ID}: depends_on unknown task '${dependency}'`), baseline.output);
   const result = await drive(f, true);

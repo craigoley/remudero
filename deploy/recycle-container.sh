@@ -3430,6 +3430,12 @@ if [ -f "${SCRIPT_DIR:-}/recycle-actions.sh" ]; then
   . "${SCRIPT_DIR}/recycle-actions.sh"
   recycle_actions_run stopped "${STATE_DIR}"
 fi
+# W1-T14397: the one caller that deletes Codex thread rows, and only here, after `docker rm`. It acts
+# only when no container mounts the Codex home and no database is held; it never fails the recycle.
+if [ "${#CODEX_MOUNT_ARGS[@]}" -gt 0 ] && [ -f "${SCRIPT_DIR:-}/codex-history-bound.sh" ]; then
+  . "${SCRIPT_DIR}/codex-history-bound.sh"
+  codex_history_bound "${CODEX_DIR}" "${STATE_DIR}" || true
+fi
 CODEX_SESSIONS_ARGS=()
 if [ "${#CODEX_MOUNT_ARGS[@]}" -gt 0 ] && [ -f "${SCRIPT_DIR:-}/codex-sessions-mount.sh" ]; then
   . "${SCRIPT_DIR}/codex-sessions-mount.sh"

@@ -102,6 +102,13 @@ export interface Config {
    *  change: this is the one field that makes "configuration, never a hardcoded list" true for
    *  the survey's default. Absent ⇒ the CLI's own three-repository fallback (run-task.ts). */
   fleetRepos?: string[];
+  /** W1-T15816: the repo's declared preview surface; see src/lib/review-visual-evidence.ts. Absent: no screenshots. */
+  previewSurface?: {
+    command: string[];
+    url: string;
+    routes: Array<{ route: string; paths: string[] }>;
+    startTimeoutMs?: number;
+  };
   serve?: {
     host?: string;
     port?: number;
@@ -362,6 +369,35 @@ const workerProvidersShape: ValueSchema = {
     ),
   ],
 };
+
+const previewSurfaceShape: ValueSchema = {
+  kind: "object",
+  fields: [
+    configField("command", "string[]", false, undefined, "config.json", "argv that serves the checkout it runs in; never a shell string.", stringArrayShape),
+    configField("url", "string", false, undefined, "config.json", "Origin the served checkout answers on, e.g. http://127.0.0.1:4173.", stringShape),
+    configField("routes", "{ route: string; paths: string[] }[]", false, undefined, "config.json", "Routes and the repo paths whose change can alter each.", {
+      kind: "array",
+      element: {
+        kind: "object",
+        fields: [
+          configField("route", "string", false, undefined, "config.json", "A route starting with /.", stringShape),
+          configField("paths", "string[]", false, undefined, "config.json", "Path prefixes (trailing / or *) or exact repo paths.", stringArrayShape),
+        ],
+      },
+    }),
+    configField("startTimeoutMs", "number", true, 60_000, "config.json", "How long to wait for the served checkout to answer.", numberShape),
+  ],
+};
+
+/** W1-T15816: the optional root `previewSurface` field — how to serve this repo's rendered surface (command argv,
+ *  listening url, routes with the repo paths that alter each). When declared, the harness captures base and head
+ *  screenshots at 390 and 1440 for each route a pull request touches and hands them to the reviewer as evidence only.
+ *  Accepted by {@link validateConfigShape} beside {@link CONFIG_SCHEMA}, which keeps its pinned host-config field
+ *  census; it is a per-repo review declaration, not a host setting. */
+export const PREVIEW_SURFACE_FIELD: ConfigFieldSchema = configField(
+  "previewSurface", "PreviewSurface", true, undefined, "config.json",
+  "How to serve this repo's rendered surface for harness-captured review screenshots.", previewSurfaceShape,
+);
 
 export const CONFIG_SCHEMA: readonly ConfigFieldSchema[] = [
   configField("inboxDraftIndex", '"full" | "topk"', true, "full", "config.json", "The inbox draft prompt's depends_on index: full lists every open task, as before; topk lists the tasks the proposal names, the inboxDraftTopK (default 200) open tasks that score highest against it, and every open task one of those depends on (src/lib/depends-on-candidates.ts), and tells the worker to grep the whole plan, tasks.yaml and its shard directory, for any other. Both modes log inbox.draft_shortlist_recall for each lint-clean draft.", { kind: "enum", values: ["full", "topk"] }),
@@ -840,11 +876,37 @@ function validateCashDeploymentEndpoints(raw: Record<string, unknown>, issues: C
   }
 }
 
+/** W1-T15816: the semantic rules the generic shape pass cannot say — run only once `previewSurface` is a plain
+ *  record, so a shape issue is never reported twice. Mirrors what `declaredPreviewSurface` accepts, so a config that
+ *  loads is a surface the harness will actually capture rather than silently ignore. */
+function validatePreviewSurface(raw: Record<string, unknown>, issues: ConfigShapeIssue[]): void {
+  const surface = raw.previewSurface;
+  if (!isPlainRecord(surface)) return;
+  const { command, url, routes, startTimeoutMs } = surface;
+  if (Array.isArray(command) && (command.length === 0 || command.some((c) => c === "")))
+    issues.push({ path: "previewSurface.command", message: "must be a non-empty argv with no empty member" });
+  if (typeof url === "string" && !/^https?:\/\/[^\s/]+\/?$/.test(url))
+    issues.push({ path: "previewSurface.url", message: `must be an http(s) origin such as http://127.0.0.1:4173, got ${JSON.stringify(url)}` });
+  if (Array.isArray(routes)) {
+    if (routes.length === 0) issues.push({ path: "previewSurface.routes", message: "must declare at least one route" });
+    routes.forEach((entry, i) => {
+      if (!isPlainRecord(entry)) return;
+      if (typeof entry.route === "string" && !entry.route.startsWith("/"))
+        issues.push({ path: `previewSurface.routes[${i}].route`, message: `must start with /, got ${JSON.stringify(entry.route)}` });
+      if (Array.isArray(entry.paths) && (entry.paths.length === 0 || entry.paths.some((p) => p === "")))
+        issues.push({ path: `previewSurface.routes[${i}].paths`, message: "must be a non-empty list with no empty member" });
+    });
+  }
+  if (typeof startTimeoutMs === "number" && startTimeoutMs <= 0)
+    issues.push({ path: "previewSurface.startTimeoutMs", message: `must be positive, got ${startTimeoutMs}` });
+}
+
 export function validateConfigShape(raw: unknown, source: string): Config {
   const issues: ConfigShapeIssue[] = [];
-  validateObject(raw, CONFIG_SCHEMA, "<root>", issues);
+  validateObject(raw, [...CONFIG_SCHEMA, PREVIEW_SURFACE_FIELD], "<root>", issues);
   if (isPlainRecord(raw)) {
     validateCashDeploymentEndpoints(raw, issues);
+    validatePreviewSurface(raw, issues);
     const topK = raw.inboxDraftTopK;
     if (typeof topK === "number" && !(Number.isInteger(topK) && topK > 0)) issues.push({ path: "inboxDraftTopK", message: `expected a positive integer, got ${topK}` });
   }

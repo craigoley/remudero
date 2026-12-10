@@ -325,7 +325,14 @@ function runShift(days: number, whole: boolean, title: (suite: Suite) => string)
     }
     return entry.promise;
   };
-  const order = whole ? WHOLE_TEST_ORDER : [...DRIFTING].sort((a, b) => byTime(b, a));
+  // A whole-suite pool queues the single slowest suite's children (product-plan-operation, 112 s) FIRST and the rest
+  // quickest first. Its test is awaited last, so its own 180 s timer starts only after the other fourteen tests are done,
+  // and its non-isolated children used to be queued behind all of theirs (W1-T15158: that test timed out at 180 s in
+  // test-slow-shard 4/7). Started first they run beside the quick suites, and what the last test still waits for is its
+  // two isolated children, which by design run only once the pool is idle.
+  const slowestWhole = WHOLE_TEST_ORDER[WHOLE_TEST_ORDER.length - 1]!;
+  const order = whole ? [slowestWhole, ...WHOLE_TEST_ORDER.filter((suite) => suite !== slowestWhole)]
+    : [...DRIFTING].sort((a, b) => byTime(b, a));
   for (const suite of order) if (selected(title(suite))) request(suite);
   return request;
 }

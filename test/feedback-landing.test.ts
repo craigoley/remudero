@@ -22,6 +22,9 @@ import { checkCliFreshness } from "../src/lib/self-sync.js";
 import { missingFeedbackMessage } from "../src/lib/triage.js";
 import { makeLandingReviewRequest, triageCommand } from "../src/run-task.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
+import { setImmediate as flushLanding } from "node:timers/promises";
+import { reviewLaneCancellation } from "#src/lib/review.js";
+import * as sweep from "#src/lib/sweep.js";
 
 // ── Why every landFeedback()/captureFeedback({land}) call below is wrapped ──────────────
 // This whole suite exercises the durable-inbox commit bridge, which commits and PUSHES for
@@ -1288,4 +1291,84 @@ test("landFeedback: a CHANGED landing still moves the branch head — the skip i
   writeFileSync(join(root, "plan", "feedback", "fb-1.yaml"), "id: fb-1\nraw: EDITED\n");
   withLiveWritesAllowed(() => landFeedback(root, { gh, git }));
   assert.notEqual(landingHead(bareOrigin), headAfterSecond, "an edited entry must still be pushed");
+});
+
+// RECON 2026-12-09 (host ledger, Dec 2-9): 13 feedback-landing PR reviews ran in the daemon process, were killed by a
+// freshness exit, and appeared in no drain's waited_on. makeLandingReviewRequest started them with a bare `void`, so the
+// restart drain, the review count and the sweep's pending ceiling never saw them.
+
+function landingDeferred() {
+  let resolve!: (code: number) => void;
+  const promise = new Promise<number>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+const quietLanding = () => undefined;
+
+test("a landing-PR review sits in the restart drain inventory until it settles", async () => {
+  const review = landingDeferred();
+  const request = makeLandingReviewRequest(quietLanding, () => review.promise, "o/r");
+  request("https://github.com/o/r/pull/21919");
+  const listed = sweep.restartDrainInventory().filter((item) => item.pr === 21919);
+  assert.deepEqual(listed.map(({ what, kind, pr }) => ({ what, kind, pr })),
+    [{ what: "review", kind: sweep.LANDING_REVIEW_KIND, pr: 21919 }]);
+  const waitedOn: number[] = [];
+  const drained = sweep.drainInFlightReviews({ boundMs: 60_000, closeRefills: false,
+    onWait: (item) => { if (item.pr !== undefined) waitedOn.push(item.pr); } });
+  assert.deepEqual(waitedOn, [21919], "the exit drain names the landing review it waits on");
+  review.resolve(0);
+  assert.equal(await drained, 0, "the drain waited for the review instead of abandoning it");
+  await flushLanding();
+  assert.deepEqual(sweep.restartDrainInventory().filter((item) => item.pr === 21919), []);
+});
+
+test("a landing-PR review the drain outlasts is counted as abandoned and aborted", async () => {
+  let aborted = false;
+  const request = makeLandingReviewRequest(quietLanding, () => new Promise<number>((_, fail) => {
+    const signal = reviewLaneCancellation.getStore();
+    signal?.addEventListener("abort", () => { aborted = true; fail(signal.reason); });
+  }), "o/r");
+  request("https://github.com/o/r/pull/21927");
+  const abandoned: Array<{ kind: string; pr?: number }> = [];
+  const left = await sweep.drainInFlightReviews({ boundMs: 0, closeRefills: false,
+    onAbandon: (item) => abandoned.push({ kind: item.kind, pr: item.pr }) });
+  assert.equal(left, 1);
+  assert.deepEqual(abandoned, [{ kind: sweep.LANDING_REVIEW_KIND, pr: 21927 }]);
+  assert.equal(aborted, true, "the abandoned review's lane signal fired");
+  for (let i = 0; i < 5; i++) await flushLanding();
+  assert.equal(sweep.inFlightReviewCount(), 0);
+});
+
+test("the sweep's pending ceiling aborts a landing-PR review that outlives it", async () => {
+  let aborted = false;
+  const request = makeLandingReviewRequest(quietLanding, () => new Promise<number>((_, fail) => {
+    const signal = reviewLaneCancellation.getStore();
+    signal?.addEventListener("abort", () => { aborted = true; fail(signal.reason); });
+  }), "o/r");
+  const admittedAt = Date.now();
+  request("https://github.com/o/r/pull/21742");
+  assert.equal(sweep.abortInProcessReviewPastCeiling(21742, 3_600_000, admittedAt + 60_000), undefined,
+    "under the ceiling it is left running");
+  // A second past the ceiling: the registration stamps its own clock read, which can land a millisecond after ours.
+  const past = sweep.abortInProcessReviewPastCeiling(21742, 3_600_000, admittedAt + 3_601_000);
+  assert.ok(past, "past the ceiling the sweep finds and aborts it");
+  await past.settled;
+  assert.equal(aborted, true);
+  for (let i = 0; i < 5; i++) await flushLanding();
+  assert.equal(sweep.inFlightReviewCount(), 0);
+});
+
+test("a landing-PR review does not make the next light pass review-only", async () => {
+  const review = landingDeferred();
+  const request = makeLandingReviewRequest(quietLanding, () => review.promise, "o/r");
+  request("https://github.com/o/r/pull/21932");
+  assert.equal(sweep.inFlightReviewCount(), 1, "the review is counted where a restart looks");
+  assert.equal(sweep.inFlightPassReviewCount(), 0, "but no light pass lane owns it");
+  const passReview = landingDeferred();
+  const tracked = sweep.trackInFlightReview(passReview.promise.then(() => undefined), { prNumber: 1, kind: "full-review" });
+  assert.equal(sweep.inFlightPassReviewCount(), 1, "a pass's own review still counts");
+  passReview.resolve(0);
+  review.resolve(0);
+  await tracked;
+  for (let i = 0; i < 5; i++) await flushLanding();
+  assert.equal(sweep.inFlightReviewCount(), 0);
 });

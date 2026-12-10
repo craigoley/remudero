@@ -10,6 +10,7 @@
 // no real mutation run, no real git call — the same testability argument the sibling suite
 // (test/a-ci-skip-guard-can-fire-unconditionally.test.ts) already makes for this file's `io` seam.
 import assert from "node:assert/strict";
+import { availableParallelism } from "node:os";
 import { test } from "node:test";
 
 // @ts-expect-error — this executable .mjs intentionally has no declaration output; the complete
@@ -40,7 +41,9 @@ const {
   inheritedGuardReason,
   classifyGuard,
   prefetchingRunner,
+  ratchetPoolWidth,
 } = workflowGuard as {
+  ratchetPoolWidth(cores?: number): number;
   main(argv: string[], io: Record<string, unknown>): number;
   classifyGuard(
     guard: SkipGuard,
@@ -48,6 +51,7 @@ const {
     suites: string[],
     runSuite: (suite: string) => Verdict,
     apply: (guard: SkipGuard, original: string, fn: (root: string) => GuardResult) => GuardResult,
+    confirm?: (suite: string, root: string) => Verdict,
   ): GuardResult;
   prefetchingRunner(
     runBatch: (batch: string[], root: string, width: number) => Array<Verdict | null>,
@@ -340,6 +344,68 @@ test("a guard mutation batch runs side by side yet names the FIRST catcher in su
   runner.reset();
   runner.run("test/b.test.ts", suites, "/scratch");
   assert.deepEqual(calls.at(-1)?.batch, suites.slice(1), "after a reset nothing is reused, and a run starts at the suite asked for");
+});
+
+test("a load-induced failure under the mutant is re-run alone and does not make the guard covered", () => {
+  const suites = ["test/a.test.ts", "test/b.test.ts", "test/c.test.ts"];
+  const apply = (_g: SkipGuard, _t: string, fn: (root: string) => GuardResult) => fn("/mutant");
+  const confirmed: Array<[string, string]> = [];
+  // a and c fail in the loaded pool; alone, only c fails again. b passes throughout.
+  const out = classifyGuard(
+    GUARD_A, "unused", suites,
+    (suite) => ({ failed: suite !== "test/b.test.ts" }),
+    apply,
+    (suite, root) => { confirmed.push([suite, root]); return { failed: suite === "test/c.test.ts" }; },
+  );
+  assert.deepEqual(out, { covered: true, by: "test/c.test.ts" }, "the load-induced catch by a is skipped; c reproduces alone");
+  assert.deepEqual(confirmed, [["test/a.test.ts", "/mutant"], ["test/c.test.ts", "/mutant"]], "each catch is re-run alone in the mutant's own tree");
+  const none = classifyGuard(GUARD_A, "unused", suites, () => ({ failed: true }), apply, () => ({ failed: false }));
+  assert.deepEqual(none, { covered: false, by: undefined }, "no catch reproduces alone, so the guard stays uncovered");
+  const unmeasured = classifyGuard(GUARD_A, "unused", suites, () => ({ failed: true }), apply, () => ({ failed: undefined }));
+  assert.equal(unmeasured.covered, false, "a confirming run with no verdict never covers the guard");
+});
+
+test("a catch that reproduces when the suite is re-run alone still covers the guard", () => {
+  const suites = ["test/a.test.ts", "test/b.test.ts"];
+  const apply = (_g: SkipGuard, _t: string, fn: (root: string) => GuardResult) => fn("/mutant");
+  const confirmed: string[] = [];
+  const out = classifyGuard(
+    GUARD_A, "unused", suites,
+    (suite) => ({ failed: suite === "test/a.test.ts" }),
+    apply,
+    (suite) => { confirmed.push(suite); return { failed: true }; },
+  );
+  assert.deepEqual(out, { covered: true, by: "test/a.test.ts" });
+  assert.deepEqual(confirmed, ["test/a.test.ts"], "only the catching suite pays for the re-run");
+});
+
+test("ratchetPoolWidth returns one less than the core count and never less than one", () => {
+  assert.equal(ratchetPoolWidth(4), 3);
+  assert.equal(ratchetPoolWidth(16), 15);
+  assert.equal(ratchetPoolWidth(2), 1);
+  assert.equal(ratchetPoolWidth(1), 1, "a single core still runs one suite at a time");
+  assert.equal(ratchetPoolWidth(0), 1);
+  assert.equal(ratchetPoolWidth(), Math.max(1, availableParallelism() - 1), "omitted, it reads the host's core count");
+});
+
+test("the default suite-pool width is the host core count less one", () => {
+  const widths: number[] = [];
+  const text = "jobs:\n  j:\n    steps:\n      - run: |\n          if [ \"$A\" ]; then\n            exit 0\n          fi\n";
+  const code = main([], {
+    readCi: () => text,
+    readBaseline: () => ({ guards: {} }),
+    suites: () => ["test/a.test.ts"],
+    classify: () => ({ covered: true, by: "test/a.test.ts" }),
+    createScratch: () => ({ root: "/scratch", cleanup: () => {} }),
+    runBatch: (batch: string[], _root: string, width: number) => (widths.push(width), batch.map(() => ({ failed: false }))),
+    resolveMergeBase: () => "0".repeat(40),
+    readCiAtBase: () => text,
+    writeBaseline: () => {},
+    log: () => {},
+    err: (message: string) => assert.fail(message),
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(widths, [Math.max(1, availableParallelism() - 1)], "no width injected: the pool leaves one core free");
 });
 
 test("a guard mutation batch member with no verdict is unmeasured, never green", () => {

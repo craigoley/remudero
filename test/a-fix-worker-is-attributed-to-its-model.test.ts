@@ -25,8 +25,11 @@ import type { SpawnWorkerArgs, WorkerResult, WorkerSelectionAssignment } from ".
 const MOUNT: Mount = { model: "sonnet", effort: "high", maxTurns: 20, contextBudget: 120000 };
 
 // The strike's commit preflight typechecks `worktreePath` (this checkout) after waiting up to 45 minutes for a host
-// test slot, far past the per-test timeout. Refusing the slot makes the preflight record `skipped` at once.
-const NO_HOST_TYPECHECK = { testSlot: { privateParentPolicy: "require-entry-protection" as const } };
+// test slot, far past the per-test timeout. A typecheck port that did not run makes the preflight record `skipped` at once.
+const NO_HOST_TYPECHECK = {
+  typecheck: async () => ({ status: null, output: "typecheck NOT_RUN (no host slot in this fixture)", timedOut: false }),
+  testSlot: { privateParentPolicy: "require-entry-protection" as const },
+};
 
 function assignment(id: string): WorkerSelectionAssignment {
   return {

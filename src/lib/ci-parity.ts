@@ -1871,6 +1871,13 @@ export const CI_PARITY_TABLE: CiParityEntry[] = [
       "under load; the local suite already runs each added file once, and the screen's window is CI's own wait",
   },
   {
+    job: "workflow-guard-mutation",
+    mirrored: false,
+    reason:
+      "W1-T16491 — GitHub-only: it mutates each ci.yml skip guard and reruns the ci.yml-reading suites when a pull " +
+      "request changes ci.yml; it left ci-shard (1/8) for its own bound, and the local suite already runs those suites once",
+  },
+  {
     job: "flake-retry-aggregate",
     mirrored: false,
     reason:

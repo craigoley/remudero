@@ -1,0 +1,10 @@
+# P66 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# A dispatch-claim module now exists; whether hand-branch lanes take a claim is unverified.
+id: P66
+title: 'Two authoring lanes draw from one board with no claim primitive, so one task id is worked twice'
+status: open
+falsifier: 'grep: handBranchClaim in src/lib/dispatch-claim.ts'
+source: 'R42 mint'

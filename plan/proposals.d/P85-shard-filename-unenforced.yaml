@@ -1,0 +1,10 @@
+# P85 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# The four NEW-1* files and one three-record shard persist.
+id: P85
+title: 'The shard filename convention is enforced by no gate, so any filer can write an invisible shard'
+status: open
+falsifier: 'grep: misnamedShard in src/lib/task-linter.ts'
+source: 'R94 mint; DEBT (15)'

@@ -9,7 +9,7 @@ import { loadPlan } from "#src/lib/plan.js";
 import { runDaemon } from "#src/lib/daemon.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
-const names = ["dispatchSelectionLedgerUnion", "terminalUnionScans", "mergeLogEvidenceByRoot",
+const names = ["dispatchSelectionLedgerUnion", "ledgerDayRows", "terminalUnionScans", "mergeLogEvidenceByRoot",
   "dispatchFilingCache", "baseReproductionHostCache"];
 const at = (offset: number) => new Date(Date.now() - 60_000 + offset).toISOString();
 

@@ -32,6 +32,8 @@ import { bearerTokenId } from "./panel-actions.js";
 import type { LastSeenStore } from "./last-seen.js";
 import { buildRecapEvents, type RecapEvent } from "./recap.js";
 import { computeGlanceSpend, type GlanceSpend } from "./glance.js";
+import { readLedgerDayRows } from "./ledger-day-rows.js";
+import { dirname } from "node:path";
 import { FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_HELD_PASS_STEPS, REVIEW_RUN_SETTLED_STEPS, reviewRowNamesRun } from "./sweep.js";
 import { REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { deriveBlockedPrSections, type BlockedPrBlocker, type MergeHeldRow } from "./status-board.js";
@@ -162,6 +164,9 @@ interface BoardComputeOptions {
   projectCatalog?: (deps: BoardDeps, catalog: BoardCatalogContext) => Map<string, StatusProjection>;
   /** W1-T14410: called after each part (project, rows, sections, queue), so a caller can time the parts. */
   lap?: (part: string) => void;
+  /** W1-T14632: `deps.readLedger` is the snapshot cache's live tail, not a caller's own rows, so today's spend is
+   *  read from every rotation of the day as with the default reader. */
+  readsLiveTail?: boolean;
 }
 
 interface PrQueueIndexRead {
@@ -409,6 +414,13 @@ function derivePrQueue(
   return { complete: true, rows };
 }
 
+/** W1-T14632: the glance spend, today's figure read from every rotation of the day when the snapshot read the live
+ *  ledger itself (the default reader or the cache's tail); a caller injecting `readLedger` keeps its rows' figure. */
+function glanceSpendFor(deps: BoardDeps, lines: ReadonlyArray<Record<string, unknown>>, nowMs: number, readsLiveTail: boolean): GlanceSpend {
+  if (deps.readLedger !== undefined && !readsLiveTail) return computeGlanceSpend(lines, nowMs);
+  return computeGlanceSpend(lines, nowMs, readLedgerDayRows(dirname(deps.ledgerPath), nowMs).rows);
+}
+
 /** Join projectPlan's unchanged merge-state projections with plan title/risk and ledger
  *  lastActivityAt to produce BoardRows (W1-T157; see {@link BoardRow}). */
 export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptions = {}): BoardSnapshot {
@@ -487,7 +499,7 @@ export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptio
     github_unreachable,
     ...(githubFactsAgeMs !== undefined ? { github_facts_age_ms: githubFactsAgeMs, github_facts_status: safeFactsStale(effectiveDeps.github) ? "stale" : "fresh" } : {}),
     counts: summarizeCounts(tasks, github_unreachable),
-    spend: computeGlanceSpend(lines, now()),
+    spend: glanceSpendFor(deps, lines, now(), options.readsLiveTail === true),
     tasks,
     blockedPrs,
     blockedPrsUnverifiedReason,
@@ -794,6 +806,7 @@ export function createBoardSnapshotCache(): BoardSnapshotCache {
       const snapshot = computeBoardSnapshot(
         { ...deps, readLedger },
         {
+          readsLiveTail: deps.readLedger === undefined,
           lastGoodPrQueueAt,
           prQueueIndex,
           reuseProjection: (task: Task) => {

@@ -44,7 +44,7 @@
     "lint-plan": "tsx src/run-task.ts lint-plan",
     "lint-plan:offline": "node --import tsx scripts/lint-plan-offline.mjs",
     "lint-plan:fast": "node --import tsx scripts/lint-plan-offline.mjs --base origin/main --merge-base",
-    "depcruise": "node .dependency-cruiser.cjs src",
+    "depcruise": "depcruise src --config .dependency-cruiser.cjs",
     "cycle-ratchet": "node scripts/cycle-ratchet.mjs",
     "jscpd": "jscpd src scripts --config .jscpd.json",
     "claims": "node scripts/claims-check.mjs",
@@ -121,11 +121,11 @@
     "changelog": "commit-and-tag-version"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.337",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@swc/core": "^1.16.22",
+    "@swc/core": "^1.16.30",
     "acorn": "8.19.0",
-    "playwright": "^1.65.1",
+    "playwright": "^1.65.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "yaml": "^2.9.1",
@@ -138,7 +138,7 @@
     "@stryker-mutator/core": "^9.6.1",
     "@types/node": "^24.19.1",
     "commit-and-tag-version": "^13.5.0",
-    "dependency-cruiser": "18.8.0",
+    "dependency-cruiser": "18.9.0",
     "fast-check": "^4.11.0",
     "jscpd": "^5.4.3"
   },

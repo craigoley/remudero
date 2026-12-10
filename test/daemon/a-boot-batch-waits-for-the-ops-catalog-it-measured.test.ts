@@ -20,6 +20,7 @@ import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { daemonCommand } from "#test/helpers/run-task-daemon.js";
+import { setProcessEnv } from "#test/helpers/process-env.js";
 
 const OPS_TASK = "OPS-T1", PUBLIC_TASK = "PUBLIC-T1";
 const REPOSITORY = "fixture-private/ops";
@@ -69,7 +70,7 @@ function coldCatalog(t: TestContext) {
     [`${prefix}/git/blobs/${blob}`, { sha: blob, encoding: "base64", size: Buffer.byteLength(opsText), content: Buffer.from(opsText).toString("base64") }],
   ]);
   const shim = ghShim([{ when: "", exit: 97 }], { kind: "ops-cold-batch", parent: home });
-  t.mock.property(process, "env", { ...process.env, HOME: home, PATH: `${shim.dir}:${process.env.PATH ?? ""}` });
+  setProcessEnv(t, { HOME: home, PATH: `${shim.dir}:${process.env.PATH ?? ""}` });
   const answer = deferredAnswer();
   let now = Date.now();
   const start = async (verify: (plan: Plan, wired: DaemonDeps) => Promise<void>) => {
@@ -346,7 +347,7 @@ test("W1-T14707 criterion 3: a post-wait PAUSE read bypasses the production host
   writeFileSync(anchorPath, "rmd-pause hold 42@other-host 2026-10-09T00:00:00Z\nsession: session-42\nreason: maintenance\nexpires: indefinite\n");
   writeFileSync(join(bin, "git"), `#!/bin/sh\nshift 2\necho "$*" >> "${calls}"\ncase "$1" in ls-remote) cat "${answerPath}";; cat-file) cat "${anchorPath}";; esac\n`);
   chmodSync(join(bin, "git"), 0o755);
-  t.mock.property(process, "env", { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` });
+  setProcessEnv(t, { PATH: `${bin}:${process.env.PATH ?? ""}` });
   const deps = realSharedPauseGitDeps(root, sharedPauseReadCache(root, { dir: join(root, "cache"), originUrl: "https://fixture.invalid/core.git" }));
   t.after(() => disposeSharedPauseRefresh(deps));
 

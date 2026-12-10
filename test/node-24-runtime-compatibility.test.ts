@@ -1,4 +1,4 @@
-// @census-reads: src/ scripts/ bin/ test/ — every tracked spawn and Worker site it scans for the Node 24 runtime shapes.
+// @census-reads: src/ scripts/ bin/ test/ — every tracked spawn and Worker site it scans for the Node 24 runtime shapes, and every test for a process.env reassignment.
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -13,6 +13,7 @@ import { parseWhitelistedProof } from "../src/lib/review.js";
 import { newTestCoverage } from "../scripts/coverage-merge-ratchet.mjs";
 // @ts-expect-error The flake-retry wrapper is an executable .mjs module outside tsconfig.
 import { withTapReporter } from "../scripts/test-with-retry.mjs";
+import { keepProcessEnv, setProcessEnv } from "#test/helpers/process-env.js";
 
 // W1-T5882: the behaviour Node 22.22.3 gave this repo for free and Node 24.21.0 does not. Each test
 // below is written to hold on BOTH runtimes, so the fixes land while CI still runs 22 and the pin
@@ -124,4 +125,45 @@ test("W1-T5882: a ledger row carrying U+2028 reads as one row", async () => {
   for await (const line of ndjsonLines(Readable.from(chunks))) lines.push(line);
   assert.deepEqual(lines.map((line) => (JSON.parse(line) as { step: string }).step), ["a", "é→", "crlf", "tail"]);
   assert.equal((JSON.parse(lines[0]!) as { note: string }).note, "line para end");
+});
+
+// W1-T16486: Node 24.23.0 (nodejs/node#65325, regression nodejs/node#66882) builds a child's default env
+// from the ORIGINAL environment block, so a PATH shim put on a REASSIGNED process.env never reaches gh or
+// git. A test changes process.env in place through #test/helpers/process-env.js instead.
+const REASSIGNS_PROCESS_ENV = [
+  /\bprocess\.env\s*=(?!=)/,
+  /\.property\(\s*process\s*,\s*["'`]env["'`]/,
+  /defineProperty\(\s*process\s*,\s*["'`]env["'`]/,
+];
+const reassignsProcessEnv = (text: string): boolean => REASSIGNS_PROCESS_ENV.some((pattern) => pattern.test(text));
+
+test("W1-T16486 criterion 1: an in-place env change reaches a child process and is undone when the test ends", async (t) => {
+  const before = process.env.RMD_PROCESS_ENV_PROBE;
+  await t.test("set", (inner) => {
+    setProcessEnv(inner, { RMD_PROCESS_ENV_PROBE: "first" });
+    setProcessEnv(inner, { RMD_PROCESS_ENV_PROBE: "second" });
+    assert.equal(execFileSync("sh", ["-c", 'printf %s "$RMD_PROCESS_ENV_PROBE"'], { encoding: "utf8" }), "second");
+  });
+  assert.equal(process.env.RMD_PROCESS_ENV_PROBE, before, "the FIRST snapshot is restored, in place");
+  await t.test("keep", (inner) => {
+    keepProcessEnv(inner);
+    process.env.RMD_PROCESS_ENV_PROBE_ADDED = "x";
+  });
+  assert.equal("RMD_PROCESS_ENV_PROBE_ADDED" in process.env, false, "a key added during the test is removed");
+});
+
+test("W1-T16486 criterion 2: no test or test helper reassigns process.env", () => {
+  const self = "test/node-24-runtime-compatibility.test.ts";
+  const files = execFileSync("git", ["ls-files", "test"], { cwd: REPO_ROOT, encoding: "utf8" })
+    .split("\n").filter((f) => /\.(ts|mts|mjs|js)$/.test(f) && f !== self);
+  assert.ok(files.length > 1000, `the census must read the real test tree, saw ${files.length} files`);
+  const offenders = files.filter((f) => reassignsProcessEnv(readFileSync(join(REPO_ROOT, f), "utf8")));
+  assert.deepEqual(offenders, [], "change process.env in place with setProcessEnv/keepProcessEnv from #test/helpers/process-env.js");
+});
+
+test("W1-T16486 criterion 3: the process.env reassignment scan names each reassigning form and passes in-place writes", () => {
+  assert.equal(reassignsProcessEnv("process.env = saved;"), true);
+  assert.equal(reassignsProcessEnv('t.mock.property(process, "env", { ...process.env, A: "1" });'), true);
+  assert.equal(reassignsProcessEnv('Object.defineProperty(process, "env", { value: {} });'), true);
+  assert.equal(reassignsProcessEnv('process.env.PATH = "/x"; if (process.env === saved) {}'), false);
 });

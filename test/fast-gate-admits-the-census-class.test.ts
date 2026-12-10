@@ -371,8 +371,8 @@ test("package.json: the seven pre-existing FAST_GATE_STEPS commands retain their
   // assertion guards is that the CENSUS ADMISSION did not disturb the pre-existing steps; a
   // later, deliberate scope change to one of them is a different thing and is recorded here.
   assert.equal(pkg.scripts["jscpd"], "jscpd src scripts --config .jscpd.json");
-  // W1-T10946 runs the same full-source rules through bounded AST extraction.
-  assert.equal(pkg.scripts["depcruise"], "node .dependency-cruiser.cjs src");
+  // W1-T16488: dependency-cruiser's own CLI, which bounds syntax-tree retention itself since 18.9.0.
+  assert.equal(pkg.scripts["depcruise"], "depcruise src --config .dependency-cruiser.cjs");
   assert.equal(pkg.scripts["api-client:check"], "node scripts/generate-api-client.mjs --check");
   assert.equal(pkg.scripts["no-hand-rolled-fetch:check"], "node scripts/no-hand-rolled-fetch-check.mjs");
 });

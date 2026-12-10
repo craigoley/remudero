@@ -144,8 +144,9 @@ test("scope amendment production ports commit only the shard and resume from led
 });
 
 test("scope amendment failures retain the scope escalation fallback", async () => {
-  for (const mode of ["unchanged", "body-unreadable", "diff-unreadable", "write-failed"] as const) {
-    const f = fixture("REPORT\nFIX_OUTCOME: NEEDS_SCOPE src/absent.ts", mode === "unchanged" ? "" : "src/absent.ts");
+  // W1-T15484: an unedited path is judged on the request, so "unchanged" no longer refuses as path-not-changed.
+  for (const mode of ["body-unreadable", "diff-unreadable", "write-failed"] as const) {
+    const f = fixture("REPORT\nFIX_OUTCOME: NEEDS_SCOPE src/absent.ts", "src/absent.ts");
     if (mode === "body-unreadable") f.opts.deps.fetchPrBody = async () => { throw new Error("body unavailable"); };
     if (mode === "diff-unreadable") {
       const spawn = f.opts.deps.spawn;

@@ -16,7 +16,8 @@
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { readLedgerDayRows } from "./ledger-day-rows.js";
 import { parseArgs } from "node:util";
 import { deriveRuntimePins, type RuntimePins } from "./benchmark-aa-readiness.js";
 import type { BenchmarkRevisionPin, BenchmarkStackEvidence } from "./benchmark-run.js";
@@ -40,7 +41,6 @@ import { replayOptIn } from "./replay-harness.js";
 import type { SkillEvalSpendFit } from "./skill-eval-auto.js";
 import { runSkillEval, selectHeldOutTasks, SKILL_EVAL_ATTEMPTABLE_TASK_TYPES, SKILL_EVAL_STEPS, type SkillEvalRunInput,
   type SkillEvalVerdictReason } from "./skill-eval.js";
-import { readLedgerLines } from "./status.js";
 import { deriveDayCostUsd, deriveDayUnpricedRows, deriveDayUnpricedSpendBound } from "./sweep.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, skillFileStagedAtMs, type InjectableSkill } from "./skill-workshop.js";
 import { withTempDir } from "./tmp.js";
@@ -268,7 +268,7 @@ export async function evaluateStagedSkillDraft(proposalId: string, approval: Ski
 
 /**
  * W1-T13861: the spend reading the auto pass checks before it claims a draft. The day's ledgered cost and its
- * unpriced rows are the cost governor's own reading (live ledger), with the unpriced rows' bound from the same lines
+ * unpriced rows are the cost governor's own reading (every ledger file of today, W1-T14632), with the unpriced rows' bound from the same lines
  * (W1-T14631); the ceiling is the effective one (the state/
  * override within the committed bound, else plan/policy.yaml). The cash allowance is read only for a stack that
  * bills cash, and observing it reserves nothing.
@@ -276,8 +276,8 @@ export async function evaluateStagedSkillDraft(proposalId: string, approval: Ski
 export function readSkillEvalSpendFit(config: Config, pin: Pick<SkillEvalRunInput["stack"]["pin"], "billing" | "model">,
   clock: Clock, policy: Policy): SkillEvalSpendFit {
   const nowMs = clock.now();
-  // ledger-read-intent: live
-  const lines = readLedgerLines(ledgerPathFor(config));
+  // W1-T14632: today's rows from every rotation cut today and the live file (ledger-read-intent: union).
+  const { rows: lines } = readLedgerDayRows(dirname(ledgerPathFor(config)), nowMs);
   const bound = deriveDayUnpricedSpendBound(lines, nowMs);
   const fit: SkillEvalSpendFit = { dayCostUsd: deriveDayCostUsd(lines, nowMs), unpricedRows: deriveDayUnpricedRows(lines, nowMs),
     ...("boundUsd" in bound ? { unpricedBoundUsd: bound.boundUsd, unpricedBound: bound.steps } : {}),
