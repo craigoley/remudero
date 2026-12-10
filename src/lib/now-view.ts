@@ -470,11 +470,13 @@ export function assembleNowView(input: {
   health: NowHealth;
   decisions: NowDecisionsData;
   nowMs: number;
+  /** Each task's newest changed row time of any step, when the caller holds it already (the store's projection); else read off `rows`. */
+  activity?: ReadonlyMap<string, string>;
 }): NowViewData {
   const { snapshot } = input;
   const groups = groupNowBoard(snapshot.tasks);
   const shown = new Set([...groups.running, ...groups.needsYou, ...groups.blocked, ...groups.queued.slice(0, NOW_QUEUED_ROWS)]);
-  const activity = changedActivityByTask(input.rows);
+  const activity = input.activity ?? changedActivityByTask(input.rows);
   const tasks = byRecency(snapshot.tasks.filter((t) => shown.has(t.taskId)).map((t) => {
     const row: BoardRow = { ...t };
     const at = activity.get(t.taskId);
@@ -1455,6 +1457,8 @@ export function createNowView(opts: NowViewOptions): {
      */
     boardNewestTs?: string | null;
     snapshot?: BoardSnapshot;
+    /** W1-T14398: each task's newest changed row time of any step, from the store's `task_activity` projection. */
+    activity?: ReadonlyMap<string, string>;
     decisions?: NowDecisionsData;
     body?: { key: string; data: NowViewData; sources: ViewSource[] };
   }
@@ -1548,7 +1552,8 @@ export function createNowView(opts: NowViewOptions): {
         { catalog: b.catalog ?? null, reuseProjection: (task) => projections.get(task.id), lap: decisionsLap(instance.name, "snapshot"),
           ...(projectionKey !== undefined ? { projectCatalog: (deps, catalog) => h.opsMemo(deps, catalog, projectionKey, github) } : {}) });
       // The fact store keeps only the steps a reader decides on; a task's newest row of any step is legacy's sort time.
-      const activity = readTaskActivity(b.db);
+      // The projection skips a sweep repeat as `changedActivityByTask` does, so the assemble stage dates the shown tasks by it too.
+      const activity = b.activity = readTaskActivity(b.db);
       for (const t of b.snapshot.tasks) {
         // An ops row is publicOpsTaskFields' whitelist (W1-T12211): no join may add a field, or a sort key, to it.
         if (t.catalog === "ops") continue;
@@ -1565,7 +1570,7 @@ export function createNowView(opts: NowViewOptions): {
     ["decisions", (instance, b) => void (b.decisions = decisionsOf(instance, b.db, b.snapshot!, b.rows!, b.index!, b.now, b.h!.gateway.github, b.plan, b.keys, b.state.generation, b.catalog))],
     ["assemble", (instance, b) => {
       const { h, snapshot, rows, now, state } = b as Required<NowBuild>;
-      const data = assembleNowView({ instance: instance.name, snapshot, rows, plan: b.plan!, recent: recentActivityEntries(h.recent, 20), health: h.probe!.health, decisions: b.decisions!, nowMs: now });
+      const data = assembleNowView({ instance: instance.name, snapshot, rows, plan: b.plan!, recent: recentActivityEntries(h.recent, 20), health: h.probe!.health, decisions: b.decisions!, nowMs: now, ...(b.activity!.size > 0 ? { activity: b.activity! } : {}) });
       Object.assign(h, { generation: state.generation, planKey: b.keys.plan, at: now, decisionsKey: b.keys.decisions });
       shown.set(data, { catalog: b.catalog, plan: b.plan!, planKey: b.keys.plan, gateway: b.gateway!, probe: h.probe!, builtMs: now, members: nowCountMembers(snapshot.tasks), spend: dayCostRows(rows, now),
         sortedBy: new Map(snapshot.tasks.map((t) => [t.taskId, t.lastActivityAt])), disposedAt: new Map(snapshot.prQueue.rows.map((r) => [r.prNumber, r.observedAt])), credit: h.board.creditRead() });
