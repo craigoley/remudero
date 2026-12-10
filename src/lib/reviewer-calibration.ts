@@ -44,11 +44,12 @@ import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
 import { judgeInstanceLiveness, LIVENESS_WINDOW_MS } from "./fleet-liveness.js";
 import type { UsageSnapshot } from "./headroom.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
-import { REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_STEP_PREFIX, REVIEWER_SHADOW_VERDICT_STEP } from "./reviewer-health.js";
+import { loadReviewerHealthState, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_STEP_PREFIX, REVIEWER_SHADOW_VERDICT_STEP, reviewerHealthStatePath } from "./reviewer-health.js";
 import { buildEvalCard, protocolHash, type EvalCard, type EvalCardTrial } from "./eval-card.js";
 import { replayIdleGate, type ReplayIdleSignal } from "./golden-corpus.js";
 import { seedOf, seededRandom } from "./knowledge-value.js";
 import { wilsonInterval } from "./model-drift.js";
+import { providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
 import { MERGE_MIXING_VARIANCE, mergeDifferenceSequence } from "./sequential-test.js";
 import { isVerdictOutcomeKind, VERDICT_OUTCOME_STEP, type VerdictOutcomeKind } from "./verdict-calibration.js";
 
@@ -218,6 +219,17 @@ export function reviewedByModel(row: Record<string, unknown>): CalibrationModel 
   return isWorkerProviderId(provider) && typeof requestedModel === "string" && requestedModel !== "" ? { provider, model: requestedModel } : undefined;
 }
 
+/** W1-T16293: the model that SERVED a `review.posted` row's review, as reviewer-health counts it: the provenance's routed
+ *  model, else its served model, else its requested one, under the provider. A Codex review's requested model is its
+ *  mount's Claude alias, so the requested model alone names two Codex models as one arm. */
+export function evaluatorModel(row: Record<string, unknown>): CalibrationModel | undefined {
+  const provenance = row.evaluator_provenance;
+  if (provenance === null || typeof provenance !== "object") return undefined;
+  const { provider, routedModel, servedModel, requestedModel } = provenance as Record<string, unknown>;
+  const model = [routedModel, servedModel, requestedModel].find((m): m is string => typeof m === "string" && m !== "");
+  return isWorkerProviderId(provider) && model !== undefined ? { provider, model } : undefined;
+}
+
 /** What the pass reads off the ledger: the outcome rows, the passing review of each head, and the models under test. */
 export interface CalibrationInputs {
   outcomes: CalibrationOutcomeInput[];
@@ -245,7 +257,7 @@ export function calibrationInputsFromRows(rows: ReadonlyArray<Record<string, unk
       continue;
     }
     if (row.step !== "review.posted") continue;
-    const model = reviewedByModel(row);
+    const model = evaluatorModel(row);
     if (model !== undefined && typeof row.ts === "string" && Date.parse(row.ts) >= since) models.set(modelKey(model), model);
     if (row.state !== "success" || typeof row.head_sha !== "string" || typeof row.pr_url !== "string") continue;
     const risk = typeof row.run_id === "string" ? riskByRun.get(row.run_id) : undefined;
@@ -562,6 +574,79 @@ export function calibrationEvalCard(epoch: CalibrationEpoch, runs: readonly Cali
   });
 }
 
+// ── Models under an open divergence incident (W1-T16293) ─────────────────────────────────────
+
+/** An open model-divergence incident as the pass reads it: the diverged model, and the baseline models it was judged against. */
+export interface CalibrationDivergenceIncident {
+  id: string;
+  model: string;
+  /** `null` when the incident names no provider, so the model matches under any. */
+  provider: string | null;
+  baselineModels: string[];
+}
+
+/** The open model-divergence incidents in `state/reviewer-health.json`. A file that cannot be read yields none, and says
+ *  why on stderr: calibration then proceeds exactly as with no incident. Never rejects. */
+export function readDivergenceIncidents(stateDir: string, load: typeof loadReviewerHealthState = loadReviewerHealthState): CalibrationDivergenceIncident[] {
+  let incidents: Record<string, unknown>;
+  try {
+    incidents = load(reviewerHealthStatePath(stateDir)).modelIncidents ?? {};
+  } catch (error) {
+    console.error(JSON.stringify({ event: "reviewer.calibration_incidents_unreadable", reason: String((error as Error)?.message ?? error) }));
+    return [];
+  }
+  return Object.values(incidents).flatMap((entry) => {
+    const { id, model, provider, evidence } = (entry ?? {}) as Record<string, unknown>;
+    if (typeof id !== "string" || typeof model !== "string") return [];
+    const baseline = ((evidence ?? {}) as { baseline?: { models?: unknown } }).baseline?.models;
+    const baselineModels = Array.isArray(baseline) ? baseline.filter((m): m is string => typeof m === "string" && m !== "") : [];
+    return [{ id, model, provider: typeof provider === "string" ? provider : null, baselineModels }];
+  }).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** Where a model under test stands to an open incident: the diverged model itself, or a baseline model it was judged against. */
+export interface CalibrationIncidentRole {
+  incident: CalibrationDivergenceIncident;
+  role: "diverged" | "baseline";
+}
+
+const sameModel = (m: CalibrationModel, name: string, provider: string | null): boolean => m.model === name && (provider === null || m.provider === provider);
+
+/** The incident `model` is the diverged model of, else the first one it is a baseline of; undefined when it is neither. */
+export function incidentRoleOf(model: CalibrationModel, incidents: readonly CalibrationDivergenceIncident[]): CalibrationIncidentRole | undefined {
+  const diverged = incidents.find((i) => sameModel(model, i.model, i.provider));
+  if (diverged !== undefined) return { incident: diverged, role: "diverged" };
+  const baseline = incidents.find((i) => i.baselineModels.some((name) => name === model.model));
+  return baseline === undefined ? undefined : { incident: baseline, role: "baseline" };
+}
+
+/**
+ * Whether the current epoch must be kept over new escaped defects: a diverged model has a case it has not run, and its
+ * pair with a baseline model is undecided on that case's metric. No count or bound is added: once the pair is decided,
+ * or the diverged model has run every case, the 20-escaped-defect rule applies as it always did.
+ */
+export function incidentHoldsEpoch(
+  epoch: Pick<CalibrationEpoch, "cases">,
+  models: readonly CalibrationModel[],
+  incidents: readonly CalibrationDivergenceIncident[],
+  decisions: readonly CalibrationPairDecision[],
+  done: ReadonlySet<string>,
+): boolean {
+  for (const incident of incidents) {
+    for (const diverged of models.filter((m) => sameModel(m, incident.model, incident.provider))) {
+      const baselines = models.filter((m) => modelKey(m) !== modelKey(diverged) && incident.baselineModels.includes(m.model));
+      for (const baseline of baselines) {
+        for (const metric of ["control-false-fail", "escaped-detection"] as const) {
+          const pair = decisions.find((d) => d.metric === metric && d.pair.includes(modelKey(diverged)) && d.pair.includes(modelKey(baseline)));
+          if (pair === undefined || pair.decided) continue;
+          if (epoch.cases.some((c) => metricOf(c.kind) === metric && !done.has(`${c.caseId}\0${modelKey(diverged)}`))) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // ── The pass ─────────────────────────────────────────────────────────────────────────────────
 
 /** What a case runner returns: the shadow review's verdict, or null with the reason it gave none. */
@@ -592,6 +677,14 @@ export interface ReviewerCalibrationPorts {
   cashCaseReserveUsd: number;
   /** Pacing: the most cases one pass starts. An epoch completes over passes. */
   casesPerPass: number;
+  /** W1-T16293: the open model-divergence incidents. Absent, or with no `capacity`, no model is under an incident. */
+  divergenceIncidents?: () => Promise<CalibrationDivergenceIncident[]>;
+  /** W1-T16293: a provider's live capacity reading, or undefined when unread: what admits a model under an incident. */
+  capacity?: (provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
+  /** W1-T16293: the routing policy's reserve, in percent, that {@link providerEligibility} judges `capacity` against. */
+  reservePercent?: number;
+  /** W1-T16293: the reset-curve timing the auction judges headroom on. */
+  headroomTiming?: () => ProviderHeadroomTiming | undefined;
 }
 
 export interface ReviewerCalibrationPassResult {
@@ -604,6 +697,27 @@ export interface ReviewerCalibrationPassResult {
 
 /** The heads of an epoch's escaped defects, so a later pass can count the new ones. */
 const escapedHeads = (cases: readonly CalibrationCase[]): Set<string> => new Set(cases.filter((c) => c.kind === "escaped-defect").map((c) => c.headSha));
+
+/** Why a model under an open incident is not admitted, or undefined when its provider has subscription headroom above the reserve:
+ *  the auction's own {@link providerEligibility}, with the credits lane not spent (a measurement never spends what a build needs).
+ *  The fleet must be up; it need not be in quiet mode. */
+async function incidentAdmissionRefusal(deps: ReviewerCalibrationPorts, model: CalibrationModel): Promise<{ reason: string; headroomPercent: number | null } | undefined> {
+  const liveness = (await deps.idleSignal()).liveness;
+  if (liveness === undefined) return { reason: "refusing to calibrate: fleet liveness was not measured", headroomPercent: null };
+  if (liveness.state !== "up") return { reason: `refusing to calibrate: the fleet is ${liveness.state}`, headroomPercent: null };
+  const provider = model.provider as WorkerProviderId;
+  const reserve = deps.reservePercent ?? 0;
+  const capacity = await deps.capacity!(provider);
+  if (capacity === undefined) return { reason: `${provider} capacity could not be read`, headroomPercent: null };
+  const eligibility = providerEligibility(capacity, reserve, deps.headroomTiming?.());
+  const where = eligibility.headroomPercent === null ? "no readable window" : `${eligibility.headroomPercent}% remaining`;
+  if (!eligibility.eligible) return { reason: `${provider} is ${eligibility.reason ?? "ineligible"} (${where}, reserve ${reserve}%)`, headroomPercent: eligibility.headroomPercent };
+  if (eligibility.lane !== undefined) {
+    return { reason: `${provider} has no subscription headroom above the reserve (${where}, reserve ${reserve}%); the ${eligibility.lane} lane is not spent on a calibration case`,
+      headroomPercent: eligibility.headroomPercent };
+  }
+  return undefined;
+}
 
 /**
  * W1-T12145 — one calibration pass. Reads or freezes the epoch, runs at most `casesPerPass` case reviews
@@ -638,8 +752,21 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   const known = epoch === undefined ? new Set<string>() : escapedHeads(epoch.cases);
   const fresh = buildCalibrationCases(outcomes, reviewed, "count");
   const newEscaped = fresh.cases.filter((c) => c.kind === "escaped-defect" && !known.has(c.headSha)).length;
+  const allRuns = prior.cases.map(calibrationRunFromRow).filter((r): r is CalibrationRun => r !== undefined);
+  const recordedAll = (n: number) => decidedFromResultRows(prior.results, n);
+  // W1-T16293: a model under an open divergence incident is measured only on the frozen cases, so a new epoch is not frozen
+  // over its unrun cases while its pair with a baseline model is undecided.
+  const incidents = deps.capacity === undefined || deps.divergenceIncidents === undefined ? [] : await deps.divergenceIncidents();
+  let incidentHold = false;
+  if (epoch !== undefined && incidents.length > 0 && newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS) {
+    const held = epoch;
+    const heldRuns = allRuns.filter((r) => r.epoch === held.epoch);
+    incidentHold = incidentHoldsEpoch(held, models, incidents,
+      withRecordedDecisions(calibrationPairDecisions(held, models, heldRuns), recordedAll(held.epoch)),
+      new Set(heldRuns.map((r) => `${r.caseId}\0${r.provider}:${r.model}`)));
+  }
   // The pass that freezes an epoch starts none of its cases: the protocol is registered strictly before the first one.
-  const frozeThisPass = newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS;
+  const frozeThisPass = newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS && !incidentHold;
   if (frozeThisPass) {
     const number = (epoch?.epoch ?? 0) + 1;
     const seed = `${number}:${deps.clock.iso()}`;
@@ -650,15 +777,15 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
     return { epoch: null, ran: 0, refused, scores: [], decisions: [] };
   }
   const current = epoch;
-  const allRuns = prior.cases.map(calibrationRunFromRow).filter((r): r is CalibrationRun => r !== undefined);
   const runs = allRuns.filter((r) => r.epoch === current.epoch);
   const done = new Set(runs.map((r) => `${r.caseId}\0${r.provider}:${r.model}`));
   const nowMs = deps.clock.now();
   // The evaluator cap spans epochs: every cash case of the last 7 days counts, an unread cost at its reservation.
   let cashSpent = allRuns.filter((r) => billingOf(r) === "cash" && Date.parse(r.at) > nowMs - EVALUATOR_CAP_WINDOW_DAYS * DAY_MS)
     .reduce((sum, r) => sum + (r.costUsd ?? deps.cashCaseReserveUsd), 0);
-  const recorded = decidedFromResultRows(prior.results, current.epoch);
+  const recorded = recordedAll(current.epoch);
   const blocked = new Set<"cash" | "subscription">();
+  const blockedIncidentProviders = new Set<string>();
   let decisions = withRecordedDecisions(calibrationPairDecisions(current, models, runs), recorded);
   let ran = 0;
   const startable = frozeThisPass ? 0 : deps.casesPerPass;
@@ -666,9 +793,20 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
     for (const model of models) {
       if (ran >= startable) break;
       const billing = billingOf(model);
-      if (blocked.has(billing) || done.has(`${c.caseId}\0${modelKey(model)}`)) continue;
+      const underIncident = billing === "subscription" ? incidentRoleOf(model, incidents) : undefined;
+      if (done.has(`${c.caseId}\0${modelKey(model)}`)) continue;
+      // A refusal blocks its own lane only: an idle-gate refusal never blocks a model under an incident, nor the reverse.
+      if (underIncident === undefined ? blocked.has(billing) : blockedIncidentProviders.has(model.provider)) continue;
       if (!modelNeedsMetric(model, metricOf(c.kind), decisions, models)) continue;
-      if (billing === "subscription") {
+      if (underIncident !== undefined && deps.capacity !== undefined) {
+        // W1-T16293: admitted on the provider's measured subscription headroom above the reserve, not on a quiet fleet.
+        const why = await incidentAdmissionRefusal(deps, model);
+        if (why !== undefined) {
+          blockedIncidentProviders.add(model.provider);
+          refuse(why.reason, { epoch: current.epoch, billing, provider: model.provider, model: model.model, incident_id: underIncident.incident.id, headroom_percent: why.headroomPercent });
+          continue;
+        }
+      } else if (billing === "subscription") {
         const gate = replayIdleGate(await deps.idleSignal(), IDLE_LIMIT_PCT);
         if (!gate.enabled) {
           blocked.add(billing);
@@ -702,6 +840,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   const scores = models.map((m) => scoreCalibrationModel(m, runs));
   for (const score of scores) {
     const key = `${score.provider}:${score.model}`;
+    const role = incidentRoleOf(score, incidents);
     deps.log({
       // W1-T15450: a pass that started no case scored nothing; a success-shaped row over it hid that calibration never ran.
       step: REVIEW_CALIBRATION_RESULT_STEP, outcome: ran === 0 ? "no-cases" : "scored", epoch: current.epoch, provider: score.provider, model: score.model,
@@ -710,6 +849,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
       stopped: decisions.filter((d) => d.decided && d.pair.includes(key)).map((d) => ({
         pair: d.pair, metric: d.metric, decision: `decided: ${d.better} is right more often`, p_value: d.pValue, cases_spent: d.casesSpent,
       })),
+      ...(role === undefined ? {} : { incident_id: role.incident.id, baseline_models: role.incident.baselineModels }),
     });
   }
   return { epoch: current.epoch, ran, refused, scores, decisions };
@@ -740,6 +880,11 @@ export interface CalibrationWiring {
   casesPerPass: number;
   /** A fresh review attempt id for a case's pull request; a random UUID by default. */
   attemptId?: (prNumber: number) => string;
+  /** W1-T16293: a provider's live capacity reading (the auction's own readers); without it no model is admitted as under an incident. */
+  readCapacity?: (config: Config, provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
+  /** W1-T16293: the routing policy's reserve and the reset-curve timing {@link readCapacity}'s readings are judged on. */
+  reservePercent?: number;
+  headroomTiming?: () => ProviderHeadroomTiming | undefined;
 }
 
 /** The steps a pass reads off the union, in one read. */
@@ -839,5 +984,9 @@ export function calibrationPorts(w: CalibrationWiring): ReviewerCalibrationPorts
     log: w.log,
     cashCaseReserveUsd: w.cashCaseReserveUsd,
     casesPerPass: w.casesPerPass,
+    divergenceIncidents: async () => readDivergenceIncidents(w.stateDir),
+    ...(w.readCapacity === undefined ? {} : { capacity: (provider: WorkerProviderId) => w.readCapacity!(w.config, provider) }),
+    ...(w.reservePercent === undefined ? {} : { reservePercent: w.reservePercent }),
+    ...(w.headroomTiming === undefined ? {} : { headroomTiming: w.headroomTiming }),
   };
 }
