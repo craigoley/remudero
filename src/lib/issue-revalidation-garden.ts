@@ -738,14 +738,11 @@ export interface QueueDispatchStart {
   ts: string;
 }
 
-const NO_START_SUMMARY_RE = /fleet has started no task/;
-const NO_START_NEWEST_RE = /the newest task started at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/;
-
 /** W1-T16311: the newest-start timestamp a W1-T14608 no-start page names, or `undefined` for any other issue: BLOCKED,
  *  task key `daemon`, the "fleet has started no task" summary, and a parseable "the newest task started at <ISO>". PURE. */
 export function noStartPageNewestStart(issue: Pick<RevalidationIssue, "title" | "body">): string | undefined {
-  if (issueEscalationClass(issue) !== "BLOCKED" || issueTaskId(issue) !== "daemon" || !NO_START_SUMMARY_RE.test(issue.title)) return undefined;
-  const at = NO_START_NEWEST_RE.exec(issue.body)?.[1];
+  if (issueEscalationClass(issue) !== "BLOCKED" || issueTaskId(issue) !== "daemon" || !/fleet has started no task/.test(issue.title)) return undefined;
+  const at = /the newest task started at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/.exec(issue.body)?.[1];
   return at !== undefined && Number.isFinite(Date.parse(at)) ? at : undefined;
 }
 
