@@ -41,39 +41,25 @@ const repoRoot = REPO_ROOT;
 const depcruiseBin = join(repoRoot, "node_modules", ".bin", "depcruise");
 const configPath = join(repoRoot, ".dependency-cruiser.cjs");
 
-test("depcruise rejects an unsupported dependency-cruiser version with its diagnostic and exit code 1", () => {
-  // Change only the child's cached manifest, preserving installed bytes and the real CLI entrypoint.
-  const scan = spawnSync(process.execPath, ["-e", `
-    const Module = require("node:module");
-    const { pathToFileURL } = require("node:url");
-    const config = process.argv[1];
-    const manifest = Module.findPackageJSON("dependency-cruiser", pathToFileURL(config));
-    require(manifest).version = "0.0.0-unsupported";
-    process.argv = [process.execPath, config, "src"];
-    Module.runMain(config);
-  `, configPath], { cwd: REPO_ROOT, encoding: "utf8" });
-  assert.equal(scan.error, undefined);
-  assert.equal(scan.signal, null, scan.stderr);
-  assert.equal(scan.status, 1, scan.stderr);
-  assert.equal(scan.stdout, "", "an incompatible version must not produce a successful scan report");
-  const pinned = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")).devDependencies["dependency-cruiser"];
-  assert.match(pinned, /^\d+\.\d+\.\d+$/, "package.json pins dependency-cruiser exactly");
-  assert.ok(scan.stderr.includes(`Error: Architecture integration requires dependency-cruiser ${pinned}; found 0.0.0-unsupported`), scan.stderr);
-});
-
-test("#15177: the architecture scan's version gate is package.json's exact pin, not a literal a bump cannot move", () => {
+test("W1-T16488 criterion 1: npm run depcruise runs dependency-cruiser's own CLI and nothing reaches into its internal modules", () => {
+  const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.scripts.depcruise, "depcruise src --config .dependency-cruiser.cjs");
   const config = readFileSync(configPath, "utf8");
-  assert.doesNotMatch(config, /version !== "\d+\.\d+\.\d+"/, "no hard-coded version comparison");
-  assert.match(config, /require\(join\(__dirname, "package\.json"\)\)\.devDependencies\?\.\["dependency-cruiser"\]/);
+  assert.doesNotMatch(config, /scanArchitecture|require\.main === module/, "the config is a rule set, not a scan program");
+  for (const path of [".dependency-cruiser.cjs", "test/architecture-fitness.test.ts"]) {
+    const text = readFileSync(join(REPO_ROOT, path), "utf8");
+    // Assembled so this assertion does not match its own source line.
+    assert.ok(!text.includes(["src", "extract", ""].join("/")) && !text.includes(["main", "options", ""].join("/")),
+      `${path} must not load dependency-cruiser's internal src/ modules`);
+  }
   const installed = JSON.parse(readFileSync(join(REPO_ROOT, "node_modules", "dependency-cruiser", "package.json"), "utf8")).version;
-  const pinned = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")).devDependencies["dependency-cruiser"];
-  assert.equal(installed, pinned, "the installed dependency-cruiser is the version package.json pins");
+  assert.equal(installed, pkg.devDependencies["dependency-cruiser"], "the installed dependency-cruiser is the version package.json pins");
 });
 
-/** Runs the default architecture integration over the fixture's `src/`. Captures nonzero exits. */
+/** Runs dependency-cruiser's CLI with the repository's rules over the fixture's `src/`. Captures nonzero exits. */
 function runDepcruise(fixtureRoot: string): { status: number; output: string } {
   try {
-    const output = execFileSync(process.execPath, [configPath, "src"], {
+    const output = execFileSync(process.execPath, [depcruiseBin, "src", "--config", configPath], {
       cwd: fixtureRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -127,47 +113,36 @@ test("depcruise over remudero's OWN src tree is clean today (the rule is live, n
   assert.equal(status, 0, `expected remudero's real src/lib to be clean, got ${status}. output:\n${output}`);
 });
 
-function architectureScan(root: string, bounded: boolean) {
-  return spawnSync(process.execPath, ["--max-old-space-size=512",
-    ...(bounded ? [configPath, "src"] : [depcruiseBin, "src", "--config", configPath]),
+/** dependency-cruiser's own CLI with the repository's rules, at the scan's 512 MiB heap bound. */
+function architectureScan(root: string) {
+  return spawnSync(process.execPath, ["--max-old-space-size=512", depcruiseBin, "src", "--config", configPath,
     "--output-type", "json"], {
     cwd: root, encoding: "utf8", timeout: 120_000, maxBuffer: 32 << 20,
     env: { ...process.env, NODE_OPTIONS: "", NODE_V8_COVERAGE: "" },
   });
 }
 
-/** Evidence only: native traversal with one hook on each real SWC parse.
- * "release" clears dependency-cruiser's SWC cache before each parse. "retain" keeps every
- * parsed tree until exit, which is the retention dependency-cruiser 18.8.0 had natively.
- * This child never runs the repository traversal or installs a production preload.
- * The SWC parser, source files, resolver, graph analysis and rules remain native.
+/** Evidence only: the same CLI scan with one hook on each real SWC parse.
+ * "count" counts the parses. "retain" also keeps every parsed tree until exit, which is the
+ * retention dependency-cruiser 18.8.0 had natively. It loads no dependency-cruiser internals.
  */
-function nativeReferenceScan(root: string, hook: "release" | "retain" = "release") {
+function hookedScan(root: string, hook: "count" | "retain") {
   return spawnSync(process.execPath, ["--max-old-space-size=512", "-e", `
     (async () => {
-      const { createRequire, findPackageJSON } = require("node:module");
-      const { dirname, join } = require("node:path");
+      const { createRequire } = require("node:module");
       const { pathToFileURL } = require("node:url");
       const [config, cli] = process.argv.slice(1);
-      const localRequire = createRequire(config);
-      const packageRoot = dirname(findPackageJSON("dependency-cruiser", pathToFileURL(config)));
-      const swc = localRequire("@swc/core");
-      const { clearCache } = await import(pathToFileURL(join(packageRoot,
-        "src/extract/swc/parse.mjs")).href);
+      const swc = createRequire(config)("@swc/core");
       const parse = swc.parseFileSync;
       const retained = [];
-      let releases = 0;
+      let parses = 0;
       swc.parseFileSync = function (...args) {
-        if (process.env.RMD_SWC_HOOK === "retain") {
-          const tree = Reflect.apply(parse, this, args);
-          retained.push(tree);
-          return tree;
-        }
-        clearCache();
-        releases++;
-        return Reflect.apply(parse, this, args);
+        parses++;
+        const tree = Reflect.apply(parse, this, args);
+        if (process.env.RMD_SWC_HOOK === "retain") retained.push(tree);
+        return tree;
       };
-      process.on("exit", () => console.error("Native reference SWC cache releases: " + releases));
+      process.on("exit", () => console.error("Hooked SWC parses: " + parses));
       process.argv = [process.execPath, cli, "src", "--config", config, "--output-type", "json"];
       await import(pathToFileURL(cli).href);
     })().catch(error => { console.error(error); process.exitCode = 1; });
@@ -183,96 +158,123 @@ function graphPopulation(output: string) {
     rules: graph.summary.ruleSetUsed, folders: graph.folders };
 }
 
-test("W1-T10946: the default full-source architecture scan completes within its unchanged heap bound", (t) => {
-  const scan = spawnSync("npm", ["run", "--silent", "depcruise", "--", "--output-type", "json"], {
+let defaultScanResult: ReturnType<typeof spawnSync> | undefined;
+/** `npm run depcruise` over the real source at 512 MiB, run once for the suites that read it. */
+function defaultScan() {
+  defaultScanResult ??= spawnSync("npm", ["run", "--silent", "depcruise", "--", "--output-type", "json"], {
     cwd: REPO_ROOT, encoding: "utf8", timeout: 120_000, maxBuffer: 32 << 20,
     env: { ...process.env, NODE_OPTIONS: "--max-old-space-size=512", NODE_V8_COVERAGE: "" },
   });
+  return defaultScanResult as { error?: Error; status: number | null; stdout: string; stderr: string };
+}
+
+test("W1-T10946: the default full-source architecture scan completes within its unchanged heap bound", () => {
+  const scan = defaultScan();
   assert.equal(scan.error, undefined);
   assert.equal(scan.status, 0, scan.stderr);
-  assert.match(scan.stderr, /AST retention window: 1 file/);
+  assert.ok(JSON.parse(scan.stdout).modules.length > 600, "the full source graph was scanned");
+});
+
+test("W1-T16488 criterion 2: the default full-source scan loads SWC and matches a scan that counts every SWC parse", (t) => {
+  const scan = defaultScan();
+  assert.equal(scan.status, 0, scan.stderr);
   assert.match(JSON.parse(scan.stdout).summary.environment.transpilersFound
     .find((parser: { name: string }) => parser.name === "swc").currentVersion, /^@swc\/core@/,
   "the configured SWC parser must actually load; package availability alone permits Acorn fallback");
-  const native = architectureScan(REPO_ROOT, false);
-  t.diagnostic(`512 MiB, unmodified native: ${native.status}/${native.signal}\n${native.stderr}`);
-  assert.equal(native.error, undefined);
-  if (native.status === 0) {
-    assert.deepEqual(graphPopulation(scan.stdout), graphPopulation(native.stdout));
-  } else {
-    assert.equal(native.signal, "SIGABRT", native.stderr);
-    assert.match(native.stderr, /heap out of memory|Reached heap limit/);
-  }
-  // An OOM has no complete graph. Always require a separate complete native
-  // reference, including on that path; accepting the bounded output alone is vacuous.
-  const reference = nativeReferenceScan(REPO_ROOT);
-  t.diagnostic(`512 MiB, native cache-release reference: ${reference.status}/${reference.signal}\n${reference.stderr}`);
+  const reference = hookedScan(REPO_ROOT, "count");
+  t.diagnostic(`512 MiB, counted reference: ${reference.status}/${reference.signal}\n${reference.stderr}`);
   assert.equal(reference.error, undefined);
-  assert.equal(reference.signal, null, reference.stderr);
   assert.equal(reference.status, 0, reference.stderr);
-  const releases = /Native reference SWC cache releases: (\d+)/.exec(reference.stderr);
-  assert.ok(releases && Number(releases[1]) > 600, "the reference must really parse the full source with SWC");
-  assert.deepEqual(graphPopulation(scan.stdout), graphPopulation(reference.stdout),
-    "the complete full-source module/edge/rule population must match even when the unmodified native scan OOMs");
-  assert.ok(JSON.parse(scan.stdout).modules.length > 600, "the full source graph was scanned");
-  t.diagnostic(`512 MiB: default=${scan.status}, native=${native.status}/${native.signal}, reference=${reference.status}`);
+  const parses = /Hooked SWC parses: (\d+)/.exec(reference.stderr);
+  assert.ok(parses && Number(parses[1]) > 600, "the reference must really parse the full source with SWC");
+  assert.deepEqual(graphPopulation(scan.stdout), graphPopulation(reference.stdout));
+  // dependency-cruiser swallows a missing SWC binding and silently uses Acorn; loading the
+  // rule set must fail instead.
+  const noSwc = spawnSync(process.execPath, ["-e", `
+    const Module = require("node:module");
+    const load = Module._load;
+    Module._load = function (request, ...rest) {
+      if (request === "@swc/core") throw new Error("Cannot find module '@swc/core'");
+      return Reflect.apply(load, this, [request, ...rest]);
+    };
+    require(process.argv[1]);
+  `, configPath], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.notEqual(noSwc.status, 0, "the rule set must refuse to load without @swc/core");
+  assert.match(noSwc.stderr, /@swc\/core/);
+});
+
+/** Six planted files, one per rule the scan must keep detecting. */
+function plantForbiddenImports(fixture: string) {
+  mkdirSync(join(fixture, "src", "cli"));
+  writeFileSync(join(fixture, "src", "cli", "verb.ts"), 'import "../run-task.js";\n');
+  writeFileSync(join(fixture, "src", "run-task.ts"), 'import "./lib/widget.js";\n');
+  writeFileSync(join(fixture, "src", "spike.ts"), 'import "./lib/widget.js";\nexport const spikeMarker = 1;\n');
+  writeFileSync(join(fixture, "src", "lib", "skill-workshop.ts"), 'import "./golden-corpus.js";\n');
+  writeFileSync(join(fixture, "src", "lib", "golden-corpus.ts"), 'export const heldOut = 1;\n');
+}
+
+function violationNames(output: string): Set<string> {
+  return new Set(JSON.parse(output).summary.violations.map((v: { rule: { name: string } }) => v.rule.name));
+}
+
+const PLANTED_RULES = ["lib-no-spike-or-cli", "cli-no-run-task", "drafter-never-sees-held-out-set", "no-circular"];
+
+test("W1-T16488 criterion 3: every planted forbidden import is still detected by the default scan", () => {
+  const fixture = buildFixture(`import { spikeMarker } from "../spike.js";\nexport const widget = spikeMarker;\n`);
+  try {
+    plantForbiddenImports(fixture);
+    const scan = architectureScan(fixture);
+    assert.equal(scan.error, undefined);
+    assert.equal(scan.status, 0, scan.stderr);
+    const names = violationNames(scan.stdout);
+    for (const name of PLANTED_RULES) assert.ok(names.has(name), `planted ${name} must be detected`);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 /** A narrow chain with large syntax bodies separates retained ASTs from graph size. */
-function boundedLargeChainScan(fixture: string) {
+function largeChainScan(fixture: string) {
   const body = Array.from({ length: 10_000 }, (_, n) => `const value${n} = { nested: [${n}, "payload"] };`).join("\n");
   for (let n = 0; n < 60; n++) {
     const edge = n < 59 ? `import "./large-${n + 1}.js";\n` : "";
     writeFileSync(join(fixture, "src", `large-${n}.ts`), edge + body);
   }
-  const fixed = architectureScan(fixture, true);
-  assert.equal(fixed.error, undefined);
-  assert.equal(fixed.status, 0, fixed.stderr);
-  assert.equal(JSON.parse(fixed.stdout).modules.filter((m: { source: string }) => /large-\d+\.ts$/.test(m.source)).length, 60);
-  return fixed;
+  const scan = architectureScan(fixture);
+  assert.equal(scan.error, undefined);
+  assert.equal(scan.status, 0, `native terminal outcome: ${scan.signal}\n${scan.stderr}`);
+  assert.equal(JSON.parse(scan.stdout).modules.filter((m: { source: string }) => /large-\d+\.ts$/.test(m.source)).length, 60);
+  return scan;
 }
 
 test("W1-T10946: planted forbidden imports remain detected and removal of the memory fix restores the measured retention failure", (t) => {
   const fixture = buildFixture(`import { spikeMarker } from "../spike.js";\nexport const widget = spikeMarker;\n`);
   try {
-    mkdirSync(join(fixture, "src", "cli"));
-    writeFileSync(join(fixture, "src", "cli", "verb.ts"), 'import "../run-task.js";\n');
-    writeFileSync(join(fixture, "src", "run-task.ts"), 'import "./lib/widget.js";\n');
-    writeFileSync(join(fixture, "src", "spike.ts"), 'import "./lib/widget.js";\nexport const spikeMarker = 1;\n');
-    writeFileSync(join(fixture, "src", "lib", "skill-workshop.ts"), 'import "./golden-corpus.js";\n');
-    writeFileSync(join(fixture, "src", "lib", "golden-corpus.ts"), 'export const heldOut = 1;\n');
-    const bounded = architectureScan(fixture, true);
-    const reference = architectureScan(fixture, false);
-    assert.equal(bounded.error, undefined);
-    assert.equal(reference.error, undefined);
-    assert.equal(bounded.status, 0, bounded.stderr);
-    assert.equal(reference.status, 0, reference.stderr);
-    assert.deepEqual(graphPopulation(bounded.stdout), graphPopulation(reference.stdout));
-    const released = nativeReferenceScan(fixture);
-    assert.equal(released.error, undefined);
-    assert.equal(released.status, 0, released.stderr);
-    assert.deepEqual(graphPopulation(released.stdout), graphPopulation(reference.stdout),
+    plantForbiddenImports(fixture);
+    const scan = architectureScan(fixture);
+    const counted = hookedScan(fixture, "count");
+    assert.equal(scan.status, 0, scan.stderr);
+    assert.equal(counted.status, 0, counted.stderr);
+    assert.deepEqual(graphPopulation(counted.stdout), graphPopulation(scan.stdout),
       "the evidence hook must preserve the native planted-rule population");
-    const names = new Set(JSON.parse(bounded.stdout).summary.violations.map((v: { rule: { name: string } }) => v.rule.name));
-    for (const name of ["lib-no-spike-or-cli", "cli-no-run-task", "drafter-never-sees-held-out-set", "no-circular"]) {
-      assert.ok(names.has(name), `planted ${name} must be detected`);
-    }
-    const fixed = boundedLargeChainScan(fixture);
-    // Removing the bound restores retention: dependency-cruiser 18.8.0 kept every tree natively,
-    // and since 18.9.0 keeps only the last one, so the retaining hook puts the old retention back.
-    // It must still exhaust the heap, which proves this fixture separates retained trees from graph size.
-    const retaining = nativeReferenceScan(fixture, "retain");
-    t.diagnostic(`512 MiB, large AST chain: bounded=${fixed.status}/${fixed.signal}, retaining=${retaining.status}/${retaining.signal}`);
+    const names = violationNames(scan.stdout);
+    for (const name of PLANTED_RULES) assert.ok(names.has(name), `planted ${name} must be detected`);
+    const bounded = largeChainScan(fixture);
+    // The memory fix is dependency-cruiser's own since 18.9.0: it keeps only the last tree.
+    // The retaining hook puts 18.8.0's retention back, and that must still exhaust the heap,
+    // which proves this fixture separates retained trees from graph size.
+    const retaining = hookedScan(fixture, "retain");
+    t.diagnostic(`512 MiB, large AST chain: native=${bounded.status}/${bounded.signal}, retaining=${retaining.status}/${retaining.signal}`);
     assert.equal(retaining.error, undefined);
     assert.equal(retaining.signal, "SIGABRT", `retaining terminal outcome: ${retaining.status}\n${retaining.stderr}`);
     assert.match(retaining.stderr, /heap out of memory|Reached heap limit/);
     for (let n = 0; n < 60; n++) {
       writeFileSync(join(fixture, "src", `large-${n}.ts`), n < 59 ? `import "./large-${n + 1}.js";\n` : "");
     }
-    const compact = architectureScan(fixture, false);
+    const compact = architectureScan(fixture);
     assert.equal(compact.error, undefined);
     assert.equal(compact.status, 0, compact.stderr);
-    assert.deepEqual(graphPopulation(fixed.stdout), graphPopulation(compact.stdout),
+    assert.deepEqual(graphPopulation(bounded.stdout), graphPopulation(compact.stdout),
       "removing dependency-free syntax must preserve the entire module/edge/rule population");
   } finally {
     rmSync(fixture, { recursive: true, force: true });
@@ -282,12 +284,11 @@ test("W1-T10946: planted forbidden imports remain detected and removal of the me
 test("W1-T16464: the installed dependency-cruiser bounds syntax-tree retention itself, so its native scan of a large chain finishes within the heap bound", (t) => {
   const fixture = buildFixture("export const widget = 1;\n");
   try {
-    const fixed = boundedLargeChainScan(fixture);
-    const native = architectureScan(fixture, false);
-    t.diagnostic(`512 MiB, large AST chain: bounded=${fixed.status}/${fixed.signal}, native=${native.status}/${native.signal}`);
-    assert.equal(native.error, undefined);
-    assert.equal(native.status, 0, `native terminal outcome: ${native.signal}\n${native.stderr}`);
-    assert.deepEqual(graphPopulation(fixed.stdout), graphPopulation(native.stdout));
+    const native = largeChainScan(fixture);
+    const counted = hookedScan(fixture, "count");
+    t.diagnostic(`512 MiB, large AST chain: native=${native.status}/${native.signal}, counted=${counted.status}/${counted.signal}`);
+    assert.equal(counted.status, 0, counted.stderr);
+    assert.deepEqual(graphPopulation(native.stdout), graphPopulation(counted.stdout));
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
