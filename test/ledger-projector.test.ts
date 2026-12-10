@@ -622,6 +622,29 @@ test("the task activity projection keeps each task's newest row of any step", (t
   assert.deepEqual([...readTaskActivity(clean.db)].sort(), want, "a clean rebuild keeps the same rows");
 });
 
+test("the task activity projection skips a sweep.disposed row repeating its pull request's last disposition", (t) => {
+  const ledgerDir = scratch(t, "projector-ledger");
+  const sweep = (ms: number, taskId: string | undefined, disposition: string, pr = 7): string =>
+    line(ms, "sweep.disposed", { pr_number: pr, disposition, ...(taskId ? { task_id: taskId } : {}) });
+  writeFileSync(join(ledgerDir, LIVE), body([
+    sweep(T0, "W1-T1", "blocked"),
+    line(T0 + 1_000, "implement.done", { task_id: "W1-T1" }),
+    sweep(T0 + 5_000, "W1-T1", "blocked"),
+    // A row naming no task still sets its PR's last disposition: the next row of that PR is its repeat.
+    sweep(T0 + 1_000, undefined, "merged", 8),
+    sweep(T0 + 6_000, "W1-T2", "merged", 8),
+    sweep(T0 + 2_000, "W1-T3", "blocked", 9),
+    sweep(T0 + 7_000, "W1-T3", "merged", 9),
+  ]));
+  const clock = fixedClock(T0 + 10_000);
+  const s = store(t, ledgerDir, clock);
+  s.tick();
+  const at = (ms: number): string => new Date(ms).toISOString();
+  const want = [["W1-T1", at(T0 + 1_000)], ["W1-T3", at(T0 + 7_000)]];
+  assert.deepEqual([...readTaskActivity(s.db)].sort(), want, "a repeat dates no task; a changed disposition does");
+  assert.equal(s.db.meta("projection:task_activity"), "2", "the projection is versioned past the one that counted repeats");
+});
+
 test("the run activity projection keeps each run's newest row of any step and orders its changes", (t) => {
   const ledgerDir = scratch(t, "projector-ledger");
   writeFileSync(join(ledgerDir, LIVE), body([
