@@ -380,6 +380,24 @@ export function collectorStagedNote<T extends { asOf: string }>(note: T, nowIso:
 }
 
 /**
+ * The acceptance block of a daily import PR whose summary carries none: one discriminating `grep:` proof per staged
+ * JSON file that names this pass's `asOf`, so the site's review has a criterion that passes at the head and fails on
+ * main. A site-written field note summary brings its own block and is left as it is.
+ */
+export function aggregateAcceptance(siteDir: string, files: readonly string[], summary: string): string {
+  if (/^#{2,3} Acceptance\s*$/m.test(summary)) return summary;
+  const criteria = files.flatMap((file) => {
+    if (!file.endsWith(".json")) return [];
+    let asOf: unknown;
+    try { asOf = (JSON.parse(readFileSync(join(siteDir, file), "utf8")) as { asOf?: unknown })?.asOf; }
+    catch { return []; } // An unreadable or non-JSON file yields no criterion; the others still prove the PR.
+    return typeof asOf === "string" && /^[0-9TZ:.-]+$/.test(asOf)
+      ? [`- ${file} carries this pass's aggregate | grep: "asOf": "${asOf}" in ${file}`] : [];
+  });
+  return criteria.length === 0 ? summary : `${summary.replace(/\n*$/, "\n")}\n### Acceptance\n${criteria.join("\n")}\n`;
+}
+
+/**
  * One pass of the daily site import: fresh site main, the exporter after its released windows, the site's
  * own stage mode, and — only on `staged` — one open import PR. Every outcome is a value, never a throw.
  */
@@ -426,7 +444,10 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
     const ship = async (releaseId: string, files: string[], summary: string, fields: object): Promise<SiteImportOutcome> => {
       const proof = await (deps.writeProof ?? appWriteProof())(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
       if (!proof.ok) return { state: "site-grant-missing", releaseId, reason: proof.reason, missing: proof.missing, grant: SITE_IMPORT_GRANT };
-      try { return { ...await publish(deps.fetch ?? siteTokenFetch(proof.token), siteDir, workDir, releaseId, files, summary), ...fields }; }
+      try {
+        const body = aggregateAcceptance(siteDir, files, summary);
+        return { ...await publish(deps.fetch ?? siteTokenFetch(proof.token), siteDir, workDir, releaseId, files, body), ...fields };
+      }
       catch (error) {
         const reason = String(error instanceof Error ? error.message : error);
         return { state: "publish-failed", releaseId, reason, grant: SITE_IMPORT_GRANT };

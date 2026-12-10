@@ -22,7 +22,7 @@ import {
 } from "#src/lib/field-trials-cross-lab-review.js";
 import { crossLabReviewSource, type FieldTrialsConsent } from "#src/lib/field-trials-flow.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
-import { SITE_CROSS_LAB_REVIEW_FILE, SITE_CROSS_LAB_REVIEW_SCRIPT, SITE_IMPORT_BRANCH, syncFieldNoteSiteImport, type SiteImportInput } from "#src/lib/field-trials-site-import.js";
+import { aggregateAcceptance, SITE_CROSS_LAB_REVIEW_FILE, SITE_CROSS_LAB_REVIEW_SCRIPT, SITE_IMPORT_BRANCH, syncFieldNoteSiteImport, type SiteImportInput } from "#src/lib/field-trials-site-import.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -344,4 +344,26 @@ test("W1-T16360 criterion 2: a day with no field note records each aggregate's o
   assert.deepEqual(thin.outcome, { state: "withheld", reason: "no-publishable-row",
     crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" } });
   assert.equal(thin.rest.state.prs.length, 0);
+});
+
+test("W1-T16513 criterion 1: a data-only import PR carries an Acceptance block whose grep proof names each staged file's asOf", async (t) => {
+  const derivation = deriveCrossLabReviewInput(ledger());
+  const shipped = await importPass(t, derivation, "unchanged", "{}\n", { state: "withheld", reason: "no-publishable-row" });
+  const body = shipped.rest.state.prs[0]!.body;
+  const asOf = (JSON.parse(shipped.pushed.get(SITE_CROSS_LAB_REVIEW_FILE)!) as { asOf: string }).asOf;
+  assert.match(body, /^### Acceptance$/m);
+  assert.ok(body.includes(`| grep: "asOf": "${asOf}" in ${SITE_CROSS_LAB_REVIEW_FILE}`), body);
+});
+
+test("W1-T16513 criterion 2: a summary with its own Acceptance block is kept, and a file without an asOf adds no criterion", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t16513-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "data"));
+  writeFileSync(join(dir, "data", "a.json"), JSON.stringify({ asOf: "2026-12-10T05:53:01.127Z" }));
+  writeFileSync(join(dir, "data", "b.json"), JSON.stringify({ schema: "x-v1", unpublished: true }));
+  const own = "## Daily field note candidate\n\n### Acceptance\n- a | unit test: x\n";
+  assert.equal(aggregateAcceptance(dir, ["data/a.json"], own), own);
+  assert.equal(aggregateAcceptance(dir, ["data/b.json"], "## Daily\n"), "## Daily\n");
+  assert.equal(aggregateAcceptance(dir, ["data/a.json", "data/b.json", "data/missing.json"], "## Daily\n"),
+    "## Daily\n\n### Acceptance\n- data/a.json carries this pass's aggregate | grep: \"asOf\": \"2026-12-10T05:53:01.127Z\" in data/a.json\n");
 });
