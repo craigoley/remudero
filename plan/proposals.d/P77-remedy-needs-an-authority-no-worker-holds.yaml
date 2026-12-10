@@ -1,0 +1,11 @@
+# P77 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Covers id reservation on a real branch, self-hand-off, mid-session credential expiry and PR-body defects that
+# need `gh pr edit`.
+id: P77
+title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
+status: open
+falsifier: 'grep: authorityRequired in src/lib/compaction.ts'
+source: 'R54 mint; DEBT (7)'

@@ -1,0 +1,11 @@
+# P72 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: triage reads 17 runs at $0.000 and 0 turns while G-17 prices `triage.synthesized` at $0.83; weekly burn
+# leaves 43 runs unresolved.
+id: P72
+title: 'Coverage stamps must follow every derived column''s input population'
+status: open
+falsifier: 'grep: costCoverage in src/lib/retro.ts'
+source: 'R49 mint'

@@ -1,0 +1,11 @@
+# P71 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Opportunity intake reads the standing DEBT line and loads plan/proposals.d records; no rung yet records an
+# adopt-or-refuse disposition per record. Rule 27 permits automatic filing.
+id: P71
+title: 'A retro proposal has no governed path to a task or a named refusal'
+status: open
+falsifier: 'grep: proposalDisposition in src/lib/opportunity-intake.ts'
+source: 'R48 mint'

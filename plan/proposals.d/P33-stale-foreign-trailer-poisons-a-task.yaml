@@ -1,0 +1,11 @@
+# P33 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# A hand-authored PR carrying a Remudero-Task trailer it was never entitled to is rejected forever by the
+# (correct) ownership assert. Proposed: a quarantine list of (pr, task) pairs; last carried at 79 pairs.
+id: P33
+title: 'A stale foreign trailer permanently poisons a task, and sibling credit cannot fix it'
+status: open
+falsifier: 'grep: quarantinedTrailerPairs in src/lib/status.ts'
+source: 'R9 mint'

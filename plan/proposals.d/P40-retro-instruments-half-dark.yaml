@@ -1,0 +1,12 @@
+# P40 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# (i) close the write path that drops class and turns; (ii) print coverage, not an average, over a mostly-zero
+# column; (iii) map the unmapped verdicts. TASK D (turn coverage as a denominator) and TASK H (per-run verdict
+# row) hang off it.
+id: P40
+title: 'The retro''s own instruments are half-dark, and they feed the mount table'
+status: open
+falsifier: 'grep: coverageRefusal in src/lib/retro.ts'
+source: 'R11 mint'

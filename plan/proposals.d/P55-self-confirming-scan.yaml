@@ -1,0 +1,11 @@
+# P55 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Clause (i) was refuted: deleting the retro prose did not change the scan, which was right about an unwired
+# symbol. Clause (ii) survives.
+id: P55
+title: 'The SHIPS-UNWIRED scan cites the plan''s own prose as evidence (clause (ii) only)'
+status: open
+falsifier: 'grep: retroAuthoredCitation in src/lib/retro.ts'
+source: 'R31 mint; clause (i) refuted by R32''s deletion experiment'

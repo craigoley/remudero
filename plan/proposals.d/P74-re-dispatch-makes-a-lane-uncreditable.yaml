@@ -1,0 +1,11 @@
+# P74 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: 38 sibling-run refusals across 14 ids (24 on one TRIAGE id); 27 of 29 ships are credited only through
+# ledger-credit rows.
+id: P74
+title: 'A routinely re-dispatched lane is uncreditable by re-dispatch, not by a constant key'
+status: open
+falsifier: 'grep: crossRunOwnership in src/lib/status.ts'
+source: 'R51 mint; DEBT (5)'

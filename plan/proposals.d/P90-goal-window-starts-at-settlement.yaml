@@ -1,0 +1,10 @@
+# P90 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123's goal section names no goal. No remedy or priority change is proposed while it holds.
+id: P90
+title: 'The goal-outcome rung judges a remedy on a trailing window read hours after it merged'
+status: open
+falsifier: 'grep: PENDING in src/lib/goals.ts'
+source: 'R102 mint; DEBT (20)'

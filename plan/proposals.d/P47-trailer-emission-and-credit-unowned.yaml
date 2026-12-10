@@ -1,0 +1,11 @@
+# P47 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# TASK C (both ends of the trailer), TASK F (split the rejection counter) and TASK G (printed-but-uncredited
+# merge, the one reversed retirement) hang off it. Ledger-credit rescues now carry most ships.
+id: P47
+title: 'Trailer emission and credit resolution are unowned, so the harness poisons and silently loses its own tasks'
+status: open
+falsifier: 'grep: trailerEmissionOwner in src/lib/status.ts'
+source: 'R19 mint'
