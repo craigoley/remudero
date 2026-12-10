@@ -13,6 +13,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import {
   PROVIDER_UNREADABLE_PAGE_MS,
   readProviderRoutingStatus,
+  stepProviderReadability,
   watchProviderReadability,
   withProviderReadabilityWatch,
   writeProviderRoutingStatus,
@@ -196,6 +197,21 @@ test("W1-T15495 criterion 2: the daemon's read runs the watch at most once an in
   assert.equal(await wrapped(), "fresh", "a throwing watch never fails the read it rides beside");
   assert.equal(watched, 2);
   assert.equal(faults.length, 1);
+});
+
+test("W1-T15495 criterion 2: a reading with no provider rows or no observation time leaves an open outage untouched", () => {
+  const open = { codex: { firstUnreadableAt: new Date(T0).toISOString(), reason: "capacity-unreadable" as const, paged: true } };
+  const noRows = [
+    { version: 1, state: "unknown" as const, freshness: "unknown" as const, reason: "absent" as const },
+    { version: 1, state: "not-probed" as const, freshness: "not-probed" as const, observedAt: new Date(T0 + 90 * MIN).toISOString(), providers: [] },
+    { version: 1, state: "blocked" as const, freshness: "fresh" as const, providers: [{ provider: "codex" as const, readable: true, windows: [] }] },
+  ];
+  for (const status of noRows) {
+    const stepped = stepProviderReadability(open, status);
+    assert.deepEqual(stepped.outages, open, `${status.state} reading changes no outage`);
+    assert.deepEqual(stepped.due, []);
+    assert.deepEqual(stepped.restored, [], "an unobserved or row-less reading never counts as the provider reading again");
+  }
 });
 
 test("W1-T15495 criterion 3: the page changes no routing file, policy or reading", async () => {
