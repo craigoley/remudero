@@ -1056,9 +1056,10 @@ export function introducedAdvisoriesByCheck(checks: readonly DepReviewCheck[], a
   const out: Record<string, string[]> = {};
   for (const c of checks) {
     const name = c.name ?? c.context ?? "unknown";
-    if (!advisory.includes(name) || !DEPENDENCY_SCAN_CHECK.test(name) || !c.introducedAdvisories?.length ||
+    const ids = c.introducedAdvisories ?? [];
+    if (!advisory.includes(name) || !DEPENDENCY_SCAN_CHECK.test(name) || ids.length === 0 ||
         !RED_CONCLUSIONS.has(String(c.conclusion ?? c.state ?? "").toUpperCase())) continue;
-    out[name] = [...new Set([...(out[name] ?? []), ...c.introducedAdvisories])].sort();
+    out[name] = [...new Set([...(out[name] ?? []), ...ids])].sort();
   }
   return out;
 }
