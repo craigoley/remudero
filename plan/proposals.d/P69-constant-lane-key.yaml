@@ -1,0 +1,11 @@
+# P69 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: RETRO-1796846393296 refused on #18670; R122's plan-sync #20644 is in neither ship list; TRIAGE-evidence-
+# coverage-inbox-draft-served-model refused on #10932 24 times.
+id: P69
+title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
+status: open
+falsifier: 'grep: retroRunKey in src/lib/status.ts'
+source: 'R46 mint; DEBT (4)'

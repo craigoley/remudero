@@ -1,0 +1,11 @@
+# P42 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Also its converse (R91): `blocked_inflight` is mapped to `inter-agent` though it is a scheduling deferral, not a
+# failure. Remedy is DEBT line (1).
+id: P42
+title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
+status: open
+falsifier: 'grep: verdict: incomplete in plan/mast-mapping.yaml'
+source: 'R12 mint; sibling of P40'

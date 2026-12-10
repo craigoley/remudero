@@ -1,0 +1,10 @@
+# P91 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# #8871 and #8872 produced a duplicate key that crash-looped the daemon until #8877.
+id: P91
+title: 'Machine plan lanes merge two edits to one shard that no base ever linted together'
+status: open
+falsifier: 'grep: Map keys must be unique in src/lib/task-linter.ts'
+source: 'R103 mint; DEBT (21)'

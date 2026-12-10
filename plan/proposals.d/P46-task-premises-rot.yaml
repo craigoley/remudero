@@ -1,0 +1,11 @@
+# P46 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Example: W1-T324's declared files omitted the shards its design required editing. Clause (i) is a path lookup at
+# dispatch time.
+id: P46
+title: 'Task premises rot between filing and dispatch, and nothing re-checks them'
+status: open
+falsifier: 'grep: premise in src/lib/drain.ts'
+source: 'R14 mint'
