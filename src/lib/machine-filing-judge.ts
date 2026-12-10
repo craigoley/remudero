@@ -858,10 +858,22 @@ export async function machineJudgePlanSource(publicPlan: Plan, sources: TaskLook
   return { ...source, plan: { tasks, byId: new Map(tasks.map((task) => [task.id, task])) } };
 }
 
+/** W1-T15245: the ops catalog identity the pacing stamp carries; structural, so this module does not import the
+ *  ops catalog source. `undefined` means a getter with no snapshot yet. */
+export type MachineJudgeOpsIdentity = () => { outcome: string; opsCommit?: string; identityDigest?: string } | undefined;
+
+/** The pacing stamp's ops segment. INVARIANT legacy-output: no getter is the empty string, today's bytes. The getter
+ *  is read once, synchronously; no git process and no GitHub read. */
+function opsStampSegment(ops: MachineJudgeOpsIdentity | undefined): string {
+  if (ops === undefined) return "";
+  const snapshot = ops();
+  return snapshot === undefined ? ":ops=pending" : `:ops=${snapshot.outcome}:${snapshot.opsCommit ?? "-"}:${snapshot.identityDigest ?? "-"}`;
+}
+
 /** What the machine judge reads that a pass can change: the plan tree it judges (and its risk policy, which
  *  lives in it) and the operator's releases. A plan that cannot be resolved stamps as unreadable, so it
  *  differs from any recorded tree and the pass runs and reports the failure. */
-export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HEAD"): string {
+export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HEAD", ops?: MachineJudgeOpsIdentity): string {
   let plan: string;
   try {
     plan = hostWorktreeGit(repoRoot, ["rev-parse", `${ref}:${relative(repoRoot, resolveRepoLayout(repoRoot).planDir)}`], { stdio: "pipe" }).trim();
@@ -870,10 +882,10 @@ export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HE
     plan = "unreadable";
   }
   const releases = statSync(join(stateDir, OPERATOR_RELEASES_FILE), { throwIfNoEntry: false });
-  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}`;
+  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}${opsStampSegment(ops)}`;
 }
 
-export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string, ref = "HEAD"): Promise<string> {
+export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string, ref = "HEAD", ops?: MachineJudgeOpsIdentity): Promise<string> {
   let plan: string;
   try {
     plan = (await hostWorktreeGitAsync(repoRoot, ["rev-parse", `${ref}:${relative(repoRoot, resolveRepoLayout(repoRoot).planDir)}`], { stdio: "pipe" })).trim();
@@ -882,7 +894,7 @@ export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string
     plan = "unreadable";
   }
   const releases = statSync(join(stateDir, OPERATOR_RELEASES_FILE), { throwIfNoEntry: false });
-  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}`;
+  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}${opsStampSegment(ops)}`;
 }
 
 /** Whether a pass moved anything: a ruling proceeded, escalated, refused or settled, or a PR opened. Waiting
