@@ -101,6 +101,15 @@ function fileOpsTask(f: ReturnType<typeof fixture>): void {
     env: { ...process.env, GIT_AUTHOR_NAME: "fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" } });
 }
 
+/**
+ * W1-T16243: a satellite checkout whose origin names another repository now resolves a core record's dependency in the
+ * running code checkout's plan. The "without the switch" controls therefore take the ops origin out of reach (a url that
+ * names no owner/name), so the lint reads the checkout's own plan alone, as it did before that fallback.
+ */
+function unreadableOpsOrigin(f: ReturnType<typeof fixture>): void {
+  git(f.ops, "remote", "set-url", "origin", "no-owner-name-segment");
+}
+
 test("W1-T12216 criterion 1: rmd plan-destination prints the repository and checkout for a kind, and an unreadable host file", (t) => {
   const f = fixture(t, ON);
   const on = invoke(f, "command", ["task"]);
@@ -139,6 +148,7 @@ test("W1-T12216 criterion 3: the fast plan lint in a destination checkout takes 
   assert.equal(linted.code, 0, [...linted.out, ...linted.err].join("\n"));
   assert.match(linted.out.join("\n"), /1 task\(s\) checked/);
   rmSync(join(f.state, "plan-destination.json"));
+  unreadableOpsOrigin(f);
   const alone = invoke(f, "lint");
   assert.notEqual(alone.code, 0, "positive control: without the switch the ops checkout holds no public dependency or code");
   assert.match(alone.err.join("\n"), /W1-T12200/);
@@ -155,5 +165,6 @@ test("W1-T12216 criterion 4: with no host file the command names the public repo
   assert.match(f.origin.git("log", "-1", "--format=%B", "refs/rmd-id/W1-T101"), /public-filing-branch/,
     "with no host file the holder is the branch of the reserving checkout, as before");
   fileOpsTask(f);
+  unreadableOpsOrigin(f);
   assert.notEqual(invoke(f, "lint").code, 0, "with no host file the lint reads the checkout's own code, as before");
 });
