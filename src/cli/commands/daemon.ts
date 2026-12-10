@@ -36,7 +36,7 @@ import {
   FOUNDRY_CLAUDE_PRICES,
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
-import { writeProviderRoutingStatus, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
+import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
 import { readOpsPrJobLog } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
@@ -338,6 +338,25 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
     unreadableDeployments: [...unreadableDeployments].sort(),
     confirmedAbsentDeployments: [...confirmedAbsentDeployments].sort(),
     errors: [...errors].sort(),
+  };
+}
+
+/** W1-T15495: the page for an enabled provider whose capacity stayed unreadable past the bound; one per provider and outage. */
+export function providerUnreadableEscalation(due: ProviderReadabilityDue): Escalation {
+  const minutes = Math.round(due.unreadableMs / 60_000);
+  const fix = `Fix ${due.provider}`;
+  return {
+    class: "MANUAL",
+    taskId: `PROVIDER-UNREADABLE:${due.provider}:${due.firstUnreadableAt}`,
+    summary: `Worker provider ${due.provider} capacity unreadable for ${minutes} min (${due.reason})`,
+    detail: `Provider: ${due.provider}. Reason class: ${due.reason}. First unreadable: ${due.firstUnreadableAt}. ` +
+      `Unreadable for ${minutes} min as of the latest reading. Fix: ${due.fix}`,
+    options: [
+      { label: fix, detail: due.fix, kind: { type: "operator-only" } },
+      { label: "Confirm the provider is meant to be down", detail: "Close this escalation, or disable the provider in the routing policy.", kind: { type: "operator-only" } },
+    ],
+    recommendation: fix,
+    consequence: `Work routes to the remaining providers until ${due.provider} reads again; the daemon writes provider.readable_restored when it does.`,
   };
 }
 
@@ -3054,9 +3073,13 @@ export async function daemonCommand(
         // Running dispatches finish first (test/daemon-freshness-wiring.test.ts). Dirty checkouts can defer
         // every refresh (2026-10-11). This same read drains the host-escalation spool and tags pending commits
         // with their Remudero-Task trailers for expedited work (W1-T14360).
-        checkFreshness: testRunnerOnItsOwnCheckout(repoRoot)
+        // W1-T15495: the same read carries the provider-readability watch; it reports and changes no routing input.
+        checkFreshness: withProviderReadabilityWatch(testRunnerOnItsOwnCheckout(repoRoot)
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), escalationSpoolDrainWiring(config)),
+          () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
+            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)) }),
+          { now: () => clockFromMillisFn(deps.now).now(), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
         // W1-T10919: read main's tree directly; a config-only fetch need not reset the consumer checkout.

@@ -910,3 +910,197 @@ export function creditsLaneRoom(status: ProviderRoutingStatus, nowMs: number): b
     row.windows.every((window) => window.usedPercent < ceiling));
   return !subscriptionHeadroom && providers.some((row) => row.provider === "codex" && row.creditsLane === true);
 }
+
+/** W1-T15495: how long an enabled provider's capacity may read unreadable, observation to observation, before the daemon pages. */
+export const PROVIDER_UNREADABLE_PAGE_MS = 60 * 60 * 1000;
+/** The watch looks at the status file at most this often: the daemon's freshness read that carries it runs every few seconds. */
+export const PROVIDER_READABILITY_WATCH_INTERVAL_MS = 60_000;
+export const PROVIDER_READABLE_RESTORED_STEP = "provider.readable_restored";
+
+export type ProviderUnreadableReason = NonNullable<ProviderRoutingProviderStatus["reason"]>;
+
+/** One provider's open unreadable stretch. `paged` is set only once an escalation was actually raised. */
+export interface ProviderOutage {
+  firstUnreadableAt: string;
+  reason: ProviderUnreadableReason;
+  paged: boolean;
+}
+export type ProviderOutages = Partial<Record<WorkerProviderId, ProviderOutage>>;
+
+export interface ProviderReadabilityDue {
+  provider: WorkerProviderId;
+  reason: ProviderUnreadableReason;
+  firstUnreadableAt: string;
+  unreadableMs: number;
+  fix: string;
+}
+
+export interface ProviderReadabilityRestored {
+  provider: WorkerProviderId;
+  reason: ProviderUnreadableReason;
+  firstUnreadableAt: string;
+  restoredAt: string;
+  outageMs: number;
+}
+
+/** What the operator does about each reason class. A credential reason names re-signing in the daemon's home. */
+export function providerUnreadableFix(provider: WorkerProviderId, reason: ProviderUnreadableReason, home?: string): string {
+  if (reason === "authentication-unavailable") {
+    return `Sign ${provider} in again in the daemon's home${home ? ` (${home})` : ""}: log in as the user the daemon runs as, ` +
+      "so the credential it reads there is current.";
+  }
+  if (reason === "capacity-unavailable") {
+    return `The ${provider} capacity read failed (request, network or timeout): check that ${provider} is reachable from the daemon host, ` +
+      "then wait for the next read, or raise the reserve only if the account is genuinely short.";
+  }
+  return `The ${provider} account's capacity could not be read: wait for the window to reopen or raise the reserve, ` +
+    `and if it stays unreadable sign ${provider} in again in the daemon's home${home ? ` (${home})` : ""}.`;
+}
+
+/**
+ * Advance the per-provider outage ledger by one routing-status reading. PURE and idempotent over a repeated reading. Only
+ * providers the reading itself calls enabled are judged (a policy-only write can retain a disabled provider's row), and a reading
+ * with no provider rows (unknown, not-probed) changes nothing. Time is the READINGS' `observedAt`, never the wall clock, so
+ * a status nobody rewrites cannot manufacture an hour. A provider the reading no longer enables loses its stretch silently.
+ * It returns the stretches that are past the bound and not yet paged, and the paged stretches this reading ended.
+ */
+export function stepProviderReadability(
+  prior: ProviderOutages,
+  status: ProviderRoutingStatus,
+  home?: string,
+): { outages: ProviderOutages; due: ProviderReadabilityDue[]; restored: ProviderReadabilityRestored[] } {
+  const outages: ProviderOutages = { ...prior };
+  const due: ProviderReadabilityDue[] = [];
+  const restored: ProviderReadabilityRestored[] = [];
+  const observedMs = status.observedAt === undefined ? Number.NaN : Date.parse(status.observedAt);
+  if (!Number.isFinite(observedMs) || status.providers === undefined || status.providers.length === 0) {
+    return { outages, due, restored };
+  }
+  const enabled = status.policy?.routableProviders ?? status.enabledProviders ?? [];
+  for (const provider of Object.keys(outages) as WorkerProviderId[]) {
+    if (!enabled.includes(provider)) delete outages[provider];
+  }
+  for (const row of status.providers) {
+    if (!enabled.includes(row.provider)) continue;
+    const open = outages[row.provider];
+    if (row.readable) {
+      if (open?.paged) {
+        restored.push({
+          provider: row.provider, reason: open.reason, firstUnreadableAt: open.firstUnreadableAt,
+          restoredAt: new Date(observedMs).toISOString(),
+          outageMs: Math.max(0, observedMs - Date.parse(open.firstUnreadableAt)),
+        });
+      }
+      delete outages[row.provider];
+      continue;
+    }
+    const reason = row.reason ?? "capacity-unreadable";
+    const stretch: ProviderOutage = open ? { ...open, reason } : { firstUnreadableAt: new Date(observedMs).toISOString(), reason, paged: false };
+    outages[row.provider] = stretch;
+    const unreadableMs = observedMs - Date.parse(stretch.firstUnreadableAt);
+    if (!stretch.paged && unreadableMs >= PROVIDER_UNREADABLE_PAGE_MS) {
+      due.push({ provider: row.provider, reason, firstUnreadableAt: stretch.firstUnreadableAt, unreadableMs,
+        fix: providerUnreadableFix(row.provider, reason, home) });
+    }
+  }
+  return { outages, due, restored };
+}
+
+export function providerReadabilityPath(root: string): string {
+  return join(root, "state", "provider-readability-watch.json");
+}
+
+/** Absent, unreadable or malformed means no open stretch: a lost file restarts the hour, it never invents a page. */
+function readOutages(root: string): ProviderOutages {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(providerReadabilityPath(root), "utf8"));
+  } catch {
+    return {};
+  }
+  const outages: ProviderOutages = {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return outages;
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const provider = providerId(key);
+    const row = value as Partial<ProviderOutage> | null;
+    if (!provider || !row || typeof row !== "object") continue;
+    if (typeof row.firstUnreadableAt !== "string" || !Number.isFinite(Date.parse(row.firstUnreadableAt))) continue;
+    const reason = row.reason === "authentication-unavailable" || row.reason === "capacity-unavailable" ? row.reason : "capacity-unreadable";
+    outages[provider] = { firstUnreadableAt: row.firstUnreadableAt, reason, paged: row.paged === true };
+  }
+  return outages;
+}
+
+function writeOutages(root: string, outages: ProviderOutages): void {
+  const path = providerReadabilityPath(root);
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(outages), { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+export interface ProviderReadabilityWatchDeps {
+  root: string;
+  /** Opens the escalation; a throw leaves the stretch unpaged so the next look retries it. */
+  raise: (due: ProviderReadabilityDue) => unknown | Promise<unknown>;
+  log: (step: string, fields: Record<string, unknown>) => void;
+  home?: string;
+  read?: (root: string) => ProviderRoutingStatus;
+}
+
+/**
+ * W1-T15495: one look at the routing status. It REPORTS ONLY: it reads the status file, and writes its own outage file,
+ * escalations and ledger rows -- never a routing status, policy, park or eligibility input.
+ */
+export async function watchProviderReadability(deps: ProviderReadabilityWatchDeps): Promise<void> {
+  const status = (deps.read ?? ((root: string) => readProviderRoutingStatus(root)))(deps.root);
+  const before = readOutages(deps.root);
+  const { outages, due, restored } = stepProviderReadability(before, status, deps.home);
+  for (const item of due) {
+    try {
+      await deps.raise(item);
+      outages[item.provider] = { firstUnreadableAt: item.firstUnreadableAt, reason: item.reason, paged: true };
+    } catch (error) {
+      deps.log("provider.unreadable_escalation_failed", { provider: item.provider, reason: String((error as Error)?.message ?? error).slice(0, 300) });
+    }
+  }
+  for (const item of restored) {
+    deps.log(PROVIDER_READABLE_RESTORED_STEP, {
+      provider: item.provider, reason_class: item.reason, first_unreadable_at: item.firstUnreadableAt,
+      restored_at: item.restoredAt, outage_ms: item.outageMs,
+    });
+  }
+  if (JSON.stringify(outages) === JSON.stringify(before)) return;
+  try {
+    writeOutages(deps.root, outages);
+  } catch (error) {
+    deps.log("provider.readability_state_write_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) });
+  }
+}
+
+/** Runs {@link watchProviderReadability} beside a read the daemon already makes, at most once per interval, and never throws into it. */
+export function withProviderReadabilityWatch<T>(
+  read: () => T | Promise<T>,
+  watch: () => Promise<void>,
+  deps: { now?: () => number; intervalMs?: number; onFault?: (error: unknown) => void } = {},
+): () => Promise<T> {
+  const now = deps.now ?? Date.now;
+  const intervalMs = deps.intervalMs ?? PROVIDER_READABILITY_WATCH_INTERVAL_MS;
+  let running = false;
+  let lastMs = Number.NEGATIVE_INFINITY;
+  return async () => {
+    const value = await read();
+    if (running || now() - lastMs < intervalMs) return value;
+    running = true;
+    lastMs = now();
+    try {
+      await watch();
+    } catch (error) {
+      // A watch fault (an unwritable state dir) must never fail the freshness read it rides beside.
+      deps.onFault?.(error);
+    } finally {
+      running = false;
+    }
+    return value;
+  };
+}
