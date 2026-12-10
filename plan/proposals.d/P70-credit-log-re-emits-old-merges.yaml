@@ -1,0 +1,10 @@
+# P70 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: 0 of 29 union pairs repeat R122's entry, so this window shows no re-emission; the key is still absent.
+id: P70
+title: 'A credit log selected by reconciliation time re-emits old merges'
+status: open
+falsifier: 'grep: idempotency in src/lib/retro.ts'
+source: 'R47 mint; DEBT (3)'

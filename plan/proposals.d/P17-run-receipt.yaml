@@ -1,0 +1,11 @@
+# P17 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Shipped as `rmd receipt <pr>` (W1-T71, #2182). Lessons: it was ranked for five cycles on an unchecked external
+# premise, and the plan-state truth rung closed it, not a retro.
+id: P17
+title: 'Publish a deterministic, ledger-truth run receipt for a PR'
+status: adopted
+falsifier: 'grep: receipt in src/cli/commands/run-task-verb.ts'
+source: 'R-era mint; shipped W1-T71 #2182'

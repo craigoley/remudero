@@ -1,0 +1,11 @@
+# P52 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# TASK N (join the probe's numbers to the guard row) hangs off it. Containment and isolation have now been quiet
+# for 10 markers; no replay ran, so neither guard is retired.
+id: P52
+title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
+status: open
+falsifier: 'grep: retryOnNoObservation in src/lib/containment.ts'
+source: 'R27 mint; arm (i) shipped differently as #8334 (W1-T5005)'

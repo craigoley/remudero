@@ -1,0 +1,11 @@
+# P56 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Limit case: #3261 merged with 0 changed files on a correctly trailered branch and counts in every merge
+# denominator.
+id: P56
+title: 'A merge with an empty or plan-only diff is credited as an implementation'
+status: open
+falsifier: 'grep: changed_files in src/lib/status.ts'
+source: 'R32 mint'
