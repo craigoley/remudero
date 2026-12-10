@@ -10,7 +10,7 @@
  * The walk is asynchronous: these tools run inside the daemon process, and a whole-tree read must not
  * hold its event loop. Symlinks are not followed, so the walk cannot leave the worktree.
  */
-import { readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 
 /** PRIMARY CONTROL: matches or paths one call returns; past it the result says `truncated` so the worker
@@ -41,6 +41,18 @@ async function filesUnder(scope: string): Promise<AsyncGenerator<string> | undef
   return undefined;
 }
 
+/** The file's text, or `undefined` past the size backstop. Size and text come from ONE open handle, so
+ *  the file checked is the file read. */
+async function readSmallText(path: string): Promise<string | undefined> {
+  const handle = await open(path, "r");
+  try {
+    if ((await handle.stat()).size > OPENWEIGHT_GREP_MAX_FILE_BYTES) return undefined;
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
 export interface OpenWeightGrepMatch { path: string; line: number; text: string }
 
 /**
@@ -54,9 +66,8 @@ export async function openWeightGrep(root: string, scope: string, query: string)
   if (!files) return { matches: [], missing: relative(root, scope) };
   const matches: OpenWeightGrepMatch[] = [];
   for await (const path of files) {
-    if ((await stat(path)).size > OPENWEIGHT_GREP_MAX_FILE_BYTES) continue;
-    const text = await readFile(path, "utf8");
-    if (!text.includes(query)) continue;
+    const text = await readSmallText(path);
+    if (text === undefined || !text.includes(query)) continue;
     const lines = text.split("\n");
     for (let index = 0; index < lines.length; index++) {
       if (!lines[index]!.includes(query)) continue;
