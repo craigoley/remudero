@@ -13255,6 +13255,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
         result,
         checks: selectedChecks,
         remedyAskUrl,
+        operatorLogins: config.operatorGithubLogins,
         proposalProgress: async (feedbackId) => {
           const path = join(proposalRoot, "plan", "feedback", `${feedbackId}.yaml`);
           const feedback = existsSync(path) ? readFeedbackEntry(proposalRoot, feedbackId) : undefined;
@@ -13336,7 +13337,8 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
         },
         escalate: (refreshed) => escalate(buildDepReviewEscalation({ prUrl: view.url, prNumber: view.number, title: view.title ?? "",
           body: view.body ?? "", semverLevel: result.semverLevel,
-          hold: { headSha: view.headRefOid, redChecks: result.redChecks, advisoryRed: result.advisoryRed, refresh: refreshed } }),
+          hold: { headSha: view.headRefOid, redChecks: result.redChecks, advisoryRed: result.advisoryRed, refresh: refreshed,
+            introducedAdvisories: result.introducedAdvisories, operatorLogins: config.operatorGithubLogins } }),
         { issues: deps.issues ?? ghIssueGateway(owner, repo), ledgerPath, runId }),
         log,
       });
