@@ -1916,6 +1916,7 @@ import {
   dependabotCommandAnswer,
   type DependabotIssueComment,
   reconcileDependabotOwnRed,
+  changedFilesInDiff,
   prioritizeDepReviewRepairs,
   type DepReviewRepairSnapshot,
   reconcileDependabotRefusedPath,
@@ -13353,6 +13354,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
       const ownRed = titleRed ? "none" : reconcileDependabotOwnRed({
         statePath: holdStatePath, owner, repo, prUrl: view.url, prNumber: view.number, title: view.title ?? "", body: view.body ?? "",
         headSha: view.headRefOid, result, signal: DEPENDABOT_OWN_RED_SIGNALS.find((signal) => signal === ownRedFlag), nowMs: clock.now(), log,
+        changedFiles: changedFilesInDiff(diff),
         capture: ({ raw, submissionKey }) => captureProposal({ root: proposalRoot, id: depReviewMigrationFeedbackId(submissionKey), raw, submissionKey }),
       });
       if (ownRed !== "none") console.log(`dependabot own red ${ownRed}: ${view.url}`);
