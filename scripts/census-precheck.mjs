@@ -1690,10 +1690,11 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     ].includes(p)),
     remedy: "keep inbox.ts executable tokens identical to the PR base while reducing comments" },
   // W1-T16491: the guard mutation's own job reads ci.yml and ci-gate.yml's REQUIRED list as text.
+  // A fixture tree that never had the suite starts no child.
   { testFile: "test/rules/the-guard-mutation-has-its-own-job.test.ts", gitFree: true,
-    trigger: ({ changed }) => changed.some((p) => [
+    trigger: ({ changed, readHead }) => changed.some((p) => [
       ".github/workflows/ci.yml", ".github/workflows/ci-gate.yml", "test/rules/the-guard-mutation-has-its-own-job.test.ts",
-    ].includes(p)),
+    ].includes(p)) && readHead?.("test/rules/the-guard-mutation-has-its-own-job.test.ts") != null,
     remedy: "keep the workflow guard mutation in its own ci-gate-required job, on a ci.yml diff, with an unmasked exit" },
   { testFile: "test/rules/every-applies-to-skill-is-selectable-and-bounded.test.ts", gitFree: true,
     trigger: ({ changed }) => changed.length > 0,
