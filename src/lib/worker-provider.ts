@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 import { codexPromptOnlyCwd } from "./codex-prompt-only-cwd.js";
 import { homedir } from "node:os";
 import { prepareWorkerNativeCache } from "./worker-native-cache.js";
+import { openWeightGlob, openWeightGrep } from "./openweight-file-search.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { StringDecoder } from "node:string_decoder";
@@ -6087,12 +6088,12 @@ type OpenWeightToolCall = { id?: unknown; type?: unknown; function?: { name?: un
 
 /** The tools this adapter actually implements. EXPORTED so a lane's declared bound can be
  *  checked against it at test time rather than discovered as a throw at spawn (W1-T3656). */
-export const OPENWEIGHT_FUNCTIONS: Record<string, { name: string; description: string; required: string[] }> = {
+export const OPENWEIGHT_FUNCTIONS: Record<string, { name: string; description: string; required: string[]; optional?: string[] }> = {
   Read: { name: "read_file", description: "Read a UTF-8 file under the worker cwd.", required: ["path"] },
   Write: { name: "write_file", description: "Write a UTF-8 file under the worker cwd.", required: ["path", "content"] },
   Edit: { name: "edit_file", description: "Replace one exact UTF-8 string in a file under the worker cwd.", required: ["path", "old_string", "new_string"] },
-  Grep: { name: "grep_files", description: "Find a literal string in UTF-8 files under the worker cwd.", required: ["query"] },
-  Glob: { name: "glob_files", description: "List files under the worker cwd by a suffix-like pattern.", required: ["pattern"] },
+  Grep: { name: "grep_files", description: "Find a literal string in UTF-8 files under the worker cwd, or under `path` (a directory or file) when given. Returns at most 100 matches; `truncated` means narrow `path`.", required: ["query"], optional: ["path"] },
+  Glob: { name: "glob_files", description: "List files under the worker cwd, or under `path` when given, by a suffix-like pattern. Returns at most 100 paths.", required: ["pattern"], optional: ["path"] },
   RunCheck: { name: "run_check", description: "Run ONE permitted repository check by name (unit_test, typecheck). Fixed argv: it takes no paths or flags; unit_test runs only the suites the harness selects from your diff, and refuses a selection too broad to run here. No shell; no network.", required: ["check"] },
 };
 
@@ -6555,7 +6556,7 @@ function openWeightTools(
         description: tool.description,
         parameters: {
           type: "object",
-          properties: Object.fromEntries(tool.required.map((name) => [name, { type: "string" }])),
+          properties: Object.fromEntries([...tool.required, ...("optional" in tool ? tool.optional ?? [] : [])].map((name) => [name, { type: "string" }])),
           required: tool.required,
           additionalProperties: false,
         },
@@ -6591,17 +6592,6 @@ function openWeightContainedPath(cwd: string, candidate: unknown): string {
     throw new Error("tool path escapes the worker cwd");
   }
   return target;
-}
-
-function openWeightFiles(root: string, out: string[] = []): string[] {
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (entry.name === ".git" || entry.name === "node_modules") continue;
-    const path = join(root, entry.name);
-    if (entry.isDirectory()) openWeightFiles(path, out);
-    else if (entry.isFile()) out.push(path);
-    if (out.length >= 100) return out;
-  }
-  return out;
 }
 
 function objectArguments(raw: unknown): Record<string, unknown> {
@@ -6722,19 +6712,13 @@ async function executeOpenWeightTool(
     }
     case "grep_files": {
       if (typeof args.query !== "string" || args.query.length === 0) throw new Error("grep_files query must be a non-empty string");
-      const query = args.query;
       const root = realpathSync(cwd);
-      const matches = openWeightFiles(root).flatMap((path) => {
-        const lines = readFileSync(path, "utf8").split("\n");
-        return lines.flatMap((line, index) => line.includes(query) ? [{ path: relative(root, path), line: index + 1, text: line.slice(0, 500) }] : []);
-      }).slice(0, 100);
-      return { matches };
+      return openWeightGrep(root, args.path === undefined ? root : openWeightContainedPath(cwd, args.path), args.query);
     }
     case "glob_files": {
       if (typeof args.pattern !== "string" || args.pattern.length === 0) throw new Error("glob_files pattern must be a non-empty string");
       const root = realpathSync(cwd);
-      const suffix = args.pattern.replace(/^\*+/, "");
-      return { paths: openWeightFiles(root).filter((path) => path.endsWith(suffix)).map((path) => relative(root, path)).slice(0, 100) };
+      return openWeightGlob(root, args.path === undefined ? root : openWeightContainedPath(cwd, args.path), args.pattern);
     }
     default:
       throw new Error(`openweight tool '${name}' is not implemented`);
