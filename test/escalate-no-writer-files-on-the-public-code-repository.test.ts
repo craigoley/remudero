@@ -75,8 +75,8 @@ async function drive(gateway: AsyncIssueGateway): Promise<void> {
   }
 }
 
-const namesRepo = (calls: string[][], repo: string) => calls.filter((args) => args.some((arg) => arg.toLowerCase().includes(repo)));
-const namesCode = (calls: string[][]) => namesRepo(calls, CODE_REPO);
+const namesTarget = (calls: string[][], repo: string) => calls.filter((args) => args.some((arg) => arg.toLowerCase().includes(repo)));
+const namesCode = (calls: string[][]) => namesTarget(calls, CODE_REPO);
 
 function ledger(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15500-`));
@@ -163,7 +163,7 @@ test("W1-T15500 criterion 3: invariant no-public-escalation, no gateway path pas
         assert.notEqual(target?.toLowerCase(), codeRepo, `${form.name} on the ${label} route created an issue on ${codeRepo}`);
       }
       assert.equal(creates.length, label === "named" ? 1 : 0, `${form.name} on the ${label} route for ${codeRepo}: creates`);
-      if (label !== "named") assert.deepEqual(namesRepo(gh.calls, codeRepo), [], `${form.name} on the ${label} route reaches nothing on ${codeRepo}`);
+      if (label !== "named") assert.deepEqual(namesTarget(gh.calls, codeRepo), [], `${form.name} on the ${label} route reaches nothing on ${codeRepo}`);
     }
   }
 });
