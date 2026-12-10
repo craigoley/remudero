@@ -1,3 +1,4 @@
+// @census-reads: .github/workflows/ci.yml .github/workflows/ci-gate.yml test/helpers/repo-root.ts test/rules/the-guard-mutation-has-its-own-job.test.ts — the two workflows, the root helper, itself.
 /**
  * W1-T16491. The workflow guard mutation (W1-T3220) ran inside ci-shard (1/8) and shared that job's 35m
  * bound with shard 1's tests. It took 23-25 min on #21777/#21760/#21633 and was cancelled at 35 min on
