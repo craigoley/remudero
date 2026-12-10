@@ -1689,6 +1689,12 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "src/lib/inbox.ts", "test/rules/compress-src-lib-inbox-ts-w1-t12324.test.ts",
     ].includes(p)),
     remedy: "keep inbox.ts executable tokens identical to the PR base while reducing comments" },
+  // W1-T16491: the guard mutation's own job reads ci.yml and ci-gate.yml's REQUIRED list as text.
+  { testFile: "test/rules/the-guard-mutation-has-its-own-job.test.ts", gitFree: true,
+    trigger: ({ changed }) => changed.some((p) => [
+      ".github/workflows/ci.yml", ".github/workflows/ci-gate.yml", "test/rules/the-guard-mutation-has-its-own-job.test.ts",
+    ].includes(p)),
+    remedy: "keep the workflow guard mutation in its own ci-gate-required job, on a ci.yml diff, with an unmasked exit" },
   { testFile: "test/rules/every-applies-to-skill-is-selectable-and-bounded.test.ts", gitFree: true,
     trigger: ({ changed }) => changed.length > 0,
     remedy: "run the approved-skill conformance census over the current tracked-file match domain" },

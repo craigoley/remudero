@@ -624,22 +624,6 @@ jobs:
           mkdir -p "$FLAKE_RETRY_DIR"
           grep -E '^FLAKE-RETRY:' test-shard-output.log > "$FLAKE_RETRY_DIR/shard-${{ matrix.shard }}.log" || : > "$FLAKE_RETRY_DIR/shard-${{ matrix.shard }}.log"
           exit "$CODE"
-      - name: Workflow guard mutation (W1-T3220 — a ci.yml skip guard that no test can distinguish turns a required check into a green no-op)
-        run: |
-          # NO EARLY `exit 0` IN THIS STEP, DELIBERATELY. The check below enumerates skip-shaped
-          # guards — a conditional whose block reaches `exit 0` — so writing this step's own gate
-          # that way would add a fourteenth guard demanding coverage for the privilege of running
-          # the coverage check. An if/else costs one line and enumerates as nothing.
-          #
-          # SHARD 1 ONLY, AND ONLY WHEN THE WORKFLOW ITSELF CHANGED. The guard population cannot
-          # move unless ci.yml does, so running it on every shard would buy nothing at eight times the
-          # cost. Run one suite at a time, a full pass outgrew this job's 35-min ceiling (#12981,
-          # 2026-10-19: cancelled at 34.4 min, 46 guards over 118 suites); its suites now run in a pool.
-          if [ "${{ matrix.shard }}" = "1" ] && grep -qxF ".github/workflows/ci.yml" changed-files.txt; then
-            node scripts/workflow-guard-mutation-ratchet.mjs
-          else
-            echo "workflow-guard-mutation: not shard 1, or ci.yml is not in this diff — the guard population cannot have moved."
-          fi
       - name: Upload this shard's flake-retry evidence (best-effort input to ci-required's per-test aggregator, W1-T2904)
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1916,6 +1900,70 @@ jobs:
           echo "decision=$DECISION" >> "$GITHUB_OUTPUT"
           echo "reason=$REASON" >> "$GITHUB_OUTPUT"
           echo "coverage-floor: global $DECISION — $REASON"
+
+  # W1-T16491: the workflow guard mutation (W1-T3220) left ci-shard (1/8) for this job. Inside that
+  # shard it shared the 35m bound with shard 1's tests, took 23-25 min on #21777/#21760/#21633, and on
+  # #21941 (job 148318963076, 12-09) was cancelled at 35 min with 28 of ~47 guards measured. Same
+  # script, same trigger (ci.yml in this diff), same verdict; ci-gate.yml REQUIRES it. A diff that
+  # leaves ci.yml alone installs nothing and the ratchet step says why it did not run. NO EARLY
+  # `exit 0` IN ANY STEP HERE: the ratchet enumerates skip-shaped guards (a conditional whose block
+  # reaches `exit 0`), so an if/else carries the gate, exactly as the shard step did.
+  workflow-guard-mutation:
+    name: workflow-guard-mutation
+    runs-on: ubuntu-26.04
+    if: github.event_name == 'pull_request'
+    # W1-T1009: HEAVY band (it installs the browser its ci.yml-reading suites may drive). No `needs:`,
+    # so 55m is the whole path and stays strictly below ci-gate.yml's WAIT_CAP_SECONDS (4500s).
+    timeout-minutes: 55
+    steps:
+      # A plain checkout, as flake-screen's: the bounded-checkout-and-retry pair is admitted only for ci and
+      # coverage-ratchet (test/helpers/checkout-retry-pair.ts). fetch-depth 0: the ratchet's caused-vs-inherited
+      # split reads the merge base with origin/main (W1-T3703).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Read whether this diff changes ci.yml (an unreadable diff measures, fail-closed)
+        id: diff
+        run: |
+          git fetch --no-tags origin "${GITHUB_BASE_REF}" || true
+          FILES="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")" || FILES=".github/workflows/ci.yml"
+          if printf '%s\n' "$FILES" | grep -qxF ".github/workflows/ci.yml"; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install (clean, from lockfile)
+        if: ${{ steps.diff.outputs.changed == 'true' }}
+        run: npm ci
+      - name: Determine Playwright's pinned browser version (cache key input)
+        if: ${{ steps.diff.outputs.changed == 'true' }}
+        id: playwright-version
+        run: |
+          VERSION="$(node -e "console.log(require('./package-lock.json').packages['node_modules/playwright'].version)")"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright's Chromium download
+        if: ${{ steps.diff.outputs.changed == 'true' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+      - name: Install Playwright's Chromium (a ci.yml-reading suite may drive a real headless browser)
+        if: ${{ steps.diff.outputs.changed == 'true' }}
+        # NO `--with-deps` (test/workflow-playwright-install.test.ts), as in the ci-shard install step.
+        run: npx playwright install chromium
+      - name: Workflow guard mutation (W1-T3220 — a ci.yml skip guard that no test can distinguish turns a required check into a green no-op)
+        run: |
+          # ONLY WHEN THE WORKFLOW ITSELF CHANGED: the guard population cannot move unless ci.yml does.
+          # Its suites run in a pool (#12981 outgrew a 35-min ceiling one at a time; #16655 orders catchers first).
+          if [ "${{ steps.diff.outputs.changed }}" = "true" ]; then
+            node scripts/workflow-guard-mutation-ratchet.mjs
+          else
+            echo "workflow-guard-mutation: ci.yml is not in this diff — the guard population cannot have moved."
+          fi
 
   # W1-T14633: the flake screen (scripts/flake-screen.mjs) is its own job. As a step of ci-shard (1/8) it
   # waited on commitlint (`ci` needs it; shard 1 started at p50 10.1 min) and then screened for the
@@ -3312,7 +3360,7 @@ jobs:
     # is empty. FALSIFIER: test/the-ci-gate-reports-on-the-merge-group-commit.test.ts.
     name: ci-gate
     runs-on: ubuntu-26.04
-    needs: [squash-trailer-gate, ci, flake-screen, flake-retry-aggregate, ci-required, test-slow-plan, test-slow-shard, test-slow, commitlint, leak-grep, coverage-ledger, coverage-ratchet, coverage-ratchet-required, mutation-ratchet, mutation-ratchet-shard, learnings-budget-ratchet, jscpd-gate, claims, assertion-discrimination, lint-plan, depcruise, containment-probe, api-client-drift, no-hand-rolled-fetch, prompt-surface-gate, task-id-existence, source-size, comment-load-ratchet, baseline-monotonic, bash32-cache-seed]
+    needs: [squash-trailer-gate, ci, flake-screen, workflow-guard-mutation, flake-retry-aggregate, ci-required, test-slow-plan, test-slow-shard, test-slow, commitlint, leak-grep, coverage-ledger, coverage-ratchet, coverage-ratchet-required, mutation-ratchet, mutation-ratchet-shard, learnings-budget-ratchet, jscpd-gate, claims, assertion-discrimination, lint-plan, depcruise, containment-probe, api-client-drift, no-hand-rolled-fetch, prompt-surface-gate, task-id-existence, source-size, comment-load-ratchet, baseline-monotonic, bash32-cache-seed]
     # `always()` must still aggregate a FAILED dependency, but alone it also survives normal
     # cancellation and keeps a superseded PR run's concurrency slot occupied (W1-T4604).
     # GitHub re-evaluates this job condition when cancelling: the second arm releases that run.
