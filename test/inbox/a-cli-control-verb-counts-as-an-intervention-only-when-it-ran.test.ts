@@ -22,7 +22,7 @@ function tempInstance(): { home: string; ledger: string } {
   const home = mkdtempSync(join(tmpdir(), "rmd-cli-outcome-"));
   mkdirSync(join(home, ".config", "remudero"), { recursive: true });
   mkdirSync(join(home, "root", "state"), { recursive: true });
-  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ root: join(home, "root") }));
+  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ root: join(home, "root"), claudeBin: "/bin/true" }));
   return { home, ledger: join(home, "root", "state", "ledger.ndjson") };
 }
 
