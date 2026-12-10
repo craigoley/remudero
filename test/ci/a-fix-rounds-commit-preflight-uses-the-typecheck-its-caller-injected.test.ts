@@ -120,6 +120,7 @@ test("W1-T16276 criterion 3: the helper rung fills a clean typecheck port and ke
   assert.equal(filled?.mainRef, "refs/heads/trunk");
   assert.equal(filled?.testSlot, testSlot);
   assert.equal(seen[0].taskId, taskId);
+  assert.equal(seen[0], given, "the rung is handed the caller's own options object, so a later rebinding on it still reaches the rung");
 
   const bare = withDefaultTypecheckPort({ taskId } as unknown as Options);
   assert.equal(bare.partialRepairTypecheck?.typecheck, cleanTypecheckPort);
