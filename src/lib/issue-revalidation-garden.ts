@@ -40,7 +40,7 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { ghTextAsync } from "./github-transport.js";
 import { issueFeedbackId, renderIssueRaw } from "./issues-intake.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
-import { appendLedger } from "./ledger.js";
+import { appendLedger, queueDispatchRunStarts } from "./ledger.js";
 import type { Mount } from "./mounts.js";
 import { installPolicyPath } from "./policy.js";
 import { stalledStageIssueIdentity } from "./stage-stall-identity.js";
@@ -730,6 +730,45 @@ export function readAnsweredCommentOrigins(repoRoot: string): Set<string> {
   return out;
 }
 
+// ── A no-start page (W1-T16311) ──────────────────────────────────────────────────────────────────
+
+/** A queue dispatch's `run.start` row, as the no-start rule cites it. */
+export interface QueueDispatchStart {
+  runId: string;
+  ts: string;
+}
+
+/** W1-T16311: the newest-start timestamp a W1-T14608 no-start page names, or `undefined` for any other issue: BLOCKED,
+ *  task key `daemon`, the "fleet has started no task" summary, and a parseable "the newest task started at <ISO>". PURE. */
+export function noStartPageNewestStart(issue: Pick<RevalidationIssue, "title" | "body">): string | undefined {
+  if (issueEscalationClass(issue) !== "BLOCKED" || issueTaskId(issue) !== "daemon" || !/fleet has started no task/.test(issue.title)) return undefined;
+  const at = /the newest task started at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/.exec(issue.body)?.[1];
+  return at !== undefined && Number.isFinite(Date.parse(at)) ? at : undefined;
+}
+
+/** W1-T16311: the newest queue dispatch in `rows` that started after `afterIso`, through {@link queueDispatchRunStarts}
+ *  (the predicate the dispatch-stall readers share): a run the dispatch claim refused, and a triage or retro run, never count. */
+export function newestQueueDispatchStartAfter(rows: readonly Record<string, unknown>[], afterIso: string): QueueDispatchStart | undefined {
+  const after = Date.parse(afterIso);
+  let newest: QueueDispatchStart | undefined;
+  for (const row of queueDispatchRunStarts(rows)) {
+    if (typeof row.run_id !== "string" || typeof row.ts !== "string") continue;
+    const at = Date.parse(row.ts);
+    if (!Number.isFinite(at) || at <= after) continue;
+    if (newest === undefined || at > Date.parse(newest.ts)) newest = { runId: row.run_id, ts: row.ts };
+  }
+  return newest;
+}
+
+/** W1-T16311: a no-start page is resolved once a queue dispatch started after the newest start it names. */
+export function noStartResolution(newestStartAt: string, started: QueueDispatchStart): RevalidationVerdict {
+  return {
+    verdict: "resolved",
+    reason: `a task started after the newest start this page names (${newestStartAt}), so the fleet is starting tasks again`,
+    citation: `queue-dispatch run.start ${started.runId} at ${started.ts}, after ${newestStartAt}`,
+  };
+}
+
 // ── The pass ─────────────────────────────────────────────────────────────────────────────────────
 
 export interface JudgeEvidence {
@@ -772,6 +811,9 @@ export interface IssueRevalidationPorts {
   /** W1-T14014: the `issue#<n>:comment:<id>` origins of answers the fleet recorded as read. THROWS on a failed
    *  read. Absent, no answered-escalation rule runs. */
   answeredOrigins?: () => ReadonlySet<string>;
+  /** W1-T16311: the newest queue-dispatch start after `afterIso`, or `undefined` when none. THROWS on an unreadable
+   *  ledger. Absent, no no-start-page rule runs. */
+  queueDispatchStartAfter?: (afterIso: string) => QueueDispatchStart | undefined;
   /** W1-T13221: `reason` "not planned" closes a superseded duplicate; absent closes as completed. */
   close: (issueUrl: string, comment: string, reason?: "not planned") => Promise<void>;
   comment: (issueUrl: string, body: string) => Promise<void>;
@@ -935,6 +977,18 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     }
   }
   const answeredIssues = answeredIssueNumbers(answered);
+  /** W1-T16311: a no-start page's deterministic resolution, or `undefined`. An unreadable ledger decides nothing. */
+  const noStartPage = (issue: RevalidationIssue): RevalidationVerdict | undefined => {
+    const newestStartAt = ports.queueDispatchStartAfter ? noStartPageNewestStart(issue) : undefined;
+    if (newestStartAt === undefined) return undefined;
+    try {
+      const started = ports.queueDispatchStartAfter!(newestStartAt);
+      return started === undefined ? undefined : noStartResolution(newestStartAt, started);
+    } catch (e) {
+      ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "no-start-ledger", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
+      return undefined;
+    }
+  };
   // W1-T14014: the judge slots go to the issues judged longest ago, never-judged first; ties keep the listed order.
   const lastJudged = (i: RevalidationIssue): number => {
     const at = Date.parse(prior.get(i.number)?.lastJudgedAt ?? "");
@@ -965,6 +1019,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
       }
     }
     const terminal = keptBy === undefined && answer === undefined ? await terminalReferent(issue) : undefined;
+    const noStart = keptBy === undefined && answer === undefined && terminal === undefined ? noStartPage(issue) : undefined;
     if (keptBy !== undefined) {
       verdict = {
         verdict: "resolved",
@@ -975,6 +1030,8 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
       verdict = answer;
     } else if (terminal !== undefined) {
       verdict = terminal;
+    } else if (noStart !== undefined) {
+      verdict = noStart;
     } else if (issueClass === "referent") {
       verdict = referents.get(issue.number) ?? { verdict: "unknown", reason: "the referent could not be derived this pass" };
       // A terminal referent resolves a stall report by its PR's state alone; an open or unread one may still be
@@ -1387,6 +1444,8 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       return read;
     },
     answeredOrigins: () => readAnsweredCommentOrigins(opts.repoRoot),
+    // W1-T16311: run.start and dispatch.claim rows since the page's newest start, through the garden's own ledger read.
+    queueDispatchStartAfter: (afterIso) => newestQueueDispatchStartAfter(readLedgerRows(["run.start", "dispatch.claim"], afterIso), afterIso),
     codeRepository: repoArg,
     pullState: async (n) => pullStateFromRest(await readText(["api", `repos/${repoArg}/pulls/${n}`, "--jq", "{state: .state, merged_at: .merged_at, closed_at: .closed_at}"])),
     // One tree listing per pass, however many BLOCKED issues ask for a shard.
