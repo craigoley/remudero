@@ -45,6 +45,28 @@ function checkerSteps() {
   });
 }
 
+/** W1-T16465: the SHA ci.yml pins `action` at. Each pin is read from the repository's own primary
+ *  workflow, so a Dependabot SHA refresh that moves every workflow together moves this expectation too,
+ *  while a job that drifts from ci.yml's pin, or loses its SHA pin, still fails. */
+function ciYmlPin(action: string): string {
+  const pins = new Set(
+    Object.values(parsedWorkflow(".github/workflows/ci.yml").jobs ?? {}).flatMap((job) =>
+      (job.steps ?? []).flatMap((step) =>
+        typeof step.uses === "string" && step.uses.startsWith(`${action}@`) ? [step.uses] : [])),
+  );
+  assert.equal(pins.size, 1, `ci.yml must pin ${action} at exactly one ref, got ${JSON.stringify([...pins])}`);
+  const [pin] = pins;
+  assert.match(pin, new RegExp(`^${action.replace("/", "\\/")}@[0-9a-f]{40}$`), `${action} must be pinned to a full commit SHA`);
+  return pin;
+}
+
+test("W1-T16465: the unwired-gate job pins the same action SHAs as ci.yml", () => {
+  const job = parsedWorkflow(".github/workflows/unwired-gate.yml").jobs?.["unwired-gate"];
+  assert.ok(job);
+  const uses = (job.steps ?? []).flatMap((step) => (typeof step.uses === "string" ? [step.uses] : []));
+  assert.deepEqual(uses, ["actions/checkout", "actions/setup-node"].map(ciYmlPin));
+});
+
 test("W1-T2781: exactly one executable workflow step runs the mkdtemp checker in the existing unwired-gate job", () => {
   const hits = checkerSteps();
   assert.equal(hits.length, 1);
@@ -71,10 +93,7 @@ test("W1-T2781: the existing unconditional unwired-gate workflow contract is oth
   assert.equal(job["timeout-minutes"], 10);
   assert.deepEqual(
     (job.steps ?? []).filter((step) => typeof step.uses === "string").map((step) => step.uses),
-    [
-      "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-      "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-    ],
+    ["actions/checkout", "actions/setup-node"].map(ciYmlPin),
   );
   assert.ok((job.steps ?? []).some((step) => step.run === "npm ci"));
   assert.ok((job.steps ?? []).some((step) => step.run === "npm run --silent unwired-gate:check"));
