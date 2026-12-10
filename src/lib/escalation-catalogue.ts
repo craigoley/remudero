@@ -1987,7 +1987,7 @@ const NO_START_CLEARED_STEP = "dispatch.no_start.cleared";
  * succeeded.
  */
 export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimStallCtx): Promise<void> {
-  const rows = await claimStallRows(ctx, [NO_START_ESCALATED_STEP, "run.start", "dispatch.claim"]);
+  const rows = await claimStallRows(ctx, [NO_START_ESCALATED_STEP, NO_START_CLEARED_STEP, "run.start", "dispatch.claim"]);
   const starts = new Set(queueDispatchRunStarts(rows));
   let lastEscalatedIdx = -1;
   let lastStartIdx = -1;
@@ -1996,6 +1996,14 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
     else if (starts.has(row)) lastStartIdx = i;
   });
   if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastStartIdx) return;
+
+  // W1-T16313: a start followed an open page this process never saw (a restart, or a start the daemon's in-memory
+  // clock missed), so close it before the new episode opens its own: at most one no-start page is open.
+  const open = openNoStartPages(rows);
+  if (open.length > 0) {
+    const startedId = rows[lastStartIdx]?.task_id;
+    closeNoStartPages(open, typeof startedId === "string" ? startedId : "daemon", undefined, ctx);
+  }
 
   const minutes = (ms: number): string => `${Math.round(ms / 60_000)} min`;
   const bound = info.source === "pick-gap-p90"
@@ -2051,42 +2059,63 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
 }
 
 /**
- * W1-T14608: the cleared half. It closes the issue the newest `dispatch.no_start.escalated` row named, unless a later
- * cleared row already did; with none open it does nothing. A close that fails leaves the issue open and costs one
- * `delivered: false` row.
+ * W1-T16313: the no-start pages the ledger holds open, oldest first. Pure fold, rows oldest first: each escalated row's
+ * `issue_url` stays open until a LATER cleared row with `delivered: true` names it. A cleared row that failed to close
+ * leaves its page open, so the next call retries it; an escalated row with no issue (delivery failed) opens nothing.
  */
-export async function escalateNoTaskStartedCleared(info: NoTaskStartedClearedInfo, ctx: ClaimStallCtx): Promise<void> {
-  let issueUrl: string | null = null;
-  for (const l of await claimStallRows(ctx, [NO_START_ESCALATED_STEP, NO_START_CLEARED_STEP])) {
-    if (l.step === NO_START_ESCALATED_STEP) issueUrl = typeof l.issue_url === "string" ? l.issue_url : null;
-    else if (l.step === NO_START_CLEARED_STEP) issueUrl = null;
+export function openNoStartPages(rows: ReadonlyArray<Record<string, unknown>>): string[] {
+  const open = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.issue_url !== "string" || row.issue_url === "") continue;
+    if (row.step === NO_START_ESCALATED_STEP) open.add(row.issue_url);
+    else if (row.step === NO_START_CLEARED_STEP && row.delivered === true) open.delete(row.issue_url);
   }
-  if (!issueUrl) return;
-  const comment = `W1-T14608: ${info.taskId} started, so the fleet is starting tasks again. Closing automatically; ` +
+  return [...open];
+}
+
+/**
+ * W1-T16313: close each page, one cleared row per URL. A close that fails leaves the issue open and costs one
+ * `delivered: false` row for that URL; it is never rethrown into the daemon loop, and the next fold retries it.
+ */
+function closeNoStartPages(urls: readonly string[], taskId: string, sinceLastStartMs: number | undefined, ctx: ClaimStallCtx): void {
+  const comment = `W1-T14608: ${taskId} started, so the fleet is starting tasks again. Closing automatically; ` +
     "a fresh stall opens its own issue.";
   const issues = ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo);
-  let delivered = false;
-  let failure: string | undefined;
-  if (!issues.closeWithComment) {
-    failure = "issue gateway cannot close issues";
-  } else {
-    try {
-      issues.closeWithComment(issueUrl, comment);
-      delivered = true;
-    } catch (e) {
-      // Never rethrown into the daemon loop; the row below carries it as `failure`.
-      failure = String((e as Error)?.message ?? e);
+  for (const issueUrl of urls) {
+    let delivered = false;
+    let failure: string | undefined;
+    if (!issues.closeWithComment) {
+      failure = "issue gateway cannot close issues";
+    } else {
+      try {
+        issues.closeWithComment(issueUrl, comment);
+        delivered = true;
+      } catch (e) {
+        // Never rethrown into the daemon loop; the row below carries it as `failure`.
+        failure = String((e as Error)?.message ?? e);
+      }
     }
+    appendLedger(ctx.ledgerPath, {
+      run_id: ctx.runId,
+      task_id: taskId,
+      step: NO_START_CLEARED_STEP,
+      ...(sinceLastStartMs !== undefined ? { since_last_start_ms: sinceLastStartMs } : {}),
+      issue_url: issueUrl,
+      delivered,
+      ...(failure ? { failure } : {}),
+    });
   }
-  appendLedger(ctx.ledgerPath, {
-    run_id: ctx.runId,
-    task_id: info.taskId,
-    step: NO_START_CLEARED_STEP,
-    since_last_start_ms: info.sinceLastStartMs,
-    issue_url: issueUrl,
-    delivered,
-    ...(failure ? { failure } : {}),
-  });
+}
+
+/**
+ * W1-T14608, W1-T16313: the cleared half. It closes EVERY page the ledger holds open (`openNoStartPages`), whether this
+ * process paged it or an earlier daemon run did, and writes one cleared row per URL; with none open it makes no gateway
+ * call and writes nothing. A close that fails leaves the issue open and costs one `delivered: false` row.
+ */
+export async function escalateNoTaskStartedCleared(info: NoTaskStartedClearedInfo, ctx: ClaimStallCtx): Promise<void> {
+  const open = openNoStartPages(await claimStallRows(ctx, [NO_START_ESCALATED_STEP, NO_START_CLEARED_STEP]));
+  if (open.length === 0) return;
+  closeNoStartPages(open, info.taskId, info.sinceLastStartMs, ctx);
 }
 
 /**

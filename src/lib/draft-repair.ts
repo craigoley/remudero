@@ -201,6 +201,15 @@ export function callFormGrepProof(proof: string, taskText: string): string | und
   return undefined;
 }
 
+/** The same bare-identifier proof, word-bounded as `\bname\b`, the lint's other named fix, for a name the draft
+ * never calls (2026-12-10: still half of all redrafts, and redrafts guessed `(` onto constants such as `UNKNOWN(`).
+ * A word boundary never matches inside a longer name and holds for a constant, a type or a call alike. A name with
+ * `$` is left for the redraft, since `$` is not a word character and is a BRE anchor at the end of a pattern. */
+export function wordBoundedGrepProof(proof: string): string | undefined {
+  const m = /^(\s*grep:\s*)([A-Za-z_][A-Za-z0-9_]*)(\s+in\s+\S+\s*)$/i.exec(proof);
+  return m ? `${m[1]}\\b${m[2]}\\b${m[3]}` : undefined;
+}
+
 /** True when THIS task, not merely some task of the fragment, raises a ruling-verify or rule15-filing the lint reported:
  *  the linter's own predicates on the task's own id, files, verify and status. */
 function raisesRecordCheck(target: Record<string, unknown>, id: string, files: readonly string[], checks: ReadonlySet<string>): boolean {
@@ -342,8 +351,11 @@ export function repairDraftedFragment(
           const proofNode = criterion.get("proof", true);
           if (!isScalar(proofNode) || typeof proofNode.value !== "string" || !proofNode.range) return;
           let next = repairedGrepProof(proofNode.value, files, facts);
-          const called = checks.has("grep-proof-bare-identifier") ? callFormGrepProof(next.proof, taskText) : undefined;
+          const bare = checks.has("grep-proof-bare-identifier");
+          const called = bare ? callFormGrepProof(next.proof, taskText) : undefined;
+          const bounded = bare && called === undefined ? wordBoundedGrepProof(next.proof) : undefined;
           if (called !== undefined) next = { proof: called, fixes: [...next.fixes, "grep-call-form"] };
+          else if (bounded !== undefined) next = { proof: bounded, fixes: [...next.fixes, "grep-word-bound"] };
           if (next.fixes.length === 0) return;
           replaceScalar(proofNode, next.proof, JSON.stringify(next.proof), criterionTarget, "proof");
           for (const fix of next.fixes) fixed.add(fix);

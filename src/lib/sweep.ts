@@ -12911,6 +12911,23 @@ export function fixedOnMainTestFiles(
   return decideBaseReproduction(files, recorded as BaseProbeFile[]) === "clear" ? files : undefined;
 }
 
+/** W1-T16237 — the failing test files of a red head BEHIND main when every one of them is among the files main
+ *  changed since the head (equal, or a '/'-bounded suffix: a CI runner's absolute path). `undefined` when the head
+ *  is not behind, the base-file read is absent or truncated, the red names no test file, or any file is unchanged. */
+export function failingTestFilesChangedOnMain(
+  pr: OpenPrView,
+  behindMainByPr: ReadonlyMap<number, number> | undefined,
+  baseChangedFilesByPr: ReadonlyMap<number, BaseChangedFiles> | undefined,
+): string[] | undefined {
+  if ((behindMainByPr?.get(pr.prNumber) ?? 0) <= 0) return undefined;
+  const base = baseChangedFilesByPr?.get(pr.prNumber);
+  if (base === undefined || base.truncated) return undefined;
+  const files = failingTestFilesFromCiFailures(pr.ciFailures ?? []);
+  if (files.length === 0) return undefined;
+  const changedOnMain = (file: string) => base.files.some((changed) => file === changed || file.endsWith(`/${changed}`));
+  return files.every(changedOnMain) ? files : undefined;
+}
+
 /** W1-T6405 — the one ledger row of a fixed-on-main refresh, written by the fix rung and the stalled-stage rung alike. */
 export function baseFixedRefreshRow(
   runId: string, pr: OpenPrView, mainSha: string, testFiles: readonly string[], outcome: string | undefined, checks: readonly string[] = [],
@@ -23651,6 +23668,17 @@ export function inFlightReviewCount(): number {
   return inFlightReviewRuns.size;
 }
 
+/** The kind a feedback-landing PR's review registers under (makeLandingReviewRequest, src/run-task.ts). It runs beside the
+ *  light passes, not in one of their lanes, so the restart drain waits for it but the review clock does not. */
+export const LANDING_REVIEW_KIND = "landing-review";
+
+/** In-process reviews a light pass's lanes own: every one but a {@link LANDING_REVIEW_KIND} review. */
+export function inFlightPassReviewCount(): number {
+  let count = 0;
+  for (const review of inFlightReviewRuns.values()) if (review.kind !== LANDING_REVIEW_KIND) count++;
+  return count;
+}
+
 function planReviewInFlight(pr: Pick<OpenPrView, "prNumber" | "headSha">): boolean {
   const sameHead = (review: Pick<ReviewRegistration, "prNumber" | "headSha">): boolean =>
     review.prNumber === pr.prNumber && review.headSha === pr.headSha;
@@ -33584,7 +33612,8 @@ async function runSweepPinned(
             case "dep-review":
               if (deps.depReview) {
                 const refresh = dependabotRefreshVerdict(decideBaseRed(pr, mainLatestRun, baseRedHistory),
-                  fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain));
+                  fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain),
+                  failingTestFilesChangedOnMain(pr, deps.behindMainByPr, deps.baseChangedFilesByPr));
                 if (refresh.kind === "wait" && !baseRedHistory.stoodDown.has(`${pr.prNumber}@${pr.headSha}`)) {
                   appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
                     head_sha: pr.headSha, check_name: refresh.check, main_sha: mainLatestRun?.sha ?? "unread", step: BASE_RED_STOOD_DOWN_STEP });

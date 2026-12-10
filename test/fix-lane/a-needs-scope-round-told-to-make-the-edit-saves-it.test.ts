@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
-import { FIX_CASH_TOOLS } from "#src/lib/fix-fence.js";
-import { restoreScopeAmendmentWork, type ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
+import type { ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
 import { renderFixPrompt } from "#src/lib/prompt-render.js";
 import { buildFixDispatchEnvelope, readFixDispatchEnvelope, runSweep, type FixDispatchEvidence, type OpenPrView } from "#src/lib/sweep.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
@@ -106,50 +105,22 @@ function fixture(t: TestContext, harnessCommitsFix = true) {
   return { repo, headSha, rows, spawns, amendments, amendedShards, pushes, newPr, runRound, sweep, scopeRows };
 }
 
-test("W1-T16026 criterion 1: renderFixPrompt tells the next worker exactly what a refused scope request must save", async (t) => {
+test("W1-T16026 criterion 1: a scope request for paths the round has not edited opens the amendment instead of a refusal", async (t) => {
+  // W1-T15484: the untouched ask is judged on the request, so the round no longer refuses path-not-changed.
   for (const paths of [[outside], [outside, otherOutside]]) {
-    await t.test(`retry ${paths.join(", ")}`, async (t) => {
+    await t.test(`ask ${paths.join(", ")}`, async (t) => {
       const h = fixture(t, false);
       const sortedPaths = [...paths].sort();
       await h.runRound(h.newPr(), { unmetCriteria: [], ciFailures }, () => `FIX_OUTCOME: NEEDS_SCOPE ${paths.join(",")}`);
-      const [refusal] = h.scopeRows();
-      assert.equal(refusal?.outcome, "refused");
-      assert.equal(refusal?.reason, "path-not-changed");
-      assert.equal(refusal?.detail, sortedPaths[0]);
-      assert.deepEqual(refusal?.paths, paths);
+      assert.deepEqual(h.scopeRows().map(row => [row.outcome, row.reason, row.paths]), [["created", undefined, paths]]);
+      assert.equal(h.scopeRows()[0]?.judged_on_request, true);
       assert.equal(h.rows.findLast(row => row.step === "fix.done")?.fix_outcome, "NEEDS_SCOPE");
-      assert.equal(h.repo.git("diff", "--name-only"), "");
-
-      const result = await h.sweep(({ prompt }, edit) => {
-        const instruction = /^For this scope amendment retry, save edits to (.+) in the worktree\..*report FIX_OUTCOME: NEEDS_SCOPE (.+)\.$/m.exec(prompt);
-        if (!instruction) return `FIX_OUTCOME: NEEDS_SCOPE ${paths.join(",")}`;
-        for (const path of instruction[1]!.split(", ")) edit(path);
-        return `FIX_OUTCOME: NEEDS_SCOPE ${instruction[2]}`;
-      });
-      assert.equal(h.spawns.length, 2, result.actions[0]?.reason);
-      assert.deepEqual(h.scopeRows().map(row => [row.outcome, row.reason, row.paths]), [
-        ["refused", "path-not-changed", paths], ["created", undefined, paths],
-      ], "the amendment must carry every path from the refused ask");
-      assert.ok(h.spawns[1]!.prompt.includes(`Scope amendment refused (path-not-changed): ${paths.join(", ")};`));
-      assert.ok(h.spawns[1]!.prompt.includes(
-        `For this scope amendment retry, save edits to ${paths.join(", ")} in the worktree. ` +
-          `The declared scope above governs commits. Leave the edits uncommitted and report FIX_OUTCOME: NEEDS_SCOPE ${paths.join(",")}.`,
-      ));
-      assert.ok(h.spawns[0]!.tools?.includes("Bash"));
-      assert.deepEqual(h.spawns[1]!.tools, h.spawns[0]!.tools!.filter(tool => tool !== "Bash"));
-      assert.deepEqual(h.spawns[1]!.cashTools, FIX_CASH_TOOLS);
+      assert.equal(h.rows.some(row => row.step === "fix.commit_refused"), false);
+      assert.equal(h.spawns.length, 1);
       assert.deepEqual(h.amendments, [`scope-amendment/${taskId}-${prNumber}`]);
       assert.ok(h.amendedShards[0]!.includes(`files: [${[declared, ...sortedPaths.map(path => JSON.stringify(path))].join(", ")}]`));
-      assert.equal(h.scopeRows().at(-1)?.recovery_status, "saved");
-      assert.equal(h.repo.git("diff", "--name-only"), sortedPaths.join("\n"));
-      assert.equal(h.repo.git("diff", "--cached", "--name-only"), "");
-      assert.equal(h.repo.git("rev-parse", "HEAD"), h.headSha);
       assert.deepEqual(h.pushes, []);
-      h.repo.git("restore", "--", ...paths);
-      const restored = await restoreScopeAmendmentWork({ root: h.repo.dir, worktreePath: h.repo.dir,
-        taskId, prNumber, amendmentNumber: 99, paths });
-      assert.deepEqual(restored.sort(), sortedPaths);
-      for (const path of paths) assert.equal(readFileSync(join(h.repo.dir, path), "utf8"), "export const value = 2;\n");
+      assert.equal(h.repo.git("rev-parse", "HEAD"), h.headSha);
     });
   }
 });

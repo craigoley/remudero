@@ -19,6 +19,7 @@ const prNumber = 7;
 const shardPath = `plan/tasks.d/${taskId}-fixture.yaml`;
 const goodShard = `- id: ${taskId}\n  files: [src/declared.ts]\n  acceptance:\n    - claim: unchanged\n      proof: 'unit test: unchanged'\n`;
 const driftedShard = `- id: ${taskId}\n  files: src/declared.ts\n`;
+const declaredShard = `- id: ${taskId}\n  files: [src/declared.ts, src/shared.ts]\n`;
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
 const mainLog = "src/shared.ts(1,14): error TS2339: Property 'readPaced' does not exist";
 
@@ -232,14 +233,15 @@ test("W1-T12543 criterion 3: the delivered escalation names the last non-retryab
   assert.match(String(refused?.reason), /^non-test paths need scope \(shard-drifted: /);
   assert.deepEqual(twice.prs, []);
 
-  const once = harness({ requested: ["src/shared.ts"], edited: ["src/declared.ts"] });
+  // W1-T15484: an untouched path is judged on the request, so the plain non-retryable refusal here is already-declared.
+  const once = harness({ requested: ["src/shared.ts"], edited: ["src/declared.ts"], shards: [declaredShard] });
   await once.round();
-  assert.deepEqual(once.scopeRows().map((row) => [row.reason, row.retry]), [["path-not-changed", undefined]]);
-  assert.equal(SCOPE_AMENDMENT_RETRYABLE_REFUSALS.has("path-not-changed"), false);
+  assert.deepEqual(once.scopeRows().map((row) => [row.reason, row.retry]), [["already-declared", undefined]]);
+  assert.equal(SCOPE_AMENDMENT_RETRYABLE_REFUSALS.has("already-declared"), false);
   const [plain] = once.refusals();
-  assert.equal(plain?.scope_amendment_refusal, "path-not-changed");
+  assert.equal(plain?.scope_amendment_refusal, "already-declared");
   assert.equal(plain?.scope_amendment_asks, 1);
-  assert.match(String(plain?.reason), /path-not-changed: src\/shared\.ts/);
+  assert.match(String(plain?.reason), /already-declared: all requested paths are already in files/);
   assert.equal(once.issues.length + twice.issues.length, 0, "the rung itself files no issue; the sweep reads the named refusal");
 
   const changed = harness({ bodyThrowsOn: [1], shards: [driftedShard] });

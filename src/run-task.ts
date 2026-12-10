@@ -3,6 +3,7 @@ import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinaliz
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
+import { catalogOrigins } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
   buildSweepEffects as buildSweepEffectsFromModule,
@@ -200,6 +201,7 @@ import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
 import { observeLightPassReviewEligibility } from "./lib/sweep.js";
 import { fixRoundClaimId } from "./lib/sweep.js";
 import { trackInboxDraftBatch } from "./lib/sweep.js";
+import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
   applyStaleFixDispatchRecovery,
   authorizeStaleFixDispatchRecovery,
@@ -265,6 +267,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { ledgerDayRowsMemoSize, readLedgerDayRows } from "./lib/ledger-day-rows.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
 import {
@@ -7316,9 +7319,23 @@ function fleetIssueGatewayAsync(): AsyncIssueGateway {
   return ghIssueGatewayAsync(self.owner, self.repo);
 }
 
-/** The daemon's drain of what host-side code spooled because it could not post (host-escalation-spool.ts). */
-export function escalationSpoolDrainWiring(config: Config, clock: Clock = systemClock): ReturnType<typeof escalationSpoolDrain> {
-  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues: fleetIssueGatewayAsync, clock });
+/** W1-T16312 — the gateway for the issue a spooled close or comment names: its own repository, whatever the host's
+ *  escalation route (a host with none still holds an issue it was told to close). A URL that is not a github.com
+ *  issue URL throws, so the entry stays spooled with its drain_failed row and no `gh` runs. */
+function spooledIssueGatewayAt(exec?: (args: string[]) => Promise<string>): (url: string) => AsyncIssueGateway {
+  return (url) => {
+    const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/\d+$/.exec(url);
+    if (!m) throw new Error(`spooled issue URL is not a github.com issue URL: ${url.slice(0, 200)}`);
+    const repository = `${m[1]}/${m[2]}`;
+    return ghIssueGatewayAsync(m[1]!, m[2]!, { destination: () => ({ outcome: "named", repository }), scopeToCodeRepository: false, ...(exec ? { exec } : {}) });
+  };
+}
+
+/** The daemon's drain of what host-side code spooled because it could not post (host-escalation-spool.ts).
+ *  `exec` injects the `gh` transport (tests); production passes none. */
+export function escalationSpoolDrainWiring(config: Config, clock: Clock = systemClock, exec?: (args: string[]) => Promise<string>): ReturnType<typeof escalationSpoolDrain> {
+  const issues = exec ? (): AsyncIssueGateway => { const self = resolveOwnerRepo(); return ghIssueGatewayAsync(self.owner, self.repo, { exec }); } : fleetIssueGatewayAsync;
+  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues, clock }, spooledIssueGatewayAt(exec));
 }
 
 /** The daemon's live-edit ladder (live-edit-ladder.ts): its own tree and the install tree, escalating
@@ -12857,13 +12874,16 @@ export { feedbackLandingSweepRungs };
  * calling `runReviewCommand` at all. Reusing an open landing PR can request review every poll.
  * Keep one request per PR in flight so a repeated poll does not contend with its own review claim.
  * The callback returns synchronously and releases the PR after settlement so later sweeps can retry.
- * A non-zero exit code or a rejection logs `feedback.landing_review.failed`.
+ * A non-zero exit code or a rejection logs `feedback.landing_review.failed`. The review is registered with
+ * {@link trackInFlightReview} as a {@link LANDING_REVIEW_KIND}, so a restart drains or counts it and the sweep's pending
+ * ceiling can abort it.
  * Falsifier: test/feedback-landing.test.ts's `makeLandingReviewRequest` cases.
  */
 export function makeLandingReviewRequest(
   log: (step: string, extra?: Record<string, unknown>) => unknown,
   runReviewCommand: (prArg: string, rest: string[], deps: ReviewCommandDeps) => Promise<number>,
   repoSlug: string,
+  track: typeof trackInFlightReview = trackInFlightReview,
 ): LandingReviewRequest {
   const reviewing = new Set<string>();
   return (prUrl) => {
@@ -12874,12 +12894,16 @@ export function makeLandingReviewRequest(
     }
     if (reviewing.has(prNumber)) return;
     reviewing.add(prNumber);
-    void runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
+    // The review runs in this process, so it registers where the restart drain and the sweep's pending ceiling look:
+    // unregistered, a freshness exit killed it mid-run with nothing counted, and its claim held the PR until a takeover.
+    void track(() => runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
       (code) => {
         if (code !== 0) log("feedback.landing_review.failed", { pr_url: prUrl, exit_code: code });
       },
-      (error) => log("feedback.landing_review.failed", { pr_url: prUrl, error: String((error as Error)?.message ?? error) }),
-    ).finally(() => reviewing.delete(prNumber));
+      (error) => {
+        log("feedback.landing_review.failed", { pr_url: prUrl, error: String((error as Error)?.message ?? error) });
+      },
+    ), { prNumber: Number(prNumber), kind: LANDING_REVIEW_KIND }).finally(() => reviewing.delete(prNumber));
   };
 }
 
@@ -13231,6 +13255,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
         result,
         checks: selectedChecks,
         remedyAskUrl,
+        operatorLogins: config.operatorGithubLogins,
         proposalProgress: async (feedbackId) => {
           const path = join(proposalRoot, "plan", "feedback", `${feedbackId}.yaml`);
           const feedback = existsSync(path) ? readFeedbackEntry(proposalRoot, feedbackId) : undefined;
@@ -13312,7 +13337,8 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
         },
         escalate: (refreshed) => escalate(buildDepReviewEscalation({ prUrl: view.url, prNumber: view.number, title: view.title ?? "",
           body: view.body ?? "", semverLevel: result.semverLevel,
-          hold: { headSha: view.headRefOid, redChecks: result.redChecks, advisoryRed: result.advisoryRed, refresh: refreshed } }),
+          hold: { headSha: view.headRefOid, redChecks: result.redChecks, advisoryRed: result.advisoryRed, refresh: refreshed,
+            introducedAdvisories: result.introducedAdvisories, operatorLogins: config.operatorGithubLogins } }),
         { issues: deps.issues ?? ghIssueGateway(owner, repo), ledgerPath, runId }),
         log,
       });
@@ -16351,7 +16377,16 @@ async function readTaskIdDestinationForMinter(checks: TaskIdDestinationChecks): 
 export async function ciLearningCommandWithDestination(
   rest: string[], checks: TaskIdDestinationChecks = {}, command: typeof ciLearningCommand = ciLearningCommand,
 ): Promise<number> {
-  return command(rest, await readTaskIdDestinationForMinter(checks));
+  const prepared = await readTaskIdDestinationForMinter(checks);
+  let stateRoot: string | undefined;
+  try {
+    stateRoot = loadConfig().root;
+  } catch {
+    // An unreadable config is refused by the command itself with its own message; there is no state root to read ops from.
+    stateRoot = undefined;
+  }
+  // W1-T14833: the ops catalog's origins, so a finding already filed there is not drafted again.
+  return command(rest, { ...prepared, ...(stateRoot === undefined ? {} : { opsOrigins: await ciLearningOpsOrigins(stateRoot) }) });
 }
 
 export function ciLearningCommand(
@@ -16371,6 +16406,8 @@ export function ciLearningCommand(
     loadLessons?: () => FiledCiLessonsRead;
     destinationSnapshot?: TaskIdDestinationSnapshot | null;
     destinationFailure?: string;
+    /** W1-T14833: origins the ops catalog holds, read by the async wrapper (this command stays synchronous). */
+    opsOrigins?: readonly string[];
   } = {},
 ): number {
   const badArg = unknownArgError("ci-learning", rest, ["--days"], ["--force"]);
@@ -16451,7 +16488,7 @@ export function ciLearningCommand(
   // every re-read of one window re-drafted everything it had already drafted. A filed record
   // carries its finding id as its `origin:`, which is what makes the plan answerable here.
   // W1-T4190: unioned with what fetched origin/main holds — the checkout's plan can lag it.
-  const planOrigins = deps.planOrigins ?? [...new Set([...ciLearningPlanOrigins(checkoutRoot), ...ciLearningMergedOrigins(checkoutRoot)])];
+  const planOrigins = deps.planOrigins ?? [...new Set([...ciLearningPlanOrigins(checkoutRoot), ...ciLearningMergedOrigins(checkoutRoot), ...(deps.opsOrigins ?? [])])];
   const { result } = mintCiLearningFromPlan({
     corpus, window: input, alreadyFiledFindingIds: planOrigins, stateRoot: root, runId: `CI-LEARNING-${process.pid}`,
     readLessons: deps.loadLessons ?? (() => readCheckoutCiLessons(checkoutRoot, readMergedCiLessons(checkoutRoot))),
@@ -16543,6 +16580,43 @@ export function ciLearningPlanOrigins(root: string): string[] {
     console.error("rmd ci-learning: the plan could not be read for already-filed findings — proceeding without it");
     return [];
   }
+}
+
+/** W1-T14833: the ops snapshot a filing pass dedupes against. A snapshot that cannot be read is not an
+ *  empty ops catalog: the pass proceeds on the public origins alone, as it did before, and says so. */
+async function readOpsSnapshotForDedupe(stateDir: string): Promise<OpsCatalogSnapshot | undefined> {
+  try {
+    return await readEscalationOpsSnapshot(stateDir);
+  } catch (e) {
+    console.error(`rmd: the ops catalog could not be read for already-filed findings (${(e as Error).message}) — proceeding on the public origins alone`);
+    return undefined;
+  }
+}
+
+/** W1-T14833: the ops catalog's origins for the ci-learning idempotency set (the public side is `ciLearningPlanOrigins`). */
+async function ciLearningOpsOrigins(stateRoot: string): Promise<string[]> {
+  return [...catalogOrigins({ tasks: [] }, await readOpsSnapshotForDedupe(join(stateRoot, "state")))];
+}
+
+/** W1-T14833: both catalogs' origins plus the staged task files', for a garden's synchronous `planOrigins` port. */
+function gardenPlanOrigins(repoRoot: string, stateRoot: string, opsSnapshot: () => OpsCatalogSnapshot | undefined): string[] {
+  return [
+    ...catalogOrigins(loadPlan(resolveRepoLayout(repoRoot).planMonolith), opsSnapshot()),
+    ...stagedTaskFileOrigins(stateRoot).map((s) => s.origin),
+  ];
+}
+
+/** W1-T14833: a garden pass that reads the ops snapshot once per firing, before its synchronous `planOrigins` port runs. */
+function withOpsSnapshot(
+  stateDir: string,
+  build: (opsSnapshot: () => OpsCatalogSnapshot | undefined) => { pass: () => void | Promise<void>; due: () => boolean | Promise<boolean> },
+): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
+  let snapshot: OpsCatalogSnapshot | undefined;
+  const inner = build(() => snapshot);
+  return Object.assign(async () => {
+    snapshot = await readOpsSnapshotForDedupe(stateDir);
+    await inner.pass();
+  }, { due: inner.due });
 }
 
 /** Prepare the plan destination's id population before a garden calls its synchronous minter. */
@@ -25013,6 +25087,8 @@ async function retroCommand(
           for (const task of tasks) if (task.origin) openPrOrigins.add(task.origin);
         }
       }
+      // W1-T14833: a follow-up already filed in the ops catalog is not filed again.
+      for (const origin of catalogOrigins(planOnMain, await readOpsSnapshotForDedupe(join(config.root, "state")))) openPrOrigins.add(origin);
       const receipts = readLedgerLines(ledgerPath);
       const runStarts = readLedgerUnionRecordsSync(dirname(ledgerPath), {
         step: "run.start",
@@ -26626,9 +26702,10 @@ export function costGovernorGateFor(
     // Capture one instant for the whole consultation: a re-read after midnight
     // would put the same ledger snapshot in a different UTC day window.
     const consultationNow = now();
-    const lines = readLedgerLines(ledgerPath);
-    const dayCostUsd = deriveDayCostUsd(lines, consultationNow);
-    const unpricedRows = deriveDayUnpricedRows(lines, consultationNow);
+    // W1-T14632: every rotation cut today and the live file, read incrementally (ledger-read-intent: union).
+    const { rows } = readLedgerDayRows(dirname(ledgerPath), consultationNow);
+    const dayCostUsd = deriveDayCostUsd(rows, consultationNow);
+    const unpricedRows = deriveDayUnpricedRows(rows, consultationNow);
     const policy = dailyCostCeilingUsd === undefined ? DEFAULT_SWEEP_POLICY : { ...DEFAULT_SWEEP_POLICY, dailyCostCeilingUsd };
     const result = checkCostGovernor(dayCostUsd, policy, unpricedRows);
     const uncertainty = JSON.stringify([fixedClock(consultationNow).iso().slice(0, 10), dayCostUsd, unpricedRows]);
@@ -28555,7 +28632,7 @@ export function buildCiLearningCadenceRunner(deps: {
       // transient read failure or a daemon restart; the caller records the exact failure.
       throw e;
     }
-    const planOrigins = deps.planOrigins ?? ciLearningPlanOrigins(deps.checkoutRoot);
+    const planOrigins = deps.planOrigins ?? [...new Set([...ciLearningPlanOrigins(deps.checkoutRoot), ...await ciLearningOpsOrigins(deps.root)])];
     const pendingOrigins = (deps.pendingOrigins ?? ciLearningPendingOrigins)(deps.root, deps.checkoutRoot);
     // W1-T4190: and what origin/main already holds, so a merged finding never takes a draft slot.
     const mergedOrigins = await (deps.mergedOrigins ?? ciLearningMergedOriginsAsync)(deps.checkoutRoot);
@@ -30195,15 +30272,19 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // costliest one no task restructures is filed as one plan-only proposal.
     case "hot-file": {
       const d = deps("hot-file", raiseDuplicate);
-      const sources: HotFileGardenSources = {
-        ledgerRecords: () => readCiFrictionLedgerRecords(stateDir),
-        mainHistory: (sinceIso) => readMainHistory(repoRoot, sinceIso),
-        // W1-T12222: a file that waits for the landing holds its finding, so its origin counts as filed.
-        planOrigins: () => [...loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks.map((t) => t.origin).filter((o): o is string => typeof o === "string"), ...stagedTaskFileOrigins(config.root).map((s) => s.origin)],
-        mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
-        fileExists: (file) => existsSync(join(repoRoot, file)),
-      };
-      return gardenPass(hotFileGardenSpec(d, sources), d);
+      // W1-T14833: a finding already filed in the ops catalog is held too; the snapshot is read once per firing.
+      return withOpsSnapshot(stateDir, (opsSnapshot) => {
+        const sources: HotFileGardenSources = {
+          ledgerRecords: () => readCiFrictionLedgerRecords(stateDir),
+          mainHistory: (sinceIso) => readMainHistory(repoRoot, sinceIso),
+          // W1-T12222: a file that waits for the landing holds its finding, so its origin counts as filed.
+          planOrigins: () => gardenPlanOrigins(repoRoot, config.root, opsSnapshot),
+          mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
+          fileExists: (file) => existsSync(join(repoRoot, file)),
+        };
+        const pass = gardenPass(hotFileGardenSpec(d, sources), d);
+        return { pass, due: pass.due! };
+      });
     }
     // Operator ruling 2026-09-29: the LLM judge in the middle of machine-filed work. W1-T5361 moved it off
     // the daemon loop; a pass that throws is still ledgered as machine_judge.failed.
@@ -30234,10 +30315,15 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         handoff: (h: { id: string; raw: string; origin: string }) => void stageFeedbackCapture(repoRoot, config.root, { id: h.id, raw: h.raw, origin: h.origin as FeedbackOrigin }),
         openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
         escalate: raiseDuplicate,
-        planOrigins: () => [...loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks.map((t) => t.origin).filter((o): o is string => typeof o === "string"), ...stagedTaskFileOrigins(config.root).map((s) => s.origin)],
+        // W1-T14833: both catalogs' origins; the ops snapshot is read once per pass that runs, before the port is called.
+        planOrigins: () => gardenPlanOrigins(repoRoot, config.root, () => opsSnapshot),
         fileConsumer: fileConsumerVia(daemonGardenWorkspace(ctx, "host-resource"), mintTaskId, log),
       };
-      const paced = lowYieldGardenPass(stateDir, "host-resource", () => runHostResourcePassAsync(ports).then(() => {}), {
+      let opsSnapshot: OpsCatalogSnapshot | undefined;
+      const paced = lowYieldGardenPass(stateDir, "host-resource", async () => {
+        opsSnapshot = await readOpsSnapshotForDedupe(stateDir);
+        await runHostResourcePassAsync(ports);
+      }, {
         inputs: () => hostResourceInputStamp(repoRoot, stateDir),
       });
       return withDue(async () => {
@@ -30534,6 +30620,7 @@ export function daemonMemoryTelemetryReader(
       bootHeadSha,
       memoSizes: () => ({
         dispatchSelectionLedgerUnion: dispatchSelectionLedgerUnion.size(),
+        ledgerDayRows: ledgerDayRowsMemoSize(),
         terminalUnionScans: terminalUnionScans.size(),
         mergeLogEvidenceByRoot: mergeLogEvidenceByRoot.size(),
         dispatchFilingCache: dispatchFilingCache.size(),

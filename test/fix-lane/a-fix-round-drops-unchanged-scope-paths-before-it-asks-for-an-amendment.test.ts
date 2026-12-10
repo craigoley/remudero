@@ -145,11 +145,14 @@ test("W1-T10585: fix_refusal:non-test-paths-need-scope-path-not-changed is preve
   assert.equal(mixed.counts().spawns, 1);
   assert.equal(mixed.issues.length, 0);
 
-  // Control: a fully-touched ask is unchanged (no dropped_paths), and a fully-untouched ask still names its refusal once.
+  // Control: a fully-touched ask is unchanged (no dropped_paths), and a fully-untouched ask (W1-T15484) is judged on the request.
   const clean = harness({ requested: ["src/shared.ts"] });
   await clean.round();
   assert.equal(clean.scopeRows()[0]?.dropped_paths, undefined);
   const none = harness({ requested: ["src/shared.ts"], edited: ["src/declared.ts"] });
   await none.round();
-  assert.deepEqual(none.scopeRows().map((row) => [row.reason, row.retry]), [["path-not-changed", undefined]]);
+  assert.deepEqual(none.scopeRows().map((row) => [row.outcome, row.reason, row.retry]), [["created", undefined, undefined]]);
+  assert.equal(none.scopeRows()[0]?.judged_on_request, true);
+  assert.equal(clean.scopeRows()[0]?.judged_on_request, undefined);
+  assert.equal(mixed.scopeRows()[0]?.judged_on_request, undefined);
 });

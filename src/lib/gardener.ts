@@ -1189,11 +1189,18 @@ export function gardenPrState(owner: string, repo: string, prUrl: string, fetch:
   return runStepsEager(gardenPrStateSteps(owner, repo, prUrl, fetch));
 }
 
+/** The repository a PR url names and its number; the given owner and repo stand in for a url that names none. */
+function gardenPrAt(owner: string, repo: string, prUrl: string): { owner: string; repo: string; n: string | undefined } {
+  const at = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(prUrl);
+  return at ? { owner: at[1], repo: at[2], n: at[3] } : { owner, repo, n: /\/pull\/(\d+)/.exec(prUrl)?.[1] };
+}
+
 function* gardenPrStateSteps(owner: string, repo: string, prUrl: string, fetch: (args: string[]) => unknown): Steps<PrState> {
-  const n = /\/pull\/(\d+)/.exec(prUrl)?.[1];
+  const at = gardenPrAt(owner, repo, prUrl);
+  const n = at.n;
   if (!n) return "unknown";
   try {
-    const pr = (yield* step(() => fetch(["api", `repos/${owner}/${repo}/pulls/${n}`]))) as { merged?: boolean; state?: string };
+    const pr = (yield* step(() => fetch(["api", `repos/${at.owner}/${at.repo}/pulls/${n}`]))) as { merged?: boolean; state?: string };
     return pr.merged ? "merged" : pr.state === "closed" ? "closed" : "open";
   } catch {
     // deliberate: an unreadable PR is "unknown", which keeps the pending class waiting, never judged on a guess.
@@ -1218,9 +1225,10 @@ export async function gardenClosePr(
   owner: string, repo: string, prUrl: string, reason: string,
   fetch: (args: string[]) => unknown | Promise<unknown>, run: (args: readonly string[]) => Promise<void> = defaultGardenGhRun,
 ): Promise<GardenCloseOutcome> {
-  const n = /\/pull\/(\d+)/.exec(prUrl)?.[1];
+  const at = gardenPrAt(owner, repo, prUrl);
+  const n = at.n;
   if (!n) return { closed: false, reason: "no PR number in the url" };
-  const pr = await fetch(["api", `repos/${owner}/${repo}/pulls/${n}`]) as { state?: unknown; merged?: unknown; user?: unknown } | null;
+  const pr = await fetch(["api", `repos/${at.owner}/${at.repo}/pulls/${n}`]) as { state?: unknown; merged?: unknown; user?: unknown } | null;
   if (pr?.state !== "open" || pr.merged === true) return { closed: false, reason: "the PR is no longer open" };
   if (!isBotLogin(pr.user)) return { closed: false, reason: "the PR has a non-bot author" };
   const sources = [
@@ -1229,7 +1237,7 @@ export async function gardenClosePr(
     { path: `issues/${n}/comments`, label: "conversation comments" },
   ] as const;
   for (const { path, label } of sources) {
-    const rows = await fetch(["api", `repos/${owner}/${repo}/${path}?per_page=100`]);
+    const rows = await fetch(["api", `repos/${at.owner}/${at.repo}/${path}?per_page=100`]);
     if (!Array.isArray(rows) || rows.length >= 100) return { closed: false, reason: `${label} unreadable or unbounded` };
     if (rows.some((row) => isBotLogin((row as { user?: unknown } | null)?.user) === false))
       return { closed: false, reason: `a non-bot author's ${label} keep a conversation open` };

@@ -10,6 +10,7 @@
 // no real mutation run, no real git call — the same testability argument the sibling suite
 // (test/a-ci-skip-guard-can-fire-unconditionally.test.ts) already makes for this file's `io` seam.
 import assert from "node:assert/strict";
+import { availableParallelism } from "node:os";
 import { test } from "node:test";
 
 // @ts-expect-error — this executable .mjs intentionally has no declaration output; the complete
@@ -40,7 +41,9 @@ const {
   inheritedGuardReason,
   classifyGuard,
   prefetchingRunner,
+  ratchetPoolWidth,
 } = workflowGuard as {
+  ratchetPoolWidth(cores?: number): number;
   main(argv: string[], io: Record<string, unknown>): number;
   classifyGuard(
     guard: SkipGuard,
@@ -340,6 +343,35 @@ test("a guard mutation batch runs side by side yet names the FIRST catcher in su
   runner.reset();
   runner.run("test/b.test.ts", suites, "/scratch");
   assert.deepEqual(calls.at(-1)?.batch, suites.slice(1), "after a reset nothing is reused, and a run starts at the suite asked for");
+});
+
+test("ratchetPoolWidth returns one less than the core count and never less than one", () => {
+  assert.equal(ratchetPoolWidth(4), 3);
+  assert.equal(ratchetPoolWidth(16), 15);
+  assert.equal(ratchetPoolWidth(2), 1);
+  assert.equal(ratchetPoolWidth(1), 1, "a single core still runs one suite at a time");
+  assert.equal(ratchetPoolWidth(0), 1);
+  assert.equal(ratchetPoolWidth(), Math.max(1, availableParallelism() - 1), "omitted, it reads the host's core count");
+});
+
+test("the default suite-pool width is the host core count less one", () => {
+  const widths: number[] = [];
+  const text = "jobs:\n  j:\n    steps:\n      - run: |\n          if [ \"$A\" ]; then\n            exit 0\n          fi\n";
+  const code = main([], {
+    readCi: () => text,
+    readBaseline: () => ({ guards: {} }),
+    suites: () => ["test/a.test.ts"],
+    classify: () => ({ covered: true, by: "test/a.test.ts" }),
+    createScratch: () => ({ root: "/scratch", cleanup: () => {} }),
+    runBatch: (batch: string[], _root: string, width: number) => (widths.push(width), batch.map(() => ({ failed: false }))),
+    resolveMergeBase: () => "0".repeat(40),
+    readCiAtBase: () => text,
+    writeBaseline: () => {},
+    log: () => {},
+    err: (message: string) => assert.fail(message),
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(widths, [Math.max(1, availableParallelism() - 1)], "no width injected: the pool leaves one core free");
 });
 
 test("a guard mutation batch member with no verdict is unmeasured, never green", () => {
