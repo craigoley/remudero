@@ -3079,7 +3079,7 @@ export async function daemonCommand(
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), escalationSpoolDrainWiring(config)),
           () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
             raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)) }),
-          { now: () => clockFromMillisFn(deps.now).now(), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
+          { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
         // W1-T10919: read main's tree directly; a config-only fetch need not reset the consumer checkout.

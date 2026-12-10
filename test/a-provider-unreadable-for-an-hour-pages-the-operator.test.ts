@@ -20,6 +20,7 @@ import {
 } from "#src/lib/provider-routing-status.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
 import type { WorkerProviderId } from "#src/lib/config.js";
+import { clockFromMillisFn } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
@@ -187,7 +188,7 @@ test("W1-T15495 criterion 2: the daemon's read runs the watch at most once an in
   const faults: unknown[] = [];
   const wrapped = withProviderReadabilityWatch(async () => "fresh",
     async () => { watched += 1; if (watched === 2) throw new Error("state dir unwritable"); },
-    { now: () => nowMs, intervalMs: MIN, onFault: (error) => faults.push(error) });
+    { clock: clockFromMillisFn(() => nowMs), intervalMs: MIN, onFault: (error) => faults.push(error) });
   assert.equal(await wrapped(), "fresh");
   assert.equal(await wrapped(), "fresh");
   assert.equal(watched, 1, "a second read inside the interval does not look again");
@@ -214,6 +215,21 @@ test("W1-T15495 criterion 3: the page changes no routing file, policy or reading
     assert.deepEqual(snapshot(), filesBefore, "every routing file is byte-identical after the page");
     assert.deepEqual(readProviderRoutingStatus(dir, { now: () => T0 + 61 * MIN }), readingBefore);
     assert.deepEqual(readdirSync(stateDir).sort(), [...Object.keys(filesBefore), "provider-readability-watch.json"].sort());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15495 criterion 2: an unreadable or unwritable outage file is logged, never thrown, and pages nothing early", async () => {
+  const dir = root();
+  try {
+    const { raised, rows, look } = harness(dir);
+    // A directory where the outage file belongs: the read fails (EISDIR) and the write fails too.
+    mkdirSync(join(dir, "state", "provider-readability-watch.json"));
+    publish(dir, T0, [unreadableCapacity("codex"), readableCapacity("claude")]);
+    await look(T0);
+    assert.deepEqual(rows.map((row) => row.step), ["provider.readability_state_unreadable", "provider.readability_state_write_failed"]);
+    assert.deepEqual(raised, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

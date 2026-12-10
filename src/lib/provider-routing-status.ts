@@ -5,6 +5,7 @@
  */
 import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { WorkerProviderId } from "./config.js";
 import { WORKER_PROVIDER_IDS } from "./config-schema.js";
 import type { ClaudeModelHealthRoute, ClaudeModelHealthSource, ClaudeModelHealthState } from "./claude-model-health.js";
@@ -987,7 +988,7 @@ export function stepProviderReadability(
       if (open?.paged) {
         restored.push({
           provider: row.provider, reason: open.reason, firstUnreadableAt: open.firstUnreadableAt,
-          restoredAt: new Date(observedMs).toISOString(),
+          restoredAt: fixedClock(observedMs).iso(),
           outageMs: Math.max(0, observedMs - Date.parse(open.firstUnreadableAt)),
         });
       }
@@ -995,7 +996,7 @@ export function stepProviderReadability(
       continue;
     }
     const reason = row.reason ?? "capacity-unreadable";
-    const stretch: ProviderOutage = open ? { ...open, reason } : { firstUnreadableAt: new Date(observedMs).toISOString(), reason, paged: false };
+    const stretch: ProviderOutage = open ? { ...open, reason } : { firstUnreadableAt: fixedClock(observedMs).iso(), reason, paged: false };
     outages[row.provider] = stretch;
     const unreadableMs = observedMs - Date.parse(stretch.firstUnreadableAt);
     if (!stretch.paged && unreadableMs >= PROVIDER_UNREADABLE_PAGE_MS) {
@@ -1010,16 +1011,17 @@ export function providerReadabilityPath(root: string): string {
   return join(root, "state", "provider-readability-watch.json");
 }
 
-/** Absent, unreadable or malformed means no open stretch: a lost file restarts the hour, it never invents a page. */
-function readOutages(root: string): ProviderOutages {
+/** Absent means no open stretch. An unreadable or malformed file also reads as none (a lost file restarts the hour, it never
+ *  invents a page), but it comes back carrying its `reason` so the watch records it. */
+function readOutages(root: string): { outages: ProviderOutages; reason?: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(providerReadabilityPath(root), "utf8"));
-  } catch {
-    return {};
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? { outages: {} } : { outages: {}, reason: String((error as Error)?.message ?? error).slice(0, 300) };
   }
   const outages: ProviderOutages = {};
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return outages;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { outages, reason: "outage state is not an object" };
   for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
     const provider = providerId(key);
     const row = value as Partial<ProviderOutage> | null;
@@ -1028,7 +1030,7 @@ function readOutages(root: string): ProviderOutages {
     const reason = row.reason === "authentication-unavailable" || row.reason === "capacity-unavailable" ? row.reason : "capacity-unreadable";
     outages[provider] = { firstUnreadableAt: row.firstUnreadableAt, reason, paged: row.paged === true };
   }
-  return outages;
+  return { outages };
 }
 
 function writeOutages(root: string, outages: ProviderOutages): void {
@@ -1039,7 +1041,7 @@ function writeOutages(root: string, outages: ProviderOutages): void {
   renameSync(tmp, path);
 }
 
-export interface ProviderReadabilityWatchDeps {
+export interface ProviderReadabilityWatchPorts {
   root: string;
   /** Opens the escalation; a throw leaves the stretch unpaged so the next look retries it. */
   raise: (due: ProviderReadabilityDue) => unknown | Promise<unknown>;
@@ -1052,29 +1054,30 @@ export interface ProviderReadabilityWatchDeps {
  * W1-T15495: one look at the routing status. It REPORTS ONLY: it reads the status file, and writes its own outage file,
  * escalations and ledger rows -- never a routing status, policy, park or eligibility input.
  */
-export async function watchProviderReadability(deps: ProviderReadabilityWatchDeps): Promise<void> {
-  const status = (deps.read ?? ((root: string) => readProviderRoutingStatus(root)))(deps.root);
-  const before = readOutages(deps.root);
-  const { outages, due, restored } = stepProviderReadability(before, status, deps.home);
+export async function watchProviderReadability(ports: ProviderReadabilityWatchPorts): Promise<void> {
+  const status = (ports.read ?? ((root: string) => readProviderRoutingStatus(root)))(ports.root);
+  const { outages: before, reason: unreadable } = readOutages(ports.root);
+  if (unreadable !== undefined) ports.log("provider.readability_state_unreadable", { reason: unreadable });
+  const { outages, due, restored } = stepProviderReadability(before, status, ports.home);
   for (const item of due) {
     try {
-      await deps.raise(item);
+      await ports.raise(item);
       outages[item.provider] = { firstUnreadableAt: item.firstUnreadableAt, reason: item.reason, paged: true };
     } catch (error) {
-      deps.log("provider.unreadable_escalation_failed", { provider: item.provider, reason: String((error as Error)?.message ?? error).slice(0, 300) });
+      ports.log("provider.unreadable_escalation_failed", { provider: item.provider, reason: String((error as Error)?.message ?? error).slice(0, 300) });
     }
   }
   for (const item of restored) {
-    deps.log(PROVIDER_READABLE_RESTORED_STEP, {
+    ports.log(PROVIDER_READABLE_RESTORED_STEP, {
       provider: item.provider, reason_class: item.reason, first_unreadable_at: item.firstUnreadableAt,
       restored_at: item.restoredAt, outage_ms: item.outageMs,
     });
   }
   if (JSON.stringify(outages) === JSON.stringify(before)) return;
   try {
-    writeOutages(deps.root, outages);
+    writeOutages(ports.root, outages);
   } catch (error) {
-    deps.log("provider.readability_state_write_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) });
+    ports.log("provider.readability_state_write_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) });
   }
 }
 
@@ -1082,22 +1085,22 @@ export async function watchProviderReadability(deps: ProviderReadabilityWatchDep
 export function withProviderReadabilityWatch<T>(
   read: () => T | Promise<T>,
   watch: () => Promise<void>,
-  deps: { now?: () => number; intervalMs?: number; onFault?: (error: unknown) => void } = {},
+  opts: { clock?: Clock; intervalMs?: number; onFault?: (error: unknown) => void } = {},
 ): () => Promise<T> {
-  const now = deps.now ?? Date.now;
-  const intervalMs = deps.intervalMs ?? PROVIDER_READABILITY_WATCH_INTERVAL_MS;
+  const clock = opts.clock ?? systemClock;
+  const intervalMs = opts.intervalMs ?? PROVIDER_READABILITY_WATCH_INTERVAL_MS;
   let running = false;
   let lastMs = Number.NEGATIVE_INFINITY;
   return async () => {
     const value = await read();
-    if (running || now() - lastMs < intervalMs) return value;
+    if (running || clock.now() - lastMs < intervalMs) return value;
     running = true;
-    lastMs = now();
+    lastMs = clock.now();
     try {
       await watch();
     } catch (error) {
       // A watch fault (an unwritable state dir) must never fail the freshness read it rides beside.
-      deps.onFault?.(error);
+      opts.onFault?.(error);
     } finally {
       running = false;
     }
