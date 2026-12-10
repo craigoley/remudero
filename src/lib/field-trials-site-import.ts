@@ -390,7 +390,11 @@ export function aggregateAcceptance(siteDir: string, files: readonly string[], s
     if (!file.endsWith(".json")) return [];
     let asOf: unknown;
     try { asOf = (JSON.parse(readFileSync(join(siteDir, file), "utf8")) as { asOf?: unknown })?.asOf; }
-    catch { return []; } // An unreadable or non-JSON file yields no criterion; the others still prove the PR.
+    catch {
+      // Deliberate skip: an unreadable or non-JSON file yields no criterion, and absence and failure coincide here,
+      // because the other staged files still prove the PR and the site's review judges whatever block remains.
+      return [];
+    }
     return typeof asOf === "string" && /^[0-9TZ:.-]+$/.test(asOf)
       ? [`- ${file} carries this pass's aggregate | grep: "asOf": "${asOf}" in ${file}`] : [];
   });
