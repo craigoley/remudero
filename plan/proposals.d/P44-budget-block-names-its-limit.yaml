@@ -1,0 +1,11 @@
+# P44 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# 254 of 315 tasks carried budget_usd 100.00 exactly. Proposed golden: a synthetic limit trip emits and renders
+# run id, limit id, cap and spend-at-block.
+id: P44
+title: 'A blocked_budget row must carry the limit that fired and the reading it fired at'
+status: open
+falsifier: 'grep: limitId in src/lib/status.ts'
+source: 'R13 mint; DEBT (6)'

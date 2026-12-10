@@ -1,0 +1,10 @@
+# P57 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Every R123 rejection is a sibling-run shape (same task, other epoch) filed under `stale/foreign trailer`.
+id: P57
+title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
+status: open
+falsifier: 'grep: siblingRunRejection in src/lib/retro.ts'
+source: 'R33 mint'

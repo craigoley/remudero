@@ -1,0 +1,10 @@
+# P78 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# A `unit test:` title that paraphrases its proof grades the same as a missing test.
+id: P78
+title: 'The acceptance dialect lacks a non-regression form, an in-scope grep target and a resolvable unit-test title'
+status: open
+falsifier: 'grep: non-regression in src/lib/review.ts'
+source: 'R55 mint; DEBT (8)'

@@ -1,0 +1,11 @@
+# P38 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# TASK A (the LEARNINGS write path) and TASK B (recon carryover) hang off this entry. LEARNINGS still reads 80
+# entries with 0 added since the marker.
+id: P38
+title: 'Organs merge and pass their gate but cannot be shown to run (the dead-consumer class)'
+status: open
+falsifier: 'grep: consumer in src/lib/main-health-rung.ts'
+source: 'R11 mint'

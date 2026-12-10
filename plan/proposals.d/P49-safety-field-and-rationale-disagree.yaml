@@ -1,0 +1,11 @@
+# P49 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# #2165 re-banded fifteen tasks to `verify: auto` while at least eight notes still said `verify: human`; two were
+# then dispatched and merged against their own notes.
+id: P49
+title: 'A safety field was bulk-edited without its rationale, so the plan misinforms the dispatcher'
+status: open
+falsifier: 'grep: verifyNoteContradiction in src/lib/task-linter.ts'
+source: 'R23 mint; pending ratification'
