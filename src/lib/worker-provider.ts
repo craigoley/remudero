@@ -17,6 +17,7 @@ import { codexPromptOnlyCwd } from "./codex-prompt-only-cwd.js";
 import { homedir } from "node:os";
 import { prepareWorkerNativeCache } from "./worker-native-cache.js";
 import { openWeightGlob, openWeightGrep } from "./openweight-file-search.js";
+import { openWeightReadPage } from "./openweight-file-read.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { StringDecoder } from "node:string_decoder";
@@ -6089,7 +6090,7 @@ type OpenWeightToolCall = { id?: unknown; type?: unknown; function?: { name?: un
 /** The tools this adapter actually implements. EXPORTED so a lane's declared bound can be
  *  checked against it at test time rather than discovered as a throw at spawn (W1-T3656). */
 export const OPENWEIGHT_FUNCTIONS: Record<string, { name: string; description: string; required: string[]; optional?: string[] }> = {
-  Read: { name: "read_file", description: "Read a UTF-8 file under the worker cwd.", required: ["path"] },
+  Read: { name: "read_file", description: "Read a UTF-8 file under the worker cwd. A worker that cannot write gets a large file one page at a time: pass `offset` (a 1-based line, from `next_offset`) and optionally `limit` (lines) to read on.", required: ["path"], optional: ["offset", "limit"] },
   Write: { name: "write_file", description: "Write a UTF-8 file under the worker cwd.", required: ["path", "content"] },
   Edit: { name: "edit_file", description: "Replace one exact UTF-8 string in a file under the worker cwd.", required: ["path", "old_string", "new_string"] },
   Grep: { name: "grep_files", description: "Find a literal string in UTF-8 files under the worker cwd, or under `path` (a directory or file) when given. Returns at most 100 matches; `truncated` means narrow `path`.", required: ["query"], optional: ["path"] },
@@ -6609,11 +6610,14 @@ async function executeOpenWeightTool(
   workerHome: string,
   runCheck: ((input: OpenWeightCheckInput) => string | Promise<string>) | undefined,
   ledger: OpenWeightRunCheckLedger,
+  pagedReads = false,
 ): Promise<unknown> {
   if (runtimeInstanceRegistryPrivateFile() !== undefined) await assertInstanceRegistryRuntimeCurrent();
   switch (name) {
-    case "read_file":
-      return { content: readFileSync(openWeightContainedPath(cwd, args.path), "utf8") };
+    case "read_file": {
+      const path = openWeightContainedPath(cwd, args.path);
+      return pagedReads ? openWeightReadPage(path, args.offset, args.limit) : { content: readFileSync(path, "utf8") };
+    }
     case "write_file": {
       if (typeof args.content !== "string") throw new Error("write_file content must be a string");
       const path = openWeightWritablePath(cwd, args.path);
@@ -7166,7 +7170,7 @@ export async function spawnFoundryClaudeWorker(
         args.streamObserver?.({ kind: "tool-executing", tsMs: (args.clock ?? systemClock).now(), text: `[tool_use: ${call.name}]` });
         try {
           result = await executeOpenWeightTool(call.name, call.input as Record<string, unknown>, args.cwd, checkEnv, args.workerHome, args.runCheck,
-            { config, runId: args.runId, taskId: args.taskId, clock });
+            { config, runId: args.runId, taskId: args.taskId, clock }, !(args.tools ?? []).includes("Write"));
         } catch (error) {
           observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: true });
           // A failed tool invalidates this chain; never turn its error into success.
@@ -7472,6 +7476,7 @@ export async function spawnOpenWeightWorker(
                 args.workerHome,
                 args.runCheck,
                 { config, runId: args.runId, taskId: args.taskId, clock },
+                !(args.tools ?? []).includes("Write"),
               ));
         } catch (error) {
           toolFailed = true;
