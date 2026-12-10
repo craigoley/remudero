@@ -26,7 +26,7 @@ function tempInstance(): { home: string; ledger: string } {
   return { home, ledger: join(home, "root", "state", "ledger.ndjson") };
 }
 
-function ledgerRows(path: string): Record<string, unknown>[] {
+function readOutcomeRows(path: string): Record<string, unknown>[] {
   return readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
@@ -67,7 +67,7 @@ test("W1-T16296 criterion 3: the CLI entry leaves the outcome row for an unknown
   const script = mkdtempSync(join(tmpdir(), "rmd-cli-outcome-script-"));
   try {
     assert.equal(runCli(unknown.home, ["merge"]), UNKNOWN_COMMAND_EXIT_CODE);
-    const [unknownInvoked, unknownDone] = ledgerRows(unknown.ledger).filter((r) => r.step === "cli.invoked" || r.step === "cli.completed");
+    const [unknownInvoked, unknownDone] = readOutcomeRows(unknown.ledger).filter((r) => r.step === "cli.invoked" || r.step === "cli.completed");
     assert.equal(unknownInvoked!.step, "cli.invoked");
     assert.equal(unknownInvoked!.verb, "merge");
     assert.equal(unknownInvoked!.recognised, false);
@@ -77,7 +77,7 @@ test("W1-T16296 criterion 3: the CLI entry leaves the outcome row for an unknown
     assert.equal(unknownDone!.exit_code, UNKNOWN_COMMAND_EXIT_CODE);
 
     assert.equal(runCli(helped.home, ["stop", "--help"]), 0);
-    const [helpInvoked, helpDone] = ledgerRows(helped.ledger).filter((r) => r.step === "cli.invoked" || r.step === "cli.completed");
+    const [helpInvoked, helpDone] = readOutcomeRows(helped.ledger).filter((r) => r.step === "cli.invoked" || r.step === "cli.completed");
     assert.equal(helpInvoked!.recognised, true);
     assert.equal(helpDone!.run_id, helpInvoked!.run_id);
     assert.equal(helpDone!.dispatched, false);
@@ -92,7 +92,7 @@ test("W1-T16296 criterion 3: the CLI entry leaves the outcome row for an unknown
     ].join("\n"));
     const status = spawnSync(process.execPath, ["--import", "tsx", entry], { cwd: REPO_ROOT, env: childEnv(exiting.home), encoding: "utf8", timeout: 120_000 }).status;
     assert.equal(status, 7);
-    const [exitInvoked, exitDone] = ledgerRows(exiting.ledger).filter((r) => r.step === "cli.invoked" || r.step === "cli.completed");
+    const [exitInvoked, exitDone] = readOutcomeRows(exiting.ledger).filter((r) => r.step === "cli.invoked" || r.step === "cli.completed");
     assert.equal(exitInvoked!.recognised, true);
     assert.equal(exitDone!.run_id, exitInvoked!.run_id);
     assert.equal(exitDone!.dispatched, true);
@@ -109,7 +109,7 @@ test("W1-T16296 criterion 4: rows without recognised derive as before and no arg
   const home = tempInstance();
   try {
     assert.equal(runCli(home.home, ["merge", secret, "--flag"]), UNKNOWN_COMMAND_EXIT_CODE);
-    const rows = ledgerRows(home.ledger).filter((r) => r.step === "cli.invoked" || r.step === "cli.completed");
+    const rows = readOutcomeRows(home.ledger).filter((r) => r.step === "cli.invoked" || r.step === "cli.completed");
     assert.equal(rows.length, 2);
     assert.deepEqual(rows[0]!.argv_shape, ["<arg>", "--flag"]);
     assert.equal(JSON.stringify(rows).includes(secret), false);
