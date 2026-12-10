@@ -4303,8 +4303,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       await observePr(pr, "review");
       await depReviewCommand(String(pr.prNumber), ["--repo", repo, ...dependabotReviewArgs(refresh, ownRed),
         ...(pr.reviewState === "failure" ? ["--dependabot-review-failed"] : [])]);
+      // Only a decision at THIS head counts: a run that returned before deciding (the retitle hold) must read
+      // "unknown" and be retried, never inherit an older head's terminal outcome (#21940, 12-09).
       const decided = readLedgerLines(ledgerPath)
-        .filter((l) => l.step === "dep-review.decided" && l.task_id === `dep-review-PR${pr.prNumber}`)
+        .filter((l) => l.step === "dep-review.decided" && l.task_id === `dep-review-PR${pr.prNumber}` &&
+          l.head_sha === pr.headSha)
         .at(-1);
       if (decided?.decision === "migrate") {
         const completed = readLedgerLines(ledgerPath)
