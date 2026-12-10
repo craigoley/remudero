@@ -456,16 +456,19 @@ test("W1-T15448 a pair is scored only when later history decides which verdict w
     assert.equal(scorePair(pair, { outcomes: [], laterReviews: [] }).decided, false);
     assert.deepEqual(newlyScoredPairRows([pairRow], "2026-12-01T06:00:00.000Z"), []);
   });
+  // W1-T16299: a later head decides only a criterion BOTH reviews failed, so this fixture has the shadow fail C2 too.
+  const bothFailRow: Row = { ...pairRow, shadow: { provider: "claude", model: "claude-sonnet-5-5", verdict: "FAIL", criteria: [{ claim: C1, met: true }, { claim: C2, met: false }] } };
   await t.test("a later head that met the failed criterion counts for FAIL; an earlier review of another head does not", () => {
     const earlier = postedRow({ provider: "claude", model: "claude-sonnet-5-5", state: "success", met: [true, true], head: LATER_HEAD, ts: "2026-12-01T05:00:00.000Z" });
-    assert.deepEqual(newlyScoredPairRows([pairRow, earlier], "x"), []);
+    assert.deepEqual(newlyScoredPairRows([bothFailRow, earlier], "x"), []);
     const later = postedRow({ provider: "codex", model: "gpt-6.2-sol", state: "success", met: [true, true], head: LATER_HEAD, ts: "2026-12-01T07:00:00.000Z" });
-    const [row] = newlyScoredPairRows([pairRow, later], "2026-12-01T08:00:00.000Z");
+    const [row] = newlyScoredPairRows([bothFailRow, later], "2026-12-01T08:00:00.000Z");
     assert.equal(row!.step, REVIEW_SHADOW_PAIR_SCORED_STEP);
     assert.equal(row!.right, "FAIL");
     assert.equal(row!.basis, "later-head-fixed");
     assert.equal(row!.claim, C2);
-    assert.deepEqual([(row!.live as Row).right, (row!.shadow as Row).right], [true, false]);
+    assert.deepEqual([(row!.live as Row).right, (row!.shadow as Row).right], [true, true]);
+    assert.deepEqual(newlyScoredPairRows([pairRow, later], "x"), [], "only the live side failed C2: the pair is undecided");
   });
   await t.test("a merged head reverted or follow-up fixed counts for FAIL; merged clean counts for PASS", () => {
     assert.deepEqual(scorePair(pair, { outcomes: [{ task_id: "", head_sha: HEAD, merge_sha: "", outcome: "reverted" }], laterReviews: [] }),
@@ -478,10 +481,11 @@ test("W1-T15448 a pair is scored only when later history decides which verdict w
   });
   await t.test("a later head's review posted while the shadow was still running decides the pair", () => {
     const during = postedRow({ provider: "codex", model: "gpt-6.2-sol", state: "success", met: [true, true], head: LATER_HEAD, ts: "2026-12-01T05:05:00.000Z" });
-    const started = { ...pairRow, started_at: "2026-12-01T05:01:00.000Z" };
+    const started = { ...bothFailRow, started_at: "2026-12-01T05:01:00.000Z" };
     const [row] = newlyScoredPairRows([started, during], "2026-12-01T08:00:00.000Z");
     assert.equal(row?.basis, "later-head-fixed", "posted at 05:05, after the 05:01 start and before the 05:10 pair row");
-    assert.deepEqual(newlyScoredPairRows([{ ...pairRow, started_at: "2026-12-01T05:06:00.000Z" }, during], "x"), [], "a review before the start is not later");
+    assert.deepEqual(newlyScoredPairRows([{ ...bothFailRow, started_at: "2026-12-01T05:06:00.000Z" }, during], "x"), [], "a review before the start is not later");
+    assert.deepEqual(newlyScoredPairRows([{ ...pairRow, started_at: "2026-12-01T05:01:00.000Z" }, during], "x"), [], "a disagreement on C2 is not decided by the later head");
   });
 
   await t.test("the measurement cadence scores the pairs its own outcome rows decide, in the same fire", async () => {
