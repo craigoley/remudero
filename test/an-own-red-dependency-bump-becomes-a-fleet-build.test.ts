@@ -369,3 +369,33 @@ test("W1-T9586: the reconcile refuses unreadable proposals, skips unreadable sib
   assert.match(renderDepReviewOwnRedFeedback({ prUrl: "u", prNumber: 1, title: "t", body: "  ", headSha: "h", basis: "main-passes",
     bumps: [], redChecks: ["ci"], siblings: [] }), /\(empty body\)/);
 });
+
+test("W1-T16490: the own-red proposal names every file the Dependabot heads change, its own and each folded sibling's", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t16490-unit-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const captures: string[] = [];
+  const reconcile = (prNumber: number, headSha: string, changedFiles: string[] | undefined, nowMs: number) => reconcileDependabotOwnRed({
+    statePath: join(dir, `PR${prNumber}.json`), owner: "craigoley", repo: "remudero",
+    prUrl: `https://github.com/craigoley/remudero/pull/${prNumber}`, prNumber, title: SDK_TITLE, body: "Bumps the npm group.",
+    headSha, result: holdResult(), signal: "main-passes", nowMs, changedFiles,
+    capture: ({ raw }) => { captures.push(raw); return { id: "fb-dep-review-1111111111111111" }; },
+    log: () => {},
+  });
+  // A sibling held own-red on its head records the files its own head changes.
+  writeFileSync(join(dir, "PR21938.json"), `${JSON.stringify({ headSha: "s".repeat(40), heldSinceMs: NOW, asks: [] })}\n`);
+  assert.equal(reconcile(21938, "s".repeat(40), ["deploy/Dockerfile", ".nvmrc"], NOW + 1), "observed");
+  const sibling = JSON.parse(readFileSync(join(dir, "PR21938.json"), "utf8"));
+  assert.deepEqual(sibling.ownRed.changedFiles, ["deploy/Dockerfile", ".nvmrc"]);
+
+  assert.equal(reconcile(21941, "a".repeat(40), [".github/workflows/ci.yml", ".github/workflows/unwired-gate.yml"], NOW + 1), "observed");
+  assert.equal(reconcile(21941, "a".repeat(40), [".github/workflows/ci.yml", ".github/workflows/unwired-gate.yml"], NOW + 2), "captured");
+  const raw = captures[0];
+  assert.match(raw, /The owned task's files: must declare every one of these/);
+  for (const path of [".github/workflows/ci.yml", ".github/workflows/unwired-gate.yml", "deploy/Dockerfile", ".nvmrc"]) {
+    assert.ok(raw.includes(`\n- ${path}\n`), `the proposal names ${path}`);
+  }
+
+  // No diff read (an older caller) renders no file list, exactly as before.
+  assert.doesNotMatch(renderDepReviewOwnRedFeedback({ prUrl: "u", prNumber: 1, title: "t", body: "b", headSha: "h", basis: "main-passes",
+    bumps: [], redChecks: ["ci"], siblings: [] }), /files: must declare/);
+});
