@@ -1,0 +1,11 @@
+# P41 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Retired on its kill trigger. The per-run isolation probe (W1-T17, #99) is an adequate backstop. Its re-arm bar
+# was corrected under P50 and TASK M.
+id: P41
+title: 'Grade guard-fired block volume as a host signal (retired)'
+status: refuted
+falsifier: 'grep: unproven in src/lib/containment.ts'
+source: 'R-era mint; retired 2026-08-03 by its own kill trigger'

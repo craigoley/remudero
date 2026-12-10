@@ -1,0 +1,10 @@
+# P84 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Retired on two clean readings with no fix (DR-26). Its recurrence opened P86.
+id: P84
+title: 'wip: checkpoint subjects reach trunk (retired on a quiet window)'
+status: refuted
+falsifier: 'grep: wip in src/lib/compaction.ts'
+source: 'R91 mint; retired by R93 on its kill trigger (a reading, no artifact)'

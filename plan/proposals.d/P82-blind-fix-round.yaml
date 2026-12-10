@@ -1,0 +1,11 @@
+# P82 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# #7862 is the artifact. Unbuilt residue: a tail with no error-shaped line still spends a strike (now P89's
+# territory).
+id: P82
+title: 'The fix rung is dispatched on a log tail with no diagnostic line (retired)'
+status: refuted
+falsifier: 'grep: runner notice in test/a-runner-notice-is-not-the-failing-test.test.ts'
+source: 'R70 mint; retired by R89 on its own kill trigger (#7862)'

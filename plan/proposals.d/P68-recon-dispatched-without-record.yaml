@@ -1,0 +1,12 @@
+# P68 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R123: 16 tasks' recon follow-ups (W1-T15591, W1-T16242, W1-T16243, W1-T16295, W1-T16312, W1-T16313, W1-T16237,
+# W1-T16276, W1-T16238, W1-T15500, W1-T15495, W1-T16311, W1-T11225, W1-T15776, W1-T16299, W1-T16293) report the
+# brief's `tasks.d/` path absent.
+id: P68
+title: 'Recon and implement workers are dispatched without the task record they exist to scope'
+status: open
+falsifier: 'grep: plan/tasks.d in src/lib/compaction.ts'
+source: 'R44 mint'
