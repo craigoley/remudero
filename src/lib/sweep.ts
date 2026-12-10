@@ -12911,6 +12911,23 @@ export function fixedOnMainTestFiles(
   return decideBaseReproduction(files, recorded as BaseProbeFile[]) === "clear" ? files : undefined;
 }
 
+/** W1-T16237 — the failing test files of a red head BEHIND main when every one of them is among the files main
+ *  changed since the head (equal, or a '/'-bounded suffix: a CI runner's absolute path). `undefined` when the head
+ *  is not behind, the base-file read is absent or truncated, the red names no test file, or any file is unchanged. */
+export function failingTestFilesChangedOnMain(
+  pr: OpenPrView,
+  behindMainByPr: ReadonlyMap<number, number> | undefined,
+  baseChangedFilesByPr: ReadonlyMap<number, BaseChangedFiles> | undefined,
+): string[] | undefined {
+  if ((behindMainByPr?.get(pr.prNumber) ?? 0) <= 0) return undefined;
+  const base = baseChangedFilesByPr?.get(pr.prNumber);
+  if (base === undefined || base.truncated) return undefined;
+  const files = failingTestFilesFromCiFailures(pr.ciFailures ?? []);
+  if (files.length === 0) return undefined;
+  const changedOnMain = (file: string) => base.files.some((changed) => file === changed || file.endsWith(`/${changed}`));
+  return files.every(changedOnMain) ? files : undefined;
+}
+
 /** W1-T6405 — the one ledger row of a fixed-on-main refresh, written by the fix rung and the stalled-stage rung alike. */
 export function baseFixedRefreshRow(
   runId: string, pr: OpenPrView, mainSha: string, testFiles: readonly string[], outcome: string | undefined, checks: readonly string[] = [],
@@ -33595,7 +33612,8 @@ async function runSweepPinned(
             case "dep-review":
               if (deps.depReview) {
                 const refresh = dependabotRefreshVerdict(decideBaseRed(pr, mainLatestRun, baseRedHistory),
-                  fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain));
+                  fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain),
+                  failingTestFilesChangedOnMain(pr, deps.behindMainByPr, deps.baseChangedFilesByPr));
                 if (refresh.kind === "wait" && !baseRedHistory.stoodDown.has(`${pr.prNumber}@${pr.headSha}`)) {
                   appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
                     head_sha: pr.headSha, check_name: refresh.check, main_sha: mainLatestRun?.sha ?? "unread", step: BASE_RED_STOOD_DOWN_STEP });

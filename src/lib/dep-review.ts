@@ -1737,8 +1737,8 @@ export const DEPENDABOT_REBASE_COMMAND = "@dependabot rebase";
 export const DEPENDABOT_RECREATE_COMMAND = "@dependabot recreate";
 
 /** decideBaseRed would refresh the head, or every failing test file passes at main's tip (W1-T6405). */
-export type DependabotRefreshCause = "base-red-recovered" | "fixed-on-main";
-export const DEPENDABOT_REFRESH_CAUSES: readonly DependabotRefreshCause[] = ["base-red-recovered", "fixed-on-main"];
+export type DependabotRefreshCause = "base-red-recovered" | "fixed-on-main" | "test-changed-on-main";
+export const DEPENDABOT_REFRESH_CAUSES: readonly DependabotRefreshCause[] = ["base-red-recovered", "fixed-on-main", "test-changed-on-main"];
 
 export interface DependabotRefreshRecord {
   headSha: string;
@@ -1801,11 +1801,16 @@ export type DependabotRefreshVerdict =
 export function dependabotRefreshVerdict(
   baseRed: { kind: "own" } | { kind: "wait" | "refresh"; check: string },
   fixedOnMainFiles: readonly string[] | undefined,
+  testChangedOnMainFiles?: readonly string[],
 ): DependabotRefreshVerdict {
   if (baseRed.kind === "wait") return { kind: "wait", check: baseRed.check };
   if (baseRed.kind === "refresh") return { kind: "request", cause: "base-red-recovered", check: baseRed.check };
   if (fixedOnMainFiles !== undefined && fixedOnMainFiles.length > 0) {
     return { kind: "request", cause: "fixed-on-main", check: fixedOnMainFiles.join(", ") };
+  }
+  // W1-T16237 — main changed every failing test file since this head: the red may be the old spec's.
+  if (testChangedOnMainFiles !== undefined && testChangedOnMainFiles.length > 0) {
+    return { kind: "request", cause: "test-changed-on-main", check: testChangedOnMainFiles.join(", ") };
   }
   return { kind: "own" };
 }
