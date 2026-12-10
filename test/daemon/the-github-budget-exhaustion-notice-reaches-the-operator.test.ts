@@ -22,6 +22,9 @@ import { systemClock } from "#src/lib/clock.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 
+// W1-T15500: an escalation files only in a named private repository; this suite's gh shim answers for o/r.
+process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
+
 const RESETS_AT = "2026-11-18T02:00:00.000Z";
 const CORE = { bucket: "core" as const, remaining: 0, resetsAt: RESETS_AT };
 const NEW_URL = "https://github.com/o/r/issues/900";
@@ -119,7 +122,10 @@ test("W1-T13690 criterion 2: the GraphQL path sends the same notice and deduplic
   const viaRest = ledger(t);
   escalateQuotaExhaustion(CORE, { owner: "o", repo: "r", ledgerPath: viaRest, runId: "D-1", issues: rest.gateway });
   assert.equal(rest.creates.length, 1);
-  assert.deepEqual(sentNotice(shim), rest.creates[0], "the same title, body (options and recommendation) and labels");
+  // W1-T15500: the routed GraphQL gateway stamps the pool field; the fake REST gateway is not a pool.
+  const sent = sentNotice(shim);
+  assert.deepEqual({ ...sent, body: sent.body.replace("**Code-Repository:** o/r\n", "") }, rest.creates[0],
+    "the same title, body (options and recommendation) and labels");
   assert.deepEqual(rows(viaGraphql, "escalation.issue_opened")[0]?.labels, rows(viaRest, "escalation.issue_opened")[0]?.labels);
 
   // An open needs-human issue carrying the same notice is deduplicated: no mutation, the same deduped row.

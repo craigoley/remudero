@@ -132,27 +132,20 @@ function withHostHome<T>(t: TestContext, destination: Record<string, unknown> | 
   }
 }
 
-test("W1-T14998: an unreadable engine origin leaves unrouted gateways ledger-only", (t) => {
+test("W1-T14998: an unreadable engine origin leaves unrouted gateways ledger-only (W1-T15500: no route reads no origin at all)", (t) => {
   const { path, rows } = ledger(t);
   const gh = fakeGh();
-  const previousPath = process.env.PATH;
   const asyncExec = async (args: string[]) => gh.exec(args);
-  process.env.PATH = dirname(path);
-  try {
-    const issues = ghIssueGateway(CODE.owner, CODE.repo, { exec: gh.exec, destination: nowhere });
-    const asyncIssues = ghIssueGatewayAsync(CODE.owner, CODE.repo, { exec: asyncExec, destination: nowhere });
-    const graphqlIssues = ghIssueGatewayGraphql(CODE.owner, CODE.repo, { exec: asyncExec, destination: nowhere });
-    for (const gateway of [issues, asyncIssues, graphqlIssues]) {
-      assert.equal(issueGatewayUnfiled(gateway), "engine-repository-unreadable");
-    }
-    assert.equal(escalate(escalation(), { issues, ledgerPath: path, runId: "ORIGIN-UNREADABLE" }), "");
-    assert.equal(rows().find((row) => row.step === "escalation.not_filed")?.reason, "engine-repository-unreadable");
-    assert.deepEqual(gh.calls, []);
-    assert.equal(issueGatewayRepository(ghIssueGateway(CODE.owner, CODE.repo, { destination: toOps })), OPS);
-  } finally {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
+  const issues = ghIssueGateway(CODE.owner, CODE.repo, { exec: gh.exec, destination: nowhere });
+  const asyncIssues = ghIssueGatewayAsync(CODE.owner, CODE.repo, { exec: asyncExec, destination: nowhere });
+  const graphqlIssues = ghIssueGatewayGraphql(CODE.owner, CODE.repo, { exec: asyncExec, destination: nowhere });
+  for (const gateway of [issues, asyncIssues, graphqlIssues]) {
+    assert.equal(issueGatewayUnfiled(gateway), "no-private-escalation-repository");
   }
+  assert.equal(escalate(escalation(), { issues, ledgerPath: path, runId: "ORIGIN-UNREADABLE" }), "");
+  assert.equal(rows().find((row) => row.step === "escalation.not_filed")?.reason, "no-private-escalation-repository");
+  assert.deepEqual(gh.calls, []);
+  assert.equal(issueGatewayRepository(ghIssueGateway(CODE.owner, CODE.repo, { destination: toOps })), OPS);
 });
 
 test("W1-T14998 criterion 1: a fleet escalation opens its issue in the private ops repository", (t) => {
@@ -215,13 +208,11 @@ test("W1-T14998 criterion 2: the engine repository records an unrouted escalatio
   const hostRoute = withHostHome(t, undefined, () => ghIssueGateway(CODE.owner, CODE.repo));
   assert.deepEqual([hostRoute.listOpen?.(NEEDS_HUMAN_LABEL), hostRoute.ensureLabel?.(NEEDS_HUMAN_LABEL)], [[], false]);
   assert.throws(() => hostRoute.create("t", "b", []), /no escalation issue is filed: no-private-escalation-repository/);
-  // An unreadable visibility record is irrelevant: a non-engine managed repo uses the ordinary issue gateway.
+  // W1-T15500: a managed repository with no route files nowhere either, and never reads visibility.
   const dark = fakeGh({ "craigoley/unreadable": null });
   const darkIssues = ghIssueGateway("craigoley", "unreadable", { exec: dark.exec, destination: nowhere });
-  const darkUrl = withLiveWritesAllowed(() => escalate(escalation({ taskId: "W1-T14997" }),
-    { issues: darkIssues, ledgerPath: path, runId: "RUN-1" }));
-  assert.match(darkUrl, /^https:\/\/github\.com\/craigoley\/unreadable\/issues\/1$/);
-  assert.equal(dark.calls.some(isVisibilityRead), false, "unrouted managed repositories never read visibility");
+  assert.equal(escalate(escalation({ taskId: "W1-T14997" }), { issues: darkIssues, ledgerPath: path, runId: "RUN-1" }), "");
+  assert.deepEqual(dark.calls, [], "unrouted managed repositories read nothing and open nothing");
   assert.match(withHostHome(t, { repository: "not a repository", kinds: [] },
     () => issueGatewayUnfiled(ghIssueGateway(CODE.owner, CODE.repo))) ?? "", /^private-escalation-repository-unreadable: /);
   // An exec-injecting producer with no valid route opens nothing either, and records why.
@@ -521,64 +512,34 @@ test("W1-T14998 criterion 3: a re-escalation reuses its issue and recovery close
 });
 
 test("W1-T14998 criterion 4: unrouted public and private managed repositories file in themselves" +
-  " (W1-T14998 criterion 4: an unrouted managed repository files its escalation in itself)", async (t) => {
-  // Site is public, names no escalation route, and visibility is never consulted: it files where it did before.
-  const SITE = "craigoley/site";
-  const gh = fakeGh({ [SITE]: false, "craigoley/private-site": true });
+  " (W1-T14998 criterion 4: an unrouted managed repository files its escalation in itself;" +
+  " W1-T15500 supersedes it: an unrouted managed repository files nowhere)", async (t) => {
+  const gh = fakeGh({ "craigoley/site": false, "craigoley/private-site": true });
   const { path, rows } = ledger(t);
-  const issues = ghIssueGateway("craigoley", "site", { exec: gh.exec, destination: nowhere });
   const publicAlarm = escalation({ class: "BLOCKED", taskId: "MAIN-HEALTH",
     summary: "main's own check suite is red", detail: "required check ci failed on main" });
-  const url = withLiveWritesAllowed(() => escalate(publicAlarm, { issues, ledgerPath: path, runId: "RUN-1" }));
-  assert.match(url, /^https:\/\/github\.com\/craigoley\/site\/issues\/1$/);
-  assert.deepEqual(gh.issues.map((issue) => issue.repo), [SITE], "the public issue is on its own code repository");
-  assert.equal(escalationCodeRepository(gh.issues[0]!.body), undefined, "filed exactly as before: no pool field");
-  assert.equal(rows().find((row) => row.step === "escalation.issue_opened")?.issue_url, url);
-  assert.equal(rows().some((row) => row.step === "escalation.not_filed"), false);
-  // Dedup, the listing and recovery's close work on it as before, and it is never read as a routed pool.
-  assert.equal(withLiveWritesAllowed(() => escalate(publicAlarm, { issues, ledgerPath: path, runId: "RUN-2" })), url);
-  assert.equal(gh.issues.length, 1);
-  assert.equal(escalationListingIsRouted("craigoley", "site", issues), false);
-  const listedAsync = await ghIssueGatewayAsync("craigoley", "site", { exec: async (args) => gh.exec(args), destination: nowhere })
-    .listOpen?.(NEEDS_HUMAN_LABEL);
-  assert.deepEqual(listedAsync?.map((issue) => issue.url), [url], "the async form lists it on the code repository");
+  for (const repo of ["site", "private-site"]) {
+    const issues = ghIssueGateway("craigoley", repo, { exec: gh.exec, destination: nowhere });
+    assert.equal(issueGatewayUnfiled(issues), "no-private-escalation-repository");
+    assert.equal(escalate(publicAlarm, { issues, ledgerPath: path, runId: `RUN-${repo}` }), "");
+    assert.equal(escalationListingIsRouted("craigoley", repo, issues), false);
+    assert.deepEqual(issues.listOpen?.(NEEDS_HUMAN_LABEL), []);
+    const asyncIssues = ghIssueGatewayAsync("craigoley", repo, { exec: async (args) => gh.exec(args), destination: nowhere });
+    assert.deepEqual(await asyncIssues.listOpen?.(NEEDS_HUMAN_LABEL), []);
+  }
+  assert.equal(rows().filter((row) => row.step === "escalation.not_filed").length, 2);
+  assert.equal(rows().some((row) => row.step === "escalation.issue_opened"), false);
   const hostRoute = withHostHome(t, undefined, () => ghIssueGateway("craigoley", "site", { exec: gh.exec }));
-  assert.deepEqual(hostRoute.listOpen?.(NEEDS_HUMAN_LABEL).map((issue) => issue.url), [url], "the host's real unrouted route too");
-  const recoveryLog: Array<Record<string, unknown>> = [];
-  const recover = buildMainHealthRung("craigoley", "site", {
-    fetch: async (args: string[]): Promise<unknown> => {
-      const at = args[1]!;
-      if (at === `repos/${SITE}`) return { default_branch: "main" };
-      if (at === `repos/${SITE}/commits/main`) return { sha: "c".repeat(40) };
-      if (at.includes("/check-runs?")) return { check_runs: [{ id: 12, name: "ci", status: "completed", conclusion: "success" }] };
-      if (at.endsWith("/status")) return { statuses: [] };
-      if (at.includes("/actions/runs?")) return { workflow_runs: [] };
-      throw new Error(`unrouted public recovery read: ${at}`);
-    },
-    ledgerPath: path, runId: "PUBLIC-RECOVERY", log: (step, extra) => void recoveryLog.push({ step, ...extra }),
-    readRequiredChecks: () => ["ci"], issues,
-  });
-  await recover();
-  assert.deepEqual(recoveryLog.filter((row) => row.step === "main.health.resolved").map((row) => row.issue_url), [url],
-    "an unrouted public repository's green-main recovery resolves its own issue");
-  assert.deepEqual(gh.issues.map((issue) => [issue.repo, issue.state]), [[SITE, "closed"]]);
-  const privateIssues = ghIssueGateway("craigoley", "private-site", { exec: gh.exec, destination: nowhere });
-  const privateUrl = withLiveWritesAllowed(() => escalate(escalation({ taskId: "W1-T15522" }),
-    { issues: privateIssues, ledgerPath: path, runId: "PRIVATE-RUN" }));
-  assert.match(privateUrl, /^https:\/\/github\.com\/craigoley\/private-site\/issues\/2$/);
-  assert.equal(gh.calls.some(isVisibilityRead), false, "public and private managed repositories do not read visibility");
-  // The quota notice's GraphQL gateway reads it over GraphQL and lists a private repository's own issues.
+  assert.equal(issueGatewayUnfiled(hostRoute), "no-private-escalation-repository", "the host's real unrouted route too");
+  assert.deepEqual(gh.calls, [], "no gh call of any kind, visibility reads included");
   const graphqlCalls: string[] = [];
-  const graphql = (isPrivate: boolean) => async (args: string[]) => {
-    const query = args.find((arg) => arg.startsWith("query="))!;
-    graphqlCalls.push("issues");
-    return JSON.stringify({ data: { repository: { issues: { nodes: [], pageInfo: { hasNextPage: false } } } } });
-  };
-  assert.deepEqual(await ghIssueGatewayGraphql("craigoley", "console", { exec: graphql(true), destination: nowhere }).listOpen?.(NEEDS_HUMAN_LABEL), []);
-  assert.deepEqual(graphqlCalls, ["issues"], "a private managed repository is listed directly");
-  graphqlCalls.length = 0;
-  assert.deepEqual(await ghIssueGatewayGraphql("craigoley", "arcade", { exec: graphql(false), destination: nowhere }).listOpen?.(NEEDS_HUMAN_LABEL), []);
-  assert.deepEqual(graphqlCalls, ["issues"], "public managed repositories are listed directly too");
+  const graphql = async (args: string[]) => { graphqlCalls.push(args.join(" ")); return "{}"; };
+  for (const repo of ["console", "arcade"]) {
+    const quota = ghIssueGatewayGraphql("craigoley", repo, { exec: graphql, destination: nowhere });
+    assert.deepEqual(await quota.listOpen?.(NEEDS_HUMAN_LABEL), []);
+    await assert.rejects(async () => quota.create("t", "b", []), /no escalation issue is filed: no-private-escalation-repository/);
+  }
+  assert.deepEqual(graphqlCalls, [], "the quota notice's GraphQL gateway reads and writes nothing unrouted");
 });
 
 /** An owner-reply reader over `pool`'s open issues: each has one owner comment answering `re-review`. */
@@ -806,6 +767,14 @@ test("W1-T14998: routed answers include legacy code-repository issues and scope 
 
 type FakeIssue = ReturnType<typeof fakeGh>["issues"][number];
 
+/** An unstamped issue an unrouted daemon filed in `repo` before W1-T15500 (none is filed unrouted now): a fixture. */
+function legacyIssue(gh: ReturnType<typeof fakeGh>, repo: string, e: Escalation): string {
+  const number = gh.issues.length + 1, url = `https://github.com/${repo}/issues/${number}`;
+  gh.issues.push({ repo, number, url, title: `[${e.class}] ${e.taskId}: ${e.summary}`, body: renderIssueBody(e),
+    labels: [NEEDS_HUMAN_LABEL], state: "open" });
+  return url;
+}
+
 /** A `gh api graphql` stand-in over `pool`: the open-issue page query, the repository/label id read (each id is the
  *  repository's or label's own name) and the createIssue mutation. */
 function fakeGraphql(pool: FakeIssue[]) {
@@ -879,16 +848,12 @@ test("W1-T14998 criterion 3: a re-escalation reuses its issue and recovery close
   assert.deepEqual(await reconcile(ops), [false, false], "core's pooled PR-45 is not ops's to resolve");
   assert.deepEqual(await reconcile(ghIssueGatewayGraphql(OPS_OWNER, OPS_REPO, { exec, destination: nowhere })), [false, false],
     "nor through an unrouted listing, which skips another repository's recorded issue");
-  // Unrouted, a managed repository's GraphQL listing keeps an unstamped issue of its own whose first /pull/ URL names
-  // another repository (core's), and a re-escalation reuses it.
+  // W1-T15500: unrouted, a managed repository's GraphQL gateway files nowhere: a ledger row, never an issue.
+  const before = pool.length;
   const site = ghIssueGatewayGraphql("craigoley", "site", { exec, destination: nowhere });
-  assert.equal(escalationListingIsRouted("craigoley", "site", site), false);
-  const siteUrl = await withLiveWritesAllowed(() => escalateAsync(escalation(), { issues: site, ledgerPath: path, runId: "SITE-GQL-1" }));
-  const siteIssue = pool.find((issue) => issue.url === siteUrl)!;
-  assert.deepEqual([siteIssue.repo, escalationCodeRepository(siteIssue.body), prReferentRepositoryFromIssueText(siteIssue.body)],
-    ["craigoley/site", undefined, CORE_REPO], "precondition: unstamped, its first PR link core's");
-  assert.equal(await lists(site, siteIssue), true, "the unrouted listing keeps it");
-  assert.equal(await withLiveWritesAllowed(() => escalateAsync(escalation(), { issues: site, ledgerPath: path, runId: "SITE-GQL-2" })), siteUrl);
+  assert.equal(issueGatewayUnfiled(site), "no-private-escalation-repository");
+  assert.equal(await withLiveWritesAllowed(() => escalateAsync(escalation(), { issues: site, ledgerPath: path, runId: "SITE-GQL-1" })), "");
+  assert.equal(pool.length, before);
 });
 
 test("W1-T14998 criterion 3: a re-escalation reuses its issue and recovery closes it, routed core never folding onto"
@@ -898,14 +863,15 @@ test("W1-T14998 criterion 3: a re-escalation reuses its issue and recovery close
   const gh = fakeGh();
   const { path } = ledger(t);
   const byUrl = (url: string) => gh.issues.find((issue) => issue.url === url)!;
-  const opsLocal = ghIssueGateway(OPS_OWNER, OPS_REPO, { exec: gh.exec, destination: nowhere });
-  const opsUrl = withLiveWritesAllowed(() => escalate(MAIN_RED, { issues: opsLocal, ledgerPath: path, runId: "OPS-1" }));
-  assert.equal(escalationCodeRepository(byUrl(opsUrl).body), undefined, "unrouted ops files unstamped, as before this task");
-  // Its unrouted listing keeps an unstamped issue of its own whose first /pull/ URL names core's PR: dedup reuses it.
-  const askUrl = withLiveWritesAllowed(() => escalate(escalation({ taskId: "W1-T15600" }), { issues: opsLocal, ledgerPath: path, runId: "OPS-2" }));
+  const opsUrl = legacyIssue(gh, OPS, MAIN_RED);
+  assert.equal(escalationCodeRepository(byUrl(opsUrl).body), undefined, "a legacy ops issue is unstamped");
+  // An unstamped issue of its own whose first /pull/ URL names core's PR.
+  const askUrl = legacyIssue(gh, OPS, escalation({ taskId: "W1-T15600" }));
   assert.equal(prReferentRepositoryFromIssueText(byUrl(askUrl).body), CORE_REPO, "precondition: its first PR link is core's");
-  assert.equal(await lists(opsLocal, byUrl(askUrl)), true, "the unrouted listing keeps it");
-  assert.equal(withLiveWritesAllowed(() => escalate(escalation({ taskId: "W1-T15600" }), { issues: opsLocal, ledgerPath: path, runId: "OPS-3" })), askUrl);
+  // W1-T15500: the unrouted ops daemon opens nothing more and lists nothing.
+  const opsLocal = ghIssueGateway(OPS_OWNER, OPS_REPO, { exec: gh.exec, destination: nowhere });
+  assert.equal(escalate(MAIN_RED, { issues: opsLocal, ledgerPath: path, runId: "OPS-1" }), "");
+  assert.equal(gh.issues.length, 2);
   // Routed core lists neither ops issue: unstamped in the pool is never core's, whatever PR it names.
   const core = ghIssueGateway(CODE.owner, CODE.repo, { exec: gh.exec, destination: toOps });
   assert.deepEqual([await lists(core, byUrl(opsUrl)), await lists(core, byUrl(askUrl))], [false, false]);
@@ -962,11 +928,13 @@ test("W1-T14998 criterion 3: a re-escalation reuses its issue and recovery close
   assert.equal(escalationCodeRepository(created[0]), OPS, "a routed alarm is stamped");
   // Unrouted, the ops reader is its own repository's, as on main, less core's recorded #1: no PR URL filters, so its
   // own unstamped #2, whose first /pull/ URL names core, is kept, and its alarm is written unstamped.
+  // W1-T15500: its refusal alarm files nowhere, and its answers are still read from its own issues.
   const unrouted = withHostHome(t, undefined, () => ghEscalationAnswerGateway(OPS_OWNER, OPS_REPO, exec));
-  assert.deepEqual(await numbers(unrouted.refusalIssues!.listOpen?.(NEEDS_HUMAN_LABEL)), [2, 3]);
+  assert.deepEqual(await numbers(unrouted.refusalIssues!.listOpen?.(NEEDS_HUMAN_LABEL)), []);
   assert.deepEqual(await numbers(unrouted.listOpen(NEEDS_HUMAN_LABEL)), [2, 3]);
-  await withLiveWritesAllowed(async () => unrouted.refusalIssues!.create("ops refusal", "alarm detail", [NEEDS_HUMAN_LABEL]));
-  assert.equal(escalationCodeRepository(created[1]), undefined);
+  await assert.rejects(async () => unrouted.refusalIssues!.create("ops refusal", "alarm detail", [NEEDS_HUMAN_LABEL]),
+    /no escalation issue is filed: no-private-escalation-repository/);
+  assert.equal(created.length, 1, "no unrouted alarm is created");
 });
 
 test("W1-T14998 criterion 4: an unrouted managed repository files its escalation in itself, a grill quoting another"
@@ -976,7 +944,6 @@ test("W1-T14998 criterion 4: an unrouted managed repository files its escalation
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t14998-site-grill-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ledgerPath = join(root, "state", "ledger.ndjson"), threadStorePath = join(root, "threads.jsonl");
-  const SITE = "craigoley/remudero-site";
   const gh = fakeGh();
   const exec = async (args: string[]) => gh.exec(args);
   const entry: FeedbackEntry = { id: "fb-w1-t14998-site", ts: "2026-11-27T07:00:00Z", raw: `Core's PR ${PR_URL} broke the site build.`,
@@ -985,21 +952,15 @@ test("W1-T14998 criterion 4: an unrouted managed repository files its escalation
     status: "grilling", detail: "Which repository owns this?",
     options: [{ label: "re-run", detail: "re-run triage" }, { label: "drop", detail: "drop it" }], recommendation: "re-run" } });
   const issues = ghIssueGatewayAsync("craigoley", "remudero-site", { exec, destination: nowhere });
-  const filed: string[] = [];
+  // W1-T15500: unrouted, the site files nowhere; each grill is a ledger row.
   for (const run of ["RUN-1", "RUN-2", "RUN-3"]) {
-    filed.push(await withLiveWritesAllowed(() => escalateAsync(grill, { issues, ledgerPath, threadStorePath, runId: run })));
+    assert.equal(await withLiveWritesAllowed(() => escalateAsync(grill, { issues, ledgerPath, threadStorePath, runId: run })), "");
   }
-  assert.equal(new Set(filed).size, 1, "three escalations of one grill name its one open issue");
-  assert.equal(gh.issues.length, 1);
-  const issue = gh.issues[0]!;
-  assert.deepEqual([issue.repo, escalationCodeRepository(issue.body), prReferentRepositoryFromIssueText(issue.body)],
-    [SITE, undefined, CORE_REPO], "filed in itself, unstamped, its first PR link core's");
+  assert.deepEqual(gh.calls, []);
+  assert.equal(gh.issues.length, 0);
   assert.equal(escalationListingIsRouted("craigoley", "remudero-site", issues), false);
-  assert.equal(await lists(issues, issue), true, "the unrouted async listing keeps it");
-  const sync = ghIssueGateway("craigoley", "remudero-site", { exec: gh.exec, destination: nowhere });
-  assert.equal(await lists(sync, issue), true, "so does the sync form");
-  await issues.closeWithComment!(filed[0]!, "recovered: the grill was answered");
-  assert.equal(issue.state, "closed", "recovery closes it in its own repository");
+  assert.equal(issueGatewayUnfiled(ghIssueGateway("craigoley", "remudero-site", { exec: gh.exec, destination: nowhere })),
+    "no-private-escalation-repository");
   // The routed pool still excludes another repository's stamped issue: core's pooled issue is not site's.
   const shared = fakeGh();
   const coreUrl = withLiveWritesAllowed(() => escalate(escalation(), { issues: ghIssueGateway(CODE.owner, CODE.repo,
@@ -1010,18 +971,6 @@ test("W1-T14998 criterion 4: an unrouted managed repository files its escalation
   assert.equal(await lists(ghIssueGateway(CODE.owner, CODE.repo, { exec: shared.exec, destination: toOps }), coreIssue), true,
     "control: core's own routed listing holds it");
 });
-
-// Reviewer findings at 7bc0ec3898: an UNROUTED reader of a shared pool (the ops daemon, whose repository is the pool
-// core files in) must still skip issues recording another code repository; its own unstamped issues stay visible.
-const greenMain = (repository: string, sha: string) => async (args: string[]): Promise<unknown> => {
-  const at = args[1]!;
-  if (at === `repos/${repository}`) return { default_branch: "main" };
-  if (at === `repos/${repository}/commits/main`) return { sha: sha.repeat(40) };
-  if (at.includes("/check-runs?")) return { check_runs: [{ id: 13, name: "ci", status: "completed", conclusion: "success" }] };
-  if (at.endsWith("/status")) return { statuses: [] };
-  if (at.includes("/actions/runs?")) return { workflow_runs: [] };
-  throw new Error(`unrouted green-main read: ${at}`);
-};
 
 test("W1-T14998 criterion 3: a re-escalation reuses its issue and recovery closes it, an unrouted ops daemon's green"
   + " main never closing routed core's pooled issue", async (t) => {
@@ -1034,16 +983,9 @@ test("W1-T14998 criterion 3: a re-escalation reuses its issue and recovery close
   const opsIssues = ghIssueGatewayAsync(OPS_OWNER, OPS_REPO, { exec: async (args) => gh.exec(args), destination: nowhere });
   assert.equal(escalationListingIsRouted(OPS_OWNER, OPS_REPO, opsIssues), false, "precondition: the ops daemon is unrouted");
   assert.equal(await lists(opsIssues, byUrl(coreUrl)), false, "the unrouted ops listing skips core's stamped issue");
-  const opsUrl = await withLiveWritesAllowed(() => escalateAsync(MAIN_RED, { issues: opsIssues, ledgerPath: opsLedger.path, runId: "OPS-1" }));
-  assert.notEqual(opsUrl, coreUrl, "ops's red main opens its own issue");
-  assert.equal(escalationCodeRepository(byUrl(opsUrl).body), undefined, "unstamped, as before this task");
-  assert.equal(await lists(opsIssues, byUrl(opsUrl)), true, "its own unstamped issue stays listed");
-  assert.equal(await withLiveWritesAllowed(() => escalateAsync(MAIN_RED, { issues: opsIssues, ledgerPath: opsLedger.path, runId: "OPS-2" })), opsUrl);
-  const logged: Array<Record<string, unknown>> = [];
-  await buildMainHealthRung(OPS_OWNER, OPS_REPO, { fetch: greenMain(OPS, "f"), ledgerPath: opsLedger.path, runId: "OPS-RUNG",
-    log: (step, extra) => void logged.push({ step, ...extra }), readRequiredChecks: () => ["ci"], issues: opsIssues })();
-  assert.deepEqual(logged.filter((row) => row.step === "main.health.resolved").map((row) => row.issue_url), [opsUrl]);
-  assert.deepEqual([coreUrl, opsUrl].map((url) => byUrl(url).state), ["open", "closed"], "core's red main keeps its issue");
+  // W1-T15500: and it files nothing of its own, so core's red main keeps its issue and none is added.
+  assert.equal(await withLiveWritesAllowed(() => escalateAsync(MAIN_RED, { issues: opsIssues, ledgerPath: opsLedger.path, runId: "OPS-1" })), "");
+  assert.deepEqual(gh.issues.map((issue) => [issue.url, issue.state]), [[coreUrl, "open"]]);
   // The sync form and the quota notice's GraphQL form list the same way.
   const sync = ghIssueGateway(OPS_OWNER, OPS_REPO, { exec: gh.exec, destination: nowhere });
   assert.equal(await lists(sync, byUrl(coreUrl)), false);
@@ -1074,12 +1016,12 @@ test("W1-T14998 criterion 4: an unrouted managed repository files its escalation
   withLiveWritesAllowed(() => escalateHeadroomReserve(info, { ...CODE, ledgerPath: coreLedger.path, runId: "CORE-HEADROOM",
     issues: ghIssueGateway(CODE.owner, CODE.repo, { exec: gh.exec, destination: toOps }) }));
   assert.deepEqual(gh.issues.map((issue) => [issue.repo, escalationCodeRepository(issue.body)]), [[OPS, CORE_REPO]]);
+  // W1-T15500: the unrouted ops daemon files no notice of its own and never dedupes onto core's.
   withLiveWritesAllowed(() => escalateHeadroomReserve(info, { owner: OPS_OWNER, repo: OPS_REPO, ledgerPath: opsLedger.path,
     runId: "OPS-HEADROOM", issues: ghIssueGateway(OPS_OWNER, OPS_REPO, { exec: gh.exec, destination: nowhere }) }));
   assert.equal(opsLedger.rows().some((row) => row.step === "escalation.deduped"), false, "never deduped onto core's issue");
-  const opsUrl = opsLedger.rows().find((row) => row.step === "daemon.headroom_reserve.escalated")?.issue_url;
-  assert.deepEqual(gh.issues.map((issue) => [issue.url, issue.repo, escalationCodeRepository(issue.body)]),
-    [[gh.issues[0]!.url, OPS, CORE_REPO], [opsUrl, OPS, undefined]], "ops files its own unstamped notice in itself");
+  assert.equal(opsLedger.rows().some((row) => row.step === "escalation.issue_opened"), false);
+  assert.deepEqual(gh.issues.map((issue) => [issue.repo, escalationCodeRepository(issue.body)]), [[OPS, CORE_REPO]]);
 });
 
 test("W1-T14998 criterion 5: an owner reply on another repository's pooled issue lands nothing here, on an unrouted"
