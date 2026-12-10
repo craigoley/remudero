@@ -136,11 +136,13 @@ function architectureScan(root: string, bounded: boolean) {
   });
 }
 
-/** Evidence only: native traversal with its SWC cache released before each real parse.
+/** Evidence only: native traversal with one hook on each real SWC parse.
+ * "release" clears dependency-cruiser's SWC cache before each parse. "retain" keeps every
+ * parsed tree until exit, which is the retention dependency-cruiser 18.8.0 had natively.
  * This child never runs the repository traversal or installs a production preload.
  * The SWC parser, source files, resolver, graph analysis and rules remain native.
  */
-function nativeReferenceScan(root: string) {
+function nativeReferenceScan(root: string, hook: "release" | "retain" = "release") {
   return spawnSync(process.execPath, ["--max-old-space-size=512", "-e", `
     (async () => {
       const { createRequire, findPackageJSON } = require("node:module");
@@ -153,8 +155,14 @@ function nativeReferenceScan(root: string) {
       const { clearCache } = await import(pathToFileURL(join(packageRoot,
         "src/extract/swc/parse.mjs")).href);
       const parse = swc.parseFileSync;
+      const retained = [];
       let releases = 0;
       swc.parseFileSync = function (...args) {
+        if (process.env.RMD_SWC_HOOK === "retain") {
+          const tree = Reflect.apply(parse, this, args);
+          retained.push(tree);
+          return tree;
+        }
         clearCache();
         releases++;
         return Reflect.apply(parse, this, args);
@@ -165,7 +173,7 @@ function nativeReferenceScan(root: string) {
     })().catch(error => { console.error(error); process.exitCode = 1; });
   `, configPath, depcruiseBin], {
     cwd: root, encoding: "utf8", timeout: 120_000, maxBuffer: 32 << 20,
-    env: { ...process.env, NODE_OPTIONS: "", NODE_V8_COVERAGE: "" },
+    env: { ...process.env, NODE_OPTIONS: "", NODE_V8_COVERAGE: "", RMD_SWC_HOOK: hook },
   });
 }
 
@@ -210,6 +218,20 @@ test("W1-T10946: the default full-source architecture scan completes within its 
   t.diagnostic(`512 MiB: default=${scan.status}, native=${native.status}/${native.signal}, reference=${reference.status}`);
 });
 
+/** A narrow chain with large syntax bodies separates retained ASTs from graph size. */
+function boundedLargeChainScan(fixture: string) {
+  const body = Array.from({ length: 10_000 }, (_, n) => `const value${n} = { nested: [${n}, "payload"] };`).join("\n");
+  for (let n = 0; n < 60; n++) {
+    const edge = n < 59 ? `import "./large-${n + 1}.js";\n` : "";
+    writeFileSync(join(fixture, "src", `large-${n}.ts`), edge + body);
+  }
+  const fixed = architectureScan(fixture, true);
+  assert.equal(fixed.error, undefined);
+  assert.equal(fixed.status, 0, fixed.stderr);
+  assert.equal(JSON.parse(fixed.stdout).modules.filter((m: { source: string }) => /large-\d+\.ts$/.test(m.source)).length, 60);
+  return fixed;
+}
+
 test("W1-T10946: planted forbidden imports remain detected and removal of the memory fix restores the measured retention failure", (t) => {
   const fixture = buildFixture(`import { spikeMarker } from "../spike.js";\nexport const widget = spikeMarker;\n`);
   try {
@@ -235,21 +257,15 @@ test("W1-T10946: planted forbidden imports remain detected and removal of the me
     for (const name of ["lib-no-spike-or-cli", "cli-no-run-task", "drafter-never-sees-held-out-set", "no-circular"]) {
       assert.ok(names.has(name), `planted ${name} must be detected`);
     }
-    // A narrow chain with large syntax bodies separates retained ASTs from graph size.
-    const body = Array.from({ length: 10_000 }, (_, n) => `const value${n} = { nested: [${n}, "payload"] };`).join("\n");
-    for (let n = 0; n < 60; n++) {
-      const edge = n < 59 ? `import "./large-${n + 1}.js";\n` : "";
-      writeFileSync(join(fixture, "src", `large-${n}.ts`), edge + body);
-    }
-    const fixed = architectureScan(fixture, true);
-    assert.equal(fixed.error, undefined);
-    assert.equal(fixed.status, 0, fixed.stderr);
-    assert.equal(JSON.parse(fixed.stdout).modules.filter((m: { source: string }) => /large-\d+\.ts$/.test(m.source)).length, 60);
-    const erased = architectureScan(fixture, false);
-    t.diagnostic(`512 MiB, large AST chain: bounded=${fixed.status}/${fixed.signal}, erased=${erased.status}/${erased.signal}`);
-    assert.equal(erased.error, undefined);
-    assert.equal(erased.signal, "SIGABRT", `unbounded terminal outcome: ${erased.status}\n${erased.stderr}`);
-    assert.match(erased.stderr, /heap out of memory|Reached heap limit/);
+    const fixed = boundedLargeChainScan(fixture);
+    // Removing the bound restores retention: dependency-cruiser 18.8.0 kept every tree natively,
+    // and since 18.9.0 keeps only the last one, so the retaining hook puts the old retention back.
+    // It must still exhaust the heap, which proves this fixture separates retained trees from graph size.
+    const retaining = nativeReferenceScan(fixture, "retain");
+    t.diagnostic(`512 MiB, large AST chain: bounded=${fixed.status}/${fixed.signal}, retaining=${retaining.status}/${retaining.signal}`);
+    assert.equal(retaining.error, undefined);
+    assert.equal(retaining.signal, "SIGABRT", `retaining terminal outcome: ${retaining.status}\n${retaining.stderr}`);
+    assert.match(retaining.stderr, /heap out of memory|Reached heap limit/);
     for (let n = 0; n < 60; n++) {
       writeFileSync(join(fixture, "src", `large-${n}.ts`), n < 59 ? `import "./large-${n + 1}.js";\n` : "");
     }
@@ -258,6 +274,20 @@ test("W1-T10946: planted forbidden imports remain detected and removal of the me
     assert.equal(compact.status, 0, compact.stderr);
     assert.deepEqual(graphPopulation(fixed.stdout), graphPopulation(compact.stdout),
       "removing dependency-free syntax must preserve the entire module/edge/rule population");
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16464: the installed dependency-cruiser bounds syntax-tree retention itself, so its native scan of a large chain finishes within the heap bound", (t) => {
+  const fixture = buildFixture("export const widget = 1;\n");
+  try {
+    const fixed = boundedLargeChainScan(fixture);
+    const native = architectureScan(fixture, false);
+    t.diagnostic(`512 MiB, large AST chain: bounded=${fixed.status}/${fixed.signal}, native=${native.status}/${native.signal}`);
+    assert.equal(native.error, undefined);
+    assert.equal(native.status, 0, `native terminal outcome: ${native.signal}\n${native.stderr}`);
+    assert.deepEqual(graphPopulation(fixed.stdout), graphPopulation(native.stdout));
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
