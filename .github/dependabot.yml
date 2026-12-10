@@ -54,6 +54,12 @@ updates:
     directory: /deploy
     schedule:
       interval: weekly
+    # Same pin as the npm lane: head-identity-gate and commitlint admit a bump by its lowercase
+    # `chore(deps)` subject; an inferred prefix arrived as "build(deps): Bump ..." on #21938 (W1-T16487).
+    commit-message:
+      prefix: chore
+      prefix-development: chore
+      include: scope
     # A Node major is a coordinated change to .nvmrc, the image and the code (W1-T5882), moved
     # only by plan. Minor, patch and digest renewals still flow.
     ignore:
@@ -67,6 +73,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Same pin as the npm lane: head-identity-gate and commitlint admit a bump by its lowercase
+    # `chore(deps)` subject; an inferred prefix arrived as "build(deps): Bump ..." on #21938 (W1-T16487).
+    commit-message:
+      prefix: chore
+      prefix-development: chore
+      include: scope
     groups:
       actions-minor-and-patch:
         update-types:

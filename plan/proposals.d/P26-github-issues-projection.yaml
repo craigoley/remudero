@@ -1,0 +1,11 @@
+# P26 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# The backend swap stays rejected: issues have no birth gate, no lint-plan, no atomic ratification. Still
+# proposed: a disposable outbound mirror and `candidate`-label intake through the W1-T105 harvest.
+id: P26
+title: 'Use GitHub issues as an outbound mirror and an intake surface, never as the plan backend'
+status: open
+falsifier: 'grep: candidate in src/lib/issues-intake.ts'
+source: 'held; trigger fired 2026-07-29 (W1-T105, #744)'

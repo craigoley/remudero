@@ -1,0 +1,11 @@
+# P43 — migrated from MASTER-PLAN.md '## Retro proposals' by R123 (RETRO-1796905701692), id kept.
+# Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# A metric moving with no shipped task claiming it is unattributed, not a regression or a win. Effect pre-
+# registrations (P43(i)) are the standing practice.
+id: P43
+title: 'The harness cannot tell a fix from a fluke (the counterfactual gap)'
+status: open
+falsifier: 'grep: counterfactual in src/lib/retro.ts'
+source: 'R13 mint'
