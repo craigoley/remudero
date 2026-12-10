@@ -29,7 +29,7 @@
   { "file": "src/lib/papercuts.ts", "catalog": "two-catalog", "reason": "Papercut dedupe reads the public plan at main together with the ops plan, and refuses the pass when the ops plan is unavailable." },
   { "file": "src/lib/plan-gardener.ts", "catalog": "two-catalog", "reason": "The production inventory reads public tasks and a pinned ops snapshot." },
   { "file": "src/lib/plan-pr-emitter.ts", "catalog": "public-by-design", "reason": "The path literal identifies files in the plan PR being validated." },
-  { "file": "src/lib/plan.ts", "catalog": "public-by-design", "reason": "The underlying loader parses one checkout's monolith and shards. Catalog composition belongs to its callers." },
+  { "file": "src/lib/plan.ts", "catalog": "public-by-design", "reason": "The underlying loader parses one checkout's monolith and shards. A satellite checkout's core records resolve an unseen dependency in the running code checkout's plan; every wider composition still belongs to its callers." },
   { "file": "src/lib/pr-open.ts", "catalog": "two-catalog", "reason": "PR creation carries criteria from a public task record or from the canonical ops contract supplied by dispatch." },
   { "file": "src/lib/proof-amendment.ts", "catalog": "public-by-design", "reason": "checkoutAdmission mirrors hosted lint-plan's admission context for a public amendment PR from that checkout's own plan. Ops amendments read the ops record through the ops landing path." },
   { "file": "src/lib/queue-judge-gardener.ts", "catalog": "gap", "reason": "The queue study samples tasks with local shards and checkout history. Extending that sample to ops tasks is deferred." },

@@ -181,34 +181,56 @@ export const ACTIVITY_RING_PROJECTION: LedgerRowProjection = {
   },
 };
 
-const taskActivityUpserts = new WeakMap<ReadModelDb, ReadModelStatement>();
+const taskActivityStatements = new WeakMap<ReadModelDb, { upsert: ReadModelStatement; lastSweep: ReadModelStatement; putSweep: ReadModelStatement }>();
+
+/** A `sweep.disposed` disposition as the projection compares it: `===` on the parsed value, `undefined` included. */
+const dispositionKey = (disposition: unknown): string => (disposition === undefined ? "" : JSON.stringify(disposition));
 
 /**
- * Each task's newest row of ANY step, by its `task_id`: the board's `lastActivityAt` join, which `fact`
- * cannot answer because it keeps only the steps a reader decides on. The newer row wins, so any read order
- * leaves the same row.
+ * Each task's newest CHANGED row of ANY step, by its `task_id`: the board's `lastActivityAt` join, which `fact`
+ * cannot answer because it keeps only the steps a reader decides on. A `sweep.disposed` row repeating its pull
+ * request's last disposition is not a change (W1-T14398): each sweep pass writes it again, and `changedActivityByTask`
+ * skips it by the same rule, so the view and legacy date a task by the same row. The newer row wins, so any read
+ * order leaves the same row. A PR's last disposition is kept in `task_activity_sweep`, whichever row names a task.
+ *
+ * Version 2 added the sweep rule: a store built at version 1 holds repeat rows' times, and nothing in it says which
+ * rows those were, so the store re-reads the ledger (`buildProjections`). Ship it with `rmd read-model rebuild` per
+ * instance first: the rebuilt generation carries version 2, so serve's store is not emptied while its views read it.
  */
 export const TASK_ACTIVITY_PROJECTION: LedgerRowProjection = {
   name: "task_activity",
-  version: 1,
-  tables: ["task_activity"],
-  ddl: "CREATE TABLE IF NOT EXISTS task_activity(task_id TEXT PRIMARY KEY, ts_ms INTEGER NOT NULL, ts TEXT NOT NULL) WITHOUT ROWID;",
-  markers: ['"task_id":"'],
+  version: 2,
+  tables: ["task_activity", "task_activity_sweep"],
+  ddl: `CREATE TABLE IF NOT EXISTS task_activity(task_id TEXT PRIMARY KEY, ts_ms INTEGER NOT NULL, ts TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS task_activity_sweep(pr_number INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, disposition TEXT NOT NULL) WITHOUT ROWID;`,
+  markers: ['"task_id":"', '"step":"sweep.disposed"'],
   apply(db, _line, _id, parse) {
     const row = parse();
     const ts = row?.ts;
     const tsMs = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
-    if (typeof row?.task_id !== "string" || !Number.isFinite(tsMs)) return;
-    let upsert = taskActivityUpserts.get(db);
-    if (!upsert) {
-      taskActivityUpserts.set(db, upsert = db.prepare(`INSERT INTO task_activity(task_id, ts_ms, ts) VALUES(?, ?, ?)
-        ON CONFLICT(task_id) DO UPDATE SET ts_ms = excluded.ts_ms, ts = excluded.ts WHERE excluded.ts_ms > task_activity.ts_ms`));
+    if (!row || !Number.isFinite(tsMs)) return;
+    let s = taskActivityStatements.get(db);
+    if (!s) {
+      taskActivityStatements.set(db, s = {
+        upsert: db.prepare(`INSERT INTO task_activity(task_id, ts_ms, ts) VALUES(?, ?, ?)
+          ON CONFLICT(task_id) DO UPDATE SET ts_ms = excluded.ts_ms, ts = excluded.ts WHERE excluded.ts_ms > task_activity.ts_ms`),
+        lastSweep: db.prepare("SELECT ts_ms, disposition FROM task_activity_sweep WHERE pr_number = ?"),
+        putSweep: db.prepare("INSERT OR REPLACE INTO task_activity_sweep(pr_number, ts_ms, disposition) VALUES(?, ?, ?)"),
+      });
     }
-    upsert.run(row.task_id, tsMs, ts as string);
+    if (row.step === "sweep.disposed" && typeof row.pr_number === "number") {
+      const disposition = dispositionKey(row.disposition);
+      const last = s.lastSweep.get(row.pr_number);
+      // As the board judges it (`sweepRepeatOf`): the PR's newest disposition so far, the later-applied row winning a tie.
+      if (!last || tsMs >= Number(last.ts_ms)) s.putSweep.run(row.pr_number, tsMs, disposition);
+      if (last !== undefined && last.disposition === disposition) return;
+    }
+    if (typeof row.task_id !== "string") return;
+    s.upsert.run(row.task_id, tsMs, ts as string);
   },
 };
 
-/** Each task's newest row time of any step, from {@link TASK_ACTIVITY_PROJECTION}; empty for a store that has not built it. */
+/** Each task's newest changed row time of any step (sweep repeats excluded), from {@link TASK_ACTIVITY_PROJECTION}; empty for a store that has not built it. */
 export function readTaskActivity(db: ReadModelDb): Map<string, string> {
   const built = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'task_activity'").get() !== undefined;
   const rows = built ? db.prepare("SELECT task_id, ts FROM task_activity").all() : [];

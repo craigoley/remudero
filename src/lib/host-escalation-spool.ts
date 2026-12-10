@@ -342,18 +342,26 @@ function forgetDelivered(dir: string, url: string): void {
   for (const name of deliveredNamesFor(dir, url)) rmSync(join(dir, DELIVERED_DIRNAME, name), { force: true });
 }
 
-/** The daemon's drain, speaking as the fleet through the needs-human transport. */
-export function escalationSpoolDrain(w: { stateDir: string; ledgerPath: string; issues: () => AsyncIssueGateway; clock: Clock }): () => Promise<SpoolDrainResult> {
+/**
+ * The daemon's drain, speaking as the fleet through the needs-human transport. A close or comment names
+ * its issue by URL, so `issueAt` (when given) supplies the gateway for that URL's own repository; without
+ * it they use `issues`, as does every escalation (whose route is the host's, not a URL's).
+ */
+export function escalationSpoolDrain(
+  w: { stateDir: string; ledgerPath: string; issues: () => AsyncIssueGateway; clock: Clock },
+  issueAt?: (url: string) => AsyncIssueGateway,
+): () => Promise<SpoolDrainResult> {
+  const forUrl = (url: string): AsyncIssueGateway => (issueAt ? issueAt(url) : w.issues());
   return () => drainEscalationSpool(w.stateDir, {
     clock: w.clock,
     escalate: (e) => escalateAsync(e, { issues: w.issues(), ledgerPath: w.ledgerPath, runId: e.runId ?? e.taskId }),
     close: async (url, body) => {
-      const issues = w.issues();
+      const issues = forUrl(url);
       if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
       await issues.closeWithComment(url, body);
     },
     comment: async (url, body) => {
-      const issues = w.issues();
+      const issues = forUrl(url);
       if (!issues.comment) throw new Error("issue gateway cannot comment");
       await issues.comment(url, body);
     },
