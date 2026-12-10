@@ -78,9 +78,10 @@ function mergedCommit(repoDir: string, mainSha: string, item: SyntheticSourceIte
 function pinnedPromises(repoDir: string, mergedSha: string, item: SyntheticSourceItem): SyntheticTaskRecord["promises"] {
   const path = item.shardPath?.match(/(?:^|[:/])(plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml))$/)?.[1];
   if (path === undefined) return undefined;
-  const shown = spawnSync("git", ["-C", repoDir, "show", `${mergedSha}:${path}`], { encoding: "utf8", maxBuffer: 1 << 24 });
-  if (shown.status !== 0) return undefined;
-  return Object.freeze(promisedFollowUps([path], () => shown.stdout).filter((promise) => promise.taskId === item.taskId)
+  let shown: string;
+  try { shown = git(repoDir, ["show", `${mergedSha}:${path}`]); }
+  catch { return undefined; /* the shard is unreadable at the merged sha: promises are unknown, not empty */ }
+  return Object.freeze(promisedFollowUps([path], () => shown).filter((promise) => promise.taskId === item.taskId)
     .map((promise) => Object.freeze({ path: promise.path, text: promise.text })));
 }
 
