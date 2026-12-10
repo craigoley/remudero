@@ -87,7 +87,11 @@ function fakePorts(o: Options) {
       results: rows.filter((r) => r.step === cal.REVIEW_CALIBRATION_RESULT_STEP),
     }),
     models: async () => o.models,
-    idleSignal: async () => o.fleet ?? BUSY_FLEET,
+    idleSignal: async () => {
+      const live = (o.fleet ?? BUSY_FLEET).liveness;
+      // InstanceLiveness.quiet is `true` or absent: a fleet that is not quiet simply omits it.
+      return live === undefined ? {} : { liveness: { state: live.state, ...(live.quiet ? { quiet: true as const } : {}) } };
+    },
     runCase: async (c, m) => {
       runs.push({ c, m });
       return o.result ? o.result(c, m) : { verdict: c.expected, costUsd: 0 };
