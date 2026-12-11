@@ -60,7 +60,8 @@ function host(t: TestContext, opts: { publicShards?: Record<string, string>; ops
   if (opts.publicShards) commitShards(pub, opts.publicShards, "chore(plan): public remedies");
   pub.addRemote("origin", pub.dir);
   const opsAuthor = gitRepo({ scope: t, kind: "ci-friction-catalog-origin" });
-  commitShards(opsAuthor, opts.opsShards, "chore(plan): ops remedies");
+  // An ops filing commit carries its task's trailer (hand filings on ops main do): it files the task, it builds nothing.
+  commitShards(opsAuthor, opts.opsShards, "chore(plan): file ops remedies\n\nRemudero-Task: W1-T8001");
   const opsCheckout = join(root, "repos", PRIVATE_NAME);
   if (opts.clone !== false) {
     mkdirSync(join(root, "repos"), { recursive: true });
@@ -110,7 +111,8 @@ test("W1-T13430 criterion 1: a cause whose task only the ops catalog holds reads
   const inv = fx.inventory();
   assert.equal(inv.priced.length, 2, "both causes are priced, so the ladder below compares something");
   const filed = lineOf(inv, OPS_FILED);
-  assert.deepEqual([filed?.state, filed?.task], ["in_progress", "W1-T8001"], "the ladder line names the ops catalog's task");
+  assert.deepEqual([filed?.state, filed?.task], ["in_progress", "W1-T8001"],
+    "the ladder line names the ops catalog's task, still open: its filing commit's trailer is not a build");
   // The public W1-T8002 names another cause, so the ops copy of that id did not file UNFILED: it is still drafted.
   assert.equal(inv.next?.origin, UNFILED);
   assert.equal(lineOf(inv, UNFILED)?.state, "draft");
@@ -128,6 +130,14 @@ test("W1-T13430 criterion 1: a cause whose task only the ops catalog holds reads
   // Both ops-only and public tasks count; the ops task's build is not read from the ops history.
   assert.equal(scorecard.prevention_source_unavailable, 2);
   for (const r of fx.rows) assert.ok(!JSON.stringify(r).includes(PRIVATE_NAME), `${r.step} names the private repository`);
+
+  // A failed fetch reads the last fetched main, as the public read does, and says so without quoting git's error.
+  execGit(fx.opsCheckout, ["remote", "set-url", "origin", join(fx.opsCheckout, "missing-origin")]);
+  fx.rows.length = 0;
+  const stale = fx.inventory();
+  assert.equal(lineOf(stale, OPS_FILED)?.task, "W1-T8001");
+  assert.deepEqual(destinationRows(fx).map((r) => r.fields), [
+    { outcome: "read", tasks: 1, duplicates: ["W1-T8002"], degraded: "fetch failed; read the last fetched origin/main" }]);
 });
 
 test("W1-T13430 criterion 2: a named destination whose catalog cannot be read writes one row, prices and reports, and drafts nothing", async (t) => {
