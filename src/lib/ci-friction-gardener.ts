@@ -332,6 +332,19 @@ export function ciFrictionCauseKey(c: CiFrictionCause): string {
   return `${c.kind}:${c.name}`;
 }
 
+export type CiFrictionTestClass = "docs-index" | "ratchet" | "census" | "other";
+
+/** Classes a test-file cause (`test:test/<path>.test.<ext>[:flaky]`) by its basename; anything else is `other`. */
+export function ciFrictionTestClass(causeName: string): CiFrictionTestClass {
+  const m = /^test:(test\/.+\.test\.[A-Za-z0-9]+)(?::flaky)?$/.exec(causeName);
+  if (!m) return "other";
+  const base = m[1]!.slice(m[1]!.lastIndexOf("/") + 1);
+  if (base.includes("docs-index")) return "docs-index";
+  if (base.includes("ratchet")) return "ratchet";
+  if (base.includes("census")) return "census";
+  return "other";
+}
+
 /** One extra-head round, already attributed to a cause and priced in PR minutes. */
 export interface CiFrictionRound {
   pr: number;
