@@ -63,6 +63,23 @@ export function toolStepSignature(toolName: string, input: unknown, worktree: st
   return signature?.slice(0, SIGNATURE_MAX_CHARS);
 }
 
+/**
+ * The input a LIVE repetition fingerprint keys on: a file tool's path rewritten to one spelling. A path that resolves inside
+ * `worktree` becomes its repo-relative form; one that resolves outside stays its resolved absolute path (never the shared
+ * `<outside>` label, so two outside files never merge). Any other input is returned as given. It feeds only the live
+ * fingerprint — {@link toolStepSignature} and the ledgered tool hash do not read it.
+ */
+export function canonicalToolInput(toolName: string, input: unknown, worktree: string | undefined): unknown {
+  const key = FILE_PATH_KEYS[toolName];
+  if (!key || worktree === undefined || !isAbsolute(worktree) || input === null || typeof input !== "object") return input;
+  const path = (input as Record<string, unknown>)[key];
+  if (typeof path !== "string" || path.length === 0 || UNSAFE_PATH_RE.test(path)) return input;
+  const absolute = resolve(worktree, path);
+  const rel = relative(worktree, absolute);
+  const outside = rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+  return { ...(input as Record<string, unknown>), [key]: outside ? absolute : rel === "" ? "." : rel.split(sep).join("/") };
+}
+
 function pathSignature(path: string, worktree: string): string {
   if (!isAbsolute(worktree) || UNSAFE_PATH_RE.test(path)) return OUTSIDE;
   const rel = relative(worktree, resolve(worktree, path));
