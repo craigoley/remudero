@@ -26,6 +26,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, type ArmOutcome, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
+import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
@@ -1706,6 +1707,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   ledgerPath: string;
   /** W1-T228: attribute review.post_refused to this run via {@link postReviewStatusGuarded}. */
   runId: string;
+  /** W1-T16615: the sweep's attempt id for this review, under which the daemon holds this head for it. */
+  reviewAttemptId?: string;
   /** W1-T359: default {@link judgeRubric} is deterministic and ordinarily completes without throwing.
    * An injected judge lets a test reach the advisory catch. */
   judgeRubricFn?: typeof judgeRubric;
@@ -3088,7 +3091,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   // the arm refuses it (`automerge.shadow_refused`), as the sweep's does.
   const repoMode = args.repoMode ?? instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot));
   const armCtx = { prUrl, taskId: task.id, headSha, ledgerPath: args.ledgerPath, headRefName: args.headRefName, log, repoMode,
-    readChecksGreenReviewed: (_url: string, head: string) => readChecksGreenReviewedAtHead(owner, repo, head) };
+    readChecksGreenReviewed: (_url: string, head: string) => readChecksGreenReviewedAtHead(owner, repo, head),
+    ownReviewRunIds: reviewOwnRunIds(args.runId, args.reviewAttemptId) };
   // W1-T9549: AWAITED. The daemon runs this review (`trackInFlightReview`), so the arm's gh and git leave its loop free.
   await armIfVerdictPermitsAsync(verdict, armCtx, { arm: args.arm });
   await landFindings(false);
@@ -4513,6 +4517,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             materializeMs,
             ledgerPath,
             runId,
+            ...(reviewAttemptId === undefined ? {} : { reviewAttemptId }),
             openTaskIds,
             ...(moverRemoval === undefined ? {} : { moverRemoval }),
             ...(shadow ? { shadow: true } : {}),
