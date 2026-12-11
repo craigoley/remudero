@@ -1006,10 +1006,46 @@ export function snapshotReaderContext(snapshot, root, child, options) {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
+/** Every regular file under the census roots of `root`, sorted by path, node_modules skipped (no git is read). */
+function censusRootFiles(root) {
+  const out = [];
+  function walk(rel) {
+    const stat = lstatSync(join(root, rel), { throwIfNoEntry: false });
+    if (!stat) return;
+    if (stat.isFile()) { out.push(rel); return; }
+    if (!stat.isDirectory()) return;
+    for (const entry of readdirSync(join(root, rel))) if (entry !== "node_modules") walk(posix.join(rel, entry));
+  }
+  for (const dir of CENSUS_SNAPSHOT_ROOTS) walk(dir);
+  return out.sort();
+}
+
+/**
+ * W1-T15787: the git-free calibration context of a snapshot run. It keeps every input of censusReaderContext that
+ * reads no git, and replaces its four git reads with one digest over the bytes of every regular file under the
+ * census roots, so a change to any of them (or to the snapshot file's own bytes) changes the context.
+ */
+export function censusSnapshotReaderContext(root, child, options) {
+  const dependencies = join(root, "node_modules");
+  const dependency = lstatSync(dependencies, { throwIfNoEntry: false }) ? statSync(dependencies) : null;
+  if (dependency && !dependency.isDirectory()) throw new Error("source-reader runtime is UNKNOWN: node_modules is not a directory donor");
+  const tree = createHash("sha256");
+  for (const p of censusRootFiles(root)) {
+    tree.update(`${p}\0${createHash("sha256").update(readFileSync(join(root, p))).digest("hex")}\n`);
+  }
+  const input = { root: resolve(root), tree: tree.digest("hex"),
+    dependency: dependency ? [realpathSync(dependencies), dependency.dev, dependency.ino,
+      ...["package-lock.json", "node_modules/tsx/package.json"].map((p) => existsSync(join(root, p)) ? readFileSync(join(root, p)).toString("base64") : null)] : null,
+    loader: readFileSync(fileURLToPath(import.meta.resolve("tsx"))).toString("base64"),
+    runtime: [process.execPath, process.version, process.versions.v8, process.platform, process.arch],
+    command: child, environment: Object.entries(options.env).sort(([a], [b]) => a.localeCompare(b)),
+    snapshot: options.env[CENSUS_SNAPSHOT_ENV] ? readFileSync(options.env[CENSUS_SNAPSHOT_ENV]).toString("base64") : null };
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
 /** A snapshot run (its env names the snapshot file) derives its context from the tree; any other run reads git. */
 function defaultReaderContext(root, child, options) {
-  const path = options.env[CENSUS_SNAPSHOT_ENV];
-  return path ? snapshotReaderContext(readCensusSnapshot(path), root, child, options) : censusReaderContext(root, child, options);
+  return options.env[CENSUS_SNAPSHOT_ENV] ? censusSnapshotReaderContext(root, child, options) : censusReaderContext(root, child, options);
 }
 
 /** Only explicit `process.platform ===/!== "..."` test guards account for TAP skips here. */
