@@ -9,6 +9,8 @@ import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import { diffEmptyAgainstScope } from "./review.js";
 import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, instanceStateDir, readFeedbackEntry } from "./feedback.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
+import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { findTaskInCatalogs } from "./task-lookup.js";
 import { envelope } from "./untrusted-envelope.js";
 import { feedbackLineagePayload } from "./contributor-admission.js";
 import type { FeedbackEntry, FeedbackStatus } from "./feedback.js";
@@ -279,6 +281,10 @@ export function classifyTriageOutcome(text: string): TriageOutcome {
 export interface CitationEvidence {
   planIds: ReadonlySet<string>;
   pathExists: (repoRelativePath: string) => boolean;
+  /** W1-T13390: cited ids the public plan lacks and the ops catalog holds. */
+  opsIds?: ReadonlySet<string>;
+  /** W1-T13390: cited ids the public plan lacks that could not be checked, because the ops catalog was unreadable. */
+  uncheckableIds?: ReadonlySet<string>;
 }
 
 export interface CitationReferents {
@@ -286,6 +292,8 @@ export interface CitationReferents {
   unresolved: string[];
   /** `#N` tokens: a shared namespace with issues and alerts, so advisory and never refusing. */
   advisoryPrs: string[];
+  /** W1-T13390: task ids neither found nor proved absent, because the ops catalog could not be read. */
+  uncheckable: string[];
 }
 
 const CITED_PATH_EXT = /\.(?:md|yaml|yml|ts|mjs|json)$/;
@@ -304,13 +312,20 @@ function citedPathExists(path: string, evidence: CitationEvidence): boolean {
 export function unresolvedCitationReferents(citation: string, evidence: CitationEvidence): CitationReferents {
   const resolved: string[] = [];
   const unresolved: string[] = [];
+  const uncheckable: string[] = [];
   const seen = new Set<string>();
   const note = (referent: string, exists: boolean): void => {
     if (seen.has(referent)) return;
     seen.add(referent);
     (exists ? resolved : unresolved).push(referent);
   };
-  for (const m of citation.matchAll(/\bW\d+-T\d+\b/g)) note(m[0], evidence.planIds.has(m[0]));
+  for (const m of citation.matchAll(/\bW\d+-T\d+\b/g)) {
+    // W1-T13390: three outcomes, never collapsed: in either catalog, in neither, or not checkable.
+    if (!seen.has(m[0]) && !evidence.planIds.has(m[0]) && evidence.uncheckableIds?.has(m[0])) {
+      seen.add(m[0]);
+      uncheckable.push(m[0]);
+    } else note(m[0], evidence.planIds.has(m[0]) || evidence.opsIds?.has(m[0]) === true);
+  }
   for (const raw of citation.split(/\s+/)) {
     const token = raw.replace(/^[`'"(\[<]+|[`'")\]>,;:.]+$/g, "");
     if (token.includes("://")) continue;
@@ -318,7 +333,7 @@ export function unresolvedCitationReferents(citation: string, evidence: Citation
     if (CITED_PATH_EXT.test(path) || (path.includes("/") && CITED_PATH_ROOT.test(path))) note(token, citedPathExists(path, evidence));
   }
   const advisoryPrs = [...citation.matchAll(/(?<![\w&])#\d+\b/g)].map((m) => m[0]);
-  return { resolved, unresolved, advisoryPrs: [...new Set(advisoryPrs)] };
+  return { resolved, unresolved, advisoryPrs: [...new Set(advisoryPrs)], uncheckable };
 }
 
 /** Evidence read from a triage worktree: its merged plan's ids and its files, never outside it. */
@@ -331,6 +346,61 @@ export function worktreeCitationEvidence(worktreeRoot: string): CitationEvidence
       const abs = resolve(root, p);
       return abs.startsWith(root + sep) && existsSync(abs);
     },
+  };
+}
+
+export interface CatalogCitationSources {
+  /** The instance state dir whose plan-destination record names the ops catalog; undefined means none is configured. */
+  stateDir: string | undefined;
+  /** The ops catalog read; a test passes its own. */
+  readOps?: (target: { repository: string }) => Promise<OpsCatalogSnapshot>;
+  /** The last good snapshot reader a refused read falls back to; a test passes its own. */
+  readLastGood?: typeof readLastGoodOpsCatalogSnapshot;
+}
+
+/**
+ * W1-T13390: {@link worktreeCitationEvidence}, plus each cited task id the worktree's public plan lacks, looked up in
+ * the ops catalog through {@link findTaskInCatalogs}. A citation costs at most one ops read and one last good read,
+ * whatever number of ids it names, and none when the public plan answers every id. Paths stay inside the worktree.
+ */
+export async function catalogCitationEvidence(worktreeRoot: string, citation: string, sources: CatalogCitationSources): Promise<CitationEvidence> {
+  const local = worktreeCitationEvidence(worktreeRoot);
+  const missing = [...new Set([...citation.matchAll(/\bW\d+-T\d+\b/g)].map((m) => m[0]))].filter((id) => !local.planIds.has(id));
+  if (missing.length === 0) return local;
+  const destination = planDestinationRepository(sources.stateDir);
+  if (destination.outcome === "off") return local;
+  if (destination.outcome === "unreadable") return { ...local, uncheckableIds: new Set(missing) };
+  const opsSnapshot = await (sources.readOps ?? readOpsCatalogSnapshotAsync)({ repository: `${destination.owner}/${destination.repo}` });
+  let lastGood: ReturnType<typeof readLastGoodOpsCatalogSnapshot> | undefined;
+  const readLastGood: typeof readLastGoodOpsCatalogSnapshot = (...args) => (lastGood ??= (sources.readLastGood ?? readLastGoodOpsCatalogSnapshot)(...args));
+  const opsIds = new Set<string>();
+  const uncheckableIds = new Set<string>();
+  for (const id of missing) {
+    const found = await findTaskInCatalogs(id, { byId: new Map(), stateDir: sources.stateDir, opsSnapshot, readLastGood });
+    if (found.outcome === "found") opsIds.add(id);
+    else if (found.outcome === "unreadable") uncheckableIds.add(id);
+  }
+  return { ...local, opsIds, uncheckableIds };
+}
+
+/** W1-T13390: the cited ids could not be checked because the ops catalog was unreadable. The detail and cause differ
+ *  from {@link unresolvedCitationGrill}'s, so the escalation rule that answers that grill file-as-task never matches
+ *  this one: an unread catalog is not evidence that a task is missing. */
+function uncheckableCitationGrill(citation: string, c: CitationReferents): Extract<TriageDecision, { action: "grill" }> {
+  return {
+    action: "grill",
+    status: "grilling",
+    detail: `ALREADY_DECIDED cites ${c.uncheckable.join(", ")}, which the public plan does not hold, and the ops catalog `
+      + `could not be read to check: ${citation}`,
+    options: [
+      { label: "confirm-closure", detail: "The cited task exists in the ops catalog; close the feedback as already decided." },
+      { label: "file-as-task", detail: "The cited task does not exist; file the request as a new task." },
+    ],
+    // Every id cited by the 39 unresolved-citation grills from 12-01 to 12-11 was an ops-catalog task.
+    recommendation: "confirm-closure",
+    cause: "uncheckable_citation",
+    unresolved: c.unresolved,
+    uncheckable: c.uncheckable,
   };
 }
 
@@ -379,9 +449,11 @@ export type TriageDecision =
       options: EscalationOption[];
       /** Must exactly match one of `options[].label` — {@link decideTriage} enforces it. */
       recommendation: string;
-      /** Set only when the grill replaces an ALREADY_DECIDED closure (W1-T4936). */
-      cause?: "unresolved_citation";
+      /** Set only when the grill replaces an ALREADY_DECIDED closure (W1-T4936, W1-T13390). */
+      cause?: "unresolved_citation" | "uncheckable_citation";
       unresolved?: string[];
+      /** W1-T13390: the cited ids an unreadable ops catalog left unchecked. */
+      uncheckable?: string[];
     }
   | { action: "propose"; status: Extract<FeedbackStatus, "proposed">; detail: string; files: string[] }
   | {
@@ -433,6 +505,7 @@ export function decideTriage(input: DecideTriageInput): TriageDecision {
       };
     }
     const c = input.citation;
+    if (c && c.unresolved.length === 0 && c.uncheckable.length > 0) return uncheckableCitationGrill(input.verdict.citation, c);
     if (c && (c.unresolved.length > 0 || c.resolved.length === 0)) return unresolvedCitationGrill(input.verdict.citation, c);
     return { action: "no_task", status: "rejected", detail: input.verdict.citation };
   }
