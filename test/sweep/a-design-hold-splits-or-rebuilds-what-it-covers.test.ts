@@ -85,8 +85,10 @@ test("W1-T13046 criterion 4: invariant:no-design-issue, a remedied design hold s
 
   const f = fixRound("REPORT\nFIX_OUTCOME: NEEDS_DESIGN which store owns retries?");
   await runFixRung(f.run);
+  // W1-T16227: only a taken close-and-rebuild carries the hold to the inbox through its held task; a split follow-up
+  // no longer does (test/fix-lane/a-needs-design-hand-back-is-escalated-past-a-queued-split.test.ts).
   f.rows.push({ step: PARKED_PR_REMEDY_STEP, task_id: "W1-T5532", pr_number: FIX_PR, head_sha: "head-a", cause: "needs-design",
-    remedy: "split-follow-up", outcome: "taken" });
+    remedy: "close-and-rebuild", outcome: "taken" });
   for (let pass = 0; pass < 2; pass++) {
     const out = await runFixRung(f.run);
     assert.equal(out.outcome, "needs_design");
@@ -99,8 +101,8 @@ test("W1-T13046 criterion 4: invariant:no-design-issue, a remedied design hold s
 
   const other = fixRound("REPORT\nFIX_OUTCOME: NEEDS_DESIGN which store owns retries?");
   await runFixRung(other.run);
-  other.rows.push({ step: PARKED_PR_REMEDY_STEP, pr_number: FIX_PR + 1, head_sha: "head-a", remedy: "split-follow-up", outcome: "taken" },
-    { step: PARKED_PR_REMEDY_STEP, pr_number: FIX_PR, head_sha: "head-b", remedy: "split-follow-up", outcome: "taken" });
+  other.rows.push({ step: PARKED_PR_REMEDY_STEP, pr_number: FIX_PR + 1, head_sha: "head-a", remedy: "close-and-rebuild", outcome: "taken" },
+    { step: PARKED_PR_REMEDY_STEP, pr_number: FIX_PR, head_sha: "head-b", remedy: "close-and-rebuild", outcome: "taken" });
   await runFixRung(other.run);
   assert.equal(other.creates(), 1, "a remedy row for another pull request or head releases nothing");
 });

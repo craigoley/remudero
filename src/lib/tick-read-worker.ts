@@ -256,6 +256,13 @@ export interface TickReadOptions {
   githubInstallationBudget?: InstallationBudgetThreadInput;
 }
 
+/** W1-T15341: when a tick read began reading its open-PR list: the read's own start plus the stage before the list.
+ *  Undefined when either is unknown, so a read that skipped the list is never given the generation's time. */
+export function openPrListReadStart(readStartedAtMs: number | undefined, stages: Record<string, number> | undefined): number | undefined {
+  const before = stages?.before_open_pr_list;
+  return readStartedAtMs === undefined || before === undefined ? undefined : readStartedAtMs + before;
+}
+
 export function createTickReadProducer(options: TickReadOptions, io: {
   fetch?: GhApiFetcher;
   github?: GitHub;
@@ -353,6 +360,8 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     let openPrError: string | undefined;
     if (purpose !== "catalog-reselection") {
       await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
+      // W1-T15341: the list read starts where this stage ends; openPrListReadStart dates it from here.
+      lap("before_open_pr_list");
       try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate); }
       catch (error) {
         openPrError = String(error);

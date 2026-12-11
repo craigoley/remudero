@@ -28,7 +28,8 @@ import { accountAuthorPhases } from './lib/author-phase-accounting.mjs';
 import { AUTHOR_WORKFLOW_CONTRACT_MAX_MS, AUTHOR_WORKFLOW_CONTRACT_SUITES, authorWorkflowContractInputs } from './lib/author-workflow-contract.mjs';
 import { evaluateHeadIdentityGate } from './head-identity-gate.mjs';
 import { changedPathsAtRange, commitTaskTrailersAtRange, evaluateCommitTrailerGate, planTaskFilesResolver } from './acceptance-author-gate.mjs';
-import { guardedAuthorEntry, MacAuthorCapacityRefusal, macAuthorMemorySeams, macAuthorRefusalReport, readMacAuthorAdmission } from './lib/mac-author-admission.mjs';
+import { guardedAuthorEntry, MacAuthorCapacityRefusal, macAuthorMemorySeams, macAuthorRefusalReport, macAuthorTestSizing,
+  readMacAuthorAdmission } from './lib/mac-author-admission.mjs';
 import { readBoundedJsonFile } from './lib/coverage-disk-profile.mjs';
 import { scanRepo as scanCoverageBlanking } from './coverage-session-blanking-check.mjs';
 import { authorPushEligibility, failingTestsFromTap, preexistingReds, PUSH_STAGES } from './lib/author-push-eligibility.mjs';
@@ -869,6 +870,8 @@ export function npmUnderRunningNode({ execPath = process.execPath, exists = exis
 
 export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
   select = (changed, range) => authorSelection(root, changed, range), host, admitHost = () => undefined,
+  // W1-T16665: the real sampler pairs with the real host reader; an injected `host` sizes nothing unless a test hands one in.
+  macTestSizing = host === undefined ? macAuthorTestSizing : () => undefined,
   testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {} } = {}) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
@@ -1316,7 +1319,14 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
               // W1-T7809: price the selection against what this host can carry NOW, before spending it.
               // W1-T11891: only a real acquired grant is execution capacity; its width is the measured bound.
               const slotAcquired = slot?.outcome === 'acquired' && testSlotExecutionAllowed(slot);
-              const legacyBudget = hostBudget((host ?? readHostCapacityInputs)(), { slotConcurrency: slot?.concurrency, slotAcquired });
+              // W1-T16665: on a Mac, width is priced in the measured per-worker row over the headroom admission reads, so
+              // the stage asks for the workers admission will grant rather than a width it must refuse whole.
+              const testSizing = macTestSizing({ selection: receipt.selection });
+              if (testSizing) receipt.macTestSizing = testSizing;
+              const hostInputs = (host ?? readHostCapacityInputs)();
+              const sized = testSizing?.headroomBytes !== undefined;
+              const legacyBudget = hostBudget(sized ? { ...hostInputs, headroomBytes: testSizing.headroomBytes } : hostInputs,
+                { slotConcurrency: slot?.concurrency, slotAcquired, ...(sized ? { perFileBytes: testSizing.perWorkerBytes } : {}) });
               // A deadline without a validated native profile was refused before static work.
               // Never expand workers or restart the deadline to admit a larger selection.
               const nativeBudget = runtimeProfile ? deadlineHostBudget(legacyBudget, { deadline, grant: slot?.concurrency }) : legacyBudget;
