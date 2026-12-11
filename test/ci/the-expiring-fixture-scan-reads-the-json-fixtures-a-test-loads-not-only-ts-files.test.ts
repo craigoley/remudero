@@ -4,7 +4,9 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // @source-text-subject — the census's subject is source-code text, and `scripts/**` sits outside
 // tsconfig's `include`, so the module is reached through a dynamic specifier (a static import is TS7016).
@@ -16,7 +18,7 @@ type Census = {
   exempt: Row[];
   alreadyExpired: Row[];
 };
-const { censusExpiringFixtures, listTrackedFixtureJson, main, refusePopulationDrop } = (await import("#scripts/expiring-fixture-census.mjs")) as {
+const { censusExpiringFixtures, listTrackedFixtureJson, main, refusePopulationDrop } = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "expiring-fixture-census.mjs")).href)) as {
   censusExpiringFixtures: (o: { files: string[]; readFile: (p: string) => string; now: number; thresholdDays: number }) => Census;
   listTrackedFixtureJson: (execFile?: (cmd: string, args: string[], opts: object) => string) => string[];
   main: (o: Record<string, unknown>) => Promise<number>;
