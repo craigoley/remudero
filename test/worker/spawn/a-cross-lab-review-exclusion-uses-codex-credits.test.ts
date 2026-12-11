@@ -172,10 +172,14 @@ async function reviewerSpawnArgs(request: Pick<SpawnWorkerArgs, "excludeProvider
 }
 
 test("W1-T16623 criterion 4: the review gate hands the cross-lab mark to its reviewer spawn, and only when it was given", async () => {
+  // The judge's own spawns carry its exclusion; a sampled shadow judge (W1-T12145) may also spawn, with neither.
+  const judged = (calls: SpawnWorkerArgs[]) => calls.filter((args) => args.excludeProviders !== undefined);
   const marked = await reviewerSpawnArgs({ excludeProviders: ["claude"], crossLabExclusion: true });
-  assert.ok(marked.length > 0, "the review reached its reviewer spawn");
-  assert.ok(marked.every((args) => args.crossLabExclusion === true && args.excludeProviders?.includes("claude")));
+  assert.ok(judged(marked).length > 0, "the review reached its reviewer spawn");
+  assert.ok(judged(marked).every((args) => args.crossLabExclusion === true && args.excludeProviders?.includes("claude")));
+  assert.ok(marked.every((args) => args.excludeProviders !== undefined || args.crossLabExclusion === undefined),
+    "a spawn without the judge's exclusion never carries the mark");
   const unmarked = await reviewerSpawnArgs({ excludeProviders: ["claude"] });
-  assert.ok(unmarked.length > 0, "the review reached its reviewer spawn");
+  assert.ok(judged(unmarked).length > 0, "the review reached its reviewer spawn");
   assert.ok(unmarked.every((args) => args.crossLabExclusion === undefined));
 });
