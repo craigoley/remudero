@@ -71,6 +71,7 @@ export const NON_CALL_MODEL_STEPS: ReadonlySet<string> = new Set([
   "retro.preflight_failed", // a test suite run result
   "retro.preflight_repair_stood_down", // a repair not started; a repair that runs is priced on retro.preflight_repair
   "judge.fallback", // a provider switch; the retried judge call is priced on its own row
+  "ci_risk.scored", // a logistic score from a history table (W1-T16022); its model names the table, and no model is called
 ]);
 
 function finiteNumber(value: unknown): number | undefined {

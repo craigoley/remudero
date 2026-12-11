@@ -439,6 +439,17 @@ export function scopeEscalationStandDown(ledger: readonly Record<string, unknown
     `no automatic judge or fix round spent${grantHint(carried.paths as unknown[])}` };
 }
 
+/** W1-T16625: the criterion, path and evidence digest of a `review.finding` row whose anchor was verified, else undefined. */
+function findingAnchorIdentity(row: Record<string, unknown>): string | undefined {
+  const anchor = row.anchor;
+  if (typeof anchor !== "object" || anchor === null) return undefined;
+  const { status, path, evidenceDigest } = anchor as Record<string, unknown>;
+  if (status !== "verified" || typeof path !== "string" || typeof evidenceDigest !== "string") return undefined;
+  const criterion = row.criterion_index;
+  if (typeof criterion !== "number" || !Number.isInteger(criterion)) return undefined;
+  return JSON.stringify([criterion, path, evidenceDigest]);
+}
+
 export function buildFixProgressInput(facts: {
   taskId?: string; prNumber?: number; headSha: string; strikesSpent?: number; currentRed: string[];
   ledger: readonly Record<string, unknown>[]; omitFindingSignals?: true; operatorAnswer?: string; formerCeiling?: number; parkedReason?: string;
@@ -459,7 +470,8 @@ export function buildFixProgressInput(facts: {
     if (row.step === PR_TERMINAL_STEP && typeof row.state === "string") terminal.set(Number(row.pr_number), row.state);
   }
   let capacity: Record<string, unknown> | undefined;
-  const findingKeys = new Map<string, Set<string>>();
+  // A finding's lineage_key, and beside it the anchor identity (criterion, path, evidence digest) when its anchor was verified.
+  const findingKeys = new Map<string, Map<string, string | undefined>>();
   const headOrder = new Map<string, number>();
   const firstReceipt = new Map<string, number>();
   const declaredFindings = new Map<string, number>();
@@ -500,8 +512,8 @@ export function buildFixProgressInput(facts: {
     } else if (row.step === "review.finding" && !facts.omitFindingSignals) {
       const key = stringValue(row.lineage_key);
       if (head === undefined || key === undefined) continue;
-      const keys = findingKeys.get(head) ?? new Set<string>();
-      keys.add(key);
+      const keys = findingKeys.get(head) ?? new Map<string, string | undefined>();
+      keys.set(key, findingAnchorIdentity(row) ?? keys.get(key));
       findingKeys.set(head, keys);
       if (!firstReceipt.has(head)) firstReceipt.set(head, index);
       const findingId = stringValue(row.finding_id);
@@ -592,10 +604,14 @@ export function buildFixProgressInput(facts: {
   const orderedHeads = findingHistoryComplete
     ? [...findingKeys].sort(([a], [b]) => (headOrder.get(a) ?? firstReceipt.get(a)!) - (headOrder.get(b) ?? firstReceipt.get(b)!))
     : [];
+  // W1-T16625: a reviewer can file the same anchor under another category, which changes the lineage_key
+  // but not the criterion, path and evidence digest; a key is new only when neither was seen at an earlier head.
+  const seenAnchors = new Set<string>();
   for (const [head, keys] of orderedHeads) {
-    for (const key of keys) {
-      if (!seenFindingKeys.has(key)) newFindingHeads.add(head);
+    for (const [key, anchor] of keys) {
+      if (!seenFindingKeys.has(key) && (anchor === undefined || !seenAnchors.has(anchor))) newFindingHeads.add(head);
       seenFindingKeys.add(key);
+      if (anchor !== undefined) seenAnchors.add(anchor);
     }
   }
   let newFindingRounds = 0, repeatedFindingRounds = 0;

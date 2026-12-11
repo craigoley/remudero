@@ -23,7 +23,7 @@ export const typedTest = "test/fix-lane/fix-types.test.ts";
 export const passingTitle = "preserves the stored ship date";
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 
-export function fixture(t: TestContext, redAtStart = false, hookFailsAfterStart = false) {
+export function fixture(t: TestContext, redAtStart = false, hookFailsAfterStart = false, seed: Record<string, string> = {}) {
   const repo = gitRepo({ scope: t, branch });
   const remote = gitRepo({ scope: t, bare: true });
   repo.git("config", "user.name", "Fixture");
@@ -48,6 +48,7 @@ describe("adoption scan", () => {
   test(${JSON.stringify(passingTitle)}, () => strictEqual(stamp, "stored"));
   test("unrelated assertion", () => strictEqual(${redAtStart}, false));
 });\n`);
+  for (const [file, content] of Object.entries(seed)) write(file, content);
   symlinkSync(join(REPO_ROOT, "node_modules"), join(repo.dir, "node_modules"), "dir");
   repo.git("add", "-A");
   repo.git("commit", "-qm", "test(fix): seed the sibling suite");
@@ -60,8 +61,8 @@ describe("adoption scan", () => {
 
 export async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fixture>) => void>,
   options: { redAtStart?: boolean; hookFailsAfterStart?: boolean; budgetMs?: number; workerOwned?: boolean; outcome?: string;
-    staged?: string[] } = {}) {
-  const fx = fixture(t, options.redAtStart, options.hookFailsAfterStart);
+    staged?: string[]; seed?: Record<string, string> } = {}) {
+  const fx = fixture(t, options.redAtStart, options.hookFailsAfterStart, options.seed);
   const rows: Array<Record<string, unknown> & { step: string }> = [];
   const pushes: string[] = [];
   const prompts: string[] = [];

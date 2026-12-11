@@ -3,7 +3,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  ciRiskAuc, ciRiskCiReader, ciRiskReadoutCommand, ciRiskMetrics, ciRiskReadingOf, ciRiskReadout, ciRiskReadoutLines, readCiRiskRows,
+  ciRiskAuc, ciRiskCiReader, ciRiskListedCiReader, ciRiskReadoutCommand, ciRiskMetrics, ciRiskReadingOf, ciRiskReadout, ciRiskReadoutLines, readCiRiskRows,
   type CiRiskCiReading,
 } from "#src/lib/ci-risk-readout.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -121,4 +121,51 @@ test("W1-T16040 criterion 2: the readout reports AUC, top-decile failure rate an
   assert.equal(short.status, "insufficient");
   assert.equal(short.status === "insufficient" && short.reason, "needs at least 20 failed and 20 passed heads; has 19 failed and 81 passed");
   assert.equal(ciRiskReadoutLines({ ...short, models: [] })[1], "models: none");
+});
+
+test("W1-T16618 criterion 1: the readout lists a day's CI runs once and joins every head to them, reading a head alone only when the listing cannot answer for it", async () => {
+  const ok = (head: string, minute: number, conclusion: string) =>
+    ({ head_sha: head, status: "completed", conclusion, created_at: `2026-12-05T00:${String(minute).padStart(2, "0")}:00Z` });
+  const filler = (day: string, n: number, page: number) => Array.from({ length: n }, (_, i) =>
+    ({ head_sha: `${day}-${page}-${i}`, status: "completed", conclusion: "success", created_at: `${day}T01:00:00Z` }));
+  const asked: string[] = [];
+  const listing = (days: Record<string, Array<Record<string, unknown>>[]>) => async (args: string[]) => {
+    const path = args[1]!;
+    asked.push(path);
+    const created = /created=([0-9-]+)&per_page=100&page=([0-9]+)$/.exec(path);
+    if (created) return { workflow_runs: days[created[1]!]?.[Number(created[2]) - 1] ?? [] };
+    const head = /head_sha=([^&]+)/.exec(path)![1]!;
+    return { total_count: 1, workflow_runs: [ok(head, 0, "failure")] };
+  };
+  // Day one spills onto a second page; day two holds sha(2)'s cancelled run and then its success.
+  const read = ciRiskListedCiReader("o", "r", Date.parse("2026-12-04T18:00:00Z"), Date.parse("2026-12-05T09:00:00Z"), listing({
+    "2026-12-04": [[...filler("2026-12-04", 99, 1), ok(sha(1), 1, "failure")], [ok(sha(1), 2, "success")]],
+    "2026-12-05": [[ok(sha(2), 3, "cancelled"), ok(sha(2), 4, "success")]],
+  }));
+  assert.deepEqual(await read(sha(1)), { state: "failed", conclusion: "failure" });
+  assert.deepEqual(await read(sha(2)), { state: "passed" });
+  assert.deepEqual(asked, ["2026-12-04&per_page=100&page=1", "2026-12-04&per_page=100&page=2", "2026-12-05&per_page=100&page=1"]
+    .map((tail) => `repos/o/r/actions/workflows/ci.yml/runs?event=pull_request&created=${tail}`), "one listing per day, read once for every head");
+  // A head the listing never saw is read on its own.
+  assert.deepEqual(await read(sha(3)), { state: "failed", conclusion: "failure" });
+  assert.equal(asked.at(-1), `repos/o/r/actions/workflows/ci.yml/runs?head_sha=${sha(3)}&per_page=10&page=1`);
+  assert.equal(asked.length, 4);
+
+  // A day whose listing fills all ten pages may hold only part of a head's runs: that day's heads are read alone.
+  asked.length = 0;
+  const capped = ciRiskListedCiReader("o", "r", Date.parse("2026-12-05T00:00:00Z"), Date.parse("2026-12-05T09:00:00Z"), listing({
+    "2026-12-05": Array.from({ length: 10 }, (_, page) => page === 0 ? [ok(sha(4), 1, "success"), ...filler("2026-12-05", 99, page)] : filler("2026-12-05", 100, page)),
+  }));
+  assert.deepEqual(await capped(sha(4)), { state: "failed", conclusion: "failure" }, "the head's own read, not the partial listing");
+  assert.equal(asked.length, 11);
+
+  // A listing GitHub cannot serve sends every head to its own read.
+  asked.length = 0;
+  const broken = ciRiskListedCiReader("o", "r", Date.parse("2026-12-05T00:00:00Z"), Date.parse("2026-12-05T09:00:00Z"), async (args) => {
+    asked.push(args[1]!);
+    return args[1]!.includes("created=") ? null : { total_count: 1, workflow_runs: [ok(sha(5), 0, "success")] };
+  });
+  assert.deepEqual(await broken(sha(5)), { state: "passed" });
+  assert.deepEqual(await broken(sha(6)), { state: "passed" });
+  assert.equal(asked.length, 3, "the failed listing is tried once");
 });

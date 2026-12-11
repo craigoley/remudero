@@ -237,6 +237,17 @@ function fixSuiteCosts(root: string): ReadonlyMap<string, number> {
   return new Map(Object.entries(files).filter((entry): entry is [string, number] => typeof entry[1] === "number" && entry[1] >= 0));
 }
 
+/** W1-T16624: how long CI takes to answer for every suite: the measured cost of the whole tree spread over ci.yml's
+ *  coverage shards. Past it the push would already have CI's answer, so waiting longer can only delay the round.
+ *  Undefined when either input is missing or unreadable, and the caller then keeps origin/main's bound. */
+export function ciSuiteAnswerMs(root: string): number | undefined {
+  const workflow = join(root, ".github", "workflows", "ci.yml");
+  if (!existsSync(workflow)) return undefined;
+  const shards = Number(/name: coverage-shard \(\$\{\{ matrix\.shard \}\}\/(\d+)\)/.exec(readFileSync(workflow, "utf8"))?.[1]);
+  const measured = [...fixSuiteCosts(root).values()].reduce((sum, ms) => sum + ms, 0);
+  return shards > 0 && measured > 0 ? Math.ceil(measured / shards) : undefined;
+}
+
 /** W1-T16376: run order — suites the diff changes, then suites that read a changed file as text, then importers by
  *  ascending measured cost (unmeasured last), each tier tie-broken by path. A budget then ends on the least likely. */
 export function rankFixSuites(suites: readonly string[], changed: ReadonlySet<string>, readers: ReadonlySet<string>,
@@ -344,8 +355,9 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   const { failingTestsFromTap } = require("../../../scripts/lib/author-push-eligibility.mjs") as {
     failingTestsFromTap: (tap: string, root: string) => Array<{ title: string; fileLevel: boolean }>;
   };
-  const budget = budgetMs ?? AUTHOR_STEP_RUNTIME_MS;
-  const budgetReason = `affected-suite budget exhausted (${budget}ms)`;
+  const ciAnswerMs = budgetMs === undefined ? ciSuiteAnswerMs(worktree) : undefined;
+  const budget = budgetMs ?? Math.min(AUTHOR_STEP_RUNTIME_MS, ciAnswerMs ?? AUTHOR_STEP_RUNTIME_MS);
+  const budgetReason = `affected-suite budget exhausted (${budget}ms${ciAnswerMs === budget ? ", CI's own answer time" : ""})`;
   const deadline = performance.now() + budget;
   const signal = AbortSignal.timeout(budget);
   const remaining = () => {

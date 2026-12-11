@@ -484,16 +484,14 @@ test("BEHAVIORAL: the healthy path names the record even when recon's OBSERVED s
   assert.ok(!String(spawnCalls[1].prompt).includes(planPath), "and still tree-relative (W1-T501)");
 });
 
-test("the record line is omitted, not thrown, when the record cannot be resolved", () => {
+test("the record line says it is absent, not thrown, when the record cannot be resolved", () => {
   // FAIL-SOFT, the property #1525 built `taskRecordPath` for: an advisory line must never turn one
   // unresolvable plan record into a failed run. This branch is unreachable behaviourally — a plan
   // that does not hold the task cannot dispatch it — so the helper is exported and driven directly,
   // the same reason `softBudgetWarning` next to it is.
-  assert.equal(
-    taskRecordContextLine("T-NOT-IN-ANY-PLAN", undefined, [{ claim: "unreachable", proof: "unit test: unreachable" }]),
-    "",
-    "an unresolved record renders nothing at all — no bullet, no criteria, no throw",
-  );
+  // mkdtemp-callsite-check counts quotes inside this file's regexes, so the apostrophes must stay paired.
+  const absent = taskRecordContextLine("T-NOT-IN-ANY-PLAN", undefined, [{ claim: "unreachable", proof: "unit test: unreachable" }]);
+  assert.match(absent, /^- TASK T-NOT-IN-ANY-PLAN'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/, "an unresolved record says so, naming the task");
 
   // AND THE CITED SHAPE, since `assertProvenance` is what a malformed line would kill the run at.
   const line = taskRecordContextLine("T-X", "/plan/tasks.d/T-X.yaml");
@@ -570,9 +568,9 @@ test("W1-T501: the task record line never names the orchestrator checkout", () =
 test("W1-T501: an absent worktree shard degrades without naming a foreign path", () => {
   const { planPath } = twoTrees();
 
-  // Unresolvable record: the bullet is omitted entirely rather than pointing anywhere.
+  // Unresolvable record: the bullet says the record is absent rather than pointing anywhere.
   assert.equal(workerVisibleRecordPath(planPath, undefined), undefined, "nothing in, nothing out");
-  assert.equal(taskRecordContextLine("W1-T501", workerVisibleRecordPath(planPath, undefined)), "");
+  assertAbsenceNamesNoPath(taskRecordContextLine("W1-T501", workerVisibleRecordPath(planPath, undefined)));
 
   // AND THE ESCAPE CASE, which is the one that could smuggle a foreign tree back in: a record that
   // sits OUTSIDE the plan's own root would relativise to `../…`. Refuse it — an omitted advisory
@@ -580,7 +578,57 @@ test("W1-T501: an absent worktree shard degrades without naming a foreign path",
   const foreign = join(mkdtempSync(join(tmpdir(), "w1t501-foreign-")), "plan", "tasks.d", "W1-T501-x.yaml");
   const escaped = workerVisibleRecordPath(planPath, foreign);
   assert.equal(escaped, undefined, "a record outside the plan's root is refused, not emitted as ../..");
-  assert.equal(taskRecordContextLine("W1-T501", escaped), "", "so no bullet is rendered at all");
+  const refused = taskRecordContextLine("W1-T501", escaped);
+  assertAbsenceNamesNoPath(refused);
+  assert.ok(!refused.includes(foreign), "and the refused foreign path is never named");
+});
+
+/** The absence bullet names the task and the two record locations, and no absolute path. */
+function assertAbsenceNamesNoPath(line: string): void {
+  assert.match(line, /^- TASK W1-T501'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/, "the bullet names the task");
+  assert.ok(line.includes("plan/tasks.yaml") && line.includes("plan/tasks.d/<id>-<slug>.yaml"), "both record locations");
+  assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "no absolute path is interpolated");
+}
+
+test("W1-T15536 criterion 1: an unresolvable task record renders an explicit absence bullet, never the empty string", () => {
+  const line = taskRecordContextLine("W1-T15536", undefined);
+  assert.notEqual(line, "");
+  assert.equal(line.split("\n").length, 1, "exactly one bullet when no criteria are passed");
+  assert.match(line, /^- TASK W1-T15536'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/);
+  assert.ok(line.includes("plan/tasks.yaml") && line.includes("plan/tasks.d/<id>-<slug>.yaml"));
+  assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "never an absolute path");
+});
+
+test("W1-T15536 criterion 2: the absence bullet never throws and carries a citation on its first line", () => {
+  for (const criteria of [undefined, [], [{ claim: "c", proof: "unit test: c" }]]) {
+    let line = "";
+    assert.doesNotThrow(() => { line = taskRecordContextLine("W1-T15536", undefined, criteria); });
+    assert.match(line.split("\n")[0], /\[src: plan#W1-T15536\]$/, "cited on the first line");
+  }
+});
+
+test("W1-T15536 criterion 3: a holdout criterion never reaches the worker on the absent-pointer path", () => {
+  const line = taskRecordContextLine("W1-T15536", undefined, [
+    { claim: "a visible claim", proof: "unit test: visible" },
+    { claim: "a hidden claim", proof: "unit test: hidden", holdout: true },
+  ]);
+  assert.match(line, /a visible claim/, "the visible criterion travels");
+  assert.match(line, /proof: unit test: visible/);
+  assert.doesNotMatch(line, /hidden/, "the holdout criterion does not");
+  for (const l of line.split("\n").slice(1)) {
+    assert.doesNotMatch(l, /^\s*[-*+]\s/, `continuation must not be a bullet: ${JSON.stringify(l)}`);
+  }
+});
+
+test("W1-T15536 criterion 4: a resolvable task record renders unchanged beside the absence bullet", () => {
+  const line = taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml", [{ claim: "c1", proof: "p1" }]);
+  assert.equal(
+    line,
+    "- YOUR TASK'S OWN RECORD IS AT plan/tasks.d/T-X.yaml — READ IT FIRST. It carries the design, rationale and " +
+      "acceptance criteria that recon would otherwise have relayed, and nothing else in this prompt contains them. " +
+      "[src: plan#T-X]\n    Acceptance criteria, verbatim from that record:\n    (a) c1\n        proof: p1",
+  );
+  assert.doesNotMatch(line, /COULD NOT BE LOCATED/);
 });
 
 test("W1-T501: no worker prompt text carries an orchestrator absolute path", async (t) => {

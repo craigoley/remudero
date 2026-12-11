@@ -433,11 +433,13 @@ export function ghUpdateBranch(
   return runStepsSync(updateBranchSteps(owner, repo, prNumber, (args) => exec("gh", args, { stdio: "pipe" }), record));
 }
 
-function* updateBranchSteps(owner: string, repo: string, prNumber: number, exec: RestReader, record?: BranchUpdateRecorder): Steps<{ ok: boolean; error?: string; heldByReview?: true }> {
+function* updateBranchSteps(owner: string, repo: string, prNumber: number, exec: RestReader, record?: BranchUpdateRecorder,
+  ownReviewRunIds?: readonly string[]): Steps<{ ok: boolean; error?: string; heldByReview?: true }> {
   assertLiveWriteAllowed("gh-pr-update-branch", `updating the base of ${owner}/${repo}#${prNumber}`);
   const fields = { repo: `${owner}/${repo}`, prNumber, via: "arm-direct-merge-preflight" };
   // W1-T15389: the preflight knows only the PR, so any live review hold on it makes the update wait, with no GitHub call.
-  const held = headWriteHeldByReview({ owner, repo, prNumber }, { via: fields.via, record, fields: { repo: fields.repo, pr_number: prNumber } });
+  const held = headWriteHeldByReview({ owner, repo, prNumber }, { via: fields.via, record, fields: { repo: fields.repo, pr_number: prNumber },
+    ...(ownReviewRunIds === undefined ? {} : { ownReviewRunIds }) });
   if (held) return { ok: false, heldByReview: true, error: headWriteHoldMessage(held) };
   try {
     yield* step(() => exec(ghUpdateBranchArgv(owner, repo, prNumber)));
@@ -2931,6 +2933,8 @@ type VerdictArmCtx = {
   readChecksGreenReviewed?: (prUrl: string, headSha: string) => boolean | Promise<boolean>;
   /** W1-T13698: the repository's instance mode. `shadow` refuses the arm (`automerge.shadow_refused`) before any effector runs. */
   repoMode?: "shadow" | "live";
+  /** W1-T16615: the posting review's own run ids (its run and its attempt). Its update-branch passes holds they name. */
+  ownReviewRunIds?: readonly string[];
 };
 
 /** W1-T13698: the review lane's shadow refusal, before any effector. {@link logArmAttribution} writes the
@@ -3068,9 +3072,18 @@ export async function armIfVerdictPermitsAsync(
 }
 
 /** W1-T11163 — the review arm's production deps, plus the context's head read when it carries one. */
-export function verdictArmDeps(ctx: Pick<VerdictArmCtx, "readChecksGreenReviewed">, base: () => ArmDeps<true> = realArmDepsAsync): ArmDeps<true> {
+export function verdictArmDeps(ctx: Pick<VerdictArmCtx, "readChecksGreenReviewed" | "ownReviewRunIds">,
+  base: () => ArmDeps<true> = realArmDepsAsync, exec: RestReader = ghTextAsync): ArmDeps<true> {
   const read = ctx.readChecksGreenReviewed;
-  return read === undefined ? base() : { ...base(), readChecksGreenReviewed: read };
+  const deps = read === undefined ? base() : { ...base(), readChecksGreenReviewed: read };
+  const own = ctx.ownReviewRunIds;
+  if (own === undefined || own.length === 0) return deps;
+  // W1-T16615: the review that posted this verdict holds its head until it settles; its own update-branch passes that hold.
+  return { ...deps, updateBranch: async (prUrl) => {
+    const target = mergeTargetFromPrUrl(prUrl);
+    if (!target) return { ok: false, error: `cannot resolve update-branch target from ${prUrl}` };
+    return runStepsAsync(updateBranchSteps(target.owner, target.repo, target.prNumber, exec, undefined, own));
+  } };
 }
 
 /**

@@ -4394,7 +4394,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           review_input_digest: pr.reviewInputDigest,
           review_mode: mode.kind,
           review_attempt_id: reviewAttemptId,
-          ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
+          ...(mode.kind === "full-review" ? reviewReuseShortfall(pr) ?? {} : { judged_head_sha: mode.judgedHeadSha }),
           ...(pr.stickyExcludeProviders?.length ? { sticky_exclude_providers: [...pr.stickyExcludeProviders] } : {}),
         });
         // W1-T9114: a full review the installed host starts as a run child is not run (or waited for) here. The registry holds its
@@ -14724,6 +14724,18 @@ function reviewReuseInputsFrom(pr: OpenPrView): ReviewReuseInputs {
     reviewedContractDigest: pr.reviewedContractDigest,
     currentContractDigest: pr.currentContractDigest,
   };
+}
+
+/** W1-T16616 — why a head a push orphaned gets a full review instead of reuse: the {@link ReviewReuseInputs} keys that
+ *  read undefined, or the compared digest that differs. Undefined for a head no push orphaned, or one reuse can serve. */
+export function reviewReuseShortfall(pr: OpenPrView): { reuse_unread: string[] } | { reuse_refused: "contract" | "own-diff" } | undefined {
+  if (pr.reviewOrphanedByPush !== true) return undefined;
+  const inputs = reviewReuseInputsFrom(pr);
+  const unread = (Object.keys(inputs) as Array<keyof ReviewReuseInputs>).filter((key) => inputs[key] === undefined);
+  if (unread.length > 0) return { reuse_unread: unread };
+  if (inputs.reviewedContractDigest !== inputs.currentContractDigest) return { reuse_refused: "contract" };
+  if (inputs.reviewedOwnDiffDigest !== inputs.currentOwnDiffDigest) return { reuse_refused: "own-diff" };
+  return undefined;
 }
 
 /** W1-T9047 — the review mode a disposition dispatches. The reuse rows need GREEN checks, so a
