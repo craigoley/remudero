@@ -9,7 +9,7 @@ import type { Config } from "#src/lib/config.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { SELF_SYNC_GUARD_ENV } from "#src/lib/self-sync.js";
-import { main, reapBranchesCommand, runTask, wipeTestCommand } from "#src/run-task.js";
+import { main, reapBranchesCommandAsync, runTask, wipeTestCommand } from "#src/run-task.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -890,7 +890,7 @@ test("classifyWipeTestAttemptRefs performs no exec push close or delete", () => 
   assert.deepEqual(first.map((v) => Object.keys(v).sort()), [["measured", "name", "openPr", "reason", "runId", "taskId"]]);
 });
 
-test("the wipe-test attempt shadow ledgers a row and pushes nothing", () => {
+test("the wipe-test attempt shadow ledgers a row and pushes nothing", async () => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-wipe-attempt-shadow-"));
   try {
     const ledgerPath = join(dir, "ledger.ndjson");
@@ -910,7 +910,7 @@ test("the wipe-test attempt shadow ledgers a row and pushes nothing", () => {
     const realLog = console.log;
     console.log = () => {};
     try {
-      reapBranchesCommand([], { exec, ledgerPath, clock: { now: () => Date.parse("2026-12-11T00:00:00Z") }, loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never });
+      await reapBranchesCommandAsync([], { exec, ledgerPath, clock: { now: () => Date.parse("2026-12-11T00:00:00Z") }, loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never });
     } finally { console.log = realLog; }
     const row = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.step === "wipe_test.attempt_shadow");
     assert.equal(row?.mode, "shadow");

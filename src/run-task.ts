@@ -1469,7 +1469,7 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -15170,6 +15170,9 @@ export type ReapBranchesOpts = {
   clock?: Pick<Clock, "now">;
   /** Overrides `sweep.armStaleBranchArchive`, read from `<root>/plan/policy.yaml` only when `--archive-stale` asks. */
   armStaleBranchArchive?: boolean;
+  /** W1-T15571: the `wipetest.pair` rows under a ledger directory, for the wipe-test attempt shadow. May answer with a
+   *  promise, which only the async driver awaits; the sync command supplies none and records that it read none. */
+  readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
 /**
@@ -15192,7 +15195,11 @@ export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {})
 
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
   const root = opts.root ?? repoRoot;
-  return runStepsAsync(reapBranchesSteps(rest, { ...opts, exec: opts.exec ?? branchReapExec(root) }));
+  return runStepsAsync(reapBranchesSteps(rest, {
+    ...opts,
+    exec: opts.exec ?? branchReapExec(root),
+    readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecords(dir, { step: WIPE_TEST_PAIR_STEP })),
+  }));
 }
 
 const branchReapExecFile = promisify(execFile);
@@ -15532,17 +15539,22 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts): Steps<numbe
     });
     // W1-T15571: classify wipe-test attempt branches against the pair rows that name their run id. Shadow only —
     // one ledger row, nothing pushed, closed or deleted. An attempt no pair row names is unmeasured and kept.
-    const pairRead: { rows: Array<Record<string, unknown>>; error?: string } = (() => {
+    // The read is injected and awaited by the async driver, so the daemon loop never scans the ledger inline;
+    // the synchronous command supplies none and records that instead of reading on the caller's stack.
+    let pairRows: Array<Record<string, unknown>> = [];
+    let pairReadError: string | undefined;
+    const readPairRows = opts.readWipeTestPairRows;
+    if (readPairRows === undefined) {
+      pairReadError = "pair rows are read only by the async driver";
+    } else {
+      const pairDir = dirname(opts.ledgerPath);
       try {
-        return { rows: readLedgerUnionRecordsSync(dirname(opts.ledgerPath), { step: WIPE_TEST_PAIR_STEP }).rows };
+        pairRows = yield* step(() => readPairRows(pairDir));
       } catch (err) {
         // A failed read names no attempt as measured; the row says so rather than reading as "none exist".
-        const error = String((err as Error)?.message ?? err);
-        return { rows: [], error };
+        pairReadError = String((err as Error)?.message ?? err);
       }
-    })();
-    const pairRows = pairRead.rows;
-    const pairReadError = pairRead.error;
+    }
     const attempts = classifyWipeTestAttemptRefs({ branches: facts, pairRows });
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId ?? `REAP-${hygieneNowMs}`,
@@ -35455,6 +35467,8 @@ function* automaticBranchReapSteps(
       creditLedgerPath: ledgerPath,
       // W1-T13325: the scan that keeps durable digests and loads rotations off the loop.
       readMergeCreditedTaskIds: readMergeCreditedTaskIdsAsync,
+      // W1-T15571: the wipe-test attempt shadow reads pair rows off the loop too.
+      readWipeTestPairRows: (dir) => readLedgerUnionRecords(dir, { step: WIPE_TEST_PAIR_STEP }),
       ...(opts.clock ? { clock: opts.clock } : {}),
       ...(opts.armStaleBranchArchive !== undefined ? { armStaleBranchArchive: opts.armStaleBranchArchive } : {}),
       // W1-T4476 design (iii)/(iv): the cache this state carries in from the LAST pass, and the
