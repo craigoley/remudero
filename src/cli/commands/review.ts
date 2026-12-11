@@ -4194,7 +4194,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const excludeProviders = callerExcludeProviders?.length ? callerExcludeProviders
     : crossLab.excludeProviders.length ? crossLab.excludeProviders : callerExcludeProviders;
   // W1-T16623 (operator 2026-12-11): only this preference's own exclusion may be honoured by Codex credits.
-  const crossLabExclusion = !callerExcludeProviders?.length && crossLab.excludeProviders.length > 0;
+  const crossLabExclusion = (callerExcludeProviders?.length ?? 0) === 0 && crossLab.excludeProviders.length > 0;
   // `reviewer_exclude_providers` is the exclusion the reviewer spawn receives: the caller's, else this preference's.
   log(CROSS_LAB_REVIEWER_STEP, { pr_url: view.url, head_sha: view.headRefOid, author_labs: crossLab.authorLabs,
     sources: crossLab.sources, exclude_providers: crossLab.excludeProviders, reviewer_exclude_providers: excludeProviders ?? [],
