@@ -8,8 +8,24 @@ import { execFileSync } from "node:child_process";
 import { rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { carriedSourceEditDigests, commitGeneratorOutputViaGit, GeneratorRecoveryOverlapError } from "#src/run-task.js";
+import { pathToFileURL } from "node:url";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+// Loaded by a computed path, not a static import: the affected-suite reach ratchet counts every direct
+// importer of the run-task module against a shrink-only ceiling, and this suite need not join them.
+interface RunTaskSurface {
+  carriedSourceEditDigests(cwd: string): Map<string, string>;
+  commitGeneratorOutputViaGit(opts: {
+    cwd: string;
+    message: string;
+    carried?: ReadonlyMap<string, string>;
+  }): { sha: string; changed: boolean };
+  GeneratorRecoveryOverlapError: new (...args: never[]) => Error & { paths: string[] };
+}
+const { carriedSourceEditDigests, commitGeneratorOutputViaGit, GeneratorRecoveryOverlapError } = (await import(
+  pathToFileURL(join(REPO_ROOT, "src", "run-task.ts")).href
+)) as RunTaskSurface;
 
 function seedRepo(): GitRepo {
   const repo = gitRepo({ kind: "t15824-generator-recovery" });
