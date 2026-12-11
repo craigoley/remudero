@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { test, type TestContext } from "node:test";
 import { FAST_GATE_CENSUS_REMEASURE_MARGIN } from "#src/lib/ci-parity.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 // @ts-ignore executable gate module.
-import { censusReaderBudget, main as censusMain, runCensusSuitesViaChild } from "#scripts/census-precheck.mjs";
+import { censusReaderBudget, main as censusMain, runCensusSuitesViaChild, snapshotReaderContext } from "#scripts/census-precheck.mjs";
 
 // @census-reads: none — runtime contexts belong to isolated fixture repositories.
 const POLICY = { floorMs: 1000, multiple: 4, remeasureMargin: FAST_GATE_CENSUS_REMEASURE_MARGIN };
@@ -214,4 +215,47 @@ test("source-reader native timeout preserves its started runaway and closed capt
     rmSync(dir, { recursive: true }); // Only this closed, verified expected timeout fixture; failed assertions retain it.
     return true;
   });
+});
+
+// W1-T15588: a git-free snapshot tree (no .git anywhere) is the whole input of its calibration context.
+function snapshotTree(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-snapshot-context-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "test"));
+  writeFileSync(join(dir, FILE), "export {};\n");
+  const snapshot = { version: 1, root: dir, mergeBase: "base", headPaths: [FILE], basePaths: [], baseBlobs: {}, mainBlobs: {} };
+  const context = () => snapshotReaderContext(snapshot, dir, ["node", "--test", FILE], { env: { PATH: process.env.PATH ?? "" } });
+  return { dir, snapshot, context };
+}
+
+test("W1-T15588 criterion 1: the snapshot reader context is computed with git absent from PATH", (t) => {
+  const { dir, context } = snapshotTree(t);
+  const shims = join(dir, "shims"), marker = join(dir, "git-was-spawned");
+  mkdirSync(shims);
+  writeFileSync(join(shims, "git"), `#!/bin/sh\ntouch ${JSON.stringify(marker)}\nexit 1\n`, { mode: 0o755 });
+  const prior = process.env.PATH; process.env.PATH = shims;
+  try {
+    assert.match(context(), /^[0-9a-f]{64}$/);
+  } finally {
+    if (prior === undefined) delete process.env.PATH; else process.env.PATH = prior;
+  }
+  assert.throws(() => lstatSync(marker), { code: "ENOENT" }, "a git process was spawned");
+});
+
+test("W1-T15588 criterion 2: the snapshot reader context changes when a census file changes and holds when nothing does", (t) => {
+  const { dir, context } = snapshotTree(t);
+  const first = context();
+  assert.equal(context(), first);
+  writeFileSync(join(dir, FILE), "export const changed = 1;\n");
+  const second = context();
+  assert.notEqual(second, first);
+  assert.equal(context(), second);
+  writeFileSync(join(dir, "test", "added.test.ts"), "export {};\n");
+  assert.notEqual(context(), second);
+});
+
+test("W1-T15588 criterion 3: the snapshot reader context refuses a regular file as the dependency donor", (t) => {
+  const { dir, context } = snapshotTree(t);
+  writeFileSync(join(dir, "node_modules"), "not a donor");
+  assert.throws(context, /not a directory donor/);
 });

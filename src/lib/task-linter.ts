@@ -807,7 +807,12 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
     }
     const head = trimmed.slice(0, 80) + (trimmed.length > 80 ? "…" : "");
     let why: string;
-    if (isDialectPrefixed(trimmed)) {
+    if (/^grep-absent:/i.test(trimmed)) {
+      // W1-T15604: the inverted-verdict sibling of `grep:` shares its parse, so it is refused for the same causes.
+      why =
+        "a `grep-absent:` proof needs an explicit `in <path>` clause naming an in-checkout file " +
+        "(no `..` traversal, absolute path, or glob) — not executable as written";
+    } else if (isDialectPrefixed(trimmed)) {
       // W1-T3073: reuse the parser's unit-test remedy. Keep grep's pinned catch-all wording;
       // detailed grep refusals also reach authors through `rmd check-proof`.
       why =
@@ -859,7 +864,7 @@ export const PROOF_PAYLOAD_SHAPES: ReadonlyArray<ProofPayloadShape> = [
 
 /** How a proof's text starts when written in the executable dialect, matched EXACTLY. A near-miss
  *  prefix ({@link NEAR_MISS_PREFIX_RE}) makes no promise this rule polices and is a separate hint. */
-const RESOLVABILITY_DIALECT_RE = /^(unit test|grep):\s*([\s\S]*)$/i;
+const RESOLVABILITY_DIALECT_RE = /^(unit test|grep-absent|grep):\s*([\s\S]*)$/i;
 
 /** Shared narrative bounds for {@link looksLikeScenarioNarrative} and generated proof docs
  *  (scripts/generate-proof-dialect.mjs, test/proof-dialect-doc.test.ts; W1-T2762).
@@ -903,7 +908,8 @@ export function proofResolvabilityViolations(
     const trimmed = proof.trim();
     const m = trimmed.match(RESOLVABILITY_DIALECT_RE);
     if (!m) return; // no dialect prefix promised — untouched, prose is legitimate by design
-    const dialect = m[1]!.toLowerCase() as "unit test" | "grep";
+    const prefix = m[1]!.toLowerCase();
+    const dialect = (prefix === "grep-absent" ? "grep" : prefix) as "unit test" | "grep"; // grep-absent shares grep's payload shape
     const body = m[2]!.trim();
     if (shapes.some((s) => s.dialect === dialect && s.pattern.test(body))) return; // resolvable
     if (dialect === "grep" && opts.grepProofTargetKind && parseWhitelistedProof(proof, undefined, opts.grepProofTargetKind)) return;
@@ -953,7 +959,7 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
   const violations: LintViolation[] = [];
   for (const [i, c] of (task.acceptance ?? []).entries()) {
     const proof = typeof c.proof === "string" ? c.proof : "";
-    const m = proof.trim().match(/^grep:\s*([\s\S]*)$/i);
+    const m = proof.trim().match(/^grep(?:-absent)?:\s*([\s\S]*)$/i);
     if (!m) continue;
     // Match parseDialectGrep's trailing path split. No whole-body fallback: pathless proofs
     // cannot run; warning on them was spurious (W1-T66, W1-T90).

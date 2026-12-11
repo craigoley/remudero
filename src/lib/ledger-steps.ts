@@ -166,6 +166,12 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["result", "failed", "not-started"],
   },
   {
+    step: "machine_judge.ops_composition_refused",
+    meaning: "The machine-filing judge could not compose the public plan with the ops catalog, so it read the public plan alone this pass: the ops snapshot was absent, not ok (stale, unreadable and the like), or its composition was not ok. The row carries only the outcome code; ops-only records are never ruled on either way.",
+    writer: ["productionMachineFilingJudgePorts"],
+    outcomes: ["absent", "destination-unreadable", "unreadable", "auth_missing", "source_absent", "stale", "ref_moved", "malformed", "duplicate_task_id", "compose-malformed"],
+  },
+  {
     step: "sweep.update_branch.pending_guard",
     meaning: "The actual sweep selector declined the pending input head that would win with only its pending-CI guard removed. This is snapshot decision evidence; no saved run, CPU time or cash is established.",
     writer: ["runSweep"],

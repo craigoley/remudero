@@ -620,6 +620,12 @@
       "grepHint": "Pooled test runs and the daemon's exit latches"
     },
     {
+      "path": "docs/forensics/promise-source-w1-t15163.md",
+      "title": "The PR 21137 promise source: which input left it unavailable, and where the W1-T15163 record lives",
+      "summary": "Read-only finding for W1-T15687. Nothing in `src/` changed. Measured on 2026-12-11 against core",
+      "grepHint": "The PR 21137 promise source: which input left it unavailable, and where the W1-T15163 record lives"
+    },
+    {
       "path": "docs/forensics/proof-queue-audit.md",
       "title": "proof-queue-audit.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
