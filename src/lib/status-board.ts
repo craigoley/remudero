@@ -99,7 +99,9 @@ import {
   type LedgerReader,
   type StatusProjection,
   readLedgerUnionBounded,
+  readSelectorShadowUnreplayable,
   STATUS_BOARD_WINDOW_MS,
+  type SelectorShadowUnreplayable,
 } from "./status.js";
 import { taskCardRuns } from "./task-card.js";
 import { latestSpendPerMergedRow, renderSpendPerMergedLine, SPEND_PER_MERGED_DAILY_STEP, type LatestSpendPerMerged } from "./spend-per-merged.js";
@@ -576,6 +578,8 @@ export interface StatusBoardModel {
   idleLane?: IdleLaneSection;
   restartCost?: RestartCostSection;
   spendPerMerged?: LatestSpendPerMerged;
+  /** Selector-shadow misses left unfiled in the window, with the newest reason. ABSENT when none. Read-only. */
+  selectorShadowUnreplayable?: SelectorShadowUnreplayable;
   needsMe: NeedsMeSection;
 }
 
@@ -2602,6 +2606,7 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   });
   const spendPerMerged = latestSpendPerMergedRow(history);
   const restartCost = deriveRestartCost(history, nowMs);
+  const selectorShadowUnreplayable = readSelectorShadowUnreplayable(ledgerPath, { nowMs, rows: deps.readLedger ? lines : undefined });
 
   // W1-T931: NEEDS ME is another pure fold of that window, without another ledger read.
   const operatorReleases = readOperatorReleaseRecordsForBoard(root, plan, lines);
@@ -2631,6 +2636,7 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
     idleLane,
     restartCost,
     ...(spendPerMerged ? { spendPerMerged } : {}),
+    ...(selectorShadowUnreplayable ? { selectorShadowUnreplayable } : {}),
     needsMe,
   };
 }
@@ -2640,6 +2646,11 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
 /** The width every one of the ten section rules below was already hand-typed at — measured, not assumed. Pinned rather
  *  than wired to `terminalWidth()`; `sectionRule` never paints, so byte-identical-when-off holds with colour on. */
 const SECTION_RULE_WIDTH = 57;
+
+/** One line: how many selector-shadow misses went unfiled in the window, and why the newest did. */
+function renderSelectorShadowUnreplayable(section: SelectorShadowUnreplayable): string {
+  return `selector shadow: ${section.count} miss${section.count === 1 ? "" : "es"} not filed in the last ${STATUS_BOARD_WINDOW_MS / 86_400_000}d — newest: ${section.newestReason}`;
+}
 
 function formatAgeMs(ms: number | undefined): string {
   if (ms === undefined) return "unknown";
@@ -3175,6 +3186,8 @@ export function renderStatusBoardText(model: StatusBoardModel, opts: { colourEna
     ...(model.restartCost ? [{ label: "restart cost", section: model.restartCost, rendered: [renderRestartCost(model.restartCost)] }] : []),
     ...(model.spendPerMerged ? [{ label: "spend per merged", section: model.spendPerMerged,
       rendered: [renderSpendPerMergedLine(model.spendPerMerged, Date.parse(model.generatedAt))] }] : []),
+    ...(model.selectorShadowUnreplayable ? [{ label: "selector shadow", section: model.selectorShadowUnreplayable,
+      rendered: [renderSelectorShadowUnreplayable(model.selectorShadowUnreplayable)] }] : []),
     { label: "needs me", section: model.needsMe, rendered: renderNeedsMeBlock(model.needsMe) },
   ];
   const lines: string[] = [`### rmd status — ${model.generatedAt}`, ""];
