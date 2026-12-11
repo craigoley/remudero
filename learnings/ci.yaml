@@ -872,7 +872,8 @@
 
 - id: a-lowered-ceiling-is-rederived-on-current-main
   subsystem: ci
-  lifecycle: active
+  # knowledge gardener: retire a-lowered-ceiling-is-rederived-on-current-main
+  lifecycle: superseded
   files: ["scripts/*-baseline.json"]
   fact: >-
     Ceiling ratchets judge each PR on its own base: re-derive a LOWERED baseline row against current
