@@ -1,4 +1,5 @@
 import { CI_RISK_SCORED_STEP } from "./ci-risk.js";
+import { type Clock, fixedClock, systemClock } from "./clock.js";
 import { unknownArgError } from "./cli-args.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { openLedgerUnion } from "./ledger-union.js";
@@ -39,6 +40,52 @@ export function ciRiskCiReader(owner: string, repo: string,
       if (body.workflow_runs.length < 10 || runs.length >= (body.total_count ?? 0)) break;
     }
     return ciRiskReadingOf(runs);
+  };
+}
+
+const DAY_MS = 86_400_000;
+/** GitHub serves at most 1,000 results of a filtered run listing: ten pages of 100. */
+const LISTING_PAGES = 10;
+
+/** Reads CI for many heads at once: every `pull_request` run of `ci.yml` created from `sinceMs`'s UTC day to
+ *  `nowMs`'s, one listing per day, grouped by head sha. A readout over hundreds of heads then makes a few reads a
+ *  day instead of one or more per head. A head the listing does not hold, a head with a run on a day whose listing
+ *  reached GitHub's 1,000-result cap, and every head when the listing itself fails are read on their own by
+ *  {@link ciRiskCiReader}, so no head is labelled from a partial list of its runs. */
+export function ciRiskListedCiReader(owner: string, repo: string, sinceMs: number, nowMs: number,
+  readJson: (args: string[]) => Promise<unknown> = ghJsonAsync): CiRiskCiReader {
+  const single = ciRiskCiReader(owner, repo, readJson);
+  let listed: Promise<{ byHead: Map<string, CiRun[]>; partial: Set<string> } | undefined> | undefined;
+  const list = async () => {
+    const byHead = new Map<string, CiRun[]>();
+    const partial = new Set<string>();
+    for (let day = Math.floor(sinceMs / DAY_MS) * DAY_MS; day <= nowMs; day += DAY_MS) {
+      const date = fixedClock(day).iso().slice(0, 10);
+      const heads = new Set<string>();
+      let capped = true;
+      for (let page = 1; page <= LISTING_PAGES; page += 1) {
+        const body = await readJson(["api", `repos/${owner}/${repo}/actions/workflows/ci.yml/runs?event=pull_request&created=${date}&per_page=100&page=${page}`]) as
+          { workflow_runs?: Array<CiRun & { head_sha?: string }> } | null;
+        if (!body || !Array.isArray(body.workflow_runs)) throw new Error(`ci-risk-readout: GitHub returned no CI run list for ${date}`);
+        for (const run of body.workflow_runs) {
+          if (typeof run.head_sha !== "string") continue;
+          heads.add(run.head_sha);
+          byHead.set(run.head_sha, [...(byHead.get(run.head_sha) ?? []), run]);
+        }
+        if (body.workflow_runs.length < 100) { capped = false; break; }
+      }
+      if (capped) for (const head of heads) partial.add(head);
+    }
+    return { byHead, partial };
+  };
+  return async (headSha) => {
+    listed ??= list().catch(() => {
+      // Not an erasure: a failed listing sends every head to its own read, which reports its own failure.
+      return undefined;
+    });
+    const index = await listed;
+    const runs = index === undefined || index.partial.has(headSha) ? undefined : index.byHead.get(headSha);
+    return runs === undefined ? await single(headSha) : ciRiskReadingOf(runs);
   };
 }
 
@@ -178,7 +225,7 @@ export function ciRiskReadoutLines(readout: CiRiskReadout): string[] {
  *  usage. It writes nothing of its own; the dispatcher's one cli.invoked row per invocation is every verb's. */
 export async function ciRiskReadoutCommand(rest: string[], opts: {
   resolveStateDir: () => string | undefined; syntax: string; resolveSelf: () => { owner: string; repo: string };
-  readCi?: CiRiskCiReader; out?: (line: string) => void;
+  readCi?: CiRiskCiReader; out?: (line: string) => void; clock?: Clock;
 }): Promise<number> {
   const badArg = unknownArgError("ci-risk-readout", rest, ["--since"], ["--json"]);
   const sinceAt = rest.indexOf("--since");
@@ -194,8 +241,12 @@ export async function ciRiskReadoutCommand(rest: string[], opts: {
     console.error("rmd ci-risk-readout: no instance config on this host, so no ledger to read");
     return 1;
   }
-  const readCi = opts.readCi ?? ((self) => ciRiskCiReader(self.owner, self.repo))(opts.resolveSelf());
-  const readout = await ciRiskReadout(await readCiRiskRows(stateDir, sinceMs), readCi);
+  const rows = await readCiRiskRows(stateDir, sinceMs);
+  // The listing starts a day before the oldest scored row, so a head's runs from just before its scoring are held.
+  const oldest = rows.reduce((min, row) => Math.min(min, Date.parse(String(row.ts ?? "")) || min), Number.POSITIVE_INFINITY);
+  const now = (opts.clock ?? systemClock).now();
+  const readCi = opts.readCi ?? ((self) => ciRiskListedCiReader(self.owner, self.repo, Math.min(oldest, now) - DAY_MS, now))(opts.resolveSelf());
+  const readout = await ciRiskReadout(rows, readCi);
   if (rest.includes("--json")) out(JSON.stringify(readout));
   else for (const line of ciRiskReadoutLines(readout)) out(line);
   return 0;

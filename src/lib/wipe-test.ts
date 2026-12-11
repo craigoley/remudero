@@ -296,6 +296,59 @@ export function ledgerWipeTestPair(ledgerPath: string, runId: string, pair: Wipe
   return delta;
 }
 
+// ── ATTEMPT CLASSIFICATION (W1-T15571) ──────────────────────────────────────
+
+/** A remote run branch as the hygiene pass knows it: its name and its PR state. */
+export interface WipeTestAttemptBranch {
+  name: string;
+  prState: string;
+}
+
+/** One verdict per wipe-test attempt branch. `measured` is true exactly when a pair row names the run id. */
+export interface WipeTestAttemptVerdict {
+  name: string;
+  runId: string;
+  taskId: string;
+  measured: boolean;
+  reason: "named_by_pair_row" | "no_pair_row_names_it";
+  openPr: boolean;
+}
+
+/** Classify wipe-test attempt branches against the pair rows that name their run id. PURE: it takes branch
+ *  facts and parsed ledger rows and returns verdicts — no exec, push, close or delete. A branch outside the
+ *  generated subject shape is never named; an attempt no pair row names is `measured: false` and is kept
+ *  (a null pair writes no row, and a row written before arm run ids existed names no attempt). */
+export function classifyWipeTestAttemptRefs(input: {
+  branches: readonly WipeTestAttemptBranch[];
+  pairRows: readonly Record<string, unknown>[];
+}): WipeTestAttemptVerdict[] {
+  const named = new Set<string>();
+  for (const row of input.pairRows) {
+    if (row.step !== WIPE_TEST_PAIR_STEP) continue;
+    for (const id of [row.arm_a_run_id, row.arm_b_run_id]) {
+      if (typeof id === "string" && id.length > 0) named.add(id);
+    }
+  }
+  const verdicts: WipeTestAttemptVerdict[] = [];
+  for (const b of input.branches) {
+    // A generated subject's run branch: `run-wt-sbx-<n>-<epochMs>` (the `wt-sbx-<n>` id is emitted by
+    // generateSandboxTask, the suffix by the run-task verb's `run-<taskId>-<epochMs>`).
+    const m = /^run-(wt-sbx-\d+)-\d+$/.exec(b.name);
+    if (!m) continue;
+    const runId = b.name.slice("run-".length);
+    const measured = named.has(runId);
+    verdicts.push({
+      name: b.name,
+      runId,
+      taskId: m[1],
+      measured,
+      reason: measured ? "named_by_pair_row" : "no_pair_row_names_it",
+      openPr: b.prState === "open",
+    });
+  }
+  return verdicts;
+}
+
 // ── AGGREGATION ──────────────────────────────────────────────────────────────
 
 /** The aggregate over N pairs — the publishable learning-utility number. A single pair
