@@ -1646,6 +1646,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   reviewerSpawnWorker?: typeof spawnWorker;
   /** Providers to avoid when this review is re-admitted after its reviewer was unable to inspect. */
   excludeProviders?: SpawnWorkerArgs["excludeProviders"];
+  /** W1-T16623: `excludeProviders` is the cross-lab reviewer preference, which Codex credits may honour. */
+  crossLabExclusion?: SpawnWorkerArgs["crossLabExclusion"];
   /** Reuses the parent run's bounded sensor so advisory review workers are visible in the same
    *  task lane instead of disappearing behind the final `review.reviewer` ledger row. */
   workerTelemetry?: WorkerStateSensor;
@@ -2343,6 +2345,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               model: reviewerSpawnMount!.model,
               mountProvider: reviewerSpawnMount!.provider,
               excludeProviders: args.excludeProviders,
+              ...(args.crossLabExclusion ? { crossLabExclusion: true } : {}),
               effort: reviewerSpawnMount!.effort,
               maxTurns: reviewerSpawnMount!.maxTurns,
               maxBudgetUsd: args.budgetUsd,
@@ -4190,10 +4193,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     coAuthors: coAuthorRead.coAuthors, callerExclusion: callerExcludeProviders });
   const excludeProviders = callerExcludeProviders?.length ? callerExcludeProviders
     : crossLab.excludeProviders.length ? crossLab.excludeProviders : callerExcludeProviders;
+  // W1-T16623 (operator 2026-12-11): only this preference's own exclusion may be honoured by Codex credits.
+  const crossLabExclusion = !callerExcludeProviders?.length && crossLab.excludeProviders.length > 0;
   // `reviewer_exclude_providers` is the exclusion the reviewer spawn receives: the caller's, else this preference's.
   log(CROSS_LAB_REVIEWER_STEP, { pr_url: view.url, head_sha: view.headRefOid, author_labs: crossLab.authorLabs,
     sources: crossLab.sources, exclude_providers: crossLab.excludeProviders, reviewer_exclude_providers: excludeProviders ?? [],
-    reason: crossLab.reason, ...("reason" in coAuthorRead ? { co_authors_unread: coAuthorRead.reason } : {}) });
+    reviewer_credits_lane: crossLabExclusion, reason: crossLab.reason, ...("reason" in coAuthorRead ? { co_authors_unread: coAuthorRead.reason } : {}) });
 
   let spawnReviewer = false, reviewerMount: Mount | undefined;
   let settingsFile = "";
@@ -4485,6 +4490,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             requireSemanticReview: executionMode === "semantic",
             reviewerMount,
             excludeProviders,
+            ...(crossLabExclusion ? { crossLabExclusion } : {}),
             // W1-T185 C5: the fix and manual lanes share the headCheckoutDir proof input.
             // An absent checkout yields keywordOnly and capped.
             headCheckoutDir: worktreePath,

@@ -144,3 +144,12 @@ test("cross-lab: the review command keeps a caller's exclusion and names unread 
   assert.match(String(row?.reason), /keeps the caller's exclusion \(codex\)/);
   assert.equal(row?.co_authors_unread, "git exploded");
 });
+
+test("W1-T16623 criterion 3: only the cross-lab preference's own exclusion is marked for the codex-credits lane", async () => {
+  const crossLab = (await reviewRows([], async () => [CLAUDE_TRAILER])).find((line) => line.step === CROSS_LAB_REVIEWER_STEP);
+  assert.equal(crossLab?.reviewer_credits_lane, true);
+  const caller = (await reviewRows(["--exclude-provider", "claude"], async () => [CLAUDE_TRAILER]))
+    .find((line) => line.step === CROSS_LAB_REVIEWER_STEP);
+  assert.deepEqual(caller?.reviewer_exclude_providers, ["claude"]);
+  assert.equal(caller?.reviewer_credits_lane, false, "a caller's exclusion keeps subscriptions before credits");
+});
