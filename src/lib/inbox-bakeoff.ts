@@ -2,6 +2,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { readLedgerUnionRecords } from "./ledger-grep.js";
 import { inboxDraftPrompt, runDraftRung, type DraftSpawn, type Proposal } from "./inbox.js";
 import { cashDeploymentEndpoint, type Config } from "./config-schema.js";
+import { redactAttemptStderr } from "./benchmark-run.js";
 import { cashCapacityReadiness, hydrateCashCapacity, learnedCashLimit, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEstimatedTokens,
   OpenWeightTruncatedReplyError } from "./worker-provider.js";
 
@@ -92,7 +93,24 @@ export interface BakeoffRow {
   wallMs: number;
   /** Lint-clean drafts per cash dollar; null when spend is zero or has unresolved holds. */
   cleanPerDollar: number | null;
+  /** W1-T15829: the FIRST redacted sample of each error class this arm hit, so a 0/8 arm can be read from the ledger.
+   *  Absent when the arm hit no draft error. */
+  errorSamples?: Partial<Record<BakeoffErrorClass, BakeoffErrorSample>>;
+  /** W1-T15829: summed input/output tokens of the synthesized calls; absent when none of them carried tokens. */
+  synthesisTokens?: { input: number; output: number };
 }
+
+export type BakeoffErrorClass = "contract" | "other" | "truncated" | "usage-refused";
+
+/** One error's redacted sample: the proposal, the worker subtype when known, and its text cut to {@link BAKEOFF_ERROR_SAMPLE_CHARS}. */
+export interface BakeoffErrorSample {
+  proposalId?: string;
+  subtype?: string;
+  text: string;
+}
+
+/** PRIMARY CONTROL (W1-T15829): the longest redacted error text one `errorSamples` entry keeps. */
+export const BAKEOFF_ERROR_SAMPLE_CHARS = 300;
 
 export interface InboxBakeoffPorts {
   proposals: readonly Proposal[];
@@ -126,6 +144,26 @@ function isContractError(extra: Record<string, unknown>): boolean {
   return typeof extra.fragments === "number" && typeof extra.stamps === "number" && extra.usage_refused !== true;
 }
 
+function errorClassOf(step: string, extra: Record<string, unknown>): BakeoffErrorClass {
+  if (step === "inbox.draft_truncated") return "truncated";
+  if (extra.usage_refused === true) return "usage-refused";
+  return isContractError(extra) ? "contract" : "other";
+}
+
+/** The sample an error row yields: redacted BEFORE it is cut, so a secret is never sliced into an unmatched fragment. */
+function errorSampleOf(extra: Record<string, unknown>): BakeoffErrorSample {
+  const parts = [extra.error, extra.stderr].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+  return {
+    ...(typeof extra.proposal_id === "string" ? { proposalId: extra.proposal_id } : {}),
+    ...(typeof extra.subtype === "string" ? { subtype: extra.subtype } : {}),
+    text: redactAttemptStderr(parts.join(" | ")).slice(0, BAKEOFF_ERROR_SAMPLE_CHARS),
+  };
+}
+
+function finiteTokens(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 export function scoreCandidate(
   candidate: BakeoffCandidate,
   proposals: number,
@@ -140,6 +178,8 @@ export function scoreCandidate(
   let otherErrors = 0;
   let syntheses = 0;
   let usd = 0;
+  const errorSamples: Partial<Record<BakeoffErrorClass, BakeoffErrorSample>> = {};
+  let tokens: { input: number; output: number } | undefined;
   for (const { step, extra } of captured) {
     if (step === "inbox.drafted") {
       drafted++;
@@ -152,6 +192,18 @@ export function scoreCandidate(
     } else if (step === "inbox.draft_synthesized") {
       syntheses++;
       if (typeof extra.cost_usd === "number" && Number.isFinite(extra.cost_usd)) usd += extra.cost_usd;
+      const used = extra.tokens as { input?: unknown; output?: unknown } | null | undefined;
+      const input = finiteTokens(used?.input);
+      const output = finiteTokens(used?.output);
+      if (input !== undefined || output !== undefined) {
+        tokens ??= { input: 0, output: 0 };
+        tokens.input += input ?? 0;
+        tokens.output += output ?? 0;
+      }
+    }
+    if (step === "inbox.draft_error" || step === "inbox.draft_truncated") {
+      const errorClass = errorClassOf(step, extra);
+      errorSamples[errorClass] ??= errorSampleOf(extra);
     }
   }
   const cash = candidate.billing === "cash";
@@ -173,6 +225,8 @@ export function scoreCandidate(
     notionalUsd: cash ? 0 : usd,
     wallMs,
     cleanPerDollar: cash && cashUsd > 0 && cashHeldUsd === 0 ? clean / cashUsd : null,
+    ...(Object.keys(errorSamples).length > 0 ? { errorSamples } : {}),
+    ...(tokens ? { synthesisTokens: tokens } : {}),
   };
 }
 
@@ -196,6 +250,7 @@ export async function runInboxBakeoff(deps: InboxBakeoffPorts): Promise<BakeoffR
     const captured: Captured[] = [];
     const cashAccounting = candidate.billing === "cash" ? { meteredUsd: 0, heldUsd: 0 } : undefined;
     const truncated = new Set<string>();
+    const lastWorker = new Map<string, { subtype: unknown; stderr: unknown }>();
     // Explicit default overrides the inbox mount's inherited effort; Chat Completions omits it.
     const spawn = deps.spawnFor(candidate.billing === "cash" && candidate.effort === undefined
       ? { ...candidate, effort: "default" } : candidate);
@@ -206,6 +261,8 @@ export async function runInboxBakeoff(deps: InboxBakeoffPorts): Promise<BakeoffR
       { spawn: async (proposal, prompt, context) => {
         try {
           const worker = await spawn(proposal, prompt, context);
+          // `inbox.draft_error` names neither the worker's subtype nor its stderr; keep them for the row's sample.
+          lastWorker.set(proposal.id, { subtype: worker.subtype, stderr: worker.stderr });
           if (cashAccounting && !worker.notStarted && Number.isFinite(worker.costUsd) && worker.costUsd >= 0) {
             // A cash worker's costUsd includes its unresolved allowance. Separate each worker's hold
             // before summing so a large hold cannot obscure another worker's small receipt.
@@ -225,7 +282,8 @@ export async function runInboxBakeoff(deps: InboxBakeoffPorts): Promise<BakeoffR
           throw error;
         }
       }, log: (step, extra = {}) => void captured.push({
-        step: step === "inbox.draft_error" && truncated.has(String(extra.proposal_id)) ? "inbox.draft_truncated" : step, extra,
+        step: step === "inbox.draft_error" && truncated.has(String(extra.proposal_id)) ? "inbox.draft_truncated" : step,
+        extra: step === "inbox.draft_error" ? { ...lastWorker.get(String(extra.proposal_id)), ...extra } : extra,
       }),
       ...(deps.draftAutofix === undefined ? {} : { draftAutofix: deps.draftAutofix }),
       ...(deps.retryFullIndex === undefined ? {} : { retryFullIndex: deps.retryFullIndex }) },
