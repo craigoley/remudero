@@ -504,6 +504,7 @@ function providerExclusionCandidates(
   excludeProviders: readonly WorkerProviderId[] | undefined,
   routableProviders?: readonly WorkerProviderId[],
   timing?: ProviderHeadroomTiming,
+  crossLabExclusion = false,
 ): ProviderExclusionCandidateResult {
   const excluded = [...new Set(excludeProviders ?? [])];
   if (excluded.length === 0) return { capacities, excludeProviders: [] };
@@ -511,9 +512,9 @@ function providerExclusionCandidates(
     : capacities.filter((capacity) => routableProviders.includes(capacity.provider));
   const eligible = considered.map((capacity) => ({ provider: capacity.provider, ...providerEligibility(capacity, reservePercent, timing) }))
     .filter((candidate) => candidate.eligible);
-  // Re-admission may change the provider within the best available tier.
   const subscriptions = eligible.filter((candidate) => candidate.lane === undefined);
-  const tier = subscriptions.length > 0 ? subscriptions : eligible;
+  // The best available tier, except that Codex credits may honour a cross-lab reviewer exclusion (W1-T16623).
+  const tier = subscriptions.length > 0 && !crossLabExclusion ? subscriptions : eligible;
   if (tier.some((candidate) => !excluded.includes(candidate.provider))) {
     return { capacities: capacities.filter((capacity) => !excluded.includes(capacity.provider)), excludeProviders: excluded };
   }
@@ -531,8 +532,10 @@ export function selectWorkerProviderWithExclusions(
   draw: number | RoutingDrawSeed,
   excludeProviders: readonly WorkerProviderId[] = [],
   timing?: ProviderHeadroomTiming,
+  crossLabExclusion = false,
 ): ReturnType<typeof selectWorkerProviderForPolicy> & Omit<ProviderExclusionCandidateResult, "capacities"> {
-  const candidates = providerExclusionCandidates(capacities, policy.reservePercent, excludeProviders, policy.routableProviders, timing);
+  const candidates = providerExclusionCandidates(capacities, policy.reservePercent, excludeProviders, policy.routableProviders, timing,
+    crossLabExclusion);
   return { ...selectWorkerProviderForPolicy(candidates.capacities, policy, draw, timing),
     excludeProviders: candidates.excludeProviders,
     ...(candidates.exclusion_unhonoured ? { exclusion_unhonoured: candidates.exclusion_unhonoured } : {}) };
@@ -1284,9 +1287,10 @@ export interface SpawnWorkerArgs {
    * invented capacity telemetry.
    */
   mountProvider?: WorkerProviderId;
-  /** Providers to skip when an alternative subscription candidate is eligible. If no eligible alternative remains,
-   *  the existing route is preserved and the assignment names the unhonoured exclusion. */
+  /** Providers to skip while an eligible alternative remains; else the route stands and names the unhonoured exclusion. */
   excludeProviders?: readonly WorkerProviderId[];
+  /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
+  crossLabExclusion?: boolean;
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
    *  by that fallback alone -- routine mount-affinity cash work must never carry it, or the raised
@@ -3076,6 +3080,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       routedRolePreference = auction.rolePreference;
       const initialCandidates = providerExclusionCandidates(
         capacities, auction.policy.reservePercent, args.excludeProviders, auction.policy.routableProviders, headroomTiming,
+        args.crossLabExclusion,
       );
       // W1-T5535: the draw key is read BEFORE the learner may re-read a Codex model, so a task's experiment enrolment
       // is judged on the arms the auction would have drawn without the learner.
@@ -3085,7 +3090,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       let fixLearning: { mixing: ProviderMixing; weights: FixRoutingWeights } | undefined;
       // W1-T14297: a capability or role preference that is not bypassed names the provider, never the learner's mix.
       const byPreference = (current: ProviderCapacity[]) => auction.policy.preference === "automatic" ? undefined
-        : selectWorkerProviderWithExclusions(current, auction.policy, draw, args.excludeProviders, headroomTiming);
+        : selectWorkerProviderWithExclusions(current, auction.policy, draw, args.excludeProviders, headroomTiming,
+          args.crossLabExclusion);
       if (learned) {
         // W1-T14297: only the OPERATOR's own preference stands the learner aside, never one the committed table produced.
         const stoodAside = startsOnEconomy ? "fix-economy-first" : keyed.unit === "task" ? "live-routing-experiment"
@@ -3104,6 +3110,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }
       const finalCandidates = providerExclusionCandidates(
         capacities, auction.policy.reservePercent, args.excludeProviders, auction.policy.routableProviders, headroomTiming,
+        args.crossLabExclusion,
       );
       const preferred = fixLearning ? byPreference(capacities) : undefined;
       const routed = fixLearning && preferred && !preferred.preferenceBypass
@@ -3123,7 +3130,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           preferenceBypass: preferred?.preferenceBypass,
           exclusion_unhonoured: finalCandidates.exclusion_unhonoured,
         }
-        : selectWorkerProviderWithExclusions(capacities, auction.policy, draw, args.excludeProviders, headroomTiming);
+        : selectWorkerProviderWithExclusions(capacities, auction.policy, draw, args.excludeProviders, headroomTiming,
+          args.crossLabExclusion);
       selection = routed.selection;
       preferenceBypass = routed.preferenceBypass;
       assignmentExclusionUnhonoured = routed.exclusion_unhonoured;
