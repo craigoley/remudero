@@ -1798,8 +1798,7 @@ let ledgerUnwrittenWarned = false;
 function warnLedgerUnwritten(error: unknown): void {
   if (ledgerUnwrittenWarned) return;
   ledgerUnwrittenWarned = true;
-  try { process.stderr.write(`test slot: the ledger copy of a slot row could not be written: ${String(error)}\n`); }
-  catch { /* stderr itself is gone; the stdout line already carried the row. */ }
+  process.stderr.write(`test slot: the ledger copy of a slot row could not be written: ${String(error)}\n`);
 }
 
 /** W1-T15113: the default ledger writer. Without an installed config there is no live ledger to name, so it writes nothing. */
