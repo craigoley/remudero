@@ -3173,6 +3173,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     decisionClaim.release();
   }
   } catch (e) {
+    // W1-T15804: ends this run's claim with one row when its claim posted, then rethrows `e` unchanged.
     return endClaimOnThrow(e, ownClaimPosted, { ledgerPath: args.ledgerPath, runId: args.runId, taskId: task.id, prUrl, headSha,
       reviewInputDigest: inputDigest });
   } finally {
@@ -4688,6 +4689,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (verdict.state !== "success") exit.as(REVIEW_EXIT_CAUSES.find((cause) => cause === `verdict-${verdict.state}`) ?? "verdict-not-success");
     return verdict.state === "success" ? 0 : 1;
   } catch (e) {
+    // W1-T15804: the command's own claim ends with one row when it posted (a runReview catch may have written it), then `e` rethrows.
     return endClaimOnThrow(e, claimPosted, { ledgerPath, runId, taskId: reviewKey, prUrl: view.url, headSha: view.headRefOid,
       reviewInputDigest: inputDigest, reviewAttemptId });
   } finally {
