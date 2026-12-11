@@ -159,3 +159,9 @@ Learnings used when offered: 23%. Dangling Why pointers: 1.
 - retire depends-on-is-a-dispatch-input: Workers offered it have rarely used it, compared with other learnings.
 
 Learnings used when offered: 22%. Dangling Why pointers: 1.
+
+## Pass 2026-12-11T14:05:10.095Z
+
+- retire a-lowered-ceiling-is-rederived-on-current-main: Workers offered it have rarely used it, compared with other learnings.
+
+Learnings used when offered: 22%. Dangling Why pointers: 1.
