@@ -920,3 +920,24 @@ test("the wipe-test attempt shadow ledgers a row and pushes nothing", async () =
     assert.ok(!calls.some((c) => c.includes("push") || c.includes("--delete") || c.includes("update-ref")), "shadow pushes and deletes nothing");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a reap with no wipe-test attempt branch reads no pair rows and says so", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-wipe-attempt-none-"));
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    writeFileSync(ledgerPath, "");
+    let reads = 0;
+    const exec = (_cmd: string, args: string[]): string => {
+      if (args[0] === "ls-remote") return args.includes("refs/rmd-dispatch/*") ? "" : "a1\trefs/heads/main\nb2\trefs/heads/run-W1-T5-1700000000000\n";
+      if (args[0] === "for-each-ref") return args.includes("--merged=origin/main") ? "origin/main\n" : "origin/main\ta1\t1\norigin/run-W1-T5-1700000000000\tb2\t1\n";
+      if (args[0] === "merge-base") throw new Error("not an ancestor");
+      if (args[0] === "rev-parse") return "b2\n";
+      if (args[0] === "grep") throw Object.assign(new Error("exit 1"), { status: 1 });
+      return "";
+    };
+    await reapBranchesCommandAsync([], { exec, ledgerPath, quiet: true, clock: { now: () => Date.parse("2026-12-11T00:00:00Z") },
+      loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never, readWipeTestPairRows: () => { reads += 1; return []; } });
+    const row = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.step === "wipe_test.attempt_shadow");
+    assert.deepEqual([reads, row?.attempts, row?.pair_rows_read, row?.pair_read_error], [0, 0, false, undefined]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

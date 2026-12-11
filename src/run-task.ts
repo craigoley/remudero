@@ -15619,8 +15619,10 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
     let pairRows: Array<Record<string, unknown>> = [];
     let pairReadError: string | undefined;
     const pairDir = dirname(opts.ledgerPath);
+    // With no attempt branch no row can change the answer, so the archives are not read for one.
+    const hasAttempts = classifyWipeTestAttemptRefs({ branches: facts, pairRows }).length > 0;
     try {
-      pairRows = yield* step(() => opts.readWipeTestPairRows(pairDir));
+      if (hasAttempts) pairRows = yield* step(() => opts.readWipeTestPairRows(pairDir));
     } catch (err) {
       // A failed read names no attempt as measured; the row says so rather than reading as "none exist".
       pairReadError = String((err as Error)?.message ?? err);
@@ -15632,7 +15634,7 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
       step: "wipe_test.attempt_shadow",
       mode: "shadow",
       repo: `${owner}/${repo}`,
-      pair_rows_read: pairReadError === undefined,
+      pair_rows_read: hasAttempts && pairReadError === undefined,
       ...(pairReadError === undefined ? {} : { pair_read_error: pairReadError }),
       attempts: attempts.length,
       measured: attempts.filter((a) => a.measured).length,
