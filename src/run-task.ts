@@ -11147,7 +11147,9 @@ export function dispatchFallbackObserver(
   caller?: SpawnWorkerArgs["onModelFallbackAttempt"],
 ): NonNullable<SpawnWorkerArgs["onModelFallbackAttempt"]> {
   return (attempt) => {
-    let resources: Record<string, unknown> = {};
+    let resources: Record<string, unknown> = attempt.result ? {} : {
+      served_model_reason: "worker-result-not-reported",
+      terminal_evidence: { state: "unavailable", reason: "worker-result-not-reported" } };
     try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
     catch (error) {
       resources = { benchmark_run_unavailable_reason: "worker-result-fields-unavailable" };
