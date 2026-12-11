@@ -94,14 +94,13 @@ test("W1-T15113: a ledger writer that throws never changes a slot decision", t =
     heartbeatAt: new Date(NOW - TEST_SLOT_LEASE_MS - 60_000).toISOString(), label: "aged owner", ownerNonce: "aged-owner",
     processStart: "proc:100", pidNs: "pid:[owner]", ownerUid: OWNER_UID,
   } satisfies TestSlotHolder), { mode: 0o644 });
-  const stderr: string[] = [];
-  const real = process.stderr.write.bind(process.stderr);
-  (process.stderr as { write: unknown }).write = (chunk: string | Uint8Array): boolean => { stderr.push(String(chunk)); return true; };
-  try {
-    const lease = acquireTestSlot("aged waiter", waiter(dir, [], { ledger: () => { throw new Error("ledger disk full"); } }));
-    assert.equal(lease.outcome, "wait_bound_exceeded");
-  } finally { (process.stderr as { write: unknown }).write = real; }
-  assert.ok(stderr.some(line => line.includes("ledger disk full")), stderr.join(""));
+  const logged: string[] = [];
+  const lease = acquireTestSlot("aged waiter", waiter(dir, [], { log: line => logged.push(line), ledger: () => { throw new Error("ledger disk full"); } }));
+  assert.equal(lease.outcome, "wait_bound_exceeded");
+  const failed = logged.map(line => JSON.parse(line) as Record<string, unknown>).filter(row => row.step === "test_slot.ledger_unwritten");
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0]!.event, "test_slot.owner_aged");
+  assert.match(String(failed[0]!.error), /ledger disk full/);
 });
 
 test("W1-T15113: the default writer appends to the configured live ledger and writes nothing without a config", t => {

@@ -1793,14 +1793,6 @@ export interface TestSlotOptions {
   ledger?: (row: Record<string, unknown>) => void;
 }
 
-let ledgerUnwrittenWarned = false;
-/** A ledger copy that cannot be written never changes a slot decision: say so once per process, on stderr. */
-function warnLedgerUnwritten(error: unknown): void {
-  if (ledgerUnwrittenWarned) return;
-  ledgerUnwrittenWarned = true;
-  process.stderr.write(`test slot: the ledger copy of a slot row could not be written: ${String(error)}\n`);
-}
-
 /** W1-T15113: the default ledger writer. Without an installed config there is no live ledger to name, so it writes nothing. */
 export function writeTestSlotLedgerRow(row: Record<string, unknown>): void {
   if (!existsSync(configPath())) return;
@@ -2197,7 +2189,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
       try {
         ledger({ ...row, slot_path: slot.path, owner_pid: slot.ownerPid, waiter_pid: opts.pid ?? process.pid,
           reason: row.reason ?? row.decision });
-      } catch (error) { warnLedgerUnwritten(error); }
+      } catch (error) { cleanupLog({ step: "test_slot.ledger_unwritten", label, event: row.step, error: String(error) }); }
     }
   };
   const guardHolds: number[] = [];
