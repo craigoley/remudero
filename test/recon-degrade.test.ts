@@ -489,6 +489,7 @@ test("the record line says it is absent, not thrown, when the record cannot be r
   // unresolvable plan record into a failed run. This branch is unreachable behaviourally — a plan
   // that does not hold the task cannot dispatch it — so the helper is exported and driven directly,
   // the same reason `softBudgetWarning` next to it is.
+  // mkdtemp-callsite-check counts quotes inside this file's regexes, so the apostrophes must stay paired.
   const absent = taskRecordContextLine("T-NOT-IN-ANY-PLAN", undefined, [{ claim: "unreachable", proof: "unit test: unreachable" }]);
   assert.match(absent, /^- TASK T-NOT-IN-ANY-PLAN'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/, "an unresolved record says so, naming the task");
 
