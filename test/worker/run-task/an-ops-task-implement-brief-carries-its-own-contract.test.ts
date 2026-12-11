@@ -104,6 +104,13 @@ const FROZEN_POINTER_WITH_CRITERIA = FROZEN_POINTER +
   "\n    Acceptance criteria, verbatim from that record:" +
   "\n    (a) the public claim holds\n        proof: unit test: public case one" +
   "\n    (b) the second public claim holds\n        proof: grep: W1-T990002 criterion 2 in test/x.test.ts";
+const FROZEN_ABSENCE_WITH_CRITERIA =
+  "- TASK W1-T990002'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH, so no design, rationale or acceptance criteria " +
+  "from it are in this prompt. Look for it inside your own worktree, in plan/tasks.yaml or in " +
+  "plan/tasks.d/<id>-<slug>.yaml, and read it before you build. [src: plan#W1-T990002]" +
+  "\n    Acceptance criteria, as dispatched:" +
+  "\n    (a) the public claim holds\n        proof: unit test: public case one" +
+  "\n    (b) the second public claim holds\n        proof: grep: W1-T990002 criterion 2 in test/x.test.ts";
 const PUBLIC_CRITERIA = [
   { claim: "the public claim holds", proof: "unit test: public case one" },
   { claim: "the second public claim holds", proof: "grep: W1-T990002 criterion 2 in test/x.test.ts" },
@@ -114,7 +121,9 @@ test("W1-T14795 criterion 2: a public-catalog task's context is byte-identical t
   assert.equal(renderTaskRecordContext({ taskId: PUBLIC_ID, recordPath: PUBLIC_PATH, criteria: [] }), FROZEN_POINTER);
   assert.equal(renderTaskRecordContext({ taskId: PUBLIC_ID, recordPath: PUBLIC_PATH, criteria: PUBLIC_CRITERIA }),
     FROZEN_POINTER_WITH_CRITERIA);
-  assert.equal(renderTaskRecordContext({ taskId: PUBLIC_ID, recordPath: undefined, criteria: PUBLIC_CRITERIA }), "");
+  // W1-T15536: a record that cannot be located is said aloud, where origin/main rendered nothing at all.
+  assert.equal(renderTaskRecordContext({ taskId: PUBLIC_ID, recordPath: undefined, criteria: PUBLIC_CRITERIA }),
+    FROZEN_ABSENCE_WITH_CRITERIA);
   // A contract that is not from the ops catalog keeps the pointer too.
   const publicContract = { ...opsTaskRecordContract(opsLookup())!, taskCatalog: "public" as const };
   assert.equal(renderTaskRecordContext({ taskId: PUBLIC_ID, recordPath: PUBLIC_PATH, criteria: PUBLIC_CRITERIA, contract: publicContract }),
