@@ -1773,7 +1773,9 @@ import {
   resolveWipeTestTarget,
   runWipeTestPair,
   type WipeTestRunTask,
+  WIPE_TEST_PAIR_STEP,
   WIPE_TEST_SANDBOX_DEFAULT,
+  classifyWipeTestAttemptRefs,
   type WipeTestMergedState,
   type WipeTestPairSubject,
 } from "./lib/wipe-test.js";
@@ -15527,6 +15529,30 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts): Steps<numbe
       credited_sibling_stale: staleCount("credited_sibling_stale"),
       orphan_unshipped_stale: staleCount("orphan_unshipped_stale"),
       candidates: staleHolds.map((c) => ({ name: c.name, sha: c.sha, reason: c.reason, age_days: Math.floor(c.ageMs / 86_400_000) })),
+    });
+    // W1-T15571: classify wipe-test attempt branches against the pair rows that name their run id. Shadow only —
+    // one ledger row, nothing pushed, closed or deleted. An attempt no pair row names is unmeasured and kept.
+    let pairRows: Array<Record<string, unknown>> = [];
+    let pairReadError: string | undefined;
+    try {
+      pairRows = readLedgerUnionRecordsSync(dirname(opts.ledgerPath), { step: WIPE_TEST_PAIR_STEP }).rows;
+    } catch (err) {
+      pairReadError = String((err as Error)?.message ?? err);
+    }
+    const attempts = classifyWipeTestAttemptRefs({ branches: facts, pairRows });
+    appendLedger(opts.ledgerPath, {
+      run_id: opts.runId ?? `REAP-${hygieneNowMs}`,
+      task_id: "REAP",
+      step: "wipe_test.attempt_shadow",
+      mode: "shadow",
+      repo: `${owner}/${repo}`,
+      pair_rows_read: pairReadError === undefined,
+      ...(pairReadError === undefined ? {} : { pair_read_error: pairReadError }),
+      attempts: attempts.length,
+      measured: attempts.filter((a) => a.measured).length,
+      unmeasured: attempts.filter((a) => !a.measured).length,
+      open_pr: attempts.filter((a) => a.openPr).length,
+      names: attempts.map((a) => ({ name: a.name, measured: a.measured, reason: a.reason, open_pr: a.openPr })),
     });
   }
 

@@ -9,12 +9,13 @@ import type { Config } from "#src/lib/config.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { SELF_SYNC_GUARD_ENV } from "#src/lib/self-sync.js";
-import { main, runTask, wipeTestCommand } from "#src/run-task.js";
+import { main, reapBranchesCommand, runTask, wipeTestCommand } from "#src/run-task.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import {
   aggregateWipeTestPairs,
+  classifyWipeTestAttemptRefs,
   computeMatchedLearningsForArm,
   computeWipeTestDelta,
   deriveWipeTestRunResult,
@@ -827,4 +828,95 @@ test("main(): a 'refused' freshness result prints the exact remedy message and e
   } finally {
     process.argv = originalArgv;
   }
+});
+
+// ── W1-T15571: attempt classification ────────────────────────────────────────
+
+const ATTEMPT_A = "run-wt-sbx-1-1700000000001";
+const ATTEMPT_B = "run-wt-sbx-1-1700000000002";
+const attemptBranches = (...names: string[]) => names.map((name) => ({ name, prState: "none" }));
+const pairRow = (extra: Record<string, unknown> = {}) => ({
+  step: WIPE_TEST_PAIR_STEP, task_id: "wt-sbx-1", arm_a_run_id: "wt-sbx-1-1700000000001", arm_b_run_id: "wt-sbx-1-1700000000002", ...extra,
+});
+
+test("a wipe-test run branch is measured only when its run id is an arm run id of a pair row", () => {
+  const verdicts = classifyWipeTestAttemptRefs({
+    branches: attemptBranches(ATTEMPT_A, ATTEMPT_B, "run-wt-sbx-1-1700000000003"),
+    pairRows: [pairRow()],
+  });
+  assert.deepEqual(verdicts.map((v) => [v.name, v.measured, v.reason]), [
+    [ATTEMPT_A, true, "named_by_pair_row"],
+    [ATTEMPT_B, true, "named_by_pair_row"],
+    ["run-wt-sbx-1-1700000000003", false, "no_pair_row_names_it"],
+  ]);
+  // A row of another step carrying the same ids names nothing.
+  assert.equal(classifyWipeTestAttemptRefs({ branches: attemptBranches(ATTEMPT_A), pairRows: [pairRow({ step: "wipetest.child" })] })[0].measured, false);
+});
+
+test("a pair row without arm run ids names no attempt", () => {
+  const legacy = { step: WIPE_TEST_PAIR_STEP, task_id: "wt-sbx-1", verdict_a: "x", verdict_b: "y" };
+  const verdicts = classifyWipeTestAttemptRefs({ branches: attemptBranches(ATTEMPT_A), pairRows: [legacy, pairRow({ arm_a_run_id: "", arm_b_run_id: 7 })] });
+  assert.equal(verdicts.length, 1);
+  assert.equal(verdicts[0].measured, false);
+});
+
+test("a wipe-test attempt that no pair row names is classified unmeasured and never dropped", () => {
+  const verdicts = classifyWipeTestAttemptRefs({
+    branches: [{ name: ATTEMPT_A, prState: "open" }, { name: ATTEMPT_B, prState: "none" }], pairRows: [],
+  });
+  assert.deepEqual(verdicts.map((v) => [v.measured, v.openPr]), [[false, true], [false, false]]);
+  assert.ok(verdicts.every((v) => !("drop" in v) && v.reason === "no_pair_row_names_it"), "a verdict carries no drop disposition");
+});
+
+test("a run branch outside the generated wipe-test subject shape is never named", () => {
+  const verdicts = classifyWipeTestAttemptRefs({
+    branches: attemptBranches("run-W1-T5-1700000000000", "run-wt-sbx-1700000000000", "run-wt-sbx-x-1700000000000",
+      "run-wt-sbx-1-build-1700000000000", "wt-sbx-1-1700000000001", "run-unfiled-1700000000000", ATTEMPT_A),
+    pairRows: [pairRow()],
+  });
+  assert.deepEqual(verdicts.map((v) => v.name), [ATTEMPT_A]);
+});
+
+test("classifyWipeTestAttemptRefs performs no exec push close or delete", () => {
+  // The function's whole interface is two frozen arrays in, one fresh array out: it holds no exec seam to call,
+  // writes nothing to its inputs, and returns the same answer twice.
+  const branches = Object.freeze([Object.freeze({ name: ATTEMPT_A, prState: "open" })]);
+  const pairRows = Object.freeze([Object.freeze(pairRow())]);
+  const first = classifyWipeTestAttemptRefs({ branches, pairRows });
+  const second = classifyWipeTestAttemptRefs({ branches, pairRows });
+  assert.deepEqual(first, second);
+  assert.notEqual(first, second, "every call returns a fresh array");
+  assert.equal(classifyWipeTestAttemptRefs.length, 1, "one input object and no injected seam");
+  assert.deepEqual(first.map((v) => Object.keys(v).sort()), [["measured", "name", "openPr", "reason", "runId", "taskId"]]);
+});
+
+test("the wipe-test attempt shadow ledgers a row and pushes nothing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-wipe-attempt-shadow-"));
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    writeFileSync(ledgerPath, `${JSON.stringify({ ts: "2026-12-01T00:00:00.000Z", run_id: "WIPETEST-1", ...pairRow({ arm_b_run_id: undefined }) })}\n`);
+    const names = [ATTEMPT_A, ATTEMPT_B, "run-W1-T5-1700000000000"];
+    const calls: string[][] = [];
+    const exec = (cmd: string, args: string[]): string => {
+      calls.push([cmd, ...args]);
+      if (args[0] === "ls-remote") return args.includes("refs/rmd-dispatch/*") ? "" : `a1\trefs/heads/main\n${names.map((n) => `b2\trefs/heads/${n}`).join("\n")}\n`;
+      if (args[0] === "for-each-ref") return args.includes("--merged=origin/main") ? "origin/main\n" : `origin/main\ta1\t1\n${names.map((n) => `origin/${n}\tb2\t1`).join("\n")}\n`;
+      if (args[0] === "merge-base") throw new Error("not an ancestor");
+      if (args[0] === "rev-parse") return "b2\n";
+      if (args[0] === "grep") throw Object.assign(new Error("exit 1"), { status: 1 });
+      if (cmd === "gh" && args[1]?.includes("state=all") && args[1].endsWith("page=1")) return `${ATTEMPT_B}\topen\tfalse\n`;
+      return "";
+    };
+    const realLog = console.log;
+    console.log = () => {};
+    try {
+      reapBranchesCommand([], { exec, ledgerPath, clock: { now: () => Date.parse("2026-12-11T00:00:00Z") }, loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never });
+    } finally { console.log = realLog; }
+    const row = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.step === "wipe_test.attempt_shadow");
+    assert.equal(row?.mode, "shadow");
+    assert.equal(row.pair_rows_read, true);
+    assert.deepEqual([row.attempts, row.measured, row.unmeasured, row.open_pr], [2, 1, 1, 1]);
+    assert.deepEqual(row.names.map((n: { name: string; measured: boolean }) => [n.name, n.measured]), [[ATTEMPT_A, true], [ATTEMPT_B, false]]);
+    assert.ok(!calls.some((c) => c.includes("push") || c.includes("--delete") || c.includes("update-ref")), "shadow pushes and deletes nothing");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

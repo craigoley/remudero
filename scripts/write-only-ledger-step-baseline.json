@@ -1339,6 +1339,7 @@
     "view.shadow_summary",
     "view_events.handover",
     "view_events.open",
+    "wipe_test.attempt_shadow",
     "wipetest.cadence.check_failed",
     "wipetest.cadence.fired",
     "wipetest.cadence.held",
