@@ -1,0 +1,12 @@
+# P92 — minted by R124 (RETRO-1797024437732). Highest prior id was P91 across the records and the MASTER-PLAN index.
+# W1-T15610's task creates docs/audits/grep-proof-retirements.md, but the file is not in the task's declared
+# files. The push dropped it with no visible signal, and four fix rounds (#22024, then #22036 three times) each
+# re-found the absence before #22036 merged. Distinct from P63 (a GATE's remedy outside scope): here the task's
+# OWN deliverable is outside its own scope, a filing-time defect the linter could refuse.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P92
+title: 'A task whose deliverable path is absent from its own declared files loses that file at push, and fix rounds re-find the loss'
+status: open
+falsifier: 'grep: deliverableOutsideFiles in src/lib/task-linter.ts'
+source: 'R124 mint; DEBT (22)'
