@@ -1287,6 +1287,9 @@ export interface WhitelistedProof {
    *  shape passes an author's own flags, `-E` among them, through unexamined. `args` alone cannot tell them apart. */
   authorSelectedArgv?: boolean;
   minMatches?: number;
+  /** W1-T15604: true for a `grep-absent: <pattern> in <path>` proof — compiled to the SAME `["-arn", "--", pattern, path]`
+   *  argv as `grep:`, but {@link execWhitelistedProof} passes it only when the pattern occurs ZERO times in the file. */
+  absent?: boolean;
   /** The default executor's actual `grep -arn` match lines for a house-dialect `grep:` proof, after any
    *  reviewer-owned filtering. Injected executors may omit it, keeping their pass/fail contract unchanged. */
   matchedLines?: string[];
@@ -1403,6 +1406,10 @@ const UNSAFE_FENCE_CHARS_RE = /[;&`$<>\n]/;
 /** The house-dialect PREFIXES a proof is WRITTEN in when it is meant to be mechanically checked (W1-T72). Matched
  *  against the proof's leading text only: a dialect label is how a proof STARTS, never a mid-sentence mention. */
 const DIALECT_GREP_RE = /^grep:\s*(.+)$/i;
+/** `grep-absent: <pattern> in <path>` (W1-T15604): `grep:`'s parse, inverted verdict — it passes only on ZERO matches. */
+function matchGrepAbsent(text: string): RegExpMatchArray | null {
+  return text.match(/^grep-absent:\s*(.+)$/i); // inline, not a module-scope `_RE`: private validators are uncreditable by the negative-reachability ratchet
+}
 const DIALECT_TEST_RE = /^unit test:\s*(.+)$/i;
 const DIALECT_TEST_FILE_RE = /^unit test file:\s*(.*)$/i;
 /** The third house dialect (W1-T277) — `demonstration: <what the operator must do>` — is the honest OPPOSITE of
@@ -1424,7 +1431,7 @@ function stripCodeSpan(s: string): string {
 /** The proof labels used by worker-authored repair bodies before tracked-file proof support. */
 export function isLegacyDialectPrefixed(proof: string): boolean {
   const text = proof.trim();
-  return DIALECT_TEST_RE.test(text) || DIALECT_GREP_RE.test(text) || DIALECT_DEMO_RE.test(text);
+  return DIALECT_TEST_RE.test(text) || DIALECT_GREP_RE.test(text) || matchGrepAbsent(text) !== null || DIALECT_DEMO_RE.test(text);
 }
 
 /** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
@@ -1466,7 +1473,9 @@ function isMalformedDialectProof(proof: string): boolean {
 /** Claim-less legacy `unit test:` and `grep:` bullets (code span unwrapped). File-state checks need an explicit proof field. */
 function bareDialectProof(item: string): string {
   const dialectSource = matchesDialectPrefix(item) ? item : stripCodeSpan(item);
-  return DIALECT_GREP_RE.test(dialectSource) || DIALECT_TEST_RE.test(dialectSource) ? dialectSource : "";
+  return DIALECT_GREP_RE.test(dialectSource) || matchGrepAbsent(dialectSource) !== null || DIALECT_TEST_RE.test(dialectSource)
+    ? dialectSource
+    : "";
 }
 
 /** Sentence-level punctuation a bare test-name title would not carry: comma, colon, semicolon, parenthetical aside,
@@ -1564,7 +1573,7 @@ export function grepProofTargetKindAt(cwd: string, path: string): GrepProofTarge
  *  parser still returns `null` and its callers still grade that as prose/`dialect-parse-error`. */
 export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProofTargetReader): string | undefined {
   const source = proof.trim();
-  const m = (matchesDialectPrefix(source) ? source : stripCodeSpan(source)).match(/^grep:\s*([\s\S]*)$/i);
+  const m = (matchesDialectPrefix(source) ? source : stripCodeSpan(source)).match(/^grep(?:-absent)?:\s*([\s\S]*)$/i);
   if (!m) return undefined;
   const trimmed = m[1].trim();
   if (!trimmed) return "empty `grep:` body — nothing to search for";
@@ -1631,12 +1640,14 @@ export function explainUnitTestProofRefusal(proof: string, target?: SuiteRegistr
   return undefined;
 }
 
-function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader): WhitelistedProof | null {
+function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader, absent = false): WhitelistedProof | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
   const minimum = GREP_MIN_MATCHES_RE.exec(trimmed);
   const minMatches = minimum ? Number(minimum[1]) : undefined;
   if (minMatches === 0) return null;
+  // A minimum match count is a presence claim; it has no meaning on a proof that passes only on zero matches.
+  if (absent && minimum) return null;
   const withPath = trimmed.slice(0, minimum?.index).match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
   const pattern = (withPath ? withPath[1] : trimmed).trim();
   const path = withPath ? withPath[2] : undefined;
@@ -1670,6 +1681,10 @@ function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader):
   if (minimum) {
     proof.minMatches = minMatches;
     proof.label += ` >= ${minimum[1]}`;
+  }
+  if (absent) {
+    proof.absent = true;
+    proof.label = `absent: ${proof.label}`;
   }
   return proof;
 }
@@ -2215,6 +2230,8 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   if (testFile) return parseTestTarget(testFile[1], target, true);
   const dialectGrep = dialectSource.match(DIALECT_GREP_RE);
   if (dialectGrep) return parseDialectGrep(dialectGrep[1], readGrepTargetKind);
+  const dialectGrepAbsent = matchGrepAbsent(dialectSource);
+  if (dialectGrepAbsent) return parseDialectGrep(dialectGrepAbsent[1], readGrepTargetKind, true);
   const byteGrep = dialectSource.match(BYTE_GREP_DIALECT);
   if (byteGrep) {
     const match = /^(\S+)\s+in\s+(\S+)$/.exec(byteGrep[1]);
@@ -4076,7 +4093,7 @@ export function certainHeadRefusals(
       }
     } else if (w.kind === "test" && !w.nameFiltered && w.runner !== "vitest") {
       if (!existsSync(join(cwd, w.label))) why = `the test file ${w.label} does not exist${unresolvedBasenameClause(resolved)}`;
-    } else if (w.kind === "grep" && dialectGrepTargetPath(w) !== undefined) {
+    } else if (w.kind === "grep" && w.absent !== true && dialectGrepTargetPath(w) !== undefined) {
       try {
         if (exec(w, cwd) !== "pass") {
           why = `grep finds no match: the reviewer runs grep -arn -- '${w.args[2]}' ${w.args[3]}`;
@@ -4358,6 +4375,14 @@ export function execWhitelistedProof(
     // `args[2]` is the compiled pattern, so the two are read together rather than re-deriving one
     // shape check twice.
     const dialectPath = dialectGrepTargetPath(whitelisted);
+    if (whitelisted.kind === "grep" && whitelisted.absent === true && dialectPath !== undefined) {
+      // W1-T15604: `grep-absent:` — exit 0 means the pattern IS in the file. A plan shard's own declaration line is
+      // excluded exactly as for `grep:`, or such a proof could never pass.
+      whitelisted.matchedLines = dialectGrepSelfLineFilteringApplies(dialectPath)
+        ? dialectGrepMatchedLinesExcludingSelfLine(whitelisted.args[2]!, dialectPath, stdout)
+        : dialectGrepOutputLines(stdout);
+      return whitelisted.matchedLines.length === 0 ? cacheAwareProofResult(whitelisted, "pass") : recordFailure(0, stdout);
+    }
     if (whitelisted.kind === "grep" && dialectPath !== undefined && dialectGrepSelfLineFilteringApplies(dialectPath)) {
       whitelisted.matchedLines = dialectGrepMatchedLinesExcludingSelfLine(whitelisted.args[2]!, dialectPath, stdout);
       return whitelisted.matchedLines.length >= (whitelisted.minMatches ?? 1) ? "pass" : recordFailure(0, stdout);
@@ -4381,6 +4406,12 @@ export function execWhitelistedProof(
     // grep exit 2 means it could not even LOOK — a renamed or missing target, a read error — distinct from exit 1's
     // "looked, found nothing" (W1-T219, recon R-13(iv)). Only the latter is evidence of absence.
     if (whitelisted.kind === "grep" && err.status === 2) throw err;
+    // W1-T15604: exit 1 is "looked, found nothing" — the one outcome that PASSES a `grep-absent:` proof.
+    if (whitelisted.kind === "grep" && whitelisted.absent === true) {
+      if (err.status !== 1) throw err;
+      whitelisted.matchedLines = [];
+      return cacheAwareProofResult(whitelisted, "pass");
+    }
     // A clean nonzero exit. For a name-filtered proof this does NOT necessarily mean OUR named test failed — read the
     // TAP stream node still attaches to the error rather than trusting the code.
     const { stdout } = splitProofOutput(args, outputText(err.stdout));
@@ -5096,7 +5127,7 @@ function literalPresent(text: string, pattern: string, target: string): boolean 
 export async function proofFormCorrection(proof: string, execCtx: ProofExecContext): Promise<string | undefined> {
   const w = parseWhitelistedProof(proof, execCtx.target, (path) => grepProofTargetKindAt(execCtx.cwd, path));
   const target = w ? dialectGrepTargetPath(w) : undefined;
-  if (!w || w.minMatches !== undefined || target === undefined || execCtx.baseCwd === undefined || execCtx.baseUnreadablePaths?.has(target)) return undefined;
+  if (!w || w.absent === true || w.minMatches !== undefined || target === undefined || execCtx.baseCwd === undefined || execCtx.baseUnreadablePaths?.has(target)) return undefined;
   const pattern = w.args[2];
   if (proofFormText(pattern).length < PROOF_FORM_MIN_NEEDLE) return undefined;
   const head = await readTargetInside(execCtx.cwd, target);
@@ -7039,7 +7070,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
   let reuses = 0;
   const keyOf = (w: WhitelistedProof, cwd: string): string =>
     // `cwd` FIRST and delimited: the head/base separation is the load-bearing half of this key.
-    JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString()]);
+    JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString(), w.absent === true]);
   return {
     exec: (whitelisted, cwd) => {
       const key = keyOf(whitelisted, cwd);
@@ -7123,7 +7154,7 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
       // No cache identity is not a passing observation; let the executor report the actual failure.
       identity = "";
     }
-    const key = JSON.stringify([cwd, identity, whitelisted.command, [...whitelisted.args], whitelisted.minMatches?.toString(),
+    const key = JSON.stringify([cwd, identity, whitelisted.command, [...whitelisted.args], whitelisted.minMatches?.toString(), whitelisted.absent === true,
       whitelisted.timing === undefined ? undefined : whitelisted.proofText]);
     let observation = identity ? observations.get(key) : undefined;
     if (!observation) {
@@ -7915,7 +7946,7 @@ export async function judgeReviewAsync(
   let basePriming: Promise<void> | undefined;
   const proofFormCorrections = new Map<string, string | undefined>();
   const missingExportNotes = new Map<string, string | undefined>();
-  const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString(),
+  const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString(), w.absent === true,
     w.kind === "test" && ledger !== undefined && repository !== undefined ? w.proofText : undefined]);
   const asyncExec = memoizeAsyncProofExecutor(evidence.asyncExecProof ??
     (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync), evidence.sampleLoad);
