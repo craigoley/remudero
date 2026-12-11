@@ -15244,7 +15244,7 @@ export type ReapBranchesOpts = {
   /** Overrides `sweep.armStaleBranchArchive`, read from `<root>/plan/policy.yaml` only when `--archive-stale` asks. */
   armStaleBranchArchive?: boolean;
   /** W1-T15571: the `wipetest.pair` rows under a ledger directory, for the wipe-test attempt shadow. May answer with a
-   *  promise, which only the async driver awaits; the sync command supplies none and records that it read none. */
+   *  promise, which only the async driver awaits; the CLI's sync command reads them itself, so both write one row. */
   readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
@@ -15263,7 +15263,10 @@ function readArmStaleBranchArchive(checkoutRoot: string): boolean | { unreadable
 }
 
 export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {}): number {
-  return runStepsSync(reapBranchesSteps(rest, opts));
+  return runStepsSync(reapBranchesSteps(rest, {
+    ...opts,
+    readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecordsSync(dir, { step: WIPE_TEST_PAIR_STEP }).rows),
+  }));
 }
 
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
@@ -15281,7 +15284,7 @@ function branchReapExec(root: string): BranchReapExec {
   return async (cmd, args) => (await branchReapExecFile(cmd, args, { cwd: root, encoding: "utf8" })).stdout;
 }
 
-function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts): Steps<number> {
+function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readWipeTestPairRows">>): Steps<number> {
   const print = opts.quiet ? (..._args: unknown[]) => {} : console.log;
   const printError = opts.quiet ? (..._args: unknown[]) => {} : console.error;
   const badArg = unknownArgError("reap-branches", rest, [], ["--prune", "--archive-stale"]);
@@ -15612,21 +15615,15 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts): Steps<numbe
     });
     // W1-T15571: classify wipe-test attempt branches against the pair rows that name their run id. Shadow only —
     // one ledger row, nothing pushed, closed or deleted. An attempt no pair row names is unmeasured and kept.
-    // The read is injected and awaited by the async driver, so the daemon loop never scans the ledger inline;
-    // the synchronous command supplies none and records that instead of reading on the caller's stack.
+    // The read is injected: the async driver awaits it, so the daemon loop never scans the ledger inline.
     let pairRows: Array<Record<string, unknown>> = [];
     let pairReadError: string | undefined;
-    const readPairRows = opts.readWipeTestPairRows;
-    if (readPairRows === undefined) {
-      pairReadError = "pair rows are read only by the async driver";
-    } else {
-      const pairDir = dirname(opts.ledgerPath);
-      try {
-        pairRows = yield* step(() => readPairRows(pairDir));
-      } catch (err) {
-        // A failed read names no attempt as measured; the row says so rather than reading as "none exist".
-        pairReadError = String((err as Error)?.message ?? err);
-      }
+    const pairDir = dirname(opts.ledgerPath);
+    try {
+      pairRows = yield* step(() => opts.readWipeTestPairRows(pairDir));
+    } catch (err) {
+      // A failed read names no attempt as measured; the row says so rather than reading as "none exist".
+      pairReadError = String((err as Error)?.message ?? err);
     }
     const attempts = classifyWipeTestAttemptRefs({ branches: facts, pairRows });
     appendLedger(opts.ledgerPath, {
