@@ -79,7 +79,10 @@ export function ciRiskListedCiReader(owner: string, repo: string, sinceMs: numbe
     return { byHead, partial };
   };
   return async (headSha) => {
-    listed ??= list().catch(() => undefined); // Not an erasure: a failed listing sends every head to its own read.
+    listed ??= list().catch(() => {
+      // Not an erasure: a failed listing sends every head to its own read, which reports its own failure.
+      return undefined;
+    });
     const index = await listed;
     const runs = index === undefined || index.partial.has(headSha) ? undefined : index.byHead.get(headSha);
     return runs === undefined ? await single(headSha) : ciRiskReadingOf(runs);
