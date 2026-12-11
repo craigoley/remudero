@@ -31,6 +31,7 @@ const SYNC_GIT_LEAF_LOOP_BASELINE: Readonly<Record<string, number>> = {
   captureLocalQualificationReceipt: 3,
   captureRegisteredFixOwnerSnapshot: 4,
   captureWorktreeSnapshotViaGit: 3,
+  carriedSourceEditDigests: 1,
   changedProcfsWriteOffences: 1,
   checkoutFixHeadRef: 7,
   checkoutRepoFacts: 1,

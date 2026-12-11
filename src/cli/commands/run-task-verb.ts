@@ -341,7 +341,8 @@ export interface RunTaskCommandHost {
 >;
   readonly readFixRoundCommitsViaGit: (worktreePath: string, sinceSha: string) => FixRoundCommit[];
   readonly runNpmScriptViaSpawn: (script: string, cwd: string) => { status: number; stdout: string; stderr: string };
-  readonly commitGeneratorOutputViaGit: (opts: { cwd: string; message: string; git?: (cwd: string, args: string[]) => string }) => { sha: string; changed: boolean };
+  readonly commitGeneratorOutputViaGit: (opts: { cwd: string; message: string; git?: (cwd: string, args: string[]) => string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean };
+  readonly carriedSourceEditDigests: (cwd: string, git?: (cwd: string, args: string[]) => string) => Map<string, string>;
   readonly readPackageScriptsFor: (worktreePath: string) => Readonly<Record<string, string>>;
   readonly runFixRung: (opts: {
   
@@ -496,7 +497,7 @@ export interface RunTaskCommandHost {
     
     runGeneratorScript?: (script: string, cwd: string) => Promise<{ status: number; stdout: string; stderr: string }>;
     
-    commitGeneratorOutput?: (opts: { cwd: string; message: string }) => { sha: string; changed: boolean } | Promise<{ sha: string; changed: boolean }>;
+    commitGeneratorOutput?: (opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean } | Promise<{ sha: string; changed: boolean }>;
     
     packageScripts?: Readonly<Record<string, string>>;
     
@@ -1411,6 +1412,7 @@ type RunTaskHelperHost = Pick<RunTaskCommandHost,
   "readFixRoundCommitsViaGit" |
   "runNpmScriptViaSpawn" |
   "commitGeneratorOutputViaGit" |
+  "carriedSourceEditDigests" |
   "readPackageScriptsFor" |
   "runFixRung" |
   "buildProofAmendmentGitOps" |
@@ -4144,6 +4146,7 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     readFixRoundCommitsViaGit: host.readFixRoundCommitsViaGit,
     runNpmScriptViaSpawn: host.runNpmScriptViaSpawn,
     commitGeneratorOutputViaGit: host.commitGeneratorOutputViaGit,
+    carriedSourceEditDigests: host.carriedSourceEditDigests,
     readPackageScriptsFor: host.readPackageScriptsFor,
     runFixRung: host.runFixRung,
     buildProofAmendmentGitOps: host.buildProofAmendmentGitOps,
@@ -5213,6 +5216,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     readFixRoundCommitsViaGit,
     runNpmScriptViaSpawn,
     commitGeneratorOutputViaGit,
+    carriedSourceEditDigests,
     readPackageScriptsFor,
     runFixRung,
     buildProofAmendmentGitOps,
@@ -7840,6 +7844,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ...terminalVerdictFields(impl) });
         return { taskId, runId, prUrl, merged: false, costUsd, verdict: "blocked" };
       }
+      let generatorCarried: Map<string, string> | undefined;
       const rung = await runFixRung({
         guardRoundHead: true,
         // A run on the real worker spawn is a production run: it always asks the LLM judge.
@@ -7952,8 +7957,21 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           // W1-T2551: the generator-fix short-circuit's three real, local wirings — `npm run`,
           // `git add -A && git commit`, and this checkout's OWN package.json scripts. See each
           // helper's own doc for why every write stays best-effort/fail-closed.
-          runGeneratorScript: async (script, cwd) => runNpmScriptViaSpawn(script, cwd),
-          commitGeneratorOutput: (o) => commitGeneratorOutputViaGit(o),
+          // W1-T15824: the dirty paths the worker left BEFORE the first generator of an attempt ran are
+          // carried — snapshotted here (the one place that sees both the run and the commit) and handed
+          // to the commit, which never stages them. A failed script ends the attempt, so a retry
+          // re-snapshots instead of treating the failed attempt's output as carried.
+          runGeneratorScript: async (script, cwd) => {
+            generatorCarried ??= carriedSourceEditDigests(cwd);
+            const result = runNpmScriptViaSpawn(script, cwd);
+            if (result.status !== 0) generatorCarried = undefined;
+            return result;
+          },
+          commitGeneratorOutput: (o) => {
+            const carried = generatorCarried;
+            generatorCarried = undefined;
+            return commitGeneratorOutputViaGit(carried ? { ...o, carried } : o);
+          },
           packageScripts: readPackageScriptsFor(worktreePath),
         },
       }).finally(() => branchClaim.release());

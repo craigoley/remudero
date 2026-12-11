@@ -9087,6 +9087,53 @@ export function runNpmScriptViaSpawn(script: string, cwd: string): { status: num
 }
 
 /**
+ * W1-T15824: a generator recovery commit found a path the worker left dirty BEFORE the generator ran
+ * (a carried source edit) rewritten by the generator itself. The commit cannot say which hand wrote
+ * the bytes, so it stages nothing and the caller sees the paths.
+ */
+export class GeneratorRecoveryOverlapError extends RmdError {
+  constructor(readonly paths: readonly string[]) {
+    super("git", GENERIC_EXIT_CODE, `generator recovery refused: the generator rewrote carried path(s) ${paths.join(", ")}`, { paths: [...paths] });
+    this.name = "GeneratorRecoveryOverlapError";
+  }
+}
+
+/** W1-T15824: one path's content digest — `git hash-object`, or the literal `deleted` when the file is gone. */
+function carriedPathDigest(cwd: string, git: (cwd: string, args: string[]) => string, path: string): string {
+  let st;
+  try {
+    st = lstatSync(join(cwd, path));
+  } catch (e) {
+    // ENOENT is the expected arm: a deleted carried path. Any other stat failure is a distinct digest, never `deleted`.
+    return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? "deleted" : `unreadable:${(e as NodeJS.ErrnoException)?.code ?? "unknown"}`;
+  }
+  if (!st.isFile()) return `non-file:${st.isDirectory() ? "dir" : "other"}`;
+  return git(cwd, ["hash-object", "--", path]).trim();
+}
+
+/**
+ * W1-T15824: every dirty path in `cwd` (`git status --porcelain=v1 -z`) mapped to its content digest
+ * — the snapshot a generator recovery commit takes BEFORE the generator runs, so a source edit the
+ * worker left behind is recognised afterwards as carried, not generated.
+ */
+export function carriedSourceEditDigests(cwd: string, git: (cwd: string, args: string[]) => string = hostWorktreeGit): Map<string, string> {
+  const out = new Map<string, string>();
+  const tokens = git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i] ?? "";
+    if (entry.length < 4) continue;
+    const path = entry.slice(3);
+    out.set(path, carriedPathDigest(cwd, git, path));
+    // A rename/copy entry is followed by its origin path as a separate token.
+    if (entry[0] === "R" || entry[0] === "C" || entry[1] === "R" || entry[1] === "C") {
+      const origin = tokens[++i] ?? "";
+      if (origin.length > 0) out.set(origin, carriedPathDigest(cwd, git, origin));
+    }
+  }
+  return out;
+}
+
+/**
  * W1-T2551: the real, `git`-backed implementation of {@link runFixRung}'s
  * `deps.commitGeneratorOutput` — `git add -A` then `git commit`, the ONLY write this pair ever
  * makes to the worktree beyond whatever the generator itself already wrote (acceptance criterion
@@ -9103,8 +9150,19 @@ export function runNpmScriptViaSpawn(script: string, cwd: string): { status: num
  * --hard` / `git checkout -- .`, which would also destroy working-tree content this function
  * never staged). The commit's own refusal is always rethrown unchanged.
  */
-export function commitGeneratorOutputViaGit(opts: { cwd: string; message: string; git?: (cwd: string, args: string[]) => string }): { sha: string; changed: boolean } {
+export function commitGeneratorOutputViaGit(opts: {
+  cwd: string;
+  message: string;
+  git?: (cwd: string, args: string[]) => string;
+  /** W1-T15824: digests taken before the generator ran ({@link carriedSourceEditDigests}); those paths are never committed. */
+  carried?: ReadonlyMap<string, string>;
+}): { sha: string; changed: boolean } {
   const git = opts.git ?? hostWorktreeGit;
+  const carried = opts.carried !== undefined && opts.carried.size > 0 ? opts.carried : undefined;
+  if (carried) {
+    const rewritten = [...carried].filter(([path, before]) => carriedPathDigest(opts.cwd, git, path) !== before).map(([path]) => path);
+    if (rewritten.length > 0) throw new GeneratorRecoveryOverlapError(rewritten);
+  }
   let preTree: string | null = null;
   try {
     preTree = git(opts.cwd, ["write-tree"]).trim();
@@ -9116,7 +9174,22 @@ export function commitGeneratorOutputViaGit(opts: { cwd: string; message: string
     );
   }
   git(opts.cwd, ["add", "-A"]);
-  const staged = git(opts.cwd, ["status", "--porcelain=v1"]);
+  if (carried) {
+    try {
+      // W1-T15824: a carried edit is unstaged again, so the commit holds only what the generator changed.
+      git(opts.cwd, ["reset", "-q", "--", ...carried.keys()]);
+    } catch (resetError) {
+      if (preTree !== null) {
+        try {
+          git(opts.cwd, ["read-tree", preTree]);
+        } catch (rollbackError) {
+          process.stderr.write(`commitGeneratorOutputViaGit: rollback.error ${String((rollbackError as Error)?.message ?? rollbackError)}\n`);
+        }
+      }
+      throw resetError;
+    }
+  }
+  const staged = carried ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
   if (staged.trim().length === 0) return { sha: "", changed: false };
   try {
     git(opts.cwd, ["commit", "-m", opts.message]);
@@ -47802,6 +47875,7 @@ function runTaskCommandHost(): RunTaskCommandHost {
     readFixRoundCommitsViaGit,
     runNpmScriptViaSpawn,
     commitGeneratorOutputViaGit,
+    carriedSourceEditDigests,
     readPackageScriptsFor,
     runFixRung,
     buildProofAmendmentGitOps,
