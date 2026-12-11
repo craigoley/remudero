@@ -822,6 +822,22 @@ export interface RestartBoundsFallback {
   loopOnlyHorizonMs?: number;
 }
 
+/** Upper caps on the derived bounds: the shipped maxima of plan/policy.yaml's `freshnessRestart` rows. */
+export interface RestartBoundCaps {
+  /** The `minLifetimeMs` row maximum. It caps the derived horizon, which is both the hold and the staleness horizon. */
+  minLifetimeMs?: number;
+  /** The `scoreLimit` row maximum. */
+  scoreLimit?: number;
+  /** The `loopOnlyHorizonMs` row maximum. */
+  loopOnlyHorizonMs?: number;
+}
+
+/** BACKSTOP: W1-T15350 — however small a measured waiting cost is, a derived restart bound stops at these row maxima. */
+export const DEFAULT_RESTART_BOUND_CAPS: Readonly<Required<RestartBoundCaps>> = { minLifetimeMs: 21_600_000, scoreLimit: 54, loopOnlyHorizonMs: 43_200_000 };
+
+/** a-cap-never-undercuts-the-fixed-values: a cap below the fixed value is raised to it, so a costly bound stops at the fixed value, never under it. */
+const capped = (raw: number, cap: number | undefined, fixed: number): number => cap === undefined ? raw : Math.min(raw, Math.max(cap, fixed));
+
 export interface RestartBounds {
   source: "measured" | "fallback";
   minLifetimeMs: number;
@@ -852,7 +868,8 @@ export function minimumRestartSample(costsMs: readonly number[], waitingMs: read
   return Number.isFinite(spread) ? Math.max(MEASURED_RESTART_SAMPLE_FLOOR, Math.ceil(4 * spread)) : Number.POSITIVE_INFINITY;
 }
 
-export function deriveRestartBounds(input: { cycles: readonly MeasuredRestart[]; handsOff: boolean; fallback: RestartBoundsFallback }): RestartBounds {
+export function deriveRestartBounds(input: { cycles: readonly MeasuredRestart[]; handsOff: boolean; fallback: RestartBoundsFallback;
+  caps?: RestartBoundCaps }): RestartBounds {
   const { fallback } = input;
   const kind = input.handsOff ? "handed_off" : "cold";
   const sample = input.cycles.filter((cycle) => cycle.handedOff === input.handsOff).slice(-MEASURED_RESTART_WINDOW);
@@ -869,16 +886,28 @@ export function deriveRestartBounds(input: { cycles: readonly MeasuredRestart[];
   if (!(restartCostMs > 0) || !(waitingCostMs > 0)) return fallbackWith("no_cost_to_compare");
   const needed = minimumRestartSample(costs, waits);
   if (sample.length < needed) return fallbackWith("too_few_restarts", { min_sample: Number.isFinite(needed) ? needed : null });
+  const caps = input.caps ?? {};
   const horizonMs = Math.round((restartCostMs * stalenessMs) / waitingCostMs);
-  const limit = Math.max(1, Math.round((fallback.threshold.value * restartCostMs) / waitingCostMs));
+  const minLifetimeMs = capped(horizonMs, caps.minLifetimeMs, fallback.minLifetimeMs);
+  const stalenessHorizonMs = capped(horizonMs, caps.minLifetimeMs, fallback.stalenessHorizonMs);
+  const rawLimit = Math.max(1, Math.round((fallback.threshold.value * restartCostMs) / waitingCostMs));
+  const limit = capped(rawLimit, caps.scoreLimit, fallback.threshold.value);
   const loopRatio = fallback.loopOnlyHorizonMs === undefined || !(fallback.stalenessHorizonMs > 0) ? 1
     : Math.max(1, fallback.loopOnlyHorizonMs / fallback.stalenessHorizonMs);
-  const loopOnlyHorizonMs = fallback.loopOnlyHorizonMs === undefined ? undefined : Math.round(horizonMs * loopRatio);
+  const rawLoopMs = fallback.loopOnlyHorizonMs === undefined ? undefined : Math.round(horizonMs * loopRatio);
+  // Capped first, then never below the (capped) reviewer horizon.
+  const loopOnlyHorizonMs = rawLoopMs === undefined ? undefined
+    : Math.max(capped(rawLoopMs, caps.loopOnlyHorizonMs, fallback.loopOnlyHorizonMs!), stalenessHorizonMs);
+  const hit: string[] = [], uncapped: Record<string, number> = {};
+  if (minLifetimeMs < horizonMs || stalenessHorizonMs < horizonMs) { hit.push("minLifetimeMs"); uncapped.uncapped_min_lifetime_ms = horizonMs; }
+  if (limit < rawLimit) { hit.push("scoreLimit"); uncapped.uncapped_score_limit = rawLimit; }
+  if (rawLoopMs !== undefined && loopOnlyHorizonMs! < rawLoopMs) { hit.push("loopOnlyHorizonMs"); uncapped.uncapped_loop_only_horizon_ms = rawLoopMs; }
   return {
-    source: "measured", minLifetimeMs: horizonMs, stalenessHorizonMs: horizonMs,
+    source: "measured", minLifetimeMs, stalenessHorizonMs,
     threshold: { value: limit, reason: `derived from the last ${sample.length} measured ${kind} restarts: restart cost ${Math.round(restartCostMs)} ms against waiting cost ${Math.round(waitingCostMs)} ms` },
     ...(loopOnlyHorizonMs === undefined ? {} : { loopOnlyHorizonMs }),
     evidence: { source: "measured", kind, sample: sample.length, min_sample: needed, restart_cost_ms: Math.round(restartCostMs),
-      waiting_cost_ms: Math.round(waitingCostMs), staleness_ms: Math.round(stalenessMs) },
+      waiting_cost_ms: Math.round(waitingCostMs), staleness_ms: Math.round(stalenessMs),
+      ...(hit.length === 0 ? {} : { capped_by: hit.join(","), ...uncapped }) },
   };
 }

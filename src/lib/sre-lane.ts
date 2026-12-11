@@ -827,7 +827,7 @@ function resolveLegacySreLaneInstance(input: {
 
 /** Every ledger step the control-surface deriver and its cause lookup read. */
 const INTERVENTION_INPUTS: readonly string[] = [
-  ...CONTROL_INTERVENTION_STEPS, "cli.invoked", "dispatch.circuit_broken", "dispatch.circuit_broken.verified", OPERATOR_INTERVENTION_STEP,
+  ...CONTROL_INTERVENTION_STEPS, "cli.invoked", "cli.completed", "dispatch.circuit_broken", "dispatch.circuit_broken.verified", OPERATOR_INTERVENTION_STEP,
 ];
 const INTERVENTION_WINDOW_MS = 7 * DAY_MS;
 

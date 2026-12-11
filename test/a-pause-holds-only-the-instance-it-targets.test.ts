@@ -114,8 +114,8 @@ function sharedRefOnOrigin(fx: Fixture): string {
   return execFileSync("git", ["-C", fx.origin, "for-each-ref", "refs/rmd-pause/"], { encoding: "utf8" }).trim();
 }
 
-/** Control rows in one instance's ledger. `cli.invoked` is the CLI's own audit of every invocation (written under the
- *  invoking config's root before any verb runs), not a pause or resume write, so it is not one. */
+/** Control rows in one instance's ledger. `cli.invoked` and `cli.completed` are the CLI's own audit of every invocation
+ *  (written under the invoking config's root, before any verb runs and at exit), not pause or resume writes. */
 function controlRows(fx: Fixture, name: Instance): Array<Record<string, unknown>> {
   const path = join(fx.root(name), "state", "ledger.ndjson");
   if (!existsSync(path)) return [];
@@ -123,7 +123,7 @@ function controlRows(fx: Fixture, name: Instance): Array<Record<string, unknown>
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((row) => row.step !== "cli.invoked");
+    .filter((row) => row.step !== "cli.invoked" && row.step !== "cli.completed");
 }
 
 test("W1-T7727: a pause through the real CLI holds only the instance it targets", async () => {

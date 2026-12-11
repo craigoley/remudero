@@ -1113,6 +1113,36 @@ export function readLedgerUnionBounded(
   return withReadMeta(read.rows, (live.torn ?? 0) + read.torn, live.present);
 }
 
+/** The ledger step `selector-shadow-gardener.ts` writes when it cannot file a miss (its `SELECTOR_SHADOW_EDGE_UNREPLAYABLE_STEP`). */
+export const SELECTOR_SHADOW_UNREPLAYABLE_LEDGER_STEP = "selector-shadow.edge_unreplayable";
+
+/** What the status read model says about selector-shadow misses left unfiled: how many rows sit in the window and the
+ *  reason on the newest. */
+export interface SelectorShadowUnreplayable { count: number; newestReason: string }
+
+/** READ-ONLY: names the `selector-shadow.edge_unreplayable` rows inside {@link STATUS_BOARD_WINDOW_MS}, so an operator
+ *  sees why a miss was not filed. It files nothing, escalates nothing and writes no ledger row. `undefined` when no row
+ *  sits in the window. `opts.rows` is an already-read union (newest first) the caller shares; omitted, the ledger is read. */
+export function readSelectorShadowUnreplayable(
+  ledgerPath: string,
+  opts: { nowMs?: number; rows?: ReadonlyArray<Record<string, unknown>> } = {},
+): SelectorShadowUnreplayable | undefined {
+  const sinceMs = (opts.nowMs ?? systemClock.now()) - STATUS_BOARD_WINDOW_MS;
+  const rows = opts.rows ?? readLedgerUnionBounded(ledgerPath, {
+    keep: (line) => line.includes(SELECTOR_SHADOW_UNREPLAYABLE_LEDGER_STEP),
+  });
+  let count = 0;
+  let newestReason = "";
+  for (const row of rows) {
+    if (row.step !== SELECTOR_SHADOW_UNREPLAYABLE_LEDGER_STEP) continue;
+    const ms = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
+    if (!Number.isFinite(ms) || ms < sinceMs) continue;
+    if (count === 0) newestReason = typeof row.reason === "string" && row.reason !== "" ? row.reason : "no reason recorded";
+    count++;
+  }
+  return count === 0 ? undefined : { count, newestReason };
+}
+
 /** {@link readLedgerUnionBounded} through a rotation memo: a request re-parses only the live file, and a rotation
  *  the memo lacks is loaded off the event loop before the union is read again. */
 export async function readLedgerUnionMemoized(path: string, memo: LedgerRotationMemo, onTorn?: (raw: string) => void): Promise<LedgerLines> {
