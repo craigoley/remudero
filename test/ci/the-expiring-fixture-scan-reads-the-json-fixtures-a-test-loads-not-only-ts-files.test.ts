@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 // @source-text-subject — the census's subject is source-code text, and `scripts/**` sits outside
 // tsconfig's `include`, so the module is reached through a dynamic specifier (a static import is TS7016).
@@ -151,20 +152,23 @@ test("W1-T15755 criterion 5: the recorded population ratchet still refuses a dro
 });
 
 test("W1-T15755 criterion 1: the default listing really shells out to git and names tracked fixture JSON only", () => {
-  const t = tree({
-    "test/fixtures/a.json": "{}",
-    "test/fixtures/nested/b.json": "{}",
-    "test/fixtures/untracked.json": "{}",
-    "test/fixtures/c.txt": "x",
-    "test/other/d.json": "{}",
-  });
+  const repo = gitRepo({ kind: "w1-t15755" });
   try {
-    const git = (args: string[]) => execFileSync("git", args, { cwd: t.root, encoding: "utf8", stdio: "pipe" });
-    git(["init", "-q"]);
-    git(["add", "test/fixtures/a.json", "test/fixtures/nested/b.json", "test/fixtures/c.txt", "test/other/d.json"]);
-    const listed = listTrackedFixtureJson((cmd, args, opts) => execFileSync(cmd, args, { ...opts, cwd: t.root } as never) as unknown as string);
+    const files = {
+      "test/fixtures/a.json": "{}",
+      "test/fixtures/nested/b.json": "{}",
+      "test/fixtures/untracked.json": "{}",
+      "test/fixtures/c.txt": "x",
+      "test/other/d.json": "{}",
+    };
+    for (const [path, body] of Object.entries(files)) {
+      mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
+      writeFileSync(join(repo.dir, path), body);
+    }
+    repo.git("add", "test/fixtures/a.json", "test/fixtures/nested/b.json", "test/fixtures/c.txt", "test/other/d.json");
+    const listed = listTrackedFixtureJson((cmd, args, opts) => execFileSync(cmd, args, { ...opts, cwd: repo.dir } as never) as unknown as string);
     assert.deepEqual(listed.sort(), ["test/fixtures/a.json", "test/fixtures/nested/b.json"]);
   } finally {
-    t.done();
+    repo.cleanup();
   }
 });
