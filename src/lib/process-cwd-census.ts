@@ -20,6 +20,11 @@ export interface ProcessCwdCensusDeps {
   readCmdline?: (pid: string) => string;
   /** W1-T11659: a pid's `/proc/<pid>/cgroup` text. Same default rule as `readStatus`. */
   readCgroup?: (pid: string) => string;
+  /** W1-T15613: the pid namespace recorded in the owner's sibling `<ownerPath>.lock`. Defaults to reading that file
+   *  only when the pids come from `/proc` too, so a synthetic process table never reads a real lock. */
+  readOwnerPidNs?: (ownerPath: string) => OwnerPidNsRead;
+  /** W1-T15613: this process's own pid namespace (`/proc/self/ns/pid`); undefined when unreadable. Same default rule. */
+  readOwnPidNs?: () => string | undefined;
   /** W1-T10389: the daemon's own real uid; defaults to `process.getuid()`. */
   ownUid?: number;
   /** W1-T10389: told why an unreadable cwd still answered `unknown`, so the decline row can name it. */
@@ -28,6 +33,10 @@ export interface ProcessCwdCensusDeps {
   maxEntries?: number;
   wallMs?: number;
 }
+
+/** W1-T15613: what an owner lock says about the pid namespace its writer ran in: no lock at all, a lock naming one, or a
+ *  lock (legacy, unparseable or off Linux) naming none. */
+export type OwnerPidNsRead = { kind: "absent" } | { kind: "namespace"; pidNs: string } | { kind: "namespaceless" };
 
 /** W1-T10389: how a pid's real uid relates to the daemon's. */
 export type CwdOwnerUid = "same" | "foreign" | "unreadable";
@@ -45,8 +54,8 @@ export interface UnreadableCwdDetail {
 export type ProcessCwdCensus = (
   | { state: "clear"; scanned: number }
   | { state: "occupied"; scanned: number; pid: number; via?: number }
-  | { state: "unknown"; scanned: number; reason: "proc_absent" | "proc_unavailable" | "cwd_unreadable" | "entry_bound" | "wall_bound" }
-) & { skippedForeign?: number; skippedUserManagers?: number; attributed?: number; attributedVia?: number[] };
+  | { state: "unknown"; scanned: number; reason: "proc_absent" | "proc_unavailable" | "cwd_unreadable" | "entry_bound" | "wall_bound" | "foreign_pid_namespace" }
+) & { ownerPidNs?: string; skippedForeign?: number; skippedUserManagers?: number; attributed?: number; attributedVia?: number[] };
 
 const FIX_OWNER_PROC_ENTRY_BOUND = 4_096;
 const FIX_OWNER_PROC_WALL_MS = 100;
@@ -83,6 +92,35 @@ function isVerifiedUserManager(
   const unified = cgroup.split("\n").filter((line) => line.startsWith("0::"));
   return unified.length === 1
     && unified[0] === `0::/user.slice/user-${uid}.slice/user@${uid}.service/init.scope`;
+}
+
+/** W1-T15613: the owner's sibling lock, read as a namespace claim only. Absent only when no file exists; a lock that
+ *  cannot be read or parsed names no namespace, so it is namespace-less and fails the census closed. */
+function readOwnerLockPidNs(ownerPath: string): OwnerPidNsRead {
+  let raw: string;
+  try {
+    raw = readFileSync(`${ownerPath}.lock`, "utf8");
+  } catch (lockError) {
+    return errnoOf(lockError) === "ENOENT" ? { kind: "absent" } : { kind: "namespaceless" };
+  }
+  try {
+    const pidNs = (JSON.parse(raw) as { pidNs?: unknown } | null)?.pidNs;
+    return typeof pidNs === "string" && pidNs !== "" ? { kind: "namespace", pidNs } : { kind: "namespaceless" };
+  } catch (parseError) {
+    // A torn or garbled lock records no namespace; it is not evidence of one.
+    void parseError;
+    return { kind: "namespaceless" };
+  }
+}
+
+function readOwnPidNamespace(): string | undefined {
+  try {
+    return readlinkSync("/proc/self/ns/pid");
+  } catch (nsError) {
+    // Unreadable own namespace: the foreign-namespace check cannot be made, so the prior census answer stands.
+    void nsError;
+    return undefined;
+  }
 }
 
 function errnoOf(e: unknown): string {
@@ -129,6 +167,16 @@ export function readBoundedProcessCwdCensus(
     const readCgroup = deps.readCgroup ?? (pidsFromProc
       ? (pid: string) => readFileSync(join("/proc", pid, "cgroup"), "utf8")
       : noReader("cgroup"));
+    // W1-T15613: a lock written in another pid namespace (or naming none) means a live owner may be invisible to this
+    // `/proc`, so an empty scan proves nothing. Judged before the scan; absent or same-namespace locks fall through.
+    const ownPidNs = deps.readOwnPidNs ? deps.readOwnPidNs() : pidsFromProc ? readOwnPidNamespace() : undefined;
+    if (ownPidNs !== undefined) {
+      const owner = deps.readOwnerPidNs ? deps.readOwnerPidNs(ownerPath) : pidsFromProc ? readOwnerLockPidNs(ownerPath) : { kind: "absent" as const };
+      if (owner.kind === "namespaceless") return { state: "unknown", scanned: 0, reason: "foreign_pid_namespace", ownerPidNs: "none" };
+      if (owner.kind === "namespace" && owner.pidNs !== ownPidNs) {
+        return { state: "unknown", scanned: 0, reason: "foreign_pid_namespace", ownerPidNs: owner.pidNs };
+      }
+    }
     const ownUid = deps.ownUid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
     let scanned = 0;
     // W1-T10389 design 6: ancestor reads count against the same entry bound as the pids they explain.
@@ -256,6 +304,7 @@ export function describeProcessCwdProbe(census: ProcessCwdCensus, detail?: Unrea
     ...(census.attributedVia?.length ? [`attributed_via=${census.attributedVia.join(",")}`] : []),
   ];
   if (census.state === "unknown") {
+    if (census.reason === "foreign_pid_namespace") return [census.reason, `owner_pid_ns=${census.ownerPidNs ?? "none"}`, ...counts].join(" ");
     if (census.reason !== "cwd_unreadable" || !detail) return [census.reason, ...counts].join(" ");
     const walk = detail.walk ? ` walk=${detail.walk}` : "";
     const ancestor = detail.ancestorPid !== undefined
