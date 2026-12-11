@@ -512,10 +512,8 @@ function providerExclusionCandidates(
     : capacities.filter((capacity) => routableProviders.includes(capacity.provider));
   const eligible = considered.map((capacity) => ({ provider: capacity.provider, ...providerEligibility(capacity, reservePercent, timing) }))
     .filter((candidate) => candidate.eligible);
-  // Re-admission may change the provider within the best available tier.
   const subscriptions = eligible.filter((candidate) => candidate.lane === undefined);
-  // W1-T16623 (operator 2026-12-11): a cross-lab reviewer exclusion may be honoured by the codex-credits lane while the
-  // excluded lab still has subscription headroom. Every other exclusion keeps the subscriptions-first tier.
+  // The best available tier, except that Codex credits may honour a cross-lab reviewer exclusion (W1-T16623).
   const tier = subscriptions.length > 0 && !crossLabExclusion ? subscriptions : eligible;
   if (tier.some((candidate) => !excluded.includes(candidate.provider))) {
     return { capacities: capacities.filter((capacity) => !excluded.includes(capacity.provider)), excludeProviders: excluded };
@@ -1289,11 +1287,9 @@ export interface SpawnWorkerArgs {
    * invented capacity telemetry.
    */
   mountProvider?: WorkerProviderId;
-  /** Providers to skip when an alternative subscription candidate is eligible. If no eligible alternative remains,
-   *  the existing route is preserved and the assignment names the unhonoured exclusion. */
+  /** Providers to skip while an eligible alternative remains; else the route stands and names the unhonoured exclusion. */
   excludeProviders?: readonly WorkerProviderId[];
-  /** W1-T16623: `excludeProviders` is the cross-lab reviewer preference, which the codex-credits lane may honour while the
-   *  excluded provider still has subscription headroom (operator 2026-12-11). Absent, the subscriptions-first rule holds. */
+  /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
   crossLabExclusion?: boolean;
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
