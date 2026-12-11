@@ -749,6 +749,7 @@ export function proofShapeViolations(task: Task): LintViolation[] {
  *  authoring typo rather than deliberate prose. None of these match {@link parseWhitelistedProof},
  *  so the proof still falls through to free prose. Checked at the START of the trimmed proof only,
  *  because a dialect label is how a proof begins (mirrors review.ts's `isDialectPrefixed`). */
+const GREP_ABSENT_PREFIX_RE = /^grep-absent:/i;
 export const NEAR_MISS_PREFIX_RE = /^(?:unit tests\s*:|unit test over\b|integration test\s*:)/i;
 
 /** True iff a `unit test:` body reads as a runtime narrative rather than a literal test-title
@@ -807,7 +808,12 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
     }
     const head = trimmed.slice(0, 80) + (trimmed.length > 80 ? "…" : "");
     let why: string;
-    if (isDialectPrefixed(trimmed)) {
+    if (GREP_ABSENT_PREFIX_RE.test(trimmed)) {
+      // W1-T15604: the inverted-verdict sibling of `grep:` shares its parse, so it is refused for the same causes.
+      why =
+        "a `grep-absent:` proof needs an explicit `in <path>` clause naming an in-checkout file " +
+        "(no `..` traversal, absolute path, or glob) — not executable as written";
+    } else if (isDialectPrefixed(trimmed)) {
       // W1-T3073: reuse the parser's unit-test remedy. Keep grep's pinned catch-all wording;
       // detailed grep refusals also reach authors through `rmd check-proof`.
       why =
@@ -859,7 +865,7 @@ export const PROOF_PAYLOAD_SHAPES: ReadonlyArray<ProofPayloadShape> = [
 
 /** How a proof's text starts when written in the executable dialect, matched EXACTLY. A near-miss
  *  prefix ({@link NEAR_MISS_PREFIX_RE}) makes no promise this rule polices and is a separate hint. */
-const RESOLVABILITY_DIALECT_RE = /^(unit test|grep):\s*([\s\S]*)$/i;
+const RESOLVABILITY_DIALECT_RE = /^(unit test|grep-absent|grep):\s*([\s\S]*)$/i;
 
 /** Shared narrative bounds for {@link looksLikeScenarioNarrative} and generated proof docs
  *  (scripts/generate-proof-dialect.mjs, test/proof-dialect-doc.test.ts; W1-T2762).
@@ -903,7 +909,8 @@ export function proofResolvabilityViolations(
     const trimmed = proof.trim();
     const m = trimmed.match(RESOLVABILITY_DIALECT_RE);
     if (!m) return; // no dialect prefix promised — untouched, prose is legitimate by design
-    const dialect = m[1]!.toLowerCase() as "unit test" | "grep";
+    const prefix = m[1]!.toLowerCase();
+    const dialect = (prefix === "grep-absent" ? "grep" : prefix) as "unit test" | "grep"; // grep-absent shares grep's payload shape
     const body = m[2]!.trim();
     if (shapes.some((s) => s.dialect === dialect && s.pattern.test(body))) return; // resolvable
     if (dialect === "grep" && opts.grepProofTargetKind && parseWhitelistedProof(proof, undefined, opts.grepProofTargetKind)) return;
@@ -953,7 +960,7 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
   const violations: LintViolation[] = [];
   for (const [i, c] of (task.acceptance ?? []).entries()) {
     const proof = typeof c.proof === "string" ? c.proof : "";
-    const m = proof.trim().match(/^grep:\s*([\s\S]*)$/i);
+    const m = proof.trim().match(/^grep(?:-absent)?:\s*([\s\S]*)$/i);
     if (!m) continue;
     // Match parseDialectGrep's trailing path split. No whole-body fallback: pathless proofs
     // cannot run; warning on them was spurious (W1-T66, W1-T90).
