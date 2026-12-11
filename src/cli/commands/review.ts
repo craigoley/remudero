@@ -40,7 +40,7 @@ import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway } from "../../lib/escalate.js";
 import { combinedStatusRestArgs, compareRestArgs, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
 import { ghJsonAsync, ghLinesAsync, ghTextAsync, type GhAsyncExecutor } from "../../lib/github-transport.js";
-import { appendLedger, appendLedgerWhole, deriveLedgerActor, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
+import { appendLedger, appendLedgerWhole, deriveLedgerActor, type LedgerLine, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest, UNTASKED_NO_CRITERIA_FAIL_SUMMARY } from "../../lib/required-semantic-review.js";
 import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
@@ -1707,6 +1707,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   /** W1-T359: default {@link judgeRubric} is deterministic and ordinarily completes without throwing.
    * An injected judge lets a test reach the advisory catch. */
   judgeRubricFn?: typeof judgeRubric;
+  /** W1-T15804 test seam: this run's own claim post. Default {@link postReviewPending}, the only value any production caller reaches. */
+  postReviewPendingFn?: typeof postReviewPending;
   /** W1-T4423: the plan-only lint seam; absent runs the real {@link lintPlanForReview}. */
   lintPlanForReviewFn?: ReviewCommandHost["lintPlanForReview"];
   planLintCodeRoot?: string;
@@ -1793,6 +1795,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   // claim until every return or throw from this attempt has settled. Holds are counted, so the hold an enclosing
   // reviewCommand already took on this head stays in place for its own outer finally.
   const releaseHeadClaim = args.shadow ? undefined : holdReviewOfHead({ prUrl, headSha }, { ledgerPath: args.ledgerPath, runId: args.runId });
+  // W1-T15804: set once THIS run's own claim posted, so a throw after it ends the claim with a row (never before a claim).
+  let ownClaimPosted = false;
   try {
   // W1-T913 (fb-1784901239119-1be356, #707): post pending before review setup so GitHub shows
   // active review. postReviewPending uses the guarded post. A closed lifecycle stops early.
@@ -1827,7 +1831,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     };
   }
   if (!args.shadow) try {
-    const pending = await postReviewPending({
+    const pending = await (args.postReviewPendingFn ?? postReviewPending)({
       owner,
       repo,
       sha: headSha,
@@ -1844,6 +1848,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         return lifecycle;
       },
     });
+    ownClaimPosted = pending.posted === true;
     if (!pending.posted && pending.lifecycle !== undefined) {
       const reason = `pr_${pending.lifecycle}`;
       replayInput = { ...replayInput, publication_refusal: "pr-lifecycle-stood-down" };
@@ -3167,6 +3172,9 @@ export async function runReview(host: ReviewCommandHost, args: {
   } finally {
     decisionClaim.release();
   }
+  } catch (e) {
+    return endClaimOnThrow(e, ownClaimPosted, { ledgerPath: args.ledgerPath, runId: args.runId, taskId: task.id, prUrl, headSha,
+      reviewInputDigest: inputDigest });
   } finally {
     releaseHeadClaim?.();
   }
@@ -4316,10 +4324,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // a container recycle's drain waits for an in-flight review. A shadow review posts nothing and takes none.
   const reviewLock = shadow ? undefined : acquireInflightLock(join(config.root, "state", "inflight", REVIEW_INFLIGHT_DIR),
     host.reviewWorkerLockId(runId), { run_id: runId, reclaim: false });
+  // W1-T15804: declared outside the try so the catch below sees whether this command's own claim posted.
+  let claimPosted = false;
   try {
     let claimHeld: string | undefined;
     let headMovedBeforeClaim: string | undefined;
-    let claimPosted = false;
     // W1-T15005: held from before the claim is posted, so no read of the ledger ever finds this claim unheld; released
     // in the outer command's finally, after materialization and the review.
     if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }, { ledgerPath, runId }));
@@ -4678,9 +4687,46 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
 
     if (verdict.state !== "success") exit.as(REVIEW_EXIT_CAUSES.find((cause) => cause === `verdict-${verdict.state}`) ?? "verdict-not-success");
     return verdict.state === "success" ? 0 : 1;
+  } catch (e) {
+    return endClaimOnThrow(e, claimPosted, { ledgerPath, runId, taskId: reviewKey, prUrl: view.url, headSha: view.headRefOid,
+      reviewInputDigest: inputDigest, reviewAttemptId });
   } finally {
     reviewLock?.release();
   }
+}
+
+/** W1-T15804: the step a review writes when it throws after its claim posted. It is the claim's ENDING row, not an outcome:
+ *  it carries no verdict `state`, no status is posted from it, and `review.posted` is never restored from it. */
+export const REVIEW_RUN_THREW_STEP = "review.run_threw";
+
+/** The runs whose ending row is written, so a throw seen at both claim sites (runReview's catch, then reviewCommand's) writes ONE row. */
+const runsEndedByThrow = new Set<string>();
+
+/** W1-T15804: a review that threw after its claim posted appends ONE {@link REVIEW_RUN_THREW_STEP} row under the claim's
+ *  own run_id, so the claim it leaves is settled rather than held until the stale reclaim, then rethrows the ORIGINAL error.
+ *  The row names the error's constructor only, never its message. A failing append is logged and swallowed: it must never
+ *  mask the original throw. A throw before any claim posted writes nothing. */
+export function endClaimOnThrow(error: unknown, claimPosted: boolean, row: {
+  ledgerPath: string; runId: string; taskId: string; prUrl: string; headSha: string;
+  reviewInputDigest?: string; reviewAttemptId?: string;
+}, append: (path: string, line: LedgerLine) => void = appendLedger): never {
+  const key = `${row.runId}\0${row.headSha}`;
+  if (claimPosted && !runsEndedByThrow.has(key)) {
+    runsEndedByThrow.add(key);
+    if (runsEndedByThrow.size > 256) runsEndedByThrow.delete(runsEndedByThrow.values().next().value as string);
+    try {
+      append(row.ledgerPath, {
+        run_id: row.runId, task_id: row.taskId, step: REVIEW_RUN_THREW_STEP, lane: "review",
+        pr_url: row.prUrl, head_sha: row.headSha,
+        ...(row.reviewInputDigest === undefined ? {} : { review_input_digest: row.reviewInputDigest }),
+        ...(row.reviewAttemptId === undefined ? {} : { review_attempt_id: row.reviewAttemptId }),
+        error_class: error instanceof Error ? error.constructor.name : typeof error,
+      });
+    } catch (appendError) {
+      console.error(`rmd review: the ${REVIEW_RUN_THREW_STEP} row was not written: ${String((appendError as Error)?.message ?? appendError)}`);
+    }
+  }
+  throw error;
 }
 
 /** W1-T14947: the in-flight lock directory a review holds from its claim to its result, read by deploy/recycle-container.sh's

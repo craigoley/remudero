@@ -1065,6 +1065,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "review.stood_down",
   "review.replay_input",
   "review.skipped_closed_lifecycle",
+  "review.run_threw", // W1-T15804: a review that threw after its claim; settles that claim, so a rotation must not reopen it
   "review.cannot_evaluate_escalated",
   // W1-T913: `lastPendingReviewStatusFromLedger` (review.ts) reads this back for per-head
   // idempotence AND the staleness clock; dropping it makes a review stalled for hours read as fresh.
