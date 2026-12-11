@@ -314,10 +314,6 @@ export interface WipeTestAttemptVerdict {
   openPr: boolean;
 }
 
-/** A generated wipe-test subject's run branch: `run-wt-sbx-<n>-<epochMs>` (the `wt-sbx-<n>` id is emitted by
- *  generateSandboxTask, the suffix by the run-task verb's `run-<taskId>-<epochMs>`). */
-const WIPE_TEST_ATTEMPT_BRANCH_RE = /^run-(wt-sbx-\d+)-\d+$/;
-
 /** Classify wipe-test attempt branches against the pair rows that name their run id. PURE: it takes branch
  *  facts and parsed ledger rows and returns verdicts — no exec, push, close or delete. A branch outside the
  *  generated subject shape is never named; an attempt no pair row names is `measured: false` and is kept
@@ -335,7 +331,9 @@ export function classifyWipeTestAttemptRefs(input: {
   }
   const verdicts: WipeTestAttemptVerdict[] = [];
   for (const b of input.branches) {
-    const m = WIPE_TEST_ATTEMPT_BRANCH_RE.exec(b.name);
+    // A generated subject's run branch: `run-wt-sbx-<n>-<epochMs>` (the `wt-sbx-<n>` id is emitted by
+    // generateSandboxTask, the suffix by the run-task verb's `run-<taskId>-<epochMs>`).
+    const m = /^run-(wt-sbx-\d+)-\d+$/.exec(b.name);
     if (!m) continue;
     const runId = b.name.slice("run-".length);
     const measured = named.has(runId);

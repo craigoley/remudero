@@ -15532,13 +15532,17 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts): Steps<numbe
     });
     // W1-T15571: classify wipe-test attempt branches against the pair rows that name their run id. Shadow only —
     // one ledger row, nothing pushed, closed or deleted. An attempt no pair row names is unmeasured and kept.
-    let pairRows: Array<Record<string, unknown>> = [];
-    let pairReadError: string | undefined;
-    try {
-      pairRows = readLedgerUnionRecordsSync(dirname(opts.ledgerPath), { step: WIPE_TEST_PAIR_STEP }).rows;
-    } catch (err) {
-      pairReadError = String((err as Error)?.message ?? err);
-    }
+    const pairRead: { rows: Array<Record<string, unknown>>; error?: string } = (() => {
+      try {
+        return { rows: readLedgerUnionRecordsSync(dirname(opts.ledgerPath), { step: WIPE_TEST_PAIR_STEP }).rows };
+      } catch (err) {
+        // A failed read names no attempt as measured; the row says so rather than reading as "none exist".
+        const error = String((err as Error)?.message ?? err);
+        return { rows: [], error };
+      }
+    })();
+    const pairRows = pairRead.rows;
+    const pairReadError = pairRead.error;
     const attempts = classifyWipeTestAttemptRefs({ branches: facts, pairRows });
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId ?? `REAP-${hygieneNowMs}`,
