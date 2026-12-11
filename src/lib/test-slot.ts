@@ -28,6 +28,9 @@ import { join } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
 
 import { systemClock, type Clock } from "./clock.js";
+import { configPath, loadConfig } from "./config.js";
+import { appendLedger } from "./ledger.js";
+import { ledgerPathFor } from "./ledger-path.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { isHolderStale, reclaimStaleLock, writeAtomic } from "./fs-race-safe.js";
@@ -1786,6 +1789,14 @@ export interface TestSlotOptions {
   cgroupNamespace?: () => string | undefined;
   /** Whether any process holds a mutation guard open; default {@link defaultGuardHolderProbe}. */
   guardProbe?: (guardPath: string, guard: Stats) => GuardHolderEvidence;
+  /** W1-T15113: where an aged-hold or withheld-reclaim row is also written; default the live ledger ({@link writeTestSlotLedgerRow}). */
+  ledger?: (row: Record<string, unknown>) => void;
+}
+
+/** W1-T15113: the default ledger writer. Without an installed config there is no live ledger to name, so it writes nothing. */
+export function writeTestSlotLedgerRow(row: Record<string, unknown>): void {
+  if (!existsSync(configPath())) return;
+  appendLedger(ledgerPathFor(loadConfig()), { run_id: `TEST-SLOT-${process.pid}`, task_id: "HARNESS", lane: "harness", ...row, step: String(row.step) });
 }
 
 /** A held slot (or the named reason none is held), plus the concurrency the run should use. */
@@ -2168,10 +2179,18 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
   }));
   const observed = new Set<string>();
   /** One row per distinct observation: a bounded diagnostic, not one per poll. */
-  const observeOnce = (key: string, row: Record<string, unknown>): void => {
+  const ledger = opts.ledger ?? writeTestSlotLedgerRow;
+  const observeOnce = (key: string, row: Record<string, unknown>, slot?: { path: string; ownerPid: number }): void => {
     if (observed.has(key)) return;
     observed.add(key);
     log(JSON.stringify(row));
+    // W1-T15113: a retained or withheld slot is a decision the ledger must keep, beside its stdout line.
+    if (slot !== undefined) {
+      try {
+        ledger({ ...row, slot_path: slot.path, owner_pid: slot.ownerPid, waiter_pid: opts.pid ?? process.pid,
+          reason: row.reason ?? row.decision });
+      } catch (error) { cleanupLog({ step: "test_slot.ledger_unwritten", label, event: row.step, error: String(error) }); }
+    }
   };
   const guardHolds: number[] = [];
   const guardSeen = new Map<string, number>();
@@ -2684,7 +2703,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             const key = `aged:${i}:${held.ownerNonce}`;
             if (observed.has(key)) return false;
             observeOnce(key, { step: "test_slot.owner_aged", label, ...agedHold,
-              decision: "retained: an aged foreign hold is UNKNOWN, never released by heartbeat age" });
+              decision: "retained: an aged foreign hold is UNKNOWN, never released by heartbeat age" }, { path, ownerPid: held.pid });
             (say ?? ((line: string) => void process.stderr.write(`${line}\n`)))(`test slot ${i}: ${agedHold.holder} (pid ${held.pid} on ${agedHold.host}) is UNKNOWN, ` +
               `aged ${ageText(agedHold.ageMs)} with no beat for ${ageText(agedHold.silentMs)}; missing: ${agedHold.missingEvidence.join("; ")}; ` +
               `the hold is kept. Recover it from the owner lane: ${agedHold.recovery}`);
@@ -2748,7 +2767,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                 if (evidence.state === "ended") { quiescent = { held, evidence }; return true; }
                 observeOnce("cgroup-identity:" + i + ":" + held.ownerNonce + ":" + evidence.state + ":" + evidence.reason, { step: "test_slot.reclaim_withheld", label,
                   slot: i, pid: held.pid, holder: held.label, ownerNonce: held.ownerNonce, processStart: held.processStart,
-                  evidence: evidence.state, coverage: evidence.coverage, reason: evidence.reason });
+                  evidence: evidence.state, coverage: evidence.coverage, reason: evidence.reason }, { path, ownerPid: held.pid });
                 // A complete identity never falls through to heartbeat age; only an unobservable tree is UNKNOWN.
                 return evidence.state === "unknown" && probeAgedNamespace(held, evidence.reason);
               }
@@ -2779,7 +2798,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               if (evidence.state === "ended") { quiescent = { held, evidence }; return true; }
               observeOnce(`withheld:${i}:${held.ownerNonce}:${evidence.state}:${evidence.reason}`, { step: "test_slot.reclaim_withheld", label, slot: i,
                 pid: held.pid, holder: held.label, ownerNonce: held.ownerNonce, processStart: held.processStart,
-                evidence: evidence.state, coverage: evidence.coverage, reason: evidence.reason });
+                evidence: evidence.state, coverage: evidence.coverage, reason: evidence.reason }, { path, ownerPid: held.pid });
               return false;
             },
             onReclaim: (detail) => {
