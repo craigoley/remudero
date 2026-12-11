@@ -988,6 +988,30 @@ function censusReaderContext(root, child, options) {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
+/**
+ * W1-T15588: the calibration context of a git-free snapshot run. The census files are read off disk under `root`
+ * (the snapshot's own population), so no git process is spawned and the context still follows the tree.
+ */
+export function snapshotReaderContext(snapshot, root, child, options) {
+  const dependencies = join(root, "node_modules");
+  const dependency = lstatSync(dependencies, { throwIfNoEntry: false }) ? statSync(dependencies) : null;
+  if (dependency && !dependency.isDirectory()) throw new Error("source-reader runtime is UNKNOWN: node_modules is not a directory donor");
+  const input = { root: resolve(root), mergeBase: snapshot.mergeBase,
+    files: censusSnapshotPaths(snapshot).map((p) => [p, existsSync(join(root, p)) ? readFileSync(join(root, p)).toString("base64") : null]),
+    dependency: dependency ? [realpathSync(dependencies), dependency.dev, dependency.ino,
+      ...["package-lock.json", "node_modules/tsx/package.json"].map((p) => existsSync(join(root, p)) ? readFileSync(join(root, p)).toString("base64") : null)] : null,
+    loader: readFileSync(fileURLToPath(import.meta.resolve("tsx"))).toString("base64"),
+    runtime: [process.execPath, process.version, process.versions.v8, process.platform, process.arch],
+    command: child, environment: Object.entries(options.env).sort(([a], [b]) => a.localeCompare(b)) };
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
+/** A snapshot run (its env names the snapshot file) derives its context from the tree; any other run reads git. */
+function defaultReaderContext(root, child, options) {
+  const path = options.env[CENSUS_SNAPSHOT_ENV];
+  return path ? snapshotReaderContext(readCensusSnapshot(path), root, child, options) : censusReaderContext(root, child, options);
+}
+
 /** Only explicit `process.platform ===/!== "..."` test guards account for TAP skips here. */
 function platformGuardedSkipTitles(source, platform) {
   const titles = new Set();
@@ -1097,7 +1121,7 @@ function readerPlatformGates({ root, file, stdout, skippedCount, platform }) {
  * signal, no `# tests` summary, zero tests, a non-zero exit its TAP does not explain): never `[]` for those.
  */
 export function runCensusSuitesViaChild({ root, files, run = runCensusChild, priority = TEST_PRIORITY, snapshotPath, pathOverride, timeoutMs,
-  readerRuntimePolicy, now = () => performance.now(), readContext = censusReaderContext, load1 = () => loadavg()[0],
+  readerRuntimePolicy, now = () => performance.now(), readContext = defaultReaderContext, load1 = () => loadavg()[0],
   platform = process.platform,
   history = { path: censusReaderHistoryPath(), mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" }, suiteHistory }) {
   const args = ["--test", "--test-reporter=tap", "--import", import.meta.resolve("tsx"), "--import", TMP_HYGIENE_URL, ...files];
