@@ -428,7 +428,7 @@ import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { conflictedFilePaths, hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
-  gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
+  gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeComposedPlan, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
@@ -40346,13 +40346,18 @@ export function productionMachineFilingJudgePorts(opts: {
   mainFailures?: SelectorShadowMainFailures;
   /** W1-T12221: the shared landing of task files, as {@link GardenCheckoutOpts.taskFilesLanding}. */
   taskFilesLanding?: GardenCheckoutOpts["taskFilesLanding"];
+  /** W1-T15246: the ops snapshot the judge's plan composes with. Absent: the named destination's snapshot is read. */
+  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
 }): MachineJudgePorts {
   let mount: Mount | undefined;
   const fetcher = opts.fetcher ?? ghJson;
-  // W1-T14656: the ops records of the plan the pass read, and why none are judged when the ops catalog is not.
+  // W1-T15246: the ops-only records of the plan the pass read (held, never ruled on), and why none are composed when the ops catalog is not.
   let ops: { ids: ReadonlySet<string>; refusal?: string } = { ids: new Set() };
+  let held: ReadonlySet<string> = new Set();
+  let refusalLogged: string | undefined;
   return {
     ops: () => ops,
+    opsHeld: () => held,
     codeRoot: opts.repoRoot,
     mechanical: productionMechanicalPort({ repoRoot: opts.repoRoot, stateDir: opts.stateDir, clock: opts.clock }),
     flakeEvidence: flakeJudgeEvidencePort({
@@ -40370,9 +40375,16 @@ export function productionMachineFilingJudgePorts(opts: {
       const tasks = committed.tasks.map(task => ({
         ...task, sourcePath: join(opts.repoRoot, task.sourcePath!.slice(mainSha.length + 1)),
       }));
-      // W1-T14656: composed with the ops catalog, so a queued ops record is judged like a public one.
-      const source = await machineJudgePlanSource({ tasks, byId: new Map(tasks.map(task => [task.id, task])) }, { stateDir: opts.stateDir });
-      ops = { ids: source.opsIds, ...(source.opsRefusal === undefined ? {} : { refusal: source.opsRefusal }) };
+      // W1-T15246: the dispatch composition's plan; its ops-only records are held, never ruled on, and carry no sourcePath.
+      const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
+        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }) });
+      held = source.opsIds;
+      ops = { ids: new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
+      // One row per change of refusal, carrying the outcome code alone: never a title, path or id.
+      if (source.refusal !== refusalLogged) {
+        refusalLogged = source.refusal;
+        if (source.refusal !== undefined) opts.log("machine_judge.ops_composition_refused", { outcome: source.refusal });
+      }
       return source.plan;
     },
     riskJudge: (input) => {
