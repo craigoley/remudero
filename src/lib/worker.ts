@@ -14,6 +14,7 @@ import { parseHarvestableFollowUps } from "./promised-follow-ups.js";
 import {
   createWorkerToolLineage, observeWorkerToolLineage, type ReviewerCommandKindCounts, type WorkerToolLineageOptions,
 } from "./worker-tool-lineage.js";
+import { canonicalToolInput } from "./tool-step-signature.js";
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -4042,6 +4043,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             // SpawnWorkerArgs.streamObserver's doc (W1-T942).
             streamObserver,
             root: config.root,
+            cwd: args.cwd,
             runId: args.runId,
             taskId: args.taskId,
             ...(args.reviewer ? { reviewer: args.reviewer } : {}),
@@ -4473,8 +4475,8 @@ export const LIVE_FLIGHT_SIGNAL_THRESHOLD = 5;
 const FLIGHT_SIGNAL_MAX_RUNS = 64;
 
 /** A bounded identity for one tool call — the same name + stable-stringified input {@link hashToolCall} keys on. */
-export function toolCallFingerprint(name: string, input: unknown): string {
-  return hashToolCall({ name, input }).slice(0, FLIGHT_FINGERPRINT_CHARS);
+export function toolCallFingerprint(name: string, input: unknown, cwd?: string): string {
+  return hashToolCall({ name, input: canonicalToolInput(name, input, cwd) }).slice(0, FLIGHT_FINGERPRINT_CHARS);
 }
 
 /** A bounded identity for one error tool_result, normalised as flight-signals' own reducer normalises error text: numbers
@@ -4766,6 +4768,8 @@ export async function collectWorkerResult(
     harness?: { fixture: boolean; resume: boolean };
     providerExchangeBinding?: ProviderExchangeBindingV1;
     root?: string;
+    /** The spawn worktree: the directory a file tool's path is canonicalised against for the live tool fingerprint. */
+    cwd?: string;
     runId?: string;
     taskId?: string;
     /** W1-T14037: see {@link SpawnWorkerArgs.reviewer}. */
@@ -4941,7 +4945,7 @@ export async function collectWorkerResult(
                 ...(toolName ? { toolName } : {}),
                 ...(typeof toolUseId === "string" ? { toolUseId } : {}),
                 ...(toolInput === undefined ? {} : { toolInput }),
-                toolFingerprint: toolCallFingerprint(toolName ?? "unknown", toolInput),
+                toolFingerprint: toolCallFingerprint(toolName ?? "unknown", toolInput, opts.cwd),
                 turnsSoFar,
               });
               observedThisMessage = true;
