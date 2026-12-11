@@ -1166,6 +1166,8 @@ export function withCiFrictionDestinationPlan(plan: CiFrictionPlanState, stateDi
   try {
     destination = read(named.checkoutDir);
   } catch {
+    // Not an empty catalog: the pass drafts nothing (`unreadable`). The thrown text is dropped because git's message
+    // names the private remote and checkout path (W1-T11768).
     return unreadable("the plan destination's catalog could not be read at its fetched main");
   }
   if (destination.unreadable?.length) {
