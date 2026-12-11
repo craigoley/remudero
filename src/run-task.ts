@@ -1776,6 +1776,7 @@ import {
   WIPE_TEST_PAIR_STEP,
   WIPE_TEST_SANDBOX_DEFAULT,
   classifyWipeTestAttemptRefs,
+  isWipeTestAttemptBranch,
   type WipeTestMergedState,
   type WipeTestPairSubject,
 } from "./lib/wipe-test.js";
@@ -15171,9 +15172,11 @@ export type ReapBranchesOpts = {
   /** Overrides `sweep.armStaleBranchArchive`, read from `<root>/plan/policy.yaml` only when `--archive-stale` asks. */
   armStaleBranchArchive?: boolean;
   /** W1-T15571: the `wipetest.pair` rows under a ledger directory, for the wipe-test attempt shadow. May answer with a
-   *  promise, which only the async driver awaits; the sync command supplies none and records that it read none. */
-  readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
+   *  promise, which only an async driver awaits; the sync command keeps a sync default. */
+  readWipeTestPairRows?: WipeTestPairRowReader;
 };
+
+type WipeTestPairRowReader = (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 
 /**
  * `sweep.armStaleBranchArchive` from the reaped checkout's own `plan/policy.yaml`: the committed row that
@@ -15190,7 +15193,11 @@ function readArmStaleBranchArchive(checkoutRoot: string): boolean | { unreadable
 }
 
 export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {}): number {
-  return runStepsSync(reapBranchesSteps(rest, opts));
+  return runStepsSync(reapBranchesSteps(rest, {
+    ...opts,
+    // W1-T15571: the sync read lives here, in the CLI's own driver, never in the steps the daemon loop shares.
+    readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecordsSync(dir, { step: WIPE_TEST_PAIR_STEP }).rows),
+  }));
 }
 
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
@@ -15208,7 +15215,7 @@ function branchReapExec(root: string): BranchReapExec {
   return async (cmd, args) => (await branchReapExecFile(cmd, args, { cwd: root, encoding: "utf8" })).stdout;
 }
 
-function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts): Steps<number> {
+function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & { readWipeTestPairRows: WipeTestPairRowReader }): Steps<number> {
   const print = opts.quiet ? (..._args: unknown[]) => {} : console.log;
   const printError = opts.quiet ? (..._args: unknown[]) => {} : console.error;
   const badArg = unknownArgError("reap-branches", rest, [], ["--prune", "--archive-stale"]);
@@ -15539,17 +15546,16 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts): Steps<numbe
     });
     // W1-T15571: classify wipe-test attempt branches against the pair rows that name their run id. Shadow only —
     // one ledger row, nothing pushed, closed or deleted. An attempt no pair row names is unmeasured and kept.
-    // The read is injected and awaited by the async driver, so the daemon loop never scans the ledger inline;
-    // the synchronous command supplies none and records that instead of reading on the caller's stack.
+    // Each driver supplies its own reader, so the daemon loop never scans the ledger inline. A repository with no
+    // attempt branch asks no pair question, so its pass opens no archive: `attempts: 0` with `pair_rows_read: false`.
     let pairRows: Array<Record<string, unknown>> = [];
+    let pairRowsRead = false;
     let pairReadError: string | undefined;
-    const readPairRows = opts.readWipeTestPairRows;
-    if (readPairRows === undefined) {
-      pairReadError = "pair rows are read only by the async driver";
-    } else {
+    if (facts.some((f) => isWipeTestAttemptBranch(f.name))) {
       const pairDir = dirname(opts.ledgerPath);
       try {
-        pairRows = yield* step(() => readPairRows(pairDir));
+        pairRows = yield* step(() => opts.readWipeTestPairRows(pairDir));
+        pairRowsRead = true;
       } catch (err) {
         // A failed read names no attempt as measured; the row says so rather than reading as "none exist".
         pairReadError = String((err as Error)?.message ?? err);
@@ -15562,7 +15568,7 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts): Steps<numbe
       step: "wipe_test.attempt_shadow",
       mode: "shadow",
       repo: `${owner}/${repo}`,
-      pair_rows_read: pairReadError === undefined,
+      pair_rows_read: pairRowsRead,
       ...(pairReadError === undefined ? {} : { pair_read_error: pairReadError }),
       attempts: attempts.length,
       measured: attempts.filter((a) => a.measured).length,

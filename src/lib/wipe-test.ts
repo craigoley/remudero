@@ -298,6 +298,15 @@ export function ledgerWipeTestPair(ledgerPath: string, runId: string, pair: Wipe
 
 // ── ATTEMPT CLASSIFICATION (W1-T15571) ──────────────────────────────────────
 
+/** A generated subject's run branch: `run-wt-sbx-<n>-<epochMs>` (the `wt-sbx-<n>` id is emitted by
+ *  generateSandboxTask, the suffix by the run-task verb's `run-<taskId>-<epochMs>`). */
+const WIPE_TEST_ATTEMPT_BRANCH = /^run-(wt-sbx-\d+)-\d+$/;
+
+/** True iff {@link classifyWipeTestAttemptRefs} would name this branch, so a caller with none can skip the pair read. */
+export function isWipeTestAttemptBranch(name: string): boolean {
+  return WIPE_TEST_ATTEMPT_BRANCH.test(name);
+}
+
 /** A remote run branch as the hygiene pass knows it: its name and its PR state. */
 export interface WipeTestAttemptBranch {
   name: string;
@@ -331,9 +340,7 @@ export function classifyWipeTestAttemptRefs(input: {
   }
   const verdicts: WipeTestAttemptVerdict[] = [];
   for (const b of input.branches) {
-    // A generated subject's run branch: `run-wt-sbx-<n>-<epochMs>` (the `wt-sbx-<n>` id is emitted by
-    // generateSandboxTask, the suffix by the run-task verb's `run-<taskId>-<epochMs>`).
-    const m = /^run-(wt-sbx-\d+)-\d+$/.exec(b.name);
+    const m = WIPE_TEST_ATTEMPT_BRANCH.exec(b.name);
     if (!m) continue;
     const runId = b.name.slice("run-".length);
     const measured = named.has(runId);

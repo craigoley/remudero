@@ -9,7 +9,7 @@ import type { Config } from "#src/lib/config.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { SELF_SYNC_GUARD_ENV } from "#src/lib/self-sync.js";
-import { main, reapBranchesCommandAsync, runTask, wipeTestCommand } from "#src/run-task.js";
+import { main, reapBranchesCommand, reapBranchesCommandAsync, runTask, wipeTestCommand, type ReapBranchesOpts } from "#src/run-task.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -890,12 +890,12 @@ test("classifyWipeTestAttemptRefs performs no exec push close or delete", () => 
   assert.deepEqual(first.map((v) => Object.keys(v).sort()), [["measured", "name", "openPr", "reason", "runId", "taskId"]]);
 });
 
-test("the wipe-test attempt shadow ledgers a row and pushes nothing", async () => {
+/** One shadow pass of `drive` over a remote holding `names`: its attempt row and every child command it ran. */
+async function attemptShadow(drive: (rest: string[], opts: ReapBranchesOpts) => number | Promise<number>, names: string[], extra: ReapBranchesOpts = {}) {
   const dir = mkdtempSync(join(tmpdir(), "rmd-wipe-attempt-shadow-"));
   try {
     const ledgerPath = join(dir, "ledger.ndjson");
     writeFileSync(ledgerPath, `${JSON.stringify({ ts: "2026-12-01T00:00:00.000Z", run_id: "WIPETEST-1", ...pairRow({ arm_b_run_id: undefined }) })}\n`);
-    const names = [ATTEMPT_A, ATTEMPT_B, "run-W1-T5-1700000000000"];
     const calls: string[][] = [];
     const exec = (cmd: string, args: string[]): string => {
       calls.push([cmd, ...args]);
@@ -907,16 +907,35 @@ test("the wipe-test attempt shadow ledgers a row and pushes nothing", async () =
       if (cmd === "gh" && args[1]?.includes("state=all") && args[1].endsWith("page=1")) return `${ATTEMPT_B}\topen\tfalse\n`;
       return "";
     };
-    const realLog = console.log;
-    console.log = () => {};
-    try {
-      await reapBranchesCommandAsync([], { exec, ledgerPath, clock: { now: () => Date.parse("2026-12-11T00:00:00Z") }, loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never });
-    } finally { console.log = realLog; }
-    const row = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.step === "wipe_test.attempt_shadow");
-    assert.equal(row?.mode, "shadow");
-    assert.equal(row.pair_rows_read, true);
-    assert.deepEqual([row.attempts, row.measured, row.unmeasured, row.open_pr], [2, 1, 1, 1]);
-    assert.deepEqual(row.names.map((n: { name: string; measured: boolean }) => [n.name, n.measured]), [[ATTEMPT_A, true], [ATTEMPT_B, false]]);
-    assert.ok(!calls.some((c) => c.includes("push") || c.includes("--delete") || c.includes("update-ref")), "shadow pushes and deletes nothing");
+    await drive([], { exec, ledgerPath, quiet: true, ownerRepo: { owner: "acme", repo: "demo" }, clock: { now: () => Date.parse("2026-12-11T00:00:00Z") },
+      loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never, ...extra });
+    const rows = readLedgerLines(ledgerPath).filter((r) => r.step === "wipe_test.attempt_shadow");
+    assert.equal(rows.length, 1, "one attempt row per pass");
+    return { row: rows[0] as Record<string, unknown>, calls };
   } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test("the wipe-test attempt shadow ledgers a row and pushes nothing", async () => {
+  // The CLI's synchronous driver and the daemon's awaited one each read the pair rows and report the same attempts.
+  for (const drive of [reapBranchesCommand, reapBranchesCommandAsync]) {
+    const { row, calls } = await attemptShadow(drive, [ATTEMPT_A, ATTEMPT_B, "run-W1-T5-1700000000000"]);
+    assert.deepEqual([row.mode, row.repo, row.pair_rows_read], ["shadow", "acme/demo", true], drive.name);
+    assert.deepEqual([row.attempts, row.measured, row.unmeasured, row.open_pr], [2, 1, 1, 1], drive.name);
+    assert.deepEqual((row.names as Array<{ name: string; measured: boolean }>).map((n) => [n.name, n.measured]), [[ATTEMPT_A, true], [ATTEMPT_B, false]]);
+    assert.ok(!calls.some((c) => c.includes("push") || c.includes("--delete") || c.includes("update-ref")), "shadow pushes and deletes nothing");
+  }
+});
+
+test("the wipe-test attempt shadow reads no pair rows when the repository holds no attempt branch", async () => {
+  let reads = 0;
+  const readWipeTestPairRows = () => { reads += 1; return []; };
+  const none = await attemptShadow(reapBranchesCommandAsync, ["run-W1-T5-1700000000000"], { readWipeTestPairRows });
+  assert.deepEqual([none.row.attempts, none.row.pair_rows_read, none.row.pair_read_error, reads], [0, false, undefined, 0]);
+  await attemptShadow(reapBranchesCommandAsync, [ATTEMPT_A], { readWipeTestPairRows });
+  assert.equal(reads, 1, "positive control: one attempt branch asks the question once");
+});
+
+test("a failed pair-row read keeps every wipe-test attempt unmeasured and names the failure", async () => {
+  const { row } = await attemptShadow(reapBranchesCommandAsync, [ATTEMPT_A], { readWipeTestPairRows: async () => { throw new Error("EIO: ledger gone"); } });
+  assert.deepEqual([row.attempts, row.measured, row.unmeasured, row.pair_rows_read, row.pair_read_error], [1, 0, 1, false, "EIO: ledger gone"]);
 });
