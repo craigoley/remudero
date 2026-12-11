@@ -19756,6 +19756,9 @@ export interface SweepDeps {
    *  `publishedAtMs`). `sweep.disposed` rows record `snapshot_age_ms` against it at the moment a PR is
    *  acted on. Omitted, the age is measured from the pass's own start. */
   snapshotPublishedAtMs?: number;
+  /** W1-T15341 — when the read of the open-PR list this pass decides from STARTED. `sweep.disposed` rows
+   *  record `list_age_ms` against it; omitted, `list_age_ms` is null. */
+  listReadStartedAtMs?: number;
   markPrelude?: FullPreludeTimer["mark"];
   /** W1-T2752 — a SYNCHRONOUS, READ-ONLY admission read consulted immediately before
    *  `blocked-fixable` and `conflicted` invoke {@link dispatchFix}, never a replacement for either
@@ -29247,6 +29250,13 @@ async function runSweepPinned(
   const snapshotBaseMs = deps.snapshotPublishedAtMs ?? now;
   const passClockMs = (): number => (deps.now ? deps.now() : systemClock.now());
   const snapshotAgeMs = (index: number): number => Math.max(0, passClockMs() - (freshReadAtMs.get(index) ?? snapshotBaseMs));
+  // W1-T15341: how old the open-PR LIST was when a row was written — its own clock, from the list's read
+  // start (a re-derived PR: from its fresh read). `null` when the pass was given no list read start.
+  const listAgeMs = (index: number): number | null => {
+    const fresh = freshReadAtMs.get(index);
+    if (fresh !== undefined) return Math.max(0, passClockMs() - fresh);
+    return deps.listReadStartedAtMs === undefined ? null : Math.max(0, passClockMs() - deps.listReadStartedAtMs);
+  };
   // W1-T5030: close ATTEMPTS the stale-proof supersession arm has made this pass.
   let staleProofCloses = 0;
 
@@ -29439,6 +29449,7 @@ async function runSweepPinned(
         // W1-T7734: how old the view was when this PR was ACTED on — now minus the generation's publish
         // time (a re-derived PR: minus its fresh read), read at the write, never at the pass's start.
         snapshot_age_ms: snapshotAgeMs(index),
+        list_age_ms: listAgeMs(index),
         ...(rederivedIndices.has(index) ? { rederived: true } : {}),
         ...(depReviewOutcome ? { dep_review_outcome: depReviewOutcome, dep_review_engine_revision: DEP_REVIEW_ENGINE_REVISION } : {}),
         ...(depReviewOutcome === "hold" && depReviewHoldInputsDigest(pr) !== undefined
@@ -32000,7 +32011,7 @@ async function runSweepPinned(
                 const receipt = { run_id: deps.runId, task_id: pr.taskId!, step: "sweep.disposed",
                   pr_number: pr.prNumber, head_sha: pr.headSha, disposition: "wait", acted: true,
                   ...(refresh ? { no_commit_refresh_attempted: true, run_base_sha: runBaseSha, main_sha: mainTipSha } : {}),
-                  no_commit_rerun_attempted: true, no_commit_rerun_round_id: noCommitRound, snapshot_age_ms: snapshotAgeMs(prIndex) };
+                  no_commit_rerun_attempted: true, no_commit_rerun_round_id: noCommitRound, snapshot_age_ms: snapshotAgeMs(prIndex), list_age_ms: listAgeMs(prIndex) };
                 if (readLedger(deps.ledgerPath).some(row => row.step === "sweep.disposed" &&
                     row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.no_commit_rerun_attempted === true)) {
                   standDownReason = "no-commit failed-job rerun already claimed by another pass";
