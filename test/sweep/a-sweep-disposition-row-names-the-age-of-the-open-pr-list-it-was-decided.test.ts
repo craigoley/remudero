@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { createTickReadProducer, type TickReadFacts } from "#src/lib/tick-read-worker.js";
+import { createTickReadProducer, openPrListReadStart, type TickReadFacts } from "#src/lib/tick-read-worker.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { buildSweepHook, buildSweepLightHook } from "#test/helpers/run-task-test.js";
@@ -103,7 +103,7 @@ async function fullPassRow(t: TestContext, over: Record<string, unknown>): Promi
 
 test("W1-T15341 criterion 1: the daemon's full pass ages its rows from the served tick read's own list read start", async (t) => {
   const published = Date.now() - 600_000;
-  const row = await fullPassRow(t, { servedPublishedAtMs: published, openPrListReadStartedAtMs: published + 240_000 });
+  const row = await fullPassRow(t, { servedPublishedAtMs: published, readStageMs: { before_open_pr_list: 240_000 } });
   // Both ages are read at one write, so their difference is the gap between the two clocks, give or take that write.
   const gap = Number(row.snapshot_age_ms) - Number(row.list_age_ms);
   assert.ok(Math.abs(gap - 240_000) < 1_000, JSON.stringify({ snapshot: row.snapshot_age_ms, list: row.list_age_ms }));
@@ -139,9 +139,11 @@ test("W1-T15341 criterion 1: the tick read stamps the open-PR list's own read st
   });
   const before = Date.now();
   const facts = await produce({ plan: loadPlanFromYaml(planYaml, "tasks.yaml") });
-  const stamped = facts.openPrListReadStartedAtMs;
+  const stamped = openPrListReadStart(before, facts.readStageMs);
   assert.ok(listReadAtMs !== undefined, "the control saw the list read");
-  assert.ok(stamped !== undefined && stamped >= before && stamped <= listReadAtMs, `${before} <= ${stamped} <= ${listReadAtMs}`);
+  assert.ok(stamped !== undefined && stamped >= before && stamped <= listReadAtMs && stamped > listReadAtMs - 1_000,
+    `${before} <= ${stamped} <= ${listReadAtMs}`);
+  assert.ok(facts.readStageMs.open_pr_reads !== undefined, "the list read keeps its own stage");
   const reselection = await produce({ plan: loadPlanFromYaml(planYaml, "tasks.yaml"), purpose: "catalog-reselection" });
-  assert.equal(reselection.openPrListReadStartedAtMs, undefined, "a read that skips the list names no list read start");
+  assert.equal(openPrListReadStart(before, reselection.readStageMs), undefined, "a read that skips the list names no list read start");
 });

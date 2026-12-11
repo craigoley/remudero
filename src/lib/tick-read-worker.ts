@@ -256,6 +256,13 @@ export interface TickReadOptions {
   githubInstallationBudget?: InstallationBudgetThreadInput;
 }
 
+/** W1-T15341: when a tick read began reading its open-PR list: the read's own start plus the stage before the list.
+ *  Undefined when either is unknown, so a read that skipped the list is never given the generation's time. */
+export function openPrListReadStart(readStartedAtMs: number | undefined, stages: Record<string, number> | undefined): number | undefined {
+  const before = stages?.before_open_pr_list;
+  return readStartedAtMs === undefined || before === undefined ? undefined : readStartedAtMs + before;
+}
+
 export function createTickReadProducer(options: TickReadOptions, io: {
   fetch?: GhApiFetcher;
   github?: GitHub;
@@ -350,11 +357,11 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     generationClock++;
     github.resetFailureFlags?.();
     let openPrRows: OpenPrRest[] | undefined;
-    let openPrListReadStartedAtMs: number | undefined;
     let openPrError: string | undefined;
     if (purpose !== "catalog-reselection") {
       await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
-      openPrListReadStartedAtMs = systemClock.now();
+      // W1-T15341: the list read starts where this stage ends; openPrListReadStart dates it from here.
+      lap("before_open_pr_list");
       try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate); }
       catch (error) {
         openPrError = String(error);
@@ -466,8 +473,6 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     return { plan, projection: [...projection], openBranches, openPrRows, openPrViews, openPrError, creditUpdates,
       creditCandidates, escalationCandidates, escalationIntake, boardItems,
       staleGateWorkflowsByPr, behindMainByPr, baseChangedFilesByPr, mergedFixPrNumbers, postFixCiFailuresByPr, closedPrs, projectionPhases,
-      // W1-T15341: the list's own read start; the generation's publish time dates the whole read, not the list.
-      ...(openPrListReadStartedAtMs !== undefined ? { openPrListReadStartedAtMs } : {}),
       readStageMs };
   };
 }
