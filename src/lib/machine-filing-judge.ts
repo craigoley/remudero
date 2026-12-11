@@ -41,7 +41,9 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { loadMounts, mountsPath } from "./mounts.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { WorkerNotStartedError } from "./worker.js";
-import { readVerifyHumanCadencePlan, type TaskLookupOptions, type VerifyHumanCadencePlan } from "./task-lookup.js";
+import { composeSecondaryPlan, readVerifyHumanCadencePlan, type TaskLookupOptions, type VerifyHumanCadencePlan } from "./task-lookup.js";
+import { readOpsCatalogSnapshotAsync, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { planDestinationRepository } from "./plan-destination.js";
 import { isGardenLandRefused, isGardenLandWaiting, type GardenWorkspacePort, type PrState } from "./gardener.js";
 import { stagedTaskFiles } from "./feedback-landing.js";
 import type { Proposal } from "./inbox.js";
@@ -818,6 +820,10 @@ export interface MachineJudgePorts {
   /** W1-T14656: the ops records in the plan `plan` answers, and why the ops catalog is not judged when it is not.
    *  Absent: every record is public. */
   ops?: () => { ids: ReadonlySet<string>; refusal?: string };
+  /** W1-T15246: the ops-only records in the plan `plan` answers. The pass rules on none of them: they never become a
+   *  candidate, reach the risk judge, settle, escalate or land, and the report counts them in `opsHeld`.
+   *  Absent: no record is held. */
+  opsHeld?: () => ReadonlySet<string>;
   /** W1-T14656: a workspace over the ops checkout, where a rewrite of an ops record lands as a remudero-ops plan PR.
    *  Absent: ops records are judged but never rewritten. */
   openOpsWorkspace?: GardenWorkspacePort;
@@ -856,6 +862,52 @@ export async function machineJudgePlanSource(publicPlan: Plan, sources: TaskLook
   const tasks = source.plan.tasks.map((task) =>
     source.opsIds.has(task.id) && task.sourcePath !== undefined ? { ...task, sourcePath: join(planDir, task.sourcePath) } : task);
   return { ...source, plan: { tasks, byId: new Map(tasks.map((task) => [task.id, task])) } };
+}
+
+/** W1-T15246: the plan the machine judge reads, and what it holds out. */
+export interface MachineJudgeComposedPlan {
+  plan: Plan;
+  /** The ops-only records in `plan`, none carrying a `sourcePath`; empty whenever the public plan answers alone. */
+  opsIds: ReadonlySet<string>;
+  /** Why the public plan answers alone: a closed outcome code, never a title, path or id. Absent when no ops catalog is named. */
+  refusal?: string;
+  /** Public records the composition holds (a duplicate id, or a public record naming an ops id), as the dispatch tick holds them. */
+  heldPublic: number;
+}
+
+/**
+ * W1-T15246: the plan the machine judge reads. With an ok ops snapshot it is the dispatch composition's plan
+ * ({@link composeSecondaryPlan}), so the judge and the tick hold the same task ids; each ops-only record loses its
+ * `sourcePath`, so no landing root is derived from a checkout the judge does not land in.
+ * INVARIANT public-plan-unchanged: an absent, not-ok or unreadable snapshot, or a composition that is not ok, answers the
+ * public plan itself with a refusal code. `opsSnapshot` is the producer: absent, the named destination's snapshot is read.
+ */
+export async function machineJudgeComposedPlan(
+  publicPlan: Plan, sources: { stateDir?: string; opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined } = {},
+): Promise<MachineJudgeComposedPlan> {
+  const publicOnly = (refusal?: string): MachineJudgeComposedPlan =>
+    ({ plan: publicPlan, opsIds: new Set(), heldPublic: 0, ...(refusal === undefined ? {} : { refusal }) });
+  let snapshot: OpsCatalogSnapshot | undefined;
+  if (sources.opsSnapshot !== undefined) snapshot = await sources.opsSnapshot();
+  else {
+    const destination = planDestinationRepository(sources.stateDir);
+    if (destination.outcome === "off") return publicOnly();
+    if (destination.outcome === "unreadable") return publicOnly("destination-unreadable");
+    snapshot = await readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` });
+  }
+  if (snapshot === undefined) return publicOnly("absent");
+  if (snapshot.outcome !== "ok" || snapshot.plan === undefined) return publicOnly(snapshot.outcome === "ok" ? "unreadable" : snapshot.outcome);
+  const composition = composeSecondaryPlan(publicPlan, snapshot.plan);
+  if (composition.outcome !== "ok") return publicOnly(`compose-${composition.outcome}`);
+  const tasks = composition.plan.tasks.map((task) => {
+    if (!composition.secondaryIds.has(task.id)) return task;
+    const { sourcePath: _held, ...rest } = task;
+    void _held;
+    return rest as Task;
+  });
+  const publicKept = tasks.length - composition.secondaryIds.size;
+  return { plan: { tasks, byId: new Map(tasks.map((task) => [task.id, task])) }, opsIds: composition.secondaryIds,
+    heldPublic: publicPlan.tasks.length - publicKept };
 }
 
 /** What the machine judge reads that a pass can change: the plan tree it judges (and its risk policy, which
@@ -902,6 +954,8 @@ export interface MachineJudgeReport {
   refused: string[];
   /** W1-T14656: why the ops catalog's records were not judged this pass, when a destination is named and its catalog was not read. */
   opsRefusal?: string;
+  /** W1-T15246: how many ops-only records the plan held and the pass left alone (never their ids). */
+  opsHeld?: number;
   /** Records whose landing threw: ledgered and skipped, never aborting the rest of the pass. */
   failed: string[];
   /** Records whose ruling the landing tree already carries: nothing to land, and not a failure. */
@@ -1462,7 +1516,15 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
     state.pending = undefined;
   }
 
-  const plan = await ports.plan();
+  const fullPlan = await ports.plan();
+  // W1-T15246: an ops-only record is held out of everything below: no candidate, ruling, settlement, escalation or landing.
+  const heldIds = ports.opsHeld?.() ?? new Set<string>();
+  const heldCount = fullPlan.tasks.filter((t) => heldIds.has(t.id)).length;
+  const plan: Plan = heldCount === 0 ? fullPlan : (() => {
+    const tasks = fullPlan.tasks.filter((t) => !heldIds.has(t.id));
+    return { tasks, byId: new Map(tasks.map((t) => [t.id, t])) };
+  })();
+  if (heldCount > 0) report.opsHeld = heldCount;
   const merged = ports.isMerged === undefined ? await mergedTasksForPass(plan, ports.log) : undefined;
   // An unreadable history contributes no credit and satisfies no dependency; its diagnostic names the repair.
   const isMerged = ports.isMerged ?? ((id: string) => merged?.has(id) === true);
