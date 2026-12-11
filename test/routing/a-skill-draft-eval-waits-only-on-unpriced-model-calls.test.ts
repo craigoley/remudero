@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { buildAnalyticsTimeSeries } from "#src/lib/analytics-timeseries.js";
+import { ciRiskScoredRow } from "#src/lib/ci-risk.js";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import type { ReplayIdleSignal } from "#src/lib/golden-corpus.js";
@@ -31,7 +32,7 @@ const tmp = (prefix: string): string => mkdtempSync(join(tmpdir(), `${RMD_TMP_PR
 
 const STEPS = ["memory_budget.backtest", "review.follow_up_finding", "model.successor.read", "serve.feedback_expander_resolved",
   "queue_judge.prompt_bound", "pr.head_provider", "review.provider_provenance", "prompt_evolution.shadow", "retro.preflight_started",
-  "retro.preflight_passed", "retro.preflight_failed", "retro.preflight_repair_stood_down", "judge.fallback"];
+  "retro.preflight_passed", "retro.preflight_failed", "retro.preflight_repair_stood_down", "judge.fallback", "ci_risk.scored"];
 const nonCallRows = (): Record<string, unknown>[] =>
   STEPS.map((step, i) => ({ ts: TS, run_id: `NC-${i}`, step, model: "model-named-only" }));
 
@@ -258,10 +259,10 @@ test("W1-T14631 criterion 5: invariant:spend-dollars-unchanged every dollar figu
     { ts: TS, run_id: "ERR-1", step: "inbox.draft_error", model: "cash-model" },
   ];
   // The literals below are the origin/main values of the same functions over this fixture.
-  assert.equal(rows.length, 45);
+  assert.equal(rows.length, 46);
   assert.deepEqual(rows.filter(isProducedSpendRow).map((r) => r.run_id),
     [...Array.from({ length: 24 }, (_, i) => `S-${i + 4}`), "PRE-1", "CASH-1"]);
-  assert.deepEqual(rows.map((r) => spendAmountUsd(r) ?? null), [...Array(13).fill(null),
+  assert.deepEqual(rows.map((r) => spendAmountUsd(r) ?? null), [...Array(14).fill(null),
     ...Array.from({ length: 28 }, (_, i) => (i + 1) * 0.25), 2.5, 0.75, null, null]);
   assert.deepEqual(rows.filter((r) => spendAmountUsd(r) !== undefined && isCashSpendProducer(r)).map((r) => r.run_id), ["CASH-1"]);
   assert.equal(deriveDayCostUsd(rows, NOW_MS), 102.75);
@@ -269,9 +270,9 @@ test("W1-T14631 criterion 5: invariant:spend-dollars-unchanged every dollar figu
   assert.equal(deriveWindowCostUsd(rows, start, end), 102.75);
   const point = buildAnalyticsTimeSeries(rows, NOW).find((s) => s.id === "cost.modeled.usd")!.points.find((p) => p.t === "2026-11-24T00:00:00.000Z")!;
   assert.equal(point.value, 102.25);
-  // origin/main counted 15 unpriced rows: the 13 non-call rows, CASH-2 and ERR-1.
-  assert.equal(deriveDayUnpricedRows(rows, NOW_MS), 15 - NON_CALL_MODEL_STEPS.size);
-  assert.equal(point.unpricedRows, 15 - NON_CALL_MODEL_STEPS.size);
+  // origin/main counted 16 unpriced rows: the 14 non-call rows (ci_risk.scored among them), CASH-2 and ERR-1.
+  assert.equal(deriveDayUnpricedRows(rows, NOW_MS), 16 - NON_CALL_MODEL_STEPS.size);
+  assert.equal(point.unpricedRows, 16 - NON_CALL_MODEL_STEPS.size);
 });
 
 // ── criterion 6 ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -363,4 +364,15 @@ test("W1-T14631 criterion 7: invariant:non-call-steps-are-checked no listed step
     assert.ok(sites.length > 0, `${step} is a literal ledger step in src`);
     for (const site of sites) assert.doesNotMatch(site.call, COST_FIELD, `${step} at ${site.path} writes a cost or token field`);
   }
+});
+
+test("W1-T16617 criterion 1: a ci_risk.scored row as the review writes it is no model call, so the cost bounder neither counts nor prices it", () => {
+  const scored: Record<string, unknown> = { ts: TS, run_id: "CR-1", step: "ci_risk.scored",
+    ...ciRiskScoredRow({ prUrl: "https://github.com/o/r/pull/1", headSha: "a".repeat(40), diff: "", headRefName: "run-W1-T1-1" }) };
+  assert.match(String(scored.model), /^ci-risk-history-v1-/, "the row names its table in model");
+  assert.equal(spendRoleOf(scored), undefined);
+  const reviewer = { ts: TS, run_id: "PRE-1", step: "review.reviewer", model: "opus", total_cost_usd: 2.5 };
+  const rows = [reviewer, ...Array.from({ length: 85 }, (_, i) => ({ ...scored, run_id: `CR-${i}` }))];
+  assert.equal(deriveDayUnpricedRows(rows, NOW_MS), 0);
+  assert.deepEqual(deriveDayUnpricedSpendBound(rows, NOW_MS), { rows: 0, boundUsd: 0, steps: [] }, "85 scores add nothing to the day's bound");
 });
