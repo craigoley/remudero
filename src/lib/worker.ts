@@ -4768,7 +4768,6 @@ export async function collectWorkerResult(
     harness?: { fixture: boolean; resume: boolean };
     providerExchangeBinding?: ProviderExchangeBindingV1;
     root?: string;
-    /** The spawn worktree: the directory a file tool's path is canonicalised against for the live tool fingerprint. */
     cwd?: string;
     runId?: string;
     taskId?: string;
