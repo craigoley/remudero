@@ -1020,7 +1020,7 @@ import { assertProposedPlanLoads,
   triageCommitMessage,
   triageFeedbackHome,
   unresolvedCitationReferents,
-  worktreeCitationEvidence,
+  catalogCitationEvidence,
   feedbackEntryBlock,
   triagePrompt,
   type TriageDecision,
@@ -37555,7 +37555,10 @@ async function triageCommandLocked(
         // Ground truth: what did the worker ACTUALLY touch (before the harness's own status write)?
         const changedFiles = worktreeChangedFiles(worktreePath);
         const verdict = parseTriageVerdict(workerTranscript(worker));
-        const citation = verdict?.kind === "already_decided" ? unresolvedCitationReferents(verdict.citation, worktreeCitationEvidence(entryRoot)) : undefined;
+        // W1-T13390: a cited id the public plan lacks is looked up in the ops catalog, where new tasks are filed.
+        const citation = verdict?.kind === "already_decided"
+          ? unresolvedCitationReferents(verdict.citation, await catalogCitationEvidence(entryRoot, verdict.citation, { stateDir: instanceStateDir() }))
+          : undefined;
         const decision = decideTriage({ verdict, changedFiles, citation });
         // A verdictless repair may retain only the proposal whose complete file scope it preserves.
         const result = decision.action === "error" && decision.cause === "unparseable_verdict" &&
@@ -37663,7 +37666,8 @@ async function triageCommandLocked(
         runId,
         ...summarizeDeps,
       });
-      log("triage.grill_opened", { issue_url: grillIssueUrl, options: decision.options.length, recommendation: decision.recommendation, cause: decision.cause, unresolved: decision.unresolved });
+      log("triage.grill_opened", { issue_url: grillIssueUrl, options: decision.options.length, recommendation: decision.recommendation, cause: decision.cause, unresolved: decision.unresolved,
+        ...(decision.uncheckable === undefined ? {} : { uncheckable: decision.uncheckable }) });
       say(`grill opened (needs-human, ${decision.options.length} options + a recommendation): ${grillIssueUrl}`);
     }
 
