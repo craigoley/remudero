@@ -3340,6 +3340,38 @@ scp/rsync/manual copy again. Full flow, including the `Acceptance:` block a
 plan-only PR needs to unblock `remudero-review`: [docs/plan-sync.md](docs/plan-sync.md)
 (W1-T15).
 
+### verdict-row-consumer-impact (W1-T15224)
+
+Audit at `afc1c794ce` of every `src/lib` module that reads ledger `verdict` rows, against W1-T12154's
+`worker_assigned` field and `endedBeforeWorkerAssignment` (src/lib/non-worker-verdict.ts). "Counts as a run"
+means a verdict row (or a `run.start`/verdict pair) is one unit in a total, rate or denominator.
+
+verdict-row-consumer-needs-change (count verdict rows as runs; the field changes the count, W1-T12154 does not cover them):
+- `analytics-breakdowns.ts` — outcome breakdown iterates `starts`/`terminals`; a run with no worker lands in
+  `failure` (or `missing-terminal-receipt`) and deflates the success share of the outcome denominator.
+- `analytics-route.ts` checkpoint path (`checkpointBreakdowns`, the `terminals`/`starts` outcome counts) — the same
+  count over resumed checkpoint state. Its time-series use already calls `endedBeforeWorkerAssignment`.
+- `analytics-route.ts` `snapshotFromAccumulator` — `taskDurationsMs` and `noTerminalTaskCount` pair every
+  `run.start` with a verdict, so a no-worker run enters the per-run wall-clock list.
+- `digest.ts` (`summarizeLedger`, the `verdict` loop) — counts `merged` and `blocked*` verdict rows and sums
+  `cost_usd`; a no-worker `blocked_*` refusal is listed as a blocked task. Needs a decision: list it apart or keep it.
+
+verdict-row-consumer-unaffected (read verdict rows but the field changes no count):
+- `analytics-timeseries.ts` — already counts such runs apart from `completedRuns` (W1-T12154 criterion 3).
+- `analytics-live-metrics.ts`, `analytics-view.ts` — no verdict-row count (view only holds a verdict-flow
+  snapshot; the metrics module reads no `verdict` step).
+
+verdict-row-consumer-non-analytics (the four modules the task names):
+- `gate-fire-rate.ts` — unaffected. Its `runs` are CI gate observations per commit (`gate.fire_rate` rows,
+  GitHub check runs), not ledger verdict rows.
+- `routing-daily-status.ts` — unaffected. It reads `daemon.summary`/`daemon.boot`/token-refresh steps and never a
+  `verdict` row.
+- `status-board.ts` — unaffected. Its `verdict` matches are comments; it reads `gate.fire_rate(s)` and daemon
+  rows, and counts no verdict row as a run.
+- `digest.ts` — NEEDS CHANGE, see above (blocked list and `cost_usd` sum).
+
+Method: `grep -n 'verdict'` and `step ===` over each module. Not audited: modules outside `src/lib`.
+
 ## 14. Immediate queue
 
 **SETUP COMPLETE (2026-07-14)** — the full inventory (repos, org settings, workspace, auth, deny-floor)
