@@ -1161,11 +1161,10 @@ export function withCiFrictionDestinationPlan(plan: CiFrictionPlanState, stateDi
   // The resolver's reason names the host file's path and the rule only.
   if (named.outcome === "unreadable") return unreadable(named.reason);
   // A directory with no `.git` of its own would let git read an enclosing repository as the catalog.
-  const checkoutDir = named.checkoutDir;
-  if (!existsSync(join(checkoutDir, ".git"))) return unreadable("the plan destination has no checkout on this host");
+  if (!existsSync(join(named.checkoutDir, ".git"))) return unreadable("the plan destination has no checkout on this host");
   let destination: CiFrictionPlanState;
   try {
-    destination = read(checkoutDir);
+    destination = read(named.checkoutDir);
   } catch {
     // Not an empty catalog: the pass drafts nothing (`unreadable`). The thrown text is dropped because git's message
     // names the private remote and checkout path (W1-T11768).
