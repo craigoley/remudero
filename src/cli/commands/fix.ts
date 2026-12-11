@@ -4101,10 +4101,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         row.task_id === opts.taskId && row.head_sha === priorHeadSha && typeof row.issue_url === "string");
       let issueUrl = typeof escalated?.issue_url === "string" ? escalated.issue_url : undefined;
       let deliveryError: { error: string } | undefined;
-      // W1-T13046 invariant no-design-issue: the sweep took a parked-PR remedy for this pull request and head, so the
-      // hold reaches the inbox through that remedy's held task, and the fix rung opens no needs-human issue for it.
+      // W1-T13046 invariant no-design-issue: the sweep closed this pull request and head for a held rebuild, so the hold
+      // reaches the inbox through that held task, and the fix rung opens no needs-human issue for it. W1-T16227: only a
+      // taken close-and-rebuild files such a task; a split follow-up is a queued task and a fix-on-pr remedy another round.
       const remedied = prNumber !== undefined && roundLedger.some((row) => row.step === PARKED_PR_REMEDY_STEP &&
-        row.pr_number === prNumber && (row.head_sha === priorHeadSha || row.head_sha === holdHeadSha));
+        row.pr_number === prNumber && (row.head_sha === priorHeadSha || row.head_sha === holdHeadSha) &&
+        row.remedy === "close-and-rebuild" && row.outcome === "taken");
       if (remedied) issueUrl = undefined;
       else if (!issueUrl) try {
         issueUrl = (await escalateForTask({ class: "BLOCKED", taskId: opts.taskId, runId: opts.runId,
