@@ -446,9 +446,10 @@ does not halt the PR or block a merge.
 Two keys in `~/.config/remudero/config.json` decide what the inbox draft prompt lists for `depends_on`
 grounding (`src/lib/depends-on-candidates.ts`):
 
-- `inboxDraftIndex`: `"full"` (the default) lists every open task, as before; `"topk"` lists the tasks
+- `inboxDraftIndex`: `"topk"` (the default since 2026-12-11) lists the tasks
   the proposal names, the `inboxDraftTopK` open tasks that score highest against it, and every open task
-  one of those depends on (one hop), and tells the drafter to Grep `plan/tasks.yaml` for any other.
+  one of those depends on (one hop), and tells the drafter to Grep `plan/tasks.yaml` for any other;
+  `"full"` lists every open task, as before.
 - `inboxDraftTopK`: a positive integer, default 200. Measured on 2026-11-27's plan (1,027 open tasks, a
   266K-char full index), the shortlist at 200 with the hop held 0.910 of each task's real open
   `depends_on` at a 67K-char median.
@@ -464,10 +465,12 @@ found by its own search. Read it with:
 rmd inspect --state-dir /absolute/state ledger-grep 'inbox.draft_shortlist_recall'
 ```
 
-The bar: flip `inboxDraftIndex` to `"topk"` once 100 or more full-mode rows with `cited` above 0 show
-a summed `in_shortlist` / `cited` of at least 0.95. Below that, raise `inboxDraftTopK` and read again;
-the rows record the `k` they measured, so compare rows at one `k`. To roll back, set
-`inboxDraftIndex` to `"full"` (or delete the key); the next draft rung lists every open task again.
+Why the default changed before the 0.95 bar (2026-12-11, at 79% over 21 measurable rows): the full
+index alone is about 70K tokens, so nearly every cash draft turn crossed the 100K-input line where
+Foundry bills the whole request at five times the rate, and the drafter's Grep now searches the whole
+worktree, so a dependency the shortlist leaves out is still findable. A low recall still means: raise
+`inboxDraftTopK` and read again; the rows record the `k` they measured, so compare rows at one `k`.
+To roll back, set `inboxDraftIndex` to `"full"`; the next draft rung lists every open task again.
 
 ## An instrument-entangled PR now gets a prerequisite PR, not an escalation issue (W1-T2436)
 

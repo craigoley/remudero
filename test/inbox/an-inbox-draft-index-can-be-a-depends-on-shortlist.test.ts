@@ -11,7 +11,7 @@ import {
   type DependsOnCandidateQuery,
   type DependsOnCandidateRow,
 } from "#src/lib/depends-on-candidates.js";
-import { draftPlanIndex, inboxDraftPrompt, planProjectionForDependsOn, runDraftRung, type Proposal } from "#src/lib/inbox.js";
+import { draftPlanIndex, hostInboxDraftIndexMode, inboxDraftPrompt, planProjectionForDependsOn, runDraftRung, type Proposal } from "#src/lib/inbox.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 
 // MEASURED 2026-11-27 at b446ded: after W1-T14296 the draft index still carries 1,027 open public tasks in 265,777
@@ -244,4 +244,14 @@ test("config.json inboxDraftIndex accepts only full or topk", () => {
   for (const bad of ["top-k", true, 80]) {
     assert.throws(() => validateConfigShape({ claudeBin: "/bin/claude", root: "/r", inboxDraftIndex: bad }, "config.json"), ConfigShapeError);
   }
+});
+
+test("a host with no inboxDraftIndex drafts with the shortlist, and config.json full rolls it back", () => {
+  assert.equal(hostInboxDraftIndexMode({}), "topk", "an absent key is the shortlist");
+  assert.equal(hostInboxDraftIndexMode({ inboxDraftIndex: "full" }), "full", "full in config.json is the rollback");
+  assert.equal(hostInboxDraftIndexMode({ inboxDraftIndex: "topk" }), "topk");
+  const absent = hostInboxDraftIndexMode({});
+  assert.notEqual(draftPlanIndex(SHORTLIST_PROPOSAL, SHORTLIST_PLAN, absent).text, draftPlanIndex(SHORTLIST_PROPOSAL, SHORTLIST_PLAN, "full").text,
+    "the host default sends a different index from the full one");
+  assert.equal(draftPlanIndex(SHORTLIST_PROPOSAL, SHORTLIST_PLAN, absent).shortlist, true, "and it is the shortlist");
 });
