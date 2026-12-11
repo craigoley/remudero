@@ -19,8 +19,8 @@ import { loadPlanFromYaml, parseTasksFromYaml, type Plan, type Task } from "#src
 import { composeSecondaryPlan } from "#src/lib/task-lookup.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { RiskJudgeInput, RiskJudgeVerdict } from "#src/lib/risk-judge.js";
-import { productionMachineFilingJudgePorts } from "#src/run-task.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
+import { productionMachineFilingJudgePorts } from "#test/helpers/run-task-machine-judge-ports-seam.js";
 
 const CLOCK = fixedClock(1790900000000);
 const FILE = "docs/ci-friction-remedies.md";
