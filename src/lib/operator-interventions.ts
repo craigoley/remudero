@@ -198,6 +198,24 @@ function controlTarget(row: Record<string, unknown>): string {
   return scopeOf(row);
 }
 
+/** W1-T16296: the `cli.completed` rows, by the run_id of the `cli.invoked` row they close. */
+function completedCliInvocations(rows: readonly Record<string, unknown>[]): ReadonlyMap<string, Record<string, unknown>[]> {
+  const byRun = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    if (row.step !== "cli.completed" || typeof row.run_id !== "string") continue;
+    byRun.set(row.run_id, [...(byRun.get(row.run_id) ?? []), row]);
+  }
+  return byRun;
+}
+
+/** W1-T16296: true when a `cli.completed` row of this invocation says its handler was dispatched and exited 0. Two
+ *  invocations can share a run_id in one millisecond, so a row that names its writer's pid must match the invocation's. */
+function cliInvocationRan(invoked: Record<string, unknown>, completed: ReadonlyMap<string, Record<string, unknown>[]>): boolean {
+  const closing = typeof invoked.run_id === "string" ? completed.get(invoked.run_id) ?? [] : [];
+  return closing.some((row) => row.dispatched === true && row.exit_code === 0 &&
+    (row.actor_pid === undefined || invoked.actor_pid === undefined || row.actor_pid === invoked.actor_pid));
+}
+
 /**
  * The control-surface deriver. Takes ledger rows the fleet already writes, and returns one
  * {@link OperatorInterventionRow} per fleet-control row whose actor is not fleet automation. W1-T7839's actor
@@ -208,8 +226,12 @@ export function deriveControlInterventions(rows: readonly Record<string, unknown
   const seen = new Set<string>();
   const out: OperatorInterventionRow[] = [];
   const timeline = [...rows].filter((r) => Number.isFinite(tsMs(r))).sort((a, b) => tsMs(a) - tsMs(b));
+  const completed = completedCliInvocations(rows);
   for (const row of timeline) {
     const step = String(row.step);
+    // W1-T16296: a row that records `recognised` is a hand intervention only for a registered verb whose handler ran
+    // to a zero exit; a row without the field (written before this change) derives as it always did.
+    if (step === "cli.invoked" && typeof row.recognised === "boolean" && !(row.recognised && cliInvocationRan(row, completed))) continue;
     const recycle = step === "recycle.invoked";
     const automatedRecycle = recycle && typeof row.caller === "string" &&
       (row.caller === "deploy-tick" || /^(?:watchdog|sre-runbook):.+$/.test(row.caller));

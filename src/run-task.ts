@@ -46472,8 +46472,9 @@ export function serviceFreshnessGate(
  * service-posture `emit` closure just above already keeps, never a reason a command that would
  * otherwise have worked now doesn't.
  */
-function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOverride?: string): SelectedRegistryObserver | undefined {
+function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOverride?: string): CliInvocationLog {
   let observer: SelectedRegistryObserver | undefined;
+  let outcome: CliOutcomeRecord | undefined;
   try {
     // Do not create either HOME config or an override's state/ directory before deploy-run validates
     // the path. The supervisor's explicit-root path is intentionally not logged at this seam.
@@ -46482,26 +46483,81 @@ function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOver
         appendLedger(ledgerPathFor({ root: stateRootOverride }), { run_id: `CLI-${systemClock.now()}`, task_id: "CLI", step: "cli.invoked", verb: cmd,
           argv_shape: argv.map(argument => argument.startsWith("-") ? argument : "<arg>") });
       }
-      return;
+      return { observer };
     }
     const config = loadConfig();
     // A missing pause/resume root must reach target validation still missing. Invocation
     // telemetry must not recreate it and turn an unavailable state mount into a local target.
-    if ((cmd === "pause" || cmd === "resume") && !existsSync(config.root)) return;
+    if ((cmd === "pause" || cmd === "resume") && !existsSync(config.root)) return { observer };
     const ledgerPath = ledgerPathFor(config);
     observer = selectedRegistryObserverFromIntent(selectedRegistryIntentForConfig(config), (step, fields) =>
       appendLedger(ledgerPath, { run_id: "CLI", task_id: "CLI", step, ...fields }));
+    // W1-T16296: `recognised` names whether the verb is a registered command, so a typo or an unregistered
+    // verb (`rmd merge --help`) is not read as a hand intervention by the deriver.
+    const recognised = COMMANDS.some((c) => c.name === cmd);
+    const runId = `CLI-${Date.now()}`;
     appendLedger(ledgerPathFor(config), {
-      run_id: `CLI-${Date.now()}`,
+      run_id: runId,
       task_id: "CLI",
       step: "cli.invoked",
       verb: cmd ?? "(none)",
+      recognised,
       argv_shape: argv.map((a) => (a.startsWith("-") ? a : "<arg>")),
     });
+    outcome = { ledgerPath, runId, verb: cmd ?? "(none)", recognised, dispatched: false };
+    pendingCliOutcome = outcome;
+    installCliOutcomeListener();
   } catch {
     // Telemetry-only — see this function's own doc.
   }
-  return observer;
+  return { observer, outcome };
+}
+
+/** W1-T16296: what one CLI invocation's `cli.completed` row will say, filled in as `main()` proceeds. */
+interface CliOutcomeRecord {
+  ledgerPath: string;
+  runId: string;
+  verb: string;
+  recognised: boolean;
+  /** Set just before the verb's handler is dispatched; the help arms and early refusals leave it false. */
+  dispatched: boolean;
+}
+
+interface CliInvocationLog {
+  observer: SelectedRegistryObserver | undefined;
+  outcome?: CliOutcomeRecord;
+}
+
+let pendingCliOutcome: CliOutcomeRecord | undefined;
+let cliOutcomeListenerInstalled = false;
+
+/**
+ * W1-T16296: ONE synchronous process `exit` listener writes the `cli.completed` row, so a handler that calls
+ * `process.exit` itself is covered as well as `main()`'s own exit. A signal kill runs no listener and writes no
+ * row; the deriver then reads that invocation as having no recorded outcome. The row carries only run_id, verb,
+ * recognised, dispatched and exit_code — never an argument value. Best-effort, like the `cli.invoked` row.
+ */
+function installCliOutcomeListener(): void {
+  if (cliOutcomeListenerInstalled) return;
+  cliOutcomeListenerInstalled = true;
+  process.on("exit", (code) => {
+    const outcome = pendingCliOutcome;
+    pendingCliOutcome = undefined;
+    if (!outcome) return;
+    try {
+      appendLedger(outcome.ledgerPath, {
+        run_id: outcome.runId,
+        task_id: "CLI",
+        step: "cli.completed",
+        verb: outcome.verb,
+        recognised: outcome.recognised,
+        dispatched: outcome.dispatched,
+        exit_code: code,
+      });
+    } catch {
+      // Telemetry-only: an exit listener must never throw, and a missing outcome row is read as "no evidence".
+    }
+  });
 }
 
 /** The ledger a CLI refusal lands in: the EXISTING config's `root`, else the documented default
@@ -47208,7 +47264,7 @@ async function main(
     const selected = instance && flagValue(rest, "--input-id") ? explicitReframeTarget(instance) : undefined;
     invocationStateRoot = selected?.ok ? selected.target.root : "";
   }
-  const registryObserver = logCliInvocation(cmd, rest, invocationStateRoot);
+  const { observer: registryObserver, outcome: cliOutcome } = logCliInvocation(cmd, rest, invocationStateRoot);
   if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     console.log(USAGE);
     process.exit(0);
@@ -47354,6 +47410,8 @@ async function main(
   }
   // W1-T4063: exit only after stdout/stderr have drained — a bare process.exit() dropped every line a
   // pipe had not yet taken (522 of 280,672 for a piped `rmd ledger-grep`).
+  // W1-T16296: the invocation's outcome row says the handler was reached only from here on.
+  if (cliOutcome) cliOutcome.dispatched = true;
   await flushThenExit(
     await withSelectedRegistryContext(registryObserver, async () => deps.dispatch
       ? await deps.dispatch(cmd, rest, REGISTRY, USAGE) : await dispatchCommand(cmd, rest, REGISTRY, USAGE)),
