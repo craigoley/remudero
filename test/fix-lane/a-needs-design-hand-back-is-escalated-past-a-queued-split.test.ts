@@ -101,4 +101,8 @@ test("W1-T16227 criterion 2: a close-and-rebuild remedy still carries the needs-
   assert.ok(passes.every(p => p.outcome === "needs_design" && p.issueUrl === undefined));
   assert.equal(created.length, 0, "the held rebuild carries the question; no needs-human issue is filed");
   assert.ok(stands.length === 2 && stands.every(r => r.issue_url === undefined));
+  // The suppression is keyed on the remedy kind: the same hand-back with a taken split follow-up is escalated, so it is
+  // the close-and-rebuild row, not merely the presence of a remedy row, that carries the hold to the inbox.
+  const split = await handBackWithRemedy({ remedy: "split-follow-up", outcome: "taken", held_task_id: "W1-T99003" });
+  assert.equal(split.created.length, 1, "a split-follow-up row does not carry the hold, so the issue is filed");
 });
