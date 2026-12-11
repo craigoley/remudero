@@ -8,8 +8,9 @@
  * proofs reached it. For that task the contract review and fix already inline
  * ({@link catalogTaskContract}) is rendered in place of the pointer.
  */
-import type { AcceptanceCriterion } from "./plan.js";
+import { visibleCriteria, type AcceptanceCriterion } from "./plan.js";
 import { citation } from "./provenance.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { catalogTaskContract, type CatalogTaskContract, type TaskLookupResult } from "./task-lookup.js";
 
 /** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not.
@@ -36,7 +37,7 @@ export function taskRecordDelivery(contract: TaskRecordContract | undefined): "p
 
 export function renderTaskRecordContext({ taskId, recordPath, criteria = [], contract }: TaskRecordContextInput): string {
   if (contract !== undefined && taskRecordDelivery(contract) === "inline") return inlineContract(taskId, contract);
-  if (!recordPath) return "";
+  if (!recordPath) return absentRecord(taskId, criteria);
   const rendered = criteria.map(
     (c, i) => `    (${String.fromCharCode(97 + i)}) ${c.claim}\n        proof: ${c.proof}`,
   );
@@ -45,6 +46,31 @@ export function renderTaskRecordContext({ taskId, recordPath, criteria = [], con
     "rationale and acceptance criteria that recon would otherwise have relayed, and nothing " +
     `else in this prompt contains them. ${citation(`plan#${taskId}`)}` +
     (rendered.length ? `\n    Acceptance criteria, verbatim from that record:\n${rendered.join("\n")}` : "")
+  );
+}
+
+// The two tree-relative record locations, named through the house layout (an empty root keeps them
+// relative, and a reader that finds no override keeps this pure: no I/O, no absolute path).
+const HOUSE_LAYOUT = resolveRepoLayout("", () => undefined);
+const MONOLITH_LOCATION = HOUSE_LAYOUT.planMonolith;
+const SHARD_LOCATION = `${HOUSE_LAYOUT.planDir}/tasks.d/<id>-<slug>.yaml`;
+
+/**
+ * W1-T15536: the bullet for a record that could not be resolved. Said aloud rather than rendered as
+ * the empty string, so a spec-blind worker knows it is spec-blind. It names no path (the resolver
+ * refused the only one it had) and guesses no filename; the citation sits on the first line and the
+ * criteria, held to the worker-visible ones, follow as non-bullet continuation lines.
+ */
+function absentRecord(taskId: string, criteria: ReadonlyArray<AcceptanceCriterion>): string {
+  const rendered = visibleCriteria([...criteria]).map(
+    (c, i) => `    (${String.fromCharCode(97 + i)}) ${c.claim}\n        proof: ${c.proof}`,
+  );
+  return (
+    `- TASK ${taskId}'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH, so no design, rationale or ` +
+    "acceptance criteria from it are in this prompt. Look for it inside your own worktree, in " +
+    `${MONOLITH_LOCATION} or in ${SHARD_LOCATION}, and read it before you build. ` +
+    `${citation(`plan#${taskId}`)}` +
+    (rendered.length ? `\n    Acceptance criteria, as dispatched:\n${rendered.join("\n")}` : "")
   );
 }
 
