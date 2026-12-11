@@ -19738,7 +19738,7 @@ export interface SweepDeps {
   readLiveStateAtAct?: SweepDeps["readLiveState"];
   /** W1-T11153: the open-PR reader the light pass started from, re-read when a freed lane refills so a PR that
    *  became eligible after the pass-start snapshot is ordered by its own admission key. Absent: the snapshot. */
-  readOpenPrsForRefill?: () => Promise<OpenPrView[]>;
+  readOpenPrsForRefill?: () => Promise<OpenPrView[] & { listReadStartedAtMs?: number }>;
   /** W1-T12535: the tick's whole open-PR snapshot. A light pass counts its review queue depth over it; it still admits
    *  only its own PRs. Absent: the pass's own PRs. */
   snapshotOpenPrs?: readonly OpenPrView[];
@@ -35397,7 +35397,8 @@ function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: n
       step: "sweep.disposed", pr_number: pr.prNumber, pr_url: pr.prUrl, disposition: "wait", acted: false, reason,
       stand_down_reason: reason, head_sha: pr.headSha, in_flight_action: "light-pass-action",
       ...(deps.lightPassScope ? { light_pass_scope: deps.lightPassScope } : {}),
-      snapshot_age_ms: Math.max(0, nowMs - (deps.snapshotPublishedAtMs ?? nowMs)) }); // W1-T9743
+      snapshot_age_ms: Math.max(0, nowMs - (deps.snapshotPublishedAtMs ?? nowMs)), // W1-T9743
+      list_age_ms: deps.listReadStartedAtMs === undefined ? null : Math.max(0, nowMs - deps.listReadStartedAtMs) });
   }
   const byDisposition = ZERO_COUNTS();
   byDisposition.wait = 1;
@@ -36279,6 +36280,7 @@ async function runSweepLightPassCore(
   const refillDeps = (pr: OpenPrView, release: () => void,
     beforeLightReviewStart?: SweepDeps["beforeLightReviewStart"]): SweepDeps => ({
     ...deps,
+    listReadStartedAtMs: refillListReadStartedAtMs,
     beforeLightReviewStart,
     readOrdinaryReviewWidthAtLaunch,
     sharedMemoryPass: memoryPass,
@@ -36305,12 +36307,14 @@ async function runSweepLightPassCore(
   // W1-T11153: the view the refill tail was last derived from. Every refill re-reads it at refill time
   // and re-derives eligibility and order from it. Refills are bounded by the freed lanes, so the reads are too.
   let refillViewReadAtMs = now;
+  // W1-T15341: a refilled PR's row ages the list it was refilled from, not the pass's first list.
+  let refillListReadStartedAtMs = deps.listReadStartedAtMs;
   let refillViewUnreadable = false;
   const refilledHeads = new Set<string>();
   const refreshRefillTail = async (): Promise<void> => {
     // After one failed read this pass keeps the older view rather than retrying GitHub once per refill.
     if (!deps.readOpenPrsForRefill || refillViewUnreadable) return;
-    let fresh: OpenPrView[];
+    let fresh: Awaited<ReturnType<NonNullable<SweepDeps["readOpenPrsForRefill"]>>>;
     try {
       fresh = await deps.readOpenPrsForRefill();
     } catch (error) {
@@ -36321,6 +36325,7 @@ async function runSweepLightPassCore(
       return;
     }
     refillViewReadAtMs = deps.now ? deps.now() : systemClock.now();
+    refillListReadStartedAtMs = fresh.listReadStartedAtMs;
     const freshViews = fresh.map(pr => completedRefusalRetryView(
       promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, refillViewReadAtMs), selectionPrior));
     const refillCandidates = freshViews.filter((pr) => {

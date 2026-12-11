@@ -844,6 +844,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
   }
 
   let openPrs: OpenPrView[];
+  const listReadStartedAtMs = systemClock.now();
   const planFilingFileCache = createPlanFilingFileCache();
   const onPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   try {
@@ -907,6 +908,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
       runId,
       log,
       dryRun,
+      listReadStartedAtMs,
       inFlightTaskIds: new Set(liveInflightRuns(inflightDir).map((r) => r.taskId)),
       staleGateWorkflowsByPr,
       updatedForWorkflow,
@@ -1236,6 +1238,8 @@ export function buildSweepHook(
           self, selfRoot: repoRoot, configRoot: config.root, checkoutRoot: targetCheckoutRoot,
         }));
       const ciGateSource = await ciGateSourceRead;
+      // W1-T15341: a served tick read names its own list's read start; a list this pass reads itself starts here.
+      const listReadStartedAtMs = tickRead ? tickRead.openPrListReadStartedAtMs : systemClock.now();
       const openPrs = tickRead ? structuredClone(tickRead.openPrViews) : await prelude.time("open_pr_views", () =>
         buildOpenPrViewsAsync(owner, repo, ledgerPath, {
           ciGateSource, log,
@@ -1327,6 +1331,7 @@ export function buildSweepHook(
               readMainPlan: resolvedReadMainPlan, ciGateSource, log },
           }),
           ...(servedAtMs !== undefined ? { snapshotPublishedAtMs: servedAtMs } : {}),
+          ...(listReadStartedAtMs !== undefined ? { listReadStartedAtMs } : {}),
           markPrelude: prelude.mark,
           ledgerPath,
           runId,
@@ -1617,7 +1622,8 @@ export function buildSweepLightHook(
         const requeueOnlyPrs = reviewOnly ? [] : passPrs.filter((pr) => blockedFixableIsRequeueOnly(pr));
         const requeueNumbers = new Set(requeueOnlyPrs.map((pr) => pr.prNumber));
         const restPrs = passPrs.filter((pr) => !requeueNumbers.has(pr.prNumber));
-        const common = { ...effects, ledgerPath, runId, log, reviewerCodeRecovery, updateBranch: undefined, lightTickId };
+        const common = { ...effects, ledgerPath, runId, log, reviewerCodeRecovery, updateBranch: undefined, lightTickId,
+          listReadStartedAtMs: first.readStartedAtMs };
         const scopeDeps = reviewOnlyLightPassDeps(scope);
         // W1-T528: branch updates belong to the whole-snapshot selection, never this per-PR fan-out.
         const passes: Array<Promise<unknown>> = [runSweepLightPass(restPrs, {
@@ -1638,7 +1644,9 @@ export function buildSweepLightHook(
           readOpenPrsForRefill: async () => {
             const owned = new Set(restPrs.map((pr) => pr.prNumber));
             const snapshot = new Set(openPrs.map((pr) => pr.prNumber));
-            return (await readViews("refill")).views.filter((pr) => owned.has(pr.prNumber) || !snapshot.has(pr.prNumber));
+            const { views, readStartedAtMs } = await readViews("refill");
+            return Object.assign(views.filter((pr) => owned.has(pr.prNumber) || !snapshot.has(pr.prNumber)),
+              { listReadStartedAtMs: readStartedAtMs });
           },
           rereadPrAtAct: effects.rereadPrAtAct ?? buildRereadPrAtAct(owner, repo, ledgerPath, {
             fetchAsync: readSweepPrAtAct,

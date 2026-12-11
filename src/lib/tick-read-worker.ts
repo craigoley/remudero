@@ -350,9 +350,11 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     generationClock++;
     github.resetFailureFlags?.();
     let openPrRows: OpenPrRest[] | undefined;
+    let openPrListReadStartedAtMs: number | undefined;
     let openPrError: string | undefined;
     if (purpose !== "catalog-reselection") {
       await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
+      openPrListReadStartedAtMs = systemClock.now();
       try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate); }
       catch (error) {
         openPrError = String(error);
@@ -464,6 +466,8 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     return { plan, projection: [...projection], openBranches, openPrRows, openPrViews, openPrError, creditUpdates,
       creditCandidates, escalationCandidates, escalationIntake, boardItems,
       staleGateWorkflowsByPr, behindMainByPr, baseChangedFilesByPr, mergedFixPrNumbers, postFixCiFailuresByPr, closedPrs, projectionPhases,
+      // W1-T15341: the list's own read start; the generation's publish time dates the whole read, not the list.
+      ...(openPrListReadStartedAtMs !== undefined ? { openPrListReadStartedAtMs } : {}),
       readStageMs };
   };
 }

@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import type { Config } from "#src/lib/config.js";
+import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import { createTickReadProducer, type TickReadFacts } from "#src/lib/tick-read-worker.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { buildSweepHook, buildSweepLightHook } from "#test/helpers/run-task-test.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
@@ -50,4 +59,89 @@ test("W1-T15341 criterion 3: list_age_ms exceeds snapshot_age_ms by the list-rea
   const published = NOW - 100_000;
   const row = await disposedRow({ listReadStartedAtMs: listStart, snapshotPublishedAtMs: published });
   assert.equal(Number(row.list_age_ms) - Number(row.snapshot_age_ms), published - listStart);
+});
+
+// ── the production passes ─────────────────────────────────────────────────────────────────────────
+
+const EMPTY_PLAN = { tasks: [], byId: new Map() };
+
+/** A throwaway root with every `gh` read answered `[]`. */
+function passRoot(t: TestContext): { root: string; ledgerPath: string } {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15341-`));
+  mkdirSync(join(root, "state"));
+  const shim = ghShim([{ when: "", stdout: "[]" }], { kind: "t15341-gh" });
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${shim.dir}:${oldPath ?? ""}`;
+  t.after(() => {
+    process.env.PATH = oldPath;
+    rmSync(shim.dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+  return { root, ledgerPath: join(root, "state", "ledger.ndjson") };
+}
+
+const waitingPr = (): OpenPrView => ({ ...pr(), reviewState: "none", checksState: "pending",
+  lastActivityAt: new Date().toISOString(), createdAt: new Date().toISOString() });
+
+function tickFacts(over: Record<string, unknown>): TickReadFacts & { servedPublishedAtMs: number } {
+  return { plan: EMPTY_PLAN, openPrViews: [waitingPr()], openPrRows: [], projection: [], creditUpdates: [], creditCandidates: [],
+    escalationCandidates: [], boardItems: [], staleGateWorkflowsByPr: new Map(), behindMainByPr: new Map(),
+    baseChangedFilesByPr: new Map(), mergedFixPrNumbers: [], postFixCiFailuresByPr: new Map(), closedPrs: [],
+    ...over } as unknown as TickReadFacts & { servedPublishedAtMs: number };
+}
+
+async function fullPassRow(t: TestContext, over: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const { root, ledgerPath } = passRoot(t);
+  const hook = buildSweepHook("o", "r", { root, claudeBin: "/bin/true" } as Config, ledgerPath, "DAEMON-T15341", EMPTY_PLAN, () => {},
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, async () => tickFacts(over));
+  await hook();
+  const row = readLedgerLines(ledgerPath).find((r) => r.step === "sweep.disposed" && r.pr_number === 10001);
+  assert.ok(row, "the full pass wrote the PR's row");
+  return row;
+}
+
+test("W1-T15341 criterion 1: the daemon's full pass ages its rows from the served tick read's own list read start", async (t) => {
+  const published = Date.now() - 600_000;
+  const row = await fullPassRow(t, { servedPublishedAtMs: published, openPrListReadStartedAtMs: published + 240_000 });
+  // Both ages are read at one write, so their difference is the gap between the two clocks, give or take that write.
+  const gap = Number(row.snapshot_age_ms) - Number(row.list_age_ms);
+  assert.ok(Math.abs(gap - 240_000) < 1_000, JSON.stringify({ snapshot: row.snapshot_age_ms, list: row.list_age_ms }));
+  const unstamped = await fullPassRow(t, { servedPublishedAtMs: published });
+  assert.equal(unstamped.list_age_ms, null, "a tick read that names no list read start is never given its publish time");
+});
+
+test("W1-T15341 criterion 1: the daemon's light pass ages its rows from the list it decided from", async (t) => {
+  const { root, ledgerPath } = passRoot(t);
+  const served = Object.assign(Promise.resolve([waitingPr()]), { servedReadStartedAtMs: Date.now() - 180_000 });
+  const hook = buildSweepLightHook("o", "r", { root } as never, ledgerPath, "LIGHT-T15341", EMPTY_PLAN, () => {}, undefined,
+    () => false, () => EMPTY_PLAN, undefined, undefined, {
+      openPrViews: () => served, readCompare: async () => ({ ahead_by: 0, files: [] }),
+    });
+  await hook({ reviewOnly: true, scope: "idle" });
+  const row = readLedgerLines(ledgerPath).find((r) => r.step === "sweep.disposed" && r.pr_number === 10001);
+  assert.ok(row, "the light pass wrote the PR's row");
+  const age = Number(row.list_age_ms);
+  assert.ok(age >= 180_000 && age < 240_000, `list_age_ms ${String(row.list_age_ms)}`);
+});
+
+test("W1-T15341 criterion 1: the tick read stamps the open-PR list's own read start", async (t) => {
+  const { root, ledgerPath } = passRoot(t);
+  const planYaml = "- {id: A, title: a, repo: r, type: implement, files: [src/a.ts], depends_on: [], status: queued}\n";
+  writeFileSync(join(root, "tasks.yaml"), planYaml);
+  writeFileSync(ledgerPath, "");
+  let listReadAtMs: number | undefined;
+  const produce = createTickReadProducer({ owner: "o", repo: "r", config: { root, claudeBin: process.execPath }, ledgerPath, checkoutRoot: root } as never, {
+    fetchAsync: async (args) => {
+      if (args.join(" ").includes("state=open")) listReadAtMs ??= Date.now();
+      return [];
+    },
+  });
+  const before = Date.now();
+  const facts = await produce({ plan: loadPlanFromYaml(planYaml, "tasks.yaml") });
+  const stamped = facts.openPrListReadStartedAtMs;
+  assert.ok(listReadAtMs !== undefined, "the control saw the list read");
+  assert.ok(stamped !== undefined && stamped >= before && stamped <= listReadAtMs, `${before} <= ${stamped} <= ${listReadAtMs}`);
+  const reselection = await produce({ plan: loadPlanFromYaml(planYaml, "tasks.yaml"), purpose: "catalog-reselection" });
+  assert.equal(reselection.openPrListReadStartedAtMs, undefined, "a read that skips the list names no list read start");
 });
