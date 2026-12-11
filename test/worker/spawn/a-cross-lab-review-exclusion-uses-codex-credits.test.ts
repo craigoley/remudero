@@ -107,6 +107,10 @@ test("W1-T16623 criterion 1: a cross-lab reviewer exclusion of claude is honoure
 });
 
 test("W1-T16623 criterion 2: any other exclusion keeps subscriptions before credits, and no spendable credits keeps the fallback", async () => {
+  // Control: the same capacities WITH the cross-lab mark go to codex credits, so each unmarked result below is the
+  // subscriptions-first rule at work, not an input where codex was never an alternative.
+  const withMark = selectWorkerProviderWithExclusions([claudeAt(40), codexOnCredits()], policy, 0.5, ["claude"], undefined, true);
+  assert.equal(withMark.selection.provider, "codex");
   // A caller's exclusion (re-admission, sticky reviewer) is unchanged: claude's subscription wins and the exclusion is unhonoured.
   const caller = selectWorkerProviderWithExclusions([claudeAt(40), codexOnCredits()], policy, 0.5, ["claude"]);
   assert.equal(caller.selection.provider, "claude");
