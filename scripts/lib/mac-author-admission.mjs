@@ -93,6 +93,29 @@ export function macAuthorMemoryNeed({stage, selection, workers} = {}) {
   return {row, workers: times, peakBytes: measured.peakBytes * times, swapGrowthBytes: measured.swapGrowthBytes * times};
 }
 
+/**
+ * W1-T16665: the width inputs the affected-tests admission will judge, so the budget sizes its workers with them.
+ * hostBudget priced a Mac test stage at TEST_FILE_PEAK_BYTES (512 MiB) a worker over a headroom that counts purgeable
+ * and speculative pages; admission then priced the same workers at the measured row over free+inactive only, and
+ * refused the whole stage (7 workers, 12.7 GB, against 6.8 GB) when 3 would have run. Off darwin, or for a selection
+ * with no measured row, undefined: the budget is unchanged. A sample that cannot be read returns `unavailable` and
+ * leaves the budget unchanged too: the admission's own read then refuses or admits as it does today.
+ */
+export function macAuthorTestSizing({selection, platform = process.platform, sample = readMacMemorySample} = {}) {
+  if (platform !== 'darwin') return undefined;
+  const need = macAuthorMemoryNeed({stage: 'affected-tests', selection, workers: 1});
+  if (!need) return undefined;
+  let headroomBytes;
+  try {
+    headroomBytes = sample().freePlusInactiveBytesApprox;
+  } catch (error) {
+    return {row: need.row, perWorkerBytes: need.peakBytes, unavailable: error.message};
+  }
+  if (!Number.isSafeInteger(headroomBytes) || headroomBytes < 0)
+    return {row: need.row, perWorkerBytes: need.peakBytes, unavailable: 'invalid VM headroom'};
+  return {row: need.row, perWorkerBytes: need.peakBytes, headroomBytes};
+}
+
 /** What a refusal says about the reserve it applied: the basis, the measured row and peak behind it. */
 function reserveRecord(reserve) {
   return {basis: reserve.basis, row: reserve.row, measuredPeakBytes: reserve.measuredPeakBytes};
