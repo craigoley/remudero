@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/grep-proof-retirements.md",
+      "title": "Grep-proof retirements — which commit closed each task",
+      "summary": "A read-only report over origin/main at `3cc9c5a1c5` (W1-T15610). It covers every task that",
+      "grepHint": "Grep-proof retirements — which commit closed each task"
+    },
+    {
       "path": "docs/audits/head-identity-gate-open-plan-pr-exposure.md",
       "title": "Open plan PR exposure to head-identity-gate (W1-T9376)",
       "summary": "The October 20, 2026 snapshot contains one qualifying open PR, #13008. It is not exposed to the historical synthetic-merge checkout failure; its observed gate…",
