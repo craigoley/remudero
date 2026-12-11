@@ -1045,6 +1045,12 @@ function baseFileReader(execFile, baseRef) {
   };
 }
 
+/** W1-T15755: every tracked JSON fixture under test/fixtures. `git ls-files` matches `*` across `/`
+ *  without glob magic, so this reaches nested fixture folders as well as the top one. */
+export function listTrackedFixtureJson(execFile = execFileSync) {
+  return execFile("git", ["ls-files", "test/fixtures/*.json"], { encoding: "utf8" }).split("\n").filter(Boolean);
+}
+
 let gateGardener;
 
 /** W1-T9565: the gardener loads as ESM, lazily and once. tsx/cjs/api's require compiled it and its src graph
@@ -1082,10 +1088,15 @@ export async function main({
   runSuite,
   runSuites,
   repoRoot = process.cwd(),
+  // W1-T15755: the JSON fixtures a test loads. A separate seam, not a second `execFile` call: the
+  // existing suite pins `main`'s exact git call list, and an injected `execFile` is a test world
+  // whose JSON tree is not the checkout's, so only the real `execFileSync` lists the checkout's.
+  listFixtureJson = () => (execFile === execFileSync ? listTrackedFixtureJson(execFile) : []),
 } = {}) {
   assertAged();
   assertComplete();
-  const files = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const tsFiles = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const files = [...tsFiles, ...listFixtureJson().filter((f) => !tsFiles.includes(f))];
   // The threshold comes from the policy the sweep actually loads, never a copy of the number here.
   const policy = JSON.parse(execFile("node", ["--import", "tsx", "-e", "import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));"], { encoding: "utf8" }));
   // Default to origin/main rather than requiring a workflow change to pass it: CI checks out with
