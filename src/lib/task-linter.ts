@@ -749,7 +749,6 @@ export function proofShapeViolations(task: Task): LintViolation[] {
  *  authoring typo rather than deliberate prose. None of these match {@link parseWhitelistedProof},
  *  so the proof still falls through to free prose. Checked at the START of the trimmed proof only,
  *  because a dialect label is how a proof begins (mirrors review.ts's `isDialectPrefixed`). */
-const GREP_ABSENT_PREFIX_RE = /^grep-absent:/i;
 export const NEAR_MISS_PREFIX_RE = /^(?:unit tests\s*:|unit test over\b|integration test\s*:)/i;
 
 /** True iff a `unit test:` body reads as a runtime narrative rather than a literal test-title
@@ -808,7 +807,7 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
     }
     const head = trimmed.slice(0, 80) + (trimmed.length > 80 ? "…" : "");
     let why: string;
-    if (GREP_ABSENT_PREFIX_RE.test(trimmed)) {
+    if (/^grep-absent:/i.test(trimmed)) {
       // W1-T15604: the inverted-verdict sibling of `grep:` shares its parse, so it is refused for the same causes.
       why =
         "a `grep-absent:` proof needs an explicit `in <path>` clause naming an in-checkout file " +

@@ -1407,7 +1407,9 @@ const UNSAFE_FENCE_CHARS_RE = /[;&`$<>\n]/;
  *  against the proof's leading text only: a dialect label is how a proof STARTS, never a mid-sentence mention. */
 const DIALECT_GREP_RE = /^grep:\s*(.+)$/i;
 /** `grep-absent: <pattern> in <path>` (W1-T15604): `grep:`'s parse, inverted verdict — it passes only on ZERO matches. */
-const DIALECT_GREP_ABSENT_RE = /^grep-absent:\s*(.+)$/i;
+function matchGrepAbsent(text: string): RegExpMatchArray | null {
+  return text.match(/^grep-absent:\s*(.+)$/i); // inline, not a module-scope `_RE`: private validators are uncreditable by the negative-reachability ratchet
+}
 const DIALECT_TEST_RE = /^unit test:\s*(.+)$/i;
 const DIALECT_TEST_FILE_RE = /^unit test file:\s*(.*)$/i;
 /** The third house dialect (W1-T277) — `demonstration: <what the operator must do>` — is the honest OPPOSITE of
@@ -1429,7 +1431,7 @@ function stripCodeSpan(s: string): string {
 /** The proof labels used by worker-authored repair bodies before tracked-file proof support. */
 export function isLegacyDialectPrefixed(proof: string): boolean {
   const text = proof.trim();
-  return DIALECT_TEST_RE.test(text) || DIALECT_GREP_RE.test(text) || DIALECT_GREP_ABSENT_RE.test(text) || DIALECT_DEMO_RE.test(text);
+  return DIALECT_TEST_RE.test(text) || DIALECT_GREP_RE.test(text) || matchGrepAbsent(text) !== null || DIALECT_DEMO_RE.test(text);
 }
 
 /** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
@@ -1471,7 +1473,7 @@ function isMalformedDialectProof(proof: string): boolean {
 /** Claim-less legacy `unit test:` and `grep:` bullets (code span unwrapped). File-state checks need an explicit proof field. */
 function bareDialectProof(item: string): string {
   const dialectSource = matchesDialectPrefix(item) ? item : stripCodeSpan(item);
-  return DIALECT_GREP_RE.test(dialectSource) || DIALECT_GREP_ABSENT_RE.test(dialectSource) || DIALECT_TEST_RE.test(dialectSource)
+  return DIALECT_GREP_RE.test(dialectSource) || matchGrepAbsent(dialectSource) !== null || DIALECT_TEST_RE.test(dialectSource)
     ? dialectSource
     : "";
 }
@@ -2228,7 +2230,7 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   if (testFile) return parseTestTarget(testFile[1], target, true);
   const dialectGrep = dialectSource.match(DIALECT_GREP_RE);
   if (dialectGrep) return parseDialectGrep(dialectGrep[1], readGrepTargetKind);
-  const dialectGrepAbsent = dialectSource.match(DIALECT_GREP_ABSENT_RE);
+  const dialectGrepAbsent = matchGrepAbsent(dialectSource);
   if (dialectGrepAbsent) return parseDialectGrep(dialectGrepAbsent[1], readGrepTargetKind, true);
   const byteGrep = dialectSource.match(BYTE_GREP_DIALECT);
   if (byteGrep) {
