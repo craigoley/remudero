@@ -69,6 +69,9 @@ export interface HeadWriteHoldOpts {
   env?: NodeJS.ProcessEnv;
   /** Fields the row carries beside the holder (repo, pr_number, ref). */
   fields?: Record<string, unknown>;
+  /** W1-T16615: the run ids of the review that is itself asking for this write, after posting its verdict. A hold
+   *  carrying one of them is that review's own, so it never makes its own post-verdict write wait. */
+  ownReviewRunIds?: readonly string[];
 }
 
 /** A write is held when a live review holds the head it would replace: the holder, or the unreadable reason. */
@@ -127,7 +130,8 @@ export function decideHeadWrite(
   let hold: HeadWriteHold | undefined;
   if ("unreadable" in listed) hold = { unreadable: listed.unreadable };
   else {
-    const holder = listed.holds.find((record) => matchesTarget(record, target));
+    const own = new Set(opts.ownReviewRunIds ?? []);
+    const holder = listed.holds.find((record) => matchesTarget(record, target) && !own.has(record.run_id));
     if (holder) hold = { holder };
   }
   if (!hold) return undefined;
@@ -149,4 +153,9 @@ export function decideHeadWrite(
 /** {@link liveHeadHolds} then {@link decideHeadWrite}, for a writer that knows its target before it reads anything. */
 export function headWriteHeldByReview(target: HeadWriteTarget, opts: HeadWriteHoldOpts): HeadWriteHold | undefined {
   return decideHeadWrite(liveHeadHolds(opts), target, opts);
+}
+
+/** W1-T16615: the run ids a posting review holds its head under: its own run, and the sweep attempt the daemon holds for it. */
+export function reviewOwnRunIds(runId: string, reviewAttemptId?: string): string[] {
+  return reviewAttemptId === undefined || reviewAttemptId === runId ? [runId] : [runId, reviewAttemptId];
 }
