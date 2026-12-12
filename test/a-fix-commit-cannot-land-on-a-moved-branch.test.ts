@@ -27,7 +27,7 @@ function fixture() {
   return { repo, priorHeadSha };
 }
 
-test("W1-T4072: a branch moved during the round refuses the commit and names both heads", () => {
+test("W1-T4072: a branch moved during the round refuses the commit and names both heads", async () => {
   const { repo, priorHeadSha } = fixture();
   const operator = repo.addWorktree(join(repo.dir, "operator"), "operator");
   operator.git("commit", "--allow-empty", "-qm", "operator moved");
@@ -35,7 +35,7 @@ test("W1-T4072: a branch moved during the round refuses the commit and names bot
   operator.git("symbolic-ref", "HEAD", ref);
   writeFileSync(join(repo.dir, "declared.txt"), "fixed\n");
   const rows: Row[] = [];
-  const count = harnessCommitForShellLessWorker({
+  const count = await harnessCommitForShellLessWorker({
     harnessOwnsGit: true, commitCount: 0, worktreePath: repo.dir,
     report: `COMMIT_MESSAGE: ${message}`, declaredPaths: ["declared.txt"],
     priorHeadSha, branch, log: (step, extra) => rows.push({ step, ...extra }), say: () => {},

@@ -130,12 +130,12 @@ test("W1-T5386: only the task's own title proof grants the exception", () => {
   }
 });
 
-test("W1-T5386: the harness forwards acceptance and reports proof-matched tests on the commit row", () => {
+test("W1-T5386: the harness forwards acceptance and reports proof-matched tests on the commit row", async () => {
   const repo = fixture();
   try {
     write(repo, "test/new.test.ts");
     const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-    const count = harnessCommitForShellLessWorker({
+    const count = await harnessCommitForShellLessWorker({
       harnessOwnsGit: true, commitCount: 0,
       report: "REPORT\nCOMMIT_MESSAGE: test(worker): add own proof",
       worktreePath: repo.dir, declaredPaths: ["src/feature.ts"], acceptance,

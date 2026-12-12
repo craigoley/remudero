@@ -50,13 +50,13 @@ test("W1-T10064: an existing test file is never rewritten by the harness commit"
   assert.equal(result.aliasRewrite, undefined);
 });
 
-test("W1-T10064: an unresolved specifier is left and named on the commit row", () => {
+test("W1-T10064: an unresolved specifier is left and named on the commit row", async () => {
   const repo = seeded();
   const text = `${RELATIVE}import pkg from "${UP}/package.json" with { type: "json" };\n`;
   writeFileSync(join(repo.dir, "test/pkg.test.ts"), text);
   const rows: { step: string; extra?: Record<string, unknown> }[] = [];
 
-  harnessCommitForShellLessWorker({
+  await harnessCommitForShellLessWorker({
     harnessOwnsGit: true, commitCount: 0, report: "REPORT\nCOMMIT_MESSAGE: test: add pkg", worktreePath: repo.dir,
     declaredPaths: ["test/pkg.test.ts"], log: (step, extra) => rows.push({ step, extra }), say: () => {},
   }, { ahead: () => 1 });
