@@ -77,6 +77,48 @@ const gunzipAsync = promisify(nodeGunzip);
  * NDJSON rows from a byte stream, split on LF only (a CR before it is dropped): `node:readline` also
  * breaks on U+2028/U+2029 (Node 24), splitting a valid row into two damaged ones.
  */
+export interface LedgerArchiveTruncation {
+  step: "ledger.archive_truncated";
+  archive: string;
+  rows_read: number;
+  decompressed_offset: number;
+  compressed_bytes: number;
+  error: string;
+}
+
+let archiveTruncationSink: ((row: LedgerArchiveTruncation) => void) | undefined;
+const reportedArchiveTruncations = new Set<string>();
+
+export function installLedgerArchiveTruncationSink(sink: (row: LedgerArchiveTruncation) => void): () => void {
+  const previous = archiveTruncationSink;
+  archiveTruncationSink = sink;
+  return () => { archiveTruncationSink = previous; };
+}
+
+function reportArchiveTruncation(path: string, rowsRead: number, decompressedOffset: number, compressedBytes: number,
+  code: string): void {
+  const sink = archiveTruncationSink;
+  if (sink === undefined) return;
+  const key = `${path}\0${compressedBytes}`;
+  if (reportedArchiveTruncations.has(key)) return;
+  reportedArchiveTruncations.add(key);
+  try {
+    sink({ step: "ledger.archive_truncated", archive: basename(path), rows_read: rowsRead,
+      decompressed_offset: decompressedOffset, compressed_bytes: compressedBytes, error: code });
+  } catch (error) {
+    reportedArchiveTruncations.delete(key);
+    process.stderr.write(`ledger.archive_truncated: ${basename(path)} lost rows after ${rowsRead}; the report failed: ${
+      error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+async function* countedBytes(input: AsyncIterable<Buffer>, onChunk: (bytes: number) => void): AsyncGenerator<Buffer> {
+  for await (const chunk of input) {
+    onChunk(chunk.length);
+    yield chunk;
+  }
+}
+
 export async function* ndjsonLines(input: AsyncIterable<Buffer | string>, maxRowBytes = Infinity,
   rowLimitError: () => Error = () => new RangeError("ledger-row-byte-bound"),
   /** W1-T14473: given, a row over `maxRowBytes` (up to its LF) is dropped and reported, not the end of the stream. */
@@ -684,6 +726,9 @@ export async function* openLedgerUnion(
     let lastLineStartOffset = liveBytes;
     let lastLiveByte: number | undefined;
     let liveIno: number | undefined;
+    let zlibCode: string | undefined;
+    let compressedBytes = 0;
+    let decompressedBytes = 0;
     const stored = lineStore !== undefined && entry.path !== livePath ? await lineStore.get(entry) : undefined;
     const captured: string[] | undefined = lineStore !== undefined && entry.path !== livePath && stored === undefined ? [] : undefined;
     try {
@@ -714,16 +759,21 @@ export async function* openLedgerUnion(
           gunzip?.destroy(error);
         });
         gunzip = entry.form === "gzip" ? createGunzip() : undefined;
-        if (gunzip) gunzip.once("error", () => {
+        if (gunzip) gunzip.once("error", (error: NodeJS.ErrnoException) => {
           archiveUnread = true;
+          if (typeof error?.code === "string" && error.code.startsWith("Z_")) zlibCode = error.code;
         });
+        if (gunzip) source.on("data", (chunk: Buffer | string) => { compressedBytes += chunk.length; });
         input = gunzip ? source.pipe(gunzip) : source;
         if (opts.signal) {
           addAbortSignal(opts.signal, source);
           if (gunzip) addAbortSignal(opts.signal, gunzip);
         }
         const skip = opts.rotationStartOffset?.name === basename(entry.path) ? opts.rotationStartOffset.offset : 0;
-        lines = ndjsonLines(skip > 0 ? skipBytes(input, skip) : input,
+        const decoded: AsyncIterable<Buffer> = gunzip
+          ? countedBytes(input as AsyncIterable<Buffer>, (bytes) => { decompressedBytes += bytes; })
+          : input as AsyncIterable<Buffer>;
+        lines = ndjsonLines(skip > 0 ? skipBytes(decoded, skip) : decoded,
           opts.exactDedupe?.maxRowBytes ?? Infinity, exact?.rowLimitError,
           opts.onOversizedRow && (() => {
             rowOrdinal += 1;
@@ -796,6 +846,9 @@ export async function* openLedgerUnion(
       archiveUnread = true;
     } finally {
       if (entry.path !== livePath && archiveUnread) opts.onUnreadArchive?.(entry.path);
+      if (zlibCode !== undefined && (opts.signal === undefined || !opts.signal.aborted)) {
+        reportArchiveTruncation(entry.path, rowOrdinal, decompressedBytes, compressedBytes, zlibCode);
+      }
       if (entry.path === livePath && archiveUnread) opts.onUnreadLive?.(entry.path);
       // Explicit ownership rather than relying only on async-iterator return semantics: timeout,
       // server close and stale-code exit all need the active descriptor and gunzip released before
