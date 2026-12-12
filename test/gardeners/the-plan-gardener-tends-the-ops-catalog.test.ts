@@ -84,7 +84,7 @@ test("W1-T14642 criterion 2: a queued ops task whose dependency is retired is re
   assert.equal(ops.inputs.length, 1);
   assert.equal(ops.inputs[0]!.relPath, "plan/tasks.d/OPS-T1-x.yaml");
   assert.match(ops.inputs[0]!.content, /^ {2}status: blocked\n {2}retirement: retired\n {2}# plan gardener: retire OPS-T1 — It depends on W1-T1, which will never be built\.$/m);
-  assert.equal(ops.inputs[0]!.proof, "grep: plan gardener: retire OPS-T1 in plan/tasks.d/OPS-T1-x.yaml");
+  assert.equal(ops.inputs[0]!.proof, "grep: ^  retirement: retired$ in plan/tasks.d/OPS-T1-x.yaml");
 });
 
 test("W1-T14642 criterion 2: a queued task that depends on an id neither catalog holds is retired", () => {

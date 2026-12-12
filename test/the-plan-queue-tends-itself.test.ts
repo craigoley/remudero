@@ -130,7 +130,7 @@ test("W1-T4111: a duplicate queued task is folded into the older one", () => {
   assert.deepEqual(landed[0]!.paths, ["plan/tasks.d/W1-T10-x.yaml"]);
   const folded = readFileSync(join(root, "plan", "tasks.d", "W1-T10-x.yaml"), "utf8");
   assert.match(folded, /^ {2}status: blocked\n {2}retirement: withdrawn\n {2}# plan gardener: merge W1-T10 into W1-T9 — /m);
-  assert.match(landed[0]!.body, /proof: grep: plan gardener: merge W1-T10 into W1-T9 in plan\/tasks\.d\/W1-T10-x\.yaml/);
+  assert.match(landed[0]!.body, /proof: grep: \^ {2}retirement: withdrawn\$ in plan\/tasks\.d\/W1-T10-x\.yaml/);
   // The folded shard still loads, and the plan now reads it as retired.
   assert.equal(loadPlan(join(root, "plan", "tasks.yaml")).byId.get("W1-T10")?.retirement, "withdrawn");
 });
