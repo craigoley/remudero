@@ -18,6 +18,7 @@ import { ledgerLivePath, ledgerRotationDigests, ledgerRotationEntries, readLedge
 import { readOriginMainSha } from "./inbox.js";
 import { loadPlanFromYaml, newTestPath, type Task } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { planDestinationRepository } from "./plan-destination.js";
 import { readGardenerOrigin } from "./worker-containment.js";
 import { proofResolvabilityViolations } from "./task-linter.js";
 import { machineShardFilingRefusal, machineShardLandingGuard, machineShardLint, renderMachineShard } from "./machine-filing.js";
@@ -973,12 +974,22 @@ export function ciFrictionOrigin(cause: CiFrictionCause): string {
 
 /** What the plan says about every ci-friction cause: each task naming one, with when its build merged. */
 export interface CiFrictionPlanState {
-  tasks: Array<CiFrictionRemedyTask & RetirementDated>;
+  /** `catalog: "destination"` marks a task read from the plan destination's catalog (W1-T13430). */
+  tasks: Array<CiFrictionRemedyTask & RetirementDated & { catalog?: "destination" }>;
   /** Shards naming a ci-friction origin that did not parse, with why. */
   unreadable?: string[];
   /** Set when the fetch failed and the last fetched main was read instead — named, never silent. */
   degraded?: string;
+  /** W1-T13430: present only when this host's plan destination takes tasks: whether its catalog was read. */
+  destination?: CiFrictionDestinationRead;
 }
+
+/** W1-T13430: the plan destination's catalog, read beside the public plan. No field names the private repository. */
+export type CiFrictionDestinationRead =
+  /** `tasks` were added; `duplicates` are ids both catalogs hold, kept as the public record; `degraded` a failed fetch. */
+  | { outcome: "read"; tasks: number; duplicates?: string[]; degraded?: string }
+  /** The catalog could not be read, so no cause is drafted this pass: a missing read is not evidence of an unfiled cause. */
+  | { outcome: "unreadable"; reason: string };
 
 /** Runs git against a checkout and returns stdout. */
 export type CiFrictionGit = (args: string[]) => string;
@@ -1026,7 +1037,8 @@ export function pathTimesFromLog(text: string, pick: "oldest" | "newest"): Map<s
 
 /** Read every task whose `origin:` names a ci-friction cause from `refName`, and when each one's build
  *  merged: the commit whose body carries its `Remudero-Task:` line, else the commit that set it `merged`. */
-export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, refName = "origin/main", onUnreadable: (path: string, reason: string) => void = () => {}): Array<CiFrictionRemedyTask & RetirementDated> {
+export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, refName = "origin/main", onUnreadable: (path: string, reason: string) => void = () => {},
+  catalog: "public" | "destination" = "public"): Array<CiFrictionRemedyTask & RetirementDated> {
   let listed = "";
   try {
     listed = git(["grep", "-l", "-E", "^[[:space:]]*origin:[[:space:]]*[\"']?ci-friction:", refName, "--", shardsDir]);
@@ -1038,7 +1050,8 @@ export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, r
   // Source registration needs a delivery on main's first-parent history. A feature commit's
   // authored time cannot describe its eventual merge; the older remedy credit reader stays intact.
   const builds = new Map<string, Array<{ at: string; revision: string; changed: string[] }>>();
-  for (const block of git(["log", refName, CI_FRICTION_HISTORY_SINCE,
+  // W1-T13430: the destination's history holds filings and status edits, never builds, so it is not walked as builds.
+  if (catalog === "public") for (const block of git(["log", refName, CI_FRICTION_HISTORY_SINCE,
     "--format=%x01%cI%x09%H%x00%B%x00", "--name-only", "--first-parent", "--diff-merges=first-parent", "--max-count=4096"]).split("\x01")) {
     const fields = block.split("\x00");
     if (fields.length !== 3) continue;
@@ -1070,7 +1083,8 @@ export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, r
       tasks.push({ id: task.id, origin: task.origin, status: String(task.status ?? "queued"), retired, files: [...(task.files ?? [])], path, ...(reopensAt ? { reopensAt } : {}) });
     }
   }
-  const merges = bodyCreditedMergeTimes(git, refName, tasks.map(task => task.id));
+  // A destination commit naming a task is its filing, not its build: only its `status: merged` flip dates the build.
+  const merges = catalog === "public" ? bodyCreditedMergeTimes(git, refName, tasks.map(task => task.id)) : new Map<string, string>();
   for (const task of tasks) {
     const mergedAt = merges.get(task.id);
     if (mergedAt) task.mergedAt = mergedAt;
@@ -1087,7 +1101,9 @@ export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, r
     const owner = task.files.find((file) => /^(?:src|scripts)\/[A-Za-z0-9_./-]+\.(?:ts|mjs|js|sh)$/.test(file)
       && !file.endsWith(".test.ts") && !file.split("/").some((part) => part === "." || part === ".."));
     const build = owner ? [...(builds.get(task.id) ?? [])].reverse().find((entry) => entry.changed.includes(owner)) : undefined;
-    if (!owner || !build) {
+    if (catalog === "destination") {
+      task.preventionSource = { state: "unavailable", reason: "destination-catalog-task" };
+    } else if (!owner || !build) {
       task.preventionSource = { state: "unavailable", reason: "no-credited-owning-source-build" };
     } else if (sourceReads >= 32) {
       task.preventionSource = { state: "unavailable", reason: "source-registration-read-cap" };
@@ -1111,7 +1127,7 @@ export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, r
  *  fetch DEGRADES to the last fetched main and says so: the ledger's landed-filing receipts cover what
  *  this gardener itself filed since, and failing the whole pass (74 times on 2026-10-01/02, one
  *  `spawnSync git ETIMEDOUT` each) measured nothing and drafted nothing. */
-export function readCiFrictionPlanState(repoRoot: string, git?: CiFrictionGit): CiFrictionPlanState {
+export function readCiFrictionPlanState(repoRoot: string, git?: CiFrictionGit, catalog: "public" | "destination" = "public"): CiFrictionPlanState {
   const options = { encoding: "utf8" as const, timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } };
   const run: CiFrictionGit = git ?? ((args) => execFileSync("git", ["-C", repoRoot, ...args], options));
   let degraded: string | undefined;
@@ -1119,12 +1135,49 @@ export function readCiFrictionPlanState(repoRoot: string, git?: CiFrictionGit): 
     run(["fetch", "--quiet", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
   } catch (e) {
     // Not an empty plan: the outcome is carried as `degraded`, ledgered, and the last fetched main is read.
-    degraded = `fetch failed (${String((e as Error)?.message ?? e).split("\n")[0]}); read the last fetched origin/main`;
+    // A destination's git error names its private remote and checkout, so its reason names the rule only (W1-T11768).
+    degraded = catalog === "destination" ? "fetch failed; read the last fetched origin/main"
+      : `fetch failed (${String((e as Error)?.message ?? e).split("\n")[0]}); read the last fetched origin/main`;
   }
   const shards = relative(repoRoot, join(resolveRepoLayout(repoRoot).planDir, "tasks.d"));
   const unreadable: string[] = [];
-  const tasks = readCiFrictionPlanTasks(run, shards, "origin/main", (path, reason) => unreadable.push(`${path}: ${reason}`));
+  const tasks = readCiFrictionPlanTasks(run, shards, "origin/main", (path, reason) => unreadable.push(`${path}: ${reason}`), catalog);
   return { tasks, ...(degraded ? { degraded } : {}), ...(unreadable.length > 0 ? { unreadable } : {}) };
+}
+
+/**
+ * W1-T13430: the public plan state plus the ci-friction tasks of the plan destination's catalog, when this host files
+ * new tasks there (`<stateDir>/plan-destination.json` lists `task`). Without that, `plan` is returned as it is and
+ * nothing else is read. The destination is read by {@link readCiFrictionPlanState} on its checkout
+ * (`<config.root>/repos/<name>`), at its fetched main. An id both catalogs hold keeps the public record and is named.
+ * A catalog that cannot be read (an unreadable host file, no checkout, a failed read, a shard that does not parse) is
+ * `unreadable`, so the pass drafts nothing. No reason quotes git, the host file or a path naming the repository.
+ */
+export function withCiFrictionDestinationPlan(plan: CiFrictionPlanState, stateDir: string,
+  read: (checkoutDir: string) => CiFrictionPlanState = (checkoutDir) => readCiFrictionPlanState(checkoutDir, undefined, "destination")): CiFrictionPlanState {
+  const named = planDestinationRepository(stateDir);
+  if (named.outcome === "off" || (named.outcome === "named" && !named.kinds.includes("task"))) return plan;
+  const unreadable = (reason: string): CiFrictionPlanState => ({ ...plan, destination: { outcome: "unreadable", reason } });
+  // The resolver's reason names the host file's path and the rule only.
+  if (named.outcome === "unreadable") return unreadable(named.reason);
+  // A directory with no `.git` of its own would let git read an enclosing repository as the catalog.
+  if (!existsSync(join(named.checkoutDir, ".git"))) return unreadable("the plan destination has no checkout on this host");
+  let destination: CiFrictionPlanState;
+  try {
+    destination = read(named.checkoutDir);
+  } catch {
+    // Not an empty catalog: the pass drafts nothing (`unreadable`). The thrown text is dropped because git's message
+    // names the private remote and checkout path (W1-T11768).
+    return unreadable("the plan destination's catalog could not be read at its fetched main");
+  }
+  if (destination.unreadable?.length) {
+    return unreadable(`${destination.unreadable.length} ci-friction shard(s) of the plan destination's catalog did not parse`);
+  }
+  const publicIds = new Set(plan.tasks.map((task) => task.id));
+  const duplicates = destination.tasks.filter((task) => publicIds.has(task.id)).map((task) => task.id);
+  const added = destination.tasks.filter((task) => !publicIds.has(task.id)).map((task) => ({ ...task, catalog: "destination" as const }));
+  return { ...plan, tasks: [...plan.tasks, ...added], destination: { outcome: "read", tasks: added.length,
+    ...(duplicates.length > 0 ? { duplicates } : {}), ...(destination.degraded ? { degraded: destination.degraded } : {}) } };
 }
 
 /** Whether a job runs on the merge queue's group commit: its workflow declares `merge_group`, and a job
@@ -2026,7 +2079,8 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     };
     const { records, plan, ownerSearch, collected } = timed("unit_collection", () => {
       const records = sources.ledgerRecords();
-      const plan = sources.planState();
+      // W1-T13430: deps.stateDir is the host's `<config.root>/state`, where the plan destination is named.
+      const plan = withCiFrictionDestinationPlan(sources.planState(), deps.stateDir);
       const ownerSearch: CiFrictionOwnerSearch = sources.ownerSearch.pin?.() ?? sources.ownerSearch;
       return { records, plan, ownerSearch, collected: ciFrictionRoundsFromLedger(records) };
     });
@@ -2052,7 +2106,8 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     }
     if (plan.degraded) deps.log("ci-friction.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable) deps.log("ci-friction.plan_shard_unreadable", { shards: plan.unreadable });
-    const { next, ladder } = ciFrictionLadder({
+    if (plan.destination) deps.log("ci-friction.plan_destination", { ...plan.destination });
+    const ladderRead = ciFrictionLadder({
       priced,
       rounds,
       tasks: plan.tasks,
@@ -2062,6 +2117,9 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       ownerSearch,
       nowMs: clock.now(),
     });
+    const { ladder } = ladderRead;
+    // W1-T13430: an unread destination catalog may hold any cause's task, so the ladder prices and reports, and nothing is drafted.
+    const next = plan.destination?.outcome === "unreadable" ? undefined : ladderRead.next;
     const workflowGaps = ownerSearch.workflowGaps?.() ?? [];
     if (workflowGaps.length > 0) deps.log("ci-friction.workflow_ownership_unresolved", { gaps: workflowGaps });
     const registrations = plan.tasks.flatMap((task) => task.preventionSource && !("state" in task.preventionSource) ? [task.preventionSource] : []).slice(0, 32);
