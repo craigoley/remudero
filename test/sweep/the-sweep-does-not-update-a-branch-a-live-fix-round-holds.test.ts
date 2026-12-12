@@ -199,7 +199,7 @@ test("W1-T16666 criterion 2: with no live round the sweep refreshes as before, a
     // A held refresh is taken on the first pass after the round's fix.done.
     const held = world(t, { claim: true });
     await run(held);
-    assert.deepEqual(held.updated, [], `${site}: held while the round runs`);
+    assert.equal(held.updated.length, 0, `${site}: held while the round runs`);
     held.endRound();
     await run(held);
     assert.deepEqual(held.updated.map((u) => [u.prNumber, u.headSha]), [[PR, HEAD]], `${site}: refreshed once the round ended`);
