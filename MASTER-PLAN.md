@@ -3341,6 +3341,9 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   - P25-RATIFICATION-SOURCE: followup:W1-T9267-1795514054103:2026-11-24T10:03:06.744Z:1
 - record-location W1-T14651 (W1-T15149): no task record for W1-T14651 landed. No `plan/tasks.d/*T14651*` file exists at any ref, and `plan/tasks.yaml` has no such `- id:`.
   - task-record-location-is-explicit: the id is carried only by code and fix-up commits (e.g. PR #20737, `src/lib/queue-judge-gardener.ts`); no alternate-named record was found, and none is invented here.
+- record-location W1-T13380 (W1-T14357): the question was raised by the follow-up of run W1-T13380-1795347667660. No task record for W1-T13380 landed: no `plan/tasks.d/*T13380*` file exists at any ref, `plan/tasks.yaml` has no such `- id:`, and `git log --all -S'T13380' -- plan` finds nothing.
+  - t13380-search-keys: the searched id is "W1-T13380" and the run whose follow-up raised the question is "W1-T13380-1795347667660".
+  - t13380-criteria-live-in-code: the id is carried only by commit 9c6614b1f6 (PR #20750, trailer `Remudero-Task: W1-T13380`), whose body holds the criteria (a reviewer start failure is retried once at the current head; a repeating start failure at the same head, body and reviewer code is held and escalated), plus `src/cli/commands/review.ts`, `src/lib/ledger.ts`, `src/lib/sweep.ts` and `test/review/a-review-that-fails-to-start-is-retried-and-does-not-stay-pending.test.ts`. No alternate-named record was found, and none is invented here.
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
