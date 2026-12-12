@@ -172,6 +172,17 @@ test("W1-T14872 a fresh heartbeat holds the claim past the ceiling", async (t) =
   const held = await takeClaim(fresh.ledgerPath, 50);
   assert.equal(held.result.posted, false, "a claim past the 42-minute lock TTL whose reviewer beat a minute ago holds");
   assert.deepEqual(held.posts, []);
+  // The same claim known only from GitHub's status (its claim row is not in this ledger): the beat still holds it.
+  const { path: statusOnly } = writeLedger([...completedReviews(12, 2), beatRow(CLAIM_RUN, HEAD, PR_NUMBER, 50, "claimed"),
+    beatRow(CLAIM_RUN, HEAD, PR_NUMBER, 1, "judge")], { scope: t });
+  const heldFromStatus = await takeClaim(statusOnly, 50);
+  assert.equal(heldFromStatus.result.posted, false, heldFromStatus.result.reason);
+  assert.equal(heldFromStatus.result.heldByRun, CLAIM_RUN);
+  assert.match(String(heldFromStatus.result.reason), /host-independent claim/);
+  const { path: statusOnlySilent } = writeLedger([...completedReviews(12, 2), beatRow(CLAIM_RUN, HEAD, PR_NUMBER, 50, "claimed"),
+    beatRow(CLAIM_RUN, HEAD, PR_NUMBER, 30, "judge")], { scope: t });
+  const control = await takeClaim(statusOnlySilent, 50);
+  assert.equal(control.result.posted, true, `control: a status-only claim whose reviewer went silent is taken over ${control.result.reason}`);
 });
 
 // ── The silence bound ──────────────────────────────────────────────────────────────────────────────────────────────
