@@ -144,6 +144,8 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
   },
   "src/lib/feedback-reconcile.ts": { count: 1, reason: "CHECKOUT: defaultGit reads the repo root (-C root)" },
   "src/lib/feedback.ts": { count: 1, reason: "CHECKOUT: defaultUpstreamGit reads the repo root (-C root)" },
+  // W1-T16367, operator-approved 2026-12-12: hostWorktreeGit pins GIT_WORK_TREE to an existing tree, so it cannot create one.
+  "src/lib/fix-lineage-replay.ts": { count: 1, reason: "SANDBOX CLONE: withLineageWorktree's shared clone of the managed checkout into a fresh disposable directory (cwd: an empty temp root, global and system config /dev/null)" },
   "src/lib/fleet-control.ts": { count: 1, reason: "CHECKOUT: realSharedPauseGitDeps pushes the pause ref from the repo root" },
   "src/lib/fleet-lane.ts": { count: 1, reason: "CHECKOUT: mergedInLastDaySteps reads origin/main in the managed checkout" },
   "src/lib/flow-remedy-gardener.ts": { count: 2, reason: "CHECKOUT: readPlan/ladderGardenSpec read the repo root (-C repoRoot)" },
