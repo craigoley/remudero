@@ -38,7 +38,9 @@ export function ownerOnlyStore(seed, uid, platform = process.platform) {
 }
 
 /** Either owner-only rule makes the owner's own lsof the complete view of a seed. */
-function ownerOnlySeed(seed, uid) { return ownerOnlyHome(seed, uid) || ownerOnlyStore(seed, uid); }
+function ownerOnlySeed(seed, uid, platform = process.platform) {
+  return ownerOnlyHome(seed, uid, homedir(), execFileSync, platform) || ownerOnlyStore(seed, uid, platform);
+}
 
 /** Creates a Linux store directory 0700, or tightens an existing one this account owns, so its
  * seeds pass ownerOnlyStore; a directory another account owns is left as it is. */
@@ -76,17 +78,18 @@ export function attestedOpen(seed, { dir = OPEN_FILE_SCANS, now = Date.now(), ro
   } catch { return undefined; } finally { if (fd !== undefined) closeSync(fd); }
 }
 
-export function seedIsOpen(seed, uid = process.getuid?.(), exec = execFileSync, ownerOnly = ownerOnlySeed, attested = attestedOpen) {
+/** `platform` picks the owner-only rule and the scanner; it is injected only by tests (W1-T16667). */
+export function seedIsOpen(seed, uid = process.getuid?.(), exec = execFileSync, ownerOnly = ownerOnlySeed, attested = attestedOpen, platform = process.platform) {
   // User lsof cannot rule out other accounts unless none of them can enter the seed's home or
   // store directory; a fresh root-owned scan of the store can.
-  if (uid !== 0 && !ownerOnly(seed, uid)) {
+  if (uid !== 0 && !ownerOnly(seed, uid, platform)) {
     const seen = attested(seed);
     if (seen === undefined) throw new Error('administrator open-file scan required (or a seed store only its owner can enter)');
     return seen;
   }
   // stderr is captured, never inherited: macOS lsof warns on several lines about another account's private disk
   // image, and a failed scan reaches its caller only as this error's message (W1-T16224).
-  try { return exec(process.platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof', ['-nP', '+D', seed], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().length > 0; }
+  try { return exec(platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof', ['-nP', '+D', seed], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().length > 0; }
   catch (error) { if (error.status === 1 && !error.stdout?.length && !error.stderr?.length) return false; throw error; }
 }
 
@@ -229,10 +232,10 @@ export function cleanupOwnedScratch(path, { owner, receipt, apply = false, isOpe
  * seeds. The sweep removes only a seed idle six hours, referenced by no checkout and held open by no process (the
  * owner's own lsof in an owner-only store, else a fresh root scan), so the seed just primed always stays. Never
  * fails the prime: the outcome, or the reason it could not run, is one stderr line. */
-export function retireSeedsAfterPrime(root, sweep = sweepDependencySeeds, isOpen = seedIsOpen, report = line => console.error(line)) {
+export function retireSeedsAfterPrime(root, sweep = sweepDependencySeeds, isOpen = seedIsOpen, report = line => console.error(line), platform = process.platform) {
   let line, retired = [];
   try {
-    const results = sweep(root, { apply: true, isOpen });
+    const results = sweep(root, { apply: true, isOpen: seed => isOpen(seed, undefined, undefined, undefined, undefined, platform) });
     retired = results.filter(r => r.action === 'remove').map(r => r.seed);
     // A seed the sweep could not judge (e.g. no open-file scan) is kept; its reason is the line's, not a bare count.
     const reasons = {};
