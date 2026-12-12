@@ -354,7 +354,7 @@ export function translateProbePattern(pattern: string): RegExp {
 /** A `git grep` pathspec glob (`*` crosses `/`, as a git pathspec does) as an anchored RegExp. */
 function pathspecRegExp(spec: string): RegExp {
   if (/[[\\{]/.test(spec)) throw new Error(`snapshot grep cannot translate the pathspec ${spec}`);
-  const body = spec.replace(/[.+^$()|}]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  const body = spec.replace(/[\\.+^$()|}]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
   return new RegExp(`^${body}$`);
 }
 

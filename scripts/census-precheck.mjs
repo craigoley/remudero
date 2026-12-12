@@ -555,23 +555,31 @@ export function listAdmittedCensusMembers(root, run = spawnSync, { snapshotPaths
   const readers = join(root, "src/lib/source-text-readers.ts");
   // W1-T15795: a snapshot run serves the reader census's git seam from the snapshot's own file set (piped on stdin,
   // which no argv limit bounds), so the child spawns no git; any other run reads the checkout through git.
-  const readersGit = snapshotPaths === undefined ? "" :
-    `, r.snapshotReaderGit(JSON.parse(fs.readFileSync(0, "utf8")), (p) => fs.readFileSync(${JSON.stringify(root + "/")} + p, "utf8"))`;
-  const code =
-    `const fs = await import("node:fs"); const m = await import(${JSON.stringify(pathToFileURL(table).href)});` +
-    "const members = m.CENSUS_ADMITTED_MEMBERS.map((x) => ({ testFile: x.testFile, script: x.script, walks: [...(x.walks ?? [])] }));" +
-    (existsSync(readers) ?
-      'if (members.length === 0) throw new Error("the admission table lists no admitted member");' +
-      `const r = await import(${JSON.stringify(pathToFileURL(readers).href)});` +
-      "const readerRuntimePolicy = { floorMs: m.FAST_GATE_CENSUS_REFERENCE_FLOOR_MS, multiple: m.FAST_GATE_CENSUS_RUNAWAY_MULTIPLE," +
-      " remeasureMargin: m.FAST_GATE_CENSUS_REMEASURE_MARGIN };" +
-      'if (![readerRuntimePolicy.floorMs, readerRuntimePolicy.multiple].every((x) => Number.isFinite(x) && x > 0) ||' +
-      ' !(readerRuntimePolicy.remeasureMargin >= 1 && Number.isFinite(readerRuntimePolicy.remeasureMargin))) throw new Error("no measured census runtime policy");' +
-      `members.push(...r.discoverSourceTextReaders(${JSON.stringify(root)}${readersGit}).filter((x) => x.censusShaped && x.walks.length > 0)` +
-      '.map((x) => ({ testFile: x.testFile, script: "", walks: [...x.walks], structural: true, readerRuntimePolicy })));' : "") +
-    "console.log(JSON.stringify(members));";
+  const code = `
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { pathToFileURL } = await import("node:url");
+    const input = JSON.parse(fs.readFileSync(0, "utf8"));
+    const m = await import(pathToFileURL(input.table).href);
+    const members = m.CENSUS_ADMITTED_MEMBERS.map((x) => ({ testFile: x.testFile, script: x.script, walks: [...(x.walks ?? [])] }));
+    if (input.readers) {
+      if (members.length === 0) throw new Error("the admission table lists no admitted member");
+      const r = await import(pathToFileURL(input.readers).href);
+      const readerRuntimePolicy = { floorMs: m.FAST_GATE_CENSUS_REFERENCE_FLOOR_MS, multiple: m.FAST_GATE_CENSUS_RUNAWAY_MULTIPLE,
+        remeasureMargin: m.FAST_GATE_CENSUS_REMEASURE_MARGIN };
+      if (![readerRuntimePolicy.floorMs, readerRuntimePolicy.multiple].every((x) => Number.isFinite(x) && x > 0) ||
+          !(readerRuntimePolicy.remeasureMargin >= 1 && Number.isFinite(readerRuntimePolicy.remeasureMargin))) throw new Error("no measured census runtime policy");
+      const readerGit = input.snapshotPaths === undefined ? undefined :
+        r.snapshotReaderGit(input.snapshotPaths, (p) => fs.readFileSync(path.join(input.root, p), "utf8"));
+      members.push(...r.discoverSourceTextReaders(input.root, readerGit).filter((x) => x.censusShaped && x.walks.length > 0)
+        .map((x) => ({ testFile: x.testFile, script: "", walks: [...x.walks], structural: true, readerRuntimePolicy })));
+    }
+    console.log(JSON.stringify(members));
+  `;
   const options = childOptions(root);
-  if (snapshotPaths !== undefined) options.input = JSON.stringify(snapshotPaths);
+  options.input = JSON.stringify({ root, table,
+    ...(existsSync(readers) ? { readers } : {}),
+    ...(snapshotPaths === undefined ? {} : { snapshotPaths }) });
   const res = run(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code], options);
   assertChildFinished(res, "admission table");
   if (res.status !== 0) {
