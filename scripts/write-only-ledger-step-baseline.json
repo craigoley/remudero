@@ -1394,6 +1394,7 @@
   "recordOnly": {
     "ci-friction.gardener_failed": "The shadow garden records its unreadable-ledger failure for operator diagnosis and retries on a later pass; nothing reads this diagnostic row.",
     "ci-friction.pass": "An audit row for the operator (W1-T13989): it counts the units a ci-friction pass resumed from its journal and the units it ran fresh; nothing decides on it.",
+    "ci-friction.plan_destination": "W1-T13430: one row per pass on a host whose plan destination takes tasks, naming whether the destination catalog was read (tasks added, duplicate ids, a degraded fetch) or was unreadable so the pass drafted nothing; the decision itself is taken from the plan state in the same pass, and nothing reads this diagnostic row.",
     "ci-friction.stage": "W1-T14677: one timing row per ci-friction inventory stage, for the operator to see where a long pass spent its time; nothing decides on it",
     "ci_judge.reused": "PR-unfiled ci-judge reuse: an audit row that a prior verdict was reposted for an unchanged patch id; the verdicts file carries the state, and nothing decides on the row.",
     "ci_judge.skipped": "PR-unfiled ci-judge reuse: an audit row that a full floor was posted without a model call; the posted status carries the verdict, and nothing decides on the row.",
