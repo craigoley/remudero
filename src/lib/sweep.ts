@@ -10375,6 +10375,50 @@ export function supersededRedsNowPassing(rollup: readonly RollupCheckEntry[]): s
     .filter((name) => latest.filter((c) => (c.name ?? c.context ?? "") === name).every((c) => REQUIRED_CHECK_OK.has(state(c))));
 }
 
+/** W1-T14053 — the ledger step a head's one superseded-red refresh writes beside `sweep.update_branch.*`. */
+export const SUPERSEDED_RED_REFRESH_STEP = "sweep.superseded_red_refresh";
+
+export type SupersededRedRefreshDecision =
+  | { refresh: true; checks: string[] }
+  | { refresh: false; reason: string };
+
+/**
+ * W1-T14053 — A HEAD HELD ONLY BY A SUPERSEDED FAILED RUN. GitHub's `blocked` verdict still counts a failed run of a
+ * required check on the same sha after a later run of that check passed, so a head the sweep reads as all-green stays
+ * unmergeable until its sha changes ({@link refreshStaleRollupAfterRefusal} repairs it only after an armed merge was
+ * refused). PURE: refresh when (a) GitHub reports `blocked`, (b) every required check's newest run concluded
+ * green on this head, and (c) an older run of one of those checks on the same head concluded FAILURE or CANCELLED.
+ * A newest run that is red, pending or missing, an unreadable rollup or an empty required list refreshes nothing.
+ */
+export function supersededRedRefreshDecision(input: {
+  mergeableState: string | undefined;
+  rollup: readonly RollupCheckEntry[] | undefined;
+  required: readonly string[];
+}): SupersededRedRefreshDecision {
+  if ((input.mergeableState ?? "").toLowerCase() !== "blocked") {
+    return { refresh: false, reason: `GitHub reports ${input.mergeableState ?? "no merge state"}, not blocked` };
+  }
+  const required = [...new Set(input.required.filter((name) => name !== REVIEW_CONTEXT))];
+  if (input.rollup === undefined) return { refresh: false, reason: "this head's rollup is unreadable" };
+  if (required.length === 0) return { refresh: false, reason: "the required check list is empty or unreadable" };
+  const state = (c: RollupCheckEntry) => (c.state ?? c.conclusion ?? c.status ?? "").toUpperCase();
+  const nameOf = (c: RollupCheckEntry) => c.name ?? c.context ?? "";
+  const { latest, superseded } = classifyRollupSupersession(input.rollup);
+  for (const name of required) {
+    const newest = latest.filter((c) => nameOf(c) === name);
+    if (newest.length === 0) return { refresh: false, reason: `required check "${name}" has no run on this head` };
+    if (!newest.every((c) => REQUIRED_CHECK_OK.has(state(c)))) {
+      return { refresh: false, reason: `required check "${name}"'s newest run is not green` };
+    }
+  }
+  const checks = [...new Set(superseded
+    .filter((s) => required.includes(nameOf(s.entry)) && ["FAILURE", "CANCELLED"].includes(state(s.entry)))
+    .map((s) => nameOf(s.entry)))];
+  return checks.length === 0
+    ? { refresh: false, reason: "no older failed run of a required check remains on this head" }
+    : { refresh: true, checks };
+}
+
 /** W1-T4105 — what a fix worker was sent against: the PR head and the check(s) it must fix. */
 export interface FixDispatchSnapshot {
   headSha: string;
@@ -16165,6 +16209,7 @@ export interface ArmedStalledPr {
     | "ready-unknown"
     | "refresh-request" // W1-T7735: a paced board-wide request, consumed one per pass
     | "ratchet-collision" // W1-T9962
+    | "superseded-red" // W1-T14053
     | "task-contract"; // W1-T3830
   /** W1-T5696: the main-side files that made a distance refresh worth its CI run and re-review. */
   matchingBaseFiles?: readonly string[];
@@ -34528,7 +34573,8 @@ async function runSweepPinned(
   // W1-T528 — PRESS THE BUTTON. {@link selectUpdateBranchTarget} picks AT MOST ONE PR from the set
   // just reported and, when the dep is wired, requests GitHub update it. Never a loop, and a
   // conflict is REPORTED and skipped rather than retried this pass.
-  const ratchetRefreshed = new Set(walkEndedEarly ? [] : await runArmedRatchetRejudge(openPrs, deps));
+  const ratchetRefreshed = new Set(walkEndedEarly ? [] : [...await runArmedRatchetRejudge(openPrs, deps),
+    ...await runSupersededRedRefresh(openPrs, deps)]);
   if (!walkEndedEarly && !deps.dryRun && deps.updateBranch) {
     // An overlap judgment cannot override a clearance refusal for this same red head and main.
     // A different identity or a head whose checks are no longer red keeps its ordinary eligibility.
@@ -35315,6 +35361,60 @@ export async function runArmedRatchetRejudge(
     appendLine(deps.ledgerPath, { ...update, step: "sweep.update_branch.attempted" });
     try {
       const outcome = await deps.updateBranch(target);
+      const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, pr, pr.headSha) : {};
+      appendLine(deps.ledgerPath, { ...update, step: `sweep.update_branch.${outcome}`, ...updatedHead });
+    } catch (e) {
+      appendLine(deps.ledgerPath, { ...update, step: "sweep.update_branch.error", error: String((e as Error)?.message ?? e) });
+    }
+    refreshed.push(pr.prNumber);
+  }
+  return refreshed;
+}
+
+/**
+ * W1-T14053 — A BLOCKED HEAD HELD ONLY BY SUPERSEDED FAILED RUNS GETS ONE BRANCH REFRESH. Each open, non-draft PR the
+ * sweep reads as all-green with a passing review, yet GitHub reports `blocked`, is judged by
+ * {@link supersededRedRefreshDecision} against a fresh rollup; a `refresh` answer requests one update-branch through
+ * the shared writer (`via: sweep:superseded-red` on its `branch.update_requested` row). The once-per-head bound is the
+ * `sweep.update_branch.attempted` row ({@link refreshSpentHeads}), so a head that stays blocked afterwards is left to
+ * the paths that escalate it today. Returns the PRs it refreshed.
+ */
+export async function runSupersededRedRefresh(
+  openPrs: readonly OpenPrView[],
+  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "readLedger" | "appendLine" | "dryRun" | "now" |
+    "readCiGateRollup" | "readCiGateRequired" | "readLiveState" | "readCommitParents" | "waitForUpdatedHead" | "fixRoundHoldsBranch">,
+): Promise<number[]> {
+  const { updateBranch, readCiGateRollup } = deps;
+  if (deps.dryRun || !updateBranch || !readCiGateRollup) return [];
+  const candidates = openPrs.filter((pr) => pr.isDraft !== true && pr.mergeableState === "blocked" &&
+    pr.checksState === "green" && pr.reviewState === "success");
+  if (candidates.length === 0) return [];
+  const appendLine = deps.appendLine ?? appendLedger;
+  const ledgerLines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
+  const spent = refreshSpentHeads(ledgerLines);
+  const listed = deps.readCiGateRequired?.() ?? [];
+  const required = listed.length === 0 ? [] : [CI_GATE_CHECK_NAME, ...listed]; // [] is the reader's unreadable answer
+  const refreshed: number[] = [];
+  for (const pr of candidates) {
+    if (spent.has(`${pr.prNumber}@${pr.headSha}`)) continue;
+    let rollup: RollupCheckEntry[] | undefined;
+    try {
+      rollup = await readCiGateRollup(pr);
+    } catch {
+      continue; // an unreadable rollup refreshes nothing; the next pass reads it again
+    }
+    const decision = supersededRedRefreshDecision({ mergeableState: pr.mergeableState, rollup, required });
+    if (!decision.refresh) continue;
+    const target: ArmedStalledPr = { prNumber: pr.prNumber, prUrl: pr.prUrl, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }),
+      headSha: pr.headSha, updateReason: "superseded-red" };
+    if (refreshHeldByFixRound(deps, pr, target, ledgerLines, appendLine, { source: "superseded_red_refresh" })) continue;
+    recordForcedRefresh(deps, pr, "superseded-red");
+    const update = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha,
+      update_reason: "superseded-red", reason: "superseded_red", source: "superseded_red_refresh", superseded_checks: decision.checks };
+    appendLine(deps.ledgerPath, { ...update, step: SUPERSEDED_RED_REFRESH_STEP });
+    appendLine(deps.ledgerPath, { ...update, step: "sweep.update_branch.attempted" });
+    try {
+      const outcome = await updateBranch(target);
       const updatedHead = outcome === "updated" ? await confirmedUpdateHead(deps, pr, pr.headSha) : {};
       appendLine(deps.ledgerPath, { ...update, step: `sweep.update_branch.${outcome}`, ...updatedHead });
     } catch (e) {
