@@ -2,7 +2,7 @@ import { closeSync as nodeCloseSync, createReadStream as nodeCreateReadStream, e
 import { createHash, hash, randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { isMainThread, parentPort, threadId, Worker, workerData, type MessagePort } from "node:worker_threads";
-import { addAbortSignal, type Readable } from "node:stream";
+import { addAbortSignal, Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { pipeline } from "node:stream/promises";
 import { mkdir as nodeMkdir, readFile as nodeReadFile, readdir as nodeReaddir, rename as nodeRename, stat as nodeStat, unlink as nodeUnlink, writeFile as nodeWriteFile } from "node:fs/promises";
@@ -86,10 +86,14 @@ export interface LedgerArchiveTruncation {
   error: string;
 }
 
-let archiveTruncationSink: ((row: LedgerArchiveTruncation) => void) | undefined;
+let archiveTruncationSink: ((row: LedgerArchiveTruncation, source: LedgerArchiveTruncationSource) => void) | undefined;
 const reportedArchiveTruncations = new Set<string>();
 
-export function installLedgerArchiveTruncationSink(sink: (row: LedgerArchiveTruncation) => void): () => void {
+export interface LedgerArchiveTruncationSource { archivePath: string; stateDir: string }
+
+export function installLedgerArchiveTruncationSink(
+  sink: (row: LedgerArchiveTruncation, source: LedgerArchiveTruncationSource) => void,
+): () => void {
   const previous = archiveTruncationSink;
   archiveTruncationSink = sink;
   return () => { archiveTruncationSink = previous; };
@@ -104,7 +108,8 @@ function reportArchiveTruncation(path: string, rowsRead: number, decompressedOff
   reportedArchiveTruncations.add(key);
   try {
     sink({ step: "ledger.archive_truncated", archive: basename(path), rows_read: rowsRead,
-      decompressed_offset: decompressedOffset, compressed_bytes: compressedBytes, error: code });
+      decompressed_offset: decompressedOffset, compressed_bytes: compressedBytes, error: code },
+    { archivePath: path, stateDir: dirname(path) });
   } catch (error) {
     reportedArchiveTruncations.delete(key);
     process.stderr.write(`ledger.archive_truncated: ${basename(path)} lost rows after ${rowsRead}; the report failed: ${
@@ -622,7 +627,8 @@ export function ledgerRawLineProjection(project: (row: Record<string, unknown>) 
 export interface LedgerUnionStreamIO {
   readdirSync: (dir: string) => string[];
   existsSync: (path: string) => boolean;
-  createReadStream: (path: string, options?: { start?: number }) => Readable;
+  createReadStream: (path: string, options?: { start?: number; end?: number }) => Readable;
+  statSync?: (path: string) => { size: number };
   /** Reads the two small producer metadata files; omitted, they stay unclassified (never silently excluded). */
   readFileSync?: (path: string) => Buffer;
 }
@@ -631,6 +637,7 @@ const realLedgerUnionStreamIO: LedgerUnionStreamIO = {
   readdirSync: (dir) => nodeReaddirSync(dir),
   existsSync: (path) => nodeExistsSync(path),
   createReadStream: (path, options) => nodeCreateReadStream(path, options),
+  statSync: (path) => nodeStatSync(path),
   readFileSync: (path) => nodeReadFileSync(path),
 };
 
@@ -667,6 +674,8 @@ export async function* openLedgerUnion(
   const coldExcluded = noteLedgerColdReach(stateDir, corpus.cold, sinceMs(opts));
   if (coldExcluded !== undefined) opts.onColdExcluded?.(coldExcluded);
   const livePath = ledgerLivePath(stateDir);
+  const liveInitiallyExists = opts.includeLive !== false && io.existsSync(livePath);
+  const liveSnapshotSize = liveInitiallyExists ? io.statSync?.(livePath).size : undefined;
   const resumedRotations = opts.afterRotation === undefined
     ? rotations
     : rotations.filter((entry) => basename(entry.path) > opts.afterRotation!);
@@ -714,7 +723,7 @@ export async function* openLedgerUnion(
   try {
   for (const entry of entries) {
     opts.signal?.throwIfAborted();
-    if (entry.path === livePath && !io.existsSync(entry.path)) continue;
+    if (entry.path === livePath && !liveInitiallyExists) continue;
     if (rotationBeforeWindow(entry, minimumTs)) continue;
     let source: Readable | undefined;
     let gunzip: ReturnType<typeof createGunzip> | undefined;
@@ -739,10 +748,16 @@ export async function* openLedgerUnion(
         const liveStartOffset = entry.path === livePath && opts.liveStartOffset !== undefined
           ? Math.max(0, opts.liveStartOffset)
           : undefined;
-        source = io.createReadStream(
-          entry.path,
-          liveStartOffset === undefined ? undefined : { start: liveStartOffset },
-        );
+        const liveStart = liveStartOffset ?? 0;
+        const liveHasSnapshotBytes = entry.path !== livePath || liveSnapshotSize === undefined || liveStart < liveSnapshotSize;
+        source = entry.path === livePath && !liveHasSnapshotBytes
+          ? Readable.from([])
+          : io.createReadStream(
+            entry.path,
+            liveStartOffset === undefined
+              ? entry.path === livePath && liveSnapshotSize !== undefined ? { end: liveSnapshotSize - 1 } : undefined
+              : { start: liveStartOffset, ...(liveSnapshotSize === undefined ? {} : { end: liveSnapshotSize - 1 }) },
+          );
         if (entry.path === livePath) source.once("open", (fd: number) => { liveIno = fstatSync(fd).ino; });
         if (entry.path === livePath) source.on("data", (chunk: Buffer | string) => {
           const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);

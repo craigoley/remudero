@@ -47443,8 +47443,12 @@ async function main(
   installShadowMemorySink((path, row) => appendLedger(path, row));
   // W1-T16757: a gzip rotation this process reads only partly is named once, in this process's own ledger: never in the
   // state directory being read, which may be another repository's or host's.
-  installLedgerArchiveTruncationSink((row) => appendLedger(ledgerPathFor(loadConfig()),
-    { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row }));
+  installLedgerArchiveTruncationSink((row, source) => {
+    const destination = ledgerPathFor(loadConfig());
+    // A diagnostic must not feed back into a union scan that is currently reading this directory.
+    if (resolve(dirname(destination)) === resolve(source.stateDir)) return;
+    appendLedger(destination, { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row });
+  });
   installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat

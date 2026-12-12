@@ -7,8 +7,8 @@
  * copy of another size reports again; a report the sink throws on is re-armed, never fatal to the read.
  */
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { constants, gunzipSync } from "node:zlib";
 import { installLedgerArchiveTruncationSink, openLedgerUnion, type LedgerArchiveTruncation } from "#src/lib/ledger-union.js";
@@ -65,33 +65,63 @@ test("W1-T16757 criterion 1: a rotation cut at 70% hands the sink one row with t
   assert.equal(row.error, "Z_BUF_ERROR");
 });
 
-test("W1-T16757 criterion 2: a second read records no second row, an intact rotation records none, and the read dir is never written", async (t) => {
-  const { dir } = fixture(t, 0.7);
+test("W1-T16757 criterion 2: reports dedupe per archive size, intact rotations stay silent, and the read dir is never written", async (t) => {
+  const { dir, name } = fixture(t, 0.7);
   const intact = fixture(t, 1);
-  const recorded = recording(t);
+  const recorded: LedgerArchiveTruncation[] = [];
+  let sinkCalls = 0;
+  const destination = join(dir, "diagnostics.ndjson");
+  t.after(installLedgerArchiveTruncationSink((row, source) => {
+    sinkCalls += 1;
+    recorded.push(row);
+    // This is the production sink's same-directory safety rule: don't feed diagnostics into
+    // the ledger corpus currently being scanned.
+    if (resolve(dirname(destination)) !== resolve(source.stateDir)) {
+      appendFileSync(destination, `${JSON.stringify(row)}\n`);
+    }
+  }));
   const before = [listing(dir), listing(intact.dir)];
   await readAll(dir);
   await readAll(dir);
   await readAll(intact.dir);
   assert.equal(recorded.length, 1, "once per truncated rotation in a process, and never for an intact one");
+  assert.equal(sinkCalls, 1, "the same truncated path and size is reported once");
   assert.deepEqual([listing(dir), listing(intact.dir)], before, "the state directory being read is not written");
   assert.equal((await readAll(intact.dir)).length, 1000, "positive control: the intact rotation reads whole");
+  const archivePath = join(dir, name);
+  const changedSize = readFileSync(archivePath);
+  writeFileSync(archivePath, changedSize.subarray(0, changedSize.length - 1));
+  await readAll(dir);
+  await readAll(dir);
+  assert.equal(recorded.length, 2, "a different compressed size reports once again, then deduplicates");
+  assert.equal(sinkCalls, 2);
+  assert.deepEqual(listing(intact.dir), before[1], "the intact state directory remains untouched");
 });
 
-test("W1-T16757 criterion 3: the rows and unread paths are those of a read with no sink, and a throwing sink never fails the read", async (t) => {
+test("W1-T16757 criterion 3: a live-ledger sink cannot change this scan's rows or unread paths, and a throwing sink never fails the read", async (t) => {
   const { dir, name } = fixture(t, 0.7);
   const unreadWithout: string[] = [];
   const without = await readAll(dir, (path) => unreadWithout.push(path));
   assert.deepEqual(without.map((row) => row.n), without.map((_, index) => index), "the rows before the cut, in order");
-  const restore = installLedgerArchiveTruncationSink(() => { throw new Error("sink down"); });
+  const restore = installLedgerArchiveTruncationSink((row, source) => {
+    // Reproduce a real same-ledger append: the live file is opened after the archive reports.
+    assert.equal(source.stateDir, dir);
+    appendFileSync(join(dir, "ledger.ndjson"), `${JSON.stringify({ ...row, n: "diagnostic" })}\n`);
+  });
   t.after(restore);
   const unreadWith: string[] = [];
   const withSink = await readAll(dir, (path) => unreadWith.push(path));
-  assert.deepEqual(withSink, without);
+  assert.deepEqual(withSink, without, "an own-ledger append is beyond the live extent captured at read start");
   assert.deepEqual(unreadWith, unreadWithout);
   assert.deepEqual(unreadWith.map((path) => path.split("/").pop()), [name]);
   restore();
-  const rowsAfter = recording(t);
-  await readAll(dir);
-  assert.equal(rowsAfter.length, 1, "a report the sink failed to take is offered again on the next read");
+  const throwing = fixture(t, 0.7);
+  const throwRestore = installLedgerArchiveTruncationSink(() => { throw new Error("sink down"); });
+  t.after(throwRestore);
+  const rowsFromThrow = await readAll(throwing.dir);
+  assert.ok(rowsFromThrow.length > 0, "a throwing sink does not fail the best-effort read");
+  throwRestore();
+  const retried = recording(t);
+  await readAll(throwing.dir);
+  assert.equal(retried.length, 1, "a failed report is offered again on a later read");
 });
