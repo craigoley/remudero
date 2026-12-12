@@ -1275,9 +1275,6 @@ export interface SpawnWorkerArgs {
   promptFor?: (route: { provider: WorkerProviderId; harnessOwnsGit: boolean }) => string;
   /** Resume an existing session (auto-choose round-trip, fix rounds). */
   resumeSessionId?: string;
-  /** W1-T16367: resume `resumeSessionId` as a fork (the SDK's `forkSession`), so the worker continues from a copy under a
-   * new session id and the resumed session is never written. Applies only when the Claude spawn actually resumes; omitted
-   * resumes in place, as before. */
   forkSession?: true;
   /** W1-T10164: identity comes from the prior result, not the requested mount. contextPrompt is
    * self-contained task/action context for a selected provider that cannot resume that session. */
