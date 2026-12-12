@@ -15,8 +15,8 @@ export function recyclePauseDetail(root: string, readDetail: (root: string) => s
 
 /**
  * W1-T13946: the recycle's own poll interval. deploy/recycle-container.sh polls its worker wait every
- * `RMD_RECYCLE_POLL_S` seconds, default 5 (`POLL_INTERVAL_S`), so a yield read at the same cadence ends within one of
- * the drain's own polls. Not a new number: the script's default, in milliseconds.
+ * `POLL_INTERVAL_S` seconds, default 5, so a yield read at the same cadence ends within one of the drain's own polls.
+ * Not a new number: the script's default, in milliseconds.
  */
 export const RECYCLE_YIELD_POLL_MS = 5_000;
 

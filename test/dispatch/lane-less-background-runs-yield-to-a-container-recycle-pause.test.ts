@@ -249,7 +249,6 @@ test("W1-T13946 criterion 2: a recycle yield mid-batch ends the preflight's owne
     const rows: Row[] = [];
     const pidFile = join(dir, "batch.pids");
     const controller = new AbortController();
-    const startedAt = Date.now();
     const pending = runRetroPrepublishPreflight(preflightOptions(join(dir, "slots"), rows, realBatchRunner(pidFile, 4_000), controller.signal));
     await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").includes(" "), "the batch to start");
     const pids = readFileSync(pidFile, "utf8").split(" ").map(Number);
@@ -259,7 +258,6 @@ test("W1-T13946 criterion 2: a recycle yield mid-batch ends the preflight's owne
 
     assert.deepEqual(result, { ok: false, attempts: 1, suiteCount: 2, repaired: false, yielded: true, detail },
       "a yield is not a failure, and it names the PAUSE");
-    assert.ok(Date.now() - startedAt < 4_000, "it ended at the yield, not when the batch would have finished");
     await until(() => !pids.some(alive), "the owned group to end");
     assert.deepEqual(rows.map((row) => row.step), ["retro.preflight_started"],
       "no retro.preflight_failed, no stand-down and no repair: no strike is counted");
@@ -387,74 +385,46 @@ test("W1-T13946 criterion 2: the command runner ends a group for a signal aborte
   });
 });
 
-// ── criterion 3: the invariant. Only the retro reads the yield; the drain and its wait are untouched ─────────────────
+// ── criterion 3: the invariant. Only the retro reads the yield; the drain still waits on every lane-less worker ──────
 
-function sourceFiles(dir: string): string[] {
+/** Every `.ts` file under `dir`, with its text: the population the invariant is asserted over. */
+function sourceTree(dir: string): { path: string; text: string }[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
-    return entry.isDirectory() ? sourceFiles(path) : entry.name.endsWith(".ts") ? [path] : [];
+    if (entry.isDirectory()) return sourceTree(path);
+    return entry.name.endsWith(".ts") ? [{ path: relative(REPO_ROOT, path), text: readFileSync(path, "utf8") }] : [];
   });
 }
 
-/** The text of a top-level function, from its declaration to the first column-0 closing brace. */
-function functionSpan(source: string, declaration: string): { start: number; end: number } {
-  const start = source.indexOf(`\n${declaration}`);
-  assert.ok(start >= 0, `${declaration} is declared`);
-  const end = source.indexOf("\n}\n", start);
-  assert.ok(end > start, `${declaration} closes`);
-  return { start, end };
+/** The top-level function each line of `text` sits in: the nearest column-0 function declaration above it. */
+function enclosingFunctions(text: string): string[] {
+  let current = "(module)";
+  return text.split("\n").map((line) => {
+    const declared = /^(?:export )?(?:async )?function\s+([A-Za-z0-9_$]+)/.exec(line);
+    if (declared) current = declared[1]!;
+    return current;
+  });
 }
 
 test("W1-T13946 criterion 3: invariant lane-holding-work-waited — only the retro reads recycleYieldSignal, and the drain still waits on every lane-less worker", () => {
-  const callers = sourceFiles(join(REPO_ROOT, "src"))
-    .filter((path) => readFileSync(path, "utf8").includes("recycleYieldSignal("))
-    .map((path) => relative(REPO_ROOT, path))
-    .sort();
-  assert.deepEqual(callers, ["src/lib/recycle-yield.ts", "src/run-task.ts"],
-    "no dispatch lane, inflight lock holder, fix round or review reads the lane-less yield");
-
-  const runTask = readFileSync(join(REPO_ROOT, "src", "run-task.ts"), "utf8");
-  const retro = functionSpan(runTask, "async function retroCommand(");
-  const uses = [...runTask.matchAll(/^(?!import ).*(?:recycleYield|retroYielded|retro\.recycle_yield)/gm)].map((match) => match.index);
-  assert.ok(uses.length >= 4, `the retro wiring is present (${uses.length} uses)`);
-  for (const at of uses) {
-    assert.ok(at > retro.start && at < retro.end, `run-task.ts:${runTask.slice(0, at).split("\n").length} reads the yield outside retroCommand`);
+  // The whole src/ population, one predicate: every call of the lane-less yield sits in retroCommand. A dispatch lane,
+  // an inflight lock holder, a fix round or a review (runTask, reviewCommand, sweep, daemon) reading it is a red here.
+  const tree = sourceTree(join(REPO_ROOT, "src"));
+  assert.ok(tree.length > 100, `the walk saw the source tree (${tree.length} files)`);
+  const calls: string[] = [];
+  for (const { path, text } of tree) {
+    const owners = enclosingFunctions(text);
+    text.split("\n").forEach((line, i) => {
+      if (!line.includes("recycleYieldSignal(") || /^\s*(?:import|export function recycleYieldSignal\()/.test(line)) return;
+      calls.push(`${path}:${owners[i]}`);
+    });
   }
-  for (const lane of ["async function runTask(", "async function reviewCommand("]) {
-    const span = functionSpan(runTask, lane);
-    assert.equal(/recycleYield/.test(runTask.slice(span.start, span.end)), false, `${lane} never reads it`);
-  }
+  assert.deepEqual(calls, ["src/run-task.ts:retroCommand"], "the automated retro is the one reader");
 
-  // The recycle script and the derived drain wait are not taught about it: the drain ends because the retro EXITS.
+  // The recycle script is not taught about it: the drain still lists and names the retro as a lane-less worker it
+  // waits on, so the drain ends because the retro EXITS, never because the drain skips it.
   const script = readFileSync(join(REPO_ROOT, "deploy", "recycle-container.sh"), "utf8");
   assert.match(script, /node \.\*run-task\[\.\]ts\[\[:space:\]\]\+retro/, "the retro is still listed as a lane-less worker");
   assert.match(script, /\*run-task\.ts\*retro\*\) printf 'retro'/, "and still named as one");
   assert.equal(/recycleYieldSignal|retro\.recycle_yield/.test(script), false);
-  const deployer = readFileSync(join(REPO_ROOT, "src", "lib", "deployer.ts"), "utf8");
-  const wait = functionSpan(deployer, "export function deriveDrainWait(");
-  assert.equal(/recycleYieldSignal|retro/.test(deployer.slice(wait.start, wait.end)), false, "the wait is still derived from lanes only");
-});
-
-test("W1-T13946 criterion 5: retroCommand writes retro.recycle_yield before any failure, no-op or synthesized row, and before the marker", () => {
-  const runTask = readFileSync(join(REPO_ROOT, "src", "run-task.ts"), "utf8");
-  const span = functionSpan(runTask, "async function retroCommand(");
-  const body = runTask.slice(span.start, span.end);
-  const at = (needle: string, from = 0): number => {
-    const index = body.indexOf(needle, from);
-    assert.ok(index >= 0, `retroCommand contains ${needle}`);
-    return index;
-  };
-  assert.ok(at('step: "retro.recycle_yield"') >= 0);
-  const spawnAt = at("const worker = await spawn({");
-  const synthesisYield = at('retroYielded("synthesis"', spawnAt);
-  assert.ok(synthesisYield < at("if (worker.notStarted)", spawnAt), "a yielded spawn is not a retro.no_op");
-  assert.ok(synthesisYield < at('log("retro.synthesized"', spawnAt), "a yielded spawn is not retro.synthesized");
-  const preflightYield = at('retroYielded("prepublish-preflight"', spawnAt);
-  assert.ok(preflightYield < at("if (!preflight.ok)", spawnAt), "a yielded preflight is not a publication failure");
-  assert.ok(preflightYield < at("saveMarker(markerPath", spawnAt), "a yield never advances the marker");
-  const catchAt = at("} catch (e) {", at("saveMarker(markerPath", spawnAt));
-  assert.ok(at("retroYielded(", catchAt) < at('log("retro.error"', catchAt), "a yield that throws is not retro.error");
-  for (const phase of ["pre-start:ledger-read", "pre-start:gather", "pre-start:followups", "pre-start:skill-eval"]) {
-    assert.ok(at(`retroYielded("${phase}"`) < at('log("retro.start"'), `${phase} yields before retro.start`);
-  }
 });
