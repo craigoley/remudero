@@ -4766,12 +4766,14 @@ export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly strin
 };
 
 /** Exact deployment ids only. Azure DeepSeek thinking is off when effort is omitted;
- *  admitted efforts enable it. Measured 2026-10-27; Kimi admits no effort parameter. */
+ *  admitted efforts enable it. Measured 2026-10-27; Kimi-K2.6 admits no effort parameter. */
 export const OPENWEIGHT_REASONING_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   "DeepSeek-V4-Flash": ["low", "medium", "high"],
   "Kimi-K2.6": [],
-  // Measured 2026-12-01: the Responses route refuses every reasoning.effort, as for K2.6.
-  "Kimi-K3.1-Pro": [],
+  // Measured 2026-12-02 on the CHAT route (api-version 2024-10-21, top-level reasoning_effort): low, medium,
+  // high and max each returned 200 with finish "stop" (61, 210, 275 and 361 reasoning tokens on one small
+  // coding prompt). Thinking is always on and cannot be turned off, so an omitted effort means max.
+  "Kimi-K3.1-Pro": ["low", "medium", "high", "max"],
 };
 
 /** Raised INSTEAD of sending a structured-output request a deployment cannot honour. Thrown before

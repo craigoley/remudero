@@ -19,7 +19,7 @@ test("Kimi-K3.1-Pro is priced, shaped and ready as a bake-off arm", () => {
     cachedInputUsdPerMillion: 0.23, reservationInputUsdPerMillion: 2.3, readAt: "2026-12-01" });
   assert.deepEqual(OPENWEIGHT_CONTEXT_WINDOWS[KIMI], { totalTokens: 1_048_576, readAt: "2026-12-01" });
   assert.equal(OPENWEIGHT_TEMPERATURE[KIMI], 0);
-  assert.deepEqual(OPENWEIGHT_REASONING_EFFORTS[KIMI], []);
+  assert.deepEqual(OPENWEIGHT_REASONING_EFFORTS[KIMI], ["low", "medium", "high", "max"]);
   assert.equal(OPENWEIGHT_RESPONSE_FORMATS[KIMI], undefined, "one JSON probe does not discriminate, as for K2.6");
   assert.equal(openWeightDeploymentReady(KIMI), true);
 });
