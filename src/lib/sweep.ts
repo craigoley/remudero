@@ -32602,8 +32602,11 @@ async function runSweepPinned(
                   extraDisposedFields = { ...extraDisposedFields, ...claim, ledger_cancel_outcome: outcome, ledger_cancel_run_ids: result.runIds };
                 } else {
                   recordForcedRefresh(deps, pr, "coverage-ledger-lost-choice");
-                  try { outcome = await deps.updateBranch!(pr); }
-                  catch (error) { outcome = "failed"; reason = String((error as Error)?.message ?? error); }
+                  let result: { outcome: string; reason?: string };
+                  try { result = { outcome: await deps.updateBranch!(pr) }; }
+                  catch (error) { result = { outcome: "failed", reason: String((error as Error)?.message ?? error) }; }
+                  outcome = result.outcome;
+                  reason = result.reason;
                   extraDisposedFields = { ...extraDisposedFields, ...claim, ledger_cancel_outcome: outcome };
                 }
                 if (reason !== undefined) extraDisposedFields = { ...extraDisposedFields, ledger_cancel_reason: reason };
