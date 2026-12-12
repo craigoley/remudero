@@ -45,6 +45,7 @@ const OCCASIONING = candidate("Locate the W1-T14882 record in the ops catalog to
 const LOCATE_ONLY = [
   OCCASIONING,
   candidate("Locate W1-T13526's task YAML in the ops catalog and report its acceptance criteria"),
+  candidate("Locate the W1-T14882 task YAML file in the ops catalog"),
   candidate("Locate the W1-T13459 task record in git history and record where it lives and what its acceptance criteria are"),
   candidate("Locate the missing W1-T14651 task record or establish that it has not landed"),
 ];
@@ -77,6 +78,8 @@ test("W1-T15703 criterion 3: a locate ask with a second action verb or a second 
     candidate("Locate the W1-T13459 and W1-T13446 task records and report their acceptance criteria"),
     candidate("Locate the W1-T13459 task record and fix its acceptance proof"),
     candidate("Locate the W1-T13459 task record and implement it"),
+    candidate("Locate the W1-T13459 task record and investigate why its acceptance proof fails"),
+    candidate("Locate the W1-T13459 task record and file a follow-up about its missing proof"),
     candidate("Locate the W1-T13446 task record, or confirm it was never landed, and name the re-land path"),
   ];
   // Positive control in the same batch: the single-id, locate-only twin of these asks is declined, so the routing

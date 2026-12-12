@@ -3200,7 +3200,7 @@ const RECORD_NOUN = /\b(?:records?|yaml|shard|acceptance criteria|catalog)\b/i;
 /** Any of these makes the entry more than a lookup, so it routes. Reporting verbs (record, report, name, write down)
  *  only say where the answer goes and do not count. */
 const OTHER_ACTION_VERBS =
-  /\b(?:implement|build|fix|add|remove|delete|change|modify|update|rewrite|refactor|re-?verify|verify|re-?run|run|retract|rebase|merge|push|re-?file|file|open|close|dispatch|re-?land|land|test|check|audit|measure|compare|replay|patch|wire|move|migrate|port|split|amend|edit|draft|create|ship|deploy|restore|revert)\b/i;
+  /\b(?:implement|build|fix|add|remove|delete|change|modify|update|rewrite|refactor|re-?verify|verify|re-?run|run|retract|rebase|merge|push|re-?file|open|close|dispatch|re-?land|land|test|check|audit|investigate|research|measure|compare|replay|patch|wire|move|migrate|port|split|amend|edit|draft|create|ship|deploy|restore|revert)\b|\b(?:and|then|to)\s+file\b/i;
 
 /** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
 function recordLookupReferent(text: string): string | undefined {
