@@ -2520,6 +2520,14 @@ export async function runReview(host: ReviewCommandHost, args: {
               });
             } catch (error) {
               if (reviewerTailStop !== undefined || error instanceof WorkerSpawnRetiredError) throw error;
+              if (error instanceof WorkerAbandonedError) {
+                log("review.reviewer", {
+                  stopped_by: "clock-bound",
+                  ...reviewerAbandonmentLedgerFields(error),
+                  ...calibrationSpend,
+                  ...(reviewerAssignment ? { selection_assignment_id: reviewerAssignment.id } : {}),
+                });
+              }
               // An extra sample that could not run casts no vote; the first sample's evidence still stands.
               samples.push(semanticSample("", criteria.length, false));
               sessions.push(null);
