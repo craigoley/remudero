@@ -48,6 +48,7 @@ import { isMainModule } from "./lib/argv.mjs";
 import {
   acceptanceAuthorTimeCheck,
   MOVER_BRANCH_PREFIX,
+  SCOPE_EXEMPT_GENERATED_ARTIFACTS,
   acceptanceBlockDiagnostics,
   extractTaskTrailerId,
   explainGrepProofRefusal,
@@ -500,7 +501,8 @@ export function canonicalScopeRefusal(taskId, scope, changedPaths, knownAtHead) 
     };
   }
   const allowed = new Set(scope.files);
-  const undeclared = changedPaths.filter(path => !allowed.has(path));
+  // W1-T14446: the reviewer and the push guard admit the regenerated artifacts; the one exported set is read here.
+  const undeclared = changedPaths.filter(path => !allowed.has(path) && !SCOPE_EXEMPT_GENERATED_ARTIFACTS.has(path));
   if (undeclared.length === 0) return undefined;
   return {
     ok: false,
