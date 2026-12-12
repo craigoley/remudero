@@ -134,6 +134,14 @@ export interface ReleaseAudit {
   alerts: ReleaseAuditAlert[];
 }
 
+/** W1-T16790: the fleet records a merge as this step (sweep.credit_backfill), not as a `verdict` row. */
+const VERDICT_MERGED_STEP = "verdict.merged";
+
+function outcomeClass(row: Record<string, unknown>): "merged" | "failed" | undefined {
+  if (row.step === VERDICT_MERGED_STEP) return "merged";
+  return row.step === "verdict" ? verdictClass(row.verdict) : undefined;
+}
+
 function verdictClass(verdict: unknown): "merged" | "failed" | undefined {
   if (typeof verdict !== "string") return undefined;
   if (MERGED_VERDICTS.has(verdict)) return "merged";
@@ -167,21 +175,28 @@ export function auditMachineReleases(
   const outcomes = new Map(Object.entries(prior.outcomes));
   let baseMerged = 0;
   let baseFailed = 0;
+  const baseMergedByVerdict = new Set<string>();
+  const baseMergedByStep = new Set<string>();
   for (const row of rows) {
-    if (row.step !== "verdict" || typeof row.task_id !== "string") continue;
-    const cls = verdictClass(row.verdict);
+    if (typeof row.task_id !== "string") continue;
+    const cls = outcomeClass(row);
     if (!cls) continue;
     const ts = String(row.ts ?? "");
     const releasedTs = released.get(row.task_id);
     if (releasedTs === undefined) {
-      if (cls === "merged") baseMerged += 1;
-      else baseFailed += 1;
+      // One base merge per task from the backfill, which re-credits, and none beside a verdict row's own.
+      if (row.step === VERDICT_MERGED_STEP) baseMergedByStep.add(row.task_id);
+      else if (cls === "merged") {
+        baseMerged += 1;
+        baseMergedByVerdict.add(row.task_id);
+      } else baseFailed += 1;
       continue;
     }
     if (ts <= releasedTs) continue;
     const seen = outcomes.get(row.task_id);
     if (!seen || ts > seen.ts) outcomes.set(row.task_id, { ts, cls });
   }
+  for (const taskId of baseMergedByStep) if (!baseMergedByVerdict.has(taskId)) baseMerged += 1;
   let merged = 0;
   let failed = 0;
   for (const [taskId, o] of outcomes) {
