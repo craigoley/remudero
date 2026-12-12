@@ -114,6 +114,9 @@ export interface StallFrameRef {
   function: string;
   url: string;
   line: number;
+  /** The source module a BUNDLED frame came from (`src/lib/ledger-union.ts`), read from the bundle's own module
+   *  markers ({@link bundleSourceModules}). Absent for a frame whose url already names its source (tsx). */
+  module?: string;
 }
 
 /** One frame of a stall profile row, ordered by self time. */
@@ -144,6 +147,56 @@ export interface CpuProfile {
   endTime: number;
   samples?: number[];
   timeDeltas?: number[];
+}
+
+/** Where each module of a bundle begins: the bundle's 1-based line of each `// <path>` marker esbuild writes above a
+ *  module's code (src/, scripts/, packages/, a bundled .json too), ascending, beside that module's path. A marker is a
+ *  line holding one slash-separated path with an extension and nothing else, so a template-literal line of prose that
+ *  starts with `// ` (the bundle holds a few) is never one. */
+export interface BundleSourceModules {
+  lines: number[];
+  paths: string[];
+}
+
+/**
+ * Index a bundle's module markers, so a frame in `dist/child-entries/run-task.mjs` can be named by the module it came
+ * from. The built daemon runs one bundle (ADR 0006), so every frame's url is the bundle's: without this, no
+ * {@link LOOP_STALL_FORWARDING_FRAMES} entry could match and the row would name read-plane's spawn meter or
+ * ledger-union's gunzip wrapper instead of their callers (observed in the 2026-12-12 rows). Scans for line starts,
+ * never splits, so a 21 MB bundle is one pass and no line array.
+ * TRAP: the watchdog worker runs THIS function from its source text, like {@link foldStallChunk}: it may reference
+ * nothing outside itself and declares no named inner function.
+ */
+export function bundleSourceModules(text: string): BundleSourceModules {
+  const index: BundleSourceModules = { lines: [], paths: [] };
+  let line = 1;
+  for (let start = 0; start < text.length;) {
+    const end = text.indexOf("\n", start);
+    const stop = end < 0 ? text.length : end;
+    if (text.startsWith("// ", start)) {
+      const path = text.slice(start + 3, stop).trim();
+      if (/^[\w@.+-]+(?:\/[\w@.+-]+)+\.[A-Za-z0-9]+$/.test(path)) {
+        index.lines.push(line);
+        index.paths.push(path);
+      }
+    }
+    if (end < 0) break;
+    start = end + 1;
+    line++;
+  }
+  return index;
+}
+
+/** The module a bundle's 1-based `line` falls in: the last marker at or above it; undefined above the first. */
+export function bundleModuleAt(index: BundleSourceModules, line: number): string | undefined {
+  let low = 0;
+  let high = index.lines.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (index.lines[mid]! <= line) { found = mid; low = mid + 1; } else high = mid - 1;
+  }
+  return found < 0 ? undefined : index.paths[found];
 }
 
 /** W1-T9361: script frames that only FORWARD a call for someone else, so none is a stall's caller: the frame that
@@ -188,14 +241,15 @@ export interface StallFold {
  * the chunk itself can be released. A sample lasts until the next one, or the chunk's end. V8's bookkeeping nodes
  * ((root), (idle), (program)) are not code the loop was running. The caller of a frame is found by walking the
  * chunk's node tree (each node's `children`) towards the root: `node:` builtins and url-less natives are passed
- * (the outermost builtin is the `via`), and so are frames matching `forwarding`.
+ * (the outermost builtin is the `via`), and so are frames matching `forwarding`. `sourceOf` names a bundled frame's
+ * source module ({@link bundleModuleAt}); a frame it names is matched against `forwarding` by that module.
  *
  * TRAP: the watchdog worker runs THIS function from its source text (`${foldStallChunk}` in
  * {@link LOOP_STALL_WATCHDOG_SOURCE}), so it may reference nothing outside itself, and it declares no named inner
  * function: the tsx and bundle transforms keep names with a module-level `__name` helper the worker lacks.
  */
 export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
-  forwarding: readonly RegExp[]): StallFold {
+  forwarding: readonly RegExp[], sourceOf?: (url: string, line: number) => string | undefined): StallFold {
   const into: StallFold = fold ?? { chunks: 0, profiledUs: 0, self: new Map(), inclusive: new Map(),
     callers: new Map(), syncSpawn: new Map(), syncSpawnUs: 0 };
   const bookkeeping = ["(root)", "(idle)", "(program)"];
@@ -237,15 +291,20 @@ export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
           continue;
         }
         const line = lineNumber < 0 ? 0 : lineNumber + 1;
-        const frame = { function: functionName || "(anonymous)", url, line };
-        if (url === "" || forwarding.some((pattern) => pattern.test(`at ${frame.function} (${url}:${line})`))) continue;
+        const source = url === "" || sourceOf === undefined ? undefined : sourceOf(url, line);
+        const frame: StallFrameRef = { function: functionName || "(anonymous)", url, line };
+        if (source !== undefined) frame.module = source;
+        // A bundled frame is matched by its source module, so a forwarding entry works in the built daemon too.
+        if (url === "" || forwarding.some((pattern) => pattern.test(`at ${frame.function} (${source ?? url}:${line})`))) continue;
         const ref = { key: `${functionName}\u0000${url}\u0000${lineNumber}`, frame };
         innermost ??= ref;
         if (depth > 0) caller ??= ref;
         if (!scripts.some((script) => script.key === ref.key)) scripts.push(ref);
       }
       const { functionName, url, lineNumber } = node.callFrame;
-      const leaf = { function: functionName || "(anonymous)", url, line: lineNumber < 0 ? 0 : lineNumber + 1 };
+      const leaf: StallFrameRef = { function: functionName || "(anonymous)", url, line: lineNumber < 0 ? 0 : lineNumber + 1 };
+      const leafModule = url === "" || url.startsWith("node:") || sourceOf === undefined ? undefined : sourceOf(url, leaf.line);
+      if (leafModule !== undefined) leaf.module = leafModule;
       seen = { selfKey: `${functionName}\u0000${url}\u0000${lineNumber}\u0001${via ?? ""}\u0001${caller?.key ?? ""}`,
         leaf, caller: caller?.frame, via, innermost, scripts, syncChild };
       attributed.set(node.id, seen);
@@ -349,6 +408,29 @@ let lastBeat = Atomics.load(shared, ${BEAT});
 let lastChangeAt = performance.now();
 const forwarding = [${LOOP_STALL_FORWARDING_FRAMES.join(", ")}];
 ${foldStallChunk}
+${bundleSourceModules}
+${bundleModuleAt}
+const bundles = new Map();
+let bundleUnreadable;
+const sourceOf = (url, line) => {
+  if (!url.startsWith("file:") || !url.includes("/dist/") || !(url.endsWith(".mjs") || url.endsWith(".js"))) return undefined;
+  let index = bundles.get(url);
+  if (index === undefined) {
+    try {
+      index = bundleSourceModules(process.getBuiltinModule("node:fs").readFileSync(new URL(url), "utf8"));
+    } catch (error) {
+      // An unreadable bundle names no modules: its frames keep their bundle url, as before this index, and every
+      // profile row says why (bundle_unreadable), so a row without modules is never mistaken for one without markers.
+      index = { unreadable: String((error && error.message) || error).slice(0, 200) };
+    }
+    bundles.set(url, index);
+  }
+  if (index.unreadable !== undefined) {
+    bundleUnreadable = index.unreadable;
+    return undefined;
+  }
+  return bundleModuleAt(index, line);
+};
 const fail = (error) => {
   clearTimeout(timer);
   timer = undefined;
@@ -370,7 +452,7 @@ const rotate = async () => {
   // waits while the main thread is inside a native call) and leave the whole child wait unprofiled.
   const [{ profile }] = await Promise.all([post("Profiler.stop"), post("Profiler.start")]);
   stall.chunkAt = performance.now();
-  stall.fold = foldStallChunk(stall.fold, profile, forwarding);
+  stall.fold = foldStallChunk(stall.fold, profile, forwarding, sourceOf);
 };
 const finish = async (recoveredAt) => {
   const { profile } = await post("Profiler.stop");
@@ -378,7 +460,8 @@ const finish = async (recoveredAt) => {
   stall = undefined;
   parentPort.postMessage({ kind: "profile", beat: done.beat, recoveredAtMs: Math.round(performance.timeOrigin + recoveredAt),
     silent_ms: Math.round(recoveredAt - done.startedAt),
-    unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding) });
+    unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf),
+    bundle_unreadable: bundleUnreadable });
 };
 const tick = () => {
   timer = setTimeout(tick, Math.max(1, Atomics.load(shared, ${PERIOD})));
@@ -448,6 +531,8 @@ interface ProfileMessage {
   silent_ms: number;
   unprofiled_ms: number;
   fold: StallFold;
+  /** Why the bundle these frames ran in could not be read, so they carry no {@link StallFrameRef.module}. */
+  bundle_unreadable?: string;
 }
 type WatchdogMessage = { kind: "ready" } | { kind: "failed"; reason: string } | ProfileMessage;
 
@@ -519,6 +604,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       unattributed_ms: Math.max(0, lagMs - syncSpawnMs - summary.profiled_ms),
       bound_ms: Atomics.load(shared, BOUND),
       unprofiled_ms: message.unprofiled_ms,
+      ...(message.bundle_unreadable === undefined ? {} : { bundle_unreadable: message.bundle_unreadable }),
       ...summary,
     }, closing?.recoveredAtMs ?? message.recoveredAtMs);
   };

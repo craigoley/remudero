@@ -355,6 +355,9 @@ export type DecisionStore = Record<string, {
   /** 2026-11-29: how many hand-offs in a row the approve step refused, and the draft the last of them handed over.
    *  Cleared by an approval. */
   refused?: { count: number; draft?: string };
+  /** W1-T16752: the ratify.approved receipt this `file` decision's hand-off settled on. The finding stays decided, as a
+   *  merge does, once the receipt has rotated out of the live ledger; only a later band-replay re-offer releases it. */
+  approved?: { ts: string; pr_url?: string };
 }>;
 
 /** 2026-11-29: the outcome rows that mean the approve step looked at the finding and would not file it. Retrying the same
@@ -426,11 +429,16 @@ export interface FleetLanePass {
 /** W1-T9065: the rows that settle a hand-off, written by the approve child or its gateway. */
 const HANDOFF_OUTCOME_STEPS: ReadonlySet<string> = new Set(["ratify.approved", "ratify.approve_refused", "approve.error", "self_sync.refused", "ratify.handoff_failed"]);
 const HANDOFF_STEPS = [...HANDOFF_OUTCOME_STEPS, "ratify.cli_started", "ratify.cli_exited"];
-type HandoffRows = (ledgerPath: string, since: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
+type HandoffRows = (ledgerPath: string, since: string, steps: readonly string[]) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
+
+/** W1-T16752: the mark a ratify.approved receipt leaves on the decision it settled. */
+function approvalMark(row: Record<string, unknown>): NonNullable<DecisionStore[string]["approved"]> {
+  return { ts: String(row.ts), ...(typeof row.pr_url === "string" ? { pr_url: row.pr_url } : {}) };
+}
 
 /** One pass over the fleet lane. Pure over its deps except for the ledger rows and approve calls. */
 export function triageFleetLane(deps: FleetLaneDeps): FleetLanePass {
-  return runStepsSync(triageFleetLaneSteps(deps, (path, since) => readLedgerUnionRecordsSync(dirname(path), { since, step: HANDOFF_STEPS }).rows));
+  return runStepsSync(triageFleetLaneSteps(deps, (path, since, steps) => readLedgerUnionRecordsSync(dirname(path), { since, step: steps }).rows));
 }
 
 // The daemon closes over ONE deps object for its timer's life. Weak ownership keeps no per-root process memo;
@@ -452,7 +460,7 @@ function replayRegistryReader(deps: FleetLaneDeps<number | Promise<number>>): Ba
 }
 
 export function triageFleetLaneAsync(deps: FleetLaneDeps<number | Promise<number>>): Promise<FleetLanePass> {
-  return runStepsAsync(triageFleetLaneSteps(deps, (path, since) => readLedgerUnionRecords(dirname(path), { since, step: HANDOFF_STEPS }),
+  return runStepsAsync(triageFleetLaneSteps(deps, (path, since, steps) => readLedgerUnionRecords(dirname(path), { since, step: steps }),
     (input) => replayBandMeaningRefusalsAsync(input, replayRegistryReader(deps))));
 }
 
@@ -468,7 +476,7 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
   const pending = Object.entries(store).filter(([, d]) => d.handoff === "pending" && withinDay(d.ts));
   if (pending.length === 0) return;
   const since = pending.map(([, d]) => d.ts).sort()[0]!;
-  const rows = yield* step(() => readRows(deps.ledgerPath, since));
+  const rows = yield* step(() => readRows(deps.ledgerPath, since, HANDOFF_STEPS));
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   let changed = false;
   for (const [id, entry] of pending) {
@@ -481,7 +489,8 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
         ? { refused: { count: (entry.refused !== undefined && entry.refused.draft === entry.draft ? entry.refused.count : 0) + 1,
           ...(entry.draft ? { draft: entry.draft } : {}) } }
         : outcome.step === "ratify.approved" || !entry.refused ? {} : { refused: entry.refused };
-      store[id] = { decision: entry.decision, ts: entry.ts, ...(entry.draft ? { draft: entry.draft } : {}), ...refused };
+      store[id] = { decision: entry.decision, ts: entry.ts, ...(entry.draft ? { draft: entry.draft } : {}), ...refused,
+        ...(outcome.step === "ratify.approved" ? { approved: approvalMark(outcome) } : {}) };
       changed = true;
       continue;
     }
@@ -521,6 +530,34 @@ function* releasedHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store:
     }
   }
   return new Set(failed.filter(([, d]) => d.unrecorded!.count < 2 || (mainSha !== undefined && mainSha !== d.unrecorded!.sha)).map(([id]) => id));
+}
+
+/**
+ * W1-T16752 — A DECISION SETTLED BEFORE THE APPROVAL MARK IS JUDGED BY THE LEDGER UNION ONCE. An open finding whose
+ * entry is a settled `file` decision more than a day old, with no mark, no refusal and no unrecorded failure, is read
+ * against the union's ratify.approved rows since its decision. A receipt written after the decision marks the entry
+ * and holds the finding, so a later pass reads no archive for it; none leaves the finding to be filed as before. The
+ * store is written once.
+ */
+function* markArchivedApprovals(deps: FleetLaneDeps<number | Promise<number>>, store: DecisionStore, candidates: Proposal[],
+  readRows: HandoffRows, decidedIds: Set<string>, settledBefore: (id: string, d: DecisionStore[string]) => boolean): Steps<void> {
+  const unmarked = candidates.flatMap((p) => {
+    const d = store[p.id];
+    return d && d.decision === "file" && d.handoff === undefined && d.approved === undefined && d.refused === undefined &&
+      d.unrecorded === undefined && settledBefore(p.id, d) ? [[p.id, d] as const] : [];
+  });
+  if (unmarked.length === 0) return;
+  const since = unmarked.map(([, d]) => d.ts).sort()[0]!;
+  const rows = yield* step(() => readRows(deps.ledgerPath, since, ["ratify.approved"]));
+  let changed = false;
+  for (const [id, d] of unmarked) {
+    const receipt = rows.find((r) => r.step === "ratify.approved" && r.task_id === id && typeof r.ts === "string" && r.ts >= d.ts);
+    if (!receipt) continue;
+    store[id] = { ...d, approved: approvalMark(receipt) };
+    decidedIds.add(id);
+    changed = true;
+  }
+  if (changed) writeAtomic(fleetLaneStorePath(deps.stateDir), JSON.stringify(store) + "\n");
 }
 
 /** W1-T9324: when the band replay last dropped or re-offered each proposal's draft, in ms; empty with no readable store. */
@@ -673,13 +710,14 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const heldForRefusal = new Set<string>();
   const decidedIds = new Set(
     Object.entries(store).filter(([id, d]) => {
-      if (d.decision === "merge" || (withinDay(d.ts) && !released.has(id) && !staleDecision(id, d.ts))) return true;
+      if (d.decision === "merge" || (d.approved !== undefined && !staleDecision(id, d.ts)) ||
+        (withinDay(d.ts) && !released.has(id) && !staleDecision(id, d.ts))) return true;
       if (released.has(id) || !heldRefused(id, d)) return false; // a hand-off that left no outcome retries at once
       heldForRefusal.add(id);
       return true;
     }).map(([id]) => id),
   );
-  const open = proposals.filter(
+  const candidates = proposals.filter(
     (p: Proposal) =>
       fleetExecutionEligible(p) &&
       OPEN_STATES.has(states[p.id] ?? "") &&
@@ -688,6 +726,8 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
       isDeclined(p.id) === undefined &&
       !decidedIds.has(p.id),
   );
+  yield* markArchivedApprovals(deps, store, candidates, readRows, decidedIds, (id, d) => !withinDay(d.ts) && !staleDecision(id, d.ts));
+  const open = candidates.filter((p) => !decidedIds.has(p.id));
 
   // MERGE: keep the oldest (registry order) finding per subject; decline the rest.
   const merged: string[] = [];

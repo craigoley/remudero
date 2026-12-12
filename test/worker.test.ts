@@ -1478,6 +1478,27 @@ function e2eSpawnWorkerArgs(dir: string, extra: Record<string, unknown> = {}) {
   };
 }
 
+test("W1-T16367: a forked resume reaches the SDK as resume plus forkSession, and an unforked resume never forks", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-fork-resume-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const seen: import("@anthropic-ai/claude-agent-sdk").Options[] = [];
+  const queryFn = ((request: { prompt: string; options: import("@anthropic-ai/claude-agent-sdk").Options }) => (async function* () {
+    seen.push(request.options);
+    yield { type: "system", subtype: "init", tools: ["Read"], plugins: [], mcp_servers: [] };
+    yield { type: "result", subtype: "success", session_id: "forked-session", result: "done", total_cost_usd: 0, num_turns: 1 };
+  })()) as unknown as Parameters<typeof spawnWorker>[0]["queryFn"];
+  const continuation = { provider: "claude" as const, contextPrompt: "builder context" };
+  await spawnWorker({ ...e2eSpawnWorkerArgs(dir, { resumeSessionId: "builder-session", continuation, forkSession: true }),
+    queryFn, egress: { mode: "off" } });
+  await spawnWorker({ ...e2eSpawnWorkerArgs(dir, { resumeSessionId: "builder-session", continuation }), queryFn,
+    egress: { mode: "off" } });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]?.resume, "builder-session");
+  assert.equal(seen[0]?.forkSession, true);
+  assert.equal(seen[1]?.resume, "builder-session");
+  assert.equal(seen[1]?.forkSession, undefined);
+});
+
 test("harness contract denial evidence requires the tool interception path", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-harness-interception-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

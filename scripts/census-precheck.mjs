@@ -84,7 +84,8 @@ export function readCensusSnapshot(path = process.env[CENSUS_SNAPSHOT_ENV]) {
       !snapshot.mainBlobs || typeof snapshot.mainBlobs !== "object" || Array.isArray(snapshot.mainBlobs)) {
     throw new Error("invalid census snapshot");
   }
-  for (const name of [...snapshot.headPaths, ...snapshot.basePaths, ...Object.keys(snapshot.baseBlobs), ...Object.keys(snapshot.mainBlobs)]) {
+  if (snapshot.listedPaths !== undefined && !Array.isArray(snapshot.listedPaths)) throw new Error("invalid census snapshot");
+  for (const name of [...(snapshot.listedPaths ?? []), ...snapshot.headPaths, ...snapshot.basePaths, ...Object.keys(snapshot.baseBlobs), ...Object.keys(snapshot.mainBlobs)]) {
     if (typeof name !== "string" || posix.isAbsolute(name) || name.split("/").includes("..")) {
       throw new Error("invalid census snapshot path");
     }
@@ -107,6 +108,16 @@ export function censusSnapshotPaths(snapshot) {
   }
   for (const dir of CENSUS_SNAPSHOT_ROOTS) walk(dir);
   return [...paths].sort();
+}
+
+// W1-T15795: the reader census answers `git ls-files --cached --others --exclude-standard` from the snapshot, so it
+// needs git's own unfiltered list. censusSnapshotPaths keeps only census roots, and a suite that reads docs/ or
+// tsconfig.json then has no root, no walk, and no membership. The round's new and deleted files are taken from its
+// tree, as censusSnapshotPaths does. A snapshot written before listedPaths existed answers as before.
+export function censusSnapshotListedPaths(snapshot) {
+  if (snapshot.listedPaths === undefined) return censusSnapshotPaths(snapshot);
+  const listed = snapshot.listedPaths.filter((p) => existsSync(join(snapshot.root, p)));
+  return [...new Set([...listed, ...censusSnapshotPaths(snapshot)])].sort();
 }
 
 const CLOCK_FIELDS = ["legacy", "dateNow", "newDate"];
@@ -549,24 +560,38 @@ function isMember(m) {
  * separately, calibrated on that reader, never on unrelated historical census durations.
  * A missing table admits nothing; a failed read or empty table is never a clean set.
  */
-export function listAdmittedCensusMembers(root, run = spawnSync) {
+export function listAdmittedCensusMembers(root, run = spawnSync, { snapshotPaths } = {}) {
   const table = join(root, ADMISSION_TABLE);
   if (!existsSync(table)) return [];
   const readers = join(root, "src/lib/source-text-readers.ts");
-  const code =
-    `const m = await import(${JSON.stringify(pathToFileURL(table).href)});` +
-    "const members = m.CENSUS_ADMITTED_MEMBERS.map((x) => ({ testFile: x.testFile, script: x.script, walks: [...(x.walks ?? [])] }));" +
-    (existsSync(readers) ?
-      'if (members.length === 0) throw new Error("the admission table lists no admitted member");' +
-      `const r = await import(${JSON.stringify(pathToFileURL(readers).href)});` +
-      "const readerRuntimePolicy = { floorMs: m.FAST_GATE_CENSUS_REFERENCE_FLOOR_MS, multiple: m.FAST_GATE_CENSUS_RUNAWAY_MULTIPLE," +
-      " remeasureMargin: m.FAST_GATE_CENSUS_REMEASURE_MARGIN };" +
-      'if (![readerRuntimePolicy.floorMs, readerRuntimePolicy.multiple].every((x) => Number.isFinite(x) && x > 0) ||' +
-      ' !(readerRuntimePolicy.remeasureMargin >= 1 && Number.isFinite(readerRuntimePolicy.remeasureMargin))) throw new Error("no measured census runtime policy");' +
-      `members.push(...r.discoverSourceTextReaders(${JSON.stringify(root)}).filter((x) => x.censusShaped && x.walks.length > 0)` +
-      '.map((x) => ({ testFile: x.testFile, script: "", walks: [...x.walks], structural: true, readerRuntimePolicy })));' : "") +
-    "console.log(JSON.stringify(members));";
-  const res = run(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code], childOptions(root));
+  // W1-T15795: a snapshot run serves the reader census's git seam from the snapshot's own file set (piped on stdin,
+  // which no argv limit bounds), so the child spawns no git; any other run reads the checkout through git.
+  const code = `
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { pathToFileURL } = await import("node:url");
+    const input = JSON.parse(fs.readFileSync(0, "utf8"));
+    const m = await import(pathToFileURL(input.table).href);
+    const members = m.CENSUS_ADMITTED_MEMBERS.map((x) => ({ testFile: x.testFile, script: x.script, walks: [...(x.walks ?? [])] }));
+    if (input.readers) {
+      if (members.length === 0) throw new Error("the admission table lists no admitted member");
+      const r = await import(pathToFileURL(input.readers).href);
+      const readerRuntimePolicy = { floorMs: m.FAST_GATE_CENSUS_REFERENCE_FLOOR_MS, multiple: m.FAST_GATE_CENSUS_RUNAWAY_MULTIPLE,
+        remeasureMargin: m.FAST_GATE_CENSUS_REMEASURE_MARGIN };
+      if (![readerRuntimePolicy.floorMs, readerRuntimePolicy.multiple].every((x) => Number.isFinite(x) && x > 0) ||
+          !(readerRuntimePolicy.remeasureMargin >= 1 && Number.isFinite(readerRuntimePolicy.remeasureMargin))) throw new Error("no measured census runtime policy");
+      const readerGit = input.snapshotPaths === undefined ? undefined :
+        r.snapshotReaderGit(input.snapshotPaths, (p) => fs.readFileSync(path.join(input.root, p), "utf8"));
+      members.push(...r.discoverSourceTextReaders(input.root, readerGit).filter((x) => x.censusShaped && x.walks.length > 0)
+        .map((x) => ({ testFile: x.testFile, script: "", walks: [...x.walks], structural: true, readerRuntimePolicy })));
+    }
+    console.log(JSON.stringify(members));
+  `;
+  const options = childOptions(root);
+  options.input = JSON.stringify({ root, table,
+    ...(existsSync(readers) ? { readers } : {}),
+    ...(snapshotPaths === undefined ? {} : { snapshotPaths }) });
+  const res = run(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code], options);
   assertChildFinished(res, "admission table");
   if (res.status !== 0) {
     throw new Error(`the admission table child exited ${res.status}: ${String(res.stderr || "no diagnostic").trim().slice(0, 300)}`);
@@ -1002,7 +1027,9 @@ export function snapshotReaderContext(snapshot, root, child, options) {
       ...["package-lock.json", "node_modules/tsx/package.json"].map((p) => existsSync(join(root, p)) ? readFileSync(join(root, p)).toString("base64") : null)] : null,
     loader: readFileSync(fileURLToPath(import.meta.resolve("tsx"))).toString("base64"),
     runtime: [process.execPath, process.version, process.versions.v8, process.platform, process.arch],
-    command: child, environment: Object.entries(options.env).sort(([a], [b]) => a.localeCompare(b)) };
+    command: child, environment: Object.entries(options.env).sort(([a], [b]) => a.localeCompare(b)),
+    // W1-T15795: the snapshot file's own bytes, as censusReaderContext hashes them.
+    snapshot: options.env[CENSUS_SNAPSHOT_ENV] ? readFileSync(options.env[CENSUS_SNAPSHOT_ENV]).toString("base64") : null };
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
@@ -1158,7 +1185,7 @@ function readerPlatformGates({ root, file, stdout, skippedCount, platform }) {
  */
 export function runCensusSuitesViaChild({ root, files, run = runCensusChild, priority = TEST_PRIORITY, snapshotPath, pathOverride, timeoutMs,
   readerRuntimePolicy, now = () => performance.now(), readContext = defaultReaderContext, load1 = () => loadavg()[0],
-  platform = process.platform,
+  platform = process.platform, observe,
   history = { path: censusReaderHistoryPath(), mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" }, suiteHistory }) {
   const args = ["--test", "--test-reporter=tap", "--import", import.meta.resolve("tsx"), "--import", TMP_HYGIENE_URL, ...files];
   if (priority.reason) console.error(`census-precheck: census suites run at default priority - ${priority.reason}`);
@@ -1201,6 +1228,7 @@ export function runCensusSuitesViaChild({ root, files, run = runCensusChild, pri
       const startedMs = now();
       const res = run(judgedChild.file, judgedChild.args, judged ? { ...options, env: { ...options.env, ...judged.env } } : options);
       pending.add(res);
+      observe?.(res);
       const finishedMs = now();
       const nodeDeadline = String(res.stdout ?? "").split(/^\s*\.\.\.\s*$/m).some((block) =>
         /^\s*failureType: ['"]testTimeoutFailure['"]\s*$/m.test(block) &&
@@ -2572,6 +2600,46 @@ function runSnapshotGitFree(snapshot, files, root) {
   }
 }
 
+// W1-T15909: how a child that ran with git absent from PATH reports the spawn it could not make, and the reader source
+// that spawns git by name (`spawnSync("git"`, `execSync("git log"`) or through the shared git fixture helper.
+const GIT_ABSENT_OUTPUT_RE = /\bspawn(?:Sync)?\s+git\b|\bgit: (?:command )?not found\b|\bENOENT\b[^\n]*\bgit\b/;
+const GIT_SPAWN_SOURCE_RE = /\b(?:spawnSync|execFileSync|execSync|spawn|execFile|exec)\s*\(\s*(["'`])git\b|helpers\/git-repo\b/;
+
+/**
+ * W1-T15909: the source readers a snapshot round admits, each calibrated and qualified alone (one file per call) by
+ * runCensusSuitesViaChild over the round's own tree, with git absent from PATH and a calibration context read off the
+ * snapshot tree (censusSnapshotReaderContext spawns no git). A reader red on that tree is a refusal by name, with no
+ * merge-base rerun; a red that git's absence can explain, and any run that cannot complete, is `notMeasured` by file
+ * name with its reason, never a pass.
+ */
+export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotPath, platform = process.platform, run = runCensusSuitesViaChild }) {
+  if (!existsSync(join(root, "node_modules"))) throw new Error(`${root} has no node_modules, so ${files.join(", ")} cannot run from it`);
+  const noGit = makeGitAbsentBin();
+  const failing = [];
+  const notMeasured = [];
+  try {
+    for (const file of files) {
+      let output = "";
+      try {
+        const red = run({ root, files: [file], readerRuntimePolicy, snapshotPath, platform, pathOverride: noGit.bin,
+          priority: { wrap: (exe, args) => ({ file: exe, args }) },
+          readContext: (dir, child, options) => censusSnapshotReaderContext(dir, child, options),
+          observe: (res) => { output += `${res.stdout ?? ""}\n${res.stderr ?? ""}\n`; } });
+        if (red.length === 0) continue;
+        const source = readFileSync(join(root, file), "utf8");
+        const evidence = GIT_ABSENT_OUTPUT_RE.test(output) ? "its output reports a git spawn that failed" : GIT_SPAWN_SOURCE_RE.test(source) ? "its source spawns git" : null;
+        if (evidence === null) failing.push(...red);
+        else notMeasured.push(`${file}: git-free snapshot cannot tell its red from git's absence (${evidence})`);
+      } catch (e) {
+        notMeasured.push(`${file}: ${String(e?.message ?? e)}`);
+      }
+    }
+  } finally {
+    noGit.cleanup();
+  }
+  return { failing, notMeasured };
+}
+
 /**
  * W1-T9484: what a snapshot-mode round measures of `files`. The reach ratchet reads the snapshot itself; a
  * `gitFree` suite runs over `root` with git absent; any other suite needs git, so it is returned in `notMeasured`
@@ -2713,7 +2781,8 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     logCensusCounts(process.env.RMD_CENSUS_COUNTS_LOG, violations.length === 0, performance.now() - countsStartedAt);
     if (values["counts-only"]) return reportCensusCounts(violations, changed, values.base);
     let listedMembers;
-    const loadMembers = () => (listedMembers ??= withoutTriggerJoinedSuites(admitted(root)));
+    const loadMembers = () => (listedMembers ??= withoutTriggerJoinedSuites(
+      snapshot ? admitted(root, undefined, { snapshotPaths: censusSnapshotListedPaths(snapshot) }) : admitted(root)));
     if (values["skip-when-unread"]) {
       const decision = decideCensusFullPass({ root, changed, snapshot, readers, loadMembers, countsOk: violations.length === 0 });
       if (decision.skip) {
@@ -2763,7 +2832,12 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
             throw e;
           }
         }
-        if (options.readerRuntimePolicy !== undefined) throw new Error("source-reader runtime calibration is unavailable in git-free snapshot mode");
+        if (options.readerRuntimePolicy !== undefined) {
+          const readers = runSnapshotReaders({ files, root, readerRuntimePolicy: options.readerRuntimePolicy,
+            snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform });
+          snapshotUnmeasured.push(...readers.notMeasured);
+          return readers.failing;
+        }
         const measured = runSnapshotSuites(snapshot, files, root);
         snapshotUnmeasured.push(...measured.notMeasured);
         return measured.failing;

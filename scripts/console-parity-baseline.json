@@ -38,6 +38,7 @@
     "feedback-reconcile",
     "field-trials",
     "fix",
+    "fix-lineage-replay",
     "garden",
     "gh",
     "gh-broker",
