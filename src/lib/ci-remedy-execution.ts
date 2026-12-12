@@ -264,10 +264,34 @@ function valuesOf(node: AnyNode, bindings: Bindings, seen = new Set<string>()): 
   });
 }
 
+export type TypeScriptReadMode = "strip" | "transform";
+const isTypeScriptPath = (path: string) => /\.[cm]?ts$/.test(path);
+
+/** W1-T16627: how to read the sides of ONE comparison. Type stripping keeps offsets, so it goes first; Node's strip mode
+ *  refuses syntax that emits code (a constructor parameter property), and then every side is read with `transform`, since
+ *  it rewrites some syntax and a round that adds the first such construct must not read as a changed assertion. */
+export function typeScriptReadMode(sides: readonly { source: string | undefined; path: string }[]): TypeScriptReadMode {
+  for (const { source, path } of sides) {
+    if (source === undefined || !isTypeScriptPath(path)) continue;
+    try {
+      stripTypeScriptTypes(source, { mode: "strip" });
+    } catch (error) {
+      if ((error as { code?: unknown })?.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") return "transform";
+      // Any other failure is left for the parse that follows to report, as before.
+    }
+  }
+  return "strip";
+}
+
+/** The JavaScript of a test file read in `mode`; a file that is not TypeScript is returned as it is. */
+export function testSourceAsJs(source: string, path: string, mode: TypeScriptReadMode): string {
+  return isTypeScriptPath(path) ? stripTypeScriptTypes(source, { mode }) : source;
+}
+
 /** Every assertion in a test file: `assert(…)`, `assert.x(…)`, `t.assert.x(…)`, a named `node:assert` import and
  *  `expect(…).x(…)`. The failure message is not part of it. */
-function expectationsOf(source: string, path: string): Expectation[] {
-  const js = /\.[cm]?ts$/.test(path) ? stripTypeScriptTypes(source, { mode: "strip" }) : source;
+function expectationsOf(source: string, path: string, mode: TypeScriptReadMode): Expectation[] {
+  const js = testSourceAsJs(source, path, mode);
   const program = parse(js, { ecmaVersion: "latest", sourceType: "module" });
   const imported = new Map<string, string>();
   for (const node of program.body) {
@@ -403,13 +427,17 @@ export async function readExpectationRewriteRefusal(
       }
     }
     const at = async (ref: string | undefined, path: string) => ref === undefined || !(await git(["ls-tree", ref, "--", path])).trim()
-      ? [] : expectationsOf(await git(["show", `${ref}:${path}`]), path);
+      ? undefined : await git(["show", `${ref}:${path}`]);
     const refused: string[] = [];
     for (const [from, path] of changed) {
       try {
-        const after = head ? await at(head, path)
-          : expectationsOf(await readFile(joinPath(worktree, path), "utf8"), path);
-        const gone = changedExpectations(await at(base, from), after, await at(oldRef, from), await at(newRef, from))
+        const afterSource = head ? await at(head, path) : await readFile(joinPath(worktree, path), "utf8");
+        const sources = [await at(base, from), await at(oldRef, from), await at(newRef, from)];
+        // Both sides of the comparison are read in one mode.
+        const mode = typeScriptReadMode([{ source: afterSource, path }, ...sources.map((source) => ({ source, path: from }))]);
+        const read = (source: string | undefined, file: string) => source === undefined ? [] : expectationsOf(source, file, mode);
+        const [before, oldMain, newMain] = sources.map((source) => read(source, from)) as [Expectation[], Expectation[], Expectation[]];
+        const gone = changedExpectations(before, read(afterSource, path), oldMain, newMain)
           .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title));
         refused.push(...gone.map((one) => `${from}: "${one.text}"`));
       } catch (error) {
