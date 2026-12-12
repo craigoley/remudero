@@ -18,6 +18,7 @@ import { homedir } from "node:os";
 import { prepareWorkerNativeCache } from "./worker-native-cache.js";
 import { openWeightGlob, openWeightGrep } from "./openweight-file-search.js";
 import { openWeightReadPage } from "./openweight-file-read.js";
+import { elideOldToolResults } from "./cash-context-trim.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { StringDecoder } from "node:string_decoder";
@@ -7180,6 +7181,11 @@ export async function spawnFoundryClaudeWorker(
         results.push({ type: "tool_result", tool_use_id: call.id, content: JSON.stringify(result) });
       }
       messages.push({ role: "user", content: results });
+      const lineTokens = openWeightPriceFor(selection.model).longContext?.thresholdInputTokens;
+      if (measured && lineTokens !== undefined && !(args.tools ?? []).some((tool) => ["Write", "Edit", "NotebookEdit", "MultiEdit"].includes(tool))) {
+        elideOldToolResults({ messages, lineTokens, lastOutputTokens: measured.output_tokens,
+          lastInputTokens: measured.input_tokens + measured.cache_read_input_tokens + measured.cache_creation_input_tokens });
+      }
     }
   } catch (error) {
     if (error instanceof WorkerSpawnRetiredError) {
