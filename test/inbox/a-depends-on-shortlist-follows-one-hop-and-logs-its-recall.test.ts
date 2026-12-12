@@ -163,10 +163,10 @@ test("the default depends_on shortlist k is 200, in the code, the config schema 
   assert.equal(DEFAULT_DEPENDS_ON_SHORTLIST_K, 200);
   const field = CONFIG_SCHEMA.find((f) => f.name === "inboxDraftTopK");
   assert.equal(field?.default, 200);
-  assert.equal(CONFIG_SCHEMA.find((f) => f.name === "inboxDraftIndex")?.default, "full", "the index itself stays full by default");
+  assert.equal(CONFIG_SCHEMA.find((f) => f.name === "inboxDraftIndex")?.default, "topk", "a host drafts with the shortlist by default");
   const rows = Array.from({ length: 250 }, (_, i) => row(`R${i}`, `inbox variant ${i}`));
   assert.equal(dependsOnShortlistWithDependencies(rows, query("inbox")).length, 200, "absent k keeps 200 scored rows");
   const { logs } = await rung(RECALL_PLAN, draftText(fragmentCiting(["W1-T2"])));
   assert.deepEqual(recallRows(logs).map((r) => [r["mode"], r["k"], r["cited"], r["in_shortlist"]]), [["full", 200, 1, 1]],
-    "with no config the row reads mode full at k 200");
+    "with no index mode passed to the rung, the row reads mode full at k 200");
 });

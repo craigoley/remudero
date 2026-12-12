@@ -1793,8 +1793,12 @@ export interface PlanDependsOnIndex {
   cited?: true;
 }
 
-/** config.json `inboxDraftIndex`: "full" lists every open task (the default); "topk" lists the shortlist. */
+/** config.json `inboxDraftIndex`: "full" lists every open task; "topk", the host default, lists the shortlist. */
 export type InboxDraftIndexMode = "full" | "topk";
+
+export function hostInboxDraftIndexMode(config: { inboxDraftIndex?: InboxDraftIndexMode }): InboxDraftIndexMode {
+  return config.inboxDraftIndex ?? "topk";
+}
 
 /** plan.ts's own landed reading (its MERGED_STATUSES behind `unmetDependencies`' default resolver), so this file
  *  keeps no second list: a status is landed exactly when a dependency on a task holding only it is satisfied. */
@@ -2405,7 +2409,7 @@ export interface DraftRungDeps {
   cashResumes?: DraftCashResumes;
   /** `false` lints each draft as the model wrote it (the `state/DRAFT_AUTOFIX_OFF` kill switch); absent repairs. */
   draftAutofix?: boolean;
-  /** config.json `inboxDraftIndex`; absent is "full", the index every open task appears in. */
+  /** {@link hostInboxDraftIndexMode}'s answer; absent here is "full", the index every open task appears in. */
   indexMode?: InboxDraftIndexMode;
   /** config.json `inboxDraftTopK`: the shortlist's scored rows under "topk", and the k the recall row measures in
    *  both modes; absent is {@link DEFAULT_DEPENDS_ON_SHORTLIST_K}. */

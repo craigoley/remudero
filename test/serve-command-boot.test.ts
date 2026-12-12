@@ -74,6 +74,8 @@ test("selected real daemon draft batch retains its captured intent through the a
     "prove this exact fixture is lint-clean BEFORE any real batch can reach an uninjected escalation default");
   for (const enabled of [false, true]) {
     const config = JSON.parse(readFileSync(join(home, ".config", "remudero", "config.json"), "utf8"));
+    // The full index, so the prompt carries the seeded row this proposal shares no words with.
+    config.inboxDraftIndex = "full";
     if (enabled) config.selectedRegistryMode = { mode: "shadow", instanceName: "fixture", registryPath: selectedPath };
     const rows: Array<Record<string, unknown>> = []; let calls = 0;
     const outcome = await draftProposalBatch([{ id, summary: "qualification only", evidenceAnchors: [] }], config, "owner", "fixture",
