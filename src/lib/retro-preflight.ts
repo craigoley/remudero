@@ -105,6 +105,8 @@ export type RetroPrepublishRunner = (
      */
     totalBackstopMs?: number;
     env: NodeJS.ProcessEnv;
+    /** W1-T13946: a recycle yield. Its abort ends the owned group as a bound does, with code `ERECYCLEYIELD`. */
+    signal?: AbortSignal;
   },
 ) => RetroPrepublishCommandResult | Promise<RetroPrepublishCommandResult>;
 
@@ -121,6 +123,10 @@ export interface RetroPrepublishResult {
   attempts: number;
   suiteCount: number;
   repaired: boolean;
+  /** W1-T13946: present only when the run stopped for a container recycle: not a failure, and nothing was ledgered
+   *  for the attempt it interrupted. `detail` is the PAUSE detail the signal aborted with. */
+  yielded?: true;
+  detail?: string;
 }
 
 interface AttemptFailure {
@@ -177,6 +183,8 @@ export interface RunRetroPrepublishPreflightOptions {
   /** Rerun every harness-owned deterministic generator after the Architect repair. */
   regenerateHarnessArtifacts: () => Promise<void> | void;
   log: (step: string, extra: Record<string, unknown>) => unknown;
+  /** W1-T13946: the automated retro's recycle yield. Absent, the preflight behaves exactly as before it existed. */
+  signal?: AbortSignal;
   deps?: {
     run?: RetroPrepublishRunner;
     now?: () => number;
@@ -287,6 +295,16 @@ export function runRetroPrepublishCommand(
         ));
       }
     }, options.totalBackstopMs ?? RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS);
+    // W1-T13946: a container recycle's PAUSE ends the run through the SAME owned-group stop the bounds use, so the
+    // recycle's drain is not held by a batch the retro reruns after the swap anyway.
+    const yieldToRecycle = (): void => {
+      if (!processError) {
+        stop(Object.assign(new Error(`retro preflight yielded to a container recycle: ${String(options.signal?.reason)}`),
+          { code: "ERECYCLEYIELD" }));
+      }
+    };
+    if (options.signal?.aborted) yieldToRecycle();
+    else options.signal?.addEventListener("abort", yieldToRecycle, { once: true });
     child.once("exit", () => {
       exited = true;
       clearTimeout(escalation);
@@ -297,6 +315,7 @@ export function runRetroPrepublishCommand(
       clearTimeout(timer);
       clearTimeout(backstop);
       clearTimeout(escalation);
+      options.signal?.removeEventListener("abort", yieldToRecycle);
       if (!exited) signalOwnedGroup("SIGKILL"); // Spawn failure can close without an exit event.
       // Wait for actual command closure. A denied signal never invents a death/lease-release
       // receipt or a successful result; foreign detached groups remain outside this guarantee.
@@ -598,6 +617,7 @@ async function runAttempt(
   deps: RunRetroPrepublishPreflightOptions["deps"],
   onStart?: (suites: string[], selection: SuiteSelection, startedAt: number) => void,
   onHeartbeatEvent?: (row: Record<string, unknown>) => void,
+  signal?: AbortSignal,
 ): Promise<AttemptResult> {
   const startedAt = now();
   const testSlot = deps?.testSlot;
@@ -666,7 +686,8 @@ async function runAttempt(
     const child = lowPriorityCommand(process.execPath, argv, testSlot?.binaryExists);
     slotRow = { outcome: slot.outcome, concurrency: slot.concurrency, waitedMs: slot.waitedMs, priority: child.priority, note: slot.note };
     const options = commandOptions(worktreePath);
-    result = await run(child.file, child.args, { ...options, env: { ...options.env, ...slot.childEnvironment } });
+    result = await run(child.file, child.args, { ...options, env: { ...options.env, ...slot.childEnvironment },
+      ...(signal ? { signal } : {}) });
   } finally {
     // Pass, fail, timeout and spawn error all leave through here. Stop the cadence before releasing its owner.
     try { heartbeat?.stop(true); } finally { slot.release(); }
@@ -840,8 +861,16 @@ export async function runRetroPrepublishPreflight(
 ): Promise<RetroPrepublishResult> {
   const run = opts.deps?.run ?? runRetroPrepublishCommand;
   const now = opts.deps?.now ?? Date.now;
+  // W1-T13946: a container recycle's PAUSE stops the preflight as a YIELD, never a failure: the attempt it interrupted
+  // writes no failed row (no strike), and the retro reruns the whole preflight after the swap.
+  const yielded = (attempts: number, suiteCount: number, repaired: boolean): RetroPrepublishResult | undefined =>
+    opts.signal?.aborted ? { ok: false, attempts, suiteCount, repaired, yielded: true, detail: String(opts.signal.reason) } : undefined;
+  const before = yielded(0, 0, false);
+  if (before) return before;
   const first = await runAttempt(opts.worktreePath, run, now, opts.deps, logStart(opts, 1),
-    row => { opts.log("retro.preflight_slot_heartbeat", row); });
+    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal);
+  const firstYield = first.ok ? undefined : yielded(1, first.suiteCount, false);
+  if (firstYield) return firstYield;
   logAttempt(opts, 1, first);
   if (first.ok) return { ok: true, attempts: 1, suiteCount: first.suiteCount, repaired: false };
 
@@ -877,6 +906,9 @@ export async function runRetroPrepublishPreflight(
   try {
     await opts.repair(repairPrompt(first.failure!));
   } catch (error) {
+    // The repair's worker spawn carries the same signal, so a yield aborts it and lands here.
+    const repairYield = yielded(1, first.suiteCount, false);
+    if (repairYield) return repairYield;
     const failed: AttemptResult = {
       ok: false,
       suiteCount: first.suiteCount,
@@ -886,6 +918,9 @@ export async function runRetroPrepublishPreflight(
     logAttempt(opts, 2, failed);
     return { ok: false, attempts: 2, suiteCount: first.suiteCount, repaired: false };
   }
+
+  const repairedYield = yielded(1, first.suiteCount, true);
+  if (repairedYield) return repairedYield;
 
   try {
     await opts.regenerateHarnessArtifacts();
@@ -901,7 +936,9 @@ export async function runRetroPrepublishPreflight(
   }
 
   const second = await runAttempt(opts.worktreePath, run, now, opts.deps, logStart(opts, 2),
-    row => { opts.log("retro.preflight_slot_heartbeat", row); });
+    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal);
+  const secondYield = second.ok ? undefined : yielded(2, second.suiteCount, true);
+  if (secondYield) return secondYield;
   logAttempt(opts, 2, second);
   return { ok: second.ok, attempts: 2, suiteCount: second.suiteCount, repaired: true };
 }
