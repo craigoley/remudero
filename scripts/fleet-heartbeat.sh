@@ -476,7 +476,15 @@ if [ -f "$LEDGER" ]; then
   if [ -n "$BLOCK_LINE" ]; then
     BLOCK_STEP="$(printf '%s' "$BLOCK_LINE" | grep -o '"step":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
     BLOCK_WHY="$(printf '%s' "$BLOCK_LINE" | grep -o '"reason":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
-    DISPATCH_BLOCK_REASON="${BLOCK_STEP}${BLOCK_WHY:+:${BLOCK_WHY}}"
+    DISPATCH_LAST_BLOCK_TS="$(printf '%s' "$BLOCK_LINE" | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
+    DISPATCH_LAST_BLOCK="${BLOCK_STEP}${BLOCK_WHY:+:${BLOCK_WHY}}"
+    # The newest block row is in force only until a dispatch follows it. daemon_selfrestart_for_freshness is written
+    # at the old lifetime's exit, so without this check an ended restart read as a live hold after every boot.
+    BLOCK_EPOCH="$(epoch_of "$DISPATCH_LAST_BLOCK_TS")"
+    LAST_DISPATCH_EPOCH="$(epoch_of "$DISPATCH_LAST_TS")"
+    if [ -z "$LAST_DISPATCH_EPOCH" ] || [ -z "$BLOCK_EPOCH" ] || [ "$BLOCK_EPOCH" -ge "$LAST_DISPATCH_EPOCH" ]; then
+      DISPATCH_BLOCK_REASON="$DISPATCH_LAST_BLOCK"
+    fi
   fi
 fi
 
@@ -2057,6 +2065,8 @@ dispatch_verdict=${DISPATCH_VERDICT}
 dispatch_last_ts=${DISPATCH_LAST_TS:-none}
 dispatch_last_age_s=${DISPATCH_AGE_S:-unknown}
 dispatch_block_reason=${DISPATCH_BLOCK_REASON}
+dispatch_last_block=${DISPATCH_LAST_BLOCK:-none}
+dispatch_last_block_ts=${DISPATCH_LAST_BLOCK_TS:-none}
 dispatch_stall_bound_s=${DISPATCH_STALLED_AFTER_S}
 dispatch_stall_bound_source=${DISPATCH_STALL_BOUND_SOURCE}
 supervisor_verdict=${SUPERVISOR_VERDICT}

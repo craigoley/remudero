@@ -108,6 +108,29 @@ test("W1-T2961: the stalled verdict names the blocking reason", () => {
   assert.equal(quiet.dispatch_verdict, "building", "and a building fleet never raises the arm");
 });
 
+test("an ended freshness restart is not reported as a live hold once dispatch resumes", () => {
+  // daemon_selfrestart_for_freshness is written at the old lifetime's exit. Read on 2026-12-12 at 12:12Z: boot 11:40Z,
+  // dispatch 11:52Z, yet dispatch_block_reason still named the restart, and four mornings were read as dispatch holds.
+  const restartAt = isoAgo(1800);
+  const resumed = beat([
+    ...POLLING(),
+    JSON.stringify({ ts: restartAt, step: "daemon_selfrestart_for_freshness", task_id: "DAEMON" }),
+    JSON.stringify({ ts: isoAgo(1200), step: "run.start", lane: "run-task", task_id: "W1-T1" }),
+  ]);
+  assert.equal(resumed.dispatch_verdict, "building");
+  assert.equal(resumed.dispatch_block_reason, "none", "a block that a dispatch followed is over");
+  assert.equal(resumed.dispatch_last_block, "daemon_selfrestart_for_freshness", "the ended block stays on the beat");
+  assert.equal(resumed.dispatch_last_block_ts, restartAt);
+
+  // A restart after the newest dispatch is still the reason nothing has dispatched since.
+  const pending = beat([
+    ...POLLING(),
+    JSON.stringify({ ts: isoAgo(1200), step: "run.start", lane: "run-task", task_id: "W1-T1" }),
+    JSON.stringify({ ts: isoAgo(600), step: "daemon_selfrestart_for_freshness", task_id: "DAEMON" }),
+  ]);
+  assert.equal(pending.dispatch_block_reason, "daemon_selfrestart_for_freshness");
+});
+
 test("idle_starved: a fresh shell pulse is live but not a stalled build; an old pulse is neither", () => {
   const oldBuild = JSON.stringify({ ts: isoAgo(48 * 3600), step: "run.start", lane: "run-task", task_id: "W1-T1" });
   const fresh = beat([oldBuild, JSON.stringify({ ts: isoAgo(60), step: "daemon.idle_starved.pulse", task_id: "DAEMON" })]);
