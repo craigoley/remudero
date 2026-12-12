@@ -3144,7 +3144,7 @@ export type FollowupRouteOutcome =
   | {
       candidate: FollowupCandidate;
       routed: false;
-      arm: "title-dedup" | "type-not-plan-shaped" | "self-referential" | "dispatch-only" | "settled-question";
+      arm: "title-dedup" | "type-not-plan-shaped" | "self-referential" | "dispatch-only" | "settled-question" | "record-lookup";
       reason: string;
     };
 
@@ -3188,6 +3188,43 @@ function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined 
   if (!DISPATCH_ONLY_MARKERS.some((re) => re.test(candidate.text))) return undefined;
   if (NAMES_REAL_WORK_MARKERS.some((re) => re.test(candidate.text))) return undefined;
   return candidate.taskId;
+}
+
+// W1-T15703, record-lookup refusal: about thirty filed tasks asked only "Locate the W1-T<n> record", a lookup
+// findTaskInCatalogs (src/lib/task-lookup.ts) already answers across both catalogs. Decline only one task id, a locate
+// or recover verb, a record noun, and no other action verb; anything else routes, so real work is never declined.
+// An action-verb DENYLIST is never complete ("diagnose", "trace"...), so this is an ALLOWLIST: every word must
+// be lookup vocabulary, and a word that doubles as an action verb ("file", "test") may not open a clause.
+
+const TASK_ID_MENTION = /\bW1-T\d+\b/g;
+const LOCATE_VERB = /\b(?:locat(?:e|es|ed|ing)|recover(?:s|ed|ing)?)\b/i;
+const RECORD_NOUN = /\b(?:records?|yaml|shard|acceptance criteria|catalog)\b/i;
+/** Reporting verbs only say where the answer goes, so they may open a clause. */
+const LOOKUP_VERBS = new Set(("locate locates located locating recover recovers recovered recovering " +
+  "report record name note establish confirm").split(" "));
+const LOOKUP_GLUE = new Set(("the a an its their it this that where what whether which is are was were has have " +
+  "had been be not never of in on at from within for by and or then to missing lives exists landed merged " +
+  "acceptance criteria criterion git ops yaml history status").split(" "));
+/** Record nouns that are also action verbs: allowed mid-clause ("task YAML file"), never right after a clause
+ *  boundary ("and file a follow-up", "then test it"), where they name a second action. */
+const VERB_SHAPED_NOUNS = new Set(
+  "records task tasks file files shard catalog design test tests proof plan entry".split(" "));
+const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":"]);
+
+/** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
+function recordLookupReferent(text: string): string | undefined {
+  const ids = new Set(text.match(TASK_ID_MENTION) ?? []);
+  if (ids.size !== 1) return undefined;
+  if (!LOCATE_VERB.test(text) || !RECORD_NOUN.test(text)) return undefined;
+  const tokens = text.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]/g) ?? [];
+  let previous = "";
+  for (const token of tokens) {
+    const known = LOOKUP_VERBS.has(token) || LOOKUP_GLUE.has(token) || CLAUSE_BOUNDARY.has(token) ||
+      (VERB_SHAPED_NOUNS.has(token) && !CLAUSE_BOUNDARY.has(previous));
+    if (!known) return undefined;
+    previous = token;
+  }
+  return [...ids][0];
 }
 
 // W1-T2645, settled-question refusal: fourth recurrence of the yaml-status dispatch misdiagnosis.
@@ -3253,7 +3290,8 @@ export function followupProposalId(candidate: FollowupCandidate): string {
 
 /** Route harvested follow-ups through inbox.ts's single writer, `updateProposalRegistry`.
  * Named refusal arms: title-dedup (harvest), type-not-plan-shaped ({@link FOLLOWUP_TYPE_ROUTES}),
- * settled-question (before drafting; W1-T2645), self-referential (W1-T2617), dispatch-only (W1-T2613).
+ * settled-question (before drafting; W1-T2645), dispatch-only (W1-T2613), record-lookup (W1-T15703),
+ * self-referential (W1-T2617).
  * Always use `evidenceAnchors: []`: free prose supplies attribution ids in the summary, never
  * fabricated grep evidence. {@link followupProposalId} makes repeated publication idempotent. */
 export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: FollowupRegistryDeps & {
@@ -3308,6 +3346,20 @@ export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: Followu
           `follow-up work worded outside this arm's action-verb list (re-run/verify/close/` +
           `check/audit) is wrongly declined here, right alongside every entry it declines ` +
           `correctly.`,
+      });
+      continue;
+    }
+    const lookupId = recordLookupReferent(candidate.text);
+    if (lookupId !== undefined) {
+      // Never the record's content: ops-catalog records are private, and the registry is not.
+      outcomes.push({
+        candidate,
+        routed: false,
+        arm: "record-lookup",
+        reason:
+          `text asks only to locate ${lookupId}'s task record: one task id, a locate or recover verb and no other ` +
+          `action verb. findTaskInCatalogs (src/lib/task-lookup.ts) answers that across both catalogs, so a ` +
+          `proposal would only queue a lookup as work (W1-T15703).`,
       });
       continue;
     }
