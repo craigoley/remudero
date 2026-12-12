@@ -409,16 +409,25 @@ ${foldStallChunk}
 ${bundleSourceModules}
 ${bundleModuleAt}
 const bundles = new Map();
+let bundleUnreadable;
 const sourceOf = (url, line) => {
   if (!url.startsWith("file:") || !url.includes("/dist/") || !(url.endsWith(".mjs") || url.endsWith(".js"))) return undefined;
   let index = bundles.get(url);
   if (index === undefined) {
-    // An unreadable bundle names no modules: its frames keep their bundle url, exactly as before this index.
-    index = null;
-    try { index = bundleSourceModules(process.getBuiltinModule("node:fs").readFileSync(new URL(url), "utf8")); } catch {}
+    try {
+      index = bundleSourceModules(process.getBuiltinModule("node:fs").readFileSync(new URL(url), "utf8"));
+    } catch (error) {
+      // An unreadable bundle names no modules: its frames keep their bundle url, as before this index, and every
+      // profile row says why (bundle_unreadable), so a row without modules is never mistaken for one without markers.
+      index = { unreadable: String((error && error.message) || error).slice(0, 200) };
+    }
     bundles.set(url, index);
   }
-  return index === null ? undefined : bundleModuleAt(index, line);
+  if (index.unreadable !== undefined) {
+    bundleUnreadable = index.unreadable;
+    return undefined;
+  }
+  return bundleModuleAt(index, line);
 };
 const fail = (error) => {
   clearTimeout(timer);
@@ -449,7 +458,8 @@ const finish = async (recoveredAt) => {
   stall = undefined;
   parentPort.postMessage({ kind: "profile", beat: done.beat, recoveredAtMs: Math.round(performance.timeOrigin + recoveredAt),
     silent_ms: Math.round(recoveredAt - done.startedAt),
-    unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf) });
+    unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf),
+    bundle_unreadable: bundleUnreadable });
 };
 const tick = () => {
   timer = setTimeout(tick, Math.max(1, Atomics.load(shared, ${PERIOD})));
@@ -519,6 +529,8 @@ interface ProfileMessage {
   silent_ms: number;
   unprofiled_ms: number;
   fold: StallFold;
+  /** Why the bundle these frames ran in could not be read, so they carry no {@link StallFrameRef.module}. */
+  bundle_unreadable?: string;
 }
 type WatchdogMessage = { kind: "ready" } | { kind: "failed"; reason: string } | ProfileMessage;
 
@@ -590,6 +602,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       unattributed_ms: Math.max(0, lagMs - syncSpawnMs - summary.profiled_ms),
       bound_ms: Atomics.load(shared, BOUND),
       unprofiled_ms: message.unprofiled_ms,
+      ...(message.bundle_unreadable === undefined ? {} : { bundle_unreadable: message.bundle_unreadable }),
       ...summary,
     }, closing?.recoveredAtMs ?? message.recoveredAtMs);
   };

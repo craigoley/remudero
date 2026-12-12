@@ -175,3 +175,35 @@ test("the watchdog reads the running bundle's markers and its row names the real
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("an unreadable bundle leaves its frames on their bundle url and the row says why", async () => {
+  const url = pathToFileURL(join(tmpdir(), "rmd-stall-no-bundle", "dist", "child-entries", "run-task.mjs")).href;
+  const stall = chunk([{ stack: [TIMERS, { fn: "tick", url, line: 4 }, { fn: "gunzipSync", url, line: 11 }], ms: 20 }]);
+  const probe = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const rows: Row[] = [];
+  const profiler = startLoopStallProfiler({ spawn: (source, workerData) =>
+    new Worker(`${FAKE_INSPECTOR}${source}`, { eval: true, workerData: { ...workerData, probe: probe.buffer, chunks: [stall] } }) });
+  try {
+    profiler.observe({ lagMs: 1, intervalMs: 250 }, (step, extra) => rows.push({ step, ...extra }));
+    assert.equal(await profiler.ready(), true);
+    await sleep(100);
+    // Hold the loop until the watchdog has served its chunk: the hold is the stall it profiles.
+    const served = performance.now() + 30_000;
+    for (let seen = Atomics.load(probe, 0); seen < 1; seen = Atomics.load(probe, 0)) {
+      if (performance.now() > served) throw new Error("the watchdog served no chunk");
+      Atomics.wait(probe, 0, seen, 50);
+    }
+    const deadline = Date.now() + 30_000;
+    let row: Row | undefined;
+    while ((row = rows.find((r) => r.step === "daemon.loop_stall_profile")) === undefined) {
+      if (Date.now() > deadline) throw new Error(`no profile row: ${JSON.stringify(rows)}`);
+      await sleep(10);
+    }
+    assert.match(String(row.bundle_unreadable), /ENOENT/, JSON.stringify(row));
+    const frames = row.top_frames as { function: string; url: string; module?: string }[];
+    assert.deepEqual(frames.map((f) => [f.function, f.url, f.module]), [["gunzipSync", url, undefined]]);
+    assert.equal(rows.filter((r) => r.step === "daemon.loop_stall_profile_failed").length, 0);
+  } finally {
+    profiler.stop();
+  }
+});
