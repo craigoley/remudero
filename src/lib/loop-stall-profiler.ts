@@ -149,8 +149,10 @@ export interface CpuProfile {
   timeDeltas?: number[];
 }
 
-/** Where each module of a bundle begins: the bundle's 1-based line of each `// src/…` or `// scripts/…` marker esbuild
- *  writes above a module's code, ascending, beside that module's path. */
+/** Where each module of a bundle begins: the bundle's 1-based line of each `// <path>` marker esbuild writes above a
+ *  module's code (src/, scripts/, packages/, a bundled .json too), ascending, beside that module's path. A marker is a
+ *  line holding one slash-separated path with an extension and nothing else, so a template-literal line of prose that
+ *  starts with `// ` (the bundle holds a few) is never one. */
 export interface BundleSourceModules {
   lines: number[];
   paths: string[];
@@ -171,9 +173,9 @@ export function bundleSourceModules(text: string): BundleSourceModules {
   for (let start = 0; start < text.length;) {
     const end = text.indexOf("\n", start);
     const stop = end < 0 ? text.length : end;
-    if (text.startsWith("// src/", start) || text.startsWith("// scripts/", start)) {
+    if (text.startsWith("// ", start)) {
       const path = text.slice(start + 3, stop).trim();
-      if (/^[\w./-]+\.[cm]?[jt]sx?$/.test(path)) {
+      if (/^[\w@.+-]+(?:\/[\w@.+-]+)+\.[A-Za-z0-9]+$/.test(path)) {
         index.lines.push(line);
         index.paths.push(path);
       }

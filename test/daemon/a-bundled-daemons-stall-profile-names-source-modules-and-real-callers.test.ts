@@ -29,6 +29,11 @@ const BUNDLE_TEXT = [
   "export {};",                   // 9
   "// src/lib/ledger-union.ts",   // 10
   "const gunzipSync = (b) => b;", // 11
+  "// src/lib/ci-risk-model.json", // 12: esbuild marks a bundled .json module the same way
+  "var model = {};",              // 13
+  "// packages/api-client/src/client.ts", // 14: a workspace package outside src/
+  "var client = {};",             // 15
+  "// a prose line inside a template literal", // 16: not a marker
 ].join("\n");
 
 const fold = (chunks: readonly CpuProfile[], sourceOf?: (url: string, line: number) => string | undefined): StallFold => {
@@ -76,15 +81,17 @@ const SPAWN_STALL = [{ stack: [TIMERS, TICK, WRAPPER, EXEC_FILE_SYNC, SPAWN], ms
 test("a bundle's module markers name the source module of each bundle line", () => {
   const index = bundleSourceModules(BUNDLE_TEXT);
   assert.deepEqual(index, {
-    lines: [3, 6, 8, 10],
-    paths: ["src/lib/daemon.ts", "src/lib/read-plane.ts", "scripts/lib/helper.mjs", "src/lib/ledger-union.ts"],
+    lines: [3, 6, 8, 10, 12, 14],
+    paths: ["src/lib/daemon.ts", "src/lib/read-plane.ts", "scripts/lib/helper.mjs", "src/lib/ledger-union.ts",
+      "src/lib/ci-risk-model.json", "packages/api-client/src/client.ts"],
   });
   assert.equal(bundleModuleAt(index, 1), undefined, "a line above the first marker is no module's");
   assert.equal(bundleModuleAt(index, 3), "src/lib/daemon.ts");
   assert.equal(bundleModuleAt(index, 5), "src/lib/daemon.ts");
   assert.equal(bundleModuleAt(index, 7), "src/lib/read-plane.ts");
   assert.equal(bundleModuleAt(index, 11), "src/lib/ledger-union.ts");
-  assert.equal(bundleModuleAt(index, 500), "src/lib/ledger-union.ts", "the last module runs to the bundle's end");
+  assert.equal(bundleModuleAt(index, 13), "src/lib/ci-risk-model.json");
+  assert.equal(bundleModuleAt(index, 500), "packages/api-client/src/client.ts", "the last module runs to the bundle's end");
   // A comment that is not a module path is no marker; a bundle with none names nothing.
   assert.deepEqual(bundleSourceModules("// src/lib/x.ts is where\n// src/a b.ts\ncode"), { lines: [], paths: [] });
   assert.equal(bundleModuleAt(bundleSourceModules(""), 1), undefined);
