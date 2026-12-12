@@ -20,6 +20,10 @@ const RATCHET: CiFailure = {
   name: "coverage-ratchet", conclusion: "FAILURE", jobId: "150469562000",
   logTail: `2026-12-12T03:14:31.1Z ##[error]coverage-ratchet: coverage-ledger-cancelled — the coverage ledger job was cancelled at its ceiling at ${HEAD}; the matrix never ran (W1-T11164)`,
 };
+// Production's ciFailuresSteps retains the cancelled required check beside coverage-ratchet.
+const LEDGER_CANCELLED: CiFailure = {
+  name: "coverage-ledger", conclusion: "CANCELLED", jobId: "150469561999", logTail: "",
+};
 const GATE: CiFailure = {
   name: "ci-gate", conclusion: "FAILURE", jobId: "150469562231",
   logTail: [
@@ -37,7 +41,9 @@ function fixture(opts: { artifacts?: unknown; behind?: number; roundHolds?: bool
     prNumber: PR, prUrl: `https://github.com/acme/remudero/pull/${PR}`, taskId: TASK,
     headSha: HEAD, headRefName: "run-W1-T16628-1", reviewState: "none", checksState: "red",
     unmetCriteria: [], priorStrikes: 0, lastActivityAt: new Date(NOW).toISOString(), autoMergeArmed: false,
-    ciFailures: [RATCHET, GATE], redRequiredChecks: ["ci-gate"],
+    ciFailures: [RATCHET, LEDGER_CANCELLED, GATE],
+    cancelledRequiredChecks: [{ name: "coverage-ledger", jobId: LEDGER_CANCELLED.jobId }],
+    redRequiredChecks: ["ci-gate", "coverage-ledger"],
   };
   const writes: string[][] = [];
   const updates: number[] = [];
@@ -105,6 +111,9 @@ test("W1-T11164 criterion 2: a named coverage-ledger cancellation is re-run once
   assert.equal(claims[0]!.ledger_cancel_choice, "present");
   assert.equal(row.ledger_cancel_outcome, "rerun");
   assert.match(String(row.reason), /coverage-ledger was cancelled at its ceiling/);
+  assert.equal(coverageLedgerCancellationOnly([RATCHET, LEDGER_CANCELLED, GATE],
+    ["ci-gate", "coverage-ledger"], ["coverage-ledger"]), RATCHET,
+  "the producer's companion cancelled check does not hide the named ratchet cancellation");
 });
 
 test("W1-T11164 criterion 2: concurrent passes claim only one rerun", async () => {
@@ -162,6 +171,14 @@ test("W1-T11164 criterion 4: a lost choice stands down naming it when the head i
 test("W1-T11164: only a red that is wholly the named cancellation is claimed", () => {
   assert.equal(coverageLedgerCancellationOnly([RATCHET, GATE], ["ci-gate"], []), RATCHET);
   assert.equal(coverageLedgerCancellationOnly([RATCHET], ["coverage-ratchet"], ["coverage-ledger"]), RATCHET);
+  assert.equal(coverageLedgerCancellationOnly([RATCHET, LEDGER_CANCELLED, GATE],
+    ["ci-gate", "coverage-ledger"], ["coverage-ledger"]), RATCHET);
+  assert.equal(coverageLedgerCancellationOnly([RATCHET, { ...LEDGER_CANCELLED, conclusion: "FAILURE" }, GATE],
+    ["ci-gate", "coverage-ledger"], ["coverage-ledger"]), undefined,
+  "a failed coverage-ledger companion is not explained by the cancellation");
+  assert.equal(coverageLedgerCancellationOnly([RATCHET, LEDGER_CANCELLED, GATE],
+    ["ci-gate", "coverage-ledger"], []), undefined,
+  "the companion must also be named as cancelled by the rollup");
   const annotated = { ...RATCHET, logTail: "", annotations: [{ message:
     "coverage-ratchet: coverage-ledger-cancelled — the coverage ledger job was cancelled at its ceiling", from_passing_test: false }] };
   assert.equal(coverageLedgerCancellationOnly([annotated], [], []), annotated);

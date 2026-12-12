@@ -8693,8 +8693,13 @@ export function coverageLedgerCancellationOnly(
   const ratchet = failures.find(f => f.name === COVERAGE_RATCHET_CHECK && named(f));
   if (!ratchet) return undefined;
   const explained = new Set([COVERAGE_RATCHET_CHECK, COVERAGE_LEDGER_CHECK]);
+  const cancelled = new Set(cancelledNames);
   for (const f of failures) {
     if (f === ratchet) continue;
+    // ciFailuresSteps retains a cancelled required job in the same failure list as the
+    // coverage-ratchet failure it caused. Accept that companion only when both views agree
+    // it is the named coverage-ledger cancellation; an unrelated red must still veto the rung.
+    if (f.name === COVERAGE_LEDGER_CHECK && f.conclusion?.toUpperCase() === "CANCELLED" && cancelled.has(f.name)) continue;
     if (f.name !== CI_GATE_CHECK_NAME) return undefined;
     const lines = (f.logTail ?? "").split("\n").map(l => l.replace(/^\d{4}-\d\d-\d\dT\S+ ?/, ""));
     const start = lines.findIndex(l => /required check\(s\) FAILED/.test(l));
