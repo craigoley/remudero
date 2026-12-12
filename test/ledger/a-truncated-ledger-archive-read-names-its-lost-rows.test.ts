@@ -65,28 +65,32 @@ test("W1-T16757 criterion 1: a rotation cut at 70% hands the sink one row with t
   assert.equal(row.error, "Z_BUF_ERROR");
 });
 
-test("W1-T16757 criterion 2: reports dedupe per archive size, intact rotations stay silent, and the read dir is never written", async (t) => {
+test("W1-T16757 criterion 2: reports dedupe per archive size, intact rotations stay silent, and same-dir writes wait for scan completion", async (t) => {
   const { dir, name } = fixture(t, 0.7);
   const intact = fixture(t, 1);
   const recorded: LedgerArchiveTruncation[] = [];
   let sinkCalls = 0;
-  const destination = join(dir, "diagnostics.ndjson");
+  const destination = join(dir, "ledger.ndjson");
   t.after(installLedgerArchiveTruncationSink((row, source) => {
     sinkCalls += 1;
     recorded.push(row);
-    // This is the production sink's same-directory safety rule: don't feed diagnostics into
-    // the ledger corpus currently being scanned.
-    if (resolve(dirname(destination)) !== resolve(source.stateDir)) {
+    if (resolve(dirname(destination)) === resolve(source.stateDir)) {
+      source.deferUntilReadComplete(() => appendFileSync(destination, `${JSON.stringify(row)}\n`));
+    } else {
       appendFileSync(destination, `${JSON.stringify(row)}\n`);
     }
   }));
   const before = [listing(dir), listing(intact.dir)];
-  await readAll(dir);
+  const firstRead = await readAll(dir);
+  assert.equal(firstRead.some((row) => row.step === "ledger.archive_truncated"), false,
+    "the queued diagnostic is not fed back into the scan that found it");
+  assert.equal(readFileSync(destination, "utf8").includes('"step":"ledger.archive_truncated"'), true,
+    "the production-style same-directory report is appended after that scan completes");
   await readAll(dir);
   await readAll(intact.dir);
   assert.equal(recorded.length, 1, "once per truncated rotation in a process, and never for an intact one");
   assert.equal(sinkCalls, 1, "the same truncated path and size is reported once");
-  assert.deepEqual([listing(dir), listing(intact.dir)], before, "the state directory being read is not written");
+  assert.deepEqual(listing(intact.dir), before[1], "the intact state directory is not written");
   assert.equal((await readAll(intact.dir)).length, 1000, "positive control: the intact rotation reads whole");
   const archivePath = join(dir, name);
   const changedSize = readFileSync(archivePath);
@@ -104,9 +108,10 @@ test("W1-T16757 criterion 3: a live-ledger sink cannot change this scan's rows o
   const without = await readAll(dir, (path) => unreadWithout.push(path));
   assert.deepEqual(without.map((row) => row.n), without.map((_, index) => index), "the rows before the cut, in order");
   const restore = installLedgerArchiveTruncationSink((row, source) => {
-    // Reproduce a real same-ledger append: the live file is opened after the archive reports.
+    // Reproduce the production same-ledger path: queue the append until this scan has ended.
     assert.equal(source.stateDir, dir);
-    appendFileSync(join(dir, "ledger.ndjson"), `${JSON.stringify({ ...row, n: "diagnostic" })}\n`);
+    source.deferUntilReadComplete(() => appendFileSync(join(dir, "ledger.ndjson"),
+      `${JSON.stringify({ ...row, n: "diagnostic" })}\n`));
   });
   t.after(restore);
   const unreadWith: string[] = [];
@@ -114,6 +119,8 @@ test("W1-T16757 criterion 3: a live-ledger sink cannot change this scan's rows o
   assert.deepEqual(withSink, without, "an own-ledger append is beyond the live extent captured at read start");
   assert.deepEqual(unreadWith, unreadWithout);
   assert.deepEqual(unreadWith.map((path) => path.split("/").pop()), [name]);
+  assert.match(readFileSync(join(dir, "ledger.ndjson"), "utf8"), /"n":"diagnostic"/,
+    "the same-directory report is persisted after the scan without changing its rows");
   restore();
   const throwing = fixture(t, 0.7);
   const throwRestore = installLedgerArchiveTruncationSink(() => { throw new Error("sink down"); });

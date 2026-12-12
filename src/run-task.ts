@@ -47441,13 +47441,13 @@ async function main(
   // W1-T7094: every worker start this process makes writes its counterfactual `memory_budget.shadow` row to the
   // ledger of the root that start names. The recorder never throws and never delays the start; SHADOW ONLY.
   installShadowMemorySink((path, row) => appendLedger(path, row));
-  // W1-T16757: a gzip rotation this process reads only partly is named once, in this process's own ledger: never in the
-  // state directory being read, which may be another repository's or host's.
+  // W1-T16757: a gzip rotation this process reads only partly is named once in this process's own ledger.
   installLedgerArchiveTruncationSink((row, source) => {
     const destination = ledgerPathFor(loadConfig());
-    // A diagnostic must not feed back into a union scan that is currently reading this directory.
-    if (resolve(dirname(destination)) === resolve(source.stateDir)) return;
-    appendLedger(destination, { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row });
+    const append = () => appendLedger(destination, { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row });
+    // Same-directory readers defer the append until the generator has released its input snapshot.
+    if (resolve(dirname(destination)) === resolve(source.stateDir)) source.deferUntilReadComplete(append);
+    else append();
   });
   installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it

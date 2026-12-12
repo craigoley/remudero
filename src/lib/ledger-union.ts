@@ -89,7 +89,12 @@ export interface LedgerArchiveTruncation {
 let archiveTruncationSink: ((row: LedgerArchiveTruncation, source: LedgerArchiveTruncationSource) => void) | undefined;
 const reportedArchiveTruncations = new Set<string>();
 
-export interface LedgerArchiveTruncationSource { archivePath: string; stateDir: string }
+export interface LedgerArchiveTruncationSource {
+  archivePath: string;
+  stateDir: string;
+  /** Queue same-directory effects until this union has stopped reading its input. */
+  deferUntilReadComplete: (effect: () => void) => void;
+}
 
 export function installLedgerArchiveTruncationSink(
   sink: (row: LedgerArchiveTruncation, source: LedgerArchiveTruncationSource) => void,
@@ -100,7 +105,7 @@ export function installLedgerArchiveTruncationSink(
 }
 
 function reportArchiveTruncation(path: string, rowsRead: number, decompressedOffset: number, compressedBytes: number,
-  code: string): void {
+  code: string, deferUntilReadComplete: (effect: () => void) => void): void {
   const sink = archiveTruncationSink;
   if (sink === undefined) return;
   const key = `${path}\0${compressedBytes}`;
@@ -109,7 +114,7 @@ function reportArchiveTruncation(path: string, rowsRead: number, decompressedOff
   try {
     sink({ step: "ledger.archive_truncated", archive: basename(path), rows_read: rowsRead,
       decompressed_offset: decompressedOffset, compressed_bytes: compressedBytes, error: code },
-    { archivePath: path, stateDir: dirname(path) });
+    { archivePath: path, stateDir: dirname(path), deferUntilReadComplete });
   } catch (error) {
     reportedArchiveTruncations.delete(key);
     process.stderr.write(`ledger.archive_truncated: ${basename(path)} lost rows after ${rowsRead}; the report failed: ${
@@ -720,6 +725,7 @@ export async function* openLedgerUnion(
   };
 
   const exact = opts.exactDedupe ? opts.exactDedupe.createLedgerExactDedupe(opts.exactDedupe) : undefined;
+  const deferredReadEffects: Array<() => void> = [];
   try {
   for (const entry of entries) {
     opts.signal?.throwIfAborted();
@@ -862,7 +868,8 @@ export async function* openLedgerUnion(
     } finally {
       if (entry.path !== livePath && archiveUnread) opts.onUnreadArchive?.(entry.path);
       if (zlibCode !== undefined && (opts.signal === undefined || !opts.signal.aborted)) {
-        reportArchiveTruncation(entry.path, rowOrdinal, decompressedBytes, compressedBytes, zlibCode);
+        reportArchiveTruncation(entry.path, rowOrdinal, decompressedBytes, compressedBytes, zlibCode,
+          (effect) => { deferredReadEffects.push(effect); });
       }
       if (entry.path === livePath && archiveUnread) opts.onUnreadLive?.(entry.path);
       // Explicit ownership rather than relying only on async-iterator return semantics: timeout,
@@ -876,7 +883,16 @@ export async function* openLedgerUnion(
   }
   } finally {
     try { if (exact) opts.onExactDedupeStats?.(exact.stats()); }
-    finally { exact?.close(); }
+    finally {
+      exact?.close();
+      for (const effect of deferredReadEffects) {
+        try { effect(); }
+        catch (error) {
+          process.stderr.write(`ledger.archive_truncated: deferred report failed after the read: ${
+            error instanceof Error ? error.message : String(error)}\n`);
+        }
+      }
+    }
   }
 }
 
