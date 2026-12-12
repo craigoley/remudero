@@ -14,6 +14,8 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { catalogOrigins } from "./catalog-origins.js";
+import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { GardenMintTimedOutError, landedPrUrl, prepareGardenTaskIds, recordGardenMintTimeout, type GardenTaskIdMinter, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
@@ -21,6 +23,7 @@ import { classifyContribution, feedbackContentDigest, type AdmissionSettings, ty
 import { prUrlKey } from "./ledger-carry.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { loadPlan, newTestPath, retirementHoldsOrigin, taskLandedOnMain } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { automergeHoldFromLedger, cappedOverrideFromLedger, decideArmFromLedgerVerdict, priorReviewVerdictFromLedger } from "./review.js";
@@ -514,6 +517,8 @@ export interface FlowGardenSources {
   readCi?: (headSha: string) => Promise<FlowCiReading | undefined>;
   readCiGates?: ReadFlowCiGates;
   planTasks?: () => FlowPlanTask[];
+  /** W1-T14834: the ops catalog a filing also dedupes against. Absent: the instance's, read only when a filing is due. */
+  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
   /** Whether a superseding task has landed (W1-T9729). Absent: its `Remudero-Task:` trailer on the checkout's origin/main. */
   isLanded?: (taskId: string) => boolean | Promise<boolean>;
   mintTaskId: GardenTaskIdMinter;
@@ -1232,6 +1237,20 @@ function openRepairFiling(repair: FlowOpenRepairAges): FlowFiling | undefined {
   };
 }
 
+/** W1-T14834: ops origins suppress duplicate regression filings regardless of task status; the public plan's
+ *  existing status rules remain unchanged. An absent, refused or unreadable snapshot adds no ops origins. */
+async function flowOpsTasks(deps: GardenerDeps, sources: FlowGardenSources, publicTasks: readonly FlowPlanTask[]): Promise<FlowPlanTask[]> {
+  // The default read never throws: a refused or unreadable catalog comes back as its outcome.
+  const ops = await (sources.opsSnapshot ?? (() => readEscalationOpsSnapshot(deps.stateDir)))();
+  if (ops?.outcome !== "ok" || ops.plan === undefined) return [];
+  const held = catalogOrigins({ tasks: [] }, ops);
+  const publicIds = new Set(publicTasks.map((t) => t.id));
+  // catalogOrigins is the cross-catalog hold: ops membership suppresses a duplicate
+  // regardless of status, while the existing status rules remain for public-plan tasks.
+  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id))
+    .map((task) => ({ ...task, status: "queued", retirement: undefined }));
+}
+
 /** File each follow-up once while open, at most {@link FLOW_FILINGS_PER_DAY_MAX} a day; updates `state`. */
 async function fileRegressions(
   deps: GardenerDeps, sources: FlowGardenSources, state: FlowState, filings: readonly FlowFiling[], at: { nowMs: number; day: string },
@@ -1244,6 +1263,7 @@ async function fileRegressions(
     deps.log(FLOW_INPUT_UNREADABLE_STEP, { input: "plan", error: String((e as Error)?.message ?? e) });
     return { decided: false, keys: [] };
   }
+  tasks = [...tasks, ...await flowOpsTasks(deps, sources, tasks)];
   // W1-T9729: a retirement whose superseding task has not landed still holds its origin.
   const landed = new Set<string>();
   try {

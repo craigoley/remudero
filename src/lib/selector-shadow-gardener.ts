@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { affectedSelectionOrFull, changedSymbols, readAffectedSuitesInput, shadowRecord } from "./affected-suites.js";
 import { callerReachableSuites } from "./ci-parity.js";
 import { defaultPreflightSpawn, type PreflightSpawn } from "./commit-message.js";
+import { catalogOrigins } from "./catalog-origins.js";
+import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenTaskIdMinter, type GardenTaskIdRelease } from "./gardener.js";
@@ -14,6 +16,7 @@ import { pullsForCommitRestArgs } from "./fold-debt-pull.js";
 import { ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ledgerRotationDigests, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { linkWorktreeNodeModules } from "./worker.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { loadPlan, newTestPath, SELECTOR_SHADOW_MISS_TEST_PATH } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import {
@@ -1577,6 +1580,23 @@ export const SELECTOR_SHADOW_EDGE_UNREPLAYABLE_STEP = "selector-shadow.edge_unre
 /** A stored edge whose left side is a bare commit sha (an older pass's fallback): no path can be replayed from it. */
 const SELECTOR_SHADOW_BARE_SHA_EDGE = /^[0-9a-f]{7,40} -> /;
 
+/** W1-T14834: the ops catalog's tasks that carry an origin, so a miss whose home only the ops catalog holds gains
+ *  evidence there rather than a second task. A snapshot that is absent, refused or unreadable adds none, as before. */
+async function selectorShadowOpsTasks(
+  deps: GardenerDeps, read: (() => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined) | undefined,
+  publicTasks: readonly SelectorShadowPlanTask[],
+): Promise<SelectorShadowPlanTask[]> {
+  // The default read never throws: a refused or unreadable catalog comes back as its outcome.
+  const ops = await (read ?? (() => readEscalationOpsSnapshot(deps.stateDir)))();
+  if (ops?.outcome !== "ok" || ops.plan === undefined) return [];
+  const held = catalogOrigins({ tasks: [] }, ops);
+  const publicIds = new Set(publicTasks.map((t) => t.id));
+  // An ops origin is held by catalog membership, independent of that catalog's status. The
+  // selector-shadow status rules below still apply unchanged to public-plan tasks.
+  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id))
+    .map((task) => ({ ...task, status: "queued", retirement: undefined }));
+}
+
 /** The daemon checkout's plan, read only when an unseen miss needs a home. */
 export function selectorShadowPlanTasks(repoRoot: string): SelectorShadowPlanTask[] {
   return loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks;
@@ -1706,7 +1726,7 @@ export async function runSelectorShadowGardener(
   planTasks: () => SelectorShadowPlanTask[] | Promise<SelectorShadowPlanTask[]> = () => selectorShadowPlanTasksAsync(deps.repoRoot),
   isRepaired?: (homeTaskId: string, file: string) => boolean,
   mainFailures?: SelectorShadowMainFailures,
-  options: { replay?: SelectorShadowReplay } = {},
+  options: { replay?: SelectorShadowReplay; opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined } = {},
 ): Promise<SelectorShadowAccumulatedReport> {
   const path = join(deps.stateDir, "selector-shadow-gardener.json");
   const stored = readFileIfExists(path);
@@ -1767,7 +1787,8 @@ export async function runSelectorShadowGardener(
   const planned = new Map<string, { id: string; retired: boolean; structural: boolean }>();
   const statusOf = new Map<string, string | undefined>();
   if (unseen.length > 0) {
-    for (const task of await planTasks()) {
+    const publicTasks = await planTasks();
+    for (const task of [...publicTasks, ...await selectorShadowOpsTasks(deps, options.opsSnapshot, publicTasks)]) {
       statusOf.set(task.id, task.status);
       const file = selectorShadowCauseOf(task.origin);
       if (file === undefined) continue;

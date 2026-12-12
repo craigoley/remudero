@@ -30,7 +30,7 @@ import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { copyFile, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
-import { createRequire, stripTypeScriptTypes } from "node:module";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -64,7 +64,7 @@ import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { fixLaneBenchmarkWork } from "../../lib/benchmark-run.js";
 import { captureCiRemedyComponent, EXPECTATION_REWRITE, readExpectationRewriteRefusal, recordCiRemedyExecution, skipBaseInheritedRound,
-  upsertCiRemedyRoundComment, type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
+  testSourceAsJs, typeScriptReadMode, type TypeScriptReadMode, upsertCiRemedyRoundComment, type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
 import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
 import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
@@ -2863,8 +2863,8 @@ function assertionStatement(node: AnyNode, parent?: AnyNode): string | undefined
 
 type ProofTestAssertions = { title: string; assertions: string[] };
 
-function proofTestAssertions(source: string, path: string, names: readonly string[]): Map<string, ProofTestAssertions> {
-  const js = /\.[cm]?ts$/.test(path) ? stripTypeScriptTypes(source, { mode: "strip" }) : source;
+function proofTestAssertions(source: string, path: string, names: readonly string[], mode: TypeScriptReadMode): Map<string, ProofTestAssertions> {
+  const js = testSourceAsJs(source, path, mode);
   const tests = new Map<string, ProofTestAssertions>();
   const occurrences = new Map<string, number>();
   const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: string[]): void => {
@@ -2927,10 +2927,8 @@ async function readProofAssertionRemovals(
     git(["merge-base", head, mainTip]),
   ]).then(([start, end]) => [start.trim(), end.trim()] as const, readFailed);
   const mainAdvanced = mainRange !== undefined && mainRange[0] !== mainRange[1];
-  const readMainProofs = async (ref: string, path: string) => {
-    if (!(await git(["ls-tree", ref, "--", path])).trim()) return undefined;
-    return proofTestAssertions(await git(["show", `${ref}:${path}`]), path, names);
-  };
+  const readMainSource = async (ref: string, path: string) =>
+    (await git(["ls-tree", ref, "--", path])).trim() ? await git(["show", `${ref}:${path}`]) : undefined;
   const fields = diff.split("\0");
   const removed: ProofAssertionRemoval[] = [];
   for (let i = 0; i < fields.length - 1;) {
@@ -2939,22 +2937,48 @@ async function readProofAssertionRemovals(
     const destination = status.startsWith("R") ? fields[i++]! : file;
     if (!ASSERTION_TEST_FILE.test(file)) continue;
     try {
-      const before = proofTestAssertions(await git(["show", `${base}:${file}`]), file, names);
+      const beforeSource = await git(["show", `${base}:${file}`]);
+      let mode = typeScriptReadMode([{ source: beforeSource, path: file }]);
+      let before = proofTestAssertions(beforeSource, file, names, mode);
       if (before.size === 0) continue;
-      const after = status === "D" || !ASSERTION_TEST_FILE.test(destination) ? new Map<string, ProofTestAssertions>()
-        : proofTestAssertions(await git(["show", `${head}:${destination}`]), destination, names);
-      let mainBefore: Map<string, ProofTestAssertions> | undefined;
-      let mainAfter: Map<string, ProofTestAssertions> | undefined;
+      const afterSource = status === "D" || !ASSERTION_TEST_FILE.test(destination) ? undefined
+        : await git(["show", `${head}:${destination}`]);
+      let mainBeforeSource: string | undefined;
+      let mainAfterSource: string | undefined;
+      let mainAfterPath = file;
       if (mainAdvanced) {
         try {
           const [prior, current] = await Promise.all([
-            readMainProofs(mainRange[0], file), readMainProofs(mainRange[1], file),
+            readMainSource(mainRange[0], file), readMainSource(mainRange[1], file),
           ]);
-          mainAfter = current ?? (destination !== file ? await readMainProofs(mainRange[1], destination) : undefined);
-          mainBefore = prior;
+          mainAfterSource = current;
+          if (current === undefined && destination !== file) {
+            mainAfterSource = await readMainSource(mainRange[1], destination);
+            mainAfterPath = destination;
+          }
+          mainBeforeSource = prior;
         } catch (error) {
           unread({ file, error: String(error) });
         }
+      }
+      // Both sides of the comparison are read in one mode: a round that adds the first parameter property is no change.
+      const sides = [{ source: beforeSource, path: file }, { source: afterSource, path: destination },
+        { source: mainBeforeSource, path: file }, { source: mainAfterSource, path: mainAfterPath }];
+      const shared = typeScriptReadMode(sides);
+      if (shared !== mode) {
+        mode = shared;
+        before = proofTestAssertions(beforeSource, file, names, mode);
+      }
+      const read = (source: string | undefined, path: string) => source === undefined ? undefined : proofTestAssertions(source, path, names, mode);
+      const after = read(afterSource, destination) ?? new Map<string, ProofTestAssertions>();
+      let mainBefore: Map<string, ProofTestAssertions> | undefined;
+      let mainAfter: Map<string, ProofTestAssertions> | undefined;
+      try {
+        mainBefore = read(mainBeforeSource, file);
+        mainAfter = read(mainAfterSource, mainAfterPath);
+      } catch (error) {
+        mainBefore = mainAfter = undefined;
+        unread({ file, error: String(error) });
       }
       for (const [key, test] of before) {
         const kept = new Set(after.get(key)?.assertions);

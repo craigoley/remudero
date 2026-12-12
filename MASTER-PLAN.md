@@ -2327,6 +2327,19 @@ which records any enrolled state root holds that `origin/main` lacks or has regr
 through the ordinary gated PR. **No gate is relaxed for a repair** — the bridge still proposes and merges
 nothing, `ci + remudero-review` still decide, and a standing auto-merge hold is still honoured.
 
+### Incident coverage boundaries
+
+**W1-T9519's stranded-task incident (W1-T15525).**
+incident-253a2362e906bab7 coverage: W1-T8240; separate Serve failures: W1-T12023, W1-T12126, W1-T13826.
+The incident (`plan/feedback/incident-253a2362e906bab7.yaml`, 2026-11-07, one event, `flow
+stranded-task`) records W1-T9519 stranded for 570.61 minutes with **no worker failure, interrupted only
+by the harness**. That is the class W1-T8240's stranded-task detector exists to raise, and this incident
+is covered by that detector's class. It is not a new defect class. The Serve failures fixed by W1-T12023
+(a persisted scalar feedback summary must not stop the now view from materializing), W1-T12126 (Serve
+reads each other instance's managed repositories from their qualified host source) and W1-T13826 (Serve
+reads an instance plan whose other-repository tasks name dependencies that plan does not hold) are
+**separate failures**. None of them caused this incident, and none of them fixed it.
+
 ## 7C. Design Review (the visual/UX skill)
 
 The one genuinely-MISSING capability: an **Architect-tier skill that validates and improves UI/UX**. It is
@@ -3328,6 +3341,11 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   - P25-RATIFICATION-SOURCE: followup:W1-T9267-1795514054103:2026-11-24T10:03:06.744Z:1
 - record-location W1-T14651 (W1-T15149): no task record for W1-T14651 landed. No `plan/tasks.d/*T14651*` file exists at any ref, and `plan/tasks.yaml` has no such `- id:`.
   - task-record-location-is-explicit: the id is carried only by code and fix-up commits (e.g. PR #20737, `src/lib/queue-judge-gardener.ts`); no alternate-named record was found, and none is invented here.
+- record-location W1-T13380 (W1-T14357): the question was raised by the follow-up of run W1-T13380-1795347667660. No task record for W1-T13380 landed: no `plan/tasks.d/*T13380*` file exists at any ref, `plan/tasks.yaml` has no such `- id:`, and `git log --all -S'T13380' -- plan` finds nothing.
+  - t13380-search-keys: the searched id is "W1-T13380" and the run whose follow-up raised the question is "W1-T13380-1795347667660".
+  - t13380-criteria-live-in-code: the id is carried only by commit 9c6614b1f6 (PR #20750, trailer `Remudero-Task: W1-T13380`), whose body holds the criteria (a reviewer start failure is retried once at the current head; a repeating start failure at the same head, body and reviewer code is held and escalated), plus `src/cli/commands/review.ts`, `src/lib/ledger.ts`, `src/lib/sweep.ts` and `test/review/a-review-that-fails-to-start-is-retried-and-does-not-stay-pending.test.ts`. No alternate-named record was found, and none is invented here.
+- record-location W1-T15571 (W1-T16714): unchecked. W1-T15571 ops-catalog read at craigoley/remudero-ops origin/main failed: `git ls-remote https://github.com/craigoley/remudero-ops HEAD` from this host returned "could not read Username" (no credentials), so no commit was read and no blob path is known. Unreadable is not absent: the catalog may well hold the record.
+  - t15571-public-reads: `plan/tasks.d/*T15571*` does not exist and `plan/tasks.yaml` has no such `- id:` at 48d3239ec1; the id is credited gate-side as PR #22013 (banked queue, `docs/ORIENTATION.md`). No record is invented here. `taskRecordPath` reads only the public plan, so it cannot see an ops-only record.
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
@@ -3401,3 +3419,7 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 - followup:DAEMON-1788783316728:2026-09-07T13:01:21.750Z:0 (sandbox-vs-CI suite reds: the container pole's declared-empty baseline outlived the jq rationale that justified it, and the predictive registry tells an unmeasured host that every red is its own) — RATIFIED 2026-09-07 -> W1-T4345/W1-T4346.
 - followup:DAEMON-1789303069637:2026-09-13T13:21:14.481Z:0 (PR #5389's coverage-shard (1/4) and coverage-ratchet failed while shard (4/4) and mutation-ratchet passed on a single-file stryker.conf.json diff — "shouldn't touch coverage shards at all" does not hold: diff-class.mjs classifies it SOURCE so the full instrumented suite ran, and test/mutation-trigger-covers-its-own-command.test.ts parses stryker.conf.json's live commandRunner.command inside that same suite, a named content-sensitive coupling; ratified as a bounded read-only forensic pass that names the actual failing test, reproduces it locally twice, and lands on a discrete flake/regression/undetermined verdict) — RATIFIED 2026-09-13 -> W1-T4347.
 - followup:DAEMON-1789343790915:2026-09-14T00:06:38.084Z:0 (the acceptance-author-gate fallback's proof — `grep: ^export function acceptanceAuthorTimeCheck in src/lib/review.ts` — is present at every merge base for any PR that doesn't touch that file, so it is executable but structurally non-discriminating; every plan-only retro-sync PR opened without a hand-written Acceptance block hits this same `proof-discrimination` failure, as #5455 did) — RATIFIED 2026-09-14 -> W1-T4353.
+- ops:W1-T15656 W1-T14998 inherited fixture rerun #20913 — merged as 3a904f49f1 (2026-11-30, the base fix, merged); W1-T14998 final head 022841d5dc52ae2b04befe13afd1ad6601b20f76 (PR #21041, squashed as e77fb0ed4a); fresh run at main db48fe3bd6, `node --test`, one suite at a time: a-light-pass-decides-from-its-last-good-open-pr-list-when-the-read-fails 6/6 pass, a-light-pass-with-no-scope-decides-from-the-tick-reads-open-pr-views 6/6 pass, an-idle-light-pass-decides-from-the-tick-reads-open-pr-views 8/8 pass — both inherited crossings clear; the earlier census result is not evidence about this head.
+- record-location W1-T14908 (W1-T15973): no task record for W1-T14908 landed. No `plan/tasks.d/*T14908*` file exists at any ref searched (main, and the two run branches below), `plan/tasks.yaml` has no such `- id:`, and `git log --all -S'W1-T14908' -- plan` finds nothing.
+  - t14908-originating-run: the originating run is W1-T14908-1796273346115, whose branch `origin/run-W1-T14908-1796273346115` points at head SHA 41b4d7d21ec409a410318df984da601ff9dc79eb (`chore(test): refresh recorded review inputs (#21547)`), a main commit with no task work and no plan record. A second branch, `origin/run-W1-T14908-1796281861731`, carries 34f26519b4 (`fix(review): decode yaml escapes in quoted acceptance values`).
+  - t14908-source-artifact: the id is carried only by commit bcc5a2d945 (PR #21614, trailer `Remudero-Task: W1-T14908`), which changed `src/lib/review.ts` and `test/review/a-double-quoted-body-proof-decodes-as-its-yaml-record-does.test.ts`. The remote ref `refs/rmd-id/W1-T14908` names an object this clone does not hold, so the record's contents stay unavailable; none is invented here.
