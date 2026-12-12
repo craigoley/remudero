@@ -1963,6 +1963,10 @@ async function commitPartialScopeRepair(
         const added = commandVerbsAddedByDiff(await git(["show", `${base}:${registry}`]), await git(["show", `${candidate}:${registry}`]));
         if (added?.length !== 0) blocked.push(registry);
       }
+      // W1-T16629: the index the harness regenerated for a doc travels with that doc; a held-out doc leaves it behind.
+      if (blocked.some((path) => /^docs\/.+\.md$/.test(path)) && changed.includes("docs/docs-index.json") && !blocked.includes("docs/docs-index.json")) {
+        blocked.push("docs/docs-index.json");
+      }
       const candidateTree = (await git(["rev-parse", `${candidate}^{tree}`])).trim();
       let tree = candidateTree;
       if (blocked.length > 0) {

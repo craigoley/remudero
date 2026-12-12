@@ -362,7 +362,8 @@ test("W1-T13378 criterion 1: a fix round's NEEDS_SCOPE for its own verb's rows c
     assert.deepEqual(scope.map((row) => row.outcome), reasked ? ["registration-admitted", "registration-admitted"] : ["registration-admitted"]);
     assert.ok(scope.every((row) => JSON.stringify(row.paths) === JSON.stringify(verbSurfaces)), JSON.stringify(scope));
     assert.equal(f.spawns(), reasked ? 2 : 1, "positive control: the re-asked round asked once for its commit line");
-    assert.deepEqual(f.committed(), [...verbSurfaces].sort(), "the round committed exactly the three registrations");
+    // W1-T16629: the verb's operator-guide row is a doc, so the harness commit carries the regenerated docs index with it.
+    assert.deepEqual(f.committed(), [...verbSurfaces, "docs/docs-index.json"].sort(), "the round committed exactly the three registrations and the docs index they make stale");
     for (const path of verbSurfaces) assert.equal(f.repo.git("show", `HEAD:${path}`), withRow(path).trimEnd());
   }
 });
