@@ -251,3 +251,51 @@ test("W1-T6108: child reports can land immediately before and after the coverage
   assert.deepEqual(readdirSync(out).sort(), [before, after, `rmd-v8-children-${process.pid}-1234567890125.json`]);
   assert.equal(ratchet.childSuitesIn(out).get(join(out, before)), "test/x.test.ts");
 });
+
+/** A suite redirect over a fresh flat coverage folder, plus a hook that fires after each scan of the old collection folder. */
+function lateWriterRedirect(t: import("node:test").TestContext, afterScan: (pass: number, dir: string) => void) {
+  const out = mkdtempSync(join(tmpdir(), "rmd-t13375-late-coverage-"));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const redirect = hygiene.redirectChildCoverage({ NODE_V8_COVERAGE: out }, {
+    script: join(REPO_ROOT, "test", "x.test.ts"), cwd: REPO_ROOT,
+  });
+  assert.ok(redirect);
+  t.after(() => rmSync(redirect.root, { recursive: true, force: true }));
+  const readdir = fs.readdirSync;
+  let pass = 0;
+  t.mock.method(fs, "readdirSync", (...args: Parameters<typeof fs.readdirSync>) => {
+    const listed = readdir(...args);
+    if (args[0] === redirect.collectionDir) afterScan(pass++, redirect.collectionDir);
+    return listed;
+  });
+  return { out, redirect };
+}
+
+test("W1-T13375 criterion 1: a coverage report written after the first scan is moved too and the flatten finishes", (t) => {
+  const first = "coverage-5-0000000000000-4.json";
+  const late = "coverage-6-0000000000000-5.json";
+  const { out, redirect } = lateWriterRedirect(t, (pass, dir) => {
+    if (pass === 0) writeFileSync(join(dir, late), "{}");
+  });
+  writeFileSync(join(redirect.collectionDir, first), "{}");
+
+  assert.deepEqual(hygiene.flattenChildCoverage(redirect, () => 1234567890126), [first, late]);
+  assert.deepEqual(readdirSync(out).sort(), [first, late, `rmd-v8-children-${process.pid}-1234567890126.json`]);
+  assert.deepEqual(readdirSync(redirect.collectionDir), [], "nothing is left behind in the old folder");
+});
+
+test("W1-T13375 criterion 2: every report is kept, and a folder that keeps refilling past the retry bound still fails loudly", (t) => {
+  let written = 0;
+  const { out, redirect } = lateWriterRedirect(t, (_pass, dir) => {
+    writeFileSync(join(dir, `coverage-7-0000000000000-${written++}.json`), "{}");
+  });
+  writeFileSync(join(redirect.collectionDir, "coverage-7-0000000000000-900.json"), "{}");
+  written++;
+
+  assert.throws(() => hygiene.flattenChildCoverage(redirect), /was still receiving coverage reports after \d+ drain passes/);
+  t.mock.restoreAll(); // the scan hook must not fire on this test's own reads
+  const kept = readdirSync(out).filter((name) => name.startsWith("coverage-"));
+  const left = readdirSync(redirect.collectionDir);
+  assert.ok(kept.length >= 2, "reports from earlier passes were moved, not dropped");
+  assert.equal(kept.length + left.length, written, "every report written is either in the suite's folder or still on disk, none deleted");
+});

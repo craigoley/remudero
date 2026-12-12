@@ -10,7 +10,13 @@
 #   container-runtime-contract.sh --container <name> \
 #     --expect <host-source> <container-destination> rw|ro [--expect ...]
 #
-# Exit 0 = healthy, 1 = drift, 2 = Docker inspection unreadable, 64 = invalid invocation.
+# Exit 0 = healthy, 1 = drift, 2 = Docker inspection unreadable, 64 = invalid invocation. An invalid
+# verdict names the rule it broke in "reason": missing-container, unknown-argument, bad-mode,
+# unsafe-argument or no-expectation.
+#
+# W1-T16732: there is no cap on the number of --expect arguments. A fixed MAX_EXPECTATIONS=16 refused
+# every recycle once the scratch plan grew past it (2026-12-06), and the reason-less verdict hid why.
+# Input stays bounded per argument: safe_argument refuses an over-long or control-character value.
 
 set -u -o pipefail
 
@@ -18,7 +24,6 @@ CONTAINER=""
 EXPECT_SOURCES=()
 EXPECT_DESTINATIONS=()
 EXPECT_MODES=()
-MAX_EXPECTATIONS=16
 
 json_escape() {
   local value="$1"
@@ -35,23 +40,22 @@ safe_argument() {
 }
 
 usage_error() {
-  printf '{"status":"invalid","container":"","checked":0,"drift":[]}\n'
+  printf '{"status":"invalid","container":"","checked":0,"drift":[],"reason":"%s"}\n' "$1"
   exit 64
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --container)
-      [ "$#" -ge 2 ] || usage_error
+      [ "$#" -ge 2 ] || usage_error missing-container
       CONTAINER="$2"
       shift 2
       ;;
     --expect)
-      [ "$#" -ge 4 ] || usage_error
-      case "$4" in rw|ro) : ;; *) usage_error ;; esac
-      [ "${#EXPECT_SOURCES[@]}" -lt "${MAX_EXPECTATIONS}" ] || usage_error
-      safe_argument "$2" 4096 || usage_error
-      safe_argument "$3" 512 || usage_error
+      [ "$#" -ge 4 ] || usage_error unknown-argument
+      case "$4" in rw|ro) : ;; *) usage_error bad-mode ;; esac
+      safe_argument "$2" 4096 || usage_error unsafe-argument
+      safe_argument "$3" 512 || usage_error unsafe-argument
       EXPECT_SOURCES+=("$2")
       EXPECT_DESTINATIONS+=("$3")
       EXPECT_MODES+=("$4")
@@ -61,13 +65,13 @@ while [ "$#" -gt 0 ]; do
       sed -n '1,14p' "$0"
       exit 0
       ;;
-    *) usage_error ;;
+    *) usage_error unknown-argument ;;
   esac
 done
 
-[ -n "${CONTAINER}" ] || usage_error
-safe_argument "${CONTAINER}" 128 || usage_error
-[ "${#EXPECT_SOURCES[@]}" -gt 0 ] || usage_error
+[ -n "${CONTAINER}" ] || usage_error missing-container
+safe_argument "${CONTAINER}" 128 || usage_error unsafe-argument
+[ "${#EXPECT_SOURCES[@]}" -gt 0 ] || usage_error no-expectation
 
 MOUNTS_OUTPUT=""
 if ! MOUNTS_OUTPUT="$(docker inspect --format '{{range .Mounts}}{{printf "%s\t%s\t%t\n" .Source .Destination .RW}}{{end}}' "${CONTAINER}" 2>/dev/null)"; then
