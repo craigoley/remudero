@@ -147,3 +147,45 @@ test("a real ledger rotation keeps the draft account rows live for the beat", ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the beat publishes redrafts, cost and tokens per attempt, and the index mode, over only the drafts since the newest boot", () => {
+  const BOOT = "2026-12-11T12:00:00.000Z";
+  const RECALL = (ts: string, mode: string): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_shortlist_recall",
+    proposal_id: `r-${ts}`, mode, k: 200, cited: 1, in_shortlist: 1, missed: [] });
+  const ledger = [
+    ACCOUNT("2026-12-11T10:00:00.000Z", { attempts: 4, relints: 3, first_try_clean: false, cost_usd: 1.2, tokens: 5_000_000 }),
+    RECALL("2026-12-11T10:30:00.000Z", "full"),
+    JSON.stringify({ ts: BOOT, run_id: "DAEMON-2", step: "daemon.boot", head_sha: "b".repeat(40) }),
+    ACCOUNT("2026-12-11T13:00:00.000Z", { attempts: 2, relints: 1, first_try_clean: false, cost_usd: 0.1, tokens: 400_000 }),
+    ACCOUNT("2026-12-11T14:00:00.000Z", { cost_usd: 0.04, tokens: 200_000 }),
+    RECALL("2026-12-11T14:00:01.000Z", "topk"),
+  ];
+  const published = runBeat({ ledger }).published;
+  assert.equal(field(published, "daemon_boot_ts"), BOOT, "control: the beat reads the boot row");
+  assert.equal(field(published, "draft_quality_proposals"), "3", "the 100-proposal window still holds the pre-boot draft");
+  assert.equal(field(published, "draft_quality_cost_per_attempt_usd"), "0.1914", "control: the window mixes both sides of the boot, $1.34 over 7 attempts");
+  assert.equal(field(published, "draft_quality_boot_proposals"), "2");
+  assert.equal(field(published, "draft_quality_boot_redrafts_per_proposal"), "0.50");
+  assert.equal(field(published, "draft_quality_boot_cost_per_attempt_usd"), "0.0467", "$0.14 over 3 attempts since the boot");
+  assert.equal(field(published, "draft_quality_boot_tokens_per_attempt"), "200000");
+  assert.equal(field(published, "draft_quality_boot_index_mode"), "topk");
+
+  const rotated = runBeat({ ledger: ledger.slice(2), rotations: {
+    "ledger.2026-12-11T12-30-00-000Z.ndjson.gz": [ACCOUNT("2026-12-11T12:30:00.000Z",
+      { attempts: 3, relints: 2, first_try_clean: false, cost_usd: 0.3, tokens: 900_000 }), ledger[3]!],
+    "ledger.2026-12-11T10-30-00-000Z.ndjson": [ACCOUNT("2026-12-11T09:00:00.000Z", { attempts: 5, cost_usd: 9, tokens: 1 }), ledger[0]!, ledger[1]!],
+  } }).published;
+  assert.equal(field(rotated, "draft_quality_boot_proposals"), "3", "a post-boot draft compacted out of the live file still counts, once");
+  assert.equal(field(rotated, "draft_quality_boot_redrafts_per_proposal"), "1.00");
+  assert.equal(field(rotated, "draft_quality_boot_cost_per_attempt_usd"), "0.0733", "$0.44 over 6 attempts since the boot");
+  assert.equal(field(rotated, "draft_quality_boot_tokens_per_attempt"), "250000");
+  assert.equal(field(rotated, "draft_quality_proposals"), "2", "control: archived rows stay out of the 100-proposal window");
+
+  const stale = runBeat({ ledger: ledger.slice(0, 3) }).published;
+  assert.equal(field(stale, "draft_quality_boot_proposals"), "0", "a boot with no draft since publishes zero proposals");
+  assert.equal(field(stale, "draft_quality_boot_cost_per_attempt_usd"), undefined, "and no rate, never 0");
+  assert.equal(field(stale, "draft_quality_boot_index_mode"), undefined, "a mode logged before the boot is not the running code's");
+
+  const unbooted = runBeat({ ledger: [ledger[0]!, ledger[3]!] }).published;
+  assert.equal(field(unbooted, "draft_quality_boot_proposals"), undefined, "with no boot row the since-boot keys are absent");
+});
