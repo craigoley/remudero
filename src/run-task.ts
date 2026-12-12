@@ -11484,7 +11484,11 @@ function* writeFixCensusSnapshotSteps(
       return [...new Set((yield* step(() => runGit(root, args, { maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND })))
         .split("\n").filter((p) => p && censusPath(p)))];
     }
-    const headPaths = yield* paths(["ls-files"]);
+    // W1-T15795: one tracked-file read serves both lists. headPaths keeps the census roots; listedPaths is git's
+    // unfiltered list, which the reader census answers `ls-files` from (a suite reading docs/ has no root otherwise).
+    const listedPaths = [...new Set((yield* step(() => runGit(root, ["ls-files"], { maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND })))
+      .split("\n").filter(Boolean))];
+    const headPaths = listedPaths.filter((p) => censusPath(p));
     const basePaths = yield* paths(["ls-tree", "-r", "--name-only", mergeBase]);
     const mainPaths = (yield* paths(["ls-tree", "-r", "--name-only", mainSha, "--", "scripts"]))
       .filter((p) => p.endsWith("baseline.json"));
@@ -11514,7 +11518,7 @@ function* writeFixCensusSnapshotSteps(
       }
       return texts;
     };
-    const snapshot = { version: 1, root: resolve(root), headSha, mainSha, mergeBase, headPaths, basePaths,
+    const snapshot = { version: 1, root: resolve(root), headSha, mainSha, mergeBase, headPaths, basePaths, listedPaths,
       baseBlobs: yield* blobs(mergeBase, basePaths), mainBlobs: yield* blobs(mainSha, mainPaths),
       instrumentSurface: INSTRUMENT_SURFACE, instrumentExclusions: INSTRUMENT_SURFACE_EXCLUSIONS };
     mkdirSync(join(root, "state"), { recursive: true });
