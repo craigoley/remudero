@@ -337,6 +337,9 @@ test("W1-T15795 criterion 6: snapshot membership refuses an untranslatable probe
       /cannot translate the probe construct/);
   }
   assert.throws(() => seam(["status", "--short"]), /cannot serve git status --short/);
+  // An ls-files form the snapshot cannot answer refuses by name rather than listing the file set.
+  assert.throws(() => seam(["ls-files", "--stage"]), /snapshot git cannot serve ls-files --stage/);
+  assert.equal(seam(["ls-files", "--cached", "--others", "--exclude-standard"]), paths.join("\n"));
   assert.throws(() => seam(["grep", "--untracked", "-lE", "x", "--", "test/[ab].test.ts"]), /cannot translate the pathspec/);
 });
 
