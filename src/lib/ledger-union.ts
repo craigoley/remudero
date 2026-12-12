@@ -73,10 +73,6 @@ export function createSizedMemo<K, V>(measure: (key: K, value: V) => MemoSize = 
 
 const gunzipAsync = promisify(nodeGunzip);
 
-/**
- * NDJSON rows from a byte stream, split on LF only (a CR before it is dropped): `node:readline` also
- * breaks on U+2028/U+2029 (Node 24), splitting a valid row into two damaged ones.
- */
 export interface LedgerArchiveTruncation {
   step: "ledger.archive_truncated";
   archive: string;
@@ -86,38 +82,33 @@ export interface LedgerArchiveTruncation {
   error: string;
 }
 
-let archiveTruncationSink: ((row: LedgerArchiveTruncation, source: LedgerArchiveTruncationSource) => void) | undefined;
-const reportedArchiveTruncations = new Set<string>();
-
 export interface LedgerArchiveTruncationSource {
   archivePath: string;
   stateDir: string;
-  /** Queue same-directory effects until this union has stopped reading its input. */
-  deferUntilReadComplete: (effect: () => void) => void;
 }
 
-export function installLedgerArchiveTruncationSink(
-  sink: (row: LedgerArchiveTruncation, source: LedgerArchiveTruncationSource) => void,
-): () => void {
+type LedgerArchiveTruncationSink = (row: LedgerArchiveTruncation, source: LedgerArchiveTruncationSource) => void;
+let archiveTruncationSink: LedgerArchiveTruncationSink | undefined;
+const reportedArchiveTruncations = new Set<string>();
+
+export function installLedgerArchiveTruncationSink(sink: LedgerArchiveTruncationSink): () => void {
   const previous = archiveTruncationSink;
   archiveTruncationSink = sink;
   return () => { archiveTruncationSink = previous; };
 }
 
-function reportArchiveTruncation(path: string, rowsRead: number, decompressedOffset: number, compressedBytes: number,
-  code: string, deferUntilReadComplete: (effect: () => void) => void): void {
+function reportArchiveTruncation(stateDir: string, archivePath: string, row: LedgerArchiveTruncation): void {
   const sink = archiveTruncationSink;
   if (sink === undefined) return;
-  const key = `${path}\0${compressedBytes}`;
+  const key = `${archivePath}\0${row.compressed_bytes}`;
   if (reportedArchiveTruncations.has(key)) return;
   reportedArchiveTruncations.add(key);
   try {
-    sink({ step: "ledger.archive_truncated", archive: basename(path), rows_read: rowsRead,
-      decompressed_offset: decompressedOffset, compressed_bytes: compressedBytes, error: code },
-    { archivePath: path, stateDir: dirname(path), deferUntilReadComplete });
+    sink(row, { archivePath, stateDir });
   } catch (error) {
+    // A throwing sink costs this report (re-armed for a later read), never the read it follows.
     reportedArchiveTruncations.delete(key);
-    process.stderr.write(`ledger.archive_truncated: ${basename(path)} lost rows after ${rowsRead}; the report failed: ${
+    process.stderr.write(`ledger.archive_truncated: ${row.archive} lost rows after ${row.rows_read}; the report failed: ${
       error instanceof Error ? error.message : String(error)}\n`);
   }
 }
@@ -129,6 +120,10 @@ async function* countedBytes(input: AsyncIterable<Buffer>, onChunk: (bytes: numb
   }
 }
 
+/**
+ * NDJSON rows from a byte stream, split on LF only (a CR before it is dropped): `node:readline` also
+ * breaks on U+2028/U+2029 (Node 24), splitting a valid row into two damaged ones.
+ */
 export async function* ndjsonLines(input: AsyncIterable<Buffer | string>, maxRowBytes = Infinity,
   rowLimitError: () => Error = () => new RangeError("ledger-row-byte-bound"),
   /** W1-T14473: given, a row over `maxRowBytes` (up to its LF) is dropped and reported, not the end of the stream. */
@@ -725,7 +720,7 @@ export async function* openLedgerUnion(
   };
 
   const exact = opts.exactDedupe ? opts.exactDedupe.createLedgerExactDedupe(opts.exactDedupe) : undefined;
-  const deferredReadEffects: Array<() => void> = [];
+  const truncations: Array<{ path: string; row: LedgerArchiveTruncation }> = []; // reported once the scan ends
   try {
   for (const entry of entries) {
     opts.signal?.throwIfAborted();
@@ -862,14 +857,13 @@ export async function* openLedgerUnion(
     } catch (error) {
       if (exact?.isError(error)) throw error;
       if (opts.signal?.aborted) throw opts.signal.reason ?? error;
-      // deliberate: an unreadable file costs that file, not the whole best-effort stream.
-      // Console-style readers are best effort; audit-style refusal is handled by resolveLedgerUnion.
+      // deliberate: an unreadable file costs that file, not the stream; resolveLedgerUnion refuses for audits.
       archiveUnread = true;
     } finally {
       if (entry.path !== livePath && archiveUnread) opts.onUnreadArchive?.(entry.path);
       if (zlibCode !== undefined && (opts.signal === undefined || !opts.signal.aborted)) {
-        reportArchiveTruncation(entry.path, rowOrdinal, decompressedBytes, compressedBytes, zlibCode,
-          (effect) => { deferredReadEffects.push(effect); });
+        truncations.push({ path: entry.path, row: { step: "ledger.archive_truncated", archive: basename(entry.path),
+          rows_read: rowOrdinal, decompressed_offset: decompressedBytes, compressed_bytes: compressedBytes, error: zlibCode } });
       }
       if (entry.path === livePath && archiveUnread) opts.onUnreadLive?.(entry.path);
       // Explicit ownership rather than relying only on async-iterator return semantics: timeout,
@@ -885,13 +879,7 @@ export async function* openLedgerUnion(
     try { if (exact) opts.onExactDedupeStats?.(exact.stats()); }
     finally {
       exact?.close();
-      for (const effect of deferredReadEffects) {
-        try { effect(); }
-        catch (error) {
-          process.stderr.write(`ledger.archive_truncated: deferred report failed after the read: ${
-            error instanceof Error ? error.message : String(error)}\n`);
-        }
-      }
+      for (const { path, row } of truncations) reportArchiveTruncation(stateDir, path, row);
     }
   }
 }
