@@ -328,6 +328,64 @@ export const SOURCE_TEXT_READER_PROBE_ARGV: readonly string[] = [
   "test/*.test.ts",
 ];
 
+/** POSIX classes the probe may use, each with the JS character class that matches the same bytes. */
+const TRANSLATABLE_POSIX_CLASSES: Readonly<Record<string, string>> = { space: "[ \\t\\n\\v\\f\\r]" };
+
+/** An ERE construct a JS regular expression does not read the same way: a bracket class other than a
+ *  translated one (bare or inside a negated set), a GNU word anchor or buffer anchor, a backreference. */
+const UNTRANSLATABLE_ERE = /\[[:.=][^\]]*[:.=]\]|\\[<>`'1-9]/;
+
+/**
+ * W1-T15795: a probe's ERE as a JS RegExp. Translates `[[:space:]]` and refuses, by name, every construct
+ * it cannot translate, so a probe the snapshot scan reads differently from `git grep -E` fails loud.
+ */
+export function translateProbePattern(pattern: string): RegExp {
+  let source = pattern;
+  for (const m of pattern.matchAll(/\[\[:([a-z]+):\]\]/g)) {
+    const js = TRANSLATABLE_POSIX_CLASSES[m[1]];
+    if (js === undefined) throw new Error(`snapshot grep cannot translate the probe construct ${m[0]}`);
+    source = source.split(m[0]).join(js);
+  }
+  const rest = UNTRANSLATABLE_ERE.exec(source);
+  if (rest) throw new Error(`snapshot grep cannot translate the probe construct ${rest[0]}`);
+  return new RegExp(source);
+}
+
+/** A `git grep` pathspec glob (`*` crosses `/`, as a git pathspec does) as an anchored RegExp. */
+function pathspecRegExp(spec: string): RegExp {
+  if (/[[\\{]/.test(spec)) throw new Error(`snapshot grep cannot translate the pathspec ${spec}`);
+  const body = spec.replace(/[\\.+^$()|}]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${body}$`);
+}
+
+/**
+ * W1-T15795: the `git` seam of {@link discoverSourceTextReaders} served from a snapshot's file set, with no
+ * git process. `ls-files` lists `paths`; the probe `grep` scans those same files in-process, line by line
+ * as `git grep -E` does. Any other git call refuses by name — it is never answered with an empty result.
+ */
+export function snapshotReaderGit(
+  paths: readonly string[],
+  readFile: (path: string) => string,
+): (args: readonly string[]) => string {
+  return (args) => {
+    if (args[0] === "ls-files") {
+      if (args.slice(1).join(" ") !== "--cached --others --exclude-standard") {
+        throw new Error(`snapshot git cannot serve ls-files ${args.slice(1).join(" ")}`);
+      }
+      return paths.join("\n");
+    }
+    const shape = ["grep", "--untracked", "-lE", undefined, "--", undefined];
+    if (args.length !== shape.length || shape.some((want, i) => want !== undefined && args[i] !== want)) {
+      throw new Error(`snapshot git cannot serve git ${args.join(" ")}`);
+    }
+    const pattern = translateProbePattern(args[3]);
+    const scope = pathspecRegExp(args[5]);
+    return paths
+      .filter((path) => scope.test(path) && readFile(path).split("\n").some((line) => pattern.test(line)))
+      .join("\n");
+  };
+}
+
 /** The default `git` for {@link discoverSourceTextReaders}: a read of the checkout it is given. */
 function checkoutGit(repoRoot: string): (args: readonly string[]) => string {
   return (args) => execFileSync("git", [...args], { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });

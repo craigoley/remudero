@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +8,9 @@ import { test, type TestContext } from "node:test";
 import { FAST_GATE_CENSUS_REMEASURE_MARGIN } from "#src/lib/ci-parity.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 // @ts-ignore executable gate module.
-import { censusReaderBudget, main as censusMain, runCensusSuitesViaChild, snapshotReaderContext } from "#scripts/census-precheck.mjs";
+import { CENSUS_SNAPSHOT_ENV, censusReaderBudget, listAdmittedCensusMembers, main as censusMain, runCensusSuitesViaChild, snapshotReaderContext } from "#scripts/census-precheck.mjs";
+import { discoverSourceTextReaders, SOURCE_TEXT_READER_PROBE_ARGV, snapshotReaderGit, translateProbePattern } from "#src/lib/source-text-readers.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // @census-reads: none — runtime contexts belong to isolated fixture repositories.
 const POLICY = { floorMs: 1000, multiple: 4, remeasureMargin: FAST_GATE_CENSUS_REMEASURE_MARGIN };
@@ -258,4 +261,118 @@ test("W1-T15588 criterion 3: the snapshot reader context refuses a regular file 
   const { dir, context } = snapshotTree(t);
   writeFileSync(join(dir, "node_modules"), "not a donor");
   assert.throws(context, /not a directory donor/);
+});
+
+// W1-T15795: the reader census's membership and the calibration context, served from the snapshot with no git.
+function membershipTree(t: TestContext) {
+  const repo = gitRepo({ kind: "snapshot-membership" });
+  t.after(() => repo.cleanup());
+  const put = (path: string, body: string) => {
+    mkdirSync(join(repo.dir, path, ".."), { recursive: true });
+    writeFileSync(join(repo.dir, path), body);
+  };
+  put("package.json", '{ "type": "module" }\n');
+  put("src/x.ts", "export const x = 1;\n");
+  put("src/lib/ci-parity.ts", "export const CENSUS_ADMITTED_MEMBERS = [{ testFile: 'test/a.test.ts', script: 'x', walks: ['src/'] }];\n" +
+    "export const FAST_GATE_CENSUS_REFERENCE_FLOOR_MS = 1000;\nexport const FAST_GATE_CENSUS_RUNAWAY_MULTIPLE = 4;\n" +
+    "export const FAST_GATE_CENSUS_REMEASURE_MARGIN = 1.1;\n");
+  put("src/lib/source-text-readers.ts", `export * from ${JSON.stringify(new URL(`file://${REPO_ROOT}/src/lib/source-text-readers.ts`).href)};\n`);
+  // Fixture suites read the fixture's own src/, spelled through `reading` so this file holds no src read of its own.
+  const reading = (spacing: string, path: string) => `readFileSync${spacing}(${JSON.stringify(path)});\n`;
+  put("test/a.test.ts", `import { readFileSync } from "node:fs";\n${reading("", "src/x.ts")}`);
+  put("test/sub/b.test.ts", `// @census-reads: src/lib/ — fixture\n${reading("\t", "src/lib/ci-parity.ts")}`);
+  put("test/split.test.ts", reading("\n", "src/x.ts"));
+  put("test/plain.test.ts", "export {};\n");
+  repo.git("add", ".");
+  repo.git("commit", "--quiet", "-m", "membership input");
+  put("test/untracked.test.ts", reading("", "src/lib/ci-parity.ts"));
+  const paths = repo.git("ls-files", "--cached", "--others", "--exclude-standard").split("\n").filter(Boolean);
+  const readFile = (path: string) => readFileSync(join(repo.dir, path), "utf8");
+  return { dir: repo.dir, paths, readFile };
+}
+
+function withPath<T>(path: string, body: () => T): T {
+  const prior = process.env.PATH; process.env.PATH = path;
+  try { return body(); } finally { if (prior === undefined) delete process.env.PATH; else process.env.PATH = prior; }
+}
+
+function gitShim(dir: string) {
+  const shims = join(dir, "shims"), marker = join(dir, "git-was-spawned");
+  mkdirSync(shims);
+  writeFileSync(join(shims, "git"), `#!/bin/sh\n: > ${JSON.stringify(marker)}\nexit 1\n`, { mode: 0o755 });
+  return { shims, marker };
+}
+
+test("W1-T15795 criterion 1: snapshot census membership matches the git-backed membership on the same fixture tree", (t) => {
+  const { dir, paths, readFile } = membershipTree(t);
+  const viaGit = discoverSourceTextReaders(dir);
+  assert.deepEqual(discoverSourceTextReaders(dir, snapshotReaderGit(paths, readFile)), viaGit);
+  assert.deepEqual(viaGit.map((r) => r.testFile), ["test/a.test.ts", "test/sub/b.test.ts", "test/untracked.test.ts"]);
+  const gitMembers = listAdmittedCensusMembers(dir);
+  const snapshotMembers = listAdmittedCensusMembers(dir, spawnSync, { snapshotPaths: paths });
+  assert.deepEqual(snapshotMembers, gitMembers);
+  assert.ok(snapshotMembers.some((m: { testFile: string; structural?: boolean }) => m.testFile === "test/sub/b.test.ts" && m.structural));
+});
+
+test("W1-T15795 criterion 2: snapshot census membership runs with git absent from PATH", (t) => {
+  const { dir, paths } = membershipTree(t);
+  const { shims, marker } = gitShim(dir);
+  const members = withPath(shims, () => listAdmittedCensusMembers(dir, spawnSync, { snapshotPaths: paths }));
+  assert.ok(members.some((m: { testFile: string }) => m.testFile === "test/sub/b.test.ts"));
+  assert.throws(() => lstatSync(marker), { code: "ENOENT" }, "a git process was spawned");
+  // Positive control: the shim does stand in for git, so the git-backed read is the one that fails here.
+  assert.throws(() => withPath(shims, () => listAdmittedCensusMembers(dir)), /exited 1|git/);
+  assert.ok(lstatSync(marker).isFile(), "the control never reached the git shim");
+});
+
+test("W1-T15795 criterion 6: snapshot membership refuses an untranslatable probe construct by name", (t) => {
+  const { paths, readFile } = membershipTree(t);
+  const seam = snapshotReaderGit(paths, readFile);
+  const probe = (pattern: string) => [...SOURCE_TEXT_READER_PROBE_ARGV.slice(0, 3), pattern, ...SOURCE_TEXT_READER_PROBE_ARGV.slice(4)];
+  assert.doesNotThrow(() => translateProbePattern(SOURCE_TEXT_READER_PROBE_ARGV[3]));
+  for (const [pattern, name] of [["a[[:alpha:]]b", "[[:alpha:]]"], ["[^[:space:]]x", "[:space:]"], ["\\<word", "\\<"], ["(a)\\1", "\\1"]]) {
+    assert.throws(() => seam(probe(pattern)), (e: Error) => e.message.includes(`cannot translate the probe construct ${name}`), pattern);
+    // Never a silent "no readers": discovery over the refusing seam throws instead of returning [].
+    assert.throws(() => discoverSourceTextReaders("/unused", (args) => (args[0] === "grep" ? seam(probe(pattern)) : seam(args)), readFile),
+      /cannot translate the probe construct/);
+  }
+  assert.throws(() => seam(["status", "--short"]), /cannot serve git status --short/);
+  // An ls-files form the snapshot cannot answer refuses by name rather than listing the file set.
+  assert.throws(() => seam(["ls-files", "--stage"]), /snapshot git cannot serve ls-files --stage/);
+  assert.equal(seam(["ls-files", "--cached", "--others", "--exclude-standard"]), paths.join("\n"));
+  assert.throws(() => seam(["grep", "--untracked", "-lE", "x", "--", "test/[ab].test.ts"]), /cannot translate the pathspec/);
+});
+
+function snapshotWithFile(t: TestContext) {
+  const tree = snapshotTree(t), file = join(tree.dir, "snapshot.json");
+  writeFileSync(file, JSON.stringify(tree.snapshot));
+  const env = { PATH: process.env.PATH ?? "", [CENSUS_SNAPSHOT_ENV]: file };
+  const context = () => snapshotReaderContext(tree.snapshot, tree.dir, ["node", "--test", FILE], { env });
+  return { ...tree, file, env, context };
+}
+
+test("W1-T15795 criterion 3: snapshot reader context digest is stable across reruns", (t) => {
+  const { context, dir, snapshot } = snapshotWithFile(t);
+  const first = context();
+  assert.match(first, /^[0-9a-f]{64}$/);
+  assert.equal(context(), first);
+  // The snapshot file is an input of the digest, so a context without it is another context.
+  assert.notEqual(snapshotReaderContext(snapshot, dir, ["node", "--test", FILE], { env: { PATH: process.env.PATH ?? "" } }), first);
+});
+
+test("W1-T15795 criterion 4: snapshot reader context digest changes when a snapshot input changes", (t) => {
+  const { context, dir, file, snapshot } = snapshotWithFile(t);
+  const first = context();
+  writeFileSync(file, JSON.stringify({ ...snapshot, mergeBase: "moved" }));
+  const afterSnapshot = context();
+  assert.notEqual(afterSnapshot, first);
+  writeFileSync(join(dir, FILE), "export const changed = 2;\n");
+  assert.notEqual(context(), afterSnapshot);
+});
+
+test("W1-T15795 criterion 5: snapshot reader context digest spawns no git", (t) => {
+  const { context, dir } = snapshotWithFile(t);
+  const { shims, marker } = gitShim(dir);
+  assert.match(withPath(shims, context), /^[0-9a-f]{64}$/);
+  assert.throws(() => lstatSync(marker), { code: "ENOENT" }, "a git process was spawned");
 });
