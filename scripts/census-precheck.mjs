@@ -1158,7 +1158,7 @@ function readerPlatformGates({ root, file, stdout, skippedCount, platform }) {
  */
 export function runCensusSuitesViaChild({ root, files, run = runCensusChild, priority = TEST_PRIORITY, snapshotPath, pathOverride, timeoutMs,
   readerRuntimePolicy, now = () => performance.now(), readContext = defaultReaderContext, load1 = () => loadavg()[0],
-  platform = process.platform,
+  platform = process.platform, observe,
   history = { path: censusReaderHistoryPath(), mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" }, suiteHistory }) {
   const args = ["--test", "--test-reporter=tap", "--import", import.meta.resolve("tsx"), "--import", TMP_HYGIENE_URL, ...files];
   if (priority.reason) console.error(`census-precheck: census suites run at default priority - ${priority.reason}`);
@@ -1201,6 +1201,7 @@ export function runCensusSuitesViaChild({ root, files, run = runCensusChild, pri
       const startedMs = now();
       const res = run(judgedChild.file, judgedChild.args, judged ? { ...options, env: { ...options.env, ...judged.env } } : options);
       pending.add(res);
+      observe?.(res);
       const finishedMs = now();
       const nodeDeadline = String(res.stdout ?? "").split(/^\s*\.\.\.\s*$/m).some((block) =>
         /^\s*failureType: ['"]testTimeoutFailure['"]\s*$/m.test(block) &&
@@ -2572,6 +2573,46 @@ function runSnapshotGitFree(snapshot, files, root) {
   }
 }
 
+// W1-T15909: how a child that ran with git absent from PATH reports the spawn it could not make, and the reader source
+// that spawns git by name (`spawnSync("git"`, `execSync("git log"`) or through the shared git fixture helper.
+const GIT_ABSENT_OUTPUT_RE = /\bspawn(?:Sync)?\s+git\b|\bgit: (?:command )?not found\b|\bENOENT\b[^\n]*\bgit\b/;
+const GIT_SPAWN_SOURCE_RE = /\b(?:spawnSync|execFileSync|execSync|spawn|execFile|exec)\s*\(\s*(["'`])git\b|helpers\/git-repo\b/;
+
+/**
+ * W1-T15909: the source readers a snapshot round admits, each calibrated and qualified alone (one file per call) by
+ * runCensusSuitesViaChild over the round's own tree, with git absent from PATH and a calibration context read off the
+ * snapshot tree (censusSnapshotReaderContext spawns no git). A reader red on that tree is a refusal by name, with no
+ * merge-base rerun; a red that git's absence can explain, and any run that cannot complete, is `notMeasured` by file
+ * name with its reason, never a pass.
+ */
+export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotPath, platform = process.platform, run = runCensusSuitesViaChild }) {
+  if (!existsSync(join(root, "node_modules"))) throw new Error(`${root} has no node_modules, so ${files.join(", ")} cannot run from it`);
+  const noGit = makeGitAbsentBin();
+  const failing = [];
+  const notMeasured = [];
+  try {
+    for (const file of files) {
+      let output = "";
+      try {
+        const red = run({ root, files: [file], readerRuntimePolicy, snapshotPath, platform, pathOverride: noGit.bin,
+          priority: { wrap: (exe, args) => ({ file: exe, args }) },
+          readContext: (dir, child, options) => censusSnapshotReaderContext(dir, child, options),
+          observe: (res) => { output += `${res.stdout ?? ""}\n${res.stderr ?? ""}\n`; } });
+        if (red.length === 0) continue;
+        const source = readFileSync(join(root, file), "utf8");
+        const evidence = GIT_ABSENT_OUTPUT_RE.test(output) ? "its output reports a git spawn that failed" : GIT_SPAWN_SOURCE_RE.test(source) ? "its source spawns git" : null;
+        if (evidence === null) failing.push(...red);
+        else notMeasured.push(`${file}: git-free snapshot cannot tell its red from git's absence (${evidence})`);
+      } catch (e) {
+        notMeasured.push(`${file}: ${String(e?.message ?? e)}`);
+      }
+    }
+  } finally {
+    noGit.cleanup();
+  }
+  return { failing, notMeasured };
+}
+
 /**
  * W1-T9484: what a snapshot-mode round measures of `files`. The reach ratchet reads the snapshot itself; a
  * `gitFree` suite runs over `root` with git absent; any other suite needs git, so it is returned in `notMeasured`
@@ -2763,7 +2804,12 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
             throw e;
           }
         }
-        if (options.readerRuntimePolicy !== undefined) throw new Error("source-reader runtime calibration is unavailable in git-free snapshot mode");
+        if (options.readerRuntimePolicy !== undefined) {
+          const readers = runSnapshotReaders({ files, root, readerRuntimePolicy: options.readerRuntimePolicy,
+            snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform });
+          snapshotUnmeasured.push(...readers.notMeasured);
+          return readers.failing;
+        }
         const measured = runSnapshotSuites(snapshot, files, root);
         snapshotUnmeasured.push(...measured.notMeasured);
         return measured.failing;

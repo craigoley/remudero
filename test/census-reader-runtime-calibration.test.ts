@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -7,8 +7,9 @@ import { test, type TestContext } from "node:test";
 import { FAST_GATE_CENSUS_REMEASURE_MARGIN } from "#src/lib/ci-parity.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 // @ts-ignore executable gate module.
-import { censusReaderBudget, main as censusMain, runCensusSuitesViaChild, snapshotReaderContext } from "#scripts/census-precheck.mjs";
+import { censusReaderBudget, main as censusMain, runCensusSuitesViaChild, runSnapshotReaders, snapshotReaderContext } from "#scripts/census-precheck.mjs";
 
+// @not-a-rule-suite: exercises source-reader runtime calibration without walking a CI rule-suite population
 // @census-reads: none — runtime contexts belong to isolated fixture repositories.
 const POLICY = { floorMs: 1000, multiple: 4, remeasureMargin: FAST_GATE_CENSUS_REMEASURE_MARGIN };
 const FILE = "test/reader.test.ts";
@@ -165,22 +166,142 @@ test("source-reader native context refuses a regular file disguised as the depen
   assert.equal(calls, 0);
 });
 
-test("source-reader snapshot dispatch reports unavailable calibration instead of dropping the policy", (t) => {
-  const repo = fixture(t), path = join(repo.dir, "snapshot.json"), messages: string[] = [];
-  writeFileSync(path, JSON.stringify({ version: 1, root: repo.dir, mergeBase: repo.git("rev-parse", "HEAD"),
-    headPaths: [FILE], basePaths: [FILE], baseBlobs: { [FILE]: "old source" }, mainBlobs: {},
+// W1-T15909: a git-free snapshot round (no .git anywhere) admits a source reader and measures it over its own tree.
+const SNAPSHOT_ENV = "RMD_CENSUS_SNAPSHOT";
+const READER_SOURCE = (body: string) => `import { test } from "node:test";\nimport assert from "node:assert/strict";\n${body}\n`;
+const STUB = "test/rules/every-applies-to-skill-is-selectable-and-bounded.test.ts";
+const MEMBERS = () => [{ testFile: FILE, script: "", walks: ["test/"], structural: true, readerRuntimePolicy: POLICY }];
+
+function snapshotRound(t: TestContext, body = 'test("reader works", () => assert.equal(1, 1));', base: string | null = null) {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-snapshot-reader-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "test")); mkdirSync(join(dir, "node_modules"));
+  writeFileSync(join(dir, FILE), READER_SOURCE(body));
+  // Any diff joins this git-free rule suite (its trigger reads no file); a passing stub keeps it out of the verdict.
+  mkdirSync(join(dir, "test", "rules"));
+  const stub = READER_SOURCE('test("stub", () => assert.equal(1, 1));');
+  writeFileSync(join(dir, STUB), stub);
+  const path = join(dir, "snapshot.json");
+  writeFileSync(path, JSON.stringify({ version: 1, root: dir, mergeBase: "base", headPaths: [FILE, STUB],
+    basePaths: [STUB, ...(base === null ? [] : [FILE])],
+    baseBlobs: { [STUB]: stub, ...(base === null ? {} : { [FILE]: READER_SOURCE(base) }) }, mainBlobs: {},
     instrumentSurface: [], instrumentExclusions: {} }));
-  const prior = process.env.RMD_CENSUS_SNAPSHOT; process.env.RMD_CENSUS_SNAPSHOT = path;
-  t.mock.method(console, "error", (...parts: unknown[]) => { messages.push(parts.join(" ")); });
+  const lines: string[] = [], errors: string[] = [];
+  t.mock.method(console, "log", (...parts: unknown[]) => { lines.push(parts.join(" ")); });
+  t.mock.method(console, "error", (...parts: unknown[]) => { errors.push(parts.join(" ")); });
+  const run = () => {
+    // The reader history lives under HOME; a fixture round keeps it inside its own tree.
+    const prior = [process.env[SNAPSHOT_ENV], process.env.HOME]; process.env[SNAPSHOT_ENV] = path; process.env.HOME = dir;
+    try {
+      return censusMain(["--root", dir], { admitted: MEMBERS, runSuites: () => { assert.fail("a snapshot round starts no git-derived child"); } });
+    } finally {
+      if (prior[0] === undefined) delete process.env[SNAPSHOT_ENV]; else process.env[SNAPSHOT_ENV] = prior[0];
+      if (prior[1] === undefined) delete process.env.HOME; else process.env.HOME = prior[1];
+    }
+  };
+  const record = (prefix: string) => JSON.parse(lines.filter((line) => line.startsWith(prefix)).at(-1)!.slice(prefix.length));
+  return { dir, path, lines, errors, run, record };
+}
+
+test("a git-free snapshot calibrates a source-reader suite and reports its verdict measured", (t) => {
+  const round = snapshotRound(t);
+  assert.equal(round.run(), 0, round.errors.join("\n"));
+  const calibration = round.record("census-reader-calibration: "), runtime = round.record("census-reader-runtime: ");
+  assert.equal(calibration.file, FILE);
+  assert.equal(runtime.file, FILE);
+  assert.deepEqual(runtime.cases, ["0:reader works"]);
+  assert.equal(runtime.context, calibration.context);
+  assert.equal(existsSync(join(round.dir, ".git")), false);
+  assert.equal(round.errors.some((line) => /NOT MEASURED|NOT STARTED/.test(line)), false);
+});
+
+test("a git-free snapshot refuses a source-reader red on the round's tree by name", (t) => {
+  // The base blob passes: a merge-base rerun would clear the red, so a refusal proves there was none.
+  const round = snapshotRound(t, 'test("reader fails", () => assert.equal(1, 2));', 'test("reader works", () => assert.equal(1, 1));');
+  assert.equal(round.run(), 1, round.errors.join("\n"));
+  assert(round.errors.some((line) => line.includes(`census-suite: ${FILE} fails`)), round.errors.join("\n"));
+  assert.equal(round.errors.some((line) => /NOT MEASURED/.test(line)), false);
+  assert.equal(round.lines.some((line) => line.startsWith("census-reader-runtime: ")), false, "a red reader is never qualified");
+});
+
+test("the snapshot reader context hashes the working tree and spawns no git", (t) => {
+  const round = snapshotRound(t);
+  const outside = mkdtempSync(join(tmpdir(), "rmd-snapshot-reader-git-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const log = join(outside, "git-spawns");
+  writeFileSync(join(outside, "git"), `#!/bin/sh\necho "$@" >> ${JSON.stringify(log)}\nexit 1\n`, { mode: 0o755 });
+  const prior = process.env.PATH; process.env.PATH = `${outside}:${prior ?? ""}`;
   try {
-    assert.equal(censusMain(["--root", repo.dir], {
-      admitted: () => [{ testFile: FILE, script: "", walks: ["test/"], structural: true, readerRuntimePolicy: POLICY }],
-      runSuites: () => { assert.fail("an unqualified snapshot adapter must not start a child"); },
-    }), 2);
-    assert(messages.some(line => line.includes("source-reader runtime calibration is unavailable in git-free snapshot mode")));
+    assert.equal(round.run(), 0, round.errors.join("\n"));
   } finally {
-    if (prior === undefined) delete process.env.RMD_CENSUS_SNAPSHOT; else process.env.RMD_CENSUS_SNAPSHOT = prior;
+    if (prior === undefined) delete process.env.PATH; else process.env.PATH = prior;
   }
+  assert.equal(existsSync(log), false, "a git process was spawned");
+  assert.match(round.record("census-reader-calibration: ").context, /^[0-9a-f]{64}$/);
+  // The context the adapter hands the child runner follows the tree: it holds while nothing moves and changes with a file.
+  const contexts: string[] = [];
+  const options = { env: { PATH: "/none" } };
+  runSnapshotReaders({ files: [FILE], root: round.dir, readerRuntimePolicy: POLICY, snapshotPath: round.path,
+    run: (input: { readContext: (root: string, child: string[], options: object) => string }) => {
+      contexts.push(input.readContext(round.dir, ["node"], options), input.readContext(round.dir, ["node"], options));
+      writeFileSync(join(round.dir, "test", "added.test.ts"), "export {};\n");
+      contexts.push(input.readContext(round.dir, ["node"], options));
+      return [];
+    } });
+  assert.equal(contexts[0], contexts[1]);
+  assert.notEqual(contexts[2], contexts[0]);
+});
+
+test("a git-spawning source-reader in a snapshot round is named NOT MEASURED by its file", (t) => {
+  for (const body of [
+    'import { execFileSync } from "node:child_process"; test("reads git", () => { execFileSync("git", ["--version"]); });',
+    'import { spawnSync } from "node:child_process"; test("reads git", () => assert.equal(spawnSync("git", ["--version"]).status, 0));',
+  ]) {
+    const round = snapshotRound(t, body);
+    assert.equal(round.run(), 2, round.errors.join("\n"));
+    assert(round.errors.some((line) => line.includes("census suites NOT MEASURED") && line.includes(`${FILE}: git-free snapshot cannot tell its red from git's absence`)),
+      round.errors.join("\n"));
+    assert.equal(round.errors.some((line) => line.includes(`census-suite: ${FILE} fails`)), false);
+  }
+});
+
+test("without a snapshot the reader calibration keeps its git-derived context and refusal wording", (t) => {
+  const repo = fixture(t), lines: string[] = [];
+  t.mock.method(console, "log", (...parts: unknown[]) => { lines.push(parts.join(" ")); });
+  const contexts = () => lines.filter((line) => line.startsWith("census-reader-calibration: ")).map((line) => JSON.parse(line.slice(27)).context);
+  const calibrate = () => runCensusSuitesViaChild({ root: repo.dir, files: [FILE], readerRuntimePolicy: POLICY, priority,
+    history: null, run: () => ({ status: 0, stdout: PASS }) });
+  assert.deepEqual(calibrate(), []);
+  assert.deepEqual(calibrate(), []);
+  // An untracked file outside every census root moves only a context that reads git's untracked listing.
+  writeFileSync(join(repo.dir, "scratch.txt"), "untracked\n");
+  assert.deepEqual(calibrate(), []);
+  const [first, second, third] = contexts();
+  assert.equal(first, second);
+  assert.notEqual(third, first);
+  // The refusal still names the file in the existing wording, from the merge-base-caused run.
+  writeFileSync(join(repo.dir, FILE), READER_SOURCE('test("reader fails", () => assert.equal(1, 2));'));
+  const errors: string[] = [];
+  t.mock.method(console, "error", (...parts: unknown[]) => { errors.push(parts.join(" ")); });
+  assert.equal(censusMain(["--root", repo.dir, "--base", "HEAD"], { admitted: MEMBERS,
+    runSuites: ({ root }: { root: string }) => (root === repo.dir ? [FILE] : []) }), 1, errors.join("\n"));
+  assert(errors.some((line) => line.includes(`census-suite: ${FILE} fails — run node --test --import tsx ${FILE}`)), errors.join("\n"));
+  assert.equal(errors.some((line) => /snapshot/.test(line)), false);
+});
+
+test("a snapshot reader whose calibration cannot complete is NOT MEASURED with its reason and never passes", (t) => {
+  const skipped = snapshotRound(t, 'test("reader skipped", { skip: true }, () => {});');
+  assert.equal(skipped.run(), 2, skipped.errors.join("\n"));
+  assert(skipped.errors.some((line) => line.includes("census suites NOT MEASURED") && line.includes(`${FILE}: `) && line.includes("UNKNOWN")),
+    skipped.errors.join("\n"));
+  assert.equal(skipped.lines.some((line) => line.startsWith("census-reader-runtime: ")), false);
+  assert.equal(skipped.lines.some((line) => line.includes("census-precheck: OK")), false);
+  // A tree with no dependency donor cannot run its reader at all: the reason is the round's, never a pass.
+  const bare = snapshotRound(t);
+  rmSync(join(bare.dir, "node_modules"), { recursive: true });
+  assert.equal(bare.run(), 2, bare.errors.join("\n"));
+  assert(bare.errors.some((line) => line.includes("census suites NOT MEASURED") && line.includes("has no node_modules")), bare.errors.join("\n"));
+  assert.equal(bare.lines.some((line) => line.includes("census-precheck: OK")), false);
 });
 
 test("source-reader calibration admits a healthy real nested proof beyond the unrelated four-second limit", (t) => {
