@@ -688,6 +688,18 @@ export function headFilesMs(durations, files, stageMs) {
   return own.length > 0 && own.every((ms) => Number.isFinite(ms) && ms >= 0) ? own.reduce((sum, ms) => sum + ms, 0) : stageMs;
 }
 
+/**
+ * W1-T13465 — the start cost of a base run, measured now: the wall time of the same low-priority node with the same loader
+ * (`--import tsx`) starting and exiting in the scratch worktree. The runner process pays exactly this before its first file
+ * runs; each file's own child start is already inside that file's head duration. undefined when the probe did not exit 0.
+ */
+export function measureBaseStartMs(cwd, run) {
+  const command = lowPriorityCommand(process.execPath, ['--import', 'tsx', '--eval', '0']);
+  const started = performance.now();
+  const result = run(command.file, command.args, { cwd, timeout: AUTHOR_STEP_RUNTIME_MS, killSignal: 'SIGKILL' });
+  return result?.status === 0 && !result.error && !result.signal ? performance.now() - started : undefined;
+}
+
 const ATTRIBUTION_LABELS = Object.freeze({ 'also-red': 'also red at the base on this host', 'only-head': 'red only at the head' });
 const ATTRIBUTION_PRINT_MAX = 200;
 
@@ -721,7 +733,7 @@ function linkAttributionDependencies(dir, tmpRoot, nodeModules, mergeBase, probe
  * reason. Nothing here reads or sets the verdict. `git(args)` and `runBase({ file, args, cwd, boundMs })` are the seams.
  */
 export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0, headMs, ceilingMs = AUTHOR_STEP_RUNTIME_MS,
-  git, runBase, runnerArgs, tmp = tmpdir, nodeModules = join(root, 'node_modules') }) {
+  git, runBase, runnerArgs, measureStart, tmp = tmpdir, nodeModules = join(root, 'node_modules') }) {
   const tests = failing.map((test) => ({ file: test.file, title: test.title }));
   const open = () => tests.filter((test) => test.state === undefined);
   const mark = (list, state, reason) => { for (const test of list) Object.assign(test, { state, reason }); };
@@ -751,8 +763,9 @@ export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0
     return settle();
   }
   const files = [...new Set(open().map((test) => test.file))];
-  const boundMs = Math.ceil(Math.min(ceilingMs, Number.isFinite(headMs) && headMs > 0 ? headMs : ceilingMs));
-  let tmpRoot, dir, added = false, base = { mergeBase: mb, boundMs, files };
+  const headKnown = Number.isFinite(headMs) && headMs > 0;
+  let boundMs = Math.ceil(Math.min(ceilingMs, headKnown ? headMs : ceilingMs));
+  let tmpRoot, dir, added = false, base = { mergeBase: mb, boundMs, files, headMs: headKnown ? Math.ceil(headMs) : null, startMs: null };
   try {
     tmpRoot = mkdtempSync(join(tmp(), 'rmd-author-base-'));
     dir = join(tmpRoot, 'base');
@@ -762,11 +775,22 @@ export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0
     else {
       linkAttributionDependencies(dir, tmpRoot, nodeModules, mb, probe);
       const command = lowPriorityCommand(process.execPath, runnerArgs(files, dir));
+      // W1-T13465: the bound is the files' own head duration plus this run's start cost, measured here under this load.
+      if (measureStart !== undefined) {
+        let measured;
+        try { measured = measureStart({ cwd: dir }); } catch { measured = undefined; }
+        if (headKnown && Number.isFinite(measured) && measured >= 0) {
+          base.startMs = Math.ceil(measured);
+          boundMs = Math.ceil(Math.min(ceilingMs, headMs + base.startMs));
+        } else { base.startMs = null; boundMs = Math.ceil(ceilingMs); }
+      } else if (headKnown) base.startMs = 0;
+      base = { ...base, boundMs };
       const result = runBase({ file: command.file, args: command.args, cwd: dir, boundMs }) ?? {};
       const summary = testSummary(`${result.stdout ?? ''}\n${result.stderr ?? ''}`);
       if (result.error || result.signal || result.status === null || result.status === undefined || result.outputComplete === false) {
         const cause = result.signal ?? result.error?.code ?? result.error?.message ?? 'no exit status';
-        mark(open(), 'unattributed', `the base run was cut short (${cause}) at its bound of ${boundMs}ms`);
+        mark(open(), 'unattributed', `the base run was cut short (${cause}) at its bound of ${boundMs}ms (${base.headMs === null ? 'no head duration' : `head duration ${base.headMs}ms`} + ${
+          base.startMs === null ? 'no measured start cost' : `start cost ${base.startMs}ms`}, capped at ${ceilingMs}ms)`);
       } else if (summary === null) mark(open(), 'unattributed', 'the base run reported no test summary');
       else {
         const named = failingTestsFromTap(`${result.stdout ?? ''}\n${result.stderr ?? ''}`, dir);
@@ -1429,6 +1453,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
                     git: (args) => run('git', args), runnerArgs: (files, dir) => authorTestRunnerArgs(['--test', '--test-reporter=tap',
                       '--test-concurrency=1', '--import', 'tsx', ...(existsSync(join(dir, 'test/setup/tmp-hygiene.ts')) ? ['--import', './test/setup/tmp-hygiene.ts'] : []),
                       ...files], files, manifest),
+                    measureStart: ({ cwd }) => measureBaseStartMs(cwd, run),
                     runBase: ({ file, args, cwd, boundMs }) => runStep('affected-tests-base', args, file, {}, boundMs, slot.heartbeat, cwd) });
                   receipt.failureAttribution = { counts: attribution.counts, base: attribution.base, cleanup: attribution.cleanup,
                     tests: attribution.tests.map(({ file, title, state, reason }) => ({ file, title, state, reason })) };
