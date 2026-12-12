@@ -455,3 +455,63 @@ test("no test compiles the real src graph as CommonJS through a generated module
       `{"type":"module"} into that directory's package.json, or name the module .mts/.mjs:\n${offenders.join("\n")}`,
   );
 });
+
+// THE SAME COLLAPSE, A THIRD SHAPE (W1-T16377). A scripts/*.mjs file that reaches a src `.ts` module through a
+// `createRequire()`-made `require` hands it to tsx's CommonJS hook: the module — and every src module it imports —
+// is compiled as CommonJS, with `import.meta` substituted by `<define:import.meta>`. Any process that already holds
+// the src graph as ESM (every in-process caller of such a script) then plants `SF:src/lib/<define:import.meta>` in
+// coverage. scripts/acceptance-author-gate.mjs did exactly this in its catalog-module loader; it now `import()`s them.
+
+/** The offending shape: a src `.ts` path passed to a `createRequire(...)` result, bound or called inline. */
+function createRequireSrcTsLoads(text: string): string[] {
+  const bad: string[] = [];
+  const srcTs = String.raw`\(\s*["'\`][^"'\`\n]*\bsrc/[^"'\`\n]*\.[cm]?ts["'\`]`;
+  const requires = [...text.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*createRequire\(/g)].map((m) => m[1]);
+  for (const id of requires) {
+    for (const m of text.matchAll(new RegExp(String.raw`(?<![\w$.])${id.replace(/\$/g, "\\$")}${srcTs}`, "g"))) bad.push(m[0]);
+  }
+  for (const m of text.matchAll(new RegExp(String.raw`createRequire\((?:[^()]|\([^()]*\))*\)\s*${srcTs}`, "g"))) bad.push(m[0]);
+  return bad;
+}
+
+/** A script that cannot yet leave the CommonJS load, with the reason. Each entry must still hold the shape it names, so
+ *  an exemption cannot outlive its cause. */
+const CREATE_REQUIRE_SRC_EXEMPT: Record<string, string> = {
+  "scripts/diff-class.mjs": "censusSuiteFiles is synchronous and called synchronously by the diff-class CLI and its suites, " +
+    "so its lazy scanner load cannot become an `await import()` without making every caller async",
+};
+
+test("W1-T16377 criterion 3: no scripts/*.mjs file passes a src .ts path to a createRequire()-made require", () => {
+  // BOTH DIRECTIONS: the origin/main text of the author gate's loader must fire; the shapes it must stay silent on must not.
+  const historical = 'const requireFromRepo = createRequire(join(REPO_ROOT, "package.json"));\n' +
+    'return { instanceStateDir: requireFromRepo("./src/lib/feedback.ts").instanceStateDir,\n' +
+    '  findTaskInCatalogs: requireFromRepo("./src/lib/task-lookup.ts").findTaskInCatalogs };\n';
+  assert.deepEqual(createRequireSrcTsLoads(historical),
+    ['requireFromRepo("./src/lib/feedback.ts"', 'requireFromRepo("./src/lib/task-lookup.ts"'],
+    "the detector must fire on the author gate's origin/main loader, or it is vacuous");
+  assert.deepEqual(createRequireSrcTsLoads('scanner ??= createRequire(import.meta.url)("../src/lib/test-impact-map.ts");\n'),
+    ['createRequire(import.meta.url)("../src/lib/test-impact-map.ts"'], "an inline createRequire(...)(path) load fires too");
+  assert.deepEqual(createRequireSrcTsLoads(
+    'const require = createRequire(import.meta.url);\nconst { parseSync } = require("@swc/core");\n'),
+  [], "a createRequire of a package, not a src module, is the repo idiom");
+  assert.deepEqual(createRequireSrcTsLoads(
+    'const m = await import(pathToFileURL(join(REPO_ROOT, "src", "lib", "feedback.ts")).href);\nrequireFromRepo("./src/lib/x.ts");\n'),
+  [], "an ESM import() is the fix, and a require not made by createRequire is not this shape");
+
+  const scripts = execFileSync("git", ["ls-files", "--full-name", "--", ":(top,glob)scripts/**/*.mjs"],
+    { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 64 << 20 }).split("\n").filter(Boolean);
+  assert.ok(scripts.includes("scripts/acceptance-author-gate.mjs"), "the sweep covers the author gate");
+  const offenders: string[] = [];
+  const hits = new Map<string, number>();
+  for (const file of scripts) {
+    const found = createRequireSrcTsLoads(readFileSync(join(REPO_ROOT, file), "utf8"));
+    hits.set(file, found.length);
+    if (found.length > 0 && !(file in CREATE_REQUIRE_SRC_EXEMPT)) offenders.push(`${file}: ${found.join("; ")}`);
+  }
+  assert.deepEqual(offenders, [],
+    "a createRequire()-made require of a src .ts path compiles the src graph as CommonJS and plants " +
+      `SF:src/lib/<define:import.meta> in coverage; use \`await import(pathToFileURL(...).href)\`:\n${offenders.join("\n")}`);
+  for (const file of Object.keys(CREATE_REQUIRE_SRC_EXEMPT)) {
+    assert.ok((hits.get(file) ?? 0) > 0, `${file} no longer loads a src module through createRequire; remove its exemption`);
+  }
+});

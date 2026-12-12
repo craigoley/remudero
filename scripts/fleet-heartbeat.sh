@@ -476,7 +476,15 @@ if [ -f "$LEDGER" ]; then
   if [ -n "$BLOCK_LINE" ]; then
     BLOCK_STEP="$(printf '%s' "$BLOCK_LINE" | grep -o '"step":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
     BLOCK_WHY="$(printf '%s' "$BLOCK_LINE" | grep -o '"reason":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
-    DISPATCH_BLOCK_REASON="${BLOCK_STEP}${BLOCK_WHY:+:${BLOCK_WHY}}"
+    DISPATCH_LAST_BLOCK_TS="$(printf '%s' "$BLOCK_LINE" | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
+    DISPATCH_LAST_BLOCK="${BLOCK_STEP}${BLOCK_WHY:+:${BLOCK_WHY}}"
+    # The newest block row is in force only until a dispatch follows it. daemon_selfrestart_for_freshness is written
+    # at the old lifetime's exit, so without this check an ended restart read as a live hold after every boot.
+    BLOCK_EPOCH="$(epoch_of "$DISPATCH_LAST_BLOCK_TS")"
+    LAST_DISPATCH_EPOCH="$(epoch_of "$DISPATCH_LAST_TS")"
+    if [ -z "$LAST_DISPATCH_EPOCH" ] || [ -z "$BLOCK_EPOCH" ] || [ "$BLOCK_EPOCH" -ge "$LAST_DISPATCH_EPOCH" ]; then
+      DISPATCH_BLOCK_REASON="$DISPATCH_LAST_BLOCK"
+    fi
   fi
 fi
 
@@ -1247,9 +1255,10 @@ $(printf '%s\n' "$MEM_STATE_DIRS" | awk -v n="$_mem_name" '$1 == n { count++; in
 EOF_MEM_TARGET
     registry_shadow_observe heartbeat "$_mem_instance" "$_mem_repo" host "$_mem_id|$_mem_name"
     _mem_cg="$(mem_cgroup_dir "$_mem_id")"
-    _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""
+    _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""; _mem_swap=""
     if [ -n "$_mem_cg" ]; then
       _mem_high="$(cat "$_mem_cg/memory.high" 2>/dev/null)"
+      _mem_swap="$(cat "$_mem_cg/memory.swap.current" 2>/dev/null)"
       _mem_max="$(cat "$_mem_cg/memory.max" 2>/dev/null)"
       _mem_cur="$(cat "$_mem_cg/memory.current" 2>/dev/null)"
       _mem_ev="$(awk '$1 == "high" {print $2; exit}' "$_mem_cg/memory.events" 2>/dev/null)"
@@ -1264,7 +1273,8 @@ mem_${_mem_name}_high_mib=$(mem_mib "$_mem_high")
 mem_${_mem_name}_max_mib=$(mem_mib "$_mem_max")
 mem_${_mem_name}_current_mib=$(mem_mib "$_mem_cur")
 mem_${_mem_name}_anon_mib=$(mem_mib "$_mem_anon")
-mem_${_mem_name}_file_mib=$(mem_mib "$_mem_file")"
+mem_${_mem_name}_file_mib=$(mem_mib "$_mem_file")
+mem_${_mem_name}_swap_mib=$(mem_mib "$_mem_swap")"
     # Deltas only against the SAME container id: a recycle starts its counters from zero.
     _mem_dev="unknown"; _mem_drf="unknown"
     _mem_prev_line="$(printf '%s\n' "$MEM_PREV" | awk -v n="$_mem_name" -v id="$_mem_id" '$2 == n && $3 == id {print; exit}')"
@@ -1363,6 +1373,41 @@ HOST_MEM_AVAILABLE="$(host_mem_mib MemAvailable)"
 # The launchers' own reserve, sourced in a subshell so the policy cannot touch this script's state.
 HOST_MEM_RESERVE="$(. "${INSTALL_DIR}/deploy/resource-policy.sh" >/dev/null 2>&1 && printf '%s' "$RMD_HOST_RESERVE_MIB")"
 case "$HOST_MEM_RESERVE" in ''|*[!0-9]*) HOST_MEM_RESERVE=unknown ;; esac
+# Host memory pressure as a rate, not a level: swap_used_kb counts cold pages parked long ago, so it
+# cannot say whether the host is swapping NOW. pswpin+zswpin and pswpout are deltas over the beat
+# interval (pages/s), kept in their own state file; PSI memory avg10 is read as published.
+HOST_VMSTAT="${RMD_VMSTAT_PATH:-/proc/vmstat}"
+HOST_PSI_MEMORY="${RMD_HOST_PSI_MEMORY_PATH:-/proc/pressure/memory}"
+HOST_VM_STATE_FILE="${RMD_ROOT}/state/heartbeat-vm.txt"
+HOST_SWAPIN_RATE=unknown; HOST_SWAPOUT_RATE=unknown; HOST_VM_INTERVAL=unknown
+read -r _vm_in _vm_out <<EOF_HOST_VMSTAT
+$(awk '$1 == "pswpin" || $1 == "zswpin" {i += $2; si = 1} $1 == "pswpout" {o = $2; so = 1}
+  END {print (si ? i : "-"), (so ? o : "-")}' "$HOST_VMSTAT" 2>/dev/null)
+EOF_HOST_VMSTAT
+case "$_vm_in" in ''|*[!0-9]*) _vm_in="" ;; esac
+case "$_vm_out" in ''|*[!0-9]*) _vm_out="" ;; esac
+if [ -n "$_vm_in" ] && [ -n "$_vm_out" ]; then
+  _vm_prev="$(awk '$1 == "vm" {print $2, $3, $4; exit}' "$HOST_VM_STATE_FILE" 2>/dev/null)"
+  read -r _vm_pe _vm_pi _vm_po <<EOF_HOST_VM_PREV
+$_vm_prev
+EOF_HOST_VM_PREV
+  case "$_vm_pe$_vm_pi$_vm_po" in ''|*[!0-9]*) : ;; *)
+    if [ "$NOW_EPOCH" -gt "$_vm_pe" ] && [ "$_vm_in" -ge "$_vm_pi" ] && [ "$_vm_out" -ge "$_vm_po" ]; then
+      HOST_VM_INTERVAL=$((NOW_EPOCH - _vm_pe))
+      HOST_SWAPIN_RATE=$(((_vm_in - _vm_pi) / HOST_VM_INTERVAL))
+      HOST_SWAPOUT_RATE=$(((_vm_out - _vm_po) / HOST_VM_INTERVAL))
+    fi ;;
+  esac
+  if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
+    mkdir -p "$(dirname "$HOST_VM_STATE_FILE")" 2>/dev/null &&
+      printf 'vm %s %s %s\n' "$NOW_EPOCH" "$_vm_in" "$_vm_out" > "${HOST_VM_STATE_FILE}.tmp.$$" 2>/dev/null &&
+      mv -f "${HOST_VM_STATE_FILE}.tmp.$$" "$HOST_VM_STATE_FILE" 2>/dev/null
+  fi
+fi
+host_psi_avg10() { awk -v k="$1" '$1 == k { for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { sub(/^avg10=/, "", $i); print $i; exit } }' "$HOST_PSI_MEMORY" 2>/dev/null; }
+HOST_PSI_SOME="$(host_psi_avg10 some)"; HOST_PSI_FULL="$(host_psi_avg10 full)"
+case "$HOST_PSI_SOME" in ''|*[!0-9.]*) HOST_PSI_SOME=unknown ;; esac
+case "$HOST_PSI_FULL" in ''|*[!0-9.]*) HOST_PSI_FULL=unknown ;; esac
 FLEET_MEM_LINES="fleet_memory_high_containers=${FLEET_HIGH_NAMES}
 fleet_memory_high_sample=${FLEET_HIGH_SAMPLE}
 fleet_memory_high_finite_sum_mib=${FLEET_HIGH_SUM}
@@ -1371,7 +1416,12 @@ fleet_memory_high_unlimited_count=${FLEET_HIGH_UNLIMITED}
 fleet_memory_high_unreadable_count=${FLEET_HIGH_UNREADABLE}
 host_memory_total_mib=${HOST_MEM_TOTAL:-unknown}
 host_memory_reserve_mib=${HOST_MEM_RESERVE}
-host_memory_available_mib=${HOST_MEM_AVAILABLE:-unknown}"
+host_memory_available_mib=${HOST_MEM_AVAILABLE:-unknown}
+host_swapin_pages_per_s=${HOST_SWAPIN_RATE}
+host_swapout_pages_per_s=${HOST_SWAPOUT_RATE}
+host_swap_rate_interval_s=${HOST_VM_INTERVAL}
+host_psi_memory_some_avg10=${HOST_PSI_SOME}
+host_psi_memory_full_avg10=${HOST_PSI_FULL}"
 
 LEDGER_BYTES="unknown"
 if [ -r "$LEDGER" ]; then
@@ -2015,6 +2065,8 @@ dispatch_verdict=${DISPATCH_VERDICT}
 dispatch_last_ts=${DISPATCH_LAST_TS:-none}
 dispatch_last_age_s=${DISPATCH_AGE_S:-unknown}
 dispatch_block_reason=${DISPATCH_BLOCK_REASON}
+dispatch_last_block=${DISPATCH_LAST_BLOCK:-none}
+dispatch_last_block_ts=${DISPATCH_LAST_BLOCK_TS:-none}
 dispatch_stall_bound_s=${DISPATCH_STALLED_AFTER_S}
 dispatch_stall_bound_source=${DISPATCH_STALL_BOUND_SOURCE}
 supervisor_verdict=${SUPERVISOR_VERDICT}

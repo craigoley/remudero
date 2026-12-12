@@ -6,7 +6,10 @@ import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { identifierRename, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
 import { fixedClock, systemClock } from "./clock.js";
+import { catalogOrigins } from "./catalog-origins.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
+import { readEscalationOpsSnapshot } from "./escalation-referent.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
 import { gateFireRatesPath, type GateFireRate, type GateFireRateReport } from "./gate-fire-rate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -418,7 +421,8 @@ function falsePositiveRules(probes: GateProbes, sources: GateDefuseSources): rea
   return rules;
 }
 
-function falsePositiveActions(deps: GardenerDeps, rules: readonly GateRepairRule[], observations: readonly GateRepairObservation[], open: readonly string[]): { actions: GateGardenAction[]; tally: Outcome } {
+function falsePositiveActions(deps: GardenerDeps, rules: readonly GateRepairRule[], observations: readonly GateRepairObservation[], open: readonly string[],
+  opsSnapshot: OpsCatalogSnapshot | undefined): { actions: GateGardenAction[]; tally: Outcome } {
   const tally: Outcome = { trials: observations.length, successes: 0 };
   for (const observation of observations) {
     const rule = rules.find((rule) => rule.gate === observation.pair.gate);
@@ -426,8 +430,9 @@ function falsePositiveActions(deps: GardenerDeps, rules: readonly GateRepairRule
   }
   if (!observations.length) return { actions: [], tally };
   const layout = resolveRepoLayout(deps.repoRoot);
-  const queued = existsSync(layout.planMonolith) ? loadPlan(layout.planMonolith).tasks.filter((task) =>
-    task.status === "queued" && !task.retirement).flatMap((task) => task.origin ? [task.origin] : []) : [];
+  const publicTasks = existsSync(layout.planMonolith) ? loadPlan(layout.planMonolith).tasks : [];
+  const queued = [...publicTasks, ...gateOpsTasks(opsSnapshot, publicTasks)].filter((task) =>
+    task.status === "queued" && !task.retirement).flatMap((task) => task.origin ? [task.origin] : []);
   return { actions: gateRepairCandidates(observations, rules, [...queued, ...open], deps.log), tally };
 }
 
@@ -435,19 +440,32 @@ function falsePositiveActions(deps: GardenerDeps, rules: readonly GateRepairRule
 function falsePositiveInventory(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources): { actions: GateGardenAction[]; tally: Outcome } {
   if (!sources.repairObservations) return NO_REPAIRS();
   const rules = falsePositiveRules(probes, sources);
-  return falsePositiveActions(deps, rules, sources.repairObservations(), sources.openOrigins?.() ?? []);
+  return falsePositiveActions(deps, rules, sources.repairObservations(), sources.openOrigins?.() ?? [], sources.opsSnapshot);
 }
 
 async function falsePositiveInventoryAsync(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources): Promise<{ actions: GateGardenAction[]; tally: Outcome }> {
   if (!repairsAreWorthReading(deps, sources)) return NO_REPAIRS();
   const rules = falsePositiveRules(probes, sources);
   const observations = sources.repairObservations?.() ?? await loadGateRepairObservations(rules, sources, deps.log, join(deps.stateDir, REPAIR_NO_EVIDENCE_FILE));
-  if (!observations.length) return falsePositiveActions(deps, rules, observations, []);
+  if (!observations.length) return falsePositiveActions(deps, rules, observations, [], sources.opsSnapshot);
   const open = sources.openOrigins?.() ??
     ((await (sources.ghJson ?? ((args: string[]) => ghJsonAsync(args)))(["pr", "list", "--state", "open", "--limit", "1000", "--json", "body"])) as Array<{ body: string }>)
       .flatMap((pr) => [...pr.body.matchAll(/gate-false-positive:[^\s"'`]+/g)].map(([origin]) => origin));
-  return falsePositiveActions(deps, rules, observations, open);
+  return falsePositiveActions(deps, rules, observations, open, sources.opsSnapshot);
 }
+
+/** W1-T14834: ops origins suppress duplicate defuse and false-positive filings regardless of task status or
+ *  retirement. The public plan's queued and retirement rules remain unchanged; unreadable snapshots add none. */
+function gateOpsTasks<T extends { id: string; origin?: string }>(ops: OpsCatalogSnapshot | undefined, publicTasks: readonly T[]) {
+  if (ops?.outcome !== "ok" || ops.plan === undefined) return [];
+  const held = catalogOrigins({ tasks: [] }, ops);
+  const publicIds = new Set(publicTasks.map((t) => t.id));
+  // Every ops origin is held regardless of status; public-plan filtering keeps its
+  // existing queued and retirement semantics.
+  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id))
+    .map((task) => ({ ...task, status: "queued", retirement: undefined }));
+}
+
 
 interface ExpiringFixture {
   file: string; line: number; stamp: string; field: string; threshold: string;
@@ -469,6 +487,9 @@ export interface GateDefuseSources {
   /** Runs one test file with the clock shifted `shiftDays` ahead: true when it passes. Throws when
    *  the run reaches no verdict. Default {@link runSuiteShifted} in the repo checkout. */
   runSuite?: (file: string, shiftDays: number) => boolean;
+  /** W1-T14834: the ops catalog the defuse and false-positive filings also dedupe against. Absent: the awaited
+   *  pass reads the instance's once; the synchronous pass reads none, as before. */
+  opsSnapshot?: OpsCatalogSnapshot;
 }
 
 /** W1-T6036: the control shift, nonzero so the control loads the same clock preload as the shifted run. */
@@ -719,9 +740,10 @@ function defuseCandidates(deps: GardenerDeps, probes: GateProbes, sources: GateD
   if (byFile.size === 0) return [];
   // W1-T9729: a retirement whose superseding task has not landed still covers its origin.
   const landed = (id: string) => hostWorktreeGit(deps.repoRoot, taskLandedArgs(id)).trim() !== "";
-  const queued = existsSync(layout.planMonolith) ? loadPlan(layout.planMonolith).tasks
+  const publicTasks = existsSync(layout.planMonolith) ? loadPlan(layout.planMonolith).tasks : [];
+  const queued = [...publicTasks, ...gateOpsTasks(sources.opsSnapshot, publicTasks)]
     .filter((t) => (t.status === "queued" && !t.retirement) || (t.origin?.startsWith("expiring-fixture:") === true && retirementHoldsOrigin(t, landed)))
-    .map((t) => t.origin) : [];
+    .map((t) => t.origin);
   const open = sources.openOrigins ? sources.openOrigins() : (JSON.parse(run("gh", ["pr", "list", "--state", "open", "--limit", "1000", "--json", "body"])) as Array<{ body: string }>).flatMap((pr) => [...pr.body.matchAll(/expiring-fixture:test\/[^\s"'`]+\.test\.ts/g)].map((m) => m[0]));
   const covered = new Set([...queued, ...open]);
   const runSuite = sources.runSuite ?? ((file: string, days: number) => runSuiteShifted(deps.repoRoot, file, days));
@@ -1292,16 +1314,18 @@ export function gateGardenSpec(deps: GardenerDeps, probes: GateProbes, sources: 
     },
     // W1-T9049: the daemon's pass reads GitHub for repair evidence awaited, never as a blocking spawn.
     ...(sources.openOrigins ? {} : { inventoryAsync: async () => {
-      let input = sources;
+      // W1-T14834: read once per awaited pass; it never throws, a refused or unreadable catalog is its outcome.
+      const read = { ...sources, opsSnapshot: sources.opsSnapshot ?? await readEscalationOpsSnapshot(deps.stateDir) };
+      let input = read;
       if (!sources.openOrigins && !existsSync(join(deps.stateDir, "GATE_OFF-compress")) &&
           commentCompressionCandidates(deps, probes, { ...sources, openOrigins: () => [] }).length > 0) {
         const origins = await readGateFollowupOrigins(deps.repoRoot);
-        input = { ...sources, openOrigins: () => origins };
+        input = { ...read, openOrigins: () => origins };
       }
       const inv = localInventory(input);
       if (!existsSync(join(deps.stateDir, "GATE_OFF-headroom"))) inv.candidates.push(...await headroomCandidates(deps, probes, input));
       if (!falsePositiveOff()) {
-        const repairs = await falsePositiveInventoryAsync(deps, probes, sources);
+        const repairs = await falsePositiveInventoryAsync(deps, probes, read);
         inv.candidates.push(...repairs.actions);
         inv.repairTally = repairs.tally;
       }

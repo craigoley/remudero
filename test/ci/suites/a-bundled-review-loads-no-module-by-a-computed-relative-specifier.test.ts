@@ -224,7 +224,9 @@ test("W1-T16054 criterion 2: data paths and absolute URLs pass, as does every ch
         `${entry.name}'s bundle requires TypeScript source, which a bundled child has no loader for`);
       exempted += census.exempted.length;
     }
-    assert.ok(exempted > 0, "positive control: the census reads the standalone loader the real bundles carry");
+    // W1-T16377: the author gate's standalone loader is an `import()` now, so no real bundle carries a require of a
+    // .ts path to exempt; criterion 1 above still drives the exemption on the loader's historical text.
+    assert.equal(exempted, 0, "no bundle carries a createRequire() load of a TypeScript source, exempt or not");
   } finally {
     rmSync(outdir, { recursive: true, force: true });
   }

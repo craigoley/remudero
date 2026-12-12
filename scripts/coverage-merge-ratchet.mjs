@@ -153,14 +153,23 @@ export function renderCoverageSummary(summary) {
 /** esbuild's name for the code a `define` substitutes. tsx's COMMONJS transform defines `import.meta`, so a module
  *  that uses it and is compiled as CommonJS carries this as a second source map source, resolved beside the module. */
 const SYNTHETIC_DEFINE_SOURCE = /(?:^|\/)<define:[^>]*>$/;
+/** The same source as a raw `source-map-cache` lists it: a URL, so its angle brackets are percent-encoded. */
+const CACHED_DEFINE_SOURCE = /(?:^|\/)(?:<|%3C)define:[^>]*?(?:>|%3E)$/i;
+
+/** W1-T16378: the suite a `<define:...>` record's planting report names, as `test/x.test.ts`, or null for a report
+ *  that names none (a spawned child). Only the shard that planted the record can say, so it is carried in the shard artifact. */
+const UNIDENTIFIED_PLANTER = 'an unidentified child process';
 
 /** The refusal for a shard source the raw range merge never saw, naming the shard(s) and the record's functions.
  *  A `<define:...>` key is not a file at all (W1-T421): it names the CommonJS compile that produced it. */
-export function missingSourceMessage(key, seen = { shards: new Set(), functions: new Set() }) {
+export function missingSourceMessage(key, seen = { shards: new Set(), functions: new Set() }, plantedBy = new Set()) {
   const shards = [...seen.shards].sort((a, b) => a - b);
   const functions = [...seen.functions];
+  const suites = [...plantedBy].filter((suite) => typeof suite === 'string').sort();
+  const planters = [...suites, ...(plantedBy.has(null) ? [UNIDENTIFIED_PLANTER] : [])];
   const where = `coverage shard ${shards.join(', ') || '?'}` +
-    (functions.length > 0 ? `; its functions: ${functions.slice(0, 8).join(', ')}${functions.length > 8 ? ', ...' : ''}` : '');
+    (functions.length > 0 ? `; its functions: ${functions.slice(0, 8).join(', ')}${functions.length > 8 ? ', ...' : ''}` : '') +
+    (SYNTHETIC_DEFINE_SOURCE.test(key) && planters.length > 0 ? `; planted by ${planters.join(', ')}` : '');
   const head = `shard LCOV has positive line hits missing from the raw range merge: ${key} (${where})`;
   if (!SYNTHETIC_DEFINE_SOURCE.test(key)) return head;
   return `${head}. This is not a source file: it is the synthetic source esbuild names when tsx compiles a module ` +
@@ -174,7 +183,7 @@ export function missingSourceMessage(key, seen = { shards: new Set(), functions:
 /** Union line-hit evidence from independently generated shard LCOV. Node's serial raw-range merge
  *  can zero a line hit present in one shard; max per (SF, line) is the set union for line coverage,
  *  while branch/function totals remain sourced from the raw range merge. */
-export function mergeShardLineHits(summary, lcovTexts) {
+export function mergeShardLineHits(summary, lcovTexts, definePlanters = []) {
   if (!Array.isArray(lcovTexts) || lcovTexts.length === 0) throw new Error('at least one shard lcov is required');
   const shardHits = new Map();
   /** key -> { shards, functions } for every source a shard reports a positive line hit on, so a refusal names them. */
@@ -231,7 +240,10 @@ export function mergeShardLineHits(summary, lcovTexts) {
   }
   for (const [key, lines] of shardHits) {
     if ([...lines.values()].some((hits) => hits > 0) && !aggregate.has(key)) {
-      throw new Error(missingSourceMessage(key, positive.get(key)));
+      const seen = positive.get(key);
+      const plantedBy = new Set();
+      for (const shard of seen?.shards ?? []) for (const suite of definePlanters[shard - 1] ?? []) plantedBy.add(suite);
+      throw new Error(missingSourceMessage(key, seen, plantedBy));
     }
   }
   summary.totals.coveredLineCount = summary.files.reduce((sum, file) => sum + file.coveredLineCount, 0);
@@ -318,6 +330,22 @@ function restoreReport(report, sourceMaps, file) {
   const identity = typeof report.test === 'string' && typeof report.root === 'string'
     ? { test: report.test, root: report.root, ...(report.child === true ? { child: true } : {}) } : {};
   return { result: report.result, 'source-map-cache': cache, ...identity };
+}
+
+/** W1-T16378: whether `report`'s source-map-cache holds a `<define:...>` source, i.e. it loaded a module tsx compiled as CommonJS. */
+function plantsDefineSource(report) {
+  for (const entry of Object.values(report?.['source-map-cache'] ?? {})) {
+    const sources = entry?.data?.sources ?? entry?.sources;
+    if (Array.isArray(sources) && sources.some((source) => typeof source === 'string' && CACHED_DEFINE_SOURCE.test(source))) return true;
+  }
+  return false;
+}
+
+/** A coverageReports hook that adds to `planters` the suite (or null) of each report that plants a define source. */
+function notingDefinePlanters(planters) {
+  return (report, identity) => {
+    if (plantsDefineSource(report)) planters.add(typeof identity?.test === 'string' ? identity.test : null);
+  };
 }
 
 /** Validate a chunked manifest's piece names, sizes and checksums against its directory, and return
@@ -598,7 +626,7 @@ function raiseProcessLineHits(summary, processHits) {
   return { lines, files };
 }
 
-function* coverageReports(directories, bytes) {
+function* coverageReports(directories, bytes, onReport = () => {}) {
   const childSuites = childSuiteCache();
   for (const directory of directories) {
     const files = coverageFilesUnder(directory, true);
@@ -608,13 +636,17 @@ function* coverageReports(directories, bytes) {
       bytes.inputBytes += Buffer.byteLength(source);
       const parsed = JSON.parse(source);
       if (CORPUS_FILE.test(basename(file))) {
-        yield* corpusReports(file, parsed, bytes);
+        for (const report of corpusReports(file, parsed, bytes)) {
+          onReport(report, report);
+          yield report;
+        }
         continue;
       }
       if (!COMPACT_COVERAGE_FILE.test(basename(file))) {
         bytes.rawFileCount += 1;
         const spawnedBy = Array.isArray(parsed?.result) ? rawReportIdentity(file, parsed.result, childSuites) : {};
         if (Array.isArray(parsed?.result)) parsed.result = retainDescribedScripts(parsed.result, parsed['source-map-cache'], bytes);
+        onReport(parsed, spawnedBy);
         yield spawnedBy.child ? { ...parsed, ...spawnedBy } : parsed;
         continue;
       }
@@ -624,7 +656,9 @@ function* coverageReports(directories, bytes) {
       addRecordedDrops(parsed, bytes, file);
       for (const report of parsed.reports) {
         bytes.rawFileCount += 1;
-        yield restoreReport(report, parsed.sourceMaps, file);
+        const restored = restoreReport(report, parsed.sourceMaps, file);
+        onReport(restored, restored);
+        yield restored;
       }
     }
   }
@@ -773,7 +807,8 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
     const mapped = chunkWriter(outputDirectory, stem, PREMAPPED_FORMAT, 'mapped', 'reports', maxChunkBytes);
     const bytes = { rawFileCount: 0, inputBytes: 0, droppedRepeatInstances: 0 };
     let reportCount = 0;
-    for (const report of coverageReports(directories, bytes)) {
+    const definePlanters = new Set();
+    for (const report of coverageReports(directories, bytes, notingDefinePlanters(definePlanters))) {
       processHits.addShapes(report.result ?? []);
       const { result: translated, writes } = mapReport(report);
       // A script the merge would skip (node:, test/**, node_modules) can never reach a summary, so
@@ -795,7 +830,7 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
     for (const record of hitRecords) hits.add(JSON.stringify(record));
     hits.flush();
     const manifest = {
-      format: PREMAPPED_FORMAT, maxChunkBytes, ...counts, lineFileCount: lineState.size, hitFileCount: hitRecords.length,
+      format: PREMAPPED_FORMAT, maxChunkBytes, ...counts, definePlanters: [...definePlanters].sort((a, b) => String(a).localeCompare(String(b))), lineFileCount: lineState.size, hitFileCount: hitRecords.length,
       lineChunks: lines.chunks, reportChunks: mapped.chunks, hitChunks: hits.chunks,
     };
     const source = JSON.stringify(manifest);
@@ -826,7 +861,7 @@ function premappedManifestIn(directory) {
 
 /** Replay one shard's recorded translation effects onto `collector`, then yield its translated
  *  reports in their recorded order for the caller to range-merge. */
-function* premappedReports(file, collector, bytes, onHitRecord) {
+function* premappedReports(file, collector, bytes, onHitRecord, onDefinePlanters = () => {}) {
   const source = readCoverageSource(file, CHUNK_BYTES);
   bytes.inputBytes += Buffer.byteLength(source);
   const manifest = JSON.parse(source);
@@ -839,6 +874,11 @@ function* premappedReports(file, collector, bytes, onHitRecord) {
       !Array.isArray(manifest.lineChunks) || !Array.isArray(manifest.reportChunks) || !Array.isArray(manifest.hitChunks)) {
     throw new Error(`${file} has an invalid premapped coverage manifest`);
   }
+  if (manifest.definePlanters !== undefined &&
+      (!Array.isArray(manifest.definePlanters) || manifest.definePlanters.some((suite) => suite !== null && typeof suite !== 'string'))) {
+    throw new Error(`${file} has an invalid definePlanters list`);
+  }
+  onDefinePlanters(manifest.definePlanters ?? []);
   addRecordedDrops(manifest, bytes, file);
   const readChunk = verifiedChunkReader(file, manifest, PREMAPPED_FORMAT, PREMAPPED_PIECE, PREMAPPED_FILE.exec(basename(file)),
     [['lines', manifest.lineChunks], ['mapped', manifest.reportChunks], ['hits', manifest.hitChunks]], bytes);
@@ -892,6 +932,8 @@ export function mergeRawCoverageDirectories(directories) {
   // W1-T9481: a premapped shard ships its per-process line hits; a raw directory's are read here, the same way.
   const processHits = new Map();
   const shapes = new Map();
+  /** W1-T16378: per shard directory, the suites (null: none named) whose reports planted a `<define:...>` source. */
+  const definePlanters = directories.map(() => new Set());
   const onHitRecord = (record, file) => foldProcessLineHits(record, processHits, shapes, file);
   collector.getCoverageFromDirectory = () => {
     const premappedManifests = directories.map(premappedManifestIn);
@@ -902,11 +944,12 @@ export function mergeRawCoverageDirectories(directories) {
     for (const [index, directory] of directories.entries()) {
       const premapped = premappedManifests[index];
       if (premapped) {
-        for (const report of premappedReports(premapped, collector, bytes, onHitRecord)) collector.mergeCoverage(merged, report);
+        const onDefinePlanters = (list) => { for (const suite of list) definePlanters[index].add(suite); };
+        for (const report of premappedReports(premapped, collector, bytes, onHitRecord, onDefinePlanters)) collector.mergeCoverage(merged, report);
         continue;
       }
       const rawHits = processLineHitCollector((url) => lineState.get(url)?.lines ?? reader.getLines(url), (url) => collector.shouldSkipFileCoverage(url));
-      for (const report of coverageReports([directory], bytes)) {
+      for (const report of coverageReports([directory], bytes, notingDefinePlanters(definePlanters[index]))) {
         rawHits.addShapes(report.result ?? []);
         const { result, writes } = mapReport(report);
         rawHits.addReport(result, writes);
@@ -920,7 +963,7 @@ export function mergeRawCoverageDirectories(directories) {
   if (summary.files.length === 0) throw new Error('raw coverage merge produced no source records');
   const processLineHitsRescued = raiseProcessLineHits(summary, processHits);
   const mixedShapeFiles = [...shapes.values()].filter((extents) => extents.size > 1).length;
-  return { ...bytes, summary, stagingBytes: 0, peakBytes: bytes.inputBytes, stagingDir: 'none', processLineHitsRescued, mixedShapeFiles };
+  return { ...bytes, summary, stagingBytes: 0, peakBytes: bytes.inputBytes, stagingDir: 'none', processLineHitsRescued, mixedShapeFiles, definePlanters };
 }
 
 // W1-T4436: refuse a merge whose shard-directory count differs from ci.yml's `--shard-count`.
@@ -1012,10 +1055,10 @@ export async function main(argv) {
         `rawBytes=${rawBytes} compactBytes=${compactBytes} peakBytes=${rawBytes + compactBytes} droppedRepeatInstances=${droppedRepeatInstances} -> ${output}`,
     );
   } else {
-    const { rawFileCount, summary, inputBytes, stagingBytes, peakBytes, stagingDir, droppedRepeatInstances, processLineHitsRescued, mixedShapeFiles } =
+    const { rawFileCount, summary, inputBytes, stagingBytes, peakBytes, stagingDir, droppedRepeatInstances, processLineHitsRescued, mixedShapeFiles, definePlanters } =
       mergeRawCoverageDirectories(positionals);
     const lineUnion = lineLcovFiles.length === 0 ? undefined :
-      mergeShardLineHits(summary, lineLcovFiles.map((file) => readFileSync(file, 'utf8')));
+      mergeShardLineHits(summary, lineLcovFiles.map((file) => readFileSync(file, 'utf8')), definePlanters);
     writeFileSync(values.output, renderCoverageSummary(summary));
     console.log(
       `coverage-merge-ratchet: ${positionals.length} raw shard(s), ${rawFileCount} V8 file(s), ` +

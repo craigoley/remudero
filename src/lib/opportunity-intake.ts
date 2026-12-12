@@ -5,6 +5,8 @@ import { dirname, join, relative } from "node:path";
 import { stringify } from "yaml";
 import { systemClock, type Clock } from "./clock.js";
 import { partitionCodeqlQualityAlerts, codeqlQualityProposalId } from "./codeql-quality-intake.js";
+import { catalogOrigins } from "./catalog-origins.js";
+import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { collectBenchmarkReadinessCandidates, readinessGapOutcome, readReadinessGapSidecar, type ReadinessGapOutcome, type ReadinessGapRead } from "./benchmark-readiness-intake.js";
 import { ciFrictionOrigin, ciFrictionRoundsFromLedger, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport } from "./ci-friction-gardener.js";
 import { feedbackEntryPath, listFeedback, type FeedbackEntry } from "./feedback.js";
@@ -15,6 +17,7 @@ import { loadProposalRegistry, updateProposalRegistry, type Proposal } from "./i
 import { familyTrackRecord, judgeMachineShard } from "./machine-filing-judge.js";
 import { recordMeasurementCadenceFire } from "./measurement-cadence.js";
 import { loadMounts, mountsPath } from "./mounts.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { readCodeScanningAlerts, type CodeScanningAlertsRead } from "./ops.js";
 import { loadPlan, type Task, type Plan } from "./plan.js";
 import { loadProposalRecords } from "./plan-proposals.js";
@@ -45,6 +48,8 @@ export interface OpportunityCandidate {
 export interface OpportunityWork {
   proposals: Proposal[];
   tasks: Task[];
+  /** W1-T14834: the ops catalog's tasks that carry an origin, read for dedupe only; absent: none, as before. */
+  opsTasks?: Task[];
   mergedKeys: string[];
   prs: { body: string }[];
   feedback: FeedbackEntry[];
@@ -145,7 +150,7 @@ function covered(candidate: OpportunityCandidate, work: OpportunityWork): boolea
   const carriesKey = (text: string | undefined): boolean => text?.split("\n").some((line) => line.trim() === marker) ?? false;
   return work.mergedKeys.includes(key) ||
     work.proposals.some((p) => p.id === candidate.key || p.id === key || carriesKey(p.summary)) ||
-    work.tasks.some((task) => (task.repo === candidate.repo || task.repo === candidate.repo.split("/")[1]) &&
+    [...work.tasks, ...work.opsTasks ?? []].some((task) => (task.repo === candidate.repo || task.repo === candidate.repo.split("/")[1]) &&
       (task.origin === candidate.key || task.origin === key || carriesKey(task.note) || carriesKey(task.prompt))) ||
     work.prs.some((pr) => carriesKey(pr.body)) ||
     work.feedback.some((entry) => entry.submission_key === key || carriesKey(entry.raw));
@@ -209,6 +214,9 @@ async function routeOpportunity(ports: OpportunityIntakePorts): Promise<Opportun
 /** Use the daemon's existing checkout/landing ports and feedback-to-plan workflow, with no timer. */
 export function productionOpportunityIntakePorts(garden: GardenerDeps, deps: Partial<Pick<OpportunityIntakePorts, "readCodeql" | "readFriction" | "riskJudge">> & {
   readPulls?: (repo: string) => unknown;
+  /** W1-T14834: the ops catalog a candidate is also deduped against. Absent here: none, as before;
+   *  {@link openOpportunityIntakePorts} reads the instance's. */
+  opsSnapshot?: OpsCatalogSnapshot;
 } = {}): OpportunityIntakePorts {
   recordIntakeCadence(garden);
   const ws = syncGardenWorkspace(garden.openWorkspace());
@@ -226,7 +234,9 @@ export async function openOpportunityIntakePorts(garden: GardenerDeps, deps: Opp
   recordIntakeCadence(garden);
   const ws = await garden.openWorkspace();
   try {
-    return opportunityIntakePortsOver(ws, garden, deps);
+    // W1-T14834: read once per pass; it never throws, a refused or unreadable catalog is its outcome.
+    const opsSnapshot = deps.opsSnapshot ?? await readEscalationOpsSnapshot(garden.stateDir);
+    return opportunityIntakePortsOver(ws, garden, { ...deps, opsSnapshot });
   } catch (error) {
     await ws.dispose();
     throw error;
@@ -255,6 +265,15 @@ export function githubRepoSlugOfCheckout(root: string): string | undefined {
     void error; // no origin remote: the identity is unknown, and unknown is never guessed
     return undefined;
   }
+}
+
+/** W1-T14834: the ops catalog's tasks that carry an origin and are not public ones. A snapshot that is absent,
+ *  refused or unreadable gives none, so a candidate is deduped on the public plan alone, as before. */
+function opportunityOpsTasks(ops: OpsCatalogSnapshot | undefined, publicTasks: readonly Task[]): Task[] {
+  if (ops?.outcome !== "ok" || ops.plan === undefined) return [];
+  const held = catalogOrigins({ tasks: [] }, ops);
+  const publicIds = new Set(publicTasks.map((t) => t.id));
+  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id));
 }
 
 function opportunityIntakePortsOver(ws: GardenCheckout | GardenCheckoutAsync, garden: GardenerDeps, deps: OpportunityIntakeSources): OpportunityIntakePorts {
@@ -286,7 +305,8 @@ function opportunityIntakePortsOver(ws: GardenCheckout | GardenCheckoutAsync, ga
       }
       const credited = loadCreditStore(join(garden.stateDir, "merge-credit.json"));
       const mergedKeys = tasks.filter((task) => credited[task.id] && task.origin).map((task) => `${repo}/${task.origin}`);
-      return { tasks, proposals, mergedKeys, prs: pages.flat().map((pr) => ({ body: String(pr.body ?? "") })), feedback: listFeedback(ws.root) };
+      const opsTasks = opportunityOpsTasks(deps.opsSnapshot, tasks);
+      return { tasks, opsTasks, proposals, mergedKeys, prs: pages.flat().map((pr) => ({ body: String(pr.body ?? "") })), feedback: listFeedback(ws.root) };
     },
     riskPolicy: readRiskPolicy(policyPath(ws.root)),
     riskJudge: (input) => {
