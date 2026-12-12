@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { FAST_GATE_CENSUS_REMEASURE_MARGIN } from "#src/lib/ci-parity.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 // @ts-ignore executable gate module.
-import { CENSUS_SNAPSHOT_ENV, censusReaderBudget, listAdmittedCensusMembers, main as censusMain, runCensusSuitesViaChild, snapshotReaderContext } from "#scripts/census-precheck.mjs";
+import { CENSUS_SNAPSHOT_ENV, censusReaderBudget, censusSnapshotListedPaths, listAdmittedCensusMembers, main as censusMain, readCensusSnapshot, runCensusSuitesViaChild, snapshotReaderContext } from "#scripts/census-precheck.mjs";
 import { discoverSourceTextReaders, SOURCE_TEXT_READER_PROBE_ARGV, snapshotReaderGit, translateProbePattern } from "#src/lib/source-text-readers.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -288,7 +288,7 @@ function membershipTree(t: TestContext) {
   put("test/untracked.test.ts", reading("", "src/lib/ci-parity.ts"));
   const paths = repo.git("ls-files", "--cached", "--others", "--exclude-standard").split("\n").filter(Boolean);
   const readFile = (path: string) => readFileSync(join(repo.dir, path), "utf8");
-  return { dir: repo.dir, paths, readFile };
+  return { dir: repo.dir, paths, readFile, put, git: repo.git };
 }
 
 function withPath<T>(path: string, body: () => T): T {
@@ -303,8 +303,8 @@ function gitShim(dir: string) {
   return { shims, marker };
 }
 
-test("W1-T15795 criterion 1: snapshot census membership matches the git-backed membership on the same fixture tree", (t) => {
-  const { dir, paths, readFile } = membershipTree(t);
+test("W1-T15795 criterion 1: snapshot census membership matches the git-backed membership on the same fixture tree", async (t) => {
+  const { dir, paths, readFile, put, git } = membershipTree(t);
   const viaGit = discoverSourceTextReaders(dir);
   assert.deepEqual(discoverSourceTextReaders(dir, snapshotReaderGit(paths, readFile)), viaGit);
   assert.deepEqual(viaGit.map((r) => r.testFile), ["test/a.test.ts", "test/sub/b.test.ts", "test/untracked.test.ts"]);
@@ -312,6 +312,28 @@ test("W1-T15795 criterion 1: snapshot census membership matches the git-backed m
   const snapshotMembers = listAdmittedCensusMembers(dir, spawnSync, { snapshotPaths: paths });
   assert.deepEqual(snapshotMembers, gitMembers);
   assert.ok(snapshotMembers.some((m: { testFile: string; structural?: boolean }) => m.testFile === "test/sub/b.test.ts" && m.structural));
+
+  // The production path: the fix harness's real snapshot writer, read back through census-precheck's real reader.
+  // Its census-root filter must not narrow the reader census's ls-files answer: suites that read docs/ and
+  // tsconfig.json (outside every census root) stay members, as they do under git.
+  const reading = (path: string) => `import { readFileSync } from "node:fs";\nreadFileSync(${JSON.stringify(path)});\n`;
+  put(".gitignore", "state/\n");
+  put("docs/guide.md", "# guide\n");
+  put("tsconfig.json", "{}\n");
+  put("test/docs.test.ts", `// @census-reads: docs/ — fixture\n${reading("docs/guide.md")}`);
+  put("test/config.test.ts", `// @census-reads: tsconfig.json — fixture\n${reading("tsconfig.json")}`);
+  git("add", "."); git("commit", "--quiet", "-m", "readers outside the census roots");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const harness = await import("#src/run-task.js");
+  const written = harness.writeFixCensusSnapshot(dir, () => {});
+  assert.ok(written, "the production writer must produce a snapshot for this tree");
+  const servedMembers = listAdmittedCensusMembers(dir, spawnSync,
+    { snapshotPaths: censusSnapshotListedPaths(readCensusSnapshot(written)) });
+  const liveMembers = listAdmittedCensusMembers(dir);
+  for (const outside of ["test/docs.test.ts", "test/config.test.ts"]) {
+    assert.ok(liveMembers.some((m: { testFile: string }) => m.testFile === outside), `git-backed membership admits ${outside}`);
+  }
+  assert.deepEqual(servedMembers, liveMembers);
 });
 
 test("W1-T15795 criterion 2: snapshot census membership runs with git absent from PATH", (t) => {

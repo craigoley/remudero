@@ -84,7 +84,8 @@ export function readCensusSnapshot(path = process.env[CENSUS_SNAPSHOT_ENV]) {
       !snapshot.mainBlobs || typeof snapshot.mainBlobs !== "object" || Array.isArray(snapshot.mainBlobs)) {
     throw new Error("invalid census snapshot");
   }
-  for (const name of [...snapshot.headPaths, ...snapshot.basePaths, ...Object.keys(snapshot.baseBlobs), ...Object.keys(snapshot.mainBlobs)]) {
+  if (snapshot.listedPaths !== undefined && !Array.isArray(snapshot.listedPaths)) throw new Error("invalid census snapshot");
+  for (const name of [...(snapshot.listedPaths ?? []), ...snapshot.headPaths, ...snapshot.basePaths, ...Object.keys(snapshot.baseBlobs), ...Object.keys(snapshot.mainBlobs)]) {
     if (typeof name !== "string" || posix.isAbsolute(name) || name.split("/").includes("..")) {
       throw new Error("invalid census snapshot path");
     }
@@ -107,6 +108,16 @@ export function censusSnapshotPaths(snapshot) {
   }
   for (const dir of CENSUS_SNAPSHOT_ROOTS) walk(dir);
   return [...paths].sort();
+}
+
+// W1-T15795: the reader census answers `git ls-files --cached --others --exclude-standard` from the snapshot, so it
+// needs git's own unfiltered list. censusSnapshotPaths keeps only census roots, and a suite that reads docs/ or
+// tsconfig.json then has no root, no walk, and no membership. The round's new and deleted files are taken from its
+// tree, as censusSnapshotPaths does. A snapshot written before listedPaths existed answers as before.
+export function censusSnapshotListedPaths(snapshot) {
+  if (snapshot.listedPaths === undefined) return censusSnapshotPaths(snapshot);
+  const listed = snapshot.listedPaths.filter((p) => existsSync(join(snapshot.root, p)));
+  return [...new Set([...listed, ...censusSnapshotPaths(snapshot)])].sort();
 }
 
 const CLOCK_FIELDS = ["legacy", "dateNow", "newDate"];
@@ -2730,7 +2741,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     if (values["counts-only"]) return reportCensusCounts(violations, changed, values.base);
     let listedMembers;
     const loadMembers = () => (listedMembers ??= withoutTriggerJoinedSuites(
-      snapshot ? admitted(root, undefined, { snapshotPaths: censusSnapshotPaths(snapshot) }) : admitted(root)));
+      snapshot ? admitted(root, undefined, { snapshotPaths: censusSnapshotListedPaths(snapshot) }) : admitted(root)));
     if (values["skip-when-unread"]) {
       const decision = decideCensusFullPass({ root, changed, snapshot, readers, loadMembers, countsOk: violations.length === 0 });
       if (decision.skip) {
