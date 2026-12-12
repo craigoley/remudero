@@ -85,7 +85,8 @@ async function productionBatch(t: TestContext, opts: FixtureOptions) {
     mkdirSync(join(root, "state"), { recursive: true });
     writeFileSync(join(root, "state", DRAFT_RETRY_FULL_INDEX_FILE), "");
   }
-  const config = { root, installRoot: REPO_ROOT, dailyCapUsd: opts.cap,
+  // The full index: these rows measure the whole plan projection a prompt carries.
+  const config = { root, installRoot: REPO_ROOT, dailyCapUsd: opts.cap, inboxDraftIndex: "full",
     workerProviders: { enabled: ["cash", ...(opts.allowCodex || opts.blockedAuction ? ["codex"] : []), ...(opts.allowClaude ? ["claude"] : [])],
       reservePercent: 5, cashEndpoint: "https://cash.example.test/",
       cashFallbackWhenBlocked: opts.blockedAuction } } as Config;
