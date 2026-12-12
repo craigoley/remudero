@@ -2134,18 +2134,32 @@ function lastCommitRefusalPromptLines(
 ): string[] {
   let pending: Record<string, unknown> | undefined;
   let last: Record<string, unknown> | undefined;
+  let pendingRows: Record<string, unknown>[] = [];
+  let lastRows: Record<string, unknown>[] = [];
   for (const line of ledgerLines) {
     if (line.task_id !== taskId) continue;
-    if (line.step === "fix.commit_refused") pending = line;
+    if (line.step === "fix.commit_refused") {
+      pending = line;
+      pendingRows.push(line);
+    }
     if (line.step === "fix.done") {
       last = line.subtype === "commit_refused" ? pending : undefined;
+      lastRows = last ? pendingRows : [];
       pending = undefined;
+      pendingRows = [];
     }
   }
   const paths = Array.isArray(last?.undeclared) ? last.undeclared.map(String) : [];
   if (!last) return [];
   if (last.reason === "typecheck-red" || last.reason === "affected-suite-red") {
     return ["", `LAST ROUND'S COMMIT WAS REFUSED — ${last.reason}\n${String(last.detail)}`];
+  }
+  if (last.reason === ASSERTION_REMOVED_REASON) {
+    // W1-T16626: a round writes one row per refused test, and the next strike is told every one of them.
+    const removals = lastRows.filter(row => row.reason === ASSERTION_REMOVED_REASON)
+      .map(row => `${String(row.file)} — "${String(row.test_title)}" (${String(row.count)} assertion(s) removed)`);
+    return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${ASSERTION_REMOVED_REASON}`,
+      `Removed from proof-named test(s): ${removals.join("; ")}.`, changeRefusalInstruction(ASSERTION_REMOVED_REASON)!];
   }
   const instruction = typeof last.reason === "string" ? changeRefusalInstruction(last.reason) : undefined;
   if (instruction !== undefined) return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${String(last.reason)}`, instruction];
@@ -2783,6 +2797,7 @@ function changeRefusalInstruction(reason: string): string | undefined {
   if (reason.startsWith("census-rename-dodge:")) return "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.";
   if (reason.startsWith(INVARIANT_DROP)) return "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.";
   if (reason.startsWith(ASSERTION_DROP)) return "never remove or change an assertion origin/main's copy of a test holds; it states what main proves. Fix the code until the assertion passes, add a new assertion beside it, or report NEEDS_DESIGN naming the assertion if the finding needs it changed.";
+  if (reason === ASSERTION_REMOVED_REASON) return "restore every assertion listed above to the test that named it, then add new assertions beside them; a proof-named test must keep what it asserted. If the finding cannot be answered with those assertions kept, report NEEDS_DESIGN naming the test.";
   if (reason.startsWith(PROOF_ANCHOR_LOST)) return "keep the line each acceptance grep proof matches in the file the proof names; edit it in place instead of moving it, or amend the proof in your report's PROOF_AMENDMENT block with a pattern and path that match your tree.";
   if (reason.startsWith(EXPECTATION_REWRITE)) return "never change a test's expected value unless the review finding you are answering names that test; restore the expectation and fix the code, or report NEEDS_DESIGN naming the assertion.";
   return undefined;
@@ -2886,6 +2901,7 @@ function proofTestAssertions(source: string, path: string, names: readonly strin
 }
 
 type ProofAssertionRemoval = { file: string; test_title: string; count: number };
+const ASSERTION_REMOVED_REASON = "assertion-removed";
 
 async function readProofAssertionRemovals(
   worktree: string, base: string, head: string, names: readonly string[], unread: (detail: { error: string; file?: string }) => void,
@@ -6679,29 +6695,46 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     const pushThrew = (error: unknown): Extract<FixRoundLanding, { landed: false }> => ({ landed: false, outcome: "failed", reason: String((error as Error)?.message ?? error).slice(0, 500) });
     const unlandedStrikes = () => (strikes === attempt ? attempt - 1 : strikes);
-    const refuseRemovedProofAssertions = async (head: string | undefined): Promise<FixRungOutcome | undefined> => {
-      if (!roundStartSha || !head || roundStartSha === head) return undefined;
-      const fields = { round_id: roundId, head_sha: priorHeadSha, strike: attempt, round, mode: fixMode };
+    // W1-T16626: a refused removal is compared with the start from before the refused commit, so the weakened test
+    // never becomes the next round's baseline.
+    const readRemovedProofAssertions = async (head: string | undefined): Promise<ProofAssertionRemoval[]> => {
+      const base = renameDodgeBaseSha ?? roundStartSha;
+      if (!base || !head || base === head) return [];
+      const fields ={ round_id: roundId, head_sha: priorHeadSha, strike: attempt, round, mode: fixMode };
       const unread = ({ error, file }: { error: string; file?: string }) => deps.log("fix.round_commits_read_error", {
         ...fields, site: "rung.proof_assertions", file, error: error.slice(0, 500),
       });
       if (opts.task.acceptance === undefined) {
         unread({ error: "resolved task acceptance is unavailable" });
-        return undefined;
+        return [];
       }
       const names = opts.task.acceptance.flatMap(({ proof }) => {
         const parsed = proof && parseWhitelistedProof(proof, opts.reviewBase);
         return parsed && parsed.kind === "test" && parsed.nameFiltered ? [parsed.label] : [];
       });
-      if (names.length === 0) return undefined;
-      const removed = await readProofAssertionRemovals(opts.worktreePath, roundStartSha, head, names, unread);
-      if (removed.length === 0) return undefined;
-      const reason = "assertion-removed";
-      for (const removal of removed) deps.log("fix.commit_refused", { ...fields, ...removal, reason });
-      deps.log("fix.stood_down", { ...fields, reason });
+      if (names.length === 0) return [];
+      const removed = await readProofAssertionRemovals(opts.worktreePath, base, head, names, unread);
+      for (const removal of removed) deps.log("fix.commit_refused", { ...fields, ...removal, reason: ASSERTION_REMOVED_REASON });
+      return removed;
+    };
+    // The needs-design and scope-repair routes end their round already, so a removal there ends the rung.
+    const refuseRemovedProofAssertions = async (head: string | undefined): Promise<FixRungOutcome | undefined> => {
+      if ((await readRemovedProofAssertions(head)).length === 0) return undefined;
+      const reason = ASSERTION_REMOVED_REASON;
+      deps.log("fix.stood_down", { round_id: roundId, head_sha: priorHeadSha, strike: attempt, round, mode: fixMode, reason });
       harnessCommitRefused = true;
       logFixDone(undefined, "commit_refused");
       return finish({ outcome: "stood_down", review, strikes: unlandedStrikes(), retriggers, reason, standDownReason: reason });
+    };
+    // The strike push site refuses the way a rename refusal does: the strike is spent and the next one is told what was removed.
+    const refuseRemovedProofAssertionsForNextStrike = async (head: string | undefined): Promise<boolean> => {
+      if ((await readRemovedProofAssertions(head)).length === 0) return false;
+      renameDodgeBaseSha ??= roundStartSha;
+      harnessCommitRefusalReason = ASSERTION_REMOVED_REASON;
+      harnessCommitRefused = true;
+      strikes = attempt;
+      logFixDone(undefined, "commit_refused");
+      return true;
     };
     const notLandedOutcome = (landing: Extract<FixRoundLanding, { landed: false }>): FixRungOutcome => ({ outcome: "stood_down", review,
       strikes: unlandedStrikes(), retriggers, reason: `fix round push did not land (${landing.outcome})`, standDownReason: `fix round push did not land (${landing.outcome}): ${landing.reason}` });
@@ -7428,8 +7461,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       refuseRename(renameRefusal);
       continue;
     }
-    const assertionRefusal = await refuseRemovedProofAssertions(expectedHeadShaForPush);
-    if (assertionRefusal) return assertionRefusal;
+    if (await refuseRemovedProofAssertionsForNextStrike(expectedHeadShaForPush)) continue;
     if (await refuseRedCandidate(expectedHeadShaForPush)) continue;
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
