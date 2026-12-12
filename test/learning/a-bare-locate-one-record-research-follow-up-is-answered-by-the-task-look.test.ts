@@ -79,8 +79,13 @@ test("W1-T15703 criterion 3: a locate ask with a second action verb or a second 
     candidate("Locate the W1-T13459 task record and implement it"),
     candidate("Locate the W1-T13446 task record, or confirm it was never landed, and name the re-land path"),
   ];
-  const { outcomes, registry } = route(routed);
-  assert.deepEqual(outcomes.map((o) => o.routed), routed.map(() => true));
+  // Positive control in the same batch: the single-id, locate-only twin of these asks is declined, so the routing
+  // above is the second id or second verb at work, not an arm that never fires.
+  const twin = candidate("Locate the W1-T13459 task record and report its acceptance criteria");
+  const { outcomes, registry } = route([...routed, twin]);
+  const byText = new Map(outcomes.map((o) => [o.candidate.text, o.routed ? "routed" : o.arm]));
+  assert.deepEqual(routed.map((c) => byText.get(c.text)), routed.map(() => "routed"));
+  assert.equal(byText.get(twin.text), "record-lookup");
   assert.equal(registry.calls(), 1);
   assert.equal(registry.state().length, routed.length);
 });
@@ -94,7 +99,9 @@ test("W1-T15703 criterion 4: a research follow-up with no locate-only shape stil
   const selfAsk = candidate("implement W1-T15000 now that its record is located", { taskId: "W1-T15000" });
   // Both dispatch-only and locate-shaped: the earlier dispatch-only arm still answers it, so arm order is unchanged.
   const dispatchFirst = candidate("Locate the W1-T15000 task record and hand it off", { taskId: "W1-T15000" });
-  const { outcomes, registry } = route([plain, noId, noRecord, action, settled, selfAsk, dispatchFirst]);
+  // Positive control: a locate-only ask in the same batch is declined by the new arm, which therefore runs here.
+  const control = candidate("Locate the W1-T14651 task record in the ops catalog");
+  const { outcomes, registry } = route([plain, noId, noRecord, action, settled, selfAsk, dispatchFirst, control]);
   const byText = new Map(outcomes.map((o) => [o.candidate.text, o.routed ? "routed" : o.arm]));
   assert.equal(byText.get(plain.text), "routed");
   assert.equal(byText.get(noId.text), "routed");
@@ -103,6 +110,7 @@ test("W1-T15703 criterion 4: a research follow-up with no locate-only shape stil
   assert.equal(byText.get(settled.text), "settled-question");
   assert.equal(byText.get(selfAsk.text), "self-referential");
   assert.equal(byText.get(dispatchFirst.text), "dispatch-only");
+  assert.equal(byText.get(control.text), "record-lookup");
   assert.equal(registry.calls(), 1);
   assert.deepEqual(registry.state().map((p) => p.summary.includes(plain.text) || p.summary.includes(noId.text) || p.summary.includes(noRecord.text)),
     [true, true, true]);
