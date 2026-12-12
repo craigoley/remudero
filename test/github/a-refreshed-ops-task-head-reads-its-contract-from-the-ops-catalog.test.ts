@@ -16,7 +16,7 @@ import type { OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { reviewContractDigest, reviewTaskNarrative } from "#src/lib/review.js";
 import { reviewReuseVerdict } from "#src/lib/sweep.js";
-import { buildOpenPrViewsAsync } from "#src/run-task.js";
+import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 
 const PR = 16784;
 const URL = `https://github.com/craigoley/remudero/pull/${PR}`;
