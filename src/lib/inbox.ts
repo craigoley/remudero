@@ -14,7 +14,7 @@ import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies } from "./plan.js";
-import { declaresDesignInvariant, designContractChanged, lintPlan, lintTask, MINTED_TASK_ID_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, designCreatedPaths, lintPlan, lintTask, MINTED_TASK_ID_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K } from "./task-linter.js";
 import { bestNearDuplicate, DEFAULT_DUPLICATE_CUTOFF, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
@@ -2706,7 +2706,7 @@ export function checkoutRepoFacts(root: string, git: (root: string, args: readon
 const HARNESS_FACTS = checkoutRepoFacts(HARNESS_ROOT);
 
 function draftCreatedPaths(task: import("./plan.js").Task): Set<string> {
-  return new Set([...task.design?.matchAll(/^[ \t]*CREATES:[ \t]*(\S+)[ \t]*$/gm) ?? []].map((m) => m[1]));
+  return new Set(designCreatedPaths(task.design));
 }
 
 /** W1-T9875: the path a draft's slug-named new test belongs at, computed by placeTest from the src modules it declares. */

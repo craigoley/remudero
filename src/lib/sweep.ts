@@ -2713,6 +2713,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "fixAdmissionLockDir", // W1-T13991
   "fixRoundHoldsBranch", // W1-T13991
   "conflictGardenRepository",
+  "readCoverageLedgerChoice", // W1-T11164
 ] as const;
 
 export function productionFixProgressJudge(opts: {
@@ -3146,6 +3147,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "withdrawStackAutoMerge"
   | "requeueCheck"
   | "rerunFailedChecks"
+  | "readCoverageLedgerChoice"
   | "readFailedRunBase"
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"
@@ -4660,6 +4662,17 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (runIds.length === 0) return { outcome: "unavailable", runIds: [], reason: "no completed failed workflow run at this head" };
       for (const id of runIds) ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/runs/${id}/rerun-failed-jobs`]);
       return { outcome: "rerun", runIds: [...runIds] };
+    },
+    readCoverageLedgerChoice: async (_pr, ratchet) => {
+      if (!ratchet.jobId) return { choice: "unreadable", reason: "the coverage-ratchet failure names no job" };
+      const job = await readJsonImpl(["api", `repos/${owner}/${repo}/actions/jobs/${ratchet.jobId}`]) as { run_id?: unknown } | undefined;
+      const runId = job?.run_id;
+      if (typeof runId !== "number") return { choice: "unreadable", reason: `job ${ratchet.jobId} names no run` };
+      const name = coverageLedgerChoiceName(runId);
+      const body = await readJsonImpl(["api", `repos/${owner}/${repo}/actions/runs/${runId}/artifacts?name=${name}&per_page=100`]) as
+        { artifacts?: Array<{ name?: unknown; expired?: unknown }> } | undefined;
+      if (!body || !Array.isArray(body.artifacts)) return { choice: "unreadable", runId, reason: `run ${runId}'s artifacts could not be read` };
+      return { choice: body.artifacts.some(a => a.name === name && a.expired !== true) ? "present" : "absent", runId };
     },
     requeueCheck: (pr, check) => {
       if (!check.jobId) {
@@ -8646,6 +8659,60 @@ export function classifyCiInfrastructureFailure(
     return ARTIFACT_FINALIZE_INTERMEDIARY_403;
   }
   return finalizeResetAfterPassingSummary(text) ? ARTIFACT_FINALIZE_TRANSPORT_RESET : undefined;
+}
+
+/** W1-T11164: what coverage-ratchet-required prints when coverage-ledger was cancelled at its ceiling
+ *  (ci.yml, W1-T13175). Matched after the `::error::` prefix, so a log line and an annotation both match. */
+export const COVERAGE_LEDGER_CANCELLED_TOKEN = /coverage-ratchet: coverage-ledger-cancelled\b/;
+
+/** W1-T11164: the sweep.disposed field that claims a head's one coverage-ledger-cancellation remedy. */
+export const LEDGER_CANCEL_RERUN_FIELD = "ledger_cancel_rerun_attempted";
+
+/** W1-T11164: what a rerun of the cancelled run can resolve. ci.yml's W1-T9448 step resolves a rerun only from
+ *  the run's own published choice; with none it dies "this rerun's immutable choice is unavailable". */
+export interface CoverageLedgerChoice { choice: "present" | "absent" | "unreadable"; runId?: number; reason?: string }
+
+/** The artifact ci.yml's "Publish the immutable run ledger choice" step uploads for one run. */
+export function coverageLedgerChoiceName(runId: number): string {
+  return `coverage-ledger-choice-${runId}`;
+}
+
+const COVERAGE_RATCHET_CHECK = "coverage-ratchet";
+const COVERAGE_LEDGER_CHECK = "coverage-ledger";
+
+/** W1-T11164: the failing coverage-ratchet check when a named coverage-ledger cancellation is the ONLY red
+ *  cause at this head: every other failure is ci-gate aggregating it (its FAILED list, when its tail holds
+ *  one, names nothing else), the only cancellation is coverage-ledger's, and no other required check is red. */
+export function coverageLedgerCancellationOnly(
+  failures: readonly CiFailure[],
+  redNames: readonly string[],
+  cancelledNames: readonly string[],
+): CiFailure | undefined {
+  const named = (f: CiFailure) => COVERAGE_LEDGER_CANCELLED_TOKEN.test(f.logTail ?? "") ||
+    (f.annotations ?? []).some(a => COVERAGE_LEDGER_CANCELLED_TOKEN.test(a.message));
+  const ratchet = failures.find(f => f.name === COVERAGE_RATCHET_CHECK && named(f));
+  if (!ratchet) return undefined;
+  const explained = new Set([COVERAGE_RATCHET_CHECK, COVERAGE_LEDGER_CHECK]);
+  const cancelled = new Set(cancelledNames);
+  for (const f of failures) {
+    if (f === ratchet) continue;
+    // ciFailuresSteps retains a cancelled required job in the same failure list as the
+    // coverage-ratchet failure it caused. Accept that companion only when both views agree
+    // it is the named coverage-ledger cancellation; an unrelated red must still veto the rung.
+    if (f.name === COVERAGE_LEDGER_CHECK && f.conclusion?.toUpperCase() === "CANCELLED" && cancelled.has(f.name)) continue;
+    if (f.name !== CI_GATE_CHECK_NAME) return undefined;
+    const lines = (f.logTail ?? "").split("\n").map(l => l.replace(/^\d{4}-\d\d-\d\dT\S+ ?/, ""));
+    const start = lines.findIndex(l => /required check\(s\) FAILED/.test(l));
+    if (start < 0) continue;
+    for (const line of lines.slice(start + 1)) {
+      const item = /^\s*- (\S.*?)\s*$/.exec(line);
+      if (!item) break;
+      if (!explained.has(item[1])) return undefined;
+    }
+  }
+  if (cancelledNames.some(n => n !== COVERAGE_LEDGER_CHECK)) return undefined;
+  if (redNames.some(n => n !== CI_GATE_CHECK_NAME && !explained.has(n))) return undefined;
+  return ratchet;
 }
 
 /** W1-T5921 — BACKSTOP: consecutive ci-gate-timeout base refreshes on one PR before escalating. */
@@ -19684,6 +19751,9 @@ export interface SweepDeps {
   rerunFailedChecks?: (pr: OpenPrView) => Promise<{
     outcome: "rerun" | "head-moved" | "unavailable"; runIds: number[]; reason?: string;
   }>;
+  /** W1-T11164: whether the workflow run holding `ratchet` (the failing coverage-ratchet job) published
+   *  its unexpired coverage-ledger-choice-<run id> artifact, the one thing a rerun of that run can resolve. */
+  readCoverageLedgerChoice?: (pr: OpenPrView, ratchet: CiFailure) => Promise<CoverageLedgerChoice>;
   /** W1-T5939 — githubstatus.com's summary JSON, cached; the sweep classifies it with `classifyActionsIncident`. */
   readActionsStatusSummary?: () => Promise<unknown>;
   /** W1-T1223 — a SECOND cancellation of the SAME check on the SAME head, after this lane already
@@ -32482,6 +32552,71 @@ async function runSweepPinned(
                 acted = false;
                 standDownReason = await applyCiTimeoutRefresh(deps, ledgerLines, pr, timeout,
                   deps.readCiGateRollup ? ciGateRollup ?? "unreadable" : "unread");
+                break;
+              }
+              // W1-T11164 — A COVERAGE-LEDGER JOB CANCELLED AT ITS CEILING carries no defect in the diff: the
+              // shard matrix never ran, so coverage-ratchet's red names the cancellation, not a test. Once per
+              // head, before any fix worker, the head gets the one remedy that can turn it green: a rerun when
+              // the run published its immutable ledger choice (W1-T9448), else a new run through update-branch.
+              // With this head's receipt present the rung changes nothing, and the ordinary path below decides.
+              const ledgerCancel = coverageLedgerCancellationOnly(ciFailuresForFix,
+                stillRedRequiredNames(pr.redRequiredChecks ?? [], ciGateRollup), cancelledChecks.map((c) => c.name));
+              const ledgerCancelClaimed = (rows: ReadonlyArray<Record<string, unknown>>) => rows.some(row =>
+                row.step === "sweep.disposed" && row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
+                row[LEDGER_CANCEL_RERUN_FIELD] === true);
+              if (ledgerCancel !== undefined && !ledgerCancelClaimed(ledgerLines) && deps.readCoverageLedgerChoice) {
+                const read = await deps.readCoverageLedgerChoice(pr, ledgerCancel).catch((error: unknown): CoverageLedgerChoice =>
+                  ({ choice: "unreadable", reason: String((error as Error)?.message ?? error) }));
+                const named = `coverage-ledger was cancelled at its ceiling at ${pr.headSha}`;
+                const lost = read.choice === "present" ? undefined : read.choice === "absent"
+                  ? `run ${read.runId ?? "(unknown)"} published no ${read.runId === undefined ? "coverage-ledger-choice" : coverageLedgerChoiceName(read.runId)}, so a rerun cannot resolve its ledger`
+                  : `its run's ledger choice is unreadable (${read.reason ?? "no reason given"}), so a rerun is not spent on it`;
+                const behind = deps.behindMainByPr?.get(pr.prNumber);
+                const remedy: "rerun" | "update-branch" | undefined = lost === undefined
+                  ? (deps.rerunFailedChecks && !deps.dryRun ? "rerun" : undefined)
+                  : (behind !== 0 && deps.fixRoundHoldsBranch?.(pr, ledgerLines) !== true && deps.updateBranch && !deps.dryRun
+                    ? "update-branch" : undefined);
+                acted = false;
+                if (remedy === undefined) {
+                  standDownReason = lost === undefined
+                    ? `${named}; no failed-job rerun is wired on this pass — no fix dispatched`
+                    : behind === 0 ? `${named}; ${lost}, and the head is not behind main, so a new run waits for main to move — no fix dispatched`
+                      : deps.fixRoundHoldsBranch?.(pr, ledgerLines) === true
+                        ? `${named}; ${lost}, and a live fix round holds the branch — no fix dispatched`
+                        : `${named}; ${lost}, and no branch update is wired on this pass — no fix dispatched`;
+                  break;
+                }
+                // Claimed before the write: a crash or a partial remedy never repeats this head.
+                const claim = { [LEDGER_CANCEL_RERUN_FIELD]: true, ledger_cancel_choice: read.choice, ledger_cancel_remedy: remedy,
+                  ...(read.runId !== undefined ? { ledger_cancel_run_id: read.runId } : {}) };
+                const receipt = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.disposed", pr_number: pr.prNumber,
+                  head_sha: pr.headSha, disposition: "wait", acted: false, ...claim };
+                if (ledgerCancelClaimed(readLedger(deps.ledgerPath))) {
+                  standDownReason = `${named}; its one remedy was already claimed by another pass — no fix dispatched`;
+                  break;
+                }
+                appendLine(deps.ledgerPath, receipt);
+                spent = false;
+                let outcome: string;
+                let reason: string | undefined;
+                if (remedy === "rerun") {
+                  const result = await deps.rerunFailedChecks!(pr).catch((error: unknown) =>
+                    ({ outcome: "unavailable" as const, runIds: [] as number[], reason: String((error as Error)?.message ?? error) }));
+                  outcome = result.outcome;
+                  reason = result.reason;
+                  extraDisposedFields = { ...extraDisposedFields, ...claim, ledger_cancel_outcome: outcome, ledger_cancel_run_ids: result.runIds };
+                } else {
+                  recordForcedRefresh(deps, pr, "coverage-ledger-lost-choice");
+                  let result: { outcome: string; reason?: string };
+                  try { result = { outcome: await deps.updateBranch!(pr) }; }
+                  catch (error) { result = { outcome: "failed", reason: String((error as Error)?.message ?? error) }; }
+                  outcome = result.outcome;
+                  reason = result.reason;
+                  extraDisposedFields = { ...extraDisposedFields, ...claim, ledger_cancel_outcome: outcome };
+                }
+                if (reason !== undefined) extraDisposedFields = { ...extraDisposedFields, ledger_cancel_reason: reason };
+                standDownReason = `${named}; ${lost === undefined ? "its run published its ledger choice, so the failed jobs were re-run" : `${lost}; the branch was updated for a new run`}` +
+                  ` (${outcome}${reason ? `: ${reason}` : ""}) — no fix dispatched`;
                 break;
               }
               // W1-T3194 — A POSITIVELY IDENTIFIED CI-INFRASTRUCTURE FAILURE HAS NO DEFECT IN THE

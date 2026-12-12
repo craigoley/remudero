@@ -41,9 +41,9 @@
 // — design item (ii), W1-T1060) printed to stderr.
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { pathToFileURL } from "node:url";
 import { isMainModule } from "./lib/argv.mjs";
 import {
   acceptanceAuthorTimeCheck,
@@ -401,7 +401,7 @@ function scopeGit(root) {
  * @returns {Promise<CanonicalTaskScope>}
  */
 export async function readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir, api, modules) {
-  return readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api, modules ?? loadOpsScopeReaderModules());
+  return readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, api, modules ?? await loadOpsScopeReaderModules());
 }
 
 /**
@@ -414,18 +414,21 @@ export async function readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir,
  */
 
 /**
- * The gate's own CLI runs under `node --import tsx`, which loads these .ts paths at runtime. A bundled caller cannot
- * (no tsx loader), so `rmd review` passes the modules it links statically (W1-T14974: src/cli/commands/review.ts's
- * readOpsScopeForReview). Loaded on use, not at the top, so the gate's own module graph is unchanged.
- * @returns {OpsScopeReaderModules}
+ * The gate's own CLI runs under `node --import tsx`, whose ESM loader resolves these .ts paths at runtime. A bundled
+ * caller cannot (no tsx loader), so `rmd review` passes the modules it links statically (W1-T14974:
+ * src/cli/commands/review.ts's readOpsScopeForReview). Loaded on use, not at the top, so the gate's own module graph
+ * is unchanged. W1-T16377: through `import()`, never a createRequire()-made `require` — a require compiles the src
+ * graph a second time as CommonJS, and under coverage that plants `SF:src/lib/<define:import.meta>` (W1-T421).
+ * @returns {Promise<OpsScopeReaderModules>}
  */
-function loadOpsScopeReaderModules() {
-  const requireFromRepo = createRequire(join(REPO_ROOT, "package.json"));
+async function loadOpsScopeReaderModules() {
+  /** @param {string} name */
+  const load = (name) => import(pathToFileURL(join(REPO_ROOT, "src", "lib", `${name}.ts`)).href);
   return {
-    instanceStateDir: requireFromRepo("./src/lib/feedback.ts").instanceStateDir,
-    planDestinationRepository: requireFromRepo("./src/lib/plan-destination.ts").planDestinationRepository,
-    findTaskInCatalogs: requireFromRepo("./src/lib/task-lookup.ts").findTaskInCatalogs,
-    defaultOpsCatalogApi: requireFromRepo("./src/lib/ops-catalog-source.ts").defaultOpsCatalogApi,
+    instanceStateDir: (await load("feedback")).instanceStateDir,
+    planDestinationRepository: (await load("plan-destination")).planDestinationRepository,
+    findTaskInCatalogs: (await load("task-lookup")).findTaskInCatalogs,
+    defaultOpsCatalogApi: (await load("ops-catalog-source")).defaultOpsCatalogApi,
   };
 }
 
