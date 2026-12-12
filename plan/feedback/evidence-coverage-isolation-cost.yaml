@@ -4,8 +4,8 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `isolation`, field `cost`.
 
-  Coverage: 151/226 joined worker calls (66.8%) in the trailing 7-day window;
-  trailing baseline 90.5% — below it by more than 10.0%.
+  Coverage: 160/189 joined worker calls (84.7%) in the trailing 7-day window;
+  below the field's 90.0% floor — a chronic gap no baseline excuses.
 
   First seen: 2026-09-28T05:55:37.084Z.
 
@@ -48,7 +48,7 @@ answered_by: null
 evidence_coverage_last_reopened: "66.8"
 evidence_coverage_revision:
   version: 1
-  mainSha: c521ca27d76bdbdabc84a3b7c379a462a998ec00
+  mainSha: 88b5fc784c8e51375439a33384a1d2120e20b57c
   expectedRecord: >
     id: evidence-coverage-isolation-cost
 
@@ -58,8 +58,8 @@ evidence_coverage_revision:
       Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
       `isolation`, field `cost`.
 
-      Coverage: 102/115 joined worker calls (88.7%) in the trailing 7-day window;
-      below the field's 90.0% floor — a chronic gap no baseline excuses.
+      Coverage: 151/226 joined worker calls (66.8%) in the trailing 7-day window;
+      trailing baseline 90.5% — below it by more than 10.0%.
 
       First seen: 2026-09-28T05:55:37.084Z.
 
@@ -68,11 +68,15 @@ evidence_coverage_revision:
       lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
       reads), or record why this lane legitimately lacks it. The evidence-coverage
       gardener updates this entry in place while the gap persists.
+
+      Evidence coverage reopened 2026-12-07T23:46:34.785Z: 66.8% (151/226); window
+      2026-11-30T23:46:34.785Z through 2026-12-07T23:46:34.785Z; overrides accepted
+      closed by https://github.com/craigoley/remudero/pull/11238.
     attachments: []
 
     origin: cli
 
-    status: accepted
+    status: grilling
 
     reply_to: null
 
@@ -103,23 +107,101 @@ evidence_coverage_revision:
     thread_id: null
 
     answered_by: null
+
+    evidence_coverage_last_reopened: "66.8"
+
+    evidence_coverage_revision:
+      version: 1
+      mainSha: c521ca27d76bdbdabc84a3b7c379a462a998ec00
+      expectedRecord: >
+        id: evidence-coverage-isolation-cost
+
+        ts: 2026-09-30T00:06:00.135Z
+
+        raw: >-
+          Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+          `isolation`, field `cost`.
+
+          Coverage: 102/115 joined worker calls (88.7%) in the trailing 7-day window;
+          below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+          First seen: 2026-09-28T05:55:37.084Z.
+
+
+          This follow-up never gates a PR or blocks work. Restore the field at the
+          lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+          reads), or record why this lane legitimately lacks it. The evidence-coverage
+          gardener updates this entry in place while the gap persists.
+        attachments: []
+
+        origin: cli
+
+        status: accepted
+
+        reply_to: null
+
+        proposal_pr: https://github.com/craigoley/remudero/pull/11238
+
+        summary:
+          headline: Isolation lane's cost evidence is below the 90% floor; restore it or
+            document the exemption.
+          what_happened: In the last 7 days, 102 of 115 worker calls (88.7%) in the
+            isolation lane recorded the cost field, under the 90% floor. The gap has
+            persisted since 2026-09-28 and no baseline excuses it.
+          decision: Choose whether to restore the cost field at the isolation lane's
+            ledger write site, or record why this lane legitimately lacks it.
+          options:
+            - label: Restore the cost field
+              consequence: The isolation lane's ledger writes cost again, and coverage should
+                return above the 90% floor.
+            - label: Record a legitimate exemption
+              consequence: The isolation lane is documented as not carrying cost, and the
+                gardener stops flagging it.
+            - label: Keep the gap open for now
+              consequence: The entry stays in place and the gardener keeps updating it while
+                coverage remains below the floor.
+        expansion: null
+
+        submission_key: null
+
+        thread_id: null
+
+        answered_by: null
+      expectedPlan:
+        plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+        plan/tasks.d: 4c033bbffe247aeca0c367710bed19bedc7020b5
+      measurement:
+        lane: isolation
+        field: cost
+        observed: 151
+        denominator: 226
+        floor: 0.9
+        baseline: 0.9054545454545454
+        at: 2026-12-07T23:46:34.785Z
+        since: 2026-11-30T23:46:34.785Z
+        line: "Coverage: 151/226 joined worker calls (66.8%) in the trailing 7-day
+          window; trailing baseline 90.5% — below it by more than 10.0%."
+      closure:
+        eligible: true
+        reason: complete plan has no referenced tasks
+        completePlan: true
+        tasks: []
+        pr: https://github.com/craigoley/remudero/pull/11238
   expectedPlan:
     plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-    plan/tasks.d: 4c033bbffe247aeca0c367710bed19bedc7020b5
+    plan/tasks.d: 434019bcea18f3c37dd5b35d1e91eab4f4d18d61
   measurement:
     lane: isolation
     field: cost
-    observed: 151
-    denominator: 226
+    observed: 160
+    denominator: 189
     floor: 0.9
     baseline: 0.9054545454545454
-    at: 2026-12-07T23:46:34.785Z
-    since: 2026-11-30T23:46:34.785Z
-    line: "Coverage: 151/226 joined worker calls (66.8%) in the trailing 7-day
-      window; trailing baseline 90.5% — below it by more than 10.0%."
+    at: 2026-12-12T11:40:41.049Z
+    since: 2026-12-05T11:40:41.049Z
+    line: "Coverage: 160/189 joined worker calls (84.7%) in the trailing 7-day
+      window; below the field's 90.0% floor — a chronic gap no baseline
+      excuses."
   closure:
-    eligible: true
-    reason: complete plan has no referenced tasks
-    completePlan: true
-    tasks: []
-    pr: https://github.com/craigoley/remudero/pull/11238
+    eligible: false
+    reason: record is open
