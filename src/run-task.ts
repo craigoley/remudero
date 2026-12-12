@@ -225,7 +225,7 @@ import { chmodSync, globSync, renameSync } from "node:fs";
 import { retryWhileLockBusy } from "./lib/lock-busy-retry.js";
 import { loadProposalRecords } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
-import { recyclePauseDetail } from "./lib/recycle-yield.js";
+import { recordRecycleYield, recyclePauseDetail, recycleYieldSignal } from "./lib/recycle-yield.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./lib/poll-interval.js";
 import { decideFreshnessRestart } from "./lib/deploy-judge.js";
 import {
@@ -24853,6 +24853,12 @@ export function readPlanCoherenceInputs(root: string): {
   }
 }
 
+/** W1-T13946: where an automated retro stopped for a container recycle. The `pre-start:*` phases precede `retro.start`:
+ *  each names the work the retro had just finished when it read the PAUSE. */
+type RetroRecycleYieldPhase =
+  | "pre-start:ledger-read" | "pre-start:gather" | "pre-start:followups" | "pre-start:skill-eval"
+  | "synthesis" | "prepublish-preflight";
+
 async function retroCommand(
   rest: string[],
   opts: {
@@ -24909,6 +24915,8 @@ async function retroCommand(
     openPrs?: GhApiFetcher;
     /** W1-T9363: set only by the lane gate below, on its own re-entry, once it holds the lock. */
     inRetroLane?: true;
+    /** W1-T13946: the automated retro's container-recycle yield, built by the lane gate below with the lane. */
+    recycleYield?: AbortSignal;
   } = {},
 ): Promise<number> {
   const dryRun = rest.includes("--dry-run");
@@ -24917,8 +24925,13 @@ async function retroCommand(
   // merge-base. A dry-run writes nothing, so it never takes the lock.
   if (!dryRun && !opts.inRetroLane) {
     const laneConfig = loadConfig();
+    // W1-T13946: an AUTOMATED retro is a lane-less background run, and a container recycle's drain waits on it for as
+    // long as it lives. It yields to a recycle PAUSE (never to any other hold) and its trigger reruns it after the
+    // swap. The poll ends with the lane, on every exit. An operator's `rmd retro` is watched by its operator: no yield.
+    const laneDone = new AbortController();
+    const recycleYield = opts.automated ? recycleYieldSignal(laneConfig.root, { release: laneDone.signal }) : undefined;
     const lane = await serializeRetroDispatch(join(laneConfig.root, "state", "retro.lock"),
-      () => retroCommand(rest, { ...opts, inRetroLane: true }));
+      () => retroCommand(rest, { ...opts, inRetroLane: true, recycleYield })).finally(() => laneDone.abort());
     if (lane.kind === "completed") return lane.value;
     appendLedger(ledgerPathFor(laneConfig), { run_id: `RETRO-${nextLaneEpochMs()}`, task_id: "RETRO", step: "retro.skipped_in_flight",
       lane: "retro", holder_pid: lane.holder.pid, holder_host: lane.holder.host, holder_started_at: lane.holder.startedAt });
@@ -24929,6 +24942,12 @@ async function retroCommand(
   const spawn = opts.spawn ?? ledgeredNonDispatchSpawn("retro");
   const config = loadConfig();
   const ledgerPath = ledgerPathFor(config);
+  // W1-T13946: each boundary below reads the recycle yield. Once it has fired, the first boundary writes ONE
+  // `retro.recycle_yield` row naming the PAUSE and the phase, and the retro returns before any marker advance,
+  // retro.preflight_failed, retro.error, retro.no_op or retro.synthesized row. A pre-start boundary reads the PAUSE
+  // itself, because a long synchronous phase (the gather) gives the poll no turn until it returns.
+  const retroYielded = (phase: RetroRecycleYieldPhase, runId: string): boolean =>
+    recordRecycleYield(opts.recycleYield, ledgerPath, { run_id: runId, task_id: "RETRO", step: "retro.recycle_yield", lane: "retro", phase });
   // The daemon's inherited GH_TOKEN is a snapshot. A prepublish pass can outlive its one-hour
   // lifetime, so the automated retro starts and awaits its own first mint before GitHub reads.
   if (opts.automated) {
@@ -24983,6 +25002,7 @@ async function retroCommand(
   // from a unit test. Written as an `if` here the reporting body was unreachable in every test
   // that does not truncate, and `diff-coverage` blocked the PR naming exactly those lines.
   reportRetroLedgerTruncation(retroLedgerRead, { ledgerPath, runId: `RETRO-${retroReadStartedMs}` });
+  if (retroYielded("pre-start:ledger-read", `RETRO-${retroReadStartedMs}`)) return 1;
   const observeGather = automatedRetroGatherObserver(opts.automated !== undefined && !dryRun, {
     log: (step, fields) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...fields }),
   });
@@ -25161,6 +25181,7 @@ async function retroCommand(
     console.log(reportWithoutPromotion + netStateAdvisorySection);
     return 0;
   }
+  if (retroYielded("pre-start:gather", `RETRO-${retroReadStartedMs}`)) return 1;
 
   // INTEGRITY GATE (W1-T160): a HARD precondition INSIDE the automated path only — an
   // operator watching `rmd retro` run keeps today's behavior unchanged. Checked here,
@@ -25291,6 +25312,8 @@ async function retroCommand(
   );
   // W1-T13861: after staging and expiry, the fleet runs at most one staged draft's held-out eval, once per text and
   // inside the existing spend limits, so the Inbox shows a verdict. A throw is printed and never fails the retro.
+  // W1-T13946: a retro that has yielded starts no eval and its worker spawns; the next boundary covers the eval itself.
+  if (retroYielded("pre-start:followups", runId)) return 1;
   const skillEvalInput = skillEvalProductionInput(checkoutRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk,
     { loadConfig: () => config });
   await reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
@@ -25334,6 +25357,7 @@ async function retroCommand(
   const staleRetroPrs = staleOpenRetroPrs(openRetroRows, retroReadStartedMs, RETRO_OPEN_PR_MAX_AGE_MS);
   if (staleRetroPrs.length > 0) log("retro.open_pr_ignored_stale", { pr_numbers: staleRetroPrs.map((r) => r.number) });
 
+  if (retroYielded("pre-start:skill-eval", runId)) return 1;
   // W1-T2383 rank 3: the lane's own dispatch row, BESIDE its existing start row rather than
   // replacing it — `retro.start` carries this lane's own fields and has its own readers.
   log("run.start", laneRunStartFields({ lane: "retro", repo, architect: arch, worker: wrk }));
@@ -25391,6 +25415,8 @@ async function retroCommand(
   // retro still commits its own plan edit. The spawn carries the cash surface below, and the
   // unconditional harness bridge after the spawn owns the shell-less arm.
   const prompt = retroPrompt(report, calibrationTable(gather.byType), runId, true);
+  // W1-T13946: the phase a throw lands in while the yield still applies; publication (below the preflight) never yields.
+  let yieldPhase: RetroRecycleYieldPhase | undefined = "synthesis";
   try {
     const worker = await spawn({
       cwd: worktreePath,
@@ -25410,7 +25436,9 @@ async function retroCommand(
       maxBudgetUsd: DEFAULT_BUDGET_USD,
       config,
       prompt,
+      ...(opts.recycleYield ? { signal: opts.recycleYield } : {}),
     });
+    if (retroYielded("synthesis", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
     // W1-T14916: a retro whose worker never started has synthesized nothing. Stand down before the
     // harness regenerates its own artifacts, which would otherwise publish an orientation-only PR
     // and advance the marker past runs no Architect read.
@@ -25562,6 +25590,7 @@ async function retroCommand(
           prompt: repairPrompt,
           resumeSessionId: worker.sessionId,
           continuation: workerContinuation(worker, prompt, worktreePath),
+          ...(opts.recycleYield ? { signal: opts.recycleYield } : {}),
         };
         const repaired = await spawn(repairArgs);
         log("retro.preflight_repair", {
@@ -25596,10 +25625,13 @@ async function retroCommand(
       regenerateHarnessArtifacts: () => {
         regenerateHarnessArtifacts();
       },
+      ...(opts.recycleYield ? { signal: opts.recycleYield } : {}),
     };
+    yieldPhase = "prepublish-preflight";
     const preflight = opts.prepublishPreflight
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
+    if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
     if (!preflight.ok) {
       // W1-T2803: name what SURVIVES, never a branch that does not. The previous wording claimed the
       // run's diagnostic branch was kept at `worktreePath`, and was false twice over: `gitPushRunBranch`
@@ -25629,6 +25661,7 @@ async function retroCommand(
       }
       return 1;
     }
+    yieldPhase = undefined;
 
     // Publication begins only after the local gate passes. A premature owned PR is updated in
     // place by pushing this same branch; the normal path publishes the branch for the first time.
@@ -25762,12 +25795,15 @@ async function retroCommand(
     say(`retro PR gated — ${armReportPhrase(armOutcome, priorArm)} (review ${reviewCode === 0 ? "success" : "failure"}): ${prUrl}`);
     return retroExitAfterPrOpened("green", reviewCode);
   } catch (e) {
-    log("retro.error", retroErrorLedgerFields(e) ?? { error: String((e as Error)?.message ?? e) });
+    // W1-T13946: a worker spawn the yield aborted may throw. That is the yield, not a retro error.
+    const yieldedOnThrow = yieldPhase !== undefined && retroYielded(yieldPhase, runId);
+    if (!yieldedOnThrow) log("retro.error", retroErrorLedgerFields(e) ?? { error: String((e as Error)?.message ?? e) });
     try {
       worktreeRemove(repoDir, worktreePath);
     } catch {
       /* best-effort */
     }
+    if (yieldedOnThrow) return 1;
     throw e;
   } finally {
     removeRunLock(worktreePath); // terminal ⇒ drop the liveness token
