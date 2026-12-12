@@ -27,6 +27,7 @@ import {
 import {
   describeCiLogUnavailable,
   ADDITIVE_REGISTRATION_SURFACES,
+  COMMAND_REGISTRY,
   isAdditiveRegistrationChange,
   REGENERABLE_ARTIFACT_GENERATORS,
   type RegistrationChange,
@@ -245,6 +246,25 @@ export function sameHeadReviewUnmet(
 }
 
 /** Each unmet criterion with its claim, proof, reviewer reason, reviewer proof output and verified findings. */
+/** W1-T13558: the one row form the harness admits on a prVerbsOnly surface, read from the row's literal and format. */
+function verbRowClause(row: { literal: string; format?: string }): string {
+  const form = row.literal === "CLI_ONLY" ? "a top-level key-to-reason string entry"
+    : row.literal === "uncoveredVerbs" ? "a bare verb string"
+    : row.format === "markdown"
+      ? `one table row under the \`${row.literal}\` header that begins with the verb's \`rmd <verb>\` invocation and names no other rmd verb`
+      : "one row";
+  return `only rows for the ${COMMAND_REGISTRY.literal} verbs this pull request's own diff adds, as ${form}; one row per verb, none for a verb the table already holds`;
+}
+
+/** W1-T13558: where the verbs come from, and what a row outside the form costs, for the prVerbsOnly surfaces. */
+function verbRowsSentence(): string {
+  const paths = ADDITIVE_REGISTRATION_SURFACES.filter((row) => "prVerbsOnly" in row).map((row) => row.path);
+  if (paths.length === 0) return "";
+  return `${paths.join(", ")} take only rows for the ${COMMAND_REGISTRY.literal} verbs this pull request's own diff adds ` +
+    `(the ${COMMAND_REGISTRY.literal} entries ${COMMAND_REGISTRY.path} gains between the merge base and HEAD; this prompt does not list them). ` +
+    `A row for any other verb, an edited or removed row, or any other edit in those files is refused as an instrument path. `;
+}
+
 function renderUnmetCriteria(review: NonNullable<FixEvidence["review"]>): string {
   return review.unmetCriteria
     .map((c, i) => {
@@ -570,9 +590,10 @@ export function renderFixPrompt(opts: {
             ADDITIVE_REGISTRATION_SURFACES.some((row) => failure.logTail.includes(row.literal) || failure.logTail.includes(row.path)))
             ? [`ADDITIVE REGISTRATION EXCEPTION (W1-T5691): ADDITIVE_REGISTRATION_SURFACES in src/lib/sweep.ts ` +
                 `permits purely added rows inside these named literals: ` +
-                ADDITIVE_REGISTRATION_SURFACES.map((row) => `${row.path} (${row.literal}${"shrinkOnly" in row ? "; removed rows only" : ""})`).join(", ") +
+                ADDITIVE_REGISTRATION_SURFACES.map((row) => `${row.path} (${row.literal}${"shrinkOnly" in row ? "; removed rows only" : ""}${"prVerbsOnly" in row ? `; ${verbRowClause(row)}` : ""})`).join(", ") +
                 `. You MAY save these bounded registrations outside files:. An edited or deleted existing row ` +
                 `in a registry, changes outside its literal, or baseline growth remain out of scope. ` +
+                verbRowsSentence() +
                 `The harness validates the diff and records admitted registrations on its commit row.`]
             : []),
           ...(inheritedOutOfScope.length > 0
