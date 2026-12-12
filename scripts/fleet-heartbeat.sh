@@ -1378,9 +1378,11 @@ CPU_DT=""
 case "$CPU_PREV_EPOCH" in ''|*[!0-9]*) : ;; *) [ "$NOW_EPOCH" -gt "$CPU_PREV_EPOCH" ] && CPU_DT=$((NOW_EPOCH - CPU_PREV_EPOCH)) ;; esac
 CPU_SNAPSHOT="epoch ${NOW_EPOCH}"
 # Host: busy = user+nice+system+irq+softirq+steal, total adds idle+iowait (guest time is inside user).
+# Sums print with %.0f: an awk that prints large numbers through OFMT (%.6g) would turn a month of
+# ticks into scientific notation, which the numeric guards below read as unknown.
 read -r _cpu_busy _cpu_total _cpu_count <<EOF_CPU_STAT
 $(awk '$1 == "cpu" {b = $2 + $3 + $4 + $7 + $8 + $9; t = b + $5 + $6; seen = 1} $1 ~ /^cpu[0-9]+$/ {n++}
-  END {if (seen) print b, t, (n ? n : "-"); else print "-", "-", (n ? n : "-")}' "$HOST_PROC_STAT" 2>/dev/null)
+  END {if (seen) printf "%.0f %.0f %s\n", b, t, (n ? n : "-"); else print "-", "-", (n ? n : "-")}' "$HOST_PROC_STAT" 2>/dev/null)
 EOF_CPU_STAT
 case "$_cpu_count" in ''|*[!0-9]*) HOST_CPU_COUNT=unknown ;; *) HOST_CPU_COUNT="$_cpu_count" ;; esac
 HOST_CPU_PCT=unknown
@@ -1475,7 +1477,7 @@ HOST_VM_STATE_FILE="${RMD_ROOT}/state/heartbeat-vm.txt"
 HOST_SWAPIN_RATE=unknown; HOST_SWAPOUT_RATE=unknown; HOST_VM_INTERVAL=unknown
 read -r _vm_in _vm_out <<EOF_HOST_VMSTAT
 $(awk '$1 == "pswpin" || $1 == "zswpin" {i += $2; si = 1} $1 == "pswpout" {o = $2; so = 1}
-  END {print (si ? i : "-"), (so ? o : "-")}' "$HOST_VMSTAT" 2>/dev/null)
+  END {if (si) printf "%.0f ", i; else printf "- "; if (so) printf "%.0f\n", o; else print "-"}' "$HOST_VMSTAT" 2>/dev/null)
 EOF_HOST_VMSTAT
 case "$_vm_in" in ''|*[!0-9]*) _vm_in="" ;; esac
 case "$_vm_out" in ''|*[!0-9]*) _vm_out="" ;; esac

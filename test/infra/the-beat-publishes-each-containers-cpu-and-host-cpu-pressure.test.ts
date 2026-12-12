@@ -135,6 +135,11 @@ test("the beat publishes host CPU busy, capacity and the share spent outside the
   assert.equal(beat.host_cpu_capacity_pct, "800");
   assert.equal(beat.host_cpu_pct, "533");
   assert.equal(beat.outside_fleet_cpu_pct, "82");
+  // A month of uptime on 8 CPUs passes 2^31 ticks: the counters must stay exact, not turn into 3e+09.
+  const month = beatOnce({ prev: PREV.replace("host 100000 200000", "host 3000000000 6000000000"), usage: NOW_USAGE,
+    procStat: procStat(3_000_001_600, 3_000_000_800) }).beat;
+  assert.equal(month.host_cpu_pct, "533");
+  assert.equal(month.outside_fleet_cpu_pct, "82");
 });
 
 test("the beat publishes load averages and CPU PSI some as published", () => {

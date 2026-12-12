@@ -101,6 +101,9 @@ test("the beat publishes host swap-in and swap-out as pages per second over the 
   assert.equal(beat.host_swap_rate_interval_s, "300");
   assert.equal(beat.host_swapin_pages_per_s, String((31000 + 600 - 1000) / 300 | 0), "pswpin and zswpin together, as the tuner counts them");
   assert.equal(beat.host_swapout_pages_per_s, "10");
+  const big = beatOnce({ prev: `vm ${NOW - 300} 3000000000 3000000000`, vmstat: "pswpin 3000030000\npswpout 3000003000\n", psi: PSI }).beat;
+  assert.equal(big.host_swapin_pages_per_s, "100", "counters past 2^31 stay exact");
+  assert.equal(big.host_swapout_pages_per_s, "10");
 });
 
 test("the beat publishes host memory PSI some and full avg10", () => {
