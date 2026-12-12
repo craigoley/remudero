@@ -386,3 +386,43 @@ export function withEscalationSpoolDrain<T>(read: () => Promise<T>, drain: () =>
     return value;
   };
 }
+
+/**
+ * 2026-12-12: THE DRAIN RODE ONLY THE TOP-OF-TICK FRESHNESS READ, SO A PAUSED OR LONG TICK STARVED IT.
+ * A paused tick `continue`s before that read, and a tick awaiting a sweep holds it for minutes, so a
+ * spooled alert sat up to an hour while the daemon was live. The heartbeat's no-drain arm assumes a
+ * drain every tick, so the off-host watch went red on 16 of 20 runs it failed Dec 5-12 with the
+ * daemon healthy. The drain now also runs on its own timer at the poll cadence. Both callers share
+ * one pass at a time; a caller that finds a pass running skips it rather than waiting.
+ */
+export function singleFlightSpoolDrain(drain: () => Promise<unknown>): () => Promise<void> {
+  let running = false;
+  return async () => {
+    if (running) return;
+    running = true;
+    try {
+      await drain();
+    } catch {
+      // Same contract as withEscalationSpoolDrain: a fault leaves the spool for the next pass.
+    } finally {
+      running = false;
+    }
+  };
+}
+
+export interface SpoolDrainTimers {
+  set: (run: () => void, everyMs: number) => { unref?: () => unknown };
+  clear: (handle: { unref?: () => unknown }) => void;
+}
+
+const REAL_TIMERS: SpoolDrainTimers = {
+  set: (run, everyMs) => setInterval(run, everyMs),
+  clear: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+};
+
+/** Drain on its own clock, never holding the process open. Returns the stop the daemon's cleanup calls. */
+export function startSpoolDrainTimer(drain: () => Promise<void>, everyMs: number, timers: SpoolDrainTimers = REAL_TIMERS): () => void {
+  const handle = timers.set(() => { void drain(); }, everyMs);
+  handle.unref?.();
+  return () => timers.clear(handle);
+}

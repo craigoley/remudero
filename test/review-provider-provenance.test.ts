@@ -321,7 +321,7 @@ test("W1-T2594: production ordering reads the worker's authorship at the claim, 
   const implementSpawn = source.indexOf("await spawn({", implementSnapshot);
   // The authorship read follows the harness commit of a shell-less worker's edits (and its missing-line recovery): read
   // before it, the reflog holds no new commit and every harness-committed head was "worker-head-not-created-locally".
-  const harnessCommit = source.indexOf("commitCount = harnessCommitForShellLessWorker({", implementSpawn);
+  const harnessCommit = source.indexOf("commitCount = await harnessCommitForShellLessWorker({", implementSpawn);
   const commitLineRecovery = source.indexOf("await resumeForMissingCommitLine({", harnessCommit);
   assert.ok(
     implementStart >= 0 && implementStart < implementSnapshot && implementSnapshot < implementSpawn &&

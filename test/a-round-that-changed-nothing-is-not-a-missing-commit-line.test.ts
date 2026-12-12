@@ -33,11 +33,11 @@ type Row = { step: string } & Record<string, unknown>;
 /** One subprocess mock per test: a second mock would restore to the first, not to the original. */
 const mocked = new WeakSet<TestContext>();
 
-function helperRound(worktreePath: string, extra: Partial<Parameters<typeof harnessCommitForShellLessWorker>[0]> = {},
+async function helperRound(worktreePath: string, extra: Partial<Parameters<typeof harnessCommitForShellLessWorker>[0]> = {},
   commits: string[] = []) {
   const rows: Row[] = [];
   const refusals: Array<{ reason: string; undeclared: readonly string[] }> = [];
-  const count = harnessCommitForShellLessWorker({
+  const count = await harnessCommitForShellLessWorker({
     harnessOwnsGit: true, commitCount: 0, report: NO_LINE_REPORT, worktreePath, declaredPaths: ["src"],
     log: (step, fields) => rows.push({ step, ...(fields ?? {}) }), say: () => {},
     onRefusal: (reason, undeclared = []) => refusals.push({ reason, undeclared }),
@@ -116,10 +116,10 @@ async function fixRound(t: TestContext, options: { report: string; edits: boolea
   return { outcome, rows, prompts, messages, said };
 }
 
-test("W1-T14489 criterion 1: an implement round with no edits and no commit line is refused as changed nothing", (t) => {
+test("W1-T14489 criterion 1: an implement round with no edits and no commit line is refused as changed nothing", async (t) => {
   const repo = gitRepo({ scope: t, kind: "changed-nothing" });
   for (const extra of [{}, { leftEdits: () => false }]) {
-    const { count, rows, refusals, commits } = helperRound(repo.dir, extra);
+    const { count, rows, refusals, commits } = await helperRound(repo.dir, extra);
     assert.equal(count, 0);
     const refused = rows.filter((row) => row.step === "implement.harness_commit_refused");
     assert.equal(refused.length, 1);
@@ -153,15 +153,15 @@ test("W1-T14489 criterion 3: a round that left edits is still refused for its mi
   mkdirSync(join(repo.dir, "src"), { recursive: true });
   writeFileSync(join(repo.dir, "src", "a.ts"), "export const a = 1;\n");
   for (const extra of [{}, { leftEdits: () => true }, { leftEdits: () => { throw new Error("unreadable worktree"); } }]) {
-    const { rows, refusals } = helperRound(repo.dir, extra);
+    const { rows, refusals } = await helperRound(repo.dir, extra);
     assert.equal(rows.find((row) => row.step === "implement.harness_commit_refused")?.reason, MISSING_LINE);
     assert.deepEqual(refusals.map((refusal) => refusal.reason), [MISSING_LINE]);
   }
-  const unreadable = helperRound(join(repo.dir, "does-not-exist"));
+  const unreadable = await helperRound(join(repo.dir, "does-not-exist"));
   assert.deepEqual(unreadable.refusals.map((refusal) => refusal.reason), [MISSING_LINE], "an unreadable worktree fails closed");
 
   let read = false;
-  const derived = helperRound(repo.dir, {
+  const derived = await helperRound(repo.dir, {
     derivedCommit: { subject: "fix: repair the check", reason: "task title" }, leftEdits: () => { read = true; return false; },
   });
   assert.equal(read, false, "a round with a derived subject is judged by the commit step, not the edit read");
@@ -169,7 +169,7 @@ test("W1-T14489 criterion 3: a round that left edits is still refused for its mi
 
   const resumeRows: Row[] = [];
   const recovery = await resumeForMissingCommitLine({
-    commitCount: 0, refusalReason: helperRound(repo.dir).refusals[0]!.reason, report: NO_LINE_REPORT,
+    commitCount: 0, refusalReason: (await helperRound(repo.dir)).refusals[0]!.reason, report: NO_LINE_REPORT,
     worktreePath: repo.dir, declaredPaths: ["src"], log: (step, fields) => resumeRows.push({ step, ...(fields ?? {}) }), say: () => {},
     resume: async () => ({ text: "REPORT\nCOMMIT_MESSAGE: feat(a): add a", sessionId: "s-resumed", numTurns: 1, subtype: "success" }),
   }, { ahead: () => 1 });

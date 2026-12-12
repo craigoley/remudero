@@ -246,11 +246,11 @@ test("W1-T5864: a merge-mode commit without MERGE_HEAD is refused by name and co
     onRefusal: (reason) => refusals.push(reason),
   });
 
-  assert.equal(commit(true), 0);
+  assert.equal(await commit(true), 0);
   assert.equal(f.wt.git("rev-parse", "HEAD"), f.branchSha, "no single-parent 'merge' is written");
   assert.match(refusals[0] ?? "", /MERGE_HEAD/);
   assert.equal(rows.find((r) => r.step === "implement.harness_commit_refused")?.reason, refusals[0]);
-  assert.ok(commit(false) > 0, "control: the same edit commits outside a merge-conflict round");
+  assert.ok(await commit(false) > 0, "control: the same edit commits outside a merge-conflict round");
 
   const g = staleOriginMain("no-merge-head-round");
   const round = mergeRound(g, { strikeCap: 1 });

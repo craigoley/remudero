@@ -644,7 +644,7 @@ export interface RunTaskCommandHost {
     onRefusal?: (reason: string, undeclared?: readonly string[], conflictMarkerFiles?: readonly string[]) => void;
     
     onCommit?: (sha: string, undeclared?: readonly string[]) => void;
-  }, deps?: { commit?: RunTaskCommandHost["commitWorkerEdits"]; ahead?: (worktreePath: string, base: string) => number }) => number;
+  }, deps?: { commit?: RunTaskCommandHost["commitWorkerEdits"]; ahead?: (worktreePath: string, base: string) => number; docsIndex?: (repoDir: string) => Promise<void> }) => Promise<number> | number;
   readonly worktreeHasUncommittedChanges: (worktreePath: string) => boolean;
   readonly COMMIT_LINE_RESUME_PROMPT: string;
   readonly writerCannotResume: (provider: WorkerResult["provider"], tools?: readonly string[]) => boolean;
@@ -3495,7 +3495,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
         reason: "saved edits refused by census before commit", refusal: refusal.text });
       continue;
     }
-    harnessCommitForShellLessWorker({
+    await harnessCommitForShellLessWorker({
       harnessOwnsGit: harnessCommits,
       commitCount: commitsAhead(cwd, roundStart),
       report: workerTranscript(result),
@@ -3959,7 +3959,7 @@ async function resumeForMissingCommitLine(
   }
 
   const refusalState: { reason?: string } = {};
-  const commitCount = harnessCommitForShellLessWorker(
+  const commitCount = await harnessCommitForShellLessWorker(
     {
       harnessOwnsGit: true,
       commitCount: input.commitCount,
@@ -7213,7 +7213,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const harnessCommitRefusalState: { reason?: string } = {};
     let harnessCommitted: { sha: string; undeclared: readonly string[] } | undefined;
     const onHarnessCommit = (sha: string, undeclared: readonly string[] = []) => { harnessCommitted = { sha, undeclared }; };
-    commitCount = harnessCommitForShellLessWorker({
+    commitCount = await harnessCommitForShellLessWorker({
       harnessOwnsGit,
       commitCount,
       report: fullText(impl),

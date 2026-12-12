@@ -92,7 +92,7 @@ test("W1-T5227: a refused marker commit leaves the merge pending for the conflic
     // (a) the helper's own contract: the refusal carries the files and MERGE_HEAD survives it.
     assert.equal(startShellLessMergeConflictMerge(wt.dir).started, true);
     const refusals: Array<{ reason: string; files: readonly string[] | undefined }> = [];
-    const count = harnessCommitForShellLessWorker({
+    const count = await harnessCommitForShellLessWorker({
       harnessOwnsGit: true,
       commitCount: 0,
       report: "REPORT\nCOMMIT_MESSAGE: fix(x): resolve the merge conflict",

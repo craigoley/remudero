@@ -1782,7 +1782,34 @@ jobs:
             scripts/
             src/lib/plan-scope.ts
             src/lib/rule-suites.ts
+      # W1-T16733: ADR 0002's exact pin guards V8 coverage merging; this job installs no dependency and
+      # collects no coverage, so it may run its built-in-only scripts on a preinstalled Node that meets
+      # package.json engines.node. setup-node's download and tool-cache copy spent the 1-minute ceiling
+      # whenever the runner image lagged .nvmrc (#22065: 56 s). Below engines, or no Node, the pin is set up.
+      - name: Check the runner's own Node against engines (W1-T16733)
+        id: node-check
+        run: |
+          set -euo pipefail
+          satisfied=false
+          want="$(jq -r '.engines.node // empty' package.json 2>/dev/null)" || want=""
+          have="$(node --version 2>/dev/null)" || have=""
+          floor='^>=([0-9]+)\.([0-9]+)\.([0-9]+)$'
+          found='^v([0-9]+)\.([0-9]+)\.([0-9]+)$'
+          if [[ "$want" =~ $floor ]]; then
+            w=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+            if [[ "$have" =~ $found ]]; then
+              h=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+              satisfied=true
+              for i in 0 1 2; do
+                if (( 10#${h[$i]} > 10#${w[$i]} )); then break; fi
+                if (( 10#${h[$i]} < 10#${w[$i]} )); then satisfied=false; break; fi
+              done
+            fi
+          fi
+          echo "coverage-ledger: runner Node ${have:-absent}, engines ${want:-absent}, satisfied=${satisfied}"
+          echo "satisfied=${satisfied}" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.node-check.outputs.satisfied != 'true'
         with:
           node-version-file: .nvmrc
       - name: Resolve one immutable coverage ledger for this run (W1-T9448)

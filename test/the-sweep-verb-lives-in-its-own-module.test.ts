@@ -437,6 +437,29 @@ test("2026-11-29: a restarted daemon keeps the gap since the last draft batch st
   assert.equal(batches, 3, "an unreadable start reads as a first boot");
 });
 
+test("2026-12-12: a pass that ends for a decided restart starts no draft batch, and the next daemon's first pass starts it", async (t) => {
+  const f = sweepFixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-12T06:39:29.000Z") });
+  let batches = 0;
+  (f.host as unknown as { buildInboxDraftHook: unknown }).buildInboxDraftHook = () => async () => { batches++; };
+  const boot = () => buildSweepHook(f.host, "acme", "fixture", f.config, f.ledgerPath, "DETACH", f.plan,
+    f.log, undefined, {} as GitHub, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => ({ openPrError: "snapshot unavailable" }) as never);
+  const restartDecided = Object.assign(() => true, { restartDecided: () => true });
+  await boot()(restartDecided);
+  await new Promise((done) => setImmediate(done));
+  assert.equal(batches, 0, "the exiting daemon's last pass starts no batch for its drain to wait on");
+  assert.deepEqual(f.logs.filter((row) => row.step === "inbox.draft_batch.skipped").map(({ reason }) => reason),
+    ["a restart is decided, so the next daemon starts this batch"]);
+  assert.equal(existsSync(join(f.config.root, "state", INBOX_DRAFT_BATCH_START_FILE)), false,
+    "no start is written, so the successor's gap is not spent");
+  t.mock.timers.tick(10 * 60_000);
+  await boot()(Object.assign(() => true, { restartDecided: () => false }));
+  await new Promise((done) => setImmediate(done));
+  assert.equal(batches, 1, "the successor's first pass starts the batch");
+});
+
 test("2026-12-03: a batch still running past the gap writes why each later pass starts none, and a pass inside the gap writes nothing", async (t) => {
   const f = sweepFixture(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T18:58:35.000Z") });
