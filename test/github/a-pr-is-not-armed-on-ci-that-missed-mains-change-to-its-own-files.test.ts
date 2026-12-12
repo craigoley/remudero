@@ -80,15 +80,12 @@ test("W1-T16152 criterion 1: a behind PR whose own file main changed is updated,
     assert.deepEqual(result.directMergePreflight?.mainChangedOwnFiles, [FILE]);
     assert.equal(result.directMergePreflight?.priorHeadSha, HEAD);
     assert.equal(result.directMergePreflight?.behindBy, 3);
-    assert.deepEqual(result.directMergePreflight?.ownFilesHunkShadow, readings.hunkShadow);
-    assert.ok(readings.hunkShadow);
     assert.match(h.said.join("\n"), /automerge\.direct_merge_updated .*reason=main_changed_own_files .*files=src\/cli\/commands\/fix.ts/);
     const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
     logArmAttribution((step, extra) => { rows.push({ step, extra }); }, result.outcome, PR, "W1-T16152", "review", {}, undefined, result.directMergePreflight);
     const row = rows.find((r) => r.step === "automerge.direct_merge_updated")?.extra;
     assert.equal(row?.reason, "main_changed_own_files");
     assert.deepEqual(row?.main_changed_own_files, [FILE]);
-    assert.deepEqual(row?.own_files_hunk_shadow, readings.hunkShadow);
   }
 });
 

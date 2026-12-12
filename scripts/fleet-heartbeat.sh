@@ -1862,7 +1862,30 @@ fi
 # and a reframe's new draft input does not take a second slot. The newest row gives the outcome; the
 # oldest pass of the newest input (a cash resume keeps its input) gives whether the first attempt was
 # clean. Before this, judging a redraft fix took a hand read of the host ledger.
-DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 1000 | LC_ALL=C awk '
+#
+# Since boot (2026-12-11): the same counts over only the rows written since the daemon's newest boot, so a
+# fix's effect reads off the beat within hours of the restart that deploys it, not once 100 new proposals
+# have pushed every older one out of the window. Compaction keeps only the newest 200 account rows live
+# (MAX_RETAINED_LINES_PER_STEP), so the since-boot sums also read each rotation whose stamp (its newest
+# row, compactedArchiveName) is not before the boot; those rows count toward the since-boot keys only.
+# Compaction drops the oldest first, so a live file whose oldest account row predates the boot needs none.
+draft_boot_archived_accounts() {
+  [ -n "${DAEMON_BOOT_TS:-}" ] || return 0
+  local _f _n _oldest
+  _oldest="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | head -n 1 | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
+  { [ -z "$_oldest" ] || [ "$_oldest" \< "$DAEMON_BOOT_TS" ]; } && return 0
+  for _f in "${RMD_ROOT}/state/"ledger.*.ndjson "${RMD_ROOT}/state/"ledger.*.ndjson.gz; do
+    [ -e "$_f" ] || continue
+    _n="${_f##*/}"
+    case "$_n" in
+      ledger.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9]Z.ndjson*)
+        [ "${_n:7:10}T${_n:18:2}:${_n:21:2}:${_n:24:2}" \< "${DAEMON_BOOT_TS:0:19}" ] && continue ;;
+    esac
+    case "$_f" in *.gz) gzip -dc "$_f" 2>/dev/null ;; *) cat "$_f" 2>/dev/null ;; esac |
+      grep -aF '"step":"inbox.draft_account"' | sed 's/^/A /'
+  done
+}
+DRAFT_QUALITY="$({ draft_boot_archived_accounts; grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 1000; } | LC_ALL=C awk -v boot="${DAEMON_BOOT_TS:-}" '
   function num(row, key,   m) {
     if (!match(row, "\"" key "\":-?[0-9.eE+-]+")) return 0
     m = substr(row, RSTART, RLENGTH); sub(/^[^:]*:/, "", m); return m + 0
@@ -1887,13 +1910,20 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
       v = parts[i]; sub(/.*":/, "", v); into[name] += v + 0
     }
   }
-  { rows[NR] = $0 }
+  { if (substr($0, 1, 2) == "A ") { archived[NR] = 1; rows[NR] = substr($0, 3) } else rows[NR] = $0 }
   END {
     for (r = NR; r >= 1; r--) {
       row = rows[r]
       if (!match(row, /"ts":"[^"]*"/)) continue
       ts = substr(row, RSTART + 6, RLENGTH - 7)
       key = str(row, "proposal_id"); input = str(row, "draft_input_key")
+      if (boot != "" && ts >= boot && !(row in bootrow)) {
+        bootrow[row] = 1
+        if (!(key in bootseen)) { bootseen[key] = 1; bootn++ }
+        bootrelints += num(row, "relints")
+        if (row ~ /"tokens":/) { bootpriced += num(row, "attempts"); bootcost += num(row, "cost_usd"); boottokens += num(row, "tokens") }
+      }
+      if (r in archived) continue
       if (!(key in seen)) {
         if (n == 100) continue
         seen[key] = 1; newest[key] = input; n++
@@ -1915,6 +1945,9 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
       }
     }
     printf "proposals=%d\nsince=%s\n", n, since
+    if (boot != "") printf "boot_proposals=%d\n", bootn
+    if (bootn > 0) printf "boot_redrafts_per_proposal=%.2f\n", bootrelints / bootn
+    if (bootpriced > 0) printf "boot_cost_per_attempt_usd=%.4f\nboot_tokens_per_attempt=%d\n", bootcost / bootpriced, boottokens / bootpriced
     if (n == 0) exit
     for (key in firstclean) first += firstclean[key]
     for (key in fixed) nfixed++
@@ -1945,6 +1978,14 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
     printf "top_checks=%s\n", (top == "" ? "none" : top)
   }')"
 draft_quality_now() { printf '%s\n' "$DRAFT_QUALITY" | awk -F= -v k="$1" '$1==k {print $2; exit}'; }
+# The depends_on index the running code drafts with (src/lib/inbox.ts hostInboxDraftIndexMode): the newest
+# inbox.draft_shortlist_recall row's mode, when that row was written since the newest boot.
+DRAFT_BOOT_INDEX_MODE=""
+DRAFT_RECALL_NEWEST="$(grep -aF '"step":"inbox.draft_shortlist_recall"' "$LEDGER" 2>/dev/null | tail -n 1)"
+DRAFT_RECALL_NEWEST_TS="$(printf '%s' "$DRAFT_RECALL_NEWEST" | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
+if [ -n "$DAEMON_BOOT_TS" ] && [ -n "$DRAFT_RECALL_NEWEST_TS" ] && ! [ "$DRAFT_RECALL_NEWEST_TS" \< "$DAEMON_BOOT_TS" ]; then
+  DRAFT_BOOT_INDEX_MODE="$(printf '%s' "$DRAFT_RECALL_NEWEST" | grep -o '"mode":"[a-z]*"' | head -n 1 | cut -d'"' -f4)"
+fi
 DRAFT_QUALITY_N="$(draft_quality_now proposals)"
 if [ "${DRAFT_QUALITY_N:-0}" -ge 100 ]; then
   DRAFT_QUALITY_VERDICT="measured — newest 100 drafted proposals"
@@ -2052,6 +2093,18 @@ draft_recall_pct=${DRAFT_RECALL_PCT}
 draft_quality_verdict=${DRAFT_QUALITY_VERDICT}
 draft_quality_proposals=${DRAFT_QUALITY_N:-0}
 draft_quality_since=$(draft_quality_now since | grep . || echo none)"
+# Since the newest boot: absent, never zero, until the boot is known or a row since it carries the count.
+for key in boot_proposals boot_redrafts_per_proposal boot_cost_per_attempt_usd boot_tokens_per_attempt; do
+  value="$(draft_quality_now "$key")"
+  if [ -n "$value" ]; then
+    PAYLOAD="${PAYLOAD}
+draft_quality_${key}=${value}"
+  fi
+done
+if [ -n "$DRAFT_BOOT_INDEX_MODE" ]; then
+  PAYLOAD="${PAYLOAD}
+draft_quality_boot_index_mode=${DRAFT_BOOT_INDEX_MODE}"
+fi
 if [ "${DRAFT_QUALITY_N:-0}" -gt 0 ]; then
   for key in attempts_per_proposal redrafts_per_proposal first_try_clean_pct clean_pct autofix_pct escalated_pct cost_per_proposal_usd top_checks; do
     PAYLOAD="${PAYLOAD}

@@ -1419,6 +1419,7 @@
     "dispatch.selection_timing": "Observability for W1-T13286: per-probe selection timing that an operator reads to pick the next speed fix; no decision reads it (invariant measuring-changes-no-decision).",
     "escalation.not_filed": "W1-T14998: a host with no private escalation repository records that the escalation was not filed; the operator reads the ledger, and nothing re-reads the row.",
     "flow.snapshot": "W1-T15009: an observation row carrying the numbers of this instance's flow snapshot file, once per pass; the flow allocation (W1-T15010) reads the snapshot files, so nothing re-reads the row yet.",
+    "garden.recycle_pause": "A diagnostic (W1-T16662): a due garden pass held by a container-recycle PAUSE, once per garden per PAUSE, or a pause read that threw and let the pass start; the scheduler acts on the read itself, and the row only lets an operator see why a garden waited.",
     "garden.unit_journal_failed": "A diagnostic (W1-T13989): a garden's unit journal could not be read or written, so its units re-run; it records the error once per pass and changes no garden output.",
     "github.delivery": "W1-T14881: GitHub's own record of each webhook delivery's status and duration; it is the evidence for webhook timeouts, and only its own pass reads it back (W1-T14979, to redeliver failed ones).",
     "github.delivery.read_failed": "W1-T14881: a diagnostic that a delivery-log pass could not read a page; the next pass rereads from the same cursor, so nothing re-reads the row.",
