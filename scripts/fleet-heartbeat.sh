@@ -1862,7 +1862,11 @@ fi
 # and a reframe's new draft input does not take a second slot. The newest row gives the outcome; the
 # oldest pass of the newest input (a cash resume keeps its input) gives whether the first attempt was
 # clean. Before this, judging a redraft fix took a hand read of the host ledger.
-DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 1000 | LC_ALL=C awk '
+#
+# Since boot (2026-12-11): the same counts over only the rows written since the daemon's newest boot, so a
+# fix's effect reads off the beat within hours of the restart that deploys it, not once 100 new proposals
+# have pushed every older one out of the window.
+DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 1000 | LC_ALL=C awk -v boot="${DAEMON_BOOT_TS:-}" '
   function num(row, key,   m) {
     if (!match(row, "\"" key "\":-?[0-9.eE+-]+")) return 0
     m = substr(row, RSTART, RLENGTH); sub(/^[^:]*:/, "", m); return m + 0
@@ -1894,6 +1898,11 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
       if (!match(row, /"ts":"[^"]*"/)) continue
       ts = substr(row, RSTART + 6, RLENGTH - 7)
       key = str(row, "proposal_id"); input = str(row, "draft_input_key")
+      if (boot != "" && ts >= boot) {
+        if (!(key in bootseen)) { bootseen[key] = 1; bootn++ }
+        bootrelints += num(row, "relints")
+        if (row ~ /"tokens":/) { bootpriced += num(row, "attempts"); bootcost += num(row, "cost_usd"); boottokens += num(row, "tokens") }
+      }
       if (!(key in seen)) {
         if (n == 100) continue
         seen[key] = 1; newest[key] = input; n++
@@ -1915,6 +1924,9 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
       }
     }
     printf "proposals=%d\nsince=%s\n", n, since
+    if (boot != "") printf "boot_proposals=%d\n", bootn
+    if (bootn > 0) printf "boot_redrafts_per_proposal=%.2f\n", bootrelints / bootn
+    if (bootpriced > 0) printf "boot_cost_per_attempt_usd=%.4f\nboot_tokens_per_attempt=%d\n", bootcost / bootpriced, boottokens / bootpriced
     if (n == 0) exit
     for (key in firstclean) first += firstclean[key]
     for (key in fixed) nfixed++
@@ -1945,6 +1957,14 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
     printf "top_checks=%s\n", (top == "" ? "none" : top)
   }')"
 draft_quality_now() { printf '%s\n' "$DRAFT_QUALITY" | awk -F= -v k="$1" '$1==k {print $2; exit}'; }
+# The depends_on index the running code drafts with (src/lib/inbox.ts hostInboxDraftIndexMode): the newest
+# inbox.draft_shortlist_recall row's mode, when that row was written since the newest boot.
+DRAFT_BOOT_INDEX_MODE=""
+DRAFT_RECALL_NEWEST="$(grep -aF '"step":"inbox.draft_shortlist_recall"' "$LEDGER" 2>/dev/null | tail -n 1)"
+DRAFT_RECALL_NEWEST_TS="$(printf '%s' "$DRAFT_RECALL_NEWEST" | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
+if [ -n "$DAEMON_BOOT_TS" ] && [ -n "$DRAFT_RECALL_NEWEST_TS" ] && ! [ "$DRAFT_RECALL_NEWEST_TS" \< "$DAEMON_BOOT_TS" ]; then
+  DRAFT_BOOT_INDEX_MODE="$(printf '%s' "$DRAFT_RECALL_NEWEST" | grep -o '"mode":"[a-z]*"' | head -n 1 | cut -d'"' -f4)"
+fi
 DRAFT_QUALITY_N="$(draft_quality_now proposals)"
 if [ "${DRAFT_QUALITY_N:-0}" -ge 100 ]; then
   DRAFT_QUALITY_VERDICT="measured — newest 100 drafted proposals"
@@ -2052,6 +2072,18 @@ draft_recall_pct=${DRAFT_RECALL_PCT}
 draft_quality_verdict=${DRAFT_QUALITY_VERDICT}
 draft_quality_proposals=${DRAFT_QUALITY_N:-0}
 draft_quality_since=$(draft_quality_now since | grep . || echo none)"
+# Since the newest boot: absent, never zero, until the boot is known or a row since it carries the count.
+for key in boot_proposals boot_redrafts_per_proposal boot_cost_per_attempt_usd boot_tokens_per_attempt; do
+  value="$(draft_quality_now "$key")"
+  if [ -n "$value" ]; then
+    PAYLOAD="${PAYLOAD}
+draft_quality_${key}=${value}"
+  fi
+done
+if [ -n "$DRAFT_BOOT_INDEX_MODE" ]; then
+  PAYLOAD="${PAYLOAD}
+draft_quality_boot_index_mode=${DRAFT_BOOT_INDEX_MODE}"
+fi
 if [ "${DRAFT_QUALITY_N:-0}" -gt 0 ]; then
   for key in attempts_per_proposal redrafts_per_proposal first_try_clean_pct clean_pct autofix_pct escalated_pct cost_per_proposal_usd top_checks; do
     PAYLOAD="${PAYLOAD}
