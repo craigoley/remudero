@@ -1,9 +1,8 @@
-import { copyFileSync, constants, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { copyFileSync, constants, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
-import { query } from "@anthropic-ai/claude-agent-sdk";
 import { WORKER_PROVIDER_IDS, isWorkerProviderId, type WorkerProviderId } from "./config.js";
 import { metCriteriaForFix } from "./fix-self-check.js";
 import { execFileLoopBounded } from "./loop-bounded-child.js";
@@ -14,7 +13,6 @@ import { replayOptIn } from "./replay-harness.js";
 import { unmetReviewCriteria, type CriterionVerdict } from "./review.js";
 import { evaluatorModel } from "./reviewer-calibration.js";
 import { shadowProviderOf, shadowReviewArgs } from "./review-shadow-pairs.js";
-import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { withTempDir } from "./tmp.js";
 import { cacheTokenLedgerFields, linkWorktreeNodeModules, type SpawnWorkerArgs, type TokenUsage, type WorkerResult } from "./worker.js";
 import { systemClock, type Clock } from "./clock.js";
@@ -197,26 +195,36 @@ export function findBuilderTranscript(sessionId: string, projects = join(workerC
   return files.length === 1 ? files[0] : undefined;
 }
 
-/** Claude looks for the resume id in the current project's transcript directory. Stage a copy in a private
- * config directory so even the provider process never opens the original transcript. */
-export function forkedLineageQuery(fork: NonNullable<LineageArmRequest["fork"]>, configDir: string,
-  launch: typeof query = query): typeof query {
-  return (params) => {
-    const options = params.options;
-    if (options?.resume !== fork.sessionId || !options.cwd) throw new Error("builder-fork-resume-mismatch");
-    if (launch === query) assertLiveSpawnAllowed("sealed fix lineage fork");
-    const project = realpathSync(options.cwd).replace(/[^a-zA-Z0-9]/g, "-");
-    if (project.length > 200) throw new Error("builder-fork-project-path-too-long");
-    const transcript = join(configDir, CLAUDE_TRANSCRIPTS_REL, project, `${fork.sessionId}.jsonl`);
-    mkdirSync(dirname(transcript), { recursive: true, mode: 0o700 });
-    copyFileSync(fork.transcript, transcript, constants.COPYFILE_EXCL);
-    return launch({ ...params, options: { ...options, forkSession: true,
-      env: { ...options.env, CLAUDE_CONFIG_DIR: configDir } } });
-  };
+/** Claude resumes a session from the worker store's project directory for the spawn's cwd. Stage a copy of the builder
+ * transcript there, under the arm's own disposable worktree path, so the forked run reads the copy and the provider process
+ * never opens the builder's own transcript. The directory must not exist yet: nothing else is ever overwritten or removed. */
+export function stageForkTranscript(fork: NonNullable<LineageArmRequest["fork"]>, cwd: string,
+  projects = join(workerClaudeCredentialDir(homedir()), CLAUDE_TRANSCRIPTS_REL)): { dir: string; transcript: string } {
+  const project = realpathSync(cwd).replace(/[^a-zA-Z0-9]/g, "-");
+  if (project.length > 200) throw new Error("builder-fork-project-path-too-long");
+  const dir = join(projects, project);
+  if (existsSync(dir)) throw new Error("builder-fork-project-dir-exists");
+  const transcript = join(dir, `${fork.sessionId}.jsonl`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  copyFileSync(fork.transcript, transcript, constants.COPYFILE_EXCL);
+  return { dir, transcript };
 }
 
-export function lineageWorkerArgs(request: LineageArmRequest, cwd: string, forkConfigDir: string):
-Pick<SpawnWorkerArgs, "cwd" | "prompt" | "model" | "mountProvider" | "tools" | "sandboxIntent" | "env" | "continuation" | "resumeSessionId" | "queryFn"> {
+/** Run one arm with its fork staged (arm C), removing the staged directory, and the forked session's own transcript
+ * in it, once the arm settles. An arm without a fork runs unchanged. */
+export async function withStagedFork<T>(request: LineageArmRequest, cwd: string, body: () => Promise<T>,
+  projects?: string): Promise<T> {
+  if (!request.fork) return body();
+  const staged = stageForkTranscript(request.fork, cwd, projects);
+  try {
+    return await body();
+  } finally {
+    rmSync(staged.dir, { recursive: true, force: true });
+  }
+}
+
+export function lineageWorkerArgs(request: LineageArmRequest, cwd: string):
+Pick<SpawnWorkerArgs, "cwd" | "prompt" | "model" | "mountProvider" | "tools" | "sandboxIntent" | "env" | "continuation" | "resumeSessionId" | "forkSession"> {
   return {
     cwd, prompt: request.prompt, model: request.pin.model, mountProvider: request.pin.provider,
     tools: ["Read", "Grep", "Glob", "Edit", "Write"],
@@ -224,7 +232,8 @@ Pick<SpawnWorkerArgs, "cwd" | "prompt" | "model" | "mountProvider" | "tools" | "
     sandboxIntent: "disposable-review",
     env: { GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
     continuation: request.continuation,
-    ...(request.fork ? { resumeSessionId: request.fork.sessionId, queryFn: forkedLineageQuery(request.fork, forkConfigDir) } : {}),
+    // Arm C resumes through the spawn chokepoint as a fork: the builder session is never resumed in place.
+    ...(request.fork ? { resumeSessionId: request.fork.sessionId, forkSession: true as const } : {}),
   };
 }
 

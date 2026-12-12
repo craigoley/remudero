@@ -3,9 +3,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { query } from "@anthropic-ai/claude-agent-sdk";
 import {
-  findBuilderTranscript, fixLineageCases, fixLineageReplayCommand, forkedLineageQuery, lineageWorkerArgs, withLineageWorktree,
+  findBuilderTranscript, fixLineageCases, fixLineageReplayCommand, lineageWorkerArgs, withLineageWorktree, withStagedFork,
   type FixLineagePorts, type LineageArmRequest,
 } from "#src/lib/fix-lineage-replay.js";
 import { clockFromMillisFn } from "#src/lib/clock.js";
@@ -210,7 +209,7 @@ test("fix-lineage-replay: no arm pushes, posts or edits the live PR", async t =>
       assert.equal(dirs.has(dir), false);
       dirs.add(dir);
       assert.equal(git(dir, ["rev-parse", "HEAD"]), sha);
-      const args = lineageWorkerArgs(request, dir, join(root, "fork"));
+      const args = lineageWorkerArgs(request, dir);
       assert.equal(args.sandboxIntent, "disposable-review");
       assert.deepEqual(args.tools, ["Read", "Grep", "Glob", "Edit", "Write"]);
       assert.equal(args.env?.GH_TOKEN, "");
@@ -231,22 +230,27 @@ test("fix-lineage-replay: no arm pushes, posts or edits the live PR", async t =>
 test("fix-lineage-replay: arm C always passes forkSession and never resumes in place", async () => {
   await withTempDir("lineage-test", async root => {
     const source = join(root, "builder.jsonl");
-    const configDir = join(root, "private-config");
+    const projects = join(root, "projects");
     const cwd = join(root, "new-arm");
     mkdirSync(cwd);
     writeFileSync(source, "original builder bytes");
-    const launch = ((params: Parameters<typeof query>[0]) => {
-      assert.equal(params.options?.resume, sessionId);
-      assert.equal(params.options?.forkSession, true);
-      assert.equal(params.options?.env?.CLAUDE_CONFIG_DIR, configDir);
-      const copy = join(configDir, "projects", realpathSync(cwd).replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
-      assert.equal(readFileSync(copy, "utf8"), "original builder bytes");
-      writeFileSync(copy, "changed by the launched session");
-    }) as unknown as typeof query;
-    const run = forkedLineageQuery({ sessionId, transcript: source }, configDir, launch);
-    assert.throws(() => run({ prompt: "fix", options: { cwd, resume: "other-session" } }), /resume-mismatch/);
-    run({ prompt: "fix", options: { cwd, resume: sessionId } });
+    const request = { arm: "C" as const, pin: { provider: "claude" as const, model: "sonnet" }, prompt: "fix",
+      continuation: { provider: "claude" as const, contextPrompt: "builder context" }, fork: { sessionId, transcript: source } };
+    // Through the spawn chokepoint (test/worker.test.ts asserts spawnWorker turns these into resume + forkSession).
+    const args = lineageWorkerArgs(request, cwd);
+    assert.equal(args.resumeSessionId, sessionId);
+    assert.equal(args.forkSession, true);
+    assert.equal("queryFn" in args, false, "the arm never brings its own SDK entry point");
+    const staged = join(projects, realpathSync(cwd).replace(/[^a-zA-Z0-9]/g, "-"));
+    await withStagedFork(request, cwd, async () => {
+      assert.equal(readFileSync(join(staged, `${sessionId}.jsonl`), "utf8"), "original builder bytes");
+      writeFileSync(join(staged, `${sessionId}.jsonl`), "changed by the launched session");
+    }, projects);
     assert.equal(readFileSync(source, "utf8"), "original builder bytes");
+    assert.equal(existsSync(staged), false, "the staged copy is removed once the arm settles");
+    mkdirSync(staged, { recursive: true });
+    await assert.rejects(withStagedFork(request, cwd, async () => undefined, projects), /builder-fork-project-dir-exists/);
+    assert.equal(existsSync(staged), true, "a directory the arm did not create is never removed");
   });
 });
 
