@@ -1491,6 +1491,7 @@
     "sweep.plan_lane_diff_unread": "W1-T15331: the evidence that a head diff read failed (a timeout or refusal) and whether admission waited for filing evidence or retained the ordinary review lane; the in-memory reading decides, nothing reads the row.",
     "sweep.resequence_close_dropped": "W1-T15185: the receipt for a kept resequence close the reversal dropped because its task has a newer open pull request; the kept file is removed with it, so nothing re-reads the row.",
     "sweep.review_expedited": "W1-T15195: an audit row for each expedited review admission, recording its reason and share of the live review width.",
+    "sweep.update_branch.skipped_fix_round": "A diagnostic (W1-T16666): a refresh the sweep chose but held because a live fix round holds that branch, once per pull request and head, naming the round. The sweep acts on fixRoundHoldsBranch itself and refreshes on a later pass once the round ends; the row only lets an operator see why a refresh waited.",
     "target_job.stall_escalated": "W1-T14600: the operator page for a target job the core daemon deferred past its bound; the catalogue's own dedup reads the escalated row",
     "target_job.stalled": "W1-T14600: the operator page for a target job the core daemon deferred past its bound; the catalogue's own dedup reads the escalated row",
     "task_files_landing.gate_findings_unread": "A receipt that the landing held on an unread destination-gate log and escalated once for that head; the once-per-head record is the landing's state file, never this row.",

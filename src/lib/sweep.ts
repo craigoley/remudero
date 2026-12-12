@@ -34641,8 +34641,10 @@ async function runSweepPinned(
       if (await valueGate.settle(requested, request.pr, "request", request.requestId)) target = requested;
     }
     // The value check can yield long enough for another sweep to claim the selected head's review.
+    // W1-T16666: a refresh whose branch a live fix round holds waits for the round to end.
     if (target && !(target.updateReason?.startsWith("distance") &&
-      inFlightReviewKeys.has(reviewOutcomeKeyForPr(viewOf(target))))) {
+      inFlightReviewKeys.has(reviewOutcomeKeyForPr(viewOf(target)))) &&
+      !refreshHeldByFixRound(deps, viewOf(target), target, ledgerLines, appendLine)) {
       // W1-T1212: a `StaleGatePr` (never `armedButStalled`'s own shape) carries the ONE extra
       // fact `deps.updatedForWorkflow`'s next read needs to remember this exact pair.
       const staleWorkflow = "staleWorkflow" in target ? (target as StaleGatePr).staleWorkflow : undefined;
@@ -35040,6 +35042,49 @@ export function selectLightPassReadyOverlap(
     waiting: refreshAdmissionWaiters(lines) };
 }
 
+/** W1-T16666 — the row a refresh the sweep chose writes when a live fix round holds that pull request's branch. */
+export const FIX_ROUND_REFRESH_HOLD_STEP = "sweep.update_branch.skipped_fix_round";
+
+/**
+ * W1-T16666 — A LIVE FIX ROUND'S BRANCH IS NOT UPDATED UNDER IT. True when {@link fixRoundHoldsBranch} reads a live
+ * round on `pr`'s branch: the caller then makes no update-branch call and writes no `sweep.update_branch.attempted`
+ * row. Moving the head under a round wastes it: core 22018's round ran 115 minutes on a head the sweep had replaced,
+ * and core 22088's had to re-apply its commit onto the new one. One {@link FIX_ROUND_REFRESH_HOLD_STEP} row per pull
+ * request and head names the round by its newest `fix.dispatch` run id. A round that ends lets the next pass refresh;
+ * an absent probe, or a claim it reads as not live, refreshes as before.
+ */
+function refreshHeldByFixRound(
+  deps: Pick<SweepDeps, "fixRoundHoldsBranch" | "ledgerPath" | "runId" | "readLedger">,
+  pr: OpenPrView,
+  target: ArmedStalledPr,
+  lines: ReadonlyArray<Record<string, unknown>>,
+  appendLine: (path: string, row: LedgerLine) => void,
+  extra: Record<string, unknown> = {},
+): boolean {
+  if (deps.fixRoundHoldsBranch?.(pr, lines) !== true) return false;
+  // `lines` is the pass snapshot. An earlier refresh path in this same pass may already have
+  // appended the row, so dedupe against the ledger as it stands now.
+  lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
+  if (lines.some((l) => l.step === FIX_ROUND_REFRESH_HOLD_STEP &&
+    l.pr_number === target.prNumber && l.head_sha === target.headSha)) {
+    return true;
+  }
+  const round = lines.findLast((l) => l.step === "fix.dispatch" && typeof l.run_id === "string" &&
+    (l.pr_number === target.prNumber || l.repair_pr_url === target.prUrl))?.run_id as string | undefined;
+  // No `pr_url`: the row is keyed by pr_number + head_sha, and a priced-row census would claim it.
+  appendLine(deps.ledgerPath, {
+    run_id: deps.runId, task_id: target.taskId ?? "SWEEP", step: FIX_ROUND_REFRESH_HOLD_STEP,
+    pr_number: target.prNumber, head_sha: target.headSha,
+    ...(target.behindBy === undefined ? {} : { behind_by: target.behindBy }),
+    ...(target.updateReason === undefined ? {} : { update_reason: target.updateReason }),
+    ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
+    ...(round === undefined ? {} : { fix_round_run_id: round }),
+    reason: `a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; the refresh waits for it to end`,
+    ...extra,
+  });
+  return true;
+}
+
 /** W1-T14315/W1-T15400 — the ONE live re-read every refresh slot makes immediately before its
  *  update-branch write: the open-PR snapshot predates the base facts, so a PR that merged, closed
  *  or was pushed since must stand down rather than be written. A thrown or rejected read is an
@@ -35088,7 +35133,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
     "readPrFileSource" | "behindMainByPr" | "baseChangedFilesByPr" | "inFlightTaskIds" | "now" | "readLedger" |
-    "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState">,
+    "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
   timing?: LightPassPreReviewTiming,
 ): Promise<number | undefined> {
@@ -35157,6 +35202,11 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       target = pool.find((c) => c.prNumber === winner?.prNumber);
       if (!target) return undefined;
       const selected = target;
+      // W1-T16666: a branch a live fix round holds is not refreshed; the slot passes to the next candidate.
+      if (refreshHeldByFixRound(deps, byNumber.get(selected.prNumber)!, selected, ledgerLines, appendLine, { source: "light_pass" })) {
+        pool = pool.filter((c) => c !== selected);
+        continue;
+      }
       const live = await (timing ? timing.measure("ready_update", () => readLive(selected)) : readLive(selected));
       const notOpen = refreshNotOpenReason(live, selected.headSha);
       if (notOpen === undefined) break;
@@ -35209,7 +35259,7 @@ export async function runArmedRatchetRejudge(
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "readLedger" | "appendLine" | "dryRun" | "now" |
     "readMainTip" | "readMergedRatchets" | "readActionsStatusSummary" | "readMainChangedPaths" | "readLiveState" |
-    "readCommitParents" | "waitForUpdatedHead">,
+    "readCommitParents" | "waitForUpdatedHead" | "fixRoundHoldsBranch">,
 ): Promise<number[]> {
   const read = deps.readMergedRatchets;
   if (deps.dryRun || !read || !deps.readMainTip) return [];
@@ -35252,11 +35302,14 @@ export async function runArmedRatchetRejudge(
         .then(() => deps.readActionsStatusSummary!()).then((summary) => classifyActionsIncident(summary), (error) => unreadableActionsIncident(error));
       incidentHold = incident !== undefined && actionsIncidentHoldDecision(incident, undefined, clockFromMillisFn(deps.now).now()) === "hold";
     }
+    const target: ArmedStalledPr = { prNumber: pr.prNumber, prUrl: pr.prUrl, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }),
+      headSha: pr.headSha, updateReason: "ratchet-collision" };
+    // W1-T16666: a branch a live fix round holds is not refreshed. No judge row is written, so a later pass judges
+    // this head again once the round has ended.
+    if (!incidentHold && refreshHeldByFixRound(deps, pr, target, ledgerLines, appendLine, { source: "armed_ratchet_rejudge" })) continue;
     appendLine(deps.ledgerPath, { ...row, remedy: incidentHold ? "incident-hold" : "update-branch" });
     if (incidentHold) continue;
     recordForcedRefresh(deps, pr, "ratchet-collision");
-    const target: ArmedStalledPr = { prNumber: pr.prNumber, prUrl: pr.prUrl, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }),
-      headSha: pr.headSha, updateReason: "ratchet-collision" };
     const update = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha,
       update_reason: "ratchet-collision", reason: "ratchet_collision", source: "armed_ratchet_rejudge" };
     appendLine(deps.ledgerPath, { ...update, step: "sweep.update_branch.attempted" });
