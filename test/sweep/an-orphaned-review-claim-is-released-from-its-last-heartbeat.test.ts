@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { reviewCommand, runReview, type ReviewCommandDeps, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import type { Config } from "#src/lib/config.js";
-import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import {
   holdReviewRunLive, postReviewPending, readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats,
   reviewHeartbeat, reviewInputDigest, watchReviewerCheckout, REVIEW_CLAIM_SETTLING_STEPS, REVIEW_CONTEXT, REVIEW_ENGINE_REVISION,
@@ -25,6 +25,7 @@ import { DEFAULT_SWEEP_POLICY, heartbeatRetryView, readLiveLedgerRows, runSweep,
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 import { CLAUDE_BIN_ENV_OVERRIDE, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const NOW = Date.now();
@@ -37,16 +38,19 @@ const TASK = "W1-T16296";
 const CLAIM_RUN = `review-PR${PR_NUMBER}-1796947245984`;
 const DIGEST = reviewInputDigest(HEAD, BODY);
 
-/** A `review.pending_posted` row as postReviewPending appends it (src/lib/review.ts); appendLedger stamps host and pid. */
+/** The fields appendLedger stamps on every row it writes. */
+const stamped = (minutes: number) => ({ ts: ago(minutes), host: hostname(), actor_pid: process.pid });
+
+/** A `review.pending_posted` row as postReviewPending appends it (src/lib/review.ts). */
 function claimRow(runId: string, headSha: string, prUrl: string, minutes: number): Record<string, unknown> {
-  return { ts: ago(minutes), run_id: runId, task_id: TASK, step: "review.pending_posted", head_sha: headSha,
+  return { ...stamped(minutes), run_id: runId, task_id: TASK, step: "review.pending_posted", head_sha: headSha,
     owner_pid: process.pid, owner_started_at: ago(minutes), head_hold: true, pr_url: prUrl,
     review_input_digest: reviewInputDigest(headSha, BODY), review_engine_revision: REVIEW_ENGINE_REVISION };
 }
 
 /** A `review.heartbeat` row as the review command's ledger helper writes it (src/cli/commands/review.ts, `log`). */
 function beatRow(runId: string, headSha: string, prNumber: number, minutes: number, phase: string): Record<string, unknown> {
-  return { ts: ago(minutes), run_id: runId, task_id: TASK, step: "review.heartbeat", lane: "review",
+  return { ...stamped(minutes), run_id: runId, task_id: TASK, step: "review.heartbeat", lane: "review",
     review_attempt_id: `review-PR${prNumber}-${runId.slice(-8)}`, review_input_digest: reviewInputDigest(headSha, BODY),
     pr_number: prNumber, head_sha: headSha, phase };
 }
@@ -64,9 +68,9 @@ function completedReviews(count: number, gapMinutes: number): Record<string, unk
     const phases = ["claimed", "classified", "proofs", "judge"];
     phases.forEach((phase, i) => rows.push(beatRow(runId, head, 20000 + r, start - i * gapMinutes, phase)));
     const end = start - phases.length * gapMinutes;
-    rows.push({ ts: ago(end), run_id: runId, task_id: TASK, step: "review.reviewer", lane: "review", pr_url: prUrl,
+    rows.push({ ...stamped(end), run_id: runId, task_id: TASK, step: "review.reviewer", lane: "review", pr_url: prUrl,
       pr_number: 20000 + r, head_sha: head, subtype: "success", review_input_digest: reviewInputDigest(head, BODY) });
-    rows.push({ ts: ago(end), run_id: runId, task_id: TASK, step: "review.posted", context: REVIEW_CONTEXT, state: "success",
+    rows.push({ ...stamped(end), run_id: runId, task_id: TASK, step: "review.posted", context: REVIEW_CONTEXT, state: "success",
       evidence: "executed", head_sha: head, pr_url: prUrl, review_input_digest: reviewInputDigest(head, BODY) });
   }
   return rows;
@@ -104,12 +108,8 @@ async function producedView(ledgerPath: string, claimMinutes: number): Promise<O
 /** One sweep over the claimed head while the claim's run is live in this process (as a daemon review is), with
  *  `history` and the claim run's own rows in the ledger. Returns the head's `sweep.disposed` row and the posted reviews. */
 async function sweepClaim(t: TestContext, claimMinutes: number, claimRunRows: Record<string, unknown>[]) {
-  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t14872-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const ledgerPath = join(dir, "ledger.ndjson");
-  for (const row of [...completedReviews(12, 2), claimRow(CLAIM_RUN, HEAD, PR_URL, claimMinutes), ...claimRunRows]) {
-    appendLedger(ledgerPath, { host: hostname(), ...row } as never);
-  }
+  const { path: ledgerPath } = writeLedger([...completedReviews(12, 2), claimRow(CLAIM_RUN, HEAD, PR_URL, claimMinutes),
+    ...claimRunRows], { scope: t });
   const pr = await producedView(ledgerPath, claimMinutes);
   const posted: OpenPrView[] = [];
   const deps: SweepDeps = {
@@ -177,12 +177,9 @@ test("W1-T14872 a fresh heartbeat holds the claim past the ceiling", async (t) =
 // ── The silence bound ──────────────────────────────────────────────────────────────────────────────────────────────
 
 /** `rows` written to a fresh ledger and cut by the real rotator, so every heartbeat sits in an archive. */
-function rotatedLedger(t: TestContext, rows: Record<string, unknown>[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t14872-rot-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const ledgerPath = join(dir, "ledger.ndjson");
-  for (const row of rows) appendLedger(ledgerPath, { host: hostname(), ...row } as never);
-  appendLedger(ledgerPath, { run_id: "fixture", task_id: TASK, step: "fixture.noise", padding: "x".repeat(2048) } as never);
+function archivedRows(t: TestContext, rows: Record<string, unknown>[]): string {
+  const { path: ledgerPath } = writeLedger([...rows,
+    { ...stamped(0), run_id: "fixture", task_id: TASK, step: "fixture.noise", padding: "x".repeat(2048) }], { scope: t });
   const rotation = rotateLedger(ledgerPath, { ceilingBytes: 1024, smoothingWindowMs: 0 });
   assert.equal(rotation.rotated, true, "the real rotator cut the ledger");
   assert.equal(readLiveLedgerRows(ledgerPath).some((row) => row.step === REVIEW_HEARTBEAT_STEP), false,
@@ -192,7 +189,7 @@ function rotatedLedger(t: TestContext, rows: Record<string, unknown>[]): string 
 
 test("W1-T14872 the silence bound comes from measured gaps with a five minute floor", async (t) => {
   // 12 completed reviews beating every 4 minutes: 36 gaps of 4 minutes, p99 4m, times two.
-  const ledgerPath = rotatedLedger(t, completedReviews(12, 4));
+  const ledgerPath = archivedRows(t, completedReviews(12, 4));
   const archived = await readReviewClaimHeartbeats(ledgerPath, readLiveLedgerRows(ledgerPath), NOW);
   assert.ok(archived, "the rotated union was read whole");
   assert.equal(archived.gaps, 36, "every gap of every completed review, read back from the archive");
@@ -222,12 +219,12 @@ test("W1-T14872 the silence bound comes from measured gaps with a five minute fl
 });
 
 test("W1-T14872 a silent heartbeat archived by a rotation still releases the claim", async (t) => {
-  const ledgerPath = rotatedLedger(t, [...completedReviews(12, 2), claimRow(CLAIM_RUN, HEAD, PR_URL, 20),
+  const ledgerPath = archivedRows(t, [...completedReviews(12, 2), claimRow(CLAIM_RUN, HEAD, PR_URL, 20),
     beatRow(CLAIM_RUN, HEAD, PR_NUMBER, 15, "judge")]);
   const taken = await takeClaim(ledgerPath, 20);
   assert.equal(taken.result.posted, true, taken.result.reason);
   assert.match(taken.posts.at(-1) ?? "", /heartbeat silent 15m/);
-  const fresh = rotatedLedger(t, [...completedReviews(12, 2), claimRow(CLAIM_RUN, HEAD, PR_URL, 50),
+  const fresh = archivedRows(t, [...completedReviews(12, 2), claimRow(CLAIM_RUN, HEAD, PR_URL, 50),
     beatRow(CLAIM_RUN, HEAD, PR_NUMBER, 1, "judge")]);
   const held = await takeClaim(fresh, 50);
   assert.equal(held.result.posted, false, "an archived fresh beat still holds the claim past the TTL");
@@ -293,7 +290,7 @@ function signalEnded(): WorkerResult {
 
 /** `rmd review` on this checkout, offline (a gh shim answers every GitHub call), with the real claim post and the real
  *  runReview. The reviewer streams one event, deletes its checkout and runs until it is stopped. Returns the ledger rows. */
-async function reviewWithVanishingCheckout(): Promise<Record<string, unknown>[]> {
+async function reviewThroughTheCommand(): Promise<Record<string, unknown>[]> {
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t14872-review-"));
   const binDir = mkdtempSync(join(tmpdir(), "rmd-w1-t14872-bin-"));
   const env = { PATH: process.env.PATH, claude: process.env[CLAUDE_BIN_ENV_OVERRIDE], token: process.env.CLAUDE_CODE_OAUTH_TOKEN };
@@ -355,7 +352,7 @@ async function reviewWithVanishingCheckout(): Promise<Record<string, unknown>[]>
 }
 
 test("W1-T14872 a vanished reviewer checkout writes a terminal row", async (t) => {
-  const rows = await reviewWithVanishingCheckout();
+  const rows = await reviewThroughTheCommand();
   const steps = rows.map((row) => row.step).join(",");
   const claim = rows.find((row) => row.step === "review.pending_posted");
   assert.ok(claim, `the review command posted its claim; rows: ${JSON.stringify(rows.filter((row) => /skipped|refused|error/.test(String(row.step))))}`);
@@ -374,10 +371,7 @@ test("W1-T14872 a vanished reviewer checkout writes a terminal row", async (t) =
     "no verdict is posted from a review whose checkout vanished");
 
   // The rows the review wrote, read by the sweep and by the next review's claim: the claim is released at once.
-  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t14872-after-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const ledgerPath = join(dir, "ledger.ndjson");
-  for (const row of rows) appendLedger(ledgerPath, row as never);
+  const { path: ledgerPath } = writeLedger(rows, { scope: t });
   const heartbeats = await readReviewClaimHeartbeats(ledgerPath, readLiveLedgerRows(ledgerPath), NOW);
   const pending: OpenPrView = { prNumber: E2E_PR, prUrl: E2E_URL, taskId: String(claim.task_id), headSha: E2E_HEAD,
     reviewState: "pending", checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
