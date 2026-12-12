@@ -31,7 +31,8 @@ const opsTask = (id: string, origin: string, status = "queued", repo = "remudero
   id, title: `ops record ${id}`, repo, depends_on: [], type: "implement", verify: "human", risk: "low",
   status, attempts: 0, origin,
 } as Task);
-const retired = (task: Task): Task => ({ ...task, retirement: "W1-T88000" });
+/** A merged ops record that was also retired: neither its status nor its retirement releases its origin. */
+const retired = (task: Task): Task => ({ ...task, retirement: "retired" });
 /** An ops catalog read that succeeded, holding `tasks`. */
 const okSnapshot = (...tasks: Task[]): OpsCatalogSnapshot =>
   ({ outcome: "ok", counts: COUNTS, plan: { tasks, byId: new Map(tasks.map((t) => [t.id, t])) } });
