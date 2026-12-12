@@ -35067,9 +35067,10 @@ function refreshHeldByFixRound(
   }
   const round = lines.findLast((l) => l.step === "fix.dispatch" && typeof l.run_id === "string" &&
     (l.pr_number === target.prNumber || l.repair_pr_url === target.prUrl))?.run_id as string | undefined;
+  // No `pr_url`: the row is keyed by pr_number + head_sha, and a priced-row census would claim it.
   appendLine(deps.ledgerPath, {
     run_id: deps.runId, task_id: target.taskId ?? "SWEEP", step: FIX_ROUND_REFRESH_HOLD_STEP,
-    pr_number: target.prNumber, pr_url: target.prUrl, head_sha: target.headSha,
+    pr_number: target.prNumber, head_sha: target.headSha,
     ...(target.behindBy === undefined ? {} : { behind_by: target.behindBy }),
     ...(target.updateReason === undefined ? {} : { update_reason: target.updateReason }),
     ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),

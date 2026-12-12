@@ -159,7 +159,7 @@ test("W1-T16666 criterion 1: a live fix round's branch is not updated at any ref
     assert.match(String(row.reason), new RegExp(`live fix round \\(${ROUND}\\) holds this branch`));
     assert.equal(row.update_reason, reason, site);
     assert.equal(row.pr_number, PR);
-    assert.equal(row.pr_url, PR_URL);
+    assert.equal(row.pr_url, undefined, "keyed by pr_number and head, so no priced-row census claims it");
     assert.equal(row.head_sha, HEAD);
     assert.equal(row.task_id, TASK);
     assert.equal(row.run_id, SWEEP_RUN);
