@@ -24943,7 +24943,7 @@ async function retroCommand(
   const config = loadConfig();
   const ledgerPath = ledgerPathFor(config);
   // W1-T13946: each boundary below reads the recycle yield. Once it has fired, the first boundary writes ONE
-  // `retro.recycle_yield` row naming the PAUSE and the phase, and the retro returns before any marker advance,
+  // yield row (below) naming the PAUSE and the phase, and the retro returns before any marker advance,
   // retro.preflight_failed, retro.error, retro.no_op or retro.synthesized row. A pre-start boundary reads the PAUSE
   // itself, because a long synchronous phase (the gather) gives the poll no turn until it returns.
   const retroYielded = (phase: RetroRecycleYieldPhase, runId: string): boolean =>
