@@ -282,8 +282,9 @@ export function retirementCandidates(inv: PlanInventory, repoRoot: string): Plan
 export function planCandidates(inv: PlanInventory, repoRoot: string): PlanGardenAction[] {
   const inShard = (id: string) => inv.shards.has(id);
   const inAnyShard = (id: string) => inShard(id) || (inv.ops?.shards.has(id) ?? false);
+  // W1-T16758: a duplicate in either catalog is folded; only the newer task's record is edited, so only it needs a shard.
   const merges: PlanGardenAction[] = duplicateTasks(inv.open)
-    .filter(([newer]) => inShard(newer.id))
+    .filter(([newer]) => inAnyShard(newer.id))
     .map(([newer, older]) => ({ class: "merge", target: newer.id, into: older.id, retirement: "withdrawn", reason: "Its title and files repeat an older queued task." }));
   const merging = new Set(merges.map((m) => m.target));
   return [...merges, ...retirementCandidates(inv, repoRoot).filter((a) => inAnyShard(a.target) && !merging.has(a.target))];
@@ -292,6 +293,12 @@ export function planCandidates(inv: PlanInventory, repoRoot: string): PlanGarden
 /** The comment an action leaves in the shard it changed. */
 export function planGardenMarker(a: PlanGardenAction): string {
   return `plan gardener: ${a.class} ${a.target}${a.into ? ` into ${a.into}` : ""}`;
+}
+
+/** W1-T16758: the proof an action states, a grep on the line {@link planGardenEdit} writes that is not a comment: the done
+ *  status of a completion, else the retirement. Review grades a proof matching only comments executed_stale (W1-T11376). */
+export function planGardenProof(a: PlanGardenAction, rel: string): string {
+  return `grep: ^  ${a.landingCommit ? "status: done" : `retirement: ${a.retirement}`}$ in ${rel}`;
 }
 
 /** W1-T14640: the shard without its `needs_input:` block (the line and every deeper-indented line under it). The
@@ -353,8 +360,8 @@ export function opsLandingInputs(ops: PlanOpsCatalog, actions: readonly PlanGard
     if (rel === undefined || content === undefined) continue;
     inputs.push({
       relPath: rel, content,
-      claim: `the gardener's ${a.class} of ${a.target} is marked in its record`,
-      proof: `grep: ${planGardenMarker(a)} in ${rel}`,
+      claim: `the gardener's ${a.class} of ${a.target} is written in its record`,
+      proof: planGardenProof(a, rel),
     });
     landed.push(a);
   }
@@ -368,11 +375,14 @@ function prBody(actions: PlanGardenAction[], shards: Map<string, string>): strin
     ...actions.map((a) => `- **${a.class}** \`${a.target}\`${a.into ? ` into \`${a.into}\`` : ""} (${a.landingCommit ? `\`status: done\`, commit \`${a.landingCommit}\`` : `\`retirement: ${a.retirement}\``}): ${a.reason}`),
     "",
     "## Acceptance",
-    ...actions.flatMap((a) => [
-      `- claim: the gardener's ${a.class} of ${a.target} is marked in its shard${a.landingCommit ? ` with landing commit ${a.landingCommit}` : ""}`,
-      `  proof: grep: ${planGardenMarker(a)}${a.landingCommit ? ` commit ${a.landingCommit}` : ""} in ${shards.get(a.target)}`,
-      ...(a.landingCommit ? [`- claim: ${a.target} is done`, `  proof: grep: ^  status: done$ in ${shards.get(a.target)}`] : []),
-    ]),
+    ...actions.flatMap((a) => {
+      const proof = planGardenProof(a, shards.get(a.target)!);
+      return [
+        `- claim: the gardener's ${a.class} of ${a.target} is written in its shard${a.landingCommit ? ` with landing commit ${a.landingCommit}` : ""}`,
+        `  proof: ${proof}`,
+        ...(a.landingCommit ? [`- claim: ${a.target} is done`, `  proof: ${proof}`] : []),
+      ];
+    }),
   ];
   return lines.join("\n");
 }
