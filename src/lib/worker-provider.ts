@@ -7181,7 +7181,6 @@ export async function spawnFoundryClaudeWorker(
         results.push({ type: "tool_result", tool_use_id: call.id, content: JSON.stringify(result) });
       }
       messages.push({ role: "user", content: results });
-      // Keeps a read-only worker's next request under Foundry's long-context line (src/lib/cash-context-trim.ts).
       const lineTokens = openWeightPriceFor(selection.model).longContext?.thresholdInputTokens;
       if (measured && lineTokens !== undefined && !(args.tools ?? []).includes("Write")) {
         elideOldToolResults({ messages, lineTokens, lastOutputTokens: measured.output_tokens,
