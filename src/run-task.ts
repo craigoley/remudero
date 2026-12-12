@@ -1177,6 +1177,7 @@ import {
   fileRatificationBatch,
   fileRatificationDraft,
   stampDraftedPriority,
+  hostInboxDraftIndexMode,
   joinedRatificationPrBody,
   knownPlanRepos,
   ratificationPrBody,
@@ -38914,7 +38915,7 @@ export async function draftProposalBatch(
         repoFacts: checkoutRepoFacts(worktreePath),
         causalScope,
         lane,
-        indexMode: config.inboxDraftIndex,
+        indexMode: hostInboxDraftIndexMode(config),
         topK: config.inboxDraftTopK,
         spawn: async (proposal, prompt, ctx) => {
           const spawnArgs = { ...buildInboxDraftSpawnArgs({

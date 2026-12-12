@@ -16080,7 +16080,7 @@ export const REVIEW_LOCK_TTL_MS = 14 * 180_000;
  *  module). A `review.posted` settles a claim only with a terminal success/failure state: an error or pending post leaves
  *  the input re-claimable as a takeover (W1-T11930 pins that). A test holds this set equal to sweep.ts's. */
 export const REVIEW_CLAIM_SETTLING_STEPS: ReadonlySet<string> = new Set(["review.stood_down", "review.post_refused",
-  "review.replay_input", "review.skipped_closed_lifecycle"]);
+  "review.replay_input", "review.skipped_closed_lifecycle", "review.run_threw"]);
 
 export interface PostReviewPendingOpts {
   owner: string;
