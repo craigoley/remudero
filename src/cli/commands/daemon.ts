@@ -69,7 +69,7 @@ import { sweepStaleTempDirs } from "../../lib/tmp.js";
 import { sweepStaleWorkerScratch } from "../../lib/worker-scratch.js";
 import { daemonInstanceRegistryPath, pendingCommitTaskReader } from "../../lib/deployer.js";
 import { DEPENDABOT_REPAIR_SNAPSHOT_MAX_AGE_MS } from "../../lib/dep-review.js";
-import { withEscalationSpoolDrain } from "../../lib/host-escalation-spool.js";
+import { singleFlightSpoolDrain, startSpoolDrainTimer, withEscalationSpoolDrain } from "../../lib/host-escalation-spool.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { instanceRegistryRuntimePresent, ledgerSelectedRegistryReadTimeouts, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
 import { escalate, escalateWithJudge, escalationIssueRepositories, realEscalationJudge, ghIssueGateway, ghIssueGatewayAsync, type Escalation, type EscalationJudgeVerdict } from "../../lib/escalate.js";
@@ -2762,6 +2762,10 @@ export async function daemonCommand(
       log,
       decide: (input) => decideRefillRead(input),
     }) : undefined;
+    // 2026-12-12: the spool drain also runs on its own poll-cadence timer, so a paused or long tick no
+    // longer holds a host-side alert undelivered (host-escalation-spool.ts singleFlightSpoolDrain).
+    const spoolDrain = testRunnerOnItsOwnCheckout(repoRoot) ? undefined : singleFlightSpoolDrain(escalationSpoolDrainWiring(config));
+    if (spoolDrain) cleanup.push({ resource: "escalation_spool_drain_timer", close: startSpoolDrainTimer(spoolDrain, opts.pollIntervalMs ?? 60_000) });
     const summary = await runDaemonFn(
       plan,
       {
@@ -3107,7 +3111,7 @@ export async function daemonCommand(
         // W1-T15495: the same read carries the provider-readability watch; it reports and changes no routing input.
         checkFreshness: withProviderReadabilityWatch(testRunnerOnItsOwnCheckout(repoRoot)
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
-          : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), escalationSpoolDrainWiring(config)),
+          : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), spoolDrain ?? escalationSpoolDrainWiring(config)),
           () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
             raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)) }),
           { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
