@@ -9,6 +9,7 @@ import { bestNearDuplicate } from "./knowledge-dedup.js";
 import { listedLedgerFiles, openLedgerUnion, realLedgerFs } from "./ledger-union.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
 import { loadPlan, loadPlanAtRefAsync, type MergedResolver, type Plan, type RetirementReason, type Task } from "./plan.js";
+import { heldRebuildOf } from "./parked-pr-remedy.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { planPrPreflightAtCommitAsync, type PlanPrPreflightInput } from "./plan-pr-emitter.js";
 import { preflightOnUnmovedRecords } from "./plan-reconcile-batch.js";
@@ -226,6 +227,12 @@ export function proofLandingCommit(repoRoot: string, filed: string, proofs: stri
   return landing;
 }
 
+/** W1-T16657: the task id a held rebuild rebuilds, or undefined when `t` is no held rebuild or rebuilds a plan filing. */
+function rebuiltTaskId(t: Task): string | undefined {
+  if (heldRebuildOf(t) === undefined) return undefined;
+  return /^REBUILD of (?!the plan filing )([^,\s]+),/.exec(t.rationale ?? "")?.[1];
+}
+
 export function retirementCandidates(inv: PlanInventory, repoRoot: string): PlanGardenAction[] {
   const abandoned = new Set(inv.all.filter((t) => t.retirement && ABANDONED_RETIREMENTS.has(t.retirement)).map((t) => t.id));
   const out: PlanGardenAction[] = [];
@@ -240,6 +247,15 @@ export function retirementCandidates(inv: PlanInventory, repoRoot: string): Plan
       const why = [...(gone.length > 0 ? [`It depends on ${gone.join(", ")}, which will never be built.`] : []),
         ...(unknown.length > 0 ? [`It depends on ${unknown.join(", ")}, which no catalog holds and no reservation covers.`] : [])];
       out.push({ class: "retire", target: t.id, retirement: "retired", reason: why.join(" ") });
+      continue;
+    }
+    // W1-T16657: a held rebuild of a task that has since merged asks a moot question; it is withdrawn. Only a REBUILD of a
+    // task id retires: a rebuild of a plan filing names no task, and a held follow-up is not a rebuild at all.
+    const original = rebuiltTaskId(t);
+    const built = original === undefined ? undefined : inv.all.find((o) => o.id === original && (o.status === "merged" || o.status === "done"));
+    if (built !== undefined) {
+      out.push({ class: "retire", target: t.id, retirement: "withdrawn",
+        reason: `It is a held rebuild of ${built.id}, which is ${built.status}, so the question it holds is moot.` });
       continue;
     }
     // The acceptance proofs below are read against the public checkout, never an ops record's.
