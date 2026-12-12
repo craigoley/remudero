@@ -229,7 +229,7 @@ function abandonedTaskIds(all: readonly Task[]): Set<string> {
   const byId = new Map(all.map((t) => [t.id, t]));
   const abandoned = (id: string, seen: ReadonlySet<string>): boolean => {
     const t = byId.get(id);
-    if (!t?.retirement || !ABANDONED_RETIREMENTS.has(t.retirement)) return false;
+    if (t === undefined || t.retirement === undefined || !ABANDONED_RETIREMENTS.has(t.retirement)) return false;
     const next = t.superseded_by;
     return next === undefined || seen.has(next) || abandoned(next, new Set([...seen, id]));
   };
