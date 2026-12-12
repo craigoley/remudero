@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile, readdir } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -50,15 +53,35 @@ async function loadWorkflowFiles(): Promise<Array<{ file: string; doc: WorkflowD
   return out;
 }
 
+// W1-T16733: the coverage-ledger job installs nothing and collects no coverage, so ADR 0002's exact
+// pin (which guards V8 coverage merging) is relaxed there to "a runner Node that satisfies engines".
+// The check step must decide that with bash and jq alone, run no repository script, and gate setup-node.
+const NODE_CHECK_GATE = "steps.node-check.outputs.satisfied != 'true'";
+
+function assertNodeCheck(check: WorkflowStep | undefined, context: string): void {
+  assert.equal(check?.id, "node-check", `${context} must check the runner's own Node first`);
+  assert.equal(check?.uses, undefined);
+  assert.equal(check?.if, undefined, `${context} must check the runner's Node on every event`);
+  assert.equal(check?.env, undefined);
+  const body = check?.run ?? "";
+  assert.match(body, /^\s*set\s+-euo\s+pipefail\b/);
+  assert.ok(body.includes("jq -r '.engines.node // empty' package.json"), `${context} must read engines.node`);
+  assert.ok(body.includes("node --version"), `${context} must read the runner's own Node version`);
+  assert.doesNotMatch(body, /scripts\/|\bsrc\/|\.m?[jt]s\b/, `${context} must run no repository script before setup`);
+  assert.ok(body.includes('echo "satisfied=${satisfied}" >> "$GITHUB_OUTPUT"'),
+    `${context} must publish its decision for setup-node's gate`);
+}
+
 function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], index: number): void {
   if (file === "ci.yml" && jobId === "coverage-ledger") {
     const context = "ci.yml: dependency-free coverage-ledger bootstrap";
     assert.doesNotMatch(steps.map(step => step.run ?? "").join("\n"),
       /\b(?:npm|npx|pnpm|yarn)\b|\bbun\s+(?:install|add|x)\b/,
       `${context} must not install dependencies anywhere in the job`);
-    assert.equal(steps.length, 8, `${context} must retain ledger resolution and the three floor admission steps`);
-    assert.equal(index, 1, `${context} must set up Node immediately after sparse checkout`);
-    const [checkout, setup, resolve, publish, finish] = steps;
+    assert.equal(steps.length, 9, `${context} must retain ledger resolution and the three floor admission steps`);
+    assert.equal(index, 2, `${context} must set up Node immediately after the runner Node check`);
+    const [checkout, check, setup, resolve, publish, finish] = steps;
+    assertNodeCheck(check, context);
     assert.match(checkout?.uses ?? "", /^actions\/checkout@[a-f0-9]{40}$/i);
     assert.equal(checkout?.with?.["fetch-depth"], 2);
     assert.equal(checkout?.with?.["sparse-checkout-cone-mode"], false);
@@ -69,7 +92,8 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
     assert.match(setup?.uses ?? "", /^actions\/setup-node@[a-f0-9]{40}$/i);
     assert.equal(setup?.with?.cache, undefined, `${context} must remain uncached without a lockfile`);
     assert.deepEqual(setup?.with, { "node-version-file": ".nvmrc" });
-    assert.equal(setup?.if, undefined, `${context} must preserve the Node pin on every event`);
+    assert.equal(setup?.if, NODE_CHECK_GATE,
+      `${context} must set up the pinned Node whenever the runner's own Node does not satisfy engines`);
     assert.equal(resolve?.id, "resolve");
     assert.equal(resolve?.uses, undefined);
     assert.equal(resolve?.if, undefined);
@@ -80,7 +104,8 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
       `${context} must bind the immutable choice to this run`);
     assert.ok(body.includes('[ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] || die'),
       `${context} must refuse a lost rerun choice`);
-    const runBodies = steps.map(step => step.run ?? "").join("\n").replace(/\\\n\s*/g, " ");
+    const runBodies = steps.filter(step => step !== check).map(step => step.run ?? "").join("\n")
+      .replace(/\\\n\s*/g, " ");
     const nodeCommands = runBodies.split("\n")
       .map(line => line.trim()).filter(line => /\bnode\s/.test(line));
     assert.deepEqual([...runBodies.matchAll(/\bnode\s+(\S+)/g)].map(match => match[1]),
@@ -117,8 +142,9 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
     assert.ok(finish?.run?.includes('[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] ||'),
       `${context} must refuse an unpublished identity`);
     for (const step of [checkout, setup, publish]) assert.equal(step?.run, undefined);
-    const [select, floorPublish, floorFinish] = steps.slice(5);
+    const [select, floorPublish, floorFinish] = steps.slice(6);
     assert.equal(select?.id, "floor-select");
+    assert.equal(select?.if, undefined);
     assert.match(select?.run ?? "", /timeout 30s node scripts\/coverage-floor\.mjs select/);
     assert.equal(floorPublish?.id, "floor-publish");
     assert.equal(floorPublish?.if, "steps.floor-select.outputs.decision == 'narrow'");
@@ -128,6 +154,7 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
       "retention-days": 1, "if-no-files-found": "error",
     });
     assert.equal(floorFinish?.id, "floor-finish");
+    assert.equal(floorFinish?.if, undefined);
     assert.deepEqual(floorFinish?.env, {
       DECISION: "${{ steps.floor-select.outputs.decision }}",
       REASON: "${{ steps.floor-select.outputs.reason }}", PUBLISHED: "${{ steps.floor-publish.outcome }}",
@@ -209,6 +236,12 @@ test("uncached ledger bootstrap preserves its pin and identity without admitting
   });
   assert.match(await readFile(join(REPO_ROOT, ".nvmrc"), "utf8"), /^\d+\.\d+\.\d+\s*$/);
   assertSetupCache("ci.yml", "coverage-ledger", steps, index);
+  const position = (id: string) => {
+    const at = steps.findIndex(step => step.id === id);
+    assert.ok(at > index, `${id} must follow setup-node`);
+    return at;
+  };
+  const [RESOLVE, PUBLISH, FINISH] = [position("resolve"), position("publish"), position("finish")];
   for (const installer of ["npm ci", "npx install-something", "pnpm install", "yarn install", "bun install"]) {
     for (const at of [0, steps.length]) {
       const planted = structuredClone(steps);
@@ -217,7 +250,7 @@ test("uncached ledger bootstrap preserves its pin and identity without admitting
         /must not install dependencies anywhere/, `${installer} at step ${at} must not qualify as bootstrap`);
     }
     const inside = structuredClone(steps);
-    inside[2]!.run += `\n${installer}`;
+    inside[RESOLVE]!.run += `\n${installer}`;
     assert.throws(() => assertSetupCache("ci.yml", "coverage-ledger", inside, index), /must not install dependencies anywhere/);
   }
   for (const cache of ["npm", "yarn", "pnpm"]) {
@@ -234,7 +267,7 @@ test("uncached ledger bootstrap preserves its pin and identity without admitting
   for (const floating of ["actions/setup-node@v4", "other/setup-node@" + "a".repeat(40)]) {
     changed(copy => { copy[index]!.uses = floating; });
   }
-  for (const at of [0, index, 3]) {
+  for (const at of [0, index, PUBLISH]) {
     const repinned = structuredClone(steps);
     repinned[at]!.uses = repinned[at]!.uses!.replace(/@.*/, "@" + "b".repeat(40));
     assertSetupCache("ci.yml", "coverage-ledger", repinned, index);
@@ -242,19 +275,19 @@ test("uncached ledger bootstrap preserves its pin and identity without admitting
   changed(copy => { copy[index]!.with!["node-version-file"] = ".other-node-version"; });
   changed(copy => { copy[0]!.with!["sparse-checkout"] += "src/unrelated.ts\n"; });
   changed(copy => { copy[0]!.with!["sparse-checkout"] = String(copy[0]!.with!["sparse-checkout"]).replace("package-lock.json\n", ""); });
-  changed(copy => { copy[2]!.run += "\nnode scripts/unrelated.mjs"; });
-  changed(copy => { copy[4]!.run += "\nnode scripts/unrelated.mjs"; });
+  changed(copy => { copy[RESOLVE]!.run += "\nnode scripts/unrelated.mjs"; });
+  changed(copy => { copy[FINISH]!.run += "\nnode scripts/unrelated.mjs"; });
   changed(copy => {
     const verifierFlags = '--snapshot "$INCOMING/ledger-snapshot.manifest" --github-output "$GITHUB_OUTPUT"';
-    assert.ok(copy[2]!.run!.includes(verifierFlags), "the same-line plant must follow the complete verifier flags");
-    copy[2]!.run = copy[2]!.run!.replace(verifierFlags,
+    assert.ok(copy[RESOLVE]!.run!.includes(verifierFlags), "the same-line plant must follow the complete verifier flags");
+    copy[RESOLVE]!.run = copy[RESOLVE]!.run!.replace(verifierFlags,
       verifierFlags + "; node scripts/unrelated.mjs");
   });
-  changed(copy => { copy[2]!.run = copy[2]!.run!.replace("${GITHUB_RUN_ID}", "another-run"); });
-  changed(copy => { copy[2]!.run = copy[2]!.run!.replace("--verify-resolved-ledger", "--select-all"); });
-  changed(copy => { copy[2]!.run = copy[2]!.run!.replace("--write-resolved-ledger", "--select-all"); });
-  changed(copy => { copy[3]!.with!.overwrite = true; });
-  changed(copy => { copy[4]!.env!.PUBLISHED_ID = "another-artifact"; });
+  changed(copy => { copy[RESOLVE]!.run = copy[RESOLVE]!.run!.replace("${GITHUB_RUN_ID}", "another-run"); });
+  changed(copy => { copy[RESOLVE]!.run = copy[RESOLVE]!.run!.replace("--verify-resolved-ledger", "--select-all"); });
+  changed(copy => { copy[RESOLVE]!.run = copy[RESOLVE]!.run!.replace("--write-resolved-ledger", "--select-all"); });
+  changed(copy => { copy[PUBLISH]!.with!.overwrite = true; });
+  changed(copy => { copy[FINISH]!.env!.PUBLISHED_ID = "another-artifact"; });
 });
 
 // ── acceptance 2: ci.yml declares a concurrency group that cancels only PR runs ─────────────
@@ -385,4 +418,152 @@ test("ledger bootstrap admits its classifier leaves and floor policy inputs with
     assert.throws(() => assertSetupCache("ci.yml", "coverage-ledger", changed, index),
       /must carry the floor policy inputs without installing dependencies/);
   }
+});
+
+// ── W1-T16733: the coverage-ledger job runs on the runner's own Node when it satisfies engines ──
+// These run the REAL node-check body from ci.yml under bash, against the REAL package.json, with a
+// stub `node` standing in for the runner image's preinstalled one, and read the decision setup-node's
+// `if:` gates on. jq is the runner image's own; the job already depends on it in the resolve step.
+// No #src import: the author workflow precheck runs this suite in a fixture without src/.
+const LOCATE = (name: string): string => {
+  const found = spawnSync("bash", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
+  assert.ok(found, `${name} must be on PATH for the node-check run`);
+  return found;
+};
+
+/**
+ * The engines.node the job reads. The author workflow precheck runs this suite in a fixture holding
+ * package-lock.json but not package.json, so the lock's root package (which npm keeps equal to
+ * package.json's) is the fallback; where both exist they must agree.
+ */
+function realPackageJson(): string {
+  const lock = JSON.parse(readFileSync(join(REPO_ROOT, "package-lock.json"), "utf8")) as
+    { packages: Record<string, { engines?: { node?: string } }> };
+  const locked = lock.packages[""]?.engines?.node;
+  assert.ok(locked, "package-lock.json's root package must declare engines.node");
+  const path = join(REPO_ROOT, "package.json");
+  if (!existsSync(path)) return JSON.stringify({ engines: { node: locked } });
+  const text = readFileSync(path, "utf8");
+  assert.equal((JSON.parse(text) as { engines: { node: string } }).engines.node, locked,
+    "package.json and package-lock.json must declare the same engines.node");
+  return text;
+}
+
+function enginesNode(): string {
+  return (JSON.parse(realPackageJson()) as { engines: { node: string } }).engines.node;
+}
+
+async function bootstrapJobSteps(): Promise<WorkflowStep[]> {
+  const doc = parseYaml(await readFile(CI_YAML_PATH, "utf8")) as WorkflowDoc;
+  return doc.jobs["coverage-ledger"]!.steps!;
+}
+
+/** Runs the job's node-check step; `runnerNode` undefined means the image has no Node at all. */
+function runNodeCheck(body: string, runnerNode: string | undefined, engines?: string): { satisfied: string; log: string } {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t16733-node-check-"));
+  try {
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    symlinkSync(LOCATE("jq"), join(bin, "jq"));
+    if (runnerNode !== undefined) {
+      writeFileSync(join(bin, "node"), `#!${LOCATE("bash")}\nprintf '%s\\n' '${runnerNode}'\n`, { mode: 0o755 });
+    }
+    const pkg = join(dir, "package.json");
+    writeFileSync(pkg, realPackageJson());
+    if (engines !== undefined) {
+      const parsed = JSON.parse(readFileSync(pkg, "utf8")) as { engines: { node: string } };
+      parsed.engines.node = engines;
+      writeFileSync(pkg, JSON.stringify(parsed));
+    }
+    const output = join(dir, "github-output");
+    writeFileSync(output, "");
+    const run = spawnSync(LOCATE("bash"), ["-c", body], {
+      cwd: dir, encoding: "utf8", env: { PATH: bin, GITHUB_OUTPUT: output },
+    });
+    assert.equal(run.status, 0, `node-check must never fail the job: ${run.stderr}`);
+    const lines = readFileSync(output, "utf8").split("\n").filter(Boolean);
+    assert.equal(lines.length, 1, "node-check must write exactly one output");
+    const [key, value] = lines[0]!.split("=");
+    assert.equal(key, "satisfied");
+    return { satisfied: value!, log: run.stdout };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** GitHub's evaluation of setup-node's `if:` for a node-check output; only the exact gate is modelled. */
+function setupNodeRuns(setup: WorkflowStep, satisfied: string): boolean {
+  assert.equal(setup.if, NODE_CHECK_GATE, "setup-node's gate must be the node-check comparison modelled here");
+  return satisfied !== "true";
+}
+
+test("W1-T16733 criterion 1: a runner Node that satisfies engines.node runs no setup-node", async () => {
+  const steps = await bootstrapJobSteps();
+  const check = steps.find(step => step.id === "node-check")!;
+  const setup = steps.find(step => step.uses?.startsWith("actions/setup-node@"))!;
+  const engines = enginesNode();
+  assert.match(engines, /^>=\d+\.\d+\.\d+$/, "the real engines.node must be the >= floor form node-check reads");
+  const [major, minor, patch] = engines.slice(2).split(".").map(Number) as [number, number, number];
+  // The 2026-12 runner image's own Node (24.22.3), the floor itself, and versions above it on each field.
+  for (const runner of ["v24.22.3", `v${major}.${minor}.${patch}`, `v${major}.${minor}.${patch + 10}`,
+    `v${major}.${minor + 1}.0`, `v${major + 1}.0.0`]) {
+    const { satisfied, log } = runNodeCheck(check.run!, runner);
+    assert.equal(satisfied, "true", `${runner} satisfies ${engines}: ${log}`);
+    assert.equal(setupNodeRuns(setup, satisfied), false, `${runner} must skip setup-node`);
+  }
+});
+
+test("W1-T16733 criterion 2: an absent or lower runner Node still sets up the .nvmrc pin before any script", async () => {
+  const steps = await bootstrapJobSteps();
+  const check = steps.find(step => step.id === "node-check")!;
+  const setupAt = steps.findIndex(step => step.uses?.startsWith("actions/setup-node@"));
+  const setup = steps[setupAt]!;
+  assert.deepEqual(setup.with, { "node-version-file": ".nvmrc" }, "the fallback must be the exact pin");
+  const firstScript = steps.findIndex(step => /\bnode\s+scripts\//.test(step.run ?? ""));
+  assert.ok(setupAt < firstScript, "setup-node must precede every repository script");
+  assert.ok(steps.slice(0, setupAt).every(step => !/scripts\//.test(step.run ?? "")));
+  const engines = enginesNode();
+  const [major, minor, patch] = engines.slice(2).split(".").map(Number) as [number, number, number];
+  const below: Array<string | undefined> = [
+    undefined, // no Node on the image at all
+    ...(patch > 0 ? [`v${major}.${minor}.${patch - 1}`] : []),
+    `v${major}.${minor - 1}.99`, `v${major - 2}.22.3`,
+    `v${major}.3.0`, // a lexical compare would call 3 > 21
+    "v24", "garbage", "",
+  ];
+  for (const runner of below) {
+    const { satisfied, log } = runNodeCheck(check.run!, runner);
+    assert.equal(satisfied, "false", `${runner ?? "no node"} does not satisfy ${engines}: ${log}`);
+    assert.equal(setupNodeRuns(setup, satisfied), true, `${runner ?? "no node"} must set up the pin`);
+  }
+  // An engines form node-check cannot read fails closed to the pin, never open.
+  for (const unreadable of ["^24.21.0", ">=24.21", "24.21.0", "*"]) {
+    assert.equal(runNodeCheck(check.run!, "v99.0.0", unreadable).satisfied, "false", `engines ${unreadable}`);
+  }
+  assert.match(readFileSync(join(REPO_ROOT, ".nvmrc"), "utf8"), /^\d+\.\d+\.\d+\s*$/);
+});
+
+test("W1-T16733 criterion 3: the resolve, publish, finish and floor steps keep their ids, order, env and bodies", async () => {
+  const steps = await bootstrapJobSteps();
+  const setupAt = steps.findIndex(step => step.uses?.startsWith("actions/setup-node@"));
+  assert.deepEqual(steps.slice(0, setupAt + 1).map(step => step.id ?? step.uses?.replace(/@.*/, "")),
+    ["actions/checkout", "node-check", "actions/setup-node"]);
+  assert.deepEqual(steps.slice(setupAt + 1).map(step => step.id),
+    ["resolve", "publish", "finish", "floor-select", "floor-publish", "floor-finish"]);
+  for (const step of steps.slice(setupAt + 1)) {
+    assert.doesNotMatch(JSON.stringify(step), /node-check/, `${step.id} must not read the node check`);
+  }
+  // The full contract (bodies, env, if, artifacts) holds, and moving or gating any ledger step breaks it.
+  assertSetupCache("ci.yml", "coverage-ledger", steps, setupAt);
+  const broken = (mutate: (copy: WorkflowStep[]) => void) => {
+    const copy = structuredClone(steps); mutate(copy);
+    assert.throws(() => assertSetupCache("ci.yml", "coverage-ledger", copy, setupAt));
+  };
+  for (let at = setupAt + 1; at < steps.length; at += 1) {
+    broken(copy => { copy[at]!.if = "steps.node-check.outputs.satisfied == 'true'"; });
+  }
+  broken(copy => { [copy[setupAt + 1], copy[setupAt + 2]] = [copy[setupAt + 2]!, copy[setupAt + 1]!]; });
+  broken(copy => { copy.splice(1, 1); });
+  broken(copy => { delete copy[setupAt]!.if; });
+  broken(copy => { copy[1]!.run += "\nnode scripts/diff-class.mjs"; });
 });
