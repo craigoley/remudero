@@ -6,6 +6,7 @@ import { isMap, isScalar, isSeq, parseDocument, stringify } from "yaml";
 
 import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain, satisfiedByMainFromRows, type BacklogDisposition } from "./backlog-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import type { Escalation } from "./escalate.js";
 import { landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
@@ -19,6 +20,7 @@ import { grepProofHeldAt, grepProofHolds, planCheapFingerprint, planInventory, t
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
+import { refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
 import { materialiseBaseGrepTree } from "./proof-base-stale.js";
 import { INSTRUMENT_SURFACE, certainHeadRefusals, commentOnlyGrepProofRefusal, isDialectPrefixed, parseWhitelistedProof, resolveNameFilteredCandidates, resolveProofTestPath } from "./review.js";
 import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
@@ -65,6 +67,8 @@ const isHold = (r: Row): r is Row & { reason: string } => typeof r.reason === "s
 const POINTER = /^ {2}# refusal-amendment \(.*(?:\n {2}# {3}.*)*/gm;
 /** The stamp refusal-amendment.ts writes into the pointer's head: `(<task>, run <run>, <iso>)`. */
 export const POINTER_STAMP_RE = /^ {2}# refusal-amendment \([^,]+, run [^,]+, (\d{4}-\d\d-\d\dT[\d:.]+Z)\)/;
+/** The head of the evidence line a shard's pointers make; every other evidence line is a held open pull request's. */
+const POINTER_EVIDENCE = "refusal-amendment pointer in the shard:";
 const MARKER = (signature: string) => `  # redesign: signature=${signature}`;
 /** One shard line recording the Architect's decision for this evidence signature. */
 export const REDESIGN_MARKER_RE = /^ {2}# redesign: signature=([a-f0-9]{16})$/;
@@ -363,10 +367,10 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
     // refusal-amendment.ts appends each run's pointer above `status:`, so a shard can hold several: every one is
     // evidence, and the NEWEST stamp is when the lane last stood down. A pointer set younger than the fix lane's hour,
     // or one with no stamp to age, is not yet the Architect's.
-    const pointers = [...sources.readShard(rel, id).matchAll(POINTER)].map((m) => m[0]);
+    const pointers = [...sources.readShard(rel, id).matchAll(POINTER)].map((m) => refusalPointerAsRefused(m[0]));
     const stamps = pointers.map((p) => Date.parse(POINTER_STAMP_RE.exec(p)?.[1] ?? ""));
     if (pointers.length > 0 && stamps.every(Number.isFinite) && now - Math.max(...stamps) >= REDESIGN_AFTER_MS) {
-      add(id, `refusal-amendment pointer in the shard:\n${pointers.map((p) => p.trim()).join("\n")}`);
+      add(id, `${POINTER_EVIDENCE}\n${pointers.map((p) => p.trim()).join("\n")}`);
     }
   }
   // A verdict is never windowed: an unchanged pointer is the same evidence a week later, and is not asked again. It is
@@ -560,6 +564,8 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   const status = /^ {2}status:/m.exec(next);
   if (status === null) return { refused: "the shard has no status: line" };
   next = `${next.slice(0, status.index)}${MARKER(signature)}\n${next.slice(status.index)}`;
+  // W1-T13398: the pointer's hold line says when and under which signature the record changed, in this same edit.
+  next = refusalHoldRecordChanged(next, signature, date);
   let after: Task[];
   try { after = parseTasksFromYaml(next, rel); } catch (error) { return { refused: `the edited shard does not parse: ${String(error)}` }; }
   const [a, b] = [before[0]!, after[0]];
@@ -579,14 +585,16 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   return { text: reparkStaleRuling(next, rel) };
 }
 
-function applyRedesignRetirement(text: string, rel: string, edit: RedesignRetirement, signature: string): { text: string; task: Task } | { refused: string } {
+export function applyRedesignRetirement(text: string, rel: string, edit: RedesignRetirement, signature: string, date: string): { text: string; task: Task } | { refused: string } {
   const [task, ...others] = parseTasksFromYaml(text, rel);
   const queued = /^( {2}status:[ \t]+)(queued|'queued'|"queued")([ \t]*(?:#[^\r\n]*)?)(\r?)$/m;
   if (others.length > 0 || task?.status !== "queued" || task.retirement || !queued.test(text)) {
     return { refused: "retirement needs one queued task with a status line and no retirement" };
   }
-  const next = text.replace(queued, (_, key, status, comment, cr) =>
+  const retired = text.replace(queued, (_, key, status, comment, cr) =>
     [`${key}${status.replace("queued", "blocked")}${comment}`, `  retirement: ${edit.retirement}`, MARKER(signature), `  # redesign Architect: ${edit.reason}`].join(`${cr}\n`) + cr);
+  // W1-T13398: the pointer's hold line says when and under which signature the record changed, in this same edit.
+  const next = refusalHoldRecordChanged(retired, signature, date);
   return { text: reparkStaleRuling(next, rel), task };
 }
 
@@ -734,7 +742,7 @@ export function applyRedesignSplit(
     ];
     return { id, rel: posix.join(dir, `${id}-split-of-${task.id.toLowerCase()}.yaml`), text: `${out.join("\n")}\n` };
   });
-  const parent = applyRedesignRetirement(text, rel, { retirement: "withdrawn", reason: `split into ${childIds.join(", ")}: ${split.reason}` }, signature);
+  const parent = applyRedesignRetirement(text, rel, { retirement: "withdrawn", reason: `split into ${childIds.join(", ")}: ${split.reason}` }, signature, date);
   if ("refused" in parent) return parent;
   const copied: Array<{ n: number; criterion: unknown }> = [];
   for (const [at, child] of children.entries()) {
@@ -765,8 +773,49 @@ function retirementConfirmation(task: Task, shard: string, sources: RedesignSour
   return evidence.overtaken ? judgeBacklog(evidence).reason : `Every acceptance proof holds on origin/main (${main.slice(0, 12)}).`;
 }
 
+/**
+ * W1-T13398: the one question a held task the Architect could not amend or retire gives the operator. It names the task,
+ * the Architect's reason (or the code's refusal) and the worker's pointer, and carries the evidence signature, so the
+ * judged row that records its url is the key a later pass with the same evidence finds.
+ */
+export function redesignQuestion(candidate: RedesignCandidate, outcome: string, reason: string, proposal?: string): Escalation {
+  return {
+    class: "GRILL",
+    taskId: candidate.id,
+    summary: `${candidate.id} is held from dispatch and the redesign Architect could not amend or retire it`,
+    detail: [
+      `Task ${candidate.id} (shard ${candidate.shard}) has no open pull request, and a fix lane's refusal pointer holds it from dispatch until its record changes.`,
+      `The redesign Architect's outcome was ${outcome}: ${reason}`,
+      ...(proposal === undefined ? [] : [`Its proposal, which the code refused: ${proposal}`]),
+      "",
+      "The worker's pointer:",
+      ...candidate.evidence.flatMap((line) => line.split("\n").map((l) => `    ${l}`)),
+      "",
+      `Evidence signature: ${candidate.signature}. This is the only question asked for that evidence; new evidence is a new signature.`,
+    ].join("\n"),
+    options: [
+      { label: "amend-record", detail: `change ${candidate.id}'s record (files, a proof, an amendment) so the next build can satisfy its claims; the pointer's hold ends when the record changes` },
+      { label: "retire-record", detail: `retire ${candidate.id} (closed or withdrawn) if main already satisfies it or the claims are overtaken` },
+      { label: "leave-held", detail: "leave the record as it is; it stays held from dispatch" },
+    ],
+    recommendation: "amend-record",
+    headDedup: "independent",
+    consequence: `${candidate.id} stays held from dispatch and nothing else moves it: the Architect asks about this evidence once.`,
+  };
+}
+
 export async function redesignInventory(sources: RedesignSources, deps: GardenerDeps): Promise<RedesignInventory> {
   const candidates = redesignCandidates(sources);
+  // W1-T13398: an unparseable answer is not a verdict. Its row is retryable, so the same evidence is asked again; the
+  // second one is the verdict. This counts the first by evidence signature.
+  const unreadable = new Map<string, number>();
+  if (candidates.length > 0) {
+    for (const row of sources.ledger([REDESIGN_JUDGED_STEP], fixedClock(0).iso())) {
+      if (row.outcome === "unparseable" && row.retryable === true && typeof row.signature === "string") {
+        unreadable.set(row.signature, (unreadable.get(row.signature) ?? 0) + 1);
+      }
+    }
+  }
   const plan = sources.plan();
   const actions: RedesignAction[] = [];
   const outcomes: RedesignInventory["outcomes"] = [];
@@ -839,7 +888,7 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         ? { task_id: candidate.id, outcome: "split", reason: parsed.edit.reason }
         : { task_id: candidate.id, outcome: "refused", reason: refused };
     } else if (parsed.verdict === "retire") {
-      const draft = applyRedesignRetirement(candidate.text, candidate.shard, parsed.edit, candidate.signature);
+      const draft = applyRedesignRetirement(candidate.text, candidate.shard, parsed.edit, candidate.signature, "0000-00-00");
       const confirmation = "refused" in draft ? undefined : retirementConfirmation(draft.task, candidate.shard, sources, deps.repoRoot);
       const refused = "refused" in draft ? draft.refused : confirmation === undefined
         ? "origin/main does not confirm the task is done or overtaken" : sources.landingRefusal(candidate.shard, draft.text, pinnedBase);
@@ -853,6 +902,20 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
       outcome = { task_id: candidate.id, outcome: parsed.verdict, reason: parsed.reason };
     }
     outcomes.push(outcome);
+    // W1-T13398: a task whose evidence is a held open pull request stays on the SLO ladder and is asked no question.
+    const heldByPr = candidate.evidence.some((line) => !line.startsWith(POINTER_EVIDENCE));
+    const settledAnswer = outcome.outcome !== "unparseable" || (unreadable.get(candidate.signature) ?? 0) >= 1;
+    const unreadableFirst = !settledAnswer;
+    const unanswered = outcome.outcome === "grill" || outcome.outcome === "refused" || outcome.outcome === "unparseable";
+    const proposal = parsed.verdict === "amend" || parsed.verdict === "retire" || parsed.verdict === "split" ? parsed.edit.reason : undefined;
+    let question: { issue_url: string | null } | { question_failed: string } | undefined;
+    if (unanswered && settledAnswer && !heldByPr && deps.escalate !== undefined) {
+      try {
+        question = { issue_url: deps.escalate(redesignQuestion(candidate, outcome.outcome, outcome.reason, proposal)) || null };
+      } catch (error) {
+        question = { question_failed: String((error as Error)?.message ?? error) };
+      }
+    }
     // A judged signature is never asked again: new evidence (a new hold, a new pointer) is a new signature.
     // W1-T15489: a trailerless PR's verdict names the PR and head it answers, so the sweep consumes a GRILL at that head
     // only, and a superseded head's answer changes nothing.
@@ -862,7 +925,8 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
       : { pr_number: candidate.held.prNumber, head_sha: candidate.held.headSha,
         ...(candidate.held.prUrl === undefined ? {} : { pr_url: candidate.held.prUrl }) };
     if (outcome.outcome !== "amend" && outcome.outcome !== "retire" && outcome.outcome !== "split") {
-      deps.log(REDESIGN_JUDGED_STEP, { ...outcome, ...held, signature: candidate.signature, evidence_keys: candidate.keys });
+      deps.log(REDESIGN_JUDGED_STEP, { ...outcome, ...held, signature: candidate.signature, evidence_keys: candidate.keys,
+        ...(unreadableFirst ? { retryable: true } : {}), ...question });
     }
   }
   return { candidates: candidates.length, actions, outcomes };
@@ -1116,7 +1180,7 @@ export function redesignGardenSpec(
           continue;
         }
         const edited = action.class === "retire"
-          ? applyRedesignRetirement(original, action.shard, action.edit, action.signature)
+          ? applyRedesignRetirement(original, action.shard, action.edit, action.signature, date)
           : applyRedesignEdit(original, action.shard, action.edit, action.signature, date);
         if ("refused" in edited) { deps.log(REDESIGN_JUDGED_STEP, { task_id: action.target, outcome: "refused", reason: edited.refused, signature: action.signature, evidence_keys: action.keys }); continue; }
         if (opsPath === undefined) {
