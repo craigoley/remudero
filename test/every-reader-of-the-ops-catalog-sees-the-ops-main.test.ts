@@ -260,6 +260,7 @@ const HELPER = "src/lib/ops-checkout-at-main.ts";
 /** Each line the scan finds that is not a catalog read, with its reason. Every row must match a line. */
 const ALLOWLIST: ReadonlyArray<{ file: string; text: string; reason: string }> = [
   { file: "src/cli/commands/daemon.ts", text: `existsSync(join(named.checkoutDir, ".git"))`, reason: "the boot clone checks that the checkout exists before it clones" },
+  { file: "src/lib/ci-friction-gardener.ts", text: `existsSync(join(named.checkoutDir, ".git"))`, reason: "the ci-friction destination read checks that the checkout is a git checkout before git reads it (W1-T13430)" },
   { file: "src/lib/feedback-landing.ts", text: `existsSync(join(named.checkoutDir, ".git"))`, reason: "the landing pass checks that the checkout is a git checkout" },
   { file: "src/lib/feedback.ts", text: `existsSync(join(named.checkoutDir, ".git"))`, reason: "the read roots check that the checkout is a git checkout" },
   { file: "src/lib/feedback.ts", text: `existsSync(join(destination.checkoutDir, ".git"))`, reason: "the capture write site checks that its checkout is a git checkout before it writes" },
