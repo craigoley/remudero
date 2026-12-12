@@ -57,7 +57,8 @@ test("W1-T913 criterion 1 (run lane): runReview posts remudero-review=pending vi
   assert.ok(start > -1 && end > start, "could not locate runReview's body in run-task.ts");
   const body = reviewSrc.slice(start, end);
 
-  const pendingIdx = body.indexOf("postReviewPending(");
+  // W1-T15804: the claim call is reached through its test seam, `(args.postReviewPendingFn ?? postReviewPending)(`.
+  const pendingIdx = body.indexOf("(args.postReviewPendingFn ?? postReviewPending)(");
   const diffIdx = body.indexOf('execFileSync("gh", ["pr", "diff"');
   const judgeIdx = body.indexOf("const computed = await preparedDecision.judge(");
 

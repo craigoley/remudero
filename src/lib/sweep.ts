@@ -8008,7 +8008,7 @@ export function reviewRowNamesRun(line: Record<string, unknown>, run: string): b
 }
 
 export const REVIEW_RUN_SETTLED_STEPS: ReadonlySet<string> = new Set(["review.posted", "review.stood_down", "review.post_refused", "review.replay_input",
-  "review.skipped_closed_lifecycle"]);
+  "review.skipped_closed_lifecycle", "review.run_threw"]);
 
 /** W1-T15005: the rows a review run writes when it ends a pass by publishing a HOLD (capped, semantic-refused or
  *  dispatch-held pending) instead of a verdict. The run has finished, so it holds no fix round, though its status stays
