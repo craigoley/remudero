@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "nod
 import { basename, join, relative } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
-import { bodyCreditedMergeTimes, ciFrictionRecordVerdict, ciFrictionRecencyWeight, gitCiFrictionOwnerSearch, type CiFrictionPlanState } from "./ci-friction-gardener.js";
+import { bodyCreditedMergeTimes, ciFrictionRecordVerdict, ciFrictionRecencyWeight, gitCiFrictionOwnerSearch, isCiFrictionTestFile, type CiFrictionPlanState } from "./ci-friction-gardener.js";
 import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, CI_FRICTION_ESCALATE_RUNG, type CiFrictionRemedyTask, type OwnerSearch, type RemedyEffect } from "./ci-friction-remedy.js";
 import type { Escalation } from "./escalate.js";
 import { rowPrNumber } from "./fix-progress-judge.js";
@@ -631,12 +631,47 @@ function declaredOwnerFile(action: FlowAction, kind: LadderKind): { file: string
   return { file, line: `${owners[0]} → ${file}` };
 }
 
+/** W1-T16789 — a reason's own segments, most specific first: placeholders and a parenthesised tail split off. */
+function reasonSegments(reason: string): string[] {
+  const pieces = reason.replace(/\s*\([^()]*\)\s*$/, "").split(/:|<[a-z]+>\w*/)
+    .map(piece => piece.replace(/^[\s,;=#-]+|[\s,;=#-]+$/g, "")).filter(piece => piece && piece !== reason);
+  return [...new Set(pieces)].sort((a, b) => b.length - a.length);
+}
+
+const WORD = /\w/;
+/** W1-T16789 — `text`'s lines holding `term` as a whole token outside any test file path token (a listed test path is
+ *  evidence, not ownership). */
+function hitsOutsideTestPaths(text: string, term: string): number {
+  let hits = 0;
+  for (const line of text.split("\n")) {
+    for (let at = line.indexOf(term); at >= 0; at = line.indexOf(term, at + 1)) {
+      const end = at + term.length;
+      if (WORD.test(line[at - 1] ?? "") || WORD.test(line[end] ?? "")) continue;
+      let from = at, to = end;
+      while (from > 0 && !/[\s"'`,;()[\]{}<>=]/.test(line[from - 1]!)) from--;
+      while (to < line.length && !/[\s"'`,;()[\]{}<>=]/.test(line[to]!)) to++;
+      if (!isCiFrictionTestFile(line.slice(from, to).replace(/:\d+$/, ""))) { hits++; break; }
+    }
+  }
+  return hits;
+}
+
 /** The owner choice, factored out of {@link draftShard} so a ladder can read the owner file before it drafts. */
 function chooseOwner(action: FlowAction, search: OwnerSearch, kind: LadderKind): { owner?: { file: string; line: string }; files: { file: string; hits: number }[] } {
   const [blocker, ...reason] = action.price.key.split(":");
   const owner = kind.declaredOwners && PR_BLOCKERS.includes(blocker as PrBlocker) ? declaredOwnerFile(action, kind) : undefined;
-  const matches = owner ? [{ file: owner.file, hits: 0 }] : search.filesContaining(reason.join(":"));
-  const found = matches.length ? matches : search.filesContaining(blocker!);
+  // A file counts only its hits outside test paths, and one with none drops out at every step (W1-T16789).
+  const owned = (term: string) => search.filesContaining(term).flatMap(({ file, hits }) => {
+    const text = term ? search.readSource?.(file) : undefined;
+    const kept = text === undefined ? hits : hitsOutsideTestPaths(text, term);
+    return kept > 0 ? [{ file, hits: kept }] : [];
+  });
+  const whole = reason.join(":");
+  let found = owner ? [{ file: owner.file, hits: 0 }] : [];
+  for (const term of owner ? [] : [whole, ...reasonSegments(whole), blocker!]) {
+    found = owned(term);
+    if (found.length) break;
+  }
   const files = (found.length ? found : (kind.fallbackFiles ?? []).filter(f => search.fileExists(f)).map(file => ({ file, hits: 0 })))
     .sort((a, b) => b.hits - a.hits || a.file.localeCompare(b.file));
   if (!files.length) throw new Error(`${kind.stem} gardener: no source owner found for ${action.price.key}`);
@@ -709,7 +744,8 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
   const { kind, sources } = input;
   const clock = deps.clock ?? systemClock;
   const bucket = input.bucket ?? gardenLedgerBucket;
-  const searchOf = (): OwnerSearch => sources.ownerSearch ?? gitCiFrictionOwnerSearch(args => execFileSync("git", ["-C", deps.repoRoot, ...args], { encoding: "utf8", timeout: 60_000 }));
+  // An owner read can be megabytes (a generated test-path map is over 5 MB), so the buffer is the ci-friction gardener's.
+  const searchOf = (): OwnerSearch => sources.ownerSearch ?? gitCiFrictionOwnerSearch(args => execFileSync("git", ["-C", deps.repoRoot, ...args], { encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024 }));
   // An owner the search cannot name is left to draftShard, which throws its own "no source owner" error.
   const scopeRefusalOf = (action: FlowAction): string | undefined => {
     let file: string;

@@ -5,6 +5,8 @@
 # OWN deliverable is outside its own scope, a filing-time defect the linter could refuse.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R125: W1-T16367 (#22106) names docs/operator-guide.md, scripts/console-parity-ratchet.mjs, scripts/console-parity-baseline.json
+# and test/help-renders-a-summary-not-a-paragraph.test.ts as companion files its shell-less staging path omits under the filed scope.
 id: P92
 title: 'A task whose deliverable path is absent from its own declared files loses that file at push, and fix rounds re-find the loss'
 status: open
