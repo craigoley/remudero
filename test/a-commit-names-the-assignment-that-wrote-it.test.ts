@@ -113,10 +113,10 @@ describe("W1-T4614: the trailer text", () => {
 });
 
 describe("W1-T4614: the harness's own commit carries the trailer", () => {
-  it("harnessCommitForShellLessWorker stamps the worker's assignment and the head resolves to it", () => {
+  it("harnessCommitForShellLessWorker stamps the worker's assignment and the head resolves to it", async () => {
     const repo = withTrackedCommitHook(gitRepo({ kind: "assignment-trailer", seedCommit: false }).dir);
     writeFileSync(join(repo, "README.md"), "edited\n");
-    const count = harnessCommitForShellLessWorker(
+    const count = await harnessCommitForShellLessWorker(
       {
         harnessOwnsGit: true,
         commitCount: 0,

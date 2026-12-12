@@ -35,11 +35,11 @@ after(() => {
 
 const words = (text: string) => text.split(/\s+/).filter(Boolean);
 
-test("W1-T15109 criterion 1: a harness-derived fix commit body has no line over the commitlint max", () => {
+test("W1-T15109 criterion 1: a harness-derived fix commit body has no line over the commitlint max", async () => {
   assert.equal(typeof BODY_MAX, "number");
   const repo = gitRepo({ kind: "w1-t15109-fix-body" }).dir;
   writeFileSync(join(repo, "README.md"), "edited by the fix round\n");
-  const count = harnessCommitForShellLessWorker(
+  const count = await harnessCommitForShellLessWorker(
     {
       harnessOwnsGit: true,
       commitCount: 0,
