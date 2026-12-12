@@ -20,7 +20,6 @@ import { singlePrRestArgs } from "./open-prs-rest.js";
 import { mergePlanBlobsQuarantiningDuplicates, parseBlobBatch, PlanBlobCache } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { makeTempDir } from "./tmp.js";
-import { judgeOwnFilesHunks, type OwnFilesHunkShadow } from "./own-files-hunk-shadow.js";
 
 /** BACKSTOP: plan_pr_behind refreshes one PR may take before it is escalated instead. The safe
  *  merge above is the primary control; this fires only when the merged plan stays unprovable. */
@@ -170,8 +169,6 @@ export function distanceRefreshCause(
 export interface OwnFilesReadings {
   prFiles?: string[];
   mainFiles?: BaseChangedFiles;
-  /** The narrower hunk-level rule's verdict on the same two compares: evidence only, it decides nothing. */
-  hunkShadow?: OwnFilesHunkShadow;
   error?: string;
 }
 
@@ -351,9 +348,7 @@ function ownFilesFrom(prCompare: unknown, mainCompare: unknown, planDir: string)
   const pr = compareFiles(prCompare);
   const mainFiles = compareFiles(mainCompare);
   const prFiles = pr && !pr.truncated ? pr.files.filter((p) => !p.startsWith(`${planDir}/`)) : undefined;
-  const hunkShadow = judgeOwnFilesHunks(prCompare, mainCompare, COMPARE_FILES_SHOWN,
-    (path) => REFRESH_RELEVANT_BASE_PATHS.some((glob) => refreshPathMatches(glob, path)));
-  return { ...(prFiles ? { prFiles } : {}), ...(mainFiles ? { mainFiles } : {}), hunkShadow };
+  return { ...(prFiles ? { prFiles } : {}), ...(mainFiles ? { mainFiles } : {}) };
 }
 
 type CompareReads =
