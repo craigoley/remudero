@@ -20572,13 +20572,14 @@ export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: Rev
     reviewPendingOwnerGone: beat.state === "silent" ? "heartbeat-silent" : "reviewer-checkout-vanished" };
 }
 
-/** W1-T14872 — the heartbeats {@link heartbeatRetryView} reads for one pass, or undefined when no head reads pending. A test's
- *  injected ledger is read as given; the real one through the rotated union, since a rotation takes a beat from the live file. */
+/** W1-T14872 — the heartbeats {@link heartbeatRetryView} reads for one pass, or undefined when no green head reads pending: a
+ *  pending claim is re-run only on a green head, so only there can a beat change a decision. A test's injected ledger is read
+ *  as given; the real one through the rotated union, since a rotation takes a beat from the live file. */
 async function sweepClaimHeartbeats(
   prs: readonly OpenPrView[], deps: Pick<SweepDeps, "ledgerPath" | "readLedger">, liveRows: ReadonlyArray<Record<string, unknown>>,
   readAtMs: number,
 ): Promise<ReviewClaimHeartbeats | undefined> {
-  if (!prs.some((pr) => pr.reviewState === "pending")) return undefined;
+  if (!prs.some((pr) => pr.reviewState === "pending" && pr.checksState === "green")) return undefined;
   return deps.readLedger !== undefined ? reviewClaimHeartbeats(liveRows, readAtMs)
     : readReviewClaimHeartbeats(deps.ledgerPath, liveRows, readAtMs);
 }
