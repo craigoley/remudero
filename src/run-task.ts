@@ -1604,7 +1604,8 @@ import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repai
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, lineageRisk, lineageWorkerArgs, withLineageWorktree, withStagedFork,
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageWorkerArgs, withLineageWorktree,
+  withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
@@ -14458,10 +14459,13 @@ function fixLineageProductionInput(): FixLineagePorts {
   const preparedCases = new WeakMap<FixLineageCase, {
     source: string; base: string; view: RestPullRow; destination: ReturnType<typeof planDestinationRepository>;
   }>();
+  // W1-T4615: each arm's assignment is receipted like every auxiliary worker's; for the memory budget an arm is a fix worker.
+  const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawnWorker);
   const spawnPinned: typeof spawnWorker = (args) => {
     const activeConfig = args.config ?? config();
-    return spawnWorker({
-      ...args, env: { ...args.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
+    return receiptedSpawn({
+      ...args, workerClass: args.workerClass ?? "fix",
+      env: { ...args.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
       config: args.mountProvider === "codex"
         ? { ...activeConfig, workerProviders: { ...activeConfig.workerProviders, codexModel: args.model } }
         : activeConfig,
@@ -14525,7 +14529,7 @@ function fixLineageProductionInput(): FixLineagePorts {
         validateWorkerSettingsFile(settingsFile);
         const mount = mountFor(prepared);
         const result = await withStagedFork(request, dir, () => spawnPinned({
-          ...lineageWorkerArgs(request, dir), config: config(), settingsFile,
+          ...lineageWorkerArgs(request, dir), tools: [...LINEAGE_ARM_TOOLS], config: config(), settingsFile,
           permissionMode: "bypassPermissions", effort: mount.effort, maxTurns: mount.maxTurns,
           maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
           runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,

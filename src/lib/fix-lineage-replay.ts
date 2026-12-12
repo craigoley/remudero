@@ -5,7 +5,6 @@ import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 import { WORKER_PROVIDER_IDS, isWorkerProviderId, type WorkerProviderId } from "./config.js";
 import { metCriteriaForFix } from "./fix-self-check.js";
-import { execFileLoopBounded } from "./loop-bounded-child.js";
 import { mcnemarExact } from "./paired-trial.js";
 import { DEFAULT_RISK, type TaskRisk } from "./plan.js";
 import { renderFixPrompt, type FixReviewFinding } from "./prompt-render.js";
@@ -13,6 +12,7 @@ import { replayOptIn } from "./replay-harness.js";
 import { unmetReviewCriteria, type CriterionVerdict } from "./review.js";
 import { evaluatorModel } from "./reviewer-calibration.js";
 import { shadowProviderOf, shadowReviewArgs } from "./review-shadow-pairs.js";
+import { execFileRouted } from "./spawn-helper.js";
 import { withTempDir } from "./tmp.js";
 import { cacheTokenLedgerFields, linkWorktreeNodeModules, type SpawnWorkerArgs, type TokenUsage, type WorkerResult } from "./worker.js";
 import { systemClock, type Clock } from "./clock.js";
@@ -139,7 +139,7 @@ export async function withLineageWorktree<T>(source: string, trial: FixLineageCa
     const dir = join(root, "repos", trial.repo);
     mkdirSync(dirname(dir), { recursive: true });
     const git = (args: string[]) => hostWorktreeGitAsync(dir, args);
-    await execFileLoopBounded("git", ["clone", "--shared", "--no-checkout", "--", source, dir], {
+    await execFileRouted("git", ["clone", "--shared", "--no-checkout", "--", source, dir], {
       cwd: root, encoding: "utf8", timeout: 60_000,
       env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
     });
@@ -223,11 +223,14 @@ export async function withStagedFork<T>(request: LineageArmRequest, cwd: string,
   }
 }
 
+/** Every arm's tool bound: it reads and edits its sealed worktree and nothing else (no shell, no web). */
+export const LINEAGE_ARM_TOOLS = Object.freeze(["Read", "Grep", "Glob", "Edit", "Write"] as const);
+
 export function lineageWorkerArgs(request: LineageArmRequest, cwd: string):
 Pick<SpawnWorkerArgs, "cwd" | "prompt" | "model" | "mountProvider" | "tools" | "sandboxIntent" | "env" | "continuation" | "resumeSessionId" | "forkSession"> {
   return {
     cwd, prompt: request.prompt, model: request.pin.model, mountProvider: request.pin.provider,
-    tools: ["Read", "Grep", "Glob", "Edit", "Write"],
+    tools: [...LINEAGE_ARM_TOOLS],
     // The Codex adapter's disposable workspace profile has no allowed network domains.
     sandboxIntent: "disposable-review",
     env: { GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
