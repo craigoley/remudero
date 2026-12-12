@@ -64,13 +64,14 @@ usage:
   rmd board [--repo <owner/repo> ...]   # Print what is open, and what is red, across every fleet repository.
   rmd repair-ladder [--json]   # Report the repair ladder's live state and price each paid fallback rung; changes nothing.
   rmd triage-outcomes [--json]   # Count the triage lane's terminal outcomes per provider and model; routes nothing.
-  rmd census-membership [--base <ref>] [--files]   # Name the population-walking census suites this diff enters.
-  rmd caller-sweep <symbol> [<symbol>...] [--files]   # Name the suites reachable from a changed symbol, including through its src/ callers.
+  rmd census-membership [--base <ref>] [--files]   # List census suites affected by this diff.
+  rmd caller-sweep <symbol> [<symbol>...] [--files]   # List test suites reachable from a symbol.
   rmd ci-learning [--days N] [--force]   # Stage a marked, parked shard for each repaired CI failure in the window.
-  rmd rule-efficacy [--no-escalate]   # Report each rule's post-citation repeat-incident rate over the ledger union.
-  rmd coverage-improve [--lcov <path> | --from-ci]   # File one feedback entry ranking src/ files by uncovered branches (85-90% band).
-  rmd verdict-calibration   # Join armed-merge review verdicts to post-merge revert/follow-up-fix rates.
-  rmd autonomy-rate   # Report the zero-touch merge rate over every Remudero-Task-trailer merge.
+  rmd rule-efficacy [--no-escalate]   # Count repeat incidents after each rule citation.
+  rmd coverage-improve [--lcov <path> | --from-ci]   # File feedback ranking files by uncovered branches.
+  rmd verdict-calibration   # Compare review verdicts with revert and fix rates.
+  rmd autonomy-rate   # Report the zero-touch merge rate for filed tasks.
+  rmd fix-lineage-replay --since <iso> [--task <id>]... --confirm-spend | --readout   # Compare first-strike fix lineages.
   rmd replay-goldens --confirm-spend --ledger <path> [--limit N] [--models a,b]   # Replay goldens and compare two Codex models on graded pairs.
   rmd skill-eval <proposal-id> --confirm-spend   # Attempt a staged skill draft with and without it on held-out tasks; record the verdict.
   rmd procedures [--days <n>] [--json]   # Report which tool-call steps clean merged runs repeat, per task type, against repaired runs.
@@ -650,7 +651,7 @@ W1-T3547: folds the rows the triage lane already writes (triage.start, triage.sy
 
 ### `rmd census-membership`
 
-Name the population-walking census suites this diff enters.
+List census suites affected by this diff.
 
 ```
 rmd census-membership [--base <ref>] [--files]
@@ -660,7 +661,7 @@ W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to gi
 
 ### `rmd caller-sweep`
 
-Name the suites reachable from a changed symbol, including through its src/ callers.
+List test suites reachable from a symbol.
 
 ```
 rmd caller-sweep <symbol> [<symbol>...] [--files]
@@ -680,7 +681,7 @@ W1-T2959/W1-T3542: the daily learning rung over `ci-failures`' corpus. The check
 
 ### `rmd rule-efficacy`
 
-Report each rule's post-citation repeat-incident rate over the ledger union.
+Count repeat incidents after each rule citation.
 
 ```
 rmd rule-efficacy [--no-escalate]
@@ -690,7 +691,7 @@ W1-T418: the corpus repeat-incident rate — for each rule in lib/rule-efficacy.
 
 ### `rmd coverage-improve`
 
-File one feedback entry ranking src/ files by uncovered branches (85-90% band).
+File feedback ranking files by uncovered branches.
 
 ```
 rmd coverage-improve [--lcov <path> | --from-ci]
@@ -700,7 +701,7 @@ W1-T470/W1-T2661 tier two of the absolute coverage gate: when branch coverage (r
 
 ### `rmd verdict-calibration`
 
-Join armed-merge review verdicts to post-merge revert/follow-up-fix rates.
+Compare review verdicts with revert and fix rates.
 
 ```
 rmd verdict-calibration
@@ -710,13 +711,23 @@ W1-T424: the correctness join — joins every armed merge's ledgered review verd
 
 ### `rmd autonomy-rate`
 
-Report the zero-touch merge rate over every Remudero-Task-trailer merge.
+Report the zero-touch merge rate for filed tasks.
 
 ```
 rmd autonomy-rate
 ```
 
 W1-T437: the QUANTITY figure beside W1-T424's correctness join — the zero-touch merge rate over every Remudero-Task-trailer-bearing merge on the read git history (lib/autonomy.ts's zeroTouchMergeRate, over the ledger UNION, never the live file alone), classifying each merge zero-touch (auto-armed, zero fix-rung strikes, no reframe, no operator note, no capped override, no fix-rung human evidence) or human-touched, NAMING every touch that fired — split by verdict class (full PASS / keyword floor / degraded arm / unclassified) so the class split shows where the next ratchet notch is safe. Prints the current decideAutoMergeArm arming posture beside the measured rate — proposes no policy change. Zero archive files matched under the state dir reports the whole window UNMEASURED, naming the reason, never a rate computed from the live ledger file alone. HOST-SIDE ONLY: the ledger lives on the daemon host, so this is meaningless off-host. READ-ONLY: files nothing, proposes nothing.
+
+### `rmd fix-lineage-replay`
+
+Compare first-strike fix lineages.
+
+```
+rmd fix-lineage-replay --since <iso> [--task <id>]... --confirm-spend | --readout
+```
+
+Replay first-strike fixes in disposable worktrees and judge each local head with a pinned semantic shadow review. Runs require measured provider headroom and --confirm-spend. --readout prints paired verdicts, exact McNemar p-values, and median tokens, cost, and wall time.
 
 ### `rmd replay-goldens`
 
