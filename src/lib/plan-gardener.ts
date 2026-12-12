@@ -378,7 +378,8 @@ function prBody(actions: PlanGardenAction[], shards: Map<string, string>): strin
     ...actions.flatMap((a) => {
       const proof = planGardenProof(a, shards.get(a.target)!);
       return [
-        `- claim: the gardener's ${a.class} of ${a.target} is written in its shard${a.landingCommit ? ` with landing commit ${a.landingCommit}` : ""}`,
+        // The landing commit is named in the action line above; only the comment marker holds it, which no proof may grep.
+        `- claim: the gardener's ${a.class} of ${a.target} is written in its shard`,
         `  proof: ${proof}`,
         ...(a.landingCommit ? [`- claim: ${a.target} is done`, `  proof: ${proof}`] : []),
       ];
