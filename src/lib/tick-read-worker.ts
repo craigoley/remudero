@@ -2658,9 +2658,10 @@ export function* openPrViewSteps(
   if (needsOpsContract) {
     try {
       opsContractCatalog = yield* step(() => io.opsCatalog!());
-    } catch (error) {
-      // An unread catalog leaves the public-plan read, so the contract reads as before; the attempt row names it.
-      deps.log?.("sweep.review_reuse.ops_catalog_unread", { error: String((error as Error)?.message ?? error) });
+    } catch {
+      // An unread catalog collapses to today's public-plan read: the body contract, a full review, and the
+      // attempt row's reuse_refused "contract" names it. The remedy is the same as a refused snapshot's.
+      opsContractCatalog = undefined;
     }
   }
   const opsContractPlan = opsContractCatalog?.outcome === "ok" ? opsContractCatalog.plan : undefined;

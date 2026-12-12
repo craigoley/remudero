@@ -63,14 +63,12 @@ function fixture(opts: { mainPlan?: Plan; posted?: boolean } = {}) {
     if (path.includes("/git/ref/heads/main")) return { object: { sha: "c".repeat(40) } };
     assert.fail(`unexpected GitHub read: ${path}`);
   };
-  const logged: string[] = [];
   return {
-    ledgerPath, reviewed, logged,
+    ledgerPath, reviewed,
     deps: {
       fetchAsync: async (args: string[]) => fetch(args),
       requiredContexts: () => ["ci"], readCiGateRequired: () => ["ci"], fetchCiFailureEvidence: () => [],
       readMainPlan: () => opts.mainPlan ?? EMPTY,
-      log: (step: string) => void logged.push(step),
     },
     rows: () => readFileSync(ledgerPath, "utf8").trim().split("\n").filter(Boolean).map((row) => JSON.parse(row)),
     cleanup: () => rmSync(root, { recursive: true, force: true }),
@@ -108,17 +106,12 @@ test("W1-T16784 criterion 2: invariant:public-and-unread-unchanged — a public 
     } as never);
   } finally { fresh.cleanup(); }
   // An unread catalog (a throw, or a refused snapshot) leaves the body's contract, as before: a full review.
-  for (const { read, named } of [
-    { read: () => { throw new Error("ops read refused"); }, named: 1 },
-    { read: () => ({ ...opsSnapshot([]), outcome: "refused" }), named: 0 },
-  ]) {
+  for (const read of [() => { throw new Error("ops read refused"); }, () => ({ ...opsSnapshot([]), outcome: "refused" })]) {
     const f = fixture();
     try {
       const [view] = await buildOpenPrViewsAsync("o", "r", f.ledgerPath, { ...f.deps, readOpsCatalog: read } as never);
       assert.notEqual(view.currentContractDigest, f.reviewed);
       assert.equal(reviewReuseVerdict(view).kind, "full-review");
-      assert.equal(f.logged.filter((step) => step === "sweep.review_reuse.ops_catalog_unread").length, named,
-        "a thrown read is named; a refused snapshot carries its own outcome");
     } finally { f.cleanup(); }
   }
 });
