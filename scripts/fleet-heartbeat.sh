@@ -1865,8 +1865,27 @@ fi
 #
 # Since boot (2026-12-11): the same counts over only the rows written since the daemon's newest boot, so a
 # fix's effect reads off the beat within hours of the restart that deploys it, not once 100 new proposals
-# have pushed every older one out of the window.
-DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 1000 | LC_ALL=C awk -v boot="${DAEMON_BOOT_TS:-}" '
+# have pushed every older one out of the window. Compaction keeps only the newest 200 account rows live
+# (MAX_RETAINED_LINES_PER_STEP), so the since-boot sums also read each rotation whose stamp (its newest
+# row, compactedArchiveName) is not before the boot; those rows count toward the since-boot keys only.
+# Compaction drops the oldest first, so a live file whose oldest account row predates the boot needs none.
+draft_boot_archived_accounts() {
+  [ -n "${DAEMON_BOOT_TS:-}" ] || return 0
+  local _f _n _oldest
+  _oldest="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | head -n 1 | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
+  { [ -z "$_oldest" ] || [ "$_oldest" \< "$DAEMON_BOOT_TS" ]; } && return 0
+  for _f in "${RMD_ROOT}/state/"ledger.*.ndjson "${RMD_ROOT}/state/"ledger.*.ndjson.gz; do
+    [ -e "$_f" ] || continue
+    _n="${_f##*/}"
+    case "$_n" in
+      ledger.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9]Z.ndjson*)
+        [ "${_n:7:10}T${_n:18:2}:${_n:21:2}:${_n:24:2}" \< "${DAEMON_BOOT_TS:0:19}" ] && continue ;;
+    esac
+    case "$_f" in *.gz) gzip -dc "$_f" 2>/dev/null ;; *) cat "$_f" 2>/dev/null ;; esac |
+      grep -aF '"step":"inbox.draft_account"' | sed 's/^/A /'
+  done
+}
+DRAFT_QUALITY="$({ draft_boot_archived_accounts; grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null | tail -n 1000; } | LC_ALL=C awk -v boot="${DAEMON_BOOT_TS:-}" '
   function num(row, key,   m) {
     if (!match(row, "\"" key "\":-?[0-9.eE+-]+")) return 0
     m = substr(row, RSTART, RLENGTH); sub(/^[^:]*:/, "", m); return m + 0
@@ -1891,18 +1910,20 @@ DRAFT_QUALITY="$(grep -aF '"step":"inbox.draft_account"' "$LEDGER" 2>/dev/null |
       v = parts[i]; sub(/.*":/, "", v); into[name] += v + 0
     }
   }
-  { rows[NR] = $0 }
+  { if (substr($0, 1, 2) == "A ") { archived[NR] = 1; rows[NR] = substr($0, 3) } else rows[NR] = $0 }
   END {
     for (r = NR; r >= 1; r--) {
       row = rows[r]
       if (!match(row, /"ts":"[^"]*"/)) continue
       ts = substr(row, RSTART + 6, RLENGTH - 7)
       key = str(row, "proposal_id"); input = str(row, "draft_input_key")
-      if (boot != "" && ts >= boot) {
+      if (boot != "" && ts >= boot && !(row in bootrow)) {
+        bootrow[row] = 1
         if (!(key in bootseen)) { bootseen[key] = 1; bootn++ }
         bootrelints += num(row, "relints")
         if (row ~ /"tokens":/) { bootpriced += num(row, "attempts"); bootcost += num(row, "cost_usd"); boottokens += num(row, "tokens") }
       }
+      if (r in archived) continue
       if (!(key in seen)) {
         if (n == 100) continue
         seen[key] = 1; newest[key] = input; n++

@@ -170,6 +170,17 @@ test("the beat publishes redrafts, cost and tokens per attempt, and the index mo
   assert.equal(field(published, "draft_quality_boot_tokens_per_attempt"), "200000");
   assert.equal(field(published, "draft_quality_boot_index_mode"), "topk");
 
+  const rotated = runBeat({ ledger: ledger.slice(2), rotations: {
+    "ledger.2026-12-11T12-30-00-000Z.ndjson.gz": [ACCOUNT("2026-12-11T12:30:00.000Z",
+      { attempts: 3, relints: 2, first_try_clean: false, cost_usd: 0.3, tokens: 900_000 }), ledger[3]!],
+    "ledger.2026-12-11T10-30-00-000Z.ndjson": [ACCOUNT("2026-12-11T09:00:00.000Z", { attempts: 5, cost_usd: 9, tokens: 1 }), ledger[0]!, ledger[1]!],
+  } }).published;
+  assert.equal(field(rotated, "draft_quality_boot_proposals"), "3", "a post-boot draft compacted out of the live file still counts, once");
+  assert.equal(field(rotated, "draft_quality_boot_redrafts_per_proposal"), "1.00");
+  assert.equal(field(rotated, "draft_quality_boot_cost_per_attempt_usd"), "0.0733", "$0.44 over 6 attempts since the boot");
+  assert.equal(field(rotated, "draft_quality_boot_tokens_per_attempt"), "250000");
+  assert.equal(field(rotated, "draft_quality_proposals"), "2", "control: archived rows stay out of the 100-proposal window");
+
   const stale = runBeat({ ledger: ledger.slice(0, 3) }).published;
   assert.equal(field(stale, "draft_quality_boot_proposals"), "0", "a boot with no draft since publishes zero proposals");
   assert.equal(field(stale, "draft_quality_boot_cost_per_attempt_usd"), undefined, "and no rate, never 0");
