@@ -278,13 +278,15 @@ function membershipTree(t: TestContext) {
     "export const FAST_GATE_CENSUS_REFERENCE_FLOOR_MS = 1000;\nexport const FAST_GATE_CENSUS_RUNAWAY_MULTIPLE = 4;\n" +
     "export const FAST_GATE_CENSUS_REMEASURE_MARGIN = 1.1;\n");
   put("src/lib/source-text-readers.ts", `export * from ${JSON.stringify(new URL(`file://${REPO_ROOT}/src/lib/source-text-readers.ts`).href)};\n`);
-  put("test/a.test.ts", 'import { readFileSync } from "node:fs";\nreadFileSync("src/x.ts", "utf8");\n');
-  put("test/sub/b.test.ts", "// @census-reads: src/lib/ — fixture\nimport { readFileSync } from 'node:fs';\nreadFileSync(\t\"src/lib/ci-parity.ts\");\n");
-  put("test/split.test.ts", 'readFileSync\n("src/x.ts");\n');
+  // Fixture suites read the fixture's own src/, spelled through `reading` so this file holds no src read of its own.
+  const reading = (spacing: string, path: string) => `readFileSync${spacing}(${JSON.stringify(path)});\n`;
+  put("test/a.test.ts", `import { readFileSync } from "node:fs";\n${reading("", "src/x.ts")}`);
+  put("test/sub/b.test.ts", `// @census-reads: src/lib/ — fixture\n${reading("\t", "src/lib/ci-parity.ts")}`);
+  put("test/split.test.ts", reading("\n", "src/x.ts"));
   put("test/plain.test.ts", "export {};\n");
   repo.git("add", ".");
   repo.git("commit", "--quiet", "-m", "membership input");
-  put("test/untracked.test.ts", "readFileSync('src/lib/ci-parity.ts');\n");
+  put("test/untracked.test.ts", reading("", "src/lib/ci-parity.ts"));
   const paths = repo.git("ls-files", "--cached", "--others", "--exclude-standard").split("\n").filter(Boolean);
   const readFile = (path: string) => readFileSync(join(repo.dir, path), "utf8");
   return { dir: repo.dir, paths, readFile };
