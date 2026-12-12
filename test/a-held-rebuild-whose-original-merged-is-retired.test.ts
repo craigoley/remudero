@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import type { Task } from "#src/lib/plan.js";
 import { applyPlanActions, retirementCandidates, type PlanInventory } from "#src/lib/plan-gardener.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const SHA = "0123456789abcdef";
 const PR = "https://github.com/acme/remudero/pull/7";
@@ -64,7 +65,7 @@ test("W1-T16657 criterion 2: only a moot rebuild retires", () => {
 });
 
 test("W1-T16657 criterion 3: applying the action writes the record blocked and withdrawn, without its needs_input", () => {
-  const dir = mkdtempSync(join(tmpdir(), "held-rebuild-"));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}held-rebuild-`));
   try {
     const rel = "plan/tasks.d/W1-T2-redo.yaml";
     mkdirSync(join(dir, "plan/tasks.d"), { recursive: true });
