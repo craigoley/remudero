@@ -1672,15 +1672,14 @@ export const VERB_REGISTRY_FILES: readonly string[] = [
   "docs/cli-reference.md",
   "test/help-renders-a-summary-not-a-paragraph.test.ts",
 ];
-const VERB_ADD_CUE_RE = /\b(?:add|adds|adding|new|introduc\w*|regist\w*|ship|ships)\b[^.\n]{0,60}\b(?:verb|subcommand|command|COMMANDS)\b/i;
-const VERB_NAMED_RE = /\brmd\s+[a-z][a-z0-9-]*|\bCOMMANDS\b/;
-const VERB_NOT_NEW_RE = /\b(?:flag|option|argument)s?\b/i;
-
 /** True when one sentence of the task text says it adds a verb: an add cue beside a verb noun, and the
  *  sentence names an `rmd <verb>` or COMMANDS. A sentence about a flag or option is not a new verb. */
 function textAddsVerb(text: string): boolean {
+  const addCue = /\b(?:add|adds|adding|new|introduc\w*|regist\w*|ship|ships)\b[^.\n]{0,60}\b(?:verb|subcommand|command|COMMANDS)\b/i;
+  const verbNamed = /\brmd\s+[a-z][a-z0-9-]*|\bCOMMANDS\b/;
+  const notNew = /\b(?:flag|option|argument)s?\b/i;
   return text.split(/(?<=[.!?])\s+|\n+/).some((sentence) =>
-    VERB_ADD_CUE_RE.test(sentence) && VERB_NAMED_RE.test(sentence) && !VERB_NOT_NEW_RE.test(sentence));
+    addCue.test(sentence) && verbNamed.test(sentence) && !notNew.test(sentence));
 }
 
 export function verbRegistryFilesViolations(task: Task): LintViolation[] {
