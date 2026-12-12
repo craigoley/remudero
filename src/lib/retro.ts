@@ -3144,7 +3144,7 @@ export type FollowupRouteOutcome =
   | {
       candidate: FollowupCandidate;
       routed: false;
-      arm: "title-dedup" | "type-not-plan-shaped" | "self-referential" | "dispatch-only" | "settled-question";
+      arm: "title-dedup" | "type-not-plan-shaped" | "self-referential" | "dispatch-only" | "settled-question" | "record-lookup";
       reason: string;
     };
 
@@ -3188,6 +3188,26 @@ function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined 
   if (!DISPATCH_ONLY_MARKERS.some((re) => re.test(candidate.text))) return undefined;
   if (NAMES_REAL_WORK_MARKERS.some((re) => re.test(candidate.text))) return undefined;
   return candidate.taskId;
+}
+
+// W1-T15703, record-lookup refusal: about thirty filed tasks asked only "Locate the W1-T<n> record", a lookup
+// findTaskInCatalogs (src/lib/task-lookup.ts) already answers across both catalogs. Decline only one task id, a locate
+// or recover verb, a record noun, and no other action verb; anything else routes, so real work is never declined.
+
+const TASK_ID_MENTION = /\bW1-T\d+\b/g;
+const LOCATE_VERB = /\b(?:locat(?:e|es|ed|ing)|recover(?:s|ed|ing)?)\b/i;
+const RECORD_NOUN = /\b(?:records?|yaml|shard|acceptance criteria|catalog)\b/i;
+/** Any of these makes the entry more than a lookup, so it routes. Reporting verbs (record, report, name, write down)
+ *  only say where the answer goes and do not count. */
+const OTHER_ACTION_VERBS =
+  /\b(?:implement|build|fix|add|remove|delete|change|modify|update|rewrite|refactor|re-?verify|verify|re-?run|run|retract|rebase|merge|push|re-?file|file|open|close|dispatch|re-?land|land|test|check|audit|measure|compare|replay|patch|wire|move|migrate|port|split|amend|edit|draft|create|ship|deploy|restore|revert)\b/i;
+
+/** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
+function recordLookupReferent(text: string): string | undefined {
+  const ids = new Set(text.match(TASK_ID_MENTION) ?? []);
+  if (ids.size !== 1) return undefined;
+  if (!LOCATE_VERB.test(text) || !RECORD_NOUN.test(text) || OTHER_ACTION_VERBS.test(text)) return undefined;
+  return [...ids][0];
 }
 
 // W1-T2645, settled-question refusal: fourth recurrence of the yaml-status dispatch misdiagnosis.
@@ -3253,7 +3273,8 @@ export function followupProposalId(candidate: FollowupCandidate): string {
 
 /** Route harvested follow-ups through inbox.ts's single writer, `updateProposalRegistry`.
  * Named refusal arms: title-dedup (harvest), type-not-plan-shaped ({@link FOLLOWUP_TYPE_ROUTES}),
- * settled-question (before drafting; W1-T2645), self-referential (W1-T2617), dispatch-only (W1-T2613).
+ * settled-question (before drafting; W1-T2645), dispatch-only (W1-T2613), record-lookup (W1-T15703),
+ * self-referential (W1-T2617).
  * Always use `evidenceAnchors: []`: free prose supplies attribution ids in the summary, never
  * fabricated grep evidence. {@link followupProposalId} makes repeated publication idempotent. */
 export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: FollowupRegistryDeps & {
@@ -3308,6 +3329,20 @@ export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: Followu
           `follow-up work worded outside this arm's action-verb list (re-run/verify/close/` +
           `check/audit) is wrongly declined here, right alongside every entry it declines ` +
           `correctly.`,
+      });
+      continue;
+    }
+    const lookupId = recordLookupReferent(candidate.text);
+    if (lookupId !== undefined) {
+      // Never the record's content: ops-catalog records are private, and the registry is not.
+      outcomes.push({
+        candidate,
+        routed: false,
+        arm: "record-lookup",
+        reason:
+          `text asks only to locate ${lookupId}'s task record: one task id, a locate or recover verb and no other ` +
+          `action verb. findTaskInCatalogs (src/lib/task-lookup.ts) answers that across both catalogs, so a ` +
+          `proposal would only queue a lookup as work (W1-T15703).`,
       });
       continue;
     }
