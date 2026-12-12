@@ -935,6 +935,28 @@ host: Pick<ParkedPrHost, "readTaskShard">): Promise<ParkedPrFacts> {
     ...(designHoldChecks.length > 0 ? { designHoldChecks } : {}) };
 }
 
+/**
+ * W1-T16226: the paths a split's held follow-up would declare that the pull request itself changes. The held follow-up
+ * carries its parent task's `files:` (heldTaskFiles), and dispatch builds no task whose paths an open pull request
+ * holds, so an overlapping follow-up waits on the very pull request that waits on it. Empty when the overlap cannot be
+ * known: no task file, no `files:`, or no reader of the pull request's paths. The split is then judged as before.
+ */
+async function splitFollowUpOverlap(pr: ParkedPrSubject, host: ParkedPrHost): Promise<string[]> {
+  if (pr.taskId === undefined || host.readPrFiles === undefined) return [];
+  try {
+    const read = await host.readTaskShard(pr.taskId);
+    if (read.outcome !== "read") return [];
+    const files = taskOfText(read.shard.text, pr.taskId)?.files;
+    if (!Array.isArray(files) || files.length === 0) return [];
+    const touched = new Set(await host.readPrFiles(pr.prUrl));
+    return files.filter((path): path is string => typeof path === "string" && touched.has(path)).sort();
+  } catch {
+    // deliberate: an unreadable task file or diff is no evidence of overlap, so the split is judged as before W1-T16226,
+    // and takeParkedPrRemedy reads the task file again and records its own refusal if it fails there too.
+    return [];
+  }
+}
+
 /** The disposition and blocker the pull request goes on with once `remedy` is taken. PURE. */
 function parkedPrAnswer(remedy: ParkedPrRemedy, facts: ParkedPrFacts): Pick<ParkedPrSweepOutcome, "disposition" | "blocker"> {
   const fixableUnmet = facts.unmetCriteria.some(c => !c.needsInput);
@@ -959,6 +981,21 @@ function parkedPrAnswer(remedy: ParkedPrRemedy, facts: ParkedPrFacts): Pick<Park
 export async function actOnParkedPr(pr: ParkedPrSubject, decision: ParkedPrDecision, facts: ParkedPrFacts,
   ledger: readonly Record<string, unknown>[], host: ParkedPrHost, ctx: ParkedPrContext,
   spent: readonly ParkedPrRemedy[] = []): Promise<ParkedPrSweepOutcome> {
+  // W1-T16226: a held follow-up that declares a path this pull request changes cannot dispatch while the pull request is
+  // open, so a split would hold both sides (wreckterra #63, three days). The split is not taken; the pull request is
+  // closed and rebuilt, the remedy for a pull request no part of which can merge.
+  const overlap = decision.remedy === "split-follow-up" ? await splitFollowUpOverlap(pr, host) : [];
+  if (overlap.length > 0) {
+    const nowSpent = [...spent, "split-follow-up" as const];
+    const next: ParkedPrDecision | undefined = !nowSpent.includes("close-and-rebuild")
+      ? { remedy: "close-and-rebuild", inputCriteria: decision.inputCriteria,
+        reason: `the held follow-up of ${pr.taskId} would declare ${overlap.length} path(s) this pull request changes ` +
+          `(${overlap.join(", ")}), so it could not dispatch while the pull request is open and the split would hold ` +
+          "both; the pull request is closed and rebuilt as a held task (W1-T16226)" }
+      : parkedPrRemedy(facts, nowSpent);
+    return next !== undefined ? actOnParkedPr(pr, next, facts, ledger, host, ctx, nowSpent)
+      : askPerson(pr, facts, ledger, ctx, ctx.observed);
+  }
   if (ctx.observed !== undefined && decision.remedy === "fix-on-pr" && parkedPrAnswer("fix-on-pr", facts).disposition === "wait" &&
       parkedPrUnchanged(ledger, pr, ctx.cause, ctx.observed)) {
     const nowSpent = [...spent, "fix-on-pr" as const];
