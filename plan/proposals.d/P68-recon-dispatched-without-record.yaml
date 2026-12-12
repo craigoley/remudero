@@ -5,6 +5,9 @@
 # R123: 16 tasks' recon follow-ups (W1-T15591, W1-T16242, W1-T16243, W1-T16295, W1-T16312, W1-T16313, W1-T16237,
 # W1-T16276, W1-T16238, W1-T15500, W1-T15495, W1-T16311, W1-T11225, W1-T15776, W1-T16299, W1-T16293) report the
 # brief's `tasks.d/` path absent.
+# R125: W1-T15909, W1-T13375, W1-T16050, W1-T13382, W1-T13558 and wt-sbx-24 report the brief's `tasks.d/` path absent.
+# src/lib/ops-catalog-source.ts labels ops-catalog blobs `tasks.d/<path>` (root-relative), the path the workers cannot find,
+# so the brief names an ops-catalog record the worktree never mounts.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
