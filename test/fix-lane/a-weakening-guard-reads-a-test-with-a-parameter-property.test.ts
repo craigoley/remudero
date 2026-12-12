@@ -153,7 +153,7 @@ test("W1-T16627 criterion 2: a changed expected value in a test with a parameter
 
   put(withChangedValue);
   assert.match(String(await read()), /new Refusal\(2\)\.code, 2/);
-  assert.deepEqual(unread, []);
+  assert.equal(unread.length, 0);
   // A round that adds the first parameter property changes no expected value.
   repo.git("checkout", "-q", "--", path);
   repo.git("checkout", "-q", "main");
@@ -167,7 +167,7 @@ test("W1-T16627 criterion 2: a changed expected value in a test with a parameter
   const adds = await readExpectationRewriteRefusal(
     (args) => hostWorktreeGitAsync(repo.dir, args), repo.dir, plainBase, undefined, [], (error) => unread.push(error));
   assert.equal(adds, undefined);
-  assert.deepEqual(unread, []);
+  assert.equal(unread.length, 0);
 });
 
 test("W1-T16627 criterion 3: a round changing only a comment or a type annotation is refused by neither guard", async (t) => {
@@ -193,5 +193,5 @@ test("W1-T16627 criterion 3: a round changing only a comment or a type annotatio
   const unread: string[] = [];
   assert.equal(await readExpectationRewriteRefusal(
     (args) => hostWorktreeGitAsync(repo.dir, args), repo.dir, base, undefined, [], (error) => unread.push(error)), undefined);
-  assert.deepEqual(unread, []);
+  assert.equal(unread.length, 0);
 });
