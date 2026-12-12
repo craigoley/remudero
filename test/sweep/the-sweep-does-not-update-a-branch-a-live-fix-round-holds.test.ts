@@ -103,11 +103,12 @@ function behindPr(behindBy = 17): { pr: OpenPrView; behindBy: number } {
   } };
 }
 
-async function fullSweep(w: ReturnType<typeof world>, pr: OpenPrView, behindBy: number) {
+async function fullSweep(w: ReturnType<typeof world>, pr: OpenPrView, behindBy: number, armedRatchet = false) {
   const deps: SweepDeps = {
     ...w.deps, arm: () => {}, close: () => {}, dispatchFix: () => {}, escalate: () => {},
     behindMainByPr: new Map([[pr.prNumber, behindBy]]),
     baseChangedFilesByPr: new Map<number, BaseChangedFiles>([[pr.prNumber, { files: [FILE], truncated: false }]]),
+    ...(armedRatchet ? { readMainTip: () => "main-2", readMergedRatchets: async () => ({ ...CROSSING, mainSha: "main-2" }) } : {}),
   };
   await runSweep([pr], deps, POLICY);
 }
@@ -173,6 +174,16 @@ test("W1-T16666 criterion 1: a live fix round's branch is not updated at any ref
   const w = world(t, { claim: true });
   await armedRejudge(w);
   assert.equal(w.rows.filter((r) => r.step === "sweep.ratchet_judge.decided").length, 0);
+
+  // A full pass can select this armed head in the re-judge and again in the ordinary refresh slot.
+  // The second path uses the pass-start snapshot, so its dedupe must see the first path's new row.
+  const combined = world(t, { claim: true });
+  combined.rows.push({ run_id: SWEEP_RUN, task_id: TASK, step: "automerge.armed", pr_url: PR_URL, pr_number: PR });
+  await fullSweep(combined, { ...behindPr().pr, autoMergeArmed: true }, 17, true);
+  assert.deepEqual(combined.updated, [], "both selected refresh paths remain held");
+  const combinedRows = refreshRows(combined.rows).filter((r) => r.step === FIX_ROUND_REFRESH_HOLD_STEP);
+  assert.equal(combinedRows.length, 1, "the same pass writes one hold row for its PR and head");
+  assert.equal(combinedRows[0]?.source, "armed_ratchet_rejudge", "the first selected path owns the diagnostic row");
 });
 
 test("W1-T16666 criterion 2: with no live round the sweep refreshes as before, and a round that ends lets the next pass refresh", async (t) => {

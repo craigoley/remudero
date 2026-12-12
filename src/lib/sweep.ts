@@ -35054,7 +35054,7 @@ export const FIX_ROUND_REFRESH_HOLD_STEP = "sweep.update_branch.skipped_fix_roun
  * an absent probe, or a claim it reads as not live, refreshes as before.
  */
 function refreshHeldByFixRound(
-  deps: Pick<SweepDeps, "fixRoundHoldsBranch" | "ledgerPath" | "runId">,
+  deps: Pick<SweepDeps, "fixRoundHoldsBranch" | "ledgerPath" | "runId" | "readLedger">,
   pr: OpenPrView,
   target: ArmedStalledPr,
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -35062,7 +35062,11 @@ function refreshHeldByFixRound(
   extra: Record<string, unknown> = {},
 ): boolean {
   if (deps.fixRoundHoldsBranch?.(pr, lines) !== true) return false;
-  if (lines.some((l) => l.step === FIX_ROUND_REFRESH_HOLD_STEP && l.pr_number === target.prNumber && l.head_sha === target.headSha)) {
+  // `lines` is the pass snapshot. An earlier refresh path in this same pass may already have
+  // appended the row, so dedupe against the ledger as it stands now.
+  lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
+  if (lines.some((l) => l.step === FIX_ROUND_REFRESH_HOLD_STEP &&
+    l.pr_number === target.prNumber && l.head_sha === target.headSha)) {
     return true;
   }
   const round = lines.findLast((l) => l.step === "fix.dispatch" && typeof l.run_id === "string" &&
