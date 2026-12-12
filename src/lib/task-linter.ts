@@ -2941,14 +2941,14 @@ export function rule15FilingViolation(task: Task): LintViolation | undefined {
 // scope guard and the dispatcher's overlap check read `files:` alone. INVARIANT only-a-created-path-is-added:
 // only the FIRST path token after `CREATES:` at the start of a design line is read, never a path mentioned later.
 
-const DESIGN_CREATES_LINE_RE = /^[ \t]*CREATES:[ \t]*(\S+)/gm;
+const DESIGN_CREATES_LINE = /^[ \t]*CREATES:[ \t]*(\S+)/gm;
 
 /** The path each design line opening with `CREATES:` names: its first token, so trailing prose on the line is ignored
  *  and a path mentioned later on the line or elsewhere in the design is never read. Surrounding quotes, backticks and
  *  closing punctuation are not part of the path; a token that is not path-shaped (a `<path>` template) is skipped. */
 export function designCreatedPaths(design: string | undefined): string[] {
   const out: string[] = [];
-  for (const m of (design ?? "").matchAll(DESIGN_CREATES_LINE_RE)) {
+  for (const m of (design ?? "").matchAll(DESIGN_CREATES_LINE)) {
     const token = m[1].replace(/^[`'"]+/, "").replace(/[`'",.;:]+$/, "");
     if (/^[\w@+./-]+$/.test(token) && !out.includes(token)) out.push(token);
   }
