@@ -74,10 +74,10 @@ test("the run-body refusal recorder preserves the producer's exact reason", () =
   assert.equal(state.reason, "commit bridge declined the worker edits");
 });
 
-test("the producer-owned helper refusal becomes a distinct terminal classification", () => {
+test("the producer-owned helper refusal becomes a distinct terminal classification", async () => {
   let refusal: string | undefined;
   const lines: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  const count = harnessCommitForShellLessWorker(
+  const count = await harnessCommitForShellLessWorker(
     {
       harnessOwnsGit: true,
       commitCount: 0,

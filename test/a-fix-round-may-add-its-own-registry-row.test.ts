@@ -72,14 +72,14 @@ test("test/a-fix-round-may-add-its-own-registry-row.test.ts", (t) => {
   }
 });
 
-test("a #9041-shaped addition passes staging and both scope filters, and records the admission", (t) => {
+test("a #9041-shaped addition passes staging and both scope filters, and records the admission", async (t) => {
   const paths = [ledger, spend];
   const dir = fixture(t, Object.fromEntries(paths.map((path) => [path, added(path)])));
   const changes = paths.map((path) => ({ path, before: sources[path], after: added(path) }));
   assert.deepEqual(scopeGuardOutOfScopeFiles(paths, declared, changes), []);
   assert.equal(fixRungScopeStandDownReason(paths, [], declared, [], [], changes), undefined);
   const rows: { step: string; extra?: Record<string, unknown> }[] = [];
-  const count = harnessCommitForShellLessWorker({
+  const count = await harnessCommitForShellLessWorker({
     harnessOwnsGit: true, commitCount: 0, report: "COMMIT_MESSAGE: fix(worker): register census rows",
     worktreePath: dir, declaredPaths: declared,
     log: (step, extra) => rows.push({ step, extra }), say: () => {},

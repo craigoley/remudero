@@ -25,10 +25,10 @@ test("W1-T3746: the retro prompt carries a coherent shell and shell-less commit 
   assert.match(prompt, /the harness commits,\n  regenerates its artifacts/);
 });
 
-test("W1-T3746: a shell-less retro report is committed by the harness bridge", () => {
+test("W1-T3746: a shell-less retro report is committed by the harness bridge", async () => {
   const calls: string[][] = [];
   const events: string[] = [];
-  const ahead = harnessCommitForShellLessWorker(
+  const ahead = await harnessCommitForShellLessWorker(
     {
       harnessOwnsGit: true,
       commitCount: 0,

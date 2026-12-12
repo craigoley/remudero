@@ -88,7 +88,7 @@ test("W1-T4467: a still-missing line commits under a subject derived from the ta
     assert.deepEqual(repo.git("show", "--name-only", "--format=", "HEAD").split("\n"), ["src/a.ts", "src/new.ts"]);
 
     const sources: unknown[] = [];
-    harnessCommitForShellLessWorker({
+    await harnessCommitForShellLessWorker({
       harnessOwnsGit: true, commitCount: 0, report: "REPORT\nCOMMIT_MESSAGE: feat(src): worker authored",
       worktreePath: repo.dir, declaredPaths: ["src/a.ts"], log: (_step, extra) => sources.push(extra?.subject_source), say: () => {},
     }, { commit: () => ({ committed: true, sha: "a", undeclared: [] }), ahead: () => 1 });

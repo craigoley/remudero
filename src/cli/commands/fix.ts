@@ -1924,7 +1924,7 @@ async function workerEditTree(worktree: string, scratch: string, candidateTree: 
 
 async function commitPartialScopeRepair(
   worktree: string, base: string, expectedBranch: string | undefined, scopePaths: readonly string[],
-  commit: (branch: string) => string | undefined,
+  commit: (branch: string) => string | undefined | Promise<string | undefined>,
   typecheckPorts: MergedTypecheckPorts = {},
   requireWholeDiff = false,
   // W1-T16028: the instrument paths this exact candidate head may carry; every other instrument path stays blocked.
@@ -1949,7 +1949,7 @@ async function commitPartialScopeRepair(
     // automatically admitted baseline cannot reach the PR branch before the scope check below.
     let installed = false;
     try {
-      const candidate = commit(candidateBranch);
+      const candidate = await commit(candidateBranch);
       if (candidate === undefined) return undefined;
       const changed = (await git(["diff", "--name-only", "--no-renames", "-z", base, candidate])).split("\0").filter(Boolean);
       const admitted = changed.some(isUngrantableInstrumentPath) ? await admitInstruments(candidate) : [];
@@ -6112,7 +6112,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T16028: instrument paths this round's exact STALE-removal judgment admitted; the harness may stage them.
     let admittedInstrumentPaths: readonly string[] = [];
     const fixLeftEdits = () => (deps.worktreeHasUncommittedChanges ?? host.worktreeHasUncommittedChanges)(opts.worktreePath);
-    const harnessCommit = (report: string, options: Pick<Parameters<typeof host.harnessCommitForShellLessWorker>[0], "subjectSource" | "derivedCommit" | "fixOutcome"> = {}, candidate?: { branch: string; base: string }) => {
+    const harnessCommit = async (report: string, options: Pick<Parameters<typeof host.harnessCommitForShellLessWorker>[0], "subjectSource" | "derivedCommit" | "fixOutcome"> = {}, candidate?: { branch: string; base: string }) => {
       const refusal = renameRefusal ?? censusCheck?.refusal?.text;
       if (refusal) {
         harnessCommitRefusalReason = refusal;
@@ -6293,8 +6293,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         admittedInstrumentPaths = verdict.admitted;
         try {
           const base = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
-          head = (await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, [], (branch) => {
-            harnessCommit(fixReport, { fixOutcome: "FIXED", derivedCommit: roundDerivedCommit() }, { branch, base });
+          head = (await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, [], async (branch) => {
+            await harnessCommit(fixReport, { fixOutcome: "FIXED", derivedCommit: roundDerivedCommit() }, { branch, base });
             return harnessCommittedSha;
           }, opts.partialRepairTypecheck, true, async (candidate) => {
             verdict = await instrumentScopeForRound(paths, { ...round, headSha: candidate });
@@ -6325,7 +6325,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const requiresCommit = !retryRefusal && (fixAction.kind === "legacy" || fixAction.kind === "commit") && staleRemoval?.head === undefined &&
       (scopeRepair?.kind !== "push-merge" || censusCheck?.refusal !== undefined || renameRefusal !== undefined);
     const firstOptions = outcomeCommitOptions();
-    let harnessCommitCount = requiresCommit ? harnessCommit(fixReport, {
+    let harnessCommitCount = requiresCommit ? await harnessCommit(fixReport, {
       ...firstOptions, derivedCommit: firstOptions.derivedCommit ?? derivedFirst,
     }) : 0;
     if (harnessCommitCount === 0 && harnessCommitRefusalReason === host.MISSING_COMMIT_MESSAGE_REASON && fixLeftEdits()) {
@@ -6368,12 +6368,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         outcome = anchoredFixOutcome(answeredReport);
         fixAction = await decideRoundAction();
         if (["legacy", "commit"].includes(fixAction.kind)) {
-          harnessCommitCount = harnessCommit(answeredReport, { subjectSource: "re-asked", ...outcomeCommitOptions(), derivedCommit: roundDerivedCommit() });
+          harnessCommitCount = await harnessCommit(answeredReport, { subjectSource: "re-asked", ...outcomeCommitOptions(), derivedCommit: roundDerivedCommit() });
         }
       } else if (asked.kind === "abandoned") {
         // W1-T8524: a re-ask that could not finish commits the edits under the derived subject; it never refuses them.
         harnessCommitRefusalReason = undefined;
-        harnessCommitCount = harnessCommit(fixReport, { ...firstOptions, derivedCommit: roundDerivedCommit() });
+        harnessCommitCount = await harnessCommit(fixReport, { ...firstOptions, derivedCommit: roundDerivedCommit() });
       }
     }
     // W1-T5544: THE PROOF-REPAIR GATE, between the commit and the push. A round that committed nothing, staged a path
@@ -6789,7 +6789,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           additionalFixCostUsd += turnResult.costUsd ?? 0;
           renameRefusal = await checkRoundRename();
           if (renameRefusal) return;
-          if (fixHarnessOwnsGit && fixLeftEdits()) (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
+          if (fixHarnessOwnsGit && fixLeftEdits()) await (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
             harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: commitSha, branch: opts.branch } : {}),
             report: workerTranscript(turnResult), worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
             acceptance: opts.task.acceptance, admitTests: admitFixTests, assignmentId: turnResult.selectionAssignmentId,
@@ -7006,8 +7006,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             const blocked = workerCommit.paths.filter(protectedScopePath);
             repair = blocked.length > 0 ? { blocked } : { head: workerCommit.head, paths: workerCommit.paths, blocked };
           } else {
-            repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, [], (branch) => {
-              harnessCommit(fixReport, { fixOutcome: "NEEDS_DESIGN", derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) },
+            repair = await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, [], async (branch) => {
+              await harnessCommit(fixReport, { fixOutcome: "NEEDS_DESIGN", derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) },
                 { branch, base });
               // The harness may admit part of a mixed diff. Leave the entire candidate private in this route.
               if (harnessCommitLeftOut.length > 0) {
@@ -7126,8 +7126,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             return undefined;
           }
           const repair = workerCommit !== undefined ? undefined
-            : await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, paths, (branch) => {
-              harnessCommit(fixReport, { ...firstOptions, derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) }, { branch, base });
+            : await commitPartialScopeRepair(opts.worktreePath, base, opts.guardRoundHead ? opts.branch : undefined, paths, async (branch) => {
+              await harnessCommit(fixReport, { ...firstOptions, derivedCommit: derivedFirst ?? derivedFixCommit(opts.task.title, opts.prUrl) }, { branch, base });
               return harnessCommittedSha;
             }, opts.partialRepairTypecheck);
           if (repair) heldPaths = repair.blocked.filter((path) => !paths.includes(path)).sort();
@@ -7421,7 +7421,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           renameRefusal = await checkRoundRename(fixHarnessOwnsGit ? undefined : "HEAD");
           if (renameRefusal) break;
           if (accepted && fixHarnessOwnsGit && fixLeftEdits()) {
-            (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
+            await (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
               harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: head, branch: opts.branch } : {}),
               report, worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
               acceptance: opts.task.acceptance, admitTests: admitFixTests, assignmentId: result.selectionAssignmentId,
