@@ -8,7 +8,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { routeFollowupsToRegistry, type FollowupCandidate, type FollowupHarvest } from "#src/lib/retro.js";
+import { parseFollowups } from "#src/lib/worker.js";
+import { mineFollowups, routeFollowupsToRegistry, type FollowupCandidate, type FollowupHarvest, type LedgerRecord } from "#src/lib/retro.js";
 import type { Proposal } from "#src/lib/inbox.js";
 
 function fakeRegistry() {
@@ -48,6 +49,10 @@ const LOCATE_ONLY = [
   candidate("Locate the W1-T14882 task YAML file in the ops catalog"),
   candidate("Locate the W1-T13459 task record in git history and record where it lives and what its acceptance criteria are"),
   candidate("Locate the missing W1-T14651 task record or establish that it has not landed"),
+  // Review round 2, class "a record noun that doubles as an action verb is still a noun mid-clause": the reviewer's
+  // probe verbatim, and its neighbour where "test" names the record's test file rather than a second action.
+  candidate("Locate the W1-T14882 task YAML file."),
+  candidate("Locate the W1-T14882 task record and its test file in the ops catalog"),
 ];
 
 test("W1-T15703 criterion 1: a locate-only research follow-up is declined by the record-lookup arm and never minted as a proposal", () => {
@@ -81,6 +86,11 @@ test("W1-T15703 criterion 3: a locate ask with a second action verb or a second 
     candidate("Locate the W1-T13459 task record and investigate why its acceptance proof fails"),
     candidate("Locate the W1-T13459 task record and file a follow-up about its missing proof"),
     candidate("Locate the W1-T13446 task record, or confirm it was never landed, and name the re-land path"),
+    // Review round 2, class "a second action worded outside any finite verb list": no denylist names these, so
+    // only an allowlist of lookup vocabulary routes them; and a verb-shaped noun opening a clause is an action.
+    candidate("Locate the W1-T13459 task record and diagnose why its acceptance proof fails"),
+    candidate("Locate the W1-T13459 task record and explain its design"),
+    candidate("Locate the W1-T13459 task record, then test its acceptance proof"),
   ];
   // Positive control in the same batch: the single-id, locate-only twin of these asks is declined, so the routing
   // above is the second id or second verb at work, not an arm that never fires.
@@ -94,6 +104,36 @@ test("W1-T15703 criterion 3: a locate ask with a second action verb or a second 
 });
 
 test("W1-T15703 criterion 4: a research follow-up with no locate-only shape still routes to the registry as before", () => {
+  // Exercise the producer named by review: src/run-task.ts:harvestFollowupsFromReport writes parseFollowups(report)
+  // verbatim as a report.followups row's `entries`, which retro then mines and routes. The parser is imported from
+  // its own module (src/lib/worker.ts) so this suite does not join the src/run-task.ts reach census. These are the
+  // extra-action shapes that must remain proposals even though they begin with a record lookup. Class (review
+  // round 2): a second action worded with any verb at all — not only one a finite list names — keeps it a proposal.
+  const extraActions = [
+    "Locate the W1-T13459 task record and investigate why its acceptance proof fails.",
+    "Locate the W1-T13459 task record and diagnose why its acceptance proof fails.",
+    "Locate the W1-T13459 task record and determine which commit dropped its acceptance proof.",
+    "Locate the W1-T13459 task record and trace where its acceptance proof stopped running.",
+  ];
+  const report = ["## Follow-ups", "", ...extraActions.map((text) => `research: ${text}`)].join("\n");
+  const entries = parseFollowups(report);
+  assert.ok(entries, "the production report parser must yield the declared follow-ups");
+  const producerRecord: LedgerRecord = {
+    run_id: "run-W1-T13459-fixture",
+    ts: "2026-12-12T00:00:00Z",
+    task_id: "W1-T13459",
+    step: "report.followups",
+    entries,
+  };
+  const produced = mineFollowups([producerRecord]);
+  assert.equal(produced.candidates.length, extraActions.length);
+  assert.match(produced.candidates[0]!.text, /investigate why its acceptance proof fails/);
+  const { outcomes: producedOutcomes, registry: producedRegistry } = route(produced.candidates);
+  assert.deepEqual(producedOutcomes.map((o) => [o.candidate.text, o.routed ? "routed" : o.arm]),
+    produced.candidates.map((c) => [c.text, "routed"]), "the extra action preserves registry routing");
+  assert.equal(producedRegistry.calls(), 1);
+  assert.equal(producedRegistry.state().length, extraActions.length);
+
   const plain = candidate("Measure how long the sweep holds a PR between its green checks and its review");
   const noId = candidate("Locate the serve views worker spawn and lifecycle code in views.ts, read-plane.worker.ts and worker-heaps.ts");
   const noRecord = candidate("Locate where W1-T14000's helper is called from the daemon loop");

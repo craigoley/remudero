@@ -3193,20 +3193,37 @@ function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined 
 // W1-T15703, record-lookup refusal: about thirty filed tasks asked only "Locate the W1-T<n> record", a lookup
 // findTaskInCatalogs (src/lib/task-lookup.ts) already answers across both catalogs. Decline only one task id, a locate
 // or recover verb, a record noun, and no other action verb; anything else routes, so real work is never declined.
+// An action-verb DENYLIST is never complete ("diagnose", "trace"...), so this is an ALLOWLIST: every word must
+// be lookup vocabulary, and a word that doubles as an action verb ("file", "test") may not open a clause.
 
 const TASK_ID_MENTION = /\bW1-T\d+\b/g;
 const LOCATE_VERB = /\b(?:locat(?:e|es|ed|ing)|recover(?:s|ed|ing)?)\b/i;
 const RECORD_NOUN = /\b(?:records?|yaml|shard|acceptance criteria|catalog)\b/i;
-/** Any of these makes the entry more than a lookup, so it routes. Reporting verbs (record, report, name, write down)
- *  only say where the answer goes and do not count. */
-const OTHER_ACTION_VERBS =
-  /\b(?:implement|build|fix|add|remove|delete|change|modify|update|rewrite|refactor|re-?verify|verify|re-?run|run|retract|rebase|merge|push|re-?file|open|close|dispatch|re-?land|land|test|check|audit|investigate|research|measure|compare|replay|patch|wire|move|migrate|port|split|amend|edit|draft|create|ship|deploy|restore|revert)\b|\b(?:and|then|to)\s+file\b/i;
+/** Reporting verbs only say where the answer goes, so they may open a clause. */
+const LOOKUP_VERBS = new Set(("locate locates located locating recover recovers recovered recovering " +
+  "report record name note establish confirm").split(" "));
+const LOOKUP_GLUE = new Set(("the a an its their it this that where what whether which is are was were has have " +
+  "had been be not never of in on at from within for by and or then to missing lives exists landed merged " +
+  "acceptance criteria criterion git ops yaml history status").split(" "));
+/** Record nouns that are also action verbs: allowed mid-clause ("task YAML file"), never right after a clause
+ *  boundary ("and file a follow-up", "then test it"), where they name a second action. */
+const VERB_SHAPED_NOUNS = new Set(
+  "records task tasks file files shard catalog design test tests proof plan entry".split(" "));
+const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":"]);
 
 /** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
 function recordLookupReferent(text: string): string | undefined {
   const ids = new Set(text.match(TASK_ID_MENTION) ?? []);
   if (ids.size !== 1) return undefined;
-  if (!LOCATE_VERB.test(text) || !RECORD_NOUN.test(text) || OTHER_ACTION_VERBS.test(text)) return undefined;
+  if (!LOCATE_VERB.test(text) || !RECORD_NOUN.test(text)) return undefined;
+  const tokens = text.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]/g) ?? [];
+  let previous = "";
+  for (const token of tokens) {
+    const known = LOOKUP_VERBS.has(token) || LOOKUP_GLUE.has(token) || CLAUSE_BOUNDARY.has(token) ||
+      (VERB_SHAPED_NOUNS.has(token) && !CLAUSE_BOUNDARY.has(previous));
+    if (!known) return undefined;
+    previous = token;
+  }
   return [...ids][0];
 }
 
