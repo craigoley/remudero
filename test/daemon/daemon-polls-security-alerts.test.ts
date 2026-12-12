@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { gzipSync } from "node:zlib";
 import { installDaemonAlertPoll, runDaemon, runDaemonAlertPoll, type DaemonAlertPollPorts, type DaemonDeps } from "#src/lib/daemon.js";
 import type { AsyncIssueGateway } from "#src/lib/escalate.js";
 import { feedbackCaptured } from "#src/lib/feedback.js";
 import { loadProposalRegistry } from "#src/lib/inbox.js";
+import { realLedgerFs } from "#src/lib/ledger-union.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -173,6 +175,20 @@ test("W1-T14551: a private engine target escalates once and captures feedback", 
   assert.equal(feedbackCaptured(f.engineRoot, FEEDBACK_ID, f.root), true, "staged for the landing sweep");
   const second = await idleTick(f, poll(ports));
   assert.deepEqual([second.polls[0]!.escalated, second.polls[0]!.captured], [0, 0]);
+});
+
+test("the alert poll reads its rotated history off the event loop and still dedups an escalation opened before a rotation", async (t) => {
+  const f = fixture(t);
+  const rotatedAt = new Date(Date.now() - 3_600_000).toISOString().replace(/:/g, "-").replace(".", "-");
+  const opened = { ts: hoursAgo(2), run_id: "r0", task_id: "alert-dependabot-7", step: "escalation.issue_opened", url: "https://x/1" };
+  writeFileSync(join(f.stateDir, `ledger.${rotatedAt}.ndjson.gz`), gzipSync(`${JSON.stringify(opened)}\n`));
+  const gunzips = t.mock.method(realLedgerFs, "gunzipSync");
+  const { gh } = fakeGh({ private: true });
+  const issues = fakeIssues();
+  const { polls } = await idleTick(f, poll({ gh, issues: issues.issues, engine: () => ({ owner: "Acme", repo: "widget" }), engineRoot: f.engineRoot }));
+  assert.deepEqual([polls.length, polls[0]!.escalated], [1, 0], "the rotated escalation still counts as already opened");
+  assert.equal(issues.calls.filter((call) => call.startsWith("create ")).length, 0);
+  assert.equal(gunzips.mock.callCount(), 0, "no rotation is decompressed synchronously on the daemon's loop");
 });
 
 test("W1-T14551: another private target's alert never enters the engine's plan", async (t) => {
