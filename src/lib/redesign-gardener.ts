@@ -913,7 +913,9 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
       try {
         question = { issue_url: deps.escalate(redesignQuestion(candidate, outcome.outcome, outcome.reason, proposal)) || null };
       } catch (error) {
-        question = { question_failed: String((error as Error)?.message ?? error) };
+        // The judged row carries why no question opened; it is final, so the Architect is not asked this evidence twice.
+        const reason = String((error as Error)?.message ?? error);
+        question = { question_failed: reason };
       }
     }
     // A judged signature is never asked again: new evidence (a new hold, a new pointer) is a new signature.
