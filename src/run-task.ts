@@ -64,6 +64,7 @@ import {
   type MaterializeReviewWorktreeResult,
   type ReviewCommandDeps,
   type ReviewSubjectCheckout,
+  withMaterializedWorktree,
 } from "./cli/commands/review.js";
 export type { ReviewPostedRecheck } from "./cli/commands/review.js";
 export type { MaterializeReviewWorktreeResult } from "./cli/commands/review.js";
@@ -886,7 +887,7 @@ import {
   type TaskFilesLandingResult,
 } from "./lib/feedback-landing.js";
 export { readStandingDecisions };
-import { PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
+import { PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
 import {
   reconcileFeedbackLanding,
   type FeedbackReconcileRoot,
@@ -1347,6 +1348,7 @@ import {
 } from "./lib/proof-amendment.js";
 import {
   appendLedger,
+  appendLedgerWhole,
   appendProducerLedger,
   isSpawnInfraBlockedError,
   LEDGER_COST_TAG_INFRA,
@@ -1412,7 +1414,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
-import { printedReviewTriageScores, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
+import { printedReviewTriageScores, reviewMounts, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import { ciRiskReadoutCommand } from "./lib/ci-risk-readout.js";
 import {
   PROGRESS_WATCHDOG_READ_STEPS,
@@ -1602,6 +1604,8 @@ import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repai
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
+import { findBuilderTranscript, fixLineageReplayCommand, lineageRisk, lineageWorkerArgs, withLineageWorktree,
+  type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
 import { classifyGrepZeroHit } from "./lib/grep-zero-cause.js";
@@ -14442,6 +14446,137 @@ export async function benchmarkReviewerReplayCommand(rest: string[], deps: Parti
         headroom: await readUsageSnapshotPreferSdk(config, deps.usageDeps) };
     }),
   });
+}
+
+function fixLineageProductionInput(): FixLineagePorts {
+  let loaded: Config | undefined;
+  const config = () => (loaded ??= loadConfig());
+  const stateDir = () => dirname(ledgerPathFor(config()));
+  const reservePercent = () => resolveProviderRoutingPolicy(config().root, config()).reservePercent;
+  const mountFor = (prepared: Parameters<typeof lineageRisk>[0]) =>
+    resolveMount(reviewMounts(repoRoot, resolveInstallRoot(config())), "fix", lineageRisk(prepared));
+  const preparedCases = new WeakMap<FixLineageCase, {
+    source: string; base: string; view: RestPullRow; destination: ReturnType<typeof planDestinationRepository>;
+  }>();
+  const spawnPinned: typeof spawnWorker = (args) => {
+    const activeConfig = args.config ?? config();
+    return spawnWorker({
+      ...args, env: { ...args.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
+      config: args.mountProvider === "codex"
+        ? { ...activeConfig, workerProviders: { ...activeConfig.workerProviders, codexModel: args.model } }
+        : activeConfig,
+    });
+  };
+  return {
+    readRows: steps => readGoldenReplayLedger(stateDir(), steps),
+    writeRow: row => {
+      if (!appendLedgerWhole(ledgerPathFor(config()), { lane: "fix-lineage-replay", ...row })) {
+        throw new Error(`short ledger write for ${row.step}`);
+      }
+    },
+    findings: (rows, trial) => fixCommandHelpers(fixCommandHost()).verifiedReviewFindingsForFix(
+      rows.filter(row => row.review_decision_digest === trial.review.review_decision_digest),
+      trial.taskId, trial.prUrl, trial.failedHead),
+    reservePercent,
+    timing: () => workerHeadroomTiming(systemClock.now()),
+    capacity: provider => provider === "claude" ? readClaudeProviderCapacity(config())
+      : provider === "codex" ? readCodexCapacity(config(), { reservePercent: reservePercent() }) : Promise.resolve(undefined),
+    otherModel: (provider, prepared) => {
+      const mount = mountFor(prepared);
+      if (mount.provider === provider) return mount.model;
+      return provider === "codex" ? config().workerProviders?.codexModel :
+        provider === "claude" ? workerModel(config()) : undefined;
+    },
+    transcript: findBuilderTranscript,
+    prepare: async trial => {
+      const view = await ghJsonAsync(singlePrRestArgs(trial.owner, trial.repo, trial.prNumber)) as RestPullRow & {
+        base?: { ref?: string };
+      };
+      const branch = view.head?.ref;
+      if (view.html_url !== trial.prUrl || branch === undefined || branch === "") throw new Error("pull-request-metadata-unavailable");
+      const source = join(config().root, "repos", trial.repo);
+      const git = (args: string[]) => hostWorktreeGitAsync(source, args, { maxBuffer: 1 << 26 });
+      const recordedBase = trial.review.merge_base_sha;
+      const base = typeof recordedBase === "string" && /^[0-9a-f]{40,64}$/.test(recordedBase)
+        ? recordedBase
+        : (await git(["merge-base", trial.failedHead, `refs/remotes/origin/${view.base?.ref ?? "main"}`])).trim();
+      const range = `${base}..${trial.failedHead}`;
+      const [history, changed, contract] = await Promise.all([
+        git(["log", "--reverse", "--format=%B%x00", range, "--"]),
+        git(["diff", "--name-only", "-z", range, "--"]),
+        resolveFixRungTaskContractAtHeadAsync(trial.prUrl, trial.taskId, source, () => trial.failedHead),
+      ]);
+      if (contract?.divergence) throw new Error(contract.divergence.reason);
+      preparedCases.set(trial, { source, base, view, destination: planDestinationRepository(stateDir()) });
+      const narrative = contract?.taskNarrative;
+      return { body: view.body ?? "", branch, commitBodies: history.split("\0"),
+        baselineFiles: changed.split("\0").filter(Boolean), risk: contract?.taskRisk, budgetUsd: contract?.taskBudgetUsd,
+        task: { id: trial.taskId, title: view.title ?? trial.taskId, files: contract?.taskDeclaredFiles,
+          design: typeof narrative?.design === "string" ? narrative.design : undefined,
+          amendment: typeof narrative?.amendment === "string" ? narrative.amendment : undefined,
+          narrativeUnavailable: narrative?.narrativeUnavailable } };
+    },
+    attempt: async (trial, request, prepared, judge) => {
+      const { source, base } = preparedCases.get(trial)!;
+      await withLineageWorktree(source, trial, base, async ({ root, dir, commit }) => {
+        const installRoot = resolveInstallRoot(config());
+        const settingsFile = renderWorkerSettings({ templatePath: join(installRoot, "settings", "worker.json"),
+          hooksDir: join(installRoot, "hooks"), outPath: join(root, "worker-settings.json") });
+        validateWorkerSettingsFile(settingsFile);
+        const mount = mountFor(prepared);
+        const result = await spawnPinned({
+          ...lineageWorkerArgs(request, dir, join(root, "fork")), config: config(), settingsFile,
+          permissionMode: "bypassPermissions", effort: mount.effort, maxTurns: mount.maxTurns,
+          maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
+          runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,
+        });
+        await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : await commit(), result);
+      });
+    },
+    shadow: async (trial, prepared, head, argv) => {
+      const { view, base, destination } = preparedCases.get(trial)!;
+      const root = dirname(dirname(head.dir));
+      const scratch = { ...config(), root, installRoot: resolveInstallRoot(config()) };
+      mkdirSync(join(root, "tmp"), { recursive: true });
+      if (destination.outcome === "named") {
+        const scratchState = dirname(ledgerPathFor(scratch));
+        mkdirSync(scratchState, { recursive: true });
+        writeFileSync(planDestinationPath(scratchState), JSON.stringify({
+          repository: `${destination.owner}/${destination.repo}`, kinds: destination.kinds,
+        }), { mode: 0o600 });
+      }
+      await hostWorktreeGitAsync(head.dir, ["config", "remote.origin.url", `https://github.com/${trial.owner}/${trial.repo}.git`]);
+      const diff = () => hostWorktreeGitAsync(head.dir, ["diff", "--no-ext-diff", "--no-textconv", base, head.sha, "--"], { maxBuffer: 1 << 26 });
+      let verdict: ReviewRunResult | undefined;
+      registerReviewerCheckout(head.dir);
+      const code = await reviewCommand(String(trial.prNumber), argv, {
+        loadConfig: () => scratch,
+        resolveOwnerRepo: () => ({ owner: "", repo: "" }),
+        fetchView: () => ({ ...view, state: "open", body: prepared.body, head: { ...view.head, sha: head.sha } }),
+        refreshSubjectInstall: () => undefined, fetchHead: () => undefined,
+        materialize: () => ({ worktreePath: head.dir }),
+        withMaterialized: (path, repoDir, body, remove) =>
+          withMaterializedWorktree(path === head.dir ? undefined : path, repoDir, body, remove),
+        runReview: async args => {
+          if (!args.shadow || !args.requireSemanticReview || args.reviewerMount?.provider !== trial.reviewer?.provider ||
+              args.reviewerMount?.model !== trial.reviewer?.model) throw new Error("shadow-review-pin-unavailable");
+          verdict = await runReviewFromModule({ ...reviewCommandHost(), readHeadShaRest: () => head.sha }, {
+            ...args, config: config(), diffSource: { api: diff, local: diff }, calibrationCase: true,
+            reviewerSpawnWorker: spawnPinned, readReviewReuseFacts: () => undefined,
+          });
+          return verdict;
+        },
+      }).finally(() => releaseReviewWorktree(head.dir));
+      const actual = verdict?.evaluatorProvenance;
+      const model = actual?.servedModel ?? actual?.routedModel;
+      if (code !== 0 || !verdict || verdict.headSha !== head.sha || verdict.verdictWithheld || verdict.reviewerOutcome !== "success" ||
+          actual?.provider !== trial.reviewer?.provider || model !== trial.reviewer?.model ||
+          (verdict.state !== "success" && verdict.state !== "failure")) {
+        throw new Error(verdict?.verdictWithheld ?? "pinned-shadow-verdict-unavailable");
+      }
+      return { verdict: verdict.state === "success" ? "pass" : "fail", criteria: verdict.criteria };
+    },
+  };
 }
 
 /**
@@ -45862,13 +45997,13 @@ const COMMANDS: readonly CommandSpec[] = [
   {
     name: "census-membership",
     syntax: "rmd census-membership [--base <ref>] [--files]",
-    summary: "Name the population-walking census suites this diff enters.",
+    summary: "List census suites affected by this diff.",
     detail: "W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to give and nothing could ask for. A census suite WALKS a population and asserts a property of the whole set, so it names none of a caller's symbols and `git grep -l <symbol>` — the caller sweep this repo mandates before a PR — is structurally blind to it. MEASURED 2026-09-06: four CI failures across #4283 and #4290 were census baselines, and a correctly-run symbol sweep found none of them. Models both halves: the fast-gate census members, DERIVED from CENSUS_ADMITTED_MEMBERS, and the registry-shaped suites (the COMMANDS name list, the policy key set, the source-text-read ratchet) that are not fast-gate members and must not become them. A suite the model cannot place is NAMED as unmodelled rather than dropped, so 'joins nothing' is never confused with 'the model does not know'. REPORT-ONLY: runs no suite, gates nothing, exits 0 whatever it finds. `--files` emits the same membership as the bare TEST FILE PATHS on stdout, one per line, so a caller can run them without carrying a second copy of the table; incompleteness (an unmodelled or unmappable suite) is named on stderr, never folded into the list, because a caller that cannot tell a partial enumeration from a complete one reads its own subset pass as covering the whole set.",
   },
   {
     name: "caller-sweep",
     syntax: "rmd caller-sweep <symbol> [<symbol>...] [--files]",
-    summary: "Name the suites reachable from a changed symbol, including through its src/ callers.",
+    summary: "List test suites reachable from a symbol.",
     detail: "W1-T3215: the SECOND hop `census-membership` above does not take. `git grep -l <symbol>` — the mandated sweep — finds every suite naming a changed symbol directly and is structurally blind to a suite that instead drives the symbol's IN-FILE CALLER. MEASURED on #4722: a diff changing only prewarmBoardGithub's body named four suites by the mandated sweep, all green, while CI reddened a fifth, test/serve-prewarm-clientgate.test.ts — zero prewarmBoardGithub hits, 22 hits on gatePrewarmOnClients, the only src/ function calling it. `callerReachableSuites` walks src/ at run time for every caller of each named symbol (never a hand list — a caller added in the same commit is walked by the run that adds it) and unions in the suites naming those callers too. An empty symbol list is refused as a usage error, never run as 'every suite'. REPORT-ONLY: names suites, runs none, gates nothing, exits 0 whatever it finds. `--files` emits the same union as bare TEST FILE PATHS on stdout, one per line.",
   },
   {
@@ -45880,26 +46015,32 @@ const COMMANDS: readonly CommandSpec[] = [
   {
     name: "rule-efficacy",
     syntax: "rmd rule-efficacy [--no-escalate]",
-    summary: "Report each rule's post-citation repeat-incident rate over the ledger union.",
+    summary: "Count repeat incidents after each rule citation.",
     detail: "W1-T418: the corpus repeat-incident rate — for each rule in lib/rule-efficacy.ts's signature table, the count of same-class ledger rows strictly AFTER the rule's effective (citing) date, over the ledger UNION (lib/ledger-grep.ts) rather than the live file alone; verdict is PREVENTING (0 since), REPEATING (n since, dates), or UNMEASURABLE (why) — never silently omitted. HOST-SIDE ONLY: the ledger lives on the daemon host, so this is meaningless off-host. A rule at >= 2 post-rule recurrences drafts ONE promote-to-instrument proposal into the ACTIVE-proposal registry via updateProposalRegistry, idempotent by rule id (reruns never duplicate) — the inbox's own tiering owns its fate from there; --no-escalate runs the report only, with zero writes. Otherwise READ-ONLY.",
   },
   {
     name: "coverage-improve",
     syntax: "rmd coverage-improve [--lcov <path> | --from-ci]",
-    summary: "File one feedback entry ranking src/ files by uncovered branches (85-90% band).",
+    summary: "File feedback ranking files by uncovered branches.",
     detail: "W1-T470/W1-T2661 tier two of the absolute coverage gate: when branch coverage (read from --lcov, default coverage/lcov.info, or --from-ci's newest merged coverage-merged workflow artifact) sits in the 85-90 pass-with-debt band, ranks the src/ files owning the most uncovered branches (a COUNT, never a percentage — computed fresh every run, lib/coverage-improvement.ts) and files ONE plan/feedback/ entry naming them via captureFeedback, never a shard written straight into plan/tasks.d/ (no such minter exists) and never one entry per file. Dedupes against the ledger UNION (lib/ledger-grep.ts, never the live file alone) keyed on the exact set of files currently owning the debt — a run whose top offenders are unchanged from the last filing is skipped; a shifted debt profile files again. >= 90% (healthy) and < 85% (tier three, a separate remediation loop) are both no-ops here. The daemon-side measurement cadence uses --from-ci's same reader/producer path and refuses by name until CI publishes coverage-merged.",
   },
   {
     name: "verdict-calibration",
     syntax: "rmd verdict-calibration",
-    summary: "Join armed-merge review verdicts to post-merge revert/follow-up-fix rates.",
+    summary: "Compare review verdicts with revert and fix rates.",
     detail: "W1-T424: the correctness join — joins every armed merge's ledgered review verdict (lib/verdict-calibration.ts's mineVerdictRows, over the ledger UNION, never the live file alone) to post-merge git reality, and reports per verdict class (full PASS / keyword floor / degraded arm) the revert rate and follow-up-fix rate over a stated window, each denominator NAMED (n of N armed merges) with an UNMEASURABLE arm for rows whose merge sha or verdict class could not be recovered — never a rate over a silently shrunken denominator. Below a minimum population floor a class prints its count and REFUSES the rate. The attribution window + overlap rule (lib/verdict-calibration.ts's ATTRIBUTION_POLICY) print alongside the figures, so the metric travels with its rule. HOST-SIDE ONLY: the ledger lives on the daemon host, so this is meaningless off-host. READ-ONLY: files nothing, proposes nothing in v1.",
   },
   {
     name: "autonomy-rate",
     syntax: "rmd autonomy-rate",
-    summary: "Report the zero-touch merge rate over every Remudero-Task-trailer merge.",
+    summary: "Report the zero-touch merge rate for filed tasks.",
     detail: "W1-T437: the QUANTITY figure beside W1-T424's correctness join — the zero-touch merge rate over every Remudero-Task-trailer-bearing merge on the read git history (lib/autonomy.ts's zeroTouchMergeRate, over the ledger UNION, never the live file alone), classifying each merge zero-touch (auto-armed, zero fix-rung strikes, no reframe, no operator note, no capped override, no fix-rung human evidence) or human-touched, NAMING every touch that fired — split by verdict class (full PASS / keyword floor / degraded arm / unclassified) so the class split shows where the next ratchet notch is safe. Prints the current decideAutoMergeArm arming posture beside the measured rate — proposes no policy change. Zero archive files matched under the state dir reports the whole window UNMEASURED, naming the reason, never a rate computed from the live ledger file alone. HOST-SIDE ONLY: the ledger lives on the daemon host, so this is meaningless off-host. READ-ONLY: files nothing, proposes nothing.",
+  },
+  {
+    name: "fix-lineage-replay",
+    syntax: "rmd fix-lineage-replay --since <iso> [--task <id>]... --confirm-spend | --readout",
+    summary: "Compare first-strike fix lineages.",
+    detail: "Replay first-strike fixes in disposable worktrees and judge each local head with a pinned semantic shadow review. Runs require measured provider headroom and --confirm-spend. --readout prints paired verdicts, exact McNemar p-values, and median tokens, cost, and wall time.",
   },
   {
     name: "replay-goldens",
@@ -47127,6 +47268,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["coverage-improve", (rest) => coverageImproveCommand(rest)],
   ["verdict-calibration", (rest) => verdictCalibrationCommand(rest)],
   ["autonomy-rate", (rest) => autonomyRateCommand(rest)],
+  ["fix-lineage-replay", (rest) => fixLineageReplayCommand(rest, fixLineageProductionInput())],
   ["replay-goldens", async (rest) => await replayGoldensCommand(rest)],
   ["skill-eval", async (rest) => await skillEvalCommand(rest,
     skillEvalProductionInput(repoRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk))],
