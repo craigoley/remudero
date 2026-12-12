@@ -198,6 +198,16 @@ test("W1-T16752 criterion 3: a refused or unrecorded hand-off is retried as befo
   assert.deepEqual(triageFleetLane(refused.deps(ms(DECIDED) + DAY + 30 * MIN)).filed, [ID], "a refused finding retries after its hold, as on origin/main");
   assert.equal(readFleetLaneStore(refused.stateDir)[ID]?.approved, undefined);
 
+  // A hand-off the lane settled on a refusal (rmd approve's ratify.approve_refused row) is retried after its hold.
+  const settledRefusal = lane(t);
+  triageFleetLane(settledRefusal.deps(DECIDED));
+  settledRefusal.append([{ ts: APPROVED, run_id: `APPROVE-${ID}-${ms(APPROVED)}`, task_id: ID, step: "ratify.approve_refused", state: "not_ready",
+    reason: `rmd approve: refusing to file ${ID} — it is NOT-READY` }]);
+  triageFleetLane(settledRefusal.deps(ms(APPROVED) + 5 * MIN));
+  assert.deepEqual(settledRefusal.entry()?.refused, { count: 1, draft: DRAFT_FP }, "fixture: the hand-off settled on its refusal");
+  assert.equal(settledRefusal.entry()?.approved, undefined, "a refusal leaves no approval mark");
+  assert.deepEqual(triageFleetLane(settledRefusal.deps(ms(DECIDED) + DAY + 30 * MIN)).filed, [ID], "a settled refusal retries after its hold, as on origin/main");
+
   // A hand-off that left no outcome, likewise with a later receipt archived.
   const unrecorded = lane(t, { [ID]: { decision: "file", ts: DECIDED, draft: DRAFT_FP, unrecorded: { sha: "5a6e7567a0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5", count: 1 } } });
   unrecorded.rotate(ROTATED, handoffRows(), [otherRow(ROTATED)]);
