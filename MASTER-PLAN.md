@@ -2327,6 +2327,19 @@ which records any enrolled state root holds that `origin/main` lacks or has regr
 through the ordinary gated PR. **No gate is relaxed for a repair** — the bridge still proposes and merges
 nothing, `ci + remudero-review` still decide, and a standing auto-merge hold is still honoured.
 
+### Incident coverage boundaries
+
+**W1-T9519's stranded-task incident (W1-T15525).**
+incident-253a2362e906bab7 coverage: W1-T8240; separate Serve failures: W1-T12023, W1-T12126, W1-T13826.
+The incident (`plan/feedback/incident-253a2362e906bab7.yaml`, 2026-11-07, one event, `flow
+stranded-task`) records W1-T9519 stranded for 570.61 minutes with **no worker failure, interrupted only
+by the harness**. That is the class W1-T8240's stranded-task detector exists to raise, and this incident
+is covered by that detector's class. It is not a new defect class. The Serve failures fixed by W1-T12023
+(a persisted scalar feedback summary must not stop the now view from materializing), W1-T12126 (Serve
+reads each other instance's managed repositories from their qualified host source) and W1-T13826 (Serve
+reads an instance plan whose other-repository tasks name dependencies that plan does not hold) are
+**separate failures**. None of them caused this incident, and none of them fixed it.
+
 ## 7C. Design Review (the visual/UX skill)
 
 The one genuinely-MISSING capability: an **Architect-tier skill that validates and improves UI/UX**. It is
