@@ -303,6 +303,17 @@ export function reviewerAbandonmentLedgerFields(error: Pick<WorkerAbandonedError
   };
 }
 
+/** W1-T16050: the bound that ended a reviewer run, as a closed label on its `review.reviewer` row. Recording only: the run
+ * still stops at the clock, turn and budget bounds it always did. A clock-bound stop never returns a result envelope, so it
+ * comes from the abandonment path ({@link reviewerAbandonmentLedgerFields}), not from a subtype. */
+export type ReviewerStoppedBy = "clock-bound" | "turn-cap" | "budget-cap" | "completed" | "other";
+
+export function reviewerStoppedBy(subtype: string | undefined): ReviewerStoppedBy {
+  if (subtype === "error_max_turns") return "turn-cap";
+  if (subtype === "error_max_budget_usd") return "budget-cap";
+  return subtype === "success" ? "completed" : "other";
+}
+
 /** impl-BF: withdraw an arm before posting a verdict that refuses to arm. #831 blocked new
  * arms, but #969 merged on a capped success because the {@link armAutoMergeAtOpen} arm was live.
  * Reuse {@link decideAutoMergeArm} to retain W1-T205's plan-only carve-out.
@@ -2429,6 +2440,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           // W1-T15782: the row names the pull request and head it reviewed, so it joins without its run_id.
           session_id: reviewer.sessionId,
           subtype: reviewer.subtype,
+          stopped_by: reviewerStoppedBy(reviewerSubtype),
           downgrades: semantic.filter((s) => s === false).length,
           // W1-T11428: criteria this reviewer could not inspect; W1-T11432 reads the provider beside it.
           unable: reviewerUnable.filter((u) => u !== undefined).length,
@@ -2497,6 +2509,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               log("review.reviewer", {
                       session_id: extra.sessionId,
                 subtype: extra.subtype,
+                stopped_by: reviewerStoppedBy(extra.subtype),
                 downgrades: extraSemantic.semantic.filter((vote) => vote === false).length,
                 unable: parseReviewerUnable(extraTranscript, criteria.length).filter((vote) => vote !== undefined).length,
                 ...workerLedgerFields(extra),
@@ -2557,6 +2570,8 @@ export async function runReview(host: ReviewCommandHost, args: {
         reviewerSpawnFailed = true;
         if (e instanceof WorkerAbandonedError) {
           log("review.reviewer.abandoned", reviewerAbandonmentLedgerFields(e));
+          // W1-T16050: the abandoned run has no result envelope, so its review.reviewer row is written here.
+          log("review.reviewer", { stopped_by: "clock-bound", ...reviewerAbandonmentLedgerFields(e) });
         }
         if (e instanceof ReviewerSnapshotError) {
           log(`review.reviewer.${e.phase}_error`, reviewerSnapshotErrorRow(e));
