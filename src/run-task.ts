@@ -225,7 +225,7 @@ import { chmodSync, globSync, renameSync } from "node:fs";
 import { retryWhileLockBusy } from "./lib/lock-busy-retry.js";
 import { loadProposalRecords } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
-import { recordRecycleYield, recyclePauseDetail, recycleYieldSignal } from "./lib/recycle-yield.js";
+import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim } from "./lib/recycle-yield.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./lib/poll-interval.js";
 import { decideFreshnessRestart } from "./lib/deploy-judge.js";
 import {
@@ -22178,7 +22178,9 @@ export function recordRetroAttempt(root: string, at: Date, mergesSinceMarker = 0
   const markerTs = marker.kind === "ok" ? marker.marker.ts : undefined;
   const path = retroAttemptPath(root);
   const prior = loadRetroAttemptRecord(path);
-  saveRetroAttemptRecord(path, nextRetroAttemptRecord(prior, at, markerTs, mergesSinceMarker));
+  // W1-T13946: stamped with the record it replaces and this writer's pid, so a retro that yields to a container
+  // recycle can undo its own attempt (undoRetroAttempt) and the backoff counts no strike for it.
+  saveRetroAttemptRecord(path, stampRetroAttempt(nextRetroAttemptRecord(prior, at, markerTs, mergesSinceMarker), prior));
 }
 
 /** W1-T4664: TIME-ONLY view of {@link evaluateRetroBackoff} — passes the record's OWN
@@ -24917,6 +24919,8 @@ async function retroCommand(
     inRetroLane?: true;
     /** W1-T13946: the automated retro's container-recycle yield, built by the lane gate below with the lane. */
     recycleYield?: AbortSignal;
+    /** W1-T13946: the attempt this automated retro's trigger recorded, claimed by the lane gate below. */
+    retroAttempt?: RetroAttemptClaim;
   } = {},
 ): Promise<number> {
   const dryRun = rest.includes("--dry-run");
@@ -24930,8 +24934,10 @@ async function retroCommand(
     // swap. The poll ends with the lane, on every exit. An operator's `rmd retro` is watched by its operator: no yield.
     const laneDone = new AbortController();
     const recycleYield = opts.automated ? recycleYieldSignal(laneConfig.root, { release: laneDone.signal }) : undefined;
+    // Its trigger recorded the attempt right before spawning it; a yield undoes that attempt, so no strike is counted.
+    const retroAttempt = opts.automated ? claimRetroAttempt(retroAttemptPath(laneConfig.root)) : undefined;
     const lane = await serializeRetroDispatch(join(laneConfig.root, "state", "retro.lock"),
-      () => retroCommand(rest, { ...opts, inRetroLane: true, recycleYield })).finally(() => laneDone.abort());
+      () => retroCommand(rest, { ...opts, inRetroLane: true, recycleYield, retroAttempt })).finally(() => laneDone.abort());
     if (lane.kind === "completed") return lane.value;
     appendLedger(ledgerPathFor(laneConfig), { run_id: `RETRO-${nextLaneEpochMs()}`, task_id: "RETRO", step: "retro.skipped_in_flight",
       lane: "retro", holder_pid: lane.holder.pid, holder_host: lane.holder.host, holder_started_at: lane.holder.startedAt });
@@ -24945,9 +24951,14 @@ async function retroCommand(
   // W1-T13946: each boundary below reads the recycle yield. Once it has fired, the first boundary writes ONE
   // yield row (below) naming the PAUSE and the phase, and the retro returns before any marker advance,
   // retro.preflight_failed, retro.error, retro.no_op or retro.synthesized row. A pre-start boundary reads the PAUSE
-  // itself, because a long synchronous phase (the gather) gives the poll no turn until it returns.
-  const retroYielded = (phase: RetroRecycleYieldPhase, runId: string): boolean =>
-    recordRecycleYield(opts.recycleYield, ledgerPath, { run_id: runId, task_id: "RETRO", step: "retro.recycle_yield", lane: "retro", phase });
+  // itself, because a long synchronous phase (the gather) gives the poll no turn until it returns. A yield first undoes
+  // the attempt its trigger recorded, so the next trigger after the swap runs the retro with no strike counted.
+  const retroYielded = (phase: RetroRecycleYieldPhase, runId: string): boolean => {
+    if (recycleYieldDetail(opts.recycleYield) === undefined) return false;
+    const attemptFence = opts.retroAttempt ? undoRetroAttempt(opts.retroAttempt, saveRetroAttemptRecord) : "unclaimed";
+    return recordRecycleYield(opts.recycleYield, ledgerPath,
+      { run_id: runId, task_id: "RETRO", step: "retro.recycle_yield", lane: "retro", phase, attempt_fence: attemptFence });
+  };
   // The daemon's inherited GH_TOKEN is a snapshot. A prepublish pass can outlive its one-hour
   // lifetime, so the automated retro starts and awaits its own first mint before GitHub reads.
   if (opts.automated) {

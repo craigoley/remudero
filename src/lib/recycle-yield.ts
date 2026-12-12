@@ -5,7 +5,9 @@
  * reader (`pauseDetail`), never a second parser; any other PAUSE reason still means hold.
  */
 import { isRecyclePauseDetail, pauseDetail } from "./fleet-control.js";
+import { readFileSync, unlinkSync } from "node:fs";
 import { appendLedger, type LedgerLine } from "./ledger.js";
+import type { RetroAttemptRecord } from "./retro.js";
 
 /** The PAUSE detail when the local PAUSE was engaged for a container recycle, else `undefined`. */
 export function recyclePauseDetail(root: string, readDetail: (root: string) => string | undefined = pauseDetail): string | undefined {
@@ -107,4 +109,64 @@ export function recordRecycleYield(signal: AbortSignal | undefined, ledgerPath: 
   recorded.add(signal);
   appendLedger(ledgerPath, { ...row, detail });
   return true;
+}
+
+/**
+ * W1-T13946: the retro attempt record as the automated trigger persists it. Beside the record the backoff reads, it
+ * keeps the record it replaced (`prior`, one level) and the pid of the process that wrote it. That process spawns the
+ * retro child directly (node itself, no shell between), so the child finds its OWN attempt by its parent pid.
+ */
+export interface StampedRetroAttempt extends RetroAttemptRecord {
+  prior: RetroAttemptRecord | null;
+  recorded_by_pid: number;
+}
+
+/** The record to persist for an attempt: `record` stamped with the record it replaces and its writer's pid. */
+export function stampRetroAttempt(record: RetroAttemptRecord, prior: RetroAttemptRecord | undefined, recorderPid: number = process.pid): StampedRetroAttempt {
+  return { ...record, prior: prior ?? null, recorded_by_pid: recorderPid };
+}
+
+/** One automated retro's own attempt: where it lives, which attempt it was, and the record it replaced. */
+export interface RetroAttemptClaim {
+  path: string;
+  retroAttemptAt: string;
+  prior: RetroAttemptRecord | null;
+}
+
+function readStampedRetroAttempt(path: string): Partial<StampedRetroAttempt> | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    // Absent or damaged: no attempt is on disk to claim or to undo, the same reading the backoff gives it.
+    return undefined;
+  }
+  return parsed !== null && typeof parsed === "object" ? parsed as Partial<StampedRetroAttempt> : undefined;
+}
+
+/**
+ * The attempt record at `path` when the process that wrote it is `parentPid` (this retro's parent, which records the
+ * attempt right before it spawns the retro), else `undefined`: an attempt some other process recorded is never claimed.
+ */
+export function claimRetroAttempt(path: string, parentPid: number = process.ppid): RetroAttemptClaim | undefined {
+  const record = readStampedRetroAttempt(path);
+  if (record?.recorded_by_pid !== parentPid || typeof record.retroAttemptAt !== "string") return undefined;
+  return { path, retroAttemptAt: record.retroAttemptAt, prior: record.prior ?? null };
+}
+
+export type RetroAttemptUndo = "restored" | "removed" | "superseded";
+
+/**
+ * Undo a yielded retro's attempt, so the backoff answers as if it never ran: the record it replaced is written back,
+ * or, when there was none, the record is removed. Only while the record on disk is still the claimed attempt; a later
+ * attempt's record is never undone (`superseded`). `save` is the attempt record's own atomic writer.
+ */
+export function undoRetroAttempt(claim: RetroAttemptClaim, save: (path: string, record: RetroAttemptRecord) => void): RetroAttemptUndo {
+  if (readStampedRetroAttempt(claim.path)?.retroAttemptAt !== claim.retroAttemptAt) return "superseded";
+  if (claim.prior === null) {
+    unlinkSync(claim.path);
+    return "removed";
+  }
+  save(claim.path, claim.prior);
+  return "restored";
 }

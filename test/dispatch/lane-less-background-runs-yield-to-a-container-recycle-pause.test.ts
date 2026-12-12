@@ -6,7 +6,7 @@
 // rows below are written by the recycle script's own body shape and read through fleet-control's own reader; the
 // preflight is driven through its real command runner, killing a real owned process group.
 //
-// This suite never imports src/run-task.ts (a ratchet forbids new importers): its wiring is proven by reading the file.
+// This suite never imports src/run-task.ts (a ratchet forbids new importers): its wiring is proven by grep proofs on it.
 
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -22,6 +22,14 @@ import {
   type RetroPrepublishRunner,
   type RunRetroPrepublishPreflightOptions,
 } from "#src/lib/retro-preflight.js";
+import {
+  defaultRetroBackoffPolicy,
+  evaluateRetroBackoff,
+  loadRetroAttemptRecord,
+  nextRetroAttemptRecord,
+  saveRetroAttemptRecord,
+  type RetroAttemptRecord,
+} from "#src/lib/retro.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -172,6 +180,69 @@ test("W1-T13946 criterion 5: a yield writes one retro.recycle_yield row naming t
     assert.equal(written.detail, pauseDetail(root));
     assert.equal(typeof written.ts, "string", "the ledger writer stamps it as it stamps retro.start");
     assert.equal(written.actor_pid, process.pid);
+  });
+});
+
+// The automated trigger's attempt record, as recordRetroAttempt composes it (src/run-task.ts, which this suite may not
+// import): load the prior record, build the next, stamp it with the prior and the writer's pid, save it atomically.
+function recordAttempt(path: string, at: Date, markerTs: string, mergesSinceMarker: number, recorderPid: number): void {
+  const prior = loadRetroAttemptRecord(path);
+  saveRetroAttemptRecord(path, recycleYield.stampRetroAttempt(nextRetroAttemptRecord(prior, at, markerTs, mergesSinceMarker), prior, recorderPid));
+}
+
+test("W1-T13946 criterion 5: a yielded retro undoes its own attempt, so the backoff answers as if it never ran", async () => {
+  await withTempDir("recycle-yield-attempt", (root) => {
+    const path = join(root, "state", "last-retro-attempt.json");
+    mkdirSync(join(root, "state"), { recursive: true });
+    // RETRO-1796846393296's cycle (2026-12-09): marker 2026-11-24T07:34:36.964Z, an earlier failed attempt in the same
+    // cycle, then the attempt the run child (pid 1324500, the retro's parent) recorded at 19:50:00Z before spawning it.
+    const markerTs = "2026-11-24T07:34:36.964Z";
+    const runChildPid = 1324500;
+    recordAttempt(path, new Date("2026-12-09T13:41:12.000Z"), markerTs, 212, 1311977);
+    const before = loadRetroAttemptRecord(path)!;
+    const policy = defaultRetroBackoffPolicy();
+    const probes = [new Date("2026-12-09T19:49:59.000Z"), new Date("2026-12-09T21:56:27.000Z"), new Date("2026-12-10T01:41:12.000Z"),
+      new Date("2026-12-10T08:00:00.000Z")];
+    const decide = (record: RetroAttemptRecord | undefined, merges: number) =>
+      probes.map((now) => evaluateRetroBackoff(record, merges, markerTs, now, policy));
+
+    recordAttempt(path, new Date("2026-12-09T19:50:00.000Z"), markerTs, 219, runChildPid);
+    const struck = loadRetroAttemptRecord(path)!;
+    assert.equal(struck.streak, before.streak + 1, "the attempt counted a strike in the same marker cycle");
+    assert.notDeepEqual(decide(struck, 219), decide(before, 219), "the strike changes the backoff's answer (the control)");
+
+    assert.equal(recycleYield.claimRetroAttempt(path, 4242), undefined, "an attempt another process recorded is never claimed");
+    const claim = recycleYield.claimRetroAttempt(path, runChildPid);
+    assert.deepEqual(claim, { path, retroAttemptAt: "2026-12-09T19:50:00.000Z", prior: before });
+    assert.equal(recycleYield.undoRetroAttempt(claim!, saveRetroAttemptRecord), "restored");
+    assert.deepEqual(loadRetroAttemptRecord(path), before, "the record is the one before the yielded attempt");
+    assert.deepEqual(decide(loadRetroAttemptRecord(path), 219), decide(before, 219), "the backoff answers as before the attempt");
+    assert.equal(decide(loadRetroAttemptRecord(path), 219)[2]!.eligible, true, "the next trigger after the swap runs the retro again");
+    assert.equal(recycleYield.undoRetroAttempt(claim!, saveRetroAttemptRecord), "superseded", "a second undo changes nothing");
+    assert.deepEqual(loadRetroAttemptRecord(path), before);
+  });
+});
+
+test("W1-T13946 criterion 5: a yielded first attempt leaves no record, and a later attempt's record is never undone", async () => {
+  await withTempDir("recycle-yield-attempt-first", (root) => {
+    const path = join(root, "state", "last-retro-attempt.json");
+    const markerTs = "2026-11-24T07:34:36.964Z";
+    recordAttempt(path, new Date("2026-12-06T01:17:22.000Z"), markerTs, 188, 3155100);
+    const claim = recycleYield.claimRetroAttempt(path, 3155100)!;
+    assert.equal(claim.prior, null);
+    assert.equal(recycleYield.undoRetroAttempt(claim, saveRetroAttemptRecord), "removed");
+    assert.equal(existsSync(path), false);
+    assert.deepEqual(evaluateRetroBackoff(loadRetroAttemptRecord(path), 188, markerTs, new Date("2026-12-06T04:46:03.000Z")), { eligible: true });
+
+    recordAttempt(path, new Date("2026-12-06T01:17:22.000Z"), markerTs, 188, 3155100);
+    const stale = recycleYield.claimRetroAttempt(path, 3155100)!;
+    recordAttempt(path, new Date("2026-12-06T07:20:00.000Z"), markerTs, 190, 3170001);
+    const later = readFileSync(path, "utf8");
+    assert.equal(recycleYield.undoRetroAttempt(stale, saveRetroAttemptRecord), "superseded");
+    assert.equal(readFileSync(path, "utf8"), later, "a concurrent later attempt is never undone");
+    assert.equal(recycleYield.claimRetroAttempt(join(root, "state", "absent.json"), 3155100), undefined);
+    writeFileSync(path, "{torn");
+    assert.equal(recycleYield.claimRetroAttempt(path, 3155100), undefined, "a damaged record is no claim");
   });
 });
 
