@@ -1159,6 +1159,7 @@ async function fixRungStandDownReason(
   authorship?: {
     readLiveHead: (prUrl: string) => LiveHeadResult | Promise<LiveHeadResult>;
     rungOwnHeadSha: string | undefined;
+    adoptMerge?: (liveHeadSha: string, ownHeadSha: string) => Promise<boolean>;
   },
   /**
    * W1-T1278 (condition A) — the required check name(s) THIS round's ci-log evidence currently
@@ -1233,7 +1234,7 @@ async function fixRungStandDownReason(
   if (authorship) {
     const liveHead = await authorship.readLiveHead(prUrl);
     const foreign = branchAuthorshipStandDownReason(authorship.rungOwnHeadSha, liveHead);
-    if (foreign) {
+    if (foreign && !(await authorship.adoptMerge?.(foreign.headSha, authorship.rungOwnHeadSha!))) {
       return { reason: foreign.reason, foreignHead: { headSha: foreign.headSha, author: foreign.author } };
     }
     if (!liveHead.ok) {
@@ -3019,6 +3020,29 @@ export async function worktreeContentTree(worktree: string, say: (line: string) 
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
+/** W1-T16679: GitHub's update-branch merge of origin/main into the rung's own push, taken as the worktree's head. */
+export async function adoptUpdateBranchMerge(git: (args: string[]) => Promise<string>, ownHeadSha: string, liveHeadSha: string,
+): Promise<{ kind: "adopted" } | { kind: "declined" } | { kind: "unread"; error: string }> {
+  try {
+    await git(["fetch", "--no-tags", "--quiet", "origin", "main", liveHeadSha]);
+    const [head, first, second, ...more] = (await git(["rev-list", "--parents", "-n", "1", liveHeadSha])).trim().split(/\s+/);
+    if (head !== liveHeadSha || first !== ownHeadSha || second === undefined || more.length > 0) return { kind: "declined" };
+    const exitOne = (error: { status?: unknown; code?: unknown }) => {
+      if (error.status === 1 || error.code === 1) return undefined;
+      throw error;
+    };
+    const onMain = await git(["merge-base", "--is-ancestor", second, "refs/remotes/origin/main"]).then(() => true, exitOne);
+    if (!onMain) return { kind: "declined" };
+    const tree = (await git(["rev-parse", `${liveHeadSha}^{tree}`])).trim();
+    const clean = await git(["merge-tree", "--write-tree", first, second]).then((out) => out.trim(), exitOne);
+    if (clean !== tree) return { kind: "declined" };
+    await git(["merge", "--ff-only", "--quiet", liveHeadSha]);
+    return { kind: "adopted" };
+  } catch (error) {
+    return { kind: "unread", error: String((error as Error)?.message ?? error) };
+  }
+}
+
 const FIX_RUNG_PUBLIC_OPTION_DETAILS: ReadonlyMap<string, string> = new Map([
   ["adopt", "Confirm the local changes are intentional and keep them when resuming the fix rung."],
   ["yield", "Leave the branch to the person who pushed the current head."],
@@ -3957,7 +3981,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       opts.prUrl,
       "rung.strike",
       deps.log,
-      deps.readLiveHead ? { readLiveHead: deps.readLiveHead, rungOwnHeadSha } : undefined,
+      deps.readLiveHead ? { readLiveHead: deps.readLiveHead, rungOwnHeadSha, adoptMerge: async (liveHeadSha, ownHeadSha) => {
+        const adoption = await adoptUpdateBranchMerge((args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(
+          opts.worktreePath, args, { maxBuffer: 1 << 26 }), ownHeadSha, liveHeadSha);
+        if (adoption.kind === "unread") {
+          deps.log("fix.gate_read_error", { site: "rung.strike", read: "update_branch_merge", error: adoption.error.slice(0, 500) });
+        }
+        if (adoption.kind !== "adopted") return false;
+        deps.say(`fix rung: ${liveHeadSha.slice(0, 7)} is the update-branch merge of origin/main into ${ownHeadSha.slice(0, 7)} — continuing on it`);
+        if (currentPinnedSha === ownHeadSha) currentPinnedSha = liveHeadSha;
+        rungOwnHeadSha = currentPrHeadSha = liveHeadSha;
+        review = { ...review, headSha: liveHeadSha };
+        return true;
+      } } : undefined,
       noReviewYet && currentCiFailures && currentCiFailures.length > 0 && deps.readCiRollup
         ? { redNames: currentCiFailures.map((f) => f.name), readRollup: async (url) => {
           const rollup = await deps.readCiRollup!(url);
