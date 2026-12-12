@@ -86,6 +86,26 @@ test("W1-T16226 criterion 1: a split follow-up that overlaps its parent pull req
     assert.match(String(row?.reason), /W1-T16226/);
     assert.deepEqual(remedy.prFilesRead, [PR_URL]);
   }
+  // A later PR revision can introduce overlap after a successful disjoint split. Its split row is not a rebuild result.
+  {
+    const rows: Row[] = [];
+    const firstRemedy = host({ prFiles: ["README.md"] });
+    const first = await actOnParkedPr(subject, split, facts, rows, firstRemedy.h, context(rows));
+    assert.equal(first.remedy, "split-follow-up");
+    assert.equal(firstRemedy.landed.length, 1);
+    const earlierSplit = remedyRows(rows).find(r => r.remedy === "split-follow-up" && r.outcome === "taken");
+    assert.equal(typeof earlierSplit?.held_task_id, "string", "the first pass leaves its successful split row in the ledger");
+
+    const revisedSubject = { ...subject, headSha: "updated-63a5bed".padEnd(40, "0") };
+    const revisedRemedy = host({ prFiles: ["src/App.tsx"] });
+    const revised = await actOnParkedPr(revisedSubject, split, facts, rows, revisedRemedy.h, context(rows));
+    assert.equal(revised.remedy, "close-and-rebuild");
+    assert.deepEqual(revisedRemedy.closed, [PR_URL], "an earlier split cannot stand in for closing the revised PR");
+    assert.equal(revisedRemedy.landed.length, 1, "the overlapping revision files a rebuild");
+    assert.match(heldTitle(revisedRemedy.landed[0]!), /\(held rebuild\)/);
+    assert.ok(remedyRows(rows).some(r => r.remedy === "split-follow-up" && r.outcome === "taken"));
+    assert.ok(remedyRows(rows).some(r => r.remedy === "close-and-rebuild" && r.closed === true));
+  }
   // Wreckterra #63's shape: the held follow-up is already on the plan, and the stall remedy would reuse it every pass.
   {
     const rows: Row[] = [];
