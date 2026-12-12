@@ -8,8 +8,7 @@ import { test, type TestContext } from "node:test";
 import { FAST_GATE_CENSUS_REMEASURE_MARGIN } from "#src/lib/ci-parity.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 // @ts-ignore executable gate module.
-import { CENSUS_SNAPSHOT_ENV, censusReaderBudget, listAdmittedCensusMembers, main as censusMain, runCensusSuitesViaChild,
-  snapshotReaderContext } from "#scripts/census-precheck.mjs";
+import { CENSUS_SNAPSHOT_ENV, censusReaderBudget, listAdmittedCensusMembers, main as censusMain, runCensusSuitesViaChild, snapshotReaderContext } from "#scripts/census-precheck.mjs";
 import { discoverSourceTextReaders, SOURCE_TEXT_READER_PROBE_ARGV, snapshotReaderGit, translateProbePattern } from "#src/lib/source-text-readers.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
