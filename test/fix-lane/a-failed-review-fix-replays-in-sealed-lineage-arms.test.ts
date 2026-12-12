@@ -8,6 +8,7 @@ import {
   findBuilderTranscript, fixLineageCases, fixLineageReplayCommand, forkedLineageQuery, lineageWorkerArgs, withLineageWorktree,
   type FixLineagePorts, type LineageArmRequest,
 } from "#src/lib/fix-lineage-replay.js";
+import { clockFromMillisFn } from "#src/lib/clock.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ledgerLivePath } from "#src/lib/ledger-union.js";
 import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
@@ -81,7 +82,7 @@ function fixture(overrides: Partial<FixLineagePorts> = {}) {
       return { verdict: "fail", criteria: criteria.map(c => ({ ...c, met: !c.met })) };
     },
     log: line => { output.push(line); },
-    now: () => clock++,
+    clock: clockFromMillisFn(() => clock++),
     runId: () => "test-lineage-run",
     ...overrides,
   };

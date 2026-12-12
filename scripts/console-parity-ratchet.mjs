@@ -180,6 +180,9 @@ export const CLI_ONLY = {
       "hand-runs",
       // W1-T16040: a read-only measurement joining the host ledger's ci_risk.scored rows with GitHub CI history.
       "ci-risk-readout",
+      // W1-T16367: an opt-in, spend-confirmed paired experiment run from a shell against the host ledger; its
+      // readout prints a paired table, and no arm touches a live pull request, so it has no console surface.
+      "fix-lineage-replay",
       // W1-T4574: an operator snapshot joining a host-local ledger with GitHub history; its only
       // export is a reviewed candidate release file, never a live console read.
       "field-trials",

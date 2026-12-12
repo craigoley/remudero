@@ -17,6 +17,7 @@ import { shadowProviderOf, shadowReviewArgs } from "./review-shadow-pairs.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { withTempDir } from "./tmp.js";
 import { cacheTokenLedgerFields, linkWorktreeNodeModules, type SpawnWorkerArgs, type TokenUsage, type WorkerResult } from "./worker.js";
+import { systemClock, type Clock } from "./clock.js";
 import { CLAUDE_TRANSCRIPTS_REL, workerClaudeCredentialDir } from "./worker-home.js";
 import { providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -97,7 +98,7 @@ export function fixLineageCases(rows: readonly Row[], since: number, tasks: read
 
 function reviewCriteria(review: Row): CriterionVerdict[] | undefined {
   const verdict = review.decision_verdict as { criteria?: unknown } | undefined;
-  if (!Array.isArray(verdict?.criteria) || !verdict.criteria.every(c =>
+  if (verdict === undefined || verdict === null || !Array.isArray(verdict.criteria) || !verdict.criteria.every(c =>
     c && typeof c.claim === "string" && typeof c.proof === "string" && typeof c.met === "boolean")) return undefined;
   return verdict.criteria;
 }
@@ -181,14 +182,15 @@ export interface FixLineagePorts {
     judge: (head: LineageArmHead | null, receipt: FixReceipt) => Promise<void>) => Promise<void>;
   shadow: (trial: FixLineageCase, prepared: PreparedLineageCase, head: LineageArmHead, argv: string[]) => Promise<ShadowGrade>;
   log?: (message: string) => void;
-  now?: () => number;
+  clock?: Clock;
   runId?: () => string;
 }
 
 /** Search the same projects store the builder's per-spawn worker home links. A session id is a UUID, never a path. */
 export function findBuilderTranscript(sessionId: string, projects = join(workerClaudeCredentialDir(homedir()), CLAUDE_TRANSCRIPTS_REL)): string | undefined {
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId)) return undefined;
-  if (!statSync(projects, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  const store = statSync(projects, { throwIfNoEntry: false });
+  if (store === undefined || !store.isDirectory()) return undefined;
   const files = readdirSync(projects, { withFileTypes: true }).filter(entry => entry.isDirectory())
     .map(entry => join(projects, entry.name, `${sessionId}.jsonl`))
     .filter(path => statSync(path, { throwIfNoEntry: false })?.isFile());
@@ -258,7 +260,7 @@ function recordGrade(before: readonly CriterionVerdict[], after: ShadowGrade) {
 async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts): Promise<void> {
   const common = { run_id: runId, task_id: trial.taskId, case_key: trial.key, pr_url: trial.prUrl, head_sha: trial.failedHead,
     reviewer_provider: trial.reviewer?.provider ?? null, reviewer_model: trial.reviewer?.model ?? null };
-  const now = ports.now ?? Date.now;
+  const clock = ports.clock ?? systemClock;
   const before = reviewCriteria(trial.review);
   const indexed = before?.map((c, i) => ({ ...c, criterionIndex: i + 1 }));
   const unmet = indexed && unmetReviewCriteria(indexed);
@@ -278,7 +280,7 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       metCriteria: metCriteriaForFix(indexed), findings: ports.findings(rows, trial) } },
   });
   for (const arm of arms) {
-    const started = now();
+    const started = clock.now();
     let reason = prepared.reason;
     let pin = arm === "D" ? undefined : trial.fixer;
     let receipt: FixReceipt | undefined;
@@ -323,6 +325,7 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
         }
       }
     } catch (error) {
+      // Not erased: the failure becomes this arm's skipped reason, written to its fix.lineage_replay row below.
       reason = `${receipt ? "shadow-or-teardown" : "fix-attempt"}: ${errorMessage(error)}`;
       grade = undefined;
     }
@@ -334,7 +337,7 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       unmet_after: null, regressed_criteria: null, ...grade, tokens,
       ...(tokens ? cacheTokenLedgerFields(tokens) : {}), token_usage_state: receipt?.tokenUsageState ?? null,
       notional_cost_usd: receipt?.notionalCostUsd ?? receipt?.sdkReportedUsageRatedUsd ?? null,
-      wall_ms: now() - started });
+      wall_ms: clock.now() - started });
   }
   ports.writeRow({ ...common, step: caseStep, arms_run: attempted, skipped_arms: skipped });
 }
