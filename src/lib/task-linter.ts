@@ -1676,10 +1676,16 @@ export const VERB_REGISTRY_FILES: readonly string[] = [
  *  sentence names an `rmd <verb>` or COMMANDS. A sentence about a flag or option is not a new verb. */
 function textAddsVerb(text: string): boolean {
   const addCue = /\b(?:add|adds|adding|new|introduc\w*|regist\w*|ship|ships)\b[^.\n]{0,60}\b(?:verb|subcommand|command|COMMANDS)\b/i;
+  // Designs commonly state the addition as an imperative invocation alone (for example,
+  // "Add `rmd judge-replay --model <id> --corpus <name>`."), without calling it a verb.
+  const directInvocation = /\badd(?:s|ed|ing)?\s+`?rmd\s+[a-z][a-z0-9-]*/i;
   const verbNamed = /\brmd\s+[a-z][a-z0-9-]*|\bCOMMANDS\b/;
+  // A sentence can mention both the invocation and COMMANDS while explicitly forbidding the addition.
+  const negatedAddition = /\b(?:do|does|did|must|should|will|can|may)\s+not\s+(?:add|adds|adding|introduc\w*|regist\w*|ship\w*)\b|\b(?:don't|doesn't|didn't|mustn't|shouldn't|won't|can't|may not)\s+(?:add|adds|adding|introduc\w*|regist\w*|ship\w*)\b/i;
   const notNew = /\b(?:flag|option|argument)s?\b/i;
   return text.split(/(?<=[.!?])\s+|\n+/).some((sentence) =>
-    addCue.test(sentence) && verbNamed.test(sentence) && !notNew.test(sentence));
+    !negatedAddition.test(sentence) &&
+    (directInvocation.test(sentence) || (addCue.test(sentence) && verbNamed.test(sentence) && !notNew.test(sentence))));
 }
 
 export function verbRegistryFilesViolations(task: Task): LintViolation[] {

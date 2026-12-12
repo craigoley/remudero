@@ -26,11 +26,15 @@ const checkOf = (t: Task) => lintTask(t).violations.filter((v) => v.check === "v
 
 test("W1-T13382 criterion 1: a task adding a COMMANDS verb without the registry files is warned, naming each path", () => {
   const byDesign = task({ design: "Add a new `rmd frobnicate` verb that frobs the plan.", files: ["src/run-task.ts"] });
+  const byDirectInvocation = task({
+    design: "Add `rmd judge-replay --model <id> --corpus <name>` and document its flag behavior.",
+    files: ["src/run-task.ts"],
+  });
   const byCriterion = task({
     files: ["src/run-task.ts"],
     acceptance: [{ claim: "A COMMANDS entry registers the new frobnicate verb", proof: "unit test: frobnicate" }],
   });
-  for (const t of [byDesign, byCriterion]) {
+  for (const t of [byDesign, byDirectInvocation, byCriterion]) {
     const found = checkOf(t);
     assert.equal(found.length, 1);
     assert.equal(found[0]!.severity, "warn");
@@ -46,6 +50,18 @@ test("W1-T13382 criterion 1: a task adding a COMMANDS verb without the registry 
 test("W1-T13382 criterion 2: a task with no new verb, or declaring the files, is silent and never fails", () => {
   assert.deepEqual(checkOf(task({ design: "Add a flag to `rmd drain` that limits the batch.", files: ["src/lib/drain.ts"] })), []);
   assert.deepEqual(checkOf(task({ design: "Rename a helper in the linter.", files: ["src/lib/task-linter.ts"] })), []);
+  // Explicit prohibitions mention the same invocation and registry noun, but do not add a verb.
+  assert.deepEqual(
+    checkOf(task({
+      design: "Do NOT add `rmd pr open`, a COMMANDS row.",
+      files: ["src/lib/task-linter.ts"],
+    })),
+    [],
+  );
+  assert.deepEqual(
+    checkOf(task({ design: "Do not add a COMMANDS entry for `rmd pr open`.", files: ["src/lib/task-linter.ts"] })),
+    [],
+  );
   assert.deepEqual(
     checkOf(task({ design: "Add a new `rmd frobnicate` verb.", files: ["src/run-task.ts", ...VERB_REGISTRY_FILES] })),
     [],
