@@ -34131,8 +34131,24 @@ export function harnessDocsIndexGenerator(
   generatorPath: string = fileURLToPath(new URL("../scripts/generate-docs-index.mjs", import.meta.url)),
 ): DocsIndexRegenerator {
   return async (repoDir) => {
-    await execFilePromise(process.execPath, [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH],
-      { cwd: repoDir, encoding: "utf8", timeout: 60_000 });
+    const args = [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH];
+    const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
+    const bound = boundChildByLoopTime(command.child, 60_000);
+    const label = [process.execPath, ...args].join(" ");
+    try {
+      const result = await command;
+      if (bound.timedOut) {
+        throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
+      }
+    } catch (error) {
+      if (!bound.timedOut) throw error;
+      const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+      throw bound.timeoutError(label, {
+        exitCode: typeof failure.code === "number" ? failure.code : null,
+        stdout: failure.stdout,
+        stderr: failure.stderr,
+      });
+    }
   };
 }
 
