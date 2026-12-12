@@ -311,7 +311,7 @@ test("the harness contract reaches the RENDERED implement prompt, by every entry
   for (const part of parts) assert.ok(harnessPrompt.includes(part.value), `part ${part.name} must ride the prompt`);
 });
 
-test("the harness commit step is driven end to end, every branch of it", () => {
+test("the harness commit step is driven end to end, every branch of it", async () => {
   // COVERS THE BRANCH THAT DECIDES WHETHER A RUN PRODUCES A PULL REQUEST AT ALL. Inline in the
   // implement dispatch this was thirteen lines no test reached, and `diff-coverage` refused them by
   // name. Reasoning around a branch's edges is not the same as exercising it.
@@ -325,7 +325,7 @@ test("the harness commit step is driven end to end, every branch of it", () => {
 
   // (a) NO ANCHORED SUBJECT: refused, nothing committed, the count is handed back untouched.
   let committedWith: string | undefined;
-  const never = harnessCommitForShellLessWorker(
+  const never = await harnessCommitForShellLessWorker(
     { ...base, report: "REPORT\nno subject here" },
     { commit: (_w, _p, m) => { committedWith = m; return { committed: true, sha: "x", undeclared: [] }; } },
   );
@@ -335,7 +335,7 @@ test("the harness commit step is driven end to end, every branch of it", () => {
 
   // (b) THE COMMIT REFUSES (everything outside the declared surface): the count stays, and the
   //     undeclared paths are named so an operator can see why nothing shipped.
-  const refused = harnessCommitForShellLessWorker(
+  const refused = await harnessCommitForShellLessWorker(
     { ...base, report: "REPORT\nCOMMIT_MESSAGE: feat(a): b" },
     { commit: () => ({ committed: false, undeclared: ["stray.txt"], reason: "all outside" }) },
   );
@@ -346,7 +346,7 @@ test("the harness commit step is driven end to end, every branch of it", () => {
 
   // (c) THE COMMIT LANDS: the count is RE-READ, which is what clears the no_pr guard and lets the
   //     existing fallback push and PR creation carry the run home.
-  const landed = harnessCommitForShellLessWorker(
+  const landed = await harnessCommitForShellLessWorker(
     { ...base, report: "REPORT\nCOMMIT_MESSAGE: feat(a): b" },
     { commit: (_w, _p, m) => { committedWith = m; return { committed: true, sha: "abcdef1234", undeclared: [] }; }, ahead: () => 1 },
   );
@@ -357,14 +357,14 @@ test("the harness commit step is driven end to end, every branch of it", () => {
   assert.match(said.at(-1)!, /had no shell of its own/);
 });
 
-test("the harness commit step declines outright for a worker that had its own shell", () => {
+test("the harness commit step declines outright for a worker that had its own shell", async () => {
   // THE PRECONDITION LIVES WITH THE STEP, so the caller is one unconditional line and this branch
   // is exercised rather than inferred. A shell-capable worker keeps its long-standing verdict.
   let called = false;
   const commit = () => { called = true; return { committed: true, sha: "x", undeclared: [] }; };
   const log = () => {};
   const say = () => {};
-  const shellful = harnessCommitForShellLessWorker(
+  const shellful = await harnessCommitForShellLessWorker(
     { harnessOwnsGit: false, commitCount: 0, report: "REPORT\nCOMMIT_MESSAGE: feat(a): b", worktreePath: "/w", declaredPaths: ["src"], log, say },
     { commit },
   );
@@ -372,7 +372,7 @@ test("the harness commit step declines outright for a worker that had its own sh
   assert.equal(called, false, "a worker with a shell commits for itself; the harness must not step in");
 
   // And a worker that ALREADY committed is left alone too — the step only rescues an empty branch.
-  const already = harnessCommitForShellLessWorker(
+  const already = await harnessCommitForShellLessWorker(
     { harnessOwnsGit: true, commitCount: 3, report: "REPORT\nCOMMIT_MESSAGE: feat(a): b", worktreePath: "/w", declaredPaths: ["src"], log, say },
     { commit },
   );

@@ -72,14 +72,14 @@ test("test/a-fix-round-may-add-its-own-registry-row.test.ts", (t) => {
   }
 });
 
-test("a #9041-shaped addition passes staging and both scope filters, and records the admission", (t) => {
+test("a #9041-shaped addition passes staging and both scope filters, and records the admission", async (t) => {
   const paths = [ledger, spend];
   const dir = fixture(t, Object.fromEntries(paths.map((path) => [path, added(path)])));
   const changes = paths.map((path) => ({ path, before: sources[path], after: added(path) }));
   assert.deepEqual(scopeGuardOutOfScopeFiles(paths, declared, changes), []);
   assert.equal(fixRungScopeStandDownReason(paths, [], declared, [], [], changes), undefined);
   const rows: { step: string; extra?: Record<string, unknown> }[] = [];
-  const count = harnessCommitForShellLessWorker({
+  const count = await harnessCommitForShellLessWorker({
     harnessOwnsGit: true, commitCount: 0, report: "COMMIT_MESSAGE: fix(worker): register census rows",
     worktreePath: dir, declaredPaths: declared,
     log: (step, extra) => rows.push({ step, extra }), say: () => {},
@@ -362,7 +362,8 @@ test("W1-T13378 criterion 1: a fix round's NEEDS_SCOPE for its own verb's rows c
     assert.deepEqual(scope.map((row) => row.outcome), reasked ? ["registration-admitted", "registration-admitted"] : ["registration-admitted"]);
     assert.ok(scope.every((row) => JSON.stringify(row.paths) === JSON.stringify(verbSurfaces)), JSON.stringify(scope));
     assert.equal(f.spawns(), reasked ? 2 : 1, "positive control: the re-asked round asked once for its commit line");
-    assert.deepEqual(f.committed(), [...verbSurfaces].sort(), "the round committed exactly the three registrations");
+    // W1-T16629: the verb's operator-guide row is a doc, so the harness commit carries the regenerated docs index with it.
+    assert.deepEqual(f.committed(), [...verbSurfaces, "docs/docs-index.json"].sort(), "the round committed exactly the three registrations and the docs index they make stale");
     for (const path of verbSurfaces) assert.equal(f.repo.git("show", `HEAD:${path}`), withRow(path).trimEnd());
   }
 });
