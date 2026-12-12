@@ -70,4 +70,12 @@ test("W1-T16628 criterion 3: only a created path is added, covered paths are not
   // A merged record is not reported.
   assert.deepEqual(blocked(recordOf("CREATES: docs/audits/x.md", ["src/lib/plan.ts"], { status: "merged" })), []);
   assert.equal(blocked(recordOf("CREATES: docs/audits/x.md", ["src/lib/plan.ts"], { status: "queued" })).length, 1);
+  // A credited merged shard that still reads status: queued is not reported either.
+  const credited = recordOf("CREATES: docs/audits/x.md", ["src/lib/plan.ts"], { status: "queued" });
+  const creditedBlocks = (opts: Parameters<typeof lintTask>[1]) =>
+    lintTask(credited, { requireDesignInvariantDeclaration: true, ...opts }).violations.filter((v) => v.check === "created-path-undeclared");
+  assert.deepEqual(creditedBlocks({ mergedTaskIds: new Set(["W1-T1"]) }), [], "mergedTaskIds credit");
+  assert.deepEqual(creditedBlocks({ postMergeAmendment: { statusResolvable: true, merged: true, followUpFiled: false } }), [], "amendment credit");
+  assert.equal(creditedBlocks({ postMergeAmendment: { statusResolvable: true, merged: false, followUpFiled: false } }).length, 1, "unmerged still blocks");
+  assert.equal(creditedBlocks({ mergedTaskIds: new Set(["W1-T2"]) }).length, 1, "another id's credit does not exempt");
 });

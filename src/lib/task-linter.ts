@@ -2973,6 +2973,9 @@ export function filesCoverPath(files: readonly string[], path: string): boolean 
 export function createdPathUndeclaredViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   if (opts.requireDesignInvariantDeclaration !== true) return [];
   if (LANDED_SIZING_STATUSES.has(task.status)) return [];
+  // Merge credit resolved from the ledger/GitHub outranks the YAML status, which a credited shard may still leave `queued`.
+  if (opts.mergedTaskIds?.has(task.id) === true) return [];
+  if (opts.postMergeAmendment?.statusResolvable === true && opts.postMergeAmendment.merged) return [];
   const files = task.files ?? [];
   const missing = designCreatedPaths(task.design).filter((path) => !filesCoverPath(files, path));
   if (missing.length === 0) return [];
