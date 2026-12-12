@@ -1,0 +1,418 @@
+import { copyFileSync, constants, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { parseArgs } from "node:util";
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { WORKER_PROVIDER_IDS, isWorkerProviderId, type WorkerProviderId } from "./config.js";
+import { metCriteriaForFix } from "./fix-self-check.js";
+import { execFileLoopBounded } from "./loop-bounded-child.js";
+import { mcnemarExact } from "./paired-trial.js";
+import { DEFAULT_RISK, type TaskRisk } from "./plan.js";
+import { renderFixPrompt, type FixReviewFinding } from "./prompt-render.js";
+import { replayOptIn } from "./replay-harness.js";
+import { unmetReviewCriteria, type CriterionVerdict } from "./review.js";
+import { evaluatorModel } from "./reviewer-calibration.js";
+import { shadowProviderOf, shadowReviewArgs } from "./review-shadow-pairs.js";
+import { assertLiveSpawnAllowed } from "./spawn-guard.js";
+import { withTempDir } from "./tmp.js";
+import { cacheTokenLedgerFields, linkWorktreeNodeModules, type SpawnWorkerArgs, type TokenUsage, type WorkerResult } from "./worker.js";
+import { CLAUDE_TRANSCRIPTS_REL, workerClaudeCredentialDir } from "./worker-home.js";
+import { providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
+
+type Row = Record<string, unknown>;
+type ModelPin = { provider: WorkerProviderId; model: string };
+const arms = ["A", "B", "C", "D"] as const;
+type Arm = typeof arms[number];
+const armStep = "fix.lineage_replay";
+const caseStep = "fix.lineage_replay.case";
+export const FIX_LINEAGE_INPUT_STEPS = ["fix.done", "review.posted", "implement.done", "review.finding"];
+export const FIX_LINEAGE_RESULT_STEPS = [armStep];
+const shaPattern = /^[0-9a-f]{40,64}$/;
+const prPattern = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/([1-9]\d*)$/;
+const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
+const textOf = (value: unknown): string | undefined => typeof value === "string" && value.trim() ? value : undefined;
+
+export interface FixLineageCase {
+  key: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  prUrl: string;
+  taskId: string;
+  failedHead: string;
+  review: Row;
+  fixer?: ModelPin;
+  reviewer?: ModelPin;
+  builderSession?: string;
+}
+
+function workerModelOf(row: Row | undefined): ModelPin | undefined {
+  const model = textOf(row?.routed_model) ?? textOf(row?.served_model) ?? textOf(row?.model);
+  return model && isWorkerProviderId(row?.provider) ? { provider: row.provider, model } : undefined;
+}
+
+/** Join in ledger order within a timestamp. A later review of the same head cannot supply the evidence for an earlier strike. */
+export function fixLineageCases(rows: readonly Row[], since: number, tasks: readonly string[]): FixLineageCase[] {
+  const builders = new Map<string, Row>();
+  const reviews = new Map<string, Row>();
+  const cases = new Map<string, FixLineageCase>();
+  const ordered = rows.flatMap(row => {
+    const time = Date.parse(String(row.ts));
+    return Number.isFinite(time) ? [{ row, time }] : [];
+  }).sort((a, b) => a.time - b.time);
+  for (const { row, time } of ordered) {
+    const taskId = textOf(row.task_id);
+    if (!taskId || (tasks.length && !tasks.includes(taskId))) continue;
+    if (row.step === "implement.done") {
+      builders.set(taskId, row);
+      continue;
+    }
+    const prUrl = textOf(row.repair_pr_url) ?? textOf(row.pr_url);
+    const failedHead = textOf(row.head_sha);
+    if (!prUrl || !failedHead || !shaPattern.test(failedHead)) continue;
+    const pr = prPattern.exec(prUrl);
+    if (!pr) continue;
+    const key = JSON.stringify([prUrl, failedHead, taskId]);
+    if (row.step === "review.posted") {
+      reviews.set(key, row);
+      continue;
+    }
+    if (row.step !== "fix.done" || row.strike !== 1 || time < since || cases.has(key)) continue;
+    const review = reviews.get(key);
+    if (review?.state !== "failure") continue;
+    const builder = builders.get(taskId);
+    const buildModel = workerModelOf(builder);
+    const fixModel = workerModelOf(row);
+    // When the strike stayed on the builder's lab, preserve its observed fix pin.
+    const fixer = fixModel?.provider === buildModel?.provider ? fixModel : buildModel;
+    const reviewer = evaluatorModel(review);
+    cases.set(key, { key, owner: pr[1]!, repo: pr[2]!, prNumber: Number(pr[3]), prUrl, taskId, failedHead,
+      review, fixer, reviewer: reviewer && isWorkerProviderId(reviewer.provider) ?
+        { provider: reviewer.provider, model: reviewer.model } : undefined, builderSession: textOf(builder?.session_id) });
+  }
+  return [...cases.values()];
+}
+
+function reviewCriteria(review: Row): CriterionVerdict[] | undefined {
+  const verdict = review.decision_verdict as { criteria?: unknown } | undefined;
+  if (!Array.isArray(verdict?.criteria) || !verdict.criteria.every(c =>
+    c && typeof c.claim === "string" && typeof c.proof === "string" && typeof c.met === "boolean")) return undefined;
+  return verdict.criteria;
+}
+
+export interface PreparedLineageCase {
+  body: string;
+  branch: string;
+  commitBodies: readonly string[];
+  baselineFiles: readonly string[];
+  task: Parameters<typeof renderFixPrompt>[0]["task"];
+  risk?: TaskRisk;
+  budgetUsd?: number;
+}
+
+function handoffOf(prepared: PreparedLineageCase): string {
+  const notes = prepared.commitBodies.flatMap(body =>
+    [...body.matchAll(/^\[remudero-context\][^\r\n]*\r?\n(?:[^\r\n]+\r?\n?)*/gm)].map(match => match[0].trimEnd()));
+  return ["Fresh-session handoff from the builder's pull request and checkpoints.", prepared.body, ...notes].join("\n\n");
+}
+
+export interface LineageArmRequest {
+  arm: Arm;
+  pin: ModelPin;
+  prompt: string;
+  continuation?: NonNullable<SpawnWorkerArgs["continuation"]>;
+  fork?: { sessionId: string; transcript: string };
+}
+
+export interface LineageArmHead {
+  dir: string;
+  sha: string;
+}
+
+export const lineageRisk = (prepared: PreparedLineageCase): TaskRisk => prepared.risk ?? DEFAULT_RISK;
+
+/** Each arm owns its Git config and refs. It can borrow immutable objects and installed dependencies. */
+export async function withLineageWorktree<T>(source: string, trial: FixLineageCase, base: string,
+  body: (tree: { root: string; dir: string; commit: () => Promise<LineageArmHead> }) => Promise<T>): Promise<T> {
+  return withTempDir("fix-lineage", async root => {
+    const dir = join(root, "repos", trial.repo);
+    mkdirSync(dirname(dir), { recursive: true });
+    const git = (args: string[]) => hostWorktreeGitAsync(dir, args);
+    await execFileLoopBounded("git", ["clone", "--shared", "--no-checkout", "--", source, dir], {
+      cwd: root, encoding: "utf8", timeout: 60_000,
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
+    });
+    await git(["remote", "remove", "origin"]);
+    await git(["config", "core.hooksPath", "/dev/null"]);
+    await git(["checkout", "--detach", trial.failedHead]);
+    await git(["update-ref", "refs/remotes/origin/main", base]);
+    if (statSync(join(dir, "package.json"), { throwIfNoEntry: false })?.isFile()) linkWorktreeNodeModules(source, dir);
+    const commit = async (): Promise<LineageArmHead> => {
+      if ((await git(["rev-parse", "HEAD"])).trim() !== trial.failedHead ||
+          (await git(["rev-parse", "--abbrev-ref", "HEAD"])).trim() !== "HEAD") {
+        throw new Error("arm-moved-its-detached-base");
+      }
+      await git(["add", "-A", "--", ".", ":(exclude)node_modules"]);
+      await git(["-c", "user.name=Remudero replay", "-c", "user.email=replay@remudero.invalid",
+        "commit", "--allow-empty", "--no-verify", "-m", "fix lineage replay"]);
+      return { dir, sha: (await git(["rev-parse", "HEAD"])).trim() };
+    };
+    return body({ root, dir, commit });
+  });
+}
+
+type FixReceipt = Pick<WorkerResult, "provider" | "sessionId" | "servedModel" | "routedModel" | "continuation" |
+  "tokens" | "tokenUsageState" | "notionalCostUsd" | "sdkReportedUsageRatedUsd" | "isError" | "apiError" | "usageRefusal" | "notStarted">;
+type ShadowGrade = { verdict: "pass" | "fail"; criteria: readonly Pick<CriterionVerdict, "claim" | "proof" | "met">[] };
+
+export interface FixLineagePorts {
+  readRows: (steps: readonly string[]) => Promise<readonly Row[]>;
+  writeRow: (row: Row & { step: string; task_id: string; run_id: string }) => void;
+  findings: (rows: readonly Row[], trial: FixLineageCase) => FixReviewFinding[];
+  reservePercent: () => number;
+  timing?: () => ProviderHeadroomTiming;
+  capacity: (provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
+  otherModel: (provider: WorkerProviderId, prepared: PreparedLineageCase) => string | undefined;
+  transcript: (sessionId: string) => string | undefined;
+  prepare: (trial: FixLineageCase) => Promise<PreparedLineageCase>;
+  attempt: (trial: FixLineageCase, request: LineageArmRequest, prepared: PreparedLineageCase,
+    judge: (head: LineageArmHead | null, receipt: FixReceipt) => Promise<void>) => Promise<void>;
+  shadow: (trial: FixLineageCase, prepared: PreparedLineageCase, head: LineageArmHead, argv: string[]) => Promise<ShadowGrade>;
+  log?: (message: string) => void;
+  now?: () => number;
+  runId?: () => string;
+}
+
+/** Search the same projects store the builder's per-spawn worker home links. A session id is a UUID, never a path. */
+export function findBuilderTranscript(sessionId: string, projects = join(workerClaudeCredentialDir(homedir()), CLAUDE_TRANSCRIPTS_REL)): string | undefined {
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId)) return undefined;
+  if (!statSync(projects, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  const files = readdirSync(projects, { withFileTypes: true }).filter(entry => entry.isDirectory())
+    .map(entry => join(projects, entry.name, `${sessionId}.jsonl`))
+    .filter(path => statSync(path, { throwIfNoEntry: false })?.isFile());
+  return files.length === 1 ? files[0] : undefined;
+}
+
+/** Claude looks for the resume id in the current project's transcript directory. Stage a copy in a private
+ * config directory so even the provider process never opens the original transcript. */
+export function forkedLineageQuery(fork: NonNullable<LineageArmRequest["fork"]>, configDir: string,
+  launch: typeof query = query): typeof query {
+  return (params) => {
+    const options = params.options;
+    if (options?.resume !== fork.sessionId || !options.cwd) throw new Error("builder-fork-resume-mismatch");
+    if (launch === query) assertLiveSpawnAllowed("sealed fix lineage fork");
+    const project = realpathSync(options.cwd).replace(/[^a-zA-Z0-9]/g, "-");
+    if (project.length > 200) throw new Error("builder-fork-project-path-too-long");
+    const transcript = join(configDir, CLAUDE_TRANSCRIPTS_REL, project, `${fork.sessionId}.jsonl`);
+    mkdirSync(dirname(transcript), { recursive: true, mode: 0o700 });
+    copyFileSync(fork.transcript, transcript, constants.COPYFILE_EXCL);
+    return launch({ ...params, options: { ...options, forkSession: true,
+      env: { ...options.env, CLAUDE_CONFIG_DIR: configDir } } });
+  };
+}
+
+export function lineageWorkerArgs(request: LineageArmRequest, cwd: string, forkConfigDir: string):
+Pick<SpawnWorkerArgs, "cwd" | "prompt" | "model" | "mountProvider" | "tools" | "sandboxIntent" | "env" | "continuation" | "resumeSessionId" | "queryFn"> {
+  return {
+    cwd, prompt: request.prompt, model: request.pin.model, mountProvider: request.pin.provider,
+    tools: ["Read", "Grep", "Glob", "Edit", "Write"],
+    // The Codex adapter's disposable workspace profile has no allowed network domains.
+    sandboxIntent: "disposable-review",
+    env: { GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
+    continuation: request.continuation,
+    ...(request.fork ? { resumeSessionId: request.fork.sessionId, queryFn: forkedLineageQuery(request.fork, forkConfigDir) } : {}),
+  };
+}
+
+async function headroomReason(pin: ModelPin, ports: FixLineagePorts): Promise<string | undefined> {
+  const short = await ports.capacity(pin.provider).then(capacity => {
+    if (!capacity || capacity.provider !== pin.provider) return "capacity-unread";
+    const eligibility = providerEligibility(capacity, ports.reservePercent(), ports.timing?.());
+    return eligibility.eligible ? undefined : eligibility.reason;
+  }, () => "capacity-unread");
+  return short === undefined ? undefined : `${pin.provider}:${short}`;
+}
+
+function pinReason(receipt: FixReceipt, request: LineageArmRequest): string | undefined {
+  if (receipt.isError || receipt.apiError || receipt.usageRefusal || receipt.notStarted) return "fix-worker-incomplete";
+  if (receipt.provider !== request.pin.provider || (receipt.servedModel ?? receipt.routedModel) !== request.pin.model) return "fixer-off-pin";
+  if (request.fork && (!receipt.sessionId || receipt.sessionId === request.fork.sessionId || receipt.continuation?.mode !== "resumed")) {
+    return "builder-fork-unconfirmed";
+  }
+  if (request.arm === "B" && receipt.continuation?.mode !== "fresh-handoff") return "fresh-handoff-unconfirmed";
+  return undefined;
+}
+
+function recordGrade(before: readonly CriterionVerdict[], after: ShadowGrade) {
+  const unmet = unmetReviewCriteria(after.criteria.map((criterion, i) => ({ ...criterion, id: i + 1 })));
+  const regressions = unmet.flatMap(c => {
+    const sameClaim = before.flatMap((prior, i) => prior.claim === c.claim ? [{ prior, id: i + 1 }] : []);
+    const matches = sameClaim.length === 1 ? sameClaim : sameClaim.filter(m => m.prior.proof === c.proof);
+    return matches.length === 1 && matches[0]!.prior.met ? [matches[0]!.id] : [];
+  });
+  return { shadow_verdict: after.verdict, unmet_after: unmet.map(c => c.id), regressed_criteria: regressions };
+}
+
+async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts): Promise<void> {
+  const common = { run_id: runId, task_id: trial.taskId, case_key: trial.key, pr_url: trial.prUrl, head_sha: trial.failedHead,
+    reviewer_provider: trial.reviewer?.provider ?? null, reviewer_model: trial.reviewer?.model ?? null };
+  const now = ports.now ?? Date.now;
+  const before = reviewCriteria(trial.review);
+  const indexed = before?.map((c, i) => ({ ...c, criterionIndex: i + 1 }));
+  const unmet = indexed && unmetReviewCriteria(indexed);
+  const unmetBefore = unmet?.map(c => c.criterionIndex) ?? null;
+  const attempted: Arm[] = [];
+  const skipped: Partial<Record<Arm, string>> = {};
+  const prepared = trial.fixer && trial.reviewer && indexed
+    ? await ports.prepare(trial).then(value => ({ value, reason: undefined }), error => ({
+        value: undefined, reason: `case-setup: ${errorMessage(error)}`,
+      }))
+    : { value: undefined, reason: !trial.fixer ? "builder-model-unavailable" :
+      !trial.reviewer ? "reviewer-model-unavailable" : "failed-review-criteria-unavailable" };
+  const data = prepared.value;
+  const prompt = data && indexed && unmet && renderFixPrompt({
+    task: data.task, branch: data.branch, round: 1, harnessCommits: true, baselineDiffFiles: data.baselineFiles,
+    evidence: { review: { unmetCriteria: unmet, summary: String((trial.review.decision_verdict as Row).summary ?? ""),
+      metCriteria: metCriteriaForFix(indexed), findings: ports.findings(rows, trial) } },
+  });
+  for (const arm of arms) {
+    const started = now();
+    let reason = prepared.reason;
+    let pin = arm === "D" ? undefined : trial.fixer;
+    let receipt: FixReceipt | undefined;
+    let grade: ReturnType<typeof recordGrade> | undefined;
+    let lineageHead: string | undefined;
+    try {
+      if (!reason && arm === "D") {
+        const provider = trial.fixer && shadowProviderOf(trial.fixer.provider);
+        const model = provider && data && ports.otherModel(provider, data);
+        pin = provider && model ? { provider, model } : undefined;
+        if (!pin) reason = "other-lab-fix-model-unavailable";
+      }
+      let fork: LineageArmRequest["fork"];
+      if (!reason && arm === "C") {
+        if (pin?.provider !== "claude") reason = "builder-provider-is-not-claude";
+        else {
+          const transcript = trial.builderSession && ports.transcript(trial.builderSession);
+          if (!transcript) reason = "builder-transcript-absent";
+          else fork = { sessionId: trial.builderSession!, transcript };
+        }
+      }
+      if (!reason && pin && trial.reviewer && data && prompt && before) {
+        reason = await headroomReason(pin, ports);
+        if (!reason && pin.provider !== trial.reviewer.provider) reason = await headroomReason(trial.reviewer, ports);
+        if (!reason) {
+          const reviewer = trial.reviewer;
+          const continuation = arm === "B" ? { provider: pin.provider, contextPrompt: handoffOf(data) } :
+            fork ? { provider: pin.provider, contextPrompt: "Continue from the sealed copy of the builder session." } : undefined;
+          const request = { arm, pin, prompt, continuation, fork };
+          attempted.push(arm);
+          await ports.attempt(trial, request, data, async (head, result) => {
+            receipt = result;
+            lineageHead = head?.sha;
+            reason = pinReason(result, request) ?? (head ? await headroomReason(reviewer, ports) : "fix-head-unavailable");
+            if (reason || !head) return;
+            const argv = [...shadowReviewArgs(`${trial.owner}/${trial.repo}`, reviewer, head.sha),
+              "--execution-mode", "semantic", ...WORKER_PROVIDER_IDS.filter(p => p !== reviewer.provider)
+                .flatMap(provider => ["--exclude-provider", provider])];
+            grade = recordGrade(before, await ports.shadow(trial, data, head, argv));
+          });
+          if (!grade && !reason) reason = "fix-head-unavailable";
+        }
+      }
+    } catch (error) {
+      reason = `${receipt ? "shadow-or-teardown" : "fix-attempt"}: ${errorMessage(error)}`;
+      grade = undefined;
+    }
+    if (reason) skipped[arm] = reason;
+    const tokens = receipt?.tokenUsageState === "observed" ? receipt.tokens : null;
+    ports.writeRow({ ...common, step: armStep, arm, skipped_reason: reason ?? null,
+      fixer_provider: pin?.provider ?? null, fixer_model: pin?.model ?? null, arm_head_sha: lineageHead ?? null,
+      continuation: receipt?.continuation ?? null, shadow_verdict: null, unmet_before: unmetBefore,
+      unmet_after: null, regressed_criteria: null, ...grade, tokens,
+      ...(tokens ? cacheTokenLedgerFields(tokens) : {}), token_usage_state: receipt?.tokenUsageState ?? null,
+      notional_cost_usd: receipt?.notionalCostUsd ?? receipt?.sdkReportedUsageRatedUsd ?? null,
+      wall_ms: now() - started });
+  }
+  ports.writeRow({ ...common, step: caseStep, arms_run: attempted, skipped_arms: skipped });
+}
+
+function median(values: number[]): number | string {
+  values.sort((a, b) => a - b);
+  if (!values.length) return "unavailable";
+  return (values[Math.floor((values.length - 1) / 2)]! + values[Math.floor(values.length / 2)]!) / 2;
+}
+
+const measured = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+export function renderFixLineageReadout(rows: readonly Row[]): string[] {
+  const byCase = new Map<string, Map<unknown, Row | null>>();
+  const armRows = rows.filter(row => row.step === armStep && arms.some(arm => arm === row.arm));
+  for (const row of armRows) {
+    if (typeof row.run_id !== "string" || typeof row.case_key !== "string") continue;
+    const key = JSON.stringify([row.run_id, row.case_key]);
+    const pair = byCase.get(key) ?? new Map();
+    pair.set(row.arm, pair.has(row.arm) ? null : row);
+    byCase.set(key, pair);
+  }
+  const verdict = (row: Row | null | undefined) => row?.skipped_reason == null &&
+    (row?.shadow_verdict === "pass" || row?.shadow_verdict === "fail") ? row.shadow_verdict : undefined;
+  const paired = arms.flatMap((left, index) => arms.slice(index + 1).map(right => {
+    const stats = mcnemarExact([...byCase.values()].flatMap(pair => {
+      const paid = verdict(pair.get(left)), control = verdict(pair.get(right));
+      return paid && control ? [{ paid, control }] : [];
+    }));
+    return `${left}/${right} | ${stats.bothPass} | ${stats.bothFail} | ${stats.paidOnly} | ${stats.controlOnly} | ` +
+      (stats.pairs ? Number(stats.pValue.toPrecision(12)) : "unavailable");
+  }));
+  return [
+    "Arms | Both pass | Both fail | Left only | Right only | Exact McNemar p",
+    ...paired, "", "Arm | Median tokens | Median notional USD | Median wall ms",
+    ...arms.map(arm => {
+      const attempted = armRows.filter(row => row.arm === arm && row.arm_head_sha != null);
+      const tokenTotals = attempted.flatMap(row => {
+        const tokens = row.tokens as TokenUsage | null;
+        if (!tokens) return [];
+        // Codex reports cached reads inside input; Claude reports its cache counters separately.
+        const values = [tokens.input, tokens.output, tokens.cacheCreation,
+          row.fixer_provider === "codex" ? 0 : tokens.cacheRead];
+        return values.every(measured) ? [values.reduce((sum, n) => sum + n, 0)] : [];
+      });
+      return `${arm} | ${median(tokenTotals)} | ${median(attempted.map(r => r.notional_cost_usd).filter(measured))} | ` +
+        median(attempted.map(r => r.wall_ms).filter(measured));
+    }),
+  ];
+}
+
+export async function fixLineageReplayCommand(argv: readonly string[], ports: FixLineagePorts): Promise<number> {
+  const log = ports.log ?? console.log;
+  try {
+    const { values } = parseArgs({ args: [...argv], options: {
+      "confirm-spend": { type: "boolean" }, since: { type: "string" },
+      task: { type: "string", multiple: true }, readout: { type: "boolean" },
+    } });
+    if (values.readout) {
+      if (values.since || values.task) throw new Error("--readout takes no case filters");
+      for (const line of renderFixLineageReadout(await ports.readRows(FIX_LINEAGE_RESULT_STEPS))) log(line);
+      return 0;
+    }
+    const optIn = replayOptIn(argv);
+    if (!optIn.enabled) throw new Error(optIn.reason);
+    const date = values.since ?? "";
+    const since = Date.parse(date);
+    if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(date) || !Number.isFinite(since)) {
+      throw new Error("--since requires an ISO date or timestamp with timezone");
+    }
+    const rows = await ports.readRows(FIX_LINEAGE_INPUT_STEPS);
+    const cases = fixLineageCases(rows, since, values.task ?? []);
+    const runId = (ports.runId ?? randomUUID)();
+    for (const trial of cases) await replayCase(trial, rows, runId, ports);
+    log(`fix-lineage-replay: recorded ${cases.length} case(s) in run ${runId}`);
+    return 0;
+  } catch (error) {
+    log(`fix-lineage-replay: ${errorMessage(error)}`);
+    return 2;
+  }
+}
