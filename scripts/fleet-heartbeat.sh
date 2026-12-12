@@ -476,7 +476,15 @@ if [ -f "$LEDGER" ]; then
   if [ -n "$BLOCK_LINE" ]; then
     BLOCK_STEP="$(printf '%s' "$BLOCK_LINE" | grep -o '"step":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
     BLOCK_WHY="$(printf '%s' "$BLOCK_LINE" | grep -o '"reason":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
-    DISPATCH_BLOCK_REASON="${BLOCK_STEP}${BLOCK_WHY:+:${BLOCK_WHY}}"
+    DISPATCH_LAST_BLOCK_TS="$(printf '%s' "$BLOCK_LINE" | grep -o '"ts":"[^"]*"' | head -n 1 | cut -d'"' -f4)"
+    DISPATCH_LAST_BLOCK="${BLOCK_STEP}${BLOCK_WHY:+:${BLOCK_WHY}}"
+    # The newest block row is in force only until a dispatch follows it. daemon_selfrestart_for_freshness is written
+    # at the old lifetime's exit, so without this check an ended restart read as a live hold after every boot.
+    BLOCK_EPOCH="$(epoch_of "$DISPATCH_LAST_BLOCK_TS")"
+    LAST_DISPATCH_EPOCH="$(epoch_of "$DISPATCH_LAST_TS")"
+    if [ -z "$LAST_DISPATCH_EPOCH" ] || [ -z "$BLOCK_EPOCH" ] || [ "$BLOCK_EPOCH" -ge "$LAST_DISPATCH_EPOCH" ]; then
+      DISPATCH_BLOCK_REASON="$DISPATCH_LAST_BLOCK"
+    fi
   fi
 fi
 
@@ -1247,9 +1255,10 @@ $(printf '%s\n' "$MEM_STATE_DIRS" | awk -v n="$_mem_name" '$1 == n { count++; in
 EOF_MEM_TARGET
     registry_shadow_observe heartbeat "$_mem_instance" "$_mem_repo" host "$_mem_id|$_mem_name"
     _mem_cg="$(mem_cgroup_dir "$_mem_id")"
-    _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""
+    _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""; _mem_swap=""
     if [ -n "$_mem_cg" ]; then
       _mem_high="$(cat "$_mem_cg/memory.high" 2>/dev/null)"
+      _mem_swap="$(cat "$_mem_cg/memory.swap.current" 2>/dev/null)"
       _mem_max="$(cat "$_mem_cg/memory.max" 2>/dev/null)"
       _mem_cur="$(cat "$_mem_cg/memory.current" 2>/dev/null)"
       _mem_ev="$(awk '$1 == "high" {print $2; exit}' "$_mem_cg/memory.events" 2>/dev/null)"
@@ -1264,7 +1273,8 @@ mem_${_mem_name}_high_mib=$(mem_mib "$_mem_high")
 mem_${_mem_name}_max_mib=$(mem_mib "$_mem_max")
 mem_${_mem_name}_current_mib=$(mem_mib "$_mem_cur")
 mem_${_mem_name}_anon_mib=$(mem_mib "$_mem_anon")
-mem_${_mem_name}_file_mib=$(mem_mib "$_mem_file")"
+mem_${_mem_name}_file_mib=$(mem_mib "$_mem_file")
+mem_${_mem_name}_swap_mib=$(mem_mib "$_mem_swap")"
     # Deltas only against the SAME container id: a recycle starts its counters from zero.
     _mem_dev="unknown"; _mem_drf="unknown"
     _mem_prev_line="$(printf '%s\n' "$MEM_PREV" | awk -v n="$_mem_name" -v id="$_mem_id" '$2 == n && $3 == id {print; exit}')"
@@ -1357,12 +1367,150 @@ EOF_FLEET_CONTAINERS
   FLEET_HIGH_SUM=$((_fleet_bytes / 1048576))
   if [ "$FLEET_HIGH_UNREADABLE" = 0 ]; then FLEET_HIGH_SAMPLE=complete; else FLEET_HIGH_SAMPLE=incomplete; fi
 fi
+# CPU is APPENDED like memory: which container is spending the host's CPUs, and how much of the host
+# is busy outside the fleet's cgroups. Every _pct is percent of ONE CPU over the beat interval (as
+# `top` and `docker stats` count), so host_cpu_capacity_pct is the ceiling. Per-container usage comes
+# from each cgroup's cpu.stat usage_usec, and host busy time from /proc/stat. Each value is a delta
+# against the previous beat's sample in its own state file, the same container id only (a recycle
+# restarts its counter). First beat, counter reset, future sample or failed read: unknown, never 0.
+# Load and CPU PSI are read as published.
+# Fixture seams: RMD_PROC_STAT_PATH, RMD_LOADAVG_PATH, RMD_HOST_PSI_CPU_PATH (and RMD_CGROUP_ROOT).
+HOST_PROC_STAT="${RMD_PROC_STAT_PATH:-/proc/stat}"
+HOST_LOADAVG="${RMD_LOADAVG_PATH:-/proc/loadavg}"
+HOST_PSI_CPU="${RMD_HOST_PSI_CPU_PATH:-/proc/pressure/cpu}"
+CPU_STATE_FILE="${RMD_ROOT}/state/heartbeat-cpu.txt"
+CPU_PREV_EPOCH="$(awk '$1 == "epoch" {print $2; exit}' "$CPU_STATE_FILE" 2>/dev/null)"
+CPU_PREV_HOST="$(awk '$1 == "host" {print $2, $3; exit}' "$CPU_STATE_FILE" 2>/dev/null)"
+CPU_PREV_CG="$(awk '$1 == "cg"' "$CPU_STATE_FILE" 2>/dev/null)"
+CPU_DT=""
+case "$CPU_PREV_EPOCH" in ''|*[!0-9]*) : ;; *) [ "$NOW_EPOCH" -gt "$CPU_PREV_EPOCH" ] && CPU_DT=$((NOW_EPOCH - CPU_PREV_EPOCH)) ;; esac
+CPU_SNAPSHOT="epoch ${NOW_EPOCH}"
+# Host: busy = user+nice+system+irq+softirq+steal, total adds idle+iowait (guest time is inside user).
+# Sums print with %.0f: an awk that prints large numbers through OFMT (%.6g) would turn a month of
+# ticks into scientific notation, which the numeric guards below read as unknown.
+read -r _cpu_busy _cpu_total _cpu_count <<EOF_CPU_STAT
+$(awk '$1 == "cpu" {b = $2 + $3 + $4 + $7 + $8 + $9; t = b + $5 + $6; seen = 1} $1 ~ /^cpu[0-9]+$/ {n++}
+  END {if (seen) printf "%.0f %.0f %s\n", b, t, (n ? n : "-"); else print "-", "-", (n ? n : "-")}' "$HOST_PROC_STAT" 2>/dev/null)
+EOF_CPU_STAT
+case "$_cpu_count" in ''|*[!0-9]*) HOST_CPU_COUNT=unknown ;; *) HOST_CPU_COUNT="$_cpu_count" ;; esac
+HOST_CPU_PCT=unknown
+case "$_cpu_busy$_cpu_total" in ''|*[!0-9]*) : ;; *)
+  CPU_SNAPSHOT="${CPU_SNAPSHOT}
+host ${_cpu_busy} ${_cpu_total}"
+  read -r _cpu_pb _cpu_pt <<EOF_CPU_PREV_HOST
+$CPU_PREV_HOST
+EOF_CPU_PREV_HOST
+  case "$_cpu_pb$_cpu_pt" in ''|*[!0-9]*) : ;; *)
+    if [ -n "$CPU_DT" ] && [ "$HOST_CPU_COUNT" != unknown ] && [ "$_cpu_busy" -ge "$_cpu_pb" ] && [ "$_cpu_total" -gt "$_cpu_pt" ]; then
+      HOST_CPU_PCT=$(((_cpu_busy - _cpu_pb) * 100 * HOST_CPU_COUNT / (_cpu_total - _cpu_pt)))
+    fi ;;
+  esac ;;
+esac
+HOST_CPU_CAPACITY=unknown
+[ "$HOST_CPU_COUNT" = unknown ] || HOST_CPU_CAPACITY=$((HOST_CPU_COUNT * 100))
+# Per container: every running remudero-* container, serve included, each cgroup once.
+CPU_LINES=""; CPU_NAMES=unknown; FLEET_CPU_PCT=unknown; CPU_SAMPLE=unreadable
+if _cpu_ps="$("$MEM_RUNTIME" ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null)"; then
+  _cpu_names=""; _cpu_seen=" "; _cpu_sum=0; _cpu_unknown=0
+  while read -r _cpu_id _cpu_name; do
+    case "$_cpu_name" in remudero-*) : ;; *) continue ;; esac
+    _cpu_cg="$(mem_cgroup_dir "$_cpu_id")"
+    _cpu_key="${_cpu_cg:-$_cpu_id}"
+    case "$_cpu_seen" in *" $_cpu_key "*) continue ;; esac
+    _cpu_seen="${_cpu_seen}${_cpu_key} "
+    _cpu_names="${_cpu_names:+${_cpu_names},}${_cpu_name}"
+    _cpu_usec=""
+    [ -z "$_cpu_cg" ] || _cpu_usec="$(awk '$1 == "usage_usec" {print $2; exit}' "$_cpu_cg/cpu.stat" 2>/dev/null)"
+    _cpu_pct=unknown
+    case "$_cpu_usec" in ''|*[!0-9]*) : ;; *)
+      CPU_SNAPSHOT="${CPU_SNAPSHOT}
+cg ${_cpu_name} ${_cpu_id} ${_cpu_usec}"
+      _cpu_prev="$(printf '%s\n' "$CPU_PREV_CG" | awk -v n="$_cpu_name" -v id="$_cpu_id" '$2 == n && $3 == id {print $4; exit}')"
+      case "$_cpu_prev" in ''|*[!0-9]*) : ;; *)
+        if [ -n "$CPU_DT" ] && [ "$_cpu_usec" -ge "$_cpu_prev" ]; then
+          _cpu_pct=$(((_cpu_usec - _cpu_prev) / (CPU_DT * 10000)))
+        fi ;;
+      esac ;;
+    esac
+    if [ "$_cpu_pct" = unknown ]; then _cpu_unknown=$((_cpu_unknown + 1)); else _cpu_sum=$((_cpu_sum + _cpu_pct)); fi
+    CPU_LINES="${CPU_LINES}
+cpu_${_cpu_name}_pct=${_cpu_pct}"
+  done <<EOF_CPU_CONTAINERS
+$_cpu_ps
+EOF_CPU_CONTAINERS
+  CPU_NAMES="${_cpu_names:-none}"
+  if [ "$_cpu_unknown" = 0 ]; then CPU_SAMPLE=complete; FLEET_CPU_PCT="$_cpu_sum"; else CPU_SAMPLE=incomplete; fi
+fi
+OUTSIDE_FLEET_CPU_PCT=unknown
+if [ "$FLEET_CPU_PCT" != unknown ] && [ "$HOST_CPU_PCT" != unknown ]; then
+  OUTSIDE_FLEET_CPU_PCT=$((HOST_CPU_PCT - FLEET_CPU_PCT))
+  [ "$OUTSIDE_FLEET_CPU_PCT" -ge 0 ] || OUTSIDE_FLEET_CPU_PCT=0 # the two reads are moments apart
+fi
+if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
+  mkdir -p "$(dirname "$CPU_STATE_FILE")" 2>/dev/null && printf '%s\n' "$CPU_SNAPSHOT" > "${CPU_STATE_FILE}.tmp.$$" 2>/dev/null &&
+    mv -f "${CPU_STATE_FILE}.tmp.$$" "$CPU_STATE_FILE" 2>/dev/null
+fi
+read -r HOST_LOAD1 HOST_LOAD5 HOST_LOAD15 _ <<EOF_LOADAVG
+$(cat "$HOST_LOADAVG" 2>/dev/null)
+EOF_LOADAVG
+cpu_num() { case "$1" in ''|*[!0-9.]*) printf 'unknown' ;; *) printf '%s' "$1" ;; esac; }
+host_psi_cpu() { awk -v k="$1" '$1 == "some" { for (i = 2; i <= NF; i++) if (index($i, k "=") == 1) { print substr($i, length(k) + 2); exit } }' "$HOST_PSI_CPU" 2>/dev/null; }
+FLEET_CPU_LINES="cpu_containers=${CPU_NAMES}
+cpu_sample=${CPU_SAMPLE}
+cpu_interval_s=${CPU_DT:-unknown}${CPU_LINES}
+fleet_cpu_pct=${FLEET_CPU_PCT}
+host_cpu_count=${HOST_CPU_COUNT}
+host_cpu_capacity_pct=${HOST_CPU_CAPACITY}
+host_cpu_pct=${HOST_CPU_PCT}
+outside_fleet_cpu_pct=${OUTSIDE_FLEET_CPU_PCT}
+host_load_1m=$(cpu_num "$HOST_LOAD1")
+host_load_5m=$(cpu_num "$HOST_LOAD5")
+host_load_15m=$(cpu_num "$HOST_LOAD15")
+host_psi_cpu_some_avg10=$(cpu_num "$(host_psi_cpu avg10)")
+host_psi_cpu_some_avg60=$(cpu_num "$(host_psi_cpu avg60)")
+host_psi_cpu_some_avg300=$(cpu_num "$(host_psi_cpu avg300)")"
+
 host_mem_mib() { awk -v k="$1:" '$1 == k && $2 ~ /^[0-9]+$/ {printf "%d", $2 / 1024; exit}' "$MEMINFO" 2>/dev/null; }
 HOST_MEM_TOTAL="$(host_mem_mib MemTotal)"
 HOST_MEM_AVAILABLE="$(host_mem_mib MemAvailable)"
 # The launchers' own reserve, sourced in a subshell so the policy cannot touch this script's state.
 HOST_MEM_RESERVE="$(. "${INSTALL_DIR}/deploy/resource-policy.sh" >/dev/null 2>&1 && printf '%s' "$RMD_HOST_RESERVE_MIB")"
 case "$HOST_MEM_RESERVE" in ''|*[!0-9]*) HOST_MEM_RESERVE=unknown ;; esac
+# Host memory pressure as a rate, not a level: swap_used_kb counts cold pages parked long ago, so it
+# cannot say whether the host is swapping NOW. pswpin+zswpin and pswpout are deltas over the beat
+# interval (pages/s), kept in their own state file; PSI memory avg10 is read as published.
+HOST_VMSTAT="${RMD_VMSTAT_PATH:-/proc/vmstat}"
+HOST_PSI_MEMORY="${RMD_HOST_PSI_MEMORY_PATH:-/proc/pressure/memory}"
+HOST_VM_STATE_FILE="${RMD_ROOT}/state/heartbeat-vm.txt"
+HOST_SWAPIN_RATE=unknown; HOST_SWAPOUT_RATE=unknown; HOST_VM_INTERVAL=unknown
+read -r _vm_in _vm_out <<EOF_HOST_VMSTAT
+$(awk '$1 == "pswpin" || $1 == "zswpin" {i += $2; si = 1} $1 == "pswpout" {o = $2; so = 1}
+  END {if (si) printf "%.0f ", i; else printf "- "; if (so) printf "%.0f\n", o; else print "-"}' "$HOST_VMSTAT" 2>/dev/null)
+EOF_HOST_VMSTAT
+case "$_vm_in" in ''|*[!0-9]*) _vm_in="" ;; esac
+case "$_vm_out" in ''|*[!0-9]*) _vm_out="" ;; esac
+if [ -n "$_vm_in" ] && [ -n "$_vm_out" ]; then
+  _vm_prev="$(awk '$1 == "vm" {print $2, $3, $4; exit}' "$HOST_VM_STATE_FILE" 2>/dev/null)"
+  read -r _vm_pe _vm_pi _vm_po <<EOF_HOST_VM_PREV
+$_vm_prev
+EOF_HOST_VM_PREV
+  case "$_vm_pe$_vm_pi$_vm_po" in ''|*[!0-9]*) : ;; *)
+    if [ "$NOW_EPOCH" -gt "$_vm_pe" ] && [ "$_vm_in" -ge "$_vm_pi" ] && [ "$_vm_out" -ge "$_vm_po" ]; then
+      HOST_VM_INTERVAL=$((NOW_EPOCH - _vm_pe))
+      HOST_SWAPIN_RATE=$(((_vm_in - _vm_pi) / HOST_VM_INTERVAL))
+      HOST_SWAPOUT_RATE=$(((_vm_out - _vm_po) / HOST_VM_INTERVAL))
+    fi ;;
+  esac
+  if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
+    mkdir -p "$(dirname "$HOST_VM_STATE_FILE")" 2>/dev/null &&
+      printf 'vm %s %s %s\n' "$NOW_EPOCH" "$_vm_in" "$_vm_out" > "${HOST_VM_STATE_FILE}.tmp.$$" 2>/dev/null &&
+      mv -f "${HOST_VM_STATE_FILE}.tmp.$$" "$HOST_VM_STATE_FILE" 2>/dev/null
+  fi
+fi
+host_psi_avg10() { awk -v k="$1" '$1 == k { for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { sub(/^avg10=/, "", $i); print $i; exit } }' "$HOST_PSI_MEMORY" 2>/dev/null; }
+HOST_PSI_SOME="$(host_psi_avg10 some)"; HOST_PSI_FULL="$(host_psi_avg10 full)"
+case "$HOST_PSI_SOME" in ''|*[!0-9.]*) HOST_PSI_SOME=unknown ;; esac
+case "$HOST_PSI_FULL" in ''|*[!0-9.]*) HOST_PSI_FULL=unknown ;; esac
 FLEET_MEM_LINES="fleet_memory_high_containers=${FLEET_HIGH_NAMES}
 fleet_memory_high_sample=${FLEET_HIGH_SAMPLE}
 fleet_memory_high_finite_sum_mib=${FLEET_HIGH_SUM}
@@ -1371,7 +1519,12 @@ fleet_memory_high_unlimited_count=${FLEET_HIGH_UNLIMITED}
 fleet_memory_high_unreadable_count=${FLEET_HIGH_UNREADABLE}
 host_memory_total_mib=${HOST_MEM_TOTAL:-unknown}
 host_memory_reserve_mib=${HOST_MEM_RESERVE}
-host_memory_available_mib=${HOST_MEM_AVAILABLE:-unknown}"
+host_memory_available_mib=${HOST_MEM_AVAILABLE:-unknown}
+host_swapin_pages_per_s=${HOST_SWAPIN_RATE}
+host_swapout_pages_per_s=${HOST_SWAPOUT_RATE}
+host_swap_rate_interval_s=${HOST_VM_INTERVAL}
+host_psi_memory_some_avg10=${HOST_PSI_SOME}
+host_psi_memory_full_avg10=${HOST_PSI_FULL}"
 
 LEDGER_BYTES="unknown"
 if [ -r "$LEDGER" ]; then
@@ -2015,6 +2168,8 @@ dispatch_verdict=${DISPATCH_VERDICT}
 dispatch_last_ts=${DISPATCH_LAST_TS:-none}
 dispatch_last_age_s=${DISPATCH_AGE_S:-unknown}
 dispatch_block_reason=${DISPATCH_BLOCK_REASON}
+dispatch_last_block=${DISPATCH_LAST_BLOCK:-none}
+dispatch_last_block_ts=${DISPATCH_LAST_BLOCK_TS:-none}
 dispatch_stall_bound_s=${DISPATCH_STALLED_AFTER_S}
 dispatch_stall_bound_source=${DISPATCH_STALL_BOUND_SOURCE}
 supervisor_verdict=${SUPERVISOR_VERDICT}
@@ -2165,6 +2320,8 @@ ${IO_LINES}"
 PAYLOAD="${PAYLOAD}
 ${MEM_LINES}
 ${FLEET_MEM_LINES}"
+PAYLOAD="${PAYLOAD}
+${FLEET_CPU_LINES}"
 
 # The subject line IS the phone-readable answer — it is what shows on the branch listing without
 # opening anything. Both verdicts ride in it, because the two failures it separates (a dead

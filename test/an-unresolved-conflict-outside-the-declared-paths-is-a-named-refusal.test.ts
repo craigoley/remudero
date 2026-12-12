@@ -60,13 +60,13 @@ for (const guarded of [false, true]) {
     assert.match(f.repo.git("status", "--porcelain", "--", DECLARED), /^UU /, "the declared path was not staged either");
   });
 
-  test(`the refusal counts as a failed strike through the harness commit, with no thrown error (${mode})`, () => {
+  test(`the refusal counts as a failed strike through the harness commit, with no thrown error (${mode})`, async () => {
     const f = conflictedMerge();
     writeFileSync(join(f.repo.dir, DECLARED), "resolved\n");
     const refusals: { reason: string; files: readonly string[] | undefined }[] = [];
     let count = -1;
-    assert.doesNotThrow(() => {
-      count = harnessCommitForShellLessWorker({
+    await assert.doesNotReject(async () => {
+      count = await harnessCommitForShellLessWorker({
         harnessOwnsGit: true, commitCount: 0, report: "COMMIT_MESSAGE: fix(x): merge main",
         worktreePath: f.repo.dir, declaredPaths: [DECLARED], requireMergeHead: true, ...options(f),
         log: () => {}, say: () => {},

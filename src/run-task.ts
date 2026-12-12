@@ -25424,7 +25424,7 @@ async function retroCommand(
     // harness regenerates its derived artifacts, so the existing no-op guard and publication path
     // observe the worker's substantive edit. A shell-capable retro has a non-zero commit count
     // and passes through this helper untouched.
-    harnessCommitForShellLessWorker({
+    await harnessCommitForShellLessWorker({
       harnessOwnsGit: worker.provider === "cash" || worker.provider === "openweight",
       commitCount: commitsAhead(worktreePath, "origin/main"),
       report: workerTranscript(worker),
@@ -34059,10 +34059,10 @@ function wrapLongBodyLines(message: string): string {
     line.length > CONVENTIONAL_LIMITS.bodyMaxLineLength ? wrapBodyLines(line) : [line])].join("\n");
 }
 
-export function harnessCommitForShellLessWorker(
+export async function harnessCommitForShellLessWorker(
   input: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0],
   deps: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[1] = {},
-): ReturnType<RunTaskCommandHost["harnessCommitForShellLessWorker"]> {
+): Promise<number> {
   if (!input.harnessOwnsGit || input.commitCount !== 0) return input.commitCount;
   if (input.requireMergeHead && !mergeHeadPresent(worktreeGitRunner(input.worktreePath))) {
     input.log("implement.harness_commit_refused", { reason: MERGE_HEAD_ABSENT_REASON });
@@ -34086,6 +34086,10 @@ export function harnessCommitForShellLessWorker(
     input.assignmentId,
   );
   const subjectSource = asked === undefined ? "harness-derived" : input.subjectSource ?? "worker-authored";
+  // An injected `commit` without an injected `docsIndex` stands in for a tree that is not real: nothing to read or run.
+  if (deps.commit === undefined || deps.docsIndex !== undefined) {
+    await refreshDocsIndexBeforeCommit(input, deps.docsIndex ?? harnessDocsIndexGenerator());
+  }
   const committed = commit(input.worktreePath, input.declaredPaths, message, {}, input.acceptance, {
     admitTests: input.admitTests, priorHeadSha: input.priorHeadSha, branch: input.branch,
   });
@@ -34111,6 +34115,58 @@ export function harnessCommitForShellLessWorker(
   if (committed.sha) input.onCommit?.(committed.sha, committed.undeclared);
   input.say(`harness committed the worker's edits (${committed.sha?.slice(0, 8)}) — it had no shell of its own`);
   return ahead(input.worktreePath, "origin/main");
+}
+
+/** W1-T16629: the index a doc edit makes stale, and the predicate for a path that does. */
+const DOCS_INDEX_PATH = "docs/docs-index.json";
+const isDocsMarkdownPath = (path: string): boolean => /^docs\/.+\.md$/.test(path);
+
+/** Regenerates `docs/docs-index.json` inside `repoDir`, off the event loop. */
+export type DocsIndexRegenerator = (repoDir: string) => Promise<void>;
+
+/** W1-T16629 invariant the-harness-runs-its-own-generator: THIS checkout's generator, pointed at the worker tree
+ *  (cwd + relative --dir/--out, so the index labels read `docs/...` as the gate's own run does). The worker tree
+ *  is data only: none of its scripts is run. Rejects with the generator's own failure. */
+export function harnessDocsIndexGenerator(
+  generatorPath: string = fileURLToPath(new URL("../scripts/generate-docs-index.mjs", import.meta.url)),
+): DocsIndexRegenerator {
+  return async (repoDir) => {
+    const args = [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH];
+    const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
+    const bound = boundChildByLoopTime(command.child, 60_000);
+    const label = [process.execPath, ...args].join(" ");
+    try {
+      const result = await command;
+      if (bound.timedOut) {
+        throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
+      }
+    } catch (error) {
+      if (!bound.timedOut) throw error;
+      const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+      throw bound.timeoutError(label, {
+        exitCode: typeof failure.code === "number" ? failure.code : null,
+        stdout: failure.stdout,
+        stderr: failure.stderr,
+      });
+    }
+  };
+}
+
+/** Before the commit: when the worker left a changed doc inside its declared surface, regenerate the index it makes
+ *  stale. `docs/docs-index.json` is a registered regenerable artifact, so the commit then stages it with the doc.
+ *  A failure (an unreadable tree or a generator that fails) is logged with its reason and leaves the commit as it was. */
+async function refreshDocsIndexBeforeCommit(
+  input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "log">,
+  regenerate: DocsIndexRegenerator,
+): Promise<void> {
+  try {
+    const status = await hostWorktreeGitAsync(input.worktreePath, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
+    const docs = workerChangedPaths(status).filter((path) =>
+      isDocsMarkdownPath(path) && pathIsUnderDeclaredSurface(path, input.declaredPaths));
+    if (docs.length > 0) await regenerate(input.worktreePath);
+  } catch (error) {
+    input.log("implement.docs_index_regeneration_failed", { reason: String((error as Error)?.message ?? error).slice(0, 400) });
+  }
 }
 
 function workerLeftEdits(input: Pick<Parameters<typeof harnessCommitForShellLessWorker>[0], "leftEdits" | "worktreePath">): boolean {

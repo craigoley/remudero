@@ -386,6 +386,7 @@ export const CHILD_COVERAGE_DIR_PREFIX = "rmd-test-v8-children-";
 export const CHILD_COVERAGE_RECORD_FORMAT = "rmd-v8-child-suites-v1";
 const V8_REPORT = /^coverage-\d+-\d{13}-\d+\.json$/;
 const SUITE_PATH = /^test\/.*\.test\.ts$/;
+const DRAIN_PASSES = 5;
 
 export interface ChildCoverageRedirect {
   suite: string;
@@ -436,19 +437,29 @@ export function flattenChildCoverage(redirect: ChildCoverageRedirect, now: () =>
   fs.symlinkSync(forwarding, next, "dir");
   fs.renameSync(next, join(redirect.root, "active"));
 
+  // W1-T13375: a writer that resolved the old path before the swap can land a report after a scan.
+  // Re-scan until a pass finds nothing, so a late report is kept, never deleted. The bound is
+  // DRAIN_PASSES scans that each moved something; a folder still refilling after them fails loudly.
   const moved: string[] = [];
-  for (const name of fs.readdirSync(redirect.collectionDir).filter((name) => V8_REPORT.test(name)).sort()) {
-    const from = join(redirect.collectionDir, name);
-    const to = join(redirect.coverageDir, name);
-    try {
-      fs.renameSync(from, to);
-    } catch (error) {
-      // Another filesystem: copy, then remove. Any other failure is the caller's to report.
-      if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-      fs.copyFileSync(from, to);
-      fs.rmSync(from);
+  for (let pass = 0; ; pass++) {
+    const arrived = fs.readdirSync(redirect.collectionDir).filter((name) => V8_REPORT.test(name)).sort();
+    if (arrived.length === 0) break;
+    if (pass >= DRAIN_PASSES) {
+      throw new Error(`${redirect.collectionDir} was still receiving coverage reports after ${DRAIN_PASSES} drain passes: ${arrived.join(", ")}`);
     }
-    moved.push(name);
+    for (const name of arrived) {
+      const from = join(redirect.collectionDir, name);
+      const to = join(redirect.coverageDir, name);
+      try {
+        fs.renameSync(from, to);
+      } catch (error) {
+        // Another filesystem: copy, then remove. Any other failure is the caller's to report.
+        if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+        fs.copyFileSync(from, to);
+        fs.rmSync(from);
+      }
+      moved.push(name);
+    }
   }
   if (moved.length > 0) {
     const record = join(redirect.coverageDir, `rmd-v8-children-${process.pid}-${now()}.json`);

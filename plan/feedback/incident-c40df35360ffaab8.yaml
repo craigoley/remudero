@@ -19,10 +19,11 @@ raw: >-
     (none found)
 attachments: []
 origin: incident#c40df35360ffaab804e4cdb57e9c1bf62c4795430e6710d6d87aae7642255119
-status: new
+status: rejected
 reply_to: null
 proposal_pr: null
 summary: null
 expansion: null
 submission_key: null
 thread_id: null
+answered_by: null

@@ -1424,6 +1424,14 @@ export function buildSweepHook(
       const storedStartMs = readInboxDraftBatchStartMs(draftStartPath, passEndMs);
       const lastStartMs = Math.max(draftStartedAtMs ?? Number.NEGATIVE_INFINITY, storedStartMs ?? Number.NEGATIVE_INFINITY);
       const gapPassed = passEndMs - lastStartMs >= INBOX_DRAFT_BATCH_MIN_GAP_MS;
+      // 2026-12-12: a pass that ends for a decided restart starts no batch; the successor's first pass starts it. A batch
+      // runs about 16 minutes, and the exit drain waits up to the sweep bound for it: 12-09 05:46Z and 12-12 06:39Z each
+      // held the exit 9.3 minutes, then abandoned the batch, and 12-12 04:21Z held it 6.2. The start is not written, so
+      // the successor's gap is unchanged.
+      if (!draftRunning && gapPassed && continueReviewAdmissions.restartDecided?.() === true) {
+        log("inbox.draft_batch.skipped", { reason: "a restart is decided, so the next daemon starts this batch" });
+        return;
+      }
       // 2026-12-03: a pass inside the gap is the pace working, so it writes nothing. A batch still running past the gap
       // holds every later pass off with no row of its own, so that wait is written, with how long the batch has run.
       if (draftRunning && gapPassed) {
