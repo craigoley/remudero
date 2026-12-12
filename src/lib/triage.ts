@@ -285,6 +285,8 @@ export interface CitationEvidence {
   opsIds?: ReadonlySet<string>;
   /** W1-T13390: cited ids the public plan lacks that could not be checked, because the ops catalog was unreadable. */
   uncheckableIds?: ReadonlySet<string>;
+  /** W1-T16785: the repository-relative shard path (`plan/tasks.d/<file>`) of each ops record in {@link opsIds}. */
+  opsPaths?: ReadonlySet<string>;
 }
 
 export interface CitationReferents {
@@ -303,9 +305,12 @@ const CITED_PATH_ROOT = /^(?:plan|src|test|docs|doctrine|scripts|learnings|bin|h
  *  filename, or as an id-only shard stub. Read literally, each grilled a decided entry (#10911, #11067). */
 function citedPathExists(path: string, evidence: CitationEvidence): boolean {
   if (evidence.pathExists(path)) return true;
+  // W1-T16785: an ops record resolves only by the exact shard path the ops catalog read it from, or by its id.
+  if (evidence.opsPaths?.has(path)) return true;
   const stub = /^plan\/tasks\.d\/(W\d+-T\d+)$/.exec(path);
-  if (stub) return evidence.planIds.has(stub[1]!);
-  return !path.includes("/") && /\.ya?ml$/.test(path) && evidence.pathExists(`plan/tasks.d/${path}`);
+  if (stub) return evidence.planIds.has(stub[1]!) || evidence.opsIds?.has(stub[1]!) === true;
+  if (path.includes("/") || !/\.ya?ml$/.test(path)) return false;
+  return evidence.pathExists(`plan/tasks.d/${path}`) || evidence.opsPaths?.has(`plan/tasks.d/${path}`) === true;
 }
 
 /** Every plan task id and repo path a citation names, split by whether `evidence` has it. */
@@ -361,7 +366,8 @@ export interface CatalogCitationSources {
 /**
  * W1-T13390: {@link worktreeCitationEvidence}, plus each cited task id the worktree's public plan lacks, looked up in
  * the ops catalog through {@link findTaskInCatalogs}. A citation costs at most one ops read and one last good read,
- * whatever number of ids it names, and none when the public plan answers every id. Paths stay inside the worktree.
+ * whatever number of ids it names, and none when the public plan answers every id. Paths stay inside the worktree,
+ * except that W1-T16785 resolves the shard path of each ops record found, from that lookup and no other read.
  */
 export async function catalogCitationEvidence(worktreeRoot: string, citation: string, sources: CatalogCitationSources): Promise<CitationEvidence> {
   const local = worktreeCitationEvidence(worktreeRoot);
@@ -374,13 +380,18 @@ export async function catalogCitationEvidence(worktreeRoot: string, citation: st
   let lastGood: ReturnType<typeof readLastGoodOpsCatalogSnapshot> | undefined;
   const readLastGood: typeof readLastGoodOpsCatalogSnapshot = (...args) => (lastGood ??= (sources.readLastGood ?? readLastGoodOpsCatalogSnapshot)(...args));
   const opsIds = new Set<string>();
+  const opsPaths = new Set<string>();
   const uncheckableIds = new Set<string>();
   for (const id of missing) {
     const found = await findTaskInCatalogs(id, { byId: new Map(), stateDir: sources.stateDir, opsSnapshot, readLastGood });
-    if (found.outcome === "found") opsIds.add(id);
-    else if (found.outcome === "unreadable") uncheckableIds.add(id);
+    if (found.outcome === "found") {
+      opsIds.add(id);
+      // W1-T16785: the ops catalog labels each shard record `tasks.d/<file>`; the lookup's own Task carries it.
+      const source = found.task.sourcePath;
+      if (source !== undefined && /^tasks\.d\/[^/]+\.ya?ml$/.test(source)) opsPaths.add(`plan/${source}`);
+    } else if (found.outcome === "unreadable") uncheckableIds.add(id);
   }
-  return { ...local, opsIds, uncheckableIds };
+  return { ...local, opsIds, opsPaths, uncheckableIds };
 }
 
 /** W1-T13390: the cited ids could not be checked because the ops catalog was unreadable. The detail and cause differ
