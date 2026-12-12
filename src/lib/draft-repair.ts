@@ -4,7 +4,7 @@ import { isMap, isScalar, isSeq, parseDocument, type Scalar, type YAMLMap } from
 import { breMetacharsIn } from "./bre-metachars.js";
 import { isPlacedTestPath, type Task } from "./plan.js";
 import { grepProofTargetNamesNoFile, parseWhitelistedProof, type GrepProofTargetReader } from "./review.js";
-import { rule15FilingViolation, rulingVerifyViolation } from "./task-linter.js";
+import { designCreatedPaths, filesCoverPath, rule15FilingViolation, rulingVerifyViolation } from "./task-linter.js";
 
 /** While `state/DRAFT_AUTOFIX_OFF` exists the draft rung lints a drafted fragment as it came from the model, so every
  *  blocking violation spends a redraft as it did before the repair existed. */
@@ -35,6 +35,7 @@ export interface DraftRepair {
 export const AUTOFIXABLE_DRAFT_CHECKS: ReadonlySet<string> = new Set([
   "draft-placeholder-title", "draft-path-missing", "draft-test-unplaced", "shard-shape", "ruling-verify", "rule15-filing",
   "proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep", "grep-proof-bare-identifier",
+  "created-path-undeclared",
 ]);
 
 /** The checks a `grep:` proof with no file target, or with `^`/`$` anchors, raises; {@link repairedGrepProof} fixes them. */
@@ -247,6 +248,8 @@ function pathPattern(path: string): RegExp {
  *   `verify: human` everywhere else and the remedy left is a split no script can choose.
  * - `proof-dialect` / `proof-resolvability` / `proof-grep-safety` / `draft-directory-grep`: each `grep:` proof gets the
  *   target and anchor fixes of {@link repairedGrepProof}, the two most common causes of a redraft (2026-11-28..12-04).
+ * - `created-path-undeclared`: each path a design line `CREATES: <path>` names that no `files:` entry covers is appended to
+ *   `files:` (W1-T16628); a path holding `..` or absolute is never added.
  * Bytes outside the edited scalars are kept. A result that does not re-parse to exactly the intended change comes back
  * as the original fragment with nothing repaired.
  */
@@ -264,6 +267,8 @@ export function repairDraftedFragment(
   if (!Array.isArray(intended)) return unchanged;
 
   const edits = new Map<Scalar, { text: string }>();
+  // Text added where no scalar stood (a new `files:` item): `at` is a byte offset of the original fragment.
+  const inserts: Array<{ at: number; text: string }> = [];
   const repaired: string[] = [];
   const replaceScalar = (node: Scalar, value: string, text: string, target: Record<string, unknown> | unknown[], key: string | number) => {
     edits.set(node, { text });
@@ -304,7 +309,7 @@ export function repairDraftedFragment(
       // The old title's slug test moves even when CREATES declares it: it is named for the placeholder, not a choice.
       const stale = title !== draftedTitle ? facts.expectedTestPath(draftedTitle, files) : undefined;
       const design = stringOf(node, "design") ?? "";
-      const creates = new Set([...design.matchAll(/^[ \t]*CREATES:[ \t]*(\S+)[ \t]*$/gm)].map((m) => m[1]));
+      const creates = new Set(designCreatedPaths(design));
       const misnamed = files.filter((path) => NEW_TEST_PATH.test(path) && path !== expected && !facts.pathExists(path)
         && (path === stale || !creates.has(path) || !isPlacedTestPath(path)));
       const filesNode = node.get("files", true);
@@ -323,6 +328,33 @@ export function repairDraftedFragment(
           });
         }
         repaired.push(`test-path:${id}`);
+      }
+    }
+
+    // A path the design says the task CREATES is a path it touches, so `files:` declares it (W1-T16628).
+    if (checks.has("created-path-undeclared") && typeof target["design"] === "string") {
+      const filesNode = node.get("files", true);
+      const filesTarget = target["files"];
+      const last = isSeq(filesNode) ? filesNode.items.at(-1) : undefined;
+      if (isSeq(filesNode) && Array.isArray(filesTarget) && isScalar(last) && last.range) {
+        const declared = filesTarget.filter((f): f is string => typeof f === "string");
+        const added: string[] = [];
+        for (const created of designCreatedPaths(target["design"])) {
+          const path = created.replace(/^\.\//, "");
+          if (path.includes("..") || isAbsolute(path) || filesCoverPath([...declared, ...added], path)) continue;
+          added.push(path);
+        }
+        const lineStart = fragmentYaml.lastIndexOf("\n", last.range[0] - 1) + 1;
+        const bullet = /^[ \t]*-[ \t]+$/.exec(fragmentYaml.slice(lineStart, last.range[0]));
+        if (added.length > 0 && (filesNode.flow === true || bullet !== null)) {
+          const lineEnd = fragmentYaml.indexOf("\n", last.range[1]);
+          const text = (path: string) => (/^[\w.][\w@+./-]*$/.test(path) ? path : JSON.stringify(path));
+          if (filesNode.flow === true) inserts.push({ at: last.range[1], text: added.map((p) => `, ${text(p)}`).join("") });
+          else inserts.push({ at: lineEnd < 0 ? fragmentYaml.length : lineEnd, text: added.map((p) => `\n${bullet![0]}${text(p)}`).join("") });
+          filesTarget.push(...added);
+          files.push(...added);
+          repaired.push(`created-path:${id}`);
+        }
       }
     }
 
@@ -365,11 +397,13 @@ export function repairDraftedFragment(
     }
   }
 
-  if (edits.size === 0) return unchanged;
+  if (edits.size === 0 && inserts.length === 0) return unchanged;
+  const operations = [
+    ...[...edits].map(([node, edit]) => ({ start: node.range![0], end: node.range![1], text: edit.text })),
+    ...inserts.map(({ at, text }) => ({ start: at, end: at, text })),
+  ].sort((a, b) => b.start - a.start);
   let out = fragmentYaml;
-  for (const [node, edit] of [...edits].sort((a, b) => b[0].range![0] - a[0].range![0])) {
-    out = out.slice(0, node.range![0]) + edit.text + out.slice(node.range![1]);
-  }
+  for (const op of operations) out = out.slice(0, op.start) + op.text + out.slice(op.end);
   const check = parseDocument(out);
   if (check.errors.length > 0 || JSON.stringify(check.toJS()) !== JSON.stringify(intended)) return unchanged;
   return { fragmentYaml: out, repaired };
