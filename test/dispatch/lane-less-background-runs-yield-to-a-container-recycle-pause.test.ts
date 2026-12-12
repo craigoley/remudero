@@ -379,7 +379,8 @@ test("W1-T13946 criterion 2: the command runner ends a group for a signal aborte
     assert.equal((early.error as NodeJS.ErrnoException | undefined)?.code, "ERECYCLEYIELD");
     assert.match(early.error?.message ?? "", /yielded to a container recycle: PAUSE requested: container recycle/);
 
-    const plain = await runRetroPrepublishCommand(process.execPath, ["-e", BATCH(join(dir, "plain.pids"), 100)], options);
+    // No grandchild here: a reaped-late zombie in the owned group is macOS's EPERM case, which this sub-case is not about.
+    const plain = await runRetroPrepublishCommand(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(PASS)})`], options);
     assert.equal(plain.status, 0);
     assert.equal(plain.error, undefined, "no signal, no yield");
   });
