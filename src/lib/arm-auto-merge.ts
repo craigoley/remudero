@@ -54,7 +54,6 @@ import {
   type PlanMergeSafeBasis,
   type PlanMergeSafetyReadings,
 } from "./plan-pr-merge-safety.js";
-import type { OwnFilesHunkShadow } from "./own-files-hunk-shadow.js";
 import { readLedgerLines } from "./status.js";
 import { appendLedger } from "./ledger.js";
 import {
@@ -1281,8 +1280,6 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   /** W1-T9536 — why main's changes since the merge base refreshed a behind PR, and the files. */
   ownFilesCause?: "overlap" | "baseline" | "unread";
   mainChangedOwnFiles?: string[];
-  /** What the narrower hunk-level rule would have decided on this refresh; shadow evidence only. */
-  ownFilesHunkShadow?: OwnFilesHunkShadow;
   mergeabilityUnknownElapsedMs?: number;
   /** W1-T5748 — why a behind plan PR was safe to merge as-is. */
   planMergeSafe?: PlanMergeSafeBasis;
@@ -1650,10 +1647,10 @@ function* ownFilesRefreshSteps(
       const error = String((e as Error)?.message ?? e);
       deps.say(`automerge.direct_merge_preflight_head_unavailable (W1-T16152): ${error} — arm withheld: ${prUrl}`);
       return { proceed: false, result: { outcome: "direct-merge-preflight-refused", ...context,
-        directMergePreflight: { ...baseEvidence, ...evidence, ...ownFilesEvidence(own, ownReadings), remedy: "retry-later", error } } };
+        directMergePreflight: { ...baseEvidence, ...evidence, ...ownFilesEvidence(own), remedy: "retry-later", error } } };
     }
   }
-  return yield* updateBehindBranchSteps(prUrl, deps, baseEvidence, { ...evidence, ...ownFilesEvidence(own, ownReadings) }, context);
+  return yield* updateBehindBranchSteps(prUrl, deps, baseEvidence, { ...evidence, ...ownFilesEvidence(own) }, context);
 }
 
 /** W1-T16152: share the W1-T9536 behind-only own-files rule between merge and arm preflights. */
@@ -1818,10 +1815,8 @@ function gitStderrEvidence(readings: PlanMergeSafetyReadings | undefined): Pick<
 
 function ownFilesEvidence(
   own: NonNullable<ReturnType<typeof mainChangedOwnFiles>>,
-  readings: OwnFilesReadings | undefined,
 ): Partial<DirectMergePreflightEvidence> {
-  return { reason: "main_changed_own_files", ownFilesCause: own.cause, mainChangedOwnFiles: own.files,
-    ...(readings?.hunkShadow !== undefined ? { ownFilesHunkShadow: readings.hunkShadow } : {}) };
+  return { reason: "main_changed_own_files", ownFilesCause: own.cause, mainChangedOwnFiles: own.files };
 }
 
 /** W1-T5748 — read the merge-safety inputs (a reader that throws reads as an error) and this PR's
@@ -2867,7 +2862,6 @@ export function logArmAttribution(
         ...(directMergePreflight.refreshedHeads !== undefined ? { refreshed_heads: directMergePreflight.refreshedHeads } : {}),
         ...(directMergePreflight.ownFilesCause !== undefined ? { own_files_cause: directMergePreflight.ownFilesCause } : {}),
         ...(directMergePreflight.mainChangedOwnFiles !== undefined ? { main_changed_own_files: directMergePreflight.mainChangedOwnFiles } : {}),
-        ...(directMergePreflight.ownFilesHunkShadow !== undefined ? { own_files_hunk_shadow: directMergePreflight.ownFilesHunkShadow } : {}),
       }
     : {};
   // W1-T13698: the sweep's own ledger step, written for every lane that reaches this one attribution site.

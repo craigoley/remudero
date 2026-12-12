@@ -3975,7 +3975,6 @@
     "test/plan/a-non-interactive-planner-opens-its-pr-through-a-scoped-write-token.test.ts": 9500,
     "test/plan/a-non-interactive-planner-pushes-through-the-host-credential-helper.test.ts": 1900,
     "test/plan/a-nothing-to-move-stand-down-names-every-refusal.test.ts": 1000,
-    "test/plan/a-passed-review-survives-a-refresh-when-mains-hunks-miss-the-prs-lines.test.ts": 1300,
     "test/plan/a-pending-move-is-dispatched-from-neither-catalog.test.ts": 4400,
     "test/plan/a-plan-architect-prompt-carries-the-target-repos-task-vocabulary-and-proof-dialect.test.ts": 1200,
     "test/plan/a-plan-fix-round-in-an-ops-worktree-runs-the-public-plan-checks.test.ts": 1600,

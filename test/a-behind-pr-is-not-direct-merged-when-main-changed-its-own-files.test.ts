@@ -248,8 +248,6 @@ test("the plan merge-safety reading carries the same compares' own-files lists, 
   assert.deepEqual(readings.ownFiles, {
     prFiles: ["src/run-task.ts"],
     mainFiles: { files: ["src/run-task.ts"], truncated: false },
-    // W1-T15577: the hunk-level shadow verdict rides on the same reading; these rows carry no status or patch.
-    hunkShadow: { verdict: "refresh", why: "a shared file's status is unread", files: ["src/run-task.ts"] },
   });
   assert.deepEqual(readings.prPlanPaths, ["plan/tasks.d/W1-T9082.yaml"]);
   assert.equal(reads.length, 3);
@@ -258,4 +256,26 @@ test("the plan merge-safety reading carries the same compares' own-files lists, 
 test("the production arm deps wire the own-files reader on both drivers", () => {
   assert.equal(typeof (realArmDeps() as unknown as Record<string, unknown>).readOwnFiles, "function");
   assert.equal(typeof (realArmDepsAsync() as unknown as Record<string, unknown>).readOwnFiles, "function");
+});
+
+// W1-T16699 — W1-T15577's hunk-level shadow is retired: its 2026-12-12 readout found the one kept pair
+// whose forced re-review failed (#21834) caught a real bug, so the narrower rule is not enforced.
+test("W1-T16699 criterion 1: a refresh whose hunks miss the PR's lines is still refreshed and carries no hunk shadow", () => {
+  const patch = (line: number) => `@@ -${line},1 +${line},1 @@\n-before\n+after`;
+  const { rest } = fakeRest(
+    [{ filename: "src/run-task.ts", status: "modified", patch: patch(10) }],
+    [{ filename: "src/run-task.ts", status: "modified", patch: patch(900) }],
+  );
+  const readings = runStepsSync(safety.readOwnFilesSteps(TARGET, rest));
+  assert.deepEqual(Object.keys(readings).sort(), ["mainFiles", "prFiles"]);
+  const { deps } = harness({ ownFiles: () => readings });
+  const result = attemptArm(PR, deps, HEAD);
+  assert.equal(result.outcome, "direct-merge-updated");
+  assert.equal(result.directMergePreflight?.reason, "main_changed_own_files");
+  assert.equal("ownFilesHunkShadow" in (result.directMergePreflight ?? {}), false);
+  const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  logArmAttribution((step, extra) => void rows.push({ step, extra }), result.outcome, PR, "W1-T9082", "review", {}, undefined, result.directMergePreflight);
+  const row = rows.find((r) => r.step === "automerge.direct_merge_updated")?.extra;
+  assert.deepEqual(row?.main_changed_own_files, ["src/run-task.ts"]);
+  assert.equal(row !== undefined && "own_files_hunk_shadow" in row, false);
 });
