@@ -1591,7 +1591,10 @@ async function selectorShadowOpsTasks(
   if (ops?.outcome !== "ok" || ops.plan === undefined) return [];
   const held = catalogOrigins({ tasks: [] }, ops);
   const publicIds = new Set(publicTasks.map((t) => t.id));
-  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id));
+  // An ops origin is held by catalog membership, independent of that catalog's status. The
+  // selector-shadow status rules below still apply unchanged to public-plan tasks.
+  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id))
+    .map((task) => ({ ...task, status: "queued", retirement: undefined }));
 }
 
 /** The daemon checkout's plan, read only when an unseen miss needs a home. */

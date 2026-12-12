@@ -454,14 +454,16 @@ async function falsePositiveInventoryAsync(deps: GardenerDeps, probes: GateProbe
   return falsePositiveActions(deps, rules, observations, open, sources.opsSnapshot);
 }
 
-/** W1-T14834: the ops catalog's tasks that carry an origin, beside the public plan's, for the defuse and
- *  false-positive filings; each keeps its status and retirement, so the queued test reads them as it reads the
- *  public plan. A snapshot that is absent, refused or unreadable adds none: the filings dedupe as before. */
+/** W1-T14834: ops origins suppress duplicate defuse and false-positive filings regardless of task status or
+ *  retirement. The public plan's queued and retirement rules remain unchanged; unreadable snapshots add none. */
 function gateOpsTasks<T extends { id: string; origin?: string }>(ops: OpsCatalogSnapshot | undefined, publicTasks: readonly T[]) {
   if (ops?.outcome !== "ok" || ops.plan === undefined) return [];
   const held = catalogOrigins({ tasks: [] }, ops);
   const publicIds = new Set(publicTasks.map((t) => t.id));
-  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id));
+  // Every ops origin is held regardless of status; public-plan filtering keeps its
+  // existing queued and retirement semantics.
+  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id))
+    .map((task) => ({ ...task, status: "queued", retirement: undefined }));
 }
 
 

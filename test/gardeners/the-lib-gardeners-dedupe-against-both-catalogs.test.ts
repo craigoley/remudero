@@ -31,6 +31,7 @@ const opsTask = (id: string, origin: string, status = "queued", repo = "remudero
   id, title: `ops record ${id}`, repo, depends_on: [], type: "implement", verify: "human", risk: "low",
   status, attempts: 0, origin,
 } as Task);
+const retired = (task: Task): Task => ({ ...task, retirement: "W1-T88000" });
 /** An ops catalog read that succeeded, holding `tasks`. */
 const okSnapshot = (...tasks: Task[]): OpsCatalogSnapshot =>
   ({ outcome: "ok", counts: COUNTS, plan: { tasks, byId: new Map(tasks.map((t) => [t.id, t])) } });
@@ -83,6 +84,9 @@ test("W1-T14834 criterion 1: the selector-shadow gardener files nothing for a mi
   const held = await selectorShadowPass(t, () => okSnapshot(opsTask("W1-T88100", SHADOW_ORIGIN)));
   assert.deepEqual(held.landed, [], "the ops record is the miss's home, so no second task is filed");
   assert.deepEqual(held.evidence, ["W1-T88100"], "the miss is recorded as evidence on the ops record");
+  const merged = await selectorShadowPass(t, () => okSnapshot(retired(opsTask("W1-T88100", SHADOW_ORIGIN, "merged"))));
+  assert.deepEqual(merged.landed, [], "catalog membership holds the origin even after the ops record is merged");
+  assert.deepEqual(merged.evidence, ["W1-T88100"]);
 });
 
 test("W1-T14834 criterion 2: the selector-shadow gardener files an unheld miss exactly as before", async (t) => {
@@ -169,12 +173,15 @@ test("W1-T14834 criterion 1: the flow gardener files nothing for a regression on
   assert.deepEqual(held.open, ["W1-T88200"]);
   const awaited = await flowPass(async () => okSnapshot(opsTask("W1-T88200", FLOW_ORIGIN)));
   assert.deepEqual(awaited.landed, [], "an awaited ops read holds it the same way");
+  const merged = await flowPass(() => okSnapshot(retired(opsTask("W1-T88200", FLOW_ORIGIN, "merged"))));
+  assert.deepEqual(merged.landed, [], "catalog membership holds the origin even after the ops record is merged");
+  assert.deepEqual(merged.open, ["W1-T88200"]);
 });
 
 test("W1-T14834 criterion 2: the flow gardener files an unheld regression exactly as before", async () => {
   const baseline = await flowPass(undefined);
   assert.equal(baseline.landed.length, 1, "positive control: with the default ops read (no destination) the regression files");
-  for (const [name, read] of [...UNHELD, ["a merged ops record of the origin", () => okSnapshot(opsTask("W1-T88200", FLOW_ORIGIN, "merged"))]] as Array<[string, Read]>) {
+  for (const [name, read] of UNHELD) {
     const pass = await flowPass(read);
     assert.deepEqual(pass.landed, baseline.landed, name);
     assert.deepEqual(pass.filed, baseline.filed, name);
@@ -238,14 +245,16 @@ test("W1-T14834 criterion 1: the gate gardener files nothing for a defuse or fal
   assert.deepEqual(await gateInventory(t, both), [], "both filings are held by ops records");
   assert.deepEqual(await gateInventory(t, both, true), [], "the daemon's awaited pass holds them the same way");
   assert.deepEqual(await gateInventory(t, okSnapshot(opsTask("W1-T88300", DEFUSE_ORIGIN))), [FALSE_POSITIVE_ORIGIN]);
+  const merged = okSnapshot(retired(opsTask("W1-T88300", DEFUSE_ORIGIN, "merged")), retired(opsTask("W1-T88301", FALSE_POSITIVE_ORIGIN, "merged")));
+  assert.deepEqual(await gateInventory(t, merged), [], "catalog membership holds both origins after their ops records are merged");
+  assert.deepEqual(await gateInventory(t, merged, true), []);
 });
 
 test("W1-T14834 criterion 2: the gate gardener files unheld findings exactly as before", async (t) => {
   const baseline = await gateInventory(t, undefined);
   assert.deepEqual(baseline, [DEFUSE_ORIGIN, FALSE_POSITIVE_ORIGIN], "positive control: with no ops catalog both file");
   assert.deepEqual(await gateInventory(t, undefined, true), baseline, "the awaited pass's default ops read (no destination) files both");
-  for (const [name, read] of [...UNHELD, ["merged ops records of both origins", () => okSnapshot(
-    opsTask("W1-T88300", DEFUSE_ORIGIN, "merged"), opsTask("W1-T88301", FALSE_POSITIVE_ORIGIN, "merged"))]] as Array<[string, Read]>) {
+  for (const [name, read] of UNHELD) {
     assert.deepEqual(await gateInventory(t, read()), baseline, name);
   }
 });
@@ -291,6 +300,9 @@ test("W1-T14834 criterion 1: opportunity intake files nothing for a candidate on
   assert.deepEqual(held.landings, [], "the ops record already carries the candidate's source");
   assert.deepEqual(held.deduped, ["standing-debt:1"]);
   assert.equal(held.status, "empty");
+  const merged = await intakePass(t, () => okSnapshot(opsTask("W1-T88400", "standing-debt:1", "merged", "app")));
+  assert.deepEqual(merged.landings, [], "catalog membership holds the candidate after the ops record is merged");
+  assert.deepEqual(merged.deduped, ["standing-debt:1"]);
 });
 
 test("W1-T14834 criterion 2: opportunity intake files an unheld candidate exactly as before", async (t) => {

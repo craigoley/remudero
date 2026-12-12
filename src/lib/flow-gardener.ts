@@ -1237,16 +1237,18 @@ function openRepairFiling(repair: FlowOpenRepairAges): FlowFiling | undefined {
   };
 }
 
-/** W1-T14834: the ops catalog's tasks that carry an origin, beside the public plan's, so a regression only the
- *  ops catalog holds is open there too; each keeps its status, so a closed one reopens its origin as before.
- *  A snapshot that is absent, refused or unreadable adds none: the pass dedupes on the public plan, as before. */
+/** W1-T14834: ops origins suppress duplicate regression filings regardless of task status; the public plan's
+ *  existing status rules remain unchanged. An absent, refused or unreadable snapshot adds no ops origins. */
 async function flowOpsTasks(deps: GardenerDeps, sources: FlowGardenSources, publicTasks: readonly FlowPlanTask[]): Promise<FlowPlanTask[]> {
   // The default read never throws: a refused or unreadable catalog comes back as its outcome.
   const ops = await (sources.opsSnapshot ?? (() => readEscalationOpsSnapshot(deps.stateDir)))();
   if (ops?.outcome !== "ok" || ops.plan === undefined) return [];
   const held = catalogOrigins({ tasks: [] }, ops);
   const publicIds = new Set(publicTasks.map((t) => t.id));
-  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id));
+  // catalogOrigins is the cross-catalog hold: ops membership suppresses a duplicate
+  // regardless of status, while the existing status rules remain for public-plan tasks.
+  return ops.plan.tasks.filter((t) => held.has(t.origin ?? "") && !publicIds.has(t.id))
+    .map((task) => ({ ...task, status: "queued", retirement: undefined }));
 }
 
 /** File each follow-up once while open, at most {@link FLOW_FILINGS_PER_DAY_MAX} a day; updates `state`. */
