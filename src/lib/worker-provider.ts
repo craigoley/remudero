@@ -7182,7 +7182,7 @@ export async function spawnFoundryClaudeWorker(
       }
       messages.push({ role: "user", content: results });
       const lineTokens = openWeightPriceFor(selection.model).longContext?.thresholdInputTokens;
-      if (measured && lineTokens !== undefined && !(args.tools ?? []).includes("Write")) {
+      if (measured && lineTokens !== undefined && !(args.tools ?? []).some((tool) => ["Write", "Edit", "NotebookEdit", "MultiEdit"].includes(tool))) {
         elideOldToolResults({ messages, lineTokens, lastOutputTokens: measured.output_tokens,
           lastInputTokens: measured.input_tokens + measured.cache_read_input_tokens + measured.cache_creation_input_tokens });
       }

@@ -102,4 +102,5 @@ test("a read-only Haiku worker near the line sends its third turn with the first
 test("controls: far under the line, or a worker that can write, sends every read whole", async () => {
   assert.match(await threeReads(["Read", "Grep", "Glob"], 20_000), /A\.md y/, "far under the line nothing is elided");
   assert.match(await threeReads(["Read", "Write", "Edit"], 95_000), /A\.md y/, "a writer keeps what it read");
+  assert.match(await threeReads(["Read", "Edit"], 95_000), /A\.md y/, "an Edit-only worker, like retro, keeps what it read");
 });
