@@ -87,6 +87,7 @@ export type LintCheck =
   | "budget-sanity"
   | "ruling-verify"
   | "rule15-filing"
+  | "created-path-undeclared"
   | "duplicate-title"
   | "duplicate-surface"
   | "pinning-tests"
@@ -2935,6 +2936,57 @@ export function rule15FilingViolation(task: Task): LintViolation | undefined {
   };
 }
 
+// ── CREATED-PATH-UNDECLARED (W1-T16628) ──────────────────────────────────────
+// A path the design says the task CREATES is a path the task touches, so `files:` must cover it: the
+// scope guard and the dispatcher's overlap check read `files:` alone. INVARIANT only-a-created-path-is-added:
+// only the FIRST path token after `CREATES:` at the start of a design line is read, never a path mentioned later.
+
+const DESIGN_CREATES_LINE = /^[ \t]*CREATES:[ \t]*(\S+)/gm;
+
+/** The path each design line opening with `CREATES:` names: its first token, so trailing prose on the line is ignored
+ *  and a path mentioned later on the line or elsewhere in the design is never read. Surrounding quotes, backticks and
+ *  closing punctuation are not part of the path; a token that is not path-shaped (a `<path>` template) is skipped. */
+export function designCreatedPaths(design: string | undefined): string[] {
+  const out: string[] = [];
+  for (const m of (design ?? "").matchAll(DESIGN_CREATES_LINE)) {
+    const token = m[1].replace(/^[`'"]+/, "").replace(/[`'",.;:]+$/, "");
+    if (/^[\w@+./-]+$/.test(token) && !out.includes(token)) out.push(token);
+  }
+  return out;
+}
+
+/** True when some `files:` entry is `path`, a directory holding it (`dir` or `dir/`), or a glob matching it. */
+export function filesCoverPath(files: readonly string[], path: string): boolean {
+  const target = path.trim().replace(/^\.\//, "");
+  return files.some((entry) => {
+    const declared = entry.trim().replace(/^\.\//, "").replace(/\/+$/, "");
+    if (declared === "") return false;
+    if (declared === target || target.startsWith(`${declared}/`)) return true;
+    if (!declared.includes("*")) return false;
+    const source = declared.split("**").map((part) => part.split("*").map((s) => s.replace(/[|\\{}()[\]^$+?.]/g, "\\$&")).join("[^/]*")).join(".*");
+    return new RegExp(`^${source}$`).test(target);
+  });
+}
+
+/** A changed record whose design CREATES a path that no `files:` entry covers. Runs only on the changed-task pass
+ *  ({@link LintOpts.requireDesignInvariantDeclaration}), as {@link invariantSlugViolations} does, and never on a landed record. */
+export function createdPathUndeclaredViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
+  if (opts.requireDesignInvariantDeclaration !== true) return [];
+  if (LANDED_SIZING_STATUSES.has(task.status)) return [];
+  // Merge credit resolved from the ledger/GitHub outranks the YAML status, which a credited shard may still leave `queued`.
+  if (opts.mergedTaskIds?.has(task.id) === true) return [];
+  if (opts.postMergeAmendment?.statusResolvable === true && opts.postMergeAmendment.merged) return [];
+  const files = task.files ?? [];
+  const missing = designCreatedPaths(task.design).filter((path) => !filesCoverPath(files, path));
+  if (missing.length === 0) return [];
+  return [{
+    check: "created-path-undeclared",
+    severity: "block",
+    message: `task ${task.id}: design CREATES ${missing.join(", ")} but no files: entry covers ${missing.length === 1 ? "it" : "them"}; ` +
+      "a path the task creates is a path it touches, so add each to files:",
+  }];
+}
+
 // ── BUDGET-SANITY (soft) ─────────────────────────────────────────────────────
 // A WARNING, never a block, when a task's resolved mount turn-budget sits below the observed class
 // mean. The mean is ALWAYS an injected argument, read by the caller from MASTER-PLAN's
@@ -4131,6 +4183,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   }
   const rule15 = rule15FilingViolation(task);
   if (rule15) violations.push(rule15);
+  violations.push(...createdPathUndeclaredViolations(task, opts));
   const declaredScope = declaredScopeViolation(task);
   if (declaredScope) violations.push(declaredScope);
   violations.push(...dispatchPriorityViolations(task));

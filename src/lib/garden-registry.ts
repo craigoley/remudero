@@ -136,6 +136,14 @@ export const GARDEN_PASS_STEP = "garden.pass";
 /** A garden's due probe threw; its pass runs anyway and reports the failure itself. */
 export const GARDEN_DUE_FAILED_STEP = "garden.due_failed";
 
+/** W1-T16662: a due pass held by a container-recycle PAUSE (`outcome: "deferred"`, once per garden per PAUSE), or a
+ *  pause read that threw, after which the pass is scheduled as before (`outcome: "read-failed"`, once per streak). */
+export const GARDEN_RECYCLE_PAUSE_STEP = "garden.recycle_pause";
+
+/** W1-T16662: how soon a garden held by a recycle PAUSE asks again, so its pass starts soon after the PAUSE lifts
+ *  rather than at its next regular tick, up to an hour later. */
+export const RECYCLE_PAUSE_RETRY_MS = 60_000;
+
 /** The child's flag for "this pass also refreshes its hourly evidence" (the test garden's feed). */
 export const GARDEN_HOURLY_FLAG = "--hourly";
 
@@ -470,6 +478,10 @@ export interface GardenOffLoopWiring {
    *  skip costs a file read here instead of a whole child process; a probe that throws spawns the pass. */
   due?: () => boolean | Promise<boolean>;
   observe?: (event: GardenerRuntimeEvent) => void;
+  /** W1-T16662: whether a container-recycle PAUSE holds the fleet now. The PAUSE lets in-flight work finish and halts
+   *  new work, and a garden pass that starts under it is new work the recycle then waits for. Absent, or a read that
+   *  throws, schedules passes as before; an operator PAUSE is never a recycle PAUSE. */
+  recyclePaused?: () => boolean;
 }
 
 export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: number, wiring: GardenOffLoopWiring): { stop: () => void } {
@@ -483,6 +495,9 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
   let reportedBucket: number | undefined;
   let idleBucket: number | undefined;
   let deferredRetry: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
+  // W1-T16662: one deferral row per PAUSE and one read-failure row per streak, not one per tick.
+  let recycleDeferred = false;
+  let recycleReadFailed = false;
   // W1-T9975: each completed pass's due interval, and the open due period's first ask.
   const dueIntervalsMs: number[] = [];
   let lastCompletionMs: number | undefined;
@@ -590,6 +605,34 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       (e: unknown) => settle(null, String((e as Error)?.message ?? e), e instanceof GardenReportError ? e : undefined),
     );
   };
+  /** W1-T16662: whether a container-recycle PAUSE holds this due pass. Only a read that reports the recycle's own PAUSE
+   *  holds it; a read that throws is ledgered once per streak and the pass is scheduled as before. */
+  const recycleHolds = (): boolean => {
+    if (!wiring.recyclePaused) return false;
+    let paused: boolean;
+    try {
+      paused = wiring.recyclePaused();
+      recycleReadFailed = false;
+    } catch (error) {
+      if (!recycleReadFailed) {
+        wiring.log(GARDEN_RECYCLE_PAUSE_STEP, { name, outcome: "read-failed", error: String((error as Error)?.message ?? error) });
+      }
+      recycleReadFailed = true;
+      return false;
+    }
+    if (!paused) {
+      recycleDeferred = false;
+      return false;
+    }
+    if (!recycleDeferred) wiring.log(GARDEN_RECYCLE_PAUSE_STEP, { name, outcome: "deferred", reason: "recycle-pause" });
+    recycleDeferred = true;
+    scheduleRetry(clock.now(), RECYCLE_PAUSE_RETRY_MS);
+    return true;
+  };
+  const start = (bucket: number, hourly: boolean): void => {
+    if (recycleHolds()) return;
+    runPass(bucket, hourly);
+  };
   const tick = (): void => {
     if (running || signal.stopped || clock.now() - lastStartMs < schedule.minIntervalMs) return;
     clearDeferredRetry();
@@ -604,11 +647,11 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
             running = false;
             if (signal.stopped) return;
             if (!isDue) { idle(bucket); return; }
-            runPass(bucket, hourly);
+            start(bucket, hourly);
           }, (error: unknown) => {
             running = false;
             wiring.log(GARDEN_DUE_FAILED_STEP, { name, error: String((error as Error)?.message ?? error) });
-            if (!signal.stopped) runPass(bucket, hourly);
+            if (!signal.stopped) start(bucket, hourly);
           });
           return;
         }
@@ -617,19 +660,23 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
         wiring.log(GARDEN_DUE_FAILED_STEP, { name, error: String((error as Error)?.message ?? error) });
       }
     }
-    runPass(bucket, hourly);
+    start(bucket, hourly);
   };
-  const scheduleDeferredRetry = (finishedMs: number): void => {
-    if (name !== "papercuts" || signal.stopped) return;
-    // Re-ask for the same due period after boot pressure eases, without moving the hourly timer.
-    const at = finishedMs + PAPERCUTS_DEFERRAL_RETRY_MS;
-    if (at >= nextRegularCheck(finishedMs)) return;
+  /** Ask again `delayMs` after `fromMs` when that comes before the next regular tick, without moving the timer. */
+  const scheduleRetry = (fromMs: number, delayMs: number): void => {
+    if (signal.stopped || deferredRetry !== undefined) return;
+    const at = fromMs + delayMs;
+    if (at >= nextRegularCheck(fromMs)) return;
     const timer = setTimeout(() => {
       deferredRetry = undefined;
       tick();
-    }, PAPERCUTS_DEFERRAL_RETRY_MS);
+    }, delayMs);
     timer.unref?.();
     deferredRetry = { at, timer };
+  };
+  const scheduleDeferredRetry = (finishedMs: number): void => {
+    // Re-ask for the same due period after boot pressure eases, without moving the hourly timer.
+    if (name === "papercuts") scheduleRetry(finishedMs, PAPERCUTS_DEFERRAL_RETRY_MS);
   };
   tick();
   const timer = setInterval(tick, timerIntervalMs);
