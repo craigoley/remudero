@@ -8,7 +8,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { harnessCommitForShellLessWorker, harnessDocsIndexGenerator } from "#test/helpers/run-task-test.js";
+import { harnessCommitForShellLessWorker, harnessDocsIndexGenerator, repairCensusRefusedPush } from "#test/helpers/run-task-test.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -98,4 +99,37 @@ test("W1-T16629 criterion 3: the generator that runs is the harness checkout's c
   assert.doesNotMatch(index, /POISON/);
   assert.match(index, /"path": "docs\/fourth\.md"/, "the harness copy indexed the worker tree's docs");
   assert.deepEqual(changedPaths(repo), ["docs/docs-index.json", "docs/fourth.md", "scripts/generate-docs-index.mjs"]);
+});
+
+test("W1-T16629: the pre-push census repair rung awaits the harness commit before it reads the head", async (t) => {
+  // The census rung is a production caller of the now-async harness commit; drive it with a fake worker
+  // and a re-check that refuses, so the rung stops before any push.
+  const repo = gitRepo({ scope: t, kind: "docs-index-census-rung" });
+  repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
+  repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
+  const rows: Array<{ step: string } & Record<string, unknown>> = [];
+  let spawns = 0;
+  const result = await withLiveWritesAllowed(() => repairCensusRefusedPush({
+    refusal: { text: "census-precheck: refused", censuses: ["census-suite"], offeredBaselines: [] },
+    task: { id: "W1-T16629", repo: "fixture", files: ["src/work.ts"], title: "census rung", depends_on: [], type: "implement",
+      verify: "auto", risk: "low", status: "queued", attempts: 0, origin: "test" },
+    runId: "docs-index-census-rung", worktreePath: repo.dir, branch: "run-W1-T16629-1", resumeSessionId: "implement",
+    mount: { model: "sonnet", effort: "medium", maxTurns: 2, contextBudget: 120000 }, settingsFile: join(repo.dir, "settings.json"),
+    budgetUsd: 1, config: { root: repo.dir, fixStrikeCap: 1, workerProviders: { harnessCommitsFix: false } } as never,
+    ledgerPath: join(repo.dir, "ledger.ndjson"), account: (r) => r, say: () => {},
+    log: (step, extra) => rows.push({ step, ...(extra ?? {}) }),
+    recheck: async () => ({ text: "diff-coverage: BLOCKED", censuses: [], offeredBaselines: [] }) as never,
+    spawn: async () => {
+      spawns += 1;
+      return { text: "REPORT\nnothing to commit", blocks: [], sessionId: "fixture", costUsd: 0, numTurns: 1, subtype: "success",
+        isError: false, apiError: false, permissionDenials: [], childEnvKeys: [], stderr: "", model: "sonnet", effort: "medium",
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, compactionEvents: [], qualitySuspect: false,
+        modelUsage: {}, provider: "codex" } as never;
+    },
+  }));
+  assert.equal(spawns, 1);
+  assert.equal(result.outcome, "refused");
+  assert.match(String((result as { reason?: string }).reason), /not cleared in 1 strike/);
+  const strike = rows.find((row) => row.step === "census_push.strike");
+  assert.deepEqual(strike?.baseline_files, [], JSON.stringify(rows));
 });
