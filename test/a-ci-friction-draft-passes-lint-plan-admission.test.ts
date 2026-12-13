@@ -20,10 +20,12 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 function fixture(kind: string, ownerFile: string, gate = "gate") {
   const repo = gitRepo({ kind });
   mkdirSync(join(repo.dir, ".github", "workflows"), { recursive: true });
-  writeFileSync(join(repo.dir, ".github", "workflows", "ci.yml"), "name: ci\non: [pull_request]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps: []\n");
+  writeFileSync(join(repo.dir, ".github", "workflows", "ci.yml"), "name: ci\non: [pull_request]\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node scripts/gate-check.mjs\n");
+  mkdirSync(join(repo.dir, "scripts"), { recursive: true });
+  writeFileSync(join(repo.dir, "scripts", "gate-check.mjs"), "export const gate = 1;\n");
   mkdirSync(join(repo.dir, "notes"), { recursive: true });
   writeFileSync(join(repo.dir, "notes", "friction.md"), "notes\n");
-  repo.git("add", ".github/workflows/ci.yml", "notes/friction.md");
+  repo.git("add", ".github/workflows/ci.yml", "notes/friction.md", "scripts/gate-check.mjs");
   repo.git("commit", "-q", "-m", "seed owners");
   const stateDir = join(repo.dir, "state");
   mkdirSync(stateDir, { recursive: true });
@@ -41,7 +43,8 @@ function fixture(kind: string, ownerFile: string, gate = "gate") {
   const ownerSearch: OwnerSearch = {
     filesContaining: () => [],
     fileExists: (file) => existsSync(join(repo.dir, file)),
-    workflowOwner: () => ({ files: [ownerFile], why: [`${ownerFile}: declares job gate`] }),
+    readSource: (file) => readFileSync(join(repo.dir, file), "utf8"),
+    workflowOwner: () => ({ files: [ownerFile], why: [`${ownerFile}: declares job gate for ${gate}`] }),
   };
   const sources: CiFrictionGardenSources = {
     ledgerRecords: () => [],
@@ -64,7 +67,8 @@ test("a workflow-owned ci-friction draft files a shard lint-plan's machine-filin
   const [path] = fx.landed[0]!;
   const plan = loadPlanFromYaml(readFileSync(join(fx.repo.dir, path!), "utf8"), path!);
   const task = plan.tasks[0]!;
-  assert.equal(task.files?.[0], ".github/workflows/ci.yml", "the shard names the workflow that owns the check");
+  assert.equal(task.files?.[0], "scripts/gate-check.mjs", "the shard names the script the owning workflow's job runs, never the workflow");
+  assert.deepEqual(task.files?.filter((file) => file.startsWith(".github/workflows/")), []);
   const lint = lintTask(task, {
     duplicateSlug: ciFrictionShardStem(task.origin!.slice("ci-friction:".length)),
     machineFilingAdmission: { plan, releasedIds: new Set(), pathExists: (p) => existsSync(join(fx.repo.dir, p)) },
