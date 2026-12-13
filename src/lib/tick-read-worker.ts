@@ -54,6 +54,7 @@ import { repoRoot, resolveOwnerRepo } from "./repo-location.js";
 import { OwnerRepoUnresolvableError } from "./owner-repo.js";
 import { isFleetAuthoredText } from "./escalation-answers.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./escalation-referent.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { isPlanOnlyFilingPr, PR_PENDING_PLACEHOLDER, resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
 
 /** REST rollups preserve check-run order: retain external_id and the exact head/constituent
@@ -2279,6 +2280,8 @@ interface OpenPrViewReads {
   /** W1-T12530: the async driver runs one stage's per-PR reads at once. */
   concurrent?: true;
   baseTip?: () => string | undefined | Promise<string | undefined>;
+  /** The ops catalog a review reads an ops-filed task's contract from; absent, only the public plan is read. */
+  opsCatalog?: () => OpsCatalogSnapshot | undefined | Promise<OpsCatalogSnapshot | undefined>;
 }
 
 /** W1-T12530: per-PR stage answers kept across passes, each under the inputs its read took. */
@@ -2643,6 +2646,25 @@ export function* openPrViewSteps(
       )).get(c.number);
     }));
   lap("review_reuse");
+  // An ops-filed task is absent from the public plan, and the review recorded its contract from the ops catalog
+  // record (findTaskInCatalogs). Recompute the current contract from that same record, or every refreshed head of
+  // an ops task reads reuse_refused "contract" (#22048, 12-12). Read once per pass, and only when such a PR exists.
+  const needsOpsContract = io.opsCatalog !== undefined && reviewOrphanedPrs.some((c) => {
+    const pr = raw.find((candidate) => candidate.number === c.number)!;
+    const t = resolveOpenPrTaskId(pr, planFilingClassifications.get(pr.number)?.isPlanFiling ?? false);
+    return t !== undefined && !usesUntaskedReviewMetadata(t, pr.headRefName) && mainPlan?.byId.has(t) !== true;
+  });
+  let opsContractCatalog: OpsCatalogSnapshot | undefined;
+  if (needsOpsContract) {
+    try {
+      opsContractCatalog = yield* step(() => io.opsCatalog!());
+    } catch {
+      // An unread catalog collapses to today's public-plan read: the body contract, a full review, and the
+      // attempt row's reuse_refused "contract" names it. The remedy is the same as a refused snapshot's.
+      opsContractCatalog = undefined;
+    }
+  }
+  const opsContractPlan = opsContractCatalog?.outcome === "ok" ? opsContractCatalog.plan : undefined;
   // An unarmed plan PR is never armed (W1-T5615), so its human hold is read here or never: the same
   // facts the view below stamps (`isPlanFiling`, the complete file list) decide it.
   const holdCandidateFacts = (pr: RawOpenPr) => {
@@ -2826,16 +2848,18 @@ export function* openPrViewSteps(
     // rather than asserting a reuse no reader can audit.
     const priorReviewForReuse = priorReviewVerdictFromLedger(ledger, reviewLedgerKey, pr.url);
     const currentTaskNarrative = reviewTaskNarrative(taskRecord ?? {});
-    const currentContractDigest = taskRecord?.acceptance?.length && currentTaskNarrative !== undefined
+    const contractRecord = taskRecord ?? (taskId ? opsContractPlan?.byId.get(taskId) : undefined);
+    const contractNarrative = contractRecord === taskRecord ? currentTaskNarrative : reviewTaskNarrative(contractRecord ?? {});
+    const currentContractDigest = contractRecord?.acceptance?.length && contractNarrative !== undefined
       ? reviewContractDigest({
-          taskId: taskRecord.id,
-          acceptance: taskRecord.acceptance,
-          declaredFiles: taskRecord.files,
-          risk: taskRecord.risk,
-          budgetUsd: taskRecord.budget_usd,
-          ...currentTaskNarrative,
+          taskId: contractRecord.id,
+          acceptance: contractRecord.acceptance,
+          declaredFiles: contractRecord.files,
+          risk: contractRecord.risk,
+          budgetUsd: contractRecord.budget_usd,
+          ...contractNarrative,
         })
-      : taskRecord
+      : contractRecord
         ? undefined
         : bodyReviewContractDigest({
             reviewLedgerKey, body: pr.body ?? "",
@@ -3286,6 +3310,8 @@ export function buildOpenPrViewsAsync(
     readRequiredContextsAsync?: (owner: string, repo: string) => Promise<RequiredContextsRead>;
     /** W1-T14809: the light pass's head-read sweeper and its seams; absent, this thread's own one for the instance. */
     headReads?: { sweeper?: HeadReadSweeper; io?: HeadReadSweepIo };
+    /** The ops catalog read for an ops-filed task's review contract; absent, the plan destination's snapshot. */
+    readOpsCatalog?: () => OpsCatalogSnapshot | undefined | Promise<OpsCatalogSnapshot | undefined>;
   } = {},
 ): Promise<ClassifiedOpenPrView[]> {
   const transport: GhApiFetcher = deps.fetchAsync ?? ((args, onRateLimit) => ghJsonAsync(args, undefined, onRateLimit));
@@ -3315,6 +3341,7 @@ export function buildOpenPrViewsAsync(
       const ref = (await paced(["api", `repos/${owner}/${repo}/git/ref/heads/main`])) as { object?: { sha?: unknown } } | null;
       return typeof ref?.object?.sha === "string" && ref.object.sha !== "" ? ref.object.sha : undefined;
     },
+    opsCatalog: deps.readOpsCatalog ?? (() => readEscalationOpsSnapshot(dirname(ledgerPath))),
   }));
 }
 

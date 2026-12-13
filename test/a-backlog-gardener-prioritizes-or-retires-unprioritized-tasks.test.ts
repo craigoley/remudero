@@ -87,7 +87,7 @@ test("W1-T4941: a retirement proposal proves its new decision on the shard", asy
   };
   const action = backlogInventory(f.sources).candidates[0]!;
   await runGardenAsync(backlogGardenSpec(deps, f.sources), deps);
-  assert.match(body, new RegExp(`proof: grep: # backlog gardener: retirement evidence=${action.evidence.signature} in plan/tasks.d/W1-T13\\.yaml`));
+  assert.match(body, new RegExp(`proof: grep: \\^  retirement: ${(action.disposition as { retirement: string }).retirement}\\$ in plan/tasks.d/W1-T13\\.yaml`));
   assert.match(f.read(item.id), /retirement: withdrawn/);
 });
 
@@ -108,7 +108,7 @@ test("W1-T4941: a bounded pass writes exact decision proofs in one plan-only PR"
   assert.deepEqual(landed[0]?.paths, [f.shards.get("W1-T2"), f.shards.get("W1-T7")]);
   assert.match(landed[0]!.body, /Evidence: fanout=/);
   for (const action of inv.candidates) {
-    assert.match(landed[0]!.body, new RegExp(`proof: grep: # backlog gardener: band=${(action.disposition as { band: number }).band} evidence=${action.evidence.signature} in plan/tasks.d/${action.target}\\.yaml`));
+    assert.match(landed[0]!.body, new RegExp(`proof: grep: \\^  priority: ${(action.disposition as { band: number }).band}\\$ in plan/tasks.d/${action.target}\\.yaml`));
   }
   assert.doesNotMatch(landed[0]!.body, /proof: grep: backlog gardener: in /, "the marker alone already exists on a banded task's base");
   assert.doesNotMatch(f.read("W1-T12"), /backlog gardener/);

@@ -291,6 +291,7 @@ import {
 import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
+import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -7965,6 +7966,9 @@ type SweepPrView = OpenPrView & {
   reviewPendingOwnerPidProven?: true;
   reviewWithheld?: ReviewWithheldLadder;
   pendingProofWaitReason?: string;
+  /** W1-T14872 — sweep-local, set only by {@link heartbeatRetryView}: the pending claim's reviewer beat inside the silence
+   *  bound, so the claim is not stale however old (invariant live-claim-waits). The value is the reading's text. */
+  reviewPendingHeartbeatFresh?: string;
 };
 
 /** W1-T13945 — the withheld-verdict ladder the sweep derived for this view. Sweep-local like `reviewPendingOwnerPidProven`:
@@ -9956,7 +9960,7 @@ export interface OpenPrView {
   reviewPendingOwnerDead?: boolean;
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" |
-    "sandbox-start-failed" | "start-failed" | "owner-orphaned";
+    "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -14655,6 +14659,8 @@ function reviewPendingAgeMinutes(pr: OpenPrView, now: number): number | undefine
  *  a second threshold that could drift. UNDATED READS STALE — the OPPOSITE direction from the
  *  re-push remedy's caution, because a redundant pending post is a no-op. */
 function reviewPendingIsStale(pr: OpenPrView, policy: SweepPolicy, now: number): boolean {
+  // W1-T14872 (invariant live-claim-waits): a claim whose reviewer still beats is never stale, however old.
+  if ((pr as SweepPrView).reviewPendingHeartbeatFresh !== undefined) return false;
   const age = reviewPendingAgeMinutes(pr, now);
   return age === undefined || age >= policy.pendingCeilingMinutes;
 }
@@ -15928,6 +15934,10 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
             return `checks green, the pending review's run ${pr.reviewPendingOwnerGoneReason ?? "(unnamed)"} has no live process and ` +
               `no ledger row for ${ORPHANED_REVIEW_OWNER_SILENCE_MS / 60_000}m — re-running the review lane on #${pr.prNumber}`;
           }
+          if (pr.reviewPendingOwnerGone === "heartbeat-silent" || pr.reviewPendingOwnerGone === "reviewer-checkout-vanished") {
+            return `checks green, the pending review's claim is orphaned (${pr.reviewPendingOwnerGoneReason}) — re-running the review ` +
+              `lane on #${pr.prNumber}`;
+          }
           const withheldLadder = withheldLadderOf(pr);
           if (withheldLadder?.rung === 2) {
             return `checks green, remudero-review owner proven dead and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
@@ -15958,9 +15968,11 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     blocker: "awaiting-review",
     reason: (pr, policy, _ageDays, now) => {
       const age = reviewPendingAgeMinutes(pr, now);
+      const fresh = (pr as SweepPrView).reviewPendingHeartbeatFresh;
       return (
         `checks green, remudero-review pending ${age !== undefined ? `${Math.floor(age)}m` : "0m"} ` +
-        `(< ${policy.pendingCeilingMinutes}m ceiling) — a review is already in flight, waiting`
+        (fresh !== undefined ? `and its reviewer's ${fresh}` : `(< ${policy.pendingCeilingMinutes}m ceiling)`) +
+        " — a review is already in flight, waiting"
       );
     },
   },
@@ -20592,9 +20604,34 @@ export function orphanedOwnerRetryView<T extends Pick<SweepPrView, "reviewState"
   return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "owner-orphaned", reviewPendingOwnerGoneReason: run };
 }
 
+/** W1-T14872 — the pending claim read against its reviewer's heartbeat ({@link reviewClaimHeartbeat}): a silent or vanished
+ *  reviewer orphans the claim as a derived cause (no proof of death, so the alongside-CI row never reads it); a fresh one
+ *  marks the claim live, which no ceiling releases. */
+export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: ReviewClaimHeartbeats | undefined, now: number): T {
+  if (pr.reviewState !== "pending") return pr;
+  const beat = reviewClaimHeartbeat(heartbeats, pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId, pr.headSha, now);
+  if (beat === undefined) return pr;
+  if (beat.state === "fresh") return { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
+  if (pr.reviewPendingOwnerDead === true) return pr;
+  return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGoneReason: reviewClaimBeatText(beat),
+    reviewPendingOwnerGone: beat.state === "silent" ? "heartbeat-silent" : "reviewer-checkout-vanished" };
+}
+
+/** W1-T14872 — the heartbeats {@link heartbeatRetryView} reads for one pass, or undefined when no green head reads pending: a
+ *  pending claim is re-run only on a green head, so only there can a beat change a decision. A test's injected ledger is read
+ *  as given; the real one through the rotated union, since a rotation takes a beat from the live file. */
+async function sweepClaimHeartbeats(
+  prs: readonly OpenPrView[], deps: Pick<SweepDeps, "ledgerPath" | "readLedger">, liveRows: ReadonlyArray<Record<string, unknown>>,
+  readAtMs: number,
+): Promise<ReviewClaimHeartbeats | undefined> {
+  if (!prs.some((pr) => pr.reviewState === "pending" && pr.checksState === "green")) return undefined;
+  return deps.readLedger !== undefined ? reviewClaimHeartbeats(liveRows, readAtMs)
+    : readReviewClaimHeartbeats(deps.ledgerPath, liveRows, readAtMs);
+}
+
 function promiseHarvestRetryView(
   view: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample = sampleHostLoad,
-  now: number = systemClock.now(),
+  now: number = systemClock.now(), heartbeats?: ReviewClaimHeartbeats,
 ): SweepPrView {
   // W1-T13380: the sweep runs each review in process, so this process's code sha is the next review's (as W1-T13193's producer).
   const started = reviewStartFailures(view, lines, runningReviewerCodeSha());
@@ -20618,7 +20655,7 @@ function promiseHarvestRetryView(
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
-      ? { ...pr, reviewPendingOwnerGone: "owner-pid-dead" } : orphanedOwnerRetryView(pr, lines, { now });
+      ? { ...pr, reviewPendingOwnerGone: "owner-pid-dead" } : orphanedOwnerRetryView(heartbeatRetryView(pr, heartbeats, now), lines, { now });
   // W1-T13945: a pending status with no live owner and a repeated withheld verdict at this input climbs the ladder.
   const ladder = result.reviewState === "pending" ? reviewWithheldLadder(result, lines) : undefined;
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
@@ -27176,7 +27213,9 @@ async function runSweepPinned(
   const progressWitness = (pr: OpenPrView): FixProgressWitness => ({ reviewInputDigest: pr.reviewInputDigest,
     contractRevision: pr.taskId === undefined || pr.taskId === "unfiled" || pr.taskId === `PR-${pr.prNumber}`
       ? null : readWitnessContractRevision(pr.taskId) });
-  openPrs = openPrs.map(pr => promiseHarvestRetryView(pr, ledgerLines, deps.sampleLoad, now));
+  // W1-T14872: the pending claims' heartbeats, read once per pass off the loop (an injected ledger is read as given).
+  const claimHeartbeats = await sweepClaimHeartbeats(openPrs, deps, ledgerLines, now);
+  openPrs = openPrs.map(pr => promiseHarvestRetryView(pr, ledgerLines, deps.sampleLoad, now, claimHeartbeats));
   // W1-T9970: the running reviewer image, read at most once per pass and only when a blocked-fixable PR asks.
   let runningImage: { sha: string | undefined } | undefined;
   // W1-T9124: a body-only edit leaves the head-keyed status on the old verdict; queue one re-review of the new input.
@@ -29811,7 +29850,8 @@ async function runSweepPinned(
       ledgerLines, reviewOutcomeKeyForPr(pr));
     if (settledView !== undefined) pr = settledView.view;
     const hostGapRefusal = prior.reviewHostGapRefusals.get(reviewOutcomeKeyForPr(pr));
-    const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps.sampleLoad, now);
+    const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps.sampleLoad, now,
+      claimHeartbeats);
     pr = { ...pr, reviewPendingOwnerGone: dispositionView.reviewPendingOwnerGone,
       reviewPendingOwnerGoneReason: dispositionView.reviewPendingOwnerGoneReason };
     // W1-T5813: the SAME delivered set the post-review claim dedups on, so the two cannot disagree.
@@ -36119,7 +36159,8 @@ async function runSweepLightPassCore(
   const ownNumbers = new Set(openPrs.map((pr) => pr.prNumber));
   let queuePrs = deps.snapshotOpenPrs === undefined ? openPrs
     : [...openPrs, ...deps.snapshotOpenPrs.filter((pr) => !ownNumbers.has(pr.prNumber))];
-  queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, now));
+  const claimHeartbeats = await sweepClaimHeartbeats(queuePrs, deps, selectionLedgerLines, now);
+  queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, now, claimHeartbeats));
   const selectionPrior = priorActionsFromLedger(selectionLedgerLines, queuePrs, deps.sampleLoad, now);
   queuePrs = queuePrs.map(pr => completedRefusalRetryView(pr, selectionPrior));
   openPrs = queuePrs.filter((pr) => ownNumbers.has(pr.prNumber));
@@ -36627,7 +36668,7 @@ async function runSweepLightPassCore(
     refillViewReadAtMs = deps.now ? deps.now() : systemClock.now();
     refillListReadStartedAtMs = fresh.listReadStartedAtMs;
     const freshViews = fresh.map(pr => completedRefusalRetryView(
-      promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, refillViewReadAtMs), selectionPrior));
+      promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, refillViewReadAtMs, claimHeartbeats), selectionPrior));
     const refillCandidates = freshViews.filter((pr) => {
       const key = lightPassHeadKey(pr);
       if (refilledHeads.has(key) || lightPassReservedHeads.has(key)) return false;

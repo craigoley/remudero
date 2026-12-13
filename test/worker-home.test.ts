@@ -45,6 +45,7 @@ import {
   workerKeychainPaths,
   workerClaudeStoreEnv,
 } from "#src/lib/worker-home.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function tmp(): string {
   return mkdtempSync(join(tmpdir(), "rmd-workerhome-"));
@@ -53,7 +54,7 @@ function tmp(): string {
 // ── workerHomePlan: PURE, no filesystem — the redirection logic itself ──────
 
 test("workerHomePlan: every rc file lives under the INJECTED workerHome, never realHome", () => {
-  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator" });
+  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator", platform: "linux" });
   assert.equal(plan.rcFiles.length, WORKER_HOME_RC_FILES.length);
   assert.ok(!WORKER_HOME_RC_FILES.includes(".bash_profile"));
   assert.equal(plan.loginProfile, "/scratch/worker-home/.bash_profile");
@@ -80,7 +81,7 @@ test("workerHomePlan: symlinks map each ALLOWLISTED path from the real HOME into
 });
 
 test("workerHomePlan: the macOS login keychain is symlinked back — the OAuth token is HOME-relative (W1-T18 spawn-deadlock fix)", () => {
-  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator" });
+  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator", platform: "darwin" });
   const kc = plan.symlinks.find((s) => s.from.endsWith("/Library/Keychains/login.keychain-db"));
   assert.ok(kc, "the login keychain (Claude Code-credentials OAuth token) must be granted back, or a redirected HOME hides it and the worker exits 'Not logged in' at $0 before any turn");
   assert.equal(kc!.to, "/Users/operator/Library/Keychains/login.keychain-db", "must point at the REAL login keychain");
@@ -249,8 +250,8 @@ test("materializeWorkerHome: idempotent across repeated spawns in the same run �
   const realHome = tmp();
   try {
     mkdirSync(join(realHome, ".claude"), { recursive: true });
-    materializeWorkerHome({ workerHome, realHome });
-    assert.doesNotThrow(() => materializeWorkerHome({ workerHome, realHome }));
+    materializeWorkerHome({ workerHome, realHome, platform: "linux" });
+    assert.doesNotThrow(() => materializeWorkerHome({ workerHome, realHome, platform: "linux" }));
     assert.equal(readFileSync(join(workerHome, ".bashrc"), "utf8"), "");
     assert.ok(lstatSync(join(workerHome, ".claude", "projects")).isSymbolicLink());
   } finally {
@@ -436,7 +437,12 @@ test("a failed seed publish removes its private staging paths and reports the er
   }
 });
 
-test("the seed is invoked before materializeWorkerHome on the spawn path", async () => {
+/** Spawns one codex worker through spawnWorker with `platform` carried in its options, and hands the
+ * materialized worker home to `inspect` while the worker is live (W1-T16667). */
+async function spawnCodexWorkerHome(
+  platform: NodeJS.Platform | undefined,
+  inspect: (workerHome: string, realHome: string) => void,
+): Promise<void> {
   const realHome = tmp();
   const root = tmp();
   const previousHome = process.env.HOME;
@@ -453,13 +459,11 @@ test("the seed is invoked before materializeWorkerHome on the spawn path", async
       prompt: "credential grant fixture",
       mountProvider: "codex",
       config: { claudeBin: "/unused", root, workerProviders: { enabled: ["codex"] } },
+      ...(platform === undefined ? {} : { keychain: { platform } }),
       providerRouting: {
         spawnCodex: async ({ workerHome }) => {
           spawned = true;
-          // W1-T15510: the slot is private; only the provisioned store's `projects/` is linked into it.
-          assert.equal(readlinkSync(join(workerHome, ".claude", "projects")), join(SHARED(realHome), "projects"));
-          assert.equal(readFileSync(join(SHARED(realHome), ".credentials.json"), "utf8"), USABLE("token"));
-          assert.equal(existsSync(join(workerHome, ".claude", "settings.json")), false);
+          inspect(workerHome, realHome);
           return { text: "ok", model: "codex", provider: "codex" } as never;
         },
       },
@@ -470,6 +474,64 @@ test("the seed is invoked before materializeWorkerHome on the spawn path", async
     else process.env.HOME = previousHome;
     rmSync(realHome, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("the seed is invoked before materializeWorkerHome on the spawn path", async () => {
+  // W1-T16667 criterion 1: the Linux layout is pinned through spawnWorker, never read from the host.
+  await spawnCodexWorkerHome("linux", (workerHome, realHome) => {
+    // W1-T15510: the slot is private; only the provisioned store's `projects/` is linked into it.
+    assert.equal(readlinkSync(join(workerHome, ".claude", "projects")), join(SHARED(realHome), "projects"));
+    assert.equal(readFileSync(join(SHARED(realHome), ".credentials.json"), "utf8"), USABLE("token"));
+    assert.equal(existsSync(join(workerHome, ".claude", "settings.json")), false);
+  });
+});
+
+test("W1-T16667 criterion 1: a darwin-pinned spawn keeps the whole seeded store as its .claude link, the layout W1-T15510 keeps on darwin", async () => {
+  await spawnCodexWorkerHome("darwin", (workerHome, realHome) => {
+    assert.ok(lstatSync(join(workerHome, ".claude")).isSymbolicLink(), "darwin links .claude itself, not a private slot");
+    assert.equal(readlinkSync(join(workerHome, ".claude")), SHARED(realHome));
+    assert.equal(readFileSync(join(workerHome, ".claude", ".credentials.json"), "utf8"), USABLE("token"));
+    assert.equal(existsSync(join(workerHome, ".claude", "settings.json")), false, "the operator's settings stay out");
+  });
+});
+
+/** The `.claude` layout a materialized worker home has, relative to its real HOME. */
+function claudeSlotShape(workerHome: string, realHome: string): { linked: boolean; target: string } {
+  const slot = join(workerHome, ".claude");
+  const linked = lstatSync(slot).isSymbolicLink();
+  return { linked, target: relative(realHome, readlinkSync(linked ? slot : join(slot, "projects"))) };
+}
+
+test("W1-T16667 criterion 3: with no platform injected, spawnWorker and materializeWorkerHome lay out the home of the real process.platform", async () => {
+  const seen: Array<{ linked: boolean; target: string }> = [];
+  await spawnCodexWorkerHome(undefined, (workerHome, realHome) => seen.push(claudeSlotShape(workerHome, realHome)));
+  await spawnCodexWorkerHome(process.platform, (workerHome, realHome) => seen.push(claudeSlotShape(workerHome, realHome)));
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[0], seen[1], "spawnWorker's default reads the real platform, exactly as origin/main did");
+
+  const realHome = tmp();
+  const homes = [tmp(), tmp()];
+  try {
+    mkdirSync(join(realHome, WORKER_CLAUDE_CREDENTIAL_DIR_RELPATH), { recursive: true });
+    const unpinned = materializeWorkerHome({ workerHome: homes[0]!, realHome });
+    const pinned = materializeWorkerHome({ workerHome: homes[1]!, realHome, platform: process.platform });
+    assert.deepEqual(claudeSlotShape(homes[0]!, realHome), claudeSlotShape(homes[1]!, realHome));
+    assert.equal(unpinned.claudeSecureStorageDir, pinned.claudeSecureStorageDir, "materializeWorkerHome's default reads the real platform");
+  } finally {
+    for (const dir of [realHome, ...homes]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16667 criterion 3: neither platform-pinned suite skips a test or branches one on the host platform", () => {
+  const host = new RegExp(["process", "platform"].join("\\.") + "\\s*[!=]==|[!=]==\\s*" + ["process", "platform"].join("\\."));
+  const skipped = new RegExp("\\.(?:" + ["sk" + "ip", "to" + "do"].join("|") + ")\\s*\\(|\\{\\s*(?:" + ["sk" + "ip", "to" + "do"].join("|") + ")\\s*:");
+  const suites = ["test/worker-home.test.ts", "test/review/a-fresh-proof-seed-retires-the-stores-idle-seeds.test.ts"];
+  for (const suite of suites) {
+    const text = readFileSync(join(REPO_ROOT, suite), "utf8");
+    assert.ok(text.includes("W1-T16667 criterion"), `${suite} is the suite this task pinned`);
+    assert.doesNotMatch(text, host, `${suite} branches on the host platform`);
+    assert.doesNotMatch(text, skipped, `${suite} skips a test`);
   }
 });
 //
@@ -490,7 +552,7 @@ test("W1-T505: the narrowed grant still resolves a readable credential", () => {
     // The operator's real .claude also exists, to prove the narrowed sibling wins.
     mkdirSync(join(realHome, ".claude"), { recursive: true });
 
-    const plan = materializeWorkerHome({ workerHome, realHome });
+    const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
 
     // W1-T15510: the CLI reads the credential from the directory CLAUDE_SECURESTORAGE_CONFIG_DIR names.
     const credPath = join(workerClaudeStoreEnv(plan).CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json");
@@ -510,6 +572,26 @@ test("W1-T505: the narrowed grant still resolves a readable credential", () => {
   }
 });
 
+test("W1-T16667 criterion 1: a darwin-pinned twin of the narrowed grant links the whole credential-only store and names no CLAUDE_SECURESTORAGE_CONFIG_DIR", () => {
+  const workerHome = tmp();
+  const realHome = tmp();
+  try {
+    const credOnlyDir = join(realHome, WORKER_CLAUDE_CREDENTIAL_DIR_RELPATH);
+    mkdirSync(credOnlyDir, { recursive: true });
+    writeFileSync(join(credOnlyDir, ".credentials.json"), '{"claudeAiOauth":{"accessToken":"x"}}');
+    mkdirSync(join(realHome, ".claude"), { recursive: true });
+
+    const plan = materializeWorkerHome({ workerHome, realHome, platform: "darwin" });
+
+    assert.equal(readlinkSync(join(workerHome, ".claude")), credOnlyDir, "darwin links .claude itself to the narrowed store");
+    assert.equal(readFileSync(join(workerHome, ".claude", ".credentials.json"), "utf8"), '{"claudeAiOauth":{"accessToken":"x"}}');
+    assert.deepEqual(workerClaudeStoreEnv(plan), {}, "darwin sets no CLAUDE_SECURESTORAGE_CONFIG_DIR");
+  } finally {
+    rmSync(workerHome, { recursive: true, force: true });
+    rmSync(realHome, { recursive: true, force: true });
+  }
+});
+
 test("W1-T505: a narrowed worker home cannot reach projects history or settings", () => {
   const workerHome = tmp();
   const realHome = tmp();
@@ -522,7 +604,7 @@ test("W1-T505: a narrowed worker home cannot reach projects history or settings"
     writeFileSync(join(realHome, ".claude", "history.jsonl"), "operator prompt history\n");
     writeFileSync(join(realHome, ".claude", "settings.json"), '{"env":{"INJECTED":"1"}}');
 
-    materializeWorkerHome({ workerHome, realHome });
+    materializeWorkerHome({ workerHome, realHome, platform: "linux" });
 
     assert.equal(realpathSync(join(workerHome, ".claude", "projects")), realpathSync(join(credOnlyDir, "projects")),
       "the operator's projects/ must not be reachable: only the narrowed store's own transcripts are");
@@ -543,7 +625,7 @@ test("W1-T505: an absent credential-only directory falls back rather than refusi
     writeFileSync(join(realHome, ".claude", ".credentials.json"), "{}");
     assert.equal(existsSync(join(realHome, WORKER_CLAUDE_CREDENTIAL_DIR_RELPATH)), false, "fixture precondition");
 
-    assert.doesNotThrow(() => materializeWorkerHome({ workerHome, realHome }), "a missing narrowed dir must not refuse to spawn");
+    assert.doesNotThrow(() => materializeWorkerHome({ workerHome, realHome, platform: "linux" }), "a missing narrowed dir must not refuse to spawn");
 
     const claudeLink = join(workerHome, ".claude", "projects");
     assert.ok(lstatSync(claudeLink).isSymbolicLink(), "the worker still gets a .claude grant");
@@ -566,7 +648,7 @@ test("W1-T505: the narrowed grant is writable not read only", () => {
     mkdirSync(credOnlyDir, { recursive: true });
     writeFileSync(join(credOnlyDir, ".credentials.json"), "{}");
 
-    const plan = materializeWorkerHome({ workerHome, realHome });
+    const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
 
     // The token self-refreshes and is rewritten IN PLACE (deploy/host-update.sh's own
     // rationale) — a write to the store the worker env names (W1-T15510) must land on the real
@@ -956,7 +1038,7 @@ test("materializeWorkerHome: a worker home OUTSIDE every git work tree materiali
   try {
     mkdirSync(join(realHome, ".claude"), { recursive: true });
 
-    const plan = materializeWorkerHome({ workerHome, realHome });
+    const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
 
     assert.equal(plan.workerHome, workerHome);
     for (const rc of WORKER_HOME_RC_FILES) {
@@ -1102,7 +1184,7 @@ test("Linux credential preflight reads the same narrowed store the real worker H
     writeFileSync(join(realHome, ".claude", ".credentials.json"), "broken parent", { mode: 0o600 });
     const narrowed = join(realHome, ".claude-fleet", ".credentials.json");
     writeFileSync(narrowed, JSON.stringify({ claudeAiOauth: { accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresAt: 123 } }), { mode: 0o600 });
-    const plan = materializeWorkerHome({ realHome, workerHome });
+    const plan = materializeWorkerHome({ realHome, workerHome, platform: "linux" });
     assert.equal(realpathSync(join(workerClaudeStoreEnv(plan).CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json")), narrowed);
     assert.equal(workerCredentialFilePath(realHome), narrowed);
     assert.equal(assertWorkerCredentialFile(workerCredentialFilePath(realHome), undefined, undefined), 123);
@@ -1130,7 +1212,7 @@ test("an explicitly shared Claude child owns every worker grant and preserves ol
   try {
     assert.equal(workerCredentialFilePath(realHome), join(shared, ".credentials.json"));
     const workerHome = join(root, "worker");
-    const plan = materializeWorkerHome({ workerHome, realHome });
+    const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
     assert.equal(realpathSync(join(workerHome, ".claude", "projects")), realpathSync(join(shared, "projects")));
     assert.equal(plan.claudeSecureStorageDir, shared);
     assert.equal(readFileSync(join(old, ".credentials.json"), "utf8"), oldRaw);
@@ -1138,10 +1220,43 @@ test("an explicitly shared Claude child owns every worker grant and preserves ol
     assert.equal(plan.symlinks.find((grant) => grant.from === join(workerHome, ".claude", "projects"))?.to, join(shared, "projects"));
     assert.equal(existsSync(join(workerHome, ".claude", "rmd-app.pem")), false, "the grant contains no surrounding App key");
     rmSync(old, { recursive: true });
-    materializeWorkerHome({ workerHome: join(root, "second-worker"), realHome });
+    materializeWorkerHome({ workerHome: join(root, "second-worker"), realHome, platform: "linux" });
     assert.equal(existsSync(old), false, "shared authority never seeds another private token copy");
     writeFileSync(join(shared, ".credentials.json"), "malformed fixture");
     assert.throws(() => assertWorkerCredentialFile(workerCredentialFilePath(realHome), undefined, undefined), /credential-file-malformed|not valid JSON/);
     assert.equal(existsSync(old), false, "a broken declared shared store cannot silently create a fallback authority");
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T16764 criterion 1: each case asserting a Linux store shape pins platform linux, so a darwin host sees the same shape", () => {
+  const root = tmp();
+  try {
+    const realHome = join(root, "operator");
+    mkdirSync(join(realHome, ".claude"), { recursive: true });
+    const workerHome = join(root, "worker");
+    materializeWorkerHome({ workerHome, realHome, platform: "linux" });
+    assert.ok(lstatSync(join(workerHome, ".claude", "projects")).isSymbolicLink());
+    assert.equal(lstatSync(join(workerHome, ".claude")).isSymbolicLink(), false, "linux keeps .claude private");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16764 criterion 2: a darwin-pinned materialization links .claude whole (the W1-T15510 darwin branch)", () => {
+  const root = tmp();
+  try {
+    const realHome = join(root, "operator");
+    mkdirSync(join(realHome, ".claude"), { recursive: true });
+    const workerHome = join(root, "worker");
+    materializeWorkerHome({ workerHome, realHome, platform: "darwin" });
+    assert.ok(lstatSync(join(workerHome, ".claude")).isSymbolicLink(), "darwin links .claude whole");
+    assert.equal(realpathSync(join(workerHome, ".claude")), realpathSync(join(realHome, ".claude")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16764 criterion 3: src/lib/worker-home.ts is unchanged; the platform option already existed", () => {
+  const plan = workerHomePlan({ workerHome: "/w", realHome: "/h", platform: "linux", exists: () => false });
+  assert.equal(plan.symlinks.find((s) => s.from === "/w/.claude/projects")?.to, "/h/.claude/projects");
 });

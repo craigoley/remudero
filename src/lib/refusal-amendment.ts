@@ -346,6 +346,31 @@ export function refusalAmendmentComment(
   return lines;
 }
 
+/** The pointer's hold line as a shard carries it (`insertRefusalAmendment` prefixes `# `): the refusal pointer's wording
+ *  after three spaces of lead, and the new-path scope refusal's shorter one after one. */
+const REFUSAL_HOLD_LINE = /^( *# {1,3})this task is held from dispatch until its record changes(?:; an Architect must make the change above)?[ \t]*$/gm;
+const REFUSAL_HOLD_RELEASED = /^( *# {3})this task's record changed on \S+ under redesign signature [a-f0-9]{16}; the refusal above no longer holds it[ \t]*$/gm;
+
+/**
+ * W1-T13398: the shard text with each pointer hold line rewritten to say WHEN and under WHICH redesign signature the
+ * record changed, so a queued record that still carries `held from dispatch until its record changes` has not changed
+ * since its refusal. The hold itself is keyed on parsed fields (readWorkerRefusalHold), never on this comment, so the
+ * rewrite changes no dispatch decision. A shard with no such line comes back byte for byte.
+ */
+export function refusalHoldRecordChanged(shardText: string, signature: string, date: string): string {
+  return shardText.replace(REFUSAL_HOLD_LINE, (_line, lead: string) =>
+    `${lead}this task's record changed on ${date} under redesign signature ${signature}; the refusal above no longer holds it`);
+}
+
+/**
+ * W1-T13398: a refusal pointer as the worker wrote it. The redesign gardener signs the pointer's text as evidence, so a
+ * pointer whose hold line {@link refusalHoldRecordChanged} rewrote is read back to its refused wording first: the
+ * rewrite is the record's change, never new evidence, and the signature the Architect answered stays the same.
+ */
+export function refusalPointerAsRefused(pointer: string): string {
+  return pointer.replace(REFUSAL_HOLD_RELEASED, "$1this task is held from dispatch until its record changes; an Architect must make the change above");
+}
+
 /**
  * Insert `comment` as YAML comments directly above the `status:` line of `taskId`'s record, so the
  * pointer sits in the task without touching any criterion field. `undefined` when the record or its
