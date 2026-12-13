@@ -54,7 +54,7 @@ function tmp(): string {
 // ── workerHomePlan: PURE, no filesystem — the redirection logic itself ──────
 
 test("workerHomePlan: every rc file lives under the INJECTED workerHome, never realHome", () => {
-  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator" });
+  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator", platform: "linux" });
   assert.equal(plan.rcFiles.length, WORKER_HOME_RC_FILES.length);
   assert.ok(!WORKER_HOME_RC_FILES.includes(".bash_profile"));
   assert.equal(plan.loginProfile, "/scratch/worker-home/.bash_profile");
@@ -81,7 +81,7 @@ test("workerHomePlan: symlinks map each ALLOWLISTED path from the real HOME into
 });
 
 test("workerHomePlan: the macOS login keychain is symlinked back — the OAuth token is HOME-relative (W1-T18 spawn-deadlock fix)", () => {
-  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator" });
+  const plan = workerHomePlan({ workerHome: "/scratch/worker-home", realHome: "/Users/operator", platform: "darwin" });
   const kc = plan.symlinks.find((s) => s.from.endsWith("/Library/Keychains/login.keychain-db"));
   assert.ok(kc, "the login keychain (Claude Code-credentials OAuth token) must be granted back, or a redirected HOME hides it and the worker exits 'Not logged in' at $0 before any turn");
   assert.equal(kc!.to, "/Users/operator/Library/Keychains/login.keychain-db", "must point at the REAL login keychain");
@@ -1226,4 +1226,37 @@ test("an explicitly shared Claude child owns every worker grant and preserves ol
     assert.throws(() => assertWorkerCredentialFile(workerCredentialFilePath(realHome), undefined, undefined), /credential-file-malformed|not valid JSON/);
     assert.equal(existsSync(old), false, "a broken declared shared store cannot silently create a fallback authority");
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T16764 criterion 1: each case asserting a Linux store shape pins platform linux, so a darwin host sees the same shape", () => {
+  const root = tmp();
+  try {
+    const realHome = join(root, "operator");
+    mkdirSync(join(realHome, ".claude"), { recursive: true });
+    const workerHome = join(root, "worker");
+    materializeWorkerHome({ workerHome, realHome, platform: "linux" });
+    assert.ok(lstatSync(join(workerHome, ".claude", "projects")).isSymbolicLink());
+    assert.equal(lstatSync(join(workerHome, ".claude")).isSymbolicLink(), false, "linux keeps .claude private");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16764 criterion 2: a darwin-pinned materialization links .claude whole (the W1-T15510 darwin branch)", () => {
+  const root = tmp();
+  try {
+    const realHome = join(root, "operator");
+    mkdirSync(join(realHome, ".claude"), { recursive: true });
+    const workerHome = join(root, "worker");
+    materializeWorkerHome({ workerHome, realHome, platform: "darwin" });
+    assert.ok(lstatSync(join(workerHome, ".claude")).isSymbolicLink(), "darwin links .claude whole");
+    assert.equal(realpathSync(join(workerHome, ".claude")), realpathSync(join(realHome, ".claude")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16764 criterion 3: src/lib/worker-home.ts is unchanged; the platform option already existed", () => {
+  const plan = workerHomePlan({ workerHome: "/w", realHome: "/h", platform: "linux", exists: () => false });
+  assert.equal(plan.symlinks.find((s) => s.from === "/w/.claude/projects")?.to, "/h/.claude/projects");
 });

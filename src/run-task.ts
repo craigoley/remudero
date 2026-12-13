@@ -284,6 +284,7 @@ import {
   notifyRecipient,
   providerRoutingOwnsHeadroom,
   resolveHeadroomEnabled,
+  serveApiUrl,
   softBudgetThreshold,
   synthesisEffort,
   synthesisModel,
@@ -3319,7 +3320,7 @@ export function buildEscalationTriageRuntime(
   const client = io.client ?? (() => {
     const tokens = JSON.parse(readFileSync(serviceTokensPath(config.root), "utf8")) as { write?: unknown };
     if (typeof tokens.write !== "string" || !tokens.write) throw new Error("service write token unavailable");
-    return createDaemonClient({ baseUrl: consoleUrl(config), token: tokens.write,
+    return createDaemonClient({ baseUrl: serveApiUrl(config), token: tokens.write,
       fetchImpl: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(10_000) }) });
   });
   const defaultOptions = () => {

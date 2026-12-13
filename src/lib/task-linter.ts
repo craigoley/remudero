@@ -110,7 +110,8 @@ export type LintCheck =
   | "design-invariant-proof"
   | "invariant-unguarded"
   | "needs-input"
-  | "production-caller";
+  | "production-caller"
+  | "verb-registry-files";
 export type LintSeverity = "block" | "warn";
 
 export interface LintViolation {
@@ -1656,6 +1657,52 @@ export function creditedFileCoverageViolations(task: Task, opts: LintOpts = {}):
         "advisory elsewhere by design and this does not refuse the build.",
     },
   ];
+}
+
+// ── VERB-REGISTRY-FILES (W1-T13382 — a task adding a COMMANDS verb declares the registries it touches) ──
+// A new `rmd <verb>` must also land a console-parity row and its baseline, an operator-guide row, the
+// regenerated CLI reference and the reviewed inventory name in the help suite; a task that declared none
+// of them built red on files outside its scope. WARN only: the text match is a heuristic.
+
+/** The registries a new COMMANDS verb must touch beyond src/run-task.ts. */
+export const VERB_REGISTRY_FILES: readonly string[] = [
+  "scripts/console-parity-ratchet.mjs",
+  "scripts/console-parity-baseline.json",
+  "docs/operator-guide.md",
+  "docs/cli-reference.md",
+  "test/help-renders-a-summary-not-a-paragraph.test.ts",
+];
+/** True when one sentence of the task text says it adds a verb: an add cue beside a verb noun, and the
+ *  sentence names an `rmd <verb>` or COMMANDS. A sentence about a flag or option is not a new verb. */
+function textAddsVerb(text: string): boolean {
+  const addCue = /\b(?:add|adds|adding|new|introduc\w*|regist\w*|ship|ships)\b[^.\n]{0,60}\b(?:verb|subcommand|command|COMMANDS)\b/i;
+  // Designs commonly state the addition as an imperative invocation alone (for example,
+  // "Add `rmd judge-replay --model <id> --corpus <name>`."), without calling it a verb.
+  const directInvocation = /\badd(?:s|ed|ing)?\s+`?rmd\s+[a-z][a-z0-9-]*/i;
+  const verbNamed = /\brmd\s+[a-z][a-z0-9-]*|\bCOMMANDS\b/;
+  // A sentence can mention both the invocation and COMMANDS while explicitly forbidding the addition.
+  const negatedAddition = /\b(?:do|does|did|must|should|will|can|may)\s+not\s+(?:add|adds|adding|introduc\w*|regist\w*|ship\w*)\b|\b(?:don't|doesn't|didn't|mustn't|shouldn't|won't|can't|may not)\s+(?:add|adds|adding|introduc\w*|regist\w*|ship\w*)\b/i;
+  const notNew = /\b(?:flag|option|argument)s?\b/i;
+  return text.split(/(?<=[.!?])\s+|\n+/).some((sentence) =>
+    !negatedAddition.test(sentence) &&
+    (directInvocation.test(sentence) || (addCue.test(sentence) && verbNamed.test(sentence) && !notNew.test(sentence))));
+}
+
+export function verbRegistryFilesViolations(task: Task): LintViolation[] {
+  if (task.status === "done") return [];
+  const text = [task.title, task.design ?? "", ...(task.acceptance ?? []).map((c) => c.claim ?? "")].join("\n");
+  if (!textAddsVerb(text)) return [];
+  const declared = new Set(task.files ?? []);
+  const missing = VERB_REGISTRY_FILES.filter((path) => !declared.has(path));
+  if (missing.length === 0) return [];
+  return [{
+    check: "verb-registry-files",
+    severity: "warn",
+    message:
+      `task ${task.id} adds a COMMANDS verb but its files: omit ${missing.join(", ")}. A new verb needs a ` +
+      "console-parity row and baseline, an operator-guide row, the regenerated CLI reference and its name in " +
+      "the reviewed command inventory; without them the build is red on files outside its scope.",
+  }];
 }
 
 // ── PROOF-BASE-DISCRIMINATION (W1-T2835 — the proof that cannot tell head from base) ─────────
@@ -4139,6 +4186,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofUnitTestUnresolvableViolations(task, opts));
   violations.push(...creditedTestPathViolations(task, opts));
   violations.push(...creditedFileCoverageViolations(task, opts));
+  violations.push(...verbRegistryFilesViolations(task));
   violations.push(...sharedProofViolations(task));
   violations.push(...unboundCriterionViolations(task, opts));
   violations.push(...proofBaseDiscriminationViolations(task, opts));

@@ -3240,6 +3240,58 @@ verdict-row-consumer-non-analytics (the four modules the task names):
 
 Method: `grep -n 'verdict'` and `step ===` over each module. Not audited: modules outside `src/lib`.
 
+### verdict-row-consumer-src-census (W1-T16744)
+
+Census of `src/` (not only `src/lib/`) by `grep -rE 'step === "(verdict|run\.start)"|verdictsByRun|verdictByRun'`
+(about 60 files) plus a per-module read of the eleven the task names. It extends the W1-T15224 audit above, whose
+classifications stand unchanged (`analytics-breakdowns.ts`, `analytics-route.ts` needs-change;
+`analytics-timeseries.ts` and the rest unaffected). "Counts as a run" keeps the W1-T15224 meaning. The no-worker
+runs in question are those W1-T12154's `endedBeforeWorkerAssignment` (src/lib/non-worker-verdict.ts) identifies.
+The follow-on tasks W1-T16741 to W1-T16743 cover the needs-change lines; none of them is filed in this checkout's
+plan, so each line names the module and leaves the task assignment to the Architect.
+
+verdict-row-consumer-src-census needs-change (a verdict row or `run.start`/verdict pair is one unit in a total, rate or denominator):
+- `measurement-cadence.ts` — needs-change. The blocked_ci share (`totalVerdicts`, `blockedCiCount`, ~line 2196) counts
+  every `verdict` row as one run in the denominator, so no-worker refusals deflate the share. Covered by W1-T16741 to W1-T16743 (whichever takes the cadence rates).
+- `dispatch-value.ts` — needs-change. The per-class tally (~line 351) counts each `run.start` with a `task_class` as a
+  run, with a merged share and the `cost_usd` of its verdict. A no-worker run adds a run and no worker value. Its
+  stride count already excludes such runs through `streakRefusal`, so only the per-class tally is open.
+- `cost-anomaly.ts` — needs-change, partly handled. The settled-duration fold already drops never-worked verdicts
+  (`isNeverWorkedVerdict`, W1-T4709); the `verdict !== "incomplete"` settled-run median and the cost sample
+  (`gatherRuns`, ~line 216) still count a no-worker run whose verdict carries a cost.
+- `fix-round-economics.ts` — needs-change. `laneCosts` (~line 322) takes each queue-dispatch `run.start` as one build
+  and divides merged builds by it (`buildMergeRate`); a no-worker run is a build in the denominator, and its verdict
+  duration enters the `buildMs` median.
+- `cash-trial.ts` — needs-change. The per-arm `runs` counter (~line 194) counts each run with a verdict once, keyed
+  on `opened`; a no-worker run the harness refused is counted against its arm. A `worker.assignment` is required
+  first, which excludes most, so the impact is narrow: only a refusal after assignment and before work.
+- `knowledge-outcome.ts` — needs-change. `verdictByRun` (~line 229) makes the last verdict each run's outcome and
+  counts exposures of runs with one; a no-worker run is an exposed run with a failed outcome, which biases `hurts`.
+  Only runs that wrote a `learnings.injected` row are counted, which a no-worker run seldom does.
+- `knowledge-gaps.ts` — needs-change. `verdictByRun` (~line 88) scores every run with a verdict and a readable
+  injected row as clean or failed per area; a no-worker run lands as failed (`clean` needs `merged`).
+- `skill-workshop.ts` — needs-change. The harm comparison (~line 1303, `verdictByRun`/`verdictByKey`) counts every
+  terminal run as an arm member and sums costed runs; a no-worker verdict is an arm member with a failed outcome.
+
+verdict-row-consumer-src-census unaffected:
+- `benchmark-cohort.ts` — unaffected. Its `verdict` handling (~line 743) keys terminals by `selection_assignment_id`
+  and discards rows without one (`terminalRowsWithoutAssignmentId`). A run that ended before worker assignment has
+  no assignment id, so it is never a cohort unit; the cohort counts assignments, not runs.
+- `routing-policy-estimate.ts` — unaffected. `terminalOutcome` (~line 217) classifies a verdict only to credit an
+  already-joined `worker.assignment`; rows are attributed through the assignment, and a run with none never enters an
+  estimate (its module doc says a row never borrows from the task's `run.start`).
+- `mechanical-rulings.ts` — unaffected. It reads `run.start`/`verdict` (`TASK_ACTIVITY_STEPS`, ~line 196) only to
+  decide whether a task is busy (opened with no closing verdict); no total, rate or denominator.
+
+verdict-row-consumer-src-census needs-operator:
+- `digest.ts` — needs-operator. W1-T15224 marked it needs-change on a decision not yet taken: list the no-worker
+  `blocked_*` refusal apart from the blocked-task list and the `cost_usd` sum, or keep it as counted today. This census
+  does not decide it; the operator rules.
+
+Not individually read: the remaining files the grep names (status, daemon, sweep, review, retro and similar) use these
+rows for state, joins or lifecycle decisions rather than as a rate denominator. They are unclassified here; a later
+pass should confirm that with a per-module read.
+
 ## 14. Immediate queue
 
 **SETUP COMPLETE (2026-07-14)** — the full inventory (repos, org settings, workspace, auth, deny-floor)

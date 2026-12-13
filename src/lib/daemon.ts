@@ -210,7 +210,7 @@ import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type C
 import { resolveReleases, closedUnmergedRunBranchRefs, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import { laneBudgetBackoff } from "./drain.js";
-import { readLedgerUnionBounded, type ProjectPlanPhases, type StatusProjection } from "./status.js";
+import { readLedgerUnionMemoized, type ProjectPlanPhases, type StatusProjection } from "./status.js";
 import { ENVIRONMENTAL_BLOCK_COOLDOWN_MS, INDEPENDENT_BLOCK_RELEASED_STEP, isEnvironmentalBlock, PRE_RESTORE_RUN_VERDICT_STAGES, type IndependentBlockRelease } from "./status.js";
 import { explainDispatchScore, openDependentFanout, type DispatchValueContext } from "./dispatch-value.js";
 import {
@@ -1599,10 +1599,26 @@ async function readOpenAlerts(gh: (args: string[]) => Promise<string>, repositor
   }).filter((alert) => alert.state === "open");
 }
 
+/** The two steps the alert poll reads back: the escalations it already opened and the Inbox items it already wrote. */
+const ALERT_POLL_HISTORY_STEPS: readonly string[] = ["escalation.issue_opened", "ops.alert_inbox"];
+
+/**
+ * The alert poll's ledger history, through a rotation memo that keeps only {@link ALERT_POLL_HISTORY_STEPS}. Two
+ * unfiltered synchronous reads of the 7-day board window held the core daemon's loop for 132 s of the 2,906 s of
+ * stalls profiled from 18:12 to 21:33 UTC on 2026-12-12 (gunzip buffers and parseObject in ledger-union.ts). Now a
+ * rotation is decompressed and filtered off the loop once per daemon process, and a later poll parses only the live
+ * file. The memo holds the few matching rows, never the window.
+ */
+const alertPollHistory = createLedgerRotationMemo(
+  (rows) => rows.filter((row) => typeof row.step === "string" && ALERT_POLL_HISTORY_STEPS.includes(row.step)),
+  { pattern: /"step"\s*:\s*"(?:escalation\.issue_opened|ops\.alert_inbox)"/ },
+);
+
 /** An operator-owned Inbox item per new alert, in host state only. The ledger row keeps a settled item from returning. */
-async function recordAlertInboxItems(target: AlertPollTarget, owner: string, repo: string, alerts: RawAlert[], runId: string): Promise<number> {
-  const recorded = new Set(readLedgerUnionBounded(target.ledgerPath)
-    .filter((row) => row.step === "ops.alert_inbox").map((row) => row.proposal_id));
+async function recordAlertInboxItems(
+  target: AlertPollTarget, owner: string, repo: string, alerts: RawAlert[], runId: string, history: ReadonlyArray<Record<string, unknown>>,
+): Promise<number> {
+  const recorded = new Set(history.filter((row) => row.step === "ops.alert_inbox").map((row) => row.proposal_id));
   const fresh = alerts
     .map((alert) => ({ alert, id: `security-alert:${alertFeedbackId(owner, repo, alert).slice("fb-alert-".length)}` }))
     .filter((item) => !recorded.has(item.id));
@@ -1649,12 +1665,14 @@ export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonA
   } catch (error) {
     unreadable.push({ source: "visibility", reason: codeScanningReadFailureKind(error) });
   }
-  const newCritical = newCriticalAlerts(open, priorEscalatedAlertIds(readLedgerUnionBounded(target.ledgerPath)));
+  // Read once: this poll writes only escalation rows before the Inbox step reads its own ops.alert_inbox rows.
+  const history = await readLedgerUnionMemoized(target.ledgerPath, alertPollHistory);
+  const newCritical = newCriticalAlerts(open, priorEscalatedAlertIds(history));
   let escalated = 0;
   let captured = 0;
   let inboxAdded = 0;
   if (visibility !== "private") {
-    inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId);
+    inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history);
   } else {
     for (const alert of newCritical) {
       await escalateAsync(buildAlertEscalation(alert), {
@@ -1664,7 +1682,7 @@ export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonA
     }
     const engine = ports.engine();
     if (`${engine.owner}/${engine.repo}`.toLowerCase() !== target.repository.toLowerCase()) {
-      inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId);
+      inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history);
     } else {
       const stateRoot = dirname(target.inboxStateDir);
       for (const alert of open) {
