@@ -742,10 +742,9 @@ const unescapeMountPath = (path: string): string =>
 /**
  * W1-T12890 — why `view` cannot stand for the caller's own pid namespace with every process visible, or undefined
  * when it can. /proc must be one procfs superblock mounted from its root, with no hidepid and no subset, and no mount
- * covering a pid entry, /proc/self or /proc/thread-self. /proc/self must name the caller by its own-namespace pid,
- * and its NSpid must hold that one entry. NSpid counts from the procfs instance's namespace, so a single entry
- * proves the instance is the caller's namespace. Other mounts under /proc, such as /proc/sys, are harmless, and so
- * are procfs mounts stacked below the uncovered one, which no /proc path reaches.
+ * covering a pid entry, /proc/self or /proc/thread-self. Any multiple mounts at /proc are ambiguous, including
+ * stacked mounts whose parent relation appears to leave one visible. /proc/self must name the caller by its own-
+ * namespace pid, and its NSpid must hold that one entry. Other mounts under unrelated /proc subtrees are harmless.
  */
 export function verifyProcfsView(view: ProcfsView): string | undefined {
   if (view.procMagic !== 0x9fa0) return `/proc is not procfs (f_type 0x${view.procMagic.toString(16)})`;
@@ -763,11 +762,11 @@ export function verifyProcfsView(view: ProcfsView): string | undefined {
     mounts.push({ id: head[0]!, parent: head[1]!, device: head[2]!, root: unescapeMountPath(head[3]!),
       point: unescapeMountPath(head[4]!), fstype: tail[0]!, superOptions: tail[2]!.split(",") });
   }
-  // A mount stacked on /proc hides the one below it; only the single uncovered mount is what /proc paths read.
-  const stack = mounts.filter(mount => mount.point === "/proc");
-  const roots = stack.filter(mount => !stack.some(other => other.parent === mount.id));
+  // Mountinfo can describe stacked roots in either order. Their parent relation is not enough to prove which
+  // process table the probe's paths resolve into, so reject every multi-mount /proc root as ambiguous.
+  const roots = mounts.filter(mount => mount.point === "/proc");
   if (roots.length !== 1) {
-    return `${roots.length} uncovered mounts at /proc: the pid root is ${roots.length === 0 ? "absent" : "duplicated"}`;
+    return `${roots.length} mounts at /proc: the pid root is ${roots.length === 0 ? "absent" : "overlaid or duplicated"}`;
   }
   const root = roots[0]!;
   if (root.fstype !== "proc" || root.root !== "/") return `/proc is ${root.fstype} rooted at ${root.root}, not a procfs root`;

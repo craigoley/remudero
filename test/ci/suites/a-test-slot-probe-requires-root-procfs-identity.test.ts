@@ -35,6 +35,8 @@ const ROOT_MOUNTS = [
   "23 22 0:23 / /proc/sys/fs/binfmt_misc rw,relatime - binfmt_misc binfmt_misc rw",
   "24 22 0:24 / /proc/kcore\\040masked ro - tmpfs tmpfs ro",
 ];
+const STACKED_ROOT_MOUNTS = ["21 1 8:1 / / rw - ext4 /dev/sda1 rw", "30 21 0:30 / /proc ro - proc proc rw",
+  "31 30 0:31 / /proc rw - proc proc rw", "22 31 0:22 / /proc rw - proc proc rw,hidepid=off"];
 /** The host's procfs as the initial namespace's root sees it: one procfs root, no hidepid, nothing over a pid. */
 const view = (extra: Partial<ProcfsView> = {}, mounts: string[] = ROOT_MOUNTS): ProcfsView => ({
   mountinfo: `${mounts.join("\n")}\n`, procDev: "0:22", procMagic: 0x9fa0, selfLink: "77", selfPid: 77,
@@ -121,10 +123,8 @@ test("W1-T12890 criterion 2: a fully proven procfs keeps the live and ended comp
   const absent = probeRecordedPidNamespace(holder(), fakeHost(counted(() => view())));
   assert.deepEqual([absent.state, views], ["ended", 2], absent.reason);
   assert.match(absent.reason, /no process member/);
-  // hidepid=0 / hidepid=off and procfs mounts stacked BELOW the uncovered /proc (a bubblewrap sandbox) are complete.
-  const stacked = ["21 1 8:1 / / rw - ext4 /dev/sda1 rw", "30 21 0:30 / /proc ro - proc proc rw",
-    "31 30 0:31 / /proc rw - proc proc rw", "22 31 0:22 / /proc rw - proc proc rw,hidepid=off"];
-  for (const mounts of [withProcOptions("hidepid=0"), stacked]) {
+  // Explicitly harmless hidepid settings retain the complete-root result.
+  for (const mounts of [withProcOptions("hidepid=0"), withProcOptions("hidepid=off")]) {
     assert.equal(probeRecordedPidNamespace(holder(), fakeHost(() => view({}, mounts))).state, "ended", mounts.join(";"));
   }
   // Initial namespace sees the recorded namespace's init: its start against the owner's.
@@ -157,11 +157,13 @@ test("W1-T12890 criterion 3: ambiguous procfs evidence stays unknown and keeps t
     ["non-numeric parent", fakeHost(() => view({}, [proc.replace("22 21", "22 x")])), /malformed mountinfo line 1/],
     ["bad device", fakeHost(() => view({}, [proc.replace("0:22", "zero")])), /malformed mountinfo line 1/],
     ["relative mount point", fakeHost(() => view({}, [proc.replace(" /proc ", " proc ")])), /malformed mountinfo line 1/],
-    ["partial mountinfo", fakeHost(() => view({}, [ROOT_MOUNTS[0]!])), /0 uncovered mounts at \/proc: the pid root is absent/],
+    ["partial mountinfo", fakeHost(() => view({}, [ROOT_MOUNTS[0]!])), /0 mounts at \/proc: the pid root is absent/],
     ["duplicate pid roots", fakeHost(() => view({}, [...ROOT_MOUNTS, proc.replace("22 21", "40 39")])),
-      /2 uncovered mounts at \/proc: the pid root is duplicated/],
+      /2 mounts at \/proc: the pid root is overlaid or duplicated/],
+    ["stacked pid roots", fakeHost(() => view({}, STACKED_ROOT_MOUNTS)),
+      /3 mounts at \/proc: the pid root is overlaid or duplicated/],
     ["shadowed by a tmpfs", fakeHost(() => view({}, [...ROOT_MOUNTS, "41 22 0:41 / /proc rw - tmpfs tmpfs rw"])),
-      /\/proc is tmpfs rooted at \//],
+      /2 mounts at \/proc: the pid root is overlaid or duplicated/],
     ["subdirectory bind", fakeHost(() => view({}, [proc.replace("0:22 / /proc", "0:22 /1 /proc")])), /rooted at \/1, not a procfs root/],
     ["stale mount record", fakeHost(() => view({ procDev: "0:99" })), /device 0:99, but its mount record says 0:22/],
     ["subset view", fakeHost(() => view({}, withProcOptions("subset=pid"))), /subset=pid/],
