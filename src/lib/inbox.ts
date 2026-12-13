@@ -3089,6 +3089,14 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
   const accounts: DraftAccounts = new Map();
   const log: DraftRungDeps["log"] = (step, extra) => { observeDraftAccount(accounts, step, extra); deps.log(step, extra); };
   const draftOne = async (proposal: Proposal, snapshot?: InboxDraftSnapshot): Promise<DraftRungOutcome> => {
+    const parseCounting = (result: WorkerResult, model: string): ParsedDraft | null => {
+      try {
+        return parseDraftedCandidate(workerTranscript(result), proposal, currentPlanText);
+      } catch (error) {
+        if (!result.usageRefusal) missDraftContract(accounts, proposal.id, result, model, "malformed");
+        throw error;
+      }
+    };
     // ONE repair pass per answer, before its violations spend a redraft; a fully repaired draft caches as a clean one.
     const lintAndRepair = (draft: ParsedDraft, attempt: number): { parsed: ParsedDraft; violations: DraftLintViolation[] } => {
       if (draft.releaseTaskId) return { parsed: draft, violations: [] };
@@ -3231,7 +3239,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           num_turns: worker.numTurns,
           ...workerLedgerFields(worker),
         });
-        parsed = parseDraftedCandidate(workerTranscript(worker), proposal, currentPlanText);
+        parsed = parseCounting(worker, draftWorkerModel(worker) ?? "unknown");
         if (!parsed && !worker.usageRefusal) {
           missDraftContract(accounts, proposal.id, worker, draftWorkerModel(worker) ?? "unknown", draftContractMissShape(workerTranscript(worker), worker));
         }
@@ -3285,7 +3293,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               ...workerLedgerFields(escalated),
             });
             lastWorker = escalated;
-            const candidate = parseDraftedCandidate(workerTranscript(escalated), proposal, currentPlanText);
+            const candidate = parseCounting(escalated, escalated.servedModel ?? draftWorkerModel(escalated) ?? "unknown");
             if (candidate) ({ parsed, violations } = lintAndRepair(composeDraftStamp(proposal.id, candidate, deps.clock), attempts + 1));
             else if (!escalated.usageRefusal) missDraftContract(accounts, proposal.id, escalated, escalated.servedModel ?? draftWorkerModel(escalated) ?? "unknown",
               draftContractMissShape(workerTranscript(escalated), escalated));

@@ -66,3 +66,24 @@ test("a request refused before transport answered nothing, so it is no miss", as
   });
   assert.deepEqual(accountOf(events)?.contract_misses, {});
 });
+
+const UNCLOSED = `=== FRAGMENT START ===\n\`\`\`yaml\n${BASE}\n=== FRAGMENT END ===\nSTAMP: tighten the guard`;
+
+test("a final answer whose parse throws, as on an unclosed fence, is counted as a malformed miss", async () => {
+  const events = await rung({
+    cashFit: () => ({ fits: true }),
+    spawn: async () => ({ ...worker(UNCLOSED, 0.03), provider: "cash" }),
+    escalate: async () => ({ ...worker(answer(BASE), 0.18), provider: "claude" }),
+  });
+  assert.deepEqual(accountOf(events)?.contract_misses, { "gpt-6-luna:malformed": 1 });
+});
+
+test("a rescue answer whose parse throws is counted as a malformed miss under the model that served it", async () => {
+  const events = await rung({
+    cashFit: () => ({ fits: true }),
+    spawn: async () => ({ ...worker("I would add a guard.", 0.03), provider: "cash" }),
+    escalate: async () => ({ ...worker(UNCLOSED, 0.18), provider: "claude", servedModel: "claude-sonnet-5-5" }),
+  });
+  assert.equal(events.find((e) => e.step === "inbox.draft_escalated")?.extra?.reason, "fragment-contract", "setup: the miss escalated");
+  assert.deepEqual(accountOf(events)?.contract_misses, { "gpt-6-luna:prose": 1, "claude-sonnet-5-5:malformed": 1 });
+});
