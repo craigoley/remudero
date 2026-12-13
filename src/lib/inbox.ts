@@ -23,8 +23,8 @@ import { isGhRateLimitError } from "./status.js";
 /** Structurally includes `LintViolation` and `draft-parse` without widening the linter's union. */
 export type DraftLintViolation = RelintViolation;
 import { callSiteCandidates, MAX_RELINT_ATTEMPTS, relintGuidanceLines, type RelintViolation } from "./relint.js";
-import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, observeDraftAccount, observeDraftFallback, settleDraftAccount,
-  type DraftAccounts } from "./draft-account.js";
+import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, missDraftContract, observeDraftAccount, observeDraftFallback,
+  settleDraftAccount, type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
 import { inboxKind, isAgeOnlyInboxInformation } from "./inbox-owner.js";
@@ -2202,6 +2202,21 @@ export function describeDraftParseFailure(text: string): DraftParseFailure {
   return { fragments, stamps, outputChars, ...(reason === undefined ? {} : { reason }) };
 }
 
+export function draftContractMissShape(text: string, worker?: Pick<WorkerResult, "isError" | "subtype">): string {
+  if (/^RELEASE:/m.test(text)) return "release";
+  if (text.trim() === "") {
+    if (worker?.isError !== true) return "empty";
+    const subtype = String(worker.subtype ?? "unknown").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^error-?/, "").slice(0, 40);
+    return `error-${subtype || "unknown"}`;
+  }
+  const stamp = new RegExp(STAMP_RE.source, STAMP_RE.flags).test(text);
+  const fragment = new RegExp(FRAGMENT_RE.source).test(text) || new RegExp(FRAGMENT_JSON_RE.source).test(text);
+  if (!stamp && !fragment) return "prose";
+  if (!stamp) return "no-stamp";
+  if (!fragment) return "no-fragment";
+  return "other";
+}
+
 function parkedProposalTaskId(proposalId: string): string | undefined {
   return /^(?:machine-judge|verify-human|verify-human-automate):([A-Za-z0-9][A-Za-z0-9-]*)$/.exec(proposalId)?.[1];
 }
@@ -2365,7 +2380,7 @@ export interface DraftSpawnContext {
   cashFit?: (input: Omit<CashDraftFitInput, "expectedRequests">) => CashDraftFit;
   paidCashDeployments?: readonly string[];
   cashRetry?: { prompt: string; avoidModels: readonly string[] };
-  onCashFallback?: (deployment: string, result: WorkerResult) => void;
+  onCashFallback?: (deployment: string, result: WorkerResult, reason?: string) => void;
 }
 
 interface DraftRelint {
@@ -3074,6 +3089,14 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
   const accounts: DraftAccounts = new Map();
   const log: DraftRungDeps["log"] = (step, extra) => { observeDraftAccount(accounts, step, extra); deps.log(step, extra); };
   const draftOne = async (proposal: Proposal, snapshot?: InboxDraftSnapshot): Promise<DraftRungOutcome> => {
+    const parseCounting = (result: WorkerResult, model: string): ParsedDraft | null => {
+      try {
+        return parseDraftedCandidate(workerTranscript(result), proposal, currentPlanText);
+      } catch (error) {
+        if (!result.usageRefusal) missDraftContract(accounts, proposal.id, result, model, "malformed");
+        throw error;
+      }
+    };
     // ONE repair pass per answer, before its violations spend a redraft; a fully repaired draft caches as a clean one.
     const lintAndRepair = (draft: ParsedDraft, attempt: number): { parsed: ParsedDraft; violations: DraftLintViolation[] } => {
       if (draft.releaseTaskId) return { parsed: draft, violations: [] };
@@ -3145,8 +3168,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
                   if (!fit.fits) logCashSkip(fit, expectedRequests, input.promptChars);
                   return fit;
                 }, paidCashDeployments: paidDeployments,
-                onCashFallback: (deployment, result) => {
+                onCashFallback: (deployment, result, reason) => {
                   observeDraftFallback(fallthrough, result, deployment);
+                  if (reason === "draft-contract") missDraftContract(accounts, proposal.id, result, deployment, draftContractMissShape(workerTranscript(result), result));
                   if (result.provider === "cash") observeCashDraftRequests(requestHistory, result);
                   if (draftHasPaidCashWork(result) && !paidDeployments.includes(deployment)) paidDeployments.push(deployment);
                 } } : {}),
@@ -3215,7 +3239,10 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
           num_turns: worker.numTurns,
           ...workerLedgerFields(worker),
         });
-        parsed = parseDraftedCandidate(workerTranscript(worker), proposal, currentPlanText);
+        parsed = parseCounting(worker, draftWorkerModel(worker) ?? "unknown");
+        if (!parsed && !worker.usageRefusal) {
+          missDraftContract(accounts, proposal.id, worker, draftWorkerModel(worker) ?? "unknown", draftContractMissShape(workerTranscript(worker), worker));
+        }
         if (!parsed) break; // no markers — nothing to lint or usefully retry (handled below)
         parsed = composeDraftStamp(proposal.id, parsed, deps.clock);
         ({ parsed, violations } = lintAndRepair(parsed, attempt));
@@ -3266,8 +3293,10 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
               ...workerLedgerFields(escalated),
             });
             lastWorker = escalated;
-            const candidate = parseDraftedCandidate(workerTranscript(escalated), proposal, currentPlanText);
+            const candidate = parseCounting(escalated, escalated.servedModel ?? draftWorkerModel(escalated) ?? "unknown");
             if (candidate) ({ parsed, violations } = lintAndRepair(composeDraftStamp(proposal.id, candidate, deps.clock), attempts + 1));
+            else if (!escalated.usageRefusal) missDraftContract(accounts, proposal.id, escalated, escalated.servedModel ?? draftWorkerModel(escalated) ?? "unknown",
+              draftContractMissShape(workerTranscript(escalated), escalated));
           }
         } catch (error) {
           // A failed subscription attempt cannot discard the cash fragment already produced.
