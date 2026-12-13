@@ -128,6 +128,67 @@ function daemonLoopSyncSpawnInput(): AffectedSuitesInput {
 }
 
 const mergeTimeVerdictSuite = "test/gardeners/the-merge-time-verdict-counts-learnings-reach-and-house-layout.test.ts";
+const routingPolicyEstimateSuite = "test/routing/the-fleet-estimates-each-routing-policy-from-logged-probabilities.test.ts";
+const routingPolicyEstimateEdges = [
+  "src/cli/commands/review.ts",
+  "src/cli/commands/sweep.ts",
+  "src/lib/sweep.ts",
+  "src/lib/tick-read-worker.ts",
+  "test/review-status-pending.test.ts",
+  "test/review/a-dead-owner-proof-holds-only-against-a-live-replacement.test.ts",
+  "test/sweep/a-dead-review-claim-is-rerun-while-checks-are-pending.test.ts",
+] as const;
+
+function routingPolicyEstimateInput(): AffectedSuitesInput {
+  const files = new Map([...routingPolicyEstimateEdges, routingPolicyEstimateSuite].map((path) => [
+    path, readFileSync(join(REPO_ROOT, path), "utf8"),
+  ]));
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T14257: the selector covers the recorded suite for every recorded edge", () => {
+  const input = routingPolicyEstimateInput();
+  for (const edge of routingPolicyEstimateEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(routingPolicyEstimateSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(routingPolicyEstimateSuite), `${edge}: narrow`);
+    assert.ok(!selection.recentOnly.narrow?.includes(routingPolicyEstimateSuite), `${edge}: structural selection`);
+  }
+});
+
+test("W1-T14257: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = routingPolicyEstimateInput();
+  for (const edge of routingPolicyEstimateEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.deepEqual(shadowRecord(selection, [routingPolicyEstimateSuite], { [routingPolicyEstimateSuite]: "failed" }).failures, [
+      { file: routingPolicyEstimateSuite, floor: "selected", narrow: "selected", retry: "failed" },
+    ], edge);
+  }
+});
+
+test("W1-T14257: the selector still selects every suite it selected before the repair", () => {
+  const input = routingPolicyEstimateInput();
+  const [, , , , pending, owner, claim] = routingPolicyEstimateEdges;
+  // Captured from the unmodified selector with this same real-file input, before adding the edge.
+  const priorFloor = [
+    [owner, routingPolicyEstimateSuite, claim],
+    [owner],
+    [pending, owner, routingPolicyEstimateSuite, claim],
+    [owner, routingPolicyEstimateSuite, claim],
+    [pending], [owner], [claim],
+  ];
+  routingPolicyEstimateEdges.forEach((edge, index) => {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    for (const suite of priorFloor[index]!) {
+      assert.ok(selection.suites.includes(suite), `${edge}: preserve ${suite} in floor`);
+    }
+    // Previously only changed tests were selected by narrow for this input.
+    if (edge.startsWith("test/")) assert.ok(selection.narrow?.includes(edge), `${edge}: preserve narrow`);
+  });
+});
+
 const mergeTimeVerdictEdges = [
   "src/lib/serve-read-deadline.ts",
   "src/lib/serve.ts",

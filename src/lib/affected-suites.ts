@@ -1036,6 +1036,20 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
       (changedSet.has("src/lib/inbox.ts") || serveInboxTestEdges.some((edge) => changedSet.has(suitePath(edge))))) {
     pathReaders.push(serveSuite);
   }
+  // Keep the routing-policy estimate regression in both arms for the recorded review/sweep edges.
+  const routingPolicyEstimate = suitePath("test/routing/the-fleet-estimates-each-routing-policy-from-logged-probabilities.test.ts");
+  const routingPolicyEstimateEdges = [
+    "src/cli/commands/review.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/sweep.ts",
+    "src/lib/tick-read-worker.ts",
+    suitePath("test/review-status-pending.test.ts"),
+    suitePath("test/review/a-dead-owner-proof-holds-only-against-a-live-replacement.test.ts"),
+    suitePath("test/sweep/a-dead-review-claim-is-rerun-while-checks-are-pending.test.ts"),
+  ];
+  if (input.files.has(routingPolicyEstimate) && routingPolicyEstimateEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(routingPolicyEstimate);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
