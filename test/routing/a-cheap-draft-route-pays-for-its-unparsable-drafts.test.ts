@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chooseDraftDeployment, DRAFT_CONTRACT_RESCUE_USD } from "../../src/lib/draft-routing.js";
-import { seededRandom } from "../../src/lib/knowledge-value.js";
+import { chooseDraftDeployment, DRAFT_CONTRACT_RESCUE_USD } from "#src/lib/draft-routing.js";
+import { seededRandom } from "#src/lib/knowledge-value.js";
 
 // Shapes from the 2026-12-13 ledger: gpt-oss-120b drafted clean 1 of 15 and missed the fragment contract 12 times at
 // about $0.006 a try, each miss rescued by Sonnet; Haiku drafted at about $0.033 a try and rarely missed.
