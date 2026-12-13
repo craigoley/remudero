@@ -749,7 +749,7 @@ const unescapeMountPath = (path: string): string =>
 export function verifyProcfsView(view: ProcfsView): string | undefined {
   if (view.procMagic !== 0x9fa0) return `/proc is not procfs (f_type 0x${view.procMagic.toString(16)})`;
   const mounts: Array<{ id: string; parent: string; device: string; root: string; point: string; fstype: string;
-    superOptions: string[]; }> = [];
+    mountOptions: string[]; superOptions: string[]; }> = [];
   for (const [index, line] of view.mountinfo.split("\n").entries()) {
     if (line === "") continue;
     const [left, right] = line.split(" - ");
@@ -760,18 +760,21 @@ export function verifyProcfsView(view: ProcfsView): string | undefined {
       return `malformed mountinfo line ${index + 1}`;
     }
     mounts.push({ id: head[0]!, parent: head[1]!, device: head[2]!, root: unescapeMountPath(head[3]!),
-      point: unescapeMountPath(head[4]!), fstype: tail[0]!, superOptions: tail[2]!.split(",") });
+      point: unescapeMountPath(head[4]!), fstype: tail[0]!, mountOptions: head[5]!.split(","),
+      superOptions: tail[2]!.split(",") });
   }
   // Mountinfo can describe stacked roots in either order. Their parent relation is not enough to prove which
-  // process table the probe's paths resolve into, so reject every multi-mount /proc root as ambiguous.
+  // process table the probe's paths resolve into, so every multi-mount /proc root is ambiguous on both routes:
+  // a bubblewrap procfs mounted over an existing /proc is unknown, never live or ended.
   const roots = mounts.filter(mount => mount.point === "/proc");
   if (roots.length !== 1) {
     return `${roots.length} mounts at /proc: the pid root is ${roots.length === 0 ? "absent" : "overlaid or duplicated"}`;
   }
   const root = roots[0]!;
+  if (root.device !== view.procDev) return `the /proc mount is device ${root.device}, but stat(/proc) is ${view.procDev}`;
   if (root.fstype !== "proc" || root.root !== "/") return `/proc is ${root.fstype} rooted at ${root.root}, not a procfs root`;
-  if (root.device !== view.procDev) return `/proc is device ${view.procDev}, but its mount record says ${root.device}`;
-  const hidden = root.superOptions.find(option => /^(hidepid|subset)=/.test(option) && !/^hidepid=(0|off)$/.test(option));
+  const hidden = [...root.mountOptions, ...root.superOptions].find(option =>
+    /^(hidepid|subset)(?:=|$)/.test(option) && !/^hidepid=(0|off)$/.test(option));
   if (hidden !== undefined) return `/proc is mounted with ${hidden}: some processes are invisible`;
   const covered = mounts.find(mount => /^\/proc\/([0-9]+|self|thread-self)(\/|$)/.test(mount.point));
   if (covered !== undefined) return `a mount covers ${covered.point}`;
@@ -835,7 +838,13 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
     const waiterNs = read("/proc/self/ns/pid");
     if (waiterNs === held.pidNs) {
       const view = observeView();
-      return view.proven ? judgeInit("1") : unknown(view.reason);
+      if (!view.proven) return unknown(view.reason);
+      // A custom read seam without procfsView is itself the documented synthetic-procfs proof. The real host
+      // and explicit view fixtures additionally bind pid 1 to the waiter and record before comparing its start.
+      if (viewOf !== undefined && read("/proc/1/ns/pid") !== held.pidNs) {
+        return unknown("procfs pid 1 namespace does not match waiter and record");
+      }
+      return judgeInit("1");
     }
     // W1-T15112: a container with its own /proc reads a one-entry NSpid too, yet sees none of a sibling's members.
     if (waiterNs !== INITIAL_PID_NAMESPACE) return unknown(`waiter is not in the initial pid namespace (${waiterNs}): another namespace's members are invisible from here`);

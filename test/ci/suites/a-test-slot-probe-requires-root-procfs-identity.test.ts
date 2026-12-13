@@ -37,6 +37,13 @@ const ROOT_MOUNTS = [
 ];
 const STACKED_ROOT_MOUNTS = ["21 1 8:1 / / rw - ext4 /dev/sda1 rw", "30 21 0:30 / /proc ro - proc proc rw",
   "31 30 0:31 / /proc rw - proc proc rw", "22 31 0:22 / /proc rw - proc proc rw,hidepid=off"];
+/** An ordinary bubblewrap run: its own procfs (0:22, the one stat(/proc) reports) mounted over the outer /proc. */
+const BWRAP_TWO_ROOT_MOUNTS = ["620 580 0:150 / / rw,nosuid,relatime - overlay overlay rw,lowerdir=/l,upperdir=/u,workdir=/w",
+  "621 620 0:5 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
+  "22 621 0:22 / /proc rw,nosuid,nodev,relatime - proc proc rw",
+  "650 620 0:160 / /tmp rw,nosuid,nodev,relatime - tmpfs tmpfs rw"];
+/** The same two roots with the top layer listed first, as mountinfo may order them. */
+const BWRAP_REVERSED_MOUNTS = [BWRAP_TWO_ROOT_MOUNTS[0]!, BWRAP_TWO_ROOT_MOUNTS[2]!, BWRAP_TWO_ROOT_MOUNTS[1]!];
 /** The host's procfs as the initial namespace's root sees it: one procfs root, no hidepid, nothing over a pid. */
 const view = (extra: Partial<ProcfsView> = {}, mounts: string[] = ROOT_MOUNTS): ProcfsView => ({
   mountinfo: `${mounts.join("\n")}\n`, procDev: "0:22", procMagic: 0x9fa0, selfLink: "77", selfPid: 77,
@@ -48,7 +55,7 @@ const withProcOptions = (options: string) => ROOT_MOUNTS.map(line => line.endsWi
 function fakeHost(procfsView: () => ProcfsView, files: Record<string, string | Error> = {}, waiterNs = INITIAL_PID_NAMESPACE): ReservedTreeProbeHost {
   const proc: Record<string, string | Error> = {
     "/proc/self/ns/pid": waiterNs, "/proc/self/status": "Name:\twaiter\nNSpid:\t77\n",
-    "/proc/1/ns/pid": INITIAL_PID_NAMESPACE, "/proc/1/status": "NSpid:\t1\n", "/proc/1/stat": stat("1", "5"), ...files,
+    "/proc/1/ns/pid": waiterNs, "/proc/1/status": "NSpid:\t1\n", "/proc/1/stat": stat("1", "5"), ...files,
   };
   return {
     platform: "linux", bootId: "boot", procfsView,
@@ -162,10 +169,18 @@ test("W1-T12890 criterion 3: ambiguous procfs evidence stays unknown and keeps t
       /2 mounts at \/proc: the pid root is overlaid or duplicated/],
     ["stacked pid roots", fakeHost(() => view({}, STACKED_ROOT_MOUNTS)),
       /3 mounts at \/proc: the pid root is overlaid or duplicated/],
+    ["stacked pid roots, same-namespace waiter", fakeHost(() => view({}, STACKED_ROOT_MOUNTS), {}, OWNER_NS),
+      /3 mounts at \/proc: the pid root is overlaid or duplicated/, OWNER_NS],
+    ["bubblewrap procfs over /proc", fakeHost(() => view({}, BWRAP_TWO_ROOT_MOUNTS)),
+      /2 mounts at \/proc: the pid root is overlaid or duplicated/],
+    ["bubblewrap procfs over /proc, same-namespace waiter", fakeHost(() => view({}, BWRAP_TWO_ROOT_MOUNTS), {}, OWNER_NS),
+      /2 mounts at \/proc: the pid root is overlaid or duplicated/, OWNER_NS],
+    ["bubblewrap procfs over /proc, top layer listed first", fakeHost(() => view({}, BWRAP_REVERSED_MOUNTS), {}, OWNER_NS),
+      /2 mounts at \/proc: the pid root is overlaid or duplicated/, OWNER_NS],
     ["shadowed by a tmpfs", fakeHost(() => view({}, [...ROOT_MOUNTS, "41 22 0:41 / /proc rw - tmpfs tmpfs rw"])),
       /2 mounts at \/proc: the pid root is overlaid or duplicated/],
     ["subdirectory bind", fakeHost(() => view({}, [proc.replace("0:22 / /proc", "0:22 /1 /proc")])), /rooted at \/1, not a procfs root/],
-    ["stale mount record", fakeHost(() => view({ procDev: "0:99" })), /device 0:99, but its mount record says 0:22/],
+    ["stale mount record", fakeHost(() => view({ procDev: "0:99" })), /the \/proc mount is device 0:22, but stat\(\/proc\) is 0:99/],
     ["subset view", fakeHost(() => view({}, withProcOptions("subset=pid"))), /subset=pid/],
     ["hidepid=2", fakeHost(() => view({}, withProcOptions("hidepid=2"))), /hidepid=2: some processes are invisible/],
     ["mount over a pid", fakeHost(() => view({}, [...ROOT_MOUNTS, "42 22 0:42 / /proc/900 rw - tmpfs tmpfs rw"])), /covers \/proc\/900/],
@@ -218,6 +233,15 @@ test("W1-T12890: the default seam reads this host's real procfs view", { skip: p
   const start = raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[19]!;
   const evidence = probeRecordedPidNamespace(holder({ bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
     pidNs: readlinkSync("/proc/self/ns/pid"), processStart: `proc:${start}` }));
-  if (refused === undefined) assert.equal(evidence.state, "live", evidence.reason);
-  else assert.deepEqual([evidence.state, evidence.reason], ["unknown", `procfs view unproven: ${refused}`]);
+  // The real view decides the route: a single verified procfs root compares this namespace's own init (live);
+  // a stacked or otherwise refused root (e.g. bubblewrap over /proc) stays unknown with the verifier's reason.
+  if (refused === undefined) {
+    assert.equal(evidence.state, "live", evidence.reason);
+  } else {
+    assert.equal(evidence.state, "unknown", evidence.reason);
+    assert.equal(evidence.reason, `procfs view unproven: ${refused}`);
+  }
+  // This host's real mountinfo, re-stacked under a second procfs at /proc, is refused on its default view.
+  const restacked = `${real.mountinfo}999999 1 0:999 / /proc rw - proc proc rw\n`;
+  assert.match(verifyProcfsView({ ...real, mountinfo: restacked }) ?? "", /mounts at \/proc: the pid root is overlaid or duplicated/);
 });
