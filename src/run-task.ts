@@ -1,5 +1,4 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
-import { fileEligibleFollowups, followupFilingPresentation, type FollowupFinalizer } from "./lib/followup-filing.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
@@ -1091,7 +1090,6 @@ import {
   applyFragmentToPlanYaml,
   approveBatch,
   approveBatchCommitMessage,
-  anchorFingerprint,
   approveCommitMessage,
   approvePrTitle,
   approveProposal,
@@ -25364,67 +25362,10 @@ async function retroCommand(
   // W1-T9240: the real attempt owns cancellation; waiting yields to a live async holder.
   // Publication precedes harvest acknowledgements and remains below the dry-run/integrity guards.
   const followupRegistryPath = join(config.root, "state", "inbox-proposals.json");
-  const followupOutcomes = await withRetroPublicationCancellation(signal => publishFollowupHarvestAsync(gather.followups,
+  await withRetroPublicationCancellation(signal => publishFollowupHarvestAsync(gather.followups,
     { registryPath: followupRegistryPath, ledgerPath }, { signal,
       log: (step, detail) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...detail }),
     }));
-  if (followupOutcomes.length > 0) {
-    const filingLog = (step: string, extra: Record<string, unknown> = {}) =>
-      appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...extra });
-    try {
-      const planOnMain = await loadPlanAtRefAsync(checkoutRoot, "plan/tasks.yaml", "origin/main");
-      const openPrOrigins = new Set<string>();
-      const openPages = (opts.openPrs ?? ghJson)([...openPrsRestArgs(owner, repo), "--paginate", "--slurp"]) as RestPullRow[][];
-      for (const pr of openPages.flat()) {
-        const pages = ghJson(["api", `repos/${owner}/${repo}/pulls/${pr.number}/files`, "--paginate", "--slurp"]) as Array<Array<{ filename: string; status: string }>>;
-        for (const file of pages.flat()) if (file.status !== "removed" && /^plan\/tasks\.d\/[^/]+\.yaml$/.test(file.filename)) {
-          if (pr.head === undefined) throw new Error(`missing head metadata for open PR ${pr.number}`);
-          const headSha = pr.head.sha;
-          if (typeof headSha !== "string" || !/^[0-9a-f]{40}$/i.test(headSha)) throw new Error(`unreadable head SHA for open PR ${pr.number}`);
-          const blob = ghJson(["api", `repos/${owner}/${repo}/contents/${file.filename}?ref=${headSha}`]) as { content: string };
-          const tasks = parseYaml(Buffer.from(blob.content, "base64").toString("utf8")) as Array<{ origin?: string }>;
-          for (const task of tasks) if (task.origin) openPrOrigins.add(task.origin);
-        }
-      }
-      // W1-T14833: a follow-up already filed in the ops catalog is not filed again.
-      for (const origin of catalogOrigins(planOnMain, await readOpsSnapshotForDedupe(join(config.root, "state")))) openPrOrigins.add(origin);
-      const receipts = readLedgerLines(ledgerPath);
-      const runStarts = readLedgerUnionRecordsSync(dirname(ledgerPath), {
-        step: "run.start",
-        refuseIncomplete: true,
-      });
-      if (!runStarts.ok) throw new Error(`incomplete run-start ledger union: ${runStarts.unread.join(", ")}`);
-      const ratifiedIds = new Set(followupOutcomes.filter(o => o.routed && isRatifiedInLedger(receipts, o.proposalId))
-        .map(o => o.routed ? o.proposalId : ""));
-      await fileEligibleFollowups(followupOutcomes, {
-        planOnMain: planOnMain.tasks, openPrOrigins, ratifiedIds, log: filingLog,
-        sourceRisk: c => {
-          const row = runStarts.rows.findLast(r => r.step === "run.start" && r.run_id === c.runId);
-          return row?.risk === "low" || row?.risk === "medium" || row?.risk === "high" ? row.risk : undefined;
-        },
-        draft: proposals => draftProposalBatch(proposals, config, owner, repo, `FOLLOWUP-${nextLaneEpochMs()}`, filingLog),
-        fileBatch: async (payloads, onFiled, finalize) => {
-          let receipt: { prUrl: string; proposalIds: string[] } | undefined;
-          try {
-            await approveBatchCommand(payloads.map(p => p.proposalId), { config, automaticFollowups: { payloads, finalize },
-              onFiled: result => {
-                receipt = { prUrl: result.prUrl, proposalIds: result.accepted.map(p => p.proposalId) };
-                onFiled(receipt);
-              },
-            });
-          } catch (error) {
-            if (!receipt) throw error;
-            filingLog("followup.filing_gate_error", { reason: String(error), filing_pr: receipt.prUrl });
-          }
-          return receipt;
-        },
-      });
-    } catch (error) {
-      for (const outcome of followupOutcomes) if (outcome.routed) {
-        filingLog("followup.file_refused", { entry_id: outcome.candidate.entryId, reason: `filing-unreadable: ${String(error)}` });
-      }
-    }
-  }
 
   // W1-T2559: retro ships no code and supervises no worker, so G-17's Tier Invariant — which
   // exists to keep a supervisor strictly above what it reviews — does not bind it to plan
@@ -40104,7 +40045,6 @@ function loadProposalsForRatify(
   owner: string,
   repo: string,
   config: Config,
-  draftOverrides?: readonly RatificationPayload[],
 ): { found: { id: string; proposal: Proposal; classification: InboxClassification }[]; unknown: string[] } {
   const registryPath = join(config.root, "state", "inbox-proposals.json");
   const proposals: Proposal[] = parseProposalRegistry(readFileIfExists(registryPath));
@@ -40134,11 +40074,7 @@ function loadProposalsForRatify(
       unknown.push(id);
       continue;
     }
-    const override = draftOverrides?.find(p => p.proposalId === id);
-    const draft = override ? { ...override, anchorFingerprint: anchorFingerprint(proposal.evidenceAnchors) } : drafts[proposal.id];
-    const classification = classifyProposal(proposal, draft, ctx);
-    // Automatic filing already validated the worker's verbatim provenance; do not prepend an operator-approve narrative.
-    if (override) classification.proposal = undefined;
+    const classification = classifyProposal(proposal, drafts[proposal.id], ctx);
     found.push({ id, proposal, classification });
   }
   return { found, unknown };
@@ -42388,10 +42324,7 @@ function mintFromPublicMain<T>(
  */
 async function approveBatchCommand(
   rest: string[],
-  deps: { config?: Config; gateway?: RatifyGateway; batchGateway?: RatifyBatchGateway;
-    automaticFollowups?: { payloads: RatificationPayload[]; finalize: FollowupFinalizer };
-    onFiled?: (result: Extract<BatchApproveResult, { ok: true }>) => void;
-  } = {},
+  deps: { config?: Config; gateway?: RatifyGateway; batchGateway?: RatifyBatchGateway } = {},
 ): Promise<number> {
   const proposalIds = rest;
   const config = deps.config ?? loadConfig();
@@ -42402,7 +42335,7 @@ async function approveBatchCommand(
   const registryPath = join(config.root, "state", "inbox-proposals.json");
   const { owner, repo } = instancePlan.target ?? resolveOwnerRepo();
 
-  const { found, unknown } = loadProposalsForRatify(proposalIds, plan, ledgerPath, owner, repo, config, deps.automaticFollowups?.payloads);
+  const { found, unknown } = loadProposalsForRatify(proposalIds, plan, ledgerPath, owner, repo, config);
   if (found.some(row => row.proposal.improvement !== undefined)) {
     console.error("rmd approve: improvement drafts must be reviewed and filed individually through their bound saved conversation");
     return 1;
@@ -42530,8 +42463,7 @@ async function approveBatchCommand(
             throw new Error(`rmd approve: refusing to materialize task id(s) for ${payload.proposalId} — ${materialized.reason}`);
           }
           log("approve.id_materialized", { proposal_id: payload.proposalId, ids: materialized.ids });
-          const filedPayload = { proposalId: payload.proposalId, fragmentYaml: materialized.fragmentYaml, stampLine: materialized.stampLine };
-          return deps.automaticFollowups ? deps.automaticFollowups.finalize(filedPayload) : filedPayload;
+          return { proposalId: payload.proposalId, fragmentYaml: materialized.fragmentYaml, stampLine: materialized.stampLine };
         },
         ratificationFs(filing.destination),
         join,
@@ -42542,8 +42474,7 @@ async function approveBatchCommand(
       log("approve.shards_written", { proposal_ids: payloads.map((p) => p.proposalId), paths: allWrittenPaths });
 
       execFileSync("git", ["-C", batchWorktree, "add", "--", ...allWrittenPaths], { stdio: "inherit" });
-      const message = deps.automaticFollowups ? followupFilingPresentation(payloads.map(p => p.proposalId), payloads.map(p => p.stampLine)).commitMessage
-        : approveBatchCommitMessage(payloads);
+      const message = approveBatchCommitMessage(payloads);
       execFileSync("git", ["-C", worktreePath, "commit", "-m", message], { stdio: "inherit" });
       batchPushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
       gitPushRunBranch(worktreePath);
@@ -42551,7 +42482,7 @@ async function approveBatchCommand(
       return branch;
     },
     openPlanPr(branch, ids) {
-      const intro = deps.automaticFollowups ? followupFilingPresentation(ids).intro : [
+      const intro = [
         `Batch ratification of ${ids.length} explicitly-named proposals: ${ids.join(", ")}.`,
         "",
         "The operator's one-bit approve initiated this PR (MASTER-PLAN P25 ii, W1-T111). The",
@@ -42569,8 +42500,7 @@ async function approveBatchCommand(
       });
       assertLiveWriteAllowed("gh-pr-create", `opening a PR against ${filing.owner}/${filing.repo}`);
       const created = createPlanPrRest(ghJson, filing.owner, filing.repo, {
-        title: deps.automaticFollowups ? followupFilingPresentation(ids).title :
-          `chore(plan): ratify ${ids.length} proposals via rmd approve`,
+        title: `chore(plan): ratify ${ids.length} proposals via rmd approve`,
         body,
         head: branch,
         base: "main",
@@ -42621,7 +42551,6 @@ async function approveBatchCommand(
   idBlocks.forEach((b) => b.releaseAll());
   releaseBatchUnfiled("ratified");
 
-  deps.onFiled?.(result);
   updateProposalRegistry(registryPath, (current) => {
     const acceptedIds = new Set(result.accepted.map((p) => p.proposalId));
     const next = current.filter((p) => !acceptedIds.has(p.id));
