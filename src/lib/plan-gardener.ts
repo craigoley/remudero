@@ -44,6 +44,10 @@ export interface PlanGardenAction extends GardenAction<PlanGardenClass> {
   into?: string;
   retirement: RetirementReason;
   landingCommit?: string;
+  /** W1-T16794: for a withdrawal whose work merged as its held rebuild: that rebuild, named in the marker. */
+  rebuiltAs?: string;
+  /** W1-T16794: written as `superseded_by:`; set only when the target and the task named share a catalog (W1-T14864). */
+  supersededBy?: string;
 }
 
 /** W1-T14642: the ops catalog as one read left it, at one pinned commit. */
@@ -55,6 +59,11 @@ export interface PlanOpsCatalog {
   shards: Map<string, string>;
   /** Record path → the bytes read at the pin, which an ops edit is made on. */
   sources: Map<string, string>;
+  /** W1-T16794: the ops repository's name, as an ops-repo task's `repo:` names it. */
+  repo?: string;
+  /** W1-T16794: task id → the newest commit reachable from the pin that carries its Remudero-Task trailer and changes a
+   *  path outside plan/; absent when the history was not read. */
+  landed?: ReadonlyMap<string, string>;
 }
 
 /** W1-T14642: what reading the ops catalog answered. `off`: none is configured, so the public plan is the whole
@@ -94,18 +103,37 @@ export function orphanedHolds(inv: Pick<PlanInventory, "all">): string[] {
  *  different subjects (one ci-learning lesson per gate) score 0.8 against each other. */
 export const DUPLICATE_TITLE_SIMILARITY = 1;
 
+const TRAILER_RE = /^Remudero-Task:[ \t]+([A-Za-z0-9][A-Za-z0-9-]*)[ \t]*$/gm;
+const TRAILER_LOG_MAX_BUFFER = 32 * 1024 * 1024;
+
 /** A merge may reach main before the daemon refreshes merge-credit.json. A trailer in reachable
  * main history is a reason to HOLD a retirement proposal, not to grant build credit: the durable
  * credit resolver also checks PR scope and the independent head-branch path. */
 export function mainTrailerTaskIds(repoRoot: string): Set<string> {
   const result = spawnSync("git", ["-C", repoRoot, "log", "--format=%B", "--grep=^Remudero-Task:", "HEAD"], {
-    encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
+    encoding: "utf8", maxBuffer: TRAILER_LOG_MAX_BUFFER,
   });
   if (result.status !== 0 || result.error) {
     throw new Error(`plan gardener: cannot read task trailers from main history: ${result.error?.message ?? String(result.stderr ?? "").trim()}`);
   }
-  return new Set([...result.stdout.matchAll(/^Remudero-Task:[ \t]+([A-Za-z0-9][A-Za-z0-9-]*)[ \t]*$/gm)].map((m) => m[1]!));
+  return new Set([...result.stdout.matchAll(TRAILER_RE)].map((m) => m[1]!));
 }
+
+/** W1-T16794: the trailer commits `git log` prints in {@link OPS_TRAILER_LOG_ARGS}' shape, newest first, as task id → the
+ *  newest commit carrying its trailer. A plan filing carries a trailer too, so a commit changing only plan/ is skipped. */
+function codeTrailerCommits(log: string): Map<string, string> {
+  const landed = new Map<string, string>();
+  for (const entry of log.split("\x1e").slice(1)) {
+    const [head = "", names = ""] = entry.split("\x1d");
+    const commit = head.slice(0, head.indexOf("\n"));
+    // A path git quotes keeps its leading characters after the quote.
+    if (!names.split("\n").some((p) => p.trim() !== "" && !p.trim().replace(/^"/, "").startsWith("plan/"))) continue;
+    for (const m of head.matchAll(TRAILER_RE)) if (!landed.has(m[1]!)) landed.set(m[1]!, commit);
+  }
+  return landed;
+}
+
+const OPS_TRAILER_LOG_ARGS = ["log", "--grep=^Remudero-Task:", "--format=%x1e%H%n%B%x1d", "--name-only"];
 
 /** `reserved`: the ids `refs/rmd-id/` holds (a reserved id is not unknown), or `"unreadable"` when they cannot be read. */
 export function planInventory(repoRoot: string, stateDir: string, opsRead: PlanOpsRead = { outcome: "off" }, reserved: ReadonlySet<string> | "unreadable" = new Set()): PlanInventory {
@@ -118,7 +146,8 @@ export function planInventory(repoRoot: string, stateDir: string, opsRead: PlanO
   const open = all.filter((t) => t.status === "queued" && !t.retirement && !credited[t.id] && !inMain.has(t.id));
   return {
     open, all, shards: planShards(repoRoot),
-    ...(ops ? { ops: { pin: ops.pin, tasks: ops.tasks, shards: ops.shards, sources: ops.sources } } : {}),
+    ...(ops ? { ops: { pin: ops.pin, tasks: ops.tasks, shards: ops.shards, sources: ops.sources,
+      ...(ops.repo === undefined ? {} : { repo: ops.repo }), ...(ops.landed === undefined ? {} : { landed: ops.landed }) } } : {}),
     ...(opsRead.outcome === "unavailable" || reserved === "unreadable" ? {} : { known: new Set([...all.map((t) => t.id), ...reserved]) }),
   };
 }
@@ -194,6 +223,19 @@ export function grepProofHolds(repoRoot: string, proof: string): boolean {
  */
 export const ABANDONED_RETIREMENTS: ReadonlySet<RetirementReason> = new Set<RetirementReason>(["retired", "withdrawn"]);
 
+/** W1-T16794: the abandoned tasks. A retirement whose `superseded_by` names a task that is not itself abandoned is not
+ *  one: the work continues there. A chain that loops back hands the work to nobody. */
+function abandonedTaskIds(all: readonly Task[]): Set<string> {
+  const byId = new Map(all.map((t) => [t.id, t]));
+  const abandoned = (id: string, seen: ReadonlySet<string>): boolean => {
+    const t = byId.get(id);
+    if (t === undefined || t.retirement === undefined || !ABANDONED_RETIREMENTS.has(t.retirement)) return false;
+    const next = t.superseded_by;
+    return next === undefined || seen.has(next) || abandoned(next, new Set([...seen, id]));
+  };
+  return new Set(all.filter((t) => abandoned(t.id, new Set())).map((t) => t.id));
+}
+
 /** Whether a `grep: <pattern> in <path>` proof matched in the tree at `ref`, read with the executor's
  *  basic-regex, binary-as-text grep. `undefined` when it cannot be read there (not a grep proof, or git
  *  failed on the ref) — never a guess either way. A path absent at `ref` did not match. */
@@ -234,9 +276,15 @@ function rebuiltTaskId(t: Task): string | undefined {
 }
 
 export function retirementCandidates(inv: PlanInventory, repoRoot: string): PlanGardenAction[] {
-  const abandoned = new Set(inv.all.filter((t) => t.retirement && ABANDONED_RETIREMENTS.has(t.retirement)).map((t) => t.id));
+  const abandoned = abandonedTaskIds(inv.all);
   const out: PlanGardenAction[] = [];
   const opsIds = new Set((inv.ops?.tasks ?? []).map((t) => t.id));
+  // W1-T16794: original id → its held rebuild that merged, in either catalog.
+  const rebuilt = new Map<string, Task>();
+  for (const r of inv.all) {
+    const of = r.status === "merged" || r.status === "done" ? rebuiltTaskId(r) : undefined;
+    if (of !== undefined && !rebuilt.has(of)) rebuilt.set(of, r);
+  }
   for (const t of inv.open) {
     if (t.status !== "queued" || t.retirement) continue;
     const gone = t.depends_on.filter((d) => abandoned.has(d));
@@ -256,6 +304,22 @@ export function retirementCandidates(inv: PlanInventory, repoRoot: string): Plan
     if (built !== undefined) {
       out.push({ class: "retire", target: t.id, retirement: "withdrawn",
         reason: `It is a held rebuild of ${built.id}, which is ${built.status}, so the question it holds is moot.` });
+      continue;
+    }
+    // W1-T16794: an ops-repo task is built in the ops repository, so its trailer on an ops code commit is its landing.
+    const landed = opsIds.has(t.id) && t.repo === inv.ops?.repo ? inv.ops?.landed?.get(t.id) : undefined;
+    if (landed !== undefined) {
+      out.push({ class: "retire", target: t.id, retirement: "closed", landingCommit: landed,
+        reason: `Its Remudero-Task trailer is on ${landed}, a commit on the ops main that changes code.` });
+      continue;
+    }
+    // W1-T16794: the mirror of W1-T16657. Once a held rebuild merged, its original is the stale copy, and left queued it
+    // would be built again. superseded_by resolves inside one catalog only (W1-T14864).
+    const rebuild = rebuilt.get(t.id);
+    if (rebuild !== undefined) {
+      out.push({ class: "retire", target: t.id, retirement: "withdrawn", rebuiltAs: rebuild.id,
+        ...(opsIds.has(t.id) === opsIds.has(rebuild.id) ? { supersededBy: rebuild.id } : {}),
+        reason: `Its held rebuild ${rebuild.id} is ${rebuild.status}, so building it again would duplicate that work.` });
       continue;
     }
     // The acceptance proofs below are read against the public checkout, never an ops record's.
@@ -292,7 +356,7 @@ export function planCandidates(inv: PlanInventory, repoRoot: string): PlanGarden
 
 /** The comment an action leaves in the shard it changed. */
 export function planGardenMarker(a: PlanGardenAction): string {
-  return `plan gardener: ${a.class} ${a.target}${a.into ? ` into ${a.into}` : ""}`;
+  return `plan gardener: ${a.class} ${a.target}${a.into ? ` into ${a.into}` : ""}${a.rebuiltAs ? ` rebuilt as ${a.rebuiltAs}` : ""}`;
 }
 
 /** W1-T16758: the proof an action states, a grep on the line {@link planGardenEdit} writes that is not a comment: the done
@@ -325,7 +389,8 @@ function withoutNeedsInput(text: string): string {
  *  (test/retirement-reaches-its-reader.test.ts); the marker keeps the reason. */
 export function planGardenEdit(text: string, a: PlanGardenAction): string | undefined {
   if (/^ {2}retirement:/m.test(text) || !/^ {2}status: queued[ \t]*$/m.test(text)) return undefined;
-  const status = a.landingCommit ? "  status: done" : `  status: blocked\n  retirement: ${a.retirement}`;
+  const status = a.landingCommit ? "  status: done"
+    : `  status: blocked\n  retirement: ${a.retirement}${a.supersededBy ? `\n  superseded_by: ${a.supersededBy}` : ""}`;
   return withoutNeedsInput(text.replace(/^ {2}status: queued[ \t]*$/m, `${status}\n  # ${planGardenMarker(a)}${a.landingCommit ? ` commit ${a.landingCommit}` : ""} — ${a.reason}`));
 }
 
@@ -628,7 +693,14 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
       o.log("plan.ops_checkout_unreadable", { error: String((error as Error)?.message ?? error) });
       return { outcome: "unavailable", reason: "ops-checkout-unreadable" };
     }
-    return { outcome: "ok", pin, tasks: snapshot.plan.tasks, shards, sources };
+    // W1-T16794: the trailer commits at the pin, for ops-repo completions; an unreadable history completes none.
+    let landed: Map<string, string> | undefined;
+    try {
+      landed = codeTrailerCommits(await hostWorktreeGitAsync(destination.checkoutDir, [...OPS_TRAILER_LOG_ARGS, pin], { maxBuffer: TRAILER_LOG_MAX_BUFFER }));
+    } catch (error) {
+      o.log("plan.ops_trailers_unreadable", { error: String((error as Error)?.message ?? error) });
+    }
+    return { outcome: "ok", pin, tasks: snapshot.plan.tasks, shards, sources, repo: destination.repo, ...(landed ? { landed } : {}) };
   };
   const land = (inputs: readonly TaskFileInput[], pin: string): void => {
     const destination = planDestinationRepository(o.stateDir);
