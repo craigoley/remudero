@@ -208,7 +208,7 @@ test("W1-T16785 criterion 3: only real ops records resolve; an unreadable catalo
   const unreadableCitation = `plan/tasks.d/${COVERAGE_FILE} covers it`;
   const unreadable = await evidenceFor(unreadableCitation, opsRead(refused).read);
   const unchecked = triage.unresolvedCitationReferents(unreadableCitation, unreadable);
-  assert.deepEqual(unchecked.uncheckable, [COVERAGE_ID]);
+  assert.deepEqual(unchecked.uncheckable, [COVERAGE_ID, `plan/tasks.d/${COVERAGE_FILE}`]);
   assert.deepEqual(unchecked.resolved, [], "an unread catalog resolves no path");
 
   // Two ops records, a stub and a public id in one citation cost one ops read; a public-only citation costs none.

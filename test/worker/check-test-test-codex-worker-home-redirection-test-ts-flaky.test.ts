@@ -16,7 +16,7 @@ test("W1-T10244: check:test:test/codex-worker-home-redirection.test.ts:flaky is 
     "const options: Options = {",
     "const liveQuery = runQuery({ prompt: execution.prompt, options });",
     'if (selection.provider === "codex")',
-    "materializeWorkerHome({ workerHome, realHome })",
+    "materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform })",
     "reapWorkerHome(workerHomeRoot, workerHome)",
   ];
   for (const anchor of anchors) {

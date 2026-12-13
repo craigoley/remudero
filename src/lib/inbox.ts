@@ -15,7 +15,7 @@ import { basename, dirname, extname, join, resolve as resolvePath } from "node:p
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, designCreatedPaths, lintPlan, lintTask, MINTED_TASK_ID_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
-import { DUPLICATE_SLUG_SHINGLE_K } from "./task-linter.js";
+import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
 import { bestNearDuplicate, DEFAULT_DUPLICATE_CUTOFF, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
 import { isGhRateLimitError } from "./status.js";
@@ -1985,9 +1985,9 @@ export function inboxDraftExampleFragmentYaml(): string {
     "    INVARIANT a-valid-input-parses-as-before: every non-empty input parses as before.",
     "  acceptance:",
     '    - claim: "parseTasksFromYaml rejects an empty input instead of throwing a TypeError"',
-    '      proof: "unit test: parseTasksFromYaml rejects an empty input instead of throwing a TypeError"',
+    '      proof: "unit test: NEW-1 criterion 1: an empty input is rejected, not a TypeError"',
     '    - claim: "invariant:a-valid-input-parses-as-before — every non-empty input parses as before"',
-    '      proof: "unit test: parseTasksFromYaml parses a non-empty input to the same tasks"',
+    '      proof: "unit test: NEW-1 criterion 2: a non-empty input parses as before"',
     '  origin: "architect"',
   ].join("\n");
 }
@@ -2073,6 +2073,7 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: string, ru
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
     "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main.",
+    "Title every `unit test:` proof `NEW-<n> criterion <k>: <what it proves>` (n: the task's placeholder, k: the criterion's position), invariant and kind: guard criteria included: a title an existing test already carries passes on main, and the draft is refused.",
     'Every acceptance `proof:` value MUST be double-quoted (for example, `proof: "grep: symbol in src/file.ts"`): a proof contains a colon and unquoted YAML is invalid.',
     "RAW YAML ONLY between the FRAGMENT markers — do NOT wrap it in a markdown code fence",
     "(no ```yaml or ``` line before or after it); the harness parses the fragment as YAML",
@@ -2663,6 +2664,21 @@ function draftAbsenceProofViolations(task: import("./plan.js").Task): DraftLintV
   return out;
 }
 
+function draftResolvingProofViolations(task: import("./plan.js").Task, baseTestTitles: () => readonly string[]): DraftLintViolation[] {
+  if (task.repo !== undefined && task.repo !== "none" && task.repo !== "remudero") return []; // its proofs run in that repo's tests
+  const out: DraftLintViolation[] = [];
+  for (const [i, criterion] of (task.acceptance ?? []).entries()) {
+    const label = /^unit test:\s*(.+)$/i.exec(String(criterion.proof ?? "").trim())?.[1].trim();
+    if (!label || /^\S*\/\S*\.[A-Za-z0-9]+$/.test(label)) continue; // a test-file path proof runs its whole file
+    const held = baseTestTitles().find((title) => title.includes(label)); // W1-T16813: review's escaped name filter
+    if (held !== undefined) out.push({ check: "draft-proof-already-resolves", severity: "block",
+      message: `${task.id}: criterion ${i + 1} proof ${JSON.stringify(criterion.proof.trim())} names the existing test ${JSON.stringify(held)} ` +
+        "in test/, so it passes at origin/main and the plan-PR preflight refuses it, kind: guard and invariant criteria included. " +
+        `Title the test the task adds "${task.id} criterion ${i + 1}: <what it proves>"` });
+  }
+  return out;
+}
+
 export const DRAFT_FILING_LINT_OPTIONS = Object.freeze({
   riskTransition: Object.freeze({ baseTask: undefined }),
   proofSelfPath: "block",
@@ -2674,11 +2690,33 @@ export interface DraftRepoFacts {
   pathExistsAtBase?: (repoRelPath: string) => boolean;
   moduleExists: (repoRelPath: string) => boolean;
   readGrepProofFile: (repoRelPath: string) => string | undefined;
+  baseTestTitles?: () => readonly string[]; // W1-T16813: every literal test title in test/**/*.test.ts
+}
+
+function testDirectoryTitles(root: string): string[] {
+  const dir = resolvePath(root, "test");
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir, { recursive: true, encoding: "utf8" });
+  } catch {
+    return []; // no test/ tree: no title can resolve
+  }
+  const titles: string[] = [];
+  for (const rel of entries) {
+    if (!rel.endsWith(".test.ts")) continue;
+    try {
+      titles.push(...literalTestTitlesIn(fs.readFileSync(join(dir, rel), "utf8")));
+    } catch {
+      continue; // a directory or an unreadable file holds no title
+    }
+  }
+  return titles;
 }
 
 /** W1-T13187: one origin/main listing per commit (files and their parent directories), not a git process per path. */
 export function checkoutRepoFacts(root: string, git: (root: string, args: readonly string[], opts: { maxBuffer: number }) => string = hostWorktreeGit): DraftRepoFacts {
   let held: { sha: string; paths: ReadonlySet<string> } | undefined;
+  let titles: { sha: string | undefined; list: readonly string[] } | undefined;
   const basePaths = (): ReadonlySet<string> => {
     const sha = readOriginMainSha(root);
     if (sha !== undefined && held?.sha === sha) return held.paths;
@@ -2693,6 +2731,11 @@ export function checkoutRepoFacts(root: string, git: (root: string, args: readon
     pathIsDirectory: (path) => fs.statSync(resolvePath(root, path), { throwIfNoEntry: false })?.isDirectory() === true,
     pathExistsAtBase: (path) => fs.existsSync(resolvePath(root, ".git")) && basePaths().has(path),
     moduleExists: (path) => fs.existsSync(resolvePath(root, path)),
+    baseTestTitles: () => {
+      const sha = readOriginMainSha(root);
+      if (titles === undefined || titles.sha !== sha) titles = { sha, list: testDirectoryTitles(root) };
+      return titles.list;
+    },
     readGrepProofFile: (path) => {
       try {
         return fs.readFileSync(resolvePath(root, path), "utf8");
@@ -2846,6 +2889,7 @@ export function lintDraftedFragment(
     fs.statSync(resolvePath(HARNESS_ROOT, path), { throwIfNoEntry: false })?.isDirectory() === true,
   pathExistsAtBase: (path: string) => boolean = pathExists === HARNESS_FACTS.moduleExists
     ? HARNESS_FACTS.pathExistsAtBase! : () => false,
+  baseTestTitles: () => readonly string[] = pathExists === HARNESS_FACTS.moduleExists ? HARNESS_FACTS.baseTestTitles! : () => [],
 ): DraftLintViolation[] {
   let tasks;
   try {
@@ -2863,6 +2907,7 @@ export function lintDraftedFragment(
     violations.push(...filingBlockers(lintTask(task, draftSizingOptions(opts, task)).violations, undefined, true));
     violations.push(...draftPlaceholderViolations(task, pathExists));
     violations.push(...draftAbsenceProofViolations(task));
+    violations.push(...draftResolvingProofViolations(task, baseTestTitles));
     for (const path of task.files ?? []) {
       if (directory(path)) violations.push({ check: "draft-directory-files", severity: "block",
         message: `${task.id} files entry ${JSON.stringify(path)} is a directory${directoryGuidance}` });
@@ -2910,8 +2955,9 @@ export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: 
   const isDirectory = facts?.pathIsDirectory
     ?? ((path: string) => fs.statSync(resolvePath(HARNESS_ROOT, path), { throwIfNoEntry: false })?.isDirectory() === true);
   const readGrepProofFile = facts?.readGrepProofFile ?? HARNESS_FACTS.readGrepProofFile;
+  const titles = facts?.baseTestTitles ?? (moduleExists === HARNESS_FACTS.moduleExists ? HARNESS_FACTS.baseTestTitles! : () => []);
   const lint = (yaml: string) => lintDraftedFragment(yaml, proposalId, stampLine, undefined, moduleExists,
-    readGrepProofFile, isDirectory, atBase);
+    readGrepProofFile, isDirectory, atBase, titles);
   const first = lint(fragmentYaml);
   if (!autofix || first.length === 0) return { fragmentYaml, violations: first, repaired: [] };
   const fixed = repairDraftedFragment(fragmentYaml, first, {
@@ -5082,7 +5128,7 @@ export function assertRatificationDraftFileable(
   const linted = lintDraftedFragment(relinted.ok ? relinted.fragmentYaml : fragmentYaml, proposalId, stampLine, knownRepos,
     facts.moduleExists, facts.readGrepProofFile,
     (path) => fs.statSync(resolvePath(worktreePath, path), { throwIfNoEntry: false })?.isDirectory() === true,
-    facts.pathExistsAtBase);
+    facts.pathExistsAtBase, facts.baseTestTitles);
   const violations = linted.map((v) => `[${v.check}] ${v.message}`);
   if (!relinted.ok && violations.length === 0) violations.push(relinted.reason);
   if (violations.length > 0) throw new RatificationDraftRefusedError(proposalId, violations);

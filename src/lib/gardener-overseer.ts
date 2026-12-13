@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { ciFrictionRoundsFromLedger, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, type CiFrictionGit } from "./ci-friction-gardener.js";
+import { bodyCreditedMergeTimes, ciFrictionRoundsFromLedger, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { ciFrictionRemedyEffect, isDocOnlyRemedy, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
 import { relative } from "node:path";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -13,6 +13,7 @@ import { GardenEffectsUnreadableError, GardenStateUnreadableError, gardenEffects
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.js";
+import { planDestinationRepository } from "./plan-destination.js";
 
 /**
  * lib/gardener-overseer.ts (W1-T4802) — the gardener that watches every gardener.
@@ -1008,7 +1009,13 @@ export function ciFrictionEffectReading(
   return { before: share(effect.before), after: share(effect.after), se: 0, verdict: effect.verdict, taskId: remedy.id, reason: `${remedy.id}: ${effect.reason}` };
 }
 
-/** The production wiring: the ledger union, GitHub REST for PRs, and the ci-friction remedies file. */
+/** A gardener's PR URL: its owner, repository and number. */
+const GITHUB_PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#].*)?$/;
+/** W1-T16797: the fixed reason a PR in another repository is not read. */
+const FOREIGN_PR_REPOSITORY = "the pull request's repository is neither this instance's repository nor its plan destination, so it is not read";
+
+/** The production wiring: the ledger union, GitHub REST for PRs (in the repository each URL names), and the ci-friction
+ *  remedies of the public catalog and the plan destination's. */
 export function productionGardenerOverseerPorts(opts: {
   stateDir: string;
   repoRoot: string;
@@ -1025,16 +1032,48 @@ export function productionGardenerOverseerPorts(opts: {
   // Read lazily and once per pass: only a merged ci-friction filing awaiting its verdict needs them.
   let remedies: CiFrictionRemedyTask[] | undefined;
   let rounds: RemedyRound[] | undefined;
-  const git: CiFrictionGit = (args) => execFileSync("git", ["-C", opts.repoRoot, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const gitIn = (dir: string): CiFrictionGit => (args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const git = gitIn(opts.repoRoot);
+  const shardsOf = (root: string): string => relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
+  // W1-T16797: the plan destination's ci-friction remedies, read beside the public ones (`withCiFrictionDestinationPlan`)
+  // at the destination checkout's last fetched main, as the public catalog is read at the core checkout's. A destination
+  // commit is a filing, never a build, so each remedy is dated by its build's trailer commit on CORE main — the same
+  // body-credited time a public remedy gets. A destination that cannot be read leaves only its own remedies unmeasured;
+  // no row quotes git or names the checkout (W1-T11768).
+  const destinationRemedies = (publicRemedies: CiFrictionRemedyTask[]): CiFrictionRemedyTask[] => {
+    const plan = withCiFrictionDestinationPlan({ tasks: publicRemedies }, opts.stateDir, (checkoutDir) => {
+      const unreadable: string[] = [];
+      const tasks = readCiFrictionPlanTasks(gitIn(checkoutDir), shardsOf(checkoutDir), "origin/main", (path, reason) => unreadable.push(`${path}: ${reason}`), "destination");
+      return { tasks, ...(unreadable.length > 0 ? { unreadable } : {}) };
+    });
+    if (plan.destination?.outcome === "unreadable") {
+      opts.log(`${OVERSEER_NAME}.remedy_plan_unreadable`, { catalog: "destination", reason: plan.destination.reason });
+      return [];
+    }
+    const added = plan.tasks.filter((task) => task.catalog === "destination");
+    if (added.length === 0) return [];
+    let builds = new Map<string, string>();
+    try {
+      builds = bodyCreditedMergeTimes(git, "origin/main", added.map((task) => task.id));
+    } catch {
+      // Not "never built": the remedies stay unmeasured this pass, under a row naming why.
+      opts.log(`${OVERSEER_NAME}.remedy_plan_unreadable`, { catalog: "destination", reason: "the build commits of the plan destination's remedies could not be read on core main" });
+    }
+    return added.map(({ mergedAt: _filedOrFlipped, ...task }) => {
+      const builtAt = builds.get(task.id);
+      return builtAt ? { ...task, mergedAt: builtAt } : task;
+    });
+  };
   // An unreadable plan or ledger leaves the effect UNMEASURED, under a row naming why — never a verdict.
   const remedyFor = (origin: string): CiFrictionRemedyTask | undefined => {
     if (!remedies) {
+      let publicRemedies: CiFrictionRemedyTask[] = [];
       try {
-        remedies = readCiFrictionPlanTasks(git, relative(opts.repoRoot, join(resolveRepoLayout(opts.repoRoot).planDir, "tasks.d")));
+        publicRemedies = readCiFrictionPlanTasks(git, shardsOf(opts.repoRoot));
       } catch (error) {
         opts.log(`${OVERSEER_NAME}.remedy_plan_unreadable`, { error: String((error as Error)?.message ?? error).split("\n")[0] });
-        remedies = [];
       }
+      remedies = [...publicRemedies, ...destinationRemedies(publicRemedies)];
     }
     return remedies.find((t) => t.origin === origin);
   };
@@ -1048,6 +1087,13 @@ export function productionGardenerOverseerPorts(opts: {
       }
     }
     return rounds;
+  };
+  /** `<owner>/<repo>` to read a PR in: the configured core repository, or the repository the plan destination names. */
+  const pullsRepository = (owner: string, repo: string): string | undefined => {
+    const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    if (same(owner, opts.owner) && same(repo, opts.repo)) return `${opts.owner}/${opts.repo}`;
+    const destination = planDestinationRepository(opts.stateDir);
+    return destination.outcome === "named" && same(owner, destination.owner) && same(repo, destination.repo) ? `${destination.owner}/${destination.repo}` : undefined;
   };
   return {
     stateDir: opts.stateDir,
@@ -1071,13 +1117,21 @@ export function productionGardenerOverseerPorts(opts: {
       return read.rows;
     },
     prInfo: (url) => {
-      const n = /\/pull\/(\d+)/.exec(url)?.[1];
-      if (!n) return undefined;
+      const named = GITHUB_PR_URL.exec(url);
+      if (!named) return undefined;
+      const [, owner, repo, n] = named;
+      // W1-T16797: the PR is read in the repository its URL names — this instance's, or the plan destination a gardener
+      // now files in. Any other repository is not read: its number would name an unrelated PR here.
+      const where = pullsRepository(owner!, repo!);
+      if (!where) {
+        opts.log(`${OVERSEER_NAME}.pr_unreadable`, { pr_url: url, reason: FOREIGN_PR_REPOSITORY });
+        return undefined;
+      }
       try {
-        const pr = opts.fetch(["api", `repos/${opts.owner}/${opts.repo}/pulls/${n}`]) as { merged?: boolean; state?: string; title?: string; merged_at?: string | null };
+        const pr = opts.fetch(["api", `repos/${where}/pulls/${n}`]) as { merged?: boolean; state?: string; title?: string; merged_at?: string | null };
         const state: PrState = pr.merged ? "merged" : pr.state === "closed" ? "closed" : "open";
         if (state === "open") return { state, title: pr.title ?? "", paths: [] };
-        const files = opts.fetch(["api", `repos/${opts.owner}/${opts.repo}/pulls/${n}/files?per_page=100`]) as Array<{ filename?: string }>;
+        const files = opts.fetch(["api", `repos/${where}/pulls/${n}/files?per_page=100`]) as Array<{ filename?: string }>;
         return { state, title: pr.title ?? "", paths: files.map((f) => f.filename).filter((f): f is string => typeof f === "string"), ...(pr.merged_at ? { mergedAt: pr.merged_at } : {}) };
       } catch (error) {
         opts.log(`${OVERSEER_NAME}.pr_unreadable`, { pr_url: url, error: String((error as Error)?.message ?? error) });
