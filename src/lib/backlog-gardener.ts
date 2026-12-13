@@ -8,11 +8,12 @@ import { parseOwnerRepoFromRemoteUrl } from "./onboard/inventory.js";
 
 import { openDependentFanout } from "./dispatch-value.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
+import type { TaskFileInput } from "./feedback-landing.js";
 import { gardenLedgerBucket, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
 import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingRefusal, reparkStaleRuling } from "./machine-filing.js";
-import { grepProofHolds, planCheapFingerprint, planInventory, planShards, retirementCandidates, type PlanInventory } from "./plan-gardener.js";
+import { grepProofHolds, planCheapFingerprint, planInventory, planShards, retirementCandidates, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { parseTasksFromYaml, type Task } from "./plan.js";
 import { deriveTaskClass } from "./task-class.js";
@@ -267,29 +268,37 @@ export function judgeBacklog(e: BacklogEvidence): { disposition: BacklogDisposit
   return { disposition: { kind: "band", band: 4 }, reason: "No observed live symptom or open dependent; the task remains valid." };
 }
 
+/** W1-T16788: the repository whose ops records the backlog gardener examines; the ops catalog files other repositories' tasks too. */
+export const BACKLOG_OPS_REPO = "remudero";
+
 export function backlogInventory(sources: BacklogSources, include: (action: BacklogAction) => boolean = () => true, openPrs?: OpenPrs): BacklogInventory {
   const plan = sources.plan();
   const now = sources.clock.date();
   const mergeBudget = Math.max(0, Math.floor(sources.mergedLastDay()));
   if (mergeBudget === 0) return { plan, candidates: [], mergeBudget, examined: 0 };
-  const eligible: Array<{ task: Task; marker: RegExpExecArray | null }> = [];
+  type Shard = { task: Task; marker: RegExpExecArray | null; rel: string; text: string };
+  const eligible: Shard[] = [];
   // Held back by a declared priority unless a build showed main already satisfies them.
-  const prioritized: Array<{ task: Task; marker: RegExpExecArray | null }> = [];
+  const prioritized: Shard[] = [];
+  // W1-T16788: an ops record of this repository, read from the bytes the ops catalog read at its pin.
+  const opsShard = (task: Task): string | undefined => task.repo === BACKLOG_OPS_REPO ? plan.ops?.shards.get(task.id) : undefined;
   for (const task of [...plan.open].sort((a, b) => filingNumber(a.id) - filingNumber(b.id) || a.id.localeCompare(b.id))) {
-    const rel = plan.shards.get(task.id);
+    const publicRel = plan.shards.get(task.id);
+    const rel = publicRel ?? opsShard(task);
     if (!rel) continue;
     // W1-T6307: the machine-filing judge prices an unjudged machine task when it rules; banding it
     // first races that write, and update-branch merges both lines into one shard (#9979).
     if (task.author_class === "machine" && task.risk_ruling === undefined) continue;
-    const text = readFileSync(join(sources.repoRoot, rel), "utf8");
+    const text = publicRel !== undefined ? readFileSync(join(sources.repoRoot, rel), "utf8") : plan.ops!.sources.get(rel);
+    if (text === undefined) continue;
     const marker = MARKER.exec(text);
     // A marked priority is ours only while it still equals the band in our marker. Any other
     // priority, including an operator amendment of a previously banded task, is authoritative.
     if (task.priority !== undefined && (!marker || task.priority !== Number(marker[1]))) {
-      prioritized.push({ task, marker });
+      prioritized.push({ task, marker, rel, text });
       continue;
     }
-    eligible.push({ task, marker });
+    eligible.push({ task, marker, rel, text });
   }
   // W1-T5363: read only what the evidence of a shard this pass may examine can query.
   // A prioritized shard is never examined, so only its satisfied-by-main evidence is read for it.
@@ -306,9 +315,9 @@ export function backlogInventory(sources: BacklogSources, include: (action: Back
   const proofsHolding = sources.proofsHolding(plan);
   const candidates: BacklogAction[] = [];
   let examined = 0;
-  for (const { task, marker } of eligible) {
+  for (const { task, marker, rel, text } of eligible) {
     if (examined >= mergeBudget) break;
-    const ownProofsHold = () => (sources.ownProofsHold ?? ((t, shard) => ownProofsHoldOnMain(sources.repoRoot, t, shard)))(task, plan.shards.get(task.id));
+    const ownProofsHold = () => (sources.ownProofsHold ?? ((t, shard) => ownProofsHoldOnMain(sources.repoRoot, t, shard)))(task, rel);
     const held = openPrs === undefined ? [] : originFeedbackPrs(sources.repoRoot, task, openPrs.repo).filter((n) => openPrs.numbers.has(n));
     const evidence = backlogEvidence(task, sources.repoRoot, fanout, rows, history, now, sources.fileExists, proofsHolding.has(task.id), satisfied.get(task.id), ownProofsHold, held);
     const judged = judgeBacklog(evidence);
@@ -316,7 +325,7 @@ export function backlogInventory(sources: BacklogSources, include: (action: Back
     // counts change every day even while the chosen band remains the same.
     if (marker && judged.disposition.kind === "band" && judged.disposition.band === Number(marker[1])) continue;
     // W1-T9053: a band placed within the last day stands; routine volume does not re-band it.
-    const placedAt = PLACED.exec(readFileSync(join(sources.repoRoot, plan.shards.get(task.id)!), "utf8"));
+    const placedAt = PLACED.exec(text);
     if (marker && placedAt && judged.disposition.kind === "band" && (now.getTime() - Date.parse(placedAt[1]!)) >= 0 && now.getTime() - Date.parse(placedAt[1]!) < REBAND_FLOOR_MS) continue;
     const action: BacklogAction = { class: judged.disposition.kind === "retire" ? "retire" : "place", target: task.id, reason: judged.reason, disposition: judged.disposition, evidence };
     if (!include(action)) continue;
@@ -342,42 +351,64 @@ export function backlogProof(action: BacklogAction, rel: string): string {
 /** A shard's lines less its YAML comment lines: what dispatch reads, and all a proof that is not comment-only can match. */
 const nonCommentLines = (text: string): string => text.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
 
+/** W1-T16788: the edit {@link applyBacklogActions} writes, made on a shard's text, so an ops record is edited on the bytes
+ *  its catalog read; undefined when the shard is not one this action may edit or the edit changes no line dispatch reads. */
+export function backlogEdit(text: string, rel: string, action: BacklogAction, now?: Date): string | undefined {
+  const old = MARKER.exec(text);
+  const oldBand = old ? Number(old[1]) : undefined;
+  // W1-T6307: any numeric value is a declared priority — the machine-filing judge writes `2.5`.
+  const priorities = text.match(/^ {2}(?:priority|["']priority["'])[ \t]*:[^\r\n]*$/gm) ?? [];
+  const declared = DECLARED_PRIORITY.exec(text);
+  // W1-T9053: main already carries this band; new evidence alone is not a placement.
+  if (action.disposition.kind === "band" && oldBand === action.disposition.band) return undefined;
+  if (!/^ {2}status: queued[ \t]*$/m.test(text) || /^ {2}retirement:/m.test(text)) return undefined;
+  if (priorities.length && (priorities.length !== 1 || !declared)) return undefined;
+  if (declared && (!old || Number(declared[1]) !== oldBand) && action.evidence.satisfiedByMain === undefined) return undefined;
+  let next = old ? text.replace(/^ {2}# backlog gardener: band=(?:2|3|4) evidence=[a-f0-9]{16}\r?\n?/m, "") : text;
+  next = next.replace(/^ {2}# backlog gardener: placed=\S+[ \t]*\r?\n?/m, "");
+  if (action.disposition.kind === "band") {
+    const band = action.disposition.band;
+    next = declared ? next.replace(DECLARED_PRIORITY, `  priority: ${band}`) : next.replace(/^ {2}status: queued[ \t]*$/m, `  priority: ${band}\n  status: queued`);
+    next = next.replace(/^ {2}status: queued[ \t]*$/m, `  status: queued\n  # backlog gardener: band=${band} evidence=${action.evidence.signature}${now ? `\n  # backlog gardener: placed=${now.toISOString()}` : ""}`);
+  } else {
+    next = next.replace(DECLARED_PRIORITY_LINE, "");
+    next = next.replace(/^ {2}status: queued[ \t]*$/m, `  status: blocked\n  retirement: ${action.disposition.retirement}\n  # backlog gardener: retirement evidence=${action.evidence.signature}`);
+  }
+  // A band or retirement edits a pinned field (`priority`); a judged machine record goes back to the judge.
+  next = reparkStaleRuling(next, rel);
+  // W1-T16786: an edit of comment lines alone (a band equal to a declared priority) changes nothing dispatch reads,
+  // and the proof of its priority line would already pass at the base, so it is not proposed.
+  return nonCommentLines(next) === nonCommentLines(text) ? undefined : next;
+}
+
 export function applyBacklogActions(root: string, shards: ReadonlyMap<string, string>, actions: readonly BacklogAction[], now?: Date): string[] {
   const paths: string[] = [];
   for (const action of actions) {
     const rel = shards.get(action.target);
     if (!rel) continue;
     const path = join(root, rel);
-    const text = readFileSync(path, "utf8");
-    const old = MARKER.exec(text);
-    const oldBand = old ? Number(old[1]) : undefined;
-    // W1-T6307: any numeric value is a declared priority — the machine-filing judge writes `2.5`.
-    const priorities = text.match(/^ {2}(?:priority|["']priority["'])[ \t]*:[^\r\n]*$/gm) ?? [];
-    const declared = DECLARED_PRIORITY.exec(text);
-    // W1-T9053: main already carries this band; new evidence alone is not a placement.
-    if (action.disposition.kind === "band" && oldBand === action.disposition.band) continue;
-    if (!/^ {2}status: queued[ \t]*$/m.test(text) || /^ {2}retirement:/m.test(text)) continue;
-    if (priorities.length && (priorities.length !== 1 || !declared)) continue;
-    if (declared && (!old || Number(declared[1]) !== oldBand) && action.evidence.satisfiedByMain === undefined) continue;
-    let next = old ? text.replace(/^ {2}# backlog gardener: band=(?:2|3|4) evidence=[a-f0-9]{16}\r?\n?/m, "") : text;
-    next = next.replace(/^ {2}# backlog gardener: placed=\S+[ \t]*\r?\n?/m, "");
-    if (action.disposition.kind === "band") {
-      const band = action.disposition.band;
-      next = declared ? next.replace(DECLARED_PRIORITY, `  priority: ${band}`) : next.replace(/^ {2}status: queued[ \t]*$/m, `  priority: ${band}\n  status: queued`);
-      next = next.replace(/^ {2}status: queued[ \t]*$/m, `  status: queued\n  # backlog gardener: band=${band} evidence=${action.evidence.signature}${now ? `\n  # backlog gardener: placed=${now.toISOString()}` : ""}`);
-    } else {
-      next = next.replace(DECLARED_PRIORITY_LINE, "");
-      next = next.replace(/^ {2}status: queued[ \t]*$/m, `  status: blocked\n  retirement: ${action.disposition.retirement}\n  # backlog gardener: retirement evidence=${action.evidence.signature}`);
-    }
-    // A band or retirement edits a pinned field (`priority`); a judged machine record goes back to the judge.
-    next = reparkStaleRuling(next, rel);
-    // W1-T16786: an edit of comment lines alone (a band equal to a declared priority) changes nothing dispatch reads,
-    // and the proof of its priority line would already pass at the base, so it is not proposed.
-    if (nonCommentLines(next) === nonCommentLines(text)) continue;
+    const next = backlogEdit(readFileSync(path, "utf8"), rel, action, now);
+    if (next === undefined) continue;
     writeFileSync(path, next);
     paths.push(rel);
   }
   return paths.sort();
+}
+
+/**
+ * W1-T16788: the ops plan landing's inputs for the ops records among `actions`: each record's bytes as the catalog read
+ * them at its pin, with the edit a public shard takes, proven on the priority or retirement line the edit writes.
+ */
+export function backlogOpsLandingInputs(ops: PlanOpsCatalog, actions: readonly BacklogAction[], now?: Date): TaskFileInput[] {
+  const inputs: TaskFileInput[] = [];
+  for (const action of actions) {
+    const rel = ops.shards.get(action.target);
+    const source = rel === undefined ? undefined : ops.sources.get(rel);
+    const content = source === undefined ? undefined : backlogEdit(source, rel!, action, now);
+    if (content === undefined) continue;
+    inputs.push({ relPath: rel!, content, claim: `${action.target} carries the proposed backlog decision`, proof: backlogProof(action, rel!) });
+  }
+  return inputs;
 }
 
 /**
@@ -422,15 +453,25 @@ export function backlogLandingGuard(deps: Pick<GardenerDeps, "repoRoot" | "landi
   };
 }
 
+/**
+ * W1-T16788: `opsSeam` is the plan gardener's ops catalog read and ops plan landing (W1-T14642). With one, the async
+ * inventory reads the ops catalog once and examines its records of this repository beside the public ones; a band or
+ * retirement of an ops record lands through the seam, never in the public PR.
+ */
 export function backlogGardenSpec(
   deps: GardenerDeps,
   overrides: Partial<BacklogSources> = {},
   reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
+  opsSeam?: Pick<PlanGardenOps, "read" | "land" | "landingBranch">,
 ): GardenSpec<BacklogClass, BacklogInventory, BacklogAction, GardenCheckout> {
   const clock = overrides.clock ?? deps.clock ?? systemClock;
-  const sources: BacklogSources = {
+  // A sync caller cannot await the catalog read, so with an ops seam it sees the ops catalog as unreadable.
+  const syncRead: PlanOpsRead = opsSeam ? { outcome: "unavailable", reason: "sync-read" } : { outcome: "off" };
+  // The ops catalog the pass's own inventory read: an ops edit is made on those bytes, so apply reads them from here.
+  let readOps: PlanOpsCatalog | undefined;
+  const sourcesFor = (opsRead: PlanOpsRead): BacklogSources => ({
     repoRoot: deps.repoRoot,
-    plan: () => planInventory(deps.repoRoot, deps.stateDir),
+    plan: () => planInventory(deps.repoRoot, deps.stateDir, opsRead),
     ledger: (steps) => readBacklogLedgerRecords(deps.stateDir, steps, reader),
     history: (since) => readMainHistory(deps.repoRoot, since),
     mergedLastDay: () => readMainHistory(deps.repoRoot, clockFromMillisFn(() => clock.now() - 24 * 3_600_000).iso()).filter((c) => /\(#\d+\)$/.test(c.subject)).length,
@@ -438,6 +479,11 @@ export function backlogGardenSpec(
     fileExists: (path) => existsSync(join(deps.repoRoot, path)),
     proofsHolding: (plan) => new Set(retirementCandidates(plan, deps.repoRoot).filter((a) => a.retirement === "closed").map((a) => a.target)),
     ...overrides,
+  });
+  const sources = sourcesFor(syncRead);
+  const inventoryOf = (inv: BacklogInventory): BacklogInventory => {
+    readOps = inv.plan.ops;
+    return inv;
   };
   return {
     name: "backlog",
@@ -445,17 +491,18 @@ export function backlogGardenSpec(
     review: { place: "priority placement is a judgement call.", retire: "retirement is a judgement call." },
     landingRefusal: backlogLandingGuard(deps),
     cheapFingerprint: () => `${planCheapFingerprint(deps.repoRoot, deps.stateDir)}:${gardenLedgerBucket(deps.clock ?? systemClock)}`,
-    inventory: () => backlogInventory(sources),
+    inventory: () => inventoryOf(backlogInventory(sources)),
     inventoryAsync: async () => {
+      const active = opsSeam ? sourcesFor(await opsSeam.read()) : sources;
       const state = sources.openDecisions === undefined && sources.openPrs === undefined
         ? await readOpenBacklogState(deps.repoRoot)
         : { decisions: await (sources.openDecisions ?? (() => readOpenBacklogDecisions(deps.repoRoot)))(), openPrs: await sources.openPrs?.() };
       const open = state.decisions;
-      return backlogInventory(sources, action => {
+      return inventoryOf(backlogInventory(active, action => {
         const decisions = open.filter(pr => pr.target === action.target && pr.decision === backlogDecision(action));
         if (decisions.length > 0) deps.log("backlog.open_decision_deferred", { decisions });
         return decisions.length === 0;
-      }, state.openPrs);
+      }, state.openPrs));
     },
     fingerprint: (i) => i.candidates.map((a) => `${a.target}:${a.evidence.signature}`).join("|") + `:${i.mergeBudget}`,
     unfinished: (i) => i.candidates.length > 0,
@@ -463,7 +510,13 @@ export function backlogGardenSpec(
     scorecard: (i) => ({ open: i.plan.open.length, examined: i.examined, merge_budget: i.mergeBudget, proposed: i.candidates.length }),
     apply: (ws, plan) => {
       const shards = planShards(ws.root);
-      const paths = applyBacklogActions(ws.root, shards, plan.actions, clock.date());
+      const now = clock.date();
+      const paths = applyBacklogActions(ws.root, shards, plan.actions, now);
+      // W1-T16788: an ops record is not in this checkout: its edit lands through the ops plan landing, beside the public PR.
+      if (opsSeam && readOps) {
+        const inputs = backlogOpsLandingInputs(readOps, plan.actions.filter((a) => !shards.has(a.target)), now);
+        if (inputs.length > 0) opsSeam.land(inputs, readOps.pin);
+      }
       if (paths.length === 0) return undefined;
       const landed = plan.actions.filter((a) => paths.includes(shards.get(a.target) ?? ""));
       return {

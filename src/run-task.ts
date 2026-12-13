@@ -30311,7 +30311,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     case "backlog": {
       // A filing streak escalates once (gardener.ts), so a refused change reaches a person rather than looping.
       const d = deps("backlog", raiseDuplicate);
-      return gardenPass(backlogGardenSpec(d), d);
+      // W1-T16788: the plan case's ops source: the pass bands and retires ops records too, each through the ops plan landing.
+      const ops = productionPlanGardenOps({ repoRoot, stateDir, stateRoot: config.root, log });
+      const pass = gardenPass(backlogGardenSpec(d, {}, undefined, ops), d);
+      return withDue(async () => { await pass(); await ops.settled(); }, pass.due!);
     }
     // W1-T13750: held work is re-probed on the events its refusal class names; the operator's own refused release
     // re-runs as `rmd approve <id>` (approveCommand, in a child) while the refused record is unchanged.
