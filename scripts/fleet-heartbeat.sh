@@ -2058,7 +2058,7 @@ DRAFT_QUALITY="$({ draft_boot_archived_accounts; grep -aF '"step":"inbox.draft_a
   function fold(row, key, into,   body, k, i, parts, name, v) {
     if (!match(row, "\"" key "\":\\{[^}]*\\}")) return
     body = substr(row, RSTART + length(key) + 4, RLENGTH - length(key) - 5); k = split(body, parts, ",")
-    for (i = 1; i <= k; i++) if (match(parts[i], /^"[A-Za-z0-9._\/-]+":-?[0-9.eE+-]+$/)) {
+    for (i = 1; i <= k; i++) if (match(parts[i], /^"[A-Za-z0-9._\/:-]+":-?[0-9.eE+-]+$/)) {
       name = parts[i]; sub(/^"/, "", name); sub(/".*/, "", name)
       v = parts[i]; sub(/.*":/, "", v); into[name] += v + 0
     }
@@ -2086,6 +2086,7 @@ DRAFT_QUALITY="$({ draft_boot_archived_accounts; grep -aF '"step":"inbox.draft_a
       attempts += num(row, "attempts"); relints += num(row, "relints"); cost += num(row, "cost_usd"); tokens += num(row, "tokens")
       if (row ~ /"tokens":/) { priced += num(row, "attempts"); pricedcost += num(row, "cost_usd") }
       fold(row, "model_attempts", mattempts); fold(row, "model_cost_usd", mcost); fold(row, "model_tokens", mtokens)
+      if (row ~ /"contract_misses":\{/) { missrows++; fold(row, "contract_misses", misses) }
       if (input == newest[key]) firstclean[key] = (row ~ /"first_try_clean":true/)
       if (num(row, "autofixed") > 0) fixed[key] = 1
       if (row ~ /"escalated":true/) escalated[key] = 1
@@ -2129,6 +2130,18 @@ DRAFT_QUALITY="$({ draft_boot_archived_accounts; grep -aF '"step":"inbox.draft_a
       top = top (top == "" ? "" : ",") best ":" bestc; delete checks[best]
     }
     printf "top_checks=%s\n", (top == "" ? "none" : top)
+    # Per model:shape, the answers that missed the fragment contract (2026-12-13 on), so an escalation spike names
+    # its model and its shape without a hand read of the host ledger.
+    if (missrows > 0) {
+      top = ""
+      for (j = 0; j < 5; j++) {
+        best = ""; bestc = 0
+        for (name in misses) if (misses[name] > bestc || (misses[name] == bestc && name < best)) { best = name; bestc = misses[name] }
+        if (best == "") break
+        top = top (top == "" ? "" : ",") best ":" bestc; delete misses[best]
+      }
+      printf "contract_misses=%s\n", (top == "" ? "none" : top)
+    }
   }')"
 draft_quality_now() { printf '%s\n' "$DRAFT_QUALITY" | awk -F= -v k="$1" '$1==k {print $2; exit}'; }
 # The depends_on index the running code drafts with (src/lib/inbox.ts hostInboxDraftIndexMode): the newest
@@ -2265,8 +2278,8 @@ if [ "${DRAFT_QUALITY_N:-0}" -gt 0 ]; then
     PAYLOAD="${PAYLOAD}
 draft_quality_${key}=$(draft_quality_now "$key")"
   done
-  # Absent, never zero, until a row in the window carries per-model spend.
-  for key in cost_per_attempt_usd tokens_per_attempt model_mix; do
+  # Absent, never zero, until a row in the window carries per-model spend (contract_misses: until one carries the count).
+  for key in cost_per_attempt_usd tokens_per_attempt model_mix contract_misses; do
     value="$(draft_quality_now "$key")"
     if [ -n "$value" ]; then
       PAYLOAD="${PAYLOAD}

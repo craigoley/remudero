@@ -282,6 +282,14 @@ type ClaimRecord = { parent?: unknown; claim?: unknown; id?: unknown; files?: un
 type ClaimSlot = { claim: string; dir: string; gen: number; record: ClaimRecord | undefined };
 type HeldClaims = { slots: ClaimSlot[]; claims: string[]; pending: ReservationPush[]; held?: { id: string; files: TaskFileInput[] } };
 
+/**
+ * W1-T16852: a close-and-rebuild's one claim, on the pull request and head it rebuilds. It is not a criterion's text, so
+ * it never meets a split's claim on the same task.
+ */
+function rebuildClaimKey(pr: { prUrl: string; headSha: string }): string {
+  return `close-and-rebuild of ${pr.prUrl} at ${pr.headSha}`;
+}
+
 function holderAlive(holder: ClaimHolder | undefined): boolean {
   if (holder?.token === CLAIM_TOKEN) return true;
   if (typeof holder?.pid !== "number" || holder.pid === process.pid) return false;
@@ -567,6 +575,16 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
     const closed = decision.remedy === "close-and-rebuild";
     const read = pr.taskId === undefined ? undefined : await host.readTaskShard(pr.taskId);
     const target = read?.target ?? host.planFilingTarget;
+    // W1-T13944, invariant:one-held-follow-up-per-criterion: the plan and the landing queue, not the ledger, say what was
+    // filed, one task and criterion at a time. W1-T16852: a close-and-rebuild takes the same claim, one on its pull
+    // request and head, so a pass that reads no rebuild while another pass is filing one reserves no id. Each claim's
+    // generation is read before the plan and the queue are, so a claim completed after that read refuses this pass.
+    const split = decision.remedy === "split-follow-up" && read?.outcome === "read";
+    const claimRoot = split || closed ? host.heldFollowUpClaimRoot : undefined;
+    const claimParent = split ? pr.taskId! : pr.taskId ?? pr.prUrl;
+    const claimKeys = split ? asked : [rebuildClaimKey(pr)];
+    const checked = new Map(claimRoot === undefined ? [] : claimKeys.map(key =>
+      [key, claimGeneration(heldClaimDir(claimRoot, claimParent, key))]));
     // W1-T15108, one rebuild per pull request head: a held rebuild already in the landing queue or on the plan for this
     // pull request and head is reused, whatever this pass's ledger view holds.
     const filed = closed && host.readHeldRebuilds !== undefined
@@ -591,12 +609,7 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
     if (target === undefined) throw new Error("the repository for the held plan rebuild cannot be resolved");
     // W1-T14344: the held task is a NEW file, so it is filed where the switch sends a new task; the parent's edit stays in `target`.
     const filingTarget = newTaskFileTarget(host, target);
-    // W1-T13944, invariant:one-held-follow-up-per-criterion: the plan and the landing queue, not the ledger, say what was
-    // filed, one task and criterion at a time. A criterion a held follow-up already carries is not moved again.
-    const split = decision.remedy === "split-follow-up" && read?.outcome === "read";
-    const claimRoot = split ? host.heldFollowUpClaimRoot : undefined;
-    const checked = new Map(claimRoot === undefined ? [] : asked.map(criterion =>
-      [criterion, claimGeneration(heldClaimDir(claimRoot, pr.taskId!, criterion))]));
+    // W1-T13944: a criterion a held follow-up already carries is not moved again.
     const followUps = split && host.readHeldFollowUps !== undefined ? await heldFollowUpsIn(host.readHeldFollowUps, target, filingTarget) : [];
     const held = heldFollowUpsByClaim(followUps, pr.taskId!, asked);
     if (claimRoot !== undefined && held.size > 0) {
@@ -633,10 +646,13 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       return { remedy: decision.remedy, unchanged: true, reason };
     }
     const claim = claimRoot === undefined ? undefined
-      : takeHeldFollowUpClaims(claimRoot, pr.taskId!, moving.inputCriteria.map(c => c.claim), checked);
+      : takeHeldFollowUpClaims(claimRoot, claimParent, split ? moving.inputCriteria.map(c => c.claim) : claimKeys, checked);
     if (claim !== undefined && "busy" in claim) {
-      throw new Error(`another pass holds the claim or just handed off the held follow-up of ${pr.taskId} ` +
-        `for a criterion of this split (${claim.busy}); this pass reserves no id (W1-T13944)`);
+      throw new Error(split
+        ? `another pass holds the claim or just handed off the held follow-up of ${pr.taskId} ` +
+          `for a criterion of this split (${claim.busy}); this pass reserves no id (W1-T13944)`
+        : `another pass holds the claim or just handed off the held rebuild of ${pr.prUrl} at ${pr.headSha} ` +
+          `(${claim.busy}); this pass reserves no id, and its next pass reads the plan and the queue again (W1-T16852)`);
     }
     let heldTaskId: string;
     let files: TaskFileInput[];
@@ -644,7 +660,7 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
     try {
       if (claim?.held !== undefined) {
         ({ id: heldTaskId, files } = claim.held);
-        moving = { ...moving, inputCriteria: moving.inputCriteria.filter(c => claim.claims.includes(c.claim)) };
+        if (split) moving = { ...moving, inputCriteria: moving.inputCriteria.filter(c => claim.claims.includes(c.claim)) };
       } else {
         // A push that went through before its id reached the claim: the pass that pushed it died, and this one holds every
         // criterion it was for. A push for other criteria too stays for the pass that holds them all (W1-T13944).
@@ -655,26 +671,27 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
             break;
           }
         }
-        const moved = moving.inputCriteria.map(c => c.claim);
+        const moved = split ? moving.inputCriteria.map(c => c.claim) : claimKeys;
         heldTaskId = adopted ?? await host.reserveTaskId(filingTarget, claim === undefined ? undefined : (taskId, anchor) => {
-          recordPendingPush(claim, pr.taskId!, { taskId, anchor, claims: moved });
+          recordPendingPush(claim, claimParent, { taskId, anchor, claims: moved });
         });
         files = read?.outcome === "read" ? heldTaskFiles(read.shard, pr.taskId!, heldTaskId, moving, pr, ctx)
           : heldPlanRebuildFiles(heldTaskId, moving, pr, ctx);
-        if (claim !== undefined) writeHeldFollowUpClaims(claim, pr.taskId!, heldTaskId, files);
+        if (claim !== undefined) writeHeldFollowUpClaims(claim, claimParent, heldTaskId, files);
       }
       landed = await landHeldTaskFiles(host, files, target, filingTarget);
     } catch (error) {
-      if (claim !== undefined) finishHeldFollowUpClaims(claim.slots, pr.taskId!);
+      if (claim !== undefined) finishHeldFollowUpClaims(claim.slots, claimParent);
       throw error;
     }
     if ((landed.refusalChecks?.length ?? 0) > 0) refusalChecks = [...landed.refusalChecks!].sort();
     const heldFile = files.find(f => f.newFile === true) ?? files[0]!;
     const heldRefusal = landed.refused?.find(r => r.relPath === heldFile.relPath);
-    const heldStaged = split && heldRefusal === undefined && landed.staged?.includes(heldFile.relPath) === true;
+    const fileStaged = heldRefusal === undefined && landed.staged?.includes(heldFile.relPath) === true;
+    const heldStaged = split && fileStaged;
     if (claim !== undefined) {
-      const completed = heldStaged || heldRefusal?.setAside === true || heldRefusal?.reservationReleased === true;
-      finishHeldFollowUpClaims(claim.slots, pr.taskId!, completed ? heldTaskId : undefined);
+      const completed = fileStaged || heldRefusal?.setAside === true || heldRefusal?.reservationReleased === true;
+      finishHeldFollowUpClaims(claim.slots, claimParent, completed ? heldTaskId : undefined);
     }
     const otherRefusals = (landed.refused ?? []).filter(r => r.relPath !== heldFile.relPath).map(r => r.reason);
     const landingError = landed.error ?? (split ? heldRefusal?.reason : undefined);
