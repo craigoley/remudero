@@ -284,6 +284,15 @@ export function consoleUrl(config: Config): string {
   return config.consoleUrl ?? "http://localhost:4317";
 }
 
+/** Base URL the daemon's OWN service client posts to Serve on (W1-T16747): `RMD_SERVE_API_URL` when it is
+ *  an http(s) URL, else {@link consoleUrl}. deploy/recycle-container.sh sets it to Serve's container name on
+ *  Serve's Docker network, which a daemon container reaches and `localhost` does not. Never a human link. */
+export function serveApiUrl(config: Config, env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env.RMD_SERVE_API_URL;
+  if (raw && URL.canParse(raw) && ["http:", "https:"].includes(new URL(raw).protocol)) return raw;
+  return consoleUrl(config);
+}
+
 /** Base URL of the operator console, app.remudero.com (W1-T4563) -- where a pushed task link
  *  opens. The daemon serves no console of its own any more. Override via `consoleAppUrl`. */
 export function consoleAppUrl(config: Config): string {
