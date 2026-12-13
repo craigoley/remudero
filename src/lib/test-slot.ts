@@ -705,6 +705,87 @@ export interface ReservedTreeProbeHost {
   withCgroupDirectory?: <T>(path: string, use: (pinnedPath: string, identity: { dev: number; ino: number }) => T) => T;
   cgroupNamespace?: string;
   ownerUid?: number;
+  /** W1-T12890: the procfs instance behind every /proc path. Defaults to {@link readProcfsView} unless `read` is a
+   *  synthetic /proc, which vouches for its own view. No production caller injects `read`. */
+  procfsView?: () => ProcfsView;
+}
+
+/** W1-T12890: what the mounted /proc says about itself, read beside (never through) the probe's file reads. */
+export interface ProcfsView {
+  /** /proc/self/mountinfo. */
+  mountinfo: string;
+  /** "major:minor" of stat("/proc").dev: the superblock the probe's paths resolve into. */
+  procDev: string;
+  /** statfs("/proc").f_type; PROC_SUPER_MAGIC is 0x9fa0. */
+  procMagic: number;
+  /** readlink("/proc/self"): the caller's pid as this procfs instance numbers it. */
+  selfLink: string;
+  /** The caller's pid in its own active pid namespace. */
+  selfPid: number;
+  /** /proc/self/status, for its NSpid line. */
+  selfStatus: string;
+}
+
+/** Read the real {@link ProcfsView}; throws when any part is unreadable. */
+export function readProcfsView(): ProcfsView {
+  const dev = statSync("/proc", { bigint: true }).dev;
+  const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
+  const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+  return { mountinfo: readFileSync("/proc/self/mountinfo", "utf8"), procDev: `${major}:${minor}`,
+    procMagic: Number(statfsSync("/proc").type), selfLink: readlinkSync("/proc/self"), selfPid: process.pid,
+    selfStatus: readFileSync("/proc/self/status", "utf8") };
+}
+
+const unescapeMountPath = (path: string): string =>
+  path.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+
+/**
+ * W1-T12890 — why `view` cannot stand for the caller's own pid namespace with every process visible, or undefined
+ * when it can. /proc must be one procfs superblock mounted from its root, with no hidepid and no subset, and no mount
+ * covering a pid entry, /proc/self or /proc/thread-self. Any multiple mounts at /proc are ambiguous, including
+ * stacked mounts whose parent relation appears to leave one visible. /proc/self must name the caller by its own-
+ * namespace pid, and its NSpid must hold that one entry. Other mounts under unrelated /proc subtrees are harmless.
+ */
+export function verifyProcfsView(view: ProcfsView): string | undefined {
+  if (view.procMagic !== 0x9fa0) return `/proc is not procfs (f_type 0x${view.procMagic.toString(16)})`;
+  const mounts: Array<{ id: string; parent: string; device: string; root: string; point: string; fstype: string;
+    mountOptions: string[]; superOptions: string[]; }> = [];
+  for (const [index, line] of view.mountinfo.split("\n").entries()) {
+    if (line === "") continue;
+    const [left, right] = line.split(" - ");
+    const head = left?.split(" ") ?? [];
+    const tail = right?.split(" ") ?? [];
+    if (head.length < 6 || tail.length !== 3 || !/^[0-9]+$/.test(head[0]!) || !/^[0-9]+$/.test(head[1]!) ||
+        !/^[0-9]+:[0-9]+$/.test(head[2]!) || !head[3]!.startsWith("/") || !head[4]!.startsWith("/") || tail[0] === "") {
+      return `malformed mountinfo line ${index + 1}`;
+    }
+    mounts.push({ id: head[0]!, parent: head[1]!, device: head[2]!, root: unescapeMountPath(head[3]!),
+      point: unescapeMountPath(head[4]!), fstype: tail[0]!, mountOptions: head[5]!.split(","),
+      superOptions: tail[2]!.split(",") });
+  }
+  // Mountinfo can describe stacked roots in either order. Their parent relation is not enough to prove which
+  // process table the probe's paths resolve into, so every multi-mount /proc root is ambiguous on both routes:
+  // a bubblewrap procfs mounted over an existing /proc is unknown, never live or ended.
+  const roots = mounts.filter(mount => mount.point === "/proc");
+  if (roots.length !== 1) {
+    return `${roots.length} mounts at /proc: the pid root is ${roots.length === 0 ? "absent" : "overlaid or duplicated"}`;
+  }
+  const root = roots[0]!;
+  if (root.device !== view.procDev) return `the /proc mount is device ${root.device}, but stat(/proc) is ${view.procDev}`;
+  if (root.fstype !== "proc" || root.root !== "/") return `/proc is ${root.fstype} rooted at ${root.root}, not a procfs root`;
+  const hidden = [...root.mountOptions, ...root.superOptions].find(option =>
+    /^(hidepid|subset)(?:=|$)/.test(option) && !/^hidepid=(0|off)$/.test(option));
+  if (hidden !== undefined) return `/proc is mounted with ${hidden}: some processes are invisible`;
+  const covered = mounts.find(mount => /^\/proc\/([0-9]+|self|thread-self)(\/|$)/.test(mount.point));
+  if (covered !== undefined) return `a mount covers ${covered.point}`;
+  if (!/^[0-9]+$/.test(view.selfLink) || view.selfLink !== String(view.selfPid)) {
+    return `/proc/self names ${view.selfLink}, not this process ${view.selfPid}: /proc is another pid namespace's`;
+  }
+  const ids = nsPids(view.selfStatus);
+  if (ids?.length !== 1 || ids[0] !== view.selfLink) {
+    return `/proc/self NSpid is ${ids?.join(" ") ?? "absent"}: /proc is another pid namespace's`;
+  }
+  return undefined;
 }
 
 /** W1-T15112: the kernel's fixed inode for the initial pid namespace (PROC_PID_INIT_INO, 0xEFFFFFFC), as
@@ -743,13 +824,34 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
     return evidence(BigInt(start!) > ownerStart ? "ended" : "live",
       `namespace init ${pid} start ${start} ${BigInt(start!) > ownerStart ? ">" : "<="} owner start ${ownerStart}`);
   };
+  // W1-T12890: neither route may read /proc until /proc is proven to be the waiter's whole namespace.
+  const viewOf = host.procfsView ?? (host.read === undefined ? readProcfsView : undefined);
+  const observeView = (): { proven: true; key: string } | { proven: false; reason: string } => {
+    if (viewOf === undefined) return { proven: true, key: "synthetic /proc" };
+    let view: ProcfsView;
+    try { view = viewOf(); } catch (error) { return { proven: false, reason: `procfs view unreadable: ${String(error)}` }; }
+    const refused = verifyProcfsView(view);
+    return refused === undefined ? { proven: true, key: `${view.procDev}\n${view.mountinfo}` } :
+      { proven: false, reason: `procfs view unproven: ${refused}` };
+  };
   try {
     const waiterNs = read("/proc/self/ns/pid");
-    if (waiterNs === held.pidNs) return judgeInit("1");
+    if (waiterNs === held.pidNs) {
+      const view = observeView();
+      if (!view.proven) return unknown(view.reason);
+      // A custom read seam without procfsView is itself the documented synthetic-procfs proof. The real host
+      // and explicit view fixtures additionally bind pid 1 to the waiter and record before comparing its start.
+      if (viewOf !== undefined && read("/proc/1/ns/pid") !== held.pidNs) {
+        return unknown("procfs pid 1 namespace does not match waiter and record");
+      }
+      return judgeInit("1");
+    }
     // W1-T15112: a container with its own /proc reads a one-entry NSpid too, yet sees none of a sibling's members.
     if (waiterNs !== INITIAL_PID_NAMESPACE) return unknown(`waiter is not in the initial pid namespace (${waiterNs}): another namespace's members are invisible from here`);
     const nspid = nsPids(read("/proc/self/status"));
     if (nspid?.length !== 1) return unknown("waiter is not an ancestor of the recorded pid namespace");
+    const viewBefore = observeView();
+    if (!viewBefore.proven) return unknown(viewBefore.reason);
     const pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
     const deadline = performance.now() + 2_000;
     let member = false;
@@ -770,8 +872,11 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
       }
     }
     if (unreadable.length > 0) return unknown(`incomplete: unreadable process entries: ${unreadable.slice(0, 5).join("; ")}`);
-    return member ? unknown("recorded namespace member found but init unreadable or absent") :
-      evidence("ended", "no process member in the recorded pid namespace after a complete scan");
+    if (member) return unknown("recorded namespace member found but init unreadable or absent");
+    const viewAfter = observeView();
+    if (!viewAfter.proven) return unknown(viewAfter.reason);
+    if (viewAfter.key !== viewBefore.key) return unknown("incomplete: the procfs view changed during the scan");
+    return evidence("ended", "no process member in the recorded pid namespace after a complete scan");
   } catch (error) {
     return unknown(`pid namespace observation unreadable: ${String(error)}`);
   }
