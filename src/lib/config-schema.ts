@@ -632,6 +632,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_SELF_SYNC_DONE", "Guards CLI self-sync re-exec loops.", ["src/lib/self-sync.ts", "src/lib/commit-message.ts", "src/run-task.ts"]),
   envEntry("RMD_SERVE_HOST", "Overrides operator console bind hosts.", ["src/lib/serve.ts", "src/lib/launchd.ts", "src/run-task.ts"]),
   envEntry("RMD_SERVE_PORT", "Selects the deployment port and overrides serve.port for local serve and Inbox CLI port resolution.", ["src/lib/inbox-cli-serve.ts", "deploy/serve-container.sh", "deploy/host-update.sh"]),
+  envEntry("RMD_SERVE_API_URL", "Base URL the daemon's own service client posts to Serve on; deploy/recycle-container.sh sets it to Serve's container name on Serve's Docker network. Unset or not an http(s) URL, the client uses consoleUrl. Never a human-facing link.", ["src/lib/config.ts"]),
   envEntry("RMD_SERVE_GENS_DIR", "Names the directory holding the serve supervisor's two generation slots and its handoff.off switch.", ["src/lib/serve-supervisor-main.ts"]),
   envEntry("RMD_SERVE_HANDOFF", "Set to off to make the serve supervisor answer a handoff request with today's drain and container restart.", ["src/lib/serve-supervisor.ts"]),
   envEntry("RMD_SERVE_HOOK_PORT", "The port the serve supervisor's webhook listener thread answers POST /v1/hooks/github on, off every main thread; unset, no listener starts (W1-T14986).", ["src/lib/github-hook-listener.ts"]),

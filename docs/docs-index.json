@@ -512,6 +512,12 @@
       "grepHint": "Forensics: `deploy/host-update.sh` — section 4a, git object reclaim"
     },
     {
+      "path": "docs/forensics/inbox-draft-turns.md",
+      "title": "inbox_draft turn distribution (W1-T15264)",
+      "summary": "Measured over every `inbox.draft_synthesized` row in the retained ledger union",
+      "grepHint": "inbox_draft turn distribution (W1-T15264)"
+    },
+    {
       "path": "docs/forensics/inbox.md",
       "title": "Forensics — `src/lib/inbox.ts`",
       "summary": "`src/lib/inbox.ts` is the ratification inbox (MASTER-PLAN §7B): it tiers open proposals, drafts a",
