@@ -127,6 +127,56 @@ function daemonLoopSyncSpawnInput(): AffectedSuitesInput {
   return { files, pathReaders: [], packageRoot: REPO_ROOT };
 }
 
+const mergeTimeVerdictSuite = "test/gardeners/the-merge-time-verdict-counts-learnings-reach-and-house-layout.test.ts";
+const mergeTimeVerdictEdges = [
+  "src/lib/serve-read-deadline.ts",
+  "src/lib/serve.ts",
+  "test/console-api/serve/a-serve-read-past-its-deadline-is-ledgered-late-and-answered-stale-in-enforce.test.ts",
+] as const;
+
+function mergeTimeVerdictInput(): AffectedSuitesInput {
+  const files = new Map<string, string>([...mergeTimeVerdictEdges, mergeTimeVerdictSuite].map((path) => [
+    path,
+    readFileSync(join(REPO_ROOT, path), "utf8"),
+  ]));
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T13800: the selector covers the recorded suite for every recorded edge", () => {
+  const input = mergeTimeVerdictInput();
+  for (const edge of mergeTimeVerdictEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(mergeTimeVerdictSuite), `${edge} must select ${mergeTimeVerdictSuite}`);
+    assert.ok(selection.narrow?.includes(mergeTimeVerdictSuite), `${edge} must select ${mergeTimeVerdictSuite} in narrow`);
+  }
+});
+
+test("W1-T13800: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = mergeTimeVerdictInput();
+  for (const edge of mergeTimeVerdictEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.deepEqual(shadowRecord(selection, [mergeTimeVerdictSuite], { [mergeTimeVerdictSuite]: "failed" }).failures, [
+      { file: mergeTimeVerdictSuite, floor: "selected", narrow: "selected", retry: "failed" },
+    ], edge);
+  }
+});
+
+test("W1-T13800: the selector still selects every suite it selected before the repair", () => {
+  const input = mergeTimeVerdictInput();
+  const beforeRepair = new Map(input.files);
+  beforeRepair.delete(mergeTimeVerdictSuite);
+  const priorInput = { ...input, files: beforeRepair };
+  for (const edge of mergeTimeVerdictEdges) {
+    const prior = selectAffectedSuites([edge], priorInput);
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    for (const suite of prior.suites) assert.ok(selection.suites.includes(suite), `${edge} must keep selecting ${suite}`);
+    assert.ok(prior.narrow, `${edge} must have a pre-repair narrow selection`);
+    for (const suite of prior.narrow) assert.ok(selection.narrow?.includes(suite), `${edge} lost ${suite} from narrow`);
+  }
+});
+
 test("W1-T13341: the selector covers the recorded suite for every recorded edge", () => {
   const input = daemonLoopSyncSpawnInput();
   for (const edge of daemonLoopSyncSpawnEdges) {
