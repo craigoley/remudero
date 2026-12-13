@@ -13,7 +13,8 @@ import { runBeat } from "#test/helpers/fleet-heartbeat-harness.js";
 
 type Account = { proposal_id?: string; draft_input_key?: string; outcome?: string; attempts?: number; relints?: number; autofixed?: number; escalated?: boolean;
   first_try_clean?: boolean; cost_usd?: number; relint_checks?: Record<string, number>; tokens?: number;
-  model_attempts?: Record<string, number>; model_cost_usd?: Record<string, number>; model_tokens?: Record<string, number> };
+  model_attempts?: Record<string, number>; model_cost_usd?: Record<string, number>; model_tokens?: Record<string, number>;
+  contract_misses?: Record<string, number> };
 const ACCOUNT = (ts: string, account: Account): string => JSON.stringify({ ts, run_id: "DAEMON-1", step: "inbox.draft_account",
   proposal_id: `p-${ts}`, draft_input_key: "k", outcome: "clean", attempts: 1, relints: 0, autofixed: 0, escalated: false,
   first_try_clean: true, cost_usd: 0, relint_checks: {}, unresolved_checks: [], ...account });
@@ -188,4 +189,21 @@ test("the beat publishes redrafts, cost and tokens per attempt, and the index mo
 
   const unbooted = runBeat({ ledger: [ledger[0]!, ledger[3]!] }).published;
   assert.equal(field(unbooted, "draft_quality_boot_proposals"), undefined, "with no boot row the since-boot keys are absent");
+});
+
+test("the beat publishes which model missed the fragment contract and how, once rows carry the count", () => {
+  const before = runBeat({ ledger: [ACCOUNT("2026-12-13T00:00:00.000Z", { escalated: true })] }).published;
+  assert.equal(field(before, "draft_quality_contract_misses"), undefined, "rows written before misses were counted publish nothing, never none");
+
+  const published = runBeat({ ledger: [
+    ACCOUNT("2026-12-13T00:00:00.000Z", { escalated: true }),
+    ACCOUNT("2026-12-13T01:00:00.000Z", { escalated: true, contract_misses: { "gpt-oss-120b:prose": 1, "claude-haiku-5-5:no-stamp": 1 } }),
+    ACCOUNT("2026-12-13T02:00:00.000Z", { escalated: true, contract_misses: { "gpt-oss-120b:prose": 2 } }),
+    ACCOUNT("2026-12-13T03:00:00.000Z", { contract_misses: {} }),
+  ] }).published;
+  assert.equal(field(published, "draft_quality_contract_misses"), "gpt-oss-120b:prose:3,claude-haiku-5-5:no-stamp:1",
+    "model:shape:count, most first");
+
+  const clean = runBeat({ ledger: [ACCOUNT("2026-12-13T03:00:00.000Z", { contract_misses: {} })] }).published;
+  assert.equal(field(clean, "draft_quality_contract_misses"), "none");
 });

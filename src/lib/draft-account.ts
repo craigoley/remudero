@@ -63,6 +63,9 @@ export interface DraftAccount {
   lastRan?: boolean;
   /** Per model that ran a request: the attempts it answered, its cost and its tokens, so the beat can say why an attempt costs more. */
   models: Record<string, DraftModelSpend>;
+  /** Per `<model>:<shape>`, the answers that missed the fragment contract (no parseable FRAGMENT and STAMP), so the beat
+   *  can say which model misses it and how, without a hand read of the host ledger (2026-12-13). */
+  contractMisses: Record<string, number>;
 }
 
 export interface DraftModelSpend { attempts: number; costUsd: number; tokens: number }
@@ -88,7 +91,7 @@ export type DraftAccounts = Map<string, DraftAccount>;
 function account(accounts: DraftAccounts, proposalId: string): DraftAccount {
   let found = accounts.get(proposalId);
   if (!found) {
-    found = { attempts: 0, relints: 0, autofixed: 0, escalated: false, costUsd: 0, relintChecks: {}, models: {} };
+    found = { attempts: 0, relints: 0, autofixed: 0, escalated: false, costUsd: 0, relintChecks: {}, models: {}, contractMisses: {} };
     accounts.set(proposalId, found);
   }
   return found;
@@ -170,6 +173,15 @@ export function observeDraftAccount(accounts: DraftAccounts, step: string, extra
   }
 }
 
+/** One answer from `model` that missed the fragment contract, in the way `shape` names (inbox.ts draftContractMissShape).
+ *  A result that ran no request answered nothing, so it is no miss. */
+export function missDraftContract(accounts: DraftAccounts, proposalId: string, result: DraftWorkerReceipt, model: string, shape: string): void {
+  if (result.notStarted || draftWorkerRanNoRequest(result)) return;
+  const key = `${model}:${shape}`;
+  const found = account(accounts, proposalId);
+  found.contractMisses[key] = (found.contractMisses[key] ?? 0) + 1;
+}
+
 /** Records the checks still failing on the draft the rung keeps. */
 export function settleDraftAccount(accounts: DraftAccounts, proposalId: string, checks: readonly string[]): void {
   account(accounts, proposalId).unresolved = [...new Set(checks)];
@@ -199,5 +211,7 @@ export function draftAccountRow(found: DraftAccount | undefined, proposalId: str
     model_attempts: Object.fromEntries(Object.entries(found.models).map(([m, used]) => [m, used.attempts])),
     model_cost_usd: Object.fromEntries(Object.entries(found.models).map(([m, used]) => [m, Math.round(used.costUsd * 1e6) / 1e6])),
     model_tokens: Object.fromEntries(Object.entries(found.models).map(([m, used]) => [m, used.tokens])),
+    // Always present, so the beat can tell a row with no misses from a row written before misses were counted.
+    contract_misses: found.contractMisses,
   };
 }

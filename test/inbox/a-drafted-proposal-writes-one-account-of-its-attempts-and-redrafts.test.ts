@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { captureInboxDraftSnapshot, inboxDraftExampleFragmentYaml, inboxDraftRelintPrompt, lintDraftedFragment, runDraftRung,
+import { captureInboxDraftSnapshot, draftContractMissShape, inboxDraftExampleFragmentYaml, inboxDraftRelintPrompt, lintDraftedFragment, runDraftRung,
   type DraftRungDeps, type Proposal } from "#src/lib/inbox.js";
 import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, observeDraftAccount, type DraftAccounts } from "#src/lib/draft-account.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -58,7 +58,7 @@ test("a draft that is clean on its first attempt writes an account of one attemp
   assert.equal(accounts.length, 1, "one account row per drafted proposal");
   assert.deepEqual(accounts[0].extra, { proposal_id: "P9", draft_input_key: accounts[0].extra?.draft_input_key, outcome: "clean",
     attempts: 1, relints: 0, autofixed: 0, escalated: false, first_try_clean: true, cost_usd: 0.25, relint_checks: {}, unresolved_checks: [],
-    tokens: 0, model_attempts: { "gpt-6-luna": 1 }, model_cost_usd: { "gpt-6-luna": 0.25 }, model_tokens: { "gpt-6-luna": 0 } });
+    tokens: 0, model_attempts: { "gpt-6-luna": 1 }, model_cost_usd: { "gpt-6-luna": 0.25 }, model_tokens: { "gpt-6-luna": 0 }, contract_misses: {} });
   assert.equal(typeof accounts[0].extra?.draft_input_key, "string");
 });
 
@@ -106,7 +106,7 @@ test("a draft account folds only the rung's own rows and writes nothing for a pr
   const row = draftAccountRow(accounts.get("P1"), "P1", "k", { ok: false });
   assert.deepEqual(row, { proposal_id: "P1", draft_input_key: "k", outcome: "failed", attempts: 2, relints: 1, autofixed: 1,
     escalated: true, first_try_clean: false, cost_usd: 0.1, relint_checks: { sizing: 1 }, unresolved_checks: [],
-    tokens: 0, model_attempts: { "gpt-6-luna": 2 }, model_cost_usd: { "gpt-6-luna": 0.1 }, model_tokens: { "gpt-6-luna": 0 } });
+    tokens: 0, model_attempts: { "gpt-6-luna": 2 }, model_cost_usd: { "gpt-6-luna": 0.1 }, model_tokens: { "gpt-6-luna": 0 }, contract_misses: {} });
   assert.equal(draftAccountRow(accounts.get("P1"), "P1", "k", { ok: false, cashDeferred: true })?.outcome, "deferred");
   observeDraftAccount(accounts, "inbox.draft_relint", { proposal_id: "P2" });
   assert.equal(draftAccountRow(accounts.get("P2"), "P2", "k", { ok: true }), undefined, "no attempt, no account");
@@ -166,7 +166,7 @@ test("cash transport evidence controls attempts and rescue redraft attribution",
   assert.deepEqual(accountOf(events), { proposal_id: "P9", draft_input_key: accountOf(events)?.draft_input_key, outcome: "clean",
     attempts: 1, relints: 0, autofixed: 0, escalated: true, first_try_clean: true, cost_usd: 0.5, relint_checks: {},
     unresolved_checks: [], tokens: 0, model_attempts: { "gpt-6-luna": 1 }, model_cost_usd: { "gpt-6-luna": 0.5 },
-    model_tokens: { "gpt-6-luna": 0 } });
+    model_tokens: { "gpt-6-luna": 0 }, contract_misses: {} });
 
   const cashAnswer = await rung({ spawn: async () => ({ ...worker(answer(BASE), 0), provider: "cash",
     requestEfforts: [{ provenance: "adapter-fetch-call", transport: "chat-completions", parameter: "reasoning_effort",
@@ -205,7 +205,7 @@ test("a rescue standing in for a cash request the daily cap refused before trans
   assert.deepEqual(accountOf(first), { proposal_id: "P9", draft_input_key: accountOf(first)?.draft_input_key, outcome: "clean",
     attempts: 1, relints: 0, autofixed: 0, escalated: true, first_try_clean: true, cost_usd: 0.5, relint_checks: {},
     unresolved_checks: [], tokens: 0, model_attempts: { "gpt-6-luna": 1 }, model_cost_usd: { "gpt-6-luna": 0.5 },
-    model_tokens: { "gpt-6-luna": 0 } }, "the rescue answered the first request that ran: one attempt, clean on the first try");
+    model_tokens: { "gpt-6-luna": 0 }, contract_misses: {} }, "the rescue answered the first request that ran: one attempt, clean on the first try");
 
   const corrective = await cashCapThenRescue([UNFIXABLE]);
   const checks = corrective.find((e) => e.step === "inbox.draft_relint")?.extra?.checks as string[];
@@ -237,4 +237,29 @@ test("a paid cash rung that falls through and then fails the cash fit is an atte
   assert.equal(accountOf(first)?.outcome, "deferred");
   assert.equal(accountOf(first)?.attempts, 1);
   assert.equal(accountOf(first)?.cost_usd, 0.25);
+});
+
+test("each answer that misses the fragment contract is counted under its model and the way it missed", async () => {
+  const events = await rung({
+    cashFit: () => ({ fits: true }),
+    spawn: async (_proposal, _prompt, ctx) => {
+      ctx?.onCashFallback?.("gpt-oss-120b", { ...worker("I think the plan should add a guard.", 0.006), provider: "cash" }, "draft-contract");
+      ctx?.onCashFallback?.("gpt-5-nano", { ...worker(answer(BASE), 0.01), provider: "cash" }, "capacity_shortfall");
+      return { ...worker(`=== FRAGMENT START ===\n${BASE}\n=== FRAGMENT END ===`, 0.03), provider: "cash" };
+    },
+    escalate: async () => ({ ...worker(answer(BASE), 0.18), provider: "claude" }),
+  });
+  assert.equal(events.find((e) => e.step === "inbox.draft_escalated")?.extra?.reason, "fragment-contract", "setup: the miss escalated");
+  assert.deepEqual(accountOf(events)?.contract_misses, { "gpt-oss-120b:prose": 1, "gpt-6-luna:no-stamp": 1 },
+    "the rung that walked on a contract miss and the answer that escalated; a rung that walked for capacity is no miss");
+});
+
+test("a miss names its shape: prose, a missing marker, an empty or errored answer, or a bad RELEASE", () => {
+  assert.equal(draftContractMissShape("I would add a guard."), "prose");
+  assert.equal(draftContractMissShape("=== FRAGMENT START ===\n- id: X\n=== FRAGMENT END ==="), "no-stamp");
+  assert.equal(draftContractMissShape("STAMP: tighten the guard"), "no-fragment");
+  assert.equal(draftContractMissShape("=== FRAGMENT JSON START ===\n{}\n=== FRAGMENT JSON END ==="), "no-stamp");
+  assert.equal(draftContractMissShape("  \n"), "empty");
+  assert.equal(draftContractMissShape("", { isError: true, subtype: "error_max_turns" }), "error-max-turns");
+  assert.equal(draftContractMissShape("RELEASE: W1-T1"), "release");
 });
