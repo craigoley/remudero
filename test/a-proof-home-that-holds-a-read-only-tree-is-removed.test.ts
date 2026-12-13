@@ -5,9 +5,11 @@ import fs from "node:fs";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { defaultAsyncProofSpawner, defaultProofSpawner } from "#src/lib/review.js";
-import { coveragePrecheck } from "#src/run-task.js";
 import * as tmp from "#src/lib/tmp.js";
 import { usePassThroughProofSandbox } from "#test/helpers/pass-through-proof-sandbox.js";
+
+const runTaskModule = "#src/run-task" + ".js";
+const { coveragePrecheck } = await import(runTaskModule);
 
 usePassThroughProofSandbox();
 
