@@ -46,6 +46,8 @@ import {
   replayCiFrictionLadder,
 } from "./ci-friction-remedy.js";
 import { slug as kebabSlug } from "./feedback-docket.js";
+import { redAttribution } from "./fix-outcome.js";
+import { testSourcePaths } from "./flake-incident-gardener.js";
 import { trailerTaskIds } from "./field-trials-github.js";
 import type { LedgerRecord } from "./retro.js";
 import type { PreventionSourceRegistration } from "./prevention-source-evidence.js";
@@ -129,21 +131,106 @@ export function readCiFrictionHandFixes(
   }
 }
 
-/** A test file's red on the pull request that added that file is the PR's own development, not friction: W1-T9823
- *  was filed on #12294's round, the PR that created its test. Every other round, and any round whose test has no
- *  readable adding PR, is kept. */
-export function withoutBirthRounds(rounds: readonly CiFrictionRound[], search: Pick<OwnerSearch, "addedByPr">): CiFrictionRound[] {
-  const addedByPr = search.addedByPr;
-  if (!addedByPr) return [...rounds];
-  return rounds.filter((round) => {
-    const file = round.cause.kind === "check" ? /^test:(test\/[\w./-]+\.test\.[mc]?[jt]s)(?::flaky)?$/.exec(round.cause.name)?.[1] : undefined;
-    return file === undefined || addedByPr(file) !== round.pr;
+/** The test file a round's cause names (`test:test/<path>.test.<ext>[:flaky]`), or undefined for any other cause. */
+const roundTestFile = (round: CiFrictionRound): string | undefined =>
+  round.cause.kind === "check" ? /^test:(test\/[\w./-]+\.test\.[mc]?[jt]s)(?::flaky)?$/.exec(round.cause.name)?.[1] : undefined;
+
+/** W1-T13525: distinct pull requests whose diff one pass reads, as the flake gardener bounds its changed-path reads. */
+export const CI_FRICTION_OWN_RED_READS_PER_PASS = 300;
+
+/** A cause left with no round because each was its own pull request's red, and the paths each diff reached. */
+export interface CiFrictionOwnRedDrop { cause: string; prs: number[]; reached: Record<string, string[]> }
+export interface CiFrictionOwnRedRead {
+  kept: CiFrictionRound[];
+  dropped: CiFrictionOwnRedDrop[];
+  /** Pull requests whose diff could not be read, and why: their rounds are kept and priced. */
+  unread: Array<{ pr: number; reason: string }>;
+}
+
+/** W1-T13525: a test file's red on a pull request whose OWN diff reaches that test is the PR's development, not friction.
+ *  A round is dropped when its pull request ADDED the failing test (W1-T9823 was filed on #12294's round, the PR that
+ *  created its test) or when {@link redAttribution} over the PR's changed paths and the test's runtime import closure
+ *  answers `diff-reaches` with the test file or one of the src/ or scripts/ modules it imports. A round whose diff is
+ *  unread, or reaches neither, is kept. */
+export function withoutOwnRedRounds(
+  rounds: readonly CiFrictionRound[],
+  search: Pick<CiFrictionOwnerSearch, "addedByPr" | "readSource" | "readPrChangedPaths">,
+): CiFrictionOwnRedRead {
+  const reads = new Map<number, readonly string[] | undefined>();
+  const unread: CiFrictionOwnRedRead["unread"] = [];
+  const pathsOf = (pr: number, headSha: string | undefined): readonly string[] | undefined => {
+    if (!search.readPrChangedPaths) return undefined;
+    if (reads.has(pr)) return reads.get(pr);
+    let paths: readonly string[] | undefined;
+    if (reads.size >= CI_FRICTION_OWN_RED_READS_PER_PASS) unread.push({ pr, reason: "past the per-pass diff read bound" });
+    else try {
+      paths = search.readPrChangedPaths(pr, headSha);
+    } catch (error) {
+      unread.push({ pr, reason: String((error as Error)?.message ?? error) });
+    }
+    reads.set(pr, paths);
+    return paths;
+  };
+  const closures = new Map<string, Set<string>>();
+  const closureOf = (file: string, pr: number): Set<string> => {
+    let members = closures.get(file);
+    if (!members) {
+      let source: string | undefined;
+      try {
+        source = search.readSource?.(file);
+      } catch (error) {
+        // A test absent from the revision has no readable imports, so only its own path can be reached; the read says why.
+        unread.push({ pr, reason: `imports of ${file} unread: ${String((error as Error)?.message ?? error).split("\n")[0]}` });
+        source = undefined;
+      }
+      members = new Set([file, ...testSourcePaths(file, source, { runtimeOnly: true })
+        .filter((path) => /^(src|scripts)\//.test(path) && !path.split("/").includes(".."))]);
+      closures.set(file, members);
+    }
+    return members;
+  };
+  const reachedBy = new Map<CiFrictionRound, string[]>();
+  const kept = rounds.filter((round) => {
+    const file = roundTestFile(round);
+    if (file === undefined) return true;
+    if (search.addedByPr?.(file) === round.pr) return false;
+    const changedPaths = pathsOf(round.pr, round.headSha);
+    if (changedPaths === undefined) return true;
+    const members = closureOf(file, round.pr);
+    const attribution = redAttribution({ failingTestFiles: [file], changedPaths, closure: new Map([[file, members]]),
+      baseOutcomes: undefined, isHarnessPath: () => false, namedInClosure: new Set() });
+    const reached = attribution.kind === "diff-reaches" ? attribution.reached.filter((path) => members.has(path)) : [];
+    if (reached.length === 0) return true;
+    reachedBy.set(round, reached);
+    return false;
   });
+  const remaining = new Set(kept.map((round) => ciFrictionCauseKey(round.cause)));
+  const byCause = new Map<string, CiFrictionOwnRedDrop>();
+  for (const [round, reached] of reachedBy) {
+    const cause = ciFrictionCauseKey(round.cause);
+    if (remaining.has(cause)) continue;
+    const drop = byCause.get(cause) ?? { cause, prs: [], reached: {} };
+    if (!drop.prs.includes(round.pr)) drop.prs.push(round.pr);
+    drop.reached[String(round.pr)] = [...new Set([...drop.reached[String(round.pr)] ?? [], ...reached])];
+    byCause.set(cause, drop);
+  }
+  return { kept, dropped: [...byCause.values()].map((drop) => ({ ...drop, prs: drop.prs.sort((a, b) => a - b) })), unread };
+}
+
+/** A test file's red on the pull request that added that file is the PR's own development, not friction. Every other
+ *  round, and any round whose test has no readable adding PR, is kept ({@link withoutOwnRedRounds} adds the diff case). */
+export function withoutBirthRounds(rounds: readonly CiFrictionRound[], search: Pick<OwnerSearch, "addedByPr">): CiFrictionRound[] {
+  return withoutOwnRedRounds(rounds, { addedByPr: search.addedByPr }).kept;
 }
 
 /** W1-T14708: `addedSince(base)` names the paths a commit in `base..revision` added, or is undefined when `base` is not
  *  an ancestor of the pinned revision. A unit's adding pull request can change only through such a commit. */
-type CiFrictionOwnerSearch = OwnerSearch & { historyRevision?: () => string; addedSince?: (base: string) => ReadonlySet<string> | undefined };
+type CiFrictionOwnerSearch = OwnerSearch & {
+  historyRevision?: () => string;
+  addedSince?: (base: string) => ReadonlySet<string> | undefined;
+  /** W1-T13525: the paths a pull request's own diff changed, or undefined when it is unread (not merged, not in history). */
+  readPrChangedPaths?: (pr: number, headSha: string | undefined) => readonly string[] | undefined;
+};
 
 /** W1-T14708: one journal for every pass, not one per ledger hour: an adding pull request does not depend on the ledger,
  *  and a pass that outlives the hour or a restart must find what it computed. */
@@ -157,11 +244,11 @@ const isAddingPrUnit = (value: unknown): value is AddingPrUnit => typeof value =
 /** W1-T14708 (invariant:a-pass-outlives-restarts): each unit is the pull request that added one test file, saved with
  *  the revision it was read at. A later pass reuses it while no commit since that revision added the file, so a merge
  *  that does not touch the file keeps it, and a pass cut off by a restart resumes on the next daemon. */
-function journaledBirthRounds(
+function journaledOwnRedRounds(
   rounds: readonly CiFrictionRound[], search: CiFrictionOwnerSearch, deps: GardenerDeps,
-): CiFrictionRound[] {
+): CiFrictionOwnRedRead {
   const { addedByPr, historyRevision, addedSince } = search;
-  if (!addedByPr || !historyRevision) return withoutBirthRounds(rounds, search);
+  if (!addedByPr || !historyRevision) return withoutOwnRedRounds(rounds, search);
   const journal = gardenUnitJournal(deps.stateDir, "ci-friction", CI_FRICTION_UNIT_JOURNAL_PERIOD, { log: deps.log, isResult: isAddingPrUnit });
   const seen = new Map<string, number | undefined>();
   const addedAfter = new Map<string, ReadonlySet<string> | undefined>();
@@ -174,7 +261,7 @@ function journaledBirthRounds(
   };
   let resumed = 0;
   let fresh = 0;
-  const filtered = withoutBirthRounds(rounds, { addedByPr: (file) => {
+  const filtered = withoutOwnRedRounds(rounds, { readSource: search.readSource, readPrChangedPaths: search.readPrChangedPaths, addedByPr: (file) => {
     if (seen.has(file)) return seen.get(file);
     const revision = historyRevision();
     const saved = journal.get(file, ADDING_PR_DIGEST);
@@ -191,6 +278,9 @@ function journaledBirthRounds(
   } });
   const origin = readGardenerOrigin();
   deps.log("ci-friction.pass", { resumed_units: resumed, fresh_units: fresh,
+    // W1-T13525: a cause whose every round was its own pull request's red is not priced, so it is never filed; this row says so.
+    ...(filtered.dropped.length > 0 ? { own_red_dropped: filtered.dropped } : {}),
+    ...(filtered.unread.length > 0 ? { own_red_unread_prs: filtered.unread.length, own_red_unread_first: filtered.unread[0] } : {}),
     ...(origin?.state === "linked" && origin.name === "ci-friction" ? { passId: origin.passId } : {}) });
   return filtered;
 }
@@ -361,6 +451,8 @@ export interface CiFrictionRound {
   evidence?: CiFailureEvidence[];
   /** W1-T9057: the pull request's URL, when the ledger recorded one. */
   prUrl?: string;
+  /** W1-T13525: the head the round's fix dispatch repaired, keying its pull request's own-diff read. Not enumerable on a ledger round, so a round compares and serializes as it did. */
+  headSha?: string;
 }
 
 /** A round this old counts half; one twice as old a quarter. A smooth fade, never a cutoff date,
@@ -939,10 +1031,13 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
           ? boundary.evidence
           : titles.length > 0 && boundary.cause.kind === "check" ? [{ check: "test.flake_retry", tests: titles.slice(0, CI_FAILURE_TESTS_CAP) }] : [];
         for (const cause of causes) {
-          rounds.push({ pr, cause, minutes: minutes / causes.length, at: boundary.ts, ...(boundary.detail ? { detail: boundary.detail } : {}),
+          const round: CiFrictionRound = { pr, cause, minutes: minutes / causes.length, at: boundary.ts, ...(boundary.detail ? { detail: boundary.detail } : {}),
             ...(evidence.length > 0 ? { evidence } : {}),
             // The link rides with the evidence it belongs to: a round that names nothing keeps the shape it always had.
-            ...(evidence.length > 0 && prUrl !== undefined ? { prUrl } : {}) });
+            ...(evidence.length > 0 && prUrl !== undefined ? { prUrl } : {}) };
+          // W1-T13525: the head only keys the diff read, so it is not enumerable: a round's compared and serialized shape stays as it was.
+          if (boundary.headSha !== undefined) Object.defineProperty(round, "headSha", { value: boundary.headSha, enumerable: false });
+          rounds.push(round);
         }
       }
       prevTs = boundary.ts;
@@ -1283,6 +1378,8 @@ export function gitCiFrictionOwnerSearch(git: CiFrictionGit, refName = "origin/m
   let workflowDocs: Array<{ file: string; document: ReturnType<typeof parseDocument> }> | undefined;
   const identity = (name: string) => kebabSlug(ciCheckFamily(name), 200);
   const addedBy = new Map<string, number | undefined>();
+  let squashes: { revision: string; byPr: Map<number, string> } | undefined;
+  const squashDiffs = new Map<string, string[]>();
   return {
     pin: () => gitCiFrictionOwnerSearch(git, refName),
     historyRevision: pinned,
@@ -1306,6 +1403,25 @@ export function gitCiFrictionOwnerSearch(git: CiFrictionGit, refName = "origin/m
         addedBy.set(file, pr === undefined ? undefined : Number(pr));
       }
       return addedBy.get(file);
+    },
+    readPrChangedPaths: (pr) => {
+      const source = pinned();
+      // W1-T13525: a merged pull request's squash commit is its whole diff, and it is already local: one `git log` finds
+      // every squash in the window by its `(#N)` subject and `diff-tree` names a commit's paths, where the compare
+      // read the flake gardener uses is one GitHub call per pull request. An unmerged PR has no commit: unread.
+      if (squashes?.revision !== source) {
+        const byPr = new Map<number, string>();
+        for (const line of git(["log", CI_FRICTION_HISTORY_SINCE, "--format=%H%x01%s", source]).split("\n")) {
+          const [sha, subject] = line.split("\x01");
+          const number = /\(#(\d+)\)\s*$/.exec(subject ?? "")?.[1];
+          if (sha && number !== undefined) byPr.set(Number(number), sha);
+        }
+        squashes = { revision: source, byPr };
+      }
+      const sha = squashes.byPr.get(pr);
+      if (sha === undefined) return undefined;
+      if (!squashDiffs.has(sha)) squashDiffs.set(sha, git(["diff-tree", "--no-commit-id", "--name-only", "-r", sha]).split("\n").filter(Boolean));
+      return squashDiffs.get(sha);
     },
     workflowGaps: () => [...workflowGaps].map(([family, reason]) => ({ family, reason })),
     workflowOwner: (family) => {
@@ -1734,6 +1850,8 @@ export function ciFrictionShardStem(key: string): string {
  *  code that owns the cause and a regression test, never the remedies doc. */
 export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, priced: readonly CiFrictionCausePrice[] = [draft.price]): string {
   const { price, rung, owner } = draft;
+  // W1-T13525: a workflow is never the code a remedy changes; the ladder maps it to the script its job runs, or escalates.
+  if (owner.files.some(file => file.startsWith(WORKFLOW_DIR))) throw new Error(`ci-friction shard: ${owner.files.join(", ")} names a ${WORKFLOW_DIR} file as the remedy's owner`);
   const key = ciFrictionCauseKey(price.cause);
   const origin = ciFrictionRungOrigin(key, rung);
   const testPath = newTestPath(ciFrictionShardStem(key), [owner.files[0]!], "ci-friction-gardener");
@@ -1838,7 +1956,7 @@ export interface CiFrictionGardenAction extends GardenAction<CiFrictionGardenCla
   origin: string;
   rung: number;
   /** Where the cause stands — a `draft` carries its owner, an `escalate` its reason. */
-  decision: { kind: "draft"; owner: CiFrictionOwner; prior?: CiFrictionDraft["prior"]; reconsideration?: CiFrictionOwnershipReconsideration } | { kind: "escalate"; why: string; prior?: CiFrictionDraft["prior"]; holdReason?: "no-owner" | "ladder-exhausted"; evidence?: CiFrictionOwnershipEvidence };
+  decision: { kind: "draft"; owner: CiFrictionOwner; prior?: CiFrictionDraft["prior"]; reconsideration?: CiFrictionOwnershipReconsideration; evidence?: CiFrictionOwnershipEvidence } | { kind: "escalate"; why: string; prior?: CiFrictionDraft["prior"]; holdReason?: "no-owner" | "ladder-exhausted"; evidence?: CiFrictionOwnershipEvidence };
   /** Every cause priced in the pass, which ranks this one's dispatch priority. */
   priced?: CiFrictionCausePrice[];
 }
@@ -1928,6 +2046,50 @@ export function reopenedCiFrictionCause(
   return rung >= CI_FRICTION_ESCALATE_RUNG ? { state: "escalate", key: s.key, rung, prior } : { state: "draft", key: s.key, rung, prior };
 }
 
+const WORKFLOW_DIR = ".github/workflows/";
+const isWorkflowOwned = (owner: CiFrictionOwner): boolean => owner.files.length > 0 && owner.files.every(file => file.startsWith(WORKFLOW_DIR));
+const WORKFLOW_RUNNERS = new Set(["node", "bash", "sh", "tsx"]);
+
+/** The first src/ or scripts/ path a shell line hands to `node`, `bash`, `sh` or `tsx` (flags and `npx` skipped). */
+function invokedRepoPath(line: string): string | undefined {
+  for (const command of line.split(/[;&|()]+/)) {
+    const tokens = command.trim().split(/\s+/).map(token => token.replace(/^["']|["']$/g, ""));
+    const runner = tokens.findIndex(token => WORKFLOW_RUNNERS.has(token));
+    if (runner < 0) continue;
+    for (const token of tokens.slice(runner + 1)) {
+      const path = /^(?:\.\/)?((?:src|scripts)\/[\w./-]+)$/.exec(token)?.[1];
+      if (path !== undefined && !path.split("/").includes("..")) return path;
+    }
+  }
+  return undefined;
+}
+
+/** W1-T13525: a workflow file is never a remedy's owner. The shard names the src/ or scripts/ file the declaring job's run
+ *  steps invoke with node or bash; a job whose steps invoke none (or a workflow this cannot read) has no owner, and says why. */
+export function ciFrictionWorkflowScriptOwner(owner: CiFrictionOwner, search: OwnerSearch): CiFrictionOwner | { refusal: string } {
+  const file = owner.files[0]!;
+  const refuse = (why: string) => ({ refusal: `${file} declares the job for this check, but ${why}, so no remedy can be drafted against it` });
+  const jobId = /declares job (\S+) for /.exec(owner.why.join("\n"))?.[1];
+  if (jobId === undefined) return refuse("the owner names no job");
+  let steps: unknown;
+  try {
+    const document = parseDocument(search.readSource?.(file) ?? "");
+    steps = (document.toJS() as { jobs?: Record<string, { steps?: unknown }> } | null)?.jobs?.[jobId]?.steps;
+  } catch (error) {
+    const reason = `it could not be read (${String((error as Error)?.message ?? error).split("\n")[0]})`;
+    return refuse(reason);
+  }
+  for (const step of Array.isArray(steps) ? steps : []) {
+    const run = typeof (step as { run?: unknown } | null)?.run === "string" ? (step as { run: string }).run : "";
+    for (const line of run.split("\n")) {
+      const script = invokedRepoPath(line);
+      if (script !== undefined && search.fileExists(script))
+        return { ...owner, files: [script], why: [`${script}: run by job ${jobId} in ${file}`, ...owner.why] };
+    }
+  }
+  return refuse(`job ${jobId}'s run steps invoke no tracked src/ or scripts/ file`);
+}
+
 /**
  * Walk the costliest causes in price order and decide each one's place on the ladder. A merge conflict
  * is the hot-file gardener's (W1-T4803) and is never drafted here. The first cause that needs a draft or
@@ -2005,7 +2167,9 @@ export function ciFrictionLadder(input: {
       line.state = "draft";
     }
     next = owner
-      ? { price, origin, rung: s.rung, decision: { kind: "draft", owner, prior: s.prior, ...(reconsideration ? { reconsideration } : {}) } }
+      ? { price, origin, rung: s.rung, decision: { kind: "draft", owner, prior: s.prior, ...(reconsideration ? { reconsideration } : {}),
+        // W1-T13525: the filing maps a workflow owner to its script, or holds the cause on this witness when the job runs none.
+        ...(evidence && isWorkflowOwned(owner) ? { evidence } : {}) } }
       : { price, origin, rung: s.rung, decision: { kind: "escalate", why: reviewStatusWithoutMechanism(key, details)
         ? "The remudero-review status identifies a verdict producer, but these rounds supply no failure mechanism for a workflow repair; diagnosis remains UNKNOWN"
         : coverageRefusalWithoutMechanism(key, details)
@@ -2089,7 +2253,8 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       const ownerSearch: CiFrictionOwnerSearch = sources.ownerSearch.pin?.() ?? sources.ownerSearch;
       return { records, plan, ownerSearch, collected: ciFrictionRoundsFromLedger(records) };
     });
-    const ledgerRounds = timed("unit_scoring", () => journaledBirthRounds(collected, ownerSearch, deps));
+    const ownRed = timed("unit_scoring", () => journaledOwnRedRounds(collected, ownerSearch, deps));
+    const ledgerRounds = ownRed.kept;
     yield "github_read";
     const hand = timed("hand_fix_read", () => sources.handFixes?.());
     if (hand?.state === "unmeasured") deps.log("ci-friction.hand_fixes_unmeasured", { reason: hand.reason });
@@ -2196,8 +2361,17 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     },
     prepare: (ws, plan, async) => prepareGardenTaskIds(ws, plan.actions[0] && plan.actions[0].decision.kind !== "escalate" ? 1 : 0, sources.mintTaskId, async),
     apply: (ws, plan, _scorecard, heldIds) => {
-      const action = plan.actions[0];
+      let action = plan.actions[0];
       if (!action) return undefined;
+      // W1-T13525: a workflow is never the code a remedy changes. The filing names the script the declaring job runs; a job
+      // that runs none is held as having no owner, on the witness the ladder computed, so the hold is not re-raised.
+      let owner = action.decision.kind === "draft" ? action.decision.owner : undefined;
+      if (action.decision.kind === "draft" && isWorkflowOwned(action.decision.owner)) {
+        const scripted = ciFrictionWorkflowScriptOwner(action.decision.owner, sources.ownerSearch);
+        if ("refusal" in scripted) action = { ...action, decision: { kind: "escalate", why: scripted.refusal, prior: action.decision.prior,
+          holdReason: "no-owner", ...(action.decision.evidence ? { evidence: action.decision.evidence } : {}) } };
+        else owner = scripted;
+      }
       if (action.decision.kind === "escalate") {
         // No PR: the receipt row holds the cause at this rung so the next pass moves on to the next one.
         const issue = deps.escalate ? deps.escalate(ciFrictionEscalation(action)) : undefined;
@@ -2208,9 +2382,9 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       if (!ws.branch) throw new Error("ci-friction gardener: filing workspace has no branch for task-id reservation");
       const taskId = (heldIds ?? prepareGardenTaskIds(ws, 1, sources.mintTaskId) as string[])[0]!;
       const records = sources.ledgerRecords();
-      const ledgerRounds = withoutBirthRounds(ciFrictionRoundsFromLedger(records), sources.ownerSearch);
+      const ledgerRounds = withoutOwnRedRounds(ciFrictionRoundsFromLedger(records), sources.ownerSearch).kept;
       const contents = (sources.draftShard ?? ciFrictionShardYaml)(
-        { price: action.price, rung: action.rung, owner: action.decision.owner, rounds: remedyRoundsOf([
+        { price: action.price, rung: action.rung, owner: owner!, rounds: remedyRoundsOf([
           ...ledgerRounds, ...ciFrictionHandFixRounds(sources.handFixes?.().fixes ?? [], ledgerRounds,
             action.priced ?? [], sources.ownerSearch, sources.gateFireRates?.()),
         ]), prior: action.decision.prior },
