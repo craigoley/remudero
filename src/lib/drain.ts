@@ -471,8 +471,9 @@ export function machineShareStarts(rows: readonly Record<string, unknown>[], tas
   return starts;
 }
 
-/** INVARIANT the-share-never-grants-eligibility: `ordered` is already the eligible set, and only its order changes. */
-function applyMachineShare(ordered: Task[], opts: NextRunnableOpts): Task[] {
+/** INVARIANT the-share-never-grants-eligibility: `ordered` is already the eligible set, and only its order changes.
+ *  W1-T16812: a `closed` record (W1-T16030) can never start, so it is filtered out before the pick is chosen. */
+function applyMachineShare(ordered: Task[], opts: NextRunnableOpts, closed: ReadonlySet<string>): Task[] {
   const input = opts.machineShare;
   if (input === undefined || input.starts === undefined) return ordered;
   const staleMs = input.queueJudgeStaleMs;
@@ -483,7 +484,8 @@ function applyMachineShare(ordered: Task[], opts: NextRunnableOpts): Task[] {
   const machineStarts = starts.filter((s) => s.authorClass === "machine").length;
   if (starts.length > 0 && machineStarts / starts.length >= MACHINE_DISPATCH_SHARE) return ordered;
   const resumable = opts.resumableTaskIds ?? new Set<string>();
-  const machine = ordered.filter((t) => t.author_class === "machine" && !resumable.has(t.id));
+  const startable = ordered.filter((t) => !closed.has(t.id));
+  const machine = startable.filter((t) => t.author_class === "machine" && !resumable.has(t.id));
   const age = (t: Task) => opts.dispatchValueContext?.costOfDelayInputsByTaskId?.get(t.id)?.filing_age_ms;
   const dated = machine.filter((t) => age(t) !== undefined);
   const pick = dated.length > 0 ? dated.reduce((a, b) => (age(b)! > age(a)! ? b : a))
@@ -533,9 +535,10 @@ function readyWait(nowMs: number, readySince: number | undefined): number | null
 
 /** INVARIANT holds-still-hold: `ordered` is already the eligible set. Expedited tasks move to the front in their own
  *  order, after any resumable lead, up to the lanes the share leaves; the ones past it sit this pass out, so the
- *  ordinary queue keeps a lane when the target allows it. At one lane an expedited start can yield the next turn. */
-function applyExpediteLane(ordered: Task[], limit: number, inFlight: readonly Task[], opts: NextRunnableOpts):
-  { ordered: Task[]; lane?: Omit<ExpeditedStart, "reason"> } {
+ *  ordinary queue keeps a lane when the target allows it. At one lane an expedited start can yield the next turn.
+ *  W1-T16812: neither side of a yield is a `closed` record (W1-T16030), which can never start. */
+function applyExpediteLane(ordered: Task[], limit: number, inFlight: readonly Task[], opts: NextRunnableOpts,
+  closed: ReadonlySet<string>): { ordered: Task[]; lane?: Omit<ExpeditedStart, "reason"> } {
   const inFlightIds = new Set(inFlight.map((t) => t.id));
   const expedited = ordered.filter((t) => !inFlightIds.has(t.id) && expediteReason(t) !== undefined);
   if (expedited.length === 0) return { ordered };
@@ -552,9 +555,9 @@ function applyExpediteLane(ordered: Task[], limit: number, inFlight: readonly Ta
   ];
   const lane = { lanes, share, expedited_in_flight: running };
   if (share >= lanes && opts.previousStartExpedited && admitted.size > 0) {
-    const ordinary = kept.find(t => !inFlightIds.has(t.id) && !admitted.has(t));
-    if (ordinary !== undefined) {
-      const head = expedited[0]!;
+    const head = expedited.find(t => admitted.has(t) && !closed.has(t.id));
+    const ordinary = kept.find(t => !inFlightIds.has(t.id) && !admitted.has(t) && !closed.has(t.id));
+    if (head !== undefined && ordinary !== undefined) {
       const nowMs = (opts.clock ?? systemClock).now();
       const expeditedWait = readyWait(nowMs, opts.readySinceById?.get(head.id));
       const ordinaryWait = readyWait(nowMs, opts.readySinceById?.get(ordinary.id));
@@ -988,23 +991,41 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
   if (limit <= 0) return [];
   const inFlight = opts.inFlight ?? [];
   const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts);
-  const expedite = applyExpediteLane(ordered, limit, inFlight, opts);
+  const expedite = applyExpediteLane(ordered, limit, inFlight, opts, closed);
   const observedByTask = opts.observedByTask ?? NO_OBSERVED_SCOPE;
   // W1-T16030: origin/main's pack at the same lane budget, so every queued pick is unchanged; an eligible closed
   // record keeps the lane and the overlap it held there, through the caller's partition, and is withheld from dispatch.
   const packed = packDisjointFirst(expedite.ordered, limit, observedByTask, inFlight, opts);
   const collected = packed.filter((t) => !closed.has(t.id));
+  const withheld = withholdClosedPicks(packed, closed, inFlight, observedByTask);
+  // W1-T16812 (operator ruling 2026-12-12): W1-T16030's picks stand whenever any is left. When a closed record's slot
+  // is all that left the pass empty, the order is packed again with its closed records removed.
+  const picks = withheld.length === 0 && collected.length < packed.length
+    ? packWithoutClosed(expedite.ordered, closed, limit, observedByTask, inFlight, opts) : withheld;
+  const observed = [...collected, ...picks.filter((t) => !collected.includes(t))];
   // W1-T2397: observe, then dispatch anyway — the same placement `nextRunnable` uses, one level over,
   // so it cannot alter the batch. This is the DAEMON's selector: `runDaemon` calls this one.
-  for (const t of collected) observeOpenSibling(t, opts);
+  for (const t of observed) observeOpenSibling(t, opts);
   const lane = expedite.lane;
   if (lane !== undefined) {
-    for (const t of collected) {
+    for (const t of observed) {
       const reason = expediteReason(t);
       if (reason !== undefined) opts.onExpedited?.(t, { reason, ...lane });
     }
   }
-  return withholdClosedPicks(packed, closed, inFlight, observedByTask);
+  return picks;
+}
+
+/** W1-T16812: the pack of `ordered` less its closed records, when one of them could start now (disjoint from every
+ *  in-flight task), else []. Only the backfill estimates are passed on: the first pack already wrote its rows. */
+function packWithoutClosed(
+  ordered: readonly Task[], closed: ReadonlySet<string>, limit: number, observedByTask: ObservedScopeByTask,
+  inFlight: readonly Task[], opts: NextRunnableOpts,
+): Task[] {
+  const inFlightIds = new Set(inFlight.map((t) => t.id));
+  const open = ordered.filter((t) => !closed.has(t.id));
+  const startable = open.some((t) => !inFlightIds.has(t.id) && isDisjointFromEvery(inFlight, t, observedByTask));
+  return startable ? packDisjointFirst(open, limit, observedByTask, inFlight, { priorityBackfill: opts.priorityBackfill }) : [];
 }
 
 /** W1-T16030: the picks a caller may partition once the eligible closed records are withheld. `picks` is origin/main's
@@ -1059,7 +1080,7 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
     }
   }
   const context = redealFanoutOver(opts.dispatchValueContext, new Set(eligible.map((t) => t.id)));
-  const ordered = applyMachineShare(dispatchOrder(eligible, context, opts.resumableTaskIds), opts);
+  const ordered = applyMachineShare(dispatchOrder(eligible, context, opts.resumableTaskIds), opts, closed);
   opts.onEligibleOrdered?.(ordered, context);
   return { ordered, closed };
 }
