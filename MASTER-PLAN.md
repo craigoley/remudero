@@ -3342,6 +3342,15 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 - record-location W1-T13380 (W1-T14357): the question was raised by the follow-up of run W1-T13380-1795347667660. No task record for W1-T13380 landed: no `plan/tasks.d/*T13380*` file exists at any ref, `plan/tasks.yaml` has no such `- id:`, and `git log --all -S'T13380' -- plan` finds nothing.
   - t13380-search-keys: the searched id is "W1-T13380" and the run whose follow-up raised the question is "W1-T13380-1795347667660".
   - t13380-criteria-live-in-code: the id is carried only by commit 9c6614b1f6 (PR #20750, trailer `Remudero-Task: W1-T13380`), whose body holds the criteria (a reviewer start failure is retried once at the current head; a repeating start failure at the same head, body and reviewer code is held and escalated), plus `src/cli/commands/review.ts`, `src/lib/ledger.ts`, `src/lib/sweep.ts` and `test/review/a-review-that-fails-to-start-is-retried-and-does-not-stay-pending.test.ts`. No alternate-named record was found, and none is invented here.
+  - t13380-body-criteria (W1-T16777): verbatim from the body of commit 9c6614b1f6 (`git show -s --format=%B 9c6614b1f6`):
+    > - When a review ends review.semantic_incomplete because its reviewer could not
+    >   start (a spawn error such as a source checkout that does not match the head),
+    >   the next pass admits one review of the current head, and the pending status
+    >   does not stand on a head no review is running for.
+    > - invariant:a-repeating-start-failure-is-still-held: the same start failure at
+    >   the same head, body and reviewer code twice is held and escalated once as
+    >   W1-T13193 does for a setup refusal, never retried without bound.
+  - t13380-pr-20750-state (W1-T16777): merged; head sha b5588b920049634d77dcda0ca33c4dd4f5200cf2 (`git ls-remote origin 'refs/pull/20750/*'`, 2026-12-13); merge commit 9c6614b1f67b8e0b377452056cff1cda23153bab is an ancestor of origin/main at 75fb40a2b3, committed 2026-11-24T21:37:33Z. The GitHub pulls API read was refused this run by the gh cadence floor (W1-T3275), so state `merged` rests on the merge commit's ancestry, not on an API response read in this run.
 - record-location W1-T15571 (W1-T16714): unchecked. W1-T15571 ops-catalog read at craigoley/remudero-ops origin/main failed: `git ls-remote https://github.com/craigoley/remudero-ops HEAD` from this host returned "could not read Username" (no credentials), so no commit was read and no blob path is known. Unreadable is not absent: the catalog may well hold the record.
   - t15571-public-reads: `plan/tasks.d/*T15571*` does not exist and `plan/tasks.yaml` has no such `- id:` at 48d3239ec1; the id is credited gate-side as PR #22013 (banked queue, `docs/ORIENTATION.md`). No record is invented here. `taskRecordPath` reads only the public plan, so it cannot see an ops-only record.
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
