@@ -425,6 +425,7 @@ import {
   isScannerBlockerCandidate,
   mergesDirectlyAsPlanPr,
   paceGhEntry,
+  readingEveryCheckRunAttempt,
   type GhApiFetcher,
   type GhCallPacer,
   type CodeqlHeadAlert,
@@ -3428,9 +3429,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     }
     return { checks: required, complete: !protectionUnknown && rules !== undefined };
   };
-  const readCiGateRollup = async (pr: OpenPrView, read = readJsonImpl): Promise<RollupCheckEntry[] | undefined> => {
+  const readCiGateRollup = async (pr: OpenPrView, opts: CiGateRollupReadOptions = {}, read = readJsonImpl):
+    Promise<RollupCheckEntry[] | undefined> => {
     try {
-      return await restRollupFor(owner, repo, pr.headSha, read);
+      // W1-T14053: only a caller that judges superseded attempts asks for every attempt; the default read is newest-only.
+      return await restRollupFor(owner, repo, pr.headSha,
+        opts.allAttempts === true ? readingEveryCheckRunAttempt(owner, repo, pr.headSha, read) : read);
     } catch (e) {
       log("sweep.ci_gate_rollup.error", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String(e) });
       return undefined;
@@ -6223,7 +6227,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (checkoutHead !== resumeCi.handoff.headSha)
             return "CI handoff checkout does not contain the handed-off head";
           const [rollup, protection] = await Promise.all([
-            readCiGateRollup(pr, args => readJsonImpl(args, { fresh: true })),
+            readCiGateRollup(pr, {}, args => readJsonImpl(args, { fresh: true })),
             readPrBaseRequiredChecks(pr, live.base),
           ]);
           const required = protection?.checks.keys();
@@ -19525,6 +19529,12 @@ export function reviewOnlyStandDownReason(scope: LightPassScopeName): string {
   return `review-only ${scope} pass: repair lanes closed until ${LIGHT_PASS_SCOPE_ENDS[scope]}`;
 }
 
+/** W1-T14053 — how {@link SweepDeps.readCiGateRollup} reads: `allAttempts` lists every attempt of each check on the
+ *  head, where the default lists only each check's newest run. */
+export interface CiGateRollupReadOptions {
+  allAttempts?: boolean;
+}
+
 export interface SweepDeps {
   conflictGardenRepository?: {
     prPrefix: string;
@@ -19839,7 +19849,8 @@ export interface SweepDeps {
    *  blocked-fixable disposition acts, never the snapshot this pass started from:
    *  {@link staleCiGateTransition} must compare against a sibling's CURRENT latest attempt. NOT a
    *  field on `OpenPrView`, whose producer literal would be wrong for a freshly-read value. */
-  readCiGateRollup?: (pr: OpenPrView) => (RollupCheckEntry[] | undefined) | Promise<RollupCheckEntry[] | undefined>;
+  readCiGateRollup?: (pr: OpenPrView, opts?: CiGateRollupReadOptions) =>
+    (RollupCheckEntry[] | undefined) | Promise<RollupCheckEntry[] | undefined>;
   /** W1-T5979: ci-gate's REQUIRED list, which a timeout's rollup-sourced not-ready list is filtered
    *  to; `[]` is the reader's unreadable answer. Omitted, that list is the unfiltered rollup. */
   readCiGateRequired?: () => readonly string[];
@@ -35414,7 +35425,7 @@ export async function runArmedRatchetRejudge(
 /**
  * W1-T14053 — A BLOCKED HEAD HELD ONLY BY SUPERSEDED FAILED RUNS GETS ONE BRANCH REFRESH. Each open, non-draft PR the
  * sweep reads as all-green with a passing review, yet GitHub reports `blocked`, is judged by
- * {@link supersededRedRefreshDecision} against a fresh rollup; a `refresh` answer requests one update-branch through
+ * {@link supersededRedRefreshDecision} against a fresh rollup of every attempt; a `refresh` answer requests one update-branch through
  * the shared writer (`via: sweep:superseded-red` on its `branch.update_requested` row). The once-per-head bound is the
  * `sweep.update_branch.attempted` row ({@link refreshSpentHeads}), so a head that stays blocked afterwards is left to
  * the paths that escalate it today. Returns the PRs it refreshed.
@@ -35439,7 +35450,7 @@ export async function runSupersededRedRefresh(
     if (spent.has(`${pr.prNumber}@${pr.headSha}`)) continue;
     let rollup: RollupCheckEntry[] | undefined;
     try {
-      rollup = await readCiGateRollup(pr);
+      rollup = await readCiGateRollup(pr, { allAttempts: true }); // the default read lists only each check's newest run
     } catch {
       continue; // an unreadable rollup refreshes nothing; the next pass reads it again
     }

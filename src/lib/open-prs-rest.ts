@@ -92,9 +92,42 @@ export function runGhReadSteps<R>(steps: GhReadSteps<R>): R {
 }
 
 /** Check-runs for a head SHA. GitHub can return multiple same-name runs on this endpoint,
- *  including runs whose start timestamps are identical. Consumers must select the latest id. */
-export function checkRunsRestArgs(owner: string, repo: string, sha: string): string[] {
-  return ["api", `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100`];
+ *  including runs whose start timestamps are identical. Consumers must select the latest id.
+ *  With no filter GitHub lists only each check's newest run; `allAttempts` asks for every attempt
+ *  (W1-T14053), and `page` names a later page of that listing. */
+export function checkRunsRestArgs(owner: string, repo: string, sha: string,
+  opts: { allAttempts?: boolean; page?: number } = {}): string[] {
+  const filter = opts.allAttempts === true ? "&filter=all" : "";
+  const page = opts.page !== undefined && opts.page > 1 ? `&page=${opts.page}` : "";
+  return ["api", `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100${filter}${page}`];
+}
+
+/** W1-T14053: at most this many pages of every check-run attempt are read for one head. */
+const CHECK_RUN_ATTEMPT_PAGES = 10;
+
+/**
+ * W1-T14053 — `read` with this head's default check-runs request answered from EVERY attempt, page by page; every
+ * other request passes through unchanged. A rollup reader driven by it keeps every older attempt of a check that
+ * a later run superseded, which the default newest-only listing drops. A listing shorter than its `total_count`
+ * throws: a partial set of attempts is unreadable, never a rollup.
+ */
+export function readingEveryCheckRunAttempt<O>(owner: string, repo: string, sha: string,
+  read: (args: string[], readOpts?: O) => unknown): (args: string[], readOpts?: O) => Promise<unknown> {
+  const newestOnly = checkRunsRestArgs(owner, repo, sha)[1];
+  return async (args, readOpts) => {
+    if (args.length !== 2 || args[1] !== newestOnly) return read(args, readOpts);
+    const runs: RestCheckRun[] = [];
+    for (let page = 1; page <= CHECK_RUN_ATTEMPT_PAGES; page += 1) {
+      const listing = await read(checkRunsRestArgs(owner, repo, sha, { allAttempts: true, page }), readOpts) as
+        { total_count?: number; check_runs?: RestCheckRun[] } | undefined;
+      const batch = listing?.check_runs ?? [];
+      runs.push(...batch);
+      const total = listing?.total_count;
+      if (typeof total !== "number" || runs.length >= total) return { total_count: total ?? runs.length, check_runs: runs };
+      if (batch.length === 0) break;
+    }
+    throw new Error(`check-run attempts for ${sha}: read ${runs.length}, fewer than GitHub's total_count`);
+  };
 }
 
 /** The COMBINED commit status for a head SHA — where `remudero-review` (a commit status, not a
