@@ -230,9 +230,13 @@ test("the default namespace probe reads the real namespace init", { skip: proces
   assert.equal(evidence.coverage, "pid-namespace-ended");
   // W1-T12890: a stacked /proc (e.g. bubblewrap over the outer /proc) is ambiguous, so only a verified view compares.
   const refused = verifyProcfsView(readProcfsView());
-  if (refused !== undefined) {
+  let initNamespace: string | undefined;
+  try { initNamespace = readlinkSync("/proc/1/ns/pid"); } catch { /* PID 1 may be unreadable to this runner. */ }
+  if (refused !== undefined || initNamespace !== readlinkSync("/proc/self/ns/pid")) {
     assert.equal(evidence.state, "unknown", evidence.reason);
-    assert.equal(evidence.reason, `procfs view unproven: ${refused}`);
+    if (refused !== undefined) assert.equal(evidence.reason, `procfs view unproven: ${refused}`);
+    else if (initNamespace === undefined) assert.match(evidence.reason, /observation unreadable: .*(EACCES|EPERM)/);
+    else assert.match(evidence.reason, /pid 1 namespace does not match waiter and record/);
     return;
   }
   assert.equal(evidence.state, "live");

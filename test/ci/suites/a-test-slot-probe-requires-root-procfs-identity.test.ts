@@ -233,13 +233,17 @@ test("W1-T12890: the default seam reads this host's real procfs view", { skip: p
   const start = raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[19]!;
   const evidence = probeRecordedPidNamespace(holder({ bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
     pidNs: readlinkSync("/proc/self/ns/pid"), processStart: `proc:${start}` }));
+  let initNamespace: string | undefined;
+  try { initNamespace = readlinkSync("/proc/1/ns/pid"); } catch { /* PID 1 may be unreadable to this runner. */ }
   // The real view decides the route: a single verified procfs root compares this namespace's own init (live);
-  // a stacked or otherwise refused root (e.g. bubblewrap over /proc) stays unknown with the verifier's reason.
-  if (refused === undefined) {
+  // an unreadable PID 1 identity or a stacked/refused root stays unknown.
+  if (refused === undefined && initNamespace === readlinkSync("/proc/self/ns/pid")) {
     assert.equal(evidence.state, "live", evidence.reason);
   } else {
     assert.equal(evidence.state, "unknown", evidence.reason);
-    assert.equal(evidence.reason, `procfs view unproven: ${refused}`);
+    if (refused !== undefined) assert.equal(evidence.reason, `procfs view unproven: ${refused}`);
+    else if (initNamespace === undefined) assert.match(evidence.reason, /observation unreadable: .*(EACCES|EPERM)/);
+    else assert.match(evidence.reason, /pid 1 namespace does not match waiter and record/);
   }
   // This host's real mountinfo, re-stacked under a second procfs at /proc, is refused on its default view.
   const restacked = `${real.mountinfo}999999 1 0:999 / /proc rw - proc proc rw\n`;
