@@ -944,6 +944,12 @@
       "grepHint": "W1-T9157 ratification documentation placeholder"
     },
     {
+      "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
+      "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
+      "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
+      "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
