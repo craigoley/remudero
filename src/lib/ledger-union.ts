@@ -124,12 +124,15 @@ async function* countedBytes(input: AsyncIterable<Buffer>, onChunk: (bytes: numb
  * NDJSON rows from a byte stream, split on LF only (a CR before it is dropped): `node:readline` also
  * breaks on U+2028/U+2029 (Node 24), splitting a valid row into two damaged ones.
  */
+const detachLine = (text: string): string => (text.length < 13 ? text : JSON.parse(JSON.stringify(text)) as string);
+
 export async function* ndjsonLines(input: AsyncIterable<Buffer | string>, maxRowBytes = Infinity,
   rowLimitError: () => Error = () => new RangeError("ledger-row-byte-bound"),
   /** W1-T14473: given, a row over `maxRowBytes` (up to its LF) is dropped and reported, not the end of the stream. */
   onOversizedRow?: () => void): AsyncGenerator<string> {
   const decoder = new StringDecoder("utf8");
-  let pending = "";
+  let carry: Buffer | undefined;
+  let pending: string | undefined;
   let discarding = false;
   const line = (text: string): string => (text.endsWith("\r") ? text.slice(0, -1) : text);
   const oversized = (): void => {
@@ -137,22 +140,47 @@ export async function* ndjsonLines(input: AsyncIterable<Buffer | string>, maxRow
     onOversizedRow();
   };
   for await (const chunk of input) {
+    if (pending === undefined && typeof chunk !== "string") {
+      const buf = carry === undefined ? chunk : Buffer.concat([carry, chunk]);
+      let start = 0;
+      for (let newline = buf.indexOf(0x0a, start); newline >= 0; newline = buf.indexOf(0x0a, start)) {
+        if (discarding) discarding = false;
+        else {
+          const text = buf.toString("utf8", start, newline);
+          if (text.length * 2 > maxRowBytes) oversized();
+          else yield line(text);
+        }
+        start = newline + 1;
+      }
+      const rest = buf.subarray(start);
+      carry = discarding || rest.length === 0 ? undefined : Buffer.from(rest);
+      if (carry !== undefined && carry.length * 2 > maxRowBytes && new StringDecoder("utf8").write(carry).length * 2 > maxRowBytes) {
+        oversized();
+        discarding = true;
+        carry = undefined;
+      }
+      continue;
+    }
+    if (pending === undefined) {
+      pending = carry === undefined ? "" : decoder.write(carry);
+      carry = undefined;
+    }
     pending += typeof chunk === "string" ? chunk : decoder.write(chunk);
     let start = 0;
     for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n", start)) {
       if (discarding) discarding = false;
       else if ((newline - start) * 2 > maxRowBytes) oversized();
-      else yield line(pending.slice(start, newline));
+      else yield detachLine(line(pending.slice(start, newline)));
       start = newline + 1;
     }
     pending = pending.slice(start);
     if (!discarding && pending.length * 2 > maxRowBytes) { oversized(); discarding = true; }
     if (discarding) pending = "";
   }
-  pending += decoder.end();
+  const tail = pending === undefined ? (carry === undefined ? "" : decoder.write(carry)) + decoder.end() : pending + decoder.end();
   if (discarding) return;
-  if (pending.length * 2 > maxRowBytes) { oversized(); return; }
-  if (pending) yield line(pending);
+  if (tail.length * 2 > maxRowBytes) { oversized(); return; }
+  if (tail) yield pending === undefined ? line(tail) : detachLine(line(tail));
 }
 
 export interface LedgerGrepFsDeps {

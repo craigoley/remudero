@@ -1393,6 +1393,8 @@
   ],
   "recordOnly": {
     "ci-friction.gardener_failed": "The shadow garden records its unreadable-ledger failure for operator diagnosis and retries on a later pass; nothing reads this diagnostic row.",
+    "ci-friction.own_red_dropped": "W1-T13525: records the cause, PRs, and reached paths when every red round was its own PR's change; the decision is complete in the pass and nothing reads this audit receipt.",
+    "ci-friction.own_red_unread": "W1-T13525: records unreadable PR diff evidence while keeping those rounds priced; the decision is complete in the pass and nothing reads this audit receipt.",
     "ci-friction.pass": "An audit row for the operator (W1-T13989): it counts the units a ci-friction pass resumed from its journal and the units it ran fresh; nothing decides on it.",
     "ci-friction.plan_destination": "W1-T13430: one row per pass on a host whose plan destination takes tasks, naming whether the destination catalog was read (tasks added, duplicate ids, a degraded fetch) or was unreadable so the pass drafted nothing; the decision itself is taken from the plan state in the same pass, and nothing reads this diagnostic row.",
     "ci-friction.stage": "W1-T14677: one timing row per ci-friction inventory stage, for the operator to see where a long pass spent its time; nothing decides on it",
@@ -1442,6 +1444,7 @@
     "plan.ops_landing": "W1-T14642: an audit row for the operator naming the ops landing PR and how many records landed, waited or were refused; the PR carries the state, so nothing re-reads the row.",
     "plan.ops_landing_failed": "W1-T14642: a diagnostic for a failed ops landing with its error; the next pass retries the landing, so nothing re-reads the row.",
     "plan.ops_landing_skipped": "W1-T14642: an audit row naming why an ops landing was not attempted (no named plan destination); nothing decides on it.",
+    "plan.ops_trailers_unreadable": "W1-T16794: a diagnostic that the ops checkout's trailer history could not be read at the pin; the pass proposes no ops-repo completion and the next pass reads again, so nothing re-reads the row.",
     "plan.reconcile.reverted_requeue": "An audit row for each shard the plan reconcile re-queues after a revert or a remove-credit override; the landing PR and the projection carry the state, so nothing re-reads the row.",
     "plan.reservations_unreadable": "W1-T14642: a diagnostic that the reservation ref read failed; the gardener treats the reservations as unknown and the next pass reads again, so nothing re-reads the row.",
     "product_plan.checkout_left": "W1-T14723: an audit row naming why a product re-plan's checkout was left behind the live head; the refusal body carries the same reason to the Console",

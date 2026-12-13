@@ -156,6 +156,16 @@ const CHMOD_REMEDY =
  */
 const DECLARED: readonly Declared[] = [
   {
+    kind: "chmod", file: "a-proof-home-that-holds-a-read-only-tree-is-removed.test.ts", key: "0o444", count: 1,
+    reason: "W1-T13819: real read-only seed files reproduce a killed proof's leftover tree; teardown restores modes.",
+  },
+  {
+    kind: "chmod", file: "a-proof-home-that-holds-a-read-only-tree-is-removed.test.ts", key: "0o555", count: 3,
+    reason:
+      "W1-T13819: read-only directories reproduce proof debris and a parent that prevents removal. " +
+      "Parent-denial assertions explicitly skip uid 0, which bypasses permissions; teardown restores modes.",
+  },
+  {
     kind: "chmod", file: "routing/model-canary-private-replay.cli.test.ts", key: "0o600", count: 3,
     reason:
       "The replay fixtures create private JSON/SQLite inputs and restore the supported owner mode " +

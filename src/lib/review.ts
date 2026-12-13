@@ -48,7 +48,7 @@ import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { isFullReviewerCodeSha, probeReviewerCodeFreshnessAsync } from "./self-sync.js";
 import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
-import { makeTempDir } from "./tmp.js";
+import { makeTempDir, removeOwnedTree } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
 import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
@@ -2917,7 +2917,10 @@ function literalNodeTestCommand(command: string, args: readonly string[], home: 
 function prepareProofChild(command: string, args: readonly string[], cwd: string, vitestSlot?: TestSlotLease): PreparedProofChild {
   if (!existsSync(cwd)) throw new ProofCwdMissingError(cwd);
   const home = makeTempDir("proof-home");
-  const cleanup = () => rmSync(home, { recursive: true, force: true });
+  const cleanup = () => {
+    const result = removeOwnedTree(home);
+    if (!result.ok) process.emitWarning(result.reason);
+  };
   const env = proofChildEnv(home);
   try {
     const literal = command === "node" ? literalNodeTestTarget(args) : undefined;

@@ -121,6 +121,8 @@ const TASK_FILES_REFUSAL_MEMORY_MAX = 2_048;
 /** W1-T14748: the plan destination's own gate; its failed job log names each file it refuses as "<path>: <finding>". */
 const DESTINATION_GATE_CHECK = "ops-gate";
 const DESTINATION_GATE_RULE = "destination-gate";
+/** W1-T16849: the one remembered rule whose verdict depends on the input's proof as well as its bytes. */
+const PROOF_DISCRIMINATION_RULE = "proof-discrimination";
 const TASK_FILES_LANDING_BRANCH = "task-files-landing";
 const TASK_FILES_LANDING_PR_TITLE = "chore(plan): land pending edits of task files";
 /** W1-T15077: where a failed ops-task review's findings land in the private plan repository, one file per head. */
@@ -2992,6 +2994,8 @@ export interface RememberedRecordRefusal {
   failures: PlanPrPreflightResult["failures"];
   /** W1-T14748: the refusal's text when no preflight finding carries it. */
   reason?: string;
+  /** W1-T16849: the proof a proof-discrimination refusal was judged under; its verdict holds only for that proof. */
+  proof?: string;
   first_refused_at: string;
 }
 
@@ -3007,10 +3011,15 @@ function readRefusalMemory(stateRoot: string): Record<string, RememberedRecordRe
   }
 }
 
-/** W1-T13987: the refusal remembered for these bytes at `relPath`, or undefined when the preflight must run. */
-export function rememberedRecordRefusal(stateRoot: string, relPath: string, blob: string): RememberedRecordRefusal | undefined {
+/**
+ * W1-T13987: the refusal remembered for these bytes at `relPath`, or undefined when the preflight must run.
+ * W1-T16849: a proof-discrimination verdict judged the proof, not only the bytes, so given the input's `proof` it answers
+ * only for the proof it was refused under; an entry stored before proofs were kept names none, and its preflight runs.
+ */
+export function rememberedRecordRefusal(stateRoot: string, relPath: string, blob: string, proof?: string): RememberedRecordRefusal | undefined {
   const known = readRefusalMemory(stateRoot)[blob];
-  return known !== undefined && known.path === relPath && Array.isArray(known.rules) && known.rules.length > 0 && Array.isArray(known.failures) ? known : undefined;
+  if (known === undefined || known.path !== relPath || !Array.isArray(known.rules) || known.rules.length === 0 || !Array.isArray(known.failures)) return undefined;
+  return proof !== undefined && known.rules.includes(PROOF_DISCRIMINATION_RULE) && known.proof !== proof ? undefined : known;
 }
 
 /**
@@ -3227,16 +3236,19 @@ function* taskFilesLandingSteps(
     type Tested = { relPath: string; blob: string; claim: string; proof: string };
     const verdictOf = function* (files: readonly Tested[]): Generator<LandingAsk, PlanPrPreflightResult, AskReply> {
       const treeSha = yield* treeOf(files);
-      if (greenTaskFileTrees.has(treeSha)) return { ok: true, failures: [], unreadable: [] };
-      const known = refusedPlanPrTrees.get(treeSha);
+      const body = taskFilesPrBody(files);
+      // W1-T16849: the verdict judges the body's proofs as well as the tree, so it is known only for both.
+      const key = `${treeSha}\n${body}`;
+      if (greenTaskFileTrees.has(key)) return { ok: true, failures: [], unreadable: [] };
+      const known = refusedPlanPrTrees.get(key);
       if (known) return known;
       const commitSha = yield* commitOf(treeSha, files.map((f) => f.relPath));
-      const verdict = (yield { commitSha, pr: { title: kind.prTitle, body: taskFilesPrBody(files), headRef: kind.branch } }) as PlanPrPreflightResult;
+      const verdict = (yield { commitSha, pr: { title: kind.prTitle, body, headRef: kind.branch } }) as PlanPrPreflightResult;
       planPrPreflightAllows(verdict, { lane, branch: kind.branch, log: opts.log });
-      if (!verdict.ok) refusedPlanPrTrees.set(treeSha, verdict);
+      if (!verdict.ok) refusedPlanPrTrees.set(key, verdict);
       else if (verdict.timedOut === undefined) {
         if (greenTaskFileTrees.size > 256) greenTaskFileTrees.clear();
-        greenTaskFileTrees.add(treeSha);
+        greenTaskFileTrees.add(key);
       }
       return verdict;
     };
@@ -3388,7 +3400,7 @@ function* taskFilesLandingSteps(
         continue;
       }
       // W1-T13987: bytes whose own fault a preflight already refused are refused from memory, across a restart and a move of main.
-      const remembered = rememberedRecordRefusal(stateRoot, relPath, blob);
+      const remembered = rememberedRecordRefusal(stateRoot, relPath, blob, proof);
       if (remembered !== undefined) {
         yield* refuse(remembered.reason ?? refusalText(remembered.failures), {
           ...(remembered.failures.length > 0 ? { failures: remembered.failures } : {}), mainSha: yield* freshMain(), mainRed: false, rules: remembered.rules, remembered_at: remembered.first_refused_at,
@@ -3402,7 +3414,7 @@ function* taskFilesLandingSteps(
           ? undefined : recordIntrinsicRules(verdict.failures, { content, proof }, base.failures);
         if (rules !== undefined) {
           const first_refused_at = (opts.clock ?? systemClock).iso();
-          rememberRecordRefusal(stateRoot, { path: relPath, blob, rules, failures: verdict.failures, first_refused_at });
+          rememberRecordRefusal(stateRoot, { path: relPath, blob, rules, failures: verdict.failures, proof, first_refused_at });
           for (const rule of rules) {
             opts.log?.("task_files_landing.refusal_remembered", { path: relPath, blob, rule, lane, failures: verdict.failures.filter((f) => f.check === rule) });
           }

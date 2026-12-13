@@ -64,10 +64,11 @@ test("W1-T9443: a synchronous shard read failure reports the path and cause", (t
   const { registryPath, shardDir } = seedRegistry(["A"]);
   const shardPath = join(shardDir, readdirSync(shardDir)[0]!);
   const cause = Object.assign(new Error("permission denied"), { code: "EACCES" });
-  const originalReadFileSync = fs.readFileSync;
-  const readSpy = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+  // The shard is opened once and its key and bytes read from that descriptor, so the failure is injected at the open.
+  const originalOpenSync = fs.openSync;
+  const readSpy = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
     if (args[0] === shardPath) throw cause;
-    return originalReadFileSync(...args);
+    return originalOpenSync(...args);
   });
 
   assert.throws(() => loadProposalRegistry(registryPath), {
