@@ -1515,3 +1515,87 @@ test("W1-T13796: the selector still selects every suite it selected before the r
   }
   assert.ok(selectSyncGitLeaf("src/run-task.ts", files).suites.includes(importer));
 });
+
+const serveSuite = "test/serve.test.ts";
+const serveInboxEdges = [
+  "src/lib/inbox.ts",
+  "test/a-decline-can-be-taken-back.test.ts",
+  "test/a-drafted-absence-proof-is-refused-at-the-ratify-floor.test.ts",
+  "test/a-drafted-task-is-linted-with-the-push-floors-repo-facts.test.ts",
+  "test/a-drafted-task-raised-to-risk-high-declares-its-band.test.ts",
+  "test/a-failed-approve-tears-down-only-the-worktree-it-added.test.ts",
+  "test/a-joining-approve-cuts-its-own-worktree.test.ts",
+  "test/a-placeholder-draft-never-reaches-a-ratify-pr.test.ts",
+  "test/a-ratification-draft-is-refused-before-it-reaches-ci.test.ts",
+  "test/a-ratification-draft-names-only-paths-the-tree-holds.test.ts",
+  "test/a-ratified-follow-up-carries-its-own-words.test.ts",
+  "test/a-retired-tasks-proposal-cannot-be-ratified.test.ts",
+  "test/adoption-debt-becomes-a-proposal.test.ts",
+  "test/an-inbox-draft-is-linted-with-the-plan-pr-preflights-options.test.ts",
+  "test/an-inbox-gardener-retires-only-proven-terminal-asks.test.ts",
+  "test/approvals-land-in-one-pull-request.test.ts",
+  "test/approve-files-a-shard-not-the-monolith.test.ts",
+  "test/board-review-proposal-lifecycle.test.ts",
+  "test/console-read-routes-share-the-serve-plan.test.ts",
+  "test/every-lane-locks-its-worktree-before-adding-it.test.ts",
+  "test/github-transport.test.ts",
+  "test/inbox-approve-mint.test.ts",
+  "test/inbox-approve.test.ts",
+  "test/inbox-deps-unobservable.test.ts",
+  "test/inbox-registry-atomic.test.ts",
+  "test/inbox.test.ts",
+  "test/inbox/inbox-feedback-response-causal-link.test.ts",
+  "test/legacy-board-review-proposals-can-retire.test.ts",
+  "test/live-write-guard-command-sites.test.ts",
+  "test/panel-graph.test.ts",
+  "test/proof-debt-becomes-a-proposal.test.ts",
+  "test/the-console-inbox-can-decline-a-proposal.test.ts",
+  "test/the-draft-lint-refuses-a-directory-as-a-files-entry.test.ts",
+  "test/the-inbox-is-classified-once-per-change.test.ts",
+];
+
+function serveInboxInput(): AffectedSuitesInput {
+  const files = new Map([serveSuite, ...serveInboxEdges].map((path) => [
+    path,
+    readFileSync(join(REPO_ROOT, path), "utf8"),
+  ]));
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T14379: the selector covers the recorded suite for every recorded edge", () => {
+  const input = serveInboxInput();
+  for (const edge of serveInboxEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.narrow?.includes(serveSuite), `${edge} must select ${serveSuite} in narrow`);
+  }
+  const unrelated = selectAffectedSuites(["src/a.ts"], input);
+  assert.ok(!unrelated.narrow?.includes(serveSuite));
+});
+
+test("W1-T14379: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = serveInboxInput();
+  for (const edge of serveInboxEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [serveSuite], { [serveSuite]: "failed" });
+    assert.deepEqual(failures, [{ file: serveSuite, floor: "selected", narrow: "selected", retry: "failed" }], edge);
+  }
+});
+
+test("W1-T14379: the selector still selects every suite it selected before the repair", () => {
+  const input = serveInboxInput();
+  // With the target absent, the repair is inactive while the other selection rules still run.
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(serveSuite);
+  const priorInput = { ...input, files: priorFiles };
+  const withServe = (suites: readonly string[]) => [...new Set([...suites, serveSuite])].sort();
+  for (const edge of serveInboxEdges) {
+    const prior = selectAffectedSuites([edge], priorInput);
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(prior.fullRun, false, edge);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(prior.narrow, edge);
+    assert.deepEqual(selection.suites, withServe(prior.suites), `${edge} must preserve its floor selection`);
+    assert.deepEqual(selection.narrow, withServe(prior.narrow), `${edge} must preserve its narrow selection`);
+  }
+});

@@ -158,6 +158,7 @@ async function withDependencyCreditFixture(
 
 async function withPreparedOfflineTransformCache(
   t: TestContext, run: (cache: string, first: DependencyCreditFixture) => void | Promise<void>,
+  coverageDirectory?: string,
 ): Promise<void> {
   await withTempDir("offline-lint-transform-cache-control", async scratch => {
     const cache = tsxCachePath(scratch);
@@ -165,12 +166,14 @@ async function withPreparedOfflineTransformCache(
     mkdirSync(cache);
     mkdirSync(home);
     await withDependencyCreditFixture(t, async first => {
+      if (coverageDirectory !== undefined) first.env.NODE_V8_COVERAGE = coverageDirectory;
       // A cold transform under coverage can consume the CLI deadline before lint starts.
+      // tsx includes coverage's sourcesContent option in its cache key; warm the child's mode.
       execFileSync(process.execPath, [
         "--import", import.meta.resolve("tsx"), "--import", join(REPO_ROOT, "src/run-task.ts"), "--eval", "",
       ], {
         cwd: first.root,
-        env: { ...first.env, HOME: home, TMPDIR: scratch, NODE_V8_COVERAGE: "" },
+        env: { ...first.env, HOME: home, TMPDIR: scratch },
         timeout: 60_000,
       });
       await run(cache, first);
@@ -204,6 +207,22 @@ test("W1-T12446 pins the cause of the intermittent failure", async t => {
   await withPreparedOfflineTransformCache(t, (_cache, first) => {
     assert.ok(readdirSync(tsxCachePath(first.env.TMPDIR!)).length > 0,
       "the first timed CLI child must start with a populated transform cache");
+  });
+});
+
+test("W1-T14792 pins the cause of the intermittent failure", async t => {
+  await withTempDir("offline-lint-coverage-order", async scratch => {
+    await withPreparedOfflineTransformCache(t, (cache, first) => {
+      const prepared = readdirSync(cache).sort();
+      assert.ok(prepared.length > 0, "a cold cache must be populated before the timed child");
+      first.store(nativeFixtureCredit());
+      const result = first.offline();
+      assert.equal(result.code, 0, result.output);
+      assert.deepEqual(readdirSync(cache).sort(), prepared,
+        "coverage enabled before warmup must not make the timed child transform again");
+      assert.ok(readdirSync(first.env.NODE_V8_COVERAGE!).some(name => name.endsWith(".json")),
+        "the timed child still produces real coverage");
+    }, join(scratch, "coverage"));
   });
 });
 

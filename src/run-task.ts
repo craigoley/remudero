@@ -39139,7 +39139,7 @@ export async function draftProposalBatch(
               draftRouting: { ...spawnArgs.draftRouting, subscriptionRetry: true },
             } : {}),
             onModelFallbackAttempt: attempt => {
-              if (attempt.result) ctx?.onCashFallback?.(attempt.model, attempt.result);
+              if (attempt.result) ctx?.onCashFallback?.(attempt.model, attempt.result, attempt.reason);
             },
           }), requestedModel };
         },
