@@ -27805,7 +27805,7 @@ async function runSweepPinned(
     await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, fullOutcomes, policy, now)), deps, policy, now);
   }
   const fullReviewCandidates = deps.repairAdmissionSurface === "full"
-    ? reviewAdmissionCandidates(openPrs, policy, now, fullOutcomes)
+    ? reviewAdmissionCandidates(openPrs, policy, now, fullOutcomes, ledgerLines)
     : undefined;
   const fullReviewQueueDepth = fullReviewCandidates?.length;
   if (fullReviewQueueDepth !== undefined) noteIdleReviewDemand(fullReviewQueueDepth, openPrs.length, now);
@@ -36188,9 +36188,9 @@ async function runSweepLightPassCore(
   };
   observeReviewEligibility(openPrs, deps, policy, now, selectionLedgerLines, outcomes, "light");
   await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)), deps, policy, now);
-  const ownQueueDepth = reviewAdmissionQueueDepth(openPrs, policy, now, outcomes);
+  const ownQueueDepth = reviewAdmissionQueueDepth(openPrs, policy, now, outcomes, selectionLedgerLines);
   const queueDepth = deps.snapshotOpenPrs === undefined ? ownQueueDepth
-    : reviewAdmissionQueueDepth(queuePrs, policy, now, outcomes);
+    : reviewAdmissionQueueDepth(queuePrs, policy, now, outcomes, selectionLedgerLines);
   // W1-T11340: free a head whose in-process review outlived its pending ceiling before reading the reservations.
   await reclaimStuckInProcessReviews(openPrs, deps, policy, now);
   // W1-T7095: candidates for the host-memory demand row, read BEFORE this pass reserves its own spawning heads.
@@ -36216,7 +36216,7 @@ async function runSweepLightPassCore(
   // W1-T14903: every admission in this pass yields re-reviews by the pass's ONE pinned snapshot.
   const yieldReReviews = reviewYieldsReReviews(now, policy.reviewCapacity.workerMemoryReserveMib, memoryPass);
   if (yieldReReviews) {
-    for (const pr of reviewAdmissionCandidates(unreserved, policy, now, outcomes)) {
+    for (const pr of reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines)) {
       if (!reviewsInPlanLane(pr) && reReviewYieldsForBuild(pr, selectionLedgerLines)) memoryPass.heldPrs.add(pr.prNumber);
     }
   }
@@ -36225,7 +36225,7 @@ async function runSweepLightPassCore(
   const needsPerson = needsPersonPredicate(selectionLedgerLines);
   const selected = selectReviewAdmissions(unreserved, policy, now, outcomes, semanticBound, planBound.available, needsPerson,
     queuedAt, yieldReReviews, selectionLedgerLines, reviewIsExpedited, expediteShare - expeditedInFlight);
-  recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes),
+  recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
   const admitAfterLatch = (pr: OpenPrView): boolean => (reviewIntakeHeldBy() === undefined
@@ -36233,7 +36233,7 @@ async function runSweepLightPassCore(
   const spawning = selected.spawning.filter(admitAfterLatch);
   const planSlots = flowShares === undefined ? Infinity : Math.max(0, flowReviewRoom(policySemanticBound, flowShares) - spawning.length);
   const planFilings = selected.planFilings.slice(0, planSlots).filter(admitAfterLatch);
-  publishLightPassReviewDemand(demandCandidates, spawning, policy, now, outcomes, deps);
+  publishLightPassReviewDemand(demandCandidates, spawning, policy, now, outcomes, deps, selectionLedgerLines);
   publishPassFlowSnapshot(queuePrs, selectionLedgerLines, deps, passId);
   // W1-T7734: what this pass leaves waiting is what an idle daemon should keep a light pass running for.
   noteIdleReviewDemand(Math.max(0, ownQueueDepth - spawning.length), openPrs.length, now);
@@ -36682,7 +36682,7 @@ async function runSweepLightPassCore(
     // re-reviews are recorded on that snapshot's row, exactly as the pass's own admission records them.
     const refillYields = reviewYieldsReReviews(refillViewReadAtMs, policy.reviewCapacity.workerMemoryReserveMib, memoryPass);
     if (refillYields) {
-      for (const pr of reviewAdmissionCandidates(refillCandidates, policy, refillViewReadAtMs, outcomes)) {
+      for (const pr of reviewAdmissionCandidates(refillCandidates, policy, refillViewReadAtMs, outcomes, selectionLedgerLines)) {
         if (!reviewsInPlanLane(pr) && reReviewYieldsForBuild(pr, selectionLedgerLines)) memoryPass.heldPrs.add(pr.prNumber);
       }
     }
@@ -36992,7 +36992,7 @@ function observeReviewEligibility(
   const append = deps.appendLine ?? appendLedger;
   for (const pr of openPrs) {
     const key = reviewOutcomeKeyForPr(pr);
-    if (observed.has(key) || !isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition) ||
+    if (observed.has(key) || !reviewerCodeAdmissionDue(pr, policy, now, ledgerLines) ||
         reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)) continue;
     append(deps.ledgerPath, {
       run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.review_eligible",
@@ -37015,12 +37015,13 @@ export function publishLightPassReviewDemand(
   now: number,
   outcomes: ReviewAdmissionOutcomes,
   deps: Pick<SweepDeps, "dryRun" | "ledgerPath" | "runId" | "reviewDemand" | "escalateMemoryCapacity" | "readerAgreement" | "log">,
+  lines: ReadonlyArray<Record<string, unknown>> = [],
 ): void {
   if (deps.dryRun) return;
   const eligible = candidates.filter((pr) =>
     !reviewsInPlanLane(pr) &&
     !planLaneEvidencePending(pr) &&
-    isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition) &&
+    reviewerCodeAdmissionDue(pr, policy, now, lines) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now));
   const root = dirname(dirname(deps.ledgerPath));
   publishReviewDemand({
@@ -37341,7 +37342,7 @@ export function selectReviewAdmissions(
   // both sets once from the same reader `runSweep` uses and filters here before either lane ranks.
   // The action-time lookup stays in `runSweep` as the boundary for a verdict racing this snapshot.
   const eligible = openPrs.filter((pr) =>
-    isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition) &&
+    reviewerCodeAdmissionDue(pr, policy, now, ledgerLines) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now));
   const filings = eligible.filter(reviewsInPlanLane);
   // W1-T14903: when host memory is short, a re-review of a head that already has a verdict waits, so a build is
@@ -37548,16 +37549,39 @@ function reviewAdmissionQueueDepth(
   policy: SweepPolicy,
   now: number,
   outcomes: ReviewAdmissionOutcomes,
+  lines: ReadonlyArray<Record<string, unknown>> = [],
 ): number {
-  return reviewAdmissionCandidates(openPrs, policy, now, outcomes).length;
+  return reviewAdmissionCandidates(openPrs, policy, now, outcomes, lines).length;
+}
+
+/** A recorded code requeue must reach bounded admission while GitHub still shows its old success.
+ *  Only an otherwise mergeable head gains eligibility; every other blocker keeps its own lane. */
+function reviewerCodeAdmissionDue(pr: OpenPrView, policy: SweepPolicy, now: number,
+  lines: ReadonlyArray<Record<string, unknown>>): boolean {
+  const disposition = deriveDisposition(pr, policy, now).disposition;
+  if (isReviewLaneDisposition(disposition)) return true;
+  if (disposition !== "mergeable") return false;
+  let delivered: Record<string, unknown> | undefined;
+  let queued = false;
+  for (const row of lines) {
+    if (delivered && reviewerCodeRequeueReleases(row, delivered)) queued = true;
+    else if (row.step === "review.posted" && row.task_id === reviewOutcomeTaskIdFor(pr) &&
+        row.pr_url === pr.prUrl && row.head_sha === pr.headSha && row.review_input_digest === pr.reviewInputDigest &&
+        reviewPostOutcome(row) === "delivered") {
+      delivered = row;
+      queued = false;
+    }
+  }
+  return queued;
 }
 
 function reviewAdmissionCandidates(openPrs: readonly OpenPrView[], policy: SweepPolicy, now: number,
-  outcomes: ReviewAdmissionOutcomes): OpenPrView[] { // W1-T9582: the spawning review candidates themselves.
+  outcomes: ReviewAdmissionOutcomes,
+  lines: ReadonlyArray<Record<string, unknown>> = []): OpenPrView[] {
   return openPrs.filter((pr) =>
     !reviewsInPlanLane(pr) &&
     !planLaneEvidencePending(pr) &&
-    isReviewLaneDisposition(deriveDisposition(pr, policy, now).disposition) &&
+    reviewerCodeAdmissionDue(pr, policy, now, lines) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)
   );
 }

@@ -59,11 +59,15 @@ test("W1-T16030 criterion 3: a closed record keeps its lane, so queued selection
   assert.deepEqual(onMain, ["W1-T1", "W1-T3"]);
   const plan = records("done");
   assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), ["W1-T3"]);
-  for (const limit of [1, 3, 4]) {
+  for (const limit of [3, 4]) {
     const mainPicks = runnableCandidates(records("queued"), noCredit, limit).map(({ id }) => id);
     assert.deepEqual(runnableCandidates(plan, noCredit, limit).map(({ id }) => id),
       mainPicks.filter((id) => id !== "W1-T1"), `natural lanes at limit ${limit}`);
   }
+  // W1-T16812: at limit 1 origin/main's only pick is the closed record, so withholding leaves no pick; the pass packs
+  // the order without closed records and starts its head.
+  assert.deepEqual(runnableCandidates(records("queued"), noCredit, 1).map(({ id }) => id), ["W1-T1"]);
+  assert.deepEqual(runnableCandidates(plan, noCredit, 1).map(({ id }) => id), ["W1-T2"], "natural lanes at limit 1");
 
   const curated = plan.tasks.map(({ id }) => id);
   const curatedOnMain = curatedCandidates(records("queued"), curated, [], noCredit, 2).map(({ id }) => id);
@@ -148,15 +152,16 @@ test("W1-T16030 criterion 3: a queued task sharing a closed record's file stays 
   assert.deepEqual(curatedOnMain, onMain);
 
   const plan = records("done");
-  assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), []);
-  assertOriginMainLessClosed([], runnableCandidates(plan, noCredit, 2), runnableCandidates(records("queued"), noCredit, 2),
-    new Map(), closed, "natural");
+  // W1-T16812: origin/main's batch less the closed record is empty, so the natural pass packs the order without the
+  // closed record: W1-T2 can start, since a record that can never start holds no file.
+  assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), ["W1-T2"]);
+  assert.deepEqual(partitionAfter([], runnableCandidates(plan, noCredit, 2), new Map()), { dispatch: ["W1-T2"], serialized: [] });
   assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), []);
   assertOriginMainLessClosed([], curatedCandidates(plan, curated, [], noCredit, 2),
     curatedCandidates(records("queued"), curated, [], noCredit, 2), new Map(), closed, "curated");
 
-  // End to end through runDrainLanes, natural and curated: origin/main's first concurrent set is [W1-T1], so the
-  // closed record's first pass starts nothing, and W1-T2 is not started in the closed record's place.
+  // End to end through runDrainLanes, natural and curated: origin/main's first concurrent set is [W1-T1]. The curated
+  // pass starts nothing in the closed record's place; the natural pass (W1-T16812) starts W1-T2.
   const firstPass = async (drained: ReturnType<typeof records>, opts: { curated?: string[] }) => {
     const ran: string[] = [];
     const sets: unknown[] = [];
@@ -170,12 +175,13 @@ test("W1-T16030 criterion 3: a queued task sharing a closed record's file stays 
     }, { laneCount: 2, max: 2, ...opts });
     return { ran, first: sets[0] ?? [] };
   };
-  for (const opts of [{}, { curated }]) {
+  // This fixture never credits a merge, so at max 2 the natural drain starts its one startable task again.
+  for (const [opts, started, ran] of [[{}, ["W1-T2"], ["W1-T2", "W1-T2"]], [{ curated }, [], []]] as const) {
     const main = await firstPass(records("queued"), opts);
     assert.deepEqual(main.first, ["W1-T1"], `origin/main's first pass, ${JSON.stringify(opts)}`);
     const held = await firstPass(plan, opts);
-    assert.deepEqual(held.first, [], `the closed record's first pass, ${JSON.stringify(opts)}`);
-    assert.deepEqual(held.ran, [], `nothing starts in the closed record's lane, ${JSON.stringify(opts)}`);
+    assert.deepEqual(held.first, started, `the closed record's first pass, ${JSON.stringify(opts)}`);
+    assert.deepEqual(held.ran, ran, `what starts in the closed record's lane, ${JSON.stringify(opts)}`);
   }
 });
 
@@ -194,7 +200,7 @@ test("W1-T16030 criterion 3: every selector's picks are origin/main's picks less
   const someFiles = () => random() < 0.6 ? [pick(paths)] : [...new Set([pick(paths), pick(paths)])];
   const noCredit = () => false;
   const ids = (tasks: readonly Task[]) => tasks.map(({ id }) => id);
-  const held = { natural: 0, curated: 0, closedPicked: 0 };
+  const held = { natural: 0, curated: 0, closedPicked: 0, fallback: 0 };
   for (let n = 0; n < 300; n++) {
     const count = 2 + Math.floor(random() * 4);
     const shape = Array.from({ length: count }, (_, i) => ({
@@ -222,7 +228,25 @@ test("W1-T16030 criterion 3: every selector's picks are origin/main's picks less
       ["curated", (p: typeof plan) => curatedCandidates(p, curated, [], noCredit, limit, opts)],
     ] as const) {
       const mainPicks = select(onMain);
-      const mainPartition = assertOriginMainLessClosed(inFlight, select(plan), mainPicks, observed, closed, `${selector} ${label}`);
+      const picks = select(plan);
+      const mainBatch = partitionAfter(inFlight, mainPicks, observed).dispatch.filter((id) => !closed.has(id));
+      if (selector === "natural" && mainBatch.length === 0) {
+        // W1-T16812: origin/main's batch less the closed records is empty. W1-T16030's picks (those in-flight work
+        // defers) stand when there are any; otherwise, when origin/main picked a closed record and a queued record can
+        // start beside the in-flight work, the pass is the same plan's pass with its closed records removed.
+        const deferred = (task: Task) => !partitionByFileOverlap([...inFlight, task], observed).dispatch.includes(task);
+        const kept = ids(mainPicks.filter((task) => !closed.has(task.id) && deferred(task)));
+        const withoutClosed = planWith(...shape.filter((record) => !record.closed).map(({ closed: _closed, ...record }) =>
+          ({ ...record, status: "queued" as Task["status"] })));
+        const startable = withoutClosed.tasks.some((task) => !deferred(task));
+        const fallback = kept.length === 0 && ids(mainPicks).some((id) => closed.has(id)) && startable;
+        const expected = kept.length > 0 ? kept : fallback ? ids(select(withoutClosed)) : [];
+        assert.deepEqual(ids(picks), expected, `natural, empty batch ${label}`);
+        if (fallback && expected.length > 0) held.fallback++;
+      }
+      const mainPartition = selector === "natural" && mainBatch.length === 0
+        ? partitionAfter(inFlight, mainPicks, observed)
+        : assertOriginMainLessClosed(inFlight, picks, mainPicks, observed, closed, `${selector} ${label}`);
       if (mainPartition.serialized.some(({ task, blockedBy }) => closed.has(blockedBy) && !closed.has(task))) held[selector]++;
       if (selector === "natural" && ids(mainPicks).some((id) => closed.has(id))) held.closedPicked++;
     }
@@ -232,8 +256,9 @@ test("W1-T16030 criterion 3: every selector's picks are origin/main's picks less
     assert.deepEqual(plannedSequence(plan, noCredit, { max: count }),
       plannedSequence(onMain, noCredit, { max: count }).filter((id) => !closed.has(id)), `serial ${label}`);
   }
-  // The sweep is not vacuous: closed records were picked, and held queued tasks behind them, on both lane paths.
-  assert.ok(held.closedPicked > 0 && held.natural > 0 && held.curated > 0, JSON.stringify(held));
+  // The sweep is not vacuous: closed records were picked, and held queued tasks behind them, on both lane paths, and
+  // the W1-T16812 fallback started a task.
+  assert.ok(held.closedPicked > 0 && held.natural > 0 && held.curated > 0 && held.fallback > 0, JSON.stringify(held));
 });
 
 test("W1-T16030 criterion 3: the serial drain runs origin/main's sequence less the closed record", async () => {

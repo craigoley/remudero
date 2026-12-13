@@ -158,6 +158,12 @@
       "grepHint": "Remudero — Codebase Audit (fresh-eyes recon, bugs and technical debt)"
     },
     {
+      "path": "docs/audits/scout-test-only-rewrite-gap.md",
+      "title": "Scout test-only rewrite gap: bounded diagnosis",
+      "summary": "The historical rewrite refusal is identified as `design-invariant-proof`; the current live",
+      "grepHint": "Scout test-only rewrite gap: bounded diagnosis"
+    },
+    {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
       "title": "Worktree base provisioning — a read-only forensic pass (2026-09-02)",
       "summary": "Scope: W1-T2625. Read-only. No source changed. The trigger is the follow-up harvest from run",
@@ -972,6 +978,12 @@
       "title": "Recon: per-tool approval (W1-T3668)",
       "summary": "Measured 2026-09-17 against this repo's HEAD (`3b8a5765b`). Compares the current two-grain",
       "grepHint": "Recon: per-tool approval (W1-T3668)"
+    },
+    {
+      "path": "docs/recon/plan-task-move-offer-ceilings.md",
+      "title": "Plan task move: offer path and ceilings",
+      "summary": "The mover selects from pinned Git catalogs; last-good recovery and run-child blob offers belong to the related ops-catalog reader, with different enforcement b…",
+      "grepHint": "Plan task move: offer path and ceilings"
     },
     {
       "path": "docs/recon/rmd-instance-registry-has-two-meanings.md",
