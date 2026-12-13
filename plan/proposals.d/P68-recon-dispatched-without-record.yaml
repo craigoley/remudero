@@ -8,6 +8,7 @@
 # R125: W1-T15909, W1-T13375, W1-T16050, W1-T13382, W1-T13558 and wt-sbx-24 report the brief's `tasks.d/` path absent.
 # src/lib/ops-catalog-source.ts labels ops-catalog blobs `tasks.d/<path>` (root-relative), the path the workers cannot find,
 # so the brief names an ops-catalog record the worktree never mounts.
+# R126: W1-T16764 reports its task record's path absent from its worktree.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
