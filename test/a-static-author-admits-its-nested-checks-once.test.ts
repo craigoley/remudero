@@ -35,12 +35,11 @@ function owner(t: { after: (fn: () => void) => void }) {
 
 function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment: NodeJS.ProcessEnv, cacheDisabled = false) {
   const { dir, lease, bytes, claim } = owner(t);
-  // This fixture specifically verifies the ordinary compile-cache path. The coverage runner disables
-  // it for every suite child to preserve V8 precision, so make these two ordinary Node probes explicit.
+  // Clear the coverage runner's disable flag for both probes in the enabled-cache case.
   const ordinaryChildEnvironment = {
     ...parentEnvironment,
     ...lease.childEnvironment,
-    ...(parentEnvironment.NODE_DISABLE_COMPILE_CACHE === undefined ? { NODE_DISABLE_COMPILE_CACHE: undefined } : {}),
+    NODE_DISABLE_COMPILE_CACHE: cacheDisabled ? parentEnvironment.NODE_DISABLE_COMPILE_CACHE : undefined,
     NODE_V8_COVERAGE: "",
     NODE_TEST_CONTEXT: undefined,
   };
@@ -58,8 +57,6 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
   const grandchildResult = JSON.parse(grandchild);
   assert.equal(grandchildResult.disableCompileCache, cacheDisabled ? "1" : undefined);
   assert.match(grandchildResult.note, /inherited live parent test slot/);
-  // Both probes run with ordinaryChildEnvironment, which unsets NODE_DISABLE_COMPILE_CACHE even in a coverage
-  // run, so the slot's NODE_COMPILE_CACHE directory is always written. readdir order is not defined: sort it.
   if (cacheDisabled) {
     assert.deepEqual(readdirSync(dir), ["slot-1.json"], "disabled compile cache must not create a cache directory");
     assert.equal(result.cacheDir, undefined);
@@ -73,16 +70,32 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
       "the grandchild must use the slot's compile cache");
   }
   assert.equal(readFileSync(claim.path, "utf8"), bytes);
+  return { child: result, grandchild: grandchildResult };
 }
 
 test("W1-T13916 criterion 1: author static admission: real child and grandchild borrow one live owner without releasing it", (t) => {
-  // The parent here is one WITHOUT the cache flag. A coverage run sets NODE_DISABLE_COMPILE_CACHE=1 in process.env
-  // (scripts/test-with-retry.mjs), so take it out explicitly; the flag-set parent is the W1-T13049 case below.
-  assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: undefined });
+  const admission = assertNestedAdmission(t, process.env);
+  assert.equal(admission.child.outcome, "acquired");
+  assert.equal(admission.grandchild.outcome, "acquired");
+  assert.match(admission.child.note, /inherited live parent test slot/);
+  assert.match(admission.grandchild.note, /inherited live parent test slot/);
+});
+
+test("W1-T14275 pins the cause of the intermittent failure", (t) => {
+  // Force the environment that scripts/test-with-retry.mjs gives the test before either probe starts.
+  const admission = assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" });
+  assert.equal(admission.child.disableCompileCache, undefined);
+  assert.equal(admission.grandchild.disableCompileCache, undefined);
+  assert.ok(admission.child.cacheDir);
+  assert.ok(admission.grandchild.cacheDir);
 });
 
 test("W1-T13049 pins the cause of the intermittent failure", (t) => {
-  assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" }, true);
+  const admission = assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" }, true);
+  assert.equal(admission.child.disableCompileCache, "1");
+  assert.equal(admission.grandchild.disableCompileCache, "1");
+  assert.equal(admission.child.cacheDir, undefined);
+  assert.equal(admission.grandchild.cacheDir, undefined);
 });
 
 test("author static admission: malformed, wrong-directory and unreadable claims never bypass contention", (t) => {
