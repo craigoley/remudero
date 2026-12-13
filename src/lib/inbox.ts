@@ -3861,10 +3861,16 @@ function readProposalShards(shardDir: string): Map<string, ProposalShardEntry> {
     const shardPath = join(shardDir, file);
     let held: { key: string; text: string };
     try {
-      const stat = fs.statSync(shardPath, { bigint: true });
-      const key = `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
-      const cached = prior?.get(shardPath);
-      held = cached?.key === key ? cached : { key, text: fs.readFileSync(shardPath, "utf8") };
+      // One descriptor gives both the key and the bytes, so they always describe the same file.
+      const fd = fs.openSync(shardPath, "r");
+      try {
+        const stat = fs.fstatSync(fd, { bigint: true });
+        const key = `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+        const cached = prior?.get(shardPath);
+        held = cached?.key === key ? cached : { key, text: fs.readFileSync(fd, "utf8") };
+      } finally {
+        fs.closeSync(fd);
+      }
     } catch (err) {
       throw new Error(`cannot read proposal shard (${shardPath}): ${String(err)}`);
     }

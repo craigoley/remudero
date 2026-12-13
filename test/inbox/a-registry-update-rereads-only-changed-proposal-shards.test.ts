@@ -25,8 +25,17 @@ test("a registry update rereads only the proposal shards whose files changed", (
   const registryPath = seed(ownedFixtureDir(t, "shard-memo").dir, ["P1", "P2", "P3"]);
   const shardDir = proposalShardDir(registryPath);
   assert.equal(loadProposalRegistry(registryPath).length, 3);
+  // A read counts when it names a shard path, or a descriptor opened on one.
+  const shardFds = new Set<number>();
+  const originalOpenSync = fs.openSync;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const fd = originalOpenSync(...args);
+    if (String(args[0]).startsWith(shardDir)) shardFds.add(fd);
+    return fd;
+  });
   const reads = t.mock.method(fs, "readFileSync");
-  const shardReads = () => reads.mock.calls.filter((call) => String(call.arguments[0]).startsWith(shardDir)).length;
+  const isShard = (target: unknown): boolean => (typeof target === "number" ? shardFds.has(target) : String(target).startsWith(shardDir));
+  const shardReads = () => reads.mock.calls.filter((call) => isShard(call.arguments[0])).length;
 
   updateProposalRegistry(registryPath, (current) => current.map((p) => (p.id === "P2" ? { ...p, summary: "changed" } : p)));
   assert.equal(shardReads(), 0, "an unchanged shard is never read again");
