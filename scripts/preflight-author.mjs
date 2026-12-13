@@ -688,16 +688,16 @@ export function headFilesMs(durations, files, stageMs) {
   return own.length > 0 && own.every((ms) => Number.isFinite(ms) && ms >= 0) ? own.reduce((sum, ms) => sum + ms, 0) : stageMs;
 }
 
-/**
- * W1-T13465 — the start cost of a base run, measured now: the wall time of the same low-priority node with the same loader
- * (`--import tsx`) starting and exiting in the scratch worktree. The runner process pays exactly this before its first file
- * runs; each file's own child start is already inside that file's head duration. undefined when the probe did not exit 0.
- */
-export function measureBaseStartMs(cwd, run) {
-  const command = lowPriorityCommand(process.execPath, ['--import', 'tsx', '--eval', '0']);
-  const started = performance.now();
-  const result = run(command.file, command.args, { cwd, timeout: AUTHOR_STEP_RUNTIME_MS, killSignal: 'SIGKILL' });
-  return result?.status === 0 && !result.error && !result.signal ? performance.now() - started : undefined;
+/** W1-T13465: same-run runner startup overhead not accounted for by the per-file durations. */
+export function measureBaseStartMs(durations, stageMs, workers = 1, expectedFiles) {
+  const files = durations?.files;
+  if (!files || typeof files !== 'object' || Array.isArray(files) || !Number.isFinite(stageMs) || stageMs < 0 ||
+    !Number.isSafeInteger(workers) || workers < 1 || !Array.isArray(expectedFiles) || !expectedFiles.length) return undefined;
+  const values = expectedFiles.map((file) => files[file]);
+  if (!values.every((ms) => Number.isFinite(ms) && ms >= 0)) return undefined;
+  // The head stage runs these files across its measured workers. The part of its wall time
+  // not explained by one worker's share of the file durations is the observed start cost.
+  return Math.max(0, stageMs - values.reduce((sum, ms) => sum + ms, 0) / workers);
 }
 
 const ATTRIBUTION_LABELS = Object.freeze({ 'also-red': 'also red at the base on this host', 'only-head': 'red only at the head' });
@@ -733,7 +733,7 @@ function linkAttributionDependencies(dir, tmpRoot, nodeModules, mergeBase, probe
  * reason. Nothing here reads or sets the verdict. `git(args)` and `runBase({ file, args, cwd, boundMs })` are the seams.
  */
 export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0, headMs, ceilingMs = AUTHOR_STEP_RUNTIME_MS,
-  git, runBase, runnerArgs, measureStart, tmp = tmpdir, nodeModules = join(root, 'node_modules') }) {
+  measured, git, runBase, runnerArgs, tmp = tmpdir, nodeModules = join(root, 'node_modules') }) {
   const tests = failing.map((test) => ({ file: test.file, title: test.title }));
   const open = () => tests.filter((test) => test.state === undefined);
   const mark = (list, state, reason) => { for (const test of list) Object.assign(test, { state, reason }); };
@@ -775,10 +775,8 @@ export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0
     else {
       linkAttributionDependencies(dir, tmpRoot, nodeModules, mb, probe);
       const command = lowPriorityCommand(process.execPath, runnerArgs(files, dir));
-      // W1-T13465: the bound is the files' own head duration plus this run's start cost, measured here under this load.
-      if (measureStart !== undefined) {
-        let measured;
-        try { measured = measureStart({ cwd: dir }); } catch { measured = undefined; }
+      // W1-T13465: measured comes from the actual head stage's wall time and its file-duration report.
+      if (measured !== undefined) {
         if (headKnown && Number.isFinite(measured) && measured >= 0) {
           base.startMs = Math.ceil(measured);
           boundMs = Math.ceil(Math.min(ceilingMs, headMs + base.startMs));
@@ -1453,7 +1451,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
                     git: (args) => run('git', args), runnerArgs: (files, dir) => authorTestRunnerArgs(['--test', '--test-reporter=tap',
                       '--test-concurrency=1', '--import', 'tsx', ...(existsSync(join(dir, 'test/setup/tmp-hygiene.ts')) ? ['--import', './test/setup/tmp-hygiene.ts'] : []),
                       ...files], files, manifest),
-                    measureStart: ({ cwd }) => measureBaseStartMs(cwd, run),
+                    measured: measureBaseStartMs(durations, tests.durationMs, executionWorkers, ranSuites) ?? null,
                     runBase: ({ file, args, cwd, boundMs }) => runStep('affected-tests-base', args, file, {}, boundMs, slot.heartbeat, cwd) });
                   receipt.failureAttribution = { counts: attribution.counts, base: attribution.base, cleanup: attribution.cleanup,
                     tests: attribution.tests.map(({ file, title, state, reason }) => ({ file, title, state, reason })) };
