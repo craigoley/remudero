@@ -972,6 +972,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(syncGitLeaf) && syncGitLeafEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(syncGitLeaf);
   }
+  const mergeTimeVerdict = suitePath("test/gardeners/the-merge-time-verdict-counts-learnings-reach-and-house-layout.test.ts");
+  const mergeTimeVerdictEdges = [
+    "src/lib/serve-read-deadline.ts",
+    "src/lib/serve.ts",
+    suitePath("test/console-api/serve/a-serve-read-past-its-deadline-is-ledgered-late-and-answered-stale-in-enforce.test.ts"),
+  ];
+  if (input.files.has(mergeTimeVerdict) && mergeTimeVerdictEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(mergeTimeVerdict);
+  }
   const codexSolSuite = suitePath("test/routing/the-codex-sol-seats-lead-with-gpt-6-2-sol.test.ts");
   const codexSolEdges = [
     `${STATE_DIR}/mounts.yaml`,
