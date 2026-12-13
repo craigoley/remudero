@@ -254,3 +254,13 @@ test("W1-T14053 superseded failed run: every other consumer of the shared reader
   });
   assert.deepEqual(reads, [CHECK_RUNS_PATH], "no filter: GitHub's default newest-run read");
 });
+
+test("W1-T14053 superseded failed run: a refused update-branch is recorded and still spends the head's one refresh", async () => {
+  const h = harness(SUPERSEDED);
+  const refused = { ...h.deps, updateBranch: () => { throw new Error("HTTP 422: merge conflict between base and head"); } };
+  assert.deepEqual(await runSupersededRedRefresh([view()], refused), [22200]);
+  const error = h.ledger.find((r) => r.step === "sweep.update_branch.error");
+  assert.equal(error?.update_reason, "superseded-red");
+  assert.match(String(error?.error), /HTTP 422/);
+  assert.deepEqual(await runSupersededRedRefresh([view()], refused), [], "the attempted row spends the head");
+});
