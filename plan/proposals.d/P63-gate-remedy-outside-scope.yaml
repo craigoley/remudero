@@ -4,6 +4,8 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R39: five tasks named the unreachable scripts/source-size-baseline.json. R123: W1-T15816 needs a coverage-test
 # entry its scope forbids.
+# R126: W1-T14053 trips canonical-task-scope-exceeded on scripts/write-only-ledger-step-baseline.json, and W1-T16794's
+# harvest asks for a scope amendment to the same baseline file.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

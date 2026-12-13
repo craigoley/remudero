@@ -2,7 +2,7 @@ import { closeSync as nodeCloseSync, createReadStream as nodeCreateReadStream, e
 import { createHash, hash, randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { isMainThread, parentPort, threadId, Worker, workerData, type MessagePort } from "node:worker_threads";
-import { addAbortSignal, type Readable } from "node:stream";
+import { addAbortSignal, Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { pipeline } from "node:stream/promises";
 import { mkdir as nodeMkdir, readFile as nodeReadFile, readdir as nodeReaddir, rename as nodeRename, stat as nodeStat, unlink as nodeUnlink, writeFile as nodeWriteFile } from "node:fs/promises";
@@ -72,6 +72,53 @@ export function createSizedMemo<K, V>(measure: (key: K, value: V) => MemoSize = 
 }
 
 const gunzipAsync = promisify(nodeGunzip);
+
+export interface LedgerArchiveTruncation {
+  step: "ledger.archive_truncated";
+  archive: string;
+  rows_read: number;
+  decompressed_offset: number;
+  compressed_bytes: number;
+  error: string;
+}
+
+export interface LedgerArchiveTruncationSource {
+  archivePath: string;
+  stateDir: string;
+}
+
+type LedgerArchiveTruncationSink = (row: LedgerArchiveTruncation, source: LedgerArchiveTruncationSource) => void;
+let archiveTruncationSink: LedgerArchiveTruncationSink | undefined;
+const reportedArchiveTruncations = new Set<string>();
+
+export function installLedgerArchiveTruncationSink(sink: LedgerArchiveTruncationSink): () => void {
+  const previous = archiveTruncationSink;
+  archiveTruncationSink = sink;
+  return () => { archiveTruncationSink = previous; };
+}
+
+function reportArchiveTruncation(stateDir: string, archivePath: string, row: LedgerArchiveTruncation): void {
+  const sink = archiveTruncationSink;
+  if (sink === undefined) return;
+  const key = `${archivePath}\0${row.compressed_bytes}`;
+  if (reportedArchiveTruncations.has(key)) return;
+  reportedArchiveTruncations.add(key);
+  try {
+    sink(row, { archivePath, stateDir });
+  } catch (error) {
+    // A throwing sink costs this report (re-armed for a later read), never the read it follows.
+    reportedArchiveTruncations.delete(key);
+    process.stderr.write(`ledger.archive_truncated: ${row.archive} lost rows after ${row.rows_read}; the report failed: ${
+      error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+async function* countedBytes(input: AsyncIterable<Buffer>, onChunk: (bytes: number) => void): AsyncGenerator<Buffer> {
+  for await (const chunk of input) {
+    onChunk(chunk.length);
+    yield chunk;
+  }
+}
 
 /**
  * NDJSON rows from a byte stream, split on LF only (a CR before it is dropped): `node:readline` also
@@ -580,7 +627,8 @@ export function ledgerRawLineProjection(project: (row: Record<string, unknown>) 
 export interface LedgerUnionStreamIO {
   readdirSync: (dir: string) => string[];
   existsSync: (path: string) => boolean;
-  createReadStream: (path: string, options?: { start?: number }) => Readable;
+  createReadStream: (path: string, options?: { start?: number; end?: number }) => Readable;
+  statSync?: (path: string) => { size: number };
   /** Reads the two small producer metadata files; omitted, they stay unclassified (never silently excluded). */
   readFileSync?: (path: string) => Buffer;
 }
@@ -589,6 +637,7 @@ const realLedgerUnionStreamIO: LedgerUnionStreamIO = {
   readdirSync: (dir) => nodeReaddirSync(dir),
   existsSync: (path) => nodeExistsSync(path),
   createReadStream: (path, options) => nodeCreateReadStream(path, options),
+  statSync: (path) => nodeStatSync(path),
   readFileSync: (path) => nodeReadFileSync(path),
 };
 
@@ -625,6 +674,8 @@ export async function* openLedgerUnion(
   const coldExcluded = noteLedgerColdReach(stateDir, corpus.cold, sinceMs(opts));
   if (coldExcluded !== undefined) opts.onColdExcluded?.(coldExcluded);
   const livePath = ledgerLivePath(stateDir);
+  const liveInitiallyExists = opts.includeLive !== false && io.existsSync(livePath);
+  const liveSnapshotSize = liveInitiallyExists ? io.statSync?.(livePath).size : undefined;
   const resumedRotations = opts.afterRotation === undefined
     ? rotations
     : rotations.filter((entry) => basename(entry.path) > opts.afterRotation!);
@@ -669,10 +720,11 @@ export async function* openLedgerUnion(
   };
 
   const exact = opts.exactDedupe ? opts.exactDedupe.createLedgerExactDedupe(opts.exactDedupe) : undefined;
+  const truncations: Array<{ path: string; row: LedgerArchiveTruncation }> = []; // reported once the scan ends
   try {
   for (const entry of entries) {
     opts.signal?.throwIfAborted();
-    if (entry.path === livePath && !io.existsSync(entry.path)) continue;
+    if (entry.path === livePath && !liveInitiallyExists) continue;
     if (rotationBeforeWindow(entry, minimumTs)) continue;
     let source: Readable | undefined;
     let gunzip: ReturnType<typeof createGunzip> | undefined;
@@ -684,6 +736,9 @@ export async function* openLedgerUnion(
     let lastLineStartOffset = liveBytes;
     let lastLiveByte: number | undefined;
     let liveIno: number | undefined;
+    let zlibCode: string | undefined;
+    let compressedBytes = 0;
+    let decompressedBytes = 0;
     const stored = lineStore !== undefined && entry.path !== livePath ? await lineStore.get(entry) : undefined;
     const captured: string[] | undefined = lineStore !== undefined && entry.path !== livePath && stored === undefined ? [] : undefined;
     try {
@@ -694,10 +749,16 @@ export async function* openLedgerUnion(
         const liveStartOffset = entry.path === livePath && opts.liveStartOffset !== undefined
           ? Math.max(0, opts.liveStartOffset)
           : undefined;
-        source = io.createReadStream(
-          entry.path,
-          liveStartOffset === undefined ? undefined : { start: liveStartOffset },
-        );
+        const liveStart = liveStartOffset ?? 0;
+        const liveHasSnapshotBytes = entry.path !== livePath || liveSnapshotSize === undefined || liveStart < liveSnapshotSize;
+        source = entry.path === livePath && !liveHasSnapshotBytes
+          ? Readable.from([])
+          : io.createReadStream(
+            entry.path,
+            liveStartOffset === undefined
+              ? entry.path === livePath && liveSnapshotSize !== undefined ? { end: liveSnapshotSize - 1 } : undefined
+              : { start: liveStartOffset, ...(liveSnapshotSize === undefined ? {} : { end: liveSnapshotSize - 1 }) },
+          );
         if (entry.path === livePath) source.once("open", (fd: number) => { liveIno = fstatSync(fd).ino; });
         if (entry.path === livePath) source.on("data", (chunk: Buffer | string) => {
           const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -714,16 +775,21 @@ export async function* openLedgerUnion(
           gunzip?.destroy(error);
         });
         gunzip = entry.form === "gzip" ? createGunzip() : undefined;
-        if (gunzip) gunzip.once("error", () => {
+        if (gunzip) gunzip.once("error", (error: NodeJS.ErrnoException) => {
           archiveUnread = true;
+          if (typeof error?.code === "string" && error.code.startsWith("Z_")) zlibCode = error.code;
         });
+        if (gunzip) source.on("data", (chunk: Buffer | string) => { compressedBytes += chunk.length; });
         input = gunzip ? source.pipe(gunzip) : source;
         if (opts.signal) {
           addAbortSignal(opts.signal, source);
           if (gunzip) addAbortSignal(opts.signal, gunzip);
         }
         const skip = opts.rotationStartOffset?.name === basename(entry.path) ? opts.rotationStartOffset.offset : 0;
-        lines = ndjsonLines(skip > 0 ? skipBytes(input, skip) : input,
+        const decoded: AsyncIterable<Buffer> = gunzip
+          ? countedBytes(input as AsyncIterable<Buffer>, (bytes) => { decompressedBytes += bytes; })
+          : input as AsyncIterable<Buffer>;
+        lines = ndjsonLines(skip > 0 ? skipBytes(decoded, skip) : decoded,
           opts.exactDedupe?.maxRowBytes ?? Infinity, exact?.rowLimitError,
           opts.onOversizedRow && (() => {
             rowOrdinal += 1;
@@ -791,11 +857,14 @@ export async function* openLedgerUnion(
     } catch (error) {
       if (exact?.isError(error)) throw error;
       if (opts.signal?.aborted) throw opts.signal.reason ?? error;
-      // deliberate: an unreadable file costs that file, not the whole best-effort stream.
-      // Console-style readers are best effort; audit-style refusal is handled by resolveLedgerUnion.
+      // deliberate: an unreadable file costs that file, not the stream; resolveLedgerUnion refuses for audits.
       archiveUnread = true;
     } finally {
       if (entry.path !== livePath && archiveUnread) opts.onUnreadArchive?.(entry.path);
+      if (zlibCode !== undefined && (opts.signal === undefined || !opts.signal.aborted)) {
+        truncations.push({ path: entry.path, row: { step: "ledger.archive_truncated", archive: basename(entry.path),
+          rows_read: rowOrdinal, decompressed_offset: decompressedBytes, compressed_bytes: compressedBytes, error: zlibCode } });
+      }
       if (entry.path === livePath && archiveUnread) opts.onUnreadLive?.(entry.path);
       // Explicit ownership rather than relying only on async-iterator return semantics: timeout,
       // server close and stale-code exit all need the active descriptor and gunzip released before
@@ -808,7 +877,10 @@ export async function* openLedgerUnion(
   }
   } finally {
     try { if (exact) opts.onExactDedupeStats?.(exact.stats()); }
-    finally { exact?.close(); }
+    finally {
+      exact?.close();
+      for (const { path, row } of truncations) reportArchiveTruncation(stateDir, path, row);
+    }
   }
 }
 
