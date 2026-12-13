@@ -45,6 +45,8 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for o/r.
 process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
+// W1-T16747: a recycled daemon carries RMD_SERVE_API_URL, which would send the triage client past config.consoleUrl.
+delete process.env.RMD_SERVE_API_URL;
 
 function ledger(): string {
   return join(mkdtempSync(join(tmpdir(), "rmd-triage-")), "ledger.ndjson");
