@@ -284,7 +284,7 @@ test("W1-T2800: the Claude spawn contract is unchanged, and Codex home cleanup w
     source.indexOf("routedClaudeSelection = selection;"),
   );
   const codexTry = codexBranch.indexOf("try {");
-  const materialize = codexBranch.indexOf("materializeWorkerHome({ workerHome, realHome })");
+  const materialize = codexBranch.indexOf("materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform })");
   const measurement = codexBranch.indexOf("measurement = await beginSelectedCapacityMeasurement");
   const runCodex = codexBranch.indexOf("runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }");
   const codexFinally = codexBranch.indexOf("finally {");
