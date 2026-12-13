@@ -156,7 +156,7 @@ test("W1-T16757 criterion 3: no sink, even one appending into the read directory
     const without = await readAll(dir, { onUnreadArchive: (path) => unreadWithout.push(path), io });
     assert.deepEqual(without.filter((row) => row.step === "fixture.row").map((row) => row.n),
       without.filter((row) => row.step === "fixture.row").map((_, index) => index), "the rows before the cut, in order");
-    // Hostile on purpose: main never writes into the read directory, but the invariant must not depend on that.
+    // Mirrors main: its report is appended to this same-state-directory ledger after the read closes.
     const restore = installLedgerArchiveTruncationSink((row) => {
       appendFileSync(live, `${JSON.stringify({ ...row, ts: "2026-12-03T00:00:00.000Z", run_id: "diagnostic" })}\n`);
     });

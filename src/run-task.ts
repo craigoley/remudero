@@ -47639,14 +47639,9 @@ async function main(
   // W1-T7094: every worker start this process makes writes its counterfactual `memory_budget.shadow` row to the
   // ledger of the root that start names. The recorder never throws and never delays the start; SHADOW ONLY.
   installShadowMemorySink((path, row) => appendLedger(path, row));
-  // W1-T16757: a gzip rotation this process read only partly is named once, after that read ends, in this
-  // process's own ledger — never in the state directory that was read (that one gets a stderr line only).
-  installLedgerArchiveTruncationSink((row, source) => {
-    const destination = ledgerPathFor(loadConfig());
-    const canonical = (path: string): string => (existsSync(path) ? realpathSync(path) : resolve(path));
-    if (canonical(dirname(destination)) === canonical(source.stateDir)) process.stderr.write(`${JSON.stringify(row)}\n`);
-    else appendLedger(destination, { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row });
-  });
+  // W1-T16757: the reader defers this sink until its iterator closes, so its own ledger is safe to append.
+  installLedgerArchiveTruncationSink((row) => appendLedger(ledgerPathFor(loadConfig()),
+    { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row }));
   installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat
