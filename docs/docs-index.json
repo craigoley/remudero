@@ -734,6 +734,12 @@
       "grepHint": "Removed block map — `src/lib/sweep.ts`"
     },
     {
+      "path": "docs/forensics/sweep-quiet-poll-drain.md",
+      "title": "Does the sweep quiet poll still guard late gh calls at zero gap?",
+      "summary": "Yes, within its observation window. All five fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.",
+      "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap?"
+    },
+    {
       "path": "docs/forensics/sweep.md",
       "title": "Forensics — `src/lib/sweep.ts`",
       "summary": "A verbatim archive of comment blocks compacted out of `src/lib/sweep.ts`. Each heading names",
