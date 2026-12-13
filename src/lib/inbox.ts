@@ -1985,9 +1985,9 @@ export function inboxDraftExampleFragmentYaml(): string {
     "    INVARIANT a-valid-input-parses-as-before: every non-empty input parses as before.",
     "  acceptance:",
     '    - claim: "parseTasksFromYaml rejects an empty input instead of throwing a TypeError"',
-    '      proof: "unit test: NEW-1 criterion 1: parseTasksFromYaml rejects an empty input instead of throwing a TypeError"',
+    '      proof: "unit test: NEW-1 criterion 1: an empty input is rejected, not a TypeError"',
     '    - claim: "invariant:a-valid-input-parses-as-before — every non-empty input parses as before"',
-    '      proof: "unit test: NEW-1 criterion 2: parseTasksFromYaml parses a non-empty input to the same tasks"',
+    '      proof: "unit test: NEW-1 criterion 2: a non-empty input parses as before"',
     '  origin: "architect"',
   ].join("\n");
 }
