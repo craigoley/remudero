@@ -1088,6 +1088,12 @@
       "grepHint": "Research: the laws this system has learned, and where its plan disagrees with its own evidence — 2026-08-05"
     },
     {
+      "path": "docs/research/restart-cost-measurement.md",
+      "title": "How restart cost is measured",
+      "summary": "The deploy judge adds the dispatch pause to the verdict gap, and the cycle row adds the age of abandoned work.",
+      "grepHint": "How restart cost is measured"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
