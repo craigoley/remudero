@@ -13,7 +13,7 @@ import { gardenLedgerBucket, type GardenAction, type GardenCheckout, type Garden
 import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingRefusal, reparkStaleRuling } from "./machine-filing.js";
-import { grepProofHolds, planCheapFingerprint, planInventory, planShards, retirementCandidates, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
+import { grepProofHolds, planCheapFingerprint, planInventory, planShards, productionPlanGardenOps, retirementCandidates, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead, type ProductionPlanGardenOpsOptions } from "./plan-gardener.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { parseTasksFromYaml, type Task } from "./plan.js";
 import { deriveTaskClass } from "./task-class.js";
@@ -528,4 +528,15 @@ export function backlogGardenSpec(
       };
     },
   };
+}
+
+/**
+ * W1-T16788: the daemon's backlog pass (run-task.ts): its spec over the plan gardener's production ops seam, as the plan
+ * and redesign passes build theirs, and the wait on the ops landings a pass started.
+ */
+export function productionBacklogGarden(
+  deps: GardenerDeps, ops: ProductionPlanGardenOpsOptions, overrides: Partial<BacklogSources> = {},
+): { spec: ReturnType<typeof backlogGardenSpec>; settled: () => Promise<void> } {
+  const seam = productionPlanGardenOps(ops);
+  return { spec: backlogGardenSpec(deps, overrides, undefined, seam), settled: seam.settled };
 }

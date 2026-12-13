@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { applyBacklogActions, backlogGardenSpec, type BacklogAction, type BacklogSources } from "#src/lib/backlog-gardener.js";
+import { applyBacklogActions, backlogGardenSpec, productionBacklogGarden, type BacklogAction, type BacklogSources } from "#src/lib/backlog-gardener.js";
 import { fixedClock } from "#src/lib/clock.js";
 import type { EscalateDeps } from "#src/lib/escalate.js";
 import type { TaskFileInput } from "#src/lib/feedback-landing.js";
@@ -22,7 +22,6 @@ import { PrOpenRefusedError, recordRefusedPrOpen } from "#src/lib/pr-open.js";
 import { commentOnlyGrepProofRefusal, parseAcceptanceBlock } from "#src/lib/review.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const NOW = Date.parse("2026-12-12T18:01:00.000Z");
 const NOW_ISO = new Date(NOW).toISOString();
@@ -320,21 +319,34 @@ test("W1-T16788 criterion 2: the ops edit is made on the bytes the catalog read 
   assert.match(calls[0]!.inputs[0]!.content, /^ {2}attempts: 0$/m, "the bytes read at the pin, not the moved checkout's");
 });
 
-test("W1-T16788 criterion 3: the daemon's backlog pass builds its spec with the production ops seam, as the plan and redesign passes do", () => {
-  const source = readFileSync(join(REPO_ROOT, "src", "run-task.ts"), "utf8");
-  const block = (name: string) => {
-    const start = source.indexOf(`    case "${name}": {`);
-    assert.ok(start >= 0, `the ${name} case is found`);
-    const end = source.indexOf("\n    case \"", start + 1);
-    return source.slice(start, end);
-  };
-  // Positive control: the plan and redesign passes build the seam this way.
-  assert.match(block("plan"), /productionPlanGardenOps\(\{ repoRoot, stateDir, stateRoot: config\.root, log \}\)/);
-  assert.match(block("redesign"), /productionPlanGardenOps\(\{ repoRoot, stateDir, stateRoot: config\.root, log,/);
-  const backlog = block("backlog");
-  assert.match(backlog, /const ops = productionPlanGardenOps\(\{ repoRoot, stateDir, stateRoot: config\.root, log \}\);/);
-  assert.match(backlog, /backlogGardenSpec\(d, \{\}, undefined, ops\)/, "the seam is the spec's ops argument");
-  assert.match(backlog, /await ops\.settled\(\)/, "the pass waits on the landings it started");
+test("W1-T16788 criterion 3: the daemon's backlog pass builds its spec over the production ops seam, which reads the plan destination's catalog and lands into its checkout", async (t) => {
+  const files = { [OPS_REL]: OPS };
+  const ops = opsWorld(t, files);
+  const pub = publicWorld(t, { [PUBLIC_REL]: PUBLIC });
+  const calls: Array<{ root: string; paths: string[]; target: unknown; stateRoot: string }> = [];
+  const rows: string[] = [];
+  const deps = { stateDir: ops.stateDir, repoRoot: pub.root, clock: fixedClock(NOW), log: () => {}, openWorkspace: () => { throw new Error("no workspace"); } } as unknown as GardenerDeps;
+  // The options run-task.ts's backlog case passes, with the GitHub api and the sealed landing stood in for.
+  const backlog = productionBacklogGarden(deps, {
+    repoRoot: pub.root, stateDir: ops.stateDir, stateRoot: ops.root, log: (step) => void rows.push(step), api: fakeOpsApi("acme/ops", ops.commit, files),
+    landTaskFiles: async (root, inputs, opts) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      calls.push({ root, paths: inputs.map((i) => i.relPath), target: opts.targetRepository, stateRoot: opts.stateRoot });
+      return { prUrl: "https://github.com/acme/ops/pull/11", landed: inputs.map((i) => i.relPath), waiting: [], refused: [], setAside: [], pushed: true };
+    },
+  }, {
+    ledger: (steps) => LEDGER.filter((r) => steps.includes(String(r.step))), history: () => [], mergedLastDay: () => 4, proofsHolding: () => new Set(),
+    openDecisions: async () => [], openPrs: async () => ({ repo: "craigoley/remudero", numbers: new Set<number>() }),
+  });
+  const inv = await backlog.spec.inventoryAsync!();
+  assert.equal(inv.plan.ops?.pin, ops.commit, "the catalog is the plan destination's, read through the production read");
+  const actions = backlog.spec.candidates(inv, () => 0);
+  assert.deepEqual(actions.map((a) => a.target), [PUBLIC_ID, OPS_ID]);
+  assert.deepEqual(apply(pub.root, backlog.spec, actions)?.paths, [PUBLIC_REL]);
+  assert.deepEqual(calls, [], "the landing is started, not yet answered");
+  await backlog.settled();
+  assert.deepEqual(calls, [{ root: ops.checkoutDir, paths: [OPS_REL], target: { owner: "acme", repo: "ops" }, stateRoot: ops.root }], "the pass's wait covers the landing it started");
+  assert.deepEqual(rows, ["plan.ops_landing"]);
 });
 
 /** One full pass over a fresh copy of the public world: inventory, proposals, drafted landing and the edited bytes. */
