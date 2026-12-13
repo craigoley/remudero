@@ -102,9 +102,6 @@ export function checkRunsRestArgs(owner: string, repo: string, sha: string,
   return ["api", `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100${filter}${page}`];
 }
 
-/** W1-T14053: at most this many pages of every check-run attempt are read for one head. */
-const CHECK_RUN_ATTEMPT_PAGES = 10;
-
 /**
  * W1-T14053 — `read` with this head's default check-runs request answered from EVERY attempt, page by page; every
  * other request passes through unchanged. A rollup reader driven by it keeps every older attempt of a check that
@@ -117,7 +114,8 @@ export function readingEveryCheckRunAttempt<O>(owner: string, repo: string, sha:
   return async (args, readOpts) => {
     if (args.length !== 2 || args[1] !== newestOnly) return read(args, readOpts);
     const runs: RestCheckRun[] = [];
-    for (let page = 1; page <= CHECK_RUN_ATTEMPT_PAGES; page += 1) {
+    // GitHub's own total_count ends the listing; an empty page before it means a short listing, never a rollup.
+    for (let page = 1; ; page += 1) {
       const listing = await read(checkRunsRestArgs(owner, repo, sha, { allAttempts: true, page }), readOpts) as
         { total_count?: number; check_runs?: RestCheckRun[] } | undefined;
       const batch = listing?.check_runs ?? [];
