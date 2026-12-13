@@ -64,7 +64,9 @@ export interface DraftAccount {
   /** Per model that ran a request: the attempts it answered, its cost and its tokens, so the beat can say why an attempt costs more. */
   models: Record<string, DraftModelSpend>;
   /** Per `<model>:<shape>`, the answers that missed the fragment contract (no parseable FRAGMENT and STAMP), so the beat
-   *  can say which model misses it and how, without a hand read of the host ledger (2026-12-13). */
+   *  can say which model misses it and how, without a hand read of the host ledger (2026-12-13). A shape is one of
+   *  `release` (a RELEASE that did not validate), `empty`, `error-<subtype>`, `prose` (neither marker), `no-stamp`,
+   *  `no-fragment` or `other` (inbox.ts draftContractMissShape). */
   contractMisses: Record<string, number>;
 }
 

@@ -2202,9 +2202,6 @@ export function describeDraftParseFailure(text: string): DraftParseFailure {
   return { fragments, stamps, outputChars, ...(reason === undefined ? {} : { reason }) };
 }
 
-/** How an answer missed the fragment contract, as a short bounded label for the draft account: `release` (a RELEASE line
- *  that did not validate), `error-<subtype>` or `empty` (no output), `prose` (neither marker), `no-stamp`, `no-fragment`,
- *  or `other`. The 2026-12-13 escalations needed a hand read of the host ledger to tell these apart. */
 export function draftContractMissShape(text: string, worker?: Pick<WorkerResult, "isError" | "subtype">): string {
   if (/^RELEASE:/m.test(text)) return "release";
   if (text.trim() === "") {
