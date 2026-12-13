@@ -294,7 +294,8 @@ export interface CitationReferents {
   unresolved: string[];
   /** `#N` tokens: a shared namespace with issues and alerts, so advisory and never refusing. */
   advisoryPrs: string[];
-  /** W1-T13390: task ids neither found nor proved absent, because the ops catalog could not be read. */
+  /** W1-T13390: task ids neither found nor proved absent, because the ops catalog could not be read. W1-T16791: and
+   *  each cited ops record path (shard path, id-only stub or bare shard file name) whose embedded id is one of them. */
   uncheckable: string[];
 }
 
@@ -311,6 +312,18 @@ function citedPathExists(path: string, evidence: CitationEvidence): boolean {
   if (stub) return evidence.planIds.has(stub[1]!) || evidence.opsIds?.has(stub[1]!) === true;
   if (path.includes("/") || !/\.ya?ml$/.test(path)) return false;
   return evidence.pathExists(`plan/tasks.d/${path}`) || evidence.opsPaths?.has(`plan/tasks.d/${path}`) === true;
+}
+
+/** W1-T16791: an ops record's path shapes, capturing the embedded id: `plan/tasks.d/<id>-<slug>.yaml`, the id-only stub
+ *  `plan/tasks.d/<id>`, and the bare shard file name `<id>-<slug>.yaml`. */
+const OPS_RECORD_PATH = /^(?:plan\/tasks\.d\/(W\d+-T\d+)(?:-[^/]+\.ya?ml)?|(W\d+-T\d+)-[^/]+\.ya?ml)$/;
+
+/** W1-T16791: whether a cited path {@link citedPathExists} rejected names an ops record whose id an unreadable ops catalog
+ *  left unchecked. Its file cannot be checked either, so it is not checkable, never missing; any other path stays missing. */
+function uncheckableOpsRecordPath(path: string, evidence: CitationEvidence): boolean {
+  const m = OPS_RECORD_PATH.exec(path);
+  const id = m?.[1] ?? m?.[2];
+  return id !== undefined && !evidence.planIds.has(id) && evidence.uncheckableIds?.has(id) === true;
 }
 
 /** Every plan task id and repo path a citation names, split by whether `evidence` has it. */
@@ -335,7 +348,12 @@ export function unresolvedCitationReferents(citation: string, evidence: Citation
     const token = raw.replace(/^[`'"(\[<]+|[`'")\]>,;:.]+$/g, "");
     if (token.includes("://")) continue;
     const path = token.replace(/#.*$/, "").replace(/:\d+(?:-\d+)?$/, "");
-    if (CITED_PATH_EXT.test(path) || (path.includes("/") && CITED_PATH_ROOT.test(path))) note(token, citedPathExists(path, evidence));
+    if (!CITED_PATH_EXT.test(path) && !(path.includes("/") && CITED_PATH_ROOT.test(path))) continue;
+    const exists = citedPathExists(path, evidence);
+    if (!exists && !seen.has(token) && uncheckableOpsRecordPath(path, evidence)) {
+      seen.add(token);
+      uncheckable.push(token);
+    } else note(token, exists);
   }
   const advisoryPrs = [...citation.matchAll(/(?<![\w&])#\d+\b/g)].map((m) => m[0]);
   return { resolved, unresolved, advisoryPrs: [...new Set(advisoryPrs)], uncheckable };

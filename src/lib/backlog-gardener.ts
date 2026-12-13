@@ -331,6 +331,17 @@ function describe(e: BacklogEvidence): string {
   return `fanout=${e.fanout}; symptoms=${symptoms}; files present=${e.presentFiles.join(", ") || "none"}; missing=${e.missingFiles.join(", ") || "none"}; symbols present=${e.presentSymbols.join(", ") || "none"}; missing=${e.missingSymbols.join(", ") || "none"}; merged surface=${e.overtaken?.sha ?? "none"}; proofs=${e.proofsHold ? "hold" : "not proven"}; satisfied by main=${e.satisfiedByMain ? `${e.satisfiedByMain.branch} changed only ${e.satisfiedByMain.files.join(", ")}` : "no"}; class value=${e.classValue ? `${e.classValue.mean} over ${e.classValue.attempts} attempts` : "unavailable"}${e.heldPrs?.length ? `; held open PRs=${e.heldPrs.map((n) => `#${n}`).join(", ")}` : ""}`;
 }
 
+/** W1-T16786: the proof a landed action states, a grep on the line {@link applyBacklogActions} writes that is not a
+ *  comment: the band's priority, else the retirement. Review grades a proof matching only comments executed_stale
+ *  (W1-T11376), and the plan-PR preflight refused every marker proof as comment-only. */
+export function backlogProof(action: BacklogAction, rel: string): string {
+  const d = action.disposition;
+  return `grep: ^  ${d.kind === "band" ? `priority: ${d.band}` : `retirement: ${d.retirement}`}$ in ${rel}`;
+}
+
+/** A shard's lines less its YAML comment lines: what dispatch reads, and all a proof that is not comment-only can match. */
+const nonCommentLines = (text: string): string => text.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
+
 export function applyBacklogActions(root: string, shards: ReadonlyMap<string, string>, actions: readonly BacklogAction[], now?: Date): string[] {
   const paths: string[] = [];
   for (const action of actions) {
@@ -360,7 +371,9 @@ export function applyBacklogActions(root: string, shards: ReadonlyMap<string, st
     }
     // A band or retirement edits a pinned field (`priority`); a judged machine record goes back to the judge.
     next = reparkStaleRuling(next, rel);
-    if (next === text) continue;
+    // W1-T16786: an edit of comment lines alone (a band equal to a declared priority) changes nothing dispatch reads,
+    // and the proof of its priority line would already pass at the base, so it is not proposed.
+    if (nonCommentLines(next) === nonCommentLines(text)) continue;
     writeFileSync(path, next);
     paths.push(rel);
   }
@@ -458,7 +471,7 @@ export function backlogGardenSpec(
         // W1-T12221: the queue judge reads `backlog.scorecard` rows by `pr_url`, so this land keeps its own PR.
         sealedLanding: false,
         title: `chore(plan): backlog gardener proposes ${plan.acting[0]} for ${landed.length} task(s)`,
-        body: ["The backlog gardener (W1-T4941) proposes these plan-only changes. Close this PR to decline them.", "", ...landed.map((a) => `- **${a.target}**: ${a.disposition.kind === "band" ? `band ${a.disposition.band}` : a.disposition.retirement}. ${a.reason} Evidence: ${describe(a.evidence)}. Shard: \`${shards.get(a.target)}\`.`), "", "## Acceptance", ...landed.map((a) => `- claim: ${a.target} carries the proposed backlog decision\n  proof: grep: # backlog gardener: ${a.disposition.kind === "band" ? `band=${a.disposition.band}` : "retirement"} evidence=${a.evidence.signature} in ${shards.get(a.target)}`)].join("\n"),
+        body: ["The backlog gardener (W1-T4941) proposes these plan-only changes. Close this PR to decline them.", "", ...landed.map((a) => `- **${a.target}**: ${a.disposition.kind === "band" ? `band ${a.disposition.band}` : a.disposition.retirement}. ${a.reason} Evidence: ${describe(a.evidence)}. Shard: \`${shards.get(a.target)}\`.`), "", "## Acceptance", ...landed.map((a) => `- claim: ${a.target} carries the proposed backlog decision\n  proof: ${backlogProof(a, shards.get(a.target)!)}`)].join("\n"),
       };
     },
   };

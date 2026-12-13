@@ -468,6 +468,11 @@ REGISTRY="${REGISTRY:-synthwatcholey0620}"
 IMAGE="${IMAGE:-remudero}"
 TAG="${TAG:-latest}"
 CONTAINER_NAME="${RMD_DAEMON_CONTAINER:-remudero-daemon}"
+# W1-T16747: Serve publishes no port and is reached by container name over its own Docker network
+# (deploy/serve-container.sh reads the same two names). The replacement joins that network after it
+# starts and carries Serve's address, so the daemon's own service client stops posting to localhost.
+SERVE_DOCKER_NETWORK="${RMD_SERVE_DOCKER_NETWORK:-rmd-net}"
+SERVE_API_URL="http://${RMD_SERVE_CONTAINER:-remudero-serve}:4317"
 INSTANCE_NAME=""
 INSTANCE_FLAG_COUNT=0
 for ((i = 1; i <= $#; i++)); do
@@ -1411,6 +1416,7 @@ CAPTURED_SOURCE_get() { local ref="CAPTURED_SOURCE__$1"; printf '%s' "${!ref-}";
 # named, not drift. It is not in deploy/runtime-env-vars.sh, whose lists are pass-through and
 # scratch-derived names. GLIBC_TUNABLES is the same kind (operator ruling 2026-10-19): the resource
 # policy's build args set it at every launch, so it is never captured and carrying it is not drift.
+# RMD_SERVE_API_URL is the same kind (W1-T16747): every replacement launch sets it from SERVE_API_URL.
 is_declared_runtime_var() {
   local needle="$1" candidate
   if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ] || [ "${SELECTED_REGISTRY_LEAVING}" = 1 ]; then
@@ -1421,7 +1427,7 @@ is_declared_runtime_var() {
   if [ "${SELECTED_REGISTRY_ENV_PRESENT:-0}" = 1 ] && [ "${needle}" = RMD_SELECTED_INSTANCE_REGISTRY ]; then
     return 0
   fi
-  for candidate in "${RMD_DAEMON_RUNTIME_ENV_VARS[@]}" "${RMD_DERIVED_RUNTIME_ENV_VARS[@]-}" RMD_INSTANCE_NAME GLIBC_TUNABLES; do
+  for candidate in "${RMD_DAEMON_RUNTIME_ENV_VARS[@]}" "${RMD_DERIVED_RUNTIME_ENV_VARS[@]-}" RMD_INSTANCE_NAME GLIBC_TUNABLES RMD_SERVE_API_URL; do
     [ "${candidate}" = "${needle}" ] && return 0
   done
   return 1
@@ -3515,6 +3521,7 @@ elif [ "${SELECTED_REGISTRY_ACTIVE}" != 1 ] && declare -F rmd_launch_instance_na
     DOCKER_RUN_ARGS+=(-e "RMD_INSTANCE_NAME=${LAUNCH_INSTANCE_NAME}")
   fi
 fi
+DOCKER_RUN_ARGS+=(-e "RMD_SERVE_API_URL=${SERVE_API_URL}")
 LAUNCH_IMAGE="${REF}"
 if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
 DOCKER_RUN_ARGS+=("${LAUNCH_IMAGE}" ./bin/rmd daemon --repo "${DAEMON_REPO}" --allow-self-target)
@@ -3524,6 +3531,14 @@ selected_registry_mounts "${DOCKER_RUN_ARGS[@]}"
 registry_shadow_observe recycle "$INSTANCE_NAME" "${github_repo:-}" host "$STATE_DIR|$CONTAINER_NAME"
 docker run "${DOCKER_RUN_ARGS[@]}" >/dev/null
 recycle_phase after_start
+# W1-T16747: join Serve's network AFTER the start (a user-defined network beside the default bridge, so
+# egress is unchanged and nothing is published). A host without that network keeps a working daemon: one
+# named line, and the recycle goes on exactly as it would have.
+if SERVE_NETWORK_ERROR="$(docker network connect "${SERVE_DOCKER_NETWORK}" "${CONTAINER_NAME}" 2>&1 >/dev/null)"; then
+  echo "recycle-container: ${CONTAINER_NAME} joined Serve's network ${SERVE_DOCKER_NETWORK}; it reaches Serve at ${SERVE_API_URL}"
+else
+  echo "recycle-container: NOTE — ${CONTAINER_NAME} did not join Serve's network ${SERVE_DOCKER_NETWORK} ($(printf '%s' "${SERVE_NETWORK_ERROR:-no reason given}" | tr '\n' ' ')); the recycle continues" >&2
+fi
 
 # ── 7. PROVE IT — THE STARTED CONTAINER'S IMAGE MUST BE THE DIGEST JUST PULLED ──────────────────
 # `docker inspect --format '{{.Image}}'` against the id captured in section 4 is the only proof this
