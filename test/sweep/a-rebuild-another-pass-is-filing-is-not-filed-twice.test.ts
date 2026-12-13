@@ -49,7 +49,7 @@ const SHARD = [`- id: ${TASK}`, "  title: \"A worktree a live process is working
 
 const subject = (): ParkedPrSubject => ({ prNumber: PR_NUMBER, prUrl: PR_URL, headSha: HEAD, taskId: TASK, unmetCriteria: [] });
 // Each pass reads the same ledger view: rows for this pull request, and no taken remedy row.
-const ledgerView = (): Row[] => [
+const PASS_VIEW: readonly Row[] = [
   { step: "sweep.disposed", run_id: "a-full-pass", task_id: TASK, pr_number: PR_NUMBER, head_sha: HEAD, disposition: "blocked-fixable",
     blocker: "own-red", ts: "2026-12-06T04:40:12.000Z" },
 ];
@@ -160,11 +160,11 @@ test("W1-T16852 criterion 1: two overlapping passes over remudero#21763 at one h
   const gate = new Promise<void>(resolve => { release = resolve; });
   const firstRows: Row[] = [], secondRows: Row[] = [];
   // Pass ce308e8a reserves, drafts and enters its landing, which holds its files back until pass 02e2150e has read.
-  const first = remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(),
+  const first = remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW,
     w.host({ beforeStage: async () => { entered(); await gate; } }), passCtx("ce308e8a", firstRows));
   await landingEntered;
   let secondRead = 0;
-  const second = remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(),
+  const second = remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW,
     w.host({ afterRead: () => { secondRead++; release(); } }), passCtx("02e2150e", secondRows));
   const [a, b] = await Promise.all([first, second]);
 
@@ -191,7 +191,7 @@ test("W1-T16852 criterion 2: a dead holder's drafted rebuild is replayed with it
   // A pass that reserved W1-T16166 and drafted its files, then died inside its landing before anything staged.
   let entered!: () => void;
   const landingEntered = new Promise<void>(resolve => { entered = resolve; });
-  void remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(),
+  void remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW,
     w.host({ beforeStage: () => { entered(); return new Promise<void>(() => {}); } }), passCtx("ce308e8a", []));
   await landingEntered;
   const [held] = claims(w.root);
@@ -203,7 +203,7 @@ test("W1-T16852 criterion 2: a dead holder's drafted rebuild is replayed with it
   writeGeneration(held.dir, { ...held.record, holder: { pid: DEAD_PID, token: "a-daemon-that-died" } });
 
   const rows: Row[] = [];
-  const out = await remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(), w.host(), passCtx("02e2150e", rows));
+  const out = await remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW, w.host(), passCtx("02e2150e", rows));
   assert.deepEqual(w.reserved, ["W1-T16166"], "no reserveTaskId call: only the dead pass's reservation");
   assert.equal(w.landings.length, 2, "the dead pass's landing and this one");
   assert.deepEqual(w.landings[1], drafted, "the replay lands the recorded files");
@@ -220,8 +220,8 @@ test("W1-T16852 criterion 2: a claim another pass completed after this pass's re
   let other: Awaited<ReturnType<typeof remedyStalledCriterion>> | undefined;
   // While this pass reads the queue (and finds nothing), another pass files its rebuild from start to finish.
   const rows: Row[] = [];
-  const out = await remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(), w.host({ afterRead: async () => {
-    other = await remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(), w.host(), passCtx("ce308e8a", otherRows));
+  const out = await remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW, w.host({ afterRead: async () => {
+    other = await remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW, w.host(), passCtx("ce308e8a", otherRows));
   } }), passCtx("02e2150e", rows));
   assert.equal(other?.heldTaskId, "W1-T16166", "the other pass filed its rebuild during this pass's read");
   assert.deepEqual(w.reserved, ["W1-T16166"], "this pass reserves nothing");
@@ -232,7 +232,7 @@ test("W1-T16852 criterion 2: a claim another pass completed after this pass's re
 
   // Its next pass re-reads, finds the rebuild in the queue, and reuses it.
   const nextRows: Row[] = [];
-  const next = await remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(), w.host(), passCtx("02e2150e-next", nextRows));
+  const next = await remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW, w.host(), passCtx("02e2150e-next", nextRows));
   assert.equal(next.heldTaskId, "W1-T16166");
   assert.deepEqual(w.reserved, ["W1-T16166"]);
   assert.equal(w.landings.length, 1);
@@ -242,13 +242,13 @@ test("W1-T16852 criterion 2: a claim another pass completed after this pass's re
 test("W1-T16852 criterion 3: invariant:one-pass-rebuild-unchanged, a lone rebuild files, closes and records as before", async t => {
   const withClaims = world(t);
   const rows: Row[] = [];
-  const out = await remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(), withClaims.host(), passCtx("ce308e8a", rows));
+  const out = await remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW, withClaims.host(), passCtx("ce308e8a", rows));
   // The same pass on a host with no claim root, as every host was before the claim covered rebuilds.
   const without = world(t);
   const bareHost = without.host();
   delete bareHost.heldFollowUpClaimRoot;
   const bareRows: Row[] = [];
-  const bare = await remedyStalledCriterion(subject(), STALL, STALLED_ON, ledgerView(), bareHost, passCtx("ce308e8a", bareRows));
+  const bare = await remedyStalledCriterion(subject(), STALL, STALLED_ON, PASS_VIEW, bareHost, passCtx("ce308e8a", bareRows));
   assert.deepEqual(claims(without.root), [], "a host with no claim root takes no claim");
 
   assert.deepEqual(withClaims.reserved, ["W1-T16166"], "one id is reserved");
@@ -285,7 +285,7 @@ test("W1-T16852 criterion 3: a split's claims behave as before, and a rebuild ne
   // A split of this criterion held by a live daemon (the parent process) does not stand a rebuild of the pull request back.
   writeGeneration(splitClaimDir(w.root, TASK, claim), { parent: TASK, claim, holder: { pid: process.ppid, token: "another-daemon" }, pending: [] });
   const rebuildRows: Row[] = [];
-  const filed = await takeParkedPrRemedy(subject(), rebuild, ledgerView(), w.host(), ctx("rebuild", rebuildRows));
+  const filed = await takeParkedPrRemedy(subject(), rebuild, PASS_VIEW, w.host(), ctx("rebuild", rebuildRows));
   assert.equal(filed.heldTaskId, "W1-T16166", "the rebuild is not stood back by a split's claim");
   assert.deepEqual(w.reserved, ["W1-T16166"]);
 
@@ -293,7 +293,7 @@ test("W1-T16852 criterion 3: a split's claims behave as before, and a rebuild ne
   const w2 = world(t);
   let entered!: () => void;
   const landingEntered = new Promise<void>(resolve => { entered = resolve; });
-  void takeParkedPrRemedy(subject(), rebuild, ledgerView(), w2.host({ beforeStage: () => { entered(); return new Promise<void>(() => {}); } }),
+  void takeParkedPrRemedy(subject(), rebuild, PASS_VIEW, w2.host({ beforeStage: () => { entered(); return new Promise<void>(() => {}); } }),
     ctx("rebuild", []));
   await landingEntered;
   const splitRows: Row[] = [];
