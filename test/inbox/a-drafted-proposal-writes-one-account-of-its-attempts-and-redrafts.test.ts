@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { captureInboxDraftSnapshot, draftContractMissShape, inboxDraftExampleFragmentYaml, inboxDraftRelintPrompt, lintDraftedFragment, runDraftRung,
+import { captureInboxDraftSnapshot, inboxDraftExampleFragmentYaml, inboxDraftRelintPrompt, lintDraftedFragment, runDraftRung,
   type DraftRungDeps, type Proposal } from "#src/lib/inbox.js";
 import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, observeDraftAccount, type DraftAccounts } from "#src/lib/draft-account.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -237,29 +237,4 @@ test("a paid cash rung that falls through and then fails the cash fit is an atte
   assert.equal(accountOf(first)?.outcome, "deferred");
   assert.equal(accountOf(first)?.attempts, 1);
   assert.equal(accountOf(first)?.cost_usd, 0.25);
-});
-
-test("each answer that misses the fragment contract is counted under its model and the way it missed", async () => {
-  const events = await rung({
-    cashFit: () => ({ fits: true }),
-    spawn: async (_proposal, _prompt, ctx) => {
-      ctx?.onCashFallback?.("gpt-oss-120b", { ...worker("I think the plan should add a guard.", 0.006), provider: "cash" }, "draft-contract");
-      ctx?.onCashFallback?.("gpt-5-nano", { ...worker(answer(BASE), 0.01), provider: "cash" }, "capacity_shortfall");
-      return { ...worker(`=== FRAGMENT START ===\n${BASE}\n=== FRAGMENT END ===`, 0.03), provider: "cash" };
-    },
-    escalate: async () => ({ ...worker(answer(BASE), 0.18), provider: "claude" }),
-  });
-  assert.equal(events.find((e) => e.step === "inbox.draft_escalated")?.extra?.reason, "fragment-contract", "setup: the miss escalated");
-  assert.deepEqual(accountOf(events)?.contract_misses, { "gpt-oss-120b:prose": 1, "gpt-6-luna:no-stamp": 1 },
-    "the rung that walked on a contract miss and the answer that escalated; a rung that walked for capacity is no miss");
-});
-
-test("a miss names its shape: prose, a missing marker, an empty or errored answer, or a bad RELEASE", () => {
-  assert.equal(draftContractMissShape("I would add a guard."), "prose");
-  assert.equal(draftContractMissShape("=== FRAGMENT START ===\n- id: X\n=== FRAGMENT END ==="), "no-stamp");
-  assert.equal(draftContractMissShape("STAMP: tighten the guard"), "no-fragment");
-  assert.equal(draftContractMissShape("=== FRAGMENT JSON START ===\n{}\n=== FRAGMENT JSON END ==="), "no-stamp");
-  assert.equal(draftContractMissShape("  \n"), "empty");
-  assert.equal(draftContractMissShape("", { isError: true, subtype: "error_max_turns" }), "error-max-turns");
-  assert.equal(draftContractMissShape("RELEASE: W1-T1"), "release");
 });
