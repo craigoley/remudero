@@ -3843,17 +3843,9 @@ function listProposalShardFiles(shardDir: string): string[] {
   return entries.filter((f) => f.endsWith(".json")).sort();
 }
 
-/** Every shard, read synchronously (CLI callers); the daemon reads through {@link createProposalShardReader}. */
-/**
- * The text of every shard file a synchronous read last saw, per shard directory, keyed by (inode, size, mtime ns) as
- * {@link createProposalShardReader} keys its own. Every registry update re-read all of them: 90 s of the 6,017 s of
- * daemon loop stalls profiled from 05:11 to 13:46 UTC on 2026-12-13 was `readFileUtf8` under this read, with 1,970
- * shards on the host. Now an update reads only a file whose key moved; writers land shards by rename, so a rewrite
- * always moves the inode. Only the text is kept (about 8 MB on the host): each read still parses fresh objects, since
- * callers may change the proposals they are handed.
- */
 const proposalShardTexts = new Map<string, Map<string, { key: string; text: string }>>();
 
+/** Every shard, read synchronously (CLI callers); a shard whose inode, size and mtime held reuses its last text. */
 function readProposalShards(shardDir: string): Map<string, ProposalShardEntry> {
   const prior = proposalShardTexts.get(shardDir);
   const seen = new Map<string, { key: string; text: string }>();
@@ -3861,7 +3853,6 @@ function readProposalShards(shardDir: string): Map<string, ProposalShardEntry> {
     const shardPath = join(shardDir, file);
     let held: { key: string; text: string };
     try {
-      // One descriptor gives both the key and the bytes, so they always describe the same file.
       const fd = fs.openSync(shardPath, "r");
       try {
         const stat = fs.fstatSync(fd, { bigint: true });
