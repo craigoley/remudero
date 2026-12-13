@@ -994,6 +994,48 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(codexSolSuite) && codexSolEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(codexSolSuite);
   }
+  // The serve suite exercises inbox routes through the assembled server.
+  // Keep it in the narrow selection for the inbox changes that shadow CI missed.
+  const serveSuite = suitePath("test/serve.test.ts");
+  const serveInboxTestEdges = [
+    "test/a-decline-can-be-taken-back.test.ts",
+    "test/a-drafted-absence-proof-is-refused-at-the-ratify-floor.test.ts",
+    "test/a-drafted-task-is-linted-with-the-push-floors-repo-facts.test.ts",
+    "test/a-drafted-task-raised-to-risk-high-declares-its-band.test.ts",
+    "test/a-failed-approve-tears-down-only-the-worktree-it-added.test.ts",
+    "test/a-joining-approve-cuts-its-own-worktree.test.ts",
+    "test/a-placeholder-draft-never-reaches-a-ratify-pr.test.ts",
+    "test/a-ratification-draft-is-refused-before-it-reaches-ci.test.ts",
+    "test/a-ratification-draft-names-only-paths-the-tree-holds.test.ts",
+    "test/a-ratified-follow-up-carries-its-own-words.test.ts",
+    "test/a-retired-tasks-proposal-cannot-be-ratified.test.ts",
+    "test/adoption-debt-becomes-a-proposal.test.ts",
+    "test/an-inbox-draft-is-linted-with-the-plan-pr-preflights-options.test.ts",
+    "test/an-inbox-gardener-retires-only-proven-terminal-asks.test.ts",
+    "test/approvals-land-in-one-pull-request.test.ts",
+    "test/approve-files-a-shard-not-the-monolith.test.ts",
+    "test/board-review-proposal-lifecycle.test.ts",
+    "test/console-read-routes-share-the-serve-plan.test.ts",
+    "test/every-lane-locks-its-worktree-before-adding-it.test.ts",
+    "test/github-transport.test.ts",
+    "test/inbox-approve-mint.test.ts",
+    "test/inbox-approve.test.ts",
+    "test/inbox-deps-unobservable.test.ts",
+    "test/inbox-registry-atomic.test.ts",
+    "test/inbox.test.ts",
+    "test/inbox/inbox-feedback-response-causal-link.test.ts",
+    "test/legacy-board-review-proposals-can-retire.test.ts",
+    "test/live-write-guard-command-sites.test.ts",
+    "test/panel-graph.test.ts",
+    "test/proof-debt-becomes-a-proposal.test.ts",
+    "test/the-console-inbox-can-decline-a-proposal.test.ts",
+    "test/the-draft-lint-refuses-a-directory-as-a-files-entry.test.ts",
+    "test/the-inbox-is-classified-once-per-change.test.ts",
+  ];
+  if (input.files.has(serveSuite) &&
+      (changedSet.has("src/lib/inbox.ts") || serveInboxTestEdges.some((edge) => changedSet.has(suitePath(edge))))) {
+    pathReaders.push(serveSuite);
+  }
   // Keep the routing-policy estimate regression in both arms for the recorded review/sweep edges.
   const routingPolicyEstimate = suitePath("test/routing/the-fleet-estimates-each-routing-policy-from-logged-probabilities.test.ts");
   const routingPolicyEstimateEdges = [
