@@ -7779,10 +7779,7 @@ async function spawnCodexWorkerInPrivateTemp(
   armClockBound();
   const harnessCommits = codexHarnessCommits(args);
   const prompt = CODEX_DOCTRINE_PRELUDE + (harnessCommits ? CODEX_HARNESS_COMMITS_PART : "") + args.prompt;
-  // 2026-12-13: a Codex that exits before reading its prompt makes this write fail with EPIPE. With no listener the stream's
-  // 'error' event is thrown and takes the whole daemon down: 06:00Z that day the successor exited 1 and the restart throttle
-  // held dispatch about four minutes. The child's own exit, awaited below, is the outcome of a prompt it never read.
-  process.stdin.on("error", () => { /* Reason: the exit status reports a child that did not read its prompt. */ });
+  process.stdin.on("error", () => { /* Reason: EPIPE from a Codex that exited unread; its exit reports it. */ });
   process.stdin.write(`${prompt}\n`);
   process.stdin.end();
   // W1-T9245: no timer and no bound — the abort acts when it fires; the listener goes when the spawn settles.
