@@ -70,19 +70,32 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
       "the grandchild must use the slot's compile cache");
   }
   assert.equal(readFileSync(claim.path, "utf8"), bytes);
+  return { child: result, grandchild: grandchildResult };
 }
 
 test("W1-T13916 criterion 1: author static admission: real child and grandchild borrow one live owner without releasing it", (t) => {
-  assertNestedAdmission(t, process.env);
+  const admission = assertNestedAdmission(t, process.env);
+  assert.equal(admission.child.outcome, "acquired");
+  assert.equal(admission.grandchild.outcome, "acquired");
+  assert.match(admission.child.note, /inherited live parent test slot/);
+  assert.match(admission.grandchild.note, /inherited live parent test slot/);
 });
 
 test("W1-T14275 pins the cause of the intermittent failure", (t) => {
   // Force the environment that scripts/test-with-retry.mjs gives the test before either probe starts.
-  assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" });
+  const admission = assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" });
+  assert.equal(admission.child.disableCompileCache, undefined);
+  assert.equal(admission.grandchild.disableCompileCache, undefined);
+  assert.ok(admission.child.cacheDir);
+  assert.ok(admission.grandchild.cacheDir);
 });
 
 test("W1-T13049 pins the cause of the intermittent failure", (t) => {
-  assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" }, true);
+  const admission = assertNestedAdmission(t, { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" }, true);
+  assert.equal(admission.child.disableCompileCache, "1");
+  assert.equal(admission.grandchild.disableCompileCache, "1");
+  assert.equal(admission.child.cacheDir, undefined);
+  assert.equal(admission.grandchild.cacheDir, undefined);
 });
 
 test("author static admission: malformed, wrong-directory and unreadable claims never bypass contention", (t) => {
