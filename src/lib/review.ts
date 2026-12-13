@@ -42,7 +42,7 @@ import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMoved
 import { scanUnreachedExports, type UnreachedExport } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
 import { loadDefaultPolicy, type ArmCalibrationBandRow } from "./policy.js";
-import { readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsSync, openLedgerUnion, ledgerLivePath, rotationBeforeTime, rotationStampIso, malformedRowCouldBelong, type LedgerUnionStreamIO } from "./ledger-union.js";
+import { createLedgerRotationMemo, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, openLedgerUnion, ledgerLivePath, rotationBeforeTime, rotationStampIso, malformedRowCouldBelong, type LedgerUnionStreamIO } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { isFullReviewerCodeSha, probeReviewerCodeFreshnessAsync } from "./self-sync.js";
@@ -16082,6 +16082,147 @@ export const REVIEW_LOCK_TTL_MS = 14 * 180_000;
 export const REVIEW_CLAIM_SETTLING_STEPS: ReadonlySet<string> = new Set(["review.stood_down", "review.post_refused",
   "review.replay_input", "review.skipped_closed_lifecycle", "review.run_threw"]);
 
+// ── W1-T14872: a review claim's heartbeat ──────────────
+// A live owner process proves nothing about its review: on #20914 (2026-11-25) the owner stayed alive while its reviewer
+// sat on a deleted checkout for an hour. A running review beats `review.heartbeat` rows; a claim whose newest beat is older
+// than the silence bound is orphaned, and one whose beat is fresh is never released (invariant live-claim-waits).
+
+/** The row a running review writes so the sweep can tell a live reviewer from an orphaned claim. */
+export const REVIEW_HEARTBEAT_STEP = "review.heartbeat";
+/** PRIMARY CONTROL of the heartbeat's write rate: a phase change always writes; streamed judge output writes a beat for an
+ *  unchanged phase at most this often. */
+export const REVIEW_HEARTBEAT_MIN_INTERVAL_MS = 60_000;
+/** BACKSTOP under the measured bound: a run of short gaps never releases a reviewer between two streamed events sooner. */
+export const REVIEW_HEARTBEAT_SILENCE_FLOOR_MS = 5 * 60_000;
+/** A bound is measured only from at least this many gaps (one p99 rank above the 20th sample); fewer keep the ceiling. */
+export const REVIEW_HEARTBEAT_MIN_GAP_SAMPLE = 20;
+/** The `review.stood_down` reason a review writes when its reviewer checkout disappears under the judge. */
+export const REVIEWER_CHECKOUT_VANISHED_REASON = "reviewer-checkout-vanished";
+
+/** The heartbeat of one review run: writes a beat at every phase change, and for an unchanged phase (streamed judge output)
+ *  at most once per {@link REVIEW_HEARTBEAT_MIN_INTERVAL_MS}. `write` appends one ledger row; `nowMs` reads the clock. */
+export function reviewHeartbeat(
+  write: (row: Record<string, unknown>) => void, nowMs: () => number,
+  identity: { runId: string; headSha: string; prNumber?: number },
+): (phase: string) => boolean {
+  let lastPhase: string | undefined;
+  let lastAt = Number.NEGATIVE_INFINITY;
+  return (phase: string): boolean => {
+    const at = nowMs();
+    if (phase === lastPhase && at - lastAt < REVIEW_HEARTBEAT_MIN_INTERVAL_MS) return false;
+    lastPhase = phase;
+    lastAt = at;
+    write({ step: REVIEW_HEARTBEAT_STEP, run_id: identity.runId, pr_number: identity.prNumber, head_sha: identity.headSha, phase });
+    return true;
+  };
+}
+
+/** One pass over the claim history: each run's newest beat per head, the runs that settled their claim (and those that
+ *  settled because the reviewer checkout vanished), and the silence bound measured from settled runs' beat gaps. */
+export interface ReviewClaimHeartbeats {
+  newest: ReadonlyMap<string, number>;
+  settled: ReadonlySet<string>;
+  vanished: ReadonlySet<string>;
+  gaps: number;
+  /** p99 of the gaps times two, floored at {@link REVIEW_HEARTBEAT_SILENCE_FLOOR_MS}; undefined below the gap sample. */
+  boundMs: number | undefined;
+  /** When the rows were read: a beat written later is not in them, so silence is never measured past this instant. */
+  readAtMs: number;
+}
+
+const REVIEW_CLAIM_HISTORY_STEPS = [REVIEW_HEARTBEAT_STEP, "review.posted", ...REVIEW_CLAIM_SETTLING_STEPS];
+const isReviewClaimHistoryRow = (row: Record<string, unknown>): boolean => REVIEW_CLAIM_HISTORY_STEPS.includes(String(row.step));
+
+/** The heartbeats in `rows` (live and archived, in any order; a row a rotation copied twice counts once), read at `readAtMs`. */
+export function reviewClaimHeartbeats(rows: Iterable<Record<string, unknown>>, readAtMs = Number.POSITIVE_INFINITY): ReviewClaimHeartbeats {
+  const beats = new Map<string, Set<number>>();
+  const settled = new Set<string>();
+  const vanished = new Set<string>();
+  for (const row of rows) {
+    if (!isReviewClaimHistoryRow(row) || typeof row.run_id !== "string" || typeof row.head_sha !== "string") continue;
+    const key = `${row.run_id}|${row.head_sha}`;
+    if (row.step === REVIEW_HEARTBEAT_STEP) {
+      const at = Date.parse(String(row.ts ?? ""));
+      if (Number.isFinite(at)) (beats.get(key) ?? beats.set(key, new Set()).get(key)!).add(at);
+    } else if (row.step !== "review.posted" || postedReviewStatusRecord(row) !== undefined) {
+      settled.add(key);
+      if (row.reason === REVIEWER_CHECKOUT_VANISHED_REASON) vanished.add(key);
+    }
+  }
+  const newest = new Map<string, number>();
+  const gaps: number[] = [];
+  for (const [key, set] of beats) {
+    const times = [...set].sort((a, b) => a - b);
+    newest.set(key, times.at(-1)!);
+    if (settled.has(key)) for (let i = 1; i < times.length; i++) gaps.push(times[i]! - times[i - 1]!);
+  }
+  gaps.sort((a, b) => a - b);
+  const boundMs = gaps.length < REVIEW_HEARTBEAT_MIN_GAP_SAMPLE ? undefined
+    : Math.max(REVIEW_HEARTBEAT_SILENCE_FLOOR_MS, 2 * gaps[Math.ceil(gaps.length * 0.99) - 1]!);
+  return { newest, settled, vanished, gaps: gaps.length, boundMs, readAtMs };
+}
+
+/** The claim history's archived rows, kept per rotation so a repeat read parses only the live file. */
+const reviewClaimHistoryMemo = createLedgerRotationMemo((rows) => rows.filter(isReviewClaimHistoryRow), {
+  holder: "review-claim-heartbeats", pattern: /"step":"review\.(?:heartbeat|posted|stood_down|post_refused|replay_input|skipped_closed_lifecycle|run_threw)"/,
+});
+
+/** The claim heartbeats of the ledger beside `ledgerPath`: `liveRows` (the caller's own live read, at `readAtMs`) and the rotations cut in
+ *  the lock TTL before the newest, or at least the newest 48 (a heartbeat is not retained, so a rotation takes it from
+ *  the live file). Archives load off the event loop. Undefined when a file is unread: a missing newer beat would make a
+ *  live reviewer read silent, so an incomplete read decides nothing. */
+export async function readReviewClaimHeartbeats(
+  ledgerPath: string, liveRows: ReadonlyArray<Record<string, unknown>>, readAtMs: number = systemClock.now(),
+): Promise<ReviewClaimHeartbeats | undefined> {
+  const read = await readLedgerUnionRecordsMemoized(dirname(ledgerPath), reviewClaimHistoryMemo, {
+    step: REVIEW_CLAIM_HISTORY_STEPS, rotationWindowMs: REVIEW_LOCK_TTL_MS, minRotations: 48, dedupe: false,
+    refuseIncomplete: true, readLiveRecords: () => liveRows,
+  });
+  return read.ok ? reviewClaimHeartbeats(read.rows, readAtMs) : undefined;
+}
+
+/** A claim's heartbeat reading: `fresh` holds the claim however old; `silent` (past the measured bound) and
+ *  `checkout-vanished` release it. Undefined (no beat, a run that settled, or a silence no bound can measure) leaves the
+ *  claim to the TTL and the pending ceiling. Without a measured bound a beat inside the floor still reads fresh. */
+export type ReviewClaimBeat =
+  | { state: "fresh" | "silent"; silentMs: number; boundMs: number; gaps: number }
+  | { state: "checkout-vanished" };
+
+export function reviewClaimHeartbeat(
+  heartbeats: ReviewClaimHeartbeats | undefined, runId: string | undefined, headSha: string, nowMs: number,
+): ReviewClaimBeat | undefined {
+  if (heartbeats === undefined || !runId) return undefined;
+  const key = `${runId}|${headSha}`;
+  if (heartbeats.vanished.has(key)) return { state: "checkout-vanished" };
+  const newest = heartbeats.settled.has(key) ? undefined : heartbeats.newest.get(key);
+  if (newest === undefined) return undefined;
+  const silentMs = Math.min(nowMs, heartbeats.readAtMs) - newest;
+  const boundMs = heartbeats.boundMs ?? REVIEW_HEARTBEAT_SILENCE_FLOOR_MS;
+  if (silentMs < boundMs) return { state: "fresh", silentMs, boundMs, gaps: heartbeats.gaps };
+  return heartbeats.boundMs === undefined ? undefined : { state: "silent", silentMs, boundMs, gaps: heartbeats.gaps };
+}
+
+/** How a claim reading reads on a takeover or a sweep row: "heartbeat silent 15m (bound 5m, n=36)", n the measured gaps. */
+export function reviewClaimBeatText(beat: ReviewClaimBeat): string {
+  if (beat.state === "checkout-vanished") return "reviewer checkout vanished";
+  return `heartbeat ${beat.state} ${Math.floor(beat.silentMs / 60_000)}m (bound ${Math.round(beat.boundMs / 60_000)}m, n=${beat.gaps})`;
+}
+
+/** Polls the reviewer's checkout every `everyMs` while the judge runs and calls `onVanished` once, the first time `exists`
+ *  finds it gone. The timer never holds the process open. Returns the stop function. */
+export function watchReviewerCheckout(
+  cwd: string, onVanished: () => void, everyMs: number = REVIEW_HEARTBEAT_MIN_INTERVAL_MS,
+  exists: (path: string) => boolean = existsSync,
+): () => void {
+  const timer = setInterval(() => {
+    if (exists(cwd)) return;
+    clearInterval(timer);
+    onVanished();
+  }, everyMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 export interface PostReviewPendingOpts {
   owner: string;
   repo: string;
@@ -16131,6 +16272,8 @@ export interface PostReviewPendingResult {
   outbox?: "posted" | "held";
   /** W1-T15389: the live head the lifecycle read found, when `standDownOnMovedHead` refused a moved head. */
   headMoved?: string;
+  /** W1-T14872: the run whose live claim made this post a no-op; the caller's own run when it already holds the claim. */
+  heldByRun?: string;
 }
 
 /** Single pending-post entry point (design (a)/(d)): `runReview`, `reviewCommand` and transitively sweep
@@ -16214,6 +16357,17 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   let liveStatus: { state?: string; description?: string } = {};
   const assessOwner = opts.assessPendingOwner ??
     ((record: PendingReviewStatusRecord) => assessPendingReviewOwner(record, { isPidAlive: defaultIsPidAlive }));
+  // W1-T14872 (invariant live-claim-waits): another run's claim with a heartbeat is decided by it — a fresh beat holds past
+  // the TTL unless the owner is proven dead, a silent or vanished one releases before it. No beat keeps the TTL path. The
+  // history is read only when another run's claim is in question.
+  let claimHeartbeats: Promise<ReviewClaimHeartbeats | undefined> | undefined;
+  let beatRelease: ReviewClaimBeat | undefined;
+  const heartbeatHolds = async (runId: string, ttlHolds: boolean): Promise<boolean> => {
+    const beat = reviewClaimHeartbeat(await (claimHeartbeats ??= readReviewClaimHeartbeats(opts.ledgerPath, lines)), runId,
+      opts.sha, (opts.clock ?? systemClock).now());
+    beatRelease = beat === undefined || beat.state === "fresh" ? undefined : beat;
+    return beat === undefined ? ttlHolds : beat.state === "fresh" && !ownerProvenDead;
+  };
   if (priorPending && priorPending.headSha === opts.sha) {
     const claimedAtMs = Date.parse(priorPending.postedAt);
     const ageMs = Number.isNaN(claimedAtMs) ? undefined : (opts.clock ?? systemClock).now() - claimedAtMs;
@@ -16224,12 +16378,14 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     // W1-T15030: a young claim whose run is orphaned holds nothing either.
     ownerOrphaned = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && priorPending.runId !== opts.runId &&
       reviewOwnerOrphaned(priorPending.runId, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
-    if (ageMs === undefined || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned)) {
+    const ttlHolds = ageMs === undefined || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned);
+    if (priorPending.runId === opts.runId ? ttlHolds : await heartbeatHolds(priorPending.runId, ttlHolds)) {
       return {
         posted: false,
         reason:
           `remudero-review is already pending for ${opts.sha.slice(0, 7)} (owned by run ${priorPending.runId}) ` +
           "— no-op (W1-T913 idempotent-per-input)",
+        heldByRun: priorPending.runId,
       };
     }
     // RECLAIM, DO NOT DELETE (design (b)): the stale claim is evidence a run died mid-review, so
@@ -16263,10 +16419,11 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
           foreignPending !== undefined && assessOwner(foreignPending) === "dead";
         ownerOrphaned = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&
           reviewOwnerOrphaned(foreignRun, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
-        if (!Number.isFinite(ageMs) || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned)) {
+        if (await heartbeatHolds(foreignRun, !Number.isFinite(ageMs) || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned))) {
           return {
             posted: false,
             reason: `remudero-review is already pending (owned by run ${foreignRun}) — host-independent claim; no-op`,
+            heldByRun: foreignRun,
           };
         }
         takenOverFrom = { headSha: opts.sha, runId: foreignRun, postedAt: status.created_at! };
@@ -16287,7 +16444,9 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     }
   }
   const description = (
-    takenOverFrom && ownerProvenDead
+    takenOverFrom && beatRelease
+      ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: ${reviewClaimBeatText(beatRelease)}`
+      : takenOverFrom && ownerProvenDead
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: owner proven dead`
       : takenOverFrom && ownerOrphaned
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: owner orphaned`

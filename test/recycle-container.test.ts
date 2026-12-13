@@ -1756,7 +1756,7 @@ test("W1-T1069: image-supplied variables are not re-passed by the recycle", () =
   // GLIBC_TUNABLES is the resource policy's own name (operator ruling 2026-10-19), set at every launch.
   assert.deepEqual(
     [...eNames].sort(),
-    [...Object.keys(DECLARED_RUNTIME_FIXTURE).filter(name => !/^RMD_INSTANCE_REGISTRY_(DIGEST|FILE_BINDING)$/.test(name)), "GLIBC_TUNABLES"].sort(),
+    [...Object.keys(DECLARED_RUNTIME_FIXTURE).filter(name => !/^RMD_INSTANCE_REGISTRY_(DIGEST|FILE_BINDING)$/.test(name)), "GLIBC_TUNABLES", "RMD_SERVE_API_URL"].sort(),
     "only the declared runtime names and the policy's own may be passed, and every one of them must be",
   );
 });

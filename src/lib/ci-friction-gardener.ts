@@ -1670,6 +1670,11 @@ export function ciFrictionRoundMatchesCause(round: GardenRemedyRound, key: strin
 }
 
 const logLine = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, "").replace(/[\u0000-\u001f\u007f]/g, " ").trimEnd();
+/** W1-T16787: a task id QUOTED from a round (its detail, failing titles, log excerpt) is data from a log, not a citation:
+ *  a fixture id a failing test printed would get the drafted record refused by the task-id existence check, so it is
+ *  written in the placeholder form that check documents as safe. Every other character is kept; the gardener's own
+ *  text never passes through here. */
+const quotedLogLine = (text: string): string => logLine(text).replace(/\bW(\d+)-T\d+\b/g, "W$1-T<n>");
 
 /** The RECENT ROUNDS block of a drafted rationale: newest first, one per pull request, each with its
  *  PR link, failing test titles and a log excerpt where the `fix.dispatch` row carried them. */
@@ -1686,9 +1691,9 @@ export function ciFrictionRoundLines(rounds: readonly GardenRemedyRound[], key: 
     const tests = [...new Set((r.evidence ?? []).flatMap((e) => e.tests))].slice(0, CI_FAILURE_TESTS_CAP);
     const excerpt = (r.evidence ?? []).find((e) => e.excerpt !== undefined)?.excerpt;
     return [
-      `- ${link} at ${r.at}: ${logLine((r.detail ?? "").slice(0, 200)) || "(no detail recorded)"}`,
-      ...(tests.length > 0 ? [`    failing tests: ${tests.map(logLine).join("; ")}`] : []),
-      ...(excerpt !== undefined ? ["    log excerpt:", ...excerpt.split("\n").map((l) => `      | ${logLine(l)}`)] : []),
+      `- ${link} at ${r.at}: ${quotedLogLine((r.detail ?? "").slice(0, 200)) || "(no detail recorded)"}`,
+      ...(tests.length > 0 ? [`    failing tests: ${tests.map(quotedLogLine).join("; ")}`] : []),
+      ...(excerpt !== undefined ? ["    log excerpt:", ...excerpt.split("\n").map((l) => `      | ${quotedLogLine(l)}`)] : []),
     ];
   });
 }

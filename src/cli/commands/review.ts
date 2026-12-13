@@ -66,6 +66,7 @@ import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-tri
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
+import { REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, watchReviewerCheckout } from "../../lib/review.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
 import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
@@ -301,6 +302,17 @@ export function reviewerAbandonmentLedgerFields(error: Pick<WorkerAbandonedError
     last_state: error.evidence.lastState ?? null,
     last_state_ms: error.evidence.lastStateMs ?? null,
   };
+}
+
+/** W1-T16050: the bound that ended a reviewer run, as a closed label on its `review.reviewer` row. Recording only: the run
+ * still stops at the clock, turn and budget bounds it always did. A clock-bound stop never returns a result envelope, so it
+ * comes from the abandonment path ({@link reviewerAbandonmentLedgerFields}), not from a subtype. */
+export type ReviewerStoppedBy = "clock-bound" | "turn-cap" | "budget-cap" | "completed" | "other";
+
+export function reviewerStoppedBy(subtype: string | undefined): ReviewerStoppedBy {
+  if (subtype === "error_max_turns") return "turn-cap";
+  if (subtype === "error_max_budget_usd") return "budget-cap";
+  return subtype === "success" ? "completed" : "other";
 }
 
 /** impl-BF: withdraw an arm before posting a verdict that refuses to arm. #831 blocked new
@@ -1660,6 +1672,8 @@ export async function runReview(host: ReviewCommandHost, args: {
    *  resolved the run policy pass it through; the fallback keeps direct review invocations on
    *  the same policy row without inventing a second timeout. */
   reviewerClockBoundMs?: number;
+  /** W1-T14872 test seam: how often the reviewer checkout is polled while the judge runs. Default once a minute. */
+  reviewerCheckoutPollMs?: number;
   signal?: AbortSignal;
   /** W1-T65/P15: run whitelisted proofs in the PR-head checkout. An absent checkout leaves keyword-only judging. */
   headCheckoutDir?: string;
@@ -1748,7 +1762,10 @@ export async function runReview(host: ReviewCommandHost, args: {
   const phases: Record<string, number> = { started: systemClock.now() };
   // W1-T11149: the phase reaches the CPU bound (setup, proofs) or the provider bound (judge, posting), in process or as a child.
   let planPhase = false;
+  // W1-T14872: set once this run holds the head's claim; each phase change, and streamed judge output, beats it.
+  let heartbeat: ((phase: string) => boolean) | undefined;
   const reportPhase = (phase: string): void => {
+    heartbeat?.(phase);
     // Preserve the exact head in each subsequent phase, including across a detached review.
     (args.onPhase ?? reportReviewPhase)(planPhase ? "plan-only:" + headSha + ":" + phase : phase);
   };
@@ -1854,6 +1871,13 @@ export async function runReview(host: ReviewCommandHost, args: {
       },
     });
     ownClaimPosted = pending.posted === true;
+    // W1-T14872: this run holds the claim when it posted it, or when its own reviewCommand already had (a same-run no-op).
+    if (pending.posted || pending.heldByRun === args.runId) {
+      // Each beat is one review.heartbeat row naming this run, its pull request, its head and the phase.
+      heartbeat = reviewHeartbeat(({ step: _step, ...fields }) => log("review.heartbeat", fields), () => systemClock.now(),
+        { runId: args.runId, headSha, prNumber: reviewPrNumber(prUrl) });
+      heartbeat("claimed");
+    }
     if (!pending.posted && pending.lifecycle !== undefined) {
       const reason = `pr_${pending.lifecycle}`;
       replayInput = { ...replayInput, publication_refusal: "pr-lifecycle-stood-down" };
@@ -2190,6 +2214,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (attemptReviewer && preliminaryProofs === undefined) return laneAbortedResult("proofs")!;
   const preliminaryProofMs = systemClock.now() - preliminaryStartedAt;
   let reviewerSubtype: string | undefined;
+  // W1-T14872: the reviewer checkout disappeared under the judge (watchReviewerCheckout, below).
+  let checkoutVanished = false;
   let reviewerExit: WorkerResult["exit"];
   let reviewerSpawnFailed = false;
   let reviewerTailStop: { assignment: WorkerSelectionAssignment; bound_ms: number; observed_duration_ms: number;
@@ -2296,6 +2322,11 @@ export async function runReview(host: ReviewCommandHost, args: {
         const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs): Promise<WorkerResult> => {
           const stop = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
+          // W1-T14872: a reviewer whose checkout disappears is stopped at once, and the run stands down below.
+          const stopCheckoutWatch = watchReviewerCheckout(snapshot.cwd, () => {
+            checkoutVanished = true;
+            stop.abort(new Error(REVIEWER_CHECKOUT_VANISHED_REASON));
+          }, args.reviewerCheckoutPollMs);
           try {
             const result = args.account(await reviewerSpawnWithReceipt({
               ...spawnArgs,
@@ -2327,8 +2358,10 @@ export async function runReview(host: ReviewCommandHost, args: {
                 ...(assignment.routing.exclusion_unhonoured ? { exclusion_unhonoured: assignment.routing.exclusion_unhonoured } : {}) });
               stop.signal.throwIfAborted();
             }
+            if (checkoutVanished) stop.signal.throwIfAborted();
             return result;
           } finally {
+            stopCheckoutWatch();
             clearTimeout(timer);
             if (stop.signal.aborted || signal?.aborted) reapWorkerScratch(snapshot.cwd);
           }
@@ -2371,9 +2404,11 @@ export async function runReview(host: ReviewCommandHost, args: {
               // (and leave `remudero-review=pending`) forever.  The deterministic floor still posts
               // a terminal verdict when this bound trips.
               ...reviewerClockBound,
-              streamObserver: args.workerTelemetry
-                ? (event) => args.workerTelemetry!.observer(attributeWorkerStreamEvent({ ...event, workerRole: "reviewer", cwd: snapshot.cwd, provider: reviewerSpawnMount!.provider, requestedModel: reviewerSpawnMount!.model }, reviewerAssignment))
-                : undefined,
+              // W1-T14872: streamed judge output beats the claim's heartbeat (at most once a minute for one phase).
+              streamObserver: (event) => {
+                heartbeat?.("judge");
+                args.workerTelemetry?.observer(attributeWorkerStreamEvent({ ...event, workerRole: "reviewer", cwd: snapshot.cwd, provider: reviewerSpawnMount!.provider, requestedModel: reviewerSpawnMount!.model }, reviewerAssignment));
+              },
               reviewer: { recordedProofCommands, cwd: snapshot.cwd },
               promptTemplate,
               prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
@@ -2429,6 +2464,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           // W1-T15782: the row names the pull request and head it reviewed, so it joins without its run_id.
           session_id: reviewer.sessionId,
           subtype: reviewer.subtype,
+          stopped_by: reviewerStoppedBy(reviewerSubtype),
           downgrades: semantic.filter((s) => s === false).length,
           // W1-T11428: criteria this reviewer could not inspect; W1-T11432 reads the provider beside it.
           unable: reviewerUnable.filter((u) => u !== undefined).length,
@@ -2497,6 +2533,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               log("review.reviewer", {
                       session_id: extra.sessionId,
                 subtype: extra.subtype,
+                stopped_by: reviewerStoppedBy(extra.subtype),
                 downgrades: extraSemantic.semantic.filter((vote) => vote === false).length,
                 unable: parseReviewerUnable(extraTranscript, criteria.length).filter((vote) => vote !== undefined).length,
                 ...workerLedgerFields(extra),
@@ -2507,6 +2544,14 @@ export async function runReview(host: ReviewCommandHost, args: {
               });
             } catch (error) {
               if (reviewerTailStop !== undefined || error instanceof WorkerSpawnRetiredError) throw error;
+              if (error instanceof WorkerAbandonedError) {
+                log("review.reviewer", {
+                  stopped_by: "clock-bound",
+                  ...reviewerAbandonmentLedgerFields(error),
+                  ...calibrationSpend,
+                  ...(reviewerAssignment ? { selection_assignment_id: reviewerAssignment.id } : {}),
+                });
+              }
               // An extra sample that could not run casts no vote; the first sample's evidence still stands.
               samples.push(semanticSample("", criteria.length, false));
               sessions.push(null);
@@ -2540,6 +2585,20 @@ export async function runReview(host: ReviewCommandHost, args: {
     } catch (e) {
       const abortedAtReviewer = laneAbortedResult("reviewer");
       if (abortedAtReviewer !== undefined) return abortedAtReviewer;
+      if (checkoutVanished) {
+        // W1-T14872: no verdict is judged without the checkout. The stand-down row settles this run's claim (a
+        // REVIEW_CLAIM_SETTLING_STEPS member), so the next sweep re-runs the head on a fresh checkout.
+        await proofReuseRead; // settled first, so no gh read outlives this review (it never rejects)
+        const reason = REVIEWER_CHECKOUT_VANISHED_REASON;
+        log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason });
+        say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${reason}`);
+        reportPhase("posted");
+        return {
+          state: "pending", criteria: [], testTheater: false, summary: "review stood down: the reviewer checkout vanished",
+          floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
+          headSha, reviewerOutcome: "not_attempted_checkout_vanished", verdictWithheld: reason,
+        };
+      }
       if (e instanceof WorkerSpawnRetiredError) {
         await proofReuseRead; // settled before the stand-down, so no gh read outlives this review (it never rejects)
         return retiredStandDown(e.reason);
@@ -2557,6 +2616,8 @@ export async function runReview(host: ReviewCommandHost, args: {
         reviewerSpawnFailed = true;
         if (e instanceof WorkerAbandonedError) {
           log("review.reviewer.abandoned", reviewerAbandonmentLedgerFields(e));
+          // W1-T16050: the abandoned run has no result envelope, so its review.reviewer row is written here.
+          log("review.reviewer", { stopped_by: "clock-bound", ...reviewerAbandonmentLedgerFields(e) });
         }
         if (e instanceof ReviewerSnapshotError) {
           log(`review.reviewer.${e.phase}_error`, reviewerSnapshotErrorRow(e));
@@ -4379,6 +4440,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         fetchStatus: checkedStatus === undefined ? undefined : () => checkedStatus.combined,
       });
       claimPosted = claim?.posted === true;
+      // W1-T14872: the claim beats from its post; runReview's own beats follow from its first phase.
+      if (claimPosted) log("review.heartbeat", { pr_number: view.number, head_sha: view.headRefOid, phase: "materialize" });
       // The live sha comes from GitHub: keep only hex digits before it reaches a log line.
       if (claim?.headMoved !== undefined) headMovedBeforeClaim = `the head moved from ${view.headRefOid.replace(/[^0-9a-f]/gi, "")} to ${claim.headMoved.replace(/[^0-9a-f]/gi, "")}`;
       else if (claim !== undefined) claimHeld = pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
