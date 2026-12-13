@@ -158,6 +158,12 @@
       "grepHint": "Remudero — Codebase Audit (fresh-eyes recon, bugs and technical debt)"
     },
     {
+      "path": "docs/audits/scout-test-only-rewrite-gap.md",
+      "title": "Scout test-only rewrite gap: bounded diagnosis",
+      "summary": "The historical rewrite refusal is identified as `design-invariant-proof`; the current live",
+      "grepHint": "Scout test-only rewrite gap: bounded diagnosis"
+    },
+    {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
       "title": "Worktree base provisioning — a read-only forensic pass (2026-09-02)",
       "summary": "Scope: W1-T2625. Read-only. No source changed. The trigger is the follow-up harvest from run",
