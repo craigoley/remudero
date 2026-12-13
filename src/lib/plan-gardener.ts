@@ -224,12 +224,13 @@ export function grepProofHolds(repoRoot: string, proof: string): boolean {
 export const ABANDONED_RETIREMENTS: ReadonlySet<RetirementReason> = new Set<RetirementReason>(["retired", "withdrawn"]);
 
 /** W1-T16794: the abandoned tasks. A retirement whose `superseded_by` names a task that is not itself abandoned is not
- *  one: the work continues there. A chain that loops back hands the work to nobody. */
-function abandonedTaskIds(all: readonly Task[]): Set<string> {
+ *  one: the work continues there. A chain that loops back hands the work to nobody. W1-T16853: nor is a task whose held
+ *  rebuild merged (`rebuilt`): its work merged as that rebuild, even across catalogs, where no superseded_by can say so. */
+function abandonedTaskIds(all: readonly Task[], rebuilt: ReadonlyMap<string, Task>): Set<string> {
   const byId = new Map(all.map((t) => [t.id, t]));
   const abandoned = (id: string, seen: ReadonlySet<string>): boolean => {
     const t = byId.get(id);
-    if (t === undefined || t.retirement === undefined || !ABANDONED_RETIREMENTS.has(t.retirement)) return false;
+    if (t === undefined || t.retirement === undefined || !ABANDONED_RETIREMENTS.has(t.retirement) || rebuilt.has(id)) return false;
     const next = t.superseded_by;
     return next === undefined || seen.has(next) || abandoned(next, new Set([...seen, id]));
   };
@@ -276,15 +277,15 @@ function rebuiltTaskId(t: Task): string | undefined {
 }
 
 export function retirementCandidates(inv: PlanInventory, repoRoot: string): PlanGardenAction[] {
-  const abandoned = abandonedTaskIds(inv.all);
-  const out: PlanGardenAction[] = [];
-  const opsIds = new Set((inv.ops?.tasks ?? []).map((t) => t.id));
   // W1-T16794: original id → its held rebuild that merged, in either catalog.
   const rebuilt = new Map<string, Task>();
   for (const r of inv.all) {
     const of = r.status === "merged" || r.status === "done" ? rebuiltTaskId(r) : undefined;
     if (of !== undefined && !rebuilt.has(of)) rebuilt.set(of, r);
   }
+  const abandoned = abandonedTaskIds(inv.all, rebuilt);
+  const out: PlanGardenAction[] = [];
+  const opsIds = new Set((inv.ops?.tasks ?? []).map((t) => t.id));
   for (const t of inv.open) {
     if (t.status !== "queued" || t.retirement) continue;
     const gone = t.depends_on.filter((d) => abandoned.has(d));
