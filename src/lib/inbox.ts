@@ -3844,19 +3844,35 @@ function listProposalShardFiles(shardDir: string): string[] {
 }
 
 /** Every shard, read synchronously (CLI callers); the daemon reads through {@link createProposalShardReader}. */
+/**
+ * The text of every shard file a synchronous read last saw, per shard directory, keyed by (inode, size, mtime ns) as
+ * {@link createProposalShardReader} keys its own. Every registry update re-read all of them: 90 s of the 6,017 s of
+ * daemon loop stalls profiled from 05:11 to 13:46 UTC on 2026-12-13 was `readFileUtf8` under this read, with 1,970
+ * shards on the host. Now an update reads only a file whose key moved; writers land shards by rename, so a rewrite
+ * always moves the inode. Only the text is kept (about 8 MB on the host): each read still parses fresh objects, since
+ * callers may change the proposals they are handed.
+ */
+const proposalShardTexts = new Map<string, Map<string, { key: string; text: string }>>();
+
 function readProposalShards(shardDir: string): Map<string, ProposalShardEntry> {
-  return indexProposalShards(
-    listProposalShardFiles(shardDir).map((file) => {
-      const shardPath = join(shardDir, file);
-      let text: string;
-      try {
-        text = fs.readFileSync(shardPath, "utf8");
-      } catch (err) {
-        throw new Error(`cannot read proposal shard (${shardPath}): ${String(err)}`);
-      }
-      return parseProposalShard(shardPath, text);
-    }),
-  );
+  const prior = proposalShardTexts.get(shardDir);
+  const seen = new Map<string, { key: string; text: string }>();
+  const entries = listProposalShardFiles(shardDir).map((file) => {
+    const shardPath = join(shardDir, file);
+    let held: { key: string; text: string };
+    try {
+      const stat = fs.statSync(shardPath, { bigint: true });
+      const key = `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+      const cached = prior?.get(shardPath);
+      held = cached?.key === key ? cached : { key, text: fs.readFileSync(shardPath, "utf8") };
+    } catch (err) {
+      throw new Error(`cannot read proposal shard (${shardPath}): ${String(err)}`);
+    }
+    seen.set(shardPath, held);
+    return parseProposalShard(shardPath, held.text);
+  });
+  proposalShardTexts.set(shardDir, seen);
+  return indexProposalShards(entries);
 }
 
 /** One parsed shard; `text` lets a registry write skip an unchanged shard (W1-T9443). */
