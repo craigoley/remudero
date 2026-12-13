@@ -22,6 +22,7 @@
 // Why: docs/forensics/github-app.md#the-w1-t2311-decision-record
 
 import { readFileSync } from "node:fs";
+import { statSync } from "node:fs";
 import { sign as cryptoSign } from "node:crypto";
 import { clockFromMillisFn, fixedClock, loopAvailableDeadline, type Clock } from "./clock.js";
 
@@ -87,6 +88,8 @@ export interface RefreshOptions {
   fetchImpl?: typeof fetch;
   /** Injectable private-key reader — defaults to `readFileSync(path, "utf8")`. */
   readKey?: (path: string) => string;
+  /** Injectable key-file identity — defaults to `statSync`'s inode, times, size and mode (a chmod moves ctime), or the stat error code. */
+  statKey?: (path: string) => string;
   /** The refresh loop's copy of the last key it read. A failed re-read signs with it (2026-11-10). */
   retainedKey?: { pem?: string };
   /** Log sink — defaults to a no-op. Never receives the key or token (see the file header). */
@@ -242,7 +245,7 @@ export interface InstallationTokenResult extends RefreshResult {
 /** Mint for an explicit installation without reading or writing the process's token environment. */
 export async function mintInstallationToken(
   config: InstallationTokenConfig,
-  opts: Pick<RefreshOptions, "now" | "fetchImpl" | "readKey" | "retainedKey" | "log"> = {},
+  opts: Pick<RefreshOptions, "now" | "fetchImpl" | "readKey" | "statKey" | "retainedKey" | "log"> = {},
 ): Promise<InstallationTokenResult> {
   const now = opts.now ?? Date.now;
   const log = opts.log ?? (() => {});
@@ -258,13 +261,19 @@ export async function mintInstallationToken(
 
   let privateKeyPem: string;
   let keyReadError: string | undefined;
+  // An injected reader without an injected identity is a test fake whose path names no real file: never memoized.
+  const statKey = opts.statKey ?? (opts.readKey === undefined ? keyFileIdentity : undefined);
+  const failedIdentity = statKey && opts.retainedKey?.pem === undefined ? unreadableKeyIdentity.get(keyPath) : undefined;
+  if (failedIdentity !== undefined && failedIdentity === statKey!(keyPath)) return { ok: false, reason: "private key unreadable" };
   try {
     privateKeyPem = readKey(keyPath);
     if (opts.retainedKey) opts.retainedKey.pem = privateKeyPem;
+    unreadableKeyIdentity.delete(keyPath);
   } catch (err) {
     keyReadError = keyReadErrorCode(err);
     const retained = opts.retainedKey?.pem;
     if (retained === undefined) {
+      if (statKey) unreadableKeyIdentity.set(keyPath, statKey(keyPath));
       log(TOKEN_REFRESH_FAILED_STEP, { reason: "private key unreadable", error_code: keyReadError });
       return { ok: false, reason: "private key unreadable" };
     }
@@ -337,6 +346,25 @@ export async function mintInstallationToken(
     ...(keyReadError === undefined ? {} : { private_key: "retained", key_read_error: keyReadError }),
   });
   return { ok: true, token: body.token, expiresAtMs };
+}
+
+/** W1-T16508: the key-file identity at each path's last read failure. Until the file changes, a refresh neither
+ *  re-reads nor logs: one unreadable key wrote 140,412 rows in two hours on 2026-11-10, one per caller retry. */
+const unreadableKeyIdentity = new Map<string, string>();
+
+function keyFileIdentity(path: string): string {
+  try {
+    const st = statSync(path);
+    return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.mode}`;
+  } catch (err) {
+    // deliberate: a missing or unstatable key is an identity too, so its later appearance is a change.
+    return `stat:${keyReadErrorCode(err)}`;
+  }
+}
+
+/** For a test only: forget which unreadable keys this process already logged. */
+export function resetUnreadableKeyLogForTest(): void {
+  unreadableKeyIdentity.clear();
 }
 
 function keyReadErrorCode(err: unknown): string {
