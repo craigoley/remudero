@@ -52,7 +52,7 @@ function fixture(steps: string) {
 }
 
 /** One real garden pass over `ledger`, with a pull request's diff answered by `diffs` (a missing PR is unread). */
-function pass(f: ReturnType<typeof fixture>, ledger: LedgerRecord[], diffs: Record<number, string[]>, gate?: string) {
+function pass(f: ReturnType<typeof fixture>, ledger: LedgerRecord[], diffs: Record<number, string[]>, gate?: string, birthPr?: number) {
   const stateDir = join(f.repo.dir, "state");
   mkdirSync(stateDir, { recursive: true });
   const landed: string[][] = [];
@@ -67,6 +67,7 @@ function pass(f: ReturnType<typeof fixture>, ledger: LedgerRecord[], diffs: Reco
   };
   const git = gitCiFrictionOwnerSearch((args) => f.repo.git(...args));
   const ownerSearch = { ...git, pin: () => ownerSearch,
+    ...(birthPr !== undefined ? { addedByPr: (file: string) => file === FILE ? birthPr : undefined } : {}),
     readPrChangedPaths: (n: number, head: string | undefined) => { reads.push([n, head]); return diffs[n]; } };
   const sources: CiFrictionGardenSources = {
     ledgerRecords: () => ledger,
@@ -118,19 +119,25 @@ test("W1-T13525 criterion 1: the git owner search reads a merged pull request's 
   assert.equal(search.readPrChangedPaths!(42, "abc"), undefined, "a pull request with no squash commit is unread");
 });
 
-test("W1-T13525 criterion 2: a cause whose every round was its own pull request's red is not filed, and the pass ledgers one row naming them", () => {
+test("W1-T13525 criterion 2: own-red receipts include birth rounds and every PR/path when a cause is fully dropped", () => {
   const f = fixture("      - run: echo hi\n");
   const ledger = redRoundsOf([["h1", 1], ["h2", 2], ["h3", 3]]);
-  const own = pass(f, ledger, { 1: [IMPORTED], 2: [FILE], 3: [FILE, "docs/x.md"] });
+  const own = pass(f, ledger, { 1: [IMPORTED], 2: [FILE], 3: [FILE, "docs/x.md"] }, undefined, 1);
   assert.equal(own.result.prUrl, undefined, "nothing is filed");
   assert.deepEqual(own.landed, []);
   const rows = own.events.filter(e => e.step === "ci-friction.pass" && e.fields.own_red_dropped !== undefined);
   assert.equal(rows.length, 1, "one pass row names every cause dropped");
-  assert.deepEqual(rows[0]!.fields.own_red_dropped, [{ cause: `check:test:${FILE}`, prs: [1, 2, 3], reached: { 1: [IMPORTED], 2: [FILE], 3: [FILE] } }]);
+  assert.deepEqual(rows[0]!.fields.own_red_dropped, [{ cause: `check:test:${FILE}`, prs: [1, 2, 3], reached: { 1: [FILE], 2: [FILE], 3: [FILE] } }]);
   // The control: the same rounds on pull requests whose diffs reach neither the test nor its imports are filed.
   const control = pass(fixture("      - run: echo hi\n"), ledger, { 1: ["docs/a.md"], 2: ["docs/b.md"], 3: ["docs/c.md"] });
   assert.equal(control.events.filter(e => e.fields.own_red_dropped !== undefined).length, 0);
   assert.ok(control.result.prUrl, `the unreached cause is drafted (events: ${control.events.map(e => e.step).join(", ")})`);
+
+  // A cause made only of birth rounds also leaves a receipt; there is no non-birth round to
+  // accidentally make the earlier own-red aggregation observable.
+  const birthOnly = withoutOwnRedRounds(ciFrictionRoundsFromLedger(redRoundsOf([["birth", 7]])), { addedByPr: () => 7 });
+  assert.deepEqual(birthOnly.kept, []);
+  assert.deepEqual(birthOnly.dropped, [{ cause: `check:test:${FILE}`, prs: [7], reached: { 7: [FILE] } }]);
 });
 
 test("W1-T13525 criterion 3: no ci-friction shard names a workflow: it names the script the declaring job runs, or escalates as no-owner", () => {
@@ -182,7 +189,7 @@ test("W1-T13525 criterion 1: a pass reads a bounded number of pull request diffs
   assert.equal(withoutOwnRedRounds(many, {}).kept.length, many.length, "no diff seam keeps every round");
   const birth = withoutOwnRedRounds(many.slice(0, 3), { addedByPr: () => 2 });
   assert.deepEqual(birth.kept.map(r => r.pr), [1, 3], "the birth round is dropped as before");
-  assert.deepEqual(birth.dropped, [], "a birth drop is not an own-red row");
+  assert.deepEqual(birth.dropped, [], "a birth drop is reported only when it leaves its cause with no rounds");
 });
 
 test("W1-T13525 criterion 3: a workflow owner maps to the first tracked script a node or bash step invokes, else says why not", () => {

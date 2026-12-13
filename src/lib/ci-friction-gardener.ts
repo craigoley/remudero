@@ -193,7 +193,12 @@ export function withoutOwnRedRounds(
   const kept = rounds.filter((round) => {
     const file = roundTestFile(round);
     if (file === undefined) return true;
-    if (search.addedByPr?.(file) === round.pr) return false;
+    // Birth rounds are one own-red case. Record their reached path before dropping them so a
+    // cause made entirely of birth rounds still gets the same complete pass receipt.
+    if (search.addedByPr?.(file) === round.pr) {
+      reachedBy.set(round, [file]);
+      return false;
+    }
     const changedPaths = pathsOf(round.pr, round.headSha);
     if (changedPaths === undefined) return true;
     const members = closureOf(file, round.pr);
