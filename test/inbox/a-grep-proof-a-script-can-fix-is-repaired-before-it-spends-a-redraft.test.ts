@@ -10,7 +10,7 @@ import { repairDraftedFragment, repairedGrepProof, type DraftRepairFacts } from 
 
 const STAMP = "- P9 (tighten the guard) — RATIFIED 2026-01-01 -> NEW-1.";
 const BASE = inboxDraftExampleFragmentYaml();
-const OLD_PROOF = 'proof: "unit test: parseTasksFromYaml parses a non-empty input to the same tasks"';
+const OLD_PROOF = 'proof: "unit test: NEW-1 criterion 2: a non-empty input parses as before"';
 const withProof = (proof: string): string => BASE.replace(OLD_PROOF, `proof: ${JSON.stringify(proof)}`);
 const proofOf = (yaml: string): unknown =>
   ((parseYaml(yaml) as Record<string, unknown>[])[0].acceptance as Record<string, unknown>[])[1].proof;

@@ -694,6 +694,8 @@ export type RiskOverrideDisposition = (typeof RISK_OVERRIDE_DISPOSITIONS)[number
 
 export const DISPATCH_PICK_SCORED_STEP = "dispatch.pick_scored";
 
+export const PARKED_PR_REMEDY_LEDGER_STEP = "parked_pr.remedy";
+
 export function isDispatchPickWait(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -747,6 +749,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // second fix lane may claim a PR already under repair, so it is decision-relevant by the same
   // test that derives this set from its consumers -- not a log line nobody reads.
   "repair.lease_posted",
+  PARKED_PR_REMEDY_LEDGER_STEP, // W1-T13405: standDownHoldRemedied/openEscalationRelease/takeParkedPrRemedy; boundParkedPrRemedyRows carries the newest taken row per key.
   "pr.opened",
   "pr.open_satisfied_by_main", // the backlog gardener retires the task from it; rotated away, a satisfied task is rebuilt.
   "pr.identity_trailer.started", // W1-T9055: a retried trailer commit on the same head reuses its started row; rotated away, it writes a second.
@@ -1653,6 +1656,37 @@ function dropSupersededReviews<T extends ParsedLedgerLine>(rows: T[]): T[] { // 
   });
 }
 
+function rowPrNumber(json: Record<string, unknown>): number | undefined {
+  if (typeof json.pr_number === "number") return json.pr_number;
+  const key = prUrlKey(json.pr_url);
+  const n = key === undefined ? NaN : Number(key.slice(key.lastIndexOf("#") + 1));
+  return Number.isInteger(n) ? n : undefined;
+}
+
+function boundParkedPrRemedyRows(rows: readonly ParsedLedgerLine[], order: readonly ParsedLedgerLine[]): ParsedLedgerLine[] {
+  const merged = new Set<number>();
+  const closedAt = new Map<number, number>();
+  const position = new Map<ParsedLedgerLine, number>();
+  for (const [index, p] of order.entries()) {
+    position.set(p, index);
+    if (!p.json) continue;
+    const pr = rowPrNumber(p.json);
+    if (pr === undefined) continue;
+    if (isMergedLedgerRow(p.json)) merged.add(pr);
+    else if (p.step === PR_TERMINAL_STEP) closedAt.set(pr, index);
+  }
+  const newest = new Map<string, ParsedLedgerLine>();
+  for (const p of rows) {
+    const j = p.json;
+    if (p.step !== PARKED_PR_REMEDY_LEDGER_STEP || !j || (j.outcome !== undefined && j.outcome !== "taken")) continue;
+    const pr = rowPrNumber(j);
+    if (pr !== undefined && (merged.has(pr) || (position.get(p) ?? Infinity) < (closedAt.get(pr) ?? -1))) continue;
+    newest.set(JSON.stringify([j.pr_number, j.head_sha, j.cause, j.remedy, j.review_input_digest ?? null]), p);
+  }
+  const keep = new Set(newest.values());
+  return rows.filter((p) => p.step !== PARKED_PR_REMEDY_LEDGER_STEP || keep.has(p));
+}
+
 function boundSweepRows(rows: readonly ParsedLedgerLine[], nowMs: number): ParsedLedgerLine[] { // W1-T5517: while a reader reads it
   const newestWhere = (has: (j: Record<string, unknown>) => boolean): Map<string, ParsedLedgerLine> =>
     lastByKey(rows, (p) => (p.step === "sweep.disposed" && p.json && has(p.json) ? String(p.json.pr_number) : undefined));
@@ -2512,6 +2546,9 @@ function rotateLedgerLocked(
   const reviewMarkers = planOnlyReviewMarkers(candidates, carried);
   archivedLineCount += candidates.length - carried.length;
   candidates = carried;
+  const remedyBounded = boundParkedPrRemedyRows(candidates, originalOrder); // W1-T13405
+  archivedLineCount += candidates.length - remedyBounded.length;
+  candidates = remedyBounded;
 
   // ── PASS 3: sweep.disposed dedup — newest per `pr@head`, plus the repeat marker the same-head
   // guard needs to survive rotation. An unchanged head's escalation marker is durable; an older
