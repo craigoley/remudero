@@ -415,7 +415,7 @@ import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.j
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
 import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
-import { backlogGardenSpec } from "./lib/backlog-gardener.js";
+import { productionBacklogGarden } from "./lib/backlog-gardener.js";
 import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
@@ -1473,7 +1473,7 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -30311,7 +30311,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     case "backlog": {
       // A filing streak escalates once (gardener.ts), so a refused change reaches a person rather than looping.
       const d = deps("backlog", raiseDuplicate);
-      return gardenPass(backlogGardenSpec(d), d);
+      // W1-T16788: the plan case's ops source: the pass bands and retires ops records too, each through the ops plan landing.
+      const backlog = productionBacklogGarden(d, { repoRoot, stateDir, stateRoot: config.root, log });
+      const pass = gardenPass(backlog.spec, d);
+      return withDue(async () => { await pass(); await backlog.settled(); }, pass.due!);
     }
     // W1-T13750: held work is re-probed on the events its refusal class names; the operator's own refused release
     // re-runs as `rmd approve <id>` (approveCommand, in a child) while the refused record is unchanged.
@@ -47639,6 +47642,9 @@ async function main(
   // W1-T7094: every worker start this process makes writes its counterfactual `memory_budget.shadow` row to the
   // ledger of the root that start names. The recorder never throws and never delays the start; SHADOW ONLY.
   installShadowMemorySink((path, row) => appendLedger(path, row));
+  // W1-T16757: the reader defers this sink until its iterator closes, so its own ledger is safe to append.
+  installLedgerArchiveTruncationSink((row) => appendLedger(ledgerPathFor(loadConfig()),
+    { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row }));
   installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat

@@ -3367,7 +3367,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         // MATERIALIZE the redirected home before the spawn, through the SAME function the Claude path calls, which writes the
         // blank rc files that close the leak. Measured against pinned codex-cli 0.152.0: both Codex exclusions hold at the
         // process boundary while the worker's SHELL still read the operator's exported value from `$HOME/.bashrc`.
-        materializeWorkerHome({ workerHome, realHome });
+        materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
         measurement = await beginSelectedCapacityMeasurement(args, config, selection, capabilities);
         const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, selection.capacity);
         result.promptChars = execution.prompt.length;
@@ -3456,7 +3456,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       capability: requestedCapability,
     });
     try {
-      materializeWorkerHome({ workerHome, realHome });
+      materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
       const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, named);
       result.promptChars = execution.prompt.length;
       result.continuation = execution.receipt;
@@ -3605,7 +3605,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       args.streamObserver?.(event);
     };
     try {
-      materializeWorkerHome({ workerHome, realHome });
+      materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
       stopCashWatchdog = cashWatchdog?.start((evidence) => {
         cashAbandonment = evidence;
         cashController.abort();
