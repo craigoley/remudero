@@ -998,6 +998,12 @@
       "grepHint": "`RMD_INSTANCE_REGISTRY` has two meanings"
     },
     {
+      "path": "docs/recon/run-child-offer-ceilings.md",
+      "title": "Run-child offer paths and ceilings",
+      "summary": "The shadow probe takes a public-plan snapshot, and a detached run can receive verified ops-catalog blobs on fd 3.",
+      "grepHint": "Run-child offer paths and ceilings"
+    },
+    {
       "path": "docs/recon/the-polled-404.md",
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
