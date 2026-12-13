@@ -537,12 +537,14 @@ test("deriveAnalyticsSnapshotFromLedger streams a replaying rotation union to th
   }
 });
 
-function runAnalyticsHeapChild(retainCorpus: boolean) {
+function runAnalyticsHeapChild(retainCorpus: boolean, inheritCoverage = false) {
   const script = `
     import assert from "node:assert/strict";
     import { deriveAnalyticsSnapshotFromStream } from "./src/lib/analytics-route.js";
     import { fixedClock } from "./src/lib/clock.js";
-    assert.equal(process.env.NODE_V8_COVERAGE, undefined, "heap test child must start without NODE_V8_COVERAGE");
+    if (!${inheritCoverage}) {
+      assert.equal(process.env.NODE_V8_COVERAGE, undefined, "heap test child must start without NODE_V8_COVERAGE");
+    }
     async function* rows() {
       const retained = [];
       for (let i = 0; i < 20000; i += 1) {
@@ -559,7 +561,8 @@ function runAnalyticsHeapChild(retainCorpus: boolean) {
     process.execPath,
     ["--max-old-space-size=192", "--import", "tsx", "--input-type=module", "--eval", script],
     // Node reinjects the parent's coverage variable if the child env omits the key.
-    { cwd: process.cwd(), encoding: "utf8", timeout: 30_000, env: { ...process.env, NODE_V8_COVERAGE: undefined } },
+    { cwd: process.cwd(), encoding: "utf8", timeout: 30_000,
+      env: { ...process.env, NODE_V8_COVERAGE: inheritCoverage ? process.env.NODE_V8_COVERAGE : undefined } },
   );
 }
 
@@ -581,6 +584,24 @@ test("W1-T13057 pins the cause of the intermittent failure", (t) => {
   const run = runAnalyticsHeapChild(false);
   assert.ifError(run.error);
   assert.equal(run.status, 0, `the heap-bound fold must complete with parent coverage configured\n${run.stderr}`);
+});
+
+test("W1-T14560 pins the cause of the intermittent failure", (t) => {
+  const coverageDir = tmpStateDir("rmd-analytics-heap-order-");
+  t.after(() => rmSync(coverageDir, { recursive: true, force: true }));
+  setProcessEnv(t, { NODE_V8_COVERAGE: coverageDir });
+
+  const inherited = runAnalyticsHeapChild(false, true);
+  assert.ifError(inherited.error);
+  assert.notEqual(inherited.status, 0);
+  assert.match(inherited.stderr, /JavaScript heap out of memory/,
+    "coverage enabled before spawning must reproduce heap exhaustion even without retaining rows");
+
+  const isolated = runAnalyticsHeapChild(false);
+  assert.ifError(isolated.error);
+  assert.equal(isolated.status, 0,
+    `the same fold must fit the unchanged heap cap after excluding inherited coverage\n${isolated.stderr}`);
+  assert.equal(process.env.NODE_V8_COVERAGE, coverageDir, "the parent remains under coverage");
 });
 
 test("W1-T13376 criterion 2: retaining the same corpus exceeds the heap cap", () => {

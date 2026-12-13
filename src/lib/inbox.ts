@@ -3843,20 +3843,33 @@ function listProposalShardFiles(shardDir: string): string[] {
   return entries.filter((f) => f.endsWith(".json")).sort();
 }
 
-/** Every shard, read synchronously (CLI callers); the daemon reads through {@link createProposalShardReader}. */
+const proposalShardTexts = new Map<string, Map<string, { key: string; text: string }>>();
+
+/** Every shard, read synchronously (CLI callers); a shard whose inode, size and mtime held reuses its last text. */
 function readProposalShards(shardDir: string): Map<string, ProposalShardEntry> {
-  return indexProposalShards(
-    listProposalShardFiles(shardDir).map((file) => {
-      const shardPath = join(shardDir, file);
-      let text: string;
+  const prior = proposalShardTexts.get(shardDir);
+  const seen = new Map<string, { key: string; text: string }>();
+  const entries = listProposalShardFiles(shardDir).map((file) => {
+    const shardPath = join(shardDir, file);
+    let held: { key: string; text: string };
+    try {
+      const fd = fs.openSync(shardPath, "r");
       try {
-        text = fs.readFileSync(shardPath, "utf8");
-      } catch (err) {
-        throw new Error(`cannot read proposal shard (${shardPath}): ${String(err)}`);
+        const stat = fs.fstatSync(fd, { bigint: true });
+        const key = `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+        const cached = prior?.get(shardPath);
+        held = cached?.key === key ? cached : { key, text: fs.readFileSync(fd, "utf8") };
+      } finally {
+        fs.closeSync(fd);
       }
-      return parseProposalShard(shardPath, text);
-    }),
-  );
+    } catch (err) {
+      throw new Error(`cannot read proposal shard (${shardPath}): ${String(err)}`);
+    }
+    seen.set(shardPath, held);
+    return parseProposalShard(shardPath, held.text);
+  });
+  proposalShardTexts.set(shardDir, seen);
+  return indexProposalShards(entries);
 }
 
 /** One parsed shard; `text` lets a registry write skip an unchanged shard (W1-T9443). */

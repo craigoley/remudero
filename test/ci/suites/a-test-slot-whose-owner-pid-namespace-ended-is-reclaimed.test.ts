@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   INITIAL_PID_NAMESPACE,
-  acquireTestSlot, probeRecordedPidNamespace, TEST_SLOT_LEASE_MS, TEST_SLOT_SILENT_BEATS,
+  acquireTestSlot, probeRecordedPidNamespace, readProcfsView, TEST_SLOT_LEASE_MS, TEST_SLOT_SILENT_BEATS, verifyProcfsView,
   type ReservedTreeEvidence, type ReservedTreeProbeHost, type TestSlotHolder, type TestSlotOptions,
 } from "#src/lib/test-slot.js";
 
@@ -227,8 +227,19 @@ test("the default namespace probe reads the real namespace init", { skip: proces
   const start = raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[19]!;
   const evidence = probeRecordedPidNamespace(holder({ bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
     pidNs: readlinkSync("/proc/self/ns/pid"), processStart: `proc:${start}` }));
-  assert.equal(evidence.state, "live");
   assert.equal(evidence.coverage, "pid-namespace-ended");
+  // W1-T12890: a stacked /proc (e.g. bubblewrap over the outer /proc) is ambiguous, so only a verified view compares.
+  const refused = verifyProcfsView(readProcfsView());
+  let initNamespace: string | undefined;
+  try { initNamespace = readlinkSync("/proc/1/ns/pid"); } catch { /* PID 1 may be unreadable to this runner. */ }
+  if (refused !== undefined || initNamespace !== readlinkSync("/proc/self/ns/pid")) {
+    assert.equal(evidence.state, "unknown", evidence.reason);
+    if (refused !== undefined) assert.equal(evidence.reason, `procfs view unproven: ${refused}`);
+    else if (initNamespace === undefined) assert.match(evidence.reason, /observation unreadable: .*(EACCES|EPERM)/);
+    else assert.match(evidence.reason, /pid 1 namespace does not match waiter and record/);
+    return;
+  }
+  assert.equal(evidence.state, "live");
   assert.match(evidence.reason, new RegExp(`${start}.*${start}`));
 });
 

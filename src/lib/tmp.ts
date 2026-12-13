@@ -53,6 +53,33 @@ export function makeTempDir(kind: string): string {
   return fs.mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}${kind}-`));
 }
 
+export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason: string } {
+  const failureReason = (error: unknown): string => {
+    const err = error as NodeJS.ErrnoException;
+    return `${dir}: ${err?.code || "UNKNOWN"}: ${err?.message ?? String(error)}`.replace(/[\r\n]+/g, " ");
+  };
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { ok: true };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EACCES" && code !== "EPERM") return { ok: false, reason: failureReason(error) };
+  }
+  try {
+    const makeWritable = (path: string): void => {
+      const st = fs.lstatSync(path);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      fs.chmodSync(path, st.mode | 0o700);
+      for (const name of fs.readdirSync(path)) makeWritable(join(path, name));
+    };
+    makeWritable(dir);
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: failureReason(error) };
+  }
+}
+
 /**
  * Create an rmd-owned temp dir, run `fn` with its path, and ALWAYS remove it
  * afterward — the dir never survives past this call, on any path (return,
@@ -211,10 +238,9 @@ export function sweepStaleTempDirs(opts: TempSweepOpts = {}): TempSweepSummary {
       noteKept(name, ageMs);
       continue;
     }
-    try {
-      fs.rmSync(full, { recursive: true, force: true });
+    if (removeOwnedTree(full).ok) {
       removed.push(name);
-    } catch {
+    } else {
       noteKept(name, ageMs); // a permissions hiccup on one entry never blocks boot
     }
   }

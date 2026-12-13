@@ -4,8 +4,8 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `review`, field `cost`.
 
-  Coverage: 312/968 joined worker calls (32.2%) in the trailing 7-day window;
-  below the field's 90.0% floor — a chronic gap no baseline excuses.
+  Coverage: 664/943 joined worker calls (70.4%) in the trailing 7-day window;
+  trailing baseline 90.2% — below it by more than 10.0%.
 
   First seen: 2026-09-28T05:55:37.084Z.
 
@@ -14,9 +14,13 @@ raw: >-
   lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
   reads), or record why this lane legitimately lacks it. The evidence-coverage
   gardener updates this entry in place while the gap persists.
+
+  Evidence coverage reopened 2026-12-13T13:36:44.764Z: 70.4% (664/943); window
+  2026-12-06T13:36:44.764Z through 2026-12-13T13:36:44.764Z; overrides accepted
+  closed by https://github.com/craigoley/remudero/pull/11574.
 attachments: []
 origin: cli
-status: accepted
+status: rejected
 reply_to: null
 proposal_pr: https://github.com/craigoley/remudero/pull/11574
 summary:
@@ -39,3 +43,81 @@ expansion: null
 submission_key: null
 thread_id: null
 answered_by: null
+evidence_coverage_last_reopened: "70.4"
+evidence_coverage_revision:
+  version: 1
+  mainSha: 3267da153a2d06684745c7b895058a02b8da7454
+  expectedRecord: >
+    id: evidence-coverage-review-cost
+
+    ts: 2026-10-08T23:05:42.551Z
+
+    raw: >-
+      Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
+      `review`, field `cost`.
+
+      Coverage: 312/968 joined worker calls (32.2%) in the trailing 7-day window;
+      below the field's 90.0% floor — a chronic gap no baseline excuses.
+
+      First seen: 2026-09-28T05:55:37.084Z.
+
+
+      This follow-up never gates a PR or blocks work. Restore the field at the
+      lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
+      reads), or record why this lane legitimately lacks it. The evidence-coverage
+      gardener updates this entry in place while the gap persists.
+    attachments: []
+
+    origin: cli
+
+    status: accepted
+
+    reply_to: null
+
+    proposal_pr: https://github.com/craigoley/remudero/pull/11574
+
+    summary:
+      headline: Decide whether review-lane cost evidence is missing or unnecessary
+      what_happened: Cost evidence appears on 312 of 968 joined review worker calls
+        (32.2%) in the past seven days, below the 90% floor. The gap has persisted
+        since September 28, 2026, and does not block PRs or work.
+      decision: Restore cost evidence at the review lane’s ledger write site, or
+        document why this lane legitimately lacks it.
+      options:
+        - label: Restore evidence
+          consequence: Add cost evidence to review-lane ledger writes; coverage can
+            recover as new calls are recorded.
+          intent: approve
+        - label: Record an exception
+          consequence: Document why review calls legitimately lack cost evidence; the
+            gardener will update this entry while the gap persists.
+          intent: reframe
+    expansion: null
+
+    submission_key: null
+
+    thread_id: null
+
+    answered_by: null
+  expectedPlan:
+    plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
+    plan/tasks.d: 399497473d2a7ca669a49c60507dd5434bc3a391
+  measurement:
+    lane: review
+    field: cost
+    observed: 664
+    denominator: 943
+    floor: 0.9
+    baseline: 0.9015247776365947
+    at: 2026-12-13T13:36:44.764Z
+    since: 2026-12-06T13:36:44.764Z
+    line: "Coverage: 664/943 joined worker calls (70.4%) in the trailing 7-day
+      window; trailing baseline 90.2% — below it by more than 10.0%."
+  closure:
+    eligible: true
+    reason: complete task PR evidence
+    completePlan: true
+    tasks:
+      - id: W1-T9626
+        state: closed
+    pr: https://github.com/craigoley/remudero/pull/11574

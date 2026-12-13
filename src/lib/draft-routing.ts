@@ -37,6 +37,8 @@ export interface DraftPosterior extends DraftArm {
   beta: number;
   sampledCleanRate: number;
   costPerAttemptUsd: number;
+  /** The measured contract-failure rate times {@link DRAFT_CONTRACT_RESCUE_USD}: what this route's unparsable drafts cost downstream. */
+  rescueCostPerAttemptUsd: number;
   cleanPerDollar: number;
 }
 export interface DraftChoice {
@@ -52,6 +54,11 @@ export interface DraftChoice {
 /** A route with at least this many recorded attempts and a clean rate under the floor is dropped while another remains. */
 export const DRAFT_CLEAN_RATE_MIN_ATTEMPTS = 50;
 export const DRAFT_CLEAN_RATE_FLOOR = 0.05;
+/** A cash draft that misses the fragment contract is redrafted by Sonnet on the subscription (spawnEscalatedInboxDraft),
+ *  so each miss costs that rescue on top of the cheap attempt. Observed: 13 Sonnet rescues at $0.1799 each on the
+ *  2026-12-13 heartbeat (draft_quality_model_mix). Without it a route that misses 12 times in 15 at $0.006 a try
+ *  ranks as the cheapest clean draft. */
+export const DRAFT_CONTRACT_RESCUE_USD = 0.18;
 
 export type DraftRoutingLog = (step: string, extra?: Record<string, unknown>) => void;
 
@@ -170,7 +177,10 @@ export function chooseDraftDeployment(stats: DraftStats, candidates: readonly Dr
     const costPerAttemptUsd = measured && costedAttempts > 0
       ? measured.costUsd / costedAttempts : arm.estimatedCostUsd;
     if (!(costPerAttemptUsd > 0) || !Number.isFinite(costPerAttemptUsd)) throw new Error(`invalid draft cost for ${arm.deployment}`);
-    return [{ ...arm, alpha, beta, sampledCleanRate, costPerAttemptUsd, cleanPerDollar: sampledCleanRate / costPerAttemptUsd }];
+    const contractFailures = Math.min(attempts, Math.max(0, measured?.contractFailures ?? 0));
+    const rescueCostPerAttemptUsd = attempts > 0 ? contractFailures / attempts * DRAFT_CONTRACT_RESCUE_USD : 0;
+    return [{ ...arm, alpha, beta, sampledCleanRate, costPerAttemptUsd, rescueCostPerAttemptUsd,
+      cleanPerDollar: sampledCleanRate / (costPerAttemptUsd + rescueCostPerAttemptUsd) }];
   });
   const posterior = arms.reduce((best, arm) => arm.cleanPerDollar > best.cleanPerDollar ? arm : best);
   return { deployment: posterior.deployment, reason: "thompson-clean-per-dollar", posterior, arms, ...(skipped.length ? { skipped } : {}),

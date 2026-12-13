@@ -972,6 +972,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(syncGitLeaf) && syncGitLeafEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(syncGitLeaf);
   }
+  const mergeTimeVerdict = suitePath("test/gardeners/the-merge-time-verdict-counts-learnings-reach-and-house-layout.test.ts");
+  const mergeTimeVerdictEdges = [
+    "src/lib/serve-read-deadline.ts",
+    "src/lib/serve.ts",
+    suitePath("test/console-api/serve/a-serve-read-past-its-deadline-is-ledgered-late-and-answered-stale-in-enforce.test.ts"),
+  ];
+  if (input.files.has(mergeTimeVerdict) && mergeTimeVerdictEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(mergeTimeVerdict);
+  }
   const codexSolSuite = suitePath("test/routing/the-codex-sol-seats-lead-with-gpt-6-2-sol.test.ts");
   const codexSolEdges = [
     `${STATE_DIR}/mounts.yaml`,
@@ -984,6 +993,62 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(codexSolSuite) && codexSolEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(codexSolSuite);
+  }
+  // The serve suite exercises inbox routes through the assembled server.
+  // Keep it in the narrow selection for the inbox changes that shadow CI missed.
+  const serveSuite = suitePath("test/serve.test.ts");
+  const serveInboxTestEdges = [
+    "test/a-decline-can-be-taken-back.test.ts",
+    "test/a-drafted-absence-proof-is-refused-at-the-ratify-floor.test.ts",
+    "test/a-drafted-task-is-linted-with-the-push-floors-repo-facts.test.ts",
+    "test/a-drafted-task-raised-to-risk-high-declares-its-band.test.ts",
+    "test/a-failed-approve-tears-down-only-the-worktree-it-added.test.ts",
+    "test/a-joining-approve-cuts-its-own-worktree.test.ts",
+    "test/a-placeholder-draft-never-reaches-a-ratify-pr.test.ts",
+    "test/a-ratification-draft-is-refused-before-it-reaches-ci.test.ts",
+    "test/a-ratification-draft-names-only-paths-the-tree-holds.test.ts",
+    "test/a-ratified-follow-up-carries-its-own-words.test.ts",
+    "test/a-retired-tasks-proposal-cannot-be-ratified.test.ts",
+    "test/adoption-debt-becomes-a-proposal.test.ts",
+    "test/an-inbox-draft-is-linted-with-the-plan-pr-preflights-options.test.ts",
+    "test/an-inbox-gardener-retires-only-proven-terminal-asks.test.ts",
+    "test/approvals-land-in-one-pull-request.test.ts",
+    "test/approve-files-a-shard-not-the-monolith.test.ts",
+    "test/board-review-proposal-lifecycle.test.ts",
+    "test/console-read-routes-share-the-serve-plan.test.ts",
+    "test/every-lane-locks-its-worktree-before-adding-it.test.ts",
+    "test/github-transport.test.ts",
+    "test/inbox-approve-mint.test.ts",
+    "test/inbox-approve.test.ts",
+    "test/inbox-deps-unobservable.test.ts",
+    "test/inbox-registry-atomic.test.ts",
+    "test/inbox.test.ts",
+    "test/inbox/inbox-feedback-response-causal-link.test.ts",
+    "test/legacy-board-review-proposals-can-retire.test.ts",
+    "test/live-write-guard-command-sites.test.ts",
+    "test/panel-graph.test.ts",
+    "test/proof-debt-becomes-a-proposal.test.ts",
+    "test/the-console-inbox-can-decline-a-proposal.test.ts",
+    "test/the-draft-lint-refuses-a-directory-as-a-files-entry.test.ts",
+    "test/the-inbox-is-classified-once-per-change.test.ts",
+  ];
+  if (input.files.has(serveSuite) &&
+      (changedSet.has("src/lib/inbox.ts") || serveInboxTestEdges.some((edge) => changedSet.has(suitePath(edge))))) {
+    pathReaders.push(serveSuite);
+  }
+  // Keep the routing-policy estimate regression in both arms for the recorded review/sweep edges.
+  const routingPolicyEstimate = suitePath("test/routing/the-fleet-estimates-each-routing-policy-from-logged-probabilities.test.ts");
+  const routingPolicyEstimateEdges = [
+    "src/cli/commands/review.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/sweep.ts",
+    "src/lib/tick-read-worker.ts",
+    suitePath("test/review-status-pending.test.ts"),
+    suitePath("test/review/a-dead-owner-proof-holds-only-against-a-live-replacement.test.ts"),
+    suitePath("test/sweep/a-dead-review-claim-is-rerun-while-checks-are-pending.test.ts"),
+  ];
+  if (input.files.has(routingPolicyEstimate) && routingPolicyEstimateEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(routingPolicyEstimate);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");

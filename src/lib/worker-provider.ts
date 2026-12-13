@@ -7779,6 +7779,7 @@ async function spawnCodexWorkerInPrivateTemp(
   armClockBound();
   const harnessCommits = codexHarnessCommits(args);
   const prompt = CODEX_DOCTRINE_PRELUDE + (harnessCommits ? CODEX_HARNESS_COMMITS_PART : "") + args.prompt;
+  process.stdin.on("error", () => { /* Reason: EPIPE from a Codex that exited unread; its exit reports it. */ });
   process.stdin.write(`${prompt}\n`);
   process.stdin.end();
   // W1-T9245: no timer and no bound — the abort acts when it fires; the listener goes when the spawn settles.
