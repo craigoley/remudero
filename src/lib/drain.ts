@@ -1001,7 +1001,7 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
   // W1-T16812 (operator ruling 2026-12-12): W1-T16030's picks stand whenever any is left. When a closed record's slot
   // is all that left the pass empty, the order is packed again with its closed records removed.
   const picks = withheld.length === 0 && collected.length < packed.length
-    ? packWithoutClosed(expedite.ordered, closed, limit, observedByTask, inFlight, opts) : withheld;
+    ? packWithoutClosed(ordered, closed, limit, observedByTask, inFlight, opts) : withheld;
   const observed = [...collected, ...picks.filter((t) => !collected.includes(t))];
   // W1-T2397: observe, then dispatch anyway — the same placement `nextRunnable` uses, one level over,
   // so it cannot alter the batch. This is the DAEMON's selector: `runDaemon` calls this one.
@@ -1016,16 +1016,19 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
   return picks;
 }
 
-/** W1-T16812: the pack of `ordered` less its closed records, when one of them could start now (disjoint from every
- *  in-flight task), else []. Only the backfill estimates are passed on: the first pack already wrote its rows. */
+/** W1-T16812: the pass over the eligible order less its closed records (expedite lane, then pack), when one of them
+ *  could start now (disjoint from every in-flight task), else []. So a closed record holds no expedite admission here
+ *  either. The first pass already wrote the rows: the yield callback is not called again, and only the backfill
+ *  estimates reach the pack. */
 function packWithoutClosed(
   ordered: readonly Task[], closed: ReadonlySet<string>, limit: number, observedByTask: ObservedScopeByTask,
   inFlight: readonly Task[], opts: NextRunnableOpts,
 ): Task[] {
   const inFlightIds = new Set(inFlight.map((t) => t.id));
   const open = ordered.filter((t) => !closed.has(t.id));
-  const startable = open.some((t) => !inFlightIds.has(t.id) && isDisjointFromEvery(inFlight, t, observedByTask));
-  return startable ? packDisjointFirst(open, limit, observedByTask, inFlight, { priorityBackfill: opts.priorityBackfill }) : [];
+  if (!open.some((t) => !inFlightIds.has(t.id) && isDisjointFromEvery(inFlight, t, observedByTask))) return [];
+  const expedite = applyExpediteLane(open, limit, inFlight, { ...opts, onExpediteYielded: undefined }, closed);
+  return packDisjointFirst(expedite.ordered, limit, observedByTask, inFlight, { priorityBackfill: opts.priorityBackfill });
 }
 
 /** W1-T16030: the picks a caller may partition once the eligible closed records are withheld. `picks` is origin/main's
