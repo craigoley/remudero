@@ -1,0 +1,15 @@
+# P93 — minted by R126 (RETRO-1797141362511). Highest prior id was P92 across the records and the MASTER-PLAN index.
+# Failed-review mining's first recurring reason (category `wiring`, 2 tasks): a focused proof passes on input the
+# production producer never emits. W1-T13465 measured base-run start cost in a separate `node --import tsx --eval 0`
+# probe (PRODUCER scripts/preflight-author.mjs:measureBaseStartMs); W1-T14053's six tests inject both check-run
+# attempts while checkRunsRestArgs omits filter=all (PRODUCER src/lib/open-prs-rest.ts:checkRunsRestArgs).
+# Both proofs PASSED and the reviewer downgraded both semantically, each costing a review round. Distinct from P38
+# (a merged organ with no live consumer) and P78 (the dialect's forms): here the proof's own input bypasses the
+# producer the reviewer names, which a check could detect before review by requiring that producer to be reached.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P93
+title: 'A proof that injects its producer''s output passes on a path the production producer never feeds'
+status: open
+falsifier: 'grep: producerReached in src/lib/check-proof.ts'
+source: 'R126 mint; DEBT (23)'
