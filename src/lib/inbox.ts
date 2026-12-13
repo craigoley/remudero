@@ -2208,7 +2208,7 @@ export function describeDraftParseFailure(text: string): DraftParseFailure {
 export function draftContractMissShape(text: string, worker?: Pick<WorkerResult, "isError" | "subtype">): string {
   if (/^RELEASE:/m.test(text)) return "release";
   if (text.trim() === "") {
-    if (!worker?.isError) return "empty";
+    if (worker?.isError !== true) return "empty";
     const subtype = String(worker.subtype ?? "unknown").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^error-?/, "").slice(0, 40);
     return `error-${subtype || "unknown"}`;
   }
