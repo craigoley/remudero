@@ -282,10 +282,14 @@ function journaledOwnRedRounds(
     return pr;
   } });
   const origin = readGardenerOrigin();
+  // Keep the restart journal's pass row a stable resume receipt. Own-red attribution is a
+  // separate decision record so consumers that compare the pass counters do not see a new
+  // payload shape when a cause is dropped.
+  if (filtered.dropped.length > 0)
+    deps.log("ci-friction.own_red_dropped", { causes: filtered.dropped });
+  if (filtered.unread.length > 0)
+    deps.log("ci-friction.own_red_unread", { prs: filtered.unread.length, first: filtered.unread[0] });
   deps.log("ci-friction.pass", { resumed_units: resumed, fresh_units: fresh,
-    // W1-T13525: a cause whose every round was its own pull request's red is not priced, so it is never filed; this row says so.
-    ...(filtered.dropped.length > 0 ? { own_red_dropped: filtered.dropped } : {}),
-    ...(filtered.unread.length > 0 ? { own_red_unread_prs: filtered.unread.length, own_red_unread_first: filtered.unread[0] } : {}),
     ...(origin?.state === "linked" && origin.name === "ci-friction" ? { passId: origin.passId } : {}) });
   return filtered;
 }
@@ -335,13 +339,14 @@ export function ciFrictionHandFixRounds(
 export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
   "pr.opened", "sweep.disposed", "test.flake_retry", "fix.dispatch", "fix.commit_refused",
   "fix.base_refreshed", "ci-friction.remedy_escalated", "ci-friction.scorecard",
+  "ci-friction.own_red_dropped",
   // W1-T13219: the release step's own streak and release rows.
   "ci-friction.remedy_below_ladder", "ci-friction.remedy_in_ladder", "ci-friction.remedy_released",
 ];
 
 /** Bump whenever {@link CI_FRICTION_LEDGER_STEPS} or {@link ciFrictionHeadWitnesses} changes: each keys a durable
  *  per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
-export const CI_FRICTION_DIGEST_VERSION = "2";
+export const CI_FRICTION_DIGEST_VERSION = "3";
 
 /** One rotation's head-to-PR witnesses, reduced the way the association recovery below reads them: the first
  *  row per head sha that names a pull request, as `{ step, head_sha, pr_number }`. */

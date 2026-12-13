@@ -10,7 +10,7 @@ import { test } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
 import {
-  CI_FRICTION_OWN_RED_READS_PER_PASS, ciFrictionGardenSpec, ciFrictionLadder, ciFrictionRoundsFromLedger, ciFrictionShardYaml, ciFrictionWorkflowScriptOwner,
+  CI_FRICTION_LEDGER_STEPS, CI_FRICTION_OWN_RED_READS_PER_PASS, ciFrictionGardenSpec, ciFrictionLadder, ciFrictionRoundsFromLedger, ciFrictionShardYaml, ciFrictionWorkflowScriptOwner,
   gitCiFrictionOwnerSearch, withoutOwnRedRounds, type CiFrictionGardenSources,
 } from "#src/lib/ci-friction-gardener.js";
 import { locateCiFrictionOwner, type OwnerSearch } from "#src/lib/ci-friction-remedy.js";
@@ -120,21 +120,29 @@ test("W1-T13525 criterion 1: the git owner search reads a merged pull request's 
 });
 
 test("W1-T13525 criterion 2: own-red receipts include birth rounds and every PR/path when a cause is fully dropped", () => {
+  assert.ok(CI_FRICTION_LEDGER_STEPS.includes("ci-friction.own_red_dropped"), "rotation keeps the dropped-cause receipt");
   const f = fixture("      - run: echo hi\n");
   const ledger = redRoundsOf([["h1", 1], ["h2", 2], ["h3", 3]]);
   const own = pass(f, ledger, { 1: [IMPORTED], 2: [FILE], 3: [FILE, "docs/x.md"] }, undefined, 1);
   assert.equal(own.result.prUrl, undefined, "nothing is filed");
   assert.deepEqual(own.landed, []);
-  const rows = own.events.filter(e => e.step === "ci-friction.pass" && e.fields.own_red_dropped !== undefined);
-  assert.equal(rows.length, 1, "one pass row names every cause dropped");
-  assert.deepEqual(rows[0]!.fields.own_red_dropped, [{ cause: `check:test:${FILE}`, prs: [1, 2, 3], reached: { 1: [FILE], 2: [FILE], 3: [FILE] } }]);
+  const rows = own.events.filter(e => e.step === "ci-friction.own_red_dropped");
+  assert.equal(rows.length, 1, "one decision row names every cause dropped");
+  assert.deepEqual(rows[0]!.fields.causes, [{ cause: `check:test:${FILE}`, prs: [1, 2, 3], reached: { 1: [FILE], 2: [FILE], 3: [FILE] } }]);
+  assert.deepEqual(own.events.find(e => e.step === "ci-friction.pass")?.fields, { resumed_units: 0, fresh_units: 1 },
+    "own-red attribution leaves the restart pass receipt's shape stable");
   // The control: the same rounds on pull requests whose diffs reach neither the test nor its imports are filed.
   const control = pass(fixture("      - run: echo hi\n"), ledger, { 1: ["docs/a.md"], 2: ["docs/b.md"], 3: ["docs/c.md"] });
-  assert.equal(control.events.filter(e => e.fields.own_red_dropped !== undefined).length, 0);
+  assert.equal(control.events.filter(e => e.step === "ci-friction.own_red_dropped").length, 0);
   assert.ok(control.result.prUrl, `the unreached cause is drafted (events: ${control.events.map(e => e.step).join(", ")})`);
 
-  // A cause made only of birth rounds also leaves a receipt; there is no non-birth round to
-  // accidentally make the earlier own-red aggregation observable.
+  // A cause made only of birth rounds still emits the complete decision row; no non-birth
+  // round is present to make an incomplete aggregation accidentally observable.
+  const birthOnlyPass = pass(fixture("      - run: echo hi\n"), redRoundsOf([["birth", 7]]), {}, undefined, 7);
+  assert.equal(birthOnlyPass.result.prUrl, undefined);
+  assert.deepEqual(birthOnlyPass.events.find(e => e.step === "ci-friction.own_red_dropped")?.fields.causes,
+    [{ cause: `check:test:${FILE}`, prs: [7], reached: { 7: [FILE] } }]);
+  assert.deepEqual(birthOnlyPass.events.find(e => e.step === "ci-friction.pass")?.fields, { resumed_units: 0, fresh_units: 1 });
   const birthOnly = withoutOwnRedRounds(ciFrictionRoundsFromLedger(redRoundsOf([["birth", 7]])), { addedByPr: () => 7 });
   assert.deepEqual(birthOnly.kept, []);
   assert.deepEqual(birthOnly.dropped, [{ cause: `check:test:${FILE}`, prs: [7], reached: { 7: [FILE] } }]);
