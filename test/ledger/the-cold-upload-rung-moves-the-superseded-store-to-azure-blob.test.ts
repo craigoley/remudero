@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -27,14 +27,15 @@ const NAMES = ["ledger.2026-09-20T10-00-00-000Z.ndjson.gz", "ledger.2026-09-20T1
 const FAKE_AZ = `#!/usr/bin/env bash
 set -euo pipefail
 verb="$2 $3"; shift 3
-name="" file="" query="" sha=""
+name="" file="" query="" sha="" overwrite=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --name) name="$2"; shift 2 ;;
     --file) file="$2"; shift 2 ;;
     --query) query="$2"; shift 2 ;;
     --metadata) sha="\${2#sha256=}"; shift 2 ;;
-    --auth-mode|--account-name|--container-name|--tier|--overwrite|-o) shift 2 ;;
+    --overwrite) overwrite="$2"; shift 2 ;;
+    --auth-mode|--account-name|--container-name|--tier|-o) shift 2 ;;
     *) shift ;;
   esac
 done
@@ -42,10 +43,11 @@ echo "$verb $name $query" >> "$FAKE_AZ_STORE/calls"
 blob="$FAKE_AZ_STORE/blobs/$name"
 case "$verb" in
   "blob upload") [ "\${FAKE_AZ_FAIL:-}" = upload ] && { echo "upload refused" >&2; exit 1; }
+    [ -f "$blob" ] && [ "$overwrite" != true ] && { echo "BlobAlreadyExists" >&2; exit 1; }
     mkdir -p "$(dirname "$blob")"; cp "$file" "$blob"; echo "$sha" > "$blob.sha256" ;;
   "blob show") [ -f "$blob" ] || { echo "BlobNotFound" >&2; exit 3; }
     if [ "$query" = properties.contentLength ]; then
-      if [ "\${FAKE_AZ_FAIL:-}" = length ]; then echo 1; else stat -c %s "$blob"; fi
+      if [ "\${FAKE_AZ_FAIL:-}" = length ]; then echo 1; else wc -c <"$blob" | tr -d ' '; fi
     else
       if [ "\${FAKE_AZ_FAIL:-}" = sha ]; then echo deadbeef; else cat "$blob.sha256"; fi
     fi ;;
@@ -81,7 +83,8 @@ test("W1-T16507 a superseded file leaves the host only after the index holds it 
   const r = run(h);
   assert.equal(r.status, 0, r.out);
   assert.deepEqual(readdirSync(join(h.state, "ledger-superseded")), [], "both copies left the host");
-  for (const name of NAMES) assert.ok(existsSync(join(h.store, "blobs", "core", "superseded", name)), `${name} is in the blob store`);
+  const blobs = (store: string) => readdirSync(join(store, "blobs", "core", "superseded")).filter((b) => !b.endsWith(".sha256")).sort();
+  assert.deepEqual(blobs(h.store).map((b) => b.replace(/\.[0-9a-f]{64}$/, "")), NAMES, "each copy is in the blob store under its name and sha256");
   const index = readLedgerColdIndex(h.state);
   assert.equal(index.state, "read");
   assert.deepEqual(index.state === "read" ? index.entries.map((e) => [e.archive, e.kind, e.tier, e.last_ts]) : [], [
@@ -106,6 +109,24 @@ test("W1-T16507 a superseded file leaves the host only after the index holds it 
   assert.equal(run(c, "upload").status, 0, "an indexed copy needs no upload");
   assert.equal(readFileSync(join(c.store, "calls"), "utf8"), before, "and calls az not at all");
   assert.deepEqual(readdirSync(join(c.state, "ledger-superseded")), []);
+
+  // A second compaction reuses a moved source's name with other bytes: it gets a blob of its own, and the first stays.
+  const firstBlobs = blobs(c.store);
+  const firstBytes = readFileSync(join(c.store, "blobs", "core", "superseded", firstBlobs[0]!));
+  writeFileSync(join(c.state, "ledger-superseded", NAMES[0]!), gzipSync(`{"step":"s","n":"second compaction"}\n`));
+  assert.equal(run(c).status, 0);
+  assert.equal(blobs(c.store).length, 3, "the reused name got a new blob");
+  assert.deepEqual(readFileSync(join(c.store, "blobs", "core", "superseded", firstBlobs[0]!)), firstBytes, "the earlier off-host copy is untouched");
+  const rows = readLedgerColdIndex(c.state);
+  assert.equal(rows.state === "read" ? rows.entries.filter((e) => e.archive === NAMES[0]).length : 0, 2, "both copies are indexed");
+
+  // A crash after upload and before indexing: the next pass verifies the blob already there and does not replace it.
+  const u = host();
+  assert.equal(run(u, "download").status, 1, "the pass stopped after the first upload");
+  assert.equal(blobs(u.store).length, 1);
+  assert.equal(run(u).status, 0);
+  assert.equal(blobs(u.store).length, 2);
+  assert.deepEqual(readdirSync(join(u.state, "ledger-superseded")), []);
 });
 
 test("W1-T16507 an indexed superseded file stays visible to analytics resume and invisible to union reach", async () => {

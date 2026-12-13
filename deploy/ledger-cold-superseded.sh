@@ -9,12 +9,14 @@
 #   3. append the index row to <state>/ledger-cold/index.ndjson and fsync it;
 #   4. only then remove the local file.
 # Any failed step stops the pass and leaves the local file. A file the index already holds with the same sha256 is
-# only removed. The managed identity signs every call (no key, no SAS), as offhost_blob in host-update.sh does.
+# only removed. Compaction reuses a source's name, so each blob is named by name and sha256 and never overwritten:
+# a later copy under the same name gets a blob and an index row of its own. The managed identity signs every call (no key, no SAS), as offhost_blob in host-update.sh does.
 #
 # DISABLED UNTIL INSTALLED: nothing runs this but a host cron line an operator adds, with Craig's own go-ahead.
 #   ledger-cold-superseded.sh --state-dir DIR --account ACCOUNT --container CONTAINER --prefix PREFIX
 set -euo pipefail
-umask 077
+# The daemon reads the index; a cron line run as another user (root) must not leave it unreadable.
+umask 022
 
 STATE="" ACCOUNT="" CONTAINER="" PREFIX=""
 while [ "$#" -gt 0 ]; do
@@ -37,16 +39,18 @@ INDEX="$COLD/index.ndjson"
 NAME_RE='^ledger\.([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2})-([0-9]{2})-([0-9]{2})-([0-9]{3})Z\.ndjson(\.gz)?(\.[0-9]+)?$'
 
 [ -d "$SUPERSEDED" ] || { echo "ledger-cold-superseded: no $SUPERSEDED; nothing to move"; exit 0; }
+command -v flock >/dev/null || { echo "ledger-cold-superseded: flock is not installed; refusing to run unlocked" >&2; exit 1; }
 mkdir -p "$COLD"
 exec 9>"$COLD/.superseded-upload.lock"
 flock -n 9 || { echo "ledger-cold-superseded: another pass holds $COLD/.superseded-upload.lock"; exit 0; }
 touch "$INDEX"
+if [ "$(id -u)" = 0 ]; then chown --reference="$STATE" "$COLD" "$INDEX" "$COLD/.superseded-upload.lock"; fi
 
 fail() { echo "ledger-cold-superseded: $*; the local file stays" >&2; exit 1; }
 blob_query() { "$AZ" storage blob show --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
   --name "$1" --query "$2" -o tsv --only-show-errors; }
-indexed_sha() { # the sha256 the index holds for a superseded name, or nothing
-  grep -F "\"archive\":\"$1\"" "$INDEX" | grep -F '"kind":"superseded"' | sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p' | tail -n 1
+indexed() { # does the index hold this superseded name with this sha256?
+  grep -F "\"archive\":\"$1\"" "$INDEX" | grep -F '"kind":"superseded"' | grep -qF "\"sha256\":\"$2\""
 }
 verified="$(grep -cF '"kind":"superseded"' "$INDEX" || true)"
 moved=0
@@ -61,14 +65,19 @@ while IFS= read -r name; do
   fi
   last_ts="${BASH_REMATCH[1]}T${BASH_REMATCH[2]}:${BASH_REMATCH[3]}:${BASH_REMATCH[4]}.${BASH_REMATCH[5]}Z"
   sha="$(sha256sum "$path" | cut -d' ' -f1)"
-  size="$(stat -c %s "$path")"
-  blob="$PREFIX/superseded/$name"
-  if [ "$(indexed_sha "$name")" = "$sha" ]; then
+  size="$(wc -c <"$path" | tr -d ' ')"
+  blob="$PREFIX/superseded/$name.$sha"
+  if indexed "$name" "$sha"; then
     rm -f -- "$path"; moved=$((moved + 1)); continue
   fi
-  out="$("$AZ" storage blob upload --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
-    --name "$blob" --file "$path" --tier Cold --metadata "sha256=$sha" --overwrite true --only-show-errors -o none 2>&1)" \
-    || fail "upload of $name to $ACCOUNT/$CONTAINER/$blob failed: $out"
+  # A blob already under this name is a crashed earlier pass's upload of these same bytes: verify it, never replace it.
+  if ! existing="$(blob_query "$blob" metadata.sha256 2>/dev/null)"; then
+    out="$("$AZ" storage blob upload --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
+      --name "$blob" --file "$path" --tier Cold --metadata "sha256=$sha" --overwrite false --only-show-errors -o none 2>&1)" \
+      || fail "upload of $name to $ACCOUNT/$CONTAINER/$blob failed: $out"
+  elif [ "$existing" != "$sha" ]; then
+    fail "$blob already exists with sha256 '$existing', not $sha"
+  fi
   remote_len="$(blob_query "$blob" properties.contentLength 2>&1)" || fail "cannot read the length of $blob: $remote_len"
   [ "$remote_len" = "$size" ] || fail "$blob holds '$remote_len' bytes, not the $size uploaded"
   remote_sha="$(blob_query "$blob" metadata.sha256 2>&1)" || fail "cannot read the sha256 of $blob: $remote_sha"
@@ -83,7 +92,7 @@ while IFS= read -r name; do
   printf '{"archive":"%s","kind":"superseded","last_ts":"%s","bytes":%s,"sha256":"%s","blob":"%s","tier":"Cold","moved_at":"%s"}\n' \
     "$name" "$last_ts" "$size" "$sha" "$blob" "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >>"$INDEX"
   sync "$INDEX" || fail "cannot fsync $INDEX after indexing $name"
-  [ "$(indexed_sha "$name")" = "$sha" ] || fail "the index does not read back $name"
+  indexed "$name" "$sha" || fail "the index does not read back $name"
   rm -f -- "$path"
   verified=$((verified + 1)); moved=$((moved + 1))
 done < <(ls -1 "$SUPERSEDED" | LC_ALL=C sort)
