@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { mintInstallationToken, resetUnreadableKeyLogForTest, TOKEN_REFRESH_FAILED_STEP } from "#src/lib/github-app.js";
+import { mintInstallationToken, refreshInstallationToken, resetUnreadableKeyLogForTest, TOKEN_REFRESH_FAILED_STEP } from "#src/lib/github-app.js";
 
 const config = (privateKeyPath: string) => ({ appId: "1", installationId: "2", privateKeyPath });
 
@@ -77,4 +77,20 @@ test("W1-T16508 a key whose stat fails has an identity of its own", async () => 
   await mintInstallationToken(config(path), { log, retainedKey: {} });
   await mintInstallationToken(config(path), { log, retainedKey: {} });
   assert.equal(rows, 1);
+});
+
+test("W1-T16508 a CLI preamble's stderr failure does not silence the service loop's ledger row", async () => {
+  resetUnreadableKeyLogForTest();
+  const keyPath = join(mkdtempSync(join(tmpdir(), "rmd-w1t16508-")), "app.pem");
+  const env = { GH_APP_ID: "1", GH_APP_INSTALLATION_ID: "2", GH_APP_PRIVATE_KEY_PATH: keyPath } as NodeJS.ProcessEnv;
+  const stderr: string[] = [];
+  const ledger: string[] = [];
+  const preamble = (step: string) => { stderr.push(step); };
+  const service = (step: string) => { ledger.push(step); };
+  await refreshInstallationToken({ env, log: preamble });
+  await refreshInstallationToken({ env, log: preamble });
+  await refreshInstallationToken({ env, log: service, retainedKey: {} });
+  await refreshInstallationToken({ env, log: service, retainedKey: {} });
+  assert.deepEqual(stderr, [TOKEN_REFRESH_FAILED_STEP], "the preamble logs once");
+  assert.deepEqual(ledger, [TOKEN_REFRESH_FAILED_STEP], "the service loop still writes its one ledger row");
 });
