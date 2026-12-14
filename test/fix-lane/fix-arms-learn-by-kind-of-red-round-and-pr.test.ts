@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { fixCommandHelpers, fixDispatchFields, fixServedArm, settledFollowUpSpawn, type FixCommandHost } from "#src/cli/commands/fix.js";
+import { systemClock } from "#src/lib/clock.js";
 import {
   contextualPosterior,
   fixArmEvidence,
@@ -178,6 +179,7 @@ test("W1-T15387 criterion 6: the fix.routing_decision row names the context and 
 });
 
 test("W1-T15387 criterion 6: a decision row where the learner stood aside names the routed context too", async t => {
+  t.mock.method(systemClock, "now", () => NOW);
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CODEX, "W1-T7", REVIEW, "commit_refused"), { scope: t });
@@ -293,6 +295,7 @@ test("W1-T15387 criterion 6: an arm its provider did not serve still shows its c
 });
 
 test("W1-T15387 criterion 6: a stood-aside row names the serving arm even when only its rival holds history", async t => {
+  t.mock.method(systemClock, "now", () => NOW);
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CLAUDE, "W1-T7", REVIEW, "success"), { scope: t });
@@ -362,6 +365,7 @@ test("W1-T15387 criterion 5: invariant:red-text-never-routes — an old dispatch
 });
 
 test("W1-T15387 criterion 6: a stood-aside row that fails to write never fails the round", async t => {
+  t.mock.method(systemClock, "now", () => NOW);
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CLAUDE, "W1-T7", REVIEW, "success"), { scope: t });
@@ -432,6 +436,7 @@ test("W1-T15387 criterion 4: a proof amendment's identity dispatch is no earlier
 // OBSERVED 2026-12-01 review of cbf46f4c7: the commit-line re-ask, self-check and reproduction turns reuse the round's
 // learned arms, but only the first spawn settled its stood-aside decision: 2 spawns, 1 fix.routing_decision row.
 test("W1-T15387 criterion 6: every spawn that takes the learned arms writes its own fix.routing_decision row", async t => {
+  t.mock.method(systemClock, "now", () => NOW);
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CODEX, "W1-T7", REVIEW, "commit_refused"), { scope: t });
