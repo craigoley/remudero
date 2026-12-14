@@ -1991,7 +1991,8 @@ export async function runReview(host: ReviewCommandHost, args: {
         failureIds: initialStatusHistory.failures.filter((finding) => finding.headSha === headSha).map((finding) => finding.id),
         revision: initialStatusHistory.revision,
       } : undefined, ...narrative },
-    headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl,
+    // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
+    headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
     onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
