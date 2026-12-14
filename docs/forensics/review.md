@@ -107,12 +107,15 @@ near this run was 16.29 / 18.05 / 19.62; the earlier sample was
 
 The two-file spawn completed with 124.133 seconds remaining under the policy bound.
 This rules out a reproducible 180-second spawn timeout for this particular command
-on this run. It does not establish the cause of the W1-T13944 timeout: no observed
-timeout supplies a terminating signal, effective deadline or last completed phase to
-attribute. The difference between the first isolated timing (104.258 seconds) and
-the retry (51.376 seconds) also prevents treating one elapsed measurement as a fixed
-suite cost. Naming host load, a suite hang, the bound or an executor wait as the
-historical cause would exceed the measured evidence.
+on this run. The measured cause of this command's 55.868-second elapsed time was
+the two test files executing: TAP accounted for 55.688 seconds across 46 tests, and
+the spawner returned exit 0. The command and bound above make this a measured cause
+of the reproduced runtime, not a timeout diagnosis. No observed timeout supplies a
+terminating signal, effective deadline or last completed phase to attribute to the
+historical W1-T13944 report. The difference between the first isolated timing
+(104.258 seconds) and the retry (51.376 seconds) also prevents treating one elapsed
+measurement as a fixed suite cost. Host load, a suite hang, the bound and executor
+waiting remain unproven as causes of that historical timeout.
 
 The fresh session also re-read all 16 discussion entries on PR #19871 and both
 entries on #20046 through the GitHub connector. The timeout mentions in #19871
@@ -123,11 +126,12 @@ proof-run transcript. The final posted review records passing grep proofs.
 
 Recover the original local proof text, resolved argv, checkout SHA, effective bound and
 runner exit output from the operator's run evidence, then repeat that command with timing
-and phase diagnostics. Make no bound or implementation change on these results: both
-related suites passed alone, the production grep proof passed, and the retry's two-file
-production spawn passed. Nothing was changed in `src` or `scripts`; this records
-measurements and the unresolved attribution only. A measured cause is still required
-before recommending a bound change or implementation fix.
+and phase diagnostics. The evidence here supports a narrower claim: the measured runtime
+of the reproduced two-file spawn is test execution (55.688 of 55.868 seconds), while the
+reported historical timeout remains unattributed. Make no bound or implementation
+change on these results: both related suites passed alone, the production grep proof
+passed, and the retry's two-file production spawn passed. Nothing was changed in `src`
+or `scripts`.
 
 ## module header
 
