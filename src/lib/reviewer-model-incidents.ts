@@ -8,7 +8,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ledgerRowsFor } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor, type LedgerRowsForResult } from "./ledger-union.js";
 
 /** Why a model is refused. */
 export const DIVERGENCE_INCIDENT_REFUSAL = "divergence-incident" as const;
@@ -26,6 +26,24 @@ type OpenIncident = RefusedReviewerModel & { openedAt: string };
 /** reviewer-health.ts's REVIEWER_HEALTH_FILENAME and reviewer-calibration.ts's REVIEW_CALIBRATION_RESULT_STEP. */
 const HEALTH_FILENAME = "reviewer-health.json";
 const CALIBRATION_RESULT_STEP = "review.calibration.result";
+const calibrationReads = new Map<string, { since: string | undefined; read: Promise<LedgerRowsForResult> }>();
+
+/** Share only running reads: every later consultation must see the live ledger again. */
+function calibrationResults(stateDir: string, since: string | undefined): Promise<LedgerRowsForResult> {
+  const pending = calibrationReads.get(stateDir);
+  if (pending !== undefined) {
+    if (pending.since === undefined || (since !== undefined && Date.parse(since) >= Date.parse(pending.since))) return pending.read;
+    // A health-file edit may introduce an older incident while the narrower read runs; its rows need a wider read.
+    return pending.read.then(() => calibrationResults(stateDir, since));
+  }
+  const rotationLines = ledgerLineDigests(stateDir, {
+    holder: "reviewer-model-incidents.calibration-results", version: "1", steps: [CALIBRATION_RESULT_STEP],
+  });
+  const read = ledgerRowsFor(stateDir, { steps: [CALIBRATION_RESULT_STEP], ...(since ? { since } : {}) }, { rotationLines })
+    .finally(() => { calibrationReads.delete(stateDir); });
+  calibrationReads.set(stateDir, { since, read });
+  return read;
+}
 
 /** The open model incidents. A missing file holds none; an unreadable one is logged and holds none. */
 function openIncidents(stateDir: string): OpenIncident[] {
@@ -77,7 +95,7 @@ async function undecidedIncidents(stateDir: string, open: OpenIncident[]): Promi
   // No row before the oldest incident can decide one, so older rotations stay closed. An undated incident opens them all.
   const dated = open.every(({ openedAt }) => !Number.isNaN(Date.parse(openedAt)));
   const since = dated ? open.map(({ openedAt }) => openedAt).sort()[0] : undefined;
-  const { rows, unread } = await ledgerRowsFor(stateDir, { steps: [CALIBRATION_RESULT_STEP], ...(since ? { since } : {}) });
+  const { rows, unread } = await calibrationResults(stateDir, since);
   // An unread file may hold the deciding row. Until it is read nothing lifts the refusal, and the line says why.
   if (unread.length > 0) console.error(JSON.stringify({ event: "worker.reviewer_model_calibration_unread", unread }));
   return open.filter((incident) => !rows.some((row) => decidesInFavour(row, incident)))
