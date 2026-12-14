@@ -212,3 +212,35 @@ test("W1-T14551: the installed poll is used when the deps carry none, reading th
     assert.ok(shim.calls().some((call) => call.startsWith(`api repos/${TARGET}/dependabot/alerts?`)));
   });
 });
+
+test("a busy tick past the interval polls the target repo alerts", async (t) => {
+  const f = fixture(t);
+  const planPath = join(f.root, "busy-tasks.yaml");
+  writeFileSync(planPath, "- id: A\n  title: a\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n");
+  const { gh, calls } = fakeGh();
+  const dispatched: string[] = [];
+  let pollsBeforeDispatch = -1;
+  const rows: Array<Record<string, unknown>> = [];
+  let stop = false;
+  await runDaemon(loadPlan(planPath), {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => () => false,
+    checkStop: () => (stop ? "test done" : undefined),
+    log: (step, fields) => { rows.push({ step, ...fields }); },
+    runOne: async (taskId) => {
+      dispatched.push(taskId);
+      pollsBeforeDispatch = rows.filter((row) => row.step === "ops.alert_poll").length;
+      stop = true;
+      return { taskId, runId: "busy", merged: false, costUsd: 0, verdict: "failed" }; },
+    sleep: async () => { stop = true; },
+    inboxResponder: f.inboxResponder,
+    readLedgerLines: () => [polled(hoursAgo(7))],
+    ...poll({ gh }),
+  } as DaemonDeps, { laneCount: 1 });
+  assert.deepEqual(dispatched, ["A"], "the tick dispatched work, so it was not idle");
+  assert.equal(pollsBeforeDispatch, 1, "the busy tick polled before it dispatched");
+  const polls = rows.filter((row) => row.step === "ops.alert_poll");
+  assert.equal(polls.length, 1, "the busy tick polled once");
+  assert.equal(polls[0]!.repo, TARGET);
+  assert.ok(calls.includes(`repos/${TARGET}`), "the poll read the target repo");
+});
