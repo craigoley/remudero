@@ -16,8 +16,12 @@ const criterion = { claim: "the fixture passes", proof: "unit test: test/fixture
 const fixedTimeoutMs = 60_000;
 const ndjson = (rows: Array<Record<string, unknown>>): string => rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
 
+// One clock reading for every fixture row: identical lines are one row to the union's dedupe, so two rows stamped
+// from separate Date.now() calls that land in the same millisecond would silently count once.
+const FIXTURE_NOW = Date.now();
+
 function execution(durationMs: number, agoMs: number): Record<string, unknown> {
-  return { ts: new Date(Date.now() - agoMs).toISOString(), step: "review.proof_execution", kind: "test", outcome: "pass",
+  return { ts: new Date(FIXTURE_NOW - agoMs).toISOString(), step: "review.proof_execution", kind: "test", outcome: "pass",
     proof_text: criterion.proof, repository, duration_ms: durationMs };
 }
 
