@@ -35,6 +35,10 @@
  * a compaction fault can never block a write.
  */
 
+import { compactionStamp } from "./ledger-compact.js";
+
+const DAY_MS = 24 * 60 * 60 * 1_000;
+
 /** What a union read would have to open. Both are cheap: a `readdir` and a `stat` per archive. */
 export interface LedgerCorpusPressure {
   /** Number of `ledger.*.ndjson[.gz]` rotations on disk. The driver — every one is a file to open. */
@@ -95,6 +99,8 @@ export function decideLedgerCompaction(
   lastFiredAtMs: number | undefined,
   nowMs: number,
   trigger: LedgerCompactionTrigger = DEFAULT_LEDGER_COMPACTION_TRIGGER,
+  /** W1-T16870: the corpus as this tick sees it, and what the last pass found when it found nothing. */
+  outcome?: { corpusKey: string; lastNothingEligible: LedgerCompactionNothingEligible | undefined },
 ): LedgerCompactionDecision {
   const overCount = pressure.archiveCount > trigger.maxArchives;
   const overBytes = pressure.archiveBytes > trigger.maxArchiveBytes;
@@ -132,7 +138,89 @@ export function decideLedgerCompaction(
     }
   }
 
+  // W1-T16870: a pass over this exact corpus already found nothing to compact, and the same corpus gives the same
+  // selection, so another pass would find nothing again. Any change to the corpus key fires as before.
+  const last = outcome?.lastNothingEligible;
+  if (last !== undefined && last.corpusKey === outcome?.corpusKey) {
+    return {
+      fire: false,
+      overBound: true,
+      reason:
+        `over bound (${over}) but unchanged since a pass found nothing to compact — eligibleCount ${last.eligibleCount}, ` +
+        `sizeSkippedCount ${last.sizeSkippedCount}, unparseableAgeCount ${last.unparseableAgeCount}` +
+        (last.reason === undefined ? "" : `, ${last.reason}`),
+    };
+  }
+
   return { fire: true, overBound: true, reason: `over bound — ${over}` };
+}
+
+/** W1-T16870: what a pass that compacted nothing reported, and the corpus it judged. */
+export interface LedgerCompactionNothingEligible {
+  corpusKey: string;
+  eligibleCount: number;
+  sizeSkippedCount: number;
+  unparseableAgeCount: number;
+  /** The report's no-reduction reason, when it had one. */
+  reason?: string;
+}
+
+/**
+ * W1-T16870: identifies the corpus a pass would judge. Each rotation's name and size on disk, plus how many filename
+ * stamps fall before the age cutoff a pass at `nowMs` uses, so a rotation that ages into eligibility changes the key
+ * with no new file. The cutoff is computed as `rmd ledger-compact --older-than-hours` computes it.
+ */
+export function ledgerCorpusKey(
+  pressure: LedgerCorpusPressure,
+  rotations: ReadonlyArray<{ name: string; bytes: number }>,
+  nowMs: number,
+  trigger: LedgerCompactionTrigger = DEFAULT_LEDGER_COMPACTION_TRIGGER,
+): string {
+  const cutoffMs = nowMs - (ledgerCompactionProtectedHours(pressure, trigger) / 24) * DAY_MS;
+  let aged = 0;
+  for (const { name } of rotations) {
+    const stamp = compactionStamp(name);
+    if (stamp !== undefined && Date.parse(stamp) < cutoffMs) aged += 1;
+  }
+  const sized = rotations.map(({ name, bytes }) => `${name}:${bytes}`).sort();
+  return JSON.stringify([aged, sized]);
+}
+
+/**
+ * W1-T16870: what to remember from one pass. Only an exit-0 pass whose report is valid and compacted nothing
+ * (`sourceCount` 0) is remembered, under the key the firing check computed; every other outcome returns undefined,
+ * so the next decision is the one it would have been with no memory.
+ */
+export function ledgerCompactionNothingEligible(
+  corpusKey: string | undefined,
+  code: number,
+  report: string | undefined,
+): LedgerCompactionNothingEligible | undefined {
+  if (corpusKey === undefined || code !== 0 || report === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(report);
+  } catch {
+    // An unreadable report says nothing about what the pass found, so nothing is remembered and the next
+    // decision fires as it would have; the caller reports the unreadable report itself.
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object") return undefined;
+  const r = parsed as Record<string, unknown>;
+  const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+  const valid =
+    count(r.sourceCount) && count(r.rowsWritten) && count(r.duplicatesCollapsed) && typeof r.archiveName === "string" &&
+    count(r.eligibleCount) && count(r.unparseableAgeCount) &&
+    (r.sizeSkippedCount === undefined || count(r.sizeSkippedCount)) &&
+    (r.reason === undefined || typeof r.reason === "string");
+  if (!valid || r.sourceCount !== 0) return undefined;
+  return {
+    corpusKey,
+    eligibleCount: r.eligibleCount as number,
+    sizeSkippedCount: (r.sizeSkippedCount as number | undefined) ?? 0,
+    unparseableAgeCount: r.unparseableAgeCount as number,
+    ...(r.reason === undefined ? {} : { reason: r.reason as string }),
+  };
 }
 
 /** How far over the bound the corpus is: 1 at or under it, rising with whichever axis is worse. */
