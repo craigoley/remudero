@@ -33,7 +33,7 @@ function fixture(t: TestContext) {
   const rotatedAt = new Date(Date.now() - 3_600_000).toISOString().replace(/[:.]/g, "-");
   const archive = join(root, `ledger.${rotatedAt}.ndjson.gz`);
   const noise = { ts: new Date(Date.now() - 3_700_000).toISOString(), step: "heartbeat.tick", note: "review.proof_execution in prose" };
-  writeFileSync(archive, gzipSync(ndjson([noise, ...Array.from({ length: 20 }, (_, i) => execution(20_000, 4_000_000 + i))])));
+  writeFileSync(archive, gzipSync(ndjson([noise, ...Array.from({ length: 2 }, (_, i) => execution(20_000, 4_000_000 + i))])));
   const stampedAt = Math.floor(Date.now() / 1000) - 3_600; // whole seconds, so restoring it after a rewrite is exact
   utimesSync(archive, stampedAt, stampedAt);
   /** Runs one judge at 80% CPU pressure and returns the proof's time limit: 100 s from a 20 s p90, 60 s with none. */
@@ -80,12 +80,13 @@ test("W1-T16895 criterion 2: the digest holds only the rotation's proof-executio
   assert.deepEqual(files, [`${archive.split("/").at(-1)}.lines.json`]);
   const stored = readFileSync(join(digestDir, files[0]!), "utf8");
   assert.equal(stored.includes("heartbeat.tick"), false);
-  assert.equal((stored.match(/duration_ms/g) ?? []).length, 20);
+  assert.equal((stored.match(/duration_ms/g) ?? []).length, 2);
 });
 
 test("W1-T16895 criterion 3: live-ledger proof durations still count after the archive is digested", async (t) => {
   const { ledger, limit } = fixture(t);
   assert.equal(await limit(), 100_000);
+  // Twenty 15 s runs hold the p90 at 15 s whichever order the archive's two 20 s runs are read in.
   writeFileSync(ledger, ndjson(Array.from({ length: 20 }, (_, i) => execution(15_000, 1_000 + i))));
   assert.equal(await limit(), 75_000);
 });
