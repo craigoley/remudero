@@ -692,6 +692,12 @@
       "grepHint": "Serve non-heap RSS growth attribution"
     },
     {
+      "path": "docs/forensics/serve-view-events-flake.md",
+      "title": "Intermittent assembled-serve HTTP events delivery failure",
+      "summary": "The historical CI failure was an ETag assertion after SSE delivery. Whether the",
+      "grepHint": "Intermittent assembled-serve HTTP events delivery failure"
+    },
+    {
       "path": "docs/forensics/serve.md",
       "title": "serve.ts comment forensics",
       "summary": "The measured forensics and design arguments behind `src/lib/serve.ts`, kept out of the source so",
