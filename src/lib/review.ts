@@ -16137,6 +16137,10 @@ export interface ReviewClaimHeartbeats {
   gaps: number;
   /** p99 of the gaps times two, floored at {@link REVIEW_HEARTBEAT_SILENCE_FLOOR_MS}; undefined below the gap sample. */
   boundMs: number | undefined;
+  /** W1-T16876: the phase each run's newest beat named. */
+  newestPhase: ReadonlyMap<string, string>;
+  /** W1-T16876: the same bound measured per phase, from the gaps that START in that phase; only phases with the gap sample. */
+  phaseBounds: ReadonlyMap<string, { boundMs: number; gaps: number }>;
   /** When the rows were read: a beat written later is not in them, so silence is never measured past this instant. */
   readAtMs: number;
 }
@@ -16146,7 +16150,7 @@ const isReviewClaimHistoryRow = (row: Record<string, unknown>): boolean => REVIE
 
 /** The heartbeats in `rows` (live and archived, in any order; a row a rotation copied twice counts once), read at `readAtMs`. */
 export function reviewClaimHeartbeats(rows: Iterable<Record<string, unknown>>, readAtMs = Number.POSITIVE_INFINITY): ReviewClaimHeartbeats {
-  const beats = new Map<string, Set<number>>();
+  const beats = new Map<string, Map<number, string>>();
   const settled = new Set<string>();
   const vanished = new Set<string>();
   for (const row of rows) {
@@ -16154,23 +16158,40 @@ export function reviewClaimHeartbeats(rows: Iterable<Record<string, unknown>>, r
     const key = `${row.run_id}|${row.head_sha}`;
     if (row.step === REVIEW_HEARTBEAT_STEP) {
       const at = Date.parse(String(row.ts ?? ""));
-      if (Number.isFinite(at)) (beats.get(key) ?? beats.set(key, new Set()).get(key)!).add(at);
+      if (Number.isFinite(at)) (beats.get(key) ?? beats.set(key, new Map()).get(key)!).set(at, String(row.phase ?? ""));
     } else if (row.step !== "review.posted" || postedReviewStatusRecord(row) !== undefined) {
       settled.add(key);
       if (row.reason === REVIEWER_CHECKOUT_VANISHED_REASON) vanished.add(key);
     }
   }
   const newest = new Map<string, number>();
+  const newestPhase = new Map<string, string>();
   const gaps: number[] = [];
-  for (const [key, set] of beats) {
-    const times = [...set].sort((a, b) => a - b);
+  const byPhase = new Map<string, number[]>();
+  for (const [key, phaseAt] of beats) {
+    const times = [...phaseAt.keys()].sort((a, b) => a - b);
     newest.set(key, times.at(-1)!);
-    if (settled.has(key)) for (let i = 1; i < times.length; i++) gaps.push(times[i]! - times[i - 1]!);
+    newestPhase.set(key, phaseAt.get(times.at(-1)!)!);
+    if (!settled.has(key)) continue;
+    for (let i = 1; i < times.length; i++) {
+      const gap = times[i]! - times[i - 1]!, phase = phaseAt.get(times[i - 1]!)!;
+      gaps.push(gap);
+      (byPhase.get(phase) ?? byPhase.set(phase, []).get(phase)!).push(gap);
+    }
   }
-  gaps.sort((a, b) => a - b);
-  const boundMs = gaps.length < REVIEW_HEARTBEAT_MIN_GAP_SAMPLE ? undefined
-    : Math.max(REVIEW_HEARTBEAT_SILENCE_FLOOR_MS, 2 * gaps[Math.ceil(gaps.length * 0.99) - 1]!);
-  return { newest, settled, vanished, gaps: gaps.length, boundMs, readAtMs };
+  const phaseBounds = new Map<string, { boundMs: number; gaps: number }>();
+  for (const [phase, phaseGaps] of byPhase) {
+    const boundMs = measuredSilenceBound(phaseGaps);
+    if (phase !== "" && boundMs !== undefined) phaseBounds.set(phase, { boundMs, gaps: phaseGaps.length });
+  }
+  return { newest, settled, vanished, gaps: gaps.length, boundMs: measuredSilenceBound(gaps), newestPhase, phaseBounds, readAtMs };
+}
+
+/** Twice the p99 of `gaps`, floored at {@link REVIEW_HEARTBEAT_SILENCE_FLOOR_MS}; undefined below the gap sample. */
+function measuredSilenceBound(gaps: number[]): number | undefined {
+  if (gaps.length < REVIEW_HEARTBEAT_MIN_GAP_SAMPLE) return undefined;
+  const sorted = [...gaps].sort((a, b) => a - b);
+  return Math.max(REVIEW_HEARTBEAT_SILENCE_FLOOR_MS, 2 * sorted[Math.ceil(sorted.length * 0.99) - 1]!);
 }
 
 /** The claim history's archived rows, kept per rotation so a repeat read parses only the live file. */
@@ -16196,7 +16217,7 @@ export async function readReviewClaimHeartbeats(
  *  `checkout-vanished` release it. Undefined (no beat, a run that settled, or a silence no bound can measure) leaves the
  *  claim to the TTL and the pending ceiling. Without a measured bound a beat inside the floor still reads fresh. */
 export type ReviewClaimBeat =
-  | { state: "fresh" | "silent"; silentMs: number; boundMs: number; gaps: number }
+  | { state: "fresh" | "silent"; silentMs: number; boundMs: number; gaps: number; phase?: string }
   | { state: "checkout-vanished" };
 
 export function reviewClaimHeartbeat(
@@ -16208,15 +16229,23 @@ export function reviewClaimHeartbeat(
   const newest = heartbeats.settled.has(key) ? undefined : heartbeats.newest.get(key);
   if (newest === undefined) return undefined;
   const silentMs = Math.min(nowMs, heartbeats.readAtMs) - newest;
-  const boundMs = heartbeats.boundMs ?? REVIEW_HEARTBEAT_SILENCE_FLOOR_MS;
-  if (silentMs < boundMs) return { state: "fresh", silentMs, boundMs, gaps: heartbeats.gaps };
-  return heartbeats.boundMs === undefined ? undefined : { state: "silent", silentMs, boundMs, gaps: heartbeats.gaps };
+  // W1-T16876: a silence is judged in the phase the newest beat named, by that phase's own measured bound when it has the
+  // gap sample and that bound is the tighter one; it never holds a claim longer than the all-phase bound would.
+  const phase = heartbeats.newestPhase.get(key);
+  const own = phase === undefined || heartbeats.boundMs === undefined ? undefined : heartbeats.phaseBounds.get(phase);
+  const measured = own !== undefined && own.boundMs < heartbeats.boundMs! ? { boundMs: own.boundMs, gaps: own.gaps, phase } : undefined;
+  const boundMs = measured?.boundMs ?? heartbeats.boundMs ?? REVIEW_HEARTBEAT_SILENCE_FLOOR_MS;
+  const gaps = measured?.gaps ?? heartbeats.gaps;
+  const named = measured === undefined ? {} : { phase: measured.phase };
+  if (silentMs < boundMs) return { state: "fresh", silentMs, boundMs, gaps, ...named };
+  return heartbeats.boundMs === undefined ? undefined : { state: "silent", silentMs, boundMs, gaps, ...named };
 }
 
 /** How a claim reading reads on a takeover or a sweep row: "heartbeat silent 15m (bound 5m, n=36)", n the measured gaps. */
 export function reviewClaimBeatText(beat: ReviewClaimBeat): string {
   if (beat.state === "checkout-vanished") return "reviewer checkout vanished";
-  return `heartbeat ${beat.state} ${Math.floor(beat.silentMs / 60_000)}m (bound ${Math.round(beat.boundMs / 60_000)}m, n=${beat.gaps})`;
+  const bound = beat.phase === undefined ? "bound" : `${beat.phase} bound`;
+  return `heartbeat ${beat.state} ${Math.floor(beat.silentMs / 60_000)}m (${bound} ${Math.round(beat.boundMs / 60_000)}m, n=${beat.gaps})`;
 }
 
 /** Polls the reviewer's checkout every `everyMs` while the judge runs and calls `onVanished` once, the first time `exists`
