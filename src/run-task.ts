@@ -34754,7 +34754,7 @@ function repairCaptureAfterPriorVerdict(
   if (feedbackCaptured(root, filing.id, landingStateRoot)) return undefined; // already filed this window
   let suppressedBy: FeedbackEntry | undefined;
   try {
-    const priorEntriesForOrigin = listFeedback(root).filter((e) => e.origin === filing.origin);
+    const priorEntriesForOrigin = listFeedback(root, { origin: filing.origin });
     suppressedBy = latestPriorVerdictSuppresses(priorEntriesForOrigin);
   } catch {
     suppressedBy = undefined; // fail OPEN — file it, never silenced by a read error
