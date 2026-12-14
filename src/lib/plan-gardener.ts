@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { dirname, join, relative } from "node:path";
 
 import { systemClock } from "./clock.js";
-import { landingIdentity, landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
+import { landingIdentity, landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFileRefusal, type TaskFilesLandingResult } from "./feedback-landing.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { bestNearDuplicate } from "./knowledge-dedup.js";
 import { listedLedgerFiles, openLedgerUnion, realLedgerFs } from "./ledger-union.js";
@@ -641,6 +641,22 @@ export interface ProductionPlanGardenOpsOptions {
   planPrPreflight?: typeof planPrPreflightAtCommitAsync;
 }
 
+/**
+ * W1-T15743: each path's outcome in one ops landing. A refused or set-aside path keeps its reason, its record's own
+ * rules and, for a refusal answered from memory, when it was first refused, so the row alone says why nothing landed.
+ */
+function opsLandingOutcomes(result: TaskFilesLandingResult): Array<Record<string, unknown>> {
+  const withCause = (outcome: "refused" | "set_aside") => (r: TaskFileRefusal) => ({
+    path: r.path, outcome, reason: r.reason, ...(r.rules ? { rules: r.rules } : {}), ...(r.remembered_at ? { remembered_at: r.remembered_at } : {}),
+  });
+  return [
+    ...result.landed.map((path) => ({ path, outcome: "landed" })),
+    ...result.waiting.map((path) => ({ path, outcome: "waiting" })),
+    ...result.refused.map(withCause("refused")),
+    ...result.setAside.map(withCause("set_aside")),
+  ];
+}
+
 export async function landOpsPlanTaskFiles(
   o: Omit<ProductionPlanGardenOpsOptions, "api" | "stateDir">,
   destination: PlanDestinationRepository, inputs: readonly TaskFileInput[], pin: string,
@@ -710,7 +726,7 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
       return;
     }
     landings.push(landOpsPlanTaskFiles(o, destination, inputs, pin).then((result) => {
-      o.log("plan.ops_landing", { records: inputs.length, pr_url: result.prUrl ?? null, landed: result.landed.length, waiting: result.waiting.length, refused: result.refused.length, ...(result.error ? { error: result.error } : {}) });
+      o.log("plan.ops_landing", { records: inputs.length, pr_url: result.prUrl ?? null, landed: result.landed.length, waiting: result.waiting.length, refused: result.refused.length, ...(result.error ? { error: result.error } : {}), outcomes: opsLandingOutcomes(result) });
     }, (error: unknown) => {
       o.log("plan.ops_landing_failed", { records: inputs.length, error: String((error as Error)?.message ?? error) });
     }));

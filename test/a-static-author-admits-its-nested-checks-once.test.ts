@@ -35,7 +35,7 @@ function owner(t: { after: (fn: () => void) => void }) {
 
 function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment: NodeJS.ProcessEnv, cacheDisabled = false) {
   const { dir, lease, bytes, claim } = owner(t);
-  // Clear the coverage runner's disable flag for both probes in the enabled-cache case.
+  // Set the probe's cache mode after inheriting the runner environment, for both probes.
   const ordinaryChildEnvironment = {
     ...parentEnvironment,
     ...lease.childEnvironment,
@@ -75,6 +75,16 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
 
 test("W1-T13916 criterion 1: author static admission: real child and grandchild borrow one live owner without releasing it", (t) => {
   const admission = assertNestedAdmission(t, process.env);
+  assert.equal(admission.child.outcome, "acquired");
+});
+
+test("W1-T14820 pins the cause of the intermittent failure", async (t) => {
+  const { coverageChildEnvironment } = await import("#scripts/test-with-retry.mjs" as string) as {
+    coverageChildEnvironment: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
+  };
+  const coverageParent = coverageChildEnvironment(process.env);
+  assert.equal(coverageParent.NODE_DISABLE_COMPILE_CACHE, "1");
+  const admission = assertNestedAdmission(t, coverageParent);
   assert.equal(admission.child.outcome, "acquired");
   assert.equal(admission.grandchild.outcome, "acquired");
   assert.match(admission.child.note, /inherited live parent test slot/);

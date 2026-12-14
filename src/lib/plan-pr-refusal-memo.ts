@@ -26,7 +26,8 @@ export type MemoGit = (cwd: string, args: readonly string[]) => Promise<string>;
 /** A remembered refusal carries when it was first refused, so a reader can tell it from a fresh run. */
 export type RememberedPreflightResult = PlanPrPreflightResult & { remembered_at?: string };
 
-interface MemoEntry { key: string; verdict: PlanPrPreflightResult; first_refused_at: string }
+/** `checkout`, `main` and `runtime` let a write drop the checkout's entries that can never be asked again. */
+interface MemoEntry { key: string; verdict: PlanPrPreflightResult; first_refused_at: string; checkout?: string; main?: string; runtime?: string }
 
 export interface PlanPrRefusalMemoDeps {
   /** The instance state directory the memo file lives in. */
@@ -64,26 +65,28 @@ function writeMemo(path: string, memo: Record<string, MemoEntry>): void {
 }
 
 /**
- * `inner` with remembered refusals. One slot per checkout, title, head ref and body holds the newest key, so a moved
- * main or code root replaces its entry instead of adding one. Any read the key needs that fails runs `inner` unchanged.
+ * `inner` with remembered refusals. W1-T16907: each candidate keeps its own entry, so two landings on one checkout
+ * (the sweep's queue and a parked-PR rebuild) never evict each other's refusal. A write drops the checkout's entries
+ * recorded at another origin/main or another running code: those keys can never be asked again. Any read the key
+ * needs that fails runs `inner` unchanged.
  */
 export function withPlanPrRefusalMemo(inner: CommitPreflight, deps: PlanPrRefusalMemoDeps): CommitPreflight {
   const git = deps.git ?? ((cwd, args) => hostWorktreeGitAsync(cwd, args));
   const path = join(deps.stateDir, PLAN_PR_REFUSAL_MEMO_FILE);
   return async (checkout, sha, pr) => {
-    let key: string;
+    let key: string, main: string, runtime: string;
     try {
       const tree = (await git(checkout, ["rev-parse", "--verify", `${sha}^{tree}`])).trim();
-      const main = (await git(checkout, ["rev-parse", "--verify", "refs/remotes/origin/main"])).trim();
+      main = (await git(checkout, ["rev-parse", "--verify", "refs/remotes/origin/main"])).trim();
       const parents = (await git(checkout, ["log", "-1", "--format=%P", sha])).trim();
-      const runtime = (await git(deps.runtimeRoot, ["rev-parse", "HEAD"])).trim();
+      runtime = (await git(deps.runtimeRoot, ["rev-parse", "HEAD"])).trim();
       const code = pr.codeRoot === undefined ? "" : (await git(pr.codeRoot, ["rev-parse", "HEAD"])).trim();
       key = digest([tree, parents, main, runtime, pr.codeRoot ?? "", code, pr.bodyProofRoot ?? ""]);
     } catch {
       // deliberate: an input that cannot be read cannot be compared, so the preflight runs.
       return await inner(checkout, sha, pr);
     }
-    const slot = digest([checkout, pr.title, pr.headRef ?? "", pr.body]);
+    const slot = digest([checkout, pr.title, pr.headRef ?? "", pr.body, key]);
     const known = readMemo(path)[slot];
     if (known?.key === key && isRememberableRefusal(known.verdict)) {
       deps.log?.("plan_pr.preflight_refusal_reused", { checkout, head_ref: pr.headRef, first_refused_at: known.first_refused_at });
@@ -92,7 +95,10 @@ export function withPlanPrRefusalMemo(inner: CommitPreflight, deps: PlanPrRefusa
     const verdict = await inner(checkout, sha, pr);
     if (isRememberableRefusal(verdict)) {
       const memo = readMemo(path);
-      memo[slot] = { key, verdict, first_refused_at: (deps.clock ?? systemClock).iso() };
+      for (const [at, entry] of Object.entries(memo)) {
+        if (entry.checkout === undefined || (entry.checkout === checkout && (entry.main !== main || entry.runtime !== runtime))) delete memo[at];
+      }
+      memo[slot] = { key, verdict, first_refused_at: (deps.clock ?? systemClock).iso(), checkout, main, runtime };
       writeMemo(path, memo);
     }
     return verdict;
