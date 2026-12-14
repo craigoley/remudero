@@ -1,0 +1,11 @@
+You are currently using your subscription to power your Claude Code usage
+
+What's contributing to your usage?
+Approximate · sessions on this machine only · shares overlap
+
+Last 24h · 1234 requests · 123 sessions
+  41%  Run many sessions in parallel · up to 5 agents
+
+Last 7d · 12345 requests · 1234 sessions
+  38%  Run many sessions in parallel · up to 10 agents
+  12%  Trim what files you load first · see /context
