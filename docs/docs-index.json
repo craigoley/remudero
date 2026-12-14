@@ -350,6 +350,12 @@
       "grepHint": "config.ts forensics"
     },
     {
+      "path": "docs/forensics/containerised-static-record-ended-sandbox.md",
+      "title": "Decide which process can prove a containerised static-record writer ended, and name the remedy",
+      "summary": "The process that waits for the exact writer it launched can prove that writer exited.",
+      "grepHint": "Decide which process can prove a containerised static-record writer ended, and name the remedy"
+    },
+    {
       "path": "docs/forensics/containment.md",
       "title": "Forensics: src/lib/containment.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/containment.ts` used to",
@@ -510,6 +516,12 @@
       "title": "Forensics: src/lib/github-event-wake.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/github-event-wake.ts`",
       "grepHint": "Forensics: src/lib/github-event-wake.ts"
+    },
+    {
+      "path": "docs/forensics/held-worktree-retirement-record.md",
+      "title": "Held-worktree retirement: recovered task evidence",
+      "summary": "Inspected on 2026-12-14 at `origin/main`",
+      "grepHint": "Held-worktree retirement: recovered task evidence"
     },
     {
       "path": "docs/forensics/host-update.md",

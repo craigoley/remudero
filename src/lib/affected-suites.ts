@@ -1074,6 +1074,20 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(routingPolicyEstimate) && routingPolicyEstimateEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(routingPolicyEstimate);
   }
+  // Keep the fix progress-failure regression in both arms for the recorded config/drain/sweep edges.
+  const fixProgressFailure = suitePath("test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts");
+  const fixProgressFailureEdges = [
+    "src/lib/config-gardener.ts",
+    "src/lib/drain.ts",
+    "src/lib/sweep.ts",
+    suitePath("test/dispatch/an-expedited-task-is-admitted-past-the-wip-hold.test.ts"),
+    suitePath("test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts"),
+    suitePath("test/gardeners/the-config-gardener-reads-the-same-steps-once-gather-runs-owns-its-list.test.ts"),
+    suitePath("test/the-config-garden-step-check-makes-one-inventory-at-a-time.test.ts"),
+  ];
+  if (input.files.has(fixProgressFailure) && fixProgressFailureEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(fixProgressFailure);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
