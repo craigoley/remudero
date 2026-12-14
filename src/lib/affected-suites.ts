@@ -85,6 +85,8 @@ export interface AffectedSelection {
 export interface AffectedSuitesInput {
   /** Every tracked code file under src/, scripts/, bin/ and test/, with its content. */
   files: ReadonlyMap<string, string>;
+  /** W1-T16891: how many of `files` this listing read from disk; a blob an earlier listing held is not read again. */
+  diskReads?: number;
   /** Suites that read a changed file by path (diff-class's census and plan-reading sets). */
   pathReaders: readonly string[];
   /** Suites that failed in recent runs. */
@@ -1268,8 +1270,8 @@ export function readAffectedSuitesInput(
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
   // W1-T6136: coveragePrecheck (run-task.ts) passes a WORKER worktree, so the listing goes through the leaf.
   const tracked = hostWorktreeGit(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const files = trackedCodeFiles(repoRoot, tracked);
-  return { files, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const { files, diskReads } = trackedCodeFiles(repoRoot, tracked);
+  return { files, diskReads, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 /** W1-T7744 — {@link readAffectedSuitesInput} with its git and listing children awaited, for the build lane the
@@ -1280,25 +1282,54 @@ export async function readAffectedSuitesInputAsync(
   extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
 ): Promise<AffectedSuitesInput> {
   const tracked = await hostWorktreeGitAsync(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const files = trackedCodeFiles(repoRoot, tracked);
-  return { files, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const { files, diskReads } = trackedCodeFiles(repoRoot, tracked);
+  return { files, diskReads, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
-const TRACKED_CODE_ARGS = ["ls-files", "--", "src", "scripts", "bin", "test"];
+const CODE_ROOTS = ["src", "scripts", "bin", "test"];
+/** W1-T16891: ONE listing, tagged: each tracked path (`H`, `M`, ...) with its index blob sha, and again tagged `C` when
+ *  its working-tree file differs from the index (edited or deleted), so such a path is read from disk. */
+const TRACKED_CODE_ARGS = ["ls-files", "-t", "-c", "-m", "-s", "--", ...CODE_ROOTS];
 
-/** The tracked code files in an `ls-files` listing, with their contents. */
-function trackedCodeFiles(repoRoot: string, tracked: string): Map<string, string> {
+/** W1-T16891: the text of each blob the LATEST listing read, by sha. Concurrent and repeated selections on trees that
+ *  share blobs share one string per blob, and an unchanged blob is never read again. Replaced by each listing. */
+let blobTexts = new Map<string, string>();
+
+/** The tracked code files in an `ls-files -t -c -m -s` listing, with their contents. A path tagged `C` (changed on
+ *  disk), or one not at stage 0, is read from disk and never cached: its blob sha does not name what is on disk. */
+function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<string, string>; diskReads: number } {
   const files = new Map<string, string>();
-  for (const path of tracked.split("\n").map((l) => l.trim()).filter(Boolean)) {
-    if (!CODE_FILE.test(path)) continue;
+  const entries = tracked.split("\n").flatMap((line) => {
+    const tab = line.indexOf("\t");
+    if (tab < 0) return [];
+    const [tag, , sha, stage] = line.slice(0, tab).split(" ");
+    return [{ tag, sha, stage, path: line.slice(tab + 1) }];
+  });
+  const onDisk = new Set(entries.filter((e) => e.tag === "C").map((e) => e.path));
+  const held = new Map<string, string>();
+  let reads = 0;
+  for (const { tag, sha, stage, path } of entries) {
+    if (tag === "C") continue;
+    if (!CODE_FILE.test(path) || files.has(path)) continue;
+    const cacheable = stage === "0" && sha !== undefined && !onDisk.has(path);
+    const cached = cacheable ? held.get(sha) ?? blobTexts.get(sha) : undefined;
+    if (cached !== undefined) {
+      files.set(path, cached);
+      held.set(sha, cached);
+      continue;
+    }
     try {
-      files.set(path, readFileSync(join(repoRoot, path), "utf8"));
+      reads += 1;
+      const text = readFileSync(join(repoRoot, path), "utf8");
+      files.set(path, text);
+      if (cacheable) held.set(sha, text);
     } catch (err) {
       // Tracked but gone from disk imports nothing now; any other read failure is real.
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
   }
-  return files;
+  blobTexts = held;
+  return { files, diskReads: reads };
 }
 
 /** diff-class's census and plan-reading listings for `repoRoot`, from {@link HARNESS_ROOT}'s copy
