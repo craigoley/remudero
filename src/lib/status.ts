@@ -18,7 +18,8 @@ import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
 import type { PlanShardRecord } from "./plan-reconcile.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
-import { readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome } from "./ops-catalog-source.js";
+import { readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogBoundRefusal, type OpsCatalogBoundsIo, type OpsCatalogOutcome,
+  type OpsCatalogRefusalStage } from "./ops-catalog-source.js";
 import { findTaskInCatalogs } from "./task-lookup.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { NEEDS_HUMAN_LABEL } from "./poll-interval.js";
@@ -63,25 +64,29 @@ export interface CatalogStatusContext {
   opsPlan?: Plan;
   destination?: PlanDestinationRepository;
   commit?: string;
+  /** W1-T16904: why the ops read refused, when it did: the stage it stopped at and the derived bound, if one refused. */
+  refusal?: { stage?: OpsCatalogRefusalStage; bound?: OpsCatalogBoundRefusal };
 }
 function statusCatalogContext(outcome: CatalogStatusContext["outcome"], plan: Plan,
   opsPlan?: Plan, destination?: PlanDestinationRepository, commit?: string,
-  inFlightMovedIds: ReadonlySet<string> = new Set()): CatalogStatusContext {
+  inFlightMovedIds: ReadonlySet<string> = new Set(), refusal?: CatalogStatusContext["refusal"]): CatalogStatusContext {
   return Object.freeze(Object.defineProperties({ outcome }, {
     plan: { value: plan }, opsPlan: { value: opsPlan }, destination: { value: destination }, commit: { value: commit },
-    inFlightMovedIds: { value: inFlightMovedIds },
+    inFlightMovedIds: { value: inFlightMovedIds }, refusal: { value: refusal },
   })) as CatalogStatusContext;
 }
 
 /** Pin one catalog snapshot; canonical lookups still check mutable refs without caching freshness. */
 export async function readCatalogStatusContext(publicPlan: Plan, stateDir: string,
-  api?: OpsCatalogApi): Promise<CatalogStatusContext> {
+  api?: OpsCatalogApi, bounds?: OpsCatalogBoundsIo): Promise<CatalogStatusContext> {
   const destination = planDestinationRepository(stateDir);
   if (destination.outcome === "off") return statusCatalogContext("off", publicPlan);
   if (destination.outcome === "unreadable") return statusCatalogContext("unreadable", publicPlan);
-  const snapshot = await readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` }, api);
+  const snapshot = await readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` }, api,
+    bounds ? { bounds } : {});
   if (snapshot.outcome !== "ok" || !snapshot.plan || !snapshot.binding) {
-    return statusCatalogContext(snapshot.outcome === "ok" ? "unreadable" : snapshot.outcome, publicPlan);
+    return statusCatalogContext(snapshot.outcome === "ok" ? "unreadable" : snapshot.outcome, publicPlan,
+      undefined, undefined, undefined, undefined, { stage: snapshot.refusalStage, bound: snapshot.bound });
   }
   const ops = snapshot.plan;
   // W1-T14827: the mover's ops copy names its public record (moved_from) under the same shard file until the public
