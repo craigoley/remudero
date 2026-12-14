@@ -1889,7 +1889,9 @@ export const FULL_REVIEW_FALLBACK_PHASE = "full-review-fallback";
 
 export type ReviewDispatchMode =
   | { kind: "full-review" }
-  | { kind: "reuse"; judgedHeadSha: string }
+  /** W1-T16861 — `outsideAdmissionBound`: admitted outside the semantic review admission bound, so its runner re-posts the
+   *  verdict or posts nothing, and never falls back to a full review. Absent: admitted under the bound, fallback included. */
+  | { kind: "reuse"; judgedHeadSha: string; outsideAdmissionBound?: true }
   | { kind: "discriminate-only"; judgedHeadSha: string }
   /** W1-T11729 — re-post the DELIVERED verdict of this exact head and input after GitHub's status regressed. Never a review. */
   | { kind: "restore"; judgedHeadSha: string; regressionKey: string };
@@ -4456,6 +4458,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T11729: restoring a delivered verdict requires the reuse runner.
         if (mode.kind === "restore" && !deps.reviewReuseRunner) {
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
+          return;
+        }
+        // W1-T16861: with no reuse runner a carry-over would fall to the full reviewer below; outside the bound it may not.
+        if (mode.kind === "reuse" && mode.outsideAdmissionBound === true && !deps.reviewReuseRunner) {
+          log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, review_mode: mode.kind, exit: "reuse-unwired" });
           return;
         }
         const hold = launchHold ?? (flowLaunch === undefined ? undefined : await flowLaunch.check());
@@ -19683,6 +19690,8 @@ export interface SweepDeps {
   reviewerCodeAdvance?: ReviewerCodeAdvance;
   /** Recheck an initial light-pass selection immediately before its review starts. */
   beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean) => string | undefined;
+  /** W1-T16861 — the light pass admitted this PR's carry-over (reuse) review outside the semantic review admission bound. */
+  reviewOutsideAdmissionBound?: true;
   /** The outer light pass supplies its ordinary width to detached launches after a plan expires. */
   readOrdinaryReviewWidthAtLaunch?: () => number;
   /** W1-T2853 — choose this pass's review width from one already-derived queue and ledger snapshot.
@@ -34005,7 +34014,10 @@ async function runSweepPinned(
         ...(deps.dryRun ? {} : { stickyReviewerRow: stickyLine }) };
       // W1-T9047: discriminate-only is then decided by main's reach.
       const requested = reviewDispatchModeFor(pr, disposition);
-      const mode = await reviewModeWithReach(dispatchPr, requested);
+      const reached = await reviewModeWithReach(dispatchPr, requested);
+      // W1-T16861: a carry-over the light pass admitted outside the bound keeps that admission on its job.
+      const mode: ReviewDispatchMode = reached.kind === "reuse" && deps.reviewOutsideAdmissionBound === true
+        ? { ...reached, outsideAdmissionBound: true } : reached;
       const jobReason = mode.kind === "full-review" || disposition !== "post-review"
         ? reason
         : `${reason} — the head only took main since the verdict on ${mode.judgedHeadSha.slice(0, 7)}; ` +
@@ -34230,9 +34242,11 @@ async function runSweepPinned(
         return;
       }
     }
-    const flowSlot = reviewMode.kind === "restore" ? {} :
+    // W1-T16861: a carry-over admitted outside the bound takes no review slot, so, like a restore, it claims none here.
+    const slotless = reviewMode.kind === "restore" || (reviewMode.kind === "reuse" && reviewMode.outsideAdmissionBound === true);
+    const flowSlot = slotless ? {} :
       claimSweepFlowReview(deps, policy);
-    const startHold = flowSlot.reason ?? (reviewMode.kind === "restore" ? undefined :
+    const startHold = flowSlot.reason ?? (slotless ? undefined :
       beforeStart?.(job.pr, flowSlot.governed === true));
     if (startHold !== undefined) {
       flowSlot.claim?.release();
@@ -34440,7 +34454,11 @@ async function runSweepPinned(
     ? "not admitted this pass: flow allocation review slots available 0"
     : undefined;
   const poolWidth = flowShares === undefined ? reviewLanes : Math.max(reviewLanes, policy.reviewLaneMax);
-  const workerCount = Math.min(poolWidth, codeLane.jobs.length);
+  // W1-T16861: a carry-over (reuse) job runs no reviewer and no proofs, so the semantic bound never holds it: where this
+  // pass counts slots, or the light pass already admitted it outside them, a pool of no width still pulls it.
+  const carriesOver = (job: (typeof orderedReviews)[number]): boolean =>
+    job.mode.kind === "reuse" && (countReviewSlots || job.mode.outsideAdmissionBound === true);
+  const workerCount = Math.min(Math.max(poolWidth, codeLane.jobs.some(carriesOver) ? 1 : 0), codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
   const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
     beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => {
@@ -34500,6 +34518,18 @@ async function runSweepPinned(
         const { width, current: currentFlow } = countReviewSlots ? reviewWidthAtPull() : { width: reviewLanes, current: undefined };
         if (countReviewSlots && codeLane.next < codeLane.jobs.length) {
           const { bound, inFlight } = reviewAdmissionBound(width, currentFlow);
+          // W1-T16861: with no slot free, the next carry-over in the queue is taken outside the bound and counts toward
+          // nothing; its runner never falls back to a full review. With a slot free it is pulled in order, as before.
+          const carryOver = bound === 0 ? codeLane.jobs.findIndex((job, i) => i >= codeLane.next && carriesOver(job)) : -1;
+          if (carryOver !== -1) {
+            const job = takeNextReview(codeLane, carryOver);
+            if (job === undefined) return;
+            if (job.mode.kind === "reuse") job.mode = { ...job.mode, outsideAdmissionBound: true };
+            const work = startReview(job);
+            if (deps.detachReviewWait) deps.detachReviewWait(work);
+            else await work;
+            continue;
+          }
           if (bound === 0 && passReviewsInFlight === 0) {
             widthStopReason = `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
             return;
@@ -36439,6 +36469,25 @@ async function runSweepLightPassCore(
     // W1-T11340: a later pass that reclaims this head's stuck review releases it through the same, once-only path.
     lightPassHeadReleases.set(headKey, release);
   }
+  // W1-T16861: a carry-over (reuse) head the bound left in the tail runs outside it. It re-posts a verdict and starts no
+  // reviewer, so it reserves its head against overlapping passes but no review slot, and leaves the refill tail.
+  const carryOvers = refillTail.filter((pr) => reviewDispatchModeFor(pr, deriveDisposition(pr, policy, now).disposition).kind === "reuse")
+    .filter(admitAfterLatch);
+  for (const pr of carryOvers) {
+    refillTail.splice(refillTail.indexOf(pr), 1);
+    const headKey = lightPassHeadKey(pr);
+    lightPassReservedHeads.add(headKey);
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      if (lightPassHeadReleases.get(headKey) === release) lightPassHeadReleases.delete(headKey);
+      lightPassReservedHeads.delete(headKey);
+    };
+    releases.set(pr.prNumber, release);
+    lightPassHeadReleases.set(headKey, release);
+  }
+  const carryOverNumbers = new Set(carryOvers.map((pr) => pr.prNumber));
   try {
   for (const pr of spawning) {
     const reason = reviewExpediteReason(pr);
@@ -36543,6 +36592,13 @@ async function runSweepLightPassCore(
                         needsPersonNote(pr, selectionLedgerLines))
                   : baseStandDownReasonFor?.(d),
             };
+      if (carryOverNumbers.has(pr.prNumber)) {
+        // W1-T16861: only the carry-over this head was admitted for may act in its review lane: should the walk derive
+        // another mode for it, that review waits for the bound under the same stand-down as any head left out.
+        scopedDeps.actionable = (d, current = pr) => isReviewLaneDisposition(d)
+          ? reviewDispatchModeFor(current, d).kind === "reuse" && baseActionable(d, current) : baseActionable(d, current);
+        scopedDeps.reviewOutsideAdmissionBound = true;
+      }
       const planMergeTurn = planMergeSequence.get(pr.prNumber);
       if (planMergeTurn !== undefined) {
         // W1-T5901: the plan-merge owner preserves one-at-a-time merge-queue/safety behavior; a measured
