@@ -518,10 +518,22 @@
       "grepHint": "Forensics: `deploy/host-update.sh` — section 4a, git object reclaim"
     },
     {
+      "path": "docs/forensics/inbox-credit-read-cost.md",
+      "title": "Measure the synchronous merge-credit read that an unmerged ops-ask dependency triggers",
+      "summary": "An unmerged candidate took 481.3 ms on the first Inbox-style read of 24 rotations. Credit in the newest archive reduced that median to 46.9 ms.",
+      "grepHint": "Measure the synchronous merge-credit read that an unmerged ops-ask dependency triggers"
+    },
+    {
       "path": "docs/forensics/inbox-draft-turns.md",
       "title": "inbox_draft turn distribution (W1-T15264)",
       "summary": "Measured over every `inbox.draft_synthesized` row in the retained ledger union",
       "grepHint": "inbox_draft turn distribution (W1-T15264)"
+    },
+    {
+      "path": "docs/forensics/inbox-recommendation-refused.md",
+      "title": "Inbox recommendation refusals",
+      "summary": "`inbox.recommendation_refused` reports how many proposal fingerprints failed recommendation validation in a backfill tick.",
+      "grepHint": "Inbox recommendation refusals"
     },
     {
       "path": "docs/forensics/inbox.md",
