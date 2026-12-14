@@ -476,6 +476,7 @@ import {
   type RefusalCandidate,
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
+import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
 import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
@@ -3962,6 +3963,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
+  const landingPreflight = withPlanPrRefusalMemo(
+    async (checkout, sha, pr) => await planPrPreflightImpl(checkout, sha, pr, { log }),
+    { stateDir: join(config.root, "state"), runtimeRoot: entrypointRepoRoot, log },
+  );
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
     const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo;
     const publicCheckout = taskIdAuthority.checkoutDir;
@@ -3974,9 +3979,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       targetRepository: { owner: target.owner, repo: target.repo },
       ...(ownPlanDestination ? { targetIsPlanDestination: true } : {}),
       log,
-      planPrPreflight: (sha, pr) => planPrPreflightImpl(target.checkoutDir, sha, {
+      // W1-T16884: a refusal of unchanged inputs is answered from the state directory, not run again.
+      planPrPreflight: (sha, pr) => landingPreflight(target.checkoutDir, sha, {
         ...pr, ...(codeRoot === undefined ? {} : { codeRoot, bodyProofRoot: "plan" as const }),
-      }, { log }),
+      }),
       ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
       // A destination releases ids through the public authority's checkout when it is available.
       ...(hasReservationCheckout && target.checkoutDir !== publicCheckout ? {
