@@ -980,6 +980,12 @@
       "grepHint": "Openweight triage WebSearch authority"
     },
     {
+      "path": "docs/recon/parked-remedies-outlive-their-evidence.md",
+      "title": "Parked remedies, evidence age, and cause ownership",
+      "summary": "An open remedy owns its cause even when its human ask is declined; an ordinary operator retirement closes that cause rather than merely closing one attempted r…",
+      "grepHint": "Parked remedies, evidence age, and cause ownership"
+    },
+    {
       "path": "docs/recon/per-tool-approval.md",
       "title": "Recon: per-tool approval (W1-T3668)",
       "summary": "Measured 2026-09-17 against this repo's HEAD (`3b8a5765b`). Compares the current two-grain",
