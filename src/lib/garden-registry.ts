@@ -788,14 +788,17 @@ export function gardenChildNodeArgv(
  *  orphaned pass running beside its successor's (the unit journal resumes the cut-off pass, W1-T14708). */
 const liveGardenChildren = new Set<ChildProcess>();
 let gardenChildrenEndWithProcess = false;
+/** Sends SIGTERM to every garden child this process started and has not reaped. A process "exit" runs it; a daemon
+ *  that dies by its own re-raised signal never reaches "exit", so its signal path calls it first (daemon exitOnSignal). */
+export function endLiveGardenPasses(): void {
+  for (const live of liveGardenChildren) live.kill("SIGTERM");
+}
 function endGardenChildrenOnExit(child: ChildProcess): void {
   liveGardenChildren.add(child);
   child.once("close", () => liveGardenChildren.delete(child));
   if (gardenChildrenEndWithProcess) return;
   gardenChildrenEndWithProcess = true;
-  process.once("exit", () => {
-    for (const live of liveGardenChildren) live.kill("SIGTERM");
-  });
+  process.once("exit", endLiveGardenPasses);
 }
 
 /**
