@@ -1514,9 +1514,9 @@ export interface DaemonSummary {
 /** Injectable dependencies — the real command wires GitHub/run-task/usage/locks. */
 /** Should the daemon poll security alerts on this tick (W1-T462)? The gap was cadence, not capability:
  *  the poller already read all three sources, but nothing scheduled it, and its step had two rows in
- *  the entire ledger corpus. Shaped after {@link decideAutoTriage} rather than a fourth clock. The
- *  idle gate is not decoration — a poll shells three API endpoints, and a dispatch tick is where the
- *  REST budget is under pressure. Forensics: docs/forensics/daemon.md. */
+ *  the entire ledger corpus. Shaped after {@link decideAutoTriage} rather than a fourth clock. An idle-only
+ *  poll starved on a busy fleet (2026-12-14), so the daemon now asks on every tick; three API reads per
+ *  interval fit the REST budget. Forensics: docs/forensics/daemon.md. */
 export interface AlertPollInputs {
   enabled: boolean;
   idle: boolean;
@@ -5250,25 +5250,34 @@ export async function runDaemon(
     ? createHostHeadroomPage({ repository, ledgerPath: inbox.ledgerPath }, deps.hostHeadroomPage)
     : undefined;
   const alertPoll = deps.alertPoll ?? installedAlertPoll;
-  // Every attempt holds the interval in this process, so a read that always fails is not retried each tick.
+  // One attempt holds the interval; the ledger is read once per process; no poll due means no promise and no yield.
   let alertPollAttemptIso: string | undefined;
-  const pollAlertsWhenIdle = async (): Promise<void> => {
-    if (!alertPoll || !inbox || !repository) return;
+  let alertPollLedgerRead = false;
+  const alertPollFailed = (error: unknown): void => {
+    log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
+  };
+  const pollAlertsWhenDue = (): Promise<void> | undefined => {
+    if (!alertPoll || !inbox || !repository) return undefined;
     try {
       const now = clockFromDateFn(deps.now).date();
+      if (!alertPollLedgerRead) {
+        alertPollAttemptIso ??= lastAlertPollIso(deps.readLedgerLines?.() ?? [], repository);
+        alertPollLedgerRead = true;
+      }
       const decision = decideAlertPoll({
         enabled: true,
         idle: true,
         now,
-        lastPollIso: alertPollAttemptIso ?? lastAlertPollIso(deps.readLedgerLines?.() ?? [], repository),
+        lastPollIso: alertPollAttemptIso,
         minIntervalMinutes: ALERT_POLL_MIN_INTERVAL_MINUTES,
       });
-      if (!decision.fire) return;
+      if (!decision.fire) return undefined;
       alertPollAttemptIso = now.toISOString();
-      const report = await alertPoll({ repository, ledgerPath: inbox.ledgerPath, inboxStateDir: dirname(inbox.threadStorePath) });
-      log(ALERT_POLL_STEP, { repo: repository, ...report });
+      return alertPoll({ repository, ledgerPath: inbox.ledgerPath, inboxStateDir: dirname(inbox.threadStorePath) })
+        .then((report) => { log(ALERT_POLL_STEP, { repo: repository, ...report }); }, alertPollFailed);
     } catch (error) {
       log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
+      return undefined;
     }
   };
   let drainedQueueSignature: string | undefined;
@@ -10679,6 +10688,9 @@ export async function runDaemon(
     const selectionOfferedBuildCandidate = dispatchSet.length > 0;
     tickTiming.write();
     logTickPhases();
+    // Every tick, busy or idle, and before the idle-starved exit: a busy fleet left alerts unpolled for 34 h (2026-12-14).
+    const alertPollDue = pollAlertsWhenDue();
+    if (alertPollDue) await held("alert_poll", alertPollDue);
     // W1-T15171: an empty expedite-only selection defers on the WIP hold and preserves ordinary build demand.
     if (tickExpedite && dispatchSet.length === 0) {
       ticks++;
@@ -10824,8 +10836,6 @@ export async function runDaemon(
         await held("stop_interphase_review_clock", stopInterphaseReviewClock());
         return held("stop_for_freshness", stopForFreshness(staleReviewerIdleFreshness));
       }
-      // Before the idle-starved exit, which a dedicated target daemon takes on the tick it runs dry.
-      await held("alert_poll", pollAlertsWhenIdle());
       const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow === 0 && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
         if (!spendThisTick) return "boot_cadences_deferred";
         const admission = holdWorkerAdmission("drained_queue_plan");
