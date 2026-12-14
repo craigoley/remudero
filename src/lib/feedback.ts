@@ -1193,8 +1193,8 @@ function feedbackFileStat(path: string, nowMs: number): { identity: string; sett
 
 /** List every captured entry of both roots, oldest first (id is Date.now()-prefixed, so filename sort = capture order).
  *  W1-T13334: a file is read and parsed again only when it is new or its stat identity changed. The stat comes before
- *  the read, so no answer is older than the file. Each call returns its own copy of every entry. */
-export function listFeedback(root: string, opts: { status?: FeedbackStatus } = {}): FeedbackEntry[] {
+ *  the read, so no answer is older than the file. Each call returns its own copy of each entry its filters keep. */
+export function listFeedback(root: string, opts: { status?: FeedbackStatus; origin?: string } = {}): FeedbackEntry[] {
   const files = new Map<string, { path: string; text: string; dir: string; identity: string; settled: boolean }>();
   const nowMs = systemClock.now();
   const roots = hostFeedbackRoots(root);
@@ -1223,18 +1223,19 @@ export function listFeedback(root: string, opts: { status?: FeedbackStatus } = {
       else assertOneFeedbackCopy(f.replace(/\.yaml$/, ""), held, copy);
     }
   }
-  const entries = [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([f, copy]) => {
+  const wanted = (e: FeedbackEntry): boolean =>
+    (!opts.status || e.status === opts.status) && (opts.origin === undefined || e.origin === opts.origin);
+  return [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).flatMap(([f, copy]) => {
     const kept = keptFeedbackFiles.get(copy.dir)?.get(f);
-    if (kept?.identity === copy.identity) return structuredClone(kept.entry);
+    if (kept?.identity === copy.identity) return wanted(kept.entry) ? [structuredClone(kept.entry)] : [];
     // A parse that throws keeps nothing, so the next call reads the file and throws again.
     const entry = feedbackEntryFrom(parseYaml(copy.text), f.replace(/\.yaml$/, ""));
     if (copy.settled) {
       const dirKept = keptFeedbackFiles.get(copy.dir) ?? new Map();
       keptFeedbackFiles.set(copy.dir, dirKept.set(f, { identity: copy.identity, text: copy.text, entry }));
     }
-    return structuredClone(entry);
+    return wanted(entry) ? [structuredClone(entry)] : [];
   });
-  return opts.status ? entries.filter((e) => e.status === opts.status) : entries;
 }
 
 /** W1-T14617: the destination root's half of {@link listFeedback}, by the ops-main rule. A blob id, or an untracked
