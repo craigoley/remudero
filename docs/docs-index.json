@@ -662,6 +662,12 @@
       "grepHint": "proof-queue-audit.ts forensics"
     },
     {
+      "path": "docs/forensics/reaction-provenance.md",
+      "title": "Historical fleet acknowledgement reaction provenance",
+      "summary": "Read-only census for W1-T16076, measured on 2026-12-13 against core main",
+      "grepHint": "Historical fleet acknowledgement reaction provenance"
+    },
+    {
       "path": "docs/forensics/recovery-drill.md",
       "title": "recovery-drill.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
@@ -1104,6 +1110,12 @@
       "title": "Research: the laws this system has learned, and where its plan disagrees with its own evidence — 2026-08-05",
       "summary": "Written at origin/main `88b6eb78efd6731b3ad1c0b49d739a3addc2f56f` (toplevel /home/user/remudero, branch",
       "grepHint": "Research: the laws this system has learned, and where its plan disagrees with its own evidence — 2026-08-05"
+    },
+    {
+      "path": "docs/research/restart-cost-measurement.md",
+      "title": "How restart cost is measured",
+      "summary": "The deploy judge adds the dispatch pause to the verdict gap, and the cycle row adds the age of abandoned work.",
+      "grepHint": "How restart cost is measured"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",
