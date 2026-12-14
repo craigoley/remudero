@@ -472,6 +472,12 @@ export interface ParkedPrContext {
    * red checks. Without it the remedy is judged per head and cause, as before.
    */
   observed?: ParkedPrObserved;
+  /**
+   * W1-T16834: the pull request's live head, read just before a close-and-rebuild acts. A head other than the one this
+   * pass decided from files nothing and closes nothing. Absent, undefined or a throw: the close acts as before, and a later
+   * pass reads the head again (the W1-T5749 contract).
+   */
+  readLiveHead?: () => string | undefined | Promise<string | undefined>;
 }
 
 /** W1-T13361: the state a later pass compares, and the sweep's own escalation for a ladder with no remedy left. */
@@ -508,7 +514,22 @@ export function parkedPrUnchanged(ledger: readonly Record<string, unknown>[], pr
  */
 export interface ParkedPrOutcome { remedy: ParkedPrRemedy; reason: string; heldTaskId?: string; error?: string; unchanged?: true;
   /** W1-T14042: the plan preflight checks whose verdict on the draft refused this landing; the remedy is spent for the call. */
-  refusalChecks?: readonly string[] }
+  refusalChecks?: readonly string[];
+  /** W1-T16834: the live head a close-and-rebuild found in place of the one it was decided at; nothing was filed or closed. */
+  liveHeadSha?: string }
+
+/** W1-T16834: the live head when it is readable and differs from `pr.headSha`; undefined when unread, unreadable or the same. */
+async function movedLiveHead(pr: Pick<ParkedPrSubject, "headSha">, read: ParkedPrContext["readLiveHead"]): Promise<string | undefined> {
+  if (read === undefined) return undefined;
+  let live: string | undefined;
+  try {
+    live = await read();
+  } catch {
+    // deliberate: an unreadable head and an absent read have one remedy, the close as before; the next pass reads again.
+    return undefined;
+  }
+  return live !== undefined && live !== pr.headSha ? live : undefined;
+}
 
 /**
  * W1-T13830, invariant:retry-on-transient: the sorted check names of the first refused or set-aside entry's plan
@@ -577,6 +598,15 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
   if (prior !== undefined) {
     return { remedy: prior.remedy as ParkedPrRemedy, heldTaskId: prior.held_task_id as string,
       reason: `held task ${String(prior.held_task_id)} was filed for this pull request and cause; this pass reuses it` };
+  }
+  // W1-T16834: a close acts only on the head it was decided at. The sweep's own update-branch can move the head after the
+  // pass's list was read; that head has had no review, so nothing is filed or closed and the next pass decides from it.
+  const liveHeadSha = decision.remedy === "close-and-rebuild" ? await movedLiveHead(pr, ctx.readLiveHead) : undefined;
+  if (liveHeadSha !== undefined) {
+    ctx.append({ run_id: ctx.runId, task_id: ctx.ledgerTaskId, step: "sweep.head_moved", pr_number: pr.prNumber, pr_url: pr.prUrl,
+      snapshot_head_sha: pr.headSha, live_head_sha: liveHeadSha, remedy: decision.remedy });
+    return { remedy: decision.remedy, liveHeadSha, reason: `head moved from ${pr.headSha.slice(0, 8)} to ${liveHeadSha.slice(0, 8)} ` +
+      "since this pass's snapshot, so the close-and-rebuild files nothing and closes nothing; the next pass decides from the live head (W1-T16834)" };
   }
   let inputDigest: string | undefined;
   let refusalChecks: string[] | undefined;
@@ -1041,7 +1071,8 @@ export async function actOnParkedPr(pr: ParkedPrSubject, decision: ParkedPrDecis
     return next !== undefined ? actOnParkedPr(pr, next, facts, ledger, host, ctx, nowSpent)
       : askPerson(pr, facts, ledger, ctx, ctx.observed, nowSpent.filter(r => r !== "fix-on-pr"));
   }
-  if (outcome.error !== undefined) return { ...outcome, disposition: "wait", blocker: "other" };
+  // W1-T16834: a close that found a moved head waits for the pass that decides from that head.
+  if (outcome.error !== undefined || outcome.liveHeadSha !== undefined) return { ...outcome, disposition: "wait", blocker: "other" };
   return { ...outcome, ...parkedPrAnswer(outcome.remedy, facts) };
 }
 
