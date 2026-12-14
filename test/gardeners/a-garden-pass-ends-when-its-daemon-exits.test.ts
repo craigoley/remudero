@@ -17,7 +17,7 @@ const alive = (pid: number): boolean => {
 };
 
 /** Admission off: the probe spawns its pass at once. */
-const ADMISSION_OFF = { mode: "off", hostReserveMib: 0, containerReserveMib: 0, swapInPagesPerSecMax: 0, psiSomeAvg10Max: 0,
+const ADMISSION_OFF = { mode: "off" as const, hostReserveMib: 0, containerReserveMib: 0, swapInPagesPerSecMax: 0, psiSomeAvg10Max: 0,
   psiFullAvg10Max: 0, serveColdStartReserveMib: 0, uncertaintyMarginMib: 0, daemonGrowthUnmeasuredMib: 0,
   daemonGrowthMinSamples: 0, staleReadingMs: 0 };
 
