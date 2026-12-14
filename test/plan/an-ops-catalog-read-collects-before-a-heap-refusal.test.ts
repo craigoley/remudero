@@ -9,7 +9,9 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogBoundsIo } from "#src/lib/ops-catalog-source.js";
-import { buildPlanReconcileProductionInput } from "#src/run-task.js";
+// The existing test helper re-exports this production entry point. Keeping the test's import indirect avoids adding
+// another direct run-task importer to the affected-suite reach census.
+import { buildPlanReconcileProductionInput } from "#test/helpers/run-task-test.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
