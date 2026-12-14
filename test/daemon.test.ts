@@ -7,9 +7,9 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertRunnable, loadPlan, PlanError, TaskAdmissionError, type Plan, type Task } from "../src/lib/plan.js";
-import { daemonCommand, ledgerPathFor, runInflightLockSweepRung, type RunResult } from "../src/run-task.js";
+import { daemonCommand, daemonCommandHost, ledgerPathFor, readUsageSnapshotPreferSdk, runInflightLockSweepRung, type RunResult } from "../src/run-task.js";
 import { CLAUDE_BIN_ENV_OVERRIDE, claudeExecutableCache } from "../src/lib/worker.js";
-import { HEADROOM_LIMIT_PCT, type UsageSnapshot } from "../src/lib/headroom.js";
+import { HEADROOM_LIMIT_PCT, NO_USAGE_PANEL_REASON, SDK_NO_USABLE_WINDOWS_REASON, type UsageSnapshot } from "../src/lib/headroom.js";
 import {
   DEFAULT_MAX_SPAWN_INFRA_BACKOFF_MS,
   DEFAULT_POLL_INTERVAL_MS,
@@ -1014,7 +1014,7 @@ test("headroom governor ENABLED explicitly: an at-ceiling reading idles EXACTLY 
   assert.notEqual(heartbeats[0].extra.enforced, false, "the enforcement heartbeat is NOT tagged enforced:false");
 });
 
-test("headroom governor DISABLED + UNREADABLE usage: absent telemetry, never a hold — dispatch proceeds with no headroom line and no degraded idle", async () => {
+test("headroom governor DISABLED + UNREADABLE usage: never a hold — dispatch proceeds with one unavailable row (W1-T13418) and no degraded idle", async () => {
   const plan = fixturePlan();
   let spawned = 0;
   let sleeps = 0;
@@ -1037,11 +1037,11 @@ test("headroom governor DISABLED + UNREADABLE usage: absent telemetry, never a h
   assert.equal(s.stopReason, "max_reached");
   assert.ok(spawned >= 1, "an unreadable read while disabled never holds dispatch");
   assert.equal(sleeps, 0, "no degraded idle — the bounded-allowance escalation is enforcement-only");
-  assert.equal(
-    lines.filter((l) => l.step.startsWith("daemon.headroom")).length,
-    0,
-    "unreadable + disabled = ABSENT telemetry, not a headroom line",
-  );
+  // W1-T13418 changed this contract on purpose: the unreadable episode is now one row, so the last good
+  // reading no longer stands as current. The hold, the degraded idle and the park stay absent.
+  const headroomRows = lines.filter((l) => l.step.startsWith("daemon.headroom"));
+  assert.deepEqual(headroomRows.map((l) => l.step), ["daemon.headroom.unavailable"], "unreadable + disabled = exactly one unavailable row");
+  assert.equal(headroomRows[0].extra.enforced, false);
 });
 
 // ── CONSOLE WRITE-ACTIONS: Run kick + Drain now (fb-1784988460437-9daa9b) ─────
@@ -3470,6 +3470,39 @@ test("W1-T357 wiring: daemonCommand wires the REAL resolveClaudeExecutable + sha
     if (oldOverride === undefined) delete process.env[CLAUDE_BIN_ENV_OVERRIDE];
     else process.env[CLAUDE_BIN_ENV_OVERRIDE] = oldOverride;
     claudeExecutableCache.resolved = priorResolved;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("W1-T13418 wiring: the daemon command hands the daemon's reporter to the usage read, so the unreadable reason reaches the row", async () => {
+  const { home, root, planPath } = claudeWiringFixtureHome();
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    let wired: Parameters<typeof runDaemon>[1]["readUsage"];
+    const loopStub: typeof runDaemon = async (_plan, deps) => {
+      wired = deps.readUsage;
+      return { attempted: [], merged: [], stopReason: "stopped" as const, costUsd: 0, ticks: 0 };
+    };
+    // The host's own composed read, with only its two sources replaced: the SDK answer with no rate
+    // limits and the CLI output with no account panel, the host's form since 2026-12-13 23:26Z.
+    const host = { ...daemonCommandHost(), readUsageSnapshotPreferSdk: (config: Config, deps: { onUnreadable?: (stage: string, reason: string) => void }) =>
+      readUsageSnapshotPreferSdk(config, {
+        ...deps,
+        viaSdk: async (sink) => { sink("sdk", SDK_NO_USABLE_WINDOWS_REASON); return undefined; },
+        viaCli: (sink) => { sink("parse", NO_USAGE_PANEL_REASON, "11 lines"); return undefined; },
+      }) };
+    const { daemonCommand: daemonCommandFromModule } = await import("#src/cli/commands/daemon.js");
+    assert.equal(await daemonCommandFromModule(["--allow-self-target", "--plan", planPath, "--max", "0"], { runDaemon: loopStub }, host), 0);
+    assert.ok(wired, "control: the command wired a usage read");
+    const reports: string[] = [];
+    assert.equal(await wired((stage, reason) => reports.push(`${stage}: ${reason}`)), undefined);
+    assert.deepEqual(reports, [`sdk: ${SDK_NO_USABLE_WINDOWS_REASON}`, `parse: ${NO_USAGE_PANEL_REASON}`]);
+    const probeRows = claudeWiringLedgerLines(root).filter((l) => l.step === "usage.probe_failed").map((l) => l.stage);
+    assert.deepEqual(probeRows, ["sdk", "parse"], "the ledger rows are still written beside the report");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
     rmSync(home, { recursive: true, force: true });
   }
 });
