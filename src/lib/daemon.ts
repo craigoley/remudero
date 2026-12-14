@@ -139,7 +139,7 @@ import { DEPLOY_IDLE_DEFER_CEILING_MS, deriveDrainWait, readDrainWaitLanes, read
 import { predictRecycleWaitRuns, recycleWaitAdmits, soonestRecycleWaitRun, type RecycleWaitInput } from "./recycle-wait-admission.js";
 import { evaluatePauseTier, isRecyclePauseDetail, type PauseTier, type PauseTierInput } from "./fleet-control.js";
 import { createFleetAccountEpisode, redactedAccountLabel, type FleetAccountDivergence, type FleetAccountPair } from "./account-usage.js";
-import { buildDefaultHeadroomPolicy, resolveHeadroomLimitPct, RESET_UNKNOWN, UNREADABLE_DEGRADED_LIMIT } from "./headroom.js";
+import { buildDefaultHeadroomPolicy, resolveHeadroomLimitPct, RESET_UNKNOWN, UNREADABLE_DEGRADED_LIMIT, UnreadableUsageEpisode } from "./headroom.js";
 import type { HeadroomPolicy, UsageSnapshot } from "./headroom.js";
 // Type-only: daemon-health.ts imports a value from here; a value edge would cycle (W1-T372).
 // This module never shells GitHub itself.
@@ -1514,9 +1514,9 @@ export interface DaemonSummary {
 /** Injectable dependencies — the real command wires GitHub/run-task/usage/locks. */
 /** Should the daemon poll security alerts on this tick (W1-T462)? The gap was cadence, not capability:
  *  the poller already read all three sources, but nothing scheduled it, and its step had two rows in
- *  the entire ledger corpus. Shaped after {@link decideAutoTriage} rather than a fourth clock. The
- *  idle gate is not decoration — a poll shells three API endpoints, and a dispatch tick is where the
- *  REST budget is under pressure. Forensics: docs/forensics/daemon.md. */
+ *  the entire ledger corpus. Shaped after {@link decideAutoTriage} rather than a fourth clock. An idle-only
+ *  poll starved on a busy fleet (2026-12-14), so the daemon now asks on every tick; three API reads per
+ *  interval fit the REST budget. Forensics: docs/forensics/daemon.md. */
 export interface AlertPollInputs {
   enabled: boolean;
   idle: boolean;
@@ -2050,7 +2050,7 @@ export interface DaemonDeps {
   /** May return a promise. Widened rather than made async, so every existing synchronous supplier —
    *  the CLI probe and all 60 test fakes — keeps working byte for byte. The contract-supported SDK
    *  reading is a control request on a streaming session, which is inherently async. */
-  readUsage?: () => UsageSnapshot | undefined | Promise<UsageSnapshot | undefined>;
+  readUsage?: (onUnreadable?: (stage: string, reason: string) => void) => UsageSnapshot | undefined | Promise<UsageSnapshot | undefined>;
   /** Windows already reported by a previous process, read back off the ledger by whoever builds these deps. The ledger
    * is the dedup — a step written once and read back as the key, never a new state file — which makes the
    * once-per-window bound survive a restart. Keyed on `window`; see {@link priorUnrecognisedResetStrings} (W1-T482). */
@@ -3771,7 +3771,7 @@ interface InFlightTickerOwner {
   active: boolean;
   generation: number;
   phase: "dispatch" | "retro" | "sweep";
-  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean };
+  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode };
   /** Read per tick, so a dispatch taking over a background sweep's runner also takes its retrigger (W1-T4998). */
   sweepRetrigger?: SweepRetrigger;
   onTick?: () => void | Promise<void>;
@@ -3922,7 +3922,7 @@ function startInFlightTicker(
   sweepRetrigger?: SweepRetrigger,
   // The last account-headroom sample's wall clock, shared with the main loop so the two samplers
   // cannot double-read. Optional and trailing, so every existing call site is unchanged (W1-T2565).
-  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean },
+  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode },
 ): { stop: () => Promise<void> } {
   const onTick = phase === "dispatch" ? sweepRetrigger?.onDispatchTick : undefined;
   const lanesInFlight = phase === "dispatch" ? sweepRetrigger?.lanesInFlight : undefined;
@@ -4102,8 +4102,16 @@ function startInFlightTicker(
             const nowMs = owner.headroomSampler.clock.now();
             if (nowMs - owner.headroomSampler.lastSampleMs >= HEADROOM_SAMPLE_MAX_AGE_MS) {
               owner.headroomSampler.lastSampleMs = nowMs;
+              const sampler = owner.headroomSampler;
+              const reports: string[] = [];
+              const unavailable = (): void => {
+                const row = sampler.enforced ? undefined : sampler.unreadable.unreadable(nowMs, reports);
+                if (row) log("daemon.headroom.unavailable", { ...row, source: "in-flight" });
+              };
               try {
-                const snap = await deps.readUsage();
+                const snap = await deps.readUsage((stage, reason) => { reports.push(`${stage}: ${reason}`); });
+                if (snap) sampler.unreadable.readable(nowMs);
+                else unavailable();
                 const reading = snap ? resolveHeadroomWindows(snap, new Date(nowMs), owner.headroomSampler.policy)[0] : undefined;
                 if (reading) {
                   log("daemon.headroom", {
@@ -4118,7 +4126,9 @@ function startInFlightTicker(
                     source: "in-flight",
                   });
                 }
-              } catch {
+              } catch (e) {
+                reports.push(`read threw: ${String((e as Error)?.message ?? e)}`);
+                unavailable();
                 // An unreadable probe is an absent sample, never a fabricated one. The main loop's
                 // consecutive-unreadable counter is deliberately not touched here: this sampler must not be able to
                 // push the governor into degraded mode on its own.
@@ -4285,7 +4295,7 @@ async function runGatedSweep(
   // Threaded to the pass's own ticker. This is the phase that motivated the sampler: it carries the
   // largest spender, and the measured 58-minute blind window was a pass running long while the
   // account went from 30% used to exhausted. Optional and trailing (W1-T2565).
-  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean },
+  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode },
   // The shared liveness flag. Optional and trailing, so every existing caller behaves exactly as
   // before, which is what keeps the W1-T1044 bound tests meaningful (W1-T2582).
   liveness?: SweepLiveness,
@@ -5240,25 +5250,34 @@ export async function runDaemon(
     ? createHostHeadroomPage({ repository, ledgerPath: inbox.ledgerPath }, deps.hostHeadroomPage)
     : undefined;
   const alertPoll = deps.alertPoll ?? installedAlertPoll;
-  // Every attempt holds the interval in this process, so a read that always fails is not retried each tick.
+  // One attempt holds the interval; the ledger is read once per process; no poll due means no promise and no yield.
   let alertPollAttemptIso: string | undefined;
-  const pollAlertsWhenIdle = async (): Promise<void> => {
-    if (!alertPoll || !inbox || !repository) return;
+  let alertPollLedgerRead = false;
+  const alertPollFailed = (error: unknown): void => {
+    log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
+  };
+  const pollAlertsWhenDue = (): Promise<void> | undefined => {
+    if (!alertPoll || !inbox || !repository) return undefined;
     try {
       const now = clockFromDateFn(deps.now).date();
+      if (!alertPollLedgerRead) {
+        alertPollAttemptIso ??= lastAlertPollIso(deps.readLedgerLines?.() ?? [], repository);
+        alertPollLedgerRead = true;
+      }
       const decision = decideAlertPoll({
         enabled: true,
         idle: true,
         now,
-        lastPollIso: alertPollAttemptIso ?? lastAlertPollIso(deps.readLedgerLines?.() ?? [], repository),
+        lastPollIso: alertPollAttemptIso,
         minIntervalMinutes: ALERT_POLL_MIN_INTERVAL_MINUTES,
       });
-      if (!decision.fire) return;
+      if (!decision.fire) return undefined;
       alertPollAttemptIso = now.toISOString();
-      const report = await alertPoll({ repository, ledgerPath: inbox.ledgerPath, inboxStateDir: dirname(inbox.threadStorePath) });
-      log(ALERT_POLL_STEP, { repo: repository, ...report });
+      return alertPoll({ repository, ledgerPath: inbox.ledgerPath, inboxStateDir: dirname(inbox.threadStorePath) })
+        .then((report) => { log(ALERT_POLL_STEP, { repo: repository, ...report }); }, alertPollFailed);
     } catch (error) {
       log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
+      return undefined;
     }
   };
   let drainedQueueSignature: string | undefined;
@@ -6191,7 +6210,7 @@ export async function runDaemon(
   // One sampler state shared by the main loop and every in-flight ticker, so the two can never
   // double-read and staleness is measured against whichever read last. Seeded to 0 so the first long
   // phase after boot samples immediately (W1-T2565).
-  const headroomSampler = { lastSampleMs: 0, clock: daemonClock, policy: headroomPolicy, enforced: headroomEnabled };
+  const headroomSampler = { lastSampleMs: 0, clock: daemonClock, policy: headroomPolicy, enforced: headroomEnabled, unreadable: new UnreadableUsageEpisode() };
   const unreadableDegradedLimit = opts.unreadableDegradedLimit ?? DEFAULT_UNREADABLE_DEGRADED_LIMIT;
   const parkCeilingMs = opts.headroomParkCeilingMs ?? HEADROOM_PARK_CEILING_MS;
   // Top-level waits are interruptible, as are phase-ticker waits that own a retrigger. Light and
@@ -9753,9 +9772,11 @@ export async function runDaemon(
       // the guard below because an unreadable read is still an attempt (W1-T2565).
       headroomSampler.lastSampleMs = daemonClock.now();
       cycleStage("read_usage");
-      const snap = await held("read_usage", deps.readUsage());
+      const usageReports: string[] = [];
+      const snap = await held("read_usage", deps.readUsage((stage, reason) => { usageReports.push(`${stage}: ${reason}`); }));
       cycleStage("headroom");
       if (snap) {
+        headroomSampler.unreadable.readable(daemonClock.now());
         // A GOOD read clears the degraded-mode counter — only CONSECUTIVE
         // misses count toward escalation, not a lifetime total.
         consecutiveUnreadable = 0;
@@ -9932,9 +9953,11 @@ export async function runDaemon(
           note: "usage unreadable — bounded degraded-mode allowance, still dispatching",
         });
       } else {
-        // Unreadable while the governor is disabled (ruling a4153e clause 4): an unreadable read is absent
-        // telemetry, never a hold. Reset the counter so a later enable starts clean.
+        // Unreadable while the governor is disabled (ruling a4153e clause 4): never a hold, one row per
+        // episode (W1-T13418). Reset the counter so a later enable starts clean.
         consecutiveUnreadable = 0;
+        const row = headroomSampler.unreadable.unreadable(daemonClock.now(), usageReports);
+        if (row) log("daemon.headroom.unavailable", row);
       }
     }
 
@@ -10665,6 +10688,9 @@ export async function runDaemon(
     const selectionOfferedBuildCandidate = dispatchSet.length > 0;
     tickTiming.write();
     logTickPhases();
+    // Every tick, busy or idle, and before the idle-starved exit: a busy fleet left alerts unpolled for 34 h (2026-12-14).
+    const alertPollDue = pollAlertsWhenDue();
+    if (alertPollDue) await held("alert_poll", alertPollDue);
     // W1-T15171: an empty expedite-only selection defers on the WIP hold and preserves ordinary build demand.
     if (tickExpedite && dispatchSet.length === 0) {
       ticks++;
@@ -10810,8 +10836,6 @@ export async function runDaemon(
         await held("stop_interphase_review_clock", stopInterphaseReviewClock());
         return held("stop_for_freshness", stopForFreshness(staleReviewerIdleFreshness));
       }
-      // Before the idle-starved exit, which a dedicated target daemon takes on the tick it runs dry.
-      await held("alert_poll", pollAlertsWhenIdle());
       const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow === 0 && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
         if (!spendThisTick) return "boot_cadences_deferred";
         const admission = holdWorkerAdmission("drained_queue_plan");
