@@ -72,6 +72,9 @@ export interface LedgerCompactFs {
   /** W1-T13859: copies a source into cold storage before an output replaces it. Absent, the copy is written
    *  with `writeAtomic`. */
   copyFileSync?: (from: string, to: string) => void;
+  /** W1-T16873: lists the holder directories of the per-rotation digest store, so a pass can price a rewrite by the
+   *  digests it voids. Absent, a pass is not priced and its report carries no pricing fields, as before. */
+  listDigestHolders?: (cacheDir: string) => string[];
 }
 
 /** Where merged sources go instead of being deleted; a union read lists only `ledger.*` names, so
@@ -150,6 +153,7 @@ const realFs: LedgerCompactFs = {
   rotationLock: (lockPath) => tryAcquireRotationLock(lockPath),
   replaceAtomic: (path, content) => writeAtomic(path, content, { tmpTag: "ledger-compact-tmp", io: replaceArchiveIo }),
   copyFileSync: (from, to) => copyFileSync(from, to, constants.COPYFILE_EXCL),
+  listDigestHolders: (cacheDir) => readdirSync(cacheDir),
 };
 
 /** Select parseable rotations strictly older than the requested age, preferring shared UTC days. W1-T14729: the
@@ -298,6 +302,7 @@ function reportFor(
   result: LedgerCompactionResult,
   sizeSkippedCount?: number,
   reason?: string,
+  pricing?: RewritePricing,
 ): string {
   // These fields are the preview/apply audit contract.
   // The row counts come from exact compaction, never estimated bytes.
@@ -307,6 +312,7 @@ function reportFor(
     sourceCount: result.sourceCount,
     rowsWritten: result.rowsWritten, duplicatesCollapsed: result.duplicatesCollapsed, archiveName: result.archiveName,
     archiveNames: result.archiveNames,
+    ...(pricing ?? {}),
     ...(sizeSkippedCount && sizeSkippedCount > 0 ? { sizeSkippedCount } : {}),
     ...(reason ? { reason } : {}),
   });
@@ -584,6 +590,7 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
     return laterUnusedName(name);
   };
   const sourceLines = new Map<string, string[]>();
+  let sourceBytes = 0;
   let result: LedgerCompactionResult;
   try {
     result = compactRotations(selection.sources.map((entry) => entry.path), {
@@ -591,6 +598,7 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
         const entry = entryByPath.get(path);
         if (!entry) throw new Error(`selected source disappeared from the manifest: ${path}`);
         const body = readCompactionBody(fs, entry, log);
+        sourceBytes += body.byteLength;
         const lines = body.toString("utf8").split("\n");
         // Kept to order a replacement after the outputs holding this source's rows, without a second read.
         sourceLines.set(path, lines);
@@ -639,6 +647,19 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
     staged.length = 0;
     result = { sourceCount: 0, rowsWritten: 0, duplicatesCollapsed: 0, archiveName: "", archiveNames: [] };
   }
+  let pricing: RewritePricing | undefined = fs.listDigestHolders ? { retiredBytes: 0, rereadBytes: 0, digestHolders: 0 } : undefined;
+  // The oversized-archive repair (one source over the ceiling, re-split) is never priced: it exists to bound a read.
+  const repair = selection.sources.length === 1 && sourceBytes > maxArchiveBytes;
+  if (pricing && staged.length > 0 && !repair) {
+    pricing = priceRewrite(fs, stateDir, selection.sources, sourceBytes, staged);
+    if (pricing.rereadBytes > 0 && pricing.retiredBytes <= pricing.rereadBytes) {
+      reason = `unprofitable — retiring ${pricing.retiredBytes} byte(s) would make ${pricing.digestHolders} digest holder(s) ` +
+        `re-read ${pricing.rereadBytes} byte(s)`;
+      // Declined exactly as no-reduction is: before any write, so every source keeps its bytes and mtime.
+      staged.length = 0;
+      result = { sourceCount: 0, rowsWritten: 0, duplicatesCollapsed: 0, archiveName: "", archiveNames: [] };
+    }
+  }
 
   const report = reportFor(
     mode,
@@ -649,6 +670,7 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
     result,
     selection.sizeSkippedCount,
     reason,
+    pricing,
   );
   if (selection.unparseableAge.length > 0) {
     log(
@@ -702,6 +724,43 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
   }
   out(report);
   return 0;
+}
+
+/** W1-T16873: what a rewrite retires from the corpus against what it makes the digest holders re-read. */
+interface RewritePricing {
+  /** The selected sources' decompressed bytes minus the outputs' bytes. */
+  retiredBytes: number;
+  /** Every counted holder parses every output again: holders times the outputs' bytes. */
+  rereadBytes: number;
+  /** Holder directories that keep a digest of at least one selected source. */
+  digestHolders: number;
+  /** Present only when the digest store could not be listed, so no holder was counted. */
+  digestCache?: string;
+}
+
+/**
+ * W1-T16873: a digest is keyed by its archive's name, size and mtime, so a holder that digested any source parses the
+ * whole output again, even an output that keeps a source's name. Counted from the store the readers write,
+ * cache/rotation-digests/<holder>/<archive>.json, never estimated.
+ */
+function priceRewrite(fs: LedgerCompactFs, stateDir: string, sources: readonly LedgerCorpusEntry[], sourceBytes: number,
+  staged: readonly StagedArchive[]): RewritePricing {
+  const outputBytes = staged.reduce((sum, { body }) => sum + Buffer.byteLength(body, "utf8"), 0);
+  const retiredBytes = sourceBytes - outputBytes;
+  const cacheDir = join(stateDir, "cache", "rotation-digests");
+  let holders: string[];
+  try {
+    holders = fs.listDigestHolders!(cacheDir);
+  } catch (err) {
+    // A store no reader has written holds no digest to void; one that cannot be listed is named, and the pass is
+    // priced as the digest-free corpus it can see.
+    const absent = (err as { code?: unknown })?.code === "ENOENT";
+    return { retiredBytes, rereadBytes: 0, digestHolders: 0,
+      digestCache: absent ? "absent" : `unreadable — ${(err as Error)?.message ?? String(err)}` };
+  }
+  const digests = sources.map((entry) => `${basename(entry.path)}.json`);
+  const digestHolders = holders.filter((holder) => digests.some((name) => fs.existsSync(join(cacheDir, holder, name)))).length;
+  return { retiredBytes, rereadBytes: digestHolders * outputBytes, digestHolders };
 }
 
 interface StagedArchive {
