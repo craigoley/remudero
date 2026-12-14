@@ -662,6 +662,12 @@
       "grepHint": "proof-queue-audit.ts forensics"
     },
     {
+      "path": "docs/forensics/reaction-provenance.md",
+      "title": "Historical fleet acknowledgement reaction provenance",
+      "summary": "Read-only census for W1-T16076, measured on 2026-12-13 against core main",
+      "grepHint": "Historical fleet acknowledgement reaction provenance"
+    },
+    {
       "path": "docs/forensics/recovery-drill.md",
       "title": "recovery-drill.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
