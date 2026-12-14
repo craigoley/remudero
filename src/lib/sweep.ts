@@ -37319,6 +37319,9 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: "sweep.plan_lane_bound",
       surface, eligible, bound: derived.bound, in_flight: derived.inFlight, available: derived.available, tier: derived.tier,
       basis: derived.basis, pressure_pct: derived.pressurePct, cpu_cost: "unmeasured",
+      // W1-T16882: of in_flight, the in-process reviews reclassified plan-only mid-review; the code lane charges them too
+      // until they post. Written as 0 when there are none, so an absent field marks an older row.
+      reclassified_in_process: reclassifiedInProcess,
       ...(derived.headroomMib === undefined ? { review_lanes: policy.reviewLanes } : {
         headroom_mib: derived.headroomMib, unit_mib: derived.unitMib, unit_samples: derived.unitSamples,
         unit_source: derived.unitSamples === 0 ? "prior" : "learned" }),
