@@ -18,7 +18,10 @@
     - scripts/fleet-heartbeat.sh
     - test/fleet-heartbeat.test.ts
     - test/a-restart-budget-that-runs-out-says-so.test.ts
+  priority: 4
   status: queued
+  # backlog gardener: band=4 evidence=b6e8ddfc5abae9e8
+  # backlog gardener: placed=2026-12-13T20:43:45.725Z
   attempts: 0
   acceptance:
     - claim: "invariant:a-clean-stop-is-never-a-crash — a clean exited container is reported as operator_stopped and does not become a crash or exhausted-retry finding"
