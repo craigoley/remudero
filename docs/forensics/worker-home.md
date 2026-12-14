@@ -1174,3 +1174,69 @@ An untrusted directory stops the spawn and names the path. Inspect its ownership
 permissions through the normal repair process. After a source repair merges, verify
 the running executable and a newly admitted worker before resuming held work.
 
+## root-dotfiles
+
+This section is a current audit, separate from the verbatim historical comments above.
+At `1981c2121fad7318589409fa8e82aa792dbb3222`, the ten empty root files below are
+**repo-owned (tracked)**, not untracked files produced by the current worker-home harness.
+The task's description of them as untracked does not match that revision. Each has the
+empty Git blob `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391` and is a zero-byte regular
+file, including `.idea` and `.vscode`, which are not editor configuration directories.
+The remaining ordinary root dotfiles (`.dependency-cruiser.cjs`, `.dockerignore`,
+`.gitignore`, `.jscpd.json`, `.mcp.json`, `.nvmrc`, `.rgignore`) are also tracked,
+populated repo-owned configuration. Comparing the root file listing to that revision's
+complete GitHub tree leaves only `.git`: a harness-created linked-worktree pointer,
+owned by Git's worktree machinery rather than tracked repository content. There are no
+untracked ordinary root dotfiles in this checkout's audit inventory. This says nothing
+about a different session's filesystem; hidden directories are not dotfiles.
+
+All ten appeared together in
+[commit 43bf048c36](https://github.com/craigoley/remudero/commit/43bf048c36c715aab93a26c2df9fc850e2935fb7)
+on 2026-10-05, merged as
+[#9286](https://github.com/craigoley/remudero/pull/9286). That PR concerns confirmed
+review replay handling and its fixture. Its description and discussion do not explain the
+dotfiles. Their original writer and the intent behind retaining them remain unknown;
+shared names with worker-home outputs are not evidence that the harness wrote these copies.
+
+| Root file | Classification | Evidence and distinction from worker HOME |
+| --- | --- | --- |
+| `.bash_profile` | Repo-owned, tracked empty file | Added in #9286. Current `WORKER_HOME_LOGIN_PROFILE_SCRIPT` produces a nonempty profile that clears inherited aliases and functions. |
+| `.bashrc` | Repo-owned, tracked empty file | Added in #9286. `WORKER_HOME_RC_FILES` creates a separate blank copy under the isolated HOME. |
+| `.profile` | Repo-owned, tracked empty file | Added in #9286. Listed in `WORKER_HOME_RC_FILES`, whose paths are rooted at `opts.workerHome`. |
+| `.zshrc` | Repo-owned, tracked empty file | Added in #9286. Listed in `WORKER_HOME_RC_FILES`; no checkout-root target is planned. |
+| `.zprofile` | Repo-owned, tracked empty file | Added in #9286. Listed in `WORKER_HOME_RC_FILES`; materialization refuses a HOME inside a worktree. |
+| `.gitconfig` | Repo-owned, tracked empty file | Added in #9286. `WORKER_HOME_SYMLINKS` grants the real HOME's git identity through a symlink, not this blank regular file. |
+| `.ripgreprc` | Repo-owned, tracked empty file | Added in #9286. Neither an rc-file entry nor a grant in `worker-home.ts`; no worker-home producer for this name. |
+| `.idea` | Repo-owned, tracked empty file | Added in #9286. Absent from worker-home rc files and grants; `.gitignore` ignores `.idea/` directories, not this regular file. |
+| `.vscode` | Repo-owned, tracked empty file | Added in #9286. Absent from worker-home rc files and grants; `.gitignore` ignores `.vscode/` directories, not this regular file. |
+| `.gitmodules` | Repo-owned, tracked empty file | Added in #9286. No worker-home producer; no submodule configuration to supply (see below). |
+
+The actual harness-written shell files live under the isolated worker HOME:
+`workerHomePlan` joins each rc name to `opts.workerHome`, and `materializeWorkerHome`
+truncates those rc files and writes the generated login profile there. Before any write,
+`gitWorkTreeAncestor` rejects both clone `.git` directories and linked-worktree `.git`
+pointer files. See these symbols in `src/lib/worker-home.ts`; the root copies are not an
+input to that mechanism. Other populated root configuration files, such as `.gitignore`,
+`.rgignore` and `.mcp.json`, are separate from this inventory of empty files.
+
+### Empty .gitmodules determination
+
+`.gitmodules` is tracked and empty: zero bytes and no submodule entries. The audited tree
+has no mode-160000 gitlinks. No repository code reads `.gitmodules` as configuration:
+a literal search of `src/`, `scripts/`, `test/`, `deploy/`, `hooks/`, `settings/` and
+`.github/` finds only its filename in the generated corpus inventory in
+`scripts/record-rule-suite-reads.mjs`, not a consumer of its contents. As a positive
+control, the same source corpus contains `WORKER_HOME_RC_FILES` and its materialization
+loop. This is a finding about repository code, not a claim that Git cannot read its own
+standard submodule configuration filename.
+
+There is no demonstrated runtime purpose for the empty `.gitmodules`; it is a candidate
+for removal in a separate cleanup after checking for external consumers. It remains
+tracked here because this audit changes documentation only. Do not interpret it as a
+required worker-home artifact or evidence that this repository uses submodules.
+
+To reproduce the inventory at the audited revision, inspect `git ls-files --stage --`
+with the ten paths above, `wc -c` on those files, and `git ls-tree -r HEAD` for gitlinks.
+Search literal `gitmodules` across the named source directories, retaining the generated
+inventory hit so that a filename mention is not mistaken for a configuration reader.
+
