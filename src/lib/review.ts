@@ -6649,20 +6649,25 @@ export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
+  /** W1-T16875: told the name of each awaited read as it starts ({@link REVIEW_DECISION_STEP}). */
+  onStep?: (name: string) => void;
 }): Promise<{ decisionDigest: string; judge: (evidence: ReviewEvidence) => Promise<ReviewVerdict>;
   proofExecutions: () => readonly AsyncProofExecutionObservation[] }> {
   const proofDeadlineMs = performance.now() + REVIEW_LOCK_TTL_MS;
   const input = structuredClone(args.input);
   const { headCheckoutDir, ledgerPath, prUrl } = args, task = { ...args.task };
+  args.onStep?.("follow-up-observe");
   const sources = await observePromisedFollowUps({
     diff: input.diff, headSha: input.headSha, headCheckoutDir, task,
   });
+  args.onStep?.("follow-up-recover");
   const observation = await recoverPromisedFollowUpReports(sources, {
     ledgerPath, taskId: task.id, prUrl, implementationReport: input.implementationReport,
     prCreatedAt: args.prCreatedAt, fetchPrCreatedAt: args.fetchPrCreatedAt,
   });
   const defaultProofExecutor = memoizeAsyncProofExecutor(execWhitelistedProofAsync);
   // W1-T11340: the PR's own lifetime bounds a first review's archive scan (the admitting lane's view supplies it).
+  if (existsSync(ledgerPath)) args.onStep?.("prior-verdict-read");
   const priorRow = existsSync(ledgerPath) ? await priorPostedReviewRow(ledgerPath, task.id, prUrl, {
     prCreatedAt: args.prCreatedAt, fetchPrCreatedAt: args.fetchPrCreatedAt,
   }) : undefined;
@@ -16092,6 +16097,9 @@ export const REVIEW_CLAIM_SETTLING_STEPS: ReadonlySet<string> = new Set(["review
 
 /** The row a running review writes so the sweep can tell a live reviewer from an orphaned claim. */
 export const REVIEW_HEARTBEAT_STEP = "review.heartbeat";
+/** W1-T16875: one row as each awaited step between a review's diff and its decision claim starts. Evidence only: nothing
+ *  branches on it, and it is not a heartbeat (a beat would change the claim's measured silence bound). */
+export const REVIEW_DECISION_STEP = "review.decision_step";
 /** PRIMARY CONTROL of the heartbeat's write rate: a phase change always writes; streamed judge output writes a beat for an
  *  unchanged phase at most this often. */
 export const REVIEW_HEARTBEAT_MIN_INTERVAL_MS = 60_000;

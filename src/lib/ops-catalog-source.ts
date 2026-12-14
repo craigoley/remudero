@@ -386,7 +386,11 @@ function keepBlob(api: OpsCatalogApi, repositoryId: number, blobSha: string, blo
  * id>/`. A file answers only after the checks a fetched blob passes ({@link verifiedBlob}); one that fails them is
  * removed and the blob is fetched. Only blobs live here: a ref, commit or tree read always reaches GitHub.
  */
-interface BlobFiles { dir: string }
+interface BlobFiles {
+  dir: string;
+  /** W1-T16868: a blobs-only read shares the store with the default read, so it never prunes it. */
+  blobsOnly?: boolean;
+}
 
 export function opsCatalogBlobCacheDir(stateDir: string, repositoryId: number): string {
   return join(stateDir, "cache", "ops-blobs", String(repositoryId));
@@ -635,6 +639,7 @@ const CONTENT_REFUSALS: ReadonlySet<OpsCatalogOutcome> = new Set(["malformed", "
 async function read(
   target: OpsCatalogTarget, api: OpsCatalogApi, counts: OpsCatalogCounts, store: PlanRevisionStore,
   atStage: (stage: OpsCatalogRefusalStage) => void, treeCache?: ShadowTreeCache, stateDir?: string, io: OpsCatalogBoundsIo = {},
+  blobsOnly = false,
 ): Promise<OpsCatalogSnapshot> {
   atStage("repository_identity");
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target.repository)) throw new Refusal("unreadable");
@@ -647,7 +652,7 @@ async function read(
   const branch = meta.default_branch;
   atStage("branch_ref");
   let commit = await readBranchSha(api, repo, branch);
-  const blobFiles: BlobFiles | undefined = stateDir === undefined ? undefined : { dir: opsCatalogBlobCacheDir(stateDir, repositoryId) };
+  const blobFiles: BlobFiles | undefined = stateDir === undefined ? undefined : { dir: opsCatalogBlobCacheDir(stateDir, repositoryId), blobsOnly };
   let kept = emptyCache();
   if (treeCache?.current?.repositoryId === repositoryId) kept.trees = treeCache.current.trees;
   const limits = readLimits(io);
@@ -714,7 +719,7 @@ function adopt(
     boundBlobs.set(blobSha, pass.used.blobs.get(blobSha)!);
   }
   blobsByRepository(api).set(repositoryId, boundBlobs);
-  if (pass.blobFiles) pruneBlobFiles(pass.blobFiles, new Set(boundBlobs.keys()));
+  if (pass.blobFiles && !pass.blobFiles.blobsOnly) pruneBlobFiles(pass.blobFiles, new Set(boundBlobs.keys()));
   newestOkBinding.set(api, { repositoryId, blobShas: [...boundBlobs.keys()], taskIds: new Set(plan.byId.keys()) });
   Object.freeze(counts.fetchedObjects);
   return privateHandles({ outcome: "ok" as const, identityDigest, counts: Object.freeze(counts) }, { plan, binding });
@@ -809,7 +814,7 @@ export async function readOpsCatalogSnapshotAsync(
   api: OpsCatalogApi = sharedDefaultOpsCatalogApi(),
   opts: OpsCatalogReadOptions = {},
 ): Promise<OpsCatalogSnapshot> {
-  return readSnapshot(target, api, snapshotStore, undefined, blobStateDir(api, opts), opts.bounds);
+  return readSnapshot(target, api, snapshotStore, undefined, blobStateDir(api, opts), opts.bounds, opts.blobsOnly === true);
 }
 
 /**
@@ -818,6 +823,12 @@ export async function readOpsCatalogSnapshotAsync(
  */
 export interface OpsCatalogReadOptions {
   stateDir?: string;
+  /**
+   * W1-T16868: with `stateDir`, the read answers and keeps verified blobs through that store only. It prunes no blob
+   * file, writes no last good record and has no last good snapshot, so a read of another commit than the default
+   * read's (a review's merge-base read) leaves the default read's store and record as they were.
+   */
+  blobsOnly?: boolean;
   /** W1-T14368: the readings the derived bounds take; each defaults to the live one. */
   bounds?: OpsCatalogBoundsIo;
 }
@@ -827,14 +838,14 @@ function blobStateDir(api: OpsCatalogApi, opts: OpsCatalogReadOptions): string |
 
 async function readSnapshot(
   target: OpsCatalogTarget, api: OpsCatalogApi, store: PlanRevisionStore, treeCache?: ShadowTreeCache, stateDir?: string,
-  io?: OpsCatalogBoundsIo,
+  io?: OpsCatalogBoundsIo, blobsOnly = false,
 ): Promise<OpsCatalogSnapshot> {
   const counts: OpsCatalogCounts = { treeEntries: 0, shards: 0, bytes: 0, passes: 0, fetchedObjects: [], cachedObjects: 0 };
   let refusalStage: OpsCatalogRefusalStage = "repository_identity";
   try {
-    const snapshot = await read(target, api, counts, store, stage => { refusalStage = stage; }, treeCache, stateDir, io);
+    const snapshot = await read(target, api, counts, store, stage => { refusalStage = stage; }, treeCache, stateDir, io, blobsOnly);
     // W1-T14564: an accepted binding is what a later refused read falls back to. Writing it never throws.
-    if (stateDir !== undefined && snapshot.outcome === "ok" && snapshot.binding) {
+    if (stateDir !== undefined && !blobsOnly && snapshot.outcome === "ok" && snapshot.binding) {
       writeLastGoodBinding(stateDir, target.repository, snapshot.binding, (io?.clock ?? systemClock).now());
     }
     return snapshot;
@@ -910,7 +921,7 @@ export function createOpsCatalogShadowSource(
       if (check === "failed") {
         return lastGoodOr(withDiagnostics({ outcome: "stale", refusalStage: "branch_ref" }, "revalidate", revalidateClass), "revalidate");
       }
-      const snap = await readSnapshot(target, api, store, treeCache, blobStateDir(api, opts), opts.bounds);
+      const snap = await readSnapshot(target, api, store, treeCache, blobStateDir(api, opts), opts.bounds, opts.blobsOnly === true);
       if (snap.outcome === "ok" && snap.binding) {
         everOk = true;
         kept = { plan: snap.plan, binding: snap.binding, identityDigest: snap.identityDigest, counts: { shards: snap.counts.shards, bytes: snap.counts.bytes } };
@@ -996,7 +1007,8 @@ const isShardFile = (path: string): boolean => path.endsWith(".yaml") || path.en
 export async function readLastGoodOpsCatalogSnapshot(
   target: OpsCatalogTarget, api: OpsCatalogApi = sharedDefaultOpsCatalogApi(), opts: OpsCatalogReadOptions = {},
 ): Promise<OpsCatalogLastGood> {
-  const stateDir = blobStateDir(api, opts);
+  // W1-T16868: a blobs-only read keeps no last good record, so it has none to answer from.
+  const stateDir = opts.blobsOnly === true ? undefined : blobStateDir(api, opts);
   if (stateDir === undefined) return { outcome: "none", reason: "no_state_dir" };
   // The record and each blob it names are judged on the derived heap bound, never a fixed count or size (W1-T14638).
   const heapBytes = opsCatalogHeapByteBound((opts.bounds?.heap ?? getHeapStatistics)());
