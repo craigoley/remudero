@@ -27,7 +27,7 @@ import { coldAnalyticsSnapshot, createAnalyticsSnapshotCache, type AnalyticsSnap
 import { buildRecentRoute, buildStatusRoute, STALE_SOURCE_HEADER, type BoardDeps } from "./board.js";
 import { systemClock, type Clock } from "./clock.js";
 import { escalate, escalationDestinationAt, escalationIssueRepositories, ghIssueGateway, issueUrlRepository, operatorNotifyLogins, type IssueGateway } from "./escalate.js";
-import { evaluateFleetLiveness, livenessEscalation, readLivenessRows, type InstanceLiveness, type LivenessInstance, type ReadLastRows } from "./fleet-liveness.js";
+import { createLivenessRowReader, evaluateFleetLiveness, livenessEscalation, readLivenessRows, type InstanceLiveness, type LivenessInstance, type ReadLastRows } from "./fleet-liveness.js";
 import { ghExec } from "./github-transport.js";
 import { appendLedger } from "./ledger.js";
 import { parseInstanceRegistry, type RegistryInstance } from "./instance-registry.js";
@@ -556,6 +556,8 @@ export function watchInstanceLiveness(opts: InstanceGatewayOptions & { ledgerPat
   const roots = livenessInstances(opts);
   if (roots.length === 0) return () => {};
   const down = new Set<string>();
+  // W1-T16866: one reader for the watch's life, so each check reads only what changed since the last.
+  const readLastRows = opts.readLastRows ?? createLivenessRowReader();
   const every =
     opts.every ??
     ((run: () => void, ms: number) => {
@@ -565,7 +567,7 @@ export function watchInstanceLiveness(opts: InstanceGatewayOptions & { ledgerPat
     });
   return every(() => {
     try {
-      checkInstanceLiveness(roots, { ...opts, down });
+      checkInstanceLiveness(roots, { ...opts, readLastRows, down });
     } catch (error) {
       // A timer callback that throws would take the whole gateway down with it.
       opts.log?.("fleet.liveness_check_failed", { reason: String((error as Error).message ?? error) });
