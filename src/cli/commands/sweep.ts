@@ -1351,6 +1351,11 @@ export function buildSweepHook(
           // receive the true defaults above.
           continueReviewAdmissions,
           workerAdmissionHold: continueReviewAdmissions.workerAdmissionHold,
+          // The daemon's full pass hands each review off once its row is written, as the light pass does:
+          // a pass that waited for its reviews lasted as long as its slowest one (93 and 75 minutes, 2026-12-12/13).
+          detachReviewWait: (work) => {
+            void work.catch((error) => log("sweep.post_review.failed", { surface: "full", error: String(error) }));
+          },
         }),
         DEFAULT_SWEEP_POLICY,
       ));
