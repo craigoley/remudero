@@ -3021,7 +3021,7 @@ export async function daemonCommand(
             ...(gitCredentialSocket ? { gitCredentialSocketPath: gitCredentialSocket.socketPath } : {}),
           });
         },
-        readUsage: () => readUsageSnapshotPreferSdk(config),
+        readUsage: (onUnreadable) => readUsageSnapshotPreferSdk(config, { onUnreadable }),
         // THE LEDGER IS THE DEDUP (impl-FL): seed the once-per-string bound from what previous
         // processes already announced, so a restart does not re-announce. Read ONCE at daemon
         // construction, never per tick.

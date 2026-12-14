@@ -128,6 +128,67 @@ function daemonLoopSyncSpawnInput(): AffectedSuitesInput {
 }
 
 const mergeTimeVerdictSuite = "test/gardeners/the-merge-time-verdict-counts-learnings-reach-and-house-layout.test.ts";
+const fixProgressFailureSuite = "test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts";
+const fixProgressFailureEdges = [
+  "src/lib/config-gardener.ts",
+  "src/lib/drain.ts",
+  "src/lib/sweep.ts",
+  "test/dispatch/an-expedited-task-is-admitted-past-the-wip-hold.test.ts",
+  "test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts",
+  "test/gardeners/the-config-gardener-reads-the-same-steps-once-gather-runs-owns-its-list.test.ts",
+  "test/the-config-garden-step-check-makes-one-inventory-at-a-time.test.ts",
+] as const;
+
+function fixProgressFailureInput(): AffectedSuitesInput {
+  const files = new Map([...fixProgressFailureEdges, fixProgressFailureSuite].map((path) => [
+    path, readFileSync(join(REPO_ROOT, path), "utf8"),
+  ]));
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T15293: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = fixProgressFailureInput();
+  for (const edge of fixProgressFailureEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false, edge);
+      assert.ok(selection.suites.includes(fixProgressFailureSuite), `${edge}: floor`);
+      assert.ok(selection.narrow?.includes(fixProgressFailureSuite), `${edge}: narrow`);
+      assert.ok(!selection.recentOnly.narrow?.includes(fixProgressFailureSuite), `${edge}: structural selection`);
+    });
+  }
+});
+
+test("W1-T15293: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = fixProgressFailureInput();
+  for (const edge of fixProgressFailureEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.deepEqual(shadowRecord(selection, [fixProgressFailureSuite], { [fixProgressFailureSuite]: "failed" }).failures, [
+        { file: fixProgressFailureSuite, floor: "selected", narrow: "selected", retry: "failed" },
+      ], edge);
+    });
+  }
+});
+
+test("W1-T15293: the selector still selects every suite it selected before the repair", () => {
+  const input = fixProgressFailureInput();
+  const [, , , expedited, taskResolution, gardener, inventory] = fixProgressFailureEdges;
+  // Captured with this real-file input before the repair; narrow selected only changed tests.
+  const priorFloor = [
+    [gardener, inventory], [expedited], [expedited, fixProgressFailureSuite, taskResolution],
+    [expedited], [taskResolution], [gardener], [inventory],
+  ];
+  fixProgressFailureEdges.forEach((edge, index) => {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    for (const suite of priorFloor[index]!) {
+      assert.ok(selection.suites.includes(suite), `${edge}: preserve ${suite} in floor`);
+    }
+    if (edge.startsWith("test/")) assert.ok(selection.narrow?.includes(edge), `${edge}: preserve narrow`);
+  });
+});
+
 const routingPolicyEstimateSuite = "test/routing/the-fleet-estimates-each-routing-policy-from-logged-probabilities.test.ts";
 const routingPolicyEstimateEdges = [
   "src/cli/commands/review.ts",
@@ -1597,5 +1658,65 @@ test("W1-T14379: the selector still selects every suite it selected before the r
     assert.ok(prior.narrow, edge);
     assert.deepEqual(selection.suites, withServe(prior.suites), `${edge} must preserve its floor selection`);
     assert.deepEqual(selection.narrow, withServe(prior.narrow), `${edge} must preserve its narrow selection`);
+  }
+});
+
+const daemonClosureSuite = "test/the-daemon-is-stale-only-when-its-own-closure-changed.test.ts";
+const daemonClosureEdges = [
+  "src/cli/commands/fix.ts",
+  "src/lib/fix-round-rename-dodge.ts",
+  "src/lib/gate-gardener.ts",
+  "test/fix-lane/a-fix-round-that-renames-a-regex-matched-symbol-is-refused-before-push.test.ts",
+];
+
+function daemonClosureInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [daemonClosureSuite, ...daemonClosureEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T15319: the selector covers the recorded suite for every recorded edge", () => {
+  const input = daemonClosureInput();
+  for (const edge of daemonClosureEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(daemonClosureSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(daemonClosureSuite), `${edge}: narrow`);
+  }
+  const unrelated = selectAffectedSuites(["src/a.ts"], input);
+  assert.ok(!unrelated.narrow?.includes(daemonClosureSuite));
+});
+
+test("W1-T15319: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = daemonClosureInput();
+  for (const edge of daemonClosureEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [daemonClosureSuite], { [daemonClosureSuite]: "failed" });
+    assert.deepEqual(failures, [{
+      file: daemonClosureSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T15319: the selector still selects every suite it selected before the repair", () => {
+  const input = daemonClosureInput();
+  // Removing the target disables only its edge rule; all other selection arms still run.
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(daemonClosureSuite);
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, daemonClosureSuite])].sort();
+  for (const edge of daemonClosureEdges) {
+    const arms = { pathReaders: ["test/census.test.ts"], symbolSuites: ["test/b.test.ts"],
+      recentFailures: ["test/unrelated.test.ts"] };
+    const prior = selectAffectedSuites([edge], { ...input, ...arms, files: priorFiles });
+    const after = selectAffectedSuites([edge], { ...input, ...arms });
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(prior.narrow, edge);
+    assert.ok(prior.narrow.includes("test/census.test.ts"));
+    assert.ok(prior.narrow.includes("test/b.test.ts"));
+    assert.ok(prior.narrow.includes("test/unrelated.test.ts"));
+    assert.deepEqual(after.suites, withTarget(prior.suites), `${edge}: floor preserved`);
+    assert.deepEqual(after.narrow, withTarget(prior.narrow), `${edge}: narrow preserved`);
   }
 });
