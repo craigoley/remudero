@@ -52,6 +52,71 @@ function input(changed: string[], over: Partial<AffectedSuitesInput> = {}): Affe
 }
 const select = (changed: string[], over: Partial<AffectedSuitesInput> = {}) => selectAffectedSuites(changed, input(changed, over));
 
+const ledgerRotationSuite = "test/ledger-rotation.test.ts";
+const ledgerRotationEdges = [
+  "src/lib/sweep.ts",
+  "test/sweep/a-fix-that-stood-down-without-a-pr-answer-releases-its-head.test.ts",
+  "test/sweep/a-stood-down-repair-is-not-re-dispatched-on-the-same-head.test.ts",
+  "test/sweep/a-taskless-fix-seed-releases-its-deferred-requeue.test.ts",
+] as const;
+
+const ledgerRotationInput: AffectedSuitesInput = {
+  files: new Map([...Object.entries(TREE), ...[ledgerRotationSuite, ...ledgerRotationEdges].map(
+    (file): [string, string] => [file, readFileSync(join(REPO_ROOT, file), "utf8")],
+  )]),
+  pathReaders: [],
+  symbolSuites: [],
+  packageRoot: REPO_ROOT,
+};
+
+test("W1-T15364: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = { ...ledgerRotationInput };
+  for (const edge of ledgerRotationEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.narrow?.includes(ledgerRotationSuite), `${edge} must select ${ledgerRotationSuite} in narrow`);
+      assert.ok(selection.suites.includes(ledgerRotationSuite));
+    });
+  }
+});
+
+test("W1-T15364: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = { ...ledgerRotationInput };
+  for (const edge of ledgerRotationEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.deepEqual(shadowRecord(selection, [ledgerRotationSuite], { [ledgerRotationSuite]: "failed" }).failures, [
+        { file: ledgerRotationSuite, floor: "selected", narrow: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T15364: the selector still selects every suite it selected before the repair", () => {
+  const input = { ...ledgerRotationInput };
+  input.pathReaders = ["test/census.test.ts"];
+  input.symbolSuites = ["test/tool.test.ts"];
+  input.recentFailures = ["test/unrelated.test.ts"];
+  for (const edge of ledgerRotationEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    // Pre-repair floor: sweep's importers, or the changed suite itself, plus readers and recent failures.
+    const priorFloor = edge === "src/lib/sweep.ts" ? ledgerRotationEdges.slice(1) : [edge];
+    for (const suite of [...priorFloor, ...input.pathReaders, ...input.recentFailures]) {
+      assert.ok(selection.suites.includes(suite), `${edge} lost ${suite} from floor`);
+    }
+    const priorNarrow = edge === "src/lib/sweep.ts" ? [] : [edge];
+    for (const suite of [...priorNarrow, ...input.pathReaders, ...input.symbolSuites, ...input.recentFailures]) {
+      assert.ok(selection.narrow?.includes(suite), `${edge} lost ${suite} from narrow`);
+    }
+  }
+  const unrelated = selectAffectedSuites(["src/a.ts"], ledgerRotationInput);
+  assert.deepEqual(unrelated.suites, ["test/b.test.ts"]);
+  assert.deepEqual(unrelated.narrow, []);
+});
+
 const truncatedCoverageSuite = "test/a-truncated-child-coverage-report-does-not-fail-an-all-pass-shard.test.ts";
 const emptyCoverageSuite = "test/an-empty-coverage-file-retries-the-shard-not-fails-it.test.ts";
 const hungCoverageSuite = "test/ci/suites/a-hung-coverage-test-fails-by-name.test.ts";
