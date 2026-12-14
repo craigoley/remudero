@@ -13,9 +13,10 @@
 import { fixedClock } from "./clock.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./poll-interval.js";
 import type { Escalation } from "./escalate.js";
-import { readLedgerUnionRecordsSync, realLedgerFs, type LedgerGrepFsDeps } from "./ledger-union.js";
+import { createLedgerRotationMemo, ledgerLivePath, readLedgerUnionRecordsSync, realLedgerFs, type LedgerGrepFsDeps, type LedgerRotationMemo } from "./ledger-union.js";
 import { LEDGER_FUTURE_STAMP_STEP, LEDGER_FUTURE_STAMP_TOLERANCE_MS } from "./ledger.js";
 import { RmdError } from "./errors.js";
+import { createLiveLedgerTail, type LiveLedgerTail } from "./live-ledger-tail.js";
 
 /** One watched instance: its registry name, `owner/name` repo, and the state dir holding its ledger. */
 export interface LivenessInstance {
@@ -200,6 +201,45 @@ export function readLivenessRows(instance: LivenessInstance, sinceMs: number, fs
   const read = readLedgerUnionRecordsSync(instance.stateDir, { sinceTs: fixedClock(sinceMs).iso(), pattern: LIVENESS_ROW }, fsDeps);
   if (!read.liveFileRead) throw new LivenessLedgerUnreadableError(instance.stateDir);
   return read.rows;
+}
+
+/**
+ * W1-T16866: the watch's reader, kept across checks so a check costs what changed since the last one. The
+ * whole-union reader above re-read every watched live ledger and decompressed every in-window rotation each
+ * minute to keep a few hundred rows. Per instance this keeps a tail of the live ledger, which reads only the
+ * bytes appended since the previous call and starts over on a rotation's rename or a rewrite, and a memo of
+ * each rotation's rows, parsed once while its size and mtime hold. Both feed the same union read with the
+ * same window and pattern, so its dedupe and filters decide the rows exactly as a whole read does. Nothing is
+ * written into the watched state directory. A missing live ledger throws as {@link readLivenessRows} does,
+ * and drops what was kept for that instance.
+ */
+export function createLivenessRowReader(fsDeps: LedgerGrepFsDeps = realLedgerFs): ReadLastRows {
+  const held = new Map<string, { tail: LiveLedgerTail; rotations: LedgerRotationMemo }>();
+  return (instance, sinceMs) => {
+    const livePath = ledgerLivePath(instance.stateDir);
+    if (!fsDeps.existsSync(livePath)) {
+      held.delete(instance.stateDir);
+      throw new LivenessLedgerUnreadableError(instance.stateDir);
+    }
+    let kept = held.get(instance.stateDir);
+    if (kept === undefined) {
+      // The tail drops a row stamped at or before its cutoff and the union keeps one at or after `sinceMs`:
+      // a one-millisecond retention puts the cutoff just before `sinceMs`, and the union's filter decides.
+      kept = { tail: createLiveLedgerTail(livePath, 1, { keepLine: LIVENESS_ROW }), rotations: createLedgerRotationMemo((rows) => rows) };
+      held.set(instance.stateDir, kept);
+    }
+    const { tail } = kept;
+    const pass = kept.rotations.pass({ parseMissing: true });
+    const read = readLedgerUnionRecordsSync(instance.stateDir, {
+      sinceTs: fixedClock(sinceMs).iso(),
+      pattern: LIVENESS_ROW,
+      readLiveRecords: () => tail(sinceMs),
+      rotationRecords: pass.rotationRecords,
+    }, fsDeps);
+    // Every rotation this read did not select has left the window: it is dropped from the memo.
+    pass.complete();
+    return read.rows;
+  };
 }
 
 /** The ONE needs-human escalation a DOWN instance opens; its summary is stable so dedup holds. */

@@ -1059,7 +1059,8 @@ async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, 
   if (!COMMIT_SHA.test(mergeBase)) return { outcome: "unreadable" };
   const mergeBaseTime = scopeGit(root)(["show", "-s", "--format=%cI", mergeBase]).trim();
   if (!/^\d{4}-\d\d-\d\dT/.test(mergeBaseTime)) return { outcome: "unreadable" };
-  const destination = planDestinationRepository(stateDir ?? instanceStateDir());
+  const resolvedStateDir = stateDir ?? instanceStateDir();
+  const destination = planDestinationRepository(resolvedStateDir);
   // Without a configured destination there is no verified ops snapshot from which to establish
   // absence. The caller must name the unenforced scope rather than silently treating it as absent.
   if (destination.outcome === "off") return { outcome: "unreadable" };
@@ -1085,8 +1086,12 @@ async function readOpsScopeFromSharedCatalog(taskId, mergeBase, root, stateDir, 
     }
     return rawApi(path);
   };
+  // W1-T16868: keep the read's verified blobs in the instance's ops blob store, as the default read does, so a review
+  // fetches only the blobs that store lacks. Blobs only: this read's historical commit never prunes that store, never
+  // becomes its last good record, and a refused read is never answered from current main's last good snapshot.
   const lookup = await findTaskInCatalogs(taskId, {
-    byId: new Map(), stateDir: stateDir ?? instanceStateDir(), api: historicalApi,
+    byId: new Map(), stateDir: resolvedStateDir, api: historicalApi,
+    opsRead: { stateDir: resolvedStateDir, blobsOnly: true },
   });
   if (lookup.outcome === "absent") return { outcome: "absent" };
   if (lookup.outcome !== "found" || lookup.catalog !== "ops") return { outcome: "unreadable" };
