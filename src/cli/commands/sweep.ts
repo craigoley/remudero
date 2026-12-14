@@ -375,7 +375,11 @@ export function buildSweepEffects(
   const removeReviewWorktree = deps.reviewWorktreeRemoveImpl ?? deps.worktreeRemoveImpl ?? worktreeRemoveAsync;
   const reviewReuseRunner: NonNullable<BuildSweepEffectsDeps["reviewReuseRunner"]> = async (pr, mode, reviewAttemptId, onPhase): Promise<number> => {
     const reuseRunId = reviewAttemptId === undefined ? deps.runId : `review-PR${pr.prNumber}-${systemClock.now()}`;
+    // W1-T16861: a carry-over admitted outside the review admission bound starts no full review. It posts nothing, and a
+    // later pass, which re-derives the head, reviews it in full under the bound.
+    const fullReviewWithheld = mode.kind === "reuse" && mode.outsideAdmissionBound === true;
     const runFullReviewFallback = (): Promise<number> => {
+      if (fullReviewWithheld) return Promise.resolve(1);
       onPhase?.(FULL_REVIEW_FALLBACK_PHASE);
       return reviewFallbackRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, onPhase, pr.excludeProviders);
     };
@@ -454,8 +458,8 @@ export function buildSweepEffects(
         pr_number: pr.prNumber,
         head_sha: pr.headSha,
         requested_review_mode: mode.kind,
-        effective_review_mode: "full-review",
-        fallback_reason: reason,
+        effective_review_mode: fullReviewWithheld ? "none" : "full-review",
+        fallback_reason: fullReviewWithheld ? `${reason}; admitted outside the review admission bound, so no full review this pass` : reason,
         ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
       });
       return runFullReviewFallback();
