@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { fixCommandHelpers, fixDispatchFields, fixServedArm, settledFollowUpSpawn, type FixCommandHost } from "#src/cli/commands/fix.js";
 import {
@@ -22,6 +22,8 @@ import {
 /** fixLearnedArmsFor reads only the ledger it is given; no command host is reached (and src/run-task.ts is not imported). */
 const NO_HOST = { workerBoundaryStack: {} } as unknown as FixCommandHost;
 const NOW = Date.parse("2026-11-30T12:00:00.000Z");
+/** fixLearnedArmsFor reads its 14-day window from the system clock: hold that clock at NOW, or these rows age out of it. */
+const pinReaderClock = (t: TestContext): void => { t.mock.method(Date, "now", () => NOW); };
 const CLAUDE = { provider: "claude", model: "claude-sonnet-5-5" };
 const CODEX = { provider: "codex", model: "gpt-6.2-sol" };
 const CANDIDATES: FixRoutingCandidate[] = [CLAUDE, CODEX];
@@ -178,6 +180,7 @@ test("W1-T15387 criterion 6: the fix.routing_decision row names the context and 
 });
 
 test("W1-T15387 criterion 6: a decision row where the learner stood aside names the routed context too", async t => {
+  pinReaderClock(t);
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CODEX, "W1-T7", REVIEW, "commit_refused"), { scope: t });
@@ -293,6 +296,7 @@ test("W1-T15387 criterion 6: an arm its provider did not serve still shows its c
 });
 
 test("W1-T15387 criterion 6: a stood-aside row names the serving arm even when only its rival holds history", async t => {
+  pinReaderClock(t);
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CLAUDE, "W1-T7", REVIEW, "success"), { scope: t });
@@ -362,6 +366,7 @@ test("W1-T15387 criterion 5: invariant:red-text-never-routes — an old dispatch
 });
 
 test("W1-T15387 criterion 6: a stood-aside row that fails to write never fails the round", async t => {
+  pinReaderClock(t);
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CLAUDE, "W1-T7", REVIEW, "success"), { scope: t });
@@ -432,6 +437,7 @@ test("W1-T15387 criterion 4: a proof amendment's identity dispatch is no earlier
 // OBSERVED 2026-12-01 review of cbf46f4c7: the commit-line re-ask, self-check and reproduction turns reuse the round's
 // learned arms, but only the first spawn settled its stood-aside decision: 2 spawns, 1 fix.routing_decision row.
 test("W1-T15387 criterion 6: every spawn that takes the learned arms writes its own fix.routing_decision row", async t => {
+  pinReaderClock(t);
   clearFixRoutingEvidenceCache();
   t.after(clearFixRoutingEvidenceCache);
   const { path } = writeLedger(round(CODEX, "W1-T7", REVIEW, "commit_refused"), { scope: t });
