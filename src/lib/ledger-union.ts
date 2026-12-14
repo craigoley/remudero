@@ -131,7 +131,13 @@ export async function* ndjsonLines(input: AsyncIterable<Buffer | string>, maxRow
   /** W1-T14473: given, a row over `maxRowBytes` (up to its LF) is dropped and reported, not the end of the stream. */
   onOversizedRow?: () => void): AsyncGenerator<string> {
   const decoder = new StringDecoder("utf8");
-  let carry: Buffer | undefined;
+  let carry: Buffer[] = [];
+  let carried = 0;
+  const joinCarry = (): Buffer => (carry.length === 1 ? carry[0]! : Buffer.concat(carry, carried));
+  const carriedChars = (): number => {
+    const partial = new StringDecoder("utf8");
+    return carry.reduce((chars, part) => chars + partial.write(part).length, 0);
+  };
   let pending: string | undefined;
   let discarding = false;
   const line = (text: string): string => (text.endsWith("\r") ? text.slice(0, -1) : text);
@@ -141,29 +147,46 @@ export async function* ndjsonLines(input: AsyncIterable<Buffer | string>, maxRow
   };
   for await (const chunk of input) {
     if (pending === undefined && typeof chunk !== "string") {
-      const buf = carry === undefined ? chunk : Buffer.concat([carry, chunk]);
       let start = 0;
-      for (let newline = buf.indexOf(0x0a, start); newline >= 0; newline = buf.indexOf(0x0a, start)) {
+      let newline = chunk.indexOf(0x0a);
+      if (carried > 0 && newline < 0) {
+        carry.push(chunk);
+        carried += chunk.length;
+        start = chunk.length;
+      } else if (carried > 0) {
+        const text = Buffer.concat([...carry, chunk.subarray(0, newline)], carried + newline).toString("utf8");
+        carry = [];
+        carried = 0;
+        if (text.length * 2 > maxRowBytes) oversized();
+        else yield line(text);
+        start = newline + 1;
+        newline = chunk.indexOf(0x0a, start);
+      }
+      for (; newline >= 0; newline = chunk.indexOf(0x0a, start)) {
         if (discarding) discarding = false;
         else {
-          const text = buf.toString("utf8", start, newline);
+          const text = chunk.toString("utf8", start, newline);
           if (text.length * 2 > maxRowBytes) oversized();
           else yield line(text);
         }
         start = newline + 1;
       }
-      const rest = buf.subarray(start);
-      carry = discarding || rest.length === 0 ? undefined : Buffer.from(rest);
-      if (carry !== undefined && carry.length * 2 > maxRowBytes && new StringDecoder("utf8").write(carry).length * 2 > maxRowBytes) {
+      if (!discarding && start < chunk.length) {
+        carry = [chunk.subarray(start)];
+        carried = chunk.length - start;
+      }
+      if (carried * 2 > maxRowBytes && carriedChars() * 2 > maxRowBytes) {
         oversized();
         discarding = true;
-        carry = undefined;
+        carry = [];
+        carried = 0;
       }
       continue;
     }
     if (pending === undefined) {
-      pending = carry === undefined ? "" : decoder.write(carry);
-      carry = undefined;
+      pending = carried === 0 ? "" : decoder.write(joinCarry());
+      carry = [];
+      carried = 0;
     }
     pending += typeof chunk === "string" ? chunk : decoder.write(chunk);
     let start = 0;
@@ -177,7 +200,7 @@ export async function* ndjsonLines(input: AsyncIterable<Buffer | string>, maxRow
     if (!discarding && pending.length * 2 > maxRowBytes) { oversized(); discarding = true; }
     if (discarding) pending = "";
   }
-  const tail = pending === undefined ? (carry === undefined ? "" : decoder.write(carry)) + decoder.end() : pending + decoder.end();
+  const tail = pending === undefined ? (carried === 0 ? "" : decoder.write(joinCarry())) + decoder.end() : pending + decoder.end();
   if (discarding) return;
   if (tail.length * 2 > maxRowBytes) { oversized(); return; }
   if (tail) yield pending === undefined ? line(tail) : detachLine(line(tail));
