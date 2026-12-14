@@ -1104,7 +1104,9 @@ export function main(argv) {
 
   let report;
   try {
-    report = buildMountHeadroomSweep(stateDir);
+    // W1-T16862: the child loadMountHeadroomCells runs reads archived rotations from the W1-T15627 digests, as the
+    // config garden's in-process sweep does, so it parses only rotations cut since the last digesting read.
+    report = buildMountHeadroomSweep(stateDir, realMountHeadroomFs, { rotationDigests: mountSweepRotationDigests(stateDir) });
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exitCode = 1;

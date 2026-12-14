@@ -4,6 +4,9 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # TASK N (join the probe's numbers to the guard row) hangs off it. Containment and isolation have now been quiet
 # for 10 markers; no replay ran, so neither guard is retired.
+# R127: W1-T15347 (`git init -q` failed) and W1-T15143 (codex spawn returned no pid) ended `failed` at stage
+# `preflight.containment` with cause run-error and $0 spent, 2026-12-13T09:26-09:27Z on one host. The gather's guard
+# table read 0 containment fires over 14 markers and called the guard a retirement candidate, counting neither crash.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open

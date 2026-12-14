@@ -11,7 +11,10 @@
   plan_refs: ["§5B", W1-T3434, W1-T11608, CONSOLE-T172]
   files:
     - plan/tasks.d/CONSOLE-T172-bounded-product-stage-timeouts.yaml
+  priority: 4
   status: queued
+  # backlog gardener: band=4 evidence=e57483e4d2a58f0b
+  # backlog gardener: placed=2026-12-13T20:43:45.725Z
   attempts: 0
   rationale: |
     Settled by lookup: is this already filed or already decided? -> CONSOLE-T172 already owns the
