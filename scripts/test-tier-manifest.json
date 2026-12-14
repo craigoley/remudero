@@ -3525,7 +3525,6 @@
     "test/learning/a-zombie-only-owned-group-is-not-a-cleanup-failure.test.ts": 1600,
     "test/learning/an-always-valid-test-decides-the-skill-merge-comparison.test.ts": 2000,
     "test/learning/an-automated-retro-names-its-gather-stage.test.ts": 380,
-    "test/learning/an-eligible-follow-up-is-filed-as-a-plan-shard-during-the-build.test.ts": 3500,
     "test/learning/compress-src-lib-learnings-ts.test.ts": 380,
     "test/learning/compress-src-lib-retro-ts.test.ts": 270,
     "test/learning/every-ci-lesson-is-selected-for-its-own-check.test.ts": 5000,

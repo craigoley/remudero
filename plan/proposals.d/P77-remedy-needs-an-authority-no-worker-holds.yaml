@@ -4,6 +4,9 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Covers id reservation on a real branch, self-hand-off, mid-session credential expiry and PR-body defects that
 # need `gh pr edit`.
+# R127: wt-sbx-26 asks for a reviewed harness sandbox profile so fast preflight can run for wipe-test subjects;
+# wt-sbx-25/26 stood down on open needs-human escalations (remudero-ops #4085, #4130). W1-T13723, a read-only
+# session, asks for a write-enabled one to save its deliverable docs/forensics/inbox-recommendation-refused.md.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open

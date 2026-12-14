@@ -3,6 +3,8 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123: R122's plan-sync #20644 merged as `chore(plan): regenerate docs/ORIENTATION.md`.
+# R127: R126's plan-sync RETRO-1797141362511 merged as #22157 under `chore(plan): regenerate docs/ORIENTATION.md`,
+# the ninth plan-sync in a row under that subject.
 id: P86
 title: 'The squash subject comes from the last commit, not the task record, and no check refuses a wip type or scope'
 status: open
