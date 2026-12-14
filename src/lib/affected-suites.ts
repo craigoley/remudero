@@ -986,6 +986,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(syncGitLeaf) && syncGitLeafEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(syncGitLeaf);
   }
+  const daemonClosure = suitePath("test/the-daemon-is-stale-only-when-its-own-closure-changed.test.ts");
+  const daemonClosureEdges = [
+    "src/cli/commands/fix.ts",
+    "src/lib/fix-round-rename-dodge.ts",
+    "src/lib/gate-gardener.ts",
+    suitePath("test/fix-lane/a-fix-round-that-renames-a-regex-matched-symbol-is-refused-before-push.test.ts"),
+  ];
+  if (input.files.has(daemonClosure) && daemonClosureEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(daemonClosure);
+  }
   const mergeTimeVerdict = suitePath("test/gardeners/the-merge-time-verdict-counts-learnings-reach-and-house-layout.test.ts");
   const mergeTimeVerdictEdges = [
     "src/lib/serve-read-deadline.ts",
