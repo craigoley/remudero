@@ -248,13 +248,16 @@ const isAddingPrUnit = (value: unknown): value is AddingPrUnit => typeof value =
 
 /** W1-T14708 (invariant:a-pass-outlives-restarts): each unit is the pull request that added one test file, saved with
  *  the revision it was read at. A later pass reuses it while no commit since that revision added the file, so a merge
- *  that does not touch the file keeps it, and a pass cut off by a restart resumes on the next daemon. */
-function journaledOwnRedRounds(
-  rounds: readonly CiFrictionRound[], search: CiFrictionOwnerSearch, deps: GardenerDeps,
-): CiFrictionOwnRedRead {
+ *  that does not touch the file keeps it, and a pass cut off by a restart resumes on the next daemon.
+ *  W1-T16902: every reader of a test's adding pull request goes through this, not only the inventory: a raw read is one
+ *  full-history `git log` per test file. `journalName` keeps each repository's units apart. */
+export function journaledAddedByPr(
+  search: CiFrictionOwnerSearch, stateDir: string, journalName = "ci-friction", log?: GardenerDeps["log"],
+): { addedByPr?: (file: string) => number | undefined; counts: { resumed: number; fresh: number } } {
+  const counts = { resumed: 0, fresh: 0 };
   const { addedByPr, historyRevision, addedSince } = search;
-  if (!addedByPr || !historyRevision) return withoutOwnRedRounds(rounds, search);
-  const journal = gardenUnitJournal(deps.stateDir, "ci-friction", CI_FRICTION_UNIT_JOURNAL_PERIOD, { log: deps.log, isResult: isAddingPrUnit });
+  if (!addedByPr || !historyRevision) return { addedByPr, counts };
+  const journal = gardenUnitJournal(stateDir, journalName, CI_FRICTION_UNIT_JOURNAL_PERIOD, { log, isResult: isAddingPrUnit });
   const seen = new Map<string, number | undefined>();
   const addedAfter = new Map<string, ReadonlySet<string> | undefined>();
   const stillValid = (file: string, saved: AddingPrUnit, revision: string): boolean => {
@@ -264,23 +267,36 @@ function journaledOwnRedRounds(
     const added = addedAfter.get(saved.revision);
     return added !== undefined && !added.has(file);
   };
-  let resumed = 0;
-  let fresh = 0;
-  const filtered = withoutOwnRedRounds(rounds, { readSource: search.readSource, readPrChangedPaths: search.readPrChangedPaths, addedByPr: (file) => {
+  return { counts, addedByPr: (file) => {
     if (seen.has(file)) return seen.get(file);
     const revision = historyRevision();
     const saved = journal.get(file, ADDING_PR_DIGEST);
     if (saved !== undefined && stillValid(file, saved, revision)) {
-      resumed++;
+      counts.resumed++;
       seen.set(file, saved.pr ?? undefined);
       return saved.pr ?? undefined;
     }
     const pr = addedByPr(file);
     journal.done(file, ADDING_PR_DIGEST, { pr: pr ?? null, revision });
-    fresh++;
+    counts.fresh++;
     seen.set(file, pr);
     return pr;
-  } });
+  } };
+}
+
+/** W1-T16902: a managed target's shadow pass keeps its units in a journal of its own repository's. The readable slug can
+ *  fold two names together (`a-b/c` and `a/b-c`), so the name also carries a digest of the whole, case-folded name. */
+export const ciFrictionShadowJournalName = (repository: string): string => {
+  const name = repository.toLowerCase();
+  return `ci-friction-shadow-${name.replace(/[^a-z0-9]+/g, "-")}-${createHash("sha256").update(name).digest("hex").slice(0, 12)}`;
+};
+
+function journaledOwnRedRounds(
+  rounds: readonly CiFrictionRound[], search: CiFrictionOwnerSearch, deps: GardenerDeps,
+): CiFrictionOwnRedRead {
+  if (!search.addedByPr || !search.historyRevision) return withoutOwnRedRounds(rounds, search);
+  const { addedByPr, counts } = journaledAddedByPr(search, deps.stateDir, "ci-friction", deps.log);
+  const filtered = withoutOwnRedRounds(rounds, { readSource: search.readSource, readPrChangedPaths: search.readPrChangedPaths, addedByPr });
   const origin = readGardenerOrigin();
   // Keep the restart journal's pass row a stable resume receipt. Own-red attribution is a
   // separate decision record so consumers that compare the pass counters do not see a new
@@ -289,7 +305,7 @@ function journaledOwnRedRounds(
     deps.log("ci-friction.own_red_dropped", { causes: filtered.dropped });
   if (filtered.unread.length > 0)
     deps.log("ci-friction.own_red_unread", { prs: filtered.unread.length, first: filtered.unread[0] });
-  deps.log("ci-friction.pass", { resumed_units: resumed, fresh_units: fresh,
+  deps.log("ci-friction.pass", { resumed_units: counts.resumed, fresh_units: counts.fresh,
     ...(origin?.state === "linked" && origin.name === "ci-friction" ? { passId: origin.passId } : {}) });
   return filtered;
 }
@@ -2392,7 +2408,8 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       if (!ws.branch) throw new Error("ci-friction gardener: filing workspace has no branch for task-id reservation");
       const taskId = (heldIds ?? prepareGardenTaskIds(ws, 1, sources.mintTaskId) as string[])[0]!;
       const records = sources.ledgerRecords();
-      const ledgerRounds = withoutOwnRedRounds(ciFrictionRoundsFromLedger(records), sources.ownerSearch).kept;
+      const ledgerRounds = withoutOwnRedRounds(ciFrictionRoundsFromLedger(records), { ...sources.ownerSearch,
+        addedByPr: journaledAddedByPr(sources.ownerSearch, deps.stateDir, "ci-friction", deps.log).addedByPr }).kept;
       const contents = (sources.draftShard ?? ciFrictionShardYaml)(
         { price: action.price, rung: action.rung, owner: owner!, rounds: remedyRoundsOf([
           ...ledgerRounds, ...ciFrictionHandFixRounds(sources.handFixes?.().fixes ?? [], ledgerRounds,
