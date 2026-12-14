@@ -13162,6 +13162,13 @@ function postRefreshHeadReader(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLi
   return deps.readLiveState === undefined ? undefined : liveHeadShaFrom(deps.readLiveState);
 }
 
+/** W1-T16834 — the live head read a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired. */
+function parkedPrLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState">, pr: OpenPrView):
+  { readLiveHead?: () => Promise<string | undefined> } {
+  const read = postRefreshHeadReader(deps);
+  return read === undefined ? {} : { readLiveHead: () => read(pr) };
+}
+
 export interface RefreshAdmissionCandidate {
   pr: OpenPrView;
   arm: RefreshArm | typeof OWN_TASK_RECORD_MISSING_CAUSE;
@@ -30605,7 +30612,7 @@ async function runSweepPinned(
           violations: named, refusal: exhaustedRefusal || repair.reason.replace(/^; /, ""), conflict: planConflictRound,
           knownPlanFiles: (pr.mergeConflict?.files ?? []).map((file) => file.path) }, ledgerLines, deps.parkedPr,
         { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
-          append: (row) => appendLine(deps.ledgerPath, row) });
+          append: (row) => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
         parkedBlockerByPr.set(pr.prNumber, parked.blocker);
         ruleBlockerByIndex.set(prIndex, parked.blocker);
         disposition = parked.disposition;
@@ -30964,7 +30971,7 @@ async function runSweepPinned(
         issueOpen: async () => (await readOpenEscalations()).some(issue => escalationHeadSha(issue.body) === pr.headSha &&
           matchDuplicateEscalation({ ...fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha, false, false), cause: undefined }, [issue]) !== undefined) };
       const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
-        cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed });
+        cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed, ...parkedPrLiveHead(deps, pr) });
       parkedBlockerByPr.set(pr.prNumber, parked.blocker);
       if (repeatedHold) {
         // The hold stays and no worker is dispatched, but the pull request is never parked on a person: the remedy row
@@ -30992,7 +30999,7 @@ async function runSweepPinned(
       if (decision === undefined) return undefined;
       const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId,
         ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(), cause, text: reason,
-        append: (row) => appendLine(deps.ledgerPath, row) });
+        append: (row) => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
       parkedBlockerByPr.set(pr.prNumber, parked.blocker);
       return `parked-pr remedy ${parked.remedy} (W1-T12709): ${parked.reason}; no needs-human issue is opened: ${reason}`;
     };
@@ -31955,7 +31962,7 @@ async function runSweepPinned(
                     fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, deps.parkedPr);
                   const parked = await actOnParkedPr(pr, parkedPrRemedy(facts), facts, ledgerLines, deps.parkedPr, { runId: deps.runId,
                     ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(), cause: "open-escalation",
-                    text: openHold.reason, append: (row) => appendLine(deps.ledgerPath, row) });
+                    text: openHold.reason, append: (row) => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
                   extraDisposedFields = { ...extraDisposedFields, parked_pr_remedy: parked.remedy };
                   if (parked.error === undefined && parked.remedy === "fix-on-pr") openHoldKept = false;
                   else openHold.reason = `parked-pr remedy ${parked.remedy} (W1-T12709): ${parked.reason}; it replaces: ${openHold.reason}`;
