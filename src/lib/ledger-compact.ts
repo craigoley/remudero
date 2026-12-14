@@ -440,7 +440,7 @@ function archiveNameForChunk(baseName: string, body: string): string | undefined
   return compactedArchiveName(fixedClock(Number.isFinite(newestMs) ? newestMs : baseMs).iso());
 }
 
-function compactionStamp(name: string): string | undefined {
+export function compactionStamp(name: string): string | undefined {
   return rotationStampIso(name.replace(/-part-\d+(?=\.ndjson(?:\.gz)?$)/, ""));
 }
 
