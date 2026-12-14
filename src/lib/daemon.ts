@@ -5266,7 +5266,7 @@ export async function runDaemon(
       return alertPoll({ repository, ledgerPath: inbox.ledgerPath, inboxStateDir: dirname(inbox.threadStorePath) })
         .then((report) => { log(ALERT_POLL_STEP, { repo: repository, ...report }); }, alertPollFailed);
     } catch (error) {
-      alertPollFailed(error);
+      log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
       return undefined;
     }
   };
