@@ -2016,8 +2016,9 @@ export type BootPhase =
 
 const MIB_BYTES = 1024 * 1024;
 
-/** W1-T9982: in the LEARNED boot phase (uptime below earlier boots' largest peak_uptime_ms), growth is the largest
- *  earlier (peak - first) less what this generation has grown; typical is their median. Otherwise steady. */
+/** W1-T9982: in the LEARNED boot phase (uptime below some earlier boot's peak_uptime_ms), growth is the largest
+ *  (peak - first) among the earlier boots that peaked LATER than this uptime, less what this generation has grown;
+ *  typical is their median. A boot that peaked earlier no longer counts. Otherwise steady. */
 export function bootPhaseOf(
   store: { samples: readonly FootprintSample[]; boots: readonly BootGrowth[] } | { unread: string },
   now: number, currentMib: number | undefined,
@@ -2028,8 +2029,11 @@ export function bootPhaseOf(
   const earlier = store.boots.filter((b) => b.boot < current);
   if (earlier.length === 0) return { phase: "steady", phaseBasis: "steady: no earlier boot recorded" };
   const uptimeMs = Math.max(0, now - current);
-  const phaseMs = Math.max(...earlier.map((b) => b.peak_uptime_ms));
-  if (uptimeMs >= phaseMs) {
+  // Each earlier boot's growth is paired with its OWN time to peak: it is charged only while this boot is younger than
+  // that boot was at its peak. The largest growth and the longest time to peak come from the same boot, never two.
+  const ahead = earlier.filter((b) => b.peak_uptime_ms > uptimeMs);
+  if (ahead.length === 0) {
+    const phaseMs = Math.max(...earlier.map((b) => b.peak_uptime_ms));
     return { phase: "steady", phaseBasis: `steady: uptime ${Math.round(uptimeMs / 1000)} s is past the ${Math.round(phaseMs / 1000)} s its ${earlier.length} earlier boot(s) peaked by` };
   }
   const first = store.boots.find((b) => b.boot === current)?.first_bytes ??
@@ -2038,14 +2042,16 @@ export function bootPhaseOf(
   const now_ = currentMib ?? (latest === undefined ? undefined : latest / MIB_BYTES);
   if (first === undefined || now_ === undefined) return { phase: "steady", phaseBasis: "steady: this generation has no reading yet" };
   const grown = Math.max(0, now_ - first / MIB_BYTES);
-  const remainders = earlier.map((b) => Math.max(0, b.peak_bytes - b.first_bytes) / MIB_BYTES).sort((a, b) => a - b);
+  const growthOf = (b: BootGrowth): number => Math.max(0, b.peak_bytes - b.first_bytes) / MIB_BYTES;
+  const largest = ahead.reduce((a, b) => (growthOf(b) > growthOf(a) ? b : a));
+  const remainders = ahead.map(growthOf).sort((a, b) => a - b);
   const mid = remainders.length >> 1;
   const median = remainders.length % 2 === 1 ? remainders[mid]! : (remainders[mid - 1]! + remainders[mid]!) / 2;
-  const growthMib = Math.max(0, remainders.at(-1)! - grown);
+  const growthMib = Math.max(0, growthOf(largest) - grown);
   return {
-    phase: "boot", earlierBoots: earlier.length, growthMib, typicalMib: Math.min(growthMib, Math.max(0, median - grown)),
-    basis: `boot-phase: ${earlier.length} earlier boots, +${Math.round(remainders.at(-1)!)} MiB by uptime ${Math.round(phaseMs / 1000)} s`,
-    typicalBasis: `median of ${earlier.length} earlier boot(s)' growth, +${Math.round(median)} MiB, less ${Math.round(grown)} MiB already grown`,
+    phase: "boot", earlierBoots: ahead.length, growthMib, typicalMib: Math.min(growthMib, Math.max(0, median - grown)),
+    basis: `boot-phase: ${ahead.length} earlier boots, +${Math.round(growthOf(largest))} MiB by uptime ${Math.round(largest.peak_uptime_ms / 1000)} s`,
+    typicalBasis: `median of ${ahead.length} earlier boot(s)' growth, +${Math.round(median)} MiB, less ${Math.round(grown)} MiB already grown`,
   };
 }
 
