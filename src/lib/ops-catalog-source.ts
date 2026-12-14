@@ -5,7 +5,7 @@ import { join, sep } from "node:path";
 import { inspect } from "node:util";
 import { getHeapStatistics } from "node:v8";
 import { systemClock, type Clock } from "./clock.js";
-import { HEAP_LIMIT_EXIT_FRACTION } from "./daemon-memory-policy.js";
+import { HEAP_LIMIT_EXIT_FRACTION, fullCollection } from "./daemon-memory-policy.js";
 import { RmdError } from "./errors.js";
 import { ghBrokerRouteFor } from "./gh-read-broker-client.js";
 import { ghJsonAsync, createGhCallPacer, githubInstallationBudget, type GhCallPacer } from "./github-transport.js";
@@ -97,6 +97,8 @@ export interface OpsCatalogBoundsIo {
   heap?: () => { used_heap_size: number; heap_size_limit: number };
   /** The core GETs the GitHub installation budget allows now; undefined when it holds no reading or has no limit. */
   blobReadAllowance?: () => number | undefined;
+  /** W1-T16904: one full collection, run only when the heap bound would refuse; the bound is then read again. */
+  collect?: () => void;
 }
 
 /**
@@ -487,21 +489,38 @@ function instanceStateDir(env: NodeJS.ProcessEnv = process.env): string | undefi
   }
 }
 
-/** One read's readings: taken once at its start, so every pass judges on the same numbers. */
-interface ReadLimits { heapBytes: number; allowance: () => number | undefined }
+/** One read's readings: taken once at its start, so every pass judges on the same numbers, until `room` collects. */
+interface ReadLimits { heapBytes: number; allowance: () => number | undefined; room: (fits: () => boolean) => boolean }
 
+/**
+ * W1-T16904: the heap reading counts garbage V8 has not yet collected, and a process whose heap limit follows its own
+ * peaks (the measurement cadence child) sits near that limit with it, so the bound refused a catalog the live heap held
+ * room for. `room` answers whether `fits` holds; the first time it does not, it runs one full collection and reads the
+ * bound again. A read that fits never collects, and a read collects at most once.
+ */
 function readLimits(io: OpsCatalogBoundsIo): ReadLimits {
-  return {
-    heapBytes: opsCatalogHeapByteBound((io.heap ?? getHeapStatistics)()),
+  const heap = io.heap ?? getHeapStatistics;
+  let collected = false;
+  const limits: ReadLimits = {
+    heapBytes: opsCatalogHeapByteBound(heap()),
     allowance: io.blobReadAllowance ?? (() => githubInstallationBudget().allowance()),
+    room: (fits) => {
+      if (fits()) return true;
+      if (collected) return false;
+      collected = true;
+      (io.collect ?? fullCollection)();
+      limits.heapBytes = opsCatalogHeapByteBound(heap());
+      return fits();
+    },
   };
+  return limits;
 }
 
 /** The heap bound, on every read: a snapshot of more bytes than the heap left can hold is refused whole. */
 function checkBytes(pass: Pass): void {
-  const { bytes } = pass.counts, { heapBytes } = pass.limits;
-  if (bytes > heapBytes) {
-    throw new Refusal("malformed", undefined, { reason: "heap_bytes", observed: bytes, allowed: heapBytes });
+  const { bytes } = pass.counts, limits = pass.limits;
+  if (!limits.room(() => bytes <= limits.heapBytes)) {
+    throw new Refusal("malformed", undefined, { reason: "heap_bytes", observed: bytes, allowed: limits.heapBytes });
   }
 }
 
@@ -538,9 +557,9 @@ async function readBlob(api: OpsCatalogApi, repo: string, blobSha: string, pass:
   if (blob.sha !== blobSha || blob.encoding !== "base64" || typeof blob.content !== "string") throw new Refusal("malformed");
   const encoded = blob.content.replace(/[\r\n]/g, "");
   // The derived heap bound judges the blob before it is decoded, so bytes the heap cannot hold are never allocated.
-  const allowed = pass.limits.heapBytes;
-  if (encoded.length > Math.ceil(allowed / 3) * 4) {
-    throw new Refusal("malformed", undefined, { reason: "heap_bytes", observed: Math.floor(encoded.length / 4) * 3, allowed });
+  const limits = pass.limits;
+  if (!limits.room(() => encoded.length <= Math.ceil(limits.heapBytes / 3) * 4)) {
+    throw new Refusal("malformed", undefined, { reason: "heap_bytes", observed: Math.floor(encoded.length / 4) * 3, allowed: limits.heapBytes });
   }
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) throw new Refusal("malformed");
   const bytes = Buffer.from(encoded, "base64");
