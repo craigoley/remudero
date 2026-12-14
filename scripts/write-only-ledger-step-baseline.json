@@ -395,7 +395,6 @@
     "focus.flag_failed",
     "focus.released",
     "focus.rounds_unread",
-    "followup.filing_gate_error",
     "followup.head_unreadable",
     "followup.retired",
     "followup_write_suppressed",

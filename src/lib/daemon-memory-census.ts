@@ -444,17 +444,46 @@ export interface ObservedMajorGc { endAtMs: number; durationMs: number }
 /** One major collection as V8's GC profiler measured it: the heap in use after it, and how long it took. */
 export interface MeasuredMajorGc { bytes: number; durationMs: number }
 
+/** The kinds of collection the gc observer reports, as daemon.memory's `gc` field names them. */
+export type GcKind = "major" | "minor" | "incremental" | "weak_callbacks";
+/** One collection of any kind as the gc observer saw it: its kind, when it ended (epoch ms) and how long it took. */
+export interface ObservedGc extends ObservedMajorGc { kind: GcKind }
+/** Collections counted per kind, with their summed durations in ms. */
+export type GcTally = Record<GcKind, { count: number; ms: number }>;
+
+const GC_KINDS: ReadonlyMap<number, GcKind> = new Map([
+  [perfConstants.NODE_PERFORMANCE_GC_MAJOR, "major"], [perfConstants.NODE_PERFORMANCE_GC_MINOR, "minor"],
+  [perfConstants.NODE_PERFORMANCE_GC_INCREMENTAL, "incremental"], [perfConstants.NODE_PERFORMANCE_GC_WEAKCB, "weak_callbacks"],
+]);
+
+/** An empty tally. */
+export function emptyGcTally(): GcTally {
+  return { major: { count: 0, ms: 0 }, minor: { count: 0, ms: 0 }, incremental: { count: 0, ms: 0 }, weak_callbacks: { count: 0, ms: 0 } };
+}
+
+/** Two tallies summed, kind by kind. */
+export function addGcTally(a: GcTally, b: GcTally): GcTally {
+  const sum = emptyGcTally();
+  for (const kind of Object.keys(sum) as GcKind[]) sum[kind] = { count: a[kind].count + b[kind].count, ms: a[kind].ms + b[kind].ms };
+  return sum;
+}
+
 /** Calls `onMajors` once per batch of observed collections that held major (mark-compact) ones, each with its end time
- *  in epoch milliseconds and its duration, oldest first: V8 can deliver several in one batch. */
-export function observeMajorGc(onMajors: (majors: ObservedMajorGc[]) => void): () => void {
+ *  in epoch milliseconds and its duration, oldest first: V8 can deliver several in one batch. `onEach`, given, gets every
+ *  collection of the same batch whose kind is one of {@link GcKind}, from the same observer. */
+export function observeMajorGc(onMajors: (majors: ObservedMajorGc[]) => void, onEach?: (collections: ObservedGc[]) => void): () => void {
   const observer = new PerformanceObserver((list) => {
     // On the wall clock every other reading uses (Date.now), anchored now: performance.timeOrigin drifts from it. Floored
     // to that clock's whole milliseconds, so a collection that ended before a reading was stamped never reads as newer.
     const wallNow = systemClock.now();
     const perfNow = performance.now();
-    const majors = list.getEntries()
-      .filter((entry) => (entry as PerformanceEntry & { detail?: { kind?: number } }).detail?.kind === perfConstants.NODE_PERFORMANCE_GC_MAJOR)
-      .map((entry) => ({ endAtMs: Math.floor(wallNow - (perfNow - (entry.startTime + entry.duration))), durationMs: entry.duration }));
+    const collections: ObservedGc[] = [];
+    for (const entry of list.getEntries()) {
+      const kind = GC_KINDS.get((entry as PerformanceEntry & { detail?: { kind?: number } }).detail?.kind ?? -1);
+      if (kind) collections.push({ kind, endAtMs: Math.floor(wallNow - (perfNow - (entry.startTime + entry.duration))), durationMs: entry.duration });
+    }
+    if (onEach && collections.length > 0) onEach(collections);
+    const majors = collections.filter((c) => c.kind === "major").map(({ endAtMs, durationMs }) => ({ endAtMs, durationMs }));
     if (majors.length > 0) onMajors(majors);
   });
   observer.observe({ entryTypes: ["gc"] });
@@ -495,16 +524,25 @@ const SAME_COLLECTION_SHARE = 0.5;
  *  realigns them at the next batch. A row's bytes and age therefore always describe one collection. A reclaim's own
  *  forced collection ended before the reclaim read its live set, so {@link newestLiveSet} keeps the reclaim's reading. */
 export function createMajorGcLiveSet(opts: {
-  observe?: (onMajors: (majors: ObservedMajorGc[]) => void) => () => void;
+  observe?: (onMajors: (majors: ObservedMajorGc[]) => void, onEach: (collections: ObservedGc[]) => void) => () => void;
   afterSizes?: () => { take(): MeasuredMajorGc[]; stop(): void };
 } = {}): {
   read(): LiveSetReading | undefined;
+  /** Every collection the observer reported since the last take, per kind; the tally restarts at each take. */
+  takeGc(): GcTally;
   stop(): void;
 } {
   const sizes = (opts.afterSizes ?? majorGcAfterSizes)();
   let ended: ObservedMajorGc[] = [];
   let measured: MeasuredMajorGc[] = [];
   let latest: LiveSetReading | undefined;
+  let tally = emptyGcTally();
+  const onEach = (collections: ObservedGc[]): void => {
+    for (const { kind, durationMs } of collections) {
+      tally[kind].count += 1;
+      tally[kind].ms += durationMs;
+    }
+  };
   const stopObserving = (opts.observe ?? observeMajorGc)((majors) => {
     ended.push(...majors);
     measured.push(...sizes.take());
@@ -522,8 +560,13 @@ export function createMajorGcLiveSet(opts: {
     }
     ended = [];
     measured = measured.slice(pairs);
-  });
-  return { read: () => latest, stop: () => { stopObserving(); sizes.stop(); } };
+  }, onEach);
+  const takeGc = (): GcTally => {
+    const taken = tally;
+    tally = emptyGcTally();
+    return taken;
+  };
+  return { read: () => latest, takeGc, stop: () => { stopObserving(); sizes.stop(); } };
 }
 
 /** A plan sync whose every resolved plan is shown to the plan-copy book (each lane's `synced.plan`). */
@@ -562,6 +605,33 @@ export interface DaemonMemorySampleContext {
   bootHeadSha?: string;
   /** How late the timer fired this sample, ms. */
   lateMs?: number;
+  /** The collections this row covers; absent, the row has no `gc` field. */
+  gcWindow?: DaemonMemoryGcWindow;
+}
+
+/** The collections one row covers ({@link startDaemonMemoryCensus}'s tally): `atStart`, every collection since the
+ *  window began (the previous row, or the census's start) up to this sample's start; `atEnd`, called once as the row is
+ *  written with its wall time, returns the ones that ended while the sample ran. */
+export interface DaemonMemoryGcWindow {
+  startedAtMs: number;
+  atStart: GcTally;
+  atEnd(endAtMs: number): GcTally;
+}
+
+const tenthMs = (ms: number): number => Math.round(ms * 10) / 10;
+
+/** The row's `gc` field: each kind's count and summed ms over the window since the previous row, and the major
+ *  collections that ended while this row's own sample ran. The ms are main-thread pause as each gc entry reports it;
+ *  concurrent marking on V8's helper threads is not in them. */
+function gcFields(windowMs: number, window: GcTally, sample: GcTally): Record<string, number> {
+  const fields: Record<string, number> = { window_ms: Math.round(windowMs) };
+  for (const kind of Object.keys(window) as GcKind[]) {
+    fields[`${kind}_count`] = window[kind].count;
+    fields[`${kind}_ms`] = tenthMs(window[kind].ms);
+  }
+  fields.sample_major_count = sample.major.count;
+  fields.sample_major_ms = tenthMs(sample.major.ms);
+  return fields;
 }
 
 const PROC_FIELDS: ReadonlyArray<[string, string]> = [
@@ -710,6 +780,13 @@ export async function sampleDaemonMemoryCensus(
     readings.push(await readHolder(holder, meter, io.walkNodeMax ?? DAEMON_MEMORY_WALK_NODE_MAX));
   }
   const attributed = readings.reduce((sum, reading) => sum + reading.bytes, 0);
+  const gcWindow = context.gcWindow;
+  let gc: Record<string, number> | undefined;
+  if (gcWindow) {
+    const endAtMs = clock.now();
+    const sample = gcWindow.atEnd(endAtMs);
+    gc = gcFields(endAtMs - gcWindow.startedAtMs, addGcTally(gcWindow.atStart, sample), sample);
+  }
   const live = context.liveSet?.();
   const liveFields = live === undefined
     ? { unattributed_reason: "no slack_reclaim live set measured in this process yet" }
@@ -727,7 +804,7 @@ export async function sampleDaemonMemoryCensus(
     wall_ms: Math.round(monotonicMs() - wallStart),
     ...(context.lateMs !== undefined ? { late_ms: Math.round(context.lateMs) } : {}),
   };
-  return capHolders({ ...head, ...tail }, readings, io.rowMaxBytes ?? DAEMON_MEMORY_ROW_MAX_BYTES);
+  return capHolders({ ...head, ...(gc ? { gc } : {}), ...tail }, readings, io.rowMaxBytes ?? DAEMON_MEMORY_ROW_MAX_BYTES);
 }
 
 /** What {@link startDaemonMemoryCensus} needs. */
@@ -739,13 +816,15 @@ export interface DaemonMemoryCensusOptions extends DaemonMemorySampleContext {
   setTimer?: (fn: () => void, ms: number) => { unref?: () => unknown };
   clearTimer?: (timer: { unref?: () => unknown }) => void;
   /** The major-collection live set beside `liveSet` ({@link createMajorGcLiveSet}); the census starts and stops it. */
-  majorGcLiveSet?: () => { read(): LiveSetReading | undefined; stop(): void };
+  majorGcLiveSet?: () => { read(): LiveSetReading | undefined; takeGc?(): GcTally; stop(): void };
 }
 
 /**
  * The daemon's own sampler: one `daemon.memory` row every {@link DAEMON_MEMORY_SAMPLE_MS} on its own unref'd timer,
  * the next scheduled only after this one is written, so two samples never overlap. A failed sample writes
- * `daemon.memory_sample_failed` and the next tick runs again. Returns the stop.
+ * `daemon.memory_sample_failed` and the next tick runs again. Each row's `gc` field counts the collections the live set's
+ * observer reported since the previous row was written (the first row's, since the census started); a failed sample
+ * keeps them for the next row. Returns the stop.
  */
 export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => void {
   const intervalMs = opts.intervalMs ?? DAEMON_MEMORY_SAMPLE_MS;
@@ -756,6 +835,9 @@ export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => 
   let timer: { unref?: () => unknown } | undefined;
   const majorGc = (opts.majorGcLiveSet ?? createMajorGcLiveSet)();
   const liveSet = newestLiveSet(...(opts.liveSet ? [opts.liveSet] : []), majorGc.read);
+  const clock = opts.io?.clock ?? systemClock;
+  let gcSince = clock.now();
+  let gcPending = emptyGcTally();
   const schedule = (): void => {
     if (stopped) return;
     const due = monotonicMs() + intervalMs;
@@ -763,9 +845,28 @@ export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => 
     timer.unref?.();
   };
   const tick = async (due: number): Promise<void> => {
+    let gcWindow: DaemonMemoryGcWindow | undefined;
+    let rowEndAtMs: number | undefined;
+    const takeGc = majorGc.takeGc;
+    if (takeGc) {
+      gcPending = addGcTally(gcPending, takeGc());
+      gcWindow = { startedAtMs: gcSince, atStart: gcPending, atEnd: (endAtMs) => {
+        const sample = takeGc();
+        gcPending = addGcTally(gcPending, sample);
+        rowEndAtMs = endAtMs;
+        return sample;
+      } };
+    }
     try {
-      const row = await sampleDaemonMemoryCensus(opts.holders(), { ...opts, liveSet, lateMs: Math.max(0, monotonicMs() - due) }, opts.io);
-      if (!stopped) opts.log(DAEMON_MEMORY_STEP, row);
+      const row = await sampleDaemonMemoryCensus(opts.holders(), { ...opts, liveSet, lateMs: Math.max(0, monotonicMs() - due), gcWindow }, opts.io);
+      if (!stopped) {
+        opts.log(DAEMON_MEMORY_STEP, row);
+        // Only a written row starts the next window: a failed sample's collections stay pending for the next row.
+        if (rowEndAtMs !== undefined) {
+          gcSince = rowEndAtMs;
+          gcPending = emptyGcTally();
+        }
+      }
     } catch (error) {
       opts.log(DAEMON_MEMORY_SAMPLE_FAILED_STEP, { reason: String((error as Error)?.message ?? error).slice(0, 200) });
     }
