@@ -1264,8 +1264,7 @@ export function readAffectedSuitesInput(
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
   // W1-T6136: coveragePrecheck (run-task.ts) passes a WORKER worktree, so the listing goes through the leaf.
   const tracked = hostWorktreeGit(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const modified = hostWorktreeGit(repoRoot, MODIFIED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const { files, diskReads } = trackedCodeFiles(repoRoot, tracked, modified);
+  const { files, diskReads } = trackedCodeFiles(repoRoot, tracked);
   return { files, diskReads, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
@@ -1277,33 +1276,34 @@ export async function readAffectedSuitesInputAsync(
   extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
 ): Promise<AffectedSuitesInput> {
   const tracked = await hostWorktreeGitAsync(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const modified = await hostWorktreeGitAsync(repoRoot, MODIFIED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const { files, diskReads } = trackedCodeFiles(repoRoot, tracked, modified);
+  const { files, diskReads } = trackedCodeFiles(repoRoot, tracked);
   return { files, diskReads, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 const CODE_ROOTS = ["src", "scripts", "bin", "test"];
-/** W1-T16891: the index's blob sha beside each tracked path, so a file is read only when its blob is not held. */
-const TRACKED_CODE_ARGS = ["ls-files", "-s", "--", ...CODE_ROOTS];
-/** W1-T16891: tracked paths whose working-tree file differs from the index (edited or deleted): read from disk. */
-const MODIFIED_CODE_ARGS = ["ls-files", "-m", "--", ...CODE_ROOTS];
+/** W1-T16891: ONE listing, tagged: each tracked path (`H`, `M`, ...) with its index blob sha, and again tagged `C` when
+ *  its working-tree file differs from the index (edited or deleted), so such a path is read from disk. */
+const TRACKED_CODE_ARGS = ["ls-files", "-t", "-c", "-m", "-s", "--", ...CODE_ROOTS];
 
 /** W1-T16891: the text of each blob the LATEST listing read, by sha. Concurrent and repeated selections on trees that
  *  share blobs share one string per blob, and an unchanged blob is never read again. Replaced by each listing. */
 let blobTexts = new Map<string, string>();
 
-/** The tracked code files in an `ls-files -s` listing, with their contents. A path `ls-files -m` names, or one not at
- *  stage 0, is read from disk and never cached: its blob sha does not name what is on disk. */
-function trackedCodeFiles(repoRoot: string, tracked: string, modified: string): { files: Map<string, string>; diskReads: number } {
+/** The tracked code files in an `ls-files -t -c -m -s` listing, with their contents. A path tagged `C` (changed on
+ *  disk), or one not at stage 0, is read from disk and never cached: its blob sha does not name what is on disk. */
+function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<string, string>; diskReads: number } {
   const files = new Map<string, string>();
-  const onDisk = new Set(modified.split("\n").map((l) => l.trim()).filter(Boolean));
+  const entries = tracked.split("\n").flatMap((line) => {
+    const tab = line.indexOf("\t");
+    if (tab < 0) return [];
+    const [tag, , sha, stage] = line.slice(0, tab).split(" ");
+    return [{ tag, sha, stage, path: line.slice(tab + 1) }];
+  });
+  const onDisk = new Set(entries.filter((e) => e.tag === "C").map((e) => e.path));
   const held = new Map<string, string>();
   let reads = 0;
-  for (const line of tracked.split("\n")) {
-    const tab = line.indexOf("\t");
-    if (tab < 0) continue;
-    const [, sha, stage] = line.slice(0, tab).split(" ");
-    const path = line.slice(tab + 1);
+  for (const { tag, sha, stage, path } of entries) {
+    if (tag === "C") continue;
     if (!CODE_FILE.test(path) || files.has(path)) continue;
     const cacheable = stage === "0" && sha !== undefined && !onDisk.has(path);
     const cached = cacheable ? held.get(sha) ?? blobTexts.get(sha) : undefined;
