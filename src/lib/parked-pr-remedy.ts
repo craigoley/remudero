@@ -432,6 +432,15 @@ function finishHeldFollowUpClaims(slots: readonly ClaimSlot[], parentId: string,
   }
 }
 
+/**
+ * W1-T13944: a pass can stop after its held file stages but before it finishes its claims, so the pass that reuses that
+ * file finishes them as handed off to it. Only a claim whose record names that id and whose holder is not alive is
+ * finished; a live holder's claim and one naming another id are left as they are.
+ */
+function finishDeadHandoffs(slots: readonly ClaimSlot[], parentId: string, id: string): void {
+  finishHeldFollowUpClaims(slots.filter(s => s.record?.id === id && !holderAlive(s.record.holder)), parentId, id);
+}
+
 /** W1-T13944: a pending push only a pass that holds every criterion it was for may take, so no two splits land one id. */
 function adoptablePush(push: ReservationPush, held: HeldClaims): boolean {
   return push.claims.every(claim => held.claims.includes(claim));
@@ -591,6 +600,9 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       ? (await host.readHeldRebuilds(target)).filter(h => h.prUrl === pr.prUrl && h.headSha === pr.headSha).map(h => h.id).sort(byTaskNumber)[0]
       : undefined;
     if (filed !== undefined) {
+      // W1-T16858: as a split's reuse does, finish the rebuild claim a dead pass left naming this rebuild, so no later pass
+      // replays its draft once the rebuild has left the plan and the queue.
+      if (claimRoot !== undefined) finishDeadHandoffs([readClaimSlot(claimRoot, claimParent, rebuildClaimKey(pr))], claimParent, filed);
       // A prior landing may have succeeded before closing the PR failed (or the pass may have died between them).
       // Reusing the queued task is not a completed close-and-rebuild until this PR is actually closed.
       await host.closePr(pr.prUrl, `Closed by the sweep: the held rebuild task ${filed} already carries this pull request's ` +
@@ -616,8 +628,7 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       // A pass can stop after the file stages but before landing returns its result. Its next observer can finish the handoff.
       const matchedIds = new Set(held.values());
       for (const file of followUps.filter(h => matchedIds.has(h.id))) {
-        const slots = file.claims.map(c => readClaimSlot(claimRoot, pr.taskId!, c));
-        finishHeldFollowUpClaims(slots.filter(s => s.record?.id === file.id && !holderAlive(s.record.holder)), pr.taskId!, file.id);
+        finishDeadHandoffs(file.claims.map(c => readClaimSlot(claimRoot, pr.taskId!, c)), pr.taskId!, file.id);
       }
     }
     if (held.size > 0 && asked.every(claim => held.has(claim))) {
