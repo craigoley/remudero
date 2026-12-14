@@ -768,6 +768,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(promptRender) && files.some((f) => promptRenderEdges.includes(f))) {
     pathReaders.push(promptRender);
   }
+  // The prerequisite contract suite was missed for these parked-PR remedy changes.
+  const prerequisiteSplit = suitePath("test/the-prerequisite-split-contract-has-no-optional-seam.test.ts");
+  const prerequisiteSplitEdges = [
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/sweep.ts",
+    suitePath("test/sweep/a-pr-whose-only-red-main-fixed-takes-main-before-a-rebuild.test.ts"),
+  ];
+  if (input.files.has(prerequisiteSplit) && prerequisiteSplitEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(prerequisiteSplit);
+  }
   // W1-T8471: a coverage shard failed on this suite (run 38231421366, PR #11044) and the narrow selector missed it.
   const repoLayoutSuite = suitePath("test/repo-layout.test.ts");
   const repoLayoutSuiteEdges = [
