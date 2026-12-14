@@ -66,7 +66,7 @@ import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-tri
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
-import { REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, watchReviewerCheckout } from "../../lib/review.js";
+import { REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, watchReviewerCheckout } from "../../lib/review.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
 import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
@@ -1763,6 +1763,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   async function claimedReviewSpan(): Promise<ReviewRunResult> {
   const phases: Record<string, number> = { started: systemClock.now() };
+  // W1-T16875: each awaited step from the claim to the decision claim writes one row as it starts, so a review that stops
+  // making progress names the step it sits in (#22209 sat 3 h 28 min with no row after its pending claim).
+  const markDecisionStep = (name: string): void => {
+    log(REVIEW_DECISION_STEP, { head_sha: headSha, decision_step: name, since_start_ms: systemClock.now() - phases.started! });
+  };
   // W1-T11149: the phase reaches the CPU bound (setup, proofs) or the provider bound (judge, posting), in process or as a child.
   let planPhase = false;
   // W1-T14872: set once this run holds the head's claim; each phase change, and streamed judge output, beats it.
@@ -1900,6 +1905,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
   }
   const readStatusHistory = args.readReviewStatusHistory ?? readSharedReviewStatusHistory;
+  if (!args.shadow) markDecisionStep("status-history");
   const initialStatusHistory: ReviewStatusHistory = args.shadow
     ? { kind: "readable", failures: [] }
     : await readStatusHistory(owner, repo, prUrl, headSha);
@@ -1919,6 +1925,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // W1-T3093: `gh pr diff` is refused above 300 files; only that size case falls back to a local comparison.
   // Both reads awaited and bounded (MEASURED 2026-10-06: the sync read held the daemon loop); a read killed at its
   // bound is a named refusal below, never a hang.
+  markDecisionStep("pr-diff");
   phases.diffStart = systemClock.now();
   const diffOutcome = await fetchPrDiff(prUrl, headSha, args.diffSource ?? prDiffSourceAsync(repoRoot));
   phases.diff = systemClock.now();
@@ -1959,16 +1966,17 @@ export async function runReview(host: ReviewCommandHost, args: {
   // a path, since an amendment after the merge base is not the scope the PR was cut against. Only a declared scope and
   // a readable path list are judged; an unread or absent record is named as an unenforced scope, never a refusal of its
   // own (invariant public-scope-unchanged).
+  const decisionStep = <T>(name: string, work: () => Promise<T>): Promise<T> => { markDecisionStep(name); return work(); };
   const diffPaths = changedFilesInDiff(diff);
   const opsScope = task.catalog !== "ops" || diffPaths.length === 0 || isPlanOnlyDiff(diffPaths) ? undefined
-    : await opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi);
+    : await decisionStep("ops-scope", () => opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi));
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
   const canonicalScopeRefusal: { defect: string; message: string } | undefined =
     opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
       ? gateCanonicalScopeRefusal(task.id, opsScope, diffPaths, false) : undefined;
   const criteria = task.acceptance ?? [];
-  const taskIdEvidence = await reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
-    args.reservationHomeDir && args.headCheckoutDir ? satelliteReservationRead(args.headCheckoutDir, args.reservationHomeDir) : undefined);
+  const taskIdEvidence = await decisionStep("task-id-evidence", () => reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
+    args.reservationHomeDir && args.headCheckoutDir ? satelliteReservationRead(args.headCheckoutDir, args.reservationHomeDir) : undefined));
   const ownership = taskIdEvidence.ownership;
   const proofReuseInput = args.headCheckoutDir !== undefined && discriminationProofs(criteria).length > 0
     ? { prUrl, headSha, diff, body: inputBody, criteria, headCheckoutDir: args.headCheckoutDir }
@@ -1976,20 +1984,23 @@ export async function runReview(host: ReviewCommandHost, args: {
   const proofReuseRead = proofReuseInput === undefined ? undefined : readProofDiscriminationRecord({ owner, repo, headSha })
     .catch((error: unknown): ProofDiscriminationRecordRead =>
       ({ kind: "ineligible", reason: `record unreadable: ${String((error as Error)?.message ?? error).slice(0, 300)}` }));
+  markDecisionStep("prepare-decision");
   const preparedDecision = await preparePromisedReviewDecision({
     input: { headSha, diff, report, implementationReport: args.implementationReport, body: inputBody, acceptance: criteria, declaredFiles: task.files, ownership, moverRemoval: args.moverRemoval,
       sharedReviewHistory: initialStatusHistory.kind === "readable" ? {
         failureIds: initialStatusHistory.failures.filter((finding) => finding.headSha === headSha).map((finding) => finding.id),
         revision: initialStatusHistory.revision,
       } : undefined, ...narrative },
-    headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl,
+    // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
+    headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
+    onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
-    await compareProofReuse(await proofReuseRead, proofReuseInput!).catch(error =>
+    await decisionStep("proof-reuse-compare", async () => compareProofReuse(await proofReuseRead, proofReuseInput!)).catch(error =>
       ({ eligible: false as const, reason: proofReuseComparisonError(error) }));
   let proofAuditUnavailable: string | undefined;
   const hostedProofs = comparison?.eligible !== true || args.calibrationCase ? undefined :
-    await prepareHostedProofs(comparison, proofReuseInput!, args).catch(error => {
+    await decisionStep("hosted-proofs", () => prepareHostedProofs(comparison, proofReuseInput!, args)).catch(error => {
       const reason = String(error);
       proofAuditUnavailable = reason;
       return undefined;
@@ -2005,8 +2016,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   const proofExecutions = hostedProofs?.executions ?? preparedDecision.proofExecutions;
   // W1-T9970: read once per review; a reviewer-image re-review of this head is its own decision.
   const runtimeImageSha = args.runtimeImageSha === undefined ? readRuntimeImageSha() : args.runtimeImageSha ?? undefined;
-  const requeues = runtimeImageSha === undefined ? [] : (await readLedgerUnionRawLinesAsync(dirname(args.ledgerPath),
-    { maxRotations: 0, step: REVIEW_REQUEUED_STEP, keep: (line) => line.includes(headSha) })).rawLines.flatMap((line) => {
+  const requeues = runtimeImageSha === undefined ? [] : (await decisionStep("requeue-read", () => readLedgerUnionRawLinesAsync(dirname(args.ledgerPath),
+    { maxRotations: 0, step: REVIEW_REQUEUED_STEP, keep: (line) => line.includes(headSha) }))).rawLines.flatMap((line) => {
     try { return [JSON.parse(line) as Record<string, unknown>]; } catch { return []; /* deliberate: a torn line requests nothing */ }
   });
   let decisionDigest = reviewerImageDecisionDigest(requiredSemanticDecisionDigest(preparedDecision.decisionDigest,
@@ -2063,10 +2074,10 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   // A shadow measures a fresh verdict for the same inputs without joining live adjudication: it owns a claim it never
   // took, so it neither replays nor waits on the live decision and releases nothing.
-  const decisionClaim: Awaited<ReturnType<typeof claimReviewDecision>> = args.shadow ? { kind: "owned", release: () => {} } : await claimReviewDecision({
+  const decisionClaim: Awaited<ReturnType<typeof claimReviewDecision>> = args.shadow ? { kind: "owned", release: () => {} } : await decisionStep("decision-claim", () => claimReviewDecision({
     ledgerPath: args.ledgerPath, taskId: task.id, prUrl, digest: decisionDigest, headCheckoutDir: args.headCheckoutDir,
     ...(planLintRetry === undefined ? {} : { planLintRetry }),
-  });
+  }));
   phases.decision = systemClock.now();
   if (decisionClaim.kind === "replay") {
     const priorVerdict = decisionClaim.terminal.verdict;
