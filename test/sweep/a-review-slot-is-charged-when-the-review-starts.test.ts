@@ -250,6 +250,36 @@ test("W1-T16878: one freed lane reserves no more heads than the room it read, ne
   }
 });
 
+test("W1-T16878: a start check never runs the width selector again, even when the selection failed", { timeout: 60_000 }, async () => {
+  let selections = 0;
+  // The daemon's selector throws on an unreadable host reading; the pass then falls back to the bounded base width.
+  const h = harness({ selectAdaptiveReviewWidth: () => { selections++; throw new Error("host reading unavailable"); } });
+  let pass: Promise<unknown> | undefined;
+  try {
+    for (const n of [101, 102, 103, 104]) h.holdAtAct.add(n);
+    h.setOpen(prs(101, 105));
+    pass = runSweepLightPass(prs(101, 105), h.deps, fourLanes);
+    await eventually(() => [101, 102, 103, 104].every((n) => h.waitingAtAct.has(n)), "the pass did not admit four heads");
+    const atSelection = selections;
+    assert.ok(atSelection > 0, "the pass read its width through the selector");
+    for (const n of [101, 102, 103, 104]) h.act(n).resolve();
+    await eventually(() => h.started.length === 4, "the admitted heads did not start");
+    await pass;
+    assert.equal(selections, atSelection, "a light-pass start re-ran the width selector");
+
+    h.holdRefills();
+    h.review(101).resolve();
+    await eventually(() => h.waitingAtAct.has(105), "the freed lane did not refill the tail head");
+    const atRefill = selections;
+    h.act(105).resolve();
+    await eventually(() => h.started.includes(105), "the refill did not start");
+    assert.equal(selections, atRefill, "a refill start re-ran the width selector");
+  } finally {
+    await h.finish();
+    await pass;
+  }
+});
+
 function flowFixture(t: TestContext) {
   const { dir } = ownedFixtureDir(t, "review-slot-at-start");
   const policyPath = join(dir, "policy.yaml");

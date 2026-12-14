@@ -36388,8 +36388,9 @@ async function runSweepLightPassCore(
     return reviewAdmissionBound(readOrdinaryLightWidth(), undefined, unstarted);
   };
   const returnedToOrdinaryWidth = () => flowShares !== undefined && readSweepFlowShares(deps, policy) === undefined;
-  // W1-T16878: with no flow plan, every start charges only the reviews that already started, at the width this pass read.
-  const startRoom = () => reviewAdmissionBound(readOrdinaryLightWidth(), undefined, lightPassUnstartedReviews.size);
+  // W1-T16878: with no flow plan, every start charges only the reviews that already started, at the width this pass
+  // decided (with no flow share that is its ordinary width); a start never runs the width selector again.
+  const startRoom = () => reviewAdmissionBound(policySemanticBound, undefined, lightPassUnstartedReviews.size);
   const beforeLightReviewStart = (pr: OpenPrView, sharedSlot: boolean): string | undefined => {
     if (!spawningHeads.has(pr.prNumber)) return undefined;
     const room = sharedSlot ? undefined : flowShares !== undefined ? ordinaryReviewRoom() : startRoom();
