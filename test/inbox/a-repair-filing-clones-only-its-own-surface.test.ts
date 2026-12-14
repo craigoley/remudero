@@ -38,7 +38,7 @@ async function world(t: TestContext, entries: FeedbackEntry[]): Promise<{ root: 
   return { root, stateRoot };
 }
 
-function countClones(t: TestContext): () => number {
+function structuredCopyCount(t: TestContext): () => number {
   const clone = t.mock.method(globalThis, "structuredClone");
   return () => clone.mock.callCount();
 }
@@ -48,7 +48,7 @@ test("a repair filing clones only the feedback entries of its own surface", TIME
   const entries = [...Array.from({ length: 300 }, (_, n) => entry(n)), prior];
   const fx = await world(t, entries);
   listFeedback(fx.root);
-  const clones = countClones(t);
+  const clones = structuredCopyCount(t);
   const rows: string[] = [];
   const raw = "SWEEP REPAIR RECURRENCE\n- PR #101 at aaa1111";
   await captureRepairFeedbackWithPriorVerdictAsync(fx.root, { id: "fb-repair-window-1", origin: SURFACE, raw }, (step) => rows.push(step), fx.stateRoot);
