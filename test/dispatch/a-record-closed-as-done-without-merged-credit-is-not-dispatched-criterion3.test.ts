@@ -72,9 +72,10 @@ test("W1-T16030 criterion 3: a closed record keeps its lane, so queued selection
   const curated = plan.tasks.map(({ id }) => id);
   const curatedOnMain = curatedCandidates(records("queued"), curated, [], noCredit, 2).map(({ id }) => id);
   assert.deepEqual(curatedOnMain, ["W1-T1", "W1-T2"]);
-  // W1-T2 shares src/lib/a.ts with W1-T1, so runDrainLanes' partition on origin/main defers it behind W1-T1: it is
-  // not started in the closed record's place (#21704 review c3, round 4).
-  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), []);
+  // W1-T2 shares src/lib/a.ts with W1-T1, so runDrainLanes' partition on origin/main defers it behind W1-T1, and
+  // withholding the closed record leaves no pick. W1-T16854: the curated pass then picks again without the closed
+  // record, which can never start and so holds no file.
+  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), ["W1-T2", "W1-T3"]);
   // A record this drain already continued past is still named continued-this-pass when queued; a closed one is
   // named once, as the closed record it is, and takes no slot (origin/main skipped it too).
   const continued = tallyDispatchFilters();
@@ -99,10 +100,10 @@ test("W1-T16030 criterion 3: a closed record holds a lane only where origin/main
   assert.deepEqual(runnableCandidates(records("queued"), noCredit, 1).map(({ id }) => id), ["W1-T3"]);
   assert.deepEqual(runnableCandidates(plan, noCredit, 1).map(({ id }) => id), ["W1-T3"]);
   // Curated lanes: origin/main's curated pass reads neither verify nor hold, so it picks W1-T1 at limit 1. The
-  // closed record keeps that slot and is withheld; W1-T3 is not promoted into it.
+  // closed record is withheld, and W1-T16854's second pick, without closed records, starts W1-T3.
   const curated = plan.tasks.map(({ id }) => id);
   assert.deepEqual(curatedCandidates(records("queued"), curated, [], noCredit, 1).map(({ id }) => id), ["W1-T1"]);
-  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 1).map(({ id }) => id), []);
+  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 1).map(({ id }) => id), ["W1-T3"]);
   assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 3).map(({ id }) => id), ["W1-T3"]);
 });
 
@@ -156,12 +157,12 @@ test("W1-T16030 criterion 3: a queued task sharing a closed record's file stays 
   // closed record: W1-T2 can start, since a record that can never start holds no file.
   assert.deepEqual(runnableCandidates(plan, noCredit, 2).map(({ id }) => id), ["W1-T2"]);
   assert.deepEqual(partitionAfter([], runnableCandidates(plan, noCredit, 2), new Map()), { dispatch: ["W1-T2"], serialized: [] });
-  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), []);
-  assertOriginMainLessClosed([], curatedCandidates(plan, curated, [], noCredit, 2),
-    curatedCandidates(records("queued"), curated, [], noCredit, 2), new Map(), closed, "curated");
+  // W1-T16854: the curated pass does the same from the curated order.
+  assert.deepEqual(curatedCandidates(plan, curated, [], noCredit, 2).map(({ id }) => id), ["W1-T2"]);
+  assert.deepEqual(partitionAfter([], curatedCandidates(plan, curated, [], noCredit, 2), new Map()), { dispatch: ["W1-T2"], serialized: [] });
 
-  // End to end through runDrainLanes, natural and curated: origin/main's first concurrent set is [W1-T1]. The curated
-  // pass starts nothing in the closed record's place; the natural pass (W1-T16812) starts W1-T2.
+  // End to end through runDrainLanes, natural and curated: origin/main's first concurrent set is [W1-T1]. Both passes
+  // (W1-T16812, W1-T16854) start W1-T2.
   const firstPass = async (drained: ReturnType<typeof records>, opts: { curated?: string[] }) => {
     const ran: string[] = [];
     const sets: unknown[] = [];
@@ -175,8 +176,9 @@ test("W1-T16030 criterion 3: a queued task sharing a closed record's file stays 
     }, { laneCount: 2, max: 2, ...opts });
     return { ran, first: sets[0] ?? [] };
   };
-  // This fixture never credits a merge, so at max 2 the natural drain starts its one startable task again.
-  for (const [opts, started, ran] of [[{}, ["W1-T2"], ["W1-T2", "W1-T2"]], [{ curated }, [], []]] as const) {
+  // This fixture never credits a merge, so at max 2 the natural drain starts its one startable task again; the curated
+  // drain never offers an attempted id twice.
+  for (const [opts, started, ran] of [[{}, ["W1-T2"], ["W1-T2", "W1-T2"]], [{ curated }, ["W1-T2"], ["W1-T2"]]] as const) {
     const main = await firstPass(records("queued"), opts);
     assert.deepEqual(main.first, ["W1-T1"], `origin/main's first pass, ${JSON.stringify(opts)}`);
     const held = await firstPass(plan, opts);
@@ -230,21 +232,22 @@ test("W1-T16030 criterion 3: every selector's picks are origin/main's picks less
       const mainPicks = select(onMain);
       const picks = select(plan);
       const mainBatch = partitionAfter(inFlight, mainPicks, observed).dispatch.filter((id) => !closed.has(id));
-      if (selector === "natural" && mainBatch.length === 0) {
+      if (mainBatch.length === 0) {
         // W1-T16812: origin/main's batch less the closed records is empty. W1-T16030's picks (those in-flight work
         // defers) stand when there are any; otherwise, when origin/main picked a closed record and a queued record can
-        // start beside the in-flight work, the pass is the same plan's pass with its closed records removed.
+        // start beside the in-flight work, the pass is the same plan's pass with its closed records removed. W1-T16854:
+        // the curated pass asks that of its own second picks, which follow the curated order rather than a disjoint pack.
         const deferred = (task: Task) => !partitionByFileOverlap([...inFlight, task], observed).dispatch.includes(task);
         const kept = ids(mainPicks.filter((task) => !closed.has(task.id) && deferred(task)));
         const withoutClosed = planWith(...shape.filter((record) => !record.closed).map(({ closed: _closed, ...record }) =>
           ({ ...record, status: "queued" as Task["status"] })));
-        const startable = withoutClosed.tasks.some((task) => !deferred(task));
+        const startable = (selector === "natural" ? withoutClosed.tasks : select(withoutClosed)).some((task) => !deferred(task));
         const fallback = kept.length === 0 && ids(mainPicks).some((id) => closed.has(id)) && startable;
         const expected = kept.length > 0 ? kept : fallback ? ids(select(withoutClosed)) : [];
-        assert.deepEqual(ids(picks), expected, `natural, empty batch ${label}`);
+        assert.deepEqual(ids(picks), expected, `${selector}, empty batch ${label}`);
         if (fallback && expected.length > 0) held.fallback++;
       }
-      const mainPartition = selector === "natural" && mainBatch.length === 0
+      const mainPartition = mainBatch.length === 0
         ? partitionAfter(inFlight, mainPicks, observed)
         : assertOriginMainLessClosed(inFlight, picks, mainPicks, observed, closed, `${selector} ${label}`);
       if (mainPartition.serialized.some(({ task, blockedBy }) => closed.has(blockedBy) && !closed.has(task))) held[selector]++;
