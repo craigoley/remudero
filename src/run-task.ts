@@ -306,9 +306,12 @@ import { writeLedgerColdShadowCutoff } from "./lib/ledger-cold-index.js";
 import {
   DEFAULT_LEDGER_COMPACTION_TRIGGER,
   decideLedgerCompaction,
+  ledgerCompactionNothingEligible,
   ledgerCompactionProtectedHours,
+  ledgerCorpusKey,
   readLedgerCorpusPressure,
   type LedgerCompactionDecision,
+  type LedgerCompactionNothingEligible,
   type LedgerCompactionOutcome,
 } from "./lib/ledger-compaction-rung.js";
 import * as headroomRecovery from "./lib/headroom-recovery.js";
@@ -23195,6 +23198,9 @@ export function buildLedgerCompactionDaemonHooks(deps: {
   const configFor = () => deps.config ?? loadConfig();
   const stateDirFor = () => dirname(ledgerPathFor(configFor()));
   const clock = deps.clock ?? systemClock;
+  // W1-T16870: in-process only; a restart forgets it and costs one pass, as before.
+  let judgedCorpusKey: string | undefined;
+  let lastNothingEligible: LedgerCompactionNothingEligible | undefined;
   const check =
     deps.check ??
     (() => {
@@ -23210,7 +23216,10 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       writeLedgerColdShadowCutoff(stateDir, sized, DEFAULT_LEDGER_COMPACTION_TRIGGER.maxArchiveBytes, clock,
         (path, content) => writeAtomic(path, content));
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
-      return decideLedgerCompaction(pressure, lastFiredAtMs, clock.now());
+      const nowMs = clock.now();
+      judgedCorpusKey = ledgerCorpusKey(pressure, sized, nowMs);
+      return decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER,
+        { corpusKey: judgedCorpusKey, lastNothingEligible });
     });
   const run =
     deps.run ??
@@ -23218,6 +23227,7 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       let report: string | undefined;
       let errors: string[] = [];
       let code: number;
+      lastNothingEligible = undefined;
       const rest = daemonLedgerCompactArgs(stateDirFor());
       if (deps.compact) {
         code = deps.compact(rest, {
@@ -23231,6 +23241,7 @@ export function buildLedgerCompactionDaemonHooks(deps: {
         // W1-T13333: the pass runs in a worker thread; the daemon loop only awaits it.
         ({ code, report, errors } = await compactLedgerInWorker(rest, stateDirFor(), deps.worker));
       }
+      lastNothingEligible = ledgerCompactionNothingEligible(judgedCorpusKey, code, report);
       if (code !== 0) {
         throw new Error(errors.join("\n") || `rmd ledger-compact exited ${code}`);
       }
@@ -34735,7 +34746,7 @@ function repairCaptureAfterPriorVerdict(
   if (feedbackCaptured(root, filing.id, landingStateRoot)) return undefined; // already filed this window
   let suppressedBy: FeedbackEntry | undefined;
   try {
-    const priorEntriesForOrigin = listFeedback(root).filter((e) => e.origin === filing.origin);
+    const priorEntriesForOrigin = listFeedback(root, { origin: filing.origin });
     suppressedBy = latestPriorVerdictSuppresses(priorEntriesForOrigin);
   } catch {
     suppressedBy = undefined; // fail OPEN — file it, never silenced by a read error

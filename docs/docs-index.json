@@ -524,6 +524,12 @@
       "grepHint": "inbox_draft turn distribution (W1-T15264)"
     },
     {
+      "path": "docs/forensics/inbox-recommendation-refused.md",
+      "title": "Inbox recommendation refusals",
+      "summary": "`inbox.recommendation_refused` reports how many proposal fingerprints failed recommendation validation in a backfill tick.",
+      "grepHint": "Inbox recommendation refusals"
+    },
+    {
       "path": "docs/forensics/inbox.md",
       "title": "Forensics — `src/lib/inbox.ts`",
       "summary": "`src/lib/inbox.ts` is the ratification inbox (MASTER-PLAN §7B): it tiers open proposals, drafts a",
@@ -690,6 +696,12 @@
       "title": "Serve non-heap RSS growth attribution",
       "summary": "Offline measurements and the evidence still needed to attribute live growth for W1-T10293.",
       "grepHint": "Serve non-heap RSS growth attribution"
+    },
+    {
+      "path": "docs/forensics/serve-view-events-flake.md",
+      "title": "Intermittent assembled-serve HTTP events delivery failure",
+      "summary": "The historical CI failure was an ETag assertion after SSE delivery. Whether the",
+      "grepHint": "Intermittent assembled-serve HTTP events delivery failure"
     },
     {
       "path": "docs/forensics/serve.md",

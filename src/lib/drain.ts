@@ -1642,29 +1642,76 @@ export function curatedCandidates(
   if (limit <= 0) return [];
   opts.beginSelectionPass?.();
   const done = new Set(attempted);
+  const judged = new Map<string, Task | undefined>();
   // W1-T16030: `picked` is origin/main's curated pick list at the same budget, so a closed record origin/main would
   // have picked keeps its slot, and its files through runDrainLanes' partition; it is withheld, never dispatched.
+  const { picked, closed } = scanCurated(plan, curated, done, isMerged, limit, opts, judged, false);
+  const inFlight = opts.inFlight ?? [];
+  const observedByTask = opts.observedByTask ?? NO_OBSERVED_SCOPE;
+  const withheld = withholdClosedPicks(picked, closed, inFlight, observedByTask);
+  if (withheld.length > 0 || closed.size === 0) return withheld;
+  // W1-T16854: as runnableCandidates since W1-T16812, a pass a closed record's slot left empty picks again from the
+  // curated order without its closed records, when one of those picks could start beside the in-flight work. The
+  // second scan reuses the first's verdicts, and holds its own callbacks until it has a startable pick.
+  const deferred = deferCallbacks(opts);
+  const again = scanCurated(plan, curated, done, isMerged, limit, deferred.opts, judged, true).picked;
+  const inFlightIds = new Set(inFlight.map((t) => t.id));
+  if (!again.some((t) => !inFlightIds.has(t.id) && isDisjointFromEvery(inFlight, t, observedByTask))) return withheld;
+  deferred.flush();
+  return again;
+}
+
+/** One curated scan, up to `limit` picks in curated order. `judged` holds each id's verdict (the selectable task, or
+ *  undefined) as the pass's first scan reached it; `skipClosed` is the second scan (W1-T16854), which reads those
+ *  verdicts back instead of judging an id again, and never picks a closed record. */
+function scanCurated(
+  plan: Plan, curated: readonly string[], done: ReadonlySet<string>, isMerged: MergedSet, limit: number,
+  opts: NextRunnableOpts, judged: Map<string, Task | undefined>, skipClosed: boolean,
+): { picked: Task[]; closed: Set<string> } {
   const picked: Task[] = [];
   const closed = new Set<string>();
   for (const id of curated) {
     if (picked.length >= limit) break;
     if (done.has(id) || picked.some((t) => t.id === id)) continue;
-    if (isMerged(id)) continue;
-    const t = plan.byId.get(id);
+    const t = skipClosed && judged.has(id) ? judged.get(id) : judgeCurated(plan, id, isMerged, opts);
+    judged.set(id, t);
     if (!t) continue;
-    const closedRecord = hasClosedRecordStatus(t);
-    if (closedRecord) opts.onFiltered?.(t, "status-done-without-credit");
-    // A closed record is named once, above; origin/main's checks then answer for it quietly.
-    const checks: NextRunnableOpts = closedRecord ? { ...opts, onFiltered: undefined } : opts;
-    if (checks.excludeIds?.has(id)) {
-      checks.onFiltered?.(t, "continued-this-pass");
-      continue;
+    if (hasClosedRecordStatus(t)) {
+      if (skipClosed) continue;
+      closed.add(id);
     }
-    if (!curatedTaskSelectable(t, checks)) continue;
     picked.push(t);
-    if (closedRecord) closed.add(id);
   }
-  return withholdClosedPicks(picked, closed, opts.inFlight ?? [], opts.observedByTask ?? NO_OBSERVED_SCOPE);
+  return { picked, closed };
+}
+
+/** The curated per-id verdict: the task when it may be picked, else undefined (merged, unknown, continued past this
+ *  drain, or refused by {@link curatedTaskSelectable}). A closed record is named once, here. */
+function judgeCurated(plan: Plan, id: string, isMerged: MergedSet, opts: NextRunnableOpts): Task | undefined {
+  if (isMerged(id)) return undefined;
+  const t = plan.byId.get(id);
+  if (!t) return undefined;
+  const closedRecord = hasClosedRecordStatus(t);
+  if (closedRecord) opts.onFiltered?.(t, "status-done-without-credit");
+  // A closed record is named once, above; origin/main's checks then answer for it quietly.
+  const checks: NextRunnableOpts = closedRecord ? { ...opts, onFiltered: undefined } : opts;
+  if (checks.excludeIds?.has(id)) {
+    checks.onFiltered?.(t, "continued-this-pass");
+    return undefined;
+  }
+  return curatedTaskSelectable(t, checks) ? t : undefined;
+}
+
+/** W1-T16854: `opts` with every `on…` callback queued instead of called; `flush` makes the queued calls in order. */
+function deferCallbacks(opts: NextRunnableOpts): { opts: NextRunnableOpts; flush: () => void } {
+  const queued: Array<() => void> = [];
+  const deferred: Record<string, unknown> = { ...opts };
+  for (const [key, value] of Object.entries(opts)) {
+    if (key.startsWith("on") && typeof value === "function") {
+      deferred[key] = (...args: unknown[]) => { queued.push(() => { (value as (...a: unknown[]) => unknown)(...args); }); };
+    }
+  }
+  return { opts: deferred as NextRunnableOpts, flush: () => { for (const call of queued) call(); } };
 }
 
 /** W1-T5719 — a live-state reader may be synchronous (CLI callers, tests) or return a promise (the

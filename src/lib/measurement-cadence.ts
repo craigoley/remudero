@@ -39,15 +39,23 @@ import { resolveLedgerUnion, type LedgerUnionOptions, type LedgerUnionResult } f
 import {
   createIncrementalLedgerUnion,
   createLedgerRotationMemo,
+  incrementalLedgerDigestVersion,
+  ledgerLivePath,
+  ledgerRotationDigests,
+  listedLedgerFiles,
   openLedgerUnion,
   readLedgerUnionRecordsMemoized,
   readLedgerUnionRecords,
   readLedgerUnionRecordsSync,
   realLedgerFs,
+  rotationStampIso,
+  type LedgerCorpusEntry,
   type LedgerGrepFsDeps,
+  type LedgerRotationDigestCounts,
   type LedgerUnionRecordRead,
   type LedgerUnionRecordReadOptions,
 } from "./ledger-union.js";
+import { noteLedgerColdReach } from "./ledger-cold-index.js";
 import {
   buildBoardReview,
   type BoardItem,
@@ -2064,6 +2072,7 @@ export interface MeasurementCadenceReportOpts {
   shipDateForAsync?: (checkoutDir: string, file: string, needle?: string) => Promise<string>;
   /** Injectable only for tests; production takes {@link resolveLedgerUnion}. */
   ledgerUnion?: (stateDir: string, pattern: RegExp) => LedgerUnionResult;
+  ledgerDigestUnion?: MeasurementCadenceDigestUnion;
   /** The board-review rung's input — the whole open board plus its own policy row and marker.
    *  Optional: omitted skips {@link buildBoardReview} entirely. */
   boardReview?: {
@@ -3042,8 +3051,10 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
     await Promise.all(Array.from({ length: ADOPTION_SHIP_DATE_CONCURRENCY }, drain));
   }
   const fallback = opts.shipDateFor ?? shipDates?.sync ?? defaultAdoptionShipDate;
+  const digests = opts.ledgerUnion ? undefined : (opts.ledgerDigestUnion ?? measurementCadenceDigestUnion(opts.stateDir));
   const result = runMeasurementCadenceReport({
     ...opts,
+    ...(digests ? readsThroughDigests(opts, digests.ledgerUnion) : {}),
     shipDateFor: (c, file, needle) => resolved.get(keyOf(file, needle)) ?? fallback(c, file, needle),
   });
   shipDates?.finish();
@@ -3097,6 +3108,121 @@ export function buildMeasurementCadenceRow(result: MeasurementCadenceRunResult):
  *  `JSON.stringify` text (no spaces around `:`), the same convention every other
  *  {@link resolveLedgerUnion} pre-filter uses. */
 const MEASUREMENT_CADENCE_RAN_PATTERN = /"step":"measurement_cadence\.ran"/;
+
+// W1-T16867
+const MEASUREMENT_CADENCE_DIGEST_HOLDER = "measurement-cadence-report";
+const MEASUREMENT_CADENCE_DIGEST_VERSION = "1";
+const HAND_RUN_PROPOSED_UNION_PATTERN = /"step":"hand_run\.census_proposed"/;
+const COVERAGE_FILED_UNION_PATTERN = /"step":"coverage\.improvement\.filed"/;
+
+export type MeasurementCadenceLedgerUnion = (
+  stateDir: string,
+  pattern: string | RegExp,
+  fsDeps?: LedgerGrepFsDeps,
+  opts?: LedgerUnionOptions & { keep?: (line: string) => boolean },
+) => LedgerUnionResult;
+
+export interface MeasurementCadenceDigestUnion {
+  ledgerUnion: MeasurementCadenceLedgerUnion;
+  counts: () => LedgerRotationDigestCounts & { fallbacks: number };
+}
+
+function readWhole<T>(read: () => T): { ok: true; value: T } | { ok: false; error: unknown } {
+  try {
+    return { ok: true, value: read() };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+function forEachLedgerLine(buf: Buffer, visit: (line: string) => void): void {
+  for (let start = 0; start < buf.length;) {
+    let end = buf.indexOf(0x0a, start);
+    if (end === -1) end = buf.length;
+    const line = buf.toString("utf8", start, end).trim();
+    if (line) visit(line);
+    start = end + 1;
+  }
+}
+
+export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGrepFsDeps = realLedgerFs): MeasurementCadenceDigestUnion {
+  const served = new Map<string, RegExp>();
+  for (const pattern of [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
+    ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
+    HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]) served.set(pattern.source, pattern);
+  const rawPattern = new RegExp([...served.keys()].map((source) => `(?:${source})`).join("|"));
+  const digests = ledgerRotationDigests(stateDir, (rows) => rows, {
+    holder: MEASUREMENT_CADENCE_DIGEST_HOLDER,
+    reducerVersion: incrementalLedgerDigestVersion(MEASUREMENT_CADENCE_DIGEST_VERSION, [], rawPattern),
+    rawPattern,
+    projectLine: (_row, line) => ({ line }),
+  }, fsDeps);
+  let fallbacks = 0;
+  const rotationLines = (entry: LedgerCorpusEntry): string[] => {
+    const read = digests.rotationRecords(entry, () => { throw new Error("a digest hook parses its own rotation"); });
+    if (read.rows.every((row) => typeof row.line === "string" && Object.keys(row).length === 1)) {
+      return [...read.rows.map((row) => row.line as string), ...read.tornLines];
+    }
+    fallbacks += 1;
+    const buf = fsDeps.readFileSync(entry.path);
+    const lines: string[] = [];
+    forEachLedgerLine(entry.form === "gzip" ? fsDeps.gunzipSync(buf) : buf, (line) => {
+      if (rawPattern.test(line)) lines.push(line);
+    });
+    return lines;
+  };
+  const resolveLedgerUnionFromDigests: MeasurementCadenceLedgerUnion = (dir, pattern, callFs, opts = {}) => {
+    const { since, sinceTs, ...rest } = opts;
+    const own = pattern instanceof RegExp && pattern.flags === "" && served.has(pattern.source);
+    if (!own || dir !== stateDir || callFs !== undefined || Object.values(rest).some((value) => value !== undefined)) {
+      return resolveLedgerUnion(dir, pattern, callFs, opts);
+    }
+    const unread: string[] = [];
+    const { rotations, unclassified, auxiliary, cold } = listedLedgerFiles(stateDir, fsDeps, (path) => unread.push(path));
+    const bound = sinceTs ?? since;
+    const parsedBound = bound === undefined ? Number.NaN : Date.parse(bound);
+    const minimumTs = Number.isNaN(parsedBound) ? undefined : parsedBound;
+    const coldExcluded = noteLedgerColdReach(stateDir, cold, minimumTs);
+    const archiveFiles = rotations.map((entry) => entry.path);
+    const livePath = ledgerLivePath(stateDir);
+    const liveFileRead = fsDeps.existsSync(livePath);
+    const result = (ok: boolean, matches: string[]): LedgerUnionResult => ({
+      stateDir, archiveFiles, archiveCount: archiveFiles.length, liveFileRead, unread, unclassified, auxiliary, ok, matches,
+      ...(coldExcluded === undefined ? {} : { coldExcluded }),
+    });
+    if (archiveFiles.length === 0) return result(false, []);
+    const seen = new Set<string>();
+    const matches: string[] = [];
+    const take = (line: string): void => {
+      if (!pattern.test(line) || seen.has(line)) return;
+      seen.add(line);
+      matches.push(line);
+    };
+    for (const entry of rotations) {
+      const stamp = rotationStampIso(basename(entry.path));
+      if (minimumTs !== undefined && stamp !== undefined && Date.parse(stamp) < minimumTs) continue;
+      const read = readWhole(() => rotationLines(entry));
+      if (!read.ok) unread.push(entry.path);
+      else for (const line of read.value) take(line);
+    }
+    const live = liveFileRead ? readWhole(() => fsDeps.readFileSync(livePath)) : undefined;
+    if (live?.ok) forEachLedgerLine(live.value, take);
+    const ok = unread.length === 0;
+    return result(ok, ok ? matches : []);
+  };
+  return { ledgerUnion: resolveLedgerUnionFromDigests, counts: () => ({ ...digests.counts(), fallbacks }) };
+}
+
+function readsThroughDigests(opts: MeasurementCadenceReportOpts, union: MeasurementCadenceLedgerUnion): Partial<MeasurementCadenceReportOpts> {
+  return {
+    ledgerUnion: union,
+    ...(opts.knowledge ? { knowledge: { ...opts.knowledge,
+      ledgerUnion: opts.knowledge.ledgerUnion ?? ((dir, pattern, o) => union(dir, pattern, undefined, o)) } } : {}),
+    ...(opts.handRunCensus ? { handRunCensus: { ...opts.handRunCensus, ledgerUnion: opts.handRunCensus.ledgerUnion ?? union } } : {}),
+    ...(opts.coverageImprovement
+      ? { coverageImprovement: { ...opts.coverageImprovement, ledgerUnion: opts.coverageImprovement.ledgerUnion ?? union } } : {}),
+  };
+}
 
 /** Ledger envelope keys stamped on every row (`ts`, `host`, `run_id`, `task_id`, `step`,
  *  `lane`) — never a cadence verb's own field, dropped before the rest are read back. */

@@ -476,6 +476,7 @@ import {
   type RefusalCandidate,
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
+import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
 import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
@@ -3962,6 +3963,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
+  const landingPreflight = withPlanPrRefusalMemo(
+    async (checkout, sha, pr) => await planPrPreflightImpl(checkout, sha, pr, { log }),
+    { stateDir: join(config.root, "state"), runtimeRoot: entrypointRepoRoot, log },
+  );
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
     const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo;
     const publicCheckout = taskIdAuthority.checkoutDir;
@@ -3974,9 +3979,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       targetRepository: { owner: target.owner, repo: target.repo },
       ...(ownPlanDestination ? { targetIsPlanDestination: true } : {}),
       log,
-      planPrPreflight: (sha, pr) => planPrPreflightImpl(target.checkoutDir, sha, {
+      // W1-T16884: a refusal of unchanged inputs is answered from the state directory, not run again.
+      planPrPreflight: (sha, pr) => landingPreflight(target.checkoutDir, sha, {
         ...pr, ...(codeRoot === undefined ? {} : { codeRoot, bodyProofRoot: "plan" as const }),
-      }, { log }),
+      }),
       ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
       // A destination releases ids through the public authority's checkout when it is available.
       ...(hasReservationCheckout && target.checkoutDir !== publicCheckout ? {
@@ -19960,7 +19966,8 @@ export interface SweepDeps {
    *  seed is untouched — only the `await` moves into {@link drainDetachedSweepActions}. NOT AN
    *  ADMISSION CHANGE. A freshness early end awaits this pass's begun fixes before returning. */
   detachFixWait?: boolean;
-  /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. */
+  /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. The daemon's
+   *  full pass sets it too: it then waits for each review's disposition row, never for the review, and pulls the next. */
   detachReviewWait?: (work: Promise<void>) => void;
   /** THE ABSENT-CHECK-SUITE REMEDY (W1-T186 follow-up). Pushes an EMPTY commit to the PR's own
    *  branch, minting a fresh head sha, and returns it. Omitted, the lane stands down and the
@@ -29436,6 +29443,8 @@ async function runSweepPinned(
   };
   // W1-T5030: close ATTEMPTS the stale-proof supersession arm has made this pass.
   let staleProofCloses = 0;
+  // A full pass that hands its reviews off waits for each one's disposition row, never for the review itself.
+  const dispositionWritten = new Map<number, () => void>();
 
   /** The tail every disposition shares once `acted`, `actionError` and `standDownReason` are known —
    *  factored out so the synchronous walk and the concurrent review batch ledger and log IDENTICALLY.
@@ -29674,6 +29683,7 @@ async function runSweepPinned(
 
     if (acted) actionsTaken++;
     else if (actionError) actionsFailed++;
+    dispositionWritten.get(index)?.();
   }
 
   // ── PER-PASS HEARTBEAT, WRITTEN BEFORE THE LOOP ────────────────────────────────────────────
@@ -34408,6 +34418,16 @@ async function runSweepPinned(
   // waits for a release while its own pass holds one, and otherwise stands the tail down.
   const fullSurface = deps.repairAdmissionSurface === "full";
   const countReviewSlots = fullSurface || flowShares !== undefined || reviewFlow !== undefined;
+  // A full pass given a hand-off (the daemon's) never waits for a review it started to finish: it waits for that
+  // review's disposition row, hands the review off and pulls the next. The review runs on, still tracked by every drain.
+  const handsReviewsOff = fullSurface && deps.detachReviewWait !== undefined;
+  const dispositionRow = (index: number): Promise<void> =>
+    new Promise<void>((resolve) => dispositionWritten.set(index, resolve));
+  const handOffReview = async (index: number, written: Promise<void>, work: Promise<void>): Promise<void> => {
+    deps.detachReviewWait!(work);
+    await Promise.race([written, work.then(() => undefined, () => undefined)]);
+    dispositionWritten.delete(index);
+  };
   let passReviewsInFlight = 0;
   let pendingFullReviewStarts = 0;
   let widthStopReason = flowShares?.review === 0
@@ -34461,8 +34481,10 @@ async function runSweepPinned(
       released = true;
       planLaneReviewsInFlight--;
     };
+    const written = handsReviewsOff ? dispositionRow(job.index) : undefined;
     const work = startReview(job, (phase) => { if (phase === "posted") release(); }).finally(release);
-    if (deps.detachReviewWait) deps.detachReviewWait(work);
+    if (written) await handOffReview(job.index, written, work);
+    else if (deps.detachReviewWait) deps.detachReviewWait(work);
     else await work;
   });
   await Promise.all([
@@ -34535,12 +34557,17 @@ async function runSweepPinned(
         } : undefined;
         // W1-T11149: an in-process review's judge and posting phases leave the CPU bound for the provider bound.
         const phases = trackInProcessReviewPhase();
+        const written = handsReviewsOff ? dispositionRow(job.index) : undefined;
         const tracked = startReview(job, (phase) => {
           phases.phase(phase);
           if (phase === "posted") release();
           else if (isReviewProviderPhase(phase)) releaseReviewSlot();
         }, recheckOrdinaryRoom).finally(phases.done);
         const work = countReviewSlots ? tracked.finally(release) : tracked;
+        if (written) {
+          await handOffReview(job.index, written, work);
+          continue;
+        }
         if (deps.detachReviewWait) {
           deps.detachReviewWait(work);
           return;
