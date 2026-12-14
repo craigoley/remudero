@@ -37499,7 +37499,9 @@ async function confirmedUpdateHead(
  *  W1-T15162 — A HEAD THE SWEEP'S OWN BRANCH UPDATE MADE KEEPS THE QUEUE PLACE OF THE HEAD IT REPLACED. A branch update
  *  adds no new work to review, so the head a `sweep.update_branch.updated` row of an unreviewed earlier head confirms
  *  ({@link confirmedUpdateHead}) inherits that head's key. INVARIANT a-new-head-of-new-work-requeues: a head with no such update before
- *  it, a head after a fix dispatch or another new head, and a head whose earlier head has a verdict keep the key above. */
+ *  it, a head after a fix dispatch or another new head, and a head whose earlier head has a verdict keep the key above.
+ *  W1-T16896 — A HEAD WITH NO NEW WORK SINCE ITS VERDICT KEEPS THE JUDGED HEAD'S PLACE: when {@link reviewReuseVerdict} reuses
+ *  or re-discriminates (own diff and contract unchanged), the head queues at its judged head's key, whoever moved it. */
 function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>, now: number): ReviewQueuedAt {
   const byKey = new Map<string, string>();
   const minted = new Map<string, string>();
@@ -37581,6 +37583,12 @@ function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>
     if (mint !== undefined) return eligible.get(head) ?? mint;
     const from = sweepMadeFrom(String(pr.prNumber), pr.headSha);
     if (from !== undefined) return keyOfHead(String(pr.prNumber), from, 1, true) ?? undefined;
+    // W1-T16896: a head whose own diff and contract are unchanged since its judged head (the reuse rule's own proof that
+    // it only took main) queues where that head queued, so a re-run of discrimination waits behind no newer work.
+    const carried = reviewReuseVerdict(reviewReuseInputsFrom(pr));
+    if (carried.kind !== "full-review" && carried.judgedHeadSha !== pr.headSha) {
+      return keyOfHead(String(pr.prNumber), carried.judgedHeadSha, 1) ?? undefined;
+    }
     const heads = eligibleHeads.get(String(pr.prNumber));
     const reentered = heads !== undefined && [...heads].some((h) => h !== pr.headSha);
     return reentered ? byKey.get(reviewOutcomeKeyForPr(pr)) ?? nowIso : undefined;
