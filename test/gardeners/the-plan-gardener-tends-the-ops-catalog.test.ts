@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import type { TaskFilesLandingResult } from "#src/lib/feedback-landing.js";
 import type { GardenLandOpts, GardenerDeps } from "#src/lib/gardener.js";
 import { mergePlanBlobs } from "#src/lib/plan.js";
 import {
@@ -245,6 +246,54 @@ test("W1-T14642 criterion 1: the production ops landing goes to the plan destina
   assert.deepEqual(calls, [{ root: join(w.root, "repos", "ops"), paths: ["plan/tasks.d/OPS-T1-x.yaml"], target: { owner: "acme", repo: "ops" }, stateRoot: w.root }]);
   assert.deepEqual(rows.map(([s]) => s), ["plan.ops_landing"]);
   assert.equal(rows[0]![1]!.pr_url, "https://github.com/acme/ops/pull/5");
+});
+
+// W1-T15743: one landing result in every bucket, shaped as the host's 2026-12-13 passes produced them.
+const RETIRE = "plan/tasks.d/W1-T14456-a-held-rebuild-of-a-merged-task.yaml";
+const REMEMBERED_REASON = `the plan preflight refused it: [proof-discrimination] PR-body proof "grep: plan gardener: retire W1-T14456 in ${RETIRE}" matches only comment lines`;
+const BUCKETS: TaskFilesLandingResult = {
+  prUrl: "https://github.com/acme/ops/pull/4093",
+  landed: ["plan/tasks.d/W1-T9451-a-landed-retirement.yaml"],
+  waiting: ["plan/tasks.d/W1-T9715-a-waiting-retirement.yaml"],
+  refused: [{
+    path: RETIRE, reason: REMEMBERED_REASON, rules: ["proof-discrimination"], remembered_at: "2026-12-12T11:21:57.000Z", mainSha: "76d0018f", mainRed: false,
+    failures: [{ check: "proof-discrimination", firstLine: `PR-body proof "grep: plan gardener: retire W1-T14456 in ${RETIRE}" matches only comment lines` }],
+  }],
+  setAside: [{ path: "plan/tasks.d/W1-T11505-a-set-aside-retirement.yaml", reason: "the plan destination gate refused it: leak (run 7)", rules: ["destination-gate"] }],
+  pushed: true,
+};
+const landOneResult = async (result: TaskFilesLandingResult) => {
+  const w = productionWorld({}, "acme/ops");
+  const rows: Array<[string, Record<string, unknown> | undefined]> = [];
+  const seam = productionPlanGardenOps({
+    repoRoot: w.repoRoot, stateDir: w.stateDir, stateRoot: w.root, log: (s, f) => void rows.push([s, f]), landTaskFiles: async () => result,
+  });
+  seam.land([{ relPath: RETIRE, content: "x", claim: "c", proof: `grep: ^  retirement: withdrawn$ in ${RETIRE}` }], w.commit);
+  await seam.settled();
+  assert.deepEqual(rows.map(([s]) => s), ["plan.ops_landing"]);
+  return rows[0]![1]!;
+};
+
+test("W1-T15743 criterion 1: plan.ops_landing records per-path outcomes for every landing result bucket", async () => {
+  const row = await landOneResult(BUCKETS);
+  assert.deepEqual(row.outcomes, [
+    { path: "plan/tasks.d/W1-T9451-a-landed-retirement.yaml", outcome: "landed" },
+    { path: "plan/tasks.d/W1-T9715-a-waiting-retirement.yaml", outcome: "waiting" },
+    { path: RETIRE, outcome: "refused", reason: REMEMBERED_REASON, rules: ["proof-discrimination"], remembered_at: "2026-12-12T11:21:57.000Z" },
+    { path: "plan/tasks.d/W1-T11505-a-set-aside-retirement.yaml", outcome: "set_aside", reason: "the plan destination gate refused it: leak (run 7)", rules: ["destination-gate"] },
+  ]);
+  const none = await landOneResult({ landed: [], waiting: [], refused: [], setAside: [], pushed: false });
+  assert.deepEqual(none.outcomes, [], "an empty landing records an empty outcome list, never a missing one");
+});
+
+test("W1-T15743 criterion 2: plan.ops_landing preserves aggregate summary fields alongside per-path outcomes", async () => {
+  const row = await landOneResult({ ...BUCKETS, error: "push refused" });
+  const { outcomes, ...summary } = row;
+  assert.equal((outcomes as unknown[]).length, 4);
+  assert.deepEqual(summary, { records: 1, pr_url: "https://github.com/acme/ops/pull/4093", landed: 1, waiting: 1, refused: 1, error: "push refused" });
+  const clean = await landOneResult({ landed: [], waiting: [], refused: [], setAside: [], pushed: false });
+  assert.deepEqual(Object.keys(clean).filter((k) => k !== "outcomes"), ["records", "pr_url", "landed", "waiting", "refused"], "no error field when the landing has none");
+  assert.equal(clean.pr_url, null);
 });
 
 test("W1-T14642 criterion 2: a failed ops landing is logged and the pass's wait never throws; no destination lands nothing", async () => {

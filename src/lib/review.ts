@@ -42,7 +42,7 @@ import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMoved
 import { scanUnreachedExports, type UnreachedExport } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
 import { loadDefaultPolicy, type ArmCalibrationBandRow } from "./policy.js";
-import { createLedgerRotationMemo, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, openLedgerUnion, ledgerLivePath, rotationBeforeTime, rotationStampIso, malformedRowCouldBelong, type LedgerUnionStreamIO } from "./ledger-union.js";
+import { createLedgerRotationMemo, ledgerLineDigests, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, openLedgerUnion, ledgerLivePath, rotationBeforeTime, rotationStampIso, malformedRowCouldBelong, type LedgerUnionStreamIO } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { isFullReviewerCodeSha, probeReviewerCodeFreshnessAsync } from "./self-sync.js";
@@ -7843,11 +7843,15 @@ const PROOF_EXECUTION_STEP = "review.proof_execution";
 const PROOF_DURATION_WINDOW = 20;
 const PROOF_DURATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** W1-T16895: each archived rotation's proof-execution lines, stored once beside the state dir; a review's p90 read
+ *  then streams only the live ledger and rotations it has not seen, never 7 days of archives per judge call. */
+const PROOF_DURATION_LINES = { holder: "review-proof-durations", version: "1", steps: [PROOF_EXECUTION_STEP] } as const;
+
 async function proofDurationP90s(ledger: string, repository: string, proofs: ReadonlySet<string>): Promise<Map<string, number>> {
   const samples = new Map<string, number[]>();
   const since = fixedClock(systemClock.now() - PROOF_DURATION_MAX_AGE_MS).iso();
   for await (const row of openLedgerUnion(dirname(ledger), {
-    step: PROOF_EXECUTION_STEP, since,
+    step: PROOF_EXECUTION_STEP, since, rotationLines: ledgerLineDigests(dirname(ledger), PROOF_DURATION_LINES),
     where: row => row.repository === repository && row.kind === "test" &&
       typeof row.proof_text === "string" && proofs.has(row.proof_text),
   })) {
