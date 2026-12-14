@@ -1614,7 +1614,10 @@ export async function runReview(host: ReviewCommandHost, args: {
   runtimeImageSha?: string | null;
   /** `files` (W1-T322): the task's declared scope — see {@link "../../lib/review.js".ReviewEvidence.taskDeclaredFiles}'s
    *  doc. Every real caller already passes the full plan `Task`, so this widens for free. */
-  task: { catalog?: "public" | "ops"; id: string; repo?: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string } & ReviewTaskNarrativeInput;
+  task: { catalog?: "public" | "ops"; id: string; repo?: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string;
+    /** W1-T16860: the risk and budget_usd the record itself declares, when `risk`/`budget_usd` carry the defaults the
+     *  reviewer runs with. The contract digest hashes these, as the sweep does; absent, it hashes `risk`/`budget_usd`. */
+    declaredContract?: { risk?: TaskRisk; budget_usd?: number } } & ReviewTaskNarrativeInput;
   /** W1-T14902 test seam: the named task's `dispatch_hold` reading. Omitted, the guarded poster reads it at main. */
   taskHold?: TaskHoldReading;
   /** Whether the command resolved the acceptance criteria from the task record at this head. */
@@ -2735,12 +2738,15 @@ export async function runReview(host: ReviewCommandHost, args: {
   // A changed engine or task narrative is new information, not an unchanged review.
   // Missing recorded identity cannot certify that the prior verdict judged these inputs.
   // The stability rule remains asymmetric; an improved verdict always proceeds.
+  // W1-T16860: the declared risk and budget, never the spend cap or risk tier a missing one fell back on; the sweep
+  // recomputes this digest from the record alone, so a defaulted value here refused every carry-over of the review.
+  const declared = task.declaredContract ?? task;
   const contractDigest = reviewContractDigest({
     taskId: task.id,
     acceptance: task.acceptance ?? [],
     declaredFiles: task.files,
-    risk: task.risk,
-    budgetUsd: task.budget_usd ?? args.budgetUsd,
+    risk: declared.risk,
+    budgetUsd: declared.budget_usd,
     ...narrative,
   });
   const prior = !args.shadow && args.ledgerPath && inputDigest !== undefined
@@ -4299,6 +4305,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     return 2;
   }
   const setupDecision = classifyReviewOutcome(replaySetupInput);
+  let declaredContract: { risk?: TaskRisk; budget_usd?: number } | undefined;
   if (executionMode === "semantic") {
     // Unfiled PRs and exact generated lanes use bounded defaults; semantic review remains required.
     // A missing real task shard still refuses rather than inheriting these defaults (W1-T3387).
@@ -4308,6 +4315,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       taskBudgetUsd ??= UNTASKED_REVIEW_BUDGET_USD;
       log("review.reviewer.untasked_defaults", { task_risk: taskRisk, hard_cap_usd: taskBudgetUsd });
     }
+    // W1-T16860: an untasked PR's contract is its body with these defaults (bodyReviewContractDigest); a task record's
+    // is what it declares, so the metadata defaults below set only the reviewer's cap and tier.
+    declaredContract = { risk: taskRisk, budget_usd: taskBudgetUsd };
     const missing = [taskRisk === undefined ? "risk" : undefined, taskBudgetUsd === undefined ? "budget_usd" : undefined].filter(Boolean);
     if (headTaskResolved && missing.length > 0) {
       taskRisk ??= DEFAULT_RISK;
@@ -4554,6 +4564,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
               files: taskDeclaredFiles,
               risk: taskRisk,
               budget_usd: taskBudgetUsd,
+              ...(declaredContract === undefined ? {} : { declaredContract }),
               ...taskNarrative,
             },
             report: reportBody, // the PR body is the manual author's REPORT (proofs are pasted here)
