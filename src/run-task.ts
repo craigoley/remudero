@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
-import type { OpsCatalogApi, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
+import type { OpsCatalogApi, OpsCatalogBoundsIo, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { catalogOrigins } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
@@ -19937,6 +19937,8 @@ export interface PlanReconcileProductionInputOptions extends Omit<PlanReconcileC
 export interface CatalogPlanReconcileProductionInputOptions extends PlanReconcileProductionInputOptions {
   stateDir: string;
   opsApi?: OpsCatalogApi;
+  /** W1-T16904: the readings the ops read's derived bounds take; each defaults to the live one. */
+  opsBounds?: OpsCatalogBoundsIo;
   log?: NonNullable<LandFeedbackAsyncOpts["log"]>;
 }
 
@@ -20018,11 +20020,16 @@ function opsPlanReconcileCandidateLintRules(task: Task): string[] {
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
-  try { context = await readCatalogStatusContext(loadPlan(join(deps.checkoutRoot, "plan", "tasks.yaml")), deps.stateDir, deps.opsApi); }
+  try { context = await readCatalogStatusContext(loadPlan(join(deps.checkoutRoot, "plan", "tasks.yaml")), deps.stateDir, deps.opsApi, deps.opsBounds); }
   catch (error) { void error; deps.log?.("plan.reconcile.unknown", { reason: "public-source-unreadable" }); return undefined; }
   if (context.outcome === "off") return buildPublicPlanReconcileInput(deps);
+  // W1-T16904: a refused ops read names the stage it stopped at and the bound that refused it, so "ops-malformed" from
+  // a heap bound reads apart from a malformed record.
   const reportUnknown = (outcome: CatalogStatusContext["outcome"]) => {
-    if (outcome !== "ok" && outcome !== "off") deps.log?.("plan.reconcile.unknown", { reason: `ops-${outcome}` });
+    if (outcome === "ok" || outcome === "off") return;
+    const { stage, bound } = context.refusal ?? {};
+    deps.log?.("plan.reconcile.unknown", { reason: `ops-${outcome}`, ...(stage ? { refusal_stage: stage } : {}),
+      ...(bound ? { bound_reason: bound.reason, bound_observed: bound.observed, bound_allowed: bound.allowed } : {}) });
   };
   reportUnknown(context.outcome);
   let credited: CreditedMergedIds;
