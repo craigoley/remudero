@@ -284,9 +284,12 @@ export function journaledAddedByPr(
   } };
 }
 
-/** W1-T16902: a managed target's shadow pass keeps its units in a journal of its own repository's. */
-export const ciFrictionShadowJournalName = (repository: string): string =>
-  `ci-friction-shadow-${repository.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+/** W1-T16902: a managed target's shadow pass keeps its units in a journal of its own repository's. The readable slug can
+ *  fold two names together (`a-b/c` and `a/b-c`), so the name also carries a digest of the whole, case-folded name. */
+export const ciFrictionShadowJournalName = (repository: string): string => {
+  const name = repository.toLowerCase();
+  return `ci-friction-shadow-${name.replace(/[^a-z0-9]+/g, "-")}-${createHash("sha256").update(name).digest("hex").slice(0, 12)}`;
+};
 
 function journaledOwnRedRounds(
   rounds: readonly CiFrictionRound[], search: CiFrictionOwnerSearch, deps: GardenerDeps,

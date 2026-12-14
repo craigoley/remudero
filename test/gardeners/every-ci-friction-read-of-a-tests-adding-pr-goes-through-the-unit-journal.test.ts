@@ -128,4 +128,8 @@ test("W1-T16902: a shadow pass for another repository never reads this repositor
   await ciFrictionShadowPass(stateDir, clone.dir, "acme/other", () => {}, git)();
   assert.deepEqual(walked, ["test/a.test.ts", "test/b.test.ts", "test/c.test.ts"], "a second repository computes its own units");
   assert.notEqual(ciFrictionShadowJournalName("acme/consumer"), ciFrictionShadowJournalName("acme/other"));
+  // Names whose readable slugs fold together still keep separate journals; GitHub's names ignore case.
+  assert.notEqual(ciFrictionShadowJournalName("acme-tools/app"), ciFrictionShadowJournalName("acme/tools-app"));
+  assert.notEqual(ciFrictionShadowJournalName("acme/app.web"), ciFrictionShadowJournalName("acme/app-web"));
+  assert.equal(ciFrictionShadowJournalName("Acme/Consumer"), ciFrictionShadowJournalName("acme/consumer"));
 });
