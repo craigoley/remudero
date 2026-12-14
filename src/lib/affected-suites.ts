@@ -606,7 +606,13 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     suitePath("test/a-build-run-executes-in-a-detached-child.test.ts"),
     suitePath("test/run-child-shadow-a-probe-child-records-what-a-run-child-costs.test.ts"),
   ];
-  if (input.files.has(shippedDetector) && files.some((f) => shippedDetectorEdges.includes(f))) {
+  // W1-T15307: the detector scans every tracked test/**/*.ts. Changes to that population,
+  // or code reaching a test with coverage/session handling, require its census without symbol reach.
+  // Keep the recorded edges as a floor when the input graph is incomplete.
+  const detectorPopulationChanged = files.some((f) => f.startsWith("test/") && f.endsWith(".ts")) ||
+    [...seen].some((f) => SUITE.test(f) && /\bNODE_(?:TEST_CONTEXT|V8_COVERAGE)\b/.test(input.files.get(f) ?? ""));
+  if (input.files.has(shippedDetector) &&
+      (detectorPopulationChanged || files.some((f) => shippedDetectorEdges.includes(f)))) {
     pathReaders.push(shippedDetector);
   }
   // W1-T9666: coverage run 38752153481 (PR #12044) failed on this suite and the selector missed it.
