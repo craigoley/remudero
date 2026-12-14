@@ -476,6 +476,7 @@ import {
   type RefusalCandidate,
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
+import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
 import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
@@ -3964,6 +3965,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
+  const landingPreflight = withPlanPrRefusalMemo(
+    async (checkout, sha, pr) => await planPrPreflightImpl(checkout, sha, pr, { log }),
+    { stateDir: join(config.root, "state"), runtimeRoot: entrypointRepoRoot, log },
+  );
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
     const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo;
     const publicCheckout = taskIdAuthority.checkoutDir;
@@ -3976,9 +3981,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       targetRepository: { owner: target.owner, repo: target.repo },
       ...(ownPlanDestination ? { targetIsPlanDestination: true } : {}),
       log,
-      planPrPreflight: (sha, pr) => planPrPreflightImpl(target.checkoutDir, sha, {
+      // W1-T16884: a refusal of unchanged inputs is answered from the state directory, not run again.
+      planPrPreflight: (sha, pr) => landingPreflight(target.checkoutDir, sha, {
         ...pr, ...(codeRoot === undefined ? {} : { codeRoot, bodyProofRoot: "plan" as const }),
-      }, { log }),
+      }),
       ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
       // A destination releases ids through the public authority's checkout when it is available.
       ...(hasReservationCheckout && target.checkoutDir !== publicCheckout ? {
@@ -37543,7 +37549,9 @@ async function confirmedUpdateHead(
  *  W1-T15162 — A HEAD THE SWEEP'S OWN BRANCH UPDATE MADE KEEPS THE QUEUE PLACE OF THE HEAD IT REPLACED. A branch update
  *  adds no new work to review, so the head a `sweep.update_branch.updated` row of an unreviewed earlier head confirms
  *  ({@link confirmedUpdateHead}) inherits that head's key. INVARIANT a-new-head-of-new-work-requeues: a head with no such update before
- *  it, a head after a fix dispatch or another new head, and a head whose earlier head has a verdict keep the key above. */
+ *  it, a head after a fix dispatch or another new head, and a head whose earlier head has a verdict keep the key above.
+ *  W1-T16896 — A HEAD WITH NO NEW WORK SINCE ITS VERDICT KEEPS THE JUDGED HEAD'S PLACE: when {@link reviewReuseVerdict} reuses
+ *  or re-discriminates (own diff and contract unchanged), the head queues at its judged head's key, whoever moved it. */
 function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>, now: number): ReviewQueuedAt {
   const byKey = new Map<string, string>();
   const minted = new Map<string, string>();
@@ -37625,6 +37633,12 @@ function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>
     if (mint !== undefined) return eligible.get(head) ?? mint;
     const from = sweepMadeFrom(String(pr.prNumber), pr.headSha);
     if (from !== undefined) return keyOfHead(String(pr.prNumber), from, 1, true) ?? undefined;
+    // W1-T16896: a head whose own diff and contract are unchanged since its judged head (the reuse rule's own proof that
+    // it only took main) queues where that head queued, so a re-run of discrimination waits behind no newer work.
+    const carried = reviewReuseVerdict(reviewReuseInputsFrom(pr));
+    if (carried.kind !== "full-review" && carried.judgedHeadSha !== pr.headSha) {
+      return keyOfHead(String(pr.prNumber), carried.judgedHeadSha, 1) ?? undefined;
+    }
     const heads = eligibleHeads.get(String(pr.prNumber));
     const reentered = heads !== undefined && [...heads].some((h) => h !== pr.headSha);
     return reentered ? byKey.get(reviewOutcomeKeyForPr(pr)) ?? nowIso : undefined;
