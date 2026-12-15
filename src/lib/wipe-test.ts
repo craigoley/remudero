@@ -663,6 +663,8 @@ export interface WipeTestRunTaskOptions {
   maskRecon?: boolean;
   maskRules?: boolean;
   noMerge?: boolean;
+  /** W1-T17007: the generated subject's record text, which exists only in this clone. */
+  sealedSubjectRecord?: string;
 }
 
 export type WipeTestRunTask = (taskId: string, opts: WipeTestRunTaskOptions) => Promise<RunResult>;
@@ -801,6 +803,8 @@ export async function runWipeTestPair(
     if (reason) return { status: "refused", reason, target: resolved.target, planPath };
   }
   materializeGeneratedSubject(planPath, subject, repo);
+  // W1-T17007: the record is never committed, so each arm's review reads this text, not the base's missing copy.
+  const sealedSubjectRecord = subject.files ? renderGeneratedSubjectTask(subject, repo) : undefined;
 
   const preflight = resolveWipeTestPreflight(subject.id, deps.resolveMergedState(subject.id, planPath, deps.config));
   if ("error" in preflight) {
@@ -827,6 +831,7 @@ export async function runWipeTestPair(
       ...(wipeTestFactorMasksLearnings(factor, arm) ? { maskLearnings: true } : {}),
       ...(wipeTestFactorMasksRecon(factor, arm) ? { maskRecon: true } : {}),
       ...(wipeTestFactorMasksRules(factor, arm) ? { maskRules: true } : {}),
+      ...(sealedSubjectRecord === undefined ? {} : { sealedSubjectRecord }),
       noMerge: true,
     });
   }
