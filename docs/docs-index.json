@@ -842,6 +842,12 @@
       "grepHint": "Storage permission fixtures: paired controls and Azure evidence limits"
     },
     {
+      "path": "docs/forensics/sweep-fix-dispatch-failed.md",
+      "title": "sweep.fix.dispatch_failed: error shapes and emit paths",
+      "summary": "The observed step combines dispatch refusals, lost children and abandoned admission; its message alone does not establish a retry policy or a common repair.",
+      "grepHint": "sweep.fix.dispatch_failed: error shapes and emit paths"
+    },
+    {
       "path": "docs/forensics/sweep-map.md",
       "title": "Removed block map — `src/lib/sweep.ts`",
       "summary": "Every comment block compacted out of `src/lib/sweep.ts`, mapped to the heading in",
