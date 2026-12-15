@@ -2,6 +2,16 @@
 
 Unix socket creation fails with EPERM in the enclosing worker; neither socket grant nor daemon connect behavior has been measured in Claude.
 
+## Operator precondition
+
+The amended task requires the operator to record a decision to enable
+`allowUnixSockets(TMPDIR)` and `allowAllUnixSockets(true)` in the worker SDK
+before measurement. That operator decision has not been provided to this
+round, and this task does not change `settings/worker.json`. The checkout's
+current `sandbox.network` contains neither setting. Measurement is blocked
+until the operator records and applies the required decision on an authorized
+Linux worker.
+
 ## Host and scope
 
 Observed on 2026-12-15 at 13:23 UTC in the Linux implementation worker for
