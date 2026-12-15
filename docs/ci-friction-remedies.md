@@ -306,6 +306,40 @@ the proposal only. Validate it with an over-ceiling fixture that cannot publish 
 authoritative result exists, and compare later head-linked precheck/CI dispositions before
 claiming fewer fix rounds.
 
+## W1-T9407 root mechanism
+
+The exact ci-log signature for run `W1-T9407-1795521379026`, head
+`3193ab092b4303b07876c1e87513e56e2f11afd7`, is **UNKNOWN**. The host run ledger is
+outside the worker's read permissions. GitHub returned no `pull_request` workflow run
+for this SHA, which is the squash commit for [PR #20642](https://github.com/craigoley/remudero/pull/20642).
+The [main push CI](https://github.com/craigoley/remudero/actions/runs/45388019938) succeeded
+and provides no PR check log for the named red round. The PR, shard number, and failing or
+unfinished test for the named round remain unverified.
+
+| Sibling | Recorded decision | Coverage of this round |
+| --- | --- | --- |
+| [W1-T5268](../plan/tasks.d/W1-T5268-check-ci-log-coverage-shard.yaml) | Retired. Its docs-only remedy could not change the code path. | No verified coverage. The record tracks the broad check family. |
+| [W1-T9002](../plan/tasks.d/W1-T9002-check-coverage-shard.yaml) | Retired by the operator. The family includes distinct test failures. | No verified coverage. The ruling requires a named test or signature and refuses a remedy confined to `.github/workflows/ci.yml` that would hide failures. |
+| [W1-T10907](../plan/tasks.d/W1-T10907-check-ci-log-coverage-shard-timed-out-with-no-test-result.yaml) | Retired by the operator. Its recorded hangs were PR #14620 shard 3/8 and PR #12572 shard 5/8. | No verified coverage. Those rounds establish the historical signature only. |
+| [W1-T10911](../plan/tasks.d/W1-T10911-check-ci-log-coverage-shard-timed-out-with-no-test-result.yaml) | Withdrawn as a duplicate of W1-T10907. | No verified coverage. It cites the same two rounds. |
+
+[W1-T11125](../plan/tasks.d/W1-T11125-check-ci-log-ci-shard-timed-out-with-no-test-result.yaml)
+for `ci-shard` and [W1-T11194](../plan/tasks.d/W1-T11194-ci-friction-remedy-09cd87a1f0058da6.yaml)
+for `mutation-ratchet` were filed under `timed out with no test result`. Both were retired
+by the operator on November 17, 2026. Neither owns this coverage-shard round. The shared
+signature across check families identifies a timeout class and cannot establish a common cause.
+
+[`classifyCiTimeoutNoVerdict`](../src/lib/sweep.ts) requires a required-check wait timeout
+and accepts accompanying failures explained by the `SHARD HANG` cancellation marker or a
+known cancellation. It rejects concrete failures such as `not ok`, a positive `# fail`
+count, or a diff-coverage failure. [`poolOrTimeoutSignature`](../src/lib/ci-friction-gardener.ts)
+recognizes the same hang marker as a runner timeout. It preserves a real failing-test
+signature when present and emits `timed out with no test result` when the tail supplies
+neither a decisive test result nor an identifiable unfinished test.
+
+**W1-T9407 disposition** — The existing classifiers cover the `SHARD HANG` timeout class.
+The named round's match to that class remains **UNKNOWN**, and no task was filed.
+
 ## PR-13834 tested-merge-parent observation
 
 W1-T10529 fixes the cohort at **PR #13834 only**, from 2026-10-23 21:29:15Z through
