@@ -9687,10 +9687,12 @@ export function reviewLedgerReasons(
   const unmet = unmetReviewCriteria(verdict.criteria);
   const reasons = visibleCriteria(unmet).map((c) => c.reason);
   if (verdict.testTheater) reasons.push("test theater: added tests assert nothing");
-  // The DECISIONS.md provenance floor (W1-T352) is the same shape: it fails the verdict with every named criterion met,
-  // and its summary names the one remedy (add the auto-choose stamp or an operator-attribution line).
-  if (reasons.length === 0 &&
-      ((verdict.changesetContradictions?.length ?? 0) > 0 || (verdict.unprovenancedDecisionsEntries?.length ?? 0) > 0)) {
+  if (reasons.length === 0 && (verdict.changesetContradictions?.length ?? 0) > 0) {
+    reasons.push(verdict.summary);
+  }
+  // W1-T16954: the DECISIONS.md provenance floor (W1-T352) is the same shape: it fails the verdict with every named
+  // criterion met, and its summary names the one remedy (add the auto-choose stamp or an operator-attribution line).
+  if (reasons.length === 0 && (verdict.unprovenancedDecisionsEntries?.length ?? 0) > 0) {
     reasons.push(verdict.summary);
   }
   return reasons;
