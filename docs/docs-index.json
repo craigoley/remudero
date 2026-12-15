@@ -1340,6 +1340,12 @@
       "grepHint": "Console views: `GET /v1/views/<name>`"
     },
     {
+      "path": "docs/w1-t11060-record-location.md",
+      "title": "W1-T11060 follow-up record location",
+      "summary": "W1-T11060 has no task record under `plan/tasks.d/` or in `plan/tasks.yaml` in this checkout.",
+      "grepHint": "W1-T11060 follow-up record location"
+    },
+    {
       "path": "docs/w1-t14048-proof-title-comparison.md",
       "title": "W1-T14048 acceptance proof and test title comparison",
       "summary": "The repository-native ops-catalog lookup is unreadable in this worker environment;",
