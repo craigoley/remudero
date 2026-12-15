@@ -133,7 +133,7 @@ import { gitPushRunBranch, gitPushRunBranchAsync, LanePushForeignHeadError, step
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
 import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, type DrainLockHandle } from "../../lib/drain-lock.js";
-import { checkReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { checkHarnessReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
 import { acquireInflightLock, InflightLockError, inflightLockPath, type InflightLockHandle } from "../../lib/inflight-lock.js";
 import { runDiagnoseThenRetry, type DiagnoseThenRetryResult, type AttemptOutcome, type FailureSignal } from "../../lib/classify.js";
 import { captureLocalQualificationReceipt } from "../../lib/local-qualification-receipt.js";
@@ -7810,7 +7810,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       headCheckoutDir: worktreePath,
       // W1-T16022: the branch this run pushed, so the advisory CI-risk row reads its branch history.
       headRefName: branch,
-      reviewerCodeFreshness: () => checkReviewerCodeFreshnessAsync(repoRoot, process.env),
+      reviewerCodeFreshness: () => checkHarnessReviewerCodeFreshnessAsync(process.env),
       ledgerPath,
       runId,
       openTaskIds,
@@ -7875,7 +7875,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         reviewerClockBoundMs: workerAbandonMs,
         workerTelemetry: workerStateSensor,
         openTaskIds,
-        reviewerCodeFreshness: () => checkReviewerCodeFreshnessAsync(repoRoot, process.env),
+        reviewerCodeFreshness: () => checkHarnessReviewerCodeFreshnessAsync(process.env),
         deps: {
           branchClaim,
           writeFixCensusSnapshot: writeFixCensusSnapshotAsync,
