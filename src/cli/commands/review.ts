@@ -85,7 +85,7 @@ import { releaseReviewWorktree } from "../../lib/review-worktree-reclaim.js";
 import { step } from "../../lib/git-push.js";
 import { acquireDrainLock, type DrainLockHandle } from "../../lib/drain-lock.js";
 import { taskTargetsRepo } from "../../lib/drain.js";
-import { asyncGit, checkReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { asyncGit, checkHarnessReviewerCodeFreshnessAsync, harnessCheckoutRoot, type ReviewerCodeFreshness, type ReviewerCodeFreshnessOptions } from "../../lib/self-sync.js";
 import { acquireInflightLock, readInflightLock, sweepStaleInflightLocks } from "../../lib/inflight-lock.js";
 import { defaultIsPidAlive } from "../../lib/drain-lock.js";
 import { isHolderStale } from "../../lib/fs-race-safe.js";
@@ -2914,7 +2914,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   // W1-T15439: a recorded decision is posted only when it was judged by the code this host would judge with now.
   const recordedCodeRefusal = recorded === undefined ? undefined : await recordedReviewerCodeRefusal(recorded, reviewerCodeFreshness,
-    args.recordedCodeChangedPaths ?? (async (from, to) => (await asyncGit(repoRoot)(["diff", "--name-only", `${from}..${to}`]))
+    args.recordedCodeChangedPaths ?? (async (from, to) => (await asyncGit(harnessCheckoutRoot())(["diff", "--name-only", `${from}..${to}`]))
       .split("\n").map((line) => line.trim()).filter(Boolean)));
   if (recordedCodeRefusal !== undefined) {
     log("review.post_refused", { pr_url: prUrl, head_sha: headSha, attempted_state: verdict.state, reason: recordedCodeRefusal,
@@ -3878,6 +3878,11 @@ export async function withMaterializedWorktree<T>(
   }
 }
 
+/** W1-T16993: `rmd review`'s default reviewer-code reading, of the harness checkout even when `--repo-root` names a product. */
+export function reviewerCodeFreshnessAtHarness(deps: ReviewerCodeFreshnessOptions = {}): Promise<ReviewerCodeFreshness> {
+  return checkHarnessReviewerCodeFreshnessAsync(process.env, deps);
+}
+
 export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest: string[] = [], deps: ReviewCommandDeps = {}, exit?: ReviewExit): Promise<number> {
   // W1-T15438 C4: a record-only review reads the sha of the code this process loaded FIRST, before any await, and
   // carries the value: a checkout fast-forwarded during any later read is then recorded as moved, never as the judge.
@@ -3928,7 +3933,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     buildBaseProof: buildBaseProofDirAsync,
     runReview: runReview.bind(null, host),
     postStatus: postReviewStatusGuarded,
-    reviewerCodeFreshness: () => checkReviewerCodeFreshnessAsync(repoRoot, process.env),
+    reviewerCodeFreshness: () => reviewerCodeFreshnessAtHarness(),
     postReviewPending,
     fetchHead: host.reviewWorktreeAsync?.fetch ?? realDeps().reviewWorktree.fetch,
     executionMode: "deterministic" as const,

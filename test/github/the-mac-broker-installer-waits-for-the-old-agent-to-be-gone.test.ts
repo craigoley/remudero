@@ -15,7 +15,7 @@ import {
 // service LISTED after a stop, for a set number of `launchctl print` calls or for good, and refuses a start
 // while it is listed. The REAL installer runs under /bin/bash against a fake HOME; no real launchd is touched.
 
-const DOMAIN = `gui/${process.getuid?.()}`;
+const DOMAIN = `user/${process.getuid?.()}`;
 const SERVICE = `${DOMAIN}/${MAC_BROKER_LABEL}`;
 /** No install here waits longer than a few seconds; one that waits without a bound is killed and reads as a null status. */
 const INSTALL_BOUND_MS = 60_000;
