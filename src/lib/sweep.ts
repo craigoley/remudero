@@ -409,7 +409,7 @@ import {
   CODEQL_CHECK_NAME,
   SECURITY_MERGE_POLICY_CONTEXT,
   compareRestArgs,
-  fetchReviewReuseReachFacts,
+  reviewReuseReachFactsSteps,
   type ReviewReuseReachFacts,
   prFilesRestArgs,
   rollupFromRest,
@@ -6558,13 +6558,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readRedBaseRefreshFacts: (pr) => redBaseRefreshFactsFromRest(owner, repo, pr.prNumber),
     reproduceFailingTestsOnMain: deps.reproduceFailingTestsOnMainImpl,
     readTestImportClosure: deps.readTestImportClosureImpl,
-    // W1-T9047 — two paced compares plus the proof tests' import closure.
+    // W1-T9047 — two paced compares plus the proof tests' import closure. The compares are awaited: a
+    // synchronous read here held the daemon loop for every refreshed PR's two GitHub round trips.
     readReviewReuseReach: reviewReuseReachReader({
       plan,
       repoRoot,
       readFacts: (reviewedMergeBaseSha, currentMergeBaseSha, headSha) =>
-        paceGhEntry(pacer, isGhRateLimitError, () =>
-          fetchReviewReuseReachFacts(owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, ghJsonForBuild)),
+        paceGhEntryAsync(pacer, isGhRateLimitError, () => runStepsAsync(reviewReuseReachFactsSteps(
+          owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, (args) => readJsonImpl(args)))),
       readTestImportClosure: deps.readTestImportClosureImpl,
     }),
     reproduceFailingTestsOnMerge: deps.reproduceFailingTestsOnMergeImpl,
@@ -9965,6 +9966,10 @@ export interface OpenPrView {
    *  stale-pending rows never match, failing toward the catch-all escalate rather than an
    *  indefinite silent wait on state we cannot date. */
   checksPendingSince?: string;
+  /** W1-T16911 — ISO-8601 start of the EARLIEST non-review check or status on this head ({@link ciStartedAtFromRollup}),
+   *  whatever its state. The refresh admission reads it as proof a refreshed head's CI has started while no required
+   *  check is yet pending. Absent means nothing but the review has registered on the head. */
+  ciStartedAt?: string;
   /** W1-T913 — when the current head's pending was posted, the staleness clock the post-review row
    *  needs. `undefined` reads as STALE rather than fresh: re-driving a finished review is
    *  idempotent, stranding one whose state we cannot date is not. // Why: a naive pending post
@@ -10592,6 +10597,17 @@ export function checksPendingSinceFromRollup(
   const unresolved = (context.workflowRuns ?? []).filter((run) => !run.conclusion);
   const evidence = unresolved.length === 1 ? unresolved[0]?.activeCiRerun : undefined;
   return evidence?.headSha === context.headSha ? evidence.startedAt : undefined;
+}
+
+/** W1-T16911 — the earliest start among the head's non-review entries, check runs and statuses alike, latest attempt
+ *  per name: the same entries {@link checksStateFromRollup} reads before it narrows them to the required gate. */
+export function ciStartedAtFromRollup(rollup: RollupCheckEntry[] | undefined): string | undefined {
+  let earliest: string | undefined;
+  for (const c of dedupeRollupByLatestAttempt(requiredCheckGate(rollup, undefined).all)) {
+    if (!c.startedAt || Number.isNaN(Date.parse(c.startedAt))) continue;
+    if (earliest === undefined || Date.parse(c.startedAt) < Date.parse(earliest)) earliest = c.startedAt;
+  }
+  return earliest;
 }
 
 /** W1-T1223 — one required check whose LATEST attempt is CANCELLED. `checksState` stays "red"
@@ -13147,7 +13163,9 @@ export function refreshAdmissionReading(
     if (view.headSha === refreshedHead) reading.unreadable.push(prNumber);
     else if (typeof postHead === "string" && view.headSha !== postHead) reading.started.push({ pr_number: prNumber, head_sha: refreshedHead });
     else if (view.requiredContextsUnreadable === true) reading.unreadable.push(prNumber);
-    else if (view.checksState === "green" || view.checksState === "red" || view.checksPendingSince !== undefined) {
+    // W1-T16911: a check registered on the head proves its CI started, though ci-gate only appears at the run's end.
+    else if (view.checksState === "green" || view.checksState === "red" || view.checksPendingSince !== undefined ||
+      view.ciStartedAt !== undefined) {
       reading.started.push({ pr_number: prNumber, head_sha: refreshedHead });
     } else reading.notStarted.push(prNumber);
   }
@@ -14959,11 +14977,11 @@ export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: r
 export function reviewReuseReachReader(input: {
   plan: Plan;
   repoRoot: string;
-  readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts;
+  readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts | Promise<ReviewReuseReachFacts>;
   readTestImportClosure: ImportClosureRead | undefined;
 }): NonNullable<SweepDeps["readReviewReuseReach"]> {
   return async (pr, reviewedMergeBaseSha, currentMergeBaseSha) => {
-    const facts = input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
+    const facts = await input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
     // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
     // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.
