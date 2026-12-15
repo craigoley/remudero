@@ -115,6 +115,93 @@ test("W1-T16279: the selector still selects every suite it selected before the r
   }
 });
 
+test("W1-T16214: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...shadowInstanceInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  for (const edge of [...shadowInstanceEdges, "src/a.ts"]) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    // Before the repair, both recorded edges selected the CI regression in the floor;
+    // only its own changed-test edge selected it in narrow. The unrelated graph stays intact.
+    const priorFloor = [...input.pathReaders, ...input.recentFailures,
+      ...(edge === "src/a.ts" ? ["test/b.test.ts"] : [shadowInstanceEdges[1]])];
+    const priorNarrow = [...input.pathReaders, ...input.symbolSuites, ...input.recentFailures,
+      ...(edge === shadowInstanceEdges[1] ? [edge] : [])];
+    for (const suite of priorFloor) assert.ok(selection.suites.includes(suite), `${edge} lost ${suite}`);
+    for (const suite of priorNarrow) assert.ok(selection.narrow?.includes(suite), `${edge} lost narrow ${suite}`);
+    assert.deepEqual(selection.recentOnly, {
+      floor: input.recentFailures, narrow: input.recentFailures,
+    });
+  }
+});
+
+const shadowInstanceSuite = "test/shadow-instance-safety.test.ts";
+const shadowInstanceEdges = [
+  "src/lib/arm-auto-merge.ts",
+  "test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts",
+] as const;
+
+function shadowInstanceInput(): AffectedSuitesInput {
+  return {
+    files: new Map([...Object.entries(TREE), ...[shadowInstanceSuite, ...shadowInstanceEdges].map(
+      (file): [string, string] => [file, readFileSync(join(REPO_ROOT, file), "utf8")],
+    )]),
+    pathReaders: [],
+    symbolSuites: [],
+    packageRoot: REPO_ROOT,
+  };
+}
+
+test("W1-T16214: the selector covers the recorded suite for every recorded edge", () => {
+  const input = shadowInstanceInput();
+  for (const edge of shadowInstanceEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.narrow?.includes(shadowInstanceSuite), edge);
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).narrow?.includes(shadowInstanceSuite));
+});
+
+test("W1-T16214: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = shadowInstanceInput();
+  for (const edge of shadowInstanceEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const record = shadowRecord(selection, [shadowInstanceSuite], { [shadowInstanceSuite]: "failed" });
+    assert.equal(record.fullRun, false, edge);
+    assert.deepEqual(record.failures, [
+      { file: shadowInstanceSuite, floor: "selected", narrow: "selected", retry: "failed" },
+    ], edge);
+  }
+});
+
+test("W1-T16214: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...shadowInstanceInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  for (const edge of [...shadowInstanceEdges, "src/a.ts"]) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    // Before the repair, both recorded edges selected the CI regression in the floor;
+    // only its own changed-test edge selected it in narrow. The unrelated graph stays intact.
+    const priorFloor = [...input.pathReaders, ...input.recentFailures,
+      ...(edge === "src/a.ts" ? ["test/b.test.ts"] : [shadowInstanceEdges[1]])];
+    const priorNarrow = [...input.pathReaders, ...input.symbolSuites, ...input.recentFailures,
+      ...(edge === shadowInstanceEdges[1] ? [edge] : [])];
+    for (const suite of priorFloor) assert.ok(selection.suites.includes(suite), `${edge} lost ${suite}`);
+    for (const suite of priorNarrow) assert.ok(selection.narrow?.includes(suite), `${edge} lost narrow ${suite}`);
+    assert.deepEqual(selection.recentOnly, {
+      floor: input.recentFailures, narrow: input.recentFailures,
+    });
+  }
+});
+
 const issueGardenSuite = "test/a-managed-repo-runs-the-issue-garden-in-shadow.test.ts";
 const flowGardenSuite = "test/gardeners/the-flow-garden-runs-on-every-managed-repo-in-shadow.test.ts";
 const issueGardenEdges = [
