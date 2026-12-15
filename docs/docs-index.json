@@ -1202,6 +1202,12 @@
       "grepHint": "Review status writers"
     },
     {
+      "path": "docs/ripgrep-invocation.md",
+      "title": "Ripgrep invocation inside task workers",
+      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default; the empty root .ripgreprc has no effect.",
+      "grepHint": "Ripgrep invocation inside task workers"
+    },
+    {
       "path": "docs/security-merge-policy.md",
       "title": "Exact-head high/critical merge protection",
       "summary": "This is a staged, trusted metadata producer, not a claim that repository protection",
