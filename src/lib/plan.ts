@@ -143,6 +143,29 @@ function validateSymptomQuery(value: unknown, id: string): SymptomQuery | undefi
   return { pattern, direction };
 }
 
+/** A task's `ledger_evidence:`: the exact ledger steps its report measures and the trailing window, in whole days,
+ *  the daemon extracts for the worker before it starts (see lib/ledger-evidence.ts). */
+export interface LedgerEvidenceSpec {
+  steps: string[];
+  window_days: number;
+}
+
+const LEDGER_STEP_NAME = /^[A-Za-z0-9_.:-]+$/;
+
+function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec | undefined {
+  if (value === undefined) return undefined;
+  const refuse = (): never => {
+    throw new PlanError(`task ${id}: ledger_evidence requires steps (a non-empty list of exact ledger step names) and window_days (a positive whole number)`);
+  };
+  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse();
+  const { steps, window_days } = value as Record<string, unknown>;
+  if (!Array.isArray(steps) || steps.length === 0) refuse();
+  const names = steps as unknown[];
+  if (!names.every((step): step is string => typeof step === "string" && LEDGER_STEP_NAME.test(step))) refuse();
+  if (typeof window_days !== "number" || !Number.isInteger(window_days) || window_days < 1) refuse();
+  return { steps: [...new Set(names as string[])], window_days: window_days as number };
+}
+
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
  *  `moved_from: remudero@<40-hex public commit>`. */
 export const MOVED_FROM_VALUE = /^remudero@([0-9a-f]{40})$/;
@@ -165,6 +188,8 @@ export interface Task {
   plan_refs?: string[];
   goal?: string;
   symptom_query?: SymptomQuery;
+  /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
+  ledger_evidence?: LedgerEvidenceSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
@@ -960,6 +985,7 @@ export function parseTasksFromYaml(
       depends_on: Array.isArray(e.depends_on) ? (e.depends_on as string[]) : [],
       goal: typeof e.goal === "string" ? e.goal : undefined,
       symptom_query: validateSymptomQuery(e.symptom_query, id),
+      ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
       plan_refs: Array.isArray(e.plan_refs) ? (e.plan_refs as string[]) : undefined,
       ci_learning_prs: Array.isArray(e.ci_learning_prs)
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")

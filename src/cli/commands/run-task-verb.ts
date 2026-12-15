@@ -41,6 +41,7 @@ import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
 import { implementPromptParts, renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
+import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
 import type { Tier } from "../../lib/tier.js";
@@ -6242,6 +6243,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       },
       childBaseSha,
     });
+    // A task naming `ledger_evidence:` gets its rows extracted into the checkout before recon, since the worker cannot
+    // read the state directory. Shared by recon AND implement below, like the prerequisite block.
+    const ledgerEvidenceBlock = await prepareLedgerEvidenceBlock(task, { stateDir: dirname(ledgerPath), worktreePath, nowMs: systemClock.now() },
+      (step, fields) => log(step, fields));
     ctx.releasePlan?.();
     // impl-BP: recon uses the mount table (§9). Undefined model/effort leave the SDK defaults intact.
     // W1-T299: share this spawn closure with the bounded retry so its arguments cannot drift.
@@ -6266,7 +6271,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock),
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
+          withPrerequisiteOutcomes("", ledgerEvidenceBlock),
       });
 
     let recon: WorkerResult | undefined;
@@ -6515,7 +6521,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // manifest disagree with the prompt (see renderImplementPromptWithParts).
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
-      harnessOwnsGit, "", prerequisiteOutcomeBlock,
+      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock,
     );
     // This is an output-only contract, deliberately outside `# CONTEXT`; the provenance manifest
     // still hashes the exact prompt sent to the worker below. The companion anchor append keeps a
