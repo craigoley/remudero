@@ -1512,6 +1512,7 @@
     "typecheck.waited_for_worktree": "W1-T15169: a stderr line that one npm run typecheck waited for another of the same worktree, naming the holder pid and the wait; the lock itself decides, and nothing reads the line.",
     "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line.",
     "wipe_test.attempt_shadow": "W1-T15571: a shadow census of wipe-test attempt branches (measured, unmeasured, open PR) against the pair rows that name their run id; it drops nothing, and an operator reads it to see which attempts no pair measured.",
+    "wipetest.arm_pr_closed": "One row per wipe-test arm PR the pair closes (closed or failed, with the error). An operator reads it to see that no arm PR was left open in the sandbox.",
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
     "worker.flight_signal.error": "W1-T4049: a diagnostic that a live flight-signal predicate threw; the stream loop carries on, so nothing re-reads the row.",
     "worker.flight_signal.tripped": "W1-T4049: an observe-only mid-run trip of the repetition or error-loop predicate, once per run per predicate; nothing halts or decides on it until its trip precision is measured.",
