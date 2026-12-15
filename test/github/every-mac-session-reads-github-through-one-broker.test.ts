@@ -577,7 +577,7 @@ test("W1-T10279: the installer describes a per-account launchd agent and --dry-r
   assert.equal(dry.status, 0, dry.stderr);
   assert.match(dry.stdout, /<string>gh-broker<\/string>\s*<string>serve<\/string>/);
   assert.match(dry.stdout, /<key>KeepAlive<\/key><true\/>/);
-  assert.match(dry.stdout, /would run: launchctl bootstrap gui\//);
+  assert.match(dry.stdout, /would run: launchctl bootstrap user\//);
   assert.equal(existsSync(join(home, "Library/LaunchAgents/com.remudero.gh-read-broker.plist")), false, "a dry run writes nothing");
   assert.equal(existsSync(join(home, "Library")), false, "a dry run creates nothing under HOME");
   assert.equal(spawnSync("bash", [INSTALLER, "--rmd", "relative/rmd"], { encoding: "utf8", env }).status, 2);

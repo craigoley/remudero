@@ -97,7 +97,6 @@ const SERVE_SYNC_SPAWN_ROUTE_BASELINE: Readonly<Record<string, number>> = {
   extractReviewFindings: 1,
   fetchNewestPrReview: 1,
   fetchPrBodyViaGh: 1,
-  fetchPrDiffFilesViaGh: 1,
   fetchPrLifecycle: 1,
   fileLine: 1,
   fixRebaseMergeFactsFromRest: 2,
