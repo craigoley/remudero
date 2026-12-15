@@ -1160,6 +1160,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(healedTreeUnavailable) && healedTreeUnavailableEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(healedTreeUnavailable);
   }
+  const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
+  const moverRemovalEdges = [
+    "src/lib/ledger.ts",
+    "src/lib/plan-task-move.ts",
+    suitePath("test/plan/an-in-flight-catalog-move-that-stalls-is-reported.test.ts"),
+  ];
+  if (input.files.has(moverRemoval) && moverRemovalEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(moverRemoval);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
