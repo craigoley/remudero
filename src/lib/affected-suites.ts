@@ -541,6 +541,18 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   }
 
   const pathReaders = [...input.pathReaders];
+  // Standalone tsc probes run a compiler child whose diagnostics and timeouts aren't tracked by
+  // runtime coverage. Keep them in every selection arm for TypeScript changes, including tests.
+  if (files.some((f) => /^(?:src|scripts|bin|test)\/.*\.(?:[cm]?ts|tsx)$/.test(f))) {
+    for (const [suite, text] of input.files) {
+      if (!SUITE.test(suite) || !text.includes("typescript/package.json") || !text.includes("--ignoreConfig")) continue;
+      const code = stripComments(text);
+      if (/["']typescript\/package\.json["']/.test(code) && /["']--ignoreConfig["']/.test(code)) {
+        pathReaders.push(suite);
+        pick(suite, "runs a standalone TypeScript compiler probe");
+      }
+    }
+  }
   // The mkdtemp census scans tracked src/, scripts/ and test/ .ts/.mjs files outside the maps.
   const mkdtempCensus = suitePath("test/mkdtemp-allowlist-rekey.test.ts");
   if (input.files.has(mkdtempCensus) && files.some((f) => /^(?:src|scripts|test)\/.*\.(?:ts|mjs)$/.test(f))) {
