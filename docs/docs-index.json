@@ -872,6 +872,12 @@
       "grepHint": "W1-T10191 lifetime-pressure automate finding"
     },
     {
+      "path": "docs/forensics/w1-t15495-record-custody.md",
+      "title": "W1-T15495 record custody",
+      "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
+      "grepHint": "W1-T15495 record custody"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
