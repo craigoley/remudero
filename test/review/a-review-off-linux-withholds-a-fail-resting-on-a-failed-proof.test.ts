@@ -90,7 +90,8 @@ async function driveReview(t: TestContext, scenario: Scenario) {
   mkdirSync(join(root, "test/setup"), { recursive: true });
   writeFileSync(join(root, "test/setup/tmp-hygiene.ts"), "export {};\n");
   writeFileSync(join(root, "test/changed.test.ts"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n" +
-    "test('changed exists', () => assert.ok(true));\n");
+    "import { existsSync } from 'node:fs';\n" +
+    "test('changed exists', () => assert.ok(existsSync(new URL('../changed.ts', import.meta.url))));\n");
   // The proof fails the way a GNU-only script fails on macOS; it fails on every host here, so the fixture is deterministic.
   writeFileSync(join(root, "test/host-copies.test.ts"), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n" +
     "test('both copies left the host', () => assert.fail('stat: illegal option -- c; both copies left the host'));\n");
