@@ -45,6 +45,8 @@ import {
   mergedTreeGitStderr,
   mergedTreeUnread,
   planPrRefreshesFromLedger,
+  ownFilesRefreshCounts,
+  OWN_FILES_REFRESH_BOUND,
   planSafetyGitAsync,
   planSafetyGitSync,
   planRelPaths,
@@ -1280,6 +1282,9 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   /** W1-T9536 — why main's changes since the merge base refreshed a behind PR, and the files. */
   ownFilesCause?: "overlap" | "baseline" | "unread";
   mainChangedOwnFiles?: string[];
+  /** Past {@link OWN_FILES_REFRESH_BOUND}: the own-file refreshes already taken, and main's changes to
+   *  the PR's own files it merged past without another. */
+  ownFilesRefreshBound?: { refreshes: number; files: string[] };
   mergeabilityUnknownElapsedMs?: number;
   /** W1-T5748 — why a behind plan PR was safe to merge as-is. */
   planMergeSafe?: PlanMergeSafeBasis;
@@ -1522,7 +1527,8 @@ function* directMergePreflightSteps(
     if ("hold" in held) return { proceed: false, result: held.hold };
     return {
       proceed: true,
-      evidence: { ...baseEvidence, ...(planTouch !== undefined ? { planTouch } : {}), remedy: "direct-merge", ...judgeEvidence(held.judge) },
+      evidence: { ...baseEvidence, ...(planTouch !== undefined ? { planTouch } : {}), remedy: "direct-merge", ...judgeEvidence(held.judge),
+        ...boundEvidence(own.bound) },
     };
   } else if (planTouch !== undefined) {
     // W1-T5748: A PLAN PR WHOSE MERGED PLAN IS SAFE MERGES AS-IS. A refresh costs ~15 min of checks
@@ -1538,7 +1544,8 @@ function* directMergePreflightSteps(
         `automerge.plan_pr_merge_safe (W1-T5748): basis=${safety.basis} behind_by=${facts.behindBy} plan_touch=${planTouch}` +
           ` — merging the behind plan PR as-is: ${prUrl}`,
       );
-      return { proceed: true, evidence: { ...baseEvidence, planTouch, planMergeSafe: safety.basis, remedy: "direct-merge", ...judgeEvidence(held.judge) } };
+      return { proceed: true, evidence: { ...baseEvidence, planTouch, planMergeSafe: safety.basis, remedy: "direct-merge", ...judgeEvidence(held.judge),
+        ...boundEvidence(own.bound) } };
     }
     if (safety.action === "escalate") {
       const refreshedHeads = [...safety.heads, ...(observedHead !== undefined ? [observedHead] : [])];
@@ -1636,10 +1643,21 @@ function* ownFilesRefreshSteps(
   evidence: Partial<DirectMergePreflightEvidence> = {},
   context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
   readings?: OwnFilesReadings,
-): Steps<DirectMergePreflightDecision> {
+): Steps<OwnFilesDecision> {
   const ownReadings = readings ?? (deps.readOwnFiles ? yield* readOwnFilesOrError(prUrl, deps) : undefined);
-  const own = ownReadings === undefined ? undefined : mainChangedOwnFiles(ownReadings);
-  if (own === undefined) return { proceed: true };
+  let own = ownReadings === undefined ? undefined : mainChangedOwnFiles(ownReadings);
+  let bound: OwnFilesBound | undefined;
+  // A passed PR past the bound merges on its last refresh's checks instead of queueing every other PR on its files.
+  if (own?.cause === "overlap") {
+    const refreshes = ownFilesRefreshCounts(deps.ledgerLines?.() ?? []).get(prUrl) ?? 0;
+    if (refreshes >= OWN_FILES_REFRESH_BOUND) {
+      bound = { refreshes, files: own.files };
+      own = mainChangedOwnFiles(ownReadings, { pastOwnFilesBound: true });
+      deps.say(`automerge.own_files_refresh_bound_reached: ${refreshes} own-file refreshes taken (bound ${OWN_FILES_REFRESH_BOUND}); ` +
+        `main's change to ${bound.files.join(",")} no longer refreshes it${own === undefined ? "" : ` (still refreshed: ${own.cause})`}: ${prUrl}`);
+    }
+  }
+  if (own === undefined) return { proceed: true, ...(bound !== undefined ? { bound } : {}) };
   if (baseEvidence.priorHeadSha === undefined && deps.headSha) {
     try {
       baseEvidence = { ...baseEvidence, priorHeadSha: yield* step(() => deps.headSha!(prUrl)) };
@@ -1662,7 +1680,7 @@ function* behindOwnFilesSteps(
   evidence: Partial<DirectMergePreflightEvidence> = {},
   context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
   readings?: OwnFilesReadings,
-): Steps<DirectMergePreflightDecision> {
+): Steps<OwnFilesDecision> {
   if (facts.behindBy === 0) return { proceed: true };
   return yield* ownFilesRefreshSteps(prUrl, deps, baseEvidence, evidence, context, readings);
 }
@@ -1811,6 +1829,13 @@ function* ratchetCollisionSteps(
 function gitStderrEvidence(readings: PlanMergeSafetyReadings | undefined): Pick<DirectMergePreflightEvidence, "gitStderr"> {
   const gitStderr = mergedTreeGitStderr(readings);
   return gitStderr === undefined ? {} : { gitStderr };
+}
+
+type OwnFilesBound = NonNullable<DirectMergePreflightEvidence["ownFilesRefreshBound"]>;
+type OwnFilesDecision = { proceed: true; bound?: OwnFilesBound } | { proceed: false; result: ArmAttemptResult };
+
+function boundEvidence(bound: OwnFilesBound | undefined): Pick<DirectMergePreflightEvidence, "ownFilesRefreshBound"> {
+  return bound === undefined ? {} : { ownFilesRefreshBound: bound };
 }
 
 function ownFilesEvidence(
@@ -2862,6 +2887,9 @@ export function logArmAttribution(
         ...(directMergePreflight.refreshedHeads !== undefined ? { refreshed_heads: directMergePreflight.refreshedHeads } : {}),
         ...(directMergePreflight.ownFilesCause !== undefined ? { own_files_cause: directMergePreflight.ownFilesCause } : {}),
         ...(directMergePreflight.mainChangedOwnFiles !== undefined ? { main_changed_own_files: directMergePreflight.mainChangedOwnFiles } : {}),
+        ...(directMergePreflight.ownFilesRefreshBound !== undefined ? {
+          own_files_refresh_bound_reached: directMergePreflight.ownFilesRefreshBound.refreshes,
+          own_files_merged_past: directMergePreflight.ownFilesRefreshBound.files } : {}),
       }
     : {};
   // W1-T13698: the sweep's own ledger step, written for every lane that reaches this one attribution site.

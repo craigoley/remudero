@@ -149,7 +149,7 @@ import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs
 import { readSecurityMergeDecision } from "./code-scanning-merge-adapter.mjs";
 // @ts-expect-error — pure ESM argv mapping shared with the dependency-free producer.
 import { securityMetadataGhArgs } from "./security-metadata-gh-args.mjs";
-import { distanceRefreshCause, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
+import { distanceRefreshCause, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
 import { armedBodyNeedsGuard, rememberCleanArmedBody, type ClosingReferenceGuardResult } from "./closing-reference-guard.js";
 import { observeAdmissionDisposition } from "./action-executor.js";
 import { runIsolatedLocalMergeRoute, localMergeRouteForCheck, type IsolatedMergeRouteResult } from "./ci-parity.js";
@@ -16274,6 +16274,8 @@ export interface ArmedStalledPr {
     | "task-contract"; // W1-T3830
   /** W1-T5696: the main-side files that made a distance refresh worth its CI run and re-review. */
   matchingBaseFiles?: readonly string[];
+  /** Main changed a file this PR changed (or one its test names): the refresh {@link ownFilesRefreshCounts} counts. */
+  ownFilesOverlap?: true;
 }
 
 /** W1-T5696 — a distance past this many commits refreshes whatever the file facts say. BACKSTOP: the
@@ -16313,6 +16315,13 @@ export interface ReadyRefreshFacts {
   incidentHold?: boolean;
   spentHeads?: ReadonlySet<string>;
   readSource?: (pr: OpenPrView, path: string) => string | undefined;
+  /** Own-file refreshes per PR url ({@link ownFilesRefreshCounts}); a passed PR at the bound is not refreshed for them again. */
+  ownFilesRefreshes?: ReadonlyMap<string, number>;
+}
+
+/** A passed PR that already took {@link OWN_FILES_REFRESH_BOUND} own-file refreshes merges as-is past main's later changes to its files. */
+function pastOwnFilesBound(pr: OpenPrView, ready: ReadyRefreshFacts): boolean {
+  return checksGreenReviewSuccess(pr) && (ready.ownFilesRefreshes?.get(pr.prUrl) ?? 0) >= OWN_FILES_REFRESH_BOUND;
 }
 
 /** W1-T6022 — W1-T5696's overlap and baseline arms without the distance gate, plus one reach rule: a
@@ -16321,10 +16330,14 @@ function readyRefreshCause(
   pr: OpenPrView,
   base: BaseChangedFiles | undefined,
   readSource: ReadyRefreshFacts["readSource"],
-): { reason: "ready-overlap" | "ready-unknown" | undefined; files: string[] } {
-  const cause = distanceRefreshCause(0, pr.changedFiles, base, Infinity);
+  pastBound = false,
+): { reason: "ready-overlap" | "ready-unknown" | undefined; files: string[]; ownFiles?: true } {
+  const cause = distanceRefreshCause(0, pr.changedFiles, base, Infinity, { pastOwnFilesBound: pastBound });
   if (cause.reason === "distance-unknown") return { reason: "ready-unknown", files: [] };
+  // A baseline-only cause keeps the ready-overlap reason but is no own-file refresh (#22280 review).
+  if (cause.reason === "distance-overlap") return { reason: "ready-overlap", files: cause.files, ownFiles: true };
   if (cause.reason !== undefined) return { reason: "ready-overlap", files: cause.files };
+  if (pastBound) return { reason: undefined, files: [] };
   let unread = false;
   const reached = new Set<string>();
   for (const path of readSource ? (pr.changedFiles ?? []).filter((f) => /\.test\.[cm]?[jt]s$/.test(f)) : []) {
@@ -16335,7 +16348,7 @@ function readyRefreshCause(
       if (literals.some((l) => f === l || f.startsWith(l.endsWith("/") ? l : `${l}/`))) reached.add(f);
     }
   }
-  if (reached.size > 0) return { reason: "ready-overlap", files: [...reached] };
+  if (reached.size > 0) return { reason: "ready-overlap", files: [...reached], ownFiles: true };
   return { reason: unread ? "ready-unknown" : undefined, files: [] };
 }
 
@@ -16440,22 +16453,26 @@ export function openPrsBehindMain(
     // own files and every refresh-relevant path are untouched by main stays put.
     let reason: NonNullable<ArmedStalledPr["updateReason"]> = staleBlocked ? "stale-blocked" : "distance";
     let matching: string[] = [];
+    let ownFiles = false;
     if (readyBelowGate) {
       if (ready.incidentHold === true || ready.spentHeads?.has(`${pr.prNumber}@${pr.headSha}`)) continue;
-      const cause = readyRefreshCause(pr, baseChangedFilesByPr.get(pr.prNumber), ready.readSource);
+      const cause = readyRefreshCause(pr, baseChangedFilesByPr.get(pr.prNumber), ready.readSource, pastOwnFilesBound(pr, ready));
       if (cause.reason === undefined) continue;
       reason = cause.reason;
       matching = cause.files;
+      ownFiles = cause.ownFiles === true;
     } else if (!staleBlocked && baseChangedFilesByPr !== undefined) {
       const cause = distanceRefreshCause(
         behindBy,
         pr.changedFiles,
         baseChangedFilesByPr.get(pr.prNumber),
         policy.reviewWaitingBranchRefreshCeiling ?? DEFAULT_REVIEW_WAITING_BRANCH_REFRESH_CEILING,
+        { pastOwnFilesBound: pastOwnFilesBound(pr, ready) },
       );
       if (cause.reason === undefined) continue;
       reason = cause.reason;
       matching = cause.files;
+      ownFiles = cause.reason === "distance-overlap";
     }
     out.push({
       prNumber: pr.prNumber,
@@ -16465,6 +16482,7 @@ export function openPrsBehindMain(
       behindBy,
       updateReason: reason,
       ...(matching.length === 0 ? {} : { matchingBaseFiles: matching }),
+      ...(ownFiles ? { ownFilesOverlap: true as const } : {}),
     });
   }
   return out;
@@ -34760,6 +34778,7 @@ async function runSweepPinned(
         actionsIncidentHoldDecision(await readActionsIncident(), undefined, now) === "hold",
       spentHeads: spentRefreshHeads,
       readSource: deps.readPrFileSource,
+      ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
     };
     const taskContractAdvance = await readTaskContractAdvance(refreshPrs, deps, spentRefreshHeads);
     // W1-T5903: a behind-main candidate whose base requires a merge queue stands down; ONE
@@ -34853,6 +34872,7 @@ async function runSweepPinned(
       const updateReasonFields = {
         ...(target.updateReason === undefined ? {} : { update_reason: target.updateReason }),
         ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
+        ...(target.ownFilesOverlap === true ? { own_files_overlap: true } : {}),
       };
       // W1-T15400: the same live re-read the light pass makes, before the attempted row. A merged,
       // closed or moved target stands down; an unreadable read refreshes as before.
@@ -35216,7 +35236,7 @@ function readyOverlapCandidates(
   policy: SweepPolicy,
 ): ArmedStalledPr[] {
   const spentHeads = refreshSpentHeads(ledgerLines);
-  const facts: ReadyRefreshFacts = { spentHeads, readSource: deps.readPrFileSource };
+  const facts: ReadyRefreshFacts = { spentHeads, readSource: deps.readPrFileSource, ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines) };
   return openPrsBehindMain(openPrs, deps.behindMainByPr ?? new Map<number, number>(), policy, new Set(),
     deps.baseChangedFilesByPr, facts).filter((c) => c.updateReason === "ready-overlap");
 }
@@ -35385,6 +35405,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       head_sha: c.headSha, ...(c.behindBy === undefined ? {} : { behind_by: c.behindBy }),
       update_reason: c.updateReason,
       ...(c.matchingBaseFiles === undefined ? {} : { matching_base_files: c.matchingBaseFiles }),
+      ...(c.ownFilesOverlap === true ? { own_files_overlap: true } : {}),
       source: "light_pass",
     });
     const readLive = (selected: ArmedStalledPr) => readLiveBeforeRefresh(deps.readLiveState, byNumber.get(selected.prNumber)!);
