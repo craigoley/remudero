@@ -201,6 +201,8 @@ async function runOpsReview(t: TestContext, c: RunCase) {
   try {
     const verdict = await withLiveWritesAllowed(() => runReview(host, {
       owner: "acme", repo: "remudero", prUrl,
+      // W1-T16871: off Linux a FAIL resting on failed proofs is withheld; these cases assert the posted findings.
+      platform: "linux",
       task: { id: "W1-T15077X", ...(c.catalog === "ops" ? { catalog: "ops" as const } : {}), acceptance: [{ claim: "the change ships", proof: c.proof }] },
       report: RUN_REPORT, settingsFile: join(root, "settings.json"), config: { claudeBin: "/bin/true", root } as Config,
       log: (step: string, extra: Record<string, unknown> = {}) => {

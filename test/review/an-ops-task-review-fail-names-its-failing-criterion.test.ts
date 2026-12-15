@@ -101,6 +101,8 @@ function reviewOpsFail(): Promise<OpsFailRun> {
         reviewerCodeFreshness: () => ({ status: "unreadable", reason: "fixture has no deployment identity" }),
         readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
         runReview: async args => runReview(host, { ...args, reviewerCodeFreshness: undefined, spawnReviewer: true,
+          // W1-T16871: off Linux a FAIL resting on failed proofs is withheld; this suite asserts the posted FAIL.
+          platform: "linux",
           reviewerMount: { model: "sonnet", effort: "medium", maxTurns: 10, contextBudget: 120000 },
           reviewerSpawnWorker: async () => ({ sessionId: "ops-marks-reviewer",
             text: `REVIEW_VERDICT 1: PASS\nREVIEW_VERDICT 2: FAIL — ${reason}\nREVIEW_FINDING ${finding}`, blocks: [],
