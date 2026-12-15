@@ -23958,6 +23958,8 @@ export function restartInterruptibleDetachedActionCount(): number {
 interface ReviewRegistration {
   taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string;
   latePlanClassification?: true;
+  // W1-T16971: the mutex key this attempt claimed. A later view can name another one, since a body edit changes the key.
+  reviewKey?: string;
   // The runner can change cost without changing the lane that owns the review.
   memoryHighKind?: "restore" | "full-review";
 }
@@ -29088,6 +29090,7 @@ async function runSweepPinned(
       };
     }
     claimedReviewKeys.add(reviewKey);
+    registration.reviewKey = reviewKey;
     try {
       const freshLines = readLedger(deps.ledgerPath);
       const fresh = priorActionsFromLedger(freshLines, openPrs, deps.sampleLoad, now);
@@ -35983,7 +35986,11 @@ let lightPassPlanMergeOwner: symbol | undefined;
 const lightPassHeadKey = (pr: OpenPrView): string => `${pr.prNumber}@${pr.headSha}`;
 // W1-T11340: each reserved head's release (its pass's `releases` entry), and the in-process reviews a pass aborted.
 const lightPassHeadReleases = new Map<string, () => void>();
-const reclaimedInProcessReviews = new Map<string, Promise<void>>();
+const reclaimedInProcessReviews = new Map<string, ReclaimedInProcessReview>();
+/** An aborted review, the view it was aborted on, and what only it holds: its mutex key and its own head's release. */
+interface ReclaimedInProcessReview {
+  settled: Promise<void>; pr: OpenPrView; reviewKey?: string; releaseHead?: () => void;
+}
 export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
 
 /**
@@ -36005,13 +36012,26 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     lightPassHeadReleases.get(key)?.();
     lightPassReservedHeads.delete(key); // also a reservation with no release registered
   };
+  // W1-T16971: no later pass visits an aborted head that merged, closed or moved on, so a review still unsettled there is
+  // released here. This runs before the pass aborts or awaits anything, so every entry is an earlier pass's. A head only
+  // another pass holds is still in the whole open list.
+  const listedHeads = new Set(queuePrs.map(lightPassHeadKey));
+  for (const [key, aborted] of [...reclaimedInProcessReviews]) {
+    if (listedHeads.has(key) || !inFlightReviewRuns.has(aborted.settled)) continue;
+    reclaimedInProcessReviews.delete(key);
+    reclaimedOffListReviews.delete(aborted.settled); // an overlapping pass may have aborted it off the list too: one row
+    abandonInProcessReview(aborted.settled);
+    if (aborted.reviewKey !== undefined && !childWorkHoldsReviewKey(aborted.reviewKey)) inFlightReviewKeys.delete(aborted.reviewKey);
+    aborted.releaseHead?.();
+    record(aborted.pr, { outcome: "released-unsettled" });
+  }
   for (const pr of openPrs) {
     const key = lightPassHeadKey(pr);
     if (!lightPassReservedHeads.has(key)) { reclaimedInProcessReviews.delete(key); continue; }
     const aborted = reclaimedInProcessReviews.get(key);
     if (aborted !== undefined) {
       // Aborted a pass ago and still unsettled: free the head now. Its late post meets the pending-owner guard.
-      abandonInProcessReview(aborted);
+      abandonInProcessReview(aborted.settled);
       // W1-T513's review-key mutex releases only when an attempt settles; this one never did.
       inFlightReviewKeys.delete(reviewOutcomeKeyForPr(pr));
       freeHead(key);
@@ -36021,10 +36041,13 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     if (pr.reviewState !== "pending" || !reviewPendingIsStale(pr, policy, now)) continue;
     const stuck = abortInProcessReviewPastCeiling(pr.prNumber, ceilingMs, now);
     if (stuck === undefined) continue;
-    reclaimedInProcessReviews.set(key, stuck.settled);
+    // The abort finds its review by PR number, so the review may be an older head's: keep what that review itself holds.
+    const review = inFlightReviewRuns.get(stuck.settled);
+    reclaimedInProcessReviews.set(key, { settled: stuck.settled, pr, reviewKey: review?.reviewKey,
+      releaseHead: lightPassHeadReleases.get(`${pr.prNumber}@${review?.headSha}`) });
     record(pr, { outcome: "aborted", run_age_ms: stuck.ageMs });
     // The head frees when the REVIEW settles, not when its admitting pass finishes disposing of it.
-    void stuck.settled.then(() => { if (reclaimedInProcessReviews.get(key) === stuck.settled) freeHead(key); });
+    void stuck.settled.then(() => { if (reclaimedInProcessReviews.get(key)?.settled === stuck.settled) freeHead(key); });
     // One loop turn for an abort that settles at once, so this pass admits the freed head itself.
     await Promise.race([stuck.settled, new Promise<void>((resolve) => setImmediate(resolve))]);
   }
@@ -36065,7 +36088,7 @@ async function reclaimStuckOffListReviews(queuePrs: readonly OpenPrView[], deps:
   const [listedPr] = queuePrs;
   if (read === undefined || listedPr === undefined) return;
   const listed = new Set(queuePrs.map((pr) => pr.prNumber));
-  const abortedOnList = new Set(reclaimedInProcessReviews.values());
+  const abortedOnList = new Set([...reclaimedInProcessReviews.values()].map((aborted) => aborted.settled));
   const ceilingMs = policy.pendingCeilingMinutes * 60_000;
   for (const [settled, review] of [...inFlightReviewRuns]) {
     const prNumber = review.prNumber;
