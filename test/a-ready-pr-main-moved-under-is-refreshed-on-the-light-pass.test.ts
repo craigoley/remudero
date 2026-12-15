@@ -65,7 +65,7 @@ function harness(
   extra: {
     ledger?: Array<Record<string, unknown>>;
     status?: string;
-    mergeQueue?: () => boolean;
+    mergeQueue?: () => boolean | Promise<boolean>;
     updateBranch?: (target: ArmedStalledPr) => "updated" | Promise<"updated">;
   } = {},
 ) {
@@ -144,6 +144,13 @@ test("W1-T7214: an unreadable merge queue still refreshes the oldest ready overl
     ["sweep.update_branch.attempted", OLDER.prNumber, "light_pass"],
     ["sweep.update_branch.updated", OLDER.prNumber, "light_pass"],
   ]);
+});
+
+test("the light refresh awaits its merge-queue read and stands down on a queued base", async () => {
+  const queued = harness([OLDER], { mergeQueue: async () => true });
+  assert.equal(await queued.run(), undefined);
+  assert.deepEqual(queued.updated, []);
+  assert.equal(queued.rows.filter((r) => r.step === "sweep.update_branch.skipped_queue").length, 1);
 });
 
 test("W1-T7214: a rejected branch update records its error and releases the light refresh", async () => {
