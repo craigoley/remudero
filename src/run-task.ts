@@ -5582,8 +5582,9 @@ export async function fetchPrBodyViaGh(prUrl: string, gh: (args: string[]) => un
  * learns from a parsed `git diff`, read live instead since the fix rung calls this mid-strike, before anything re-fetches a diff blob. Injectable for the
  * same reason {@link fetchPrBodyViaGh} is (a unit test drives the pure logic without a subprocess).
  */
-export async function fetchPrDiffFilesViaGh(prUrl: string, gh: (args: string[]) => unknown = ghJson): Promise<string[]> {
-  const view = gh(["pr", "view", prUrl, "--json", "files"]) as { files?: { path: string }[] };
+export async function fetchPrDiffFilesViaGh(prUrl: string, gh: (args: string[]) => unknown = ghJsonAsync): Promise<string[]> {
+  // Awaited, so the daemon loop keeps turning while GitHub answers: the synchronous reader held it for its spawn and cadence sleep.
+  const view = await gh(["pr", "view", prUrl, "--json", "files"]) as { files?: { path: string }[] };
   return (view.files ?? []).map((f) => f.path);
 }
 
