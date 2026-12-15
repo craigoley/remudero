@@ -202,6 +202,67 @@ test("W1-T16214: the selector still selects every suite it selected before the r
   }
 });
 
+const reviewFlowSuite = "test/flow-awaiting-review-checks-green-review-never-posted.test.ts";
+const reviewFlowEdges = [
+  "src/lib/review-sticky-provider.ts",
+  "src/lib/reviewer-model-incidents.ts",
+  "src/lib/sweep.ts",
+  "src/lib/worker-provider.ts",
+  "src/lib/worker.ts",
+  "test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts",
+];
+
+function reviewFlowInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [reviewFlowSuite, "test/helpers/sweep-test.ts", ...reviewFlowEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16323: the selector covers the recorded suite for every recorded edge", () => {
+  const input = reviewFlowInput();
+  for (const edge of reviewFlowEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.narrow?.includes(reviewFlowSuite), edge);
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).narrow?.includes(reviewFlowSuite));
+});
+
+test("W1-T16323: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = reviewFlowInput();
+  for (const edge of reviewFlowEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [reviewFlowSuite], { [reviewFlowSuite]: "failed" });
+    assert.deepEqual(failures, [
+      { file: reviewFlowSuite, floor: "selected", narrow: "selected", retry: "failed" },
+    ], edge);
+  }
+});
+
+test("W1-T16323: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...reviewFlowInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  // The rule is inactive when its target is absent. All other selection arms still run.
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(reviewFlowSuite);
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, reviewFlowSuite])].sort();
+  for (const edge of reviewFlowEdges) {
+    const prior = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(prior.fullRun, false, edge);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(prior.narrow, edge);
+    assert.deepEqual(after.suites, withTarget(prior.suites), `${edge}: floor`);
+    assert.deepEqual(after.narrow, withTarget(prior.narrow), `${edge}: narrow`);
+  }
+});
+
 const issueGardenSuite = "test/a-managed-repo-runs-the-issue-garden-in-shadow.test.ts";
 const flowGardenSuite = "test/gardeners/the-flow-garden-runs-on-every-managed-repo-in-shadow.test.ts";
 const issueGardenEdges = [
