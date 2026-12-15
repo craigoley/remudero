@@ -1262,6 +1262,12 @@
       "grepHint": "Console views: `GET /v1/views/<name>`"
     },
     {
+      "path": "docs/w1-t14048-proof-title-comparison.md",
+      "title": "W1-T14048 acceptance proof and test title comparison",
+      "summary": "The repository-native ops-catalog lookup is unreadable in this worker environment;",
+      "grepHint": "W1-T14048 acceptance proof and test title comparison"
+    },
+    {
       "path": "docs/worker-mcp-isolation.md",
       "title": "Staged worker MCP isolation",
       "summary": "This policy is default off: no production caller supplies `mcpIsolation` today. It changes neither",
