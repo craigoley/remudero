@@ -3738,3 +3738,46 @@ from reviewing a demotion it does not describe.
 **Rollback:** remove the token from `evaluateGateMonotonic` and from the gardener's rationale. The
 gardener's demotions then read as stale again, and every gate stays REQUIRED, which is the safe
 direction.
+
+## 2026-12-15 — W1-T14273: learning lookup retains its payload identity
+
+Status: decided — retain the existing local identity; no runtime change.
+
+**W1-T11115-reuse:** do not substitute `learningContentIdentity` for `learningPayloadRevision`.
+The helper landed in [W1-T11115, PR #20041](https://github.com/craigoley/remudero/pull/20041)
+(merge `cc8a35a9d7fee291af4caa2d398f5dc648e5054d`, confirmed merged through the GitHub API).
+Its `lc1` digest identifies a selection/outcome intervention, whereas lookup must bind the exact
+fact and evidence returned from the selected store. These are different equality contracts.
+
+**W1-T11115-identity-helper-evidence:** the merged helper's own test,
+`W1-T11115: learning outcome revision identifies both selected and dropped source content` in
+`test/a-learning-is-credited-by-the-outcome-of-the-runs-it-reached.test.ts`, asserts that changing
+`evidence`, `src`, `subsystem` and citation metadata leaves the digest unchanged. It also asserts
+that changing selection fields such as `files`, `symbols`, `errorSignatures` or `layer` changes
+the digest. The installed implementation in `src/lib/learnings.ts::learningContentIdentity`
+hashes id, fact and admission/ranking fields, excludes evidence, and emits `lc1:<16 hex>`.
+This is observed merged behavior, not a forecast of a future helper.
+
+Lookup's merged contract is [W1-T11159, PR #20127](https://github.com/craigoley/remudero/pull/20127)
+(merge `86d115085ec79f45c1b258040ed186c57cc95acd`, also API-confirmed merged).
+`selected learning lookup refuses cross-layer substitution and evidence-only drift` in
+`test/a-worker-can-ask-for-a-rule.test.ts` changes only evidence in a selected store and observes
+`unavailable (drift)`. Reusing `lc1` alone would miss that edit. A human edit to a learning YAML
+file between selection and lookup supplies this input through the real corpus loader.
+
+Keep `learningPayloadRevision`'s full SHA-256 over JSON-framed `[fact, evidence ?? null]`, with
+store and slug bound separately by `SelectedLearningHandle`. The production path is
+`runTaskBody` → `computeMatchedLearningsForArm` → `selectedLearningHandle`, then
+`preparedLearnings.selectedLearnings` → `ruleLookup.learningLookup.selected` →
+`createWorkerRuleTool` → `resolveSelectedLearning`. Resolution rereads the selected store,
+checks current eligibility, and compares the payload revision before serving fact and evidence.
+The lookup suite also proves that quarantine and unreadability refuse delivery, unrelated edits
+preserve delivery, and masking and cross-layer boundaries remain enforced.
+
+**Validation:** reran the helper test named above and all four `selected learning lookup` tests
+at this checkout: 5 tests, 5 passed, 0 failed. Both acceptance markers were absent from GitHub's
+main `DECISIONS.md` before this entry was written.
+
+**Revisit / rollback:** reconsider reuse only if a shared helper explicitly supports lookup's
+fact-and-evidence equality contract and passes the existing lookup tests. Reversing this decision
+requires that evidence and a reviewed runtime change; the outcome digest's field set stays intact.
