@@ -2668,6 +2668,10 @@ jobs:
                 echo "coverage-ratchet: SUPERSEDED — this run measured ${RUN_HEAD_SHA}, the PR head is now ${CURRENT_HEAD}."
                 echo "  The newer head runs its own shards and is what merge gates on, so this cancelled"
                 echo "  run is a non-result rather than a failure. Not blocking."
+                # W1-T17008: written ONLY on this proven arm (a readable live head that differs from the one
+                # measured), so the artifact step below ends the obsolete run instead of demanding the shards
+                # its cancelled matrix never uploaded. An unchanged, unreadable or unasked head never sets it.
+                echo "superseded=true" >> "${GITHUB_OUTPUT:-/dev/null}"
                 exit 0
               fi
               if [ -z "$CURRENT_HEAD" ]; then
@@ -2737,7 +2741,16 @@ jobs:
         id: coverage-artifact
         env:
           NOT_APPLICABLE: ${{ steps.coverage-gate.outputs.not_applicable }}
+          SUPERSEDED: ${{ steps.coverage-gate.outputs.superseded }}
         run: |
+          if [ "${SUPERSEDED:-}" = "true" ]; then
+            # W1-T17008: the gate above proved a newer PR head; that head's own run is the one merge gates on.
+            echo "coverage-ratchet: SUPERSEDED (W1-T17008) — this run's head is obsolete, so its cancelled shards' artifacts are not required and no coverage is reported for it."
+            # Only a pull_request run reads a PR head, so only a pull_request run is ever proven superseded.
+            echo "event=pull_request" >> "$GITHUB_OUTPUT"
+            echo "class=SUPERSEDED" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "${NOT_APPLICABLE:-}" = "true" ]; then
             echo "coverage-ratchet: not applicable (W1-T11161) — the matrix was skipped for a PLAN_ONLY diff; no shard artifact is expected."
             echo "event=pull_request" >> "$GITHUB_OUTPUT"
