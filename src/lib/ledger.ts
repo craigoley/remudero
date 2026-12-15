@@ -36,7 +36,7 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows,
+  isMergedLedgerRow, isOpenPrReceiptRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -1179,6 +1179,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T1215: preserve attribution for arms that merged behind a refused verdict.
   // W1-T16859: retain the unreadable guard receipt and any later failed arm that ends its retry.
   "automerge.armed",
+  "automerge.direct_merge_updated", // W1-T17015: OWN_FILES_REFRESH_BOUND's count; see OPEN_PR_RECEIPT_STEPS (ledger-carry.ts).
+  "automerge.clean_status_direct_merge", // W1-T17015: a merge that settles W1-T17010's own-file hold.
   "automerge.arm_skipped",
   "automerge.arm_failed",
   "automerge.shared_commits_refused",
@@ -2613,6 +2615,10 @@ function rotateLedgerLocked(
   for (const p of candidates) {
     if (p.step === PARKED_PR_REMEDY_LEDGER_STEP && p.json?.outcome === "refused") {
       refusedRemedies.push(p);
+      continue;
+    }
+    if (p.json !== undefined && isOpenPrReceiptRow(p.json)) { // W1-T17015: no newest-N cap; carry prunes it at merge or close.
+      capped.push(p);
       continue;
     }
     const key = restartCycleQuotaKey(p, recordedRuns);
