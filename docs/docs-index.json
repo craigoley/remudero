@@ -1100,6 +1100,12 @@
       "grepHint": "Merge-queue canary rehearsal (W1-T7736)"
     },
     {
+      "path": "docs/recon/merged-projection-phase-seams.md",
+      "title": "Merged projection phase seams",
+      "summary": "The merged projection turns plan tasks, ledger rows, and PR evidence into a task-keyed status map used for dispatch eligibility.",
+      "grepHint": "Merged projection phase seams"
+    },
+    {
       "path": "docs/recon/openweight-inbox-draft-trial.md",
       "title": "The openweight inbox-draft trial, measured (W1-T3570)",
       "summary": "Measured 2026-09-30 from the fleet ledger union (`rmd ledger-grep inbox.dr`, deduplicated on",
