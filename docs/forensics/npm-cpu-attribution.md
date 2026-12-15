@@ -140,3 +140,17 @@ and reports unread/malformed/cold exclusions through callbacks. Its `since` filt
 the lower bound; rows still need an exclusive end-time filter. `auditLedgerUnion` deliberately
 excludes the live file, so using it alone would not establish complete coverage. Fields still
 absent from the export must remain explicitly unmeasured.
+
+## Follow-ups
+
+- research: Invocation inventory and run/review attribution are an evidence-availability class;
+  `test/ledger-union.test.ts` and `test/ledger/a-union-stream-answers-a-stored-rotation-unopened.test.ts`
+  cover reader behavior, but no test supplies this window's host rows, so no inventory can be
+  reconstructed here.
+- research: CPU attribution and its percentage are a missing process-metric class;
+  `test/review/dependency-seeds-provisioning.test.ts` covers seed outcomes, but no existing test
+  provides per-invocation npm CPU for this window.
+- research: Repository reuse counts are a dated-outcome extraction class;
+  `test/review/a-base-proof-tree-reuses-an-install-keyed-by-its-lockfile-instead-of-npm-ci.test.ts`
+  covers reuse behavior, but no existing test supplies the unavailable dated rows and checkout
+  mapping.
