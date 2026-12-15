@@ -422,6 +422,7 @@ const ROWS_AS_BEFORE: Record<string, string> = {
   "open-ratification-pr-batch": "1dfa99df38e7b5cd",
   "pr-body-patch": "e9f7db77f594c595",
   "sweep-close-superseded-pr": "0e43d646730a2660",
+  "wipe-test-close-arm-pr": "e043596878988d90",
   "sweep-ready-draft-pr": "2bb3e5584a8ab7e0",
   "sweep-ci-job-rerun": "8afd792e9abd1add",
   "worker-direct-merge-squash": "2e4305749768917b",
