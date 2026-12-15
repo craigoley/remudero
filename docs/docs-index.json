@@ -1154,6 +1154,12 @@
       "grepHint": "Run-child offer paths and ceilings"
     },
     {
+      "path": "docs/recon/scout-lane-task-structure.md",
+      "title": "Scout-lane task structure",
+      "summary": "The W1-T9269 and W1-T9271 shards in `plan/tasks.d/` use the same filing shape for two recurring ledger steps.",
+      "grepHint": "Scout-lane task structure"
+    },
+    {
       "path": "docs/recon/the-polled-404.md",
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
