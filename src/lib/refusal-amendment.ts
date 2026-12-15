@@ -371,6 +371,24 @@ export function refusalPointerAsRefused(pointer: string): string {
   return pointer.replace(REFUSAL_HOLD_RELEASED, "$1this task is held from dispatch until its record changes; an Architect must make the change above");
 }
 
+const REFUSAL_POINTER_CLASS = /the worker refused criterion \d+ \[([a-z-]+)\]/;
+
+/**
+ * W1-T16983: the refusal classes whose hold still stands in this shard. A run of pointers shares the one hold line that
+ * closes it, so the lines are read in order: a hold line makes its run live, and a released line drops its run. PURE.
+ */
+export function liveRefusalClasses(shardText: string): Set<string> {
+  const live = new Set<string>();
+  let run: string[] = [];
+  for (const line of shardText.split("\n")) {
+    const named = line.includes(REFUSAL_AMENDMENT_MARKER) ? REFUSAL_POINTER_CLASS.exec(line)?.[1] : undefined;
+    if (named !== undefined) run.push(named);
+    else if (line.search(REFUSAL_HOLD_LINE) === 0) { for (const held of run) live.add(held); run = []; }
+    else if (line.search(REFUSAL_HOLD_RELEASED) === 0) run = [];
+  }
+  return live;
+}
+
 /**
  * Insert `comment` as YAML comments directly above the `status:` line of `taskId`'s record, so the
  * pointer sits in the task without touching any criterion field. `undefined` when the record or its

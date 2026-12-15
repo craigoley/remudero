@@ -108,7 +108,7 @@ test("W1-T12938: installing the same commit again keeps the serving copy aside u
   const failed = install(w, source);
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /launchctl bootstrap failed: Bootstrap failed: 5: Input\/output error/);
-  assert.ok(failed.stderr.includes(`launchctl enable gui/${process.getuid?.()}/${LABEL}`), "an opaque bootstrap failure still names the enable command");
+  assert.ok(failed.stderr.includes(`launchctl enable user/${process.getuid?.()}/${LABEL}`), "an opaque bootstrap failure still names the enable command");
   assert.deepEqual(readdirSync(w.copies).sort(), ["current", sha].sort(), "the copy that was serving is back under its own name");
   assert.equal(agentProgram(w), join(w.copies, sha, "bin/rmd"));
   assert.equal(existsSync(join(w.copies, sha, "bin/rmd")), true);
@@ -121,7 +121,7 @@ test("W1-T12938: a service launchd holds disabled is named with the command that
   const refused = install(w, source);
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, new RegExp(`launchd has ${LABEL.replace(/\./g, "\\.")} DISABLED`));
-  assert.ok(refused.stderr.includes(`launchctl enable gui/${process.getuid?.()}/${LABEL}`), refused.stderr);
+  assert.ok(refused.stderr.includes(`launchctl enable user/${process.getuid?.()}/${LABEL}`), refused.stderr);
   assert.equal(existsSync(join(w.home, "Library")), false, "no copy, no agent file, no log directory");
   assert.deepEqual(launchctlCalls(w).map((c) => c.split(" ")[0]), ["print-disabled"], "the agent was never stopped or started");
 
