@@ -950,6 +950,12 @@
       "grepHint": "Forensics: src/lib/worker-home.ts"
     },
     {
+      "path": "docs/forensics/worker-unix-sockets.md",
+      "title": "Linux worker Unix socket measurement",
+      "summary": "On Linux the current worker settings and allowUnixSockets(TMPDIR) both refuse every Unix socket; allowAllUnixSockets(true) allows the bind and also lets a work…",
+      "grepHint": "Linux worker Unix socket measurement"
+    },
+    {
       "path": "docs/forensics/worker.md",
       "title": "`src/lib/worker.ts` — comment forensics",
       "summary": "Verbatim archive of the measured facts, incidents and design arguments that used to live in",
