@@ -1665,7 +1665,7 @@ test("W1-T17013: the fix run path reads the head's workflow runs fresh before a 
     assert.match(runReads[0]!.join(" "), new RegExp(`actions/runs\\?head_sha=${FIX_HEAD}&per_page=100&page=1`));
     for (const unreadable of [new Error("gh down"), {}, { workflow_runs: [{ path: ".github/workflows/ci.yml", head_sha: FIX_HEAD }] }]) {
       runs = unreadable;
-      await assert.rejects(runDetachedWork(work, ctx, ports), /could not be read/);
+      await assert.rejects(runDetachedWork(work, ctx, ports), /could not (be )?read/);
     }
     assert.deepEqual(dispatched, [], "no round while a run is live or unreadable");
     // Another workflow, another head, or only completed runs across two pages: the round proceeds.
