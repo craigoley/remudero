@@ -19072,10 +19072,34 @@ export async function lintPlanForReview(
     if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
     if (result.status === null) return { ran: false, reason: "lint-plan exited without a status" };
     const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/);
-    return planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
+    const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
+    return outcome.ran ? outcome : planLintUnreadable(outcome, result, options.log);
   } catch (e) {
     return { ran: false, reason: `lint-plan threw: ${String((e as Error).message).split("\n")[0]}` };
   }
+}
+
+/** W1-T11225: the ledger step that keeps what a lint child printed when it finished with no summary. */
+const PLAN_LINT_UNREADABLE_STEP = "review.plan_lint_unreadable";
+const PLAN_LINT_PRINTED_MAX = 160;
+
+/**
+ * W1-T11225 — A "COULD NOT RUN" LINT VERDICT CARRIES ITS OWN CAUSE. The child's output was captured and then discarded,
+ * so "lint-plan exited 1 with no summary" (wreckterra#6, remudero-site#359) named no cause anyone could read. Ledger the
+ * redacted, bounded tail under its own step, and end the reason with the last line the child printed, even when that line
+ * is the `### rmd lint-plan:` line the reason was read from. A child that printed nothing keeps its reason unchanged.
+ */
+function planLintUnreadable(
+  outcome: Extract<PlanLintOutcome, { ran: false }>,
+  result: CensusChildResult,
+  log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
+): PlanLintOutcome {
+  const tail = formatTail(result.stdout, result.stderr, 20, 2000);
+  log?.(PLAN_LINT_UNREADABLE_STEP, { exit_status: result.status, signal: result.signal ?? null, reason: outcome.reason, tail });
+  const last = tail.split("\n").filter((line) => line.trim() !== "").at(-1);
+  if (last === undefined) return outcome;
+  const printed = last.length > PLAN_LINT_PRINTED_MAX ? `${last.slice(0, PLAN_LINT_PRINTED_MAX - 1)}…` : last;
+  return { ...outcome, reason: `${outcome.reason}; it printed: ${printed}` };
 }
 
 /** The lint leads its own process group, so cancellation reaches its Git descendants too. No new timeout. */
@@ -43906,6 +43930,7 @@ import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
 } from "./lib/run-child-mode.js";
 import type { RunChildSpecOptions } from "./lib/run-child-contract.js";
+import { formatTail } from "./lib/proofExecutor.js";
 import { type BoardReviewItemsIo, type ClassifiedOpenPrView, type EscalationIntake, MAX_RETAINED_REMEDY_LINES, MERGED_PATHS_SCAN_LIMIT, type PlanFilingClassificationEvent, type PlanFilingClassificationSource, RETAINED_REMEDY_HEADER, REVIEW_CTX, type RawOpenPr, type RollupCheck, type StrikeRegime, type TickReadOptions, UNTASKED_REVIEW_BUDGET_USD, attachPostedGateIds, buildBehindMainByPr, buildBehindMainByPrAsync, buildCreditCandidates, buildEscalationReconcileCandidates, buildEscalationReconcileCandidatesAsync, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createTickReadProducer, creditIsReconcilable, currentStrikeRegimeFor, defaultBoardReviewItems, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, mergeLogEvidenceByRoot, openPrViewSteps, openPrsWithPostedIdsSteps, priorStrikesFor, readQuestionsNdjson, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, syncBoardReviewOpenPrs, unmetFromLedger, usesUntaskedReviewMetadata } from "./lib/tick-read-worker.js";
 export { hashInstallInputs, installHashMarkerPath };
 

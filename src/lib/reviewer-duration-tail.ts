@@ -65,15 +65,19 @@ export function reviewerDurationTail(
       typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? [{ ms, stopped: false }] : [];
   });
   const firstCompletion = calls.findIndex((call) => !call.stopped);
-  const durations = (firstCompletion < 0 ? [] : calls.slice(firstCompletion))
-    .slice(-REVIEWER_TAIL_RECENT_CALLS).map((call) => call.ms);
+  const window = (firstCompletion < 0 ? [] : calls.slice(firstCompletion)).slice(-REVIEWER_TAIL_RECENT_CALLS);
+  const durations = window.map((call) => call.ms);
   if (durations.length < MIN_POINTS) return undefined;
+  // W1-T16963: never below the window's second-longest completion (none with fewer than two), so a run is stopped only
+  // once it has outlasted all but one healthy review the bound was fit to. A stopped call never raises this floor.
+  const completions = window.flatMap((call) => call.stopped ? [] : [call.ms]).sort((a, b) => b - a);
+  const healthyFloor = completions.length < 2 ? 0 : completions[1]!;
   const center = median(durations);
   const noise = 1.4826 * median(durations.map((ms) => Math.abs(ms - center)));
   const logs = durations.map((ms) => Math.log(ms));
   const logCenter = median(logs);
   const logNoise = 1.4826 * median(logs.map((ln) => Math.abs(ln - logCenter)));
-  return Math.max(center + SIGNAL_SIGMAS * noise, center * Math.exp(SIGNAL_SIGMAS * logNoise));
+  return Math.max(center + SIGNAL_SIGMAS * noise, center * Math.exp(SIGNAL_SIGMAS * logNoise), healthyFloor);
 }
 
 /** PR-21708: the tail is blind to how large the reviewed change is, so a large PR overran it on every provider and held
