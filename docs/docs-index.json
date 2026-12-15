@@ -914,6 +914,12 @@
       "grepHint": "W1-T10191 lifetime-pressure automate finding"
     },
     {
+      "path": "docs/forensics/w1-t11043-record-location.md",
+      "title": "W1-T11043 record location",
+      "summary": "W1-T11043 moved from the public `remudero` catalog to the ops catalog.",
+      "grepHint": "W1-T11043 record location"
+    },
+    {
       "path": "docs/forensics/w1-t15495-record-custody.md",
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
@@ -1146,6 +1152,12 @@
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
       "grepHint": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)"
+    },
+    {
+      "path": "docs/recon/w1-t11038-record-location.md",
+      "title": "W1-T11038 record location",
+      "summary": "Outcome: private ops catalog. The record is in `craigoley/remudero-ops` at",
+      "grepHint": "W1-T11038 record location"
     },
     {
       "path": "docs/recon/w1-t14645-record-location.md",
