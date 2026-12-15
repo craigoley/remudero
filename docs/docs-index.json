@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/flow-gardener-whole-file-hang-2026-11.md",
+      "title": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)",
+      "summary": "The cold whole-file run passed all 11 tests inside the worker sandbox. The historical hang was not reproduced at the audited HEAD.",
+      "grepHint": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only report over origin/main at `3cc9c5a1c5` (W1-T15610). It covers every task that",
@@ -1106,6 +1112,12 @@
       "grepHint": "Merge-queue canary rehearsal (W1-T7736)"
     },
     {
+      "path": "docs/recon/merged-projection-phase-seams.md",
+      "title": "Merged projection phase seams",
+      "summary": "The merged projection turns plan tasks, ledger rows, and PR evidence into a task-keyed status map used for dispatch eligibility.",
+      "grepHint": "Merged projection phase seams"
+    },
+    {
       "path": "docs/recon/openweight-inbox-draft-trial.md",
       "title": "The openweight inbox-draft trial, measured (W1-T3570)",
       "summary": "Measured 2026-09-30 from the fleet ledger union (`rmd ledger-grep inbox.dr`, deduplicated on",
@@ -1212,6 +1224,12 @@
       "title": "What recycled the core container in October 2026",
       "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
       "grepHint": "What recycled the core container in October 2026"
+    },
+    {
+      "path": "docs/research/escalation-close-path.md",
+      "title": "Trace and document the existing escalation close path for sweep reuse",
+      "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
+      "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
       "path": "docs/research/model-evidence-program.md",
@@ -1350,6 +1368,12 @@
       "title": "Console views: `GET /v1/views/<name>`",
       "summary": "A view is one read per console surface, computed in core. The console renders it; it does not",
       "grepHint": "Console views: `GET /v1/views/<name>`"
+    },
+    {
+      "path": "docs/w1-t11060-record-location.md",
+      "title": "W1-T11060 follow-up record location",
+      "summary": "W1-T11060 has no task record under `plan/tasks.d/` or in `plan/tasks.yaml` in this checkout.",
+      "grepHint": "W1-T11060 follow-up record location"
     },
     {
       "path": "docs/w1-t14048-proof-title-comparison.md",
