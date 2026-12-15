@@ -88,7 +88,7 @@ async function review(t: TestContext, samples: Sample[],
     // Each pass is a fresh review of the same PR, head and input, reading the rows the earlier passes wrote.
     for (let pass = 0; pass < passes; pass++) {
     const runId = pass === 0 ? "duration-fixture" : `duration-fixture-${pass}`;
-    verdicts.push(await runReview({ owner: "acme", repo: "remudero", prUrl: PR_URL, task, report,
+    verdicts.push(await runReview({ owner: "acme", repo: "remudero", prUrl: PR_URL, task, report, platform: "linux",
       settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir, claudeBin: "/unused" } as never,
       requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath, runId,
       log: (step, fields = {}) => {
