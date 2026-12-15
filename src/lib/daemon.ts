@@ -3782,6 +3782,9 @@ interface InFlightTickerOwner {
    *  the reader a sweep hold keeps after its dispatch ended: that dispatch's pool had already drained to 0. */
   lanesInFlight?: () => number;
   ticker?: Promise<void>;
+  /** W1-T16908: the ONE ordinary light pass this ticker has running. Started, never awaited, so a pass that never settles
+   *  cannot hold the tick's restart, freshness, retrigger or heartbeat; a tick that finds it running starts none. */
+  lightPass?: Promise<void>;
   stop(generation: number): Promise<void>;
 }
 
@@ -4226,11 +4229,31 @@ function startInFlightTicker(
             });
             continue;
           }
-          try {
-            await deps.sweepLight?.(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined));
-          } catch (e) {
-            log("daemon.sweep_light.failed", { error: String((e as Error)?.message ?? e) });
+          if (!deps.sweepLight) {
+            // No light pass: keep the one microtask turn the inline `await deps.sweepLight?.()` gave this tick.
+            await Promise.resolve();
+            continue;
           }
+          const running = owner.lightPass;
+          if (running) {
+            log("daemon.sweep_light.held", { phase: owner.phase, reason: "pass_in_flight" });
+            await Promise.race([running, new Promise<void>((resolve) => setImmediate(resolve))]);
+            continue;
+          }
+          const pass = (async () => {
+            try {
+              await deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined));
+            } catch (e) {
+              log("daemon.sweep_light.failed", { error: String((e as Error)?.message ?? e) });
+            }
+          })();
+          owner.lightPass = pass;
+          void pass.finally(() => {
+            if (owner.lightPass === pass) owner.lightPass = undefined;
+          });
+          // A pass that settles within this turn of the event loop is still awaited, as before; one that waits on I/O is not,
+          // and either way the tick yields the event loop once, so a clock that resolves at once never spins it.
+          await Promise.race([pass, new Promise<void>((resolve) => setImmediate(resolve))]);
         }
       })()
     : undefined;
