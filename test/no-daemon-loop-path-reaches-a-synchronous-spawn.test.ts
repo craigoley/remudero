@@ -122,7 +122,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   fetchMergedCoverageArtifact: 4,
   fetchNewestPrReview: 1,
   fetchPrBodyViaGh: 1,
-  fetchPrDiffFilesViaGh: 1,
   fetchPrLifecycle: 1,
   fileLine: 1,
   filingRef: 1,

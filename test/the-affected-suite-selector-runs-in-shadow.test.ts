@@ -52,6 +52,93 @@ function input(changed: string[], over: Partial<AffectedSuitesInput> = {}): Affe
 }
 const select = (changed: string[], over: Partial<AffectedSuitesInput> = {}) => selectAffectedSuites(changed, input(changed, over));
 
+const draftFinalMessageSuite = "test/inbox/the-draft-lane-reads-one-final-message.test.ts";
+const draftFinalMessageEdges = [
+  "src/lib/plan.ts",
+  "test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts",
+] as const;
+
+function draftFinalMessageInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [draftFinalMessageSuite, ...draftFinalMessageEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16279: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = draftFinalMessageInput();
+  for (const edge of draftFinalMessageEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.narrow?.includes(draftFinalMessageSuite));
+      assert.ok(selection.suites.includes(draftFinalMessageSuite));
+    });
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).narrow?.includes(draftFinalMessageSuite));
+});
+
+test("W1-T16279: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = draftFinalMessageInput();
+  for (const edge of draftFinalMessageEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      const record = shadowRecord(selection, [draftFinalMessageSuite], { [draftFinalMessageSuite]: "failed" });
+      assert.equal(record.fullRun, false);
+      assert.deepEqual(record.failures, [
+        { file: draftFinalMessageSuite, floor: "selected", narrow: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T16279: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...draftFinalMessageInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  for (const edge of draftFinalMessageEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    // Both edges previously selected the plan suite in the floor; the narrow arm kept only
+    // the changed test plus the path-reader, symbol and recent-failure selections.
+    assert.deepEqual(selection.suites, [
+      draftFinalMessageEdges[1], ...input.pathReaders, ...input.recentFailures, draftFinalMessageSuite,
+    ].sort(), `${edge}: floor preserved`);
+    assert.deepEqual(selection.narrow, [
+      ...(edge === draftFinalMessageEdges[1] ? [edge] : []),
+      ...input.pathReaders, ...input.symbolSuites, ...input.recentFailures, draftFinalMessageSuite,
+    ].sort(), `${edge}: narrow preserved`);
+  }
+});
+
+test("W1-T16214: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...shadowInstanceInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  for (const edge of [...shadowInstanceEdges, "src/a.ts"]) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    // Before the repair, both recorded edges selected the CI regression in the floor;
+    // only its own changed-test edge selected it in narrow. The unrelated graph stays intact.
+    const priorFloor = [...input.pathReaders, ...input.recentFailures,
+      ...(edge === "src/a.ts" ? ["test/b.test.ts"] : [shadowInstanceEdges[1]])];
+    const priorNarrow = [...input.pathReaders, ...input.symbolSuites, ...input.recentFailures,
+      ...(edge === shadowInstanceEdges[1] ? [edge] : [])];
+    for (const suite of priorFloor) assert.ok(selection.suites.includes(suite), `${edge} lost ${suite}`);
+    for (const suite of priorNarrow) assert.ok(selection.narrow?.includes(suite), `${edge} lost narrow ${suite}`);
+    assert.deepEqual(selection.recentOnly, {
+      floor: input.recentFailures, narrow: input.recentFailures,
+    });
+  }
+});
+
 const shadowInstanceSuite = "test/shadow-instance-safety.test.ts";
 const shadowInstanceEdges = [
   "src/lib/arm-auto-merge.ts",
