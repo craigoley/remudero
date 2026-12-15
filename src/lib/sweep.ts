@@ -287,6 +287,7 @@ import {
   unknownReservationReads,
   proofConcludedNothing,
   resolveNameFilteredCandidatesAsync,
+  isPlanLintRetryEligible,
 } from "./review.js";
 import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
@@ -1725,8 +1726,9 @@ export interface BuildSweepEffectsDeps {
   plan: Plan;
   log: (step: string, extra?: Record<string, unknown>) => void;
   policy?: SweepPolicy;
+  /** W1-T16837: `planLintRetryHead` asks for W1-T11390's one retry of a plan filing's lint at that head. */
   reviewRunner?: (prNumber: number, isPlanFiling?: boolean, reviewAttemptId?: string, onPhase?: (phase: string) => void,
-    excludeProviders?: readonly WorkerProviderId[]) => Promise<number>;
+    excludeProviders?: readonly WorkerProviderId[], planLintRetryHead?: string) => Promise<number>;
   /** W1-T3798 — reuse/discrimination is an explicit mode, so the adapter can run the cheap
    *  deterministic path instead of silently treating both dispositions as a full review. */
   reviewReuseRunner?: (pr: ReviewDispatchPr, mode: ReviewDispatchMode, reviewAttemptId?: string, onPhase?: (phase: string) => void) => Promise<number>;
@@ -1886,6 +1888,17 @@ export interface BuildSweepEffectsDeps {
 }
 
 export const FULL_REVIEW_FALLBACK_PHASE = "full-review-fallback";
+
+/**
+ * W1-T16837: the newest review.posted row of the pull request judged its current head, and W1-T11390's predicate accepts
+ * that verdict: a plan-only failure whose only cause is a lint-plan that printed no summary. PURE.
+ */
+function planLintRetryEligibleAtHead(pr: Pick<OpenPrView, "prUrl" | "headSha">, ledger: readonly Record<string, unknown>[]): boolean {
+  const posted = ledger.findLast(row => row.step === "review.posted" && row.pr_url === pr.prUrl);
+  const verdict = posted?.decision_verdict as ReviewVerdict | undefined;
+  return posted?.head_sha === pr.headSha && typeof verdict === "object" && verdict !== null &&
+    isPlanLintRetryEligible({ state: verdict.state, verdict });
+}
 
 export type ReviewDispatchMode =
   | { kind: "full-review" }
@@ -3311,13 +3324,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // survives the positional-parameters-to-one-deps-object collapse verbatim — the sweep's
   // post-review lane still routes through reviewCommand, and nothing but `deps.reviewRunner`
   // can override it.
-  let reviewRunner: NonNullable<BuildSweepEffectsDeps["reviewRunner"]> = (prNumber, isPlanFiling, reviewAttemptId, onPhase, excludeProviders) =>
+  let reviewRunner: NonNullable<BuildSweepEffectsDeps["reviewRunner"]> = (prNumber, isPlanFiling, reviewAttemptId, onPhase, excludeProviders,
+    planLintRetryHead) =>
     reviewCommandImpl(String(prNumber), ["--repo", repo], {
       executionMode: "semantic",
       planOnlyFiling: isPlanFiling,
       ...(reviewAttemptId === undefined ? {} : { reviewAttemptId }),
       ...(onPhase === undefined ? {} : { onPhase }),
       ...(excludeProviders === undefined ? {} : { excludeProviders: [...excludeProviders] }),
+      ...(planLintRetryHead === undefined ? {} : { planLintRetryHead }),
     });
   if (deps.reviewRunner) reviewRunner = deps.reviewRunner;
 
@@ -6680,6 +6695,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T14344 (the W1-T12200 rule): a NEW held task file follows the switch for kind task, read on each call; an edit
       // stays in the repository that holds its file (readTaskShard).
       resolveTaskDestination: () => resolvePlanDestination("task", join(config.root, "state"), publicTaskRepository),
+      // W1-T16837: the ordinary review path W1-T11390's --plan-lint-retry uses; its retry row records what it decided.
+      retryPlanLint: async (pr) => {
+        await reviewRunner(pr.prNumber, true, undefined, undefined, undefined, pr.headSha);
+      },
       readTaskShard: async (taskId) => {
         const resolved = await taskFileRepository(taskId, (reloadPlanForFix() ?? plan).byId);
         const unknownCatalog = resolved.outcome === "resolved" && resolved.task === undefined &&
@@ -31075,7 +31094,7 @@ async function runSweepPinned(
         : designHoldCoverage(terminalDesignHold?.producer);
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         ...(designQuestion === undefined ? {} : { designQuestion }), ...(designCoverage === undefined ? {} : { designCoverage }),
-        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER },
+        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines) },
       ledgerLines, deps.parkedPr);
       const holdCause = standDownHold === undefined ? undefined : "open-escalation";
       const cause = designQuestion !== undefined ? "needs-design" : pr.isPlanFiling === true ? "plan-gate"
@@ -31117,7 +31136,8 @@ async function runSweepPinned(
     const remedyInsteadOfEscalation = async (cause: string): Promise<string | undefined> => {
       if (!deps.parkedPr || deps.dryRun) return undefined;
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
-        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, deps.parkedPr);
+        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines) },
+      ledgerLines, deps.parkedPr);
       // W1-T15108: while the hold's one main adoption is deferred, this rung takes no close-and-rebuild either.
       const decision = designAdoptionDeferred ? parkedPrRemedy(facts, ["close-and-rebuild"]) : parkedPrRemedy(facts);
       if (decision === undefined) return undefined;
