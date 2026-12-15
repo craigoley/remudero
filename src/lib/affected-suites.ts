@@ -1044,6 +1044,19 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(crossProviderReview);
   }
+  // W1-T16323: keep the review-admission flow suite on the edges missed by the coverage shadow.
+  const reviewFlow = suitePath("test/flow-awaiting-review-checks-green-review-never-posted.test.ts");
+  const reviewFlowEdges = [
+    "src/lib/review-sticky-provider.ts",
+    "src/lib/reviewer-model-incidents.ts",
+    "src/lib/sweep.ts",
+    "src/lib/worker-provider.ts",
+    "src/lib/worker.ts",
+    suitePath("test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts"),
+  ];
+  if (input.files.has(reviewFlow) && reviewFlowEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(reviewFlow);
+  }
   // W1-T16231: coverage run 47653127259 missed the staleness clock scan and its retry did not recover.
   // Keep its regression suite selected for each recorded review-path edge.
   const stalenessClockScan = suitePath("test/ci/gates/every-fixture-the-staleness-scan-listed-ages-from-the-clock.test.ts");
@@ -1252,6 +1265,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(moverRemoval) && moverRemovalEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(moverRemoval);
+  }
+  // W1-T16279: keep the draft final-message regression selected for both recorded plan edges.
+  const draftFinalMessage = suitePath("test/inbox/the-draft-lane-reads-one-final-message.test.ts");
+  const draftFinalMessageEdges = [
+    "src/lib/plan.ts",
+    suitePath("test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts"),
+  ];
+  if (input.files.has(draftFinalMessage) && draftFinalMessageEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(draftFinalMessage);
   }
   const shadowInstanceSafety = suitePath("test/shadow-instance-safety.test.ts");
   const shadowInstanceSafetyEdges = [
