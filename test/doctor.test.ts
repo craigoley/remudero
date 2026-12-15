@@ -48,8 +48,13 @@ import {
   type Check,
   type WorktreeBaseRow,
 } from "../src/lib/doctor.js";
+import type { DoctorDeps } from "#src/lib/report-commands.js";
 
 const MIN = 60_000;
+
+/** The macOS services this suite runs with: none. Without it doctorCommand asks the machine's real launchctl, so an exit
+ *  code depends on whether that Mac has a login session (W1-T16986). The check has its own suite under test/deploy/. */
+const NO_MAC_SERVICES: DoctorDeps["launchd"] = { platform: "linux" };
 
 function aliveRow(phase: string, ts: string): Record<string, unknown> {
   return { step: "daemon.alive", phase, ts, poll_interval_ms: 300_000 };
@@ -595,6 +600,7 @@ test("doctor: the verb registration dispatches into the doctor module", async ()
     // on whether THIS host's node happens to match the repo's .nvmrc pin.
     readNvmrcVersion: () => process.versions.node,
     hostPieceExists: () => true,
+    launchd: NO_MAC_SERVICES,
   });
   assert.equal(code, 0, `a healthy local read exits 0; report:\n${lines.join("\n")}`);
   assert.match(lines.join("\n"), /^rmd doctor: OK/m, "the command printed the module's own report");
@@ -634,6 +640,7 @@ function doctorDoctorDeps(over: Record<string, unknown> = {}) {
     // Echo the running version back so the arm always reads a match, on any host.
     readNvmrcVersion: () => process.versions.node,
     hostPieceExists: () => true,
+    launchd: NO_MAC_SERVICES,
     ...over,
   };
 }

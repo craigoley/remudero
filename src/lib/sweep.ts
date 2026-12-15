@@ -14397,7 +14397,32 @@ export async function readMainHeldRebuilds(checkoutDir: string): Promise<HeldReb
   const monolith = rel(layout.planMonolith);
   const listing = await runGit(["ls-tree", "-r", "--name-only", ref, "--", monolith, `${rel(join(layout.planDir, "tasks.d"))}/`]);
   const paths = listing.split("\n").map(l => l.trim()).filter(l => l === monolith || /\.ya?ml$/.test(l));
-  return (await readBlobsAtRefAsync(runGit, ref, paths)).flatMap(heldRebuildsOfTaskText);
+  const texts = await readBlobsAtRefAsync(runGit, ref, paths);
+  // A parse is kept by the file's bytes for each checkout, so a later read of that checkout parses only the files that
+  // changed, and a pass that reads several checkouts keeps each one's parses.
+  const before = heldRebuildParses.get(checkoutDir);
+  const seen = new Map<string, HeldRebuild[]>();
+  const held = texts.flatMap((text) => {
+    const key = createHash("sha256").update(text).digest("hex");
+    let parsed = seen.get(key) ?? before?.get(key);
+    if (parsed === undefined) {
+      heldRebuildFileParses++;
+      parsed = heldRebuildsOfTaskText(text);
+    }
+    seen.set(key, parsed);
+    return parsed;
+  });
+  heldRebuildParses.set(checkoutDir, seen);
+  return held;
+}
+
+/** The held rebuilds of each task file read at the last {@link readMainHeldRebuilds} of a checkout, by the file's hash. */
+const heldRebuildParses = new Map<string, Map<string, HeldRebuild[]>>();
+let heldRebuildFileParses = 0;
+
+/** How many task files {@link readMainHeldRebuilds} has parsed in this process, so a test can see an unchanged file reused. */
+export function mainHeldRebuildFileParses(): number {
+  return heldRebuildFileParses;
 }
 
 /** W1-T13944: the held follow-ups of each task file read at the last {@link readMainHeldFollowUps}, by the file's hash. */
@@ -20094,6 +20119,9 @@ export interface SweepDeps {
    *  record `list_age_ms` against it; omitted, `list_age_ms` is null. */
   listReadStartedAtMs?: number;
   markPrelude?: FullPreludeTimer["mark"];
+  /** W1-T16879 — a light pass's reserved review's start timer, opened at its reservation. runReview marks its walk and
+   *  its claim on it and puts its wait on the `sweep.review_admitted` row. Omitted, that row is written as before. */
+  reviewStartTimer?: ReviewStartTimer;
   /** W1-T2752 — a SYNCHRONOUS, READ-ONLY admission read consulted immediately before
    *  `blocked-fixable` and `conflicted` invoke {@link dispatchFix}, never a replacement for either
    *  surface's own live-state/claim checks. `buildSweepEffects` supplies it from the SAME
@@ -26871,6 +26899,45 @@ export function createFullPreludeTimer(
     },
   };
   return timer;
+}
+
+/** W1-T16879 — a reserved light-pass review's way from its reservation to its `sweep.review_admitted` row, per stage. */
+interface ReviewStartTimer {
+  mark(stage: string): void;
+  /** Closes the last stage at the row's own time; the stages then sum to `reserved_to_start_ms`. */
+  finish(atMs: number): { reserved_to_start_ms: number; start_stages_ms: Record<string, number> };
+}
+
+/** W1-T16879 — opened at a review's reservation; it writes no row of its own: runReview puts it on its admitted row. */
+function openReviewStartTimer(clock: () => number): ReviewStartTimer {
+  let finishedAtMs: number | undefined;
+  let wait: ReturnType<ReviewStartTimer["finish"]> | undefined;
+  const timer = createFullPreludeTimer(({ elapsed_ms, stages }) => {
+    wait = { reserved_to_start_ms: elapsed_ms as number, start_stages_ms: stages as Record<string, number> };
+  }, () => finishedAtMs ?? clock());
+  return {
+    mark: (stage) => timer.mark(stage),
+    finish(atMs) {
+      finishedAtMs ??= atMs;
+      timer.mark("start_check");
+      timer.write(true);
+      return wait!;
+    },
+  };
+}
+
+/** W1-T16879 — the per-PR sweep seams of a reserved review: its prelude stages go to its start timer (never to a row),
+ *  and on to the caller's own prelude seam as before. */
+function reviewStartSeams(
+  timer: ReviewStartTimer, outer: SweepDeps["markPrelude"],
+): Pick<SweepDeps, "markPrelude" | "reviewStartTimer"> {
+  return {
+    markPrelude: (stage, walkStarts, fields) => {
+      timer.mark(stage);
+      outer?.(stage, walkStarts, fields);
+    },
+    reviewStartTimer: timer,
+  };
 }
 
 /** W1-T7736 — the head-ref prefix scripts/merge-queue-canary.mjs gives every replayed PR head. A replay PR
@@ -34400,7 +34467,11 @@ async function runSweepPinned(
     beforeStart = deps.beforeLightReviewStart): Promise<void> => {
     const jobDisposition: Disposition =
       job.mode.kind === "full-review" ? "post-review" : job.mode.kind === "reuse" ? "review-reused" : "discriminate-only";
+    // W1-T16879: a reserved light-pass review times its walk up to here, then its claim.
+    const startTimer = deps.reviewStartTimer;
+    startTimer?.mark("walk");
     const claim = await claimReview(job.reviewKey, job.pr, registration);
+    startTimer?.mark("claim");
     const reviewMode: ReviewDispatchMode = claim.ok && claim.restore !== undefined ? { kind: "restore", ...claim.restore } : job.mode;
     if (!claim.ok) {
       await finalizeDisposition(
@@ -34501,6 +34572,8 @@ async function runSweepPinned(
         surface: deps.repairAdmissionSurface ?? "full",
         expedited: reviewIsExpedited(job.pr),
         ...(Number.isNaN(queuedMs) ? {} : { queued_at: queuedAt, wait_ms: Math.max(0, admittedMs - queuedMs) }),
+        // W1-T16879: how long a reserved review waited from its reservation to this row, and in which stages.
+        ...startTimer?.finish(admittedMs),
         observation_version: 1,
       });
       if (deps.detachReviewWait) {
@@ -36541,6 +36614,9 @@ async function runSweepLightPassCore(
   // W1-T16878: each head's start (or release) clears its unstarted mark, set only when no flow plan governs the pass.
   const unstartedMarks = new Map<number, () => void>(flowShares !== undefined ? []
     : spawning.map((pr) => [pr.prNumber, markUnstartedReview(lightPassHeadKey(pr))]));
+  // W1-T16879: each reserved head times its way from this reservation to its review's start.
+  const reviewStartTimers = new Map(spawning.map((pr) =>
+    [pr.prNumber, openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()))]));
   // The eligible spawning-lane PRs this pass could not admit, in review order. A lane this pass frees
   // admits the next of them at once (`refillFreedLanes` below) instead of idling until another pass.
   const refillTail = selectReviewAdmissions(
@@ -36832,6 +36908,8 @@ async function runSweepLightPassCore(
           ? reviewDispatchModeFor(current, d).kind === "reuse" && baseActionable(d, current) : baseActionable(d, current);
         scopedDeps.reviewOutsideAdmissionBound = true;
       }
+      const startTimer = reviewStartTimers.get(pr.prNumber);
+      if (startTimer !== undefined) Object.assign(scopedDeps, reviewStartSeams(startTimer, deps.markPrelude));
       const planMergeTurn = planMergeSequence.get(pr.prNumber);
       if (planMergeTurn !== undefined) {
         // W1-T5901: the plan-merge owner preserves one-at-a-time merge-queue/safety behavior; a measured
@@ -36952,8 +37030,10 @@ async function runSweepLightPassCore(
   const append = deps.appendLine ?? appendLedger;
   const detachedRefills = new Set<string>();
   const refillDeps = (pr: OpenPrView, release: () => void,
-    beforeLightReviewStart?: SweepDeps["beforeLightReviewStart"], markStarted?: () => void): SweepDeps => ({
+    beforeLightReviewStart?: SweepDeps["beforeLightReviewStart"], markStarted?: () => void,
+    startTimer?: ReviewStartTimer): SweepDeps => ({
     ...deps,
+    ...(startTimer && reviewStartSeams(startTimer, deps.markPrelude)),
     listReadStartedAtMs: refillListReadStartedAtMs,
     beforeLightReviewStart,
     readOrdinaryReviewWidthAtLaunch,
@@ -37132,6 +37212,8 @@ async function runSweepLightPassCore(
     lightPassReservedHeads.add(key);
     refillTurn.add(key);
     const markStarted = refillAllocation === undefined ? markUnstartedReview(key) : undefined;
+    // W1-T16879: the refilled review times its way from this reservation to its start, its live head read first.
+    const startTimer = openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()));
     const reason = reviewExpediteReason(next);
     const releaseExpedite = reason === undefined ? undefined : reserveExpeditedReview(next);
     let released = false;
@@ -37164,6 +37246,7 @@ async function runSweepLightPassCore(
       // Not an erasing catch: the error text is carried into `skip`, which the skipped row records.
       skip = `live head unreadable (${String((error as Error)?.message ?? error)}) — left to the next pass`;
     }
+    startTimer.mark("head_read");
     if (skip !== undefined) {
       unreserve();
       append(deps.ledgerPath, { ...row, step: "sweep.review_refill.skipped", reason: skip });
@@ -37207,7 +37290,7 @@ async function runSweepLightPassCore(
       markStarted?.();
       return undefined;
     };
-    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted), policy).then(
+    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy).then(
       () => { if (!detachedRefills.has(key)) release(); },
       (error) => {
         release();

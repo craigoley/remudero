@@ -369,7 +369,7 @@ for (const mode of ["ops-pass", "ops-fail", "ops-fresh", "public-pass"] as const
         assert.deepEqual(args.task.files, ["src/marker.ts", privatePath]);
         assert.equal(args.task.risk, "high"); assert.equal(args.task.budget_usd, 0.37);
         assert.equal(args.task.design, design); assert.equal(args.task.acceptance?.[0]?.claim, claim);
-        return runReview(host, { ...args, reviewerCodeFreshness: mode === "ops-fresh" ? () => ({ status: "fresh", codeSha: "a".repeat(40), originMainSha: "a".repeat(40), advance: "none" }) : undefined,
+        return runReview(host, { ...args, platform: "linux", reviewerCodeFreshness: mode === "ops-fresh" ? () => ({ status: "fresh", codeSha: "a".repeat(40), originMainSha: "a".repeat(40), advance: "none" }) : undefined,
           // W1-T14235: a code pass publishes only on a semantic judgement that ran, so the review's reviewer runs on the
           // head snapshot and judges the one criterion with the floor (what is published is the subject here).
           spawnReviewer: true, reviewerMount: { model: "sonnet", effort: "medium", maxTurns: 10, contextBudget: 120000 },

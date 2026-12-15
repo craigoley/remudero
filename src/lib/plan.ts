@@ -143,10 +143,13 @@ function validateSymptomQuery(value: unknown, id: string): SymptomQuery | undefi
   return { pattern, direction };
 }
 
-/** A task's `ledger_evidence:`: the exact ledger steps its report measures and the trailing window, in whole days,
- *  the daemon extracts for the worker before it starts (see lib/ledger-evidence.ts). */
+/** A task's `ledger_evidence:`: the ledger rows its report measures and the trailing window, in whole days, the
+ *  daemon extracts for the worker before it starts (see lib/ledger-evidence.ts). Rows are selected by exact `steps`,
+ *  by a `step_pattern`, or both; W1-T16965 adds `run_ids`, which narrows the selection to rows that name those runs. */
 export interface LedgerEvidenceSpec {
   steps: string[];
+  step_pattern?: string;
+  run_ids?: string[];
   window_days: number;
 }
 
@@ -155,15 +158,30 @@ const LEDGER_STEP_NAME = /^[A-Za-z0-9_.:-]+$/;
 function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec | undefined {
   if (value === undefined) return undefined;
   const refuse = (): never => {
-    throw new PlanError(`task ${id}: ledger_evidence requires steps (a non-empty list of exact ledger step names) and window_days (a positive whole number)`);
+    throw new PlanError(`task ${id}: ledger_evidence requires steps (exact ledger step names), step_pattern (a regular expression) or run_ids, and window_days (a positive whole number)`);
   };
   if (value === null || typeof value !== "object" || Array.isArray(value)) refuse();
-  const { steps, window_days } = value as Record<string, unknown>;
-  if (!Array.isArray(steps) || steps.length === 0) refuse();
-  const names = steps as unknown[];
-  if (!names.every((step): step is string => typeof step === "string" && LEDGER_STEP_NAME.test(step))) refuse();
+  const { steps = [], step_pattern, run_ids, window_days } = value as Record<string, unknown>;
+  const names = (list: unknown): string[] => {
+    if (!Array.isArray(list) || !list.every((name): name is string => typeof name === "string" && LEDGER_STEP_NAME.test(name))) refuse();
+    return [...new Set(list as string[])];
+  };
+  const stepNames = names(steps);
+  const runIds = run_ids === undefined ? undefined : names(run_ids);
+  if (runIds !== undefined && runIds.length === 0) refuse();
+  if (step_pattern !== undefined) {
+    if (typeof step_pattern !== "string" || step_pattern === "") refuse();
+    try { new RegExp(step_pattern as string); }
+    catch (error) { throw new PlanError(`task ${id}: invalid ledger_evidence step_pattern: ${String(error)}`); }
+  }
+  if (stepNames.length === 0 && step_pattern === undefined && runIds === undefined) refuse();
   if (typeof window_days !== "number" || !Number.isInteger(window_days) || window_days < 1) refuse();
-  return { steps: [...new Set(names as string[])], window_days: window_days as number };
+  return {
+    steps: stepNames,
+    ...(step_pattern === undefined ? {} : { step_pattern: step_pattern as string }),
+    ...(runIds === undefined ? {} : { run_ids: runIds }),
+    window_days: window_days as number,
+  };
 }
 
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
