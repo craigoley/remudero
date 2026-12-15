@@ -21,7 +21,7 @@
 
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, parse } from "node:path";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { FIX_WORKER_START_STEP } from "./adaptive-wip.js";
@@ -366,7 +366,13 @@ export function publishFlowSnapshot(
       writeAtomic(target, content);
     });
     const read = opts.read ?? ((path: string) => readFileSync(path, "utf8"));
-    const historyPath = opts.historyPath ?? join(dirname(ledgerPath), FLOW_SNAPSHOT_HISTORY_FILE);
+    // W1-T16981: a ledger at the filesystem root (a test's "/unused") has no state directory, so nothing is published.
+    // As root, "/" exists and the history would land there; as any other user the write fails. Both now read the same.
+    const ledgerHome = dirname(ledgerPath);
+    if (opts.historyPath === undefined && ledgerHome === parse(ledgerHome).root) {
+      throw new Error(`the ledger ${ledgerPath} sits at the filesystem root: no state directory to hold a flow history`);
+    }
+    const historyPath = opts.historyPath ?? join(ledgerHome, FLOW_SNAPSHOT_HISTORY_FILE);
     let prior: FlowHistory;
     try {
       prior = parsedHistory(read(historyPath), now);
