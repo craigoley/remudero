@@ -113,9 +113,18 @@ export class UsageParseError extends Error {
  * boundary daemon.ts's own comment says must never fail open ("cannot-read-the-budget must never
  * render as proceed-as-if-unlimited"). Keeping the window with its reset recorded as absent is
  * strictly safer: the percentage — the only thing enforcement reads — survives intact.
+ *
+ * THE DAY TOKEN IS OPTIONAL TOO (W1-T16874). Since 2026-12-11 the CLI prints a `· day N of M`
+ * token between `used` and the reset clause:
+ *
+ *   Current week (all models): 7% used · day 1 of 7 · resets Dec 20, 5am (UTC)
+ *
+ * and every read threw `unparseable weekly (all models) window: …`. The same rule applies: this
+ * is widened at exactly that token — integers only, in that place — and the token is not stored.
+ * Any other text between `used` and the reset clause is still unparseable.
  */
 const WINDOW_TAIL =
-  /(\d+(?:\.\d+)?)%\s*used\s*(?:·\s*resets\s+(.+?)\s*(?:\(([^)]+)\))?)?\s*$/;
+  /(\d+(?:\.\d+)?)%\s*used\s*(?:·\s*day\s+\d+\s+of\s+\d+\s*)?(?:·\s*resets\s+(.+?)\s*(?:\(([^)]+)\))?)?\s*$/;
 
 const SESSION_LINE = /^\s*Current session:\s*(.+)$/im;
 const WEEKLY_LINE = /^\s*Current week\s*\(([^)]+)\):\s*(.+)$/gim;
