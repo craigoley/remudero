@@ -936,7 +936,7 @@ async function runT16967Lane(lane: T16967Lane, lints: (filedId: string) => PlanL
   return { ledger, workerCalls, lintCalls };
 }
 
-const LINT_UNAVAILABLE: PlanLintOutcome = { ran: false, reason: "lint-plan exited 1 with no summary" };
+const LINT_UNAVAILABLE: Extract<PlanLintOutcome, { ran: false }> = { ran: false, reason: "lint-plan exited 1 with no summary" };
 const LINT_CLEAN: PlanLintOutcome = { ran: true, label: "fixture changed-task lint", checked: 1, violations: [] };
 
 async function assertUnlintedRefusal(lane: T16967Lane): Promise<void> {
