@@ -219,6 +219,8 @@ export interface LandFeedbackResult {
     truncated: boolean;
   };
   keptForCheckout?: number;
+  /** W1-T16839: what the plan destination pass did with its checkout: moved it to origin/main, or left it and why. */
+  checkoutFollow?: CheckoutFollow;
   /** W1-T3561: report local feedback records behind main's §7B lifecycle; exclude them from
    *  `files` and the pushed tree, so they cannot ride into an armed auto-merge PR. */
   refused?: FeedbackRefusal[];
@@ -1398,6 +1400,8 @@ interface LandPendingOpts extends LandFeedbackOpts {
   reportAcknowledgement?: boolean;
   /** Only the named sweep drains the `stateRoot` queue, into the SAME tree and preflight. */
   drainQueue?: boolean;
+  /** W1-T16839: set by the plan destination pass only; its checkout follows origin/main before the queue is acknowledged. */
+  followMain?: boolean;
   /** W1-T5672: awaited forms of the network verbs, used only when an async driver runs the steps. */
   gitAsync?: GitExecAsync;
   ghAsync?: GhExecAsync;
@@ -1422,9 +1426,11 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
   let acknowledgement: LandFeedbackResult["acknowledgement"];
   const queueRoot = opts.drainQueue ? opts.stateRoot : undefined;
   let keptForCheckout = queueRoot === undefined ? undefined : 0;
+  let checkoutFollow: CheckoutFollow | undefined;
   const withAcknowledgement = (result: LandFeedbackResult): LandFeedbackResult => ({
     ...result,
     ...(keptForCheckout === undefined ? {} : { keptForCheckout }),
+    ...(checkoutFollow === undefined ? {} : { checkoutFollow }),
     ...(acknowledgement && opts.reportAcknowledgement ? { acknowledgement } : {}),
   });
 
@@ -1444,6 +1450,8 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
 
     yield* net.git(["fetch", "origin", "--quiet"]);
     acknowledgement = yield* acknowledgeLandedQueueCopies(root, kind, net);
+    // W1-T16839: after the copies main already holds are gone, so none of them blocks the move.
+    if (opts.followMain) checkoutFollow = yield* followOriginMain(net);
     if (queueRoot) keptForCheckout = yield* acknowledgeLandedFeedbackQueue(opts.servedRoot ?? root, queueRoot, net, opts.queueScope);
 
     // W1-T3561: new blobs stage, identical blobs skip; changed feedback records use the shared
@@ -1661,7 +1669,7 @@ async function sweepWithPlanDestination(
   const destination = planDestinationLandingOpts({ ...opts, servedRoot: named.checkoutDir, queueScope: toDestination }, named);
   const log = destination.log;
   await sweepFeedbackLandingAsync(named.checkoutDir, {
-    ...destination, ...(log === undefined ? {} : { log: (step, extra) => log(step, { ...extra, plan_destination: "destination" }) }),
+    ...destination, followMain: true, ...(log === undefined ? {} : { log: (step, extra) => log(step, { ...extra, plan_destination: "destination" }) }),
   });
   return result;
 }
@@ -1670,6 +1678,8 @@ export interface SweepFeedbackLandingAsyncOpts extends Omit<SweepFeedbackLanding
   planPrPreflight?: PlanPrPreflightAsyncFn;
   /** W1-T12203: set by the rungs only; the queued records this pass may drain. */
   queueScope?: ReadonlySet<string>;
+  /** W1-T16839: set by the plan destination pass only. */
+  followMain?: boolean;
   /** W1-T5672: the awaited form of `git` for the network verbs (fetch, ls-remote, push); defaults to an injected `git`, else a real child process. */
   gitAsync?: GitExecAsync;
   /** W1-T5672: the awaited form of `gh`; defaults to an injected `gh`, else the paced async transport. */
@@ -1686,7 +1696,7 @@ export async function sweepFeedbackLandingAsync(root: string, opts: SweepFeedbac
 
 function sweepLandingSteps(
   root: string,
-  opts: Omit<SweepFeedbackLandingOpts, "planPrPreflight"> & { gitAsync?: GitExecAsync; ghAsync?: GhExecAsync; queueScope?: ReadonlySet<string> },
+  opts: Omit<SweepFeedbackLandingOpts, "planPrPreflight"> & { gitAsync?: GitExecAsync; ghAsync?: GhExecAsync; queueScope?: ReadonlySet<string>; followMain?: boolean },
 ): LandingSteps {
   const { log, ...landOpts } = { ...opts, planPrPreflight: undefined };
   const git = landOpts.git ?? defaultGit(root);
@@ -1723,6 +1733,9 @@ function logLandingSweep(log: SweepFeedbackLandingOpts["log"], result: LandFeedb
     const leaseEvidence = result.leaseMoved ? { lease_moved: result.leaseMoved } : {};
     const carryEvidence = result.carry ? { carried: result.carry.carried, inherited_skipped: result.carry.inheritedSkipped } : {};
     const unchangedEvidence = result.unchangedSinceMainMoved ? { unchanged_since_main_moved: true } : {};
+    const follow = result.checkoutFollow;
+    const followEvidence = follow === undefined ? {}
+      : follow.moved ? { checkout_followed_from: follow.from, checkout_followed_to: follow.to } : { checkout_held_reason: follow.reason };
     const gitEvidence = {
       git_driver: meter.driver,
       git_calls: meter.calls,
@@ -1740,6 +1753,7 @@ function logLandingSweep(log: SweepFeedbackLandingOpts["log"], result: LandFeedb
         ...refusalEvidence,
         ...leaseEvidence,
         ...carryEvidence,
+        ...followEvidence,
         ...gitEvidence,
       });
     } else {
@@ -1757,6 +1771,7 @@ function logLandingSweep(log: SweepFeedbackLandingOpts["log"], result: LandFeedb
         ...leaseEvidence,
         ...carryEvidence,
         ...unchangedEvidence,
+        ...followEvidence,
         ...gitEvidence,
       });
     }
@@ -2366,6 +2381,45 @@ export function overlayQueuedFeedbackEntries<E extends { id: string; status: str
 function queuedFeedbackSources(stateRoot: string | undefined, scope?: ReadonlySet<string>): Array<[string, string]> {
   return stateRoot === undefined ? [] : queuedFeedbackLandings(stateRoot)
     .filter((rel) => scope === undefined || scope.has(rel)).map((rel) => [rel, join(feedbackPendingRoot(stateRoot), rel)]);
+}
+
+/** W1-T16839: what {@link followOriginMain} did. Absent when the checkout already sat at origin/main. */
+export type CheckoutFollow = { moved: true; from: string; to: string } | { moved: false; reason: string };
+
+/**
+ * W1-T16839: move the checkout to the fetched origin/main only when it is on main, has no change to a tracked file,
+ * and its HEAD is an ancestor of origin/main; otherwise leave it and say why. Untracked files do not hold it (a
+ * pending capture is one), and git refuses a fast-forward that would overwrite one, so none is ever lost.
+ */
+function* followOriginMain(net: LandingNet): Generator<LandingAsk, CheckoutFollow | undefined, AskReply> {
+  let branch: string;
+  try {
+    branch = (yield* net.git(["symbolic-ref", "--quiet", "--short", "HEAD"])).trim();
+  } catch {
+    return { moved: false, reason: "the checkout's HEAD is detached, not on main" };
+  }
+  if (branch !== "main") return { moved: false, reason: `the checkout is on ${branch}, not main` };
+  try {
+    if ((yield* net.git(["status", "--porcelain", "--untracked-files=no"])).trim() !== "") {
+      return { moved: false, reason: "the checkout has uncommitted changes to tracked files" };
+    }
+    const from = (yield* net.git(["rev-parse", "HEAD"])).trim();
+    const to = (yield* net.git(["rev-parse", "origin/main"])).trim();
+    if (from === to) return undefined;
+    try {
+      yield* net.git(["merge-base", "--is-ancestor", from, to]);
+    } catch {
+      return { moved: false, reason: "the checkout's main is not a fast-forward of origin/main" };
+    }
+    yield* net.git(["merge", "--ff-only", "--quiet", to]);
+    return { moved: true, from, to };
+  } catch (e) {
+    return { moved: false, reason: `git refused to move the checkout: ${firstLine(e)}` };
+  }
+}
+
+function firstLine(e: unknown): string {
+  return String((e as Error)?.message ?? e).split("\n").find((line) => line.trim() !== "")?.trim() ?? "unknown error";
 }
 
 /** Drop a landed queued record only once the served checkout holds the upstream bytes. */
