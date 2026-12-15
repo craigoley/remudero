@@ -1064,6 +1064,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // status.ts's plan-only credit refusal reads it once rotation stops carrying a merged PR's review rows.
   PLAN_ONLY_REVIEW_MARKER_STEP,
   "review.post_refused",
+  "review.capped_pass_held", // W1-T16614: a settled capped hold must not reopen its claim after rotation.
   // review.ts and sweep.ts need these receipts to settle claims retained by review.pending_posted.
   "review.stood_down",
   "review.replay_input",
