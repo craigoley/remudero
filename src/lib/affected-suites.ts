@@ -1044,6 +1044,20 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(crossProviderReview);
   }
+  // W1-T16324: a coverage shard miss in the review wait path was not recovered by its retry.
+  // Keep that regression suite selected for each recorded producer and consumer edge.
+  const greenPullRequestReview = suitePath("test/review/a-green-pull-request-waiting-for-review-starts-before-a-new-worker.test.ts");
+  const greenPullRequestReviewEdges = [
+    "src/lib/review-sticky-provider.ts",
+    "src/lib/reviewer-model-incidents.ts",
+    "src/lib/sweep.ts",
+    "src/lib/worker-provider.ts",
+    "src/lib/worker.ts",
+    suitePath("test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts"),
+  ];
+  if (input.files.has(greenPullRequestReview) && greenPullRequestReviewEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(greenPullRequestReview);
+  }
   // W1-T16231: coverage run 47653127259 missed the staleness clock scan and its retry did not recover.
   // Keep its regression suite selected for each recorded review-path edge.
   const stalenessClockScan = suitePath("test/ci/gates/every-fixture-the-staleness-scan-listed-ages-from-the-clock.test.ts");
