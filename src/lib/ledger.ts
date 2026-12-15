@@ -749,7 +749,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // second fix lane may claim a PR already under repair, so it is decision-relevant by the same
   // test that derives this set from its consumers -- not a log line nobody reads.
   "repair.lease_posted",
-  PARKED_PR_REMEDY_LEDGER_STEP, // W1-T13405: standDownHoldRemedied/openEscalationRelease/takeParkedPrRemedy; boundParkedPrRemedyRows carries the newest taken row per key.
+  PARKED_PR_REMEDY_LEDGER_STEP, // W1-T13405: standDownHoldRemedied/openEscalationRelease/takeParkedPrRemedy; boundParkedPrRemedyRows carries the newest row per outcome and key.
   "pr.opened",
   "pr.open_satisfied_by_main", // the backlog gardener retires the task from it; rotated away, a satisfied task is rebuilt.
   "pr.identity_trailer.started", // W1-T9055: a retried trailer commit on the same head reuses its started row; rotated away, it writes a second.
@@ -1678,10 +1678,12 @@ function boundParkedPrRemedyRows(rows: readonly ParsedLedgerLine[], order: reado
   const newest = new Map<string, ParsedLedgerLine>();
   for (const p of rows) {
     const j = p.json;
-    if (p.step !== PARKED_PR_REMEDY_LEDGER_STEP || !j || (j.outcome !== undefined && j.outcome !== "taken")) continue;
+    if (p.step !== PARKED_PR_REMEDY_LEDGER_STEP || !j ||
+        (j.outcome !== undefined && j.outcome !== "taken" && j.outcome !== "refused")) continue;
     const pr = rowPrNumber(j);
     if (pr !== undefined && (merged.has(pr) || (position.get(p) ?? Infinity) < (closedAt.get(pr) ?? -1))) continue;
-    newest.set(JSON.stringify([j.pr_number, j.head_sha, j.cause, j.remedy, j.review_input_digest ?? null]), p);
+    newest.set(JSON.stringify([j.pr_number, j.head_sha, j.cause, j.remedy,
+      j.review_input_digest ?? null, j.outcome === "refused"]), p);
   }
   const keep = new Set(newest.values());
   return rows.filter((p) => p.step !== PARKED_PR_REMEDY_LEDGER_STEP || keep.has(p));
@@ -2601,16 +2603,21 @@ function rotateLedgerLocked(
 
   // ── PASS 4: per-step count cap — the newest MAX_RETAINED_LINES_PER_STEP lines of every OTHER
   // decision/model-attribution step (review.posted: REVIEW_POSTED_RETAINED_ROWS), else unbounded.
-  // sweep.disposed and the health, deploy and render steps carry their own bound. ──────────────
+  // sweep.disposed, health, deploy, render and refused remedy rows carry their own bounds. ──────
   const byStep = new Map<string, ParsedLedgerLine[]>();
+  const refusedRemedies: ParsedLedgerLine[] = [];
+  const capped: ParsedLedgerLine[] = [];
   const recordedRuns = new Set(candidates.flatMap((p) => p.step === "review.recorded" && typeof p.json?.run_id === "string" ? [p.json.run_id] : []));
   for (const p of candidates) {
+    if (p.step === PARKED_PR_REMEDY_LEDGER_STEP && p.json?.outcome === "refused") {
+      refusedRemedies.push(p);
+      continue;
+    }
     const key = restartCycleQuotaKey(p, recordedRuns);
     const group = byStep.get(key) ?? [];
     group.push(p);
     byStep.set(key, group);
   }
-  const capped: ParsedLedgerLine[] = [];
   // W1-T12756: the heads a KEPT sweep.absent_repush row minted. Their first sweep.review_eligible
   // row is the key W1-T12534 reads, so the cap below keeps it (one extra row per kept repush row).
   const repushHeads = new Set<string>();
@@ -2682,10 +2689,12 @@ function rotateLedgerLocked(
   // and leave one pointer line naming the archive. Falsifier: test/ledger-rotation-convergence.test.ts. Why: the
   // core once exceeded the ceiling live (docs/forensics/ledger.md#rotateledger). ───────────────
   let shedCount = 0;
+  let shedPointerBytes = 0;
+  const targetBytes = Math.floor(ceilingBytes * 0.9);
   if (keptBytes + tailBytes >= ceilingBytes) {
     // Reserve room for the pointer line itself — sized against a worst-case shed_count
     // (6 digits) so the one estimate covers any real run without re-measuring per victim.
-    const pointerBytes = Buffer.byteLength(
+    shedPointerBytes = Buffer.byteLength(
       JSON.stringify({
         ts: nowIso,
         run_id: "ledger-rotation",
@@ -2699,14 +2708,13 @@ function rotateLedgerLocked(
     // Shed to a TARGET below the ceiling rather than to its edge, so the converged ledger has real
     // headroom — otherwise the very next append could put it straight back over. The invariant is
     // strictly enforced either way; this makes "converged" durable rather than a hair's-width pass.
-    const targetBytes = Math.floor(ceilingBytes * 0.9);
     const opsHoldsByBoot = new Map(keptCandidates.filter(p => p.step === OPS_CATALOG_HOLD_STEP).map(p => [p.json?.run_id, p]));
     const sheddable = keptCandidates.filter((p) => p.step !== OPS_CATALOG_HOLD_STEP && p.step !== "correction.provenance" &&
       !(p.step === "sweep.disposed" && p.json?.repeat_escalated === true));
     const byAge = sheddable.sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0));
     const stillKept = new Set(keptCandidates);
     for (const victim of byAge) {
-      if (keptBytes + tailBytes + pointerBytes < targetBytes) break;
+      if (keptBytes + tailBytes + shedPointerBytes < targetBytes) break;
       stillKept.delete(victim);
       keptBytes -= Buffer.byteLength(victim.raw + "\n", "utf8");
       shedCount++;
@@ -2719,6 +2727,23 @@ function rotateLedgerLocked(
     }
     keptCandidates = keptCandidates.filter((p) => stillKept.has(p));
     keptLines = keptCandidates.map((p) => p.raw);
+  }
+
+  if (refusedRemedies.length > 0) {
+    const survivorsWithRefusals = new Set(keptCandidates);
+    const target = shedCount > 0 ? targetBytes - shedPointerBytes : ceilingBytes;
+    let spareBytes = target - keptBytes - tailBytes;
+    for (const refusal of refusedRemedies.reverse()) {
+      const bytes = Buffer.byteLength(refusal.raw, "utf8") + 1;
+      if (bytes >= spareBytes) {
+        archivedLineCount++;
+        continue;
+      }
+      survivorsWithRefusals.add(refusal);
+      spareBytes -= bytes;
+    }
+    keptCandidates = originalOrder.filter(p => survivorsWithRefusals.has(p));
+    keptLines = keptCandidates.map(p => p.raw);
   }
 
   const blockerEpisodesAfter = blockerEpisodes(keptCandidates.map((p) => p.json ?? {}), isRecordedBlocker);

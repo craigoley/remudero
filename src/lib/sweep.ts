@@ -12991,6 +12991,25 @@ function opsScopeAmendmentRevision(
   return row && createHash("sha256").update(JSON.stringify([row.amendment_url, [...new Set(row.paths)].sort()])).digest("hex");
 }
 
+/** W1-T16835: the paths a failing review's merge-base scope refusal cites, when every one is already declared in the
+ *  task's current ops record. Review reads an ops task's scope at the PR merge base, so only a head that took main lets
+ *  it read that declaration; the revision keys the refresh to the cited paths, once per head. */
+function reviewScopeRefusalRevision(pr: OpenPrView, readCatalog: () => OpsCatalogShadowInput | undefined,
+  readPublicPlan: (() => Plan | undefined) | undefined): string | undefined {
+  if (pr.taskId === undefined || pr.reviewState !== "failure") return undefined;
+  const refusals = pr.unmetCriteria.filter(criterion => !criterion.met && typeof criterion.reason === "string" &&
+    criterion.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`));
+  const cited = [...new Set(refusals.flatMap(criterion => mergeBaseScopeQuotedPaths(criterion.reason)))].sort();
+  if (cited.length === 0) return undefined;
+  const publicPlan = readPublicPlan?.();
+  if (publicPlan === undefined || publicPlan.byId.has(pr.taskId)) return undefined;
+  const snapshot = readCatalog();
+  if (snapshot?.lastGood !== undefined) return undefined;
+  const files = snapshot?.plan?.byId.get(pr.taskId)?.files;
+  if (files === undefined || !cited.every(path => files.includes(path))) return undefined;
+  return createHash("sha256").update(JSON.stringify(["review-scope", pr.taskId, cited])).digest("hex");
+}
+
 /** One selected capability over the whole light snapshot; the generic fanout update port stays closed. */
 export async function lightPassHeadContractRefresh(
   prs: readonly OpenPrView[],
@@ -13019,19 +13038,25 @@ export async function lightPassHeadContractRefresh(
       .sort((a, b) => a.pr.prNumber - b.pr.prNumber)[0];
     if (selected === undefined) {
       // An ops amendment uses the slot only when the existing public selection has no pending refresh.
-      const ops = sweepTaskReaders.getStore()?.opsCatalogForContract;
+      const readers = sweepTaskReaders.getStore();
+      const ops = readers?.opsCatalogForContract;
       const updateBranch = deps.updateBranch;
-      const opsRevisionFor = (pr: OpenPrView) =>
-        opsScopeAmendmentRevision(lines, pr, () => readBoundOpsCatalog(ops, dirname(deps.ledgerPath)));
-      for (const candidate of [...prs].sort((a, b) => a.prNumber - b.prNumber)) {
-        const revision = opsRevisionFor(candidate);
-        if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision)) continue;
-        return {
-          readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
-          headContractOpsScopeRefreshFor: pr => pr.prNumber === candidate.prNumber && pr.headSha === candidate.headSha &&
-            pr.taskId === candidate.taskId
-            ? { revision, updateBranch, isCurrent: () => opsRevisionFor(pr) === revision } : undefined,
-        };
+      const readOps = () => readBoundOpsCatalog(ops, dirname(deps.ledgerPath));
+      const opsRevisionFor = (pr: OpenPrView) => opsScopeAmendmentRevision(lines, pr, readOps);
+      // W1-T16835: a fix-lane amendment row keeps its turn; a review refusal the current record answers comes after.
+      const reviewRevisionFor = (pr: OpenPrView) => reviewScopeRefusalRevision(pr, readOps, readers?.reloadPlanForFixImpl);
+      const sorted = [...prs].sort((a, b) => a.prNumber - b.prNumber);
+      for (const revisionFor of [opsRevisionFor, reviewRevisionFor]) {
+        for (const candidate of sorted) {
+          const revision = revisionFor(candidate);
+          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision)) continue;
+          return {
+            readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
+            headContractOpsScopeRefreshFor: pr => pr.prNumber === candidate.prNumber && pr.headSha === candidate.headSha &&
+              pr.taskId === candidate.taskId
+              ? { revision, updateBranch, isCurrent: () => revisionFor(pr) === revision } : undefined,
+          };
+        }
       }
       return {};
     }
@@ -23042,7 +23067,11 @@ export function gateScopeExceededPaths(pr: Pick<OpenPrView, "ciFailures">): stri
   if (gateRefusalClass(pr) !== SCOPE_EXCEEDED_GATE_REFUSAL) return [];
   const failure = (pr.ciFailures ?? []).find((f) => f.name === "acceptance-author-gate" &&
     AUTHOR_GATE_REFUSAL_LINE.exec(f.logTail ?? "")?.[1] === SCOPE_EXCEEDED_GATE_REFUSAL);
-  const message = AUTHOR_GATE_REFUSAL_LINE.exec(failure?.logTail ?? "")?.[2] ?? "";
+  return mergeBaseScopeQuotedPaths(AUTHOR_GATE_REFUSAL_LINE.exec(failure?.logTail ?? "")?.[2] ?? "");
+}
+
+/** The quoted path list a canonical-task-scope-exceeded message names after its merge-base scope phrase, in order. */
+function mergeBaseScopeQuotedPaths(message: string): string[] {
   const listed = message.split(/ outside its merge-base scope: /)[1] ?? "";
   const paths: string[] = [];
   for (const quoted of listed.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
@@ -35723,6 +35752,16 @@ export async function runLightPassRefreshAdmission(
 // selection time, before either pass can reach an asynchronous reviewer.
 let lightPassSpawningReservations = 0;
 const lightPassReservedHeads = new Set<string>();
+// W1-T16878: the reservations above made with no flow plan whose review has not yet passed its start check, keyed by
+// head. Each holds a token, so only its own reservation clears it. They hold no CPU slot until their start.
+const lightPassUnstartedReviews = new Map<string, symbol>();
+
+/** W1-T16878: marks a reservation unstarted; the returned call marks it started or released, once, and only its own mark. */
+function markUnstartedReview(key: string): () => void {
+  const token = Symbol(key);
+  lightPassUnstartedReviews.set(key, token);
+  return () => { if (lightPassUnstartedReviews.get(key) === token) lightPassUnstartedReviews.delete(key); };
+}
 const expeditedReviewReservations = new Map<symbol, string>();
 
 function reserveExpeditedReview(pr: OpenPrView): () => void {
@@ -36340,7 +36379,9 @@ async function runSweepLightPassCore(
   let ordinaryLightWidth: number | undefined;
   const policySemanticBound = effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass,
     flowShares?.review, width => { ordinaryLightWidth = width; }, (reason) => { passWidth = { reason }; });
-  const { bound: semanticBound, inFlight: reviewsInFlight } = reviewAdmissionBound(policySemanticBound, flowShares);
+  // W1-T16878: with no flow plan, a reservation charges its CPU slot from its start check, not from its selection.
+  const { bound: semanticBound, inFlight: reviewsInFlight } = reviewAdmissionBound(policySemanticBound, flowShares,
+    flowShares === undefined ? lightPassUnstartedReviews.size : 0);
   const expediteShare = reviewExpediteShare(policySemanticBound);
   let expeditedInFlight = expeditedReviewsInFlight();
   const unreserved = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
@@ -36372,6 +36413,9 @@ async function runSweepLightPassCore(
   planLaneReviewsInFlight += planFilings.length;
   for (const pr of [...spawning, ...planFilings]) lightPassReservedHeads.add(lightPassHeadKey(pr));
   const spawningHeads = new Map(spawning.map((pr) => [pr.prNumber, lightPassHeadKey(pr)]));
+  // W1-T16878: each head's start (or release) clears its unstarted mark, set only when no flow plan governs the pass.
+  const unstartedMarks = new Map<number, () => void>(flowShares !== undefined ? []
+    : spawning.map((pr) => [pr.prNumber, markUnstartedReview(lightPassHeadKey(pr))]));
   // The eligible spawning-lane PRs this pass could not admit, in review order. A lane this pass frees
   // admits the next of them at once (`refillFreedLanes` below) instead of idling until another pass.
   const refillTail = selectReviewAdmissions(
@@ -36389,6 +36433,8 @@ async function runSweepLightPassCore(
   ) => {
     // W1-T11149: a spawning (code) review's judge and posting phases leave the CPU bound for the provider bound.
     const phases = initial && spawningHeads.has(pr.prNumber) ? trackInProcessReviewPhase() : undefined;
+    // W1-T16878: a review that started under a flow slot passed no ordinary start check; it is started all the same.
+    if (initial) unstartedMarks.get(pr.prNumber)?.();
     try {
       const reviewStartedAtMs = performance.now();
       await basePostReview(pr, mode, attempt, (phase) => {
@@ -36491,18 +36537,20 @@ async function runSweepLightPassCore(
     return reviewAdmissionBound(readOrdinaryLightWidth(), undefined, unstarted);
   };
   const returnedToOrdinaryWidth = () => flowShares !== undefined && readSweepFlowShares(deps, policy) === undefined;
+  // W1-T16878: with no flow plan, every start charges only the reviews that already started, at the width this pass
+  // decided (with no flow share that is its ordinary width); a start never runs the width selector again.
+  const startRoom = () => reviewAdmissionBound(policySemanticBound, undefined, lightPassUnstartedReviews.size);
   const beforeLightReviewStart = (pr: OpenPrView, sharedSlot: boolean): string | undefined => {
     if (!spawningHeads.has(pr.prNumber)) return undefined;
-    if (flowShares !== undefined && !sharedSlot) {
-      const { bound, inFlight } = ordinaryReviewRoom();
-      if (bound === 0) {
-        // Keep the previous review order when a slot opens during this pass.
-        const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
-        refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
-        return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
-      }
+    const room = sharedSlot ? undefined : flowShares !== undefined ? ordinaryReviewRoom() : startRoom();
+    if (room !== undefined && room.bound === 0) {
+      // Keep the previous review order when a slot opens during this pass.
+      const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
+      refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
+      return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
     }
     startedSpawning.add(pr.prNumber);
+    unstartedMarks.get(pr.prNumber)?.();
   };
   for (const pr of [...spawning, ...planFilings]) {
     let released = false;
@@ -36517,6 +36565,7 @@ async function runSweepLightPassCore(
         lightPassSpawningReservations--;
         unsettledSpawning--;
         startedSpawning.delete(pr.prNumber);
+        unstartedMarks.get(pr.prNumber)?.();
       } else planLaneReviewsInFlight--;
       lightPassReservedHeads.delete(headKey);
       releaseReviewSlot();
@@ -36776,7 +36825,7 @@ async function runSweepLightPassCore(
   const append = deps.appendLine ?? appendLedger;
   const detachedRefills = new Set<string>();
   const refillDeps = (pr: OpenPrView, release: () => void,
-    beforeLightReviewStart?: SweepDeps["beforeLightReviewStart"]): SweepDeps => ({
+    beforeLightReviewStart?: SweepDeps["beforeLightReviewStart"], markStarted?: () => void): SweepDeps => ({
     ...deps,
     listReadStartedAtMs: refillListReadStartedAtMs,
     beforeLightReviewStart,
@@ -36788,11 +36837,14 @@ async function runSweepLightPassCore(
     repairAdmissionTelemetry: repairAdmission.snapshot,
     selectAdaptiveReviewWidth: undefined,
     claimFixAdmission,
-    postReview: passPostReview && ((review, mode, attempt, onPhase) =>
-      passPostReview(review, mode, attempt, (phase) => {
+    postReview: passPostReview && ((review, mode, attempt, onPhase) => {
+      // W1-T16878: a review that started under a flow slot passed no ordinary start check; it is started all the same.
+      markStarted?.();
+      return passPostReview(review, mode, attempt, (phase) => {
         if (phase === "posted") release();
         onPhase?.(phase);
-      }, false)),
+      }, false);
+    }),
     actionable: isReviewLaneDisposition,
     standDownReasonFor: (d) => (isReviewLaneDisposition(d) ? undefined : "deferred to full sweep (light pass)"),
     detachReviewWait: (work) => {
@@ -36905,6 +36957,14 @@ async function runSweepLightPassCore(
     waitForAnyLane();
     return false;
   };
+  // W1-T16878: the heads this refill turn reserved. They stay charged against the room the turn read, so one freed lane
+  // reserves at most its free slots, never the whole tail; other unstarted reservations hold no slot.
+  const refillTurn = new Set<string>();
+  const unstartedOutsideTurn = (): number => {
+    let count = 0;
+    for (const key of lightPassUnstartedReviews.keys()) if (!refillTurn.has(key)) count++;
+    return count;
+  };
   const admitOneRefill = async (): Promise<boolean> => {
     const epoch = lightPassRefillEpoch;
     const refillsClosed = (): boolean => lightPassRefillsClosed || epoch !== lightPassRefillEpoch;
@@ -36917,7 +36977,7 @@ async function runSweepLightPassCore(
     const freeAllocation = readSweepFlowShares(deps, policy, freeAt);
     const freeWidth = effectiveReviewWidth(deps, policy, Math.max(1, refillTail.length), freeAt,
       selectionLedgerLines, freeWorkers, memoryPass, freeAllocation?.review);
-    const free = reviewAdmissionBound(freeWidth, freeAllocation);
+    const free = reviewAdmissionBound(freeWidth, freeAllocation, freeAllocation === undefined ? unstartedOutsideTurn() : 0);
     if (free.bound === 0) return holdAtBoundZero(freeWidth, free.inFlight, freeWorkers);
     await refreshRefillTail();
     if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle()) return false;
@@ -36927,7 +36987,7 @@ async function runSweepLightPassCore(
     const refillAllocation = readSweepFlowShares(deps, policy, nowMs);
     const refillShare = refillAllocation?.review;
     const width = effectiveReviewWidth(deps, policy, refillTail.length, nowMs, selectionLedgerLines, activeWorkers, memoryPass, refillShare);
-    const { bound, inFlight } = reviewAdmissionBound(width, refillAllocation);
+    const { bound, inFlight } = reviewAdmissionBound(width, refillAllocation, refillAllocation === undefined ? unstartedOutsideTurn() : 0);
     if (bound === 0) return holdAtBoundZero(width, inFlight, activeWorkers);
     const share = reviewExpediteShare(width);
     const expeditedInFlight = expeditedReviewsInFlight();
@@ -36943,6 +37003,8 @@ async function runSweepLightPassCore(
     // Reserve before the first await, exactly as selection does, so no overlapping pass can race it.
     lightPassSpawningReservations++;
     lightPassReservedHeads.add(key);
+    refillTurn.add(key);
+    const markStarted = refillAllocation === undefined ? markUnstartedReview(key) : undefined;
     const reason = reviewExpediteReason(next);
     const releaseExpedite = reason === undefined ? undefined : reserveExpeditedReview(next);
     let released = false;
@@ -36952,6 +37014,7 @@ async function runSweepLightPassCore(
       releaseExpedite?.();
       if (lightPassHeadReleases.get(key) === release) lightPassHeadReleases.delete(key);
       lightPassSpawningReservations--;
+      markStarted?.();
       lightPassReservedHeads.delete(key);
       releaseReviewSlot();
       return true;
@@ -36995,20 +37058,29 @@ async function runSweepLightPassCore(
       throw error;
     }
     // The GitHub read and the per-PR sweep both yield. Recheck ordinary room at the actual
-    // start if the earlier refill selection used an allocation that no longer covers it.
-    const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = refillAllocation === undefined ? undefined
-      : (_pr, sharedSlot) => {
-        if (sharedSlot) return undefined;
-        const at = deps.now?.() ?? systemClock.now();
-        const active = (deps.readActiveWorkerCount ?? activeWorkerCount)();
-        const width = effectiveReviewWidth(deps, policy, refillTail.length + 1, at, selectionLedgerLines, active, memoryPass);
-        const { bound, inFlight } = reviewAdmissionBound(width, undefined, 1);
-        if (bound > 0) return undefined;
-        refilledHeads.delete(key);
-        refillTail.splice(index, 0, next);
-        return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
-      };
-    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom), policy).then(
+    // start if the earlier refill selection used an allocation that no longer covers it. W1-T16878: with no allocation,
+    // the selection charged no slot, so every start checks, at the width this refill was admitted at; it charges the
+    // reviews already started, not unstarted ones.
+    const ordinaryRoomAtStart = (): ReturnType<typeof reviewAdmissionBound> => {
+      if (refillAllocation === undefined) return reviewAdmissionBound(width, undefined, lightPassUnstartedReviews.size);
+      const at = deps.now?.() ?? systemClock.now();
+      const active = (deps.readActiveWorkerCount ?? activeWorkerCount)();
+      const ordinaryWidth = effectiveReviewWidth(deps, policy, refillTail.length + 1, at, selectionLedgerLines, active, memoryPass);
+      return reviewAdmissionBound(ordinaryWidth, undefined, 1);
+    };
+    const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = (_pr, sharedSlot) => {
+      if (!sharedSlot) {
+        const { bound, inFlight } = ordinaryRoomAtStart();
+        if (bound === 0) {
+          refilledHeads.delete(key);
+          refillTail.splice(index, 0, next);
+          return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+        }
+      }
+      markStarted?.();
+      return undefined;
+    };
+    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted), policy).then(
       () => { if (!detachedRefills.has(key)) release(); },
       (error) => {
         release();
@@ -37027,6 +37099,7 @@ async function runSweepLightPassCore(
     try {
       do {
         refillAgain = false;
+        refillTurn.clear();
         while (!lightPassRefillsClosed && await admitOneRefill());
       } while (refillAgain);
     } catch (error) {

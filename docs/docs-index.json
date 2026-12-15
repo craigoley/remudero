@@ -872,6 +872,12 @@
       "grepHint": "W1-T10191 lifetime-pressure automate finding"
     },
     {
+      "path": "docs/forensics/w1-t15495-record-custody.md",
+      "title": "W1-T15495 record custody",
+      "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
+      "grepHint": "W1-T15495 record custody"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
@@ -1122,6 +1128,12 @@
       "title": "CLAUDE.md headlines sorted by the stage that needs them",
       "summary": "Task: W1-T13725 (recon). Read at `eb79fd765d0ad4505aa2ebf6a29c3b1c1afed49f` (origin/main). Nothing was changed, filed or pushed.",
       "grepHint": "CLAUDE.md headlines sorted by the stage that needs them"
+    },
+    {
+      "path": "docs/research/codex-history-cross-instance-holds.md",
+      "title": "Another instance can hold the Codex history prune",
+      "summary": "YES: a running container from another instance holds the history prune when it",
+      "grepHint": "Another instance can hold the Codex history prune"
     },
     {
       "path": "docs/research/core-container-recycles.md",

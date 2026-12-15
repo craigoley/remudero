@@ -1,5 +1,8 @@
 {
   "thresholdMs": 5000,
+  "isolatedSlowFiles": [
+    "test/infra/the-fifteen-clock-drift-suites-pass-a-seven-day-shift.test.ts"
+  ],
   "files": {
     "test/a-backlog-edit-of-a-judged-machine-record-goes-back-to-the-judge.test.ts": 460,
     "test/a-backlog-gardener-prioritizes-or-retires-unprioritized-tasks.test.ts": 9900,
