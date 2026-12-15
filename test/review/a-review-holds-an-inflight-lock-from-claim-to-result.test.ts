@@ -65,6 +65,7 @@ async function drive(t: TestContext, reviewThrows = false, seed?: (reviewsDir: s
       withMaterialized: async (_path, _repo, run) => run(),
       buildBaseProof: () => ({ baseCheckoutDir: undefined, baseUnreadablePaths: new Set(), baseIsCheckout: false, addedTestFiles: new Set() }),
       postReviewPending: async () => { seen.push(["review.pending_posted", heldLocks().length]); return { posted: true }; },
+      arm: () => "armed",
       reviewerCodeFreshness: () => ({ status: "fresh", codeSha: head, originMainSha: head, advance: "none" }),
       readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
       runReview: async () => {
