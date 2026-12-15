@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { fetchPrDiffFilesViaGh } from "#src/run-task.js";
+import { fetchPrDiffFilesViaGh } from "#src/lib/pr-diff-files.js";
 
 test("the pull request changed-file read awaits its GitHub reader, so the daemon loop keeps turning while GitHub answers", async () => {
   const asked: string[][] = [];

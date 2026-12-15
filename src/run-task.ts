@@ -250,6 +250,7 @@ import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
 import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapplyPorts } from "./lib/fix-round-reapply.js";
 import { productionDispatchBreakJudge, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, jobRerunRefusal, requeuedCheckKeysFromLedger, withheldReviewRefusalRow,
   type JobRequeueOutcome } from "./lib/sweep.js";
+import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -5577,16 +5578,7 @@ export async function fetchPrBodyViaGh(prUrl: string, gh: (args: string[]) => un
   return view.body ?? "";
 }
 
-/**
- * W1-T307: fetch a PR's CURRENT changeset (file paths only) via gh — the same "what did this PR actually touch" fact {@link bodyContradictsDiff} otherwise
- * learns from a parsed `git diff`, read live instead since the fix rung calls this mid-strike, before anything re-fetches a diff blob. Injectable for the
- * same reason {@link fetchPrBodyViaGh} is (a unit test drives the pure logic without a subprocess).
- */
-export async function fetchPrDiffFilesViaGh(prUrl: string, gh: (args: string[]) => unknown = ghJsonAsync): Promise<string[]> {
-  // Awaited, so the daemon loop keeps turning while GitHub answers: the synchronous reader held it for its spawn and cadence sleep.
-  const view = await gh(["pr", "view", prUrl, "--json", "files"]) as { files?: { path: string }[] };
-  return (view.files ?? []).map((f) => f.path);
-}
+export { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
 
 /**
  * W1-T1031 — fetch THIS PR's ACTUAL changed-file list with per-file added/deleted line COUNTS, for the risk judge's {@link RiskJudgeChangeView}. The one
