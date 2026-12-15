@@ -230,14 +230,21 @@ const CLOSED_FEEDBACK_STATUS: FeedbackStatus = "rejected";
  *  {@link listFeedback}, the same store {@link stageFeedbackCaptureAsync} writes into. W1-T9615: given `stateRoot`, the
  *  records waiting in its landing queue count too, so a filing staged last pass is seen before it lands. */
 export function openIncidentFeedbackOrigins(root: string, stateRoot?: string): Set<string> {
-  const origins = new Set<string>();
+  return readIncidentFeedback(root, stateRoot).open;
+}
+
+/** W1-T14032: the one {@link listFeedback} walk (with the landing-queue overlay) a pass makes, read two ways: the open
+ *  `incident#` origins, and each `incident#` entry by id, so a pass can tell a rejected entry from no entry. */
+function readIncidentFeedback(root: string, stateRoot?: string): { open: Set<string>; byId: Map<string, FeedbackEntry> } {
+  const open = new Set<string>();
+  const byId = new Map<string, FeedbackEntry>();
   const entries = listFeedback(root);
   for (const entry of stateRoot === undefined ? entries : overlayQueuedFeedbackEntries(entries, stateRoot)) {
-    if (typeof entry.origin === "string" && entry.origin.startsWith("incident#") && entry.status !== CLOSED_FEEDBACK_STATUS) {
-      origins.add(entry.origin);
-    }
+    if (typeof entry.origin !== "string" || !entry.origin.startsWith("incident#")) continue;
+    byId.set(entry.id, entry);
+    if (entry.status !== CLOSED_FEEDBACK_STATUS) open.add(entry.origin);
   }
-  return origins;
+  return { open, byId };
 }
 
 /** The feedback id this lane files a fingerprint under. */
@@ -359,6 +366,61 @@ export function readSreLaneStore(stateDir: string): SreLaneStore {
     // dedupe above is the durable guard against a re-file, so nothing unsafe follows from this.
     return {};
   }
+}
+
+// ── a rejected fingerprint (W1-T14032) ───────────────────────────────────────────────────────
+
+/** The count each passed-over fingerprint was last declined at: written only with its `sre_lane.declined` row. */
+type SreLaneDeclinedStore = Record<string, { ts: string; count: number }>;
+
+function sreLaneDeclinedPath(stateDir: string): string {
+  return join(stateDir, "sre-lane-declined.json");
+}
+
+function readSreLaneDeclined(stateDir: string): SreLaneDeclinedStore {
+  const path = sreLaneDeclinedPath(stateDir);
+  if (!existsSync(path)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as SreLaneDeclinedStore;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    // deliberate: a torn memory costs one repeated sre_lane.declined row and nothing else; it never files or skips.
+    return {};
+  }
+}
+
+/**
+ * W1-T14032: the filing's pick, after the runbook step has had the top survivor. A rejected entry is a declined decision
+ * (CLOSED_FEEDBACK_STATUS), so its fingerprint survives the open skip, and filing it again only made the capture return
+ * the entry that already exists, rewrite the store and log `sre_lane.filed` while every lower-burning survivor waited.
+ * The walk is the pick's own, in the same burn order: `passOver` names the entry of a fingerprint whose entry is rejected
+ * and whose count has not doubled, and that fingerprint is passed over with no capture, no suspect-commit read and no
+ * store rewrite. It logs one `sre_lane.declined` row only when its count differs from the one it was last declined at.
+ * The first survivor not passed over is what the pass files, or `undefined` when none is left.
+ */
+async function declineRejectedIncident(input: {
+  evidence: readonly IncidentEvidence[];
+  isOpen: (fingerprint: string) => boolean | Promise<boolean>;
+  passOver: (fingerprint: string) => FeedbackEntry | undefined;
+  stateDir: string;
+  nowMs: number;
+  log: SreLaneInput["log"];
+}): Promise<IncidentEvidence | undefined> {
+  const byFingerprint = new Map(input.evidence.map((e) => [e.fingerprint, e]));
+  let declined: SreLaneDeclinedStore | undefined;
+  return runStepsAsync(worstOpenIncidentSteps(input.evidence, async (fp) => {
+    if (await input.isOpen(fp)) return true;
+    const entry = input.passOver(fp);
+    if (entry === undefined) return false;
+    const { count } = byFingerprint.get(fp)!;
+    declined ??= readSreLaneDeclined(input.stateDir);
+    if (declined[fp]?.count !== count) {
+      declined[fp] = { ts: fixedClock(input.nowMs).iso(), count };
+      writeAtomic(sreLaneDeclinedPath(input.stateDir), JSON.stringify(declined) + "\n");
+      input.log("sre_lane.declined", { fingerprint: fp, count, feedback_id: entry.id, status: entry.status });
+    }
+    return true;
+  }));
 }
 
 // ── the feedback body ────────────────────────────────────────────────────────────────────────
@@ -562,7 +624,8 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
   const runMatchingRunbook = deps.runbookPass;
   if (room <= 0 && !runMatchingRunbook) return { room };
 
-  const openOrigins = openIncidentFeedbackOrigins(deps.root, deps.landingStateRoot);
+  const feedback = readIncidentFeedback(deps.root, deps.landingStateRoot);
+  const openOrigins = feedback.open;
   const events = [...deps.readEvents()];
   // An injected or lagging incident reader may not yet see this pass's writes. Include each once.
   for (const row of flowRows) {
@@ -585,40 +648,50 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
   const byFingerprint = new Map(evidence.map((e) => [e.fingerprint, e]));
   const doubled = (fp: string) => interventionCountDoubled(byFingerprint.get(fp)!, store[fp]);
   // W1-T13368: the landed read is awaited, and one pass asks it once for a fingerprint.
-  const landedOpen = new Map<string, boolean>();
+  const landed = new Map<string, FeedbackEntry | null>();
   const landedIsOpen = async (fp: string): Promise<boolean> => {
-    if (!landedOpen.has(fp)) landedOpen.set(fp, landedEntryOpen(fp, await readLanded(incidentFeedbackId(fp))));
-    return landedOpen.get(fp)!;
+    if (!landed.has(fp)) landed.set(fp, await readLanded(incidentFeedbackId(fp)));
+    return landedEntryOpen(fp, landed.get(fp)!);
   };
-  const worst = await runStepsAsync(worstOpenIncidentSteps(evidence, (fp) => !doubled(fp) &&
-    (fingerprintAlreadyOpen(fp, openOrigins, deps.hasOpenTask) || landedIsOpen(fp))));
+  const isOpen = (fp: string) => !doubled(fp) && (fingerprintAlreadyOpen(fp, openOrigins, deps.hasOpenTask) || landedIsOpen(fp));
+  const worst = await runStepsAsync(worstOpenIncidentSteps(evidence, isOpen));
   if (!worst) return { room };
-  const refiled = doubled(worst.fingerprint);
 
   const runbook = runMatchingRunbook ? await runMatchingRunbook(worst) : undefined;
   if (room <= 0 || (runbook && !runbook.fileFeedback)) return { room, runbook };
 
-  const frameFiles = deps.framesFor(worst.fingerprint).map((f) => f.file);
-  const suspectPrs = suspectPullRequests(await deps.mergedPrsSince(worst.deployShas[0]), frameFiles);
-  const staged = await stageFeedbackCaptureAsync(deps.root, deps.landingStateRoot, {
-    raw: incidentFeedbackRaw(worst, admission.admitted.get(worst.fingerprint)!, suspectPrs),
-    origin: incidentFeedbackOrigin(worst.fingerprint),
-    // A re-filing is its own entry: the first one's id still names the filing that is open or accepted.
-    id: refiled ? `${incidentFeedbackId(worst.fingerprint)}-n${worst.count}` : incidentFeedbackId(worst.fingerprint),
+  // W1-T14032: the entry the capture would return (the checkout or its queue first, then origin/main), when rejected.
+  const rejectedEntry = (fp: string): FeedbackEntry | undefined => {
+    const entry = feedback.byId.get(incidentFeedbackId(fp)) ?? landed.get(fp);
+    return entry?.origin === incidentFeedbackOrigin(fp) && entry.status === CLOSED_FEEDBACK_STATUS ? entry : undefined;
+  };
+  const incident = await declineRejectedIncident({
+    evidence, isOpen, passOver: (fp) => (doubled(fp) ? undefined : rejectedEntry(fp)), stateDir: deps.stateDir, nowMs: now, log: deps.log,
   });
-  const priorCount = store[worst.fingerprint]?.count;
-  store[worst.fingerprint] = { ts: fixedClock(now).iso(), count: worst.count };
+  if (!incident) return { room, runbook };
+  const refiled = doubled(incident.fingerprint);
+
+  const frameFiles = deps.framesFor(incident.fingerprint).map((f) => f.file);
+  const suspectPrs = suspectPullRequests(await deps.mergedPrsSince(incident.deployShas[0]), frameFiles);
+  const staged = await stageFeedbackCaptureAsync(deps.root, deps.landingStateRoot, {
+    raw: incidentFeedbackRaw(incident, admission.admitted.get(incident.fingerprint)!, suspectPrs),
+    origin: incidentFeedbackOrigin(incident.fingerprint),
+    // A re-filing is its own entry: the first one's id still names the filing that is open or accepted.
+    id: refiled ? `${incidentFeedbackId(incident.fingerprint)}-n${incident.count}` : incidentFeedbackId(incident.fingerprint),
+  });
+  const priorCount = store[incident.fingerprint]?.count;
+  store[incident.fingerprint] = { ts: fixedClock(now).iso(), count: incident.count };
   writeAtomic(sreLaneStorePath(deps.stateDir), JSON.stringify(store) + "\n");
   deps.log("sre_lane.filed", {
-    fingerprint: worst.fingerprint,
-    count: worst.count,
+    fingerprint: incident.fingerprint,
+    count: incident.count,
     ...(refiled ? { refiled: true, prior_count: priorCount } : {}),
-    burn_per_hour: worst.burnPerHour,
+    burn_per_hour: incident.burnPerHour,
     suspect_prs: suspectPrs.length,
     landing: staged.queued ? "queued" : "checkout",
     ...(staged.error === undefined ? {} : { landing_error: staged.error }),
   });
-  return { filed: worst.fingerprint, room: room - 1, runbook };
+  return { filed: incident.fingerprint, room: room - 1, runbook };
 }
 
 /** Run {@link runSreLanePass} on its own timer, never two at once — mirrors gardener.ts's and
