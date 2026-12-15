@@ -61,3 +61,21 @@ own commit. Everything else it reports was still open at that commit.
 ### Known corrections to this fixture
 
 None yet. Record them here, never in the file.
+
+## W1-T11274 record locator
+
+W1-T11274 has no shard under `plan/tasks.d/` and no entry in `plan/tasks.yaml`, `MASTER-PLAN.md`,
+`DECISIONS.md`, or `LEARNINGS.md` in this checkout. Its remaining mentions here are the
+[stranding incident](../../plan/feedback/incident-a999062e59cfd18a.yaml) (298.28 minutes,
+`toolchain:3`) and a [task-ID reservation test](../../test/plan/a-next-task-id-can-request-a-larger-bounded-range.test.ts)
+that uses the ID as a probe. The earlier task brief also cites a next-runnable summary in
+`docs/ORIENTATION.md` that listed medium risk and `depends_on: W1-T11129`.
+
+[PR #20823](https://github.com/craigoley/remudero/pull/20823) moved the record to the private ops catalog,
+`craigoley/remudero-ops`. The criteria live in the [`acceptance:` block of the W1-T11274 shard](https://github.com/craigoley/remudero-ops/blob/main/plan/tasks.d/W1-T11274-the-review-cpu-band-keeps-the-ruled-recovery-point.yaml#L33).
+They stay in the private ops catalog until the operator copies them into a plan shard in this repository.
+
+The 2026-11-03 operator ruling set `cpuPsiLowPct` to 15 in [plan/policy.yaml](../../plan/policy.yaml).
+The CPU shed uses that recovery watermark as the calm line above which it can reduce review capacity.
+W1-T11129 merged in
+[PR #16523](https://github.com/craigoley/remudero/pull/16523), so there is no open `depends_on` edge.
