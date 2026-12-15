@@ -79,7 +79,15 @@ function fixture(servedDelayMs: number) {
     timing: () => logs.filter((row) => row.step === "sweep_light.pre_review_timing"),
     summaries: () => logs.filter((row) => row.step === "sweep.summary"),
     async cleanup() {
-      await sleep(200);
+      // The pass's detached work (a refill's own open-PR read) may still shell out to gh after the pass returns; the
+      // shim stays on PATH until no gh call has started or ended for 40 quiet rounds, as W1-T13831's suite waits.
+      for (let quiet = 0, rounds = 0; quiet < 40 && rounds < 600; rounds++) {
+        const before = gh.events().length;
+        await sleep(50);
+        const after = gh.events();
+        const open = after.filter((event) => event.phase === "start").length - after.filter((event) => event.phase === "end").length;
+        quiet = open === 0 && after.length === before ? quiet + 1 : 0;
+      }
       for (const [key, value] of oldEnv) {
         if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }
