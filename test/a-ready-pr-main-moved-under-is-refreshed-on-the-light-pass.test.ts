@@ -168,6 +168,7 @@ test("W1-T7214: a rejected branch update records its error and releases the ligh
     behind_by: 2,
     update_reason: "ready-overlap",
     matching_base_files: [FILE],
+    own_files_overlap: true,
     source: "light_pass",
     step: `sweep.update_branch.${outcome}`,
     ...(outcome === "error" ? { error: "update rejected for stale head" } : {}),
