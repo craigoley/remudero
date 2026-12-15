@@ -320,21 +320,60 @@ function namedPaths(content: string): Array<{ path: string; at: number }> {
   return out.filter(({ path }) => !/\.test\.ts$/.test(path));
 }
 
-/** The named-path edges `file` contributes to the graph. A repo path written as a STRING inside a
+/** The named paths a file's comment-free text contributes as edges, before they are matched against a tree. A repo path written as a STRING inside a
  *  src/ module is usually data — authority.ts, config-schema.ts, worktree-sites.ts and
  *  baked-runtime-inputs.ts list src paths in tables — never an import: MEASURED 2026-10-06 those 114
  *  string edges made almost every module reach src/run-task.ts. It stays an edge only when the module
  *  USES it ({@link usedAtRuntime}): serve-supervisor, operator-mcp and gate-gardener spawn
  *  src/run-task.ts, measurement-cadence reads it. A test or script naming a path keeps its edge. */
-function namedEdges(file: string, content: string, known: ReadonlySet<string>): string[] {
-  const fromSrc = file.startsWith("src/");
+function runtimeNamedPaths(fromSrc: boolean, content: string): string[] {
   let masked: string | undefined;
-  return namedPaths(content).filter(({ path, at }) => {
-    if (!known.has(path)) return false;
+  return namedPaths(content).filter(({ at }) => {
     if (!fromSrc) return true;
     masked ??= maskLiterals(content);
     return usedAtRuntime(masked, at);
   }).map(({ path }) => path);
+}
+
+/** What one file's raw text contributes to the graph before it is resolved against a tree. Every field is a pure
+ *  function of the text and of which root (src/, test/, other) the file sits under. */
+interface FileGraphFacts { specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[] }
+
+/** The parse of each file text, by root then by text. A build reads what the build before it parsed or reused and
+ *  writes what it uses now; when it ends, anything it did not use is dropped. Concurrent selections' trees share
+ *  almost every text, so an unchanged file is scanned once across selections while the cache stays bounded by two
+ *  trees' files. Keyed by the text itself, so a changed file can never be answered from a stale parse. */
+let graphFactsNow = new Map<string, Map<string, FileGraphFacts>>();
+let graphFactsBefore = new Map<string, Map<string, FileGraphFacts>>();
+let graphFileParses = 0;
+
+/** How many file texts graph builds have parsed in this process: a cached text adds nothing. */
+export function affectedGraphFileParses(): number {
+  return graphFileParses;
+}
+
+function fileGraphFacts(file: string, raw: string): FileGraphFacts {
+  const root = file.startsWith("src/") ? "src" : file.startsWith("test/") ? "test" : "other";
+  const cached = graphFactsNow.get(root)?.get(raw) ?? graphFactsBefore.get(root)?.get(raw);
+  const facts = cached ?? (() => {
+    graphFileParses += 1;
+    const content = stripComments(raw);
+    return {
+      specs: specifiers(content),
+      named: runtimeNamedPaths(root === "src", content),
+      runsOrReads: root === "test" ? testFilesASuiteRunsOrReads(content) : [],
+    };
+  })();
+  let bucket = graphFactsNow.get(root);
+  if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
+  bucket.set(raw, facts);
+  return facts;
+}
+
+/** Ends one build's use of the parse cache: the next build reads what this one used, and nothing older. */
+function retireGraphFacts(): void {
+  graphFactsBefore = graphFactsNow;
+  graphFactsNow = new Map();
 }
 
 /** The candidate files a resolved base path may name, TS's `.js` → `.ts` included. */
@@ -434,21 +473,25 @@ export function buildAffectedSuitesGraph(
   const importers = new Map<string, Set<string>>();
   const directImports = new Map<string, Set<string>>();
   const namedDependencies = new Map<string, Set<string>>();
-  for (const file of all) {
-    const content = stripComments(files.get(file)!);
-    const imported = new Set(specifiers(content).map((s) => resolve(file, s, known, aliases))
-      .filter((dep): dep is string => dep !== undefined && dep !== file));
-    const named = new Set(namedEdges(file, content, known).filter((dep) => dep !== file));
-    // W1-T13788: a test file's run-or-read edges to other suites, kept out of the import graph (and its reach).
-    const runsOrReads = file.startsWith("test/") ? testFilesASuiteRunsOrReads(content).filter((p) => known.has(p) && p !== file) : [];
-    directImports.set(file, imported);
-    namedDependencies.set(file, runsOrReads.length === 0 ? named : new Set([...named, ...runsOrReads]));
-    const deps = new Set([...imported, ...named]);
-    dependencies.set(file, deps);
-    for (const dep of deps) {
-      if (!importers.has(dep)) importers.set(dep, new Set());
-      importers.get(dep)!.add(file);
+  try {
+    for (const file of all) {
+      const facts = fileGraphFacts(file, files.get(file)!);
+      const imported = new Set(facts.specs.map((s) => resolve(file, s, known, aliases))
+        .filter((dep): dep is string => dep !== undefined && dep !== file));
+      const named = new Set(facts.named.filter((dep) => known.has(dep) && dep !== file));
+      // W1-T13788: a test file's run-or-read edges to other suites, kept out of the import graph (and its reach).
+      const runsOrReads = facts.runsOrReads.filter((p) => known.has(p) && p !== file);
+      directImports.set(file, imported);
+      namedDependencies.set(file, runsOrReads.length === 0 ? named : new Set([...named, ...runsOrReads]));
+      const deps = new Set([...imported, ...named]);
+      dependencies.set(file, deps);
+      for (const dep of deps) {
+        if (!importers.has(dep)) importers.set(dep, new Set());
+        importers.get(dep)!.add(file);
+      }
     }
+  } finally {
+    retireGraphFacts();
   }
   return { dependencies, importers, directImports, namedDependencies };
 }
@@ -1201,6 +1244,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(moverRemoval) && moverRemovalEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(moverRemoval);
+  }
+  const shadowInstanceSafety = suitePath("test/shadow-instance-safety.test.ts");
+  const shadowInstanceSafetyEdges = [
+    "src/lib/arm-auto-merge.ts",
+    suitePath("test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts"),
+  ];
+  if (input.files.has(shadowInstanceSafety) && shadowInstanceSafetyEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(shadowInstanceSafety);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");

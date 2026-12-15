@@ -1406,6 +1406,8 @@ export function implementPromptParts(
   // W1-T11396: `renderPrerequisiteOutcomeBlock`'s output. A part ONLY when non-empty, so a task with
   // no dependencies keeps the exact part list (and manifest) it always had.
   prerequisiteOutcomePart = "",
+  // The staged ledger extract's block (lib/ledger-evidence.ts). A part ONLY when non-empty, like the one above.
+  ledgerEvidencePart = "",
 ): Array<{ name: string; value: string }> {
   const contextClaims = (task.context ?? [])
     .map((c) => `- ${c.claim} ${citation(c.src)}`)
@@ -1436,6 +1438,7 @@ export function implementPromptParts(
     { name: "task_claims", value: contextClaims },
     { name: "recon", value: reconContext },
     ...(prerequisiteOutcomePart ? [{ name: "prerequisite_outcomes", value: prerequisiteOutcomePart }] : []),
+    ...(ledgerEvidencePart ? [{ name: "ledger_evidence", value: ledgerEvidencePart }] : []),
     { name: "operator_notes", value: operatorNotesBlock },
     { name: "matched_learnings", value: matchedLearnings },
     // W1-T3101, beside matched_learnings: both are injected KNOWLEDGE selected for this task and
@@ -1489,10 +1492,11 @@ export function renderImplementPromptWithParts(
   // W1-T3880: see `implementPromptParts`'s own parameter of the same name.
   capabilityContextPart = "",
   prerequisiteOutcomePart = "",
+  ledgerEvidencePart = "",
 ): { prompt: string; parts: Array<{ name: string; value: string }> } {
   const parts = implementPromptParts(
     task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart, harnessCommits,
-    capabilityContextPart, prerequisiteOutcomePart,
+    capabilityContextPart, prerequisiteOutcomePart, ledgerEvidencePart,
   );
   const partValue = (name: string) => parts.find((p) => p.name === name)!.value;
 
@@ -1512,6 +1516,7 @@ export function renderImplementPromptWithParts(
     partValue("task_claims"),
     partValue("recon"),
     ...(parts.some((p) => p.name === "prerequisite_outcomes") ? [partValue("prerequisite_outcomes")] : []),
+    ...(parts.some((p) => p.name === "ledger_evidence") ? [partValue("ledger_evidence")] : []),
     partValue("operator_notes"),
     partValue("matched_learnings"),
     // W1-T3101: inside # CONTEXT, beside the learnings it shares a budget with. Empty when no

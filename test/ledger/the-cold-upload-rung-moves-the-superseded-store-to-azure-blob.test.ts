@@ -78,7 +78,20 @@ function run(h: { state: string; store: string; az: string }, fail?: string): { 
   return { status: r.status, out: `${r.stdout}${r.stderr}` };
 }
 
-test("W1-T16507 a superseded file leaves the host only after the index holds it verified", () => {
+/**
+ * W1-T16915. The script refuses to run without flock (line 42, fail-closed), and macOS ships none, so off Linux both
+ * W1-T16507 tests could only fail. This returns a skip reason only when the platform is not linux AND flock is absent;
+ * on linux it never skips, so a Linux host that lost flock still fails loudly. The probe asks what the script asks.
+ */
+function coldUploadNeedsFlock(
+  platform: string = process.platform,
+  hasFlock: () => boolean = () => spawnSync("/bin/sh", ["-c", "command -v flock"]).status === 0,
+): string | false {
+  if (platform === "linux" || hasFlock()) return false;
+  return `flock is not on PATH on ${platform}: deploy/ledger-cold-superseded.sh refuses to run unlocked; the Linux run (hosted CI) judges this script`;
+}
+
+test("W1-T16507 a superseded file leaves the host only after the index holds it verified", { skip: coldUploadNeedsFlock() }, () => {
   const h = host();
   const r = run(h);
   assert.equal(r.status, 0, r.out);
@@ -129,7 +142,7 @@ test("W1-T16507 a superseded file leaves the host only after the index holds it 
   assert.deepEqual(readdirSync(join(u.state, "ledger-superseded")), []);
 });
 
-test("W1-T16507 an indexed superseded file stays visible to analytics resume and invisible to union reach", async () => {
+test("W1-T16507 an indexed superseded file stays visible to analytics resume and invisible to union reach", { skip: coldUploadNeedsFlock() }, async () => {
   const clock = fixedClock(Date.parse("2026-10-06T21:00:00.000Z"));
   const dir = mkdtempSync(join(tmpdir(), "rmd-w1t16507-analytics-"));
   const old = ["ledger.2026-09-20T10-00-00-000Z.ndjson.gz", "ledger.2026-09-20T11-00-00-000Z.ndjson.gz", "ledger.2026-09-20T12-00-00-000Z.ndjson.gz"];
@@ -161,4 +174,21 @@ test("W1-T16507 an indexed superseded file stays visible to analytics resume and
   // Control: a main-archive row in the same index does count as cold reach.
   writeFileSync(ledgerColdIndexPath(dir), `${readFileSync(ledgerColdIndexPath(dir), "utf8")}{"archive":"ledger.2026-09-01T00-00-00-000Z.ndjson.gz","last_ts":"2026-09-01T00:00:00.000Z"}\n`);
   assert.deepEqual(resolveLedgerUnion(dir, "cli.invoked").coldExcluded, { count: 1, throughTs: "2026-09-01T00:00:00.000Z" });
+});
+
+test("W1-T16915 criterion 1: off linux with no flock on PATH the cold-upload tests skip, naming flock and the script", () => {
+  const reason = coldUploadNeedsFlock("darwin", () => false);
+  assert.equal(typeof reason, "string");
+  assert.match(String(reason), /flock/);
+  assert.match(String(reason), /deploy\/ledger-cold-superseded\.sh/);
+  assert.match(String(reason), /Linux run \(hosted CI\) judges this script/);
+});
+
+test("W1-T16915 criterion 2: with flock on PATH, or on linux with or without it, nothing is skipped", () => {
+  let probed = 0;
+  const absent = () => { probed++; return false; };
+  assert.equal(coldUploadNeedsFlock("darwin", () => true), false);
+  assert.equal(coldUploadNeedsFlock("linux", absent), false);
+  assert.equal(probed, 0, "linux never consults the probe, so it can never skip there");
+  assert.equal(coldUploadNeedsFlock("linux", () => true), false);
 });

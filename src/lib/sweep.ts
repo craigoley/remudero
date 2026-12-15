@@ -287,6 +287,7 @@ import {
   unknownReservationReads,
   proofConcludedNothing,
   resolveNameFilteredCandidatesAsync,
+  isPlanLintRetryEligible,
 } from "./review.js";
 import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
@@ -1725,8 +1726,9 @@ export interface BuildSweepEffectsDeps {
   plan: Plan;
   log: (step: string, extra?: Record<string, unknown>) => void;
   policy?: SweepPolicy;
+  /** W1-T16837: `planLintRetryHead` asks for W1-T11390's one retry of a plan filing's lint at that head. */
   reviewRunner?: (prNumber: number, isPlanFiling?: boolean, reviewAttemptId?: string, onPhase?: (phase: string) => void,
-    excludeProviders?: readonly WorkerProviderId[]) => Promise<number>;
+    excludeProviders?: readonly WorkerProviderId[], planLintRetryHead?: string) => Promise<number>;
   /** W1-T3798 — reuse/discrimination is an explicit mode, so the adapter can run the cheap
    *  deterministic path instead of silently treating both dispositions as a full review. */
   reviewReuseRunner?: (pr: ReviewDispatchPr, mode: ReviewDispatchMode, reviewAttemptId?: string, onPhase?: (phase: string) => void) => Promise<number>;
@@ -1886,6 +1888,17 @@ export interface BuildSweepEffectsDeps {
 }
 
 export const FULL_REVIEW_FALLBACK_PHASE = "full-review-fallback";
+
+/**
+ * W1-T16837: the newest review.posted row of the pull request judged its current head, and W1-T11390's predicate accepts
+ * that verdict: a plan-only failure whose only cause is a lint-plan that printed no summary. PURE.
+ */
+function planLintRetryEligibleAtHead(pr: Pick<OpenPrView, "prUrl" | "headSha">, ledger: readonly Record<string, unknown>[]): boolean {
+  const posted = ledger.findLast(row => row.step === "review.posted" && row.pr_url === pr.prUrl);
+  const verdict = posted?.decision_verdict as ReviewVerdict | undefined;
+  return posted?.head_sha === pr.headSha && typeof verdict === "object" && verdict !== null &&
+    isPlanLintRetryEligible({ state: verdict.state, verdict });
+}
 
 export type ReviewDispatchMode =
   | { kind: "full-review" }
@@ -3311,13 +3324,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // survives the positional-parameters-to-one-deps-object collapse verbatim — the sweep's
   // post-review lane still routes through reviewCommand, and nothing but `deps.reviewRunner`
   // can override it.
-  let reviewRunner: NonNullable<BuildSweepEffectsDeps["reviewRunner"]> = (prNumber, isPlanFiling, reviewAttemptId, onPhase, excludeProviders) =>
+  let reviewRunner: NonNullable<BuildSweepEffectsDeps["reviewRunner"]> = (prNumber, isPlanFiling, reviewAttemptId, onPhase, excludeProviders,
+    planLintRetryHead) =>
     reviewCommandImpl(String(prNumber), ["--repo", repo], {
       executionMode: "semantic",
       planOnlyFiling: isPlanFiling,
       ...(reviewAttemptId === undefined ? {} : { reviewAttemptId }),
       ...(onPhase === undefined ? {} : { onPhase }),
       ...(excludeProviders === undefined ? {} : { excludeProviders: [...excludeProviders] }),
+      ...(planLintRetryHead === undefined ? {} : { planLintRetryHead }),
     });
   if (deps.reviewRunner) reviewRunner = deps.reviewRunner;
 
@@ -4100,7 +4115,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           seedReviewProviderBound(ledgerLines);
           observeReviewProviderReading(provider, legacyWidth);
           observeOrdinaryWidth?.(legacyWidth);
-          return reviewPhaseSplit(width);
+          return startedReviewPhaseSplit(width);
         },
       }),
     repairRecordableRatchet,
@@ -6680,6 +6695,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T14344 (the W1-T12200 rule): a NEW held task file follows the switch for kind task, read on each call; an edit
       // stays in the repository that holds its file (readTaskShard).
       resolveTaskDestination: () => resolvePlanDestination("task", join(config.root, "state"), publicTaskRepository),
+      // W1-T16837: the ordinary review path W1-T11390's --plan-lint-retry uses; its retry row records what it decided.
+      retryPlanLint: async (pr) => {
+        await reviewRunner(pr.prNumber, true, undefined, undefined, undefined, pr.headSha);
+      },
       readTaskShard: async (taskId) => {
         const resolved = await taskFileRepository(taskId, (reloadPlanForFix() ?? plan).byId);
         const unknownCatalog = resolved.outcome === "resolved" && resolved.task === undefined &&
@@ -8081,6 +8100,27 @@ function alongsideCiReviewDue(pr: OpenPrView, policy: SweepPolicy, now: number):
  *  own run id and carries that attempt id as `review_attempt_id`. So a row names the run by either id. */
 export function reviewRowNamesRun(line: Record<string, unknown>, run: string): boolean {
   return line.run_id === run || line.review_attempt_id === run;
+}
+
+/** A reused review records its attempt before running. Its throw receipt carries only the run id. */
+export function reviewAttemptRunIndex(lines: ReadonlyArray<Record<string, unknown>>): ReadonlyMap<string, ReadonlySet<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const line of lines) {
+    if (line.step !== "review.provider_provenance" || typeof line.review_attempt_id !== "string" ||
+        typeof line.run_id !== "string") continue;
+    const runs = index.get(line.review_attempt_id) ?? new Set<string>();
+    runs.add(line.run_id);
+    index.set(line.review_attempt_id, runs);
+  }
+  return index;
+}
+
+export function runThrewEndsWait(
+  line: Record<string, unknown>, run: string, index: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  if (line.step !== "review.run_threw" || typeof line.run_id !== "string") return false;
+  const runs = index.get(run);
+  return runs?.size === 1 && runs.has(line.run_id);
 }
 
 export const REVIEW_RUN_SETTLED_STEPS: ReadonlySet<string> = new Set(["review.posted", "review.stood_down", "review.post_refused", "review.replay_input",
@@ -14357,7 +14397,32 @@ export async function readMainHeldRebuilds(checkoutDir: string): Promise<HeldReb
   const monolith = rel(layout.planMonolith);
   const listing = await runGit(["ls-tree", "-r", "--name-only", ref, "--", monolith, `${rel(join(layout.planDir, "tasks.d"))}/`]);
   const paths = listing.split("\n").map(l => l.trim()).filter(l => l === monolith || /\.ya?ml$/.test(l));
-  return (await readBlobsAtRefAsync(runGit, ref, paths)).flatMap(heldRebuildsOfTaskText);
+  const texts = await readBlobsAtRefAsync(runGit, ref, paths);
+  // A parse is kept by the file's bytes for each checkout, so a later read of that checkout parses only the files that
+  // changed, and a pass that reads several checkouts keeps each one's parses.
+  const before = heldRebuildParses.get(checkoutDir);
+  const seen = new Map<string, HeldRebuild[]>();
+  const held = texts.flatMap((text) => {
+    const key = createHash("sha256").update(text).digest("hex");
+    let parsed = seen.get(key) ?? before?.get(key);
+    if (parsed === undefined) {
+      heldRebuildFileParses++;
+      parsed = heldRebuildsOfTaskText(text);
+    }
+    seen.set(key, parsed);
+    return parsed;
+  });
+  heldRebuildParses.set(checkoutDir, seen);
+  return held;
+}
+
+/** The held rebuilds of each task file read at the last {@link readMainHeldRebuilds} of a checkout, by the file's hash. */
+const heldRebuildParses = new Map<string, Map<string, HeldRebuild[]>>();
+let heldRebuildFileParses = 0;
+
+/** How many task files {@link readMainHeldRebuilds} has parsed in this process, so a test can see an unchanged file reused. */
+export function mainHeldRebuildFileParses(): number {
+  return heldRebuildFileParses;
 }
 
 /** W1-T13944: the held follow-ups of each task file read at the last {@link readMainHeldFollowUps}, by the file's hash. */
@@ -19229,6 +19294,7 @@ export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, un
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
   const fixTask = fixLedgerTaskIdFor(pr);
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+  const reviewRuns = reviewAttemptRunIndex(lines);
   let attempted = false;
   let confirmed = false;
   let yieldRun: string | undefined;
@@ -19262,8 +19328,9 @@ export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, un
         if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !confirmed) {
           yieldTo(line.run_id, yieldRun !== undefined && explicitWait);
         }
-      } else if (yieldRun !== undefined && reviewRowNamesRun(line, yieldRun) && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
-          REVIEW_HELD_PASS_STEPS.has(step))) {
+      } else if (yieldRun !== undefined &&
+          (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP || REVIEW_HELD_PASS_STEPS.has(step)) &&
+          (reviewRowNamesRun(line, yieldRun) || runThrewEndsWait(line, yieldRun, reviewRuns))) {
         ended = true;
       }
     }
@@ -31075,7 +31142,7 @@ async function runSweepPinned(
         : designHoldCoverage(terminalDesignHold?.producer);
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         ...(designQuestion === undefined ? {} : { designQuestion }), ...(designCoverage === undefined ? {} : { designCoverage }),
-        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER },
+        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines) },
       ledgerLines, deps.parkedPr);
       const holdCause = standDownHold === undefined ? undefined : "open-escalation";
       const cause = designQuestion !== undefined ? "needs-design" : pr.isPlanFiling === true ? "plan-gate"
@@ -31117,7 +31184,8 @@ async function runSweepPinned(
     const remedyInsteadOfEscalation = async (cause: string): Promise<string | undefined> => {
       if (!deps.parkedPr || deps.dryRun) return undefined;
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
-        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, deps.parkedPr);
+        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines) },
+      ledgerLines, deps.parkedPr);
       // W1-T15108: while the hold's one main adoption is deferred, this rung takes no close-and-rebuild either.
       const decision = designAdoptionDeferred ? parkedPrRemedy(facts, ["close-and-rebuild"]) : parkedPrRemedy(facts);
       if (decision === undefined) return undefined;
@@ -36125,6 +36193,14 @@ export function reviewPhaseSplit(width: number): { cpuPhaseInFlight: number; jud
   const inFlight = lightPassSpawningReservations + fullPassReviewsInFlight + childWorkCount("review", "code");
   const judge = Math.min(inFlight, inProcessProviderPhaseReviews.size + childReviewPhaseCounts().provider);
   return { cpuPhaseInFlight: inFlight - judge, judgePhaseInFlight: judge, providerBound: reviewProviderBound(width) };
+}
+
+/** W1-T16912: the split the review.capacity row records. A reservation that has not passed its start check holds no CPU slot
+ *  (W1-T16878), so the row leaves it out of the CPU phase, as reviewAdmissionBound does. reviewPhaseSplit stays unchanged:
+ *  the bound subtracts its own unstarted count from it. */
+function startedReviewPhaseSplit(width: number): ReturnType<typeof reviewPhaseSplit> {
+  const split = reviewPhaseSplit(width);
+  return { ...split, cpuPhaseInFlight: Math.max(0, split.cpuPhaseInFlight - lightPassUnstartedReviews.size) };
 }
 
 type FlowReviewOccupancy = Pick<NonNullable<ReturnType<typeof readSweepFlowShares>>,
