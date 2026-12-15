@@ -1220,6 +1220,12 @@
       "grepHint": "Recon: the proofs that may certify nothing — the name-filtered survey — 2026-08-06"
     },
     {
+      "path": "docs/research/recon-review-owner-lifecycle.md",
+      "title": "Cross-process review-owner lifecycle recon",
+      "summary": "An owner process can outlive the review whose pending claim it published; process liveness alone cannot establish review liveness.",
+      "grepHint": "Cross-process review-owner lifecycle recon"
+    },
+    {
       "path": "docs/research/research-laws-and-gaps-2026-08-05.md",
       "title": "Research: the laws this system has learned, and where its plan disagrees with its own evidence — 2026-08-05",
       "summary": "Written at origin/main `88b6eb78efd6731b3ad1c0b49d739a3addc2f56f` (toplevel /home/user/remudero, branch",
