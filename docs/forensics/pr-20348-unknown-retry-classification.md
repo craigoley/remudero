@@ -1,57 +1,52 @@
-# PR #20348 retry classification: unavailable ledger evidence
+# PR #20348 retry classification: evidence unavailable
 
 Retry run: `work-fix-dispatch-PR-20348-1795393422901-b5e4` (follow-up of PR 20348 at
 head `0a55a8bd7e9a3a226de8d3ed94b5dfe7cd4a3f24`).
 
-PLANNER EXIT: not applicable — the retry-specific ledger rows are unavailable, so no exit
-timestamp or code can be established.
+The supplied review comment names `state/ledger.2026-11-23T11-46-30-458Z.ndjson.gz` but
+contains no ledger row payload. That file is absent from this checkout's `state/` directory;
+the active permission profile denies `/home/node/Remudero/state`. The archive name is not
+authorization to read the protected host path. No timestamp, result, terminal row, or step
+name can be established from the available evidence.
 
-FIRST READ: not applicable — without the retry's rows, its first post-exit read timestamp and
-result cannot be established.
+PLANNER EXIT: unavailable — no retry ledger rows are accessible; timestamp and exit code are unknown.
 
-OUTCOME: unresolved — accessible evidence cannot establish whether this retry reported unknown,
-so none of the three classifications is supported.
+FIRST READ: unavailable — no retry ledger rows are accessible; timestamp and read result are unknown.
 
-LEDGER ROW: none — no ledger row or step name was accessible to cite.
+OUTCOME: cannot classify from available evidence.
 
-The checkout contains no retry ledger archive: `state/` contains only the census snapshot and
-the predecessor transcript. The archive path named in supplied review text is
-`state/ledger.2026-11-23T11-46-30-458Z.ndjson.gz`, but the text contains no row data. The
-active permission profile denies access to `/home/node/Remudero/state`; that path and the
-archive name are not authorization to read it. Missing evidence cannot be classified as NOT
-REPRODUCED, TIMING RACE or HANDOFF FAILURE.
+LEDGER ROW: none — no row or step name is available to cite.
 
 ## Review findings and coverage
 
-- Planner-exit timestamp class: reports that substitute a placeholder for an observed
-  timestamp. The required `PLANNER EXIT:` field is present, but no automated report-content
-  test exists in the declared scope.
-- First-read timestamp/result class: reports missing either the time or result. The required
-  `FIRST READ:` field is present, but no automated report-content test exists in the declared
-  scope.
-- Outcome-label class: values outside the three allowed labels. No permitted label can be
-  selected without ledger evidence; no automated report-content test exists in the declared
-  scope.
-- Ledger-citation class: citations without a real row and step name. No row is accessible to
-  cite; no automated report-content test exists in the declared scope.
+- Planner-exit timestamp class: missing or placeholder timestamp. No test covers this one-shot
+  report fact; the required source is the retry's ledger row, which is unavailable here.
+- First-read timestamp/result class: missing timestamp or read result. No test covers this
+  one-shot report fact; the required source is the retry's ledger rows, which are unavailable.
+- Outcome-label class: a value outside the three permitted labels. No test can select a
+  truthful label without the retry's own rows; selecting one would guess whether the retry
+  reported unknown and violate the task invariant.
+- Ledger-citation class: absent or fabricated row citation. No test covers this report fact;
+  a real step-name citation requires the inaccessible row payload.
 
-The four findings require ledger-backed facts. These fields record the evidence limitation;
-they cannot satisfy the factual criteria without this retry's own rows. Related contracts
-W1-T6529 and W1-T11742 do not supply those rows.
+These facts cannot be filled with `not applicable`: the task permits that only when the retry
+did not report unknown, and the available evidence does not establish that. Nor does lack of
+access establish that no terminal row exists. The requested evidence must be supplied before
+the timing-race versus handoff-failure classification can be made.
 
 REFUSED:
-2. [needs-operator-input] The protected retry ledger is unavailable, so its planner exit timestamp cannot be established.
-3. [needs-operator-input] The protected retry ledger is unavailable, so the first read timestamp and result cannot be established.
-4. [needs-operator-input] No permitted outcome can be selected without the retry's ledger evidence.
-5. [needs-operator-input] The protected retry ledger is unavailable, so no real row or step name can be cited.
+2. [needs-operator-input] The protected retry rows are unavailable, so the planner exit timestamp and code cannot be established.
+3. [needs-operator-input] The protected retry rows are unavailable, so the first post-exit read timestamp and result cannot be established.
+4. [needs-operator-input] The retry's own rows are required to determine whether it reported unknown and which permitted label applies.
+5. [needs-operator-input] The protected retry rows are unavailable, so no real row and step name can be cited.
 
 ## Follow-ups
 
-action: Provide an authorized export of this run's ordered planner, exit and handoff-read rows;
-the protected host ledger is unavailable to this worker.
+action: Provide an authorized export of this run's ordered planner, terminal and handoff-read
+rows so the required fields can be recorded without inference.
 
-FIX_OUTCOME: NEEDS_DESIGN The required classification and row citations depend on protected ledger evidence unavailable in this worker session; the task cannot be completed from the supplied data.
+FIX_OUTCOME: NEEDS_DESIGN The protected ledger rows needed to satisfy the criteria are not present in this checkout and are inaccessible to this worker; no classification can be made without guessing.
 
-COMMIT_MESSAGE: docs(forensics): document pr-20348 retry evidence limit
+COMMIT_MESSAGE: docs(forensics): record pr-20348 retry evidence blocker
 
 PR_URL: <url>
