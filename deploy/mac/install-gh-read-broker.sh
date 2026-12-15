@@ -28,6 +28,15 @@
 # its roll-back both poll `launchctl print` until it fails, for at most the --heartbeat-wait seconds. An old
 # agent still listed then ends the install before anything is replaced, naming the service. With no agent
 # file there is no previous agent, and nothing is waited for.
+#
+# W1-T13841: NO GUI LOGIN IS NEEDED. launchd has a gui/<uid> domain only while the account is logged in at the
+# screen; with nobody there a bootstrap into it fails with "125: Domain does not support specified action"
+# (2026-11-19, and again after the reboot of 2026-12-15). So the agent declares the Background session and is
+# loaded into user/<uid>, which is there without a login and takes Background agents only: an agent file that
+# declares none gets "5: Input/output error". An agent an earlier install left in gui/<uid> is stopped first.
+# Success is the broker LAUNCHD started: its job holds one pid through the wait, a heartbeat was written since
+# the start, and that copy's `gh-broker status` is answered. A broker somebody started by hand beats on the same
+# file, so it is asked to stop before the start.
 set -euo pipefail
 umask 077
 label=com.remudero.gh-read-broker
@@ -37,6 +46,9 @@ dry_run=0
 heartbeat_wait=60
 pace_root="${REMUDERO_GH_PACE_ROOT:-/Users/Shared/remudero/gh-pace}"
 login="${REMUDERO_GH_LOGIN:-}"
+uid="$(id -u)"
+# The root job that loads this account's Background agents at boot, as the operator Mac names it.
+boot_loader="com.craigoley.agents-$uid"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) dry_run=1; shift ;;
@@ -46,7 +58,8 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { printf 'the heartbeat wait needs a number of seconds\n' >&2; exit 2; }
       case "$2" in ''|*[!0-9]*) printf 'the heartbeat wait needs a number of seconds\n' >&2; exit 2 ;; esac
       heartbeat_wait="$2"; shift 2 ;;
-    *) printf 'usage: %s [--rmd /abs/path/to/<checkout>/bin/rmd] [--login <github login>] [--heartbeat-wait <seconds>] [--dry-run]\n' "$0" >&2; exit 2 ;;
+    --boot-loader) [ "$#" -ge 2 ] && [ -n "$2" ] || { printf 'the boot loader label is required\n' >&2; exit 2; }; boot_loader="$2"; shift 2 ;;
+    *) printf 'usage: %s [--rmd /abs/path/to/<checkout>/bin/rmd] [--login <github login>] [--heartbeat-wait <seconds>] [--boot-loader <launchd label>] [--dry-run]\n' "$0" >&2; exit 2 ;;
   esac
 done
 case "$rmd" in /*) ;; *) printf 'the rmd path must be absolute (it names the checkout the broker is copied from)\n' >&2; exit 2 ;; esac
@@ -58,8 +71,11 @@ err_log="$logs/remudero-gh-read-broker.err.log"
 copies="$HOME/Library/Application Support/remudero/gh-read-broker"
 # The agent's environment is HOME and PATH alone, so its broker writes its heartbeat under HOME's cache.
 heartbeat="$HOME/.cache/remudero/gh-broker/heartbeat"
-uid="$(id -u)"
-service="gui/$uid/$label"
+domain="user/$uid"
+service="$domain/$label"
+# Where an install from before W1-T13841 loaded its agent.
+gui_domain="gui/$uid"
+operator_start="sudo launchctl bootstrap $domain $plist"
 account="$(id -un)"
 acl_entry="user:$account allow list,add_file,search,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit"
 codex_version="none found"
@@ -115,6 +131,19 @@ case "$prev_prog" in
     [ "${prev_copy%/*}" = "$copies" ] || prev_copy="" ;;
 esac
 
+# Whether an agent file's text declares the Background session, alone or in an array. plutil and PlistBuddy write a
+# key and its value on two lines, so the text is read as one line, with its comments taken out.
+declares_background() {
+  printf '%s\n' "$1" | awk '{ t = t $0 " " }
+  END {
+    while ((i = index(t, "<!--")) > 0) { r = substr(t, i); j = index(r, "-->"); t = substr(t, 1, i - 1) (j > 0 ? substr(r, j + 3) : "") }
+    exit (t ~ /<key>LimitLoadToSessionType<\/key>[ \t\r]*(<array>([ \t\r]*<string>[A-Za-z]*<\/string>)*[ \t\r]*)?<string>Background<\/string>/) ? 0 : 1
+  }'
+}
+# The domain an agent file loads into: an earlier install's file declares no session type, and only gui/ takes it.
+prev_domain="$domain"
+if [ -n "$prev_body" ] && ! declares_background "$prev_body"; then prev_domain="$gui_domain"; fi
+
 body="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\">
@@ -132,6 +161,7 @@ body="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
     <key>HOME</key><string>$(xml_escape "$HOME")</string>
     <key>RMD_SELF_SYNC_DONE</key><string>1</string>
   </dict>
+  <key>LimitLoadToSessionType</key><string>Background</string>
   <key>KeepAlive</key><true/>
   <key>RunAtLoad</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
@@ -151,12 +181,17 @@ if [ "$dry_run" -eq 1 ]; then
     printf 'no previous agent: nothing to keep or remove\n'
   fi
   printf 'would write %s\n' "$plist"
-  printf 'would run: launchctl bootout gui/%s/%s (ignored if absent)\n' "$uid" "$label"
+  printf 'the agent loads into %s as a Background agent: no GUI login is needed\n' "$domain"
+  printf 'would run: launchctl bootout %s (ignored if absent)\n' "$service"
   if [ -n "$prev_body" ]; then
     printf 'would wait up to %ss for launchd to stop listing %s (polling `launchctl print`) before the copy or the agent file is replaced; still listed then, nothing is replaced\n' "$heartbeat_wait" "$service"
   fi
-  printf 'would run: launchctl bootstrap gui/%s %s\n' "$uid" "$plist"
-  printf 'would wait up to %ss for a fresh heartbeat at %s, then record %s in %s\n' "$heartbeat_wait" "$heartbeat" "${sha:-<source sha>}" "$copies/current"
+  printf 'would run: launchctl bootout %s/%s (an agent from an earlier install; ignored if absent), and wait for it the same way\n' "$gui_domain" "$label"
+  printf 'would ask a broker that still answers then, one launchd did not start, to stop: %s gh-broker stop\n' "$new/bin/rmd"
+  printf 'would run: launchctl bootstrap %s %s\n' "$domain" "$plist"
+  printf 'if this account may not do that, the operator command is: %s\n' "$operator_start"
+  printf 'would wait up to %ss for the broker launchd started to serve (one pid, a fresh heartbeat at %s, an answer to gh-broker status), then record %s in %s\n' "$heartbeat_wait" "$heartbeat" "${sha:-<source sha>}" "$copies/current"
+  printf 'would run: launchctl print system/%s, and say whether that root job loads the agent at boot; if it is not listed, the command after a reboot with no GUI login is: %s\n' "$boot_loader" "$operator_start"
   printf 'would record the broker source paths in %s\n' "$new/source-paths"
   if [ -n "$login" ]; then
     valid_login "$login" || { printf 'not a GitHub login: %s\n' "$login" >&2; exit 2; }
@@ -184,10 +219,10 @@ if [ -z "$source_paths" ]; then
   source_paths="$(broker_source_paths < "$here/../../src/lib/gh-read-broker.ts")"
 fi
 [ -n "$source_paths" ] || { printf 'could not read the broker source path list\n' >&2; exit 1; }
-enable_hint="launchctl enable gui/$uid/$label"
+enable_hint="launchctl enable $service"
 # A service launchd holds DISABLED cannot be bootstrapped, and launchctl says only "5: Input/output error"
 # (2026-11-15: every com.remudero agent on the operator Mac was disabled). Name the state and its one command.
-if launchctl print-disabled "gui/$uid" 2>/dev/null | grep -F "\"$label\"" | grep -Eq '=> *(disabled|true)'; then
+if launchctl print-disabled "$domain" 2>/dev/null | grep -F "\"$label\"" | grep -Eq '=> *(disabled|true)'; then
   printf 'launchd has %s DISABLED for this account, so it cannot be started and nothing was changed.\n' "$label" >&2
   printf 'Enable it, then run this installer again: %s\n' "$enable_hint" >&2
   exit 1
@@ -263,21 +298,47 @@ write_plist() {
   mv -f "$plist.tmp.$$" "$plist"
 }
 
-# Stops the agent, then waits until launchd no longer lists the service: `launchctl bootout` returns before
+# Stops one service, then waits until launchd no longer lists the service: `launchctl bootout` returns before
 # that, and a bootstrap while it is still listed fails with "5: Input/output error". It looks, sleeps a quarter
 # second and looks again, for at most the --heartbeat-wait seconds the caller chose for this install.
 # 0 once the service is gone; 1 if launchd still lists it when the seconds are up.
 looks_per_second=4
-stop_agent() {
-  local looked=0 limit
+stop_service() {
+  local name="$1" looked=0 limit
   limit=$(( 10#$heartbeat_wait * looks_per_second ))
-  launchctl bootout "$service" 2>/dev/null || true
-  while launchctl print "$service" >/dev/null 2>&1; do
+  launchctl bootout "$name" 2>/dev/null || true
+  while launchctl print "$name" >/dev/null 2>&1; do
     [ "$looked" -lt "$limit" ] || return 1
     sleep 0.25
     looked=$(( looked + 1 ))
   done
   return 0
+}
+
+# One question to whatever broker answers this account's socket, asked with a copy's own client: `status` or
+# `stop`. It reads the agent's cache root, not one this shell points elsewhere, and is stopped after
+# --heartbeat-wait seconds (bash 3.2 has no timeout). 0 only when a broker answered.
+ask_broker() {
+  local program="$1" op="$2" looked=0 limit asked
+  limit=$(( 10#$heartbeat_wait * looks_per_second ))
+  env -u RMD_GH_CACHE_HOME -u XDG_CACHE_HOME RMD_SELF_SYNC_DONE=1 PATH="$PATH:$path_env" "$program" gh-broker "$op" </dev/null >/dev/null 2>&1 &
+  asked=$!
+  while kill -0 "$asked" 2>/dev/null; do
+    if [ "$looked" -ge "$limit" ]; then
+      kill "$asked" 2>/dev/null || true
+      wait "$asked" 2>/dev/null || true
+      return 1
+    fi
+    sleep 0.25
+    looked=$(( looked + 1 ))
+  done
+  wait "$asked" 2>/dev/null
+}
+
+# The pid of the job launchd lists as running, or nothing. Only the service's own lines count: `launchctl print`
+# indents them by one tab, and nests others of the same name deeper.
+service_pid() {
+  launchctl print "$service" 2>/dev/null | awk '/^\tstate = /{ state = $0 } /^\tpid = [0-9]+$/{ pid = $3 } END { if (state == "\tstate = running") print pid }' || true
 }
 
 mkdir -p "$agents" "$logs" "$copies"
@@ -291,16 +352,33 @@ if ! build_copy "$stage"; then
 fi
 
 # PHASE ONE: stop the agent, wait until launchd has let go of it, put the new copy in place, start the agent on
-# it. The previous copy stays. Nothing is moved or written until the old agent is gone.
+# it. The previous copy stays. Nothing is moved or written until the old agent is gone from both domains.
+still_listed=""
 if [ -z "$prev_body" ]; then
   # No agent file: no previous agent to wait for. A stray service is told to stop, as before, and that is all.
   launchctl bootout "$service" 2>/dev/null || true
-elif ! stop_agent; then
+elif ! stop_service "$service"; then
+  still_listed="$service"
+fi
+if [ -z "$still_listed" ] && ! stop_service "$gui_domain/$label"; then still_listed="$gui_domain/$label"; fi
+if [ -n "$still_listed" ]; then
   remove_copy "$stage" || true
-  printf 'launchd still lists %s %ss after it was told to stop it: the old agent is still loaded, so nothing was replaced.\n' "$service" "$heartbeat_wait" >&2
+  printf 'launchd still lists %s %ss after it was told to stop it: the old agent is still loaded, so nothing was replaced.\n' "$still_listed" "$heartbeat_wait" >&2
   printf 'The agent file %s and the program it runs, %s, are as they were, but that agent was told to stop and may not be serving.\n' "$plist" "$prev_prog" >&2
-  printf 'Once `launchctl print %s` fails, run this installer again, or start the old agent with: launchctl bootstrap gui/%s %s\n' "$service" "$uid" "$plist" >&2
+  printf 'Once `launchctl print %s` fails, run this installer again, or start the old agent with: launchctl bootstrap %s %s\n' "$still_listed" "$prev_domain" "$plist" >&2
   exit 1
+fi
+# Nothing launchd runs is left, so a broker that still answers was started some other way. launchd's broker would
+# refuse the socket it holds and restart for ever, so it is asked to stop.
+if ask_broker "$stage/bin/rmd" status; then
+  ask_broker "$stage/bin/rmd" stop || true
+  if ask_broker "$stage/bin/rmd" status; then
+    remove_copy "$stage" || true
+    printf 'a broker launchd did not start is serving this account and did not stop when asked, so nothing was replaced.\n' >&2
+    printf 'Stop it, then run this installer again. Until then it goes on serving, and launchd runs no broker for this account.\n' >&2
+    exit 1
+  fi
+  printf 'stopped a broker launchd did not start: it was serving this account\n'
 fi
 kept=""
 if [ -n "$prev_copy" ] && [ -d "$prev_copy" ]; then
@@ -319,33 +397,56 @@ write_plist "$body"
 # The stopped agent's last beat, read once it is gone: a heartbeat that differs from it was written since.
 before="$(heartbeat_identity)"
 bootstrapped=1
-boot_error="$(launchctl bootstrap "gui/$uid" "$plist" 2>&1)" || bootstrapped=0
+boot_error="$(launchctl bootstrap "$domain" "$plist" 2>&1)" || bootstrapped=0
 
-# PHASE TWO: only a heartbeat written since the start proves the new copy serves.
+# PHASE TWO: only the broker launchd started proves the new copy serves. A heartbeat alone does not: a broker
+# started by hand writes the same file. So launchd's job has to hold the pid it was first seen with, at a
+# heartbeat written since the start and again after the broker has answered.
 fresh=0
+served=0
+first_pid=""
 waited=0
+began=$SECONDS
 if [ "$bootstrapped" -eq 1 ]; then
   while :; do
+    job_pid="$(service_pid)"
+    [ -n "$first_pid" ] || first_pid="$job_pid"
     now_beat="$(heartbeat_identity)"
-    if [ -n "$now_beat" ] && [ "$now_beat" != "$before" ]; then fresh=1; break; fi
+    if [ -n "$now_beat" ] && [ "$now_beat" != "$before" ]; then
+      fresh=1
+      if [ -n "$job_pid" ] && [ "$job_pid" = "$first_pid" ] && ask_broker "$new/bin/rmd" status && [ "$(service_pid)" = "$first_pid" ]; then served=1; break; fi
+    fi
     [ "$waited" -lt "$heartbeat_wait" ] || break
     sleep 1
-    waited=$(( waited + 1 ))
+    waited=$(( SECONDS - began )) # the questions to the broker count too
   done
 fi
-if [ "$fresh" -eq 1 ]; then
+if [ "$served" -eq 1 ]; then
   if [ -n "$kept" ]; then remove_copy "$kept" || printf 'the previous copy is still on disk: %s\n' "$kept" >&2; fi
   printf '%s\n' "$sha" > "$copies/current.tmp.$$"
   mv -f "$copies/current.tmp.$$" "$copies/current"
   printf 'Installed %s; it runs the copy %s (commit %s of %s); check it with: %s gh-broker status\n' "$plist" "$new" "$sha" "$src" "$new/bin/rmd"
   sharing="$(ls -lde "$pace_dir" | sed -n 's/.*user:\([A-Za-z0-9._-]*\) allow.*/\1/p' | sort -u | tr '\n' ' ')"
+  if launchctl print "system/$boot_loader" >/dev/null 2>&1; then
+    printf 'after a reboot: the root job %s is listed, and it loads this agent into %s with no GUI login\n' "$boot_loader" "$domain"
+  else
+    printf 'after a reboot: no root job %s is listed, so with no GUI login the broker starts only with: %s\n' "$boot_loader" "$operator_start"
+  fi
   printf 'login: %s; pace directory %s %s; accounts sharing this pacer: %s; codex-cli: %s\n' "$login" "$pace_dir" "$pace_action" "${sharing:-$account}" "$codex_version"
   exit 0
 fi
 
 if [ "$bootstrapped" -eq 0 ]; then
   printf 'launchctl bootstrap failed: %s\n' "$boot_error" >&2
-  printf 'If `launchctl print-disabled gui/%s` lists %s as disabled, enable it and run this installer again: %s\n' "$uid" "$label" "$enable_hint" >&2
+  if printf '%s' "$boot_error" | grep -Eiq 'operation not permitted|not privileged'; then
+    # The copy and the agent file are right and only the start was refused, so they stay for the operator's command.
+    printf 'This account may not load an agent into %s. The copy %s and the agent file are in place; an operator starts the broker with: %s\n' "$domain" "$new" "$operator_start" >&2
+    if [ -n "$kept" ]; then printf 'The previous copy is still on disk: %s\n' "$kept" >&2; fi
+    exit 1
+  fi
+  printf 'If `launchctl print-disabled %s` lists %s as disabled, enable it and run this installer again: %s\n' "$domain" "$label" "$enable_hint" >&2
+elif [ "$fresh" -eq 1 ]; then
+  printf 'a heartbeat was written at %s, but not by the broker launchd started: within %ss its job did not hold one pid and answer gh-broker status, so another broker may hold the socket\n' "$heartbeat" "$heartbeat_wait" >&2
 else
   printf 'the new agent wrote no heartbeat at %s within %ss\n' "$heartbeat" "$heartbeat_wait" >&2
 fi
@@ -355,17 +456,19 @@ if [ -n "$prev_body" ] && { [ -n "$kept" ] || { [ -n "$prev_prog" ] && [ -z "$pr
   # The service stopped here is the new agent, or the old one still on its way out: the previous agent can
   # be started only once launchd has let go of it, exactly as in phase one.
   gone=1
-  stop_agent || gone=0
+  stop_service "$service" || gone=0
   remove_copy "$new" || true
   if [ -n "$kept" ] && [ "$kept" != "$prev_copy" ]; then mv "$kept" "$prev_copy"; fi
   write_plist "$prev_body"
-  if launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null; then
+  # While user/ still lists the new agent, a start in gui/ would succeed and leave the label in both domains.
+  if { [ "$gone" -eq 1 ] || [ "$prev_domain" = "$domain" ]; } && launchctl bootstrap "$prev_domain" "$plist" 2>/dev/null; then
     printf 'the previous agent is back, running %s\n' "$prev_prog" >&2
   elif [ "$gone" -eq 0 ]; then
     printf 'the previous agent file is back (%s) but launchd still lists %s %ss after it was told to stop it, so the previous agent is NOT running\n' "$prev_prog" "$service" "$heartbeat_wait" >&2
-    printf 'Once `launchctl print %s` fails, start it with: launchctl bootstrap gui/%s %s\n' "$service" "$uid" "$plist" >&2
+    printf 'Once `launchctl print %s` fails, start it with: launchctl bootstrap %s %s\n' "$service" "$prev_domain" "$plist" >&2
   else
     printf 'the previous agent file is back (%s) but launchctl would not start it\n' "$prev_prog" >&2
+    if [ "$prev_domain" = "$gui_domain" ]; then printf 'That agent loads only at a GUI login, so it is NOT running; at one, start it with: launchctl bootstrap %s %s\n' "$prev_domain" "$plist" >&2; fi
   fi
 else
   printf 'there is no previous install to go back to: the new agent and its copy %s stay in place\n' "$new" >&2
