@@ -1236,6 +1236,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(healedTreeUnavailable) && healedTreeUnavailableEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(healedTreeUnavailable);
   }
+  const opsGateMover = suitePath("test/plan/the-mover-leaves-out-a-record-the-ops-gate-would-refuse.test.ts");
+  const opsGateMoverEdges = [
+    "src/lib/plan.ts",
+    suitePath("test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts"),
+  ];
+  if (input.files.has(opsGateMover) && opsGateMoverEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(opsGateMover);
+  }
   const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
   const moverRemovalEdges = [
     "src/lib/ledger.ts",

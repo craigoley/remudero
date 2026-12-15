@@ -2270,6 +2270,69 @@ test("W1-T15319: the selector still selects every suite it selected before the r
   }
 });
 
+const opsGateMoverSuite = "test/plan/the-mover-leaves-out-a-record-the-ops-gate-would-refuse.test.ts";
+const opsGateMoverEdges = [
+  "src/lib/plan.ts",
+  "test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts",
+];
+
+function opsGateMoverInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [opsGateMoverSuite, ...opsGateMoverEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16288: the selector covers the recorded suite for every recorded edge", () => {
+  const input = opsGateMoverInput();
+  for (const edge of opsGateMoverEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.narrow?.includes(opsGateMoverSuite), `${edge}: narrow`);
+  }
+  const unrelated = selectAffectedSuites(["src/a.ts"], input);
+  assert.ok(unrelated.narrow);
+  assert.ok(!unrelated.narrow.includes(opsGateMoverSuite));
+});
+
+test("W1-T16288: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = opsGateMoverInput();
+  for (const edge of opsGateMoverEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [opsGateMoverSuite], { [opsGateMoverSuite]: "failed" });
+    assert.deepEqual(failures, [{
+      file: opsGateMoverSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T16288: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...opsGateMoverInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  // Without the target, its repair rule is inactive; every other selector arm still runs.
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(opsGateMoverSuite);
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, opsGateMoverSuite])].sort();
+  for (const edge of [...opsGateMoverEdges, "src/a.ts"]) {
+    const before = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(before.fullRun, false, edge);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(before.narrow, edge);
+    for (const suite of [...input.pathReaders, ...input.symbolSuites, ...input.recentFailures]) {
+      assert.ok(before.narrow.includes(suite), `${edge}: prior arm selects ${suite}`);
+    }
+    const expected = opsGateMoverEdges.includes(edge) ? withTarget : (suites: readonly string[]) => suites;
+    assert.deepEqual(after.suites, expected(before.suites), `${edge}: floor preserved`);
+    assert.deepEqual(after.narrow, expected(before.narrow), `${edge}: narrow preserved`);
+  }
+});
+
 const healedTreeUnavailableSuite = "test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts";
 const reviewerHealthSource = "src/lib/reviewer-health.ts";
 const reviewerHealthSuites = [
