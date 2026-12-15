@@ -4377,7 +4377,6 @@ export async function spawnCodexWorker(
   }
   // W1-T15315: a prompt-only judge whose cwd Codex may not read (the managed state deny) starts in its worker home.
   args = codexPromptOnlyCwd(args, managedDenies);
-  // W1-T17012: a read root under a managed deny stops Codex before its first turn, so it is never asked for.
   args = withoutManagedDeniedReadRoots(args, managedDenies);
   return withTempDir("codex-worker", async (privateTmpDir) => {
     // Native-cache write access requires a positively verified worktree cwd.
