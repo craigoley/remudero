@@ -236,6 +236,12 @@
       "grepHint": "Deploy supervisor — self-updating the daemon"
     },
     {
+      "path": "docs/design/fix-prompt-learnings-hooks.md",
+      "title": "Fix-round prompt assembly and learnings-selection hooks",
+      "summary": "The fix prompt has no matched-learnings input; the existing fix-round selector observes matches for logging only.",
+      "grepHint": "Fix-round prompt assembly and learnings-selection hooks"
+    },
+    {
       "path": "docs/evidence-storage-policy.md",
       "title": "Bounded storage proposals, not deletion authority",
       "summary": "`node scripts/evidence-storage-policy.mjs --manifest /private/owned/storage-observation.json`",
