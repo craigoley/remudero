@@ -37,6 +37,7 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
+import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
 import { ciFailureLedgerEntry } from "../../lib/ci-friction-gardener.js";
@@ -3022,7 +3023,9 @@ export async function worktreeContentTree(worktree: string, say: (line: string) 
 
 /** W1-T16679: GitHub's update-branch merge of origin/main into the rung's own push, taken as the worktree's head. */
 export async function adoptUpdateBranchMerge(git: (args: string[]) => Promise<string>, ownHeadSha: string, liveHeadSha: string,
+  onAdopted?: (mainParentSha: string) => void,
 ): Promise<{ kind: "adopted" } | { kind: "declined" } | { kind: "unread"; error: string }> {
+  let mainParentSha: string;
   try {
     await git(["fetch", "--no-tags", "--quiet", "origin", "main", liveHeadSha]);
     const [head, first, second, ...more] = (await git(["rev-list", "--parents", "-n", "1", liveHeadSha])).trim().split(/\s+/);
@@ -3037,10 +3040,12 @@ export async function adoptUpdateBranchMerge(git: (args: string[]) => Promise<st
     const clean = await git(["merge-tree", "--write-tree", first, second]).then((out) => out.trim(), exitOne);
     if (clean !== tree) return { kind: "declined" };
     await git(["merge", "--ff-only", "--quiet", liveHeadSha]);
-    return { kind: "adopted" };
+    mainParentSha = second;
   } catch (error) {
     return { kind: "unread", error: String((error as Error)?.message ?? error) };
   }
+  onAdopted?.(mainParentSha);
+  return { kind: "adopted" };
 }
 
 const FIX_RUNG_PUBLIC_OPTION_DETAILS: ReadonlyMap<string, string> = new Map([
@@ -3824,6 +3829,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     { unit: TASK_ARM_UNIT, epoch: SKILL_ARM_EPOCH },
   );
   let fixSkillSelectionLogged = false;
+  // Staged once per rung: a fix worker cannot read the state directory either, so a task naming ledger steps gets the
+  // same extract its build had (lib/ledger-evidence.ts).
+  let ledgerEvidenceBlock: string | undefined;
   const fixProofActions = (transcriptText: string, priorHeadSha: string) => {
     const amendProofs = (proofEvidence: ProofDiscriminationEvidence) => dispatchProofAmendmentWrite({
       prUrl: opts.prUrl, taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config, reviewBase: opts.reviewBase,
@@ -3983,7 +3991,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log,
       deps.readLiveHead ? { readLiveHead: deps.readLiveHead, rungOwnHeadSha, adoptMerge: async (liveHeadSha, ownHeadSha) => {
         const adoption = await adoptUpdateBranchMerge((args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(
-          opts.worktreePath, args, { maxBuffer: 1 << 26 }), ownHeadSha, liveHeadSha);
+          opts.worktreePath, args, { maxBuffer: 1 << 26 }), ownHeadSha, liveHeadSha, (mainParentSha) => {
+          deps.log("fix.update_merge_adopted", {
+            task_id: opts.taskId, pr_number: prNumber, run_id: opts.runId, site: "rung.strike",
+            own_head_sha: ownHeadSha, adopted_head_sha: liveHeadSha, main_parent_sha: mainParentSha,
+          });
+        });
         if (adoption.kind === "unread") {
           deps.log("fix.gate_read_error", { site: "rung.strike", read: "update_branch_merge", error: adoption.error.slice(0, 500) });
         }
@@ -5690,6 +5703,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // At the first prompt assembly, as the implement lane does — emitted even at zero selection.
     if (!fixSkillSelectionLogged) deps.log("skills.selection", fixSkillSelection.observation);
     fixSkillSelectionLogged = true;
+    ledgerEvidenceBlock ??= await prepareLedgerEvidenceBlock(opts.task,
+      { stateDir: dirname(deps.ledgerPath), worktreePath: opts.worktreePath, nowMs: systemClock.now() }, deps.log);
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -5717,6 +5732,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             "alongside the declared scope above; the harness stages them. Every other path outside the declared scope " +
             "still follows its rule."]
         : []),
+      ...(ledgerEvidenceBlock ? ["", "# LEDGER EVIDENCE", ledgerEvidenceBlock] : []),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),

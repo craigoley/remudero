@@ -1236,6 +1236,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(healedTreeUnavailable) && healedTreeUnavailableEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(healedTreeUnavailable);
   }
+  const opsGateMover = suitePath("test/plan/the-mover-leaves-out-a-record-the-ops-gate-would-refuse.test.ts");
+  const opsGateMoverEdges = [
+    "src/lib/plan.ts",
+    suitePath("test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts"),
+  ];
+  if (input.files.has(opsGateMover) && opsGateMoverEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(opsGateMover);
+  }
   const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
   const moverRemovalEdges = [
     "src/lib/ledger.ts",
@@ -1244,6 +1252,23 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(moverRemoval) && moverRemovalEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(moverRemoval);
+  }
+  // W1-T16279: keep the draft final-message regression selected for both recorded plan edges.
+  const draftFinalMessage = suitePath("test/inbox/the-draft-lane-reads-one-final-message.test.ts");
+  const draftFinalMessageEdges = [
+    "src/lib/plan.ts",
+    suitePath("test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts"),
+  ];
+  if (input.files.has(draftFinalMessage) && draftFinalMessageEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(draftFinalMessage);
+  }
+  const shadowInstanceSafety = suitePath("test/shadow-instance-safety.test.ts");
+  const shadowInstanceSafetyEdges = [
+    "src/lib/arm-auto-merge.ts",
+    suitePath("test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts"),
+  ];
+  if (input.files.has(shadowInstanceSafety) && shadowInstanceSafetyEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(shadowInstanceSafety);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");

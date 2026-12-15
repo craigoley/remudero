@@ -656,6 +656,12 @@
       "grepHint": "Forensics — `src/lib/open-prs-rest.ts`"
     },
     {
+      "path": "docs/forensics/ops-catalog-w1-t13525-record.md",
+      "title": "Ops-catalog record for W1-T13525",
+      "summary": "W1-T13525 was found in the private ops catalog through the authenticated GitHub connection on 2026-12-15.",
+      "grepHint": "Ops-catalog record for W1-T13525"
+    },
+    {
       "path": "docs/forensics/panel-actions.md",
       "title": "panel-actions.ts comment forensics",
       "summary": "The measured forensics, incidents and design arguments that were removed from",
@@ -908,6 +914,12 @@
       "grepHint": "W1-T10191 lifetime-pressure automate finding"
     },
     {
+      "path": "docs/forensics/w1-t11043-record-location.md",
+      "title": "W1-T11043 record location",
+      "summary": "W1-T11043 moved from the public `remudero` catalog to the ops catalog.",
+      "grepHint": "W1-T11043 record location"
+    },
+    {
       "path": "docs/forensics/w1-t15495-record-custody.md",
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
@@ -948,6 +960,12 @@
       "title": "Forensics: src/lib/worker-home.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/worker-home.ts` used to",
       "grepHint": "Forensics: src/lib/worker-home.ts"
+    },
+    {
+      "path": "docs/forensics/worker-unix-sockets.md",
+      "title": "Linux worker Unix socket measurement",
+      "summary": "On Linux the current worker settings and allowUnixSockets(TMPDIR) both refuse every Unix socket; allowAllUnixSockets(true) allows the bind and also lets a work…",
+      "grepHint": "Linux worker Unix socket measurement"
     },
     {
       "path": "docs/forensics/worker.md",
@@ -1218,6 +1236,12 @@
       "title": "Recon: the proofs that may certify nothing — the name-filtered survey — 2026-08-06",
       "summary": "Run at origin/main `deadef68c4727a2207319bd698bcc8265f136afd` (toplevel /home/user/remudero, branch",
       "grepHint": "Recon: the proofs that may certify nothing — the name-filtered survey — 2026-08-06"
+    },
+    {
+      "path": "docs/research/recon-review-owner-lifecycle.md",
+      "title": "Cross-process review-owner lifecycle recon",
+      "summary": "An owner process can outlive the review whose pending claim it published; process liveness alone cannot establish review liveness.",
+      "grepHint": "Cross-process review-owner lifecycle recon"
     },
     {
       "path": "docs/research/research-laws-and-gaps-2026-08-05.md",

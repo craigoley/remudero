@@ -84,7 +84,7 @@ import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, seal
 import { runProspectiveAaPair } from "../../lib/benchmark-aa-prospective.js";
 import { parseSelfForecast, SELF_FORECAST_REPORT_CONTRACT } from "../../lib/self-forecast.js";
 import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
-import { releasedTaskIds, assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type TaskRisk, type Plan, type Task, taskRecordPath } from "../../lib/plan.js";
+import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
 import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
@@ -133,7 +133,7 @@ import { gitPushRunBranch, gitPushRunBranchAsync, LanePushForeignHeadError, step
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
 import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, type DrainLockHandle } from "../../lib/drain-lock.js";
-import { checkReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { checkHarnessReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
 import { acquireInflightLock, InflightLockError, inflightLockPath, type InflightLockHandle } from "../../lib/inflight-lock.js";
 import { runDiagnoseThenRetry, type DiagnoseThenRetryResult, type AttemptOutcome, type FailureSignal } from "../../lib/classify.js";
 import { captureLocalQualificationReceipt } from "../../lib/local-qualification-receipt.js";
@@ -354,7 +354,8 @@ export interface RunTaskCommandHost {
   taskId: string;
   runId: string;
   
-  task: { id: string; title: string; acceptance?: AcceptanceCriterion[]; files?: string[]; design?: string; amendment?: string; narrativeUnavailable?: true };
+  task: { id: string; title: string; acceptance?: AcceptanceCriterion[]; files?: string[]; design?: string; amendment?: string; narrativeUnavailable?: true;
+    ledger_evidence?: LedgerEvidenceSpec };
   prUrl: string;
   branch: string;
   worktreePath: string;
@@ -7809,7 +7810,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       headCheckoutDir: worktreePath,
       // W1-T16022: the branch this run pushed, so the advisory CI-risk row reads its branch history.
       headRefName: branch,
-      reviewerCodeFreshness: () => checkReviewerCodeFreshnessAsync(repoRoot, process.env),
+      reviewerCodeFreshness: () => checkHarnessReviewerCodeFreshnessAsync(process.env),
       ledgerPath,
       runId,
       openTaskIds,
@@ -7874,7 +7875,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         reviewerClockBoundMs: workerAbandonMs,
         workerTelemetry: workerStateSensor,
         openTaskIds,
-        reviewerCodeFreshness: () => checkReviewerCodeFreshnessAsync(repoRoot, process.env),
+        reviewerCodeFreshness: () => checkHarnessReviewerCodeFreshnessAsync(process.env),
         deps: {
           branchClaim,
           writeFixCensusSnapshot: writeFixCensusSnapshotAsync,
