@@ -36,7 +36,8 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows,
+  isMergedLedgerRow, isOpenPrReceiptRow, OPEN_PR_RECEIPT_STEPS, PLAN_ONLY_REVIEW_MARKER_STEP,
+  planOnlyReviewMarkers, prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -700,7 +701,7 @@ export function isDispatchPickWait(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-/** Deciding readers' steps: retain through rotation, bounded by MAX_RETAINED_LINES_PER_STEP.
+/** Deciding readers' steps: retain through rotation, capped unless an open PR needs its receipts.
  * Trap: forgetting these rows resets breakers/dedup; entries name readers and consequences.
  * Display history uses RENDER_RELEVANT_LEDGER_STEPS; daemon.boot/deploy.* heartbeats instead
  * use HEALTH_STEP_RETENTION_WINDOW_MS. Falsifier/source of truth: test/ledger-rotation.test.ts
@@ -1182,6 +1183,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "automerge.armed",
   "automerge.arm_skipped",
   "automerge.arm_failed",
+  ...OPEN_PR_RECEIPT_STEPS.keys(),
+  "automerge.clean_status_direct_merge",
   "automerge.shared_commits_refused",
   // W1-T968: `priorArmOnHead` (run-task.ts) reads a withdrawal on the same head as superseding the
   // arm before it. Archive this row while `automerge.armed` is retained and the operator's console
@@ -2606,12 +2609,16 @@ function rotateLedgerLocked(
 
   // ── PASS 4: per-step count cap — the newest MAX_RETAINED_LINES_PER_STEP lines of every OTHER
   // decision/model-attribution step (review.posted: REVIEW_POSTED_RETAINED_ROWS), else unbounded.
-  // sweep.disposed, health, deploy, render and refused remedy rows carry their own bounds. ──────
+  // Open-PR receipts bypass this cap; sweep, health, deploy, render and remedies have other bounds.
   const byStep = new Map<string, ParsedLedgerLine[]>();
   const refusedRemedies: ParsedLedgerLine[] = [];
   const capped: ParsedLedgerLine[] = [];
   const recordedRuns = new Set(candidates.flatMap((p) => p.step === "review.recorded" && typeof p.json?.run_id === "string" ? [p.json.run_id] : []));
   for (const p of candidates) {
+    if (p.json && isOpenPrReceiptRow(p.json)) {
+      capped.push(p);
+      continue;
+    }
     if (p.step === PARKED_PR_REMEDY_LEDGER_STEP && p.json?.outcome === "refused") {
       refusedRemedies.push(p);
       continue;

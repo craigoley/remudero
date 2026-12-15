@@ -20,6 +20,7 @@ import { singlePrRestArgs } from "./open-prs-rest.js";
 import { mergePlanBlobsQuarantiningDuplicates, parseBlobBatch, PlanBlobCache } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { makeTempDir } from "./tmp.js";
+import { isOwnFileRefreshRow } from "./ledger-carry.js";
 
 /** BACKSTOP: plan_pr_behind refreshes one PR may take before it is escalated instead. The safe
  *  merge above is the primary control; this fires only when the merged plan stays unprovable. */
@@ -213,12 +214,8 @@ export const OWN_FILES_REFRESH_BOUND = 3;
 export function ownFilesRefreshCounts(lines: Iterable<Record<string, unknown>>): Map<string, number> {
   const heads = new Map<string, Set<string>>();
   for (const l of lines) {
-    const preflight = l.step === "automerge.direct_merge_updated" && l.reason === "main_changed_own_files" &&
-      l.own_files_cause === "overlap";
-    const sweep = l.step === "sweep.update_branch.updated" &&
-      (l.own_files_overlap === true || l.update_reason === "distance-overlap");
-    if (!(preflight || sweep) || typeof l.pr_url !== "string") continue;
-    const head = preflight ? l.prior_head_sha : l.head_sha;
+    if (!isOwnFileRefreshRow(l)) continue;
+    const head = l.step === "automerge.direct_merge_updated" ? l.prior_head_sha : l.head_sha;
     const set = heads.get(l.pr_url) ?? new Set<string>();
     set.add(typeof head === "string" ? head : `unkeyed-${set.size}`);
     heads.set(l.pr_url, set);
