@@ -1196,6 +1196,12 @@
       "grepHint": "NOT A RULING"
     },
     {
+      "path": "docs/research/triage-relint-unavailable-census.md",
+      "title": "Triage relint-unavailable census",
+      "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
+      "grepHint": "Triage relint-unavailable census"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
