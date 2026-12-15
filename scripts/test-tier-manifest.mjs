@@ -228,7 +228,7 @@ export const SLOW_TIER_HEADROOM = 0.6;
  * W1-T11206 — THE SLOW TIER'S SHARD COUNT IS DERIVED, NOT HARD-CODED. Two shards held 164 serial
  * minutes by 2026-11-03 and shard 2/2 was cancelled at the 35-minute ceiling on main (run
  * 41632922598). Returns the smallest count, never below 2, whose slowest shard (the split the run
- * really makes, {@link balanceFilesByDuration}) has a predicted makespan at most `headroom` x
+ * really makes, {@link balanceSlowFilesByDuration}) has a predicted makespan at most `headroom` x
  * `ceilingMs`; `fits` is false when no count gets there (one file alone exceeds the budget).
  */
 export function slowTierShardPlan(manifest, {
@@ -242,8 +242,10 @@ export function slowTierShardPlan(manifest, {
   const { slow } = tierFiles(testFiles, manifest);
   const budgetMs = Math.floor(ceilingMs * headroom);
   const slowestAt = (count) =>
-    Math.max(0, ...balanceFilesByDuration(slow, manifest, count).map((files) => predictMakespanMs(files, manifest, workers)));
-  let count = 2;
+    Math.max(0, ...balanceSlowFilesByDuration(slow, manifest, count).map((files) => predictMakespanMs(files, manifest, workers)));
+  const isolated = new Set(manifest.isolatedSlowFiles);
+  const singles = slow.filter(file => isolated.has(file)).length;
+  let count = Math.max(2, singles + Number(singles < slow.length));
   let makespanMs = slowestAt(count);
   while (makespanMs > budgetMs && count < Math.max(2, slow.length)) {
     count += 1;
@@ -358,7 +360,13 @@ export function loadManifest(path) {
     throw e;
   }
   const parsed = JSON.parse(raw);
+  const isolatedSlowFiles = parsed.isolatedSlowFiles;
+  if (isolatedSlowFiles !== undefined &&
+      (!Array.isArray(isolatedSlowFiles) || isolatedSlowFiles.some(file => typeof file !== "string" || file === ""))) {
+    throw new TypeError("isolatedSlowFiles must contain test file paths");
+  }
   return {
+    ...(isolatedSlowFiles === undefined ? {} : { isolatedSlowFiles }),
     thresholdMs: typeof parsed.thresholdMs === "number" ? parsed.thresholdMs : DEFAULT_SLOW_THRESHOLD_MS,
     files: parsed.files ?? {},
   };
@@ -450,11 +458,25 @@ export function findGhostRows(testFiles, manifest) {
 export function tierFiles(testFiles, manifest) {
   const fast = [];
   const slow = [];
+  const isolated = new Set(manifest.isolatedSlowFiles);
   for (const f of testFiles) {
     const durationMs = manifestEntryFor(manifest, f) ?? 0;
-    (tierForDuration(durationMs, manifest.thresholdMs) === "slow" ? slow : fast).push(f);
+    (isolated.has(f) || tierForDuration(durationMs, manifest.thresholdMs) === "slow" ? slow : fast).push(f);
   }
   return { fast, slow };
+}
+
+/** Reserve the final slow shards for individual suites, leaving the other files on the duration packer. */
+export function balanceSlowFilesByDuration(testFiles, manifest, shardCount) {
+  if (!Number.isInteger(shardCount) || shardCount < 1) throw new RangeError("shardCount must be a positive integer");
+  const isolated = new Set(manifest.isolatedSlowFiles);
+  const singles = [];
+  const rest = [];
+  for (const file of testFiles) (isolated.has(file) ? singles : rest).push(file);
+  const remaining = shardCount - singles.length;
+  if (remaining < Number(rest.length > 0)) throw new RangeError("not enough slow shards for the isolated suites");
+  const packed = remaining === 0 ? [] : balanceFilesByDuration(rest, manifest, remaining);
+  return packed.concat(singles.sort().map(file => [file]));
 }
 
 /** Longest-processing-time scheduling over recorded durations. It minimizes the largest shard's
@@ -673,7 +695,9 @@ export function foldDurationsEwma(manifest, measured, { alpha = DURATION_EWMA_AL
     const before = files[file];
     files[file] = typeof before === "number" && before > 0 ? Math.round(before + alpha * (observed - before)) : Math.ceil(observed);
   }
-  return { thresholdMs: manifest.thresholdMs, files, history: nextHistory, outliers };
+  return { thresholdMs: manifest.thresholdMs, files, history: nextHistory, outliers,
+    ...(manifest.isolatedSlowFiles === undefined ? {} : { isolatedSlowFiles: manifest.isolatedSlowFiles }),
+  };
 }
 
 /** A usable ledger contains finite, non-negative instrumented durations. */
@@ -898,7 +922,9 @@ export function mergeDurations(manifest, measured) {
     if (key !== undefined && key !== file && !Object.hasOwn(measured, key)) delete files[key];
     files[file] = duration === 0 && typeof existing === "number" && existing > 0 ? existing : duration;
   }
-  return { thresholdMs: manifest.thresholdMs, files };
+  return { thresholdMs: manifest.thresholdMs, files,
+    ...(manifest.isolatedSlowFiles === undefined ? {} : { isolatedSlowFiles: manifest.isolatedSlowFiles }),
+  };
 }
 
 /** W1-T3724 — how many files still carry the `0` placeholder, and of how many. THE MEASURE OF
@@ -1003,7 +1029,10 @@ export function proposalIsMaterial(committed, proposed, shardCount = DEFAULT_CI_
  *  recording pass, never a hash-order-dependent one. */
 export function writeManifest(path, manifest) {
   const sorted = (rows) => Object.fromEntries(Object.entries(rows).sort(([a], [b]) => a.localeCompare(b)));
-  const out = { thresholdMs: manifest.thresholdMs, files: sorted(manifest.files) };
+  const out = { thresholdMs: manifest.thresholdMs,
+    ...(manifest.isolatedSlowFiles === undefined ? {} : { isolatedSlowFiles: manifest.isolatedSlowFiles }),
+    files: sorted(manifest.files),
+  };
   // W1-T7810: the fold's raw per-file history and refused outliers ride in the proposal artifact.
   if (manifest.history && Object.keys(manifest.history).length > 0) out.history = sorted(manifest.history);
   if (manifest.outliers && Object.keys(manifest.outliers).length > 0) out.outliers = sorted(manifest.outliers);
@@ -1504,7 +1533,8 @@ export default async function* perAttempt(source) {
     // `--select-all` comment just above.
     const { fast, slow } = tierFiles(testFiles, manifest);
     const tier = runTier === "fast" ? fast : slow;
-    const files = shard ? balanceFilesByDuration(tier, manifest, shard.count)[shard.index - 1] : tier;
+    const pack = runTier === "slow" ? balanceSlowFilesByDuration : balanceFilesByDuration;
+    const files = shard ? pack(tier, manifest, shard.count)[shard.index - 1] : tier;
     if (files.length === 0) {
       console.log(`test-tier-manifest: no ${runTier}-tier test files recorded yet — nothing to run.`);
       if (runTier === "slow") for (const line of formatFailingTests([])) log(line);
