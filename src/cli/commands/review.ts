@@ -4053,9 +4053,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const reviewKey = reviewLedgerKeyFor(taskId, view.number);
   // W1-T10269: a shadow review publishes nothing and its rows are renamed; every terminal row names the judging code's sha.
   // W1-T13380: `startFailure` is the reason this run recorded when its reviewer could not start.
+  // W1-T16918: `semanticIncomplete` is the reason of this run's newest review.semantic_incomplete row.
   let startFailure: string | undefined;
+  let semanticIncomplete: string | undefined;
   const log = (step: string, extra: Record<string, unknown> = {}) => {
     if (step === "review.semantic_incomplete" && extra.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME) startFailure = String(extra.reason);
+    if (step === "review.semantic_incomplete") semanticIncomplete = String(extra.reason);
     // W1-T15438: the record-only row is the posting host's evidence, not a shadow row, so it keeps its name.
     // W1-T15438 C1: the record row is the posting host's evidence, so its own append answers whether it landed whole
     // (appendLedger only logs a short write). A short write is a failure the caller sees; no re-read, which an archive
@@ -4636,11 +4639,16 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (shadow && verdict.verdictWithheld) exit.as("shadow-verdict-withheld");
     if (shadow) return verdict.verdictWithheld ? 2 : 0;
     // W1-T13380: a reviewer that never started leaves no review running, so this run replaces its own claim with the truth.
-    if (claimPosted && startFailure !== undefined) {
+    // W1-T16918: so does a semantic verdict this run withheld: its result is withheld for the very reason its own
+    // review.semantic_incomplete row names. Every other withhold (claim_lost, token_unrenewable, ...) names another reason.
+    const noReviewRunning = startFailure !== undefined ? `the reviewer failed to start (${startFailure}); retry due`
+      : semanticIncomplete !== undefined && verdict.verdictWithheld === semanticIncomplete
+        ? `the verdict was withheld (${semanticIncomplete}); re-review due` : undefined;
+    if (claimPosted && noReviewRunning !== undefined) {
       try {
         await postStatusDep({ post: catalogReviewPoster(taskCatalog, failureRecordingPoster().post), owner, repo, sha: view.headRefOid,
-          state: "pending", description: `pending (owned by run ${runId}) — no review running: the reviewer failed to start ` +
-            `(${startFailure}); retry due`, taskId: reviewKey, evidence: "no_evidence", ledgerPath, runId, prUrl: view.url,
+          state: "pending", description: `pending (owned by run ${runId}) — no review running: ${noReviewRunning}`,
+          taskId: reviewKey, evidence: "no_evidence", ledgerPath, runId, prUrl: view.url,
           reviewInputDigest: inputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION, fetchLifecycle: () => fetchPrLifecycleAsync(view.url),
           // W1-T15030: a run another run took over replaces nothing: the post is refused claim_lost under its lock.
           claimLost: () => reviewClaimLost(ledgerPath, runId, view.headRefOid, view.url) });
