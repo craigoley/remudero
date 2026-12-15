@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import type { Config } from "#src/lib/config.js";
 import type { Plan } from "#src/lib/plan.js";
-import { coverageLedgerCancellationOnly, LEDGER_CANCEL_RERUN_FIELD, type CiFailure } from "#src/lib/sweep.js";
+import { rotateLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { coverageLedgerCancellationOnly, LEDGER_CANCEL_CLAIM_STEP, LEDGER_CANCEL_RERUN_FIELD, type CiFailure } from "#src/lib/sweep.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import {
   buildSweepEffects, DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps,
 } from "#test/helpers/sweep-test.js";
@@ -194,4 +199,25 @@ test("W1-T11164: only a red that is wholly the named cancellation is claimed", (
   // Another cancellation or another red required check.
   assert.equal(coverageLedgerCancellationOnly([RATCHET], [], ["ci-shard (1/8)"]), undefined);
   assert.equal(coverageLedgerCancellationOnly([RATCHET], ["lint"], []), undefined);
+});
+
+test("W1-T17017: the ledger-cancel remedy claim survives ledger rotation, so a repeat at that head takes the ordinary path", async (t) => {
+  // A marker-free poll of the same head becomes its one pr@head sweep.disposed row at rotation (ledger.ts PASS 3), so a claim
+  // carried only as a field on sweep.disposed was dropped and a repeated cancellation was re-run a second time.
+  const f = fixture();
+  await f.pass();
+  assert.deepEqual(f.writes, [RERUN]);
+  assert.ok(f.ledger.some(r => r.step === LEDGER_CANCEL_CLAIM_STEP && r.head_sha === HEAD && r.pr_url === f.pr.prUrl), "the claim is its own step");
+  const poll = { step: "sweep.disposed", run_id: "poll", task_id: TASK, pr_number: PR, head_sha: HEAD, disposition: "wait", acted: false };
+  const noise = Array.from({ length: 250 }, (_, n) => ({ step: "ci.polling", run_id: `noise-${n}`, task_id: "W1-NOISE", detail: "x".repeat(64) }));
+  const ledgerPath = join(ownedFixtureDir(t, "ledger-cancel-rotation").dir, "ledger.ndjson");
+  writeFileSync(ledgerPath, [...f.ledger, poll, poll, ...noise].map(row => JSON.stringify(row)).join("\n") + "\n");
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 2000 }).rotated, true);
+  const live = readLedgerLines(ledgerPath);
+  assert.equal(live.some(row => row.run_id === "noise-0"), false, "the rotation really archived rows");
+  f.ledger.splice(0, f.ledger.length, ...live);
+
+  await f.pass();
+  assert.deepEqual(f.writes, [RERUN], "the claim outlived rotation: one rerun per head");
+  assert.equal(f.dispatched.length, 1, "the ordinary blocked-CI path decides the repeat");
 });

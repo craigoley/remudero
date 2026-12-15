@@ -8775,8 +8775,11 @@ export function classifyCiInfrastructureFailure(
  *  (ci.yml, W1-T13175). Matched after the `::error::` prefix, so a log line and an annotation both match. */
 export const COVERAGE_LEDGER_CANCELLED_TOKEN = /coverage-ratchet: coverage-ledger-cancelled\b/;
 
-/** W1-T11164: the sweep.disposed field that claims a head's one coverage-ledger-cancellation remedy. */
+/** W1-T11164: the sweep.disposed field that reports a head's one coverage-ledger-cancellation remedy. */
 export const LEDGER_CANCEL_RERUN_FIELD = "ledger_cancel_rerun_attempted";
+/** W1-T17017: the receipt that CLAIMS that remedy, a step of its own so rotation keeps it (DECISION_RELEVANT_LEDGER_STEPS):
+ *  as a field on sweep.disposed it was dropped once a later marker-free poll of the head became its one pr@head row. */
+export const LEDGER_CANCEL_CLAIM_STEP = "sweep.coverage_ledger_cancel.claimed";
 
 /** W1-T11164: what a rerun of the cancelled run can resolve. ci.yml's W1-T9448 step resolves a rerun only from
  *  the run's own published choice; with none it dies "this rerun's immutable choice is unavailable". */
@@ -32952,9 +32955,10 @@ async function runSweepPinned(
               // With this head's receipt present the rung changes nothing, and the ordinary path below decides.
               const ledgerCancel = coverageLedgerCancellationOnly(ciFailuresForFix,
                 stillRedRequiredNames(pr.redRequiredChecks ?? [], ciGateRollup), cancelledChecks.map((c) => c.name));
+              // W1-T17017: the retained claim step; a pre-W1-T17017 claim still on a surviving sweep.disposed row counts too.
               const ledgerCancelClaimed = (rows: ReadonlyArray<Record<string, unknown>>) => rows.some(row =>
-                row.step === "sweep.disposed" && row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
-                row[LEDGER_CANCEL_RERUN_FIELD] === true);
+                row.pr_number === pr.prNumber && row.head_sha === pr.headSha && (row.step === LEDGER_CANCEL_CLAIM_STEP ||
+                  (row.step === "sweep.disposed" && row[LEDGER_CANCEL_RERUN_FIELD] === true)));
               if (ledgerCancel !== undefined && !ledgerCancelClaimed(ledgerLines) && deps.readCoverageLedgerChoice) {
                 const read = await deps.readCoverageLedgerChoice(pr, ledgerCancel).catch((error: unknown): CoverageLedgerChoice =>
                   ({ choice: "unreadable", reason: String((error as Error)?.message ?? error) }));
@@ -32980,8 +32984,8 @@ async function runSweepPinned(
                 // Claimed before the write: a crash or a partial remedy never repeats this head.
                 const claim = { [LEDGER_CANCEL_RERUN_FIELD]: true, ledger_cancel_choice: read.choice, ledger_cancel_remedy: remedy,
                   ...(read.runId !== undefined ? { ledger_cancel_run_id: read.runId } : {}) };
-                const receipt = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.disposed", pr_number: pr.prNumber,
-                  head_sha: pr.headSha, disposition: "wait", acted: false, ...claim };
+                const receipt = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: LEDGER_CANCEL_CLAIM_STEP, pr_number: pr.prNumber,
+                  pr_url: pr.prUrl, head_sha: pr.headSha, ...claim };
                 if (ledgerCancelClaimed(readLedger(deps.ledgerPath))) {
                   standDownReason = `${named}; its one remedy was already claimed by another pass — no fix dispatched`;
                   break;
