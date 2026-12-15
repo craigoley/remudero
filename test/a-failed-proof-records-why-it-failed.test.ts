@@ -96,6 +96,9 @@ test("W1-T6179: review.posted records the failure tail only for failed criteria"
       report: "", settingsFile: join(root, "settings.json"), config: { root, claudeBin: "/bin/true" },
       log: (step, extra) => { if (step === "review.posted") posted.push(extra!); },
       say: () => {}, account: (r) => r, spawnReviewer: false,
+      // W1-T16871: off Linux a FAIL resting on failed proofs is withheld; this suite asserts the posted FAIL row, so it
+      // pins the review module's platform seam (run-task's wrapper forwards its args but does not list the seam).
+      ...{ platform: "linux" as NodeJS.Platform },
       headCheckoutDir: root, ledgerPath: join(root, "state/ledger.ndjson"), runId: "FAILURE-TAIL",
       disarm: () => "not-armed", arm: () => "armed", readReviewReuseFacts: () => undefined,
     });
