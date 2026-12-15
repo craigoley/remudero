@@ -77,15 +77,15 @@ const heldInFlight = (row: { step: string; extra?: Record<string, unknown> }) =>
 
 test("W1-T16908: the next tick starts a new light pass once the last one settled", async () => {
   {
-    let settledPasses = 0;
-    const settled = await harness(async () => { settledPasses++; });
+    let passes = 0;
+    const h = await harness(async () => { passes++; });
     try {
-      await settled.started;
-      for (let i = 0; i < 4; i++) await settled.tick();
-      assert.ok(settledPasses >= 2, `a settled light pass frees the next tick's (passes ${settledPasses})`);
-      assert.equal(settled.logs.some(heldInFlight), false);
+      await h.started;
+      for (let i = 0; i < 4; i++) await h.tick();
+      assert.ok(passes >= 2, `a settled light pass frees the next tick's (passes ${passes})`);
+      assert.equal(h.logs.some((row) => row.step === "daemon.sweep_light.held" && row.extra?.reason === "pass_in_flight"), false);
     } finally {
-      await settled.cleanup();
+      await h.cleanup();
     }
   }
 
@@ -94,21 +94,21 @@ test("W1-T16908: the next tick starts a new light pass once the last one settled
   // so no tick ran while it was open and the trail read start, settled, start with no hold between.
   const gates: Array<ReturnType<typeof deferred<void>>> = [];
   let released = false;
-  const h = await harness(() => {
+  const gated = await harness(() => {
     if (released) return Promise.resolve();
     const gate = deferred<void>();
     gates.push(gate);
     return gate.promise;
   });
   try {
-    await h.started;
-    for (let i = 0; i < 6; i++) await h.tick();
+    await gated.started;
+    for (let i = 0; i < 6; i++) await gated.tick();
     assert.equal(gates.length, 1, "a tick that finds the first pass still open starts no second one");
-    assert.ok(h.logs.some(heldInFlight), "a tick that found the first pass still open beat and held as pass_in_flight");
+    assert.ok(gated.logs.some(heldInFlight), "a tick that found the first pass still open beat and held as pass_in_flight");
     gates[0]!.resolve();
-    for (let i = 0; i < 6; i++) await h.tick();
+    for (let i = 0; i < 6; i++) await gated.tick();
     assert.ok(gates.length >= 2, `the tick after the first pass settled started a new one (passes ${gates.length})`);
-    const trail = h.logs.flatMap((row) =>
+    const trail = gated.logs.flatMap((row) =>
       heldInFlight(row) ? ["held"] : row.step === PASS_STARTED ? ["start"] : row.step === PASS_SETTLED ? ["settled"] : []);
     const collapsed = trail.filter((mark, i) => mark !== trail[i - 1]);
     assert.deepEqual(collapsed.slice(0, 4), ["start", "held", "settled", "start"],
@@ -116,7 +116,7 @@ test("W1-T16908: the next tick starts a new light pass once the last one settled
   } finally {
     released = true;
     for (const gate of gates) gate.resolve();
-    await h.cleanup();
+    await gated.cleanup();
   }
 });
 
