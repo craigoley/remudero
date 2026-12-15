@@ -266,6 +266,12 @@
       "grepHint": "Bounded, opt-in evidence storage"
     },
     {
+      "path": "docs/fix-lane-abandonment-at-main.md",
+      "title": "Fix-lane abandonment failures at origin/main",
+      "summary": "OBSERVED — Both files that failed with an abandonment message in PR #21229 passed on the December 15, 2026 `origin/main` snapshot.",
+      "grepHint": "Fix-lane abandonment failures at origin/main"
+    },
+    {
       "path": "docs/forensics/README.md",
       "title": "Forensics",
       "summary": "This directory holds the measured forensic detail compacted out of source-file comments. Every",
