@@ -108,7 +108,7 @@ export const isFleetActor = (actor: string | null | undefined) => typeof actor =
 /** W1-T12836: `verdict`/`verdict.merged` say whether a task's fleet run ended without a merged PR (a hand build's cause), and
  *  `operator.intervention` lets a pass see the rows it already wrote, so a hand commit's files are read once. */
 const STEPS = ["sweep.disposed", "fix.dispatch", "fix.done", "fix.commit_refused", "fix.stood_down", "pr.terminal", "automerge.arm_skipped",
-  "verdict", "verdict.merged", OPERATOR_INTERVENTION_STEP] as const;
+  "fix.update_merge_adopted", "verdict", "verdict.merged", OPERATOR_INTERVENTION_STEP] as const;
 
 interface DefectEvent { pr: number; at: number; key: string; evidence: string; elapsedMs?: number }
 
@@ -368,12 +368,19 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
   const add = (r: LedgerRecord, key: string, evidence: string, pr = prOfRow(r, byHead, byRound), elapsedMs?: number) =>
     events.push({ pr, at: tsOf(r), key, evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
   const pushed = new Map<string, { pr: number; done: LedgerRecord }>();
+  const adoptions = new Map<string, { ownHead: string; adoptedHead: string }>();
   const previousRound = new Map<number, LedgerRecord>();
   const seenDispatches = new Set<string>(), lastFlake = new Map<number, string>();
   for (const r of rows) {
     const pr = prOfRow(r, byHead, byRound);
     const done = typeof r.round_id === "string" ? doneByRound.get(r.round_id) : undefined;
-    if (r.step === "fix.dispatch") {
+    const run = typeof r.run_id === "string" && typeof r.pr_number === "number" && r.pr_number > 0
+      ? `${r.pr_number}:${r.run_id}` : undefined;
+    if (r.step === "fix.update_merge_adopted") {
+      if (run !== undefined && typeof r.own_head_sha === "string" && typeof r.adopted_head_sha === "string") {
+        adoptions.set(run, { ownHead: r.own_head_sha, adoptedHead: r.adopted_head_sha });
+      }
+    } else if (r.step === "fix.dispatch") {
       const coverage = unseamedCoverage(r, sources);
       if (coverage !== undefined) add(r, "coverage-unseamed-catch", coverage);
       if (pr > 0 && typeof r.round_id === "string") {
@@ -402,6 +409,12 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
       }
     } else if (r.step === "fix.done") {
       const outcome = String(r.fix_outcome ?? "");
+      const adoption = run === undefined ? undefined : adoptions.get(run);
+      if (adoption !== undefined && outcome && outcome !== "FIXED") {
+        add(r, "adopted-update-merge:not-fixed",
+          `fix rung adopted update-branch merge from ${adoption.ownHead} to ${adoption.adoptedHead} and ended ${outcome}`);
+      }
+      if (run !== undefined) adoptions.delete(run);
       if (outcome === "unstated" && tsOf(r) >= GLOSS_PARSER_FIX_AT) add(r, "fix-outcome:unstated", `the worker's FIX_OUTCOME line was not recognised${roundShape(r)}${quote(r.worker_tail)}`);
       if (outcome === "FIXED" && typeof r.pushed_head_sha === "string") pushed.set(r.pushed_head_sha, { pr, done: r });
       if (outcome === "FLAKE" && pr > 0) {
