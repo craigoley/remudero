@@ -26,7 +26,6 @@ const SERVE_SYNC_SPAWN_ROUTE_BASELINE: Readonly<Record<string, number>> = {
   assertOpenWeightToolBoundary: 1,
   assertWorkerEgressEnforcerVersion: 1,
   authorBaseRef: 1,
-  baseBranchRequiresMergeQueue: 1,
   blockingSleep: 1,
   buildBatchedGithub: 1,
   buildCommitTrailerIndex: 1,
