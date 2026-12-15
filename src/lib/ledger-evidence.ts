@@ -25,6 +25,8 @@ export interface StagedLedgerEvidence {
   readonly windowStart: string;
   readonly windowEnd: string;
   readonly steps: readonly string[];
+  readonly stepPattern: string | null;
+  readonly runIds: readonly string[];
   readonly rows: number;
   readonly byStep: Readonly<Record<string, number>>;
   readonly sourcesRead: { readonly live: number; readonly plain: number; readonly gzip: number };
@@ -55,10 +57,18 @@ export async function stageLedgerEvidence(args: StageLedgerEvidenceArgs): Promis
   const lines: string[] = [];
   let newestTs: string | null = null;
   const open = args.open ?? openLedgerUnion;
+  const pattern = args.spec.step_pattern === undefined ? undefined : new RegExp(args.spec.step_pattern);
+  const runIds = new Set(args.spec.run_ids ?? []);
+  const exactSteps = new Set(args.spec.steps);
+  const stepSelected = (row: Record<string, unknown>): boolean =>
+    pattern === undefined ? exactSteps.size === 0 || exactSteps.has(String(row.step))
+      : exactSteps.has(String(row.step)) || pattern.test(String(row.step));
+  const runSelected = (row: Record<string, unknown>): boolean =>
+    runIds.size === 0 || Object.values(row).some((value) => typeof value === "string" && [...runIds].some((id) => value.includes(id)));
   const rows = open(args.stateDir, {
     since: windowStart,
-    step: args.spec.steps,
-    where: (row) => typeof row.ts === "string" && Date.parse(row.ts) < windowEndMs,
+    ...(pattern === undefined && exactSteps.size > 0 ? { step: args.spec.steps } : {}),
+    where: (row) => typeof row.ts === "string" && Date.parse(row.ts) < windowEndMs && stepSelected(row) && runSelected(row),
     onSourceRead: ({ form }) => { sourcesRead[form]++; },
     onUnreadArchive: (path) => { unreadArchives.push(path); },
   });
@@ -74,7 +84,8 @@ export async function stageLedgerEvidence(args: StageLedgerEvidenceArgs): Promis
   const summaryPath = join(dir, `${args.taskId}.summary.json`);
   writeFileSync(rowsPath, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
   const staged: StagedLedgerEvidence = {
-    rowsPath, summaryPath, windowStart, windowEnd, steps: [...args.spec.steps], rows: lines.length, byStep, sourcesRead,
+    rowsPath, summaryPath, windowStart, windowEnd, steps: [...args.spec.steps], stepPattern: args.spec.step_pattern ?? null,
+    runIds: [...runIds], rows: lines.length, byStep, sourcesRead,
     unreadArchives, newestTs,
   };
   writeFileSync(summaryPath, `${JSON.stringify({ ...staged, rowsPath: undefined, summaryPath: undefined }, null, 1)}\n`);
@@ -84,10 +95,16 @@ export async function stageLedgerEvidence(args: StageLedgerEvidenceArgs): Promis
 /** The prompt block naming the extract. A worker reads the file with its own tools; the block carries only coverage. */
 export function renderLedgerEvidenceBlock(staged: StagedLedgerEvidence, taskId: string): string {
   const cite = citation(`plan#${taskId}`);
-  const steps = staged.steps.map((step) => `${step}=${staged.byStep[step] ?? 0}`).join(", ");
+  const named = [...new Set([...staged.steps, ...Object.keys(staged.byStep).sort()])];
+  const steps = named.length === 0 ? "none" : named.map((step) => `${step}=${staged.byStep[step] ?? 0}`).join(", ");
+  const selector = [
+    staged.steps.length > 0 ? `steps ${staged.steps.join(", ")}` : "",
+    staged.stepPattern === null ? "" : `steps matching /${staged.stepPattern}/`,
+    staged.runIds.length > 0 ? `rows naming run ${staged.runIds.join(", ")}` : "",
+  ].filter(Boolean).join("; ");
   const read = `${staged.sourcesRead.live} live, ${staged.sourcesRead.plain} plain, ${staged.sourcesRead.gzip} gzip`;
   return [
-    `- LEDGER EVIDENCE for ${taskId}: the daemon extracted ${staged.rows} host ledger rows for the steps this task names, ` +
+    `- LEDGER EVIDENCE for ${taskId}: the daemon extracted ${staged.rows} host ledger rows this task selects (${selector}), ` +
       `window ${staged.windowStart} (inclusive) to ${staged.windowEnd} (exclusive), into ` +
       `${LEDGER_EVIDENCE_DIR}/${taskId}.ledger.ndjson (one JSON row per line) with coverage in ` +
       `${LEDGER_EVIDENCE_DIR}/${taskId}.summary.json. Measure from these rows; never commit them. ${cite}`,
@@ -119,7 +136,7 @@ export async function prepareLedgerEvidenceBlock(
   try {
     const staged = await stageLedgerEvidence({ ...context, taskId: task.id, spec });
     log("ledger_evidence.staged", {
-      steps: staged.steps, window_start: staged.windowStart, window_end: staged.windowEnd, rows: staged.rows,
+      steps: staged.steps, step_pattern: staged.stepPattern, run_ids: staged.runIds, window_start: staged.windowStart, window_end: staged.windowEnd, rows: staged.rows,
       by_step: staged.byStep, sources_read: staged.sourcesRead, unread_archives: staged.unreadArchives.length, newest_ts: staged.newestTs,
     });
     return renderLedgerEvidenceBlock(staged, task.id);
