@@ -620,6 +620,12 @@
       "grepHint": "mutation-ratchet.mjs forensics"
     },
     {
+      "path": "docs/forensics/npm-cpu-attribution.md",
+      "title": "Daily npm CPU attribution across core, console and ops",
+      "summary": "Measurement status: partial evidence. Host review reports 105 proof-install outcome rows;",
+      "grepHint": "Daily npm CPU attribution across core, console and ops"
+    },
+    {
       "path": "docs/forensics/open-prs-rest.md",
       "title": "Forensics — `src/lib/open-prs-rest.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/open-prs-rest.ts`. Each",
