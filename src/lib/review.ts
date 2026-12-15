@@ -9680,14 +9680,17 @@ export function unmetReviewCriteria<
  * claimed the array AND a contradiction is present, since a genuine multi-cause failure must stay unrouted. */
 export function reviewLedgerReasons(
   verdict: Pick<ReviewVerdict, "testTheater" | "summary"> &
-    Partial<Pick<ReviewVerdict, "changesetContradictions">> & {
+    Partial<Pick<ReviewVerdict, "changesetContradictions" | "unprovenancedDecisionsEntries">> & {
       criteria: ReadonlyArray<Pick<CriterionVerdict, "met" | "holdout" | "reason"> & Partial<Pick<CriterionVerdict, "proof_exec">>>;
     },
 ): string[] {
   const unmet = unmetReviewCriteria(verdict.criteria);
   const reasons = visibleCriteria(unmet).map((c) => c.reason);
   if (verdict.testTheater) reasons.push("test theater: added tests assert nothing");
-  if (reasons.length === 0 && (verdict.changesetContradictions?.length ?? 0) > 0) {
+  // The DECISIONS.md provenance floor (W1-T352) is the same shape: it fails the verdict with every named criterion met,
+  // and its summary names the one remedy (add the auto-choose stamp or an operator-attribution line).
+  if (reasons.length === 0 &&
+      ((verdict.changesetContradictions?.length ?? 0) > 0 || (verdict.unprovenancedDecisionsEntries?.length ?? 0) > 0)) {
     reasons.push(verdict.summary);
   }
   return reasons;
