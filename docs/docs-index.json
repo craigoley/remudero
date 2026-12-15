@@ -236,6 +236,12 @@
       "grepHint": "Deploy supervisor — self-updating the daemon"
     },
     {
+      "path": "docs/design/fix-prompt-learnings-hooks.md",
+      "title": "Fix-round prompt assembly and learnings-selection hooks",
+      "summary": "The fix prompt has no matched-learnings input; the existing fix-round selector observes matches for logging only.",
+      "grepHint": "Fix-round prompt assembly and learnings-selection hooks"
+    },
+    {
       "path": "docs/evidence-storage-policy.md",
       "title": "Bounded storage proposals, not deletion authority",
       "summary": "`node scripts/evidence-storage-policy.mjs --manifest /private/owned/storage-observation.json`",
@@ -708,6 +714,12 @@
       "title": "risk-judge.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
       "grepHint": "risk-judge.ts forensics"
+    },
+    {
+      "path": "docs/forensics/rmd-launcher-worker-sandbox-eperm.md",
+      "title": "rmd launcher in the worker sandbox: tsx IPC and loader parity",
+      "summary": "The tsx CLI fails while listening on its own Unix IPC socket; the loader launch and a current review bundle reach help in the same worker sandbox.",
+      "grepHint": "rmd launcher in the worker sandbox: tsx IPC and loader parity"
     },
     {
       "path": "docs/forensics/root-helper-codemod-suite-timing.md",
