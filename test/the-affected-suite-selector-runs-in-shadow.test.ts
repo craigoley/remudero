@@ -162,6 +162,68 @@ test("W1-T16068: the selector still selects every suite it selected before the r
   }
 });
 
+const ledgerCompressionSuite = "test/ledger/compress-src-lib-ledger-ts.test.ts";
+const ledgerCompressionEdges = [
+  "src/lib/arm-auto-merge.ts",
+  "test/arm-at-open.test.ts",
+  "test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts",
+  "test/shadow-instance-safety.test.ts",
+] as const;
+const ledgerCompressionInput: AffectedSuitesInput = {
+  files: new Map([...Object.entries(TREE), ...[ledgerCompressionSuite, ...ledgerCompressionEdges].map(
+    (file): [string, string] => [file, readFileSync(join(REPO_ROOT, file), "utf8")],
+  )]),
+  pathReaders: [],
+  symbolSuites: [],
+  packageRoot: REPO_ROOT,
+};
+
+test("W1-T16210: the selector covers the recorded suite for every recorded edge", async (t) => {
+  for (const edge of ledgerCompressionEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], ledgerCompressionInput);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.suites.includes(ledgerCompressionSuite), `${edge} must select ${ledgerCompressionSuite}`);
+    });
+  }
+});
+
+test("W1-T16210: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  for (const edge of ledgerCompressionEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], ledgerCompressionInput);
+      const record = shadowRecord(selection, [ledgerCompressionSuite], { [ledgerCompressionSuite]: "failed" });
+      assert.deepEqual(record.failures, [
+        { file: ledgerCompressionSuite, floor: "selected", narrow: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T16210: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...ledgerCompressionInput,
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/tool.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  for (const edge of ledgerCompressionEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    const previouslySelected = [
+      ...(edge.startsWith("test/") ? [edge] : []),
+      ...input.pathReaders,
+      ...input.recentFailures!,
+    ];
+    for (const suite of previouslySelected) {
+      assert.ok(selection.suites.includes(suite), `${edge} lost previously selected ${suite}`);
+    }
+    for (const suite of [...input.symbolSuites, ...input.recentFailures!]) {
+      assert.ok(selection.narrow?.includes(suite), `${edge} lost previously selected narrow suite ${suite}`);
+    }
+  }
+});
+
 const ledgerRotationSuite = "test/ledger-rotation.test.ts";
 const ledgerRotationEdges = [
   "src/lib/sweep.ts",
