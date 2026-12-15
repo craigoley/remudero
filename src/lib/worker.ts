@@ -6750,6 +6750,7 @@ export function excludeNodeModulesFromGit(
     write?: (p: string, body: string) => void;
     mkdir?: (p: string) => void;
   } = {},
+  entry = "node_modules",
 ): "added" | "already-excluded" | "failed" {
   try {
     const commonDir =
@@ -6761,14 +6762,14 @@ export function excludeNodeModulesFromGit(
     let body = "";
     try {
       body = (deps.read ?? ((p: string) => readFileSync(p, "utf8")))(excludeFile);
-    } catch {
-      /* no exclude file yet — created below */
+    } catch (error) {
+      if (entry !== "node_modules" && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    if (body.split("\n").some((line) => line.trim() === "node_modules")) return "already-excluded";
+    if (body.split("\n").some((line) => line.trim() === entry)) return "already-excluded";
     (deps.mkdir ?? ((p: string) => mkdirSync(p, { recursive: true })))(infoDir);
     (deps.write ?? ((p: string, b: string) => writeFileSync(p, b)))(
       excludeFile,
-      `${body}${body === "" || body.endsWith("\n") ? "" : "\n"}node_modules\n`,
+      `${body}${body === "" || body.endsWith("\n") ? "" : "\n"}${entry}\n`,
     );
     return "added";
   } catch {

@@ -130,6 +130,26 @@ export interface SymptomQuery {
   direction: "increase" | "decrease";
 }
 
+export interface LedgerEvidence {
+  steps: string[];
+  window_days: number;
+}
+
+function validateLedgerEvidence(value: unknown, id: string): LedgerEvidence | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new PlanError(`task ${id}: invalid ledger_evidence`);
+  }
+  const { steps, window_days } = value as Record<string, unknown>;
+  if (!Array.isArray(steps) || steps.length === 0 ||
+    !steps.every((step) => typeof step === "string" && /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(step)) ||
+    typeof window_days !== "number" || !Number.isSafeInteger(window_days) || window_days <= 0 ||
+    window_days * 86_400_000 > 8_640_000_000_000_000) {
+    throw new PlanError(`task ${id}: ledger_evidence requires exact step names and a positive whole-day window_days`);
+  }
+  return { steps: [...new Set(steps as string[])], window_days };
+}
+
 function validateSymptomQuery(value: unknown, id: string): SymptomQuery | undefined {
   if (value === undefined) return undefined;
   if (value === null || typeof value !== "object") throw new PlanError(`task ${id}: invalid symptom_query`);
@@ -165,6 +185,7 @@ export interface Task {
   plan_refs?: string[];
   goal?: string;
   symptom_query?: SymptomQuery;
+  ledger_evidence?: LedgerEvidence;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
@@ -960,6 +981,7 @@ export function parseTasksFromYaml(
       depends_on: Array.isArray(e.depends_on) ? (e.depends_on as string[]) : [],
       goal: typeof e.goal === "string" ? e.goal : undefined,
       symptom_query: validateSymptomQuery(e.symptom_query, id),
+      ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
       plan_refs: Array.isArray(e.plan_refs) ? (e.plan_refs as string[]) : undefined,
       ci_learning_prs: Array.isArray(e.ci_learning_prs)
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")

@@ -28,6 +28,7 @@ import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { fileURLToPath } from "node:url";
 import { fixStrikeCap, globalArtifactPath, enabledWorkerProviders, loadConfig, softBudgetThreshold, userOverallLearningsHome, workerHomeDir, type Config } from "../../lib/config.js";
 import { ledgerPathFor, nextLaneEpochMs } from "../../lib/ledger-path.js";
+import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { realArmDepsAsync, isPrMergedNow, armAutoMerge, armAutoMergeAtOpen, armAutoMergeAtOpenAsync, disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, armIfVerdictPermits, type ArmOutcome, type DisarmOutcome } from "../../lib/arm-auto-merge.js";
 import { type BoardSnapshotCache } from "../../lib/board-snapshot-cache.js";
 import { recordSkillUsage, skillUsagePath } from "../../lib/knowledge-gardener.js";
@@ -6242,6 +6243,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       },
       childBaseSha,
     });
+    const ledgerEvidenceBlock = await prepareLedgerEvidenceBlock({
+      task, stateDir: dirname(ledgerPath), worktreePath, log,
+    });
     ctx.releasePlan?.();
     // impl-BP: recon uses the mount table (§9). Undefined model/effort leave the SDK defaults intact.
     // W1-T299: share this spawn closure with the bounded retry so its arguments cannot drift.
@@ -6266,7 +6270,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock),
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, ledgerEvidenceBlock) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock),
       });
 
     let recon: WorkerResult | undefined;
@@ -6515,7 +6519,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // manifest disagree with the prompt (see renderImplementPromptWithParts).
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
-      harnessOwnsGit, "", prerequisiteOutcomeBlock,
+      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock,
     );
     // This is an output-only contract, deliberately outside `# CONTEXT`; the provenance manifest
     // still hashes the exact prompt sent to the worker below. The companion anchor append keeps a
