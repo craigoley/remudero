@@ -19082,8 +19082,8 @@ const PLAN_LINT_PRINTED_MAX = 160;
 /**
  * W1-T11225 — A "COULD NOT RUN" LINT VERDICT CARRIES ITS OWN CAUSE. The child's output was captured and then discarded,
  * so "lint-plan exited 1 with no summary" (wreckterra#6, remudero-site#359) named no cause anyone could read. Ledger the
- * redacted, bounded tail under its own step, and end the reason with the last line the child printed. A child that
- * printed nothing keeps its reason unchanged.
+ * redacted, bounded tail under its own step, and end the reason with the last line the child printed, even when that line
+ * is the `### rmd lint-plan:` line the reason was read from. A child that printed nothing keeps its reason unchanged.
  */
 function planLintUnreadable(
   outcome: Extract<PlanLintOutcome, { ran: false }>,
@@ -19093,7 +19093,7 @@ function planLintUnreadable(
   const tail = formatTail(result.stdout, result.stderr, 20, 2000);
   log?.(PLAN_LINT_UNREADABLE_STEP, { exit_status: result.status, signal: result.signal ?? null, reason: outcome.reason, tail });
   const last = tail.split("\n").filter((line) => line.trim() !== "").at(-1);
-  if (last === undefined || last.replace(/^### rmd lint-plan: /, "") === outcome.reason) return outcome;
+  if (last === undefined) return outcome;
   const printed = last.length > PLAN_LINT_PRINTED_MAX ? `${last.slice(0, PLAN_LINT_PRINTED_MAX - 1)}…` : last;
   return { ...outcome, reason: `${outcome.reason}; it printed: ${printed}` };
 }

@@ -845,9 +845,22 @@ test("W1-T11225 criterion 1", async () => {
   assert.equal(silent.unreadable.length, 1);
   assert.equal(silent.unreadable[0].extra?.tail, "");
 
-  // A child whose own "### rmd lint-plan:" line is the reason does not repeat it.
+  // A child whose "### rmd lint-plan:" line is the reason still ends the reason with the line it printed last.
   const named = await lint("### rmd lint-plan: plan did not load\n", "");
-  assert.deepEqual(named.outcome, { ran: false, reason: "plan did not load" });
+  assert.deepEqual(named.outcome, { ran: false, reason: "plan did not load; it printed: ### rmd lint-plan: plan did not load" });
+  assert.equal(named.unreadable.length, 1);
+
+  // The real lint child over a filing with a mistyped risk names its own last line, from its real output.
+  const mistyped = consumerWithFiling(CLEAN_FILING.replace("risk: low", "risk: lo"));
+  const realRows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  const real = await lintPlanForReview(mistyped.repo.dir, undefined, undefined,
+    { log: (step, extra) => { realRows.push({ step, extra }); } });
+  const realRow = realRows.find((row) => row.step === "review.plan_lint_unreadable");
+  assert.equal(real.ran, false, "a mistyped risk stops the lint before its summary");
+  const realLast = String(realRow?.extra?.tail ?? "").split("\n").filter((line) => line.trim() !== "").at(-1) ?? "";
+  assert.ok(realLast !== "", `the real child printed something: ${JSON.stringify(realRows)}`);
+  const realReason = real.ran ? "" : real.reason;
+  assert.ok(realReason.endsWith(`; it printed: ${realLast.length > 160 ? `${realLast.slice(0, 159)}…` : realLast}`), realReason);
 
   // A lint that ran to its summary ledgers nothing under this step.
   const clean = await lint("rmd lint-plan: 1 task(s) checked (1 new/changed vs abc) — 0 failing, 0 warning(s)\n", "");
