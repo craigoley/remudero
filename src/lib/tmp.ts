@@ -63,7 +63,7 @@ export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason
     return { ok: true };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EACCES" && code !== "EPERM") return { ok: false, reason: failureReason(error) };
+    if (code !== "EACCES" && code !== "EPERM" && code !== "ENOTEMPTY") return { ok: false, reason: failureReason(error) };
   }
   try {
     const makeWritable = (path: string): void => {

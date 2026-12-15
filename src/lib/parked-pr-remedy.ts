@@ -21,7 +21,9 @@ import { declaresDesignInvariant, designContractChanged, INVARIANT_CLAIM_RE, INV
  * needs_input (W1-T12715), which the inbox shows.
  */
 export const PARKED_PR_REMEDY_STEP = "parked_pr.remedy";
-export type ParkedPrRemedy = "fix-on-pr" | "split-follow-up" | "close-and-rebuild";
+export type ParkedPrRemedy = "plan-lint-retry" | "fix-on-pr" | "split-follow-up" | "close-and-rebuild";
+/** W1-T16837: W1-T11390's retry row (review.ts PLAN_LINT_RETRY_STEP); any outcome at a head spends the remedy there. */
+const PLAN_LINT_RETRY_ROW_STEP = "review.plan_lint_retry";
 
 export interface ParkedPrCriterion {
   claim: string;
@@ -41,6 +43,11 @@ export interface ParkedPrFacts {
   taskCriteria?: number;
   /** W1-T13046: the red checks a design hold covers. A red check cannot leave the task, so it is never split. */
   designHoldChecks?: readonly string[];
+  /**
+   * W1-T16837: the head's terminal review is a lone lint-plan failure with no summary (W1-T11390's isPlanLintRetryEligible),
+   * and neither a review.plan_lint_retry row nor a taken plan-lint-retry remedy names this head yet.
+   */
+  planLintRetryDue?: true;
 }
 
 export interface ParkedPrDecision { remedy: ParkedPrRemedy; reason: string; inputCriteria: readonly ParkedPrCriterion[] }
@@ -54,6 +61,12 @@ export function parkedPrRemedy(facts: ParkedPrFacts): ParkedPrDecision;
 export function parkedPrRemedy(facts: ParkedPrFacts, spent: readonly ParkedPrRemedy[]): ParkedPrDecision | undefined;
 export function parkedPrRemedy(facts: ParkedPrFacts, spent: readonly ParkedPrRemedy[] = []): ParkedPrDecision | undefined {
   const left = (remedy: ParkedPrRemedy): boolean => !spent.includes(remedy);
+  // W1-T16837: a lint that could not run judged the lint, not the filing; W1-T11390's retry runs it again before a round
+  // that cannot change it. Once per head: parkedPrFacts sets the fact only while nothing has spent it there.
+  if (facts.planLintRetryDue === true && left("plan-lint-retry")) {
+    return { remedy: "plan-lint-retry", inputCriteria: [],
+      reason: "the head's review failed only because lint-plan printed no summary, so W1-T11390's one retry of the review runs at this head" };
+  }
   const input = facts.unmetCriteria.filter(c => c.needsInput);
   const fixable = facts.unmetCriteria.length - input.length;
   if (input.length === 0 && (facts.designHoldChecks?.length ?? 0) > 0 && left("close-and-rebuild")) {
@@ -180,6 +193,8 @@ export interface ParkedPrHost {
     Promise<{ prUrl?: string; error?: string; refusalChecks?: readonly string[]; staged?: readonly string[];
       refused?: ReadonlyArray<{ relPath: string; reason: string; setAside?: true; reservationReleased?: true }> }>;
   closePr(prUrl: string, comment: string): Promise<void>;
+  /** W1-T16837: runs the ordinary review of the pull request at `pr.headSha` with W1-T11390's --plan-lint-retry. */
+  retryPlanLint?(pr: ParkedPrSubject): Promise<void>;
   /** W1-T13047: the paths the pull request adds or changes, for a plan filing rebuilt from the pull request itself. */
   readPrFiles?(prUrl: string): Promise<readonly string[]>;
   /**
@@ -572,6 +587,20 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
   host: ParkedPrHost, ctx: ParkedPrContext): Promise<ParkedPrOutcome> {
   const row = { run_id: ctx.runId, task_id: ctx.ledgerTaskId, step: PARKED_PR_REMEDY_STEP, pr_number: pr.prNumber,
     head_sha: pr.headSha, cause: ctx.cause, remedy: decision.remedy, text: ctx.text.slice(0, 2000) };
+  if (decision.remedy === "plan-lint-retry") {
+    // W1-T16837: the row is written before the review runs, so a retry refused, held or cut off is spent at this head,
+    // as a taken fix-on-pr is (W1-T13361); the review's own review.plan_lint_retry row records what it decided.
+    ctx.append({ ...row, outcome: "taken", reason: decision.reason });
+    if (host.retryPlanLint === undefined) {
+      return { remedy: decision.remedy, reason: decision.reason, error: "this host runs no plan-lint retry" };
+    }
+    try {
+      await host.retryPlanLint(pr);
+    } catch (error) {
+      return { remedy: decision.remedy, reason: decision.reason, error: String((error as Error)?.message ?? error) };
+    }
+    return { remedy: decision.remedy, reason: decision.reason };
+  }
   if (decision.remedy === "fix-on-pr") {
     // W1-T13361: with the pass's state in hand the row records it, and a changed body or red check writes a new row.
     const written = ctx.observed !== undefined ? parkedPrUnchanged(ledger, pr, ctx.cause, ctx.observed)
@@ -978,7 +1007,8 @@ export function designHoldCoverage(row: Record<string, unknown> | undefined): De
  * criterion as needing input. PURE apart from `host` reads.
  */
 export async function parkedPrFacts(pr: ParkedPrSubject, input: { redChecks: readonly string[]; designQuestion?: string;
-  designCoverage?: DesignHoldCoverage; fixModelOrder: readonly string[] }, ledger: readonly Record<string, unknown>[],
+  designCoverage?: DesignHoldCoverage; fixModelOrder: readonly string[]; planLintRetryEligible?: boolean },
+ledger: readonly Record<string, unknown>[],
 host: Pick<ParkedPrHost, "readTaskShard">): Promise<ParkedPrFacts> {
   const coverage = input.designQuestion === undefined ? undefined : input.designCoverage;
   const unmet = pr.unmetCriteria.map(c => {
@@ -990,7 +1020,15 @@ host: Pick<ParkedPrHost, "readTaskShard">): Promise<ParkedPrFacts> {
   const designHoldChecks = coverage === undefined ? [] : input.redChecks.filter(name => coverage.checks.includes(name));
   return { unmetCriteria: unmet, redChecks: input.redChecks, isPlanFiling: pr.isPlanFiling === true,
     ...(unmet.some(c => c.needsInput) ? { taskCriteria: await taskCriteriaCount(host, pr.taskId) } : {}),
-    ...(designHoldChecks.length > 0 ? { designHoldChecks } : {}) };
+    ...(designHoldChecks.length > 0 ? { designHoldChecks } : {}),
+    ...(input.planLintRetryEligible === true && !planLintRetrySpent(ledger, pr) ? { planLintRetryDue: true as const } : {}) };
+}
+
+/** W1-T16837: a review.plan_lint_retry row (any outcome) or a taken plan-lint-retry remedy names this head. PURE. */
+function planLintRetrySpent(ledger: readonly Record<string, unknown>[], pr: Pick<ParkedPrSubject, "prNumber" | "prUrl" | "headSha">):
+  boolean {
+  return ledger.some(r => r.head_sha === pr.headSha && (r.step === PLAN_LINT_RETRY_ROW_STEP && r.pr_url === pr.prUrl ||
+    r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber && r.remedy === "plan-lint-retry" && r.outcome === "taken"));
 }
 
 /**
@@ -1018,6 +1056,8 @@ async function splitFollowUpOverlap(pr: ParkedPrSubject, host: ParkedPrHost): Pr
 /** The disposition and blocker the pull request goes on with once `remedy` is taken. PURE. */
 function parkedPrAnswer(remedy: ParkedPrRemedy, facts: ParkedPrFacts): Pick<ParkedPrSweepOutcome, "disposition" | "blocker"> {
   const fixableUnmet = facts.unmetCriteria.some(c => !c.needsInput);
+  // W1-T16837: the retried review is this pull request's next verdict.
+  if (remedy === "plan-lint-retry") return { disposition: "wait", blocker: "awaiting-review" };
   if (remedy === "close-and-rebuild") return { disposition: "wait", blocker: "other" };
   if (remedy === "split-follow-up") {
     return fixableUnmet || facts.redChecks.length > 0

@@ -915,17 +915,59 @@ export const SRE_LANE_FLOW_SLICE = {
 /** W1-T13367: the row seam over {@link SreLaneInput.flowHistory}. One pass reads the slice once. Each asker gets the
  *  rows of its own steps and window, as its own union read returns them, and fails with its own text when the slice
  *  is not whole. Undefined with no reader, or for a detector input the slice does not name. */
-function sliceFlowRows(deps: Pick<SreLaneInput, "flowHistory" | "stateDir">, detectors: readonly FleetFlowDetector[]): FleetFlowInput["readRows"] {
+export function sliceFlowRows(deps: Pick<SreLaneInput, "flowHistory" | "stateDir">, detectors: readonly FleetFlowDetector[]): FleetFlowInput["readRows"] {
   const history = deps.flowHistory;
   if (!history || !detectors.every((d) => d.inputs.every((input) => SRE_LANE_FLOW_SLICE.steps.includes(input)))) return undefined;
-  let read: Promise<LedgerUnionRecordRead> | undefined;
+  let read: Promise<TimedFlowSlice> | undefined;
   return async (sinceMs, _nowMs, asker) => {
-    const slice = await (read ??= history(deps.stateDir));
+    const { slice, times, latest } = await (read ??= history(deps.stateDir).then(timeFlowSlice));
     if (!slice.ok) throw new Error(`${asker.reader} ledger unreadable: ${slice.unread.join(", ")}`);
+    // W1-T16869: every row before the first whose running latest time reaches the window is timed before it.
+    let lo = 0;
+    for (let hi = latest.length; lo < hi;) {
+      const mid = (lo + hi) >>> 1;
+      if (latest[mid] < sinceMs) lo = mid + 1;
+      else hi = mid;
+    }
     // The union's own `since` rule: a row with no `ts` string is dropped, and one timed before the window is.
-    return slice.rows.filter((row) => typeof row.ts === "string" && !(Date.parse(row.ts) < sinceMs) &&
-      typeof row.step === "string" && asker.inputs.includes(row.step));
+    const rows: Array<Record<string, unknown>> = [];
+    for (let i = lo; i < slice.rows.length; i++) {
+      const row = slice.rows[i];
+      if (typeof row.ts === "string" && !(times[i] < sinceMs) && typeof row.step === "string" && asker.inputs.includes(row.step)) rows.push(row);
+    }
+    return rows;
   };
+}
+
+/** W1-T16869: each flow-history row's parsed `ts`, for the row's life. The union hands back the rows it already holds
+ *  as the same objects pass after pass, so a pass parses only the rows it has not seen. NaN when the `ts` does not parse. */
+const flowRowMs = new WeakMap<object, number>();
+
+/** W1-T16869: a slice read with each row's time and the running latest of those times, in the slice's own order. */
+interface TimedFlowSlice {
+  slice: LedgerUnionRecordRead;
+  times: Float64Array;
+  latest: Float64Array;
+}
+
+/** Times a whole slice once a read. A `ts` that does not parse counts as +Infinity in the running latest, since the
+ *  window rule keeps such a row in every window; a row with no `ts` string is never kept, so it does not count. */
+function timeFlowSlice(slice: LedgerUnionRecordRead): TimedFlowSlice {
+  const count = slice.ok ? slice.rows.length : 0;
+  const times = new Float64Array(count);
+  const latest = new Float64Array(count);
+  let max = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < count; i++) {
+    const row = slice.rows[i];
+    if (typeof row.ts === "string") {
+      let ms = flowRowMs.get(row);
+      if (ms === undefined) flowRowMs.set(row, ms = Date.parse(row.ts));
+      times[i] = ms;
+      max = Number.isNaN(ms) ? Number.POSITIVE_INFINITY : Math.max(max, ms);
+    } else times[i] = Number.NaN;
+    latest[i] = max;
+  }
+  return { slice, times, latest };
 }
 const interventionReaders = new Map<string, ReturnType<typeof createLedgerRotationMemo>>();
 
