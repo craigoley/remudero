@@ -236,6 +236,12 @@
       "grepHint": "Deploy supervisor — self-updating the daemon"
     },
     {
+      "path": "docs/design/fix-prompt-learnings-hooks.md",
+      "title": "Fix-round prompt assembly and learnings-selection hooks",
+      "summary": "The fix prompt has no matched-learnings input; the existing fix-round selector observes matches for logging only.",
+      "grepHint": "Fix-round prompt assembly and learnings-selection hooks"
+    },
+    {
       "path": "docs/evidence-storage-policy.md",
       "title": "Bounded storage proposals, not deletion authority",
       "summary": "`node scripts/evidence-storage-policy.mjs --manifest /private/owned/storage-observation.json`",
@@ -348,6 +354,12 @@
       "title": "config.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from `src/lib/config.ts`",
       "grepHint": "config.ts forensics"
+    },
+    {
+      "path": "docs/forensics/containerised-static-record-ended-sandbox.md",
+      "title": "Decide which process can prove a containerised static-record writer ended, and name the remedy",
+      "summary": "The process that waits for the exact writer it launched can prove that writer exited.",
+      "grepHint": "Decide which process can prove a containerised static-record writer ended, and name the remedy"
     },
     {
       "path": "docs/forensics/containment.md",
@@ -510,6 +522,12 @@
       "title": "Forensics: src/lib/github-event-wake.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/github-event-wake.ts`",
       "grepHint": "Forensics: src/lib/github-event-wake.ts"
+    },
+    {
+      "path": "docs/forensics/held-worktree-retirement-record.md",
+      "title": "Held-worktree retirement: recovered task evidence",
+      "summary": "Inspected on 2026-12-14 at `origin/main`",
+      "grepHint": "Held-worktree retirement: recovered task evidence"
     },
     {
       "path": "docs/forensics/host-update.md",
@@ -692,6 +710,12 @@
       "grepHint": "risk-judge.ts forensics"
     },
     {
+      "path": "docs/forensics/rmd-launcher-worker-sandbox-eperm.md",
+      "title": "rmd launcher in the worker sandbox: tsx IPC and loader parity",
+      "summary": "The tsx CLI fails while listening on its own Unix IPC socket; the loader launch and a current review bundle reach help in the same worker sandbox.",
+      "grepHint": "rmd launcher in the worker sandbox: tsx IPC and loader parity"
+    },
+    {
       "path": "docs/forensics/root-helper-codemod-suite-timing.md",
       "title": "Root-helper codemod rule suite: measured timing (W1-T12080)",
       "summary": "Measured 2026-11-10 on one Azure host (8 cores, load average 25-37 throughout, MemAvailable 14-16 GB), inside a",
@@ -744,6 +768,12 @@
       "title": "status-board.ts comment forensics",
       "summary": "The measured forensics, incidents and design arguments that were removed from `src/lib/status-board.ts` when its comments were compacted to the plain-language…",
       "grepHint": "status-board.ts comment forensics"
+    },
+    {
+      "path": "docs/forensics/status-projection-merge-evidence.md",
+      "title": "Merged-task projection and dependency evidence",
+      "summary": "The task runner gates prerequisites on merge credit and uses the same projection to build prerequisite context for workers.",
+      "grepHint": "Merged-task projection and dependency evidence"
     },
     {
       "path": "docs/forensics/status.md",
@@ -968,6 +998,12 @@
       "grepHint": "W1-T9157 ratification documentation placeholder"
     },
     {
+      "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
+      "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
+      "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
+      "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
@@ -1002,6 +1038,12 @@
       "title": "Openweight triage WebSearch authority",
       "summary": "Date: 2026-09-14",
       "grepHint": "Openweight triage WebSearch authority"
+    },
+    {
+      "path": "docs/recon/parked-remedies-outlive-their-evidence.md",
+      "title": "Parked remedies, evidence age, and cause ownership",
+      "summary": "An open remedy owns its cause even when its human ask is declined; an ordinary operator retirement closes that cause rather than merely closing one attempted r…",
+      "grepHint": "Parked remedies, evidence age, and cause ownership"
     },
     {
       "path": "docs/recon/per-tool-approval.md",
