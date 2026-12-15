@@ -1088,6 +1088,12 @@
       "grepHint": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)"
     },
     {
+      "path": "docs/recon/w1-t14645-record-location.md",
+      "title": "W1-T14645 task record location",
+      "summary": "W1-T14645 has no task record in the inspected `origin/main` catalog or in base",
+      "grepHint": "W1-T14645 task record location"
+    },
+    {
       "path": "docs/repo-dashboard-research.md",
       "title": "Repo dashboard research",
       "summary": "Checked 2026-09-19 against public product documentation. This is a design input for the",
@@ -1178,6 +1184,12 @@
       "grepHint": "How restart cost is measured"
     },
     {
+      "path": "docs/research/ruling-verify-decision-log-exception.md",
+      "title": "NOT A RULING",
+      "summary": "This research note puts the DECISIONS.md exception question to the operator with evidence and options.",
+      "grepHint": "NOT A RULING"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
@@ -1248,6 +1260,12 @@
       "title": "Console views: `GET /v1/views/<name>`",
       "summary": "A view is one read per console surface, computed in core. The console renders it; it does not",
       "grepHint": "Console views: `GET /v1/views/<name>`"
+    },
+    {
+      "path": "docs/w1-t14048-proof-title-comparison.md",
+      "title": "W1-T14048 acceptance proof and test title comparison",
+      "summary": "The repository-native ops-catalog lookup is unreadable in this worker environment;",
+      "grepHint": "W1-T14048 acceptance proof and test title comparison"
     },
     {
       "path": "docs/worker-mcp-isolation.md",

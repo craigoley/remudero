@@ -541,6 +541,18 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   }
 
   const pathReaders = [...input.pathReaders];
+  // Standalone tsc probes run a compiler child whose diagnostics and timeouts aren't tracked by
+  // runtime coverage. Keep them in every selection arm for TypeScript changes, including tests.
+  if (files.some((f) => /^(?:src|scripts|bin|test)\/.*\.(?:[cm]?ts|tsx)$/.test(f))) {
+    for (const [suite, text] of input.files) {
+      if (!SUITE.test(suite) || !text.includes("typescript/package.json") || !text.includes("--ignoreConfig")) continue;
+      const code = stripComments(text);
+      if (/["']typescript\/package\.json["']/.test(code) && /["']--ignoreConfig["']/.test(code)) {
+        pathReaders.push(suite);
+        pick(suite, "runs a standalone TypeScript compiler probe");
+      }
+    }
+  }
   // The mkdtemp census scans tracked src/, scripts/ and test/ .ts/.mjs files outside the maps.
   const mkdtempCensus = suitePath("test/mkdtemp-allowlist-rekey.test.ts");
   if (input.files.has(mkdtempCensus) && files.some((f) => /^(?:src|scripts|test)\/.*\.(?:ts|mjs)$/.test(f))) {
@@ -1129,6 +1141,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(fixProgressFailure) && fixProgressFailureEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(fixProgressFailure);
   }
+  // W1-T16062: the coverage shard missed the plan base-reader suite on both recorded proof edges.
+  const planBaseReader = suitePath("test/plan/plan-base-reader.test.ts");
+  const planBaseReaderEdges = [
+    "src/lib/task-linter.ts",
+    suitePath("test/plan/a-grep-proof-on-a-bare-identifier-must-name-its-call.test.ts"),
+  ];
+  if (input.files.has(planBaseReader) && planBaseReaderEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(planBaseReader);
+  }
   // W1-T15375: keep the scout's healed-tree regression with the recorded reviewer-health changes.
   const healedTreeUnavailable = suitePath("test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts");
   const healedTreeUnavailableEdges = [
@@ -1138,6 +1159,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(healedTreeUnavailable) && healedTreeUnavailableEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(healedTreeUnavailable);
+  }
+  const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
+  const moverRemovalEdges = [
+    "src/lib/ledger.ts",
+    "src/lib/plan-task-move.ts",
+    suitePath("test/plan/an-in-flight-catalog-move-that-stalls-is-reported.test.ts"),
+  ];
+  if (input.files.has(moverRemoval) && moverRemovalEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(moverRemoval);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");

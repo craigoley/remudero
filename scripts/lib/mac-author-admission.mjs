@@ -477,25 +477,46 @@ export function parseMacSwapUsage(text) {
   return {swapTotalBytes: field('total'), swapUsedBytes: field('used'), swapFreeBytes: field('free')};
 }
 
-/** One W1-T10926 memory sample: the focused vm_stat and pressure reading plus how much swap is still free. */
-export function readMacMemorySample({spawn = spawnSync, now = () => performance.now()} = {}) {
+/** A Mac can grow swap on its VM volume even before the first swap file exists. */
+export function readMacMemorySample({spawn = spawnSync, now = () => performance.now(), statfs = statfsSync,
+  swapGrowthBytes = 0} = {}) {
   const sample = readMacFocusedSample({spawn, now});
-  const swap = parseMacSwapUsage(boundedMacRead(spawn, '/usr/sbin/sysctl', ['-n', 'vm.swapusage']));
-  return {...sample, swapFreeBytes: swap.swapFreeBytes, swapUsedBytes: swap.swapUsedBytes};
+  const {swapFreeBytes, swapUsedBytes} = parseMacSwapUsage(boundedMacRead(spawn, '/usr/sbin/sysctl', ['-n', 'vm.swapusage']));
+  if (swapFreeBytes >= swapGrowthBytes) return {...sample, swapFreeBytes, swapUsedBytes};
+
+  let swapVolumeFreeBytes = null;
+  try {
+    let volume;
+    try {
+      volume = statfs('/System/Volumes/VM');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      volume = statfs('/');
+    }
+    const bytes = volume.bavail * volume.bsize;
+    if (Number.isSafeInteger(bytes) && bytes >= 0) swapVolumeFreeBytes = bytes;
+  } catch {
+    // An unreadable swap volume contributes no growth headroom.
+  }
+  return {...sample, swapFreeBytes, swapUsedBytes, swapVolumeFreeBytes};
 }
 
 /**
  * W1-T10926: may the stage `need` prices start on these samples (oldest first)? The latest sample decides the rule:
- * - normal: its free+inactive covers the measured peak and free swap covers the measured swap growth;
+ * - normal: its free+inactive covers the measured peak and free swap plus room on its volume covers the measured swap growth;
  * - warning: the focused runner's sampled window (its last sampleCount samples), priced at the measured peak plus the
- *   focused reserve instead of the focused budget, with free swap covering the growth on every sample;
+ *   focused reserve instead of the focused budget, with the same swap headroom check on every sample;
  * - critical or unknown: never.
  */
 export function judgeMacAuthorMemory(need, samples) {
   const limit = MAC_FOCUSED_LIMITS, latest = Array.isArray(samples) ? samples.at(-1) : undefined;
   if (!['normal', 'warning'].includes(latest?.pressure))
     return {admit: false, under: latest?.pressure ?? 'unknown', reasons: [`pressure:${latest?.pressure ?? 'unknown'}`]};
-  const swapShort = row => !(Number.isSafeInteger(row?.swapFreeBytes) && row.swapFreeBytes >= need.swapGrowthBytes);
+  const swapShort = row => {
+    if (!Number.isSafeInteger(row?.swapFreeBytes) || row.swapFreeBytes < 0) return true;
+    const diskNeeded = need.swapGrowthBytes - row.swapFreeBytes;
+    return diskNeeded > 0 && !(Number.isSafeInteger(row.swapVolumeFreeBytes) && row.swapVolumeFreeBytes >= diskNeeded);
+  };
   if (latest.pressure === 'normal') {
     const reasons = [];
     if (!(Number.isSafeInteger(latest.freePlusInactiveBytesApprox) && latest.freePlusInactiveBytesApprox >= need.peakBytes))
@@ -528,9 +549,9 @@ export function macPressureWaitLimit(pastWaits) {
 }
 
 /** The native seams of the W1-T10926 wait. `pastWaits(stage)` is the stage's own earlier waits (none by default). */
-export function macAuthorMemorySeams({spawn = spawnSync, now = () => Date.now(), pastWaits = () => [],
+export function macAuthorMemorySeams({spawn = spawnSync, now = () => Date.now(), pastWaits = () => [], statfs = statfsSync,
   wait = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)} = {}) {
-  return {sample: () => readMacMemorySample({spawn, now}), now, wait, pastWaits};
+  return {sample: swapGrowthBytes => readMacMemorySample({spawn, now, statfs, swapGrowthBytes}), now, wait, pastWaits};
 }
 
 /**
@@ -545,12 +566,13 @@ function awaitMacAuthorMemory(stage, need, first, reread, {sample, wait, now, pa
   const record = outcome => ({outcome, waitedMs: Math.max(0, now() - startedAt), limitMs: limit?.limitMs ?? null,
     limitBasis: limit?.basis ?? null, pastWaits: limit?.pastWaits ?? null, failedChecks: verdict.reasons,
     samples: samples.map(row => ({atMs: Math.max(0, row.at - startedAt), pressure: row.pressure,
-      freePlusInactiveBytes: row.freePlusInactiveBytesApprox, swapFreeBytes: row.swapFreeBytes ?? null, swapouts: row.swapouts}))});
+      freePlusInactiveBytes: row.freePlusInactiveBytesApprox, swapFreeBytes: row.swapFreeBytes ?? null,
+      ...(row.swapVolumeFreeBytes !== undefined ? {swapVolumeFreeBytes: row.swapVolumeFreeBytes} : {}), swapouts: row.swapouts}))});
   const waited = outcome => samples.length > 1 ? {pressureWait: record(outcome)} : {};
   const refuse = (admission, reasons) => ({...admission, state: 'not-run', reasons: [...new Set(reasons)],
     memoryNeed: need, ...waited('refused')});
   for (;;) {
-    try { samples.push(sample()); }
+    try { samples.push(sample(need.swapGrowthBytes)); }
     catch (error) { return refuse(latest, [...latest.reasons, `memory-sample:unavailable:${error.message}`]); }
     verdict = judgeMacAuthorMemory(need, samples);
     if (verdict.admit) {
