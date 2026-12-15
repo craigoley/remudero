@@ -52,6 +52,71 @@ function input(changed: string[], over: Partial<AffectedSuitesInput> = {}): Affe
 }
 const select = (changed: string[], over: Partial<AffectedSuitesInput> = {}) => selectAffectedSuites(changed, input(changed, over));
 
+const moverRemovalSuite = "test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts";
+const stalledCatalogMoveSuite = "test/plan/an-in-flight-catalog-move-that-stalls-is-reported.test.ts";
+const moverRemovalEdges = [
+  "src/lib/ledger.ts",
+  "src/lib/plan-task-move.ts",
+  stalledCatalogMoveSuite,
+];
+
+function moverRemovalInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [moverRemovalSuite, ...moverRemovalEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16068: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = moverRemovalInput();
+  for (const edge of moverRemovalEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.narrow?.includes(moverRemovalSuite));
+    });
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).narrow?.includes(moverRemovalSuite));
+});
+
+test("W1-T16068: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = moverRemovalInput();
+  for (const edge of moverRemovalEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      const record = shadowRecord(selection, [moverRemovalSuite], { [moverRemovalSuite]: "failed" });
+      assert.equal(record.fullRun, false);
+      assert.deepEqual(record.failures, [
+        { file: moverRemovalSuite, floor: "selected", narrow: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T16068: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...moverRemovalInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  for (const edge of moverRemovalEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    const priorFloor = [stalledCatalogMoveSuite, ...input.pathReaders, ...input.recentFailures];
+    const priorNarrow = [...input.pathReaders, ...input.symbolSuites, ...input.recentFailures];
+    if (edge === stalledCatalogMoveSuite) priorNarrow.push(edge);
+    else priorFloor.push(moverRemovalSuite);
+    for (const suite of priorFloor) {
+      assert.ok(selection.suites.includes(suite), `${edge} lost ${suite} from floor`);
+    }
+    for (const suite of priorNarrow) {
+      assert.ok(selection.narrow?.includes(suite), `${edge} lost ${suite} from narrow`);
+    }
+  }
+});
+
 const ledgerRotationSuite = "test/ledger-rotation.test.ts";
 const ledgerRotationEdges = [
   "src/lib/sweep.ts",
