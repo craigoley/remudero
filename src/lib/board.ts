@@ -34,7 +34,10 @@ import { buildRecapEvents, type RecapEvent } from "./recap.js";
 import { computeGlanceSpend, type GlanceSpend } from "./glance.js";
 import { readLedgerDayRows } from "./ledger-day-rows.js";
 import { dirname } from "node:path";
-import { FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_HELD_PASS_STEPS, REVIEW_RUN_SETTLED_STEPS, reviewRowNamesRun } from "./sweep.js";
+import {
+  FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_HELD_PASS_STEPS, REVIEW_RUN_SETTLED_STEPS,
+  reviewAttemptRunIndex, reviewRowNamesRun, runThrewEndsWait,
+} from "./sweep.js";
 import { REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { deriveBlockedPrSections, type BlockedPrBlocker, type MergeHeldRow } from "./status-board.js";
 import { liveRunSpendByTask, subscribeStatusStream } from "./status-stream-publisher.js";
@@ -361,13 +364,14 @@ function derivePrQueue(
     }
   };
   if (wanted.size > 0) {
+    const reviewRuns = reviewAttemptRunIndex(lines);
     for (const line of lines) {
       if (line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP && typeof line.pr_number === "number" &&
           typeof line.head === "string" && typeof line.review_run === "string") {
         waitingOn.set(`${line.pr_number}\u0000${line.head}`, line.review_run);
       } else if (waitingOn.size > 0 && typeof line.step === "string") {
         if (REVIEW_RUN_SETTLED_STEPS.has(line.step) || REVIEW_HELD_PASS_STEPS.has(line.step) || line.step === REVIEW_LANE_ABORTED_STEP) {
-          endWaits(line.head_sha, (_prNumber, run) => reviewRowNamesRun(line, run));
+          endWaits(line.head_sha, (_prNumber, run) => reviewRowNamesRun(line, run) || runThrewEndsWait(line, run, reviewRuns));
         } else if (line.step === "fix.dispatch") {
           endWaits(line.head_sha, (prNumber) => typeof line.pr_number !== "number" || String(line.pr_number) === prNumber);
         }
