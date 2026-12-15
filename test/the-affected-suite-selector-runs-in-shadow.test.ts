@@ -1743,6 +1743,57 @@ test("W1-T15319: the shadow record reads the recorded suite as selected for ever
   }
 });
 
+const crossProviderReviewSuite = "test/review/a-live-review-is-paired-with-a-shadow-review-on-the-other-provider.test.ts";
+const crossProviderReviewEdges = [
+  "src/lib/ledger-union.ts",
+  "test/ledger/a-union-stream-answers-a-stored-rotation-unopened.test.ts",
+];
+
+function crossProviderReviewInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [crossProviderReviewSuite, ...crossProviderReviewEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T15719: the selector covers the recorded suite for every recorded edge", () => {
+  const input = crossProviderReviewInput();
+  for (const edge of crossProviderReviewEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(crossProviderReviewSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(crossProviderReviewSuite), `${edge}: narrow`);
+  }
+});
+
+test("W1-T15719: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = crossProviderReviewInput();
+  for (const edge of crossProviderReviewEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [crossProviderReviewSuite], { [crossProviderReviewSuite]: "failed" });
+    assert.deepEqual(failures, [{
+      file: crossProviderReviewSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T15719: the selector still selects every suite it selected before the repair", () => {
+  const input = crossProviderReviewInput();
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(crossProviderReviewSuite);
+  const priorInput = { ...input, files: priorFiles };
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, crossProviderReviewSuite])].sort();
+  for (const edge of crossProviderReviewEdges) {
+    const prior = selectAffectedSuites([edge], priorInput);
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(prior.narrow, edge);
+    assert.deepEqual(after.suites, withTarget(prior.suites), `${edge}: floor preserved`);
+    assert.deepEqual(after.narrow, withTarget(prior.narrow), `${edge}: narrow preserved`);
+  }
+});
+
 test("W1-T15319: the selector still selects every suite it selected before the repair", () => {
   const input = daemonClosureInput();
   // Removing the target disables only its edge rule; all other selection arms still run.

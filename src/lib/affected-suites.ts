@@ -951,6 +951,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(coverageRecovery) && coverageRecoveryEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(coverageRecovery);
   }
+  // W1-T15719: a coverage shard miss on the cross-provider review pairing suite was not
+  // recovered by its retry. Keep the ledger-union producer and its regression suite together.
+  const crossProviderReview = suitePath("test/review/a-live-review-is-paired-with-a-shadow-review-on-the-other-provider.test.ts");
+  const crossProviderReviewEdges = [
+    "src/lib/ledger-union.ts",
+    suitePath("test/ledger/a-union-stream-answers-a-stored-rotation-unopened.test.ts"),
+  ];
+  if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(crossProviderReview);
+  }
   // W1-T13341: coverage run 44027907042 (PR #19030) recorded a shard miss that its retry did not recover.
   // Keep the daemon-loop synchronous-spawn audit selected for each source, docs, and test edge it exercises.
   const daemonLoopSyncSpawn = suitePath("test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts");
