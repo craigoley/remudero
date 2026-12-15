@@ -176,7 +176,7 @@ test("W1-T14320 criterion 1: with the task kind on, rmd plan against another rep
   assert.equal(f.posts(OPS), 0, "no pull request is opened in the plan destination");
   assert.deepEqual(f.runBranches("ops", "PLAN"), [], "nothing is pushed to the plan destination");
   // W1-T14735: a product whose plan declares no prefix of its own files one named for it, never a W1 id.
-  assert.equal(f.idRefs("product"), "refs/rmd-id/FIXTURE-PRODUCT-T1", "the id is reserved in the product's repository");
+  assert.equal(f.idRefs("product"), "refs/rmd-id/FIXTUREPRODUCT-T1", "the id is reserved in the product's repository");
   assert.equal(f.idRefs("ops"), "", "no id is reserved in the plan destination");
   assert.equal(f.idRefs("own"), "", "no id is reserved in the instance's own repository");
 });
@@ -248,9 +248,9 @@ test("W1-T14735 a target plan with its own prefix mints and reserves the next pr
   // The prefix a product files: its most-declared non-W1 prefix, a tie to the first by name, else one named for it.
   assert.equal(productTaskIdPrefix(["- id: CONSOLE-T2\n- id: API-T9\n- id: CONSOLE-T3\n- id: W1-T1\n- id: W1-T2\n- id: W1-T3\n"], "x"), "CONSOLE");
   assert.equal(productTaskIdPrefix(["id: UI-T1\n", "id: API-T1\n"], "x"), "API");
-  assert.equal(productTaskIdPrefix(["depends_on: [WRECK-T1]\n"], "oley-arcade"), "OLEY-ARCADE", "a mention is not a declaration");
-  assert.equal(productTaskIdPrefix([], "3d.demo"), "R-3D-DEMO");
-  assert.equal(productTaskIdPrefix([], "w1"), "R-W1");
+  assert.equal(productTaskIdPrefix(["depends_on: [WRECK-T1]\n"], "oley-arcade"), "OLEYARCADE", "a mention is not a declaration");
+  assert.equal(productTaskIdPrefix([], "3d.demo"), "R3DDEMO");
+  assert.equal(productTaskIdPrefix([], "w1"), "RW1");
   assert.equal(productTaskIdPrefix([], "..."), "R");
 });
 
@@ -269,7 +269,7 @@ test("W1-T14735 a W1 id reserved on core is never handed to a target plan", (t) 
   // The namespace: core's own repository keeps W1; another target gets its prefix; an unreadable own repository refuses.
   const own = () => ({ owner: "Craigoley", repo: "Remudero" });
   assert.deepEqual(planLaneIdNamespace(f.root, { owner: "craigoley", repo: "remudero" }, own), { kind: "core" });
-  assert.equal((planLaneIdNamespace(f.root, { owner: PRODUCT_OWNER, repo: PRODUCT_NAME }, own) as { prefix?: string }).prefix, "FIXTURE-PRODUCT");
+  assert.equal((planLaneIdNamespace(f.root, { owner: PRODUCT_OWNER, repo: PRODUCT_NAME }, own) as { prefix?: string }).prefix, "FIXTUREPRODUCT");
   const unread = planLaneIdNamespace(f.root, { owner: PRODUCT_OWNER, repo: PRODUCT_NAME }, () => { throw new Error("/secret/path"); });
   assert.equal(unread.kind, "refused");
   assert.ok(!JSON.stringify(unread).includes("/secret/path"), "the refusal never names a checkout path");
