@@ -18,7 +18,7 @@ const alive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true; } catch { return false; }
 };
 
-/** The pass creates its pid file before it writes it, so a read can see it empty; wait for a real pid. */
+/** Wait for the pass's pid; never return 0, which kill() reads as the whole process group. */
 async function passPid(pidFile: string): Promise<number> {
   for (let waited = 0; waited < 15_000; waited += 20) {
     const pid = existsSync(pidFile) ? Number((await readFile(pidFile, "utf8")).trim()) : 0;
@@ -33,13 +33,14 @@ const ADMISSION_OFF = { mode: "off" as const, hostReserveMib: 0, containerReserv
   psiFullAvg10Max: 0, serveColdStartReserveMib: 0, uncertaintyMarginMib: 0, daemonGrowthUnmeasuredMib: 0,
   daemonGrowthMinSamples: 0, staleReadingMs: 0 };
 
-/** A pass that writes its pid, then blocks its own event loop for 20 s, as a pass running synchronous git reads does.
+/** A pass that writes its pid (by rename, so the file never exists empty), then blocks its own event loop for 20 s, as a pass running synchronous git reads does.
  *  It blocks in Atomics.wait, so a pass nothing ends idles out instead of spinning a core beside the suite's others. */
 async function blockingPass(root: string): Promise<{ pass: string; pidFile: string }> {
   const pidFile = join(root, "child.pid");
   const pass = join(root, "pass.mjs");
-  await writeFile(pass, `import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  await writeFile(pass, `import { renameSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pidFile + ".tmp")}, String(process.pid));
+renameSync(${JSON.stringify(pidFile + ".tmp")}, ${JSON.stringify(pidFile)});
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20_000);
 `);
   return { pass, pidFile };
