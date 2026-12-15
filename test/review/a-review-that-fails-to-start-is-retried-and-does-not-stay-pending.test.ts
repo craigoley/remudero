@@ -170,8 +170,11 @@ test("W1-T13380 criterion 1: the run whose reviewer failed to start replaces its
   const runId = posted[0]!.runId;
   assert.equal(posted[0]!.description,
     `pending (owned by run ${runId}) — no review running: the reviewer failed to start (${START_FAILED}); retry due`);
-  // Controls: a withheld verdict whose reviewer did start, or a run that holds no claim, posts nothing.
-  assert.deepEqual(await reviewRun(t, "error_max_turns"), []);
+  // Controls: a withheld verdict whose reviewer did start never says it failed to start (W1-T16918 names the withheld
+  // verdict instead), and a run that holds no claim posts nothing.
+  const started = await reviewRun(t, "error_max_turns");
+  assert.deepEqual(started.map((p) => p.state), ["pending"]);
+  assert.doesNotMatch(String(started[0]!.description), /failed to start/);
   assert.deepEqual(await reviewRun(t, REVIEWER_START_FAILED_OUTCOME, false), []);
 });
 
