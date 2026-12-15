@@ -2656,7 +2656,7 @@ function draftPlaceholderViolations(
 function draftLedgerEvidenceViolations(task: import("./plan.js").Task): DraftLintViolation[] {
   if (task.type !== "recon" || task.ledger_evidence !== undefined) return [];
   const text = [task.title, task.design ?? "", ...(task.acceptance ?? []).map((criterion) => criterion.claim)].join("\n");
-  const readsLedger = /\b(?:ledger (?:rows?|union|window|archives?)|host ledger|openLedgerUnion|ledgerRowsFor)\b/i;
+  const readsLedger = /\b(?:ledger\s+(?:rows?|union|window|archives?)|host\s+ledger|openLedgerUnion|ledgerRowsFor)\b/i;
   if (!readsLedger.test(text)) return [];
   return [{ check: "draft-ledger-evidence-missing", severity: "block",
     message: `${task.id}: this recon task measures host ledger rows but names none. A worker cannot read the state directory, ` +

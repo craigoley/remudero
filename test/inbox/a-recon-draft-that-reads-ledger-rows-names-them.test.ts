@@ -32,6 +32,8 @@ test("W1-T16961 criterion 1: a recon draft that reads ledger rows without ledger
   assert.equal(rest.length, 0);
   assert.equal(violation?.severity, "block");
   assert.match(violation!.message, /ledger_evidence: \{steps: \[/);
+  const wrapped = evidenceChecks(draft("", "recon", "Count deps.installed ledger\n    rows over one day."));
+  assert.equal(wrapped.length, 1, "a design block scalar that wraps the phrase across lines is still caught");
 });
 
 test("W1-T16961 criterion 2: a recon draft that names its ledger steps passes this check", () => {
