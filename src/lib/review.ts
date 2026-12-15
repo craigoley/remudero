@@ -9544,23 +9544,39 @@ export function keywordOnlyAnnotation(): string {
   );
 }
 
+/** Every value {@link reviewFailureClass} can return. */
+export type ReviewFailureClass =
+  | "no_criteria" | "criteria_tampered" | "task_id_collision" | "task_id_ownership" | "refusal_contradiction"
+  | "changeset_contradiction" | "unprovenanced_decisions_entry" | "weakened_test_bound" | "instrument_entangled"
+  | "unmet_criteria" | "plan_lint_refusal" | "holdout_unmet" | "test_theater";
+
 /** The stable, COUNTABLE key naming WHICH structural path forced a `state: "failure"` (W1-T304): `no_criteria`,
  * `criteria_tampered`, `changeset_contradiction`, `instrument_entangled`, `holdout_unmet`, `test_theater`,
  * `unmet_criteria`. `undefined` on a passing verdict. Mirrors {@link failSummary}'s precedence exactly — both read the
  * SAME facts off the SAME verdict. TRAP: `review.posted` carried `state: "failure"` with `reasons: []` whenever the
  * failing path was not an unmet named criterion, so a ledger grep for that class returned ZERO (#1193). */
 export function reviewFailureClass(
-  verdict: Pick<ReviewVerdict, "criteriaTampered" | "changesetContradictions" | "instrumentEntangled" | "instrumentEntanglementPolicy"> & {
+  verdict: Pick<ReviewVerdict, "criteriaTampered" | "changesetContradictions" | "instrumentEntangled" | "instrumentEntanglementPolicy"> &
+    Partial<Pick<ReviewVerdict, "taskIdCollisions" | "taskIdOwnership" | "refusalContradictions" |
+      "unprovenancedDecisionsEntries" | "weakenedTestBounds" | "planOnly" | "planLint">> & {
     criteria: ReadonlyArray<Pick<CriterionVerdict, "met" | "holdout">>;
   },
-): "no_criteria" | "criteria_tampered" | "changeset_contradiction" | "instrument_entangled" | "holdout_unmet" | "test_theater" | "unmet_criteria" {
+): ReviewFailureClass {
   if (verdict.criteria.length === 0) return "no_criteria";
   if (verdict.criteriaTampered) return "criteria_tampered";
+  // W1-T16957: the structural floors failSummary names ahead of unmet criteria, each in failSummary's own order. Before
+  // this, a verdict failed by one of them fell through to "test_theater" (seen on #22288's provenance-floor failure).
+  if ((verdict.taskIdCollisions?.length ?? 0) > 0) return "task_id_collision";
+  if ((verdict.taskIdOwnership?.length ?? 0) > 0) return "task_id_ownership";
+  if ((verdict.refusalContradictions?.length ?? 0) > 0) return "refusal_contradiction";
   if ((verdict.changesetContradictions?.length ?? 0) > 0) return "changeset_contradiction";
+  if ((verdict.unprovenancedDecisionsEntries?.length ?? 0) > 0) return "unprovenanced_decisions_entry";
+  if ((verdict.weakenedTestBounds ?? []).some((b) => b.reason === undefined)) return "weakened_test_bound";
   if (verdict.instrumentEntangled && verdict.instrumentEntanglementPolicy !== "advisory") return "instrument_entangled";
   const unmet = verdict.criteria.filter((c) => !c.met);
   const visibleUnmet = visibleCriteria(unmet);
   if (visibleUnmet.length > 0) return "unmet_criteria";
+  if (verdict.planOnly === true && planLintRefusalText(verdict.planLint) !== undefined) return "plan_lint_refusal";
   // Neither structural fact above fired and no VISIBLE criterion is unmet, yet `judgeReview` still folded this verdict
   // to failure — the only two triggers left in its OR-chain are a holdout-only miss or test theater.
   if (unmet.length > visibleUnmet.length) return "holdout_unmet";
@@ -9595,6 +9611,12 @@ export function reviewLedgerLegibilityFields(
         | "ownDiffDigest"
         | "mergeBaseSha"
         | "reviewContractDigest"
+        | "taskIdCollisions"
+        | "taskIdOwnership"
+        | "refusalContradictions"
+        | "unprovenancedDecisionsEntries"
+        | "weakenedTestBounds"
+        | "planLint"
       >
     >,
 ): {
@@ -9651,6 +9673,13 @@ export function reviewLedgerLegibilityFields(
             changesetContradictions: verdict.changesetContradictions,
             instrumentEntangled: verdict.instrumentEntangled,
             instrumentEntanglementPolicy: verdict.instrumentEntanglementPolicy,
+            taskIdCollisions: verdict.taskIdCollisions,
+            taskIdOwnership: verdict.taskIdOwnership,
+            refusalContradictions: verdict.refusalContradictions,
+            unprovenancedDecisionsEntries: verdict.unprovenancedDecisionsEntries,
+            weakenedTestBounds: verdict.weakenedTestBounds,
+            planOnly: verdict.planOnly,
+            planLint: verdict.planLint,
           }),
           failure_reason: verdict.summary!,
         }
