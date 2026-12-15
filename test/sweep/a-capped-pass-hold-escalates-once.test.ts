@@ -87,7 +87,8 @@ test("W1-T16614 criterion 1: a capped pending pass escalates once per head witho
     assert.match(String(row.reason), /CAPPED.*no operator override/);
   }
   assert.equal(f.escalations.length, 1);
-  assert.equal(f.escalations[0]?.reviewCappedPassHeld, true, "the production ledger supplies the marker");
+  assert.equal((f.escalations[0] as (OpenPrView & { reviewCappedPassHeld?: true }) | undefined)?.reviewCappedPassHeld,
+    true, "the production ledger supplies the marker");
   assert.equal(f.escalations[0]?.reviewPendingOwnerGone, undefined, "a hold is not a dead owner");
   assert.equal(f.escalations[0]?.reviewPendingOwnerDead, undefined);
   assert.equal(f.rows().filter(row => row.step === "sweep.review_admitted").length, 0);
