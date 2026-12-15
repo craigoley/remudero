@@ -25,7 +25,9 @@ export function planLintRepairTriedAtHead(rows: ReadonlyArray<Record<string, unk
 }
 
 /** The expand planner's own filing heads (`run-PLAN-expand-<ms>`, `run-PLAN-<mode>-<ms>`). */
-export const PLAN_FILING_HEAD_RE = /^run-PLAN-[A-Za-z0-9-]+$/;
+export function isPlanFilingHead(ref: string | undefined): boolean {
+  return ref !== undefined && /^run-PLAN-[A-Za-z0-9-]+$/.test(ref);
+}
 
 /** The review summary a plan-only FAIL carries when lint-plan ran and refused (review.ts plan-only verdict). */
 export function reviewFailNamesPlanLint(summary: string | undefined): boolean {

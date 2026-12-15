@@ -202,7 +202,7 @@ import {
   type PlanPrPreflightResult,
   probeExistingPlanPr,
 } from "./plan-pr-emitter.js";
-import { PLAN_FILING_HEAD_RE, PLAN_LINT_REPAIR_STEP, planLintRepairTriedAtHead, repairPlanFilingLint, reviewFailNamesPlanLint, type PlanFilingLintRepairOutcome } from "./plan-filing-lint-repair.js";
+import { isPlanFilingHead, PLAN_LINT_REPAIR_STEP, planLintRepairTriedAtHead, repairPlanFilingLint, reviewFailNamesPlanLint, type PlanFilingLintRepairOutcome } from "./plan-filing-lint-repair.js";
 import {
   DEFAULT_RISK,
   RETIREMENT_REASONS,
@@ -5356,7 +5356,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const live = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
-        if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login) || !PLAN_FILING_HEAD_RE.test(live.head.ref)) {
+        if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login) || !isPlanFilingHead(live.head.ref)) {
           return declined("the filing head or author changed");
         }
         const paths = await fetchPrDiffFilesViaGh(pr.prUrl);
@@ -30789,7 +30789,7 @@ async function runSweepPinned(
     // which the plan-scoped round below never reads. Its draft repair runs once per head; only a pushed repair waits.
     if ((disposition === "blocked-fixable" || disposition === "blocked-ambiguous") && pr.isPlanFiling === true &&
         pr.reviewState === "failure" && pr.unmetCriteria.length === 0 && !isBlockedCi(pr) && !deps.dryRun &&
-        deps.repairPlanFilingLint !== undefined && PLAN_FILING_HEAD_RE.test(pr.headRefName ?? "") &&
+        deps.repairPlanFilingLint !== undefined && isPlanFilingHead(pr.headRefName) &&
         reviewFailNamesPlanLint(pr.reviewSummary) && deps.repairAdmissionSurface !== "light" &&
         (deps.actionable?.(disposition, pr) ?? true) && !planLintRepairTriedAtHead(ledgerLines, pr.prNumber, pr.headSha)) {
       let repairOutcome: PlanFilingLintRepairOutcome;
