@@ -236,6 +236,12 @@
       "grepHint": "Deploy supervisor — self-updating the daemon"
     },
     {
+      "path": "docs/design/fix-prompt-learnings-hooks.md",
+      "title": "Fix-round prompt assembly and learnings-selection hooks",
+      "summary": "The fix prompt has no matched-learnings input; the existing fix-round selector observes matches for logging only.",
+      "grepHint": "Fix-round prompt assembly and learnings-selection hooks"
+    },
+    {
       "path": "docs/evidence-storage-policy.md",
       "title": "Bounded storage proposals, not deletion authority",
       "summary": "`node scripts/evidence-storage-policy.mjs --manifest /private/owned/storage-observation.json`",
@@ -704,6 +710,12 @@
       "grepHint": "risk-judge.ts forensics"
     },
     {
+      "path": "docs/forensics/rmd-launcher-worker-sandbox-eperm.md",
+      "title": "rmd launcher in the worker sandbox: tsx IPC and loader parity",
+      "summary": "The tsx CLI fails while listening on its own Unix IPC socket; the loader launch and a current review bundle reach help in the same worker sandbox.",
+      "grepHint": "rmd launcher in the worker sandbox: tsx IPC and loader parity"
+    },
+    {
       "path": "docs/forensics/root-helper-codemod-suite-timing.md",
       "title": "Root-helper codemod rule suite: measured timing (W1-T12080)",
       "summary": "Measured 2026-11-10 on one Azure host (8 cores, load average 25-37 throughout, MemAvailable 14-16 GB), inside a",
@@ -756,6 +768,12 @@
       "title": "status-board.ts comment forensics",
       "summary": "The measured forensics, incidents and design arguments that were removed from `src/lib/status-board.ts` when its comments were compacted to the plain-language…",
       "grepHint": "status-board.ts comment forensics"
+    },
+    {
+      "path": "docs/forensics/status-projection-merge-evidence.md",
+      "title": "Merged-task projection and dependency evidence",
+      "summary": "The task runner gates prerequisites on merge credit and uses the same projection to build prerequisite context for workers.",
+      "grepHint": "Merged-task projection and dependency evidence"
     },
     {
       "path": "docs/forensics/status.md",
@@ -978,6 +996,12 @@
       "title": "W1-T9157 ratification documentation placeholder",
       "summary": "W1-T9157 complements W1-T9156 and reserves space for related documentation changes.",
       "grepHint": "W1-T9157 ratification documentation placeholder"
+    },
+    {
+      "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
+      "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
+      "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
+      "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
     },
     {
       "path": "docs/recon/fact-history-memory.md",

@@ -577,6 +577,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(verdictReuse) && files.some((f) => verdictReuseSeams.includes(f))) {
     pathReaders.push(verdictReuse);
   }
+  const ledgerRotation = suitePath("test/ledger-rotation.test.ts");
+  const ledgerRotationEdges = [
+    "src/lib/sweep.ts",
+    suitePath("test/sweep/a-fix-that-stood-down-without-a-pr-answer-releases-its-head.test.ts"),
+    suitePath("test/sweep/a-stood-down-repair-is-not-re-dispatched-on-the-same-head.test.ts"),
+    suitePath("test/sweep/a-taskless-fix-seed-releases-its-deferred-requeue.test.ts"),
+  ];
+  if (input.files.has(ledgerRotation) && files.some((f) => ledgerRotationEdges.includes(f))) {
+    pathReaders.push(ledgerRotation);
+  }
   const claimsCheck = suitePath("test/claims-check.test.ts");
   const claimsCheckEdges = ["src/lib/plan.ts", "src/run-task.ts", suitePath("test/one-bad-plan-shard-never-takes-the-daemon-down.test.ts")];
   if (input.files.has(claimsCheck) && files.some((f) => claimsCheckEdges.includes(f))) {
@@ -608,7 +618,13 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     suitePath("test/a-build-run-executes-in-a-detached-child.test.ts"),
     suitePath("test/run-child-shadow-a-probe-child-records-what-a-run-child-costs.test.ts"),
   ];
-  if (input.files.has(shippedDetector) && files.some((f) => shippedDetectorEdges.includes(f))) {
+  // W1-T15307: the detector scans every tracked test/**/*.ts. Changes to that population,
+  // or code reaching a test with coverage/session handling, require its census without symbol reach.
+  // Keep the recorded edges as a floor when the input graph is incomplete.
+  const detectorPopulationChanged = files.some((f) => f.startsWith("test/") && f.endsWith(".ts")) ||
+    [...seen].some((f) => SUITE.test(f) && /\bNODE_(?:TEST_CONTEXT|V8_COVERAGE)\b/.test(input.files.get(f) ?? ""));
+  if (input.files.has(shippedDetector) &&
+      (detectorPopulationChanged || files.some((f) => shippedDetectorEdges.includes(f)))) {
     pathReaders.push(shippedDetector);
   }
   // W1-T9666: coverage run 38752153481 (PR #12044) failed on this suite and the selector missed it.

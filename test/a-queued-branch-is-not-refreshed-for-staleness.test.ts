@@ -125,6 +125,19 @@ test("a review-waiting PR 11 commits behind is not refreshed when the base requi
   assert.deepEqual(unwired.updated.map((c) => c.prNumber), [5910]);
 });
 
+test("an awaited merge-queue read stands a behind-main PR down, and a rejected one reads as no queue", async () => {
+  const behind = pr({ prNumber: 5913, prUrl: "https://github.com/craigoley/remudero/pull/5913", headSha: "awaited-head" });
+  const behindMainByPr = new Map([[5913, 11]]);
+  const queued = harness({ behindMainByPr, mergeQueue: async () => true });
+  await runSweep([behind], queued.deps, POLICY);
+  assert.deepEqual(queued.updated, [], "the awaited answer is the queue fact, not a pending promise");
+  assert.equal(skipRows(queued.rows).length, 1);
+  const rejected = harness({ behindMainByPr, mergeQueue: async () => { throw new Error("HTTP 502"); } });
+  await runSweep([behind], rejected.deps, POLICY);
+  assert.deepEqual(rejected.updated.map((c) => c.prNumber), [5913]);
+  assert.deepEqual(skipRows(rejected.rows), []);
+});
+
 test("an armed-but-stalled PR is still refreshed under a merge queue", async () => {
   const stalled = pr({
     prNumber: 5911,
