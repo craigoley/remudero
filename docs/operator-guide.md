@@ -868,6 +868,23 @@ the committed public plan first, then looks up a missing task in the configured 
 An unreadable catalog is reported as an unchecked result. Resolve the catalog access issue and
 rerun the check before treating the proofs as checked.
 
+**Looking up a task ID**
+
+1. Search for the exact `id:` in the committed public plan, including `plan/tasks.yaml` and
+   `plan/tasks.d/`.
+2. If the public plan has no match, search the ops catalog. The ops catalog is a
+   private repository read at one pinned commit by the configured ops reader. Use the GitHub
+   `owner/name` the move commands take as `--ops-repo`. The local destination checkout is for
+   filing. Search the ops `plan/tasks.yaml` and `plan/tasks.d/` at the same pinned commit.
+   Match the original `id:` even in a moved record. The move retains the pre-moved_from id line
+   and inserts one `moved_from:` provenance line immediately below it.
+3. Report the repository, record path, and commit for a match. Report an ID as
+   absent in both the public plan and the ops catalog only if both searches completed and the ops
+   read outcome was `ok`. Include the ops read outcome in the report.
+   If ops returns `unreadable`, `stale`, or another unsuccessful outcome, report the public miss and the
+   unresolved ops lookup with that outcome. Escalate a missing or unresolved record to the operator
+   and leave its acceptance criteria unspecified until the record is found.
+
 
 ## Operating this host (migrated from CLAUDE.md, W1-T2507)
 
