@@ -4601,12 +4601,14 @@ export function readRequiredStatusCheckContexts(owner: string, repo: string, bra
   let raw: string;
   try {
     const requiredArgs = requiredStatusChecksArgs(owner, repo, branch);
-    raw = ghExec(requiredArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    raw = ghExec(requiredArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   } catch (e) {
     // THE FACT THIS TASK EXISTS TO PRESERVE. Classified at the point of failure, because nothing downstream can
     // recover it: an absent binary, an unprivileged token, a network error and a 404 on an unprotected branch
     // all land here and all used to become a bare `undefined`.
-    return { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" };
+    const unreadable: RequiredContextsRead = { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" };
+    return rulesetRequiredContextsAfter(e, unreadable, () =>
+      ghExec(branchRulesArgs(owner, repo, branch), { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
   }
   return requiredContextsFromProtection(raw, branch);
 }
@@ -4621,13 +4623,64 @@ export async function readRequiredStatusCheckContextsAsync(
   try {
     raw = await readText(requiredStatusChecksArgs(owner, repo, branch));
   } catch (e) {
-    return { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" };
+    const unreadable: RequiredContextsRead = { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" };
+    if (!classicProtectionAbsent(e)) return unreadable;
+    let rules: string;
+    try {
+      rules = await readText(branchRulesArgs(owner, repo, branch));
+    } catch {
+      return unreadable;
+    }
+    return rulesetRequiredContextsAfter(e, unreadable, () => rules);
   }
   return requiredContextsFromProtection(raw, branch);
 }
 
 function requiredStatusChecksArgs(owner: string, repo: string, branch: string): string[] {
   return ["api", `repos/${owner}/${repo}/branches/${branch}/protection/required_status_checks`];
+}
+
+/** W1-T17005 — GitHub's active-rules read for a branch: repository AND organization rulesets, never classic
+ *  protection. `branch` is already URL-safe where callers pass `encodeURIComponent(baseRef)`. */
+function branchRulesArgs(owner: string, repo: string, branch: string): string[] {
+  return ["api", `repos/${owner}/${repo}/rules/branches/${branch}?per_page=100`];
+}
+
+/** W1-T17005 — the classic read failed BECAUSE the branch has no classic protection (GitHub answers 404
+ *  "Branch not protected"), as distinct from an unprivileged token or an outage, which keep their unreadable. */
+function classicProtectionAbsent(error: unknown): boolean {
+  const e = error as { message?: unknown; stderr?: unknown; stdout?: unknown } | undefined;
+  return /Branch not protected/i.test([e?.message, e?.stderr, e?.stdout].map((v) => String(v ?? "")).join("\n"));
+}
+
+/** W1-T17005 — the required checks a ruleset-only branch declares (oley-arcade: ruleset 17999751 requires
+ *  `verify`). Only a positive answer replaces the classic read's `unreadable`: a non-404 failure, a rules read
+ *  that throws or does not parse, and rules naming no required check all keep it, so nothing is ever judged
+ *  more permissively on a read that did not happen. */
+function rulesetRequiredContextsAfter(
+  classicError: unknown,
+  unreadable: RequiredContextsRead,
+  readRules: () => string,
+): RequiredContextsRead {
+  if (!classicProtectionAbsent(classicError)) return unreadable;
+  let body: unknown;
+  try {
+    body = JSON.parse(readRules());
+  } catch {
+    return unreadable;
+  }
+  if (!Array.isArray(body)) return unreadable;
+  const contexts: string[] = [];
+  for (const rule of body as Array<{ type?: unknown; parameters?: { required_status_checks?: unknown } } | null>) {
+    if (rule?.type !== "required_status_checks") continue;
+    const checks = rule.parameters?.required_status_checks;
+    if (!Array.isArray(checks)) return unreadable;
+    for (const check of checks as Array<{ context?: unknown } | null>) {
+      if (typeof check?.context !== "string" || check.context.length === 0) return unreadable;
+      contexts.push(check.context);
+    }
+  }
+  return contexts.length > 0 ? { kind: "contexts", contexts: [...new Set(contexts)] } : unreadable;
 }
 
 function requiredContextsFromProtection(raw: string, branch: string): RequiredContextsRead {
