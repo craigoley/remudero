@@ -1541,6 +1541,8 @@ export function buildSweepLightHook(
     deadlineMs: LIGHT_PASS_VIEWS_DEADLINE_MS, maxAgeMs: LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS,
     // W1-T13237: a view whose rollup was unread (W1-T13195) never becomes part of the last-good list.
     completeness: { key: (pr) => pr.prNumber, unread: (pr) => pr.rollupUnreadable === true } });
+  // W1-T17014: the calls of this hook running now, so each call's row names the ones it overlapped.
+  const liveCalls = new Map<string, { scope: string; startedAtMs: number; peak: number }>();
   return withMainHealthOnLightPass(async (scope?: LightPassScope) => {
     // W1-T4053: a freshness drain's pass. The fix rung reads closed and the requeue batch never forms,
     // so `post-review` is the only lane left.
@@ -1548,14 +1550,23 @@ export function buildSweepLightHook(
     // W1-T12267: every light pass this tick starts carries one tick id, so the plan-merge interval counts the tick once.
     const lightTickId = randomUUID();
     const timing = new LightPassPreReviewTiming(io.clock);
+    // W1-T17014: the row joins its batches' sweep.summary rows by tick_id, and names the calls already running.
+    const callStartedAtMs = systemClock.now();
+    const overlapping = [...liveCalls].map(([tickId, live]) => ({ tick_id: tickId, pass_scope: live.scope,
+      running_ms: Math.max(0, callStartedAtMs - live.startedAtMs) }));
+    const call = { scope: scope?.scope ?? "ordinary", startedAtMs: callStartedAtMs, peak: 0 };
+    liveCalls.set(lightTickId, call);
+    for (const live of liveCalls.values()) live.peak = Math.max(live.peak, liveCalls.size - 1);
     let timingWritten = false;
     let viewsSource: "tick_read" | "own_read" | "fallback" = "own_read";
     let viewsAgeMs: number | null = null;
     const finishTiming = () => {
       if (timingWritten) return;
       timingWritten = true;
+      liveCalls.delete(lightTickId);
       log("sweep_light.pre_review_timing", { run_id: runId, ...timing.finish(), views_source: viewsSource, views_age_ms: viewsAgeMs,
-        pass_scope: scope?.scope ?? "ordinary" });
+        pass_scope: scope?.scope ?? "ordinary", tick_id: lightTickId, elapsed_ms: Math.max(0, systemClock.now() - callStartedAtMs),
+        overlapping_calls_at_start: overlapping, peak_overlapping_calls: call.peak });
     };
     try {
       await timing.run(async () => {
