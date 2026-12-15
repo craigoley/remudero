@@ -770,6 +770,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(promptRender) && files.some((f) => promptRenderEdges.includes(f))) {
     pathReaders.push(promptRender);
   }
+  // The prerequisite contract suite was missed for these parked-PR remedy changes.
+  const prerequisiteSplit = suitePath("test/the-prerequisite-split-contract-has-no-optional-seam.test.ts");
+  const prerequisiteSplitEdges = [
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/sweep.ts",
+    suitePath("test/sweep/a-pr-whose-only-red-main-fixed-takes-main-before-a-rebuild.test.ts"),
+  ];
+  if (input.files.has(prerequisiteSplit) && prerequisiteSplitEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(prerequisiteSplit);
+  }
   // W1-T8471: a coverage shard failed on this suite (run 38231421366, PR #11044) and the narrow selector missed it.
   const repoLayoutSuite = suitePath("test/repo-layout.test.ts");
   const repoLayoutSuiteEdges = [
@@ -974,6 +984,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(syncGitLeaf) && syncGitLeafEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(syncGitLeaf);
   }
+  const daemonClosure = suitePath("test/the-daemon-is-stale-only-when-its-own-closure-changed.test.ts");
+  const daemonClosureEdges = [
+    "src/cli/commands/fix.ts",
+    "src/lib/fix-round-rename-dodge.ts",
+    "src/lib/gate-gardener.ts",
+    suitePath("test/fix-lane/a-fix-round-that-renames-a-regex-matched-symbol-is-refused-before-push.test.ts"),
+  ];
+  if (input.files.has(daemonClosure) && daemonClosureEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(daemonClosure);
+  }
   const mergeTimeVerdict = suitePath("test/gardeners/the-merge-time-verdict-counts-learnings-reach-and-house-layout.test.ts");
   const mergeTimeVerdictEdges = [
     "src/lib/serve-read-deadline.ts",
@@ -1051,6 +1071,20 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(routingPolicyEstimate) && routingPolicyEstimateEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(routingPolicyEstimate);
+  }
+  // Keep the fix progress-failure regression in both arms for the recorded config/drain/sweep edges.
+  const fixProgressFailure = suitePath("test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts");
+  const fixProgressFailureEdges = [
+    "src/lib/config-gardener.ts",
+    "src/lib/drain.ts",
+    "src/lib/sweep.ts",
+    suitePath("test/dispatch/an-expedited-task-is-admitted-past-the-wip-hold.test.ts"),
+    suitePath("test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts"),
+    suitePath("test/gardeners/the-config-gardener-reads-the-same-steps-once-gather-runs-owns-its-list.test.ts"),
+    suitePath("test/the-config-garden-step-check-makes-one-inventory-at-a-time.test.ts"),
+  ];
+  if (input.files.has(fixProgressFailure) && fixProgressFailureEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(fixProgressFailure);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");

@@ -350,6 +350,12 @@
       "grepHint": "config.ts forensics"
     },
     {
+      "path": "docs/forensics/containerised-static-record-ended-sandbox.md",
+      "title": "Decide which process can prove a containerised static-record writer ended, and name the remedy",
+      "summary": "The process that waits for the exact writer it launched can prove that writer exited.",
+      "grepHint": "Decide which process can prove a containerised static-record writer ended, and name the remedy"
+    },
+    {
       "path": "docs/forensics/containment.md",
       "title": "Forensics: src/lib/containment.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/containment.ts` used to",
@@ -512,10 +518,22 @@
       "grepHint": "Forensics: src/lib/github-event-wake.ts"
     },
     {
+      "path": "docs/forensics/held-worktree-retirement-record.md",
+      "title": "Held-worktree retirement: recovered task evidence",
+      "summary": "Inspected on 2026-12-14 at `origin/main`",
+      "grepHint": "Held-worktree retirement: recovered task evidence"
+    },
+    {
       "path": "docs/forensics/host-update.md",
       "title": "Forensics: `deploy/host-update.sh` — section 4a, git object reclaim",
       "summary": "The measured forensics and design arguments behind section 4a (W1-T3612), archived here when that",
       "grepHint": "Forensics: `deploy/host-update.sh` — section 4a, git object reclaim"
+    },
+    {
+      "path": "docs/forensics/inbox-credit-read-cost.md",
+      "title": "Measure the synchronous merge-credit read that an unmerged ops-ask dependency triggers",
+      "summary": "An unmerged candidate took 481.3 ms on the first Inbox-style read of 24 rotations. Credit in the newest archive reduced that median to 46.9 ms.",
+      "grepHint": "Measure the synchronous merge-credit read that an unmerged ops-ask dependency triggers"
     },
     {
       "path": "docs/forensics/inbox-draft-turns.md",
@@ -654,6 +672,12 @@
       "title": "proof-queue-audit.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
       "grepHint": "proof-queue-audit.ts forensics"
+    },
+    {
+      "path": "docs/forensics/reaction-provenance.md",
+      "title": "Historical fleet acknowledgement reaction provenance",
+      "summary": "Read-only census for W1-T16076, measured on 2026-12-13 against core main",
+      "grepHint": "Historical fleet acknowledgement reaction provenance"
     },
     {
       "path": "docs/forensics/recovery-drill.md",
@@ -1098,6 +1122,12 @@
       "title": "Research: the laws this system has learned, and where its plan disagrees with its own evidence — 2026-08-05",
       "summary": "Written at origin/main `88b6eb78efd6731b3ad1c0b49d739a3addc2f56f` (toplevel /home/user/remudero, branch",
       "grepHint": "Research: the laws this system has learned, and where its plan disagrees with its own evidence — 2026-08-05"
+    },
+    {
+      "path": "docs/research/restart-cost-measurement.md",
+      "title": "How restart cost is measured",
+      "summary": "The deploy judge adds the dispatch pause to the verdict gap, and the cycle row adds the age of abandoned work.",
+      "grepHint": "How restart cost is measured"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",

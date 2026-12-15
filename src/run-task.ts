@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
-import type { OpsCatalogApi, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
+import type { OpsCatalogApi, OpsCatalogBoundsIo, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { catalogOrigins } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
@@ -1207,7 +1207,7 @@ import {
   writeFeedbackDocketMarker,
   type FeedbackDocket,
 } from "./lib/feedback-docket.js";
-import { headroomPolicyFromCurve, parseUsage, usageOutputShape, usageSnapshotFromSdk, type SdkUsageReading, type UsageSnapshot } from "./lib/headroom.js";
+import { headroomPolicyFromCurve, parseUsage, readUsagePreferringSdk, sdkProbeSnapshot, usageOutputShape, type UsageProbeStage, type UsageSnapshot } from "./lib/headroom.js";
 import {
   aggregateCitationEvidence,
   assertArchitectAboveWorker,
@@ -19937,6 +19937,8 @@ export interface PlanReconcileProductionInputOptions extends Omit<PlanReconcileC
 export interface CatalogPlanReconcileProductionInputOptions extends PlanReconcileProductionInputOptions {
   stateDir: string;
   opsApi?: OpsCatalogApi;
+  /** W1-T16904: the readings the ops read's derived bounds take; each defaults to the live one. */
+  opsBounds?: OpsCatalogBoundsIo;
   log?: NonNullable<LandFeedbackAsyncOpts["log"]>;
 }
 
@@ -20018,11 +20020,16 @@ function opsPlanReconcileCandidateLintRules(task: Task): string[] {
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
-  try { context = await readCatalogStatusContext(loadPlan(join(deps.checkoutRoot, "plan", "tasks.yaml")), deps.stateDir, deps.opsApi); }
+  try { context = await readCatalogStatusContext(loadPlan(join(deps.checkoutRoot, "plan", "tasks.yaml")), deps.stateDir, deps.opsApi, deps.opsBounds); }
   catch (error) { void error; deps.log?.("plan.reconcile.unknown", { reason: "public-source-unreadable" }); return undefined; }
   if (context.outcome === "off") return buildPublicPlanReconcileInput(deps);
+  // W1-T16904: a refused ops read names the stage it stopped at and the bound that refused it, so "ops-malformed" from
+  // a heap bound reads apart from a malformed record.
   const reportUnknown = (outcome: CatalogStatusContext["outcome"]) => {
-    if (outcome !== "ok" && outcome !== "off") deps.log?.("plan.reconcile.unknown", { reason: `ops-${outcome}` });
+    if (outcome === "ok" || outcome === "off") return;
+    const { stage, bound } = context.refusal ?? {};
+    deps.log?.("plan.reconcile.unknown", { reason: `ops-${outcome}`, ...(stage ? { refusal_stage: stage } : {}),
+      ...(bound ? { bound_reason: bound.reason, bound_observed: bound.observed, bound_allowed: bound.allowed } : {}) });
   };
   reportUnknown(context.outcome);
   let credited: CreditedMergedIds;
@@ -26083,7 +26090,7 @@ export const defaultAsyncUsageProbeRunner: AsyncUsageProbeRunner = async (bin, a
  * those have three different fixes: an SDK upgrade renamed the method, the session refused, or
  * the credential legitimately has no plan limits.
  */
-export type UsageProbeFailureStage = "spawn" | "parse" | "grant" | "sdk" | "weekly-only";
+export type UsageProbeFailureStage = UsageProbeStage;
 
 /** Injected sink for that failure — the real caller gets {@link ledgerUsageProbeFailure}.
  *  `shape` is {@link usageOutputShape} of the CLI output, for the parse and weekly-only stages. */
@@ -26222,14 +26229,9 @@ export async function readUsageSnapshotViaSdk(
     await closeQuietly(q);
   }
 
-  const snap = usageSnapshotFromSdk(raw as SdkUsageReading | undefined);
-  if (!snap) {
-    // UNKNOWN #3 — answered, but with nothing usable: `rate_limits_available: false` (an API-key
-    // credential), null `rate_limits`, or no usable five-hour utilization.
-    onUnreadable("sdk", "usage control request returned no usable rate-limit windows — falling back");
-    return undefined;
-  }
-  return snap;
+  // UNKNOWN #3 — answered, but with nothing usable: `rate_limits_available: false` (an API-key
+  // credential), null `rate_limits`, or no usable weekly percentage. W1-T13418: a weekly-only answer is read.
+  return sdkProbeSnapshot(raw, onUnreadable);
 }
 
 /** Tear the probe session down without letting teardown mask the reading. Best-effort by
@@ -26263,9 +26265,14 @@ export async function readUsageSnapshotPreferSdk(
   deps: {
     viaSdk?: (onUnreadable: UsageProbeFailureSink) => Promise<UsageSnapshot | undefined>;
     viaCli?: (onUnreadable: UsageProbeFailureSink) => UsageSnapshot | undefined | Promise<UsageSnapshot | undefined>;
+    /** W1-T13418: told each report as well, so the daemon can name why a read was unreadable. */
+    onUnreadable?: (stage: UsageProbeFailureStage, reason: string) => void;
   } = {},
 ): Promise<UsageSnapshot | undefined> {
-  const sink: UsageProbeFailureSink = (stage, reason, shape) => ledgerUsageProbeFailure(config, stage, reason, shape);
+  const sink: UsageProbeFailureSink = (stage, reason, shape) => {
+    ledgerUsageProbeFailure(config, stage, reason, shape);
+    deps.onUnreadable?.(stage, reason);
+  };
   const viaSdk = deps.viaSdk ?? ((s) => readUsageSnapshotViaSdk(undefined, s, { onCredentialSeed: usageCredentialSink(config) }));
   // W1-T5719: the CLI fallback is AWAITED off the loop, never an `execFileSync` on it.
   const viaCli = deps.viaCli ?? ((s) => readUsageSnapshotAsync(config, defaultAsyncUsageProbeRunner, s));
@@ -26278,15 +26285,7 @@ export async function readUsageSnapshotPreferSdk(
   // THE LIVE-SPAWN GUARD IS THE ONE EXCEPTION AND IS DELIBERATELY RE-THROWN. It exists to make an
   // accidental real spawn LOUD under a test runner; swallowing it here would turn every such test
   // into a silent CLI fallback and retire the guard by accident.
-  let fromSdk: UsageSnapshot | undefined;
-  try {
-    fromSdk = await viaSdk(sink);
-  } catch (e) {
-    if (e instanceof LiveSpawnBlockedError) throw e;
-    sink("sdk", `usage control request could not be opened: ${String((e as Error)?.message ?? e)}`);
-  }
-  if (fromSdk) return fromSdk;
-  return await viaCli(sink);
+  return await readUsagePreferringSdk(viaSdk, viaCli, sink, (e) => e instanceof LiveSpawnBlockedError);
 }
 
 /**
@@ -31006,7 +31005,7 @@ export function daemonRunChildContract(
 }
 
 /** W1-T9333: the run-task.ts symbols the moved `daemonCommand` reaches, built per call (no top-level TDZ). */
-function daemonCommandHost(): DaemonCommandHost {
+export function daemonCommandHost(): DaemonCommandHost {
   // W1-T14551: none under test, so a test driving the real loop never reads GitHub for alerts.
   installDaemonAlertPoll({ alertPoll: isTestRunner() ? undefined : (target) => runDaemonAlertPoll(target, { engine: resolveOwnerRepo, engineRoot: repoRoot }) });
   return {

@@ -113,9 +113,18 @@ export class UsageParseError extends Error {
  * boundary daemon.ts's own comment says must never fail open ("cannot-read-the-budget must never
  * render as proceed-as-if-unlimited"). Keeping the window with its reset recorded as absent is
  * strictly safer: the percentage — the only thing enforcement reads — survives intact.
+ *
+ * THE DAY TOKEN IS OPTIONAL TOO (W1-T16874). Since 2026-12-11 the CLI prints a `· day N of M`
+ * token between `used` and the reset clause:
+ *
+ *   Current week (all models): 7% used · day 1 of 7 · resets Dec 20, 5am (UTC)
+ *
+ * and every read threw `unparseable weekly (all models) window: …`. The same rule applies: this
+ * is widened at exactly that token — integers only, in that place — and the token is not stored.
+ * Any other text between `used` and the reset clause is still unparseable.
  */
 const WINDOW_TAIL =
-  /(\d+(?:\.\d+)?)%\s*used\s*(?:·\s*resets\s+(.+?)\s*(?:\(([^)]+)\))?)?\s*$/;
+  /(\d+(?:\.\d+)?)%\s*used\s*(?:·\s*day\s+\d+\s+of\s+\d+\s*)?(?:·\s*resets\s+(.+?)\s*(?:\(([^)]+)\))?)?\s*$/;
 
 const SESSION_LINE = /^\s*Current session:\s*(.+)$/im;
 const WEEKLY_LINE = /^\s*Current week\s*\(([^)]+)\):\s*(.+)$/gim;
@@ -323,6 +332,94 @@ export function sdkUsageReadingCase(reading: SdkUsageReading | undefined): SdkUs
   if (snapshot) return { kind: "session", snapshot };
   const weekly = sdkWeeklyWindows(limits);
   return weekly.length > 0 ? { kind: "weekly-only", weekly, billingMode: sdkBillingMode(reading) } : { kind: "no-usable-window" };
+}
+
+/** Which half of a usage read reported, as its `usage.probe_failed` row names it. */
+export type UsageProbeStage = "spawn" | "parse" | "grant" | "sdk" | "weekly-only";
+export type UsageProbeSink = (stage: UsageProbeStage, reason: string, shape?: string) => void;
+
+export const SDK_NO_USABLE_WINDOWS_REASON = "usage control request returned no usable rate-limit windows — falling back";
+export const SDK_WEEKLY_ONLY_REASON = "usage control request carried no usable five-hour window; read the weekly windows only";
+
+/** W1-T13418: an SDK reading's key names, and which of them are null or absent. No value is written. */
+export function sdkUsageReadingShape(raw: unknown): string {
+  const shape = (value: unknown, depth: number): string => {
+    if (value === null) return "=null";
+    if (value === undefined) return "=absent";
+    if (Array.isArray(value)) return `[${value.length}]${value.length > 0 ? shape(value[0], depth) : ""}`;
+    if (typeof value !== "object") return "";
+    if (depth > 2) return "{…}";
+    return `{${Object.entries(value).map(([key, child]) => key + shape(child, depth + 1)).join(",")}}`;
+  };
+  if (raw === null || typeof raw !== "object") return `reading${shape(raw, 0) || ` ${typeof raw}`}`;
+  const reading = raw as Record<string, unknown>;
+  return `keys ${Object.keys(reading).join(",")}; rate_limits${shape(reading.rate_limits, 0)}`.slice(0, 400);
+}
+
+/**
+ * W1-T13418: the daemon probe's snapshot for one SDK reading. A usable five-hour window gives the
+ * session snapshot; weekly windows without one give a weekly-only snapshot and a `weekly-only` row
+ * with the reading's shape, as the CLI panel does. No usable weekly percentage gives nothing.
+ */
+export function sdkProbeSnapshot(raw: unknown, onUnreadable: UsageProbeSink): UsageSnapshot | undefined {
+  const found = sdkUsageReadingCase(raw as SdkUsageReading | undefined);
+  if (found.kind === "session" && found.snapshot.weekly.length > 0) return found.snapshot;
+  if (found.kind === "weekly-only") {
+    onUnreadable("weekly-only", SDK_WEEKLY_ONLY_REASON, sdkUsageReadingShape(raw));
+    return { billingMode: found.billingMode, weekly: found.weekly };
+  }
+  onUnreadable("sdk", SDK_NO_USABLE_WINDOWS_REASON);
+  return undefined;
+}
+
+/** The SDK first, the CLI only when the SDK gave no snapshot. An SDK that cannot be opened is an
+ *  `sdk` row, never a broken caller, unless `rethrow` claims the error. */
+export async function readUsagePreferringSdk(
+  viaSdk: (sink: UsageProbeSink) => Promise<UsageSnapshot | undefined>,
+  viaCli: (sink: UsageProbeSink) => UsageSnapshot | undefined | Promise<UsageSnapshot | undefined>,
+  sink: UsageProbeSink,
+  rethrow: (error: unknown) => boolean,
+): Promise<UsageSnapshot | undefined> {
+  let fromSdk: UsageSnapshot | undefined;
+  try {
+    fromSdk = await viaSdk(sink);
+  } catch (e) {
+    if (rethrow(e)) throw e;
+    sink("sdk", `usage control request could not be opened: ${String((e as Error)?.message ?? e)}`);
+  }
+  if (fromSdk) return fromSdk;
+  return await viaCli(sink);
+}
+
+export const USAGE_READ_NO_REASON = "the usage read gave no snapshot and reported no reason";
+const USAGE_UNREADABLE_REASON_MAX = 400;
+
+export type UnreadableUsageRow = {
+  enforced: false;
+  reason: string;
+  /** Milliseconds since this process's last readable read; null when it has had none. */
+  last_good_age_ms: number | null;
+};
+
+/**
+ * W1-T13418: unreadable reads while the governor is off, as episodes. The first unreadable read of an
+ * episode gives one `daemon.headroom.unavailable` row; the next readable read ends the episode.
+ */
+export class UnreadableUsageEpisode {
+  private lastGoodMs: number | undefined;
+  private open = false;
+
+  readable(nowMs: number): void {
+    this.lastGoodMs = nowMs;
+    this.open = false;
+  }
+
+  unreadable(nowMs: number, reports: readonly string[]): UnreadableUsageRow | undefined {
+    if (this.open) return undefined;
+    this.open = true;
+    const reason = reports.length > 0 ? reports.join("; ").slice(0, USAGE_UNREADABLE_REASON_MAX) : USAGE_READ_NO_REASON;
+    return { enforced: false, reason, last_good_age_ms: this.lastGoodMs === undefined ? null : nowMs - this.lastGoodMs };
+  }
 }
 
 export const HEADROOM_LIMIT_PCT = 95;

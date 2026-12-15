@@ -8,6 +8,131 @@ removed block exactly as it stood, comment markers included. The source file kee
 
 Base revision: origin/main at b586cc7d6ebb7bc824469eb50df05c7b7c36d668; every line number below is that revision's.
 
+## W1-T13944 proof-executor timeout — measurement before changes
+
+Measured on 2026-12-14 at checkout revision
+`90c5b79bdffd47328257f32e13baf5888b0e5e1d`, before editing this page.
+This investigation note is separate from the verbatim archive below; its source references
+refer to that checkout revision, not the archive's base revision.
+
+The historical two-file proof command and its timeout output were not supplied and were not
+found in the checkout. The W1-T14246 record is absent from `plan/tasks.d/` (5,350 files);
+the supplied task contract was used instead. No file:line citations accompany that contract.
+The three acceptance phrases were absent from this page before this edit.
+
+The merged [W1-T13944 PR #19871](https://github.com/craigoley/remudero/pull/19871)
+declares scoped `grep:` proofs for criteria 1–6 against
+`test/sweep/one-held-follow-up-per-task-and-criterion.test.ts`, and a scoped grep of
+`src/lib/sweep.ts` for criterion 7. These proofs do not run two test files.
+The merged [scope amendment #20046](https://github.com/craigoley/remudero/pull/20046)
+also names `test/sweep/a-parked-pr-remedy-files-in-the-catalog-that-holds-the-task.test.ts`.
+Those are the two related files measured below; this does **not** establish that they were
+the original local proof's resolved candidates. The PR discussion's final evidence records
+passing grep proofs, not the missing local timeout transcript.
+
+Each file was verified to exist with `ls` and run alone, sequentially, with Bash's `time`:
+
+```sh
+time node --test --import tsx --import ./test/setup/tmp-hygiene.ts test/sweep/one-held-follow-up-per-task-and-criterion.test.ts
+time node --test --import tsx --import ./test/setup/tmp-hygiene.ts test/sweep/a-parked-pr-remedy-files-in-the-catalog-that-holds-the-task.test.ts
+```
+
+| File under `test/sweep/` | Tests / pass / fail | Node duration | Wall / user / system time | Exit |
+| --- | --- | --- | --- | --- |
+| `one-held-follow-up-per-task-and-criterion.test.ts` | 39 / 39 / 0 | 103,045.858 ms | 104.258 / 7.919 / 17.762 s | 0 |
+| `a-parked-pr-remedy-files-in-the-catalog-that-holds-the-task.test.ts` | 7 / 7 / 0 | 11,688.637 ms | 11.968 / 2.148 / 2.942 s | 0 |
+
+Both runners exited, with no cancellations or skips. Neither isolated run timed out.
+Node was v24.23.0. A host sample at 13:24:37 UTC reported 8 available CPUs and load averages
+24.57 / 21.68 / 20.63. This establishes concurrent host load, not that load caused the
+historical timeout; elapsed time minus process CPU time does not distinguish I/O, child
+process work and scheduling delays.
+
+### Evidence concerning the cause of the W1-T13944 timeout
+
+The historical cause remains unestablished. At this revision `defaultProofTimeoutMs`
+(`src/lib/review.ts:2362`) reads `plan/policy.yaml:49`, whose value is 180,000 ms.
+The synchronous production spawn (`src/lib/review.ts:3032`) applies that bound with
+SIGKILL. The four-process integration test has its own 240,000 ms test timeout
+(`test/sweep/one-held-follow-up-per-task-and-criterion.test.ts:584`); that larger allowance
+does not prove the test needs longer than the proof bound. It passed here in 3,418.530 ms.
+
+The actual production executor was also measured with the criterion-3 proof, without
+injecting a spawner or a timeout override:
+
+```sh
+node --import tsx --input-type=module -e 'import {parseWhitelistedProof, execWhitelistedProof, defaultProofTimeoutMs} from "./src/lib/review.ts"; const proof=parseWhitelistedProof("grep: W1-T13944 criterion 3: in test/sweep/one-held-follow-up-per-task-and-criterion.test.ts"); const start=performance.now(); console.log(JSON.stringify({boundMs:defaultProofTimeoutMs(),result:execWhitelistedProof(proof,process.cwd()),elapsedMs:performance.now()-start}));'
+```
+
+Result: `{"boundMs":180000,"result":"pass","elapsedMs":412.041921}`.
+Thus this current scoped proof does not reproduce the reported timeout. Neither these
+measurements nor the current implementation establishes the original proof's argv, bound,
+candidate set or wait phase. Attributing the incident to a suite hang, host load, a bound,
+or executor waiting would require evidence not recovered here.
+
+### Retry: isolated files and the production spawner
+
+A fresh session on 2026-12-14 repeated the two isolated commands above before making
+any further edit. Both runners exited normally; their TAP summaries reported:
+
+| File under `test/sweep/` | Tests / pass / fail | Node duration | Wall / user / system time | Exit |
+| --- | --- | --- | --- | --- |
+| `one-held-follow-up-per-task-and-criterion.test.ts` | 39 / 39 / 0 | 51,127.067 ms | 51.376 / 7.079 / 18.811 s | 0 |
+| `a-parked-pr-remedy-files-in-the-catalog-that-holds-the-task.test.ts` | 7 / 7 / 0 | 9,092.761 ms | 9.282 / 2.104 / 2.304 s | 0 |
+
+After both isolated runners exited, the following command exercised the production
+spawner with both files, its default environment and priority wrappers, and the policy
+bound. This tests the spawn path directly; it does not reconstruct the missing proof
+text or run the executor's candidate resolution and dependency preparation.
+
+```sh
+node --import tsx --input-type=module -e '
+import {defaultProofSpawner, defaultProofTimeoutMs} from "./src/lib/review.ts";
+const args = ["--test", "--test-reporter=tap", "--import", "tsx",
+  "--import", "./test/setup/tmp-hygiene.ts",
+  "test/sweep/one-held-follow-up-per-task-and-criterion.test.ts",
+  "test/sweep/a-parked-pr-remedy-files-in-the-catalog-that-holds-the-task.test.ts"];
+const start = performance.now();
+const output = defaultProofSpawner("node", args, process.cwd(), defaultProofTimeoutMs());
+console.log(JSON.stringify({boundMs:defaultProofTimeoutMs(), elapsedMs:performance.now()-start,
+  exit:0, summary:output.split("\n").filter(line=>/^# (tests|pass|fail|duration_ms)/.test(line))}));
+'
+```
+
+Result: `boundMs: 180000`, `elapsedMs: 55866.608864`, exit 0; TAP reported
+46 tests, 46 passes, zero failures, cancellations or skips, and duration 55,687.675 ms.
+No test-file admission wait was reported in the captured output. A host load sample
+near this run was 16.29 / 18.05 / 19.62; the earlier sample was
+17.77 / 18.99 / 20.05. These samples are observations, not a controlled load experiment.
+
+The two-file spawn completed with 124.133 seconds remaining under the policy bound.
+This rules out a reproducible 180-second spawn timeout for this particular command
+on this run. The measured cause of this command's 55.868-second elapsed time was
+the two test files executing: TAP accounted for 55.688 seconds across 46 tests, and
+the spawner returned exit 0. The command and bound above make this a measured cause
+of the reproduced runtime, not a timeout diagnosis. No observed timeout supplies a
+terminating signal, effective deadline or last completed phase to attribute to the
+historical W1-T13944 report. The difference between the first isolated timing
+(104.258 seconds) and the retry (51.376 seconds) also prevents treating one elapsed
+measurement as a fixed suite cost. Host load, a suite hang, the bound and executor
+waiting remain unproven as causes of that historical timeout.
+
+The fresh session also re-read all 16 discussion entries on PR #19871 and both
+entries on #20046 through the GitHub connector. The timeout mentions in #19871
+concern simulated landing/preflight failures in remedy tests; they are not a local
+proof-run transcript. The final posted review records passing grep proofs.
+
+### The recommended follow-up for the W1-T13944 timeout
+
+Recover the original local proof text, resolved argv, checkout SHA, effective bound and
+runner exit output from the operator's run evidence, then repeat that command with timing
+and phase diagnostics. The evidence here supports a narrower claim: the measured runtime
+of the reproduced two-file spawn is test execution (55.688 of 55.868 seconds), while the
+reported historical timeout remains unattributed. Make no bound or implementation
+change on these results: both related suites passed alone, the production grep proof
+passed, and the retry's two-file production spawn passed. Nothing was changed in `src`
+or `scripts`.
+
 ## module header
 
 ### Base lines 24-45 — The JUDGE (MASTER-PLAN §12 rule…

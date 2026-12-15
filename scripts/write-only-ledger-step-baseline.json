@@ -1446,6 +1446,7 @@
     "plan.ops_trailers_unreadable": "W1-T16794: a diagnostic that the ops checkout's trailer history could not be read at the pin; the pass proposes no ops-repo completion and the next pass reads again, so nothing re-reads the row.",
     "plan.reconcile.reverted_requeue": "An audit row for each shard the plan reconcile re-queues after a revert or a remove-credit override; the landing PR and the projection carry the state, so nothing re-reads the row.",
     "plan.reservations_unreadable": "W1-T14642: a diagnostic that the reservation ref read failed; the gardener treats the reservations as unknown and the next pass reads again, so nothing re-reads the row.",
+    "plan_pr.preflight_refusal_reused": "W1-T16884: evidence-only; the host operator counts it to verify a refused plan preflight is answered from memory instead of re-run (no decision reads it).",
     "product_plan.checkout_left": "W1-T14723: an audit row naming why a product re-plan's checkout was left behind the live head; the refusal body carries the same reason to the Console",
     "provider.readability_state_unreadable": "W1-T15495: a diagnostic that the per-provider unreadable-since file could not be read, so the pass restarts the hour from now; the file is rewritten the same pass, and nothing re-reads the row.",
     "provider.readability_state_write_failed": "W1-T15495: a diagnostic that the per-provider unreadable-since file could not be written; the next pass retries from the file it has, and nothing re-reads the row.",

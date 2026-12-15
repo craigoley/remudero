@@ -476,6 +476,7 @@ import {
   type RefusalCandidate,
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
+import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
 import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
@@ -1888,7 +1889,9 @@ export const FULL_REVIEW_FALLBACK_PHASE = "full-review-fallback";
 
 export type ReviewDispatchMode =
   | { kind: "full-review" }
-  | { kind: "reuse"; judgedHeadSha: string }
+  /** W1-T16861 — `outsideAdmissionBound`: admitted outside the semantic review admission bound, so its runner re-posts the
+   *  verdict or posts nothing, and never falls back to a full review. Absent: admitted under the bound, fallback included. */
+  | { kind: "reuse"; judgedHeadSha: string; outsideAdmissionBound?: true }
   | { kind: "discriminate-only"; judgedHeadSha: string }
   /** W1-T11729 — re-post the DELIVERED verdict of this exact head and input after GitHub's status regressed. Never a review. */
   | { kind: "restore"; judgedHeadSha: string; regressionKey: string };
@@ -3962,6 +3965,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
+  const landingPreflight = withPlanPrRefusalMemo(
+    async (checkout, sha, pr) => await planPrPreflightImpl(checkout, sha, pr, { log }),
+    { stateDir: join(config.root, "state"), runtimeRoot: entrypointRepoRoot, log },
+  );
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
     const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo;
     const publicCheckout = taskIdAuthority.checkoutDir;
@@ -3974,9 +3981,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       targetRepository: { owner: target.owner, repo: target.repo },
       ...(ownPlanDestination ? { targetIsPlanDestination: true } : {}),
       log,
-      planPrPreflight: (sha, pr) => planPrPreflightImpl(target.checkoutDir, sha, {
+      // W1-T16884: a refusal of unchanged inputs is answered from the state directory, not run again.
+      planPrPreflight: (sha, pr) => landingPreflight(target.checkoutDir, sha, {
         ...pr, ...(codeRoot === undefined ? {} : { codeRoot, bodyProofRoot: "plan" as const }),
-      }, { log }),
+      }),
       ...(deps.planRepairGitImpl ? { git: (args: string[]) => planRepairGit("git", ["-C", target.checkoutDir, ...args]) } : {}),
       // A destination releases ids through the public authority's checkout when it is available.
       ...(hasReservationCheckout && target.checkoutDir !== publicCheckout ? {
@@ -4444,6 +4452,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // W1-T11729: restoring a delivered verdict requires the reuse runner.
         if (mode.kind === "restore" && !deps.reviewReuseRunner) {
           log("sweep.post_review.restore_unwired", { pr_number: pr.prNumber, head_sha: pr.headSha });
+          return;
+        }
+        // W1-T16861: with no reuse runner a carry-over would fall to the full reviewer below; outside the bound it may not.
+        if (mode.kind === "reuse" && mode.outsideAdmissionBound === true && !deps.reviewReuseRunner) {
+          log("sweep.post_review.done", { pr_number: pr.prNumber, head_sha: pr.headSha, review_mode: mode.kind, exit: "reuse-unwired" });
           return;
         }
         const hold = launchHold ?? (flowLaunch === undefined ? undefined : await flowLaunch.check());
@@ -9952,6 +9965,10 @@ export interface OpenPrView {
    *  stale-pending rows never match, failing toward the catch-all escalate rather than an
    *  indefinite silent wait on state we cannot date. */
   checksPendingSince?: string;
+  /** W1-T16911 — ISO-8601 start of the EARLIEST non-review check or status on this head ({@link ciStartedAtFromRollup}),
+   *  whatever its state. The refresh admission reads it as proof a refreshed head's CI has started while no required
+   *  check is yet pending. Absent means nothing but the review has registered on the head. */
+  ciStartedAt?: string;
   /** W1-T913 — when the current head's pending was posted, the staleness clock the post-review row
    *  needs. `undefined` reads as STALE rather than fresh: re-driving a finished review is
    *  idempotent, stranding one whose state we cannot date is not. // Why: a naive pending post
@@ -10579,6 +10596,17 @@ export function checksPendingSinceFromRollup(
   const unresolved = (context.workflowRuns ?? []).filter((run) => !run.conclusion);
   const evidence = unresolved.length === 1 ? unresolved[0]?.activeCiRerun : undefined;
   return evidence?.headSha === context.headSha ? evidence.startedAt : undefined;
+}
+
+/** W1-T16911 — the earliest start among the head's non-review entries, check runs and statuses alike, latest attempt
+ *  per name: the same entries {@link checksStateFromRollup} reads before it narrows them to the required gate. */
+export function ciStartedAtFromRollup(rollup: RollupCheckEntry[] | undefined): string | undefined {
+  let earliest: string | undefined;
+  for (const c of dedupeRollupByLatestAttempt(requiredCheckGate(rollup, undefined).all)) {
+    if (!c.startedAt || Number.isNaN(Date.parse(c.startedAt))) continue;
+    if (earliest === undefined || Date.parse(c.startedAt) < Date.parse(earliest)) earliest = c.startedAt;
+  }
+  return earliest;
 }
 
 /** W1-T1223 — one required check whose LATEST attempt is CANCELLED. `checksState` stays "red"
@@ -13134,7 +13162,9 @@ export function refreshAdmissionReading(
     if (view.headSha === refreshedHead) reading.unreadable.push(prNumber);
     else if (typeof postHead === "string" && view.headSha !== postHead) reading.started.push({ pr_number: prNumber, head_sha: refreshedHead });
     else if (view.requiredContextsUnreadable === true) reading.unreadable.push(prNumber);
-    else if (view.checksState === "green" || view.checksState === "red" || view.checksPendingSince !== undefined) {
+    // W1-T16911: a check registered on the head proves its CI started, though ci-gate only appears at the run's end.
+    else if (view.checksState === "green" || view.checksState === "red" || view.checksPendingSince !== undefined ||
+      view.ciStartedAt !== undefined) {
       reading.started.push({ pr_number: prNumber, head_sha: refreshedHead });
     } else reading.notStarted.push(prNumber);
   }
@@ -13147,6 +13177,13 @@ function postRefreshHeadReader(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLi
   const head = deps.readLiveHeadSha;
   if (head !== undefined) return async (pr) => head(pr);
   return deps.readLiveState === undefined ? undefined : liveHeadShaFrom(deps.readLiveState);
+}
+
+/** W1-T16834 — the live head read a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired. */
+function parkedPrLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState">, pr: OpenPrView):
+  { readLiveHead?: () => Promise<string | undefined> } {
+  const read = postRefreshHeadReader(deps);
+  return read === undefined ? {} : { readLiveHead: () => read(pr) };
 }
 
 export interface RefreshAdmissionCandidate {
@@ -19671,6 +19708,8 @@ export interface SweepDeps {
   reviewerCodeAdvance?: ReviewerCodeAdvance;
   /** Recheck an initial light-pass selection immediately before its review starts. */
   beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean) => string | undefined;
+  /** W1-T16861 — the light pass admitted this PR's carry-over (reuse) review outside the semantic review admission bound. */
+  reviewOutsideAdmissionBound?: true;
   /** The outer light pass supplies its ordinary width to detached launches after a plan expires. */
   readOrdinaryReviewWidthAtLaunch?: () => number;
   /** W1-T2853 — choose this pass's review width from one already-derived queue and ledger snapshot.
@@ -30590,7 +30629,7 @@ async function runSweepPinned(
           violations: named, refusal: exhaustedRefusal || repair.reason.replace(/^; /, ""), conflict: planConflictRound,
           knownPlanFiles: (pr.mergeConflict?.files ?? []).map((file) => file.path) }, ledgerLines, deps.parkedPr,
         { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
-          append: (row) => appendLine(deps.ledgerPath, row) });
+          append: (row) => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
         parkedBlockerByPr.set(pr.prNumber, parked.blocker);
         ruleBlockerByIndex.set(prIndex, parked.blocker);
         disposition = parked.disposition;
@@ -30949,7 +30988,7 @@ async function runSweepPinned(
         issueOpen: async () => (await readOpenEscalations()).some(issue => escalationHeadSha(issue.body) === pr.headSha &&
           matchDuplicateEscalation({ ...fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha, false, false), cause: undefined }, [issue]) !== undefined) };
       const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
-        cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed });
+        cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed, ...parkedPrLiveHead(deps, pr) });
       parkedBlockerByPr.set(pr.prNumber, parked.blocker);
       if (repeatedHold) {
         // The hold stays and no worker is dispatched, but the pull request is never parked on a person: the remedy row
@@ -30977,7 +31016,7 @@ async function runSweepPinned(
       if (decision === undefined) return undefined;
       const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId,
         ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(), cause, text: reason,
-        append: (row) => appendLine(deps.ledgerPath, row) });
+        append: (row) => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
       parkedBlockerByPr.set(pr.prNumber, parked.blocker);
       return `parked-pr remedy ${parked.remedy} (W1-T12709): ${parked.reason}; no needs-human issue is opened: ${reason}`;
     };
@@ -31940,7 +31979,7 @@ async function runSweepPinned(
                     fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, deps.parkedPr);
                   const parked = await actOnParkedPr(pr, parkedPrRemedy(facts), facts, ledgerLines, deps.parkedPr, { runId: deps.runId,
                     ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(), cause: "open-escalation",
-                    text: openHold.reason, append: (row) => appendLine(deps.ledgerPath, row) });
+                    text: openHold.reason, append: (row) => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
                   extraDisposedFields = { ...extraDisposedFields, parked_pr_remedy: parked.remedy };
                   if (parked.error === undefined && parked.remedy === "fix-on-pr") openHoldKept = false;
                   else openHold.reason = `parked-pr remedy ${parked.remedy} (W1-T12709): ${parked.reason}; it replaces: ${openHold.reason}`;
@@ -33993,7 +34032,10 @@ async function runSweepPinned(
         ...(deps.dryRun ? {} : { stickyReviewerRow: stickyLine }) };
       // W1-T9047: discriminate-only is then decided by main's reach.
       const requested = reviewDispatchModeFor(pr, disposition);
-      const mode = await reviewModeWithReach(dispatchPr, requested);
+      const reached = await reviewModeWithReach(dispatchPr, requested);
+      // W1-T16861: a carry-over the light pass admitted outside the bound keeps that admission on its job.
+      const mode: ReviewDispatchMode = reached.kind === "reuse" && deps.reviewOutsideAdmissionBound === true
+        ? { ...reached, outsideAdmissionBound: true } : reached;
       const jobReason = mode.kind === "full-review" || disposition !== "post-review"
         ? reason
         : `${reason} — the head only took main since the verdict on ${mode.judgedHeadSha.slice(0, 7)}; ` +
@@ -34218,9 +34260,11 @@ async function runSweepPinned(
         return;
       }
     }
-    const flowSlot = reviewMode.kind === "restore" ? {} :
+    // W1-T16861: a carry-over admitted outside the bound takes no review slot, so, like a restore, it claims none here.
+    const slotless = reviewMode.kind === "restore" || (reviewMode.kind === "reuse" && reviewMode.outsideAdmissionBound === true);
+    const flowSlot = slotless ? {} :
       claimSweepFlowReview(deps, policy);
-    const startHold = flowSlot.reason ?? (reviewMode.kind === "restore" ? undefined :
+    const startHold = flowSlot.reason ?? (slotless ? undefined :
       beforeStart?.(job.pr, flowSlot.governed === true));
     if (startHold !== undefined) {
       flowSlot.claim?.release();
@@ -34428,7 +34472,11 @@ async function runSweepPinned(
     ? "not admitted this pass: flow allocation review slots available 0"
     : undefined;
   const poolWidth = flowShares === undefined ? reviewLanes : Math.max(reviewLanes, policy.reviewLaneMax);
-  const workerCount = Math.min(poolWidth, codeLane.jobs.length);
+  // W1-T16861: a carry-over (reuse) job runs no reviewer and no proofs, so the semantic bound never holds it: where this
+  // pass counts slots, or the light pass already admitted it outside them, a pool of no width still pulls it.
+  const carriesOver = (job: (typeof orderedReviews)[number]): boolean =>
+    job.mode.kind === "reuse" && (countReviewSlots || job.mode.outsideAdmissionBound === true);
+  const workerCount = Math.min(Math.max(poolWidth, codeLane.jobs.some(carriesOver) ? 1 : 0), codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
   const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
     beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => {
@@ -34488,6 +34536,18 @@ async function runSweepPinned(
         const { width, current: currentFlow } = countReviewSlots ? reviewWidthAtPull() : { width: reviewLanes, current: undefined };
         if (countReviewSlots && codeLane.next < codeLane.jobs.length) {
           const { bound, inFlight } = reviewAdmissionBound(width, currentFlow);
+          // W1-T16861: with no slot free, the next carry-over in the queue is taken outside the bound and counts toward
+          // nothing; its runner never falls back to a full review. With a slot free it is pulled in order, as before.
+          const carryOver = bound === 0 ? codeLane.jobs.findIndex((job, i) => i >= codeLane.next && carriesOver(job)) : -1;
+          if (carryOver !== -1) {
+            const job = takeNextReview(codeLane, carryOver);
+            if (job === undefined) return;
+            if (job.mode.kind === "reuse") job.mode = { ...job.mode, outsideAdmissionBound: true };
+            const work = startReview(job);
+            if (deps.detachReviewWait) deps.detachReviewWait(work);
+            else await work;
+            continue;
+          }
           if (bound === 0 && passReviewsInFlight === 0) {
             widthStopReason = `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
             return;
@@ -36427,6 +36487,25 @@ async function runSweepLightPassCore(
     // W1-T11340: a later pass that reclaims this head's stuck review releases it through the same, once-only path.
     lightPassHeadReleases.set(headKey, release);
   }
+  // W1-T16861: a carry-over (reuse) head the bound left in the tail runs outside it. It re-posts a verdict and starts no
+  // reviewer, so it reserves its head against overlapping passes but no review slot, and leaves the refill tail.
+  const carryOvers = refillTail.filter((pr) => reviewDispatchModeFor(pr, deriveDisposition(pr, policy, now).disposition).kind === "reuse")
+    .filter(admitAfterLatch);
+  for (const pr of carryOvers) {
+    refillTail.splice(refillTail.indexOf(pr), 1);
+    const headKey = lightPassHeadKey(pr);
+    lightPassReservedHeads.add(headKey);
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      if (lightPassHeadReleases.get(headKey) === release) lightPassHeadReleases.delete(headKey);
+      lightPassReservedHeads.delete(headKey);
+    };
+    releases.set(pr.prNumber, release);
+    lightPassHeadReleases.set(headKey, release);
+  }
+  const carryOverNumbers = new Set(carryOvers.map((pr) => pr.prNumber));
   try {
   for (const pr of spawning) {
     const reason = reviewExpediteReason(pr);
@@ -36531,6 +36610,13 @@ async function runSweepLightPassCore(
                         needsPersonNote(pr, selectionLedgerLines))
                   : baseStandDownReasonFor?.(d),
             };
+      if (carryOverNumbers.has(pr.prNumber)) {
+        // W1-T16861: only the carry-over this head was admitted for may act in its review lane: should the walk derive
+        // another mode for it, that review waits for the bound under the same stand-down as any head left out.
+        scopedDeps.actionable = (d, current = pr) => isReviewLaneDisposition(d)
+          ? reviewDispatchModeFor(current, d).kind === "reuse" && baseActionable(d, current) : baseActionable(d, current);
+        scopedDeps.reviewOutsideAdmissionBound = true;
+      }
       const planMergeTurn = planMergeSequence.get(pr.prNumber);
       if (planMergeTurn !== undefined) {
         // W1-T5901: the plan-merge owner preserves one-at-a-time merge-queue/safety behavior; a measured
@@ -37213,6 +37299,9 @@ function planLaneBoundForPass(deps: SweepDeps, policy: SweepPolicy, eligible: nu
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: "sweep.plan_lane_bound",
       surface, eligible, bound: derived.bound, in_flight: derived.inFlight, available: derived.available, tier: derived.tier,
       basis: derived.basis, pressure_pct: derived.pressurePct, cpu_cost: "unmeasured",
+      // W1-T16882: of in_flight, the in-process reviews reclassified plan-only mid-review; the code lane charges them too
+      // until they post. Written as 0 when there are none, so an absent field marks an older row.
+      reclassified_in_process: reclassifiedInProcess,
       ...(derived.headroomMib === undefined ? { review_lanes: policy.reviewLanes } : {
         headroom_mib: derived.headroomMib, unit_mib: derived.unitMib, unit_samples: derived.unitSamples,
         unit_source: derived.unitSamples === 0 ? "prior" : "learned" }),
@@ -37487,7 +37576,9 @@ async function confirmedUpdateHead(
  *  W1-T15162 — A HEAD THE SWEEP'S OWN BRANCH UPDATE MADE KEEPS THE QUEUE PLACE OF THE HEAD IT REPLACED. A branch update
  *  adds no new work to review, so the head a `sweep.update_branch.updated` row of an unreviewed earlier head confirms
  *  ({@link confirmedUpdateHead}) inherits that head's key. INVARIANT a-new-head-of-new-work-requeues: a head with no such update before
- *  it, a head after a fix dispatch or another new head, and a head whose earlier head has a verdict keep the key above. */
+ *  it, a head after a fix dispatch or another new head, and a head whose earlier head has a verdict keep the key above.
+ *  W1-T16896 — A HEAD WITH NO NEW WORK SINCE ITS VERDICT KEEPS THE JUDGED HEAD'S PLACE: when {@link reviewReuseVerdict} reuses
+ *  or re-discriminates (own diff and contract unchanged), the head queues at its judged head's key, whoever moved it. */
 function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>, now: number): ReviewQueuedAt {
   const byKey = new Map<string, string>();
   const minted = new Map<string, string>();
@@ -37569,6 +37660,12 @@ function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>
     if (mint !== undefined) return eligible.get(head) ?? mint;
     const from = sweepMadeFrom(String(pr.prNumber), pr.headSha);
     if (from !== undefined) return keyOfHead(String(pr.prNumber), from, 1, true) ?? undefined;
+    // W1-T16896: a head whose own diff and contract are unchanged since its judged head (the reuse rule's own proof that
+    // it only took main) queues where that head queued, so a re-run of discrimination waits behind no newer work.
+    const carried = reviewReuseVerdict(reviewReuseInputsFrom(pr));
+    if (carried.kind !== "full-review" && carried.judgedHeadSha !== pr.headSha) {
+      return keyOfHead(String(pr.prNumber), carried.judgedHeadSha, 1) ?? undefined;
+    }
     const heads = eligibleHeads.get(String(pr.prNumber));
     const reentered = heads !== undefined && [...heads].some((h) => h !== pr.headSha);
     return reentered ? byKey.get(reviewOutcomeKeyForPr(pr)) ?? nowIso : undefined;
