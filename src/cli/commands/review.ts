@@ -78,6 +78,9 @@ import { headLacksOwnTaskRecord, OWN_TASK_RECORD_MISSING_CAUSE } from "../../lib
 import { readRuntimeImageSha, REVIEW_REQUEUED_STEP, reviewerImageDecisionDigest } from "../../lib/sweep.js";
 import { REVIEW_RUN_SETTLED_STEPS, REVIEWER_START_FAILED_OUTCOME, withheldEvaluatorsForInput } from "../../lib/sweep.js";
 import { ghJson, renderWorkerSettings, cashDivertSpawnFields, spawnWorker, workerLedgerFields, workerTranscript, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment, WorkerAbandonedError, workerSpawnRetiredBy, WorkerSpawnRetiredError, worktreeRemoveAsync } from "../../lib/worker.js";
+import { codexManagedDenyReadPaths, underManagedDenyRead } from "../../lib/codex-prompt-only-cwd.js";
+import { engineModules, listEngines, workerWritableRoots } from "../../lib/engine-tree.js";
+import { hashInstallInputs } from "../../lib/install-hash.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
 import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RESULT_FORMAT, RESULT_MARKER, bodyDigest, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
@@ -504,13 +507,63 @@ export function assertShadowSnapshotIntegrity(
   }
 }
 
+/** W1-T17012: where the dependency folder a reviewer's checkout links came from. `denied`: a managed Codex rule covers it and
+ *  no readable install matches, so a Claude reviewer reads it as before and a Codex one starts without it. */
+export type ReviewerDependencySource = "checkout" | "install-root" | "deps" | "engine" | "denied" | "none";
+
+/** W1-T17012: the dependency folder a reviewer's checkout links. A slot daemon's own install sits under the state folder, which
+ *  the managed Codex rules deny, so a checkout with no install of its own takes an EXISTING install of the same package.json
+ *  and package-lock.json outside every deny: the lockfile-keyed tree, else the one a published engine links. Never installs:
+ *  this runs on the daemon's event loop. */
+export function reviewerDependencyFolder(
+  sourceDir: string, stateDir: string | undefined, denies: readonly string[], installRoot?: string,
+): { root: string | undefined; source: ReviewerDependencySource } {
+  let root: string;
+  let source: ReviewerDependencySource;
+  try {
+    const found = resolveNodeModulesSource(sourceDir, installRoot);
+    if (found === undefined) return { root: undefined, source: "none" };
+    root = realpathSync(found);
+    source = found === join(sourceDir, "node_modules") ? "checkout" : "install-root";
+  } catch {
+    // No source earns no grant.
+    return { root: undefined, source: "none" };
+  }
+  if (!underManagedDenyRead(root, denies)) return { root, source };
+  if (stateDir === undefined) return { root, source: "denied" };
+  const wanted = hashInstallInputs(dirname(root));
+  const readable = (folder: string): string | undefined => {
+    if (!existsSync(folder)) return undefined;
+    const real = realpathSync(folder);
+    return !underManagedDenyRead(real, denies) && hashInstallInputs(dirname(real)) === wanted ? real : undefined;
+  };
+  try {
+    const trees = join(dirname(stateDir), "deps");
+    for (const name of existsSync(trees) ? readdirSync(trees) : []) {
+      const tree = readable(join(trees, name, wanted, "node_modules"));
+      if (tree !== undefined) return { root: tree, source: "deps" };
+    }
+    const untrusted = workerWritableRoots(stateDir);
+    for (const engine of listEngines(stateDir)) {
+      const modules = engineModules(engine.root, engine.nodeModulesTarget, untrusted);
+      const install = modules.kind === "trusted" ? readable(modules.target) : undefined;
+      if (install !== undefined) return { root: install, source: "engine" };
+    }
+  } catch {
+    // An unreadable candidate store offers no replacement; the folder stays the denied one, named as such.
+  }
+  return { root, source: "denied" };
+}
+
 /** Clone the exact proof checkout with independent Git metadata and shared immutable objects.
  * The caller's withTempDir owns cleanup on every exit. */
 export function materializeReviewerSnapshot(
   reviewRoot: string,
   sourceDir: string | undefined,
   expectedHeadSha: string,
-): { cwd: string; nodeModules: ReturnType<typeof linkWorktreeNodeModules>; dependencyReadRoots: string[]; originMain: string | null } {
+  dependencies: { stateDir?: string; denies?: readonly string[]; installRoot?: string } = {},
+): { cwd: string; nodeModules: ReturnType<typeof linkWorktreeNodeModules>; dependencySource: ReviewerDependencySource;
+  dependencyReadRoots: string[]; originMain: string | null } {
   if (!sourceDir || !existsSync(sourceDir)) {
     throw new ReviewerSnapshotError(
       "materialization",
@@ -578,11 +631,12 @@ export function materializeReviewerSnapshot(
   // cleanliness proof even where .gitignore omits node_modules. Dependency roots outside the
   // checkout reach Codex read-only; the source checkout gets no broader writable sandbox grant.
   excludeNodeModulesFromGit(cwd);
-  const dependencyRoot = (() => { try { const source = resolveNodeModulesSource(sourceDir); return source ? realpathSync(source) : undefined; } catch { /* No source earns no grant. */ return undefined; } })();
+  const { root: dependencyRoot, source: dependencySource } = reviewerDependencyFolder(sourceDir, dependencies.stateDir,
+    dependencies.denies ?? codexManagedDenyReadPaths(), dependencies.installRoot);
   const nodeModules = linkWorktreeNodeModules(sourceDir, cwd, dependencyRoot ? { resolveSource: () => dependencyRoot } : {});
   const dependencyRelative = dependencyRoot ? relative(cwd, dependencyRoot) : "";
   const dependencyReadRoots = dependencyRoot && (dependencyRelative === ".." || dependencyRelative.startsWith(`..${sep}`) || isAbsolute(dependencyRelative)) ? [dependencyRoot] : [];
-  return { cwd, nodeModules, dependencyReadRoots, originMain };
+  return { cwd, nodeModules, dependencySource, dependencyReadRoots, originMain };
 }
 
 /** A semantic result is usable only while the disposable checkout remains exact and clean. */
@@ -2334,10 +2388,11 @@ export async function runReview(host: ReviewCommandHost, args: {
       );
       // W1-T115: withTempDir cleans up after throws too. Leaked rmd-review-* dirs drove the ENOSPC incident.
       await withTempDir("review", async (reviewRoot) => {
-        const snapshot = materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha);
+        const snapshot = materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
         log("review.reviewer.materialized", {
           head_sha: headSha,
           node_modules: snapshot.nodeModules,
+          node_modules_source: snapshot.dependencySource,
           origin_main: snapshot.originMain,
         });
         const evidencePath = join(snapshot.cwd, ".git", "rmd-review-input.json");
