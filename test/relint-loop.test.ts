@@ -939,19 +939,22 @@ async function runT16967Lane(lane: T16967Lane, lints: (filedId: string) => PlanL
 const LINT_UNAVAILABLE: PlanLintOutcome = { ran: false, reason: "lint-plan exited 1 with no summary" };
 const LINT_CLEAN: PlanLintOutcome = { ran: true, label: "fixture changed-task lint", checked: 1, violations: [] };
 
-for (const [n, lane] of [[1, "plan"], [2, "triage"]] as const) {
-  test(`W1-T16967 criterion ${n}: a ${lane} run whose changed-task lint cannot run, even when run again, refuses and opens no pull request`, async () => {
-    const { ledger, workerCalls, lintCalls } = await runT16967Lane(lane, () => [LINT_UNAVAILABLE]);
-    assert.equal(workerCalls, 1, "a lint that cannot run hands the worker nothing to redraft");
-    assert.equal(lintCalls, 2, "the lint is run once more before the lane refuses");
-    const refused = ledger.filter((row) => row.step === `${lane}.relint_refused`);
-    assert.equal(refused.length, 1, `exactly one ${lane}.relint_refused row`);
-    assert.equal(refused[0].stop, "plan-lint-unavailable");
-    assert.deepEqual(refused[0].checks, ["plan-lint-unavailable"]);
-    assert.deepEqual(refused[0].reasons, [LINT_UNAVAILABLE.reason, LINT_UNAVAILABLE.reason], "both lint reasons are named");
-    assert.equal(ledger.filter((row) => row.step === "pr.opened").length, 0, "no pull request is opened");
-  });
+async function assertUnlintedRefusal(lane: T16967Lane): Promise<void> {
+  const { ledger, workerCalls, lintCalls } = await runT16967Lane(lane, () => [LINT_UNAVAILABLE]);
+  assert.equal(workerCalls, 1, "a lint that cannot run hands the worker nothing to redraft");
+  assert.equal(lintCalls, 2, "the lint is run once more before the lane refuses");
+  const refused = ledger.filter((row) => row.step === `${lane}.relint_refused`);
+  assert.equal(refused.length, 1, `exactly one ${lane}.relint_refused row`);
+  assert.equal(refused[0].stop, "plan-lint-unavailable");
+  assert.deepEqual(refused[0].checks, ["plan-lint-unavailable"]);
+  assert.deepEqual(refused[0].reasons, [LINT_UNAVAILABLE.reason, LINT_UNAVAILABLE.reason], "both lint reasons are named");
+  assert.equal(ledger.filter((row) => row.step === "pr.opened").length, 0, "no pull request is opened");
 }
+
+test("W1-T16967 criterion 1: a plan run whose changed-task lint cannot run, even when run again, refuses and opens no pull request", () =>
+  assertUnlintedRefusal("plan"));
+test("W1-T16967 criterion 2: a triage run whose changed-task lint cannot run, even when run again, refuses and opens no pull request", () =>
+  assertUnlintedRefusal("triage"));
 
 for (const lane of ["plan", "triage"] as const) {
   test(`W1-T16967 criterion 3: a ${lane} run whose lint runs on the second try is judged by that lint`, async () => {
