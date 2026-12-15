@@ -134,6 +134,12 @@
       "grepHint": "Code changes that merged without a semantic review, re-reviewed on 2026-11-22"
     },
     {
+      "path": "docs/audits/pr-20794-stage-timing.md",
+      "title": "PR #20794 flow gardener stage timing",
+      "summary": "GitHub timestamps give 117.5 minutes open to merge. The reported 300-minute total is UNVERIFIED from the daemon ledger.",
+      "grepHint": "PR #20794 flow gardener stage timing"
+    },
+    {
       "path": "docs/audits/pr-4045-stale-head-fix-race-2026-09.md",
       "title": "PR #4045 — which head merged while a review-gate fix was in flight? (W1-T4464)",
       "summary": "Scope: W1-T4464. Read-only forensic pass: one artifact plus its docs-index entry; no source,",
