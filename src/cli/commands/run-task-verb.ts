@@ -241,7 +241,7 @@ export interface RunTaskCommandHost {
   
   runtimeImageSha?: string | null;
   
-  task: { id: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string };
+  task: { id: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string; sealedRecord?: string };
   
   readReviewReuseFacts?: () => ReviewReuseFacts | undefined;
   report: string;
@@ -1055,6 +1055,8 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   maskRecon?: boolean;
   maskRules?: boolean;
   noMerge?: boolean;
+  /** W1-T17007: a generated wipe-test subject's record text; the review reads it in place of the base's copy. */
+  sealedSubjectRecord?: string;
   readHeadShaForProvenance?: (prUrl: string) => string;
   /** W1-T4797: test seam for the pre-push diff-coverage precheck; production reads the real ones. */
   coveragePrecheckPorts?: CoveragePrecheckPorts;
@@ -4430,6 +4432,8 @@ export async function runTask(
      * {@link resolveWipeTestArmPermission} permits opening the PR and prevents arming it.
      * A merged arm A would trip the W1-T319 guard for arm B on the remote, beyond local reset. */
     noMerge?: boolean;
+    /** W1-T17007: see {@link RunTaskBodyOptions.sealedSubjectRecord}. */
+    sealedSubjectRecord?: string;
     /** W1-T1268: inject claim reservation and release for contention and cleanup tests.
      * Production uses {@link dispatchClaimReserverFor} on `repoDir` with `refs/rmd-dispatch/` CAS.
      * Release covers refusals and the holder's best-effort finally. */
@@ -7785,7 +7789,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       owner,
       repo: task.repo,
       prUrl,
-      task,
+      task: opts.sealedSubjectRecord === undefined ? task : { ...task, sealedRecord: opts.sealedSubjectRecord },
       report: reviewReport,
       reportIsSubstitute: reviewReportIsSubstitute,
       reportSubstituteCause: reviewReportSubstituteCause,
