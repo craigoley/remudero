@@ -38,6 +38,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
+import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
 import { ciFailureLedgerEntry } from "../../lib/ci-friction-gardener.js";
 import { conflictedFilePaths } from "../../lib/hot-file-gardener.js";
@@ -3875,6 +3876,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       priorUnmetClaims: new Set(handoff.priorUnmetClaims) });
     if (outcome) return outcome;
   }
+  let ledgerEvidenceBlock: string | undefined;
   while (review.state !== "success" || proofDiscriminationStillNeedsRepair()) {
     consultedThisRound = false;
     if (recheck && currentPrHeadSha === recheck.headSha && noReviewYet) {
@@ -5690,6 +5692,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // At the first prompt assembly, as the implement lane does — emitted even at zero selection.
     if (!fixSkillSelectionLogged) deps.log("skills.selection", fixSkillSelection.observation);
     fixSkillSelectionLogged = true;
+    ledgerEvidenceBlock ??= await prepareLedgerEvidenceBlock(opts.task,
+      { stateDir: dirname(deps.ledgerPath), worktreePath: opts.worktreePath, nowMs: systemClock.now() }, deps.log);
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -5709,6 +5713,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         // read one shared value, never two independently derived ones.
         reachableRemedyFiles,
       }),
+      ...(ledgerEvidenceBlock ? [`# LEDGER EVIDENCE\n${ledgerEvidenceBlock}`] : []),
       // #14217: the grant widens what this round stages (fixDeclaredPaths above), so the worker is told it by name;
       // a proof-repair round stages only test paths, so it is told nothing it could not commit.
       ...(unfiledGrant && !proofRepairRound

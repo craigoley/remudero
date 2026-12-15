@@ -354,7 +354,7 @@ export interface RunTaskCommandHost {
   taskId: string;
   runId: string;
   
-  task: { id: string; title: string; acceptance?: AcceptanceCriterion[]; files?: string[]; design?: string; amendment?: string; narrativeUnavailable?: true };
+  task: { id: string; title: string; acceptance?: AcceptanceCriterion[]; files?: string[]; design?: string; amendment?: string; narrativeUnavailable?: true; ledger_evidence?: Task["ledger_evidence"] };
   prUrl: string;
   branch: string;
   worktreePath: string;
