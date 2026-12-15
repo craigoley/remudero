@@ -3965,12 +3965,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // W1-T12199: amendments land through the sealed task-file landing. A test's injected git and gh
   // carry the landing too, so it never runs a real child against the checkout the test runs in.
+  // A non-public instance's own repository is the plan destination only when its plan holds the public repository's
+  // records (remudero-ops holds core's tasks). A product instance (console, site) holds only its own records: its landing
+  // is linted in its own tree, never against the public checkout's plan.
+  const publicRepoName = localRepoName.slice(localRepoName.lastIndexOf("/") + 1).trim().toLowerCase();
+  const planHoldsPublicRecords = (): boolean => (plan?.tasks ?? []).some((t) => typeof t.repo === "string" &&
+    t.repo.slice(t.repo.lastIndexOf("/") + 1).trim().toLowerCase() === publicRepoName);
   const landingPreflight = withPlanPrRefusalMemo(
     async (checkout, sha, pr) => await planPrPreflightImpl(checkout, sha, pr, { log }),
     { stateDir: join(config.root, "state"), runtimeRoot: entrypointRepoRoot, log },
   );
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
-    const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo;
+    const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo && planHoldsPublicRecords();
     const publicCheckout = taskIdAuthority.checkoutDir;
     const hasReservationCheckout = !ownPlanDestination || existsSync(join(publicCheckout, ".git"));
     const codeRoot = ownPlanDestination
