@@ -452,6 +452,12 @@
       "grepHint": "doctor.ts forensics"
     },
     {
+      "path": "docs/forensics/done-status-dispatch.md",
+      "title": "Trace why a done-marked task reached the implement lane",
+      "summary": "W1-T9302 reached an implement worker on November 26, 2026, after the plan gardener had marked it done on the strength of a sibling task's proof.",
+      "grepHint": "Trace why a done-marked task reached the implement lane"
+    },
+    {
       "path": "docs/forensics/drain.md",
       "title": "Forensics — `src/lib/drain.ts`",
       "summary": "A verbatim archive of comment blocks compacted out of `src/lib/drain.ts`. Each heading names",
