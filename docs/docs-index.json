@@ -1118,6 +1118,12 @@
       "grepHint": "CLAUDE.md headlines sorted by the stage that needs them"
     },
     {
+      "path": "docs/research/codex-history-cross-instance-holds.md",
+      "title": "Another instance can hold the Codex history prune",
+      "summary": "YES: a running container from another instance holds the history prune when it",
+      "grepHint": "Another instance can hold the Codex history prune"
+    },
+    {
       "path": "docs/research/core-container-recycles.md",
       "title": "What recycled the core container in October 2026",
       "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
