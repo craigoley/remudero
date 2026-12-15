@@ -2254,10 +2254,10 @@ export async function daemonCommand(
   const exitOnSignal = (sig: NodeJS.Signals) => {
     releaseSignalExit();
     archivedLifetime.history?.close?.();
+    endLiveGardenPasses(); // W1-T16903: signal the passes before a successor can take the lock or the daemon re-raises
     drainLock.release();
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
-    endLiveGardenPasses(); // W1-T16903: death by the re-raised signal never fires "exit", so end the passes here
     processKill(process.pid, sig); // re-raise with the default handler now cleared
   };
   const onSignal = (sig: NodeJS.Signals) => {
