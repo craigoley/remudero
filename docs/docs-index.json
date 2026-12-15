@@ -1184,6 +1184,12 @@
       "grepHint": "How restart cost is measured"
     },
     {
+      "path": "docs/research/ruling-verify-decision-log-exception.md",
+      "title": "NOT A RULING",
+      "summary": "This research note puts the DECISIONS.md exception question to the operator with evidence and options.",
+      "grepHint": "NOT A RULING"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
