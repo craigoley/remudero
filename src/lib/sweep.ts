@@ -8047,6 +8047,11 @@ type SweepPrView = OpenPrView & {
   /** W1-T14872 — sweep-local, set only by {@link heartbeatRetryView}: the pending claim's reviewer beat inside the silence
    *  bound, so the claim is not stale however old (invariant live-claim-waits). The value is the reading's text. */
   reviewPendingHeartbeatFresh?: string;
+  /** W1-T16985 — sweep-local, set only by {@link requeueAdmissionView}: the pending showing is a reviewer-code requeue's own
+   *  announcement and no review holds the head, so a light pass may admit the review it announces. */
+  requeuePendingUnreviewed?: true;
+  /** W1-T16985 — set beside it when the head's review holds could not be read: the head waits, and its row names the failed read. */
+  requeueHoldUnread?: string;
 };
 
 /** W1-T13945 — the withheld-verdict ladder the sweep derived for this view. Sweep-local like `reviewPendingOwnerPidProven`:
@@ -36608,7 +36613,7 @@ async function runSweepLightPassCore(
   const claimHeartbeats = await sweepClaimHeartbeats(queuePrs, deps, selectionLedgerLines, now);
   queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, now, claimHeartbeats));
   const selectionPrior = priorActionsFromLedger(selectionLedgerLines, queuePrs, deps.sampleLoad, now);
-  queuePrs = queuePrs.map(pr => completedRefusalRetryView(pr, selectionPrior));
+  queuePrs = queuePrs.map(pr => requeueAdmissionView(completedRefusalRetryView(pr, selectionPrior), selectionLedgerLines, policy, now, deps.ledgerPath));
   openPrs = queuePrs.filter((pr) => ownNumbers.has(pr.prNumber));
   const freshnessBackoffs = new Set<string>();
   for (const pr of queuePrs) {
@@ -36969,6 +36974,8 @@ async function runSweepLightPassCore(
                       : heldElsewhere.has(lightPassHeadKey(pr))
                       // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
                       ? "review already in flight for this head (admitted by an overlapping light pass)"
+                      : (pr as SweepPrView).requeueHoldUnread !== undefined
+                      ? `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`
                       : planLaneEvidencePending(pr)
                       ? PLAN_LANE_EVIDENCE_WAIT
                       : reviewsInPlanLane(pr)
@@ -37161,8 +37168,9 @@ async function runSweepLightPassCore(
     }
     refillViewReadAtMs = deps.now ? deps.now() : systemClock.now();
     refillListReadStartedAtMs = fresh.listReadStartedAtMs;
-    const freshViews = fresh.map(pr => completedRefusalRetryView(
-      promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, refillViewReadAtMs, claimHeartbeats), selectionPrior));
+    const freshViews = fresh.map(pr => requeueAdmissionView(completedRefusalRetryView(
+      promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, refillViewReadAtMs, claimHeartbeats), selectionPrior),
+      selectionLedgerLines, policy, refillViewReadAtMs, deps.ledgerPath));
     const refillCandidates = freshViews.filter((pr) => {
       const key = lightPassHeadKey(pr);
       if (refilledHeads.has(key) || lightPassReservedHeads.has(key)) return false;
@@ -38083,25 +38091,62 @@ function reviewAdmissionQueueDepth(
   return reviewAdmissionCandidates(openPrs, policy, now, outcomes, lines).length;
 }
 
-/** A recorded code requeue must reach bounded admission while GitHub still shows its old success.
- *  Only an otherwise mergeable head gains eligibility; every other blocker keeps its own lane. */
+/** A recorded code requeue must reach bounded admission while GitHub still shows its old success, or (W1-T16985) the pending
+ *  it posted itself. Every other blocker keeps its own lane. */
 function reviewerCodeAdmissionDue(pr: OpenPrView, policy: SweepPolicy, now: number,
   lines: ReadonlyArray<Record<string, unknown>>): boolean {
   const disposition = deriveDisposition(pr, policy, now).disposition;
   if (isReviewLaneDisposition(disposition)) return true;
-  if (disposition !== "mergeable") return false;
+  if (disposition === "wait") return (pr as SweepPrView).requeuePendingUnreviewed === true;
+  return disposition === "mergeable" && reviewerCodeRequeueStanding(pr, lines).queued;
+}
+
+/** One scan of a head's rows. `queued`: a requeue withdrew the newest delivered verdict. `pendingRun`: the run of the requeue's
+ *  own pending, while no review has claimed the head, posted on it or held its pass since. */
+function reviewerCodeRequeueStanding(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): { queued: boolean; pendingRun?: string } {
+  const taskId = reviewOutcomeTaskIdFor(pr);
+  const key = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   let delivered: Record<string, unknown> | undefined;
   let queued = false;
+  let pendingRun: string | undefined;
   for (const row of lines) {
-    if (delivered && reviewerCodeRequeueReleases(row, delivered)) queued = true;
-    else if (row.step === "review.posted" && row.task_id === reviewOutcomeTaskIdFor(pr) &&
-        row.pr_url === pr.prUrl && row.head_sha === pr.headSha && row.review_input_digest === pr.reviewInputDigest &&
-        reviewPostOutcome(row) === "delivered") {
+    if (delivered && reviewerCodeRequeueReleases(row, delivered)) { queued = true; continue; }
+    if (row.head_sha !== pr.headSha) continue;
+    if (row.step === "review.posted" && row.task_id === taskId && row.pr_url === pr.prUrl &&
+        row.review_input_digest === pr.reviewInputDigest && reviewPostOutcome(row) === "delivered") {
       delivered = row;
       queued = false;
     }
+    if (row.step === "review.pending_posted" && reviewRowNamesPr(row, key, pr.prUrl)) {
+      pendingRun = row.head_hold === false && row.review_input_digest === pr.reviewInputDigest && typeof row.run_id === "string"
+        ? row.run_id : undefined;
+    } else if ((row.step === "review.posted" || REVIEW_HELD_PASS_STEPS.has(String(row.step))) && reviewRowNamesPr(row, key, pr.prUrl)) {
+      pendingRun = undefined;
+    }
   }
-  return queued;
+  return { queued, pendingRun };
+}
+
+/** W1-T16985 — a requeue posts pending over the verdict it withdraws, and its review can then be stood down. That pending names
+ *  no review, yet it read as one in flight until the pending ceiling. OBSERVED 2026-12-15 on #22323 and #22334. The view is
+ *  marked once, where a light pass (or its refill) builds it, so every admission reader of the pass agrees. The holds are read
+ *  only for a head whose rows already qualify: a hosted review's own pending yields to the requeue's, so rows cannot show it. */
+function requeueAdmissionView(pr: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, policy: SweepPolicy, now: number,
+  ledgerPath: string): SweepPrView {
+  if (pr.reviewState !== "pending" || (pr.checksState !== "green" && pr.checksState !== "pending") || isBlockedCi(pr) ||
+      pr.pendingProofWaitReason !== undefined || pr.reviewPendingHeartbeatFresh !== undefined || pr.reviewPendingStatusConflict === true) return pr;
+  const { disposition, blocker } = deriveDisposition(pr, policy, now);
+  if (disposition !== "wait" || (blocker !== "awaiting-review" && blocker !== "awaiting-ci")) return pr;
+  const { queued, pendingRun } = reviewerCodeRequeueStanding(pr, lines);
+  if (!queued || pendingRun === undefined || (pr.reviewPendingStatusRunId ?? pendingRun) !== pendingRun ||
+      (pr.reviewPendingOwnerRunId ?? pendingRun) !== pendingRun) return pr;
+  try {
+    if (reviewOfHeadRunningHere(pr) || liveReviewOfHead(pr, ledgerPath) !== undefined) return pr;
+  } catch (error) {
+    // Not an erasing catch: an unread hold is no evidence that no review runs, so the head waits and its disposition names the error.
+    return { ...pr, requeueHoldUnread: String((error as Error)?.message ?? error) };
+  }
+  return { ...pr, requeuePendingUnreviewed: true };
 }
 
 function reviewAdmissionCandidates(openPrs: readonly OpenPrView[], policy: SweepPolicy, now: number,

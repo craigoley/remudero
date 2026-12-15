@@ -914,6 +914,12 @@
       "grepHint": "W1-T10191 lifetime-pressure automate finding"
     },
     {
+      "path": "docs/forensics/w1-t11043-record-location.md",
+      "title": "W1-T11043 record location",
+      "summary": "W1-T11043 moved from the public `remudero` catalog to the ops catalog.",
+      "grepHint": "W1-T11043 record location"
+    },
+    {
       "path": "docs/forensics/w1-t15495-record-custody.md",
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",

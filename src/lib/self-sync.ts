@@ -1518,6 +1518,24 @@ function nameVanishedCheckout(
   return { status: "unreadable", reason: `reviewer checkout no longer exists: ${repoDir}`, hostGap: "cwd-missing" };
 }
 
+/** W1-T16993: the checkout this module was loaded from, which reviewer-code reads name, never `repoRoot`. */
+export function harnessCheckoutRoot(): string {
+  return OWN_CHECKOUT;
+}
+
+/**
+ * W1-T16993 — THE REVIEWER'S CODE IS THE HARNESS'S, NEVER THE PRODUCT'S. `repoRoot` honours `--repo-root` and the
+ * cwd, so a process run against a product checkout (a product plan run reviewing its own PR) read that product's
+ * HEAD against the product's origin/main: always "fresh", stamped the product commit as `[review code ...]`, and
+ * could never refuse stale reviewer code. This reads the checkout this module was loaded from.
+ */
+export function checkHarnessReviewerCodeFreshnessAsync(
+  env: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  deps: ReviewerCodeFreshnessOptions = {},
+): Promise<ReviewerCodeFreshness> {
+  return checkReviewerCodeFreshnessAsync(OWN_CHECKOUT, env, deps);
+}
+
 export async function checkReviewerCodeFreshnessAsync(
   repoDir: string,
   env: NodeJS.ProcessEnv | Record<string, string | undefined>,
