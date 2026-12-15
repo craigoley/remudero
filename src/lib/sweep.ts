@@ -4100,7 +4100,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           seedReviewProviderBound(ledgerLines);
           observeReviewProviderReading(provider, legacyWidth);
           observeOrdinaryWidth?.(legacyWidth);
-          return reviewPhaseSplit(width);
+          return startedReviewPhaseSplit(width);
         },
       }),
     repairRecordableRatchet,
@@ -36125,6 +36125,14 @@ export function reviewPhaseSplit(width: number): { cpuPhaseInFlight: number; jud
   const inFlight = lightPassSpawningReservations + fullPassReviewsInFlight + childWorkCount("review", "code");
   const judge = Math.min(inFlight, inProcessProviderPhaseReviews.size + childReviewPhaseCounts().provider);
   return { cpuPhaseInFlight: inFlight - judge, judgePhaseInFlight: judge, providerBound: reviewProviderBound(width) };
+}
+
+/** W1-T16912: the split the review.capacity row records. A reservation that has not passed its start check holds no CPU slot
+ *  (W1-T16878), so the row leaves it out of the CPU phase, as reviewAdmissionBound does. reviewPhaseSplit stays unchanged:
+ *  the bound subtracts its own unstarted count from it. */
+function startedReviewPhaseSplit(width: number): ReturnType<typeof reviewPhaseSplit> {
+  const split = reviewPhaseSplit(width);
+  return { ...split, cpuPhaseInFlight: Math.max(0, split.cpuPhaseInFlight - lightPassUnstartedReviews.size) };
 }
 
 type FlowReviewOccupancy = Pick<NonNullable<ReturnType<typeof readSweepFlowShares>>,
