@@ -134,6 +134,12 @@
       "grepHint": "Code changes that merged without a semantic review, re-reviewed on 2026-11-22"
     },
     {
+      "path": "docs/audits/pr-20794-stage-timing.md",
+      "title": "PR #20794 flow gardener stage timing",
+      "summary": "GitHub timestamps give 117.5 minutes open to merge. The reported 300-minute total is UNVERIFIED from the daemon ledger.",
+      "grepHint": "PR #20794 flow gardener stage timing"
+    },
+    {
       "path": "docs/audits/pr-4045-stale-head-fix-race-2026-09.md",
       "title": "PR #4045 — which head merged while a review-gate fix was in flight? (W1-T4464)",
       "summary": "Scope: W1-T4464. Read-only forensic pass: one artifact plus its docs-index entry; no source,",
@@ -162,6 +168,12 @@
       "title": "Scout test-only rewrite gap: bounded diagnosis",
       "summary": "The historical rewrite refusal is identified as `design-invariant-proof`; the current live",
       "grepHint": "Scout test-only rewrite gap: bounded diagnosis"
+    },
+    {
+      "path": "docs/audits/w1-t14642-ops-record-verdict.md",
+      "title": "W1-T14642 ops-catalog verdict",
+      "summary": "",
+      "grepHint": "W1-T14642 ops-catalog verdict"
     },
     {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
@@ -938,6 +950,12 @@
       "grepHint": "Bounded heavy READY reservations, v2"
     },
     {
+      "path": "docs/inbox-recommendation-root-cause.md",
+      "title": "Inbox recommendation dedup root cause",
+      "summary": "An unrelated edit in the plan monolith can reset a refused recommendation's dedup key.",
+      "grepHint": "Inbox recommendation dedup root cause"
+    },
+    {
       "path": "docs/instance-registry-selection-contract.md",
       "title": "Instance registry selection contract",
       "summary": "W1-T9435 supplies an additive public read/binding contract and an explicitly opted-in",
@@ -1188,6 +1206,12 @@
       "title": "NOT A RULING",
       "summary": "This research note puts the DECISIONS.md exception question to the operator with evidence and options.",
       "grepHint": "NOT A RULING"
+    },
+    {
+      "path": "docs/research/triage-relint-unavailable-census.md",
+      "title": "Triage relint-unavailable census",
+      "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
+      "grepHint": "Triage relint-unavailable census"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",
