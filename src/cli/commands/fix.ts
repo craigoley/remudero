@@ -3022,7 +3022,9 @@ export async function worktreeContentTree(worktree: string, say: (line: string) 
 
 /** W1-T16679: GitHub's update-branch merge of origin/main into the rung's own push, taken as the worktree's head. */
 export async function adoptUpdateBranchMerge(git: (args: string[]) => Promise<string>, ownHeadSha: string, liveHeadSha: string,
+  onAdopted?: (mainParentSha: string) => void,
 ): Promise<{ kind: "adopted" } | { kind: "declined" } | { kind: "unread"; error: string }> {
+  let mainParentSha: string;
   try {
     await git(["fetch", "--no-tags", "--quiet", "origin", "main", liveHeadSha]);
     const [head, first, second, ...more] = (await git(["rev-list", "--parents", "-n", "1", liveHeadSha])).trim().split(/\s+/);
@@ -3037,10 +3039,12 @@ export async function adoptUpdateBranchMerge(git: (args: string[]) => Promise<st
     const clean = await git(["merge-tree", "--write-tree", first, second]).then((out) => out.trim(), exitOne);
     if (clean !== tree) return { kind: "declined" };
     await git(["merge", "--ff-only", "--quiet", liveHeadSha]);
-    return { kind: "adopted" };
+    mainParentSha = second;
   } catch (error) {
     return { kind: "unread", error: String((error as Error)?.message ?? error) };
   }
+  onAdopted?.(mainParentSha);
+  return { kind: "adopted" };
 }
 
 const FIX_RUNG_PUBLIC_OPTION_DETAILS: ReadonlyMap<string, string> = new Map([
@@ -3983,7 +3987,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log,
       deps.readLiveHead ? { readLiveHead: deps.readLiveHead, rungOwnHeadSha, adoptMerge: async (liveHeadSha, ownHeadSha) => {
         const adoption = await adoptUpdateBranchMerge((args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(
-          opts.worktreePath, args, { maxBuffer: 1 << 26 }), ownHeadSha, liveHeadSha);
+          opts.worktreePath, args, { maxBuffer: 1 << 26 }), ownHeadSha, liveHeadSha, (mainParentSha) => {
+          deps.log("fix.update_merge_adopted", {
+            task_id: opts.taskId, pr_number: prNumber, run_id: opts.runId, site: "rung.strike",
+            own_head_sha: ownHeadSha, adopted_head_sha: liveHeadSha, main_parent_sha: mainParentSha,
+          });
+        });
         if (adoption.kind === "unread") {
           deps.log("fix.gate_read_error", { site: "rung.strike", read: "update_branch_merge", error: adoption.error.slice(0, 500) });
         }
