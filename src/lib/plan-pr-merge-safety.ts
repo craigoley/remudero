@@ -207,18 +207,16 @@ export function mainChangedOwnFiles(
  */
 export const OWN_FILES_REFRESH_BOUND = 3;
 
-/** The sweep's refresh reasons that a main change to the PR's own files produced. */
-const OWN_FILES_SWEEP_REASONS: ReadonlySet<unknown> = new Set(["ready-overlap", "distance-overlap"]);
-
-/** Own-file refreshes per PR url, one per head replaced: the merge and arm preflights'
- *  `main_changed_own_files` updates (a baseline-only or unread cause excluded) and the sweep's overlap
- *  refreshes GitHub accepted. One pass over the ledger. */
+/** Own-file refreshes per PR url, one per head replaced: the merge and arm preflights' `overlap`
+ *  updates and the sweep's refreshes GitHub accepted that carry `own_files_overlap` (or the
+ *  distance-overlap reason). A baseline-only or unread refresh is not counted. One pass over the ledger. */
 export function ownFilesRefreshCounts(lines: Iterable<Record<string, unknown>>): Map<string, number> {
   const heads = new Map<string, Set<string>>();
   for (const l of lines) {
     const preflight = l.step === "automerge.direct_merge_updated" && l.reason === "main_changed_own_files" &&
-      l.own_files_cause !== "baseline" && l.own_files_cause !== "unread";
-    const sweep = l.step === "sweep.update_branch.updated" && OWN_FILES_SWEEP_REASONS.has(l.update_reason);
+      l.own_files_cause === "overlap";
+    const sweep = l.step === "sweep.update_branch.updated" &&
+      (l.own_files_overlap === true || l.update_reason === "distance-overlap");
     if (!(preflight || sweep) || typeof l.pr_url !== "string") continue;
     const head = preflight ? l.prior_head_sha : l.head_sha;
     const set = heads.get(l.pr_url) ?? new Set<string>();

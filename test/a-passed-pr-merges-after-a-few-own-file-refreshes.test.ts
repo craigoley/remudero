@@ -19,7 +19,7 @@ const POLICY: SweepPolicy = { ...DEFAULT_SWEEP_POLICY, reviewWaitingBranchRefres
 function refreshes(n: number): Array<Record<string, unknown>> {
   return Array.from({ length: n }, (_, i) => i % 2 === 0
     ? { step: "automerge.direct_merge_updated", reason: "main_changed_own_files", own_files_cause: "overlap", pr_url: PR, prior_head_sha: `old${i}` }
-    : { step: "sweep.update_branch.updated", update_reason: "ready-overlap", pr_url: PR, pr_number: 22226, head_sha: `old${i}` });
+    : { step: "sweep.update_branch.updated", update_reason: "ready-overlap", own_files_overlap: true, pr_url: PR, pr_number: 22226, head_sha: `old${i}` });
 }
 
 function arm(ledger: Array<Record<string, unknown>>, mainFiles: string[]) {
@@ -53,6 +53,8 @@ test("own-file refreshes are counted once per replaced head, from both refresh w
     { step: "automerge.direct_merge_updated", reason: "main_changed_own_files", own_files_cause: "overlap", pr_url: PR, prior_head_sha: "old0" },
     { step: "automerge.direct_merge_updated", reason: "main_changed_own_files", own_files_cause: "baseline", pr_url: PR, prior_head_sha: "base1" },
     { step: "sweep.update_branch.updated", update_reason: "distance-baseline", pr_url: PR, head_sha: "base2" },
+    // A baseline-only ready refresh keeps the ready-overlap reason but carries no own_files_overlap.
+    { step: "sweep.update_branch.updated", update_reason: "ready-overlap", matching_base_files: ["package-lock.json"], pr_url: PR, head_sha: "base5" },
     { step: "sweep.update_branch.conflict", update_reason: "ready-overlap", pr_url: PR, head_sha: "conflict3" },
     { step: "automerge.direct_merge_updated", reason: "plan_pr_behind", pr_url: PR, prior_head_sha: "plan4" },
   ];
@@ -63,6 +65,11 @@ test("a passed PR below the bound is still refreshed when main changed its own f
   const { calls } = arm(refreshes(OWN_FILES_REFRESH_BOUND - 1), ["src/lib/sweep.ts"]);
   assert.ok(calls.includes("updateBranch"));
   assert.ok(!calls.includes("mergeDirect"));
+  // Baseline-only ready refreshes beside them do not bring it to the bound.
+  const baselineOnly = { step: "sweep.update_branch.updated", update_reason: "ready-overlap", pr_url: PR, head_sha: "lock9" };
+  const mixed = arm([...refreshes(OWN_FILES_REFRESH_BOUND - 1), baselineOnly], ["src/lib/sweep.ts"]);
+  assert.ok(mixed.calls.includes("updateBranch"));
+  assert.ok(!mixed.calls.includes("mergeDirect"));
 });
 
 test("a passed PR past the bound merges as-is past main's change to its own file", () => {
@@ -91,10 +98,14 @@ const sweepTs = new Map([[22226, { files: ["src/lib/sweep.ts"], truncated: false
 const ready = (n: number) => ({ ownFilesRefreshes: ownFilesRefreshCounts(refreshes(n)) });
 
 test("the sweep's ready refresh stands down for a passed PR past the bound", () => {
-  assert.equal(openPrsBehindMain([view()], behind, POLICY, new Set(), sweepTs, ready(OWN_FILES_REFRESH_BOUND - 1))[0]?.updateReason, "ready-overlap");
+  const below = openPrsBehindMain([view()], behind, POLICY, new Set(), sweepTs, ready(OWN_FILES_REFRESH_BOUND - 1))[0];
+  assert.equal(below?.updateReason, "ready-overlap");
+  assert.equal(below?.ownFilesOverlap, true, "an own-file ready refresh is marked as one");
   assert.deepEqual(openPrsBehindMain([view()], behind, POLICY, new Set(), sweepTs, ready(OWN_FILES_REFRESH_BOUND)), []);
   const baseline = new Map([[22226, { files: ["src/lib/sweep.ts", "package.json"], truncated: false }]]);
-  assert.equal(openPrsBehindMain([view()], behind, POLICY, new Set(), baseline, ready(OWN_FILES_REFRESH_BOUND))[0]?.updateReason, "ready-overlap");
+  const past = openPrsBehindMain([view()], behind, POLICY, new Set(), baseline, ready(OWN_FILES_REFRESH_BOUND))[0];
+  assert.equal(past?.updateReason, "ready-overlap");
+  assert.equal(past?.ownFilesOverlap, undefined, "a baseline-only ready refresh is not an own-file one");
 });
 
 test("the distance refresh stands down for a passed PR past the bound, not for one still in review", () => {
