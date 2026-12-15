@@ -28,15 +28,21 @@ A matching terminal post can end the wait earlier. At the ceiling the sweep can 
 staleness past the ceiling, and a separate recovery path can provide earlier evidence that the run
 ended. The review writer's 42-minute claim TTL governs takeover by a writer.
 
-## Measured controls and fleet coverage
+## Measured controls and retained-ledger sample
 
 The [retained review replay export](../../test/fixtures/review-replay/sample.ndjson) contains
 853 verdict records dated 2026-09-15 00:34:23.812 UTC through 2026-12-13 15:13:15.194 UTC.
 Its declared capture ends at 2026-12-13 16:19:13.219 UTC. The positive control is the verdict
 class distribution: 568 posted, 22 refused and 263 withheld. Across all 853 records, zero
-carry the `step`, `disposition`, `host`, `owner_pid` or `owner_started_at` fields. This is a
-coverage check on the export schema. The host retains a fleet ledger, but this checkout's worker
-cannot read it under its access policy.
+carry the `step`, `disposition`, `host`, `owner_pid` or `owner_started_at` fields; it cannot
+measure owner identity. The retained ledger sample below is a separate source.
+
+For a reproducible window, I read the 28 compressed `ledger.2026-12-12T*.ndjson.gz` rotations
+in the retained `state-backup.2026-12-14T04-18-23-338Z` directory. They cover
+2026-12-12 00:00:00.281 through 23:59:59.749 UTC (329,760 parsed rows). This is a single
+day sample, not a fleet-wide lifetime total. Positive controls: the opened files contain
+132 `review.pending_posted`, 125 `review.posted`, and 2,795 `sweep.disposed` rows. All 132
+claim rows have nonempty `owner_pid`, `host`, and parseable `owner_started_at`.
 
 The retained incident excerpts provide a separate control for the claim-to-post join.
 
@@ -53,10 +59,28 @@ Neither excerpt exposes an attributable stuck wait with the tuple and sweep cont
 classify it. [PR #4045 audit](../audits/pr-4045-stale-head-fix-race-2026-09.md),
 [PR #19922 status timeline](../review-status-writers.md)
 
-| Stuck pending case | Fleet holds | First ended by later post | First routed at ceiling |
+The stuck-wait cohort is the set of distinct PR URL + full head SHA pairs with at least one
+`sweep.disposed` row in this window where `disposition=wait`, `blocker=awaiting-review`, and
+`stage_stuck=true`. Repeated sweep ticks are one episode. Joining each episode to its preceding
+claim by PR URL and full head SHA yields 15 episodes. In all 15, the claim has a complete owner
+tuple and its host equals the host on the stuck sweep rows. Thus none of this measured cohort
+falls into either `unknown` branch: the measured count is zero for missing identity and zero for
+foreign host, with 15 complete same-host episodes outside those two classes. This does not infer
+an owner classification from a missing claim or from absent fields in the replay export.
+
+| Owner class among 15 stuck-wait episodes | Episodes | First observed end at ceiling | Later terminal post observed |
 | --- | ---: | ---: | ---: |
-| no-owner-identity | Unknown | Unknown | Unknown |
-| foreign-host | Unknown | Unknown | Unknown |
+| no-owner-identity | 0 | 0 | 0 |
+| foreign-host | 0 | 0 | 0 |
+| complete same-host tuple (outside the two unknown cases) | 15 | 15 | 14 |
+
+For the 15 same-host episodes, each has a recorded `post-review` ceiling route; 14 also have a
+later `review.posted` row on that PR/head. I count the ceiling route as the first end of the
+pending wait when it precedes that retry post. The remaining episode has no later terminal post
+in these opened rotations. These are ledger joins by PR/head, not exact GitHub status-ID joins:
+the ledger rows do not preserve the pending status ID or full status history. Treat the counts
+as a measured lower-bound cohort for the stated window, not as evidence that no other stuck
+unknown-owner holds occurred outside the retained rows or failed the PR/head join.
 
 ## Counting from a retained ledger export
 
@@ -102,3 +126,13 @@ Use known pending, terminal and sweep rows as positive controls.
   observation is unavailable. The falsifier is reproducible local proof from the same observation
   window that the owner was already dead, such as the container-replacement proof. That finding
   shifts the remedy to why the established dead-owner route missed the claim.
+
+## Finding class and behavioral coverage
+
+The review finding is a **measurement coverage class**: a term-only grep proof passed despite
+the report lacking counts from retained claim and sweep rows. The report now names the opened
+window, positive controls, owner-field coverage, distinct episode join, measured class split,
+and later-post/ceiling outcomes. `test/a-re-run-review-takes-over-a-dead-owners-pending.test.ts`
+covers the neighboring behavior class: default assessment of missing and foreign owner identity
+holds, while an explicitly proven-dead owner is taken over. It is behavioral coverage for the
+owner branches, not a test of this retained-ledger measurement.
