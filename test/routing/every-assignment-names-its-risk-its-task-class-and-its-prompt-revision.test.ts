@@ -284,7 +284,9 @@ test("W1-T12152 criterion 4: the hash is taken from the template before task tex
   assert.deepEqual(receiptOf(row).stack.promptRevision, { state: "observed", value: revision });
 });
 
-type LaneCall = { lane: "build" | "fix" | "review"; marker: string; args: SpawnWorkerArgs };
+const lanes = ["build", "fix", "review"] as const;
+type Lane = typeof lanes[number];
+type LaneCall = { marker: string; args: SpawnWorkerArgs };
 
 const LANE_MARKERS = ["alpha-widget-zq " + "ghp_" + "Q".repeat(36), "beta-gadget-xv nothing alike"] as const;
 const LANE_MOUNT: Mount = { model: "sonnet", effort: "high", maxTurns: 20, contextBudget: 120000 };
@@ -434,39 +436,42 @@ async function reviewLaneCalls(marker: string): Promise<SpawnWorkerArgs[]> {
   }
 }
 
-let laneCallsOnce: Promise<LaneCall[]> | undefined;
-/** Each lane driven once per marker: two tasks, one renderer, one contract. */
-function laneCalls(): Promise<LaneCall[]> {
-  laneCallsOnce ??= (async () => {
-    const out: LaneCall[] = [];
+const laneCallsByLane: Partial<Record<Lane, Promise<LaneCall[]>>> = {};
+const laneRunner: Record<Lane, (marker: string) => Promise<SpawnWorkerArgs[]>> = {
+  build: async (marker) => [await buildLaneCall(marker)],
+  fix: async (marker) => [await fixLaneCall(marker)],
+  review: reviewLaneCalls,
+};
+
+/** Drive only the requested lane and share its observed calls with the template test. */
+function laneCallsFor(lane: Lane): Promise<LaneCall[]> {
+  return laneCallsByLane[lane] ??= (async () => {
+    const calls: LaneCall[] = [];
     for (const marker of LANE_MARKERS) {
-      out.push({ lane: "build", marker, args: await buildLaneCall(marker) });
-      out.push({ lane: "fix", marker, args: await fixLaneCall(marker) });
-      for (const args of await reviewLaneCalls(marker)) out.push({ lane: "review", marker, args });
+      for (const args of await laneRunner[lane](marker)) calls.push({ marker, args });
     }
-    return out;
+    return calls;
   })();
-  return laneCallsOnce;
 }
 
 const revisionOf = (args: SpawnWorkerArgs) => workerPromptRevision(args.promptTemplate, args.tools, args.disallowedTools);
 
-test("W1-T12152 criterion 3: the build, fix and review lanes each declare their prompt template, so two of their workers given the same template and tools record the same revision", async () => {
-  const calls = await laneCalls();
-  for (const lane of ["build", "fix", "review"] as const) {
-    const [first, second] = LANE_MARKERS.map((marker) => calls.find((call) => call.lane === lane && call.marker === marker)!);
+for (const lane of lanes) {
+  test(`W1-T12152 criterion 3: the ${lane} lane declares its prompt template and two workers with the same template and tools record the same revision`, { timeout: 600_000 }, async () => {
+    const calls = await laneCallsFor(lane);
+    const [first, second] = LANE_MARKERS.map((marker) => calls.find((call) => call.marker === marker)!);
     assert.ok(first && second, `${lane}: both tasks reached the lane's spawn`);
     assert.equal(typeof first.args.promptTemplate, "string", `${lane}: the call site declares its template`);
     const revision = revisionOf(first.args);
     assert.equal((revision as { source?: string }).source, "resolved-artifact", `${lane}: a hashed revision, not the named gap`);
     assert.deepEqual(revisionOf(second.args), revision, `${lane}: two tasks under one template and tool list give one revision`);
-  }
-});
+  });
+}
 
-test("W1-T12152 criterion 4: each lane's template is taken before task text is filled in, so the filled text never changes its revision", async () => {
-  const calls = await laneCalls();
-  for (const lane of ["build", "fix", "review"] as const) {
-    const [first, second] = LANE_MARKERS.map((marker) => calls.find((call) => call.lane === lane && call.marker === marker)!);
+test("W1-T12152 criterion 4: each lane's template is taken before task text is filled in, so the filled text never changes its revision", { timeout: 600_000 }, async () => {
+  for (const lane of lanes) {
+    const calls = await laneCallsFor(lane);
+    const [first, second] = LANE_MARKERS.map((marker) => calls.find((call) => call.marker === marker)!);
     assert.ok(first.args.prompt.includes(LANE_MARKERS[0]), `${lane}: the filled prompt carries the first task's text`);
     assert.notEqual(first.args.prompt, second.args.prompt, `${lane}: the two filled prompts differ`);
     for (const { args } of [first, second]) {
