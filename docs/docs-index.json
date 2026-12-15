@@ -1208,6 +1208,12 @@
       "grepHint": "NOT A RULING"
     },
     {
+      "path": "docs/research/run-child-scope-grounding.md",
+      "title": "Run-child scope grounding for W1-T15005",
+      "summary": "The ops catalog already includes `src/lib/run-child.ts`, and the post-admission review guard has merged.",
+      "grepHint": "Run-child scope grounding for W1-T15005"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
