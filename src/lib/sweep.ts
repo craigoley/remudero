@@ -4115,7 +4115,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           seedReviewProviderBound(ledgerLines);
           observeReviewProviderReading(provider, legacyWidth);
           observeOrdinaryWidth?.(legacyWidth);
-          return reviewPhaseSplit(width);
+          return startedReviewPhaseSplit(width);
         },
       }),
     repairRecordableRatchet,
@@ -8100,6 +8100,27 @@ function alongsideCiReviewDue(pr: OpenPrView, policy: SweepPolicy, now: number):
  *  own run id and carries that attempt id as `review_attempt_id`. So a row names the run by either id. */
 export function reviewRowNamesRun(line: Record<string, unknown>, run: string): boolean {
   return line.run_id === run || line.review_attempt_id === run;
+}
+
+/** A reused review records its attempt before running. Its throw receipt carries only the run id. */
+export function reviewAttemptRunIndex(lines: ReadonlyArray<Record<string, unknown>>): ReadonlyMap<string, ReadonlySet<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const line of lines) {
+    if (line.step !== "review.provider_provenance" || typeof line.review_attempt_id !== "string" ||
+        typeof line.run_id !== "string") continue;
+    const runs = index.get(line.review_attempt_id) ?? new Set<string>();
+    runs.add(line.run_id);
+    index.set(line.review_attempt_id, runs);
+  }
+  return index;
+}
+
+export function runThrewEndsWait(
+  line: Record<string, unknown>, run: string, index: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  if (line.step !== "review.run_threw" || typeof line.run_id !== "string") return false;
+  const runs = index.get(run);
+  return runs?.size === 1 && runs.has(line.run_id);
 }
 
 export const REVIEW_RUN_SETTLED_STEPS: ReadonlySet<string> = new Set(["review.posted", "review.stood_down", "review.post_refused", "review.replay_input",
@@ -19248,6 +19269,7 @@ export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, un
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
   const fixTask = fixLedgerTaskIdFor(pr);
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+  const reviewRuns = reviewAttemptRunIndex(lines);
   let attempted = false;
   let confirmed = false;
   let yieldRun: string | undefined;
@@ -19281,8 +19303,9 @@ export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, un
         if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !confirmed) {
           yieldTo(line.run_id, yieldRun !== undefined && explicitWait);
         }
-      } else if (yieldRun !== undefined && reviewRowNamesRun(line, yieldRun) && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
-          REVIEW_HELD_PASS_STEPS.has(step))) {
+      } else if (yieldRun !== undefined &&
+          (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP || REVIEW_HELD_PASS_STEPS.has(step)) &&
+          (reviewRowNamesRun(line, yieldRun) || runThrewEndsWait(line, yieldRun, reviewRuns))) {
         ended = true;
       }
     }
@@ -36145,6 +36168,14 @@ export function reviewPhaseSplit(width: number): { cpuPhaseInFlight: number; jud
   const inFlight = lightPassSpawningReservations + fullPassReviewsInFlight + childWorkCount("review", "code");
   const judge = Math.min(inFlight, inProcessProviderPhaseReviews.size + childReviewPhaseCounts().provider);
   return { cpuPhaseInFlight: inFlight - judge, judgePhaseInFlight: judge, providerBound: reviewProviderBound(width) };
+}
+
+/** W1-T16912: the split the review.capacity row records. A reservation that has not passed its start check holds no CPU slot
+ *  (W1-T16878), so the row leaves it out of the CPU phase, as reviewAdmissionBound does. reviewPhaseSplit stays unchanged:
+ *  the bound subtracts its own unstarted count from it. */
+function startedReviewPhaseSplit(width: number): ReturnType<typeof reviewPhaseSplit> {
+  const split = reviewPhaseSplit(width);
+  return { ...split, cpuPhaseInFlight: Math.max(0, split.cpuPhaseInFlight - lightPassUnstartedReviews.size) };
 }
 
 type FlowReviewOccupancy = Pick<NonNullable<ReturnType<typeof readSweepFlowShares>>,
