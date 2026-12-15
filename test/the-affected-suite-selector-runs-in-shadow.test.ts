@@ -124,6 +124,58 @@ const issueGardenEdges = [
   flowGardenSuite,
 ] as const;
 
+const stalenessClockScanSuite = "test/ci/gates/every-fixture-the-staleness-scan-listed-ages-from-the-clock.test.ts";
+const stalenessClockScanEdges = [
+  "src/cli/commands/review.ts",
+  "src/lib/review.ts",
+  "test/review/a-review-the-reclaim-aborted-posts-no-pending-and-stops-its-proofs.test.ts",
+] as const;
+
+function stalenessClockScanInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [stalenessClockScanSuite, ...stalenessClockScanEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16231: the selector covers the recorded suite for every recorded edge", () => {
+  const input = stalenessClockScanInput();
+  for (const edge of stalenessClockScanEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(stalenessClockScanSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(stalenessClockScanSuite), `${edge}: narrow`);
+  }
+});
+
+test("W1-T16231: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = stalenessClockScanInput();
+  for (const edge of stalenessClockScanEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.deepEqual(shadowRecord(selection, [stalenessClockScanSuite], {
+      [stalenessClockScanSuite]: "failed",
+    }).failures, [{
+      file: stalenessClockScanSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T16231: the selector still selects every suite it selected before the repair", () => {
+  const input = stalenessClockScanInput();
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(stalenessClockScanSuite);
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, stalenessClockScanSuite])].sort();
+  for (const edge of stalenessClockScanEdges) {
+    const prior = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(after.fullRun, false, edge);
+    assert.deepEqual(after.suites, withTarget(prior.suites), `${edge}: floor preserved`);
+    assert.ok(prior.narrow, edge);
+    assert.deepEqual(after.narrow, withTarget(prior.narrow), `${edge}: narrow preserved`);
+  }
+});
+
 function issueGardenInput(): AffectedSuitesInput {
   const files = new Map([issueGardenSuite, ...issueGardenEdges].map((path) => [
     path, readFileSync(join(REPO_ROOT, path), "utf8"),
@@ -222,6 +274,68 @@ test("W1-T16068: the selector still selects every suite it selected before the r
     else priorFloor.push(moverRemovalSuite);
     for (const suite of priorFloor) assert.ok(selection.suites.includes(suite), `${edge} lost ${suite} from floor`);
     for (const suite of priorNarrow) assert.ok(selection.narrow?.includes(suite), `${edge} lost ${suite} from narrow`);
+  }
+});
+
+const ledgerCompressionSuite = "test/ledger/compress-src-lib-ledger-ts.test.ts";
+const ledgerCompressionEdges = [
+  "src/lib/arm-auto-merge.ts",
+  "test/arm-at-open.test.ts",
+  "test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts",
+  "test/shadow-instance-safety.test.ts",
+] as const;
+const ledgerCompressionInput: AffectedSuitesInput = {
+  files: new Map([...Object.entries(TREE), ...[ledgerCompressionSuite, ...ledgerCompressionEdges].map(
+    (file): [string, string] => [file, readFileSync(join(REPO_ROOT, file), "utf8")],
+  )]),
+  pathReaders: [],
+  symbolSuites: [],
+  packageRoot: REPO_ROOT,
+};
+
+test("W1-T16210: the selector covers the recorded suite for every recorded edge", async (t) => {
+  for (const edge of ledgerCompressionEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], ledgerCompressionInput);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.suites.includes(ledgerCompressionSuite), `${edge} must select ${ledgerCompressionSuite}`);
+    });
+  }
+});
+
+test("W1-T16210: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  for (const edge of ledgerCompressionEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], ledgerCompressionInput);
+      const record = shadowRecord(selection, [ledgerCompressionSuite], { [ledgerCompressionSuite]: "failed" });
+      assert.deepEqual(record.failures, [
+        { file: ledgerCompressionSuite, floor: "selected", narrow: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T16210: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...ledgerCompressionInput,
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/tool.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  for (const edge of ledgerCompressionEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    const previouslySelected = [
+      ...(edge.startsWith("test/") ? [edge] : []),
+      ...input.pathReaders,
+      ...input.recentFailures!,
+    ];
+    for (const suite of previouslySelected) {
+      assert.ok(selection.suites.includes(suite), `${edge} lost previously selected ${suite}`);
+    }
+    for (const suite of [...input.symbolSuites, ...input.recentFailures!]) {
+      assert.ok(selection.narrow?.includes(suite), `${edge} lost previously selected narrow suite ${suite}`);
+    }
   }
 });
 

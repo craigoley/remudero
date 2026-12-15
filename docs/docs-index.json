@@ -644,6 +644,12 @@
       "grepHint": "mutation-ratchet.mjs forensics"
     },
     {
+      "path": "docs/forensics/npm-cpu-attribution.md",
+      "title": "Daily npm CPU attribution across core, console and ops",
+      "summary": "Measured on the host ledgers for 2026-12-14 UTC: zero npm installs recorded, 105 reused proof trees, no CPU field.",
+      "grepHint": "Daily npm CPU attribution across core, console and ops"
+    },
+    {
       "path": "docs/forensics/open-prs-rest.md",
       "title": "Forensics — `src/lib/open-prs-rest.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/open-prs-rest.ts`. Each",
@@ -696,6 +702,12 @@
       "title": "Pooled test runs and the daemon's exit latches",
       "summary": "The merge-sweep suites for W1-T6595, W1-T9212 and W1-T12059 failed their first pooled attempt in",
       "grepHint": "Pooled test runs and the daemon's exit latches"
+    },
+    {
+      "path": "docs/forensics/pr-20348-unknown-retry-classification.md",
+      "title": "PR #20348 follow-up retry: the unknown outcome did not reproduce",
+      "summary": "Retry run: `work-fix-dispatch-PR-20348-1795393422901-b5e4`, the fix-lane round on PR 20348 at",
+      "grepHint": "PR #20348 follow-up retry: the unknown outcome did not reproduce"
     },
     {
       "path": "docs/forensics/promise-source-w1-t15163.md",
@@ -1050,6 +1062,12 @@
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
       "grepHint": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)"
+    },
+    {
+      "path": "docs/recon/fix-lane-fixture-clock.md",
+      "title": "Fix-lane fixture clocks and the 14-day abandonment rule",
+      "summary": "Two November 14 literals supply PR activity on this snapshot. Both sweeps use an injected clock set to the same instant as the activity.",
+      "grepHint": "Fix-lane fixture clocks and the 14-day abandonment rule"
     },
     {
       "path": "docs/recon/human-gate-projection.md",
