@@ -950,6 +950,12 @@
       "grepHint": "Forensics: src/lib/worker-home.ts"
     },
     {
+      "path": "docs/forensics/worker-unix-sockets.md",
+      "title": "Linux worker Unix socket measurement",
+      "summary": "Unix socket creation fails with EPERM in the enclosing worker; neither socket grant nor daemon connect behavior has been measured in Claude.",
+      "grepHint": "Linux worker Unix socket measurement"
+    },
+    {
       "path": "docs/forensics/worker.md",
       "title": "`src/lib/worker.ts` — comment forensics",
       "summary": "Verbatim archive of the measured facts, incidents and design arguments that used to live in",
