@@ -8041,6 +8041,8 @@ function reviewDemandLooping(pr: OpenPrView, policy: SweepPolicy, _ageDays: numb
  *  producer's `owner-pid-dead`, so the alongside-CI row still sees the producer's proof of death. The green-check rows
  *  never read it. */
 type SweepPrView = OpenPrView & {
+  /** W1-T16614 — ledger-derived, sweep-local settled hold; never an OpenPrView producer field. */
+  reviewCappedPassHeld?: true;
   reviewPendingOwnerPidProven?: true;
   reviewWithheld?: ReviewWithheldLadder;
   pendingProofWaitReason?: string;
@@ -14837,6 +14839,7 @@ function reviewPendingAgeMinutes(pr: OpenPrView, now: number): number | undefine
  *  a second threshold that could drift. UNDATED READS STALE — the OPPOSITE direction from the
  *  re-push remedy's caution, because a redundant pending post is a no-op. */
 function reviewPendingIsStale(pr: OpenPrView, policy: SweepPolicy, now: number): boolean {
+  if ((pr as SweepPrView).reviewCappedPassHeld === true) return false;
   // W1-T14872 (invariant live-claim-waits): a claim whose reviewer still beats is never stale, however old.
   if ((pr as SweepPrView).reviewPendingHeartbeatFresh !== undefined) return false;
   const age = reviewPendingAgeMinutes(pr, now);
@@ -15899,8 +15902,8 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     disposition: "blocked-ambiguous",
     when: (pr) => isCappedArmEscalation(pr),
     blocker: "plan-proof-unrunnable",
-    reason: () =>
-      "every required check is green and remudero-review reports success, but the verdict ledgered " +
+    reason: (pr) =>
+      `every required check is green and remudero-review reports ${pr.reviewState === "pending" ? "a capped pending hold" : "success"}, but the verdict ledgered ` +
       "for this head is CAPPED (zero proofs executed) with no operator override — so auto-merge " +
       "refuses and no future pass at this head can decide differently. Escalating once rather than " +
       "standing down silently forever: this PR looks mergeable on GitHub and is not. Resolve it by " +
@@ -16086,6 +16089,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     blocker: "awaiting-review",
     when: (pr, policy, _ageDays, now) =>
       pr.checksState === "green" &&
+      (pr as SweepPrView).reviewCappedPassHeld !== true &&
       pr.requiredContextsUnreadable !== true &&
       (pr.reviewState === "none" ||
         (pr.reviewState === "pending" &&
@@ -18444,8 +18448,10 @@ export interface CappedRoutingDiagnosis {
   detail: string;
 }
 
-export function isCappedArmEscalation(pr: Pick<OpenPrView, "checksState" | "reviewState" | "armRefusalIsTerminal">): boolean {
-  return pr.checksState === "green" && pr.reviewState === "success" && pr.armRefusalIsTerminal === true;
+export function isCappedArmEscalation(pr: Pick<OpenPrView, "checksState" | "reviewState" | "armRefusalIsTerminal"> &
+  { reviewCappedPassHeld?: true }): boolean {
+  return pr.checksState === "green" && ((pr.reviewState === "success" && pr.armRefusalIsTerminal === true) ||
+    (pr.reviewState === "pending" && pr.reviewCappedPassHeld === true));
 }
 
 export function cappedRouteReadsDisposition(
@@ -20862,6 +20868,10 @@ function promiseHarvestRetryView(
   view: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample = sampleHostLoad,
   now: number = systemClock.now(), heartbeats?: ReviewClaimHeartbeats,
 ): SweepPrView {
+  const cappedHeld = cappedPassHeldForInput(view, lines);
+  if (cappedHeld) return { ...view, reviewCappedPassHeld: true, reviewPendingOwnerDead: undefined,
+    reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined, reviewPendingOwnerPidProven: undefined };
+  if (view.reviewCappedPassHeld !== undefined) view = { ...view, reviewCappedPassHeld: undefined };
   // W1-T13380: the sweep runs each review in process, so this process's code sha is the next review's (as W1-T13193's producer).
   const started = reviewStartFailures(view, lines, runningReviewerCodeSha());
   let pr: SweepPrView = started.held === undefined || view.reviewSetupRefused !== undefined ? view
@@ -20888,6 +20898,19 @@ function promiseHarvestRetryView(
   // W1-T13945: a pending status with no live owner and a repeated withheld verdict at this input climbs the ladder.
   const ladder = result.reviewState === "pending" ? reviewWithheldLadder(result, lines) : undefined;
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
+}
+
+/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input. */
+function cappedPassHeldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
+  if (pr.reviewState !== "pending" || pr.reviewInputDigest === undefined) return false;
+  const key = reviewOutcomeTaskIdFor(pr);
+  if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return false;
+  const newest = lines.findLast(row => (row.step === "review.posted" || row.step === "review.pending_posted") &&
+    reviewRowNamesPr(row, key, pr.prUrl) && row.head_sha === pr.headSha && row.review_input_digest === pr.reviewInputDigest);
+  if (newest === undefined || typeof newest.run_id !== "string" ||
+      (newest.step === "review.posted" && newest.state !== "pending")) return false;
+  return lines.some(row => row.step === "review.capped_pass_held" && row.run_id === newest.run_id &&
+    row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl));
 }
 
 function completedRefusalRetryView(pr: SweepPrView, prior: PriorActions): SweepPrView {
@@ -21028,6 +21051,7 @@ export function postReviewFailureHistoryDisposition(
   policy: SweepPolicy,
   now: number,
 ): DispositionResult | undefined {
+  if ((pr as SweepPrView).reviewCappedPassHeld === true) return undefined;
   if ((pr as SweepPrView).pendingProofWaitReason !== undefined) return undefined;
   const eligible =
     pr.checksState === "green" &&
@@ -30143,8 +30167,10 @@ async function runSweepPinned(
     const hostGapRefusal = prior.reviewHostGapRefusals.get(reviewOutcomeKeyForPr(pr));
     const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps.sampleLoad, now,
       claimHeartbeats);
-    pr = { ...pr, reviewPendingOwnerGone: dispositionView.reviewPendingOwnerGone,
-      reviewPendingOwnerGoneReason: dispositionView.reviewPendingOwnerGoneReason };
+    pr = { ...pr, reviewCappedPassHeld: dispositionView.reviewCappedPassHeld,
+      ...(dispositionView.reviewCappedPassHeld === true ? { reviewPendingOwnerDead: undefined } : {}),
+      reviewPendingOwnerGone: dispositionView.reviewPendingOwnerGone,
+      reviewPendingOwnerGoneReason: dispositionView.reviewPendingOwnerGoneReason } as SweepPrView;
     // W1-T5813: the SAME delivered set the post-review claim dedups on, so the two cannot disagree.
     const unknownWaits = mergeabilityUnknownWaits.get(pr.prNumber);
     const dispositionFacts: DispositionFacts = {

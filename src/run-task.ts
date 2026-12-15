@@ -35499,6 +35499,14 @@ async function triageCommandLocked(
       removeLane();
       return 1;
     }
+    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint,
+      () => (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }),
+      reservedIds, log);
+    if (unlinted !== undefined) {
+      say(unlinted);
+      removeLane();
+      return 1;
+    }
 
     if (decision.action === "error") {
       log("triage.error", { error: decision.reason, changed_files: changedFiles, subtype: worker.subtype });
@@ -36267,6 +36275,14 @@ export async function planCommand(
         violations: loop.violations.map((v) => v.message),
       });
       say(reason);
+      removePlanWorktree();
+      return 1;
+    }
+    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint,
+      () => (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }),
+      reservedIds, log);
+    if (unlinted !== undefined) {
+      say(unlinted);
       removePlanWorktree();
       return 1;
     }
@@ -45663,6 +45679,36 @@ function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | "comman
     createLightPassCompareReader,
   };
 }
+/**
+ * W1-T16967: a filing whose own changed-task lint never ran is unlinted, not clean. {@link planLintRelintViolations}
+ * reads such a lint as no violations, so console #2873 opened at 03:47Z on a lint that "exited 1 with no summary" and
+ * its review refused it. The lint is run once more; when it still cannot run, or now names a violation on a filed id,
+ * the lane refuses with a `<lane>.relint_refused` row and opens no pull request. `undefined` lets the filing proceed.
+ */
+async function unlintedFilingRefusal(
+  lane: "plan" | "triage",
+  outcome: PlanLintOutcome | undefined,
+  rerun: () => Promise<PlanLintOutcome>,
+  filedIds: readonly string[],
+  log: (step: string, extra?: Record<string, unknown>) => void,
+): Promise<string | undefined> {
+  if (outcome === undefined || outcome.ran) return undefined;
+  const again = await rerun();
+  if (!again.ran) {
+    log(`${lane}.relint_refused`, {
+      stop: "plan-lint-unavailable", checks: ["plan-lint-unavailable"], reasons: [outcome.reason, again.reason],
+    });
+    return `${lane}: the changed-task lint of ${filedIds.join(", ")} could not run (${outcome.reason}; again: ${again.reason}) — ` +
+      "no PR opened, since an unlinted filing is refused at review";
+  }
+  const violations = planLintRelintViolations(again, filedIds);
+  if (violations.length === 0) return undefined;
+  log(`${lane}.relint_refused`, {
+    stop: "plan-lint-retried", checks: [...new Set(violations.map((v) => v.check))], violations: violations.map((v) => v.message),
+  });
+  return relintRefusalMessage(lane, filedIds, violations, 1, "exhausted");
+}
+
 /** W1-T11254: feed the review's changed-task lint back into a lane only for ids it reserved. */
 function planLintRelintViolations(outcome: PlanLintOutcome, filedIds: readonly string[]): RelintViolation[] {
   if (!outcome.ran) return [];
