@@ -45052,6 +45052,8 @@ type DetachedFixRuntimePorts = Partial<Pick<FixDispatchChildPorts, "hold" | "log
   config?: Config;
   github?: GitHub;
   readPr?: (args: string[]) => Promise<unknown>;
+  /** W1-T17013 test seam: the fix child's act-time read of the head's workflow runs. Omitted, a fresh REST read. */
+  readCiRuns?: (args: string[]) => Promise<unknown>;
   sharedPauseGit?: SharedPauseGitDeps;
   runRetroSubprocess?: typeof runAutomatedRetroSubprocess;
   reviewCommand?: typeof reviewCommand;
@@ -45161,6 +45163,25 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       if (typeof live?.state !== "string") return undefined;
       return { state: live.state, merged: typeof live.mergedAt === "string" && live.mergedAt !== "",
         ...(typeof live.headRefOid === "string" ? { headSha: live.headRefOid } : {}) };
+    },
+    // W1-T17013: read fresh at act time, every page, so a run started after the sweep's view is seen.
+    readLiveCiRun: async (headSha) => {
+      try {
+        for (let page = 1; ; page++) {
+          const body = await (ports.readCiRuns ?? ((args: string[]) => ghJsonAsync(args, undefined, undefined, { fresh: true })))(["api",
+            `repos/${ownerName()}/${repoName()}/actions/runs?head_sha=${headSha}&per_page=100&page=${page}`]) as
+            { workflow_runs?: Array<{ path?: unknown; status?: unknown; head_sha?: unknown }> } | undefined;
+          if (!Array.isArray(body?.workflow_runs)) return undefined;
+          for (const run of body.workflow_runs) {
+            if (run.path !== ".github/workflows/ci.yml" || run.head_sha !== headSha) continue;
+            if (typeof run.status !== "string") return undefined;
+            if (run.status !== "completed") return true;
+          }
+          if (body.workflow_runs.length < 100) return false;
+        }
+      } catch {
+        return undefined;
+      }
     },
     readTask: async (taskId) => {
       const catalog = await timed("child-task-catalog", () => findReleasePlanInCatalogs(taskId, planNow(), {

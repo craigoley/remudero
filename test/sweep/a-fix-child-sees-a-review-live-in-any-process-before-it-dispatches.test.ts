@@ -182,6 +182,8 @@ test("W1-T15111 criterion 1: a fix child defers on a review live in another proc
           return { state: "OPEN", headRefOid: headSha };
         },
         hold: () => undefined, claimFixAdmission: () => ({ admitted: true }),
+        // W1-T17013: no CI run for the head is live, so this CI-red round's act-time read lets it proceed.
+        readCiRuns: async () => ({ workflow_runs: [] }),
         dispatcher: () => ({ dispatchFix: fixture.effects.dispatchFix }),
       }));
     process.send({ rows: fixture.rows, claimKeys: fixture.seen.claimKeys });
