@@ -80,3 +80,56 @@ the recovery:
 
 The October replay compares same-container restarts with container replacements and
 records the evidence for a possible shared drain. [Core container recycles](core-container-recycles.md)
+
+## Plug points for hosted-PASS and audit-share
+
+Verified on 2026-12-15 at `900f776afb`.
+
+### Hosted file evidence and local failure
+
+- **Producer.** `reviewHostedCiFileEvidence` in `src/cli/commands/review.ts` resolves visible unit-test
+  proofs to candidate files and reads GitHub Actions test-file receipts for the exact PR head through
+  `readHostedFixProofResults` in `src/lib/sweep.ts`. A passing file needs a completion receipt from a
+  successful job. A failure takes precedence if both results are present. `runReview` puts the resulting
+  file-path map in `ReviewEvidence.hostedCiFilePassed`, and `judgeReview` passes it to `judgeCriterion`.
+  [Map producer](../../src/cli/commands/review.ts#L913) · [Receipt reader](../../src/lib/sweep.ts#L22902) ·
+  [Review wiring](../../src/cli/commands/review.ts#L2211) · [Judge wiring](../../src/lib/review.ts#L7421)
+- **Consumer.** `hostedCiPassedProofFiles` in `src/lib/review.ts` looks up a file proof by path. For a
+  named proof, candidate resolution must succeed, yield at least one file, and every candidate file
+  must have state `passed`. The keys are file paths. [Hosted file lookup](../../src/lib/review.ts#L3869)
+- **Executed-failure caller.** In `src/lib/review.ts`, `judgeCriterion` records `inconclusive_load` for a
+  local test failure when hosted CI passed the proof's files at this head and the failure has yet to be
+  reproduced with a measured start load below the prior recorded load. The general branch records
+  `executed_fail` when hosted PASS evidence is missing or the failure reproduces at that lower load.
+  A cancellation-only timeout with rising load and CPU pressure takes the earlier inconclusive branch
+  when the same hosted file evidence exists. [Failure branch](../../src/lib/review.ts#L5547)
+- **Verdict and retry.** `judgeReview` holds a load-inconclusive review pending when no other condition
+  decides the verdict. `unmetReviewCriteria` excludes load-inconclusive proofs unless the semantic
+  reviewer independently judged the criterion unmet. In `src/lib/sweep.ts`, `pendingProofRetryDecision`
+  reads `inconclusive_load` from the posted pending verdict to decide whether to retry or keep waiting.
+  [Verdict rollup](../../src/lib/review.ts#L7553) · [Unmet criteria](../../src/lib/review.ts#L9668) ·
+  [Sweep retry decision](../../src/lib/sweep.ts#L20548)
+
+### Hosted proof discrimination
+
+`PR_WORKFLOW_PARITY_TABLE` in `src/lib/ci-parity.ts` marks the `proof-discrimination` job in
+`proof-discrimination-gate.yml` as `mirrored: false`. The job needs GitHub's `pull_request` payload
+for the PR body and pinned base and head SHAs. Its per-proof result record is read by
+`readProofDiscriminationRecord` for hosted proof reuse, while the file map above comes from
+test-file receipts. [Parity entry](../../src/lib/ci-parity.ts#L2217) ·
+[Workflow](../../.github/workflows/proof-discrimination-gate.yml#L20) ·
+[Proof record reader](../../src/cli/commands/review.ts#L970)
+
+### Plug points
+
+- **Hosted-PASS lookup.** Extend `hostedCiPassedProofFiles` in `src/lib/review.ts` for file-level
+  lookup behavior. It receives the map produced by `reviewHostedCiFileEvidence`.
+  [Lookup anchor](../../src/lib/review.ts#L3869)
+- **Audit-share decision.** The proposed `audit-share` policy is undefined. The operator needs to rule
+  on what the share measures, including its numerator and denominator, which proofs count, and which
+  decision it gates. That ruling would determine where to add the policy decision. The existing reuse
+  sampler is a reference point for this ruling. `startProofAudit` freezes a sampling rate of
+  `2 / (agreements + 2)` for each head, and `prepareHostedProofs` uses `auditSelects` to choose which
+  eligible hosted proofs to rerun locally. `settleProofAudit` updates the agreement history and resets
+  it on disagreement. [Sampling rate](../../src/cli/commands/review.ts#L1128) ·
+  [Reuse decision](../../src/cli/commands/review.ts#L1203) · [Audit settlement](../../src/cli/commands/review.ts#L1141)
