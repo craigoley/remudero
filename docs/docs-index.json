@@ -950,6 +950,12 @@
       "grepHint": "Bounded heavy READY reservations, v2"
     },
     {
+      "path": "docs/inbox-recommendation-root-cause.md",
+      "title": "Inbox recommendation dedup root cause",
+      "summary": "An unrelated edit in the plan monolith can reset a refused recommendation's dedup key.",
+      "grepHint": "Inbox recommendation dedup root cause"
+    },
+    {
       "path": "docs/instance-registry-selection-contract.md",
       "title": "Instance registry selection contract",
       "summary": "W1-T9435 supplies an additive public read/binding contract and an explicitly opted-in",
@@ -1200,6 +1206,12 @@
       "title": "NOT A RULING",
       "summary": "This research note puts the DECISIONS.md exception question to the operator with evidence and options.",
       "grepHint": "NOT A RULING"
+    },
+    {
+      "path": "docs/research/triage-relint-unavailable-census.md",
+      "title": "Triage relint-unavailable census",
+      "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
+      "grepHint": "Triage relint-unavailable census"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",
