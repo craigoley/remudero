@@ -12,7 +12,7 @@
  * Pacing that used to live in each starter's closure (a minimum interval, the test garden's hourly evidence
  * refresh) stays in the parent, because a child starts fresh every pass.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { BoundedOutput } from "./bounded-file-tail.js";
 import { redactProofOutput } from "./proofExecutor.js";
 import { RmdError } from "./errors.js";
@@ -783,6 +783,24 @@ export function gardenChildNodeArgv(
   return launch.kind === "bundle" ? [...withoutTsxLoader(inherited.execArgv), cap, ...launch.argv] : legacy;
 }
 
+/** W1-T16903: the garden children this process started and has not reaped. A pass runs its git reads synchronously, so
+ *  it cannot watch for its parent's death; the parent ends them as it exits instead, and a restart never leaves an
+ *  orphaned pass running beside its successor's (the unit journal resumes the cut-off pass, W1-T14708). */
+const liveGardenChildren = new Set<ChildProcess>();
+let gardenChildrenEndWithProcess = false;
+/** Sends SIGTERM to every garden child this process started and has not reaped. A process "exit" runs it; a daemon
+ *  that dies by its own re-raised signal never reaches "exit", so its signal path calls it first (daemon exitOnSignal). */
+export function endLiveGardenPasses(): void {
+  for (const live of liveGardenChildren) live.kill("SIGTERM");
+}
+function endGardenChildrenOnExit(child: ChildProcess): void {
+  liveGardenChildren.add(child);
+  child.once("close", () => liveGardenChildren.delete(child));
+  if (gardenChildrenEndWithProcess) return;
+  gardenChildrenEndWithProcess = true;
+  process.once("exit", endLiveGardenPasses);
+}
+
 /**
  * The production pass: `rmd garden run <name>` as a child of THIS process's own node and loader, so the
  * child runs the same source tree and inherits the same config root, state and ledger actor. Self-sync is
@@ -862,6 +880,7 @@ export function childGardenPassSpawn(
         // W1-T15616: fd 3 carries the child's one-line CPU report (lib/garden-child-cpu.ts).
         stdio: ["ignore", "ignore", "pipe", "pipe"],
       });
+      endGardenChildrenOnExit(child);
       child.once("spawn", () => signal.admitted?.());
       const stderr = new BoundedOutput(GARDEN_OUTPUT_BYTES);
       const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
