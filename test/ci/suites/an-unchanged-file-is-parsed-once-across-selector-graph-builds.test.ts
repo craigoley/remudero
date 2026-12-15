@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { affectedGraphFileParses, buildAffectedSuitesGraph } from "#src/lib/affected-suites.js";
 
-const ALIASES = {};
+const ALIASES = { "#src/*": "./src/*" };
 
 function parsesDuring(build: () => void): number {
   const before = affectedGraphFileParses();
@@ -18,9 +18,9 @@ function parsesDuring(build: () => void): number {
 
 test("an unchanged file is parsed once across selector graph builds, and a changed text is parsed again", () => {
   const tree = new Map<string, string>([
-    ["src/lib/cache-probe-a.ts", 'import { b } from "./cache-probe-b.js";\nexport const a = b;\n'],
+    ["src/lib/cache-probe-a.ts", 'import { b } from "#src/lib/cache-probe-b.js";\nexport const a = b;\n'],
     ["src/lib/cache-probe-b.ts", "// a comment the scan strips\nexport const b = 1;\n"],
-    ["test/cache-probe-a.test.ts", 'import { a } from "../src/lib/cache-probe-a.js";\nvoid a;\n'],
+    ["test/cache-probe-a.test.ts", 'import { a } from "#src/lib/cache-probe-a.js";\nvoid a;\n'],
   ]);
 
   let first!: ReturnType<typeof buildAffectedSuitesGraph>;
@@ -31,7 +31,7 @@ test("an unchanged file is parsed once across selector graph builds, and a chang
   assert.deepEqual(second, first, "the cached parse builds the same graph");
 
   const edited = new Map(tree);
-  edited.set("test/cache-probe-a.test.ts", 'import { b } from "../src/lib/cache-probe-b.js";\nvoid b;\n');
+  edited.set("test/cache-probe-a.test.ts", 'import { b } from "#src/lib/cache-probe-b.js";\nvoid b;\n');
   let third!: ReturnType<typeof buildAffectedSuitesGraph>;
   assert.equal(parsesDuring(() => { third = buildAffectedSuitesGraph(edited, [], ALIASES); }), 1, "only the edited text is parsed");
   assert.deepEqual([...third.directImports.get("test/cache-probe-a.test.ts")!], ["src/lib/cache-probe-b.ts"],
