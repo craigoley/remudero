@@ -31,7 +31,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   assertOpenWeightToolBoundary: 1,
   assertWorkerEgressEnforcerVersion: 1,
   authorBaseRef: 1,
-  baseBranchRequiresMergeQueue: 1,
   blobShaAtRef: 1,
   blockingSleep: 1,
   buildBatchedGithub: 1,
