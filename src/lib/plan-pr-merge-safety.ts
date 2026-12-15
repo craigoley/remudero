@@ -163,9 +163,10 @@ export function distanceRefreshCause(
   prFiles: readonly string[] | undefined,
   base: BaseChangedFiles | undefined,
   ceiling: number,
+  opts: { pastOwnFilesBound?: boolean } = {},
 ): { reason: "distance-overlap" | "distance-baseline" | "distance-ceiling" | "distance-unknown" | undefined; files: string[] } {
   if (base === undefined || prFiles === undefined || base.truncated) return { reason: "distance-unknown", files: [] };
-  const own = new Set(prFiles);
+  const own = new Set(opts.pastOwnFilesBound === true ? [] : prFiles);
   const overlap = base.files.filter((f) => own.has(f) && !OWN_FILE_OVERLAP_EXEMPT.has(f));
   if (overlap.length > 0) return { reason: "distance-overlap", files: overlap };
   const relevant = base.files.filter((f) => REFRESH_RELEVANT_BASE_PATHS.some((glob) => refreshPathMatches(glob, f)));
@@ -184,13 +185,47 @@ export interface OwnFilesReadings {
 
 /** W1-T9536 — W1-T5696's overlap and baseline arms, with no distance arm: main changed this PR's own
  *  files, a refresh-relevant path, or a list went unread. Any cause refreshes a behind PR. */
-export function mainChangedOwnFiles(own: OwnFilesReadings | undefined): { cause: "overlap" | "baseline" | "unread"; files: string[] } | undefined {
+export function mainChangedOwnFiles(
+  own: OwnFilesReadings | undefined,
+  opts: { pastOwnFilesBound?: boolean } = {},
+): { cause: "overlap" | "baseline" | "unread"; files: string[] } | undefined {
   // A plan-only PR (#11901, 10-15) has no own file main can change: the merged-plan load judges it.
   if (own?.error === undefined && own?.prFiles?.length === 0) return undefined;
-  const cause = distanceRefreshCause(0, own?.prFiles, own?.error === undefined ? own?.mainFiles : undefined, Infinity);
+  const cause = distanceRefreshCause(0, own?.prFiles, own?.error === undefined ? own?.mainFiles : undefined, Infinity, opts);
   if (cause.reason === "distance-overlap") return { cause: "overlap", files: cause.files };
   if (cause.reason === "distance-baseline") return { cause: "baseline", files: cause.files };
   return cause.reason === undefined ? undefined : { cause: "unread", files: [] };
+}
+
+/**
+ * Own-file refreshes a passed PR takes before main's later changes to its own files stop refreshing it.
+ * Each refresh re-runs ci-gate (~45 min) and the review, and a busy file changes on main faster than
+ * that: #22226 (src/lib/sweep.ts) took 6 main-merges, twice with main changing sweep.ts 7 min after
+ * green, and every other PR on that file queued behind it. Past the bound the PR merges on the checks
+ * of its last refresh, so it skips only what main changed since then. A conflict, a baseline or
+ * workflow change, an unread file list, a plan PR and a ratchet collision are judged as before.
+ */
+export const OWN_FILES_REFRESH_BOUND = 3;
+
+/** The sweep's refresh reasons that a main change to the PR's own files produced. */
+const OWN_FILES_SWEEP_REASONS: ReadonlySet<unknown> = new Set(["ready-overlap", "distance-overlap"]);
+
+/** Own-file refreshes per PR url, one per head replaced: the merge and arm preflights'
+ *  `main_changed_own_files` updates (a baseline-only or unread cause excluded) and the sweep's overlap
+ *  refreshes GitHub accepted. One pass over the ledger. */
+export function ownFilesRefreshCounts(lines: Iterable<Record<string, unknown>>): Map<string, number> {
+  const heads = new Map<string, Set<string>>();
+  for (const l of lines) {
+    const preflight = l.step === "automerge.direct_merge_updated" && l.reason === "main_changed_own_files" &&
+      l.own_files_cause !== "baseline" && l.own_files_cause !== "unread";
+    const sweep = l.step === "sweep.update_branch.updated" && OWN_FILES_SWEEP_REASONS.has(l.update_reason);
+    if (!(preflight || sweep) || typeof l.pr_url !== "string") continue;
+    const head = preflight ? l.prior_head_sha : l.head_sha;
+    const set = heads.get(l.pr_url) ?? new Set<string>();
+    set.add(typeof head === "string" ? head : `unkeyed-${set.size}`);
+    heads.set(l.pr_url, set);
+  }
+  return new Map([...heads].map(([url, set]) => [url, set.size]));
 }
 
 /** This PR's earlier `plan_pr_behind` refreshes, with the head each one replaced. */
