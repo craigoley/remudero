@@ -68,6 +68,64 @@ const stalenessClockScanEdges = [
   "test/review/a-review-the-reclaim-aborted-posts-no-pending-and-stops-its-proofs.test.ts",
 ] as const;
 
+const inboxBakeoffSuite = "test/the-inbox-draft-lead-is-chosen-by-a-bake-off.test.ts";
+const planSource = "src/lib/plan.ts";
+const planVerifySuite = "test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts";
+const inboxBakeoffEdges = [planSource, planVerifySuite];
+
+function inboxBakeoffInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [inboxBakeoffSuite, "src/lib/inbox.ts", ...inboxBakeoffEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16290: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = inboxBakeoffInput();
+  for (const edge of inboxBakeoffEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.narrow?.includes(inboxBakeoffSuite));
+    });
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).narrow?.includes(inboxBakeoffSuite));
+});
+
+test("W1-T16290: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = inboxBakeoffInput();
+  for (const edge of inboxBakeoffEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      const record = shadowRecord(selection, [inboxBakeoffSuite], { [inboxBakeoffSuite]: "failed" });
+      assert.equal(record.fullRun, false);
+      assert.deepEqual(record.failures, [{
+        file: inboxBakeoffSuite, floor: "selected", narrow: "selected", retry: "failed",
+      }]);
+    });
+  }
+});
+
+test("W1-T16290: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...inboxBakeoffInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  for (const edge of inboxBakeoffEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    // The floor already reached both suites from plan.ts and kept the validation suite on its own edge.
+    const floor = [planVerifySuite, inboxBakeoffSuite, ...input.pathReaders, ...input.recentFailures];
+    const priorNarrow = [...input.pathReaders, ...input.symbolSuites, ...input.recentFailures];
+    if (edge === planVerifySuite) priorNarrow.push(planVerifySuite);
+    assert.deepEqual(selection.suites, floor.sort(), edge);
+    assert.deepEqual(selection.narrow, [...priorNarrow, inboxBakeoffSuite].sort(), edge);
+  }
+});
+
 function stalenessClockScanInput(): AffectedSuitesInput {
   const files = new Map(Object.entries(TREE));
   for (const path of [stalenessClockScanSuite, ...stalenessClockScanEdges]) {
