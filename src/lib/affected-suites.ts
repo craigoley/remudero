@@ -1179,6 +1179,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(moverRemoval) && moverRemovalEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(moverRemoval);
   }
+  // W1-T16279: keep the draft final-message regression selected for both recorded plan edges.
+  const draftFinalMessage = suitePath("test/inbox/the-draft-lane-reads-one-final-message.test.ts");
+  const draftFinalMessageEdges = [
+    "src/lib/plan.ts",
+    suitePath("test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts"),
+  ];
+  if (input.files.has(draftFinalMessage) && draftFinalMessageEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(draftFinalMessage);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
