@@ -87,7 +87,7 @@ import {
   decideArmReprobeFromFacts,
   armFailureAction,
   armFailureIsRateLimited,
-  baseBranchRequiresMergeQueue,
+  baseBranchRequiresMergeQueueAsync,
   disarmAutoMerge,
   logArmAttribution,
   mergeDirectViaRestAsync,
@@ -4153,7 +4153,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }),
         armAuto: () => { throw new Error("Pull request is in clean status"); },
         armStanding: true, // W1-T5615: already armed, so a plan PR is not held here.
-        mergeQueue: (prUrl) => baseBranchRequiresMergeQueue(prUrl, ghJsonForBuild),
+        mergeQueue: (prUrl) => baseBranchRequiresMergeQueueAsync(prUrl, readJsonImpl),
         mergeDirect: async (prUrl) => {
           assertLiveWriteAllowed("gh-pr-merge", `merging armed-idle ${prUrl}`);
           await mergeDirectViaRestAsync(prUrl, (_file, args) => ghTextAsync(args), undefined, pr.headSha, selectedModeQualification,
@@ -6600,7 +6600,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readMainChangedPaths: () => mainChangedPathsReader(() => config),
 
     // W1-T5903 — the queue tests the merged result, so staleness against main is the queue's job.
-    mergeQueue: (prUrl) => baseBranchRequiresMergeQueue(prUrl, ghJsonForBuild),
+    // Awaited: the synchronous read held the daemon loop for two GitHub round trips per behind-main PR.
+    mergeQueue: (prUrl) => baseBranchRequiresMergeQueueAsync(prUrl, readJsonImpl),
 
     // W1-T7735 — read once per pass by the refresh value test. A shape without a boolean `strict` is
     // unread (`undefined`), which keeps the pre-W1-T7735 refresh.
@@ -16602,19 +16603,37 @@ export function codeqlBlockerCiFailure(alert: ScannerAlertIdentity): CiFailure {
   };
 }
 
-/** W1-T5903 — the behind-main candidates a merge queue stands down. The queue tests the group
- *  commit, so refreshing the branch against main only spends a CI cycle and a re-review. `queued`
- *  is the injected per-PR queue fact; this stays pure. */
-export function queuedBehindMainSkips(
+/** W1-T5903 — the behind-main PRs whose merge queue is read: one that stands queued is not refreshed. The
+ *  queue tests the group commit, so refreshing the branch against main only spends a CI cycle and a re-review. */
+export function queueReadCandidates(
   prs: readonly OpenPrView[],
   behindMainByPr: ReadonlyMap<number, number>,
   policy: Pick<SweepPolicy, "reviewWaitingBranchRefreshEnabled" | "reviewWaitingBranchRefreshThreshold">,
-  queued: (pr: ArmedStalledPr) => boolean,
   baseChangedFilesByPr?: ReadonlyMap<number, BaseChangedFiles>,
   ready?: ReadyRefreshFacts,
 ): ArmedStalledPr[] {
   return openPrsBehindMain(prs, behindMainByPr, policy, new Set(), baseChangedFilesByPr, ready)
-    .filter((c) => c.updateReason !== "ready-unknown" && queued(c));
+    .filter((c) => c.updateReason !== "ready-unknown");
+}
+
+/** Each PR's merge-queue answer, read one after another and awaited, so no read holds the daemon loop.
+ *  A read that throws or rejects answers false: "no queue" keeps the pre-queue refresh. */
+export async function mergeQueueAnswers(
+  prUrls: readonly string[],
+  mergeQueue: NonNullable<SweepDeps["mergeQueue"]>,
+): Promise<Map<string, boolean>> {
+  const answers = new Map<string, boolean>();
+  for (const prUrl of prUrls) {
+    if (answers.has(prUrl)) continue;
+    let queued = false;
+    try {
+      queued = (await mergeQueue(prUrl)) === true;
+    } catch {
+      queued = false; // an unread queue is "no queue", so the refresh is unchanged
+    }
+    answers.set(prUrl, queued);
+  }
+  return answers;
 }
 
 /** W1-T528 — THE ACTION HALF OF W1-T520: selects AT MOST ONE PR from {@link armedButStalled}'s own
@@ -19999,7 +20018,7 @@ export interface SweepDeps {
   /** W1-T5903 — whether the PR's base branch requires a merge queue. When it does, the queue tests
    *  the merged result, so the behind-main distance refresh ({@link openPrsBehindMain}) stands down
    *  for that PR. Omitted or throwing reads as "no queue": the pre-queue behaviour is unchanged. */
-  mergeQueue?: (prUrl: string) => boolean;
+  mergeQueue?: (prUrl: string) => boolean | Promise<boolean>;
   /** W1-T7735 — main's branch protection `strict` flag, read once per pass. `undefined` (unwired,
    *  unread or throwing) keeps the pre-W1-T7735 refresh; only a positive `false` lets
    *  {@link decideRefresh} skip a refresh that buys nothing. */
@@ -34725,13 +34744,9 @@ async function runSweepPinned(
     const queuedPrNumbers = new Set<number>();
     const mergeQueue = deps.mergeQueue;
     if (mergeQueue) {
-      const skipped = queuedBehindMainSkips(refreshPrs, behindMainByPr, policy, (c) => {
-        try {
-          return mergeQueue(c.prUrl) === true;
-        } catch {
-          return false; // a queue read that fails is "no queue": the refresh below is unchanged
-        }
-      }, deps.baseChangedFilesByPr, readyFacts);
+      const queueCandidates = queueReadCandidates(refreshPrs, behindMainByPr, policy, deps.baseChangedFilesByPr, readyFacts);
+      const queuedAnswers = await mergeQueueAnswers(queueCandidates.map((c) => c.prUrl), mergeQueue);
+      const skipped = queueCandidates.filter((c) => queuedAnswers.get(c.prUrl) === true);
       for (const c of skipped) {
         queuedPrNumbers.add(c.prNumber);
         const already = ledgerLines.some(
@@ -35316,13 +35331,9 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     }
     const mergeQueue = deps.mergeQueue;
     if (mergeQueue) {
+      const queuedAnswers = await mergeQueueAnswers(candidates.map((c) => c.prUrl), mergeQueue);
       candidates = candidates.filter((c) => {
-        let queued: boolean;
-        try {
-          queued = mergeQueue(c.prUrl) === true;
-        } catch {
-          queued = false; // an unread queue is "no queue", as in the full sweep
-        }
+        const queued = queuedAnswers.get(c.prUrl) === true;
         if (queued && !ledgerLines.some((l) => l.step === "sweep.update_branch.skipped_queue" &&
           l.pr_number === c.prNumber && l.head_sha === c.headSha)) {
           appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: c.taskId ?? "SWEEP",
