@@ -250,6 +250,7 @@ import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
 import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapplyPorts } from "./lib/fix-round-reapply.js";
 import { productionDispatchBreakJudge, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, jobRerunRefusal, requeuedCheckKeysFromLedger, withheldReviewRefusalRow,
   type JobRequeueOutcome } from "./lib/sweep.js";
+import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -5577,15 +5578,7 @@ export async function fetchPrBodyViaGh(prUrl: string, gh: (args: string[]) => un
   return view.body ?? "";
 }
 
-/**
- * W1-T307: fetch a PR's CURRENT changeset (file paths only) via gh — the same "what did this PR actually touch" fact {@link bodyContradictsDiff} otherwise
- * learns from a parsed `git diff`, read live instead since the fix rung calls this mid-strike, before anything re-fetches a diff blob. Injectable for the
- * same reason {@link fetchPrBodyViaGh} is (a unit test drives the pure logic without a subprocess).
- */
-export async function fetchPrDiffFilesViaGh(prUrl: string, gh: (args: string[]) => unknown = ghJson): Promise<string[]> {
-  const view = gh(["pr", "view", prUrl, "--json", "files"]) as { files?: { path: string }[] };
-  return (view.files ?? []).map((f) => f.path);
-}
+export { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
 
 /**
  * W1-T1031 — fetch THIS PR's ACTUAL changed-file list with per-file added/deleted line COUNTS, for the risk judge's {@link RiskJudgeChangeView}. The one
@@ -7334,6 +7327,7 @@ async function runReview(args: {
   reviewReplaySetupInput?: ReviewReplayInput;
   /** W1-T9970 test seam: the reviewer's image; `null` is off-container. Default {@link readRuntimeImageSha}. */
   runtimeImageSha?: string | null;
+  /** W1-T16871 test seam: the platform this review runs on. Default `process.platform`. */ platform?: NodeJS.Platform;
   /** `files` (W1-T322): the task's declared scope — see {@link "./lib/review.js".ReviewEvidence.taskDeclaredFiles}'s
    *  doc. Every real caller already passes the full plan `Task`, so this widens for free. */
   task: { catalog?: "public" | "ops"; id: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string } & ReviewTaskNarrativeInput;
@@ -19068,10 +19062,34 @@ export async function lintPlanForReview(
     if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
     if (result.status === null) return { ran: false, reason: "lint-plan exited without a status" };
     const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/);
-    return planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
+    const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
+    return outcome.ran ? outcome : planLintUnreadable(outcome, result, options.log);
   } catch (e) {
     return { ran: false, reason: `lint-plan threw: ${String((e as Error).message).split("\n")[0]}` };
   }
+}
+
+/** W1-T11225: the ledger step that keeps what a lint child printed when it finished with no summary. */
+const PLAN_LINT_UNREADABLE_STEP = "review.plan_lint_unreadable";
+const PLAN_LINT_PRINTED_MAX = 160;
+
+/**
+ * W1-T11225 — A "COULD NOT RUN" LINT VERDICT CARRIES ITS OWN CAUSE. The child's output was captured and then discarded,
+ * so "lint-plan exited 1 with no summary" (wreckterra#6, remudero-site#359) named no cause anyone could read. Ledger the
+ * redacted, bounded tail under its own step, and end the reason with the last line the child printed, even when that line
+ * is the `### rmd lint-plan:` line the reason was read from. A child that printed nothing keeps its reason unchanged.
+ */
+function planLintUnreadable(
+  outcome: Extract<PlanLintOutcome, { ran: false }>,
+  result: CensusChildResult,
+  log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
+): PlanLintOutcome {
+  const tail = formatTail(result.stdout, result.stderr, 20, 2000);
+  log?.(PLAN_LINT_UNREADABLE_STEP, { exit_status: result.status, signal: result.signal ?? null, reason: outcome.reason, tail });
+  const last = tail.split("\n").filter((line) => line.trim() !== "").at(-1);
+  if (last === undefined) return outcome;
+  const printed = last.length > PLAN_LINT_PRINTED_MAX ? `${last.slice(0, PLAN_LINT_PRINTED_MAX - 1)}…` : last;
+  return { ...outcome, reason: `${outcome.reason}; it printed: ${printed}` };
 }
 
 /** The lint leads its own process group, so cancellation reaches its Git descendants too. No new timeout. */
@@ -43902,6 +43920,7 @@ import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
 } from "./lib/run-child-mode.js";
 import type { RunChildSpecOptions } from "./lib/run-child-contract.js";
+import { formatTail } from "./lib/proofExecutor.js";
 import { type BoardReviewItemsIo, type ClassifiedOpenPrView, type EscalationIntake, MAX_RETAINED_REMEDY_LINES, MERGED_PATHS_SCAN_LIMIT, type PlanFilingClassificationEvent, type PlanFilingClassificationSource, RETAINED_REMEDY_HEADER, REVIEW_CTX, type RawOpenPr, type RollupCheck, type StrikeRegime, type TickReadOptions, UNTASKED_REVIEW_BUDGET_USD, attachPostedGateIds, buildBehindMainByPr, buildBehindMainByPrAsync, buildCreditCandidates, buildEscalationReconcileCandidates, buildEscalationReconcileCandidatesAsync, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createTickReadProducer, creditIsReconcilable, currentStrikeRegimeFor, defaultBoardReviewItems, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, mergeLogEvidenceByRoot, openPrViewSteps, openPrsWithPostedIdsSteps, priorStrikesFor, readQuestionsNdjson, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, syncBoardReviewOpenPrs, unmetFromLedger, usesUntaskedReviewMetadata } from "./lib/tick-read-worker.js";
 export { hashInstallInputs, installHashMarkerPath };
 
