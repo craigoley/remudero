@@ -638,6 +638,12 @@
       "grepHint": "panel-graph.ts comment forensics"
     },
     {
+      "path": "docs/forensics/pending-review-owner-unknown.md",
+      "title": "Classify stuck pending review holds by owner identity before choosing a remedy",
+      "summary": "The sweep gives the same wait reason for an incomplete owner record and an owner on another host.",
+      "grepHint": "Classify stuck pending review holds by owner identity before choosing a remedy"
+    },
+    {
       "path": "docs/forensics/plan-pr-emitter.md",
       "title": "Forensics — `src/lib/plan-pr-emitter.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/plan-pr-emitter.ts` when its",

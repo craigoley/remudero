@@ -57,7 +57,7 @@ test("W1-T11206: on the shipped manifest at test-slow-shard's own 35-minute ceil
   const fewer = plan(manifest, { testFiles, ceilingMs: tier.SLOW_TIER_JOB_CEILING_MS, headroom: tier.SLOW_TIER_HEADROOM });
   assert.equal(fewer.count, derived.count);
   const { slow } = tier.tierFiles(testFiles, manifest) as { slow: string[] };
-  const oneLess = (tier.balanceFilesByDuration(slow, manifest, derived.count - 1) as string[][])
+  const oneLess = (tier.balanceSlowFilesByDuration(slow, manifest, derived.count - 1) as string[][])
     .map((files) => tier.predictMakespanMs(files, manifest, tier.SLOW_TIER_WORKERS) as number);
   assert.ok(Math.max(...oneLess) > derived.budgetMs, "one shard fewer must not fit, or the count is not the smallest");
 });
