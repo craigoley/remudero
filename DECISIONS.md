@@ -3741,7 +3741,8 @@ direction.
 
 ## 2026-12-15 — W1-T14273: learning lookup retains its payload identity
 
-Status: decided — retain the existing local identity; no runtime change.
+**Chosen (RECOMMENDED, auto):** retain the existing local identity; no runtime change. The fleet
+worker that built W1-T14273 made this choice from the evidence below; no operator ruled on it.
 
 **W1-T11115-reuse:** do not substitute `learningContentIdentity` for `learningPayloadRevision`.
 The helper landed in [W1-T11115, PR #20041](https://github.com/craigoley/remudero/pull/20041)
