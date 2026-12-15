@@ -37,6 +37,7 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
+import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
 import { ciFailureLedgerEntry } from "../../lib/ci-friction-gardener.js";
@@ -3824,6 +3825,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     { unit: TASK_ARM_UNIT, epoch: SKILL_ARM_EPOCH },
   );
   let fixSkillSelectionLogged = false;
+  // Staged once per rung: a fix worker cannot read the state directory either, so a task naming ledger steps gets the
+  // same extract its build had (lib/ledger-evidence.ts).
+  let ledgerEvidenceBlock: string | undefined;
   const fixProofActions = (transcriptText: string, priorHeadSha: string) => {
     const amendProofs = (proofEvidence: ProofDiscriminationEvidence) => dispatchProofAmendmentWrite({
       prUrl: opts.prUrl, taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config, reviewBase: opts.reviewBase,
@@ -5690,6 +5694,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // At the first prompt assembly, as the implement lane does — emitted even at zero selection.
     if (!fixSkillSelectionLogged) deps.log("skills.selection", fixSkillSelection.observation);
     fixSkillSelectionLogged = true;
+    ledgerEvidenceBlock ??= await prepareLedgerEvidenceBlock(opts.task,
+      { stateDir: dirname(deps.ledgerPath), worktreePath: opts.worktreePath, nowMs: systemClock.now() }, deps.log);
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -5717,6 +5723,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             "alongside the declared scope above; the harness stages them. Every other path outside the declared scope " +
             "still follows its rule."]
         : []),
+      ...(ledgerEvidenceBlock ? ["", "# LEDGER EVIDENCE", ledgerEvidenceBlock] : []),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
