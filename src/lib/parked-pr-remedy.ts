@@ -41,6 +41,9 @@ export interface ParkedPrFacts {
   taskCriteria?: number;
   /** W1-T13046: the red checks a design hold covers. A red check cannot leave the task, so it is never split. */
   designHoldChecks?: readonly string[];
+  /** W1-T16958: this head's review verdict was already delivered, so the sweep's post-review arm dedups any re-post
+   *  (W1-T254) and a fix-on-pr that hands the pull request to review dispatches nothing. */
+  reviewDelivered?: boolean;
 }
 
 export interface ParkedPrDecision { remedy: ParkedPrRemedy; reason: string; inputCriteria: readonly ParkedPrCriterion[] }
@@ -64,7 +67,10 @@ export function parkedPrRemedy(facts: ParkedPrFacts, spent: readonly ParkedPrRem
   if (input.length === 0) {
     if (!left("fix-on-pr")) return undefined;
     const reason = fixable + facts.redChecks.length === 0
-      ? "nothing is unmet and nothing is red, so the stalled stage or review runs again on the pull request"
+      ? facts.reviewDelivered === true
+        ? "nothing is unmet and nothing is red, and this head's verdict was already delivered, so no review runs again " +
+          "on it; the pull request waits, and an unchanged head, body and red checks on the next pass leave no remedy (W1-T16958)"
+        : "nothing is unmet and nothing is red, so the stalled stage or review runs again on the pull request"
       : `a ${facts.isPlanFiling ? "plan-scoped" : "fix"} round acts on ${fixable} unmet criteria and ` +
         `${facts.redChecks.length} red checks on the pull request`;
     return { remedy: "fix-on-pr", reason, inputCriteria: [] };
@@ -978,7 +984,7 @@ export function designHoldCoverage(row: Record<string, unknown> | undefined): De
  * criterion as needing input. PURE apart from `host` reads.
  */
 export async function parkedPrFacts(pr: ParkedPrSubject, input: { redChecks: readonly string[]; designQuestion?: string;
-  designCoverage?: DesignHoldCoverage; fixModelOrder: readonly string[] }, ledger: readonly Record<string, unknown>[],
+  designCoverage?: DesignHoldCoverage; fixModelOrder: readonly string[]; reviewDelivered?: boolean }, ledger: readonly Record<string, unknown>[],
 host: Pick<ParkedPrHost, "readTaskShard">): Promise<ParkedPrFacts> {
   const coverage = input.designQuestion === undefined ? undefined : input.designCoverage;
   const unmet = pr.unmetCriteria.map(c => {
@@ -990,7 +996,8 @@ host: Pick<ParkedPrHost, "readTaskShard">): Promise<ParkedPrFacts> {
   const designHoldChecks = coverage === undefined ? [] : input.redChecks.filter(name => coverage.checks.includes(name));
   return { unmetCriteria: unmet, redChecks: input.redChecks, isPlanFiling: pr.isPlanFiling === true,
     ...(unmet.some(c => c.needsInput) ? { taskCriteria: await taskCriteriaCount(host, pr.taskId) } : {}),
-    ...(designHoldChecks.length > 0 ? { designHoldChecks } : {}) };
+    ...(designHoldChecks.length > 0 ? { designHoldChecks } : {}),
+    ...(input.reviewDelivered === true ? { reviewDelivered: true } : {}) };
 }
 
 /**
@@ -1026,7 +1033,11 @@ function parkedPrAnswer(remedy: ParkedPrRemedy, facts: ParkedPrFacts): Pick<Park
   }
   if (facts.isPlanFiling) return { disposition: "wait", blocker: "own-red" };
   if (facts.unmetCriteria.length > 0) return { disposition: "blocked-fixable", blocker: "review-failed" };
-  return facts.redChecks.length > 0 ? { disposition: "blocked-fixable", blocker: "own-red" }
+  if (facts.redChecks.length > 0) return { disposition: "blocked-fixable", blocker: "own-red" };
+  // W1-T16958: a review that would only be deduped is no lane to hand to. The answer is a wait, which W1-T13361 bounds:
+  // the next pass that finds this head, body and red checks unchanged takes the ladder's next remedy or opens one
+  // needs-human issue, instead of re-deciding a post-review that never acts.
+  return facts.reviewDelivered === true ? { disposition: "wait", blocker: "review-failed" }
     : { disposition: "post-review", blocker: "awaiting-review" };
 }
 
