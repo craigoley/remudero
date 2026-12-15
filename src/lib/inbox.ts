@@ -2653,6 +2653,17 @@ function draftPlaceholderViolations(
   return out;
 }
 
+function draftLedgerEvidenceViolations(task: import("./plan.js").Task): DraftLintViolation[] {
+  if (task.type !== "recon" || task.ledger_evidence !== undefined) return [];
+  const text = [task.title, task.design ?? "", ...(task.acceptance ?? []).map((criterion) => criterion.claim)].join("\n");
+  const readsLedger = /\b(?:ledger (?:rows?|union|window|archives?)|host ledger|openLedgerUnion|ledgerRowsFor)\b/i;
+  if (!readsLedger.test(text)) return [];
+  return [{ check: "draft-ledger-evidence-missing", severity: "block",
+    message: `${task.id}: this recon task measures host ledger rows but names none. A worker cannot read the state directory, ` +
+      "so add `ledger_evidence: {steps: [<exact ledger step names it counts>], window_days: <whole days>}`; the dispatch " +
+      "extracts those rows into the worker's checkout before it starts" }];
+}
+
 // W1-T5827: the executor's `grep:` split (review.ts DIALECT_GREP_PATH_RE) — the pattern is everything before the last
 // ` in <path>`, so `grep: "x" not found in f.md` greps for the literal `"x" not found`, which no file holds.
 /** A drafted `grep:` proof written as an absence can never pass: refuse it, drafts only. The patterns are
@@ -2923,6 +2934,7 @@ export function lintDraftedFragment(
     violations.push(...draftPlaceholderViolations(task, pathExists));
     violations.push(...draftAbsenceProofViolations(task));
     violations.push(...draftResolvingProofViolations(task, baseTestTitles));
+    violations.push(...draftLedgerEvidenceViolations(task));
     for (const path of task.files ?? []) {
       if (directory(path)) violations.push({ check: "draft-directory-files", severity: "block",
         message: `${task.id} files entry ${JSON.stringify(path)} is a directory${directoryGuidance}` });
