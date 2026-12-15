@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/flow-gardener-whole-file-hang-2026-11.md",
+      "title": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)",
+      "summary": "The cold whole-file run passed all 11 tests inside the worker sandbox. The historical hang was not reproduced at the audited HEAD.",
+      "grepHint": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only report over origin/main at `3cc9c5a1c5` (W1-T15610). It covers every task that",
