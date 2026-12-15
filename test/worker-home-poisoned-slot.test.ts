@@ -212,26 +212,44 @@ test("the usage probe reports a DISPLACED grant through its own failure sink, na
   }
 });
 
-test("a grant that genuinely CANNOT be created reports `failed`, distinct from `absent`", () => {
+/**
+ * W1-T16984: block the link's parent so `symlinkSync` into it fails for EVERY uid. A 0o500 mode does not stop root
+ * (cloud sessions run as uid 0), so where the host has /proc the parent is a symlink to a /proc directory in which no
+ * uid can create an entry; elsewhere (macOS, whose lanes never run as root) it keeps the 0o500 mode. Both are REAL
+ * errors from the kernel, never a stub. Returns the undo.
+ */
+function blockLinkParent(parent: string): () => void {
+  if (existsSync("/proc/self/fdinfo")) {
+    mkdirSync(dirname(parent), { recursive: true });
+    symlinkSync("/proc/self/fdinfo", parent);
+    return () => {};
+  }
+  mkdirSync(parent, { recursive: true });
+  chmodSync(parent, 0o500);
+  return () => chmodSync(parent, 0o700);
+}
+
+test("W1-T16984 criterion 1: a grant that genuinely CANNOT be created reports `failed`, distinct from `absent`, whoever runs it", () => {
   const root = mkdtempSync(join(tmpdir(), "worker-home-failed-"));
   const workerHome = join(root, "wh");
   const realHome = join(root, "real");
   const nested = playwrightCacheRelPath(); // a grant whose link sits one directory below HOME
   mkdirSync(join(realHome, nested), { recursive: true }); // the target EXISTS
-  // Lock the PARENT of the link path (not the home itself, or the rc writes fail first and the
-  // function throws before any grant is attempted). `symlinkSync` into it then fails for real —
-  // a REAL EACCES, never a stubbed error: a fabricated failure is indistinguishable from the
-  // thing under test, which is the whole defect one level up.
-  mkdirSync(join(workerHome, dirname(nested)), { recursive: true });
-  chmodSync(join(workerHome, dirname(nested)), 0o500);
+  // Block the PARENT of the link path (not the home itself, or the rc writes fail first and the
+  // function throws before any grant is attempted). `symlinkSync` into it then fails for real.
+  const parent = join(workerHome, dirname(nested));
+  const unblock = blockLinkParent(parent);
   try {
+    assert.throws(() => symlinkSync(join(realHome, nested), join(parent, "probe")),
+      "the block holds for this uid, so the outcome below is the function's, not the fixture's");
     const plan = materializeWorkerHome({ workerHome, realHome, platform: "linux" });
     const outcome = plan.outcomes?.find((o) => o.relFrom === nested);
     assert.equal(outcome?.state, "failed", "the target EXISTS and we could not reach it — a loss, not an option");
     assert.ok(outcome?.reason, "carrying the error's own message, never a guess");
     assert.notEqual(outcome?.state, "absent", "and never conflated with the silent optional-grant skip");
   } finally {
-    chmodSync(join(workerHome, dirname(nested)), 0o700);
+    unblock();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
