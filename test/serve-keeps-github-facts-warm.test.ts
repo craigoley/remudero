@@ -68,12 +68,21 @@ function serveDeps(root: string, github: GitHub, refreshMs: number, log?: ServeD
   };
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 20_000): Promise<void> {
+async function waitFor<T>(probe: () => T | false | undefined, timeoutMs = 20_000): Promise<T> {
   const deadline = performance.now() + timeoutMs;
-  while (!predicate()) {
+  for (;;) {
+    const result = probe();
+    if (result !== false && result !== undefined) return result;
     if (performance.now() >= deadline) throw new Error("condition never became true");
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
+}
+
+function waitForSettledWalk(github: Pick<GitHub, "warmTelemetry">, minSeq: number): Promise<WarmRefreshOutcome> {
+  return waitFor(() => {
+    const last = github.warmTelemetry?.().last;
+    return last && last.seq >= minSeq ? last : undefined;
+  });
 }
 
 function spendAt(remaining: number, nowMs: number, calls = 18, limit = 15_000, resetInMs = HOUR_MS / 2): RefreshSpend[] {
@@ -157,11 +166,10 @@ test("serve keeps github facts fresh with zero readers when quota is healthy", a
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     // The pacer tests drive the cadence with a manual clock. Here the real worker and shell
     // fixture run under CI scheduling, so wait for completed walks before checking the cache.
-    await waitFor(() => (github.warmTelemetry?.().last?.seq ?? 0) >= 4);
-    const last = github.warmTelemetry?.().last;
-    assert.equal(last?.failed, false, "the background walk succeeds with zero readers");
+    const last = await waitForSettledWalk(github, 4);
+    assert.equal(last.failed, false, "the background walk succeeds with zero readers");
     assert.equal(github.factsStale?.(), false, "the background walk leaves fresh facts in the cache");
-    const spend = last?.spend[0];
+    const spend = last.spend[0];
     assert.equal(spend?.reading?.remaining, 14_000, "each walk records the quota reading its own metered calls carried");
     assert.ok((spend?.calls ?? 0) >= 3, `each walk records the calls it made, got ${spend?.calls}`);
   } finally {
@@ -173,6 +181,28 @@ test("serve keeps github facts fresh with zero readers when quota is healthy", a
   assert.equal(rollups.length, 1, "closing serve flushes exactly one counted rollup row");
   assert.ok(Number(rollups[0][1]?.refreshes) >= 4, "the rollup counts every refresh");
   assert.equal(rows.filter(([step]) => step.startsWith("github.keep_warm") && step !== "github.keep_warm.rollup").length, 0, "no row per refresh or per call");
+});
+
+test("W1-T16114 pins the cause of the intermittent failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ttlMs = 2_000;
+  const third: WarmRefreshOutcome = { seq: 3, settledAtMs: 3 * ttlMs, durationMs: 100, spend: [], rateLimited: false, failed: false };
+  let telemetry: WarmRefreshTelemetry = { last: third, inFlight: true };
+  let observed: WarmRefreshOutcome | undefined;
+  const waiting = waitForSettledWalk({ warmTelemetry: () => telemetry }, 4).then((outcome) => {
+    observed = outcome;
+  });
+
+  // Force the old observation window to end before the fourth worker result arrives.
+  t.mock.timers.tick(4 * ttlMs);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(observed, undefined, "three settled walks and a fourth in flight must keep the test waiting");
+
+  const fourth = { ...third, seq: 4, settledAtMs: 4 * ttlMs + 15 };
+  telemetry = { last: fourth, inFlight: false };
+  t.mock.timers.tick(15);
+  await waiting;
+  assert.equal(observed, fourth, "the test observes the fourth walk's completed result");
 });
 
 test("the refresh cadence falls as headroom falls and pauses near exhaustion", () => {
