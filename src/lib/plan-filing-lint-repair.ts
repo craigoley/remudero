@@ -19,9 +19,11 @@ import type { PlanLintOutcome } from "./review.js";
 /** The ledger step a repair attempt writes, once per pull request head. */
 export const PLAN_LINT_REPAIR_STEP = "sweep.plan_lint_repair";
 
-/** True when a repair already ran for this pull request head: the sweep's once-per-head bound. */
+/** True when a repair already ran for this pull request head, or this head IS a repair's push: one repair per filing
+ *  lineage, so a repaired head whose review fails again escalates instead of being repaired a second time. */
 export function planLintRepairTriedAtHead(rows: ReadonlyArray<Record<string, unknown>>, prNumber: number, headSha: string): boolean {
-  return rows.some((row) => row.step === PLAN_LINT_REPAIR_STEP && row.pr_number === prNumber && row.head_sha === headSha);
+  return rows.some((row) => row.step === PLAN_LINT_REPAIR_STEP && row.pr_number === prNumber &&
+    (row.head_sha === headSha || row.pushed_head_sha === headSha));
 }
 
 /** The expand planner's own filing heads (`run-PLAN-expand-<ms>`, `run-PLAN-<mode>-<ms>`). */

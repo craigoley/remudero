@@ -95,6 +95,11 @@ test("W1-T17000 criterion 2: a second pass on the same head dispatches no second
   await runSweep([filing, peer], pushedDeps.deps, DEFAULT_SWEEP_POLICY);
   await runSweep([filing, peer], pushedDeps.deps, DEFAULT_SWEEP_POLICY);
   assert.deepEqual(pushedDeps.calls, [filing.prNumber], "one repair per observed head");
+  // The head the repair pushed fails its review again: no second repair, and origin/main's escalation path holds.
+  await runSweep([{ ...filing, headSha: REPAIRED }, peer], pushedDeps.deps, DEFAULT_SWEEP_POLICY);
+  assert.deepEqual(pushedDeps.calls, [filing.prNumber], "a repair's own push is never repaired again");
+  assert.equal(pushedDeps.disposed()?.disposition, "blocked-ambiguous");
+  assert.match(String(pushedDeps.disposed()?.reason), /criteria unrecoverable/);
 
   const unchanged = sweepDeps(() => ({ outcome: "declined", reason: "draft repair changed no shard", checks: [BARE] }));
   for (let pass = 0; pass < 2; pass++) await runSweep([filing, peer], unchanged.deps, DEFAULT_SWEEP_POLICY);
