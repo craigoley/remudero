@@ -776,6 +776,12 @@
       "grepHint": "status-board.ts comment forensics"
     },
     {
+      "path": "docs/forensics/status-projection-merge-evidence.md",
+      "title": "Merged-task projection and dependency evidence",
+      "summary": "The task runner gates prerequisites on merge credit and uses the same projection to build prerequisite context for workers.",
+      "grepHint": "Merged-task projection and dependency evidence"
+    },
+    {
       "path": "docs/forensics/status.md",
       "title": "status.ts comment forensics",
       "summary": "The measured forensics, incidents and design arguments that were removed from `src/lib/status.ts` when its comments were compacted to the plain-language standa…",
