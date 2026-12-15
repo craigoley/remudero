@@ -1001,6 +1001,17 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(crossProviderReview);
   }
+  // W1-T16231: coverage run 47653127259 missed the staleness clock scan and its retry did not recover.
+  // Keep its regression suite selected for each recorded review-path edge.
+  const stalenessClockScan = suitePath("test/ci/gates/every-fixture-the-staleness-scan-listed-ages-from-the-clock.test.ts");
+  const stalenessClockScanEdges = [
+    "src/cli/commands/review.ts",
+    "src/lib/review.ts",
+    suitePath("test/review/a-review-the-reclaim-aborted-posts-no-pending-and-stops-its-proofs.test.ts"),
+  ];
+  if (input.files.has(stalenessClockScan) && stalenessClockScanEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(stalenessClockScan);
+  }
   // W1-T15753: coverage run 46850988584 recorded a floor miss that its retry did not recover.
   // The importer-map census reads these inputs as a group, including package import aliases.
   const mutationImporterMap = suitePath("test/ci/gates/the-mutation-importer-map-sees-package-import-aliases.test.ts");

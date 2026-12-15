@@ -61,6 +61,58 @@ const issueGardenEdges = [
   flowGardenSuite,
 ] as const;
 
+const stalenessClockScanSuite = "test/ci/gates/every-fixture-the-staleness-scan-listed-ages-from-the-clock.test.ts";
+const stalenessClockScanEdges = [
+  "src/cli/commands/review.ts",
+  "src/lib/review.ts",
+  "test/review/a-review-the-reclaim-aborted-posts-no-pending-and-stops-its-proofs.test.ts",
+] as const;
+
+function stalenessClockScanInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [stalenessClockScanSuite, ...stalenessClockScanEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16231: the selector covers the recorded suite for every recorded edge", () => {
+  const input = stalenessClockScanInput();
+  for (const edge of stalenessClockScanEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(stalenessClockScanSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(stalenessClockScanSuite), `${edge}: narrow`);
+  }
+});
+
+test("W1-T16231: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = stalenessClockScanInput();
+  for (const edge of stalenessClockScanEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.deepEqual(shadowRecord(selection, [stalenessClockScanSuite], {
+      [stalenessClockScanSuite]: "failed",
+    }).failures, [{
+      file: stalenessClockScanSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T16231: the selector still selects every suite it selected before the repair", () => {
+  const input = stalenessClockScanInput();
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(stalenessClockScanSuite);
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, stalenessClockScanSuite])].sort();
+  for (const edge of stalenessClockScanEdges) {
+    const prior = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(after.fullRun, false, edge);
+    assert.deepEqual(after.suites, withTarget(prior.suites), `${edge}: floor preserved`);
+    assert.ok(prior.narrow, edge);
+    assert.deepEqual(after.narrow, withTarget(prior.narrow), `${edge}: narrow preserved`);
+  }
+});
+
 function issueGardenInput(): AffectedSuitesInput {
   const files = new Map([issueGardenSuite, ...issueGardenEdges].map((path) => [
     path, readFileSync(join(REPO_ROOT, path), "utf8"),
