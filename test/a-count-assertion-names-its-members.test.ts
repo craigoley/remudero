@@ -193,8 +193,17 @@ function unsafeCountAssertions(rawSource: string, file: string, opts: { requireS
   return out;
 }
 
+/** A rule suite running beside this one copies the repo into a test/mutants-XXXXXX/ shadow (14,603 files on
+ *  2026-12-15) and removes it when done, so the untracked listing passed execFileSync's 1 MiB default and
+ *  every PR's rule-checks failed with ENOBUFS; with the buffer raised, the shadow's own .test.ts files,
+ *  written after the listing ran, were counted as tracked. Like every other walker of test/, this one skips
+ *  `mutants-*` (#15177), and both listings take the 64 MiB cap the repo's other git listings use: the
+ *  tracked listing alone is ~0.9 MiB. */
+const LISTING_BUFFER_BYTES = 1 << 26;
+const isMutantShadow = (name: string) => name.startsWith("mutants-");
+
 function trackedTestFiles(root: string): string[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8" });
+  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES });
   return listing
     .split("\n")
     .filter(Boolean)
@@ -204,12 +213,18 @@ function trackedTestFiles(root: string): string[] {
 function independentlyCountTests(root: string): number {
   // Filesystem traversal is independent of the index listing under test. Remove untracked
   // files (including ignored scratch) to compare the same tracked-file population.
-  const untracked = new Set(execFileSync("git", ["-C", root, "ls-files", "--others", "-z", "--", "test"],
-    { encoding: "utf8" }).split("\0"));
-  return readdirSync(join(root, "test"), { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
-    .filter((entry) => !untracked.has(join(entry.parentPath, entry.name).slice(root.length + 1).split("\\").join("/")))
-    .length;
+  const untracked = new Set(execFileSync("git", ["-C", root, "ls-files", "--others", "-z", "--", "test", ":(exclude)test/mutants-*"],
+    { encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES }).split("\0"));
+  let count = 0;
+  const queue = ["test"];
+  for (let dir = queue.shift(); dir !== undefined; dir = queue.shift()) {
+    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+      const rel = `${dir}/${entry.name}`;
+      if (entry.isDirectory() && !isMutantShadow(entry.name)) queue.push(rel);
+      else if (entry.isFile() && entry.name.endsWith(".test.ts") && !untracked.has(rel)) count += 1;
+    }
+  }
+  return count;
 }
 
 function scanRepo(root: string, files: string[]): UnsafeCountAssertion[] {
