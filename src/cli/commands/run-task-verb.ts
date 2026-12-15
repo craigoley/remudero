@@ -84,7 +84,7 @@ import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, seal
 import { runProspectiveAaPair } from "../../lib/benchmark-aa-prospective.js";
 import { parseSelfForecast, SELF_FORECAST_REPORT_CONTRACT } from "../../lib/self-forecast.js";
 import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
-import { releasedTaskIds, assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath } from "../../lib/plan.js";
+import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
 import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
