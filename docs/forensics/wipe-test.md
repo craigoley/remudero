@@ -243,6 +243,11 @@ against the real `index` — design (ii): the mapping is many-to-many (one path 
 select two shards at once), so this is always the real lookup's output, never a
 count of the paths that were picked.
 
+A generated wipe-test subject has no entry in `plan/tasks.yaml`; its record is the
+clone-local shard written by `materializeGeneratedSubject` at
+`plan/tasks.d/<id>.yaml`. That shard exists in the cloned repository only, so it is
+never a durable brief path: a worker brief must not cite it as a durable record path.
+
 ## isolatingPathsByShard
 
 ### Base lines 411-415 — One literal path per…

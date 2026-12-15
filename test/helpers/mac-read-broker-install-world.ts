@@ -22,26 +22,72 @@ export const MAC_BROKER_LABEL = "com.remudero.gh-read-broker";
  *  line per stop (the last line serves every later stop); `never` keeps it listed for good. Absent: a stop is instant. */
 export const STOP_TAKES_POLLS = "stop-takes-polls";
 
+/** In the stub's state directory (W1-T13841), each absent by default. */
+export const WORLD = {
+  /** Nobody is logged in at the screen: launchd has no gui/ domain. */
+  noGuiDomain: "no-gui-domain",
+  /** The text of a permission refusal: every start in user/ is answered with it. */
+  startRefused: "start-refused",
+  /** The label of a root job launchd lists in its system domain. */
+  bootLoader: "boot-loader",
+  /** A broker somebody started by hand answers on the socket. */
+  handBroker: "hand-broker",
+  /** That broker does not stop when it is asked to. */
+  handBrokerStays: "hand-broker-stays",
+  /** A broker is started by hand just as launchd starts the agent. */
+  handBrokerReturns: "hand-broker-returns",
+  /** Whatever broker runs beats but answers nothing on its socket. */
+  socketSilent: "socket-silent",
+} as const;
+
 const LAUNCHCTL_STUB = `#!/bin/bash
 # Stands in for launchd. Records each call; on bootstrap it notes which copies exist at that moment, then
 # runs the agent file's program once, as launchd would start it.
 # W1-T13171: it also keeps whether launchd LISTS the service, which is what \`launchctl print\` answers and what
 # decides a bootstrap. On the real one a bootout returns before the service is gone, and a bootstrap while it
 # is still listed fails with "5: Input/output error" (measured on the operator Mac, 2026-11-16).
-#   loaded   the service was bootstrapped and not stopped since.
+#   loaded   the domains the service was bootstrapped into and not stopped in since, one per line.
 #   going    it was stopped and is still listed: the number of \`print\` calls it stays listed for, or "never".
+#            (going.gui is the same for an agent in gui/.)
+# W1-T13841: gui/<uid> and user/<uid> are two domains. gui/ is there only while somebody is logged in at the
+# screen, and user/ takes only an agent file that declares the Background session. The texts and exit codes are
+# the operator Mac's (2026-11-19, 2026-12-15). Every call is in all-calls. \`calls\` leaves out the questions
+# that install added: stops and looks in gui/, looks at a service that is loaded, and the system domain.
 state="$STUB_STATE"
-printf '%s\\n' "$*" >> "$state/calls"
+label="\${2##*/}"
+domain="\${2:-}"
+case "\${1:-}" in print|bootout) domain="\${2%/*}" ;; esac
+going="$state/going"
+case "$domain" in gui/*) going="$state/going.gui" ;; esac
+loaded_here() { [ -f "$state/loaded" ] && grep -Fxq "$domain" "$state/loaded"; }
+printf '%s\\n' "$*" >> "$state/all-calls"
+case "\${1:-} $domain" in
+  'print gui/'*|'bootout gui/'*|'print system') ;;
+  'print '*) loaded_here || printf '%s\\n' "$*" >> "$state/calls" ;;
+  *) printf '%s\\n' "$*" >> "$state/calls" ;;
+esac
+if [ -f "$state/${WORLD.noGuiDomain}" ]; then
+  case "\${1:-} $domain" in
+    'print-disabled gui/'*) echo 'Could not print cache: 125: Domain does not support specified action' >&2; exit 125 ;;
+    'print gui/'*) echo 'Could not print domain: 125: Domain does not support specified action' >&2; exit 125 ;;
+    'bootout gui/'*) echo 'Boot-out failed: 125: Domain does not support specified action' >&2; exit 125 ;;
+    'bootstrap gui/'*) echo 'Bootstrap failed: 125: Domain does not support specified action' >&2; exit 125 ;;
+  esac
+fi
+new_pid() { echo $(( $(cat "$state/pid" 2>/dev/null || echo 700) + 1 )) > "$state/pid"; }
 case "\${1:-}" in
   print-disabled)
     [ ! -f "$state/disabled" ] || cat "$state/disabled"
     exit 0 ;;
   bootout)
     # Always returns at once. Without ${STOP_TAKES_POLLS} the service is gone at once too.
-    if [ -f "$state/loaded" ]; then
-      rm -f "$state/loaded"
+    if loaded_here; then
+      grep -Fxv "$domain" "$state/loaded" > "$state/loaded.next"
+      mv -f "$state/loaded.next" "$state/loaded"
+      [ -s "$state/loaded" ] || rm -f "$state/loaded"
+      rm -f "$state/launchd-broker"
       if [ -f "$state/${STOP_TAKES_POLLS}" ]; then
-        sed -n '1p' "$state/${STOP_TAKES_POLLS}" > "$state/going"
+        sed -n '1p' "$state/${STOP_TAKES_POLLS}" > "$going"
         if [ -n "$(sed -n '2p' "$state/${STOP_TAKES_POLLS}")" ]; then
           sed '1d' "$state/${STOP_TAKES_POLLS}" > "$state/${STOP_TAKES_POLLS}.next"
           mv -f "$state/${STOP_TAKES_POLLS}.next" "$state/${STOP_TAKES_POLLS}"
@@ -50,23 +96,49 @@ case "\${1:-}" in
     fi
     exit 0 ;;
   print)
-    [ ! -f "$state/loaded" ] || exit 0
-    if [ -f "$state/going" ]; then
-      left="$(cat "$state/going")"
-      [ "$left" != never ] || exit 0
-      if [ "$left" -gt 0 ]; then printf '%s\\n' "$(( left - 1 ))" > "$state/going"; exit 0; fi
-      rm -f "$state/going"
+    if [ "$domain" = system ]; then
+      if [ -f "$state/${WORLD.bootLoader}" ] && [ "$(cat "$state/${WORLD.bootLoader}")" = "$label" ]; then
+        printf 'system/%s = {\\n\\ttype = LaunchDaemon\\n\\tstate = not running\\n}\\n' "$label"
+        exit 0
+      fi
+      printf 'Bad request.\\nCould not find service "%s" in domain for system\\n' "$label" >&2
+      exit 113
     fi
-    echo "Could not find service \\"\${2##*/}\\" in domain for user gui" >&2
+    if loaded_here; then
+      # KeepAlive: a program that exits is started again, so whoever looks later finds another pid.
+      [ -f "$state/launchd-broker" ] || new_pid
+      printf '%s = {\\n\\tactive count = 1\\n\\ttype = LaunchAgent\\n\\tstate = running\\n\\n\\tdomain = %s\\n\\truns = 1\\n\\tpid = %s\\n\\n\\tspawn type = daemon (3)\\n\\tresource coalition = {\\n\\t\\tstate = active\\n\\t}\\n}\\n' "$2" "$domain" "$(cat "$state/pid")"
+      exit 0
+    fi
+    if [ -f "$going" ]; then
+      left="$(cat "$going")"
+      [ "$left" != never ] || exit 0
+      if [ "$left" -gt 0 ]; then printf '%s\\n' "$(( left - 1 ))" > "$going"; exit 0; fi
+      rm -f "$going"
+    fi
+    printf 'Bad request.\\nCould not find service "%s" in domain for %s\\n' "$label" "$(printf '%s' "$domain" | sed -e 's,^gui/,user gui: ,' -e 's,^user/,uid: ,')" >&2
     exit 113 ;;
   bootstrap)
     nth="$(grep -c '^bootstrap ' "$state/calls")"
     ls -A "$HOME/Library/Application Support/remudero/gh-read-broker" > "$state/copies-at-bootstrap.$nth" 2>/dev/null
     # A service launchd still lists cannot be started: only a \`print\` that failed has cleared "going".
-    if [ -f "$state/bootstrap-fails" ] || [ -f "$state/loaded" ] || [ -f "$state/going" ]; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi
-    : > "$state/loaded"
+    if [ -f "$state/bootstrap-fails" ] || loaded_here || [ -f "$going" ]; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi
+    case "$domain" in user/*)
+      if [ -f "$state/${WORLD.startRefused}" ]; then cat "$state/${WORLD.startRefused}" >&2; exit 1; fi
+      # An agent file that names no session is an Aqua agent: the user domain is a Background session.
+      if ! grep -A 3 '<key>LimitLoadToSessionType</key>' "$3" | grep -q '<string>Background</string>'; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi ;;
+    esac
+    printf '%s\\n' "$domain" >> "$state/loaded"
+    new_pid
+    if [ -f "$state/${WORLD.handBrokerReturns}" ]; then mv "$state/${WORLD.handBrokerReturns}" "$state/${WORLD.handBroker}"; fi
+    if [ -f "$state/${WORLD.handBroker}" ]; then
+      # A broker started by hand goes on beating while launchd's own is refused.
+      mkdir -p "$HOME/.cache/remudero/gh-broker"
+      printf '${GH_BROKER_HEARTBEAT_INTERVAL_S}\\n' > "$HOME/.cache/remudero/gh-broker/heartbeat.tmp"
+      mv -f "$HOME/.cache/remudero/gh-broker/heartbeat.tmp" "$HOME/.cache/remudero/gh-broker/heartbeat"
+    fi
     program="$(sed -n '/<key>ProgramArguments<\\/key>/,/<\\/array>/p' "$3" | sed -n 's/.*<string>\\(.*\\)<\\/string>.*/\\1/p' | sed -n '1p')"
-    "$program" gh-broker serve >> "$state/agent.out" 2>&1 || true
+    if "$program" gh-broker serve >> "$state/agent.out" 2>&1; then : > "$state/launchd-broker"; fi
     exit 0 ;;
 esac
 exit 0
@@ -80,10 +152,25 @@ exec "$DIR/node_modules/.bin/tsx" "$DIR/src/run-task.ts" "$@"
 
 // Stands in for tsx running the broker: it needs the policy file the real CLI reads as it loads, refuses an
 // entry marked BROKEN, and writes the heartbeat the way the broker does (a new file renamed into place).
+// W1-T13841: `status` and `stop` answer from this world's state alone, so no socket is ever opened: a broker
+// answers while launchd's is up or one was started by hand, and `serve` refuses while that one holds the socket.
 const FIXTURE_TSX = `#!/bin/bash
 entry="$1"
 root="$(cd -P "$(dirname "$entry")/.." && pwd -P)"
-[ "\${2:-} \${3:-}" = "gh-broker serve" ] || exit 64
+hand="$STUB_STATE/${WORLD.handBroker}"
+case "\${2:-} \${3:-}" in
+  "gh-broker serve") ;;
+  "gh-broker status")
+    [ ! -f "$STUB_STATE/${WORLD.socketSilent}" ] || exit 1
+    if [ -f "$hand" ] || [ -f "$STUB_STATE/launchd-broker" ]; then echo '{ "type": "status" }'; exit 0; fi
+    echo "gh-broker: not running (no live heartbeat)"; exit 1 ;;
+  "gh-broker stop")
+    printf '%s\\n' "$root" >> "$STUB_STATE/stop-asked-from"
+    if [ -f "$hand" ] && [ ! -f "$STUB_STATE/${WORLD.handBrokerStays}" ]; then rm -f "$hand" "$HOME/.cache/remudero/gh-broker/heartbeat"; fi
+    echo '{ "type": "stopped" }'; exit 0 ;;
+  *) exit 64 ;;
+esac
+if [ -f "$hand" ]; then echo "gh-broker: a broker is already serving" >&2; exit 1; fi
 [ -f "$root/plan/policy.yaml" ] || { echo "no policy file in $root" >&2; exit 1; }
 if grep -q BROKEN "$entry"; then echo "the broker cannot start" >&2; exit 1; fi
 mkdir -p "$HOME/.cache/remudero/gh-broker"
@@ -121,6 +208,8 @@ export function brokerInstallWorld(t: TestContext): BrokerInstallWorld {
   const state = join(root, "stub");
   for (const dir of [home, bin, state]) mkdirSync(dir);
   executable(join(bin, "launchctl"), LAUNCHCTL_STUB);
+  // No suite may reach the real one: a call is recorded and refused.
+  executable(join(bin, "sudo"), `#!/bin/bash\nprintf '%s\\n' "$*" >> "$STUB_STATE/sudo-calls"\nexit 1\n`);
   executable(join(bin, "codex"), "#!/bin/bash\necho 'codex-cli 0.0.0-fixture'\n");
   if (process.platform !== "darwin") {
     // The pace directory's ACL calls are BSD forms (`chmod +a`, `ls -lde`). Off a Mac two shims keep that
@@ -199,7 +288,12 @@ export function agentProgram(w: BrokerInstallWorld): string {
 }
 
 export const fileLines = (path: string): string[] => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []);
+/** The calls that read the disabled list, stop or start the agent, or look whether a stopped one is gone from user/. */
 export const launchctlCalls = (w: BrokerInstallWorld): string[] => fileLines(join(w.state, "calls"));
+/** Every call, in order, with nothing left out. */
+export const allLaunchctlCalls = (w: BrokerInstallWorld): string[] => fileLines(join(w.state, "all-calls"));
+/** The domains launchd lists the agent in now. */
+export const loadedDomains = (w: BrokerInstallWorld): string[] => fileLines(join(w.state, "loaded"));
 /** The copy the stub broker last served from, as launchd would have started it. */
 export const lastServedFrom = (w: BrokerInstallWorld): string | undefined => fileLines(join(w.state, "served-from")).at(-1);
 

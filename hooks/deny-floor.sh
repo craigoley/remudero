@@ -1705,6 +1705,20 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
             gh_down_detail="its last heartbeat was $gh_down_for ago"
             if [ ! -f "$gh_broker_dir/heartbeat" ]; then gh_down_detail="no heartbeat was ever written"; fi
             printf '  The read broker installed for this account is DOWN: %s, so every session shares this floor. Restore it: bash %s\n' "$gh_down_detail" "$gh_installer" >&2
+            # W1-T13841: which start works without a GUI login is read off the agent file, never asked of launchd.
+            gh_agent="${HOME:-}/Library/LaunchAgents/com.remudero.gh-read-broker.plist"
+            if [ -f "$gh_agent" ]; then
+              # Read as one line without comments: plutil writes a key and its value on two.
+              if awk '{ t = t $0 " " }
+              END {
+                while ((i = index(t, "<!--")) > 0) { r = substr(t, i); j = index(r, "-->"); t = substr(t, 1, i - 1) (j > 0 ? substr(r, j + 3) : "") }
+                exit (t ~ /<key>LimitLoadToSessionType<\/key>[ \t\r]*(<array>([ \t\r]*<string>[A-Za-z]*<\/string>)*[ \t\r]*)?<string>Background<\/string>/) ? 0 : 1
+              }' "$gh_agent" 2>/dev/null; then
+                printf '  No GUI login is needed: launchctl bootstrap user/%s %s\n' "$(id -u)" "$gh_agent" >&2
+              else
+                printf '  Its agent loads only at a GUI login (%s declares no Background session); the installer rewrites it to load without one.\n' "$gh_agent" >&2
+              fi
+            fi
           fi
           exit 2
         fi
