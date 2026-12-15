@@ -1587,6 +1587,8 @@ export function readOpsScopeForReview(taskId: string, mergeBase: string, root: s
 
 /** W1-T16871: the replay class's refusal for a FAIL {@link unsandboxedProofFailWithheld} keeps off GitHub. */
 export const UNSANDBOXED_PROOF_FAIL_REFUSAL = "unsandboxed-proof-fail-off-linux";
+/** W1-T16992: the replay class's refusal for a lint-unrun FAIL {@link lintUnrunFailYieldsToStandingVerdict} keeps off GitHub. */
+export const LINT_UNRUN_FAIL_YIELDED = "lint-unrun-fail-yielded-to-standing-verdict";
 
 /** W1-T16871: why a review on a non-Linux host withholds `verdict`, or undefined when it publishes as before. Off Linux
  *  a proof runs outside the bwrap sandbox ({@link ReviewVerdict.proofSandboxDegraded}), where a host difference such as
@@ -1600,6 +1602,58 @@ export function unsandboxedProofFailWithheld(
   if (failed === 0) return undefined;
   return `FAIL not posted from this ${platform} host: ${failed} unmet criterion proof(s) failed outside the proof sandbox; ` +
     "the Linux review judges this head";
+}
+
+/** W1-T16992: the newest terminal `remudero-review` status at a head, with the run and input its writer marker names. */
+export interface StandingReviewTerminal { state: "success" | "failure"; runId?: string; inputDigest?: string }
+
+/** W1-T16992 — A LINT THAT COULD NOT RUN IS NOT A JUDGEMENT. Site #350 (12-13): a plan run reviewing its own PR could not
+ *  start its lint child and posted "lint-plan could not run" 56 s after another run's PASS on the same head and input, and
+ *  the PR sat on that FAIL; on #377 the same post hid a real lint FAIL's reason. Why this run withholds `verdict`, or
+ *  undefined when it posts as before: only a plan-only FAIL whose every criterion is met and whose own lint did not run
+ *  (and was not aborted) yields, and only to another run's terminal verdict on this head and input. With no such
+ *  verdict, or one this run cannot read, the FAIL posts: the lint gate stays closed. */
+export function lintUnrunFailYieldsToStandingVerdict(
+  verdict: Pick<ReviewVerdict, "state" | "planOnly" | "criteria">, planLint: PlanLintOutcome | undefined,
+  writer: { runId: string; inputDigest?: string }, standing: StandingReviewTerminal | undefined,
+): string | undefined {
+  if (!lintUnrunFailMayYield(verdict, planLint) || planLint === undefined || planLint.ran) return undefined;
+  if (standing === undefined || standing.runId === undefined || standing.runId === writer.runId) return undefined;
+  if (writer.inputDigest === undefined || standing.inputDigest !== writer.inputDigest) return undefined;
+  return `FAIL not posted: this run's plan lint could not run (${planLint.reason}); run ${standing.runId}'s ` +
+    `${standing.state} on the same head and input stands`;
+}
+
+/** W1-T16992: the verdict shape that may yield at all, so no other verdict reads GitHub for it. */
+export function lintUnrunFailMayYield(verdict: Pick<ReviewVerdict, "state" | "planOnly" | "criteria">,
+  planLint: PlanLintOutcome | undefined): boolean {
+  return verdict.state === "failure" && verdict.planOnly && planLint !== undefined && !planLint.ran && planLint.aborted !== true &&
+    verdict.criteria.every((criterion) => criterion.met);
+}
+
+/** W1-T16992: {@link StandingReviewTerminal} from GitHub; undefined when there is none or any read fails. The writer is
+ *  the newest review at the head carrying a writer marker ({@link reviewWriterMarker}). */
+export async function readStandingReviewTerminal(owner: string, repo: string, prUrl: string, headSha: string,
+  readJson: (args: string[], options: { fresh: true }) => unknown | Promise<unknown> =
+    (args, options) => ghJsonAsync(args, undefined, undefined, options)): Promise<StandingReviewTerminal | undefined> {
+  try {
+    const field = (row: unknown, key: string): unknown => (row as Record<string, unknown> | null)?.[key];
+    const statuses = await readReviewHistoryPages(readJson, `repos/${owner}/${repo}/commits/${headSha}/statuses`);
+    const terminal = statuses.find((row) => field(row, "context") === REVIEW_CONTEXT && String(field(row, "state")).toLowerCase() !== "pending");
+    const state = String(field(terminal, "state") ?? "").toLowerCase();
+    if (state !== "success" && state !== "failure") return undefined;
+    const number = /\/pull\/([1-9]\d*)\/?$/.exec(prUrl)?.[1];
+    if (number === undefined) return undefined;
+    const reviews = await readReviewHistoryPages(readJson, `repos/${owner}/${repo}/pulls/${number}/reviews`);
+    const marked = reviews.filter((row) => field(row, "commit_id") === headSha && REVIEW_WRITER_MARKER.test(String(field(row, "body") ?? "")))
+      .sort((a, b) => String(field(a, "submitted_at") ?? "").localeCompare(String(field(b, "submitted_at") ?? "")));
+    const marker = REVIEW_WRITER_MARKER.exec(String(field(marked.at(-1), "body") ?? ""));
+    const named = (value: string | undefined): string | undefined => value === undefined || value === "none" ? undefined : value;
+    const runId = named(marker?.[1]), inputDigest = named(marker?.[2]);
+    return { state, ...(runId ? { runId } : {}), ...(inputDigest ? { inputDigest } : {}) };
+  } catch {
+    return undefined; // deliberate: an unreadable history yields to nothing, so the FAIL posts as before
+  }
 }
 
 /** W1-T14974: an ops task's files: at the PR merge base, through the gate's shared catalog reader
@@ -1644,6 +1698,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   readReviewReuseFacts?: () => ReviewReuseFacts | undefined;
   /** Shared GitHub status/review history; injected so review tests never contact the network. */
   readReviewStatusHistory?: ReviewStatusHistoryReader;
+  /** W1-T16992: the standing terminal verdict a lint-unrun plan-only FAIL yields to; injected so tests never contact the network. */
+  readStandingReviewTerminal?: typeof readStandingReviewTerminal;
   /** Creation time from the PR view, when the caller already has it. */
   prCreatedAt?: string;
   report: string;
@@ -2865,6 +2921,21 @@ export async function runReview(host: ReviewCommandHost, args: {
     reportPhase("posted");
     say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${unsandboxedFail}`);
     return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: unsandboxedFail, reviewDecisionDigest: decisionDigest,
+      decisionDisposition, evaluatorProvenance };
+  }
+  // W1-T16992: a plan-only FAIL whose own lint could not run yields to another run's terminal verdict on this head and
+  // input, before any arm is withdrawn. Read only for that shape, so every other verdict posts exactly as before.
+  const lintUnrunYield = !lintUnrunFailMayYield(verdict, planLint) ? undefined
+    : lintUnrunFailYieldsToStandingVerdict(verdict, planLint, { runId: args.runId, inputDigest },
+      await (args.readStandingReviewTerminal ?? readStandingReviewTerminal)(owner, repo, prUrl, headSha));
+  if (lintUnrunYield !== undefined) {
+    replayInput = { ...replayInput, publication_refusal: LINT_UNRUN_FAIL_YIELDED };
+    recordReplay(classifyReviewOutcome(replayInput));
+    log("review.post_refused", { pr_url: prUrl, head_sha: headSha, attempted_state: verdict.state, reason: lintUnrunYield,
+      ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}) });
+    reportPhase("posted");
+    say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${lintUnrunYield}`);
+    return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: lintUnrunYield, reviewDecisionDigest: decisionDigest,
       decisionDisposition, evaluatorProvenance };
   }
   const disarmedAtPost = await withdrawArmIfVerdictRefusesAsync(
