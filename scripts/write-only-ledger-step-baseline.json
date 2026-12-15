@@ -1434,6 +1434,8 @@
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
     "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
     "ledger.archive_truncated": "W1-T16757: names a gzip rotation a reader could read only up to a zlib error, with the rows read and the decompressed offset reached, for the operator; nothing decides on it.",
+    "ledger_evidence.staged": "W1-T16950: records what the dispatch extracted for a task's ledger_evidence (window, rows per step, sources read) so a report's coverage can be audited; the extract itself is the worker's input and nothing reads this receipt.",
+    "ledger_evidence.unavailable": "W1-T16950: records why a task's ledger_evidence could not be extracted; the worker is told in its prompt and nothing reads this receipt.",
     "memory.shed": "W1-T15181: an audit row for the operator, one per child the container-shed rung ended, with its outcome; the rung decides from its in-memory episode, so nothing re-reads the row.",
     "memory.shed_held": "W1-T15181: an audit row for the operator, at most one per shed episode, naming the condition missing; nothing decides on it.",
     "memory_budget.distance_rank_shadow": "W1-T15397: a shadow row naming where the distance-to-merge order would have put a different start at the head of a process's memory admission queue; nothing decides on it until 24 h of rows are compared (W1-T15398).",
