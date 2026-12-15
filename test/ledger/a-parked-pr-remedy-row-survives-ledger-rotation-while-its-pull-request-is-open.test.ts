@@ -83,7 +83,7 @@ test("W1-T13405 criterion 2: only the newest taken row of each dedup key is carr
     rotate(path);
     const texts = remedyRows(path).map((r) => r.text);
     assert.deepEqual(texts.sort(), ["after the reopen", "digest a", "digest b", "newest duplicate", "other cause", "other head",
-      "other remedy"].sort(), "one row per dedup key, none of a merged pull request, none of a closed one before its close");
+      "other remedy", "refused row"].sort(), "one row per outcome and dedup key, none of a merged pull request, none of a closed one before its close");
   }
 
   const keys = MAX_RETAINED_LINES_PER_STEP + 50;

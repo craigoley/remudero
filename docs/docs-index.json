@@ -638,6 +638,12 @@
       "grepHint": "panel-graph.ts comment forensics"
     },
     {
+      "path": "docs/forensics/pending-review-owner-unknown.md",
+      "title": "Classify stuck pending review holds by owner identity before choosing a remedy",
+      "summary": "The sweep gives the same wait reason for an incomplete owner record and an owner on another host.",
+      "grepHint": "Classify stuck pending review holds by owner identity before choosing a remedy"
+    },
+    {
       "path": "docs/forensics/plan-pr-emitter.md",
       "title": "Forensics — `src/lib/plan-pr-emitter.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/plan-pr-emitter.ts` when its",
@@ -770,6 +776,12 @@
       "grepHint": "status-board.ts comment forensics"
     },
     {
+      "path": "docs/forensics/status-projection-merge-evidence.md",
+      "title": "Merged-task projection and dependency evidence",
+      "summary": "The task runner gates prerequisites on merge credit and uses the same projection to build prerequisite context for workers.",
+      "grepHint": "Merged-task projection and dependency evidence"
+    },
+    {
       "path": "docs/forensics/status.md",
       "title": "status.ts comment forensics",
       "summary": "The measured forensics, incidents and design arguments that were removed from `src/lib/status.ts` when its comments were compacted to the plain-language standa…",
@@ -858,6 +870,12 @@
       "title": "W1-T10191 lifetime-pressure automate finding",
       "summary": "Required phrases for the acceptance greps: `W1-T10191` (the task) and `blocked_inflight` (the verdict).",
       "grepHint": "W1-T10191 lifetime-pressure automate finding"
+    },
+    {
+      "path": "docs/forensics/w1-t15495-record-custody.md",
+      "title": "W1-T15495 record custody",
+      "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
+      "grepHint": "W1-T15495 record custody"
     },
     {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
@@ -1106,6 +1124,12 @@
       "grepHint": "CLAUDE.md headlines sorted by the stage that needs them"
     },
     {
+      "path": "docs/research/codex-history-cross-instance-holds.md",
+      "title": "Another instance can hold the Codex history prune",
+      "summary": "YES: a running container from another instance holds the history prune when it",
+      "grepHint": "Another instance can hold the Codex history prune"
+    },
+    {
       "path": "docs/research/core-container-recycles.md",
       "title": "What recycled the core container in October 2026",
       "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
@@ -1176,6 +1200,12 @@
       "title": "Review status writers",
       "summary": "Who can post the `remudero-review` status on a pull request head, and what happened when two of them disagreed on #19922.",
       "grepHint": "Review status writers"
+    },
+    {
+      "path": "docs/ripgrep-invocation.md",
+      "title": "Ripgrep invocation inside task workers",
+      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default; the empty root .ripgreprc has no effect.",
+      "grepHint": "Ripgrep invocation inside task workers"
     },
     {
       "path": "docs/security-merge-policy.md",

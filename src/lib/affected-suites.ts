@@ -618,7 +618,13 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     suitePath("test/a-build-run-executes-in-a-detached-child.test.ts"),
     suitePath("test/run-child-shadow-a-probe-child-records-what-a-run-child-costs.test.ts"),
   ];
-  if (input.files.has(shippedDetector) && files.some((f) => shippedDetectorEdges.includes(f))) {
+  // W1-T15307: the detector scans every tracked test/**/*.ts. Changes to that population,
+  // or code reaching a test with coverage/session handling, require its census without symbol reach.
+  // Keep the recorded edges as a floor when the input graph is incomplete.
+  const detectorPopulationChanged = files.some((f) => f.startsWith("test/") && f.endsWith(".ts")) ||
+    [...seen].some((f) => SUITE.test(f) && /\bNODE_(?:TEST_CONTEXT|V8_COVERAGE)\b/.test(input.files.get(f) ?? ""));
+  if (input.files.has(shippedDetector) &&
+      (detectorPopulationChanged || files.some((f) => shippedDetectorEdges.includes(f)))) {
     pathReaders.push(shippedDetector);
   }
   // W1-T9666: coverage run 38752153481 (PR #12044) failed on this suite and the selector missed it.
@@ -961,6 +967,33 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(coverageRecovery) && coverageRecoveryEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(coverageRecovery);
   }
+  // W1-T15719: a coverage shard miss on the cross-provider review pairing suite was not
+  // recovered by its retry. Keep the ledger-union producer and its regression suite together.
+  const crossProviderReview = suitePath("test/review/a-live-review-is-paired-with-a-shadow-review-on-the-other-provider.test.ts");
+  const crossProviderReviewEdges = [
+    "src/lib/ledger-union.ts",
+    suitePath("test/ledger/a-union-stream-answers-a-stored-rotation-unopened.test.ts"),
+  ];
+  if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(crossProviderReview);
+  }
+  // W1-T15753: coverage run 46850988584 recorded a floor miss that its retry did not recover.
+  // The importer-map census reads these inputs as a group, including package import aliases.
+  const mutationImporterMap = suitePath("test/ci/gates/the-mutation-importer-map-sees-package-import-aliases.test.ts");
+  const mutationImporterMapEdges = [
+    "scripts/write-only-ledger-step-baseline.json",
+    "src/cli/commands/review.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/ledger-steps.ts",
+    "src/lib/review-shadow-pairs.ts",
+    "src/lib/sweep.ts",
+    "src/run-task.ts",
+    suitePath("test/an-explicit-plan-lint-retry-request-drives-one-bounded-review.test.ts"),
+    suitePath("test/every-priced-ledger-step-is-in-the-config-garden-read.test.ts"),
+  ];
+  if (input.files.has(mutationImporterMap) && mutationImporterMapEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(mutationImporterMap);
+  }
   // W1-T13341: coverage run 44027907042 (PR #19030) recorded a shard miss that its retry did not recover.
   // Keep the daemon-loop synchronous-spawn audit selected for each source, docs, and test edge it exercises.
   const daemonLoopSyncSpawn = suitePath("test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts");
@@ -1095,6 +1128,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(fixProgressFailure) && fixProgressFailureEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(fixProgressFailure);
+  }
+  // W1-T15375: keep the scout's healed-tree regression with the recorded reviewer-health changes.
+  const healedTreeUnavailable = suitePath("test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts");
+  const healedTreeUnavailableEdges = [
+    "src/lib/reviewer-health.ts",
+    suitePath("test/review/a-regression-blame-names-a-merge-that-matches-the-failure.test.ts"),
+    suitePath("test/review/a-reviewer-regression-heals-itself.test.ts"),
+  ];
+  if (input.files.has(healedTreeUnavailable) && healedTreeUnavailableEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(healedTreeUnavailable);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");

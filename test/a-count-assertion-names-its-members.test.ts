@@ -52,10 +52,11 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, type Dirent } from "node:fs";
+import { join, sep } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { assertInspected } from "#test/helpers/inspected-population.js";
 
 // ──────────────────────────────────────── the detector ────────────────────────────────────────
@@ -193,23 +194,42 @@ function unsafeCountAssertions(rawSource: string, file: string, opts: { requireS
   return out;
 }
 
+/** A rule suite running beside this one copies the repo into a test/mutants-XXXXXX/ shadow (14,603 files on
+ *  2026-12-15) and removes it when done, so the untracked listing passed execFileSync's 1 MiB default and
+ *  every PR's rule-checks failed with ENOBUFS; with the buffer raised, the shadow's own .test.ts files,
+ *  written after the listing ran, were counted as tracked. Like every other walker of test/, this one skips
+ *  `mutants-*` (#15177), and both listings take the 64 MiB cap the repo's other git listings use: the
+ *  tracked listing alone is ~0.9 MiB. */
+const LISTING_BUFFER_BYTES = 1 << 26;
+const isMutantShadow = (name: string) => name.startsWith("mutants-");
+/** W1-T16920: the directory reader the independent count walks with, so a test can stand in a shadow that another
+ *  shard removes mid-walk. */
+type ReadDir = (dir: string) => Dirent[];
+const readDir: ReadDir = (dir) => readdirSync(dir, { withFileTypes: true });
+
 function trackedTestFiles(root: string): string[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8" });
+  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES });
   return listing
     .split("\n")
     .filter(Boolean)
     .filter((p) => /^test\/.*\.test\.ts$/.test(p));
 }
 
-function independentlyCountTests(root: string): number {
+function independentlyCountTests(root: string, read: ReadDir = readDir): number {
   // Filesystem traversal is independent of the index listing under test. Remove untracked
   // files (including ignored scratch) to compare the same tracked-file population.
-  const untracked = new Set(execFileSync("git", ["-C", root, "ls-files", "--others", "-z", "--", "test"],
-    { encoding: "utf8" }).split("\0"));
-  return readdirSync(join(root, "test"), { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
-    .filter((entry) => !untracked.has(join(entry.parentPath, entry.name).slice(root.length + 1).split("\\").join("/")))
-    .length;
+  const untracked = new Set(execFileSync("git", ["-C", root, "ls-files", "--others", "-z", "--", "test", ":(exclude)test/mutants-*"],
+    { encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES }).split("\0"));
+  let count = 0;
+  const queue = ["test"];
+  for (let dir = queue.shift(); dir !== undefined; dir = queue.shift()) {
+    for (const entry of read(join(root, dir))) {
+      const rel = `${dir}/${entry.name}`;
+      if (entry.isDirectory() && !isMutantShadow(entry.name)) queue.push(rel);
+      else if (entry.isFile() && entry.name.endsWith(".test.ts") && !untracked.has(rel)) count += 1;
+    }
+  }
+  return count;
 }
 
 function scanRepo(root: string, files: string[]): UnsafeCountAssertion[] {
@@ -374,4 +394,39 @@ test("removing the co-location condition (matching the SAME receiver) makes the 
     "with the same-receiver requirement removed, LONELY_TABLE's count assertion is wrongly flagged merely because SOME table (OTHER_TABLE) is enumerated somewhere in the file",
   );
   assert.equal(unguarded[0].receiver, "LONELY_TABLE");
+});
+
+// ══════════════════ W1-T16920: the independent count never enters a mutant shadow ══════════════════
+
+test("W1-T16920 criterion 1: the independent count never enters a mutants-* shadow, so one vanishing mid-walk cannot throw", (t) => {
+  const repo = gitRepo({ scope: t, kind: "count-mutant-shadow" });
+  mkdirSync(join(repo.dir, "test"), { recursive: true });
+  writeFileSync(join(repo.dir, "test/a.test.ts"), "export {};\n");
+  repo.git("add", "test/a.test.ts");
+  repo.git("commit", "--quiet", "-m", "one tracked suite");
+  mkdirSync(join(repo.dir, "test/mutants-planted/test/fix-lane"), { recursive: true });
+  writeFileSync(join(repo.dir, "test/mutants-planted/b.test.ts"), "export {};\n");
+  // The CI race made deterministic: another shard has removed this shadow, so reading anything inside it fails.
+  const vanished: ReadDir = (dir) => {
+    if (dir.includes(`${sep}mutants-`)) {
+      throw Object.assign(new Error(`ENOENT: no such file or directory, scandir '${dir}'`), { code: "ENOENT" });
+    }
+    return readDir(dir);
+  };
+  const enterEverything = (dir: string): number =>
+    vanished(dir).reduce((n, entry) => n + (entry.isDirectory() ? enterEverything(join(dir, entry.name)) : 1), 0);
+  assert.throws(() => enterEverything(join(repo.dir, "test")), /ENOENT/,
+    "positive control: a walk that enters the shadow throws, as the recursive readdir before #22281 did in CI");
+  assert.equal(independentlyCountTests(repo.dir, vanished), 1, "only the tracked suite outside the shadow is counted");
+});
+
+test("W1-T16920 criterion 2: over the real tree the walk counts every tracked suite outside mutants-*, as an independent find does", () => {
+  // find prunes mutants-* rather than entering it, so this control cannot itself hit the race it guards against.
+  const found = execFileSync("find", ["test", "-name", "mutants-*", "-prune", "-o", "-type", "f", "-name", "*.test.ts", "-print"],
+    { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES }).split("\n").filter(Boolean);
+  const untracked = new Set(execFileSync("git", ["-C", REPO_ROOT, "ls-files", "--others", "-z", "--", "test", ":(exclude)test/mutants-*"],
+    { encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES }).split("\0"));
+  const tracked = found.filter((path) => !untracked.has(path)).length;
+  assert.ok(tracked > 500, `the real tree is a sizeable corpus (${tracked})`);
+  assert.equal(independentlyCountTests(REPO_ROOT), tracked);
 });

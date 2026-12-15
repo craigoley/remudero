@@ -1585,6 +1585,23 @@ export function readOpsScopeForReview(taskId: string, mergeBase: string, root: s
     { instanceStateDir, planDestinationRepository, findTaskInCatalogs, defaultOpsCatalogApi }) as Promise<OpsMergeBaseScope>;
 }
 
+/** W1-T16871: the replay class's refusal for a FAIL {@link unsandboxedProofFailWithheld} keeps off GitHub. */
+export const UNSANDBOXED_PROOF_FAIL_REFUSAL = "unsandboxed-proof-fail-off-linux";
+
+/** W1-T16871: why a review on a non-Linux host withholds `verdict`, or undefined when it publishes as before. Off Linux
+ *  a proof runs outside the bwrap sandbox ({@link ReviewVerdict.proofSandboxDegraded}), where a host difference such as
+ *  a GNU-only tool can fail it; so a FAIL with any unmet criterion whose proof executed and failed is left to the Linux
+ *  review. A PASS, a FAIL over passing or unexecuted proofs, a sandboxed verdict and every Linux verdict are unchanged. */
+export function unsandboxedProofFailWithheld(
+  verdict: Pick<ReviewVerdict, "state" | "criteria" | "proofSandboxDegraded">, platform: NodeJS.Platform,
+): string | undefined {
+  if (platform === "linux" || verdict.state !== "failure" || verdict.proofSandboxDegraded === undefined) return undefined;
+  const failed = verdict.criteria.filter((criterion) => !criterion.met && criterion.proof_exec === "executed_fail").length;
+  if (failed === 0) return undefined;
+  return `FAIL not posted from this ${platform} host: ${failed} unmet criterion proof(s) failed outside the proof sandbox; ` +
+    "the Linux review judges this head";
+}
+
 /** W1-T14974: an ops task's files: at the PR merge base, through the gate's shared catalog reader
  *  ({@link readOpsScopeAtMergeBase}: ops main as of the merge base's commit time). Any read it cannot make answers
  *  `unreadable`, which the caller names as an unenforced scope and never refuses on. */
@@ -1750,6 +1767,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   recordedDecision?: ReviewDecisionRecord;
   /** W1-T15439 test seam: the paths changed between the recording host's reviewer code and this host's. Default: git. */
   recordedCodeChangedPaths?: (from: string, to: string) => Promise<readonly string[] | undefined>;
+  /** W1-T16871 test seam: the platform this review runs on. Default `process.platform`. */
+  platform?: NodeJS.Platform;
   /** W1-T14974: the ops catalog api the merge-base scope read takes. Omitted, the shared reader's default api. */
   opsCatalogApi?: OpsCatalogApi;
 }): Promise<ReviewRunResult> {
@@ -2830,6 +2849,24 @@ export async function runReview(host: ReviewCommandHost, args: {
     { prUrl, taskId: task.id, headSha, ledgerPath: args.ledgerPath, log, runId: args.runId }, { ...withdrawDeps, claimLost: readClaimLost });
   const lostAtPost = await claimLost();
   if (lostAtPost !== undefined) return lostAtPost;
+  // W1-T16871: a FAIL resting on a proof that failed outside the sandbox is withheld before any arm is withdrawn or
+  // status posted. The refusal row settles this run's claim; the pending it posted at start is left as it stands.
+  // When a reviewer ran, the proofs ran in the preliminary judge and the binding judge replayed their outcomes, so
+  // only the preliminary verdict records that their children started unsandboxed.
+  const platform = args.platform ?? process.platform;
+  const proofSandboxDegraded = verdict.proofSandboxDegraded ?? preliminaryProofs?.proofSandboxDegraded;
+  const unsandboxedFail = unsandboxedProofFailWithheld({ ...verdict, proofSandboxDegraded }, platform);
+  if (unsandboxedFail !== undefined) {
+    replayInput = { ...replayInput, publication_refusal: UNSANDBOXED_PROOF_FAIL_REFUSAL };
+    recordReplay(classifyReviewOutcome(replayInput));
+    log("review.post_refused", { pr_url: prUrl, head_sha: headSha, attempted_state: verdict.state, reason: unsandboxedFail,
+      host_platform: platform, proof_sandbox_degraded: proofSandboxDegraded,
+      ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}) });
+    reportPhase("posted");
+    say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${unsandboxedFail}`);
+    return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: unsandboxedFail, reviewDecisionDigest: decisionDigest,
+      decisionDisposition, evaluatorProvenance };
+  }
   const disarmedAtPost = await withdrawArmIfVerdictRefusesAsync(
     verdict,
     { prUrl, taskId: task.id, headSha, ledgerPath: args.ledgerPath, log },
