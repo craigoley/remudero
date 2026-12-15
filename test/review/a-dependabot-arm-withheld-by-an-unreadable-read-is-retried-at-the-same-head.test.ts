@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DEP_REVIEW_ENGINE_REVISION } from "#src/lib/dep-review.js";
 import { SHARED_COMMITS_REFUSED_STEP } from "#src/lib/shared-commits-guard.js";
 import { type Config } from "#src/lib/config.js";
+import { rotateLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
 import { buildSweepEffects, DEFAULT_SWEEP_POLICY, runSweep, runSweepLightPass, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 
 const now = Date.parse("2026-12-13T17:00:00Z");
@@ -175,4 +177,25 @@ test("another sweep cannot arm an in-flight retry or reuse the old refusal after
   }
   await first;
   assert.deepEqual(f.arms, []);
+});
+
+test("ledger rotation preserves both the retry evidence and a later failed arm that supersedes it", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-dep-arm-rotation-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const superseded of [false, true]) {
+    const ledgerPath = join(root, `ledger-${superseded}.ndjson`);
+    const rows: Record<string, unknown>[] = history();
+    if (superseded) rows.push({ ...rows[2]!, step: "automerge.arm_failed", outcome: "direct-merge-failed" });
+    const stamped = rows.map((row, index) => ({
+      run_id: `retry-history-${index}`, ts: new Date(now - (rows.length - index) * 1_000).toISOString(), ...row,
+    }));
+    const noise = Array.from({ length: 100 }, (_, index) => ({
+      run_id: `noise-${index}`, task_id: "SWEEP", ts: new Date(now).toISOString(), step: "fixture.noise",
+    }));
+    writeFileSync(ledgerPath, [...stamped, ...noise].map((row) => JSON.stringify(row)).join("\n") + "\n");
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 4_000 }).rotated, true);
+    const rotated = fixture(readLedgerLines(ledgerPath));
+    await rotated.run();
+    assert.equal(rotated.arms.length, superseded ? 0 : 1);
+  }
 });
