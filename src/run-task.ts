@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
-import type { OpsCatalogApi, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
+import type { OpsCatalogApi, OpsCatalogBoundsIo, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { catalogOrigins } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
@@ -261,7 +261,7 @@ import { censusSatisfiedTasks } from "../scripts/satisfied-task-census.mjs";
 // @ts-expect-error executable comment-load module has no declaration file.
 import { MEASURED_ROOTS } from "../scripts/comment-load-ratchet.mjs";
 // @ts-expect-error executable gate module has no declaration file.
-import { evaluateGate as acceptanceBodyGate, isPlanOnlyDiff } from "../scripts/acceptance-author-gate.mjs";
+import { bodyGuardUnbackedRefusal, evaluateGate as acceptanceBodyGate, isPlanOnlyDiff } from "../scripts/acceptance-author-gate.mjs";
 import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
@@ -14885,6 +14885,12 @@ function reportCheckAcceptance(
           `but UNUSED — the gate reads ${taskId}'s shard, never this body's block, once the trailer resolves.`,
       );
     }
+    // W1-T16910: review still refuses a body `kind: guard` the record resolved here (core or ops) does not declare.
+    const guardRefusal = bodyGuardUnbackedRefusal({ body, recordCriteria: criteria });
+    if (guardRefusal !== undefined) {
+      console.log(`REFUSED by acceptance-author-gate (${guardRefusal.defect}): ${guardRefusal.message}`);
+      return 1;
+    }
     return okOrStale(`OK — the gate would judge this PR from ${taskId}'s shard, not this body's block.`);
   }
 
@@ -19937,6 +19943,8 @@ export interface PlanReconcileProductionInputOptions extends Omit<PlanReconcileC
 export interface CatalogPlanReconcileProductionInputOptions extends PlanReconcileProductionInputOptions {
   stateDir: string;
   opsApi?: OpsCatalogApi;
+  /** W1-T16904: the readings the ops read's derived bounds take; each defaults to the live one. */
+  opsBounds?: OpsCatalogBoundsIo;
   log?: NonNullable<LandFeedbackAsyncOpts["log"]>;
 }
 
@@ -20018,11 +20026,16 @@ function opsPlanReconcileCandidateLintRules(task: Task): string[] {
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
-  try { context = await readCatalogStatusContext(loadPlan(join(deps.checkoutRoot, "plan", "tasks.yaml")), deps.stateDir, deps.opsApi); }
+  try { context = await readCatalogStatusContext(loadPlan(join(deps.checkoutRoot, "plan", "tasks.yaml")), deps.stateDir, deps.opsApi, deps.opsBounds); }
   catch (error) { void error; deps.log?.("plan.reconcile.unknown", { reason: "public-source-unreadable" }); return undefined; }
   if (context.outcome === "off") return buildPublicPlanReconcileInput(deps);
+  // W1-T16904: a refused ops read names the stage it stopped at and the bound that refused it, so "ops-malformed" from
+  // a heap bound reads apart from a malformed record.
   const reportUnknown = (outcome: CatalogStatusContext["outcome"]) => {
-    if (outcome !== "ok" && outcome !== "off") deps.log?.("plan.reconcile.unknown", { reason: `ops-${outcome}` });
+    if (outcome === "ok" || outcome === "off") return;
+    const { stage, bound } = context.refusal ?? {};
+    deps.log?.("plan.reconcile.unknown", { reason: `ops-${outcome}`, ...(stage ? { refusal_stage: stage } : {}),
+      ...(bound ? { bound_reason: bound.reason, bound_observed: bound.observed, bound_allowed: bound.allowed } : {}) });
   };
   reportUnknown(context.outcome);
   let credited: CreditedMergedIds;

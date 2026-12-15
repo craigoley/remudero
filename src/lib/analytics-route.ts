@@ -58,6 +58,7 @@ import { threadName } from "./thread-names.js";
 import { isQueueDispatchRunStart, MAX_RETAINED_LINES_PER_STEP } from "./ledger.js";
 import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME } from "./ledger-path.js";
 import { LEDGER_COLD_STORE_DIRNAME } from "./ledger-compact.js";
+import { readLedgerColdSupersededNames } from "./ledger-cold-index.js";
 import {
   buildAnalyticsTimeSeries,
   createHistoricalSeriesAccumulator,
@@ -1929,12 +1930,14 @@ function checkpointSource(stateDir: string): AnalyticsCheckpointSource | undefin
   }
 }
 
+/** The superseded store's names, plus the copies the cold index holds off the host (W1-T16507). */
 function supersededArchiveNames(stateDir: string): Set<string> | undefined {
+  const offHost = readLedgerColdSupersededNames(stateDir);
   try {
-    return new Set(readdirSync(join(stateDir, LEDGER_COLD_STORE_DIRNAME)));
+    return new Set([...readdirSync(join(stateDir, LEDGER_COLD_STORE_DIRNAME)), ...offHost]);
   } catch {
-    // No cold store: a vanished archive is unexplained, so the caller refuses to resume.
-    return undefined;
+    // No cold store: a vanished archive is unexplained unless the index holds it, so the caller refuses to resume.
+    return offHost.size > 0 ? offHost : undefined;
   }
 }
 

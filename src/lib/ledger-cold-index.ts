@@ -12,6 +12,8 @@ import { basename, join } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 
 export const LEDGER_COLD_DIRNAME = "ledger-cold";
+/** W1-T16507: an index row for a compaction source copy from `ledger-superseded/`, which no union read reads. */
+export const LEDGER_COLD_SUPERSEDED_KIND = "superseded";
 
 export interface LedgerColdIndexEntry {
   archive: string;
@@ -22,6 +24,7 @@ export interface LedgerColdIndexEntry {
   blob?: string;
   tier?: string;
   moved_at?: string;
+  kind?: string;
 }
 
 /** Exactly one of three answers: no index, a parsed index, or an index no reader may trust. */
@@ -89,6 +92,7 @@ export function readLedgerColdIndex(
       return { state: "unreadable", reason: `index row ${i + 1} lacks archive or last_ts` };
     }
     entries.push(r as unknown as LedgerColdIndexEntry);
+    if (r.kind === LEDGER_COLD_SUPERSEDED_KIND) continue;
     if (lastMs > throughMs) { throughMs = lastMs; throughTs = r.last_ts as string; }
   }
   return throughTs === undefined ? { state: "read", entries } : { state: "read", entries, throughTs };
@@ -98,9 +102,25 @@ export function readLedgerColdIndex(
 export function ledgerColdReach(cold: LedgerColdIndexRead | undefined, minimumTs: number | undefined): LedgerColdExcluded | undefined {
   if (cold === undefined || cold.state === "absent") return undefined;
   if (cold.state === "unreadable") return { count: 0, unreadable: cold.reason };
-  if (cold.entries.length === 0 || cold.throughTs === undefined) return undefined;
+  const archives = coldArchiveEntries(cold);
+  if (archives.length === 0 || cold.throughTs === undefined) return undefined;
   if (minimumTs !== undefined && minimumTs > Date.parse(cold.throughTs)) return undefined;
-  return { count: cold.entries.length, throughTs: cold.throughTs };
+  return { count: archives.length, throughTs: cold.throughTs };
+}
+
+/** The index rows a union read could miss: every row but a superseded copy's. */
+function coldArchiveEntries(cold: { entries: LedgerColdIndexEntry[] }): LedgerColdIndexEntry[] {
+  return cold.entries.filter((e) => e.kind !== LEDGER_COLD_SUPERSEDED_KIND);
+}
+
+/** The superseded copies the index holds off the host, by file name; empty when it holds none or cannot be read. */
+export function readLedgerColdSupersededNames(
+  stateDir: string,
+  fs: { readFileSync: (path: string) => Buffer } = { readFileSync: (path) => nodeReadFileSync(path) },
+): Set<string> {
+  const cold = readLedgerColdIndex(stateDir, fs);
+  if (cold.state !== "read") return new Set();
+  return new Set(cold.entries.filter((e) => e.kind === LEDGER_COLD_SUPERSEDED_KIND).map((e) => e.archive));
 }
 
 /** A rotation's cut time from its name, as `rotationStampIso` in ledger-union.ts reads it (no import: no cycle). */
@@ -195,7 +215,7 @@ export function noteLedgerColdReach(
 ): LedgerColdExcluded | undefined {
   const reach = ledgerColdReach(cold, minimumTs);
   if (cold === undefined || reach !== undefined) return reach;
-  if (cold.state === "read" && cold.entries.length > 0) return undefined;
+  if (cold.state === "read" && coldArchiveEntries(cold).length > 0) return undefined;
   // The shadow file is the host's own advisory state, read with the real file system, never a reader's fake.
   const cutoffTs = shadowCutoffTs(stateDir, (path) => nodeReadFileSync(path));
   if (cutoffTs === undefined || (minimumTs !== undefined && minimumTs > Date.parse(cutoffTs))) return undefined;
