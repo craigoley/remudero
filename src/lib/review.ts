@@ -9680,7 +9680,8 @@ export function unmetReviewCriteria<
  * claimed the array AND a contradiction is present, since a genuine multi-cause failure must stay unrouted. */
 export function reviewLedgerReasons(
   verdict: Pick<ReviewVerdict, "testTheater" | "summary"> &
-    Partial<Pick<ReviewVerdict, "changesetContradictions" | "unprovenancedDecisionsEntries">> & {
+    Partial<Pick<ReviewVerdict, "changesetContradictions" | "unprovenancedDecisionsEntries" | "refusalContradictions" |
+      "taskIdCollisions" | "weakenedTestBounds">> & {
       criteria: ReadonlyArray<Pick<CriterionVerdict, "met" | "holdout" | "reason"> & Partial<Pick<CriterionVerdict, "proof_exec">>>;
     },
 ): string[] {
@@ -9692,9 +9693,14 @@ export function reviewLedgerReasons(
   }
   // W1-T16954: the DECISIONS.md provenance floor (W1-T352) is the same shape: it fails the verdict with every named
   // criterion met, and its summary names the one remedy (add the auto-choose stamp or an operator-attribution line).
-  if (reasons.length === 0 && (verdict.unprovenancedDecisionsEntries?.length ?? 0) > 0) {
-    reasons.push(verdict.summary);
-  }
+  // W1-T16956: so are a refusal contradiction, a task id collision and a weakened bound with no measured reason, each
+  // named by the summary with an in-place remedy. Id OWNERSHIP stays out: its remedy is a reservation a worker cannot take.
+  const structuralInPlace =
+    (verdict.unprovenancedDecisionsEntries?.length ?? 0) > 0 ||
+    (verdict.refusalContradictions?.length ?? 0) > 0 ||
+    (verdict.taskIdCollisions?.length ?? 0) > 0 ||
+    (verdict.weakenedTestBounds ?? []).some((b) => b.reason === undefined);
+  if (reasons.length === 0 && structuralInPlace) reasons.push(verdict.summary);
   return reasons;
 }
 
