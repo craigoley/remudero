@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import { LEDGER_EVIDENCE_DIR, prepareLedgerEvidenceBlock, stageLedgerEvidence } from "#src/lib/ledger-evidence.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
-import { renderImplementPromptWithParts } from "#src/lib/prompt-render.js";
+import { implementPromptParts, renderImplementPromptWithParts } from "#src/lib/prompt-render.js";
 import { excludeNodeModulesFromGit } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -63,6 +63,8 @@ test("a recon task that names ledger steps is told the extract's path and covera
     const { prompt, parts } = renderImplementPromptWithParts(task, "", "run", "", "", "", "", false, "", "", block);
     assert.ok(prompt.includes(block));
     assert.ok(parts.some((p) => p.name === "ledger_evidence"));
+    const directParts = implementPromptParts(task, "", "run", "", "", "", "", false, "", "", block);
+    assert.ok(directParts.some((p) => p.name === "ledger_evidence" && p.value === block));
     assert.equal(renderImplementPromptWithParts(task, "", "run").parts.some((p) => p.name === "ledger_evidence"), false);
   } finally { f.done(); }
 });
