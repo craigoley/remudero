@@ -797,13 +797,14 @@ async function closeWipeTestArmPrs(
   results: readonly (RunResult | undefined)[], deps: Pick<WipeTestPairRunDeps, "execFileSyncFn">,
 ): Promise<void> {
   for (const result of results) {
-    if (!result?.prUrl || result.verdict === "merged") continue;
+    if (result === undefined || !result.prUrl || result.verdict === "merged") continue;
     const args = ["pr", "close", result.prUrl, "--comment", wipeTestArmPrCloseComment(subjectId, pairRunId, result.runId)];
     let error: string | undefined;
     try {
       if (deps.execFileSyncFn) deps.execFileSyncFn("gh", args, { stdio: "pipe" });
       else await execFileRouted("gh", args, { encoding: "utf8" });
     } catch (err) {
+      // Recorded on the row below as outcome failed; the pair and the next close go on.
       error = String((err as Error)?.message ?? err);
     }
     appendLedger(ledgerPath, {
