@@ -184,10 +184,10 @@ test("arm step name: the change adds no new ledger step", () => {
     armAndLogOutcome("https://github.com/craigoley/remudero/pull/1052", "W1-T1052", r.log, () => outcome);
     assert.equal(r.steps.length, 1, `${outcome}: exactly one ledger line — the rename must not add a second row`);
   }
-  // W1-T4581 now consumes the existing skip row to preserve stack-parent refusal/dedup across
-  // ledger rotation. The rename still adds no new step: arm_failed remains write-only.
+  // W1-T4581 retains a skipped arm for stack-parent dedup. W1-T16859 also retains
+  // a failed arm so it can supersede an older unreadable refusal after rotation.
   assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has("automerge.arm_skipped"), true);
-  assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has("automerge.arm_failed"), false);
+  assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has("automerge.arm_failed"), true);
 });
 
 // ── 2: REGRESSION LOCK — an arming outcome still logs the arm ───────────────────────
