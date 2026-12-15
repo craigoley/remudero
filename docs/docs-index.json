@@ -622,7 +622,7 @@
     {
       "path": "docs/forensics/npm-cpu-attribution.md",
       "title": "Daily npm CPU attribution across core, console and ops",
-      "summary": "Measurement status: partial evidence. Host review reports 105 proof-install outcome rows;",
+      "summary": "Measured on the host ledgers for 2026-12-14 UTC: zero npm installs recorded, 105 reused proof trees, no CPU field.",
       "grepHint": "Daily npm CPU attribution across core, console and ops"
     },
     {
