@@ -2482,7 +2482,8 @@ export function fetchReviewReuseReachFacts(
   return runGhReadSteps(reviewReuseReachFactsSteps(owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, fetch));
 }
 
-function* reviewReuseReachFactsSteps(
+/** The reads behind {@link fetchReviewReuseReachFacts}, for a caller that drives them with an async reader. */
+export function* reviewReuseReachFactsSteps(
   owner: string,
   repo: string,
   reviewedMergeBaseSha: string,
