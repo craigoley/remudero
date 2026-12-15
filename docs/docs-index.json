@@ -952,7 +952,7 @@
     {
       "path": "docs/forensics/worker-unix-sockets.md",
       "title": "Linux worker Unix socket measurement",
-      "summary": "Unix socket creation fails with EPERM in the enclosing worker; neither socket grant nor daemon connect behavior has been measured in Claude.",
+      "summary": "On Linux the current worker settings and allowUnixSockets(TMPDIR) both refuse every Unix socket; allowAllUnixSockets(true) allows the bind and also lets a work…",
       "grepHint": "Linux worker Unix socket measurement"
     },
     {
