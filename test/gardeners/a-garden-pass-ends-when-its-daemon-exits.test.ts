@@ -80,13 +80,16 @@ process.exit(0);
   return { childPid, parentExit };
 }
 
-test("W1-T16903: a garden pass running when its daemon exits ends with the daemon", async (t) => {
+/** A run that hangs fails here with its output, rather than holding the flake screen to its job's cancel, which keeps no log. */
+const BOUNDED = { timeout: 120_000 };
+
+test("W1-T16903: a garden pass running when its daemon exits ends with the daemon", BOUNDED, async (t) => {
   const { childPid, parentExit } = await daemonThatExitsMidPass(t);
   assert.equal(parentExit, 0, "the daemon stand-in exited on its own");
   assert.equal(await ended(childPid), true, "no orphaned pass keeps running after its daemon is gone");
 });
 
-test("W1-T16903 criterion 2: a garden pass running when a SIGTERM stops its daemon ends with the daemon", async (t) => {
+test("W1-T16903 criterion 2: a garden pass running when a SIGTERM stops its daemon ends with the daemon", BOUNDED, async (t) => {
   const { root, pids } = await scratch(t, "rmd-garden-sigterm-");
   const { pass, pidFile } = await blockingPass(root);
   const spawnPass = childGardenPassSpawn({ execArgv: [], entry: pass, cwd: root, root, reserve: () => undefined,
