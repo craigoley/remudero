@@ -327,8 +327,8 @@ function isReopenableDegradedTerminal(
   return hasHeadCheckout && terminal.verdict.capped && terminal.verdict.keywordOnly;
 }
 
-/** W1-T11390: an `admitted` row is the only bound; a run that dies stays consumed. */
-const PLAN_LINT_RETRY_STEP = "review.plan_lint_retry";
+/** W1-T11390: an `admitted` row is the only bound; a run that dies stays consumed. W1-T16837: the sweep reads it too. */
+export const PLAN_LINT_RETRY_STEP = "review.plan_lint_retry";
 const PLAN_LINT_RETRY_REASON_MAX = 300;
 const PLAN_LINT_NO_SUMMARY_REASON = /^lint-plan exited \d+ with no summary(?:; it printed: [\s\S]*)?$/;
 
@@ -384,8 +384,8 @@ async function readPlanLintRetryRows(ledgerPath: string): Promise<Array<Record<s
   return read.rawLines.map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
-/** judgeReview renders exactly planLintRefusalText only when nothing else failed. */
-function isPlanLintRetryEligible(terminal: ReviewDecisionTerminal): boolean {
+/** judgeReview renders exactly planLintRefusalText only when nothing else failed. W1-T16837: the parked-PR remedy asks it too. */
+export function isPlanLintRetryEligible(terminal: Pick<ReviewDecisionTerminal, "state" | "verdict">): boolean {
   const { state, verdict } = terminal;
   const lint: unknown = verdict.planLint;
   if (state !== "failure" || verdict.planOnly !== true || verdict.capped !== false || verdict.keywordOnly !== false) return false;
