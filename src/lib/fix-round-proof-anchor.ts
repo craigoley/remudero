@@ -10,20 +10,27 @@
  * EXEMPT: a proof the round's report amends with a `grep:` pattern and path that match at the candidate.
  */
 import { parseProofAmendmentProposal } from "./proof-amendment.js";
+import { parseWhitelistedProof } from "./review.js";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
 export const PROOF_ANCHOR_LOST = "fix-round-proof-anchor-lost:";
 
-const GREP_PROOF = /^grep: (.+) in (\S+)$/;
+function grepProofTarget(proof: string): { pattern: string; path: string } | undefined {
+  const parsed = parseWhitelistedProof(proof);
+  // The anchor checks presence. Absence, a match count, and author-selected argv need different semantics.
+  if (parsed?.kind !== "grep" || parsed.command !== "grep" || parsed.absent ||
+      parsed.minMatches !== undefined || parsed.authorSelectedArgv) return undefined;
+  return { pattern: parsed.args.at(-2)!, path: parsed.args.at(-1)! };
+}
 
-/** Whether `proof` matches at `ref` (the worktree, untracked files included, when `ref` is undefined): true or false
- *  when git answers match / no match, undefined when it cannot answer or the proof is not a `grep:` proof. */
-async function grepProofMatches(worktree: string, ref: string | undefined, proof: string): Promise<boolean | undefined> {
-  const body = GREP_PROOF.exec(proof.trim());
-  if (!body) return undefined;
+/** Whether the target matches at `ref` (the worktree, untracked files included, when `ref` is undefined).
+ *  Undefined means git could not answer. */
+async function grepProofMatches(
+  worktree: string, ref: string | undefined, { pattern, path }: { pattern: string; path: string },
+): Promise<boolean | undefined> {
   const args = ref === undefined
-    ? ["grep", "-q", "-G", "--text", "--untracked", "-e", body[1]!, "--", body[2]!]
-    : ["grep", "-q", "-G", "--text", "-e", body[1]!, ref, "--", body[2]!];
+    ? ["grep", "-q", "-G", "--text", "--untracked", "-e", pattern, "--", path]
+    : ["grep", "-q", "-G", "--text", "-e", pattern, ref, "--", path];
   try {
     await hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
     return true;
@@ -42,19 +49,23 @@ export async function readProofAnchorRefusal(
   worktree: string, base: string, head: "HEAD" | undefined, proofs: readonly string[], report: string = "",
 ): Promise<string | undefined> {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(base)) return undefined;
-  const grepProofs = [...new Set(proofs.map((proof) => proof.trim()).filter((proof) => GREP_PROOF.test(proof)))];
-  if (grepProofs.length === 0) return undefined;
   const amendments = parseProofAmendmentProposal(report);
   try {
-    for (const proof of grepProofs) {
-      if (await grepProofMatches(worktree, base, proof) !== true) continue;
-      if (await grepProofMatches(worktree, head, proof) !== false) continue;
+    for (const proof of new Set(proofs.map((text) => text.trim()))) {
+      const target = grepProofTarget(proof);
+      if (!target || await grepProofMatches(worktree, base, target) !== true) continue;
+      if (await grepProofMatches(worktree, head, target) !== false) continue;
       const amended = amendments.filter((entry) => entry.oldProof.trim() === proof);
       let answered = false;
-      for (const entry of amended) answered ||= await grepProofMatches(worktree, head, entry.newProof) === true;
+      for (const entry of amended) {
+        const replacement = grepProofTarget(entry.newProof);
+        if (replacement && await grepProofMatches(worktree, head, replacement) === true) {
+          answered = true;
+          break;
+        }
+      }
       if (answered) continue;
-      const path = GREP_PROOF.exec(proof)![2]!;
-      return `${PROOF_ANCHOR_LOST} the round stops matching the acceptance proof "${proof}" at ${path}, which matched at the round's start`;
+      return `${PROOF_ANCHOR_LOST} the round stops matching the acceptance proof "${proof}" at ${target.path}, which matched at the round's start`;
     }
     return undefined;
   } catch {

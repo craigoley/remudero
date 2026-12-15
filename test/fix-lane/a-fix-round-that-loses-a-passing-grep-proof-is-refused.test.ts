@@ -12,6 +12,7 @@ import { runFixRung } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "#src/lib/fix-round-proof-anchor.js";
 import type { Mount } from "#src/lib/mounts.js";
+import { parseWhitelistedProof } from "#src/lib/review.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -20,6 +21,7 @@ import { fixCommandHost, harnessCommitForShellLessWorker } from "#test/helpers/r
 
 const TASK = "W1-T9";
 const PROOF = "grep: W1-T9 criterion 1 in test/a.test.ts";
+const WRAPPED_PROOF = "`" + PROOF + "`";
 const TEST_FILE = "test/a.test.ts";
 const HELPER = "test/helpers/a-suite.ts";
 const PROOF_BLOCK = [`test("W1-T9 criterion 1: the proof", () => {`, `  assert.equal(proven(), 1);`, `});`, ``].join("\n");
@@ -96,14 +98,14 @@ test("W1-T16295 criterion 2: a worktree whose .git entry is gone answers no refu
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
 type Row = Record<string, unknown> & { step: string };
 
-function review(headSha: string, met: boolean): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
+function review(headSha: string, met: boolean, proof = PROOF): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
   return { headSha, reviewerOutcome: met ? "pass" : "failure", state: met ? "success" : "failure",
     summary: met ? "fixed" : "blocked", testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
-    criteria: [{ claim: "the proof holds", proof: PROOF, met, reason: "proof", proof_exec: "not_executable" }] };
+    criteria: [{ claim: "the proof holds", proof, met, reason: "proof", proof_exec: "not_executable" }] };
 }
 
 /** One fix rung through the real runFixRung: the worker writes `files` and the harness commits them. */
-async function fixRung(t: TestContext, files: Readonly<Record<string, string>>) {
+async function fixRung(t: TestContext, files: Readonly<Record<string, string>>, proof = PROOF) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "anchor-rung" });
   const put = (path: string, text: string) => {
@@ -121,11 +123,11 @@ async function fixRung(t: TestContext, files: Readonly<Record<string, string>>) 
   const harnessCommits: string[] = [];
   await runFixRung({
     taskId: TASK, runId: "anchor-run", task: { id: TASK, title: "answer the finding", files: [TEST_FILE, HELPER],
-      acceptance: [{ claim: "the proof holds", proof: PROOF }] },
+      acceptance: [{ claim: "the proof holds", proof }] },
     prUrl: "https://github.com/craigoley/remudero/pull/21343", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
     config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
-    budgetUsd: 10, strikeCap: 2, initialReview: review(base, false),
+    budgetUsd: 10, strikeCap: 2, initialReview: review(base, false, proof),
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
     deps: {
       spawn: async (args) => {
@@ -142,7 +144,7 @@ async function fixRung(t: TestContext, files: Readonly<Record<string, string>>) 
       fetchPrBody: async () => "REPORT",
       readLiveState: async () => ({ ok: true, state: "OPEN" }),
       waitForCiGreen: async () => "green",
-      runReview: async () => review(repo.git("rev-parse", "HEAD"), true),
+      runReview: async () => review(repo.git("rev-parse", "HEAD"), true, proof),
       push: (_cwd: string, _branch: string, sha?: string) => { pushes.push(String(sha)); },
       readRemoteBranchHead: async () => pushes.at(-1) ?? base,
       readHeadShaForProvenance: () => pushes.at(-1) ?? base,
@@ -184,6 +186,23 @@ test("W1-T16295 criterion 2: a round that edits the proof's file and keeps its l
   assert.equal(run.harnessCommits.length, 1, JSON.stringify(run.rows.map((row) => row.step)));
   assert.deepEqual(run.pushes, run.harnessCommits);
   assert.equal(run.rows.some((row) => row.step === "fix.commit_refused"), false);
+});
+
+test("a fix round that moves a backtick-wrapped grep proof's line out of its file is refused", async (t) => {
+  const run = await fixRung(t, { [TEST_FILE]: MOVED_OUT, [HELPER]: PROOF_BLOCK }, WRAPPED_PROOF);
+  assert.deepEqual(run.harnessCommits, []);
+  assert.deepEqual(run.pushes, []);
+  assert.ok(run.rows.some((row) => row.step === "fix.commit_refused" && row.reason === lost.replace(PROOF, WRAPPED_PROOF)));
+});
+
+test("the proof anchor reads a backtick-wrapped grep proof through the executor's own parse", async (t) => {
+  const { repo, put, base } = seeded(t, "anchor-wrapped");
+  const parsed = parseWhitelistedProof(WRAPPED_PROOF);
+  assert.equal(parsed?.kind, "grep");
+  assert.deepEqual(parsed?.args.slice(-2), ["W1-T9 criterion 1", TEST_FILE]);
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [WRAPPED_PROOF]), undefined);
+  put(TEST_FILE, MOVED_OUT);
+  assert.equal(await readProofAnchorRefusal(repo.dir, base, undefined, [WRAPPED_PROOF]), lost.replace(PROOF, WRAPPED_PROOF));
 });
 
 test("W1-T16295 criterion 4: with the proof still matching, the hook answers the assertion-drop refusal it always did", async (t) => {
