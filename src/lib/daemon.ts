@@ -3817,8 +3817,9 @@ function daemonLightPasses(deps: DaemonDeps): Map<Promise<void>, { launcher: str
 function trackLightPass(deps: DaemonDeps, launcher: string, pass: Promise<void>, startedAtMs: number): Promise<void> {
   const passes = daemonLightPasses(deps);
   passes.set(pass, { launcher, started_at_ms: startedAtMs });
-  // Reason: the caller awaits `pass` and handles its error; this derived promise only frees the slot.
-  pass.finally(() => passes.delete(pass)).catch(() => {});
+  // The caller awaits `pass` and handles its error; both arms only free the slot, so this chain never rejects.
+  const free = (): void => { passes.delete(pass); };
+  void pass.then(free, free);
   return pass;
 }
 

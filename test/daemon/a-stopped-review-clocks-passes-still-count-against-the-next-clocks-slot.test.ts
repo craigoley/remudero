@@ -51,6 +51,7 @@ test("W1-T17016: a stopped review clock's running passes still count against the
   let waiter: ((result: "wake" | "timeout") => void) | undefined;
   const rows: Array<Record<string, unknown>> = [];
   const deps = {
+    ...hostIndependentDaemonDeps(),
     now: () => new Date(10_000),
     refreshMerged: () => () => false,
     runOne: async () => { throw new Error("the clock cannot dispatch"); },
@@ -122,21 +123,23 @@ async function leaveTwoClockPassesRunning(t: TestContext, deps: DaemonDeps) {
   return hung;
 }
 
-/** A daemon whose one lane stays in flight (the ticker's ground) on a `deps` the caller already holds passes on. */
-function runLaneHeld(root: string, deps: DaemonDeps, stopWhen: () => boolean) {
+/** Arms the caller's `deps` so the daemon's one lane stays in flight (the ticker's ground); the caller runs the daemon on them. */
+function holdLane(root: string, deps: DaemonDeps, stopWhen: () => boolean) {
   const path = join(root, "tasks.yaml");
   writeFileSync(path, "- id: A\n  title: A\n  repo: remudero\n  type: implement\n  verify: auto\n  depends_on: []\n" +
     "  status: queued\n  files: [src/A.ts]\n");
   const lane = deferred();
-  const run = runDaemon(loadPlan(path), Object.assign(deps, {
+  Object.assign(deps, {
     checkStop: () => (stopWhen() ? "fixture complete" : undefined),
     runOne: async (id: string) => {
       await lane.promise;
       return { taskId: id, runId: id, merged: true, verdict: "merged", costUsd: 0 };
     },
-  }), { freshnessMinLifetimeMs: 0, laneCount: 1, pollIntervalMs: 5, max: 1 });
-  return { run, lane };
+  });
+  return { plan: loadPlan(path), lane };
 }
+
+const LANE_HELD = { freshnessMinLifetimeMs: 0, laneCount: 1, pollIntervalMs: 5, max: 1 };
 
 function daemonDeps(rows: Array<{ step: string; extra?: Record<string, unknown> }>, scopes: string[], counter: { sleeps: number }) {
   return {
@@ -161,7 +164,8 @@ test("W1-T17016: the in-flight ticker starts no light pass while a stopped clock
   const hung = await leaveTwoClockPassesRunning(t, deps);
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}light-slots-`));
   let release = false;
-  const { run, lane } = runLaneHeld(root, deps, () => release && counter.sleeps > 400);
+  const { plan, lane } = holdLane(root, deps, () => release && counter.sleeps > 400);
+  const run = runDaemon(plan, deps, LANE_HELD);
   try {
     while (counter.sleeps < 200) await settle();
     assert.deepEqual(scopes.filter((s) => s === "ordinary"), [], "the ticker started no pass beside the clock's two");
@@ -190,9 +194,10 @@ test("W1-T17016: the paused review pass starts none while a stopped clock's two 
   deps.checkPause = () => (laneStarted ? "operator pause" : undefined);
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}light-slots-pause-`));
   let release = false;
-  const { run, lane } = runLaneHeld(root, deps, () => release);
+  const { plan, lane } = holdLane(root, deps, () => release);
   const runOne = deps.runOne;
   deps.runOne = async (...args) => { laneStarted = true; return runOne(...args); };
+  const run = runDaemon(plan, deps, LANE_HELD);
   try {
     while (counter.sleeps < 200) await settle();
     assert.deepEqual(scopes.filter((s) => s === "pause"), [], "the paused pass started none beside the clock's two");
@@ -217,9 +222,8 @@ test("W1-T17016: the idle light pass starts none while a stopped clock's two sti
   const path = join(root, "tasks.yaml");
   writeFileSync(path, "- id: HOLD\n  title: no dispatch in this idle fixture\n  repo: remudero\n  type: implement\n" +
     "  verify: human\n  depends_on: []\n  status: queued\n");
-  const run = runDaemon(loadPlan(path), Object.assign(deps, {
-    checkStop: () => (counter.sleeps > 300 ? "fixture complete" : undefined),
-  }), { max: 1, pollIntervalMs: 5, bootCadenceGateBoundMs: 60_000, sweepWallClockBoundMs: 60_000 });
+  deps.checkStop = () => (counter.sleeps > 300 ? "fixture complete" : undefined);
+  const run = runDaemon(loadPlan(path), deps, { max: 1, pollIntervalMs: 5, bootCadenceGateBoundMs: 60_000, sweepWallClockBoundMs: 60_000 });
   try {
     while (counter.sleeps <= 300) await settle();
     assert.deepEqual(scopes.filter((s) => s === "idle"), [], "the idle pass started none beside the clock's two");
