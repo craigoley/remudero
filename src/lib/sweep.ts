@@ -8083,6 +8083,27 @@ export function reviewRowNamesRun(line: Record<string, unknown>, run: string): b
   return line.run_id === run || line.review_attempt_id === run;
 }
 
+/** A reused review records its attempt before running. Its throw receipt carries only the run id. */
+export function reviewAttemptRunIndex(lines: ReadonlyArray<Record<string, unknown>>): ReadonlyMap<string, ReadonlySet<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const line of lines) {
+    if (line.step !== "review.provider_provenance" || typeof line.review_attempt_id !== "string" ||
+        typeof line.run_id !== "string") continue;
+    const runs = index.get(line.review_attempt_id) ?? new Set<string>();
+    runs.add(line.run_id);
+    index.set(line.review_attempt_id, runs);
+  }
+  return index;
+}
+
+export function runThrewEndsWait(
+  line: Record<string, unknown>, run: string, index: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  if (line.step !== "review.run_threw" || typeof line.run_id !== "string") return false;
+  const runs = index.get(run);
+  return runs?.size === 1 && runs.has(line.run_id);
+}
+
 export const REVIEW_RUN_SETTLED_STEPS: ReadonlySet<string> = new Set(["review.posted", "review.stood_down", "review.post_refused", "review.replay_input",
   "review.skipped_closed_lifecycle", "review.run_threw"]);
 
@@ -19229,6 +19250,7 @@ export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, un
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "prUrl" | "taskId">): boolean {
   const fixTask = fixLedgerTaskIdFor(pr);
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+  const reviewRuns = reviewAttemptRunIndex(lines);
   let attempted = false;
   let confirmed = false;
   let yieldRun: string | undefined;
@@ -19262,8 +19284,9 @@ export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, un
         if (yieldRun !== undefined ? line.took_over_run_id === yieldRun : attempted && !confirmed) {
           yieldTo(line.run_id, yieldRun !== undefined && explicitWait);
         }
-      } else if (yieldRun !== undefined && reviewRowNamesRun(line, yieldRun) && (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP ||
-          REVIEW_HELD_PASS_STEPS.has(step))) {
+      } else if (yieldRun !== undefined &&
+          (REVIEW_RUN_SETTLED_STEPS.has(step) || step === REVIEW_LANE_ABORTED_STEP || REVIEW_HELD_PASS_STEPS.has(step)) &&
+          (reviewRowNamesRun(line, yieldRun) || runThrewEndsWait(line, yieldRun, reviewRuns))) {
         ended = true;
       }
     }
