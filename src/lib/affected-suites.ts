@@ -1044,6 +1044,19 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(crossProviderReview);
   }
+  // W1-T16323: keep the review-admission flow suite on the edges missed by the coverage shadow.
+  const reviewFlow = suitePath("test/flow-awaiting-review-checks-green-review-never-posted.test.ts");
+  const reviewFlowEdges = [
+    "src/lib/review-sticky-provider.ts",
+    "src/lib/reviewer-model-incidents.ts",
+    "src/lib/sweep.ts",
+    "src/lib/worker-provider.ts",
+    "src/lib/worker.ts",
+    suitePath("test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts"),
+  ];
+  if (input.files.has(reviewFlow) && reviewFlowEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(reviewFlow);
+  }
   // W1-T16231: coverage run 47653127259 missed the staleness clock scan and its retry did not recover.
   // Keep its regression suite selected for each recorded review-path edge.
   const stalenessClockScan = suitePath("test/ci/gates/every-fixture-the-staleness-scan-listed-ages-from-the-clock.test.ts");
