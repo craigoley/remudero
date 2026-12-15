@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as flush } from "node:timers/promises";
 import { test } from "node:test";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 function deferred<T>() {
@@ -18,12 +19,8 @@ const PASS_SETTLED = "test.light_pass.settled";
 
 /** A daemon with one lane held in flight, whose light pass is supplied by the test. */
 async function harness(sweepLight: () => Promise<void>) {
-  const [daemon, plan, tmp] = await Promise.all([
-    import("#src/lib/daemon.js"),
-    import("#src/lib/plan.js"),
-    import("#src/lib/tmp.js"),
-  ]);
-  const root = mkdtempSync(join(tmpdir(), `${tmp.RMD_TMP_PREFIX}light-pass-hang-`));
+  const [daemon, plan] = await Promise.all([import("#src/lib/daemon.js"), import("#src/lib/plan.js")]);
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}light-pass-hang-`));
   const path = join(root, "tasks.yaml");
   writeFileSync(path, "- id: A\n  title: A\n  repo: remudero\n  type: implement\n  verify: auto\n  depends_on: []\n" +
     "  status: queued\n  files: [src/A.ts]\n");
