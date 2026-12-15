@@ -350,6 +350,12 @@
       "grepHint": "config.ts forensics"
     },
     {
+      "path": "docs/forensics/containerised-static-record-ended-sandbox.md",
+      "title": "Decide which process can prove a containerised static-record writer ended, and name the remedy",
+      "summary": "The process that waits for the exact writer it launched can prove that writer exited.",
+      "grepHint": "Decide which process can prove a containerised static-record writer ended, and name the remedy"
+    },
+    {
       "path": "docs/forensics/containment.md",
       "title": "Forensics: src/lib/containment.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/containment.ts` used to",
@@ -974,6 +980,12 @@
       "grepHint": "W1-T9157 ratification documentation placeholder"
     },
     {
+      "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
+      "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
+      "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
+      "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
@@ -1008,6 +1020,12 @@
       "title": "Openweight triage WebSearch authority",
       "summary": "Date: 2026-09-14",
       "grepHint": "Openweight triage WebSearch authority"
+    },
+    {
+      "path": "docs/recon/parked-remedies-outlive-their-evidence.md",
+      "title": "Parked remedies, evidence age, and cause ownership",
+      "summary": "An open remedy owns its cause even when its human ask is declined; an ordinary operator retirement closes that cause rather than merely closing one attempted r…",
+      "grepHint": "Parked remedies, evidence age, and cause ownership"
     },
     {
       "path": "docs/recon/per-tool-approval.md",
