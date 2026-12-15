@@ -4,12 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as flush } from "node:timers/promises";
 import { test } from "node:test";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+/** Test-only ledger rows the harness writes beside the daemon's own, so the order of a pass's start and settle is visible. */
+const PASS_STARTED = "test.light_pass.started";
+const PASS_SETTLED = "test.light_pass.settled";
 
 /** A daemon with one lane held in flight, whose light pass is supplied by the test. */
 async function harness(sweepLight: () => Promise<void>) {
@@ -29,6 +34,7 @@ async function harness(sweepLight: () => Promise<void>) {
   let stop = false;
   let complete = false;
   const run = daemon.runDaemon(plan.loadPlan(path), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => false,
     checkStop: () => stop ? "fixture cleanup" : undefined,
     sleep: () => {
@@ -37,7 +43,11 @@ async function harness(sweepLight: () => Promise<void>) {
       sleeps.push(sleep);
       return sleep.promise;
     },
-    sweepLight,
+    sweepLight: async () => {
+      logs.push({ step: PASS_STARTED });
+      await sweepLight();
+      logs.push({ step: PASS_SETTLED });
+    },
     log: (step, extra) => logs.push({ step, extra }),
     runOne: async (id) => {
       started.resolve();
@@ -62,6 +72,9 @@ async function harness(sweepLight: () => Promise<void>) {
   };
 }
 
+const heldInFlight = (row: { step: string; extra?: Record<string, unknown> }) =>
+  row.step === "daemon.sweep_light.held" && row.extra?.reason === "pass_in_flight";
+
 test("W1-T16908: the next tick starts a new light pass once the last one settled", async () => {
   {
     let settledPasses = 0;
@@ -70,12 +83,44 @@ test("W1-T16908: the next tick starts a new light pass once the last one settled
       await settled.started;
       for (let i = 0; i < 4; i++) await settled.tick();
       assert.ok(settledPasses >= 2, `a settled light pass frees the next tick's (passes ${settledPasses})`);
-      assert.equal(settled.logs.some((row) => row.step === "daemon.sweep_light.held" && row.extra?.reason === "pass_in_flight"), false);
+      assert.equal(settled.logs.some(heldInFlight), false);
     } finally {
       await settled.cleanup();
     }
   }
 
+  // The transition itself: a pass that is still running holds the ticks that find it (they beat on and start none),
+  // and the first tick after it settles starts the next one. Before this change the tick awaited the pass inline,
+  // so no tick ran while it was open and the trail read start, settled, start with no hold between.
+  const gates: Array<ReturnType<typeof deferred<void>>> = [];
+  let released = false;
+  const h = await harness(() => {
+    if (released) return Promise.resolve();
+    const gate = deferred<void>();
+    gates.push(gate);
+    return gate.promise;
+  });
+  try {
+    await h.started;
+    for (let i = 0; i < 6; i++) await h.tick();
+    assert.equal(gates.length, 1, "a tick that finds the first pass still open starts no second one");
+    assert.ok(h.logs.some(heldInFlight), "a tick that found the first pass still open beat and held as pass_in_flight");
+    gates[0]!.resolve();
+    for (let i = 0; i < 6; i++) await h.tick();
+    assert.ok(gates.length >= 2, `the tick after the first pass settled started a new one (passes ${gates.length})`);
+    const trail = h.logs.flatMap((row) =>
+      heldInFlight(row) ? ["held"] : row.step === PASS_STARTED ? ["start"] : row.step === PASS_SETTLED ? ["settled"] : []);
+    const collapsed = trail.filter((mark, i) => mark !== trail[i - 1]);
+    assert.deepEqual(collapsed.slice(0, 4), ["start", "held", "settled", "start"],
+      `held while open, then a new pass on the tick after it settled (trail ${trail.join(",")})`);
+  } finally {
+    released = true;
+    for (const gate of gates) gate.resolve();
+    await h.cleanup();
+  }
+});
+
+test("W1-T16908: a light pass that never settles leaves the in-flight tick beating", async () => {
   let passes = 0;
   const h = await harness(() => { passes++; return new Promise<void>(() => {}); });
   try {
