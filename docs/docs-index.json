@@ -908,6 +908,12 @@
       "grepHint": "Forensics: src/lib/worker-home.ts"
     },
     {
+      "path": "docs/forensics/worker-unix-sockets.md",
+      "title": "Linux worker Unix sockets: measured refusal and remaining measurement limits",
+      "summary": "Two worker sessions refuse Unix sockets before bind; an independent control was rejected, so the SDK grant comparison and daemon access remain unmeasured.",
+      "grepHint": "Linux worker Unix sockets: measured refusal and remaining measurement limits"
+    },
+    {
       "path": "docs/forensics/worker.md",
       "title": "`src/lib/worker.ts` — comment forensics",
       "summary": "Verbatim archive of the measured facts, incidents and design arguments that used to live in",
