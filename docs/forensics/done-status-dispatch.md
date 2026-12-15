@@ -1,0 +1,49 @@
+# Trace why a done-marked task reached the implement lane
+
+W1-T9302 reached an implement worker on November 26, 2026, after the plan gardener had marked it done on the strength of a sibling task's proof.
+
+## Timeline (UTC)
+
+| Date and time | Evidence |
+| --- | --- |
+| Oct 13, 20:09:49 | W1-T9302 was filed as `queued`, `type: implement`, `verify: auto`, with dependencies W1-T9301 and W1-T72. Its sole proof grepped `failureTail` in `src/lib/review.ts`. At filing that token was absent. [Filing PR #11475](https://github.com/craigoley/remudero/pull/11475) |
+| Oct 15, 02:09:15 | W1-T9300 landed the token in `fabd54324e`. GitHub records the merged PR under W1-T9300 in both its trailer and its run head. The grep turned green, and its scope was the presence of a token. [Implementation PR #11757](https://github.com/craigoley/remudero/pull/11757), [worked proof audit](../audits/grep-proof-retirements.md#w1-t9302-the-worked-case) |
+| Oct 15, 03:19:23 | The gardener changed the shard from `queued` to `done`, with a comment naming `fabd54324e` as the proof's landing commit. The gardener PR changed the plan record and used a `plan-garden-*` head. Its body has no W1-T9302 ownership trailer. [Retirement PR #11917](https://github.com/craigoley/remudero/pull/11917) |
+| Nov 26, around 20:21 | The cited run's retained follow-up provenance identifies a worker report and associates it with public head `e413e72beb54`. That head resolves to the unrelated plan merge #21049. Reading W1-T9302's shard at that exact head shows `status: done`, the gardener stamp, `attempts: 0`, and no `pr:` or structured `retirement:`. [Head commit](https://github.com/craigoley/remudero/commit/e413e72beb54b604863ecd3c3636b6b70a9680aa), [shard at that head](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/plan/tasks.d/W1-T9302-extend-review-posted-schema-to-include-failure-tail-per-failed-criterion.yaml#L1-L19) |
+
+## Dispatch and ownership
+
+dispatch_eligibility: The gardener recorded a proof-based closure. The historical dispatcher could still select the record because `done` did not veto a pick and the sibling merge supplied no W1-T9302 ownership credit.
+
+The plan header and `Task.status` describe the field as initial-state only. The runner derives merge state separately from GitHub. At the cited head, the daemon supplied its merged projection to `runnableCandidates`. The selector checked merged credit, indeterminate credit, `verify`, holds, `status: blocked`, target and dependencies, among its other gates. There was no branch for `status: done`. The filed dependencies both had merged implementations by then, and the task's proof targeted source outside its own shard, so the record-only routing rule did not apply. [Plan status contract](../../plan/tasks.yaml#L8-L14), [daemon projection wiring](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/src/cli/commands/daemon.ts#L1867-L1895), [daemon selection](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/src/lib/daemon.ts#L9298-L9306), [historical selector](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/src/lib/drain.ts#L773-L851), [W1-T9301 PR #11951](https://github.com/craigoley/remudero/pull/11951), [W1-T72 PR #157](https://github.com/craigoley/remudero/pull/157)
+
+`deriveStatus` could resolve a run-owned PR through `pr.opened`, an explicit `pr:` field, an anchored task trailer or a matching `run-<taskId>-<digits>` head, with operator corrections and durable verified credit also available. None of the three identified PRs supplies W1-T9302 delivery evidence. #11475 files the task, #11757 is owned by W1-T9300, and #11917 records only the gardener's disposition. A GitHub search for the exact cited run head returned no PR and recovered #11757 when repeated with its known head. That search checks the named branch, and the dispatch-time credit projection and daemon plan snapshot remain unavailable. Selection through the normal historical path implies `isMerged("W1-T9302") === false` and no indeterminate-credit hold. The available records support that explanation without recovering the daemon's actual lookup result. [Historical credit precedence](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/src/lib/status.ts#L2705-L2808), [trailer and head-branch attribution](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/src/lib/status.ts#L2887-L3002)
+
+`ALREADY_SATISFIED` is a post-worker exit. In the no-PR, no-commit arm the runner verifies the claimed PR number against merged trailer candidates for the same task and persists credit after verification. Neither known merge would verify for W1-T9302. The gardener's comment has no route into this verifier, and this exit cannot recover the worker time spent before the claim. The cited run's claim and verdict rows were unavailable. [Claim verifier](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/src/cli/commands/run-task-verb.ts#L2516-L2554), [no-PR handling](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/src/cli/commands/run-task-verb.ts#L7613-L7675)
+
+## Work and disposition
+
+cost_disposition: At least one implement worker returned findings for the cited run. Keep the shipped dispatch hold and use the recurrence check below before proposing another change.
+
+The retained follow-ups report findings about the weak grep and whether review recovery preserved the failure tail. Their provenance and the separate dispatch audit together support actual worker work beyond candidate selection. The dispatch audit counted three W1-T9302 admissions in its November 26–28 window, with two no-change outcomes. All three were public-plan picks while the secondary catalog was pending after boot. The later boot wait changes which plan supplies candidates during that window. The shared selector's closed-record guard covers the eligibility gap even when only the public plan is available. [Boot wait #21328](https://github.com/craigoley/remudero/pull/21328)
+
+The two no-change outcomes are window totals. The cited head and GitHub search show no published implementation attributable to the cited run. The host ledger and transcript are unavailable for this report, so the run's exact terminal verdict, turns, duration and dollar cost are unknown. The runner writes `implement.done` after the worker returns, including `num_turns` and `cost_usd`. `run.start` alone proves the runner entered, while later worker evidence confirms an implement invocation. [Historical worker accounting](https://github.com/craigoley/remudero/blob/e413e72beb54b604863ecd3c3636b6b70a9680aa/src/cli/commands/run-task-verb.ts#L7031-L7064)
+
+The December 6 change withholds `done` and `merged` records without credit, exposing `status-done-without-credit` after the credit checks. Plan lint warns on `done` without verified credit or a retirement and documents `status: blocked` with a retirement as the non-merge closure form. The ordinary and curated selectors also recover an otherwise empty dispatch slot after withholding a closed record. These controls address the observed dispatch path while preserving independent merge attribution. [Closed-record guard #21704](https://github.com/craigoley/remudero/pull/21704), [ordinary slot recovery #22156](https://github.com/craigoley/remudero/pull/22156), [curated slot recovery #22192](https://github.com/craigoley/remudero/pull/22192), [lint rule](../../src/lib/task-linter.ts#L4159-L4171)
+
+An in-process replay at `bce9ec2cf395` loaded W1-T9302 and both dependency records from the plan with one lane and credit supplied for its dependencies from their merged PRs. The actual `done` record produced no pick and reported `status-done-without-credit`. Supplying W1-T9302 credit as a separate control produced `already-merged`. Changing its status to `queued` with only the dependency credits produced a W1-T9302 pick. This verifies what the checked-in selector does with each input. The November daemon's inputs remain a separate evidence question. [Current selector](../../src/lib/drain.ts#L822-L858)
+
+## Recurrence check
+
+recurrence_condition: After the closed-record guard is deployed, any fresh daemon build whose admission snapshot says `done` or `merged`, whose credit read resolves unmerged, and whose run reaches an implement worker is a recurrence.
+
+Evaluate per `(repo, task_id, run_id)`. On the host, use the ledger union to find `run.start` for a fresh daemon admission and match it to `implement.done` or a `report.followups` row with `label = "implement"` for the same run. Resolve the stored status from the exact plan used for admission and use the credit projection from that same pass. The predicate is:
+
+```text
+record.status in {done, merged}
+and admission_credit.merged == false
+and admission_credit.indeterminate != true
+and implement_worker_evidence_for_same_run
+```
+
+Count only joins with known plan and credit evidence. An unjoined run is unknown. Use a known implement run as a positive control for ledger coverage, and check the live, plain and compressed forms and their newest timestamps before interpreting a zero. A later status edit, a candidate preview, or a `status-done-without-credit` refusal without worker evidence fails the predicate. As a selector replay, feed the actual closed record and its dependency credits into `runnableCandidates`; an otherwise eligible uncredited record must yield no pick for its ID and must emit `status-done-without-credit`. The checked-in regression drives this case through the natural selector and curated drain and uses a queued record as a positive control. [Dispatch regression](../../test/dispatch/a-record-closed-as-done-without-merged-credit-is-not-dispatched-criterion1.test.ts)
