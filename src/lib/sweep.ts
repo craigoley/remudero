@@ -287,6 +287,7 @@ import {
   unknownReservationReads,
   proofConcludedNothing,
   resolveNameFilteredCandidatesAsync,
+  isPlanLintRetryEligible,
 } from "./review.js";
 import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
@@ -1725,8 +1726,9 @@ export interface BuildSweepEffectsDeps {
   plan: Plan;
   log: (step: string, extra?: Record<string, unknown>) => void;
   policy?: SweepPolicy;
+  /** W1-T16837: `planLintRetryHead` asks for W1-T11390's one retry of a plan filing's lint at that head. */
   reviewRunner?: (prNumber: number, isPlanFiling?: boolean, reviewAttemptId?: string, onPhase?: (phase: string) => void,
-    excludeProviders?: readonly WorkerProviderId[]) => Promise<number>;
+    excludeProviders?: readonly WorkerProviderId[], planLintRetryHead?: string) => Promise<number>;
   /** W1-T3798 — reuse/discrimination is an explicit mode, so the adapter can run the cheap
    *  deterministic path instead of silently treating both dispositions as a full review. */
   reviewReuseRunner?: (pr: ReviewDispatchPr, mode: ReviewDispatchMode, reviewAttemptId?: string, onPhase?: (phase: string) => void) => Promise<number>;
@@ -1886,6 +1888,17 @@ export interface BuildSweepEffectsDeps {
 }
 
 export const FULL_REVIEW_FALLBACK_PHASE = "full-review-fallback";
+
+/**
+ * W1-T16837: the newest review.posted row of the pull request judged its current head, and W1-T11390's predicate accepts
+ * that verdict: a plan-only failure whose only cause is a lint-plan that printed no summary. PURE.
+ */
+function planLintRetryEligibleAtHead(pr: Pick<OpenPrView, "prUrl" | "headSha">, ledger: readonly Record<string, unknown>[]): boolean {
+  const posted = ledger.findLast(row => row.step === "review.posted" && row.pr_url === pr.prUrl);
+  const verdict = posted?.decision_verdict as ReviewVerdict | undefined;
+  return posted?.head_sha === pr.headSha && typeof verdict === "object" && verdict !== null &&
+    isPlanLintRetryEligible({ state: verdict.state, verdict });
+}
 
 export type ReviewDispatchMode =
   | { kind: "full-review" }
@@ -3311,13 +3324,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // survives the positional-parameters-to-one-deps-object collapse verbatim — the sweep's
   // post-review lane still routes through reviewCommand, and nothing but `deps.reviewRunner`
   // can override it.
-  let reviewRunner: NonNullable<BuildSweepEffectsDeps["reviewRunner"]> = (prNumber, isPlanFiling, reviewAttemptId, onPhase, excludeProviders) =>
+  let reviewRunner: NonNullable<BuildSweepEffectsDeps["reviewRunner"]> = (prNumber, isPlanFiling, reviewAttemptId, onPhase, excludeProviders,
+    planLintRetryHead) =>
     reviewCommandImpl(String(prNumber), ["--repo", repo], {
       executionMode: "semantic",
       planOnlyFiling: isPlanFiling,
       ...(reviewAttemptId === undefined ? {} : { reviewAttemptId }),
       ...(onPhase === undefined ? {} : { onPhase }),
       ...(excludeProviders === undefined ? {} : { excludeProviders: [...excludeProviders] }),
+      ...(planLintRetryHead === undefined ? {} : { planLintRetryHead }),
     });
   if (deps.reviewRunner) reviewRunner = deps.reviewRunner;
 
@@ -3697,12 +3712,23 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // reads no GitHub list or status for the sweep's arm; with no list the arm keeps realArmDepsAsync's reader.
   const passSharedCommits = (openPrs: readonly OpenPrView[] | undefined) => openPrs === undefined ? {} : {
     sharedCommits: (prUrl: string) => readSharedCommitsAsync(prUrl, () => config, sweepOpenHeads(openPrs), (row) => log(SHARED_COMMITS_REFUSED_STEP, row)) };
-  const sweepArmImpl: (prUrl: string, taskId: string | undefined, checksGreenReviewed: boolean, openPrs?: readonly OpenPrView[]) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult> = (prUrl, taskId, checksGreenReviewed, openPrs) => {
+  const sweepArmImpl = (
+    prUrl: string, taskId: string | undefined, checksGreenReviewed: boolean, openPrs?: readonly OpenPrView[],
+    retryHead?: string,
+  ) => {
     const prNumber = prNumberFromRef(prUrl);
     const armDeps = realArmDepsAsync(() => config, selectedModeQualification);
     return armImpl(prUrl, prNumber === undefined ? taskId : sweepArmTaskId({ taskId, prNumber }, armSessionPrs),
       { ...armDeps, ledgerLines: () => armLedgerLinesForPr(armDeps.ledgerLines(), prUrl),
-        ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}), ...(armDeps.sharedCommits ? passSharedCommits(openPrs) : {}) });
+        ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}), ...(armDeps.sharedCommits ? passSharedCommits(openPrs) : {}),
+        ...(retryHead === undefined ? {} : { headSha: async () => {
+          const fresh = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${prNumber}`], { fresh: true }) as
+            { state?: string; head?: { sha?: string }; auto_merge?: unknown; draft?: boolean } | null;
+          if (fresh?.state !== "open" || fresh.draft !== false || fresh.auto_merge !== null || fresh.head?.sha !== retryHead)
+            throw new Error("Dependabot arm retry requires the same open, ready and unarmed head");
+          return retryHead;
+        } }),
+      });
   };
   let mainCommitRead: Promise<{ sha?: string; committedAt?: string; error?: string } | undefined> | undefined;
   const readMainCommit = (): Promise<{ sha?: string; committedAt?: string; error?: string } | undefined> => {
@@ -4174,7 +4200,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         async (prUrl, taskId) => {
           const result = await (idleDeps
             ? armImpl(prUrl, sweepArmTaskId(pr, armSessionPrs), idleDeps, pr.isDraft)
-            : sweepArmImpl(prUrl, taskId, checksGreenReviewSuccess(pr), openPrs));
+            : sweepArmImpl(prUrl, taskId, mode !== "dependabot-retry" && checksGreenReviewSuccess(pr), openPrs,
+              mode === "dependabot-retry" ? pr.headSha : undefined));
           if (typeof result !== "string") {
             attemptError = result.error;
             const preflight = result.directMergePreflight;
@@ -6668,6 +6695,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // W1-T14344 (the W1-T12200 rule): a NEW held task file follows the switch for kind task, read on each call; an edit
       // stays in the repository that holds its file (readTaskShard).
       resolveTaskDestination: () => resolvePlanDestination("task", join(config.root, "state"), publicTaskRepository),
+      // W1-T16837: the ordinary review path W1-T11390's --plan-lint-retry uses; its retry row records what it decided.
+      retryPlanLint: async (pr) => {
+        await reviewRunner(pr.prNumber, true, undefined, undefined, undefined, pr.headSha);
+      },
       readTaskShard: async (taskId) => {
         const resolved = await taskFileRepository(taskId, (reloadPlanForFix() ?? plan).byId);
         const unknownCatalog = resolved.outcome === "resolved" && resolved.task === undefined &&
@@ -7583,6 +7614,28 @@ export async function refreshStaleRollupAfterRefusal(
 }
 
 /** W1-T6404's own precondition: only a head GitHub reports blocked AND mergeable is refreshed. */
+/** W1-T16859: require a decided arm and its latest, exact-head shared-commits refusal. */
+function dependabotArmRetryTask(pr: OpenPrView, lines: readonly Record<string, unknown>[]): string | undefined {
+  if (pr.isDependabot !== true || pr.isDraft === true || pr.autoMergeArmed !== false || !checksGreenReviewSuccess(pr)) return undefined;
+  const taskId = `dep-review-PR${pr.prNumber}`;
+  const decisionIndex = lines.findLastIndex(row => row.step === "dep-review.decided" && row.task_id === taskId &&
+    row.pr_url === pr.prUrl && row.head_sha === pr.headSha);
+  const decision = lines[decisionIndex];
+  if (decision?.decision !== "arm" || decision.route === "review") return undefined;
+
+  const forHead = (row: Record<string, unknown>) => row.pr_number === pr.prNumber && row.head_sha === pr.headSha;
+  const attemptIndex = lines.findLastIndex(row => forHead(row) && typeof row.outcome === "string" &&
+    (row.step === "automerge.armed" || row.step === "automerge.arm_failed" || row.step === "automerge.arm_skipped"));
+  const attempt = lines[attemptIndex];
+  if (attemptIndex <= decisionIndex || attempt?.step !== "automerge.arm_skipped" ||
+      attempt.task_id !== taskId || attempt.pr_url !== pr.prUrl || attempt.outcome !== "stack-parent-refused" ||
+      typeof attempt.error !== "string" || !attempt.error.startsWith(SHARED_COMMITS_DETAIL_PREFIX)) return undefined;
+  const sharedIndex = lines.findLastIndex(row => forHead(row) && row.step === SHARED_COMMITS_REFUSED_STEP);
+  if (sharedIndex <= decisionIndex || sharedIndex >= attemptIndex) return undefined;
+  const shared = lines[sharedIndex];
+  return shared?.outcome === "unreadable" && shared.reason === attempt.error ? taskId : undefined;
+}
+
 /** W1-T9913: an armed head GitHub still blocks is re-reviewed at the same head, so a stale event can be refreshed. */
 export function depReviewDedupStandsAside(pr: Pick<OpenPrView, "autoMergeArmed" | "mergeableState">): boolean {
   return pr.autoMergeArmed === true && pr.mergeableState === "blocked";
@@ -19698,7 +19751,7 @@ export interface SweepDeps {
    *  because that seeds the dedup. `void` reads as "armed". // Why: observed live on PR #960. */
   arm: (
     pr: OpenPrView,
-    mode?: "armed-idle",
+    mode?: "armed-idle" | "dependabot-retry",
     /** W1-T15506 — the pass's open PRs, read by the shared-commits guard instead of a list of its own. */
     openPrs?: readonly OpenPrView[],
   ) => ArmOutcomeName | ArmAttemptOutcome | void | Promise<ArmOutcomeName | ArmAttemptOutcome | void>;
@@ -31041,7 +31094,7 @@ async function runSweepPinned(
         : designHoldCoverage(terminalDesignHold?.producer);
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         ...(designQuestion === undefined ? {} : { designQuestion }), ...(designCoverage === undefined ? {} : { designCoverage }),
-        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER },
+        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines) },
       ledgerLines, deps.parkedPr);
       const holdCause = standDownHold === undefined ? undefined : "open-escalation";
       const cause = designQuestion !== undefined ? "needs-design" : pr.isPlanFiling === true ? "plan-gate"
@@ -31083,7 +31136,8 @@ async function runSweepPinned(
     const remedyInsteadOfEscalation = async (cause: string): Promise<string | undefined> => {
       if (!deps.parkedPr || deps.dryRun) return undefined;
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
-        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, deps.parkedPr);
+        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines) },
+      ledgerLines, deps.parkedPr);
       // W1-T15108: while the hold's one main adoption is deferred, this rung takes no close-and-rebuild either.
       const decision = designAdoptionDeferred ? parkedPrRemedy(facts, ["close-and-rebuild"]) : parkedPrRemedy(facts);
       if (decision === undefined) return undefined;
@@ -31415,7 +31469,8 @@ async function runSweepPinned(
           alreadyDone = false;
           break;
         }
-        alreadyDone = prior.depReviewed.has(`${pr.prNumber}@${pr.headSha}`) && !depReviewDedupStandsAside(pr);
+        alreadyDone = prior.depReviewed.has(`${pr.prNumber}@${pr.headSha}`) && !depReviewDedupStandsAside(pr) &&
+          dependabotArmRetryTask(pr, ledgerLines) === undefined;
         // W1-T2427: names the TERMINAL-outcome dedup specifically, because a `hold` deliberately
         // does NOT dedup (see `priorActionsFromLedger`'s own dep-review arm) — so "deduped" here
         // is a positive statement about the prior outcome, never a silent skip.
@@ -33982,8 +34037,41 @@ async function runSweepPinned(
                 }
               }
               break;
-            case "dep-review":
-              if (deps.depReview) {
+            case "dep-review": {
+              const retryTask = dependabotArmRetryTask(pr, ledgerLines);
+              if (retryTask !== undefined) {
+                const key = `${pr.prNumber}@${pr.headSha}`;
+                if (armsInFlight.has(key)) {
+                  acted = false;
+                  standDownReason = "a Dependabot arm retry is already in flight for this head";
+                  break;
+                }
+                armsInFlight.add(key);
+                try {
+                  if (deps.readArmFacts) {
+                    const fresh = await deps.readArmFacts(pr);
+                    if (fresh?.headSha !== pr.headSha || fresh.prNumber !== pr.prNumber || fresh.state !== "open" ||
+                        fresh.autoMergeArmed || !fresh.checksGreen || !fresh.reviewPublished) {
+                      acted = false;
+                      standDownReason = "the Dependabot arm retry needs fresh green checks on the same open, unarmed head";
+                      break;
+                    }
+                  }
+                  if (dependabotArmRetryTask(pr, readLedger(deps.ledgerPath)) === undefined) {
+                    acted = false;
+                    standDownReason = "the Dependabot arm retry evidence changed before the attempt";
+                    break;
+                  }
+                  const result = await deps.arm({ ...pr, taskId: retryTask }, "dependabot-retry", openPrs);
+                  const outcome = typeof result === "object" && result !== null ? result.outcome : result;
+                  if (outcome !== undefined) armOutcome = outcome;
+                  acted = armOutcomeArmed(armOutcome);
+                  depReviewOutcome = "arm";
+                  if (!acted) standDownReason = `Dependabot arm retry withheld: ${armOutcome}`;
+                } finally {
+                  armsInFlight.delete(key);
+                }
+              } else if (deps.depReview) {
                 const refresh = dependabotRefreshVerdict(decideBaseRed(pr, mainLatestRun, baseRedHistory),
                   fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain),
                   failingTestFilesChangedOnMain(pr, deps.behindMainByPr, deps.baseChangedFilesByPr));
@@ -33998,6 +34086,7 @@ async function runSweepPinned(
                 standDownReason = "no depReview dep wired — dependabot PR left for the operator lane";
               }
               break;
+            }
             case "post-review":
             case "review-reused":
             case "discriminate-only":
@@ -36645,9 +36734,11 @@ async function runSweepLightPassCore(
   const admittedNumbers = spawning.map((p) => `#${p.prNumber}`).join(", ");
   const summaries = await Promise.all(
     openPrs.map((pr) => {
-      const baseActionable: NonNullable<SweepDeps["actionable"]> = (d, current = pr) =>
-        d === "dep-review" ? depReviewLightPassActionable(d, current, readLedger(deps.ledgerPath))
-          : deps.actionable?.(d, current) ?? true;
+      const baseActionable: NonNullable<SweepDeps["actionable"]> = (d, current = pr) => {
+        if (d !== "dep-review") return deps.actionable?.(d, current) ?? true;
+        const lines = readLedger(deps.ledgerPath);
+        return depReviewLightPassActionable(d, current, lines) || dependabotArmRetryTask(current, lines) !== undefined;
+      };
       const baseStandDownReasonFor = deps.standDownReasonFor;
       // W1-T2379: `detachFixWait` is set on EVERY forwarded shape, admitted or not — the tick awaits this
       // pass whichever PR won the post-review admission, so the fix rung's CI wait leaves it on both branches.

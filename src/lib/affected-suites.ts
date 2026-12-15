@@ -599,6 +599,18 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(ledgerRotation) && files.some((f) => ledgerRotationEdges.includes(f))) {
     pathReaders.push(ledgerRotation);
   }
+  // W1-T16210: this ledger compression suite failed in a coverage shard after changes to these
+  // seams, but the selector's import and read maps did not connect the failure to them.
+  const ledgerCompression = suitePath("test/ledger/compress-src-lib-ledger-ts.test.ts");
+  const ledgerCompressionEdges = [
+    "src/lib/arm-auto-merge.ts",
+    suitePath("test/arm-at-open.test.ts"),
+    suitePath("test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts"),
+    suitePath("test/shadow-instance-safety.test.ts"),
+  ];
+  if (input.files.has(ledgerCompression) && files.some((f) => ledgerCompressionEdges.includes(f))) {
+    pathReaders.push(ledgerCompression);
+  }
   const claimsCheck = suitePath("test/claims-check.test.ts");
   const claimsCheckEdges = ["src/lib/plan.ts", "src/run-task.ts", suitePath("test/one-bad-plan-shard-never-takes-the-daemon-down.test.ts")];
   if (input.files.has(claimsCheck) && files.some((f) => claimsCheckEdges.includes(f))) {
@@ -988,6 +1000,17 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(crossProviderReview);
+  }
+  // W1-T16231: coverage run 47653127259 missed the staleness clock scan and its retry did not recover.
+  // Keep its regression suite selected for each recorded review-path edge.
+  const stalenessClockScan = suitePath("test/ci/gates/every-fixture-the-staleness-scan-listed-ages-from-the-clock.test.ts");
+  const stalenessClockScanEdges = [
+    "src/cli/commands/review.ts",
+    "src/lib/review.ts",
+    suitePath("test/review/a-review-the-reclaim-aborted-posts-no-pending-and-stops-its-proofs.test.ts"),
+  ];
+  if (input.files.has(stalenessClockScan) && stalenessClockScanEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(stalenessClockScan);
   }
   // W1-T15753: coverage run 46850988584 recorded a floor miss that its retry did not recover.
   // The importer-map census reads these inputs as a group, including package import aliases.
