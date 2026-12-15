@@ -6475,7 +6475,9 @@ export function reviewScopeContext(
 /** Observe promises before decision claiming. Git reads are awaited, bounded and pinned to two immutable objects. */
 export async function observePromisedFollowUps(args: {
   diff: string; headSha: string; headCheckoutDir?: string;
-  task: { id: string; sourcePath?: string };
+  /** `sealedRecord` (W1-T17007): the exact text of a record that exists only where its run wrote it (a generated
+   *  wipe-test subject). It is read in place of the record at the base; every other read is unchanged. */
+  task: { id: string; sourcePath?: string; sealedRecord?: string };
   /** W1-T15069: a synthetic task's sealed record. Its pinned promises are the only source; no plan shard is read. */
   synthetic?: { readonly id: string; readonly promises?: readonly { readonly path: string; readonly text: string }[] };
   runGit?: (args: string[], stdin?: string) => Promise<string>;
@@ -6513,7 +6515,7 @@ export async function observePromisedFollowUps(args: {
     const baseBlobs = new Map<string, string>(); for (const path of present) if (atBase.has(path)) baseBlobs.set(path, await runGit(["show", `${baseSha}:${path}`]));
     const promised: PromisedFollowUp[] = promisedFollowUps(present, path => contents.get(path)!, path => baseBlobs.get(path) ?? "").map(promise => ({ ...promise, taskId: args.task.id }));
     if (taskPath !== undefined) {
-      const blob = await runGit(["show", `${baseSha}:${taskPath}`]);
+      const blob = args.task.sealedRecord ?? await runGit(["show", `${baseSha}:${taskPath}`]);
       promised.push(...promisedFollowUps([taskPath], () => blob).filter(promise => promise.taskId === args.task.id));
     }
     if (promised.length === 0) return empty;
@@ -6647,7 +6649,7 @@ export async function recoverPromisedFollowUpReports(observation: PromisedFollow
 /** One immutable preparation binds the promise observation to both claiming and judging. */
 export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
-  task: { id: string; sourcePath?: string }; ledgerPath: string; prUrl: string;
+  task: { id: string; sourcePath?: string; sealedRecord?: string }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
   /** W1-T16875: told the name of each awaited read as it starts ({@link REVIEW_DECISION_STEP}). */
   onStep?: (name: string) => void;

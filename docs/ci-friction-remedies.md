@@ -197,6 +197,36 @@ causes before proposing another remedy.
   Do not attempt to guess additional remedies or solve for criteria; the sweep already
   determined that applying this one remedy is the correct path forward.
 
+  The measured gate-fix round reasons below are ranked by PR minutes. The ledger window
+  ran from `2026-12-01T20:23:20.464Z` (inclusive) to `2026-12-15T20:23:20.464Z` (exclusive).
+  The extract covered one live ledger and 246 gzip archives with no unread archives. Its
+  newest selected row was at `2026-12-15T19:24:41.252Z`. Four `fix.dispatch` rows with
+  `mode=gate-fix` covered two PRs. PR minutes use the gardener's worker-time measure,
+  summing dispatch `elapsed_ms` before dividing by 60,000.
+
+  | Reason recorded at dispatch (`start_reason`) | Rounds | PR minutes |
+  | --- | ---: | ---: |
+  | `economy-first` | 3 | 9.47 |
+  | `escalated` | 1 | 7.70 |
+  | **Total** | **4** | **17.17** |
+
+  These reasons describe worker routing. The triggering gate reason comes from the review ledger.
+
+  | Triggering gate reason | Rounds | PR minutes |
+  | --- | ---: | ---: |
+  | **UNKNOWN** | 4 | 17.17 |
+
+  Each dispatch had an empty `ci_failures` list, and the extract omitted the
+  `review.posted` rows that supply the structured gate reason. The round-economics
+  rows describe the progress decision and its estimated cost. For this window the
+  measurement replaces the proposed gate-reason ranking with **UNKNOWN**. The
+  merge-conflict and lint-plan examples above remain unverified as triggers.
+
+  The `fix.done` join on run, round ID, PR and head identified one `commit_refused` round
+  (1.94 PR minutes). The gardener uses the separate `fix.commit_refused` row to reassign
+  the round to `fix_refusal`. That step was outside the extract, so the refusal reason
+  and the final gardener split between `check:gate-fix` and `fix_refusal` are **UNKNOWN**.
+
 - `ci-friction:check:reviewer-unmet` — a pull request's acceptance proof for a criterion
   is non-executable: typically, a `unit test:` proof whose title does not match any actual
   test name in the test files. This includes titles that appear only in comments rather than
