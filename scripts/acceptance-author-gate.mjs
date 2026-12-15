@@ -50,16 +50,19 @@ import {
   MOVER_BRANCH_PREFIX,
   SCOPE_EXEMPT_GENERATED_ARTIFACTS,
   acceptanceBlockDiagnostics,
+  BODY_GUARD_UNBACKED,
   extractTaskTrailerId,
   explainGrepProofRefusal,
   explainUnitTestProofRefusal,
   filingSelfCreditCheck,
+  markUnbackedBodyGuards,
   parseAcceptanceBlock,
   bodyProofSetDivergence,
   parseWhitelistedProof,
   resolvePlanCriteriaAtHead,
   resolveProofTestPath,
   resolveTestPath,
+  UNFILED_RUN_SENTINEL,
   verifyMoverRemovalPublic,
   wrappedGrepPattern,
 } from "../src/lib/review.ts";
@@ -617,6 +620,37 @@ export function trailerBodyProofDivergenceRefusal({ body, taskAcceptanceForId })
 
 
 /**
+ * W1-T16910 — THE REVIEW'S `body-guard-unbacked` REFUSAL, AT AUTHOR TIME. A body's `kind: guard` exempts its proof from
+ * proof-discrimination, so review refuses one that no task record declares (W1-T14627, `markUnbackedBodyGuards`). This
+ * runs that same predicate, not a copy, so the author hears the refusal before a review round is spent on it.
+ *
+ * `recordCriteria` absent: no task record backs this body (it is the criteria source), so no body guard is backed, as
+ * review reads it with `criteriaFromBody`. Present: a body guard is backed only by a record criterion that declares
+ * `kind: guard` on the same proof. Returns `undefined` when every body guard is backed or the body marks none.
+ * @param {{ body: string, recordCriteria?: readonly { claim: string, proof: string, kind?: string }[] }} input
+ * @returns {{ ok: false, defect: string, message: string } | undefined}
+ */
+export function bodyGuardUnbackedRefusal({ body, recordCriteria }) {
+  const bodyCriteria = parseAcceptanceBlock(body ?? "");
+  const { unbacked } = recordCriteria === undefined
+    ? markUnbackedBodyGuards(bodyCriteria, bodyCriteria, true)
+    : markUnbackedBodyGuards(recordCriteria, bodyCriteria, false);
+  if (unbacked.length === 0) return undefined;
+  const taskId = extractTaskTrailerId(body ?? "");
+  const backer = recordCriteria === undefined
+    ? "no task record backs this body (it names no task), so the review backs none of its guards"
+    : `${taskId === undefined ? "the task record" : `${taskId}'s record`} does not declare ${unbacked.length === 1 ? "it" : "them"} a guard`;
+  return {
+    ok: false,
+    defect: BODY_GUARD_UNBACKED,
+    message:
+      `the PR body marks ${unbacked.map((p) => JSON.stringify(p)).join(", ")} \`kind: guard\`, which exempts ` +
+      `${unbacked.length === 1 ? "that proof" : "those proofs"} from proof-discrimination, but ${backer}; review refuses ` +
+      `this as ${BODY_GUARD_UNBACKED}. Remedy: remove the body's kind line or declare the guard in the record.`,
+  };
+}
+
+/**
  * W1-T3739 — RENDER a pull request's `## Acceptance` block FROM the task's own criteria, so the
  * two cannot disagree.
  *
@@ -758,6 +792,8 @@ export function evaluateGate({ body, authorLogin, headRefName, moverPublic, trai
   if (followupRefusal !== undefined) return followupRefusal;
   const proofDivergence = trailerBodyProofDivergenceRefusal({ body, taskAcceptanceForId });
   if (proofDivergence !== undefined) return proofDivergence;
+  const guardRefusal = gateBodyGuardRefusal({ body, headRefName, taskAcceptanceForId });
+  if (guardRefusal !== undefined) return guardRefusal;
   // W1-T3747: reconcile only a credited implementation; filings/body-only PRs stay silent.
   const planOnly = isPlanOnlyDiff(changedPaths);
   const identity = resolveTaskIdentity({ body, headRefName, planOnly });
@@ -810,6 +846,29 @@ export function evaluateGate({ body, authorLogin, headRefName, moverPublic, trai
     return { ...proofShape, message: `${proofShape.message}. ${creditedTaskId} scope unenforced: ops record unreadable` };
   }
   return canonicalScopeRefusal(creditedTaskId, scope, changedPaths, knownAtHead) ?? proofShape;
+}
+
+/**
+ * W1-T16910 — which record, if any, the gate judges a body's guards against. Review reads the task the trailer or a
+ * run-shaped head ref names (`resolveReviewTaskId`), so: no identity, or the `unfiled` sentinel a `run-unfiled-*` head
+ * carries, means the body is the criteria source; an identity whose record the head plan holds is judged against that
+ * record. Any other identity (an ops trailer in Actions, which cannot read the ops catalog) is not judged here: review
+ * reads that record (W1-T14627), and a guess here could refuse a guard the record declares. A resolver that throws reads
+ * as one that cannot see the record. Head-ref identity is read even on a plan-only diff, so the body-only arm runs only
+ * where review has no task to read either.
+ * @param {{ body: string, headRefName?: string, taskAcceptanceForId?: (taskId: string) => readonly { claim: string, proof: string }[] | undefined }} input
+ */
+function gateBodyGuardRefusal({ body, headRefName, taskAcceptanceForId }) {
+  const { taskId } = resolveTaskIdentity({ body, headRefName });
+  if (taskId === undefined || taskId === UNFILED_RUN_SENTINEL) return bodyGuardUnbackedRefusal({ body });
+  let recordCriteria;
+  try {
+    recordCriteria = taskAcceptanceForId?.(taskId);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(recordCriteria) || recordCriteria.length === 0) return undefined;
+  return bodyGuardUnbackedRefusal({ body, recordCriteria });
 }
 
 /**

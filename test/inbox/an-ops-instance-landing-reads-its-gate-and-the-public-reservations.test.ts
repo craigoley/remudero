@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
+import type { Task } from "#src/lib/plan.js";
 import { stagedTaskFiles, type TaskFileInput } from "#src/lib/feedback-landing.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { planPrPreflightAtCommitAsync, type PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
@@ -22,6 +23,8 @@ const GOOD_ID = "W1-T93002";
 const REFUSED_ID = "W1-T93003";
 const FINDING = "the task record is missing its title; give it a title";
 const pathOf = (id: string) => `plan/tasks.d/${id}-fixture.yaml`;
+/** The ops plan holds the public repository's records; that is what makes its own repository the plan destination. */
+const OPS_HELD_PUBLIC_RECORD = { id: "W1-T93000", repo: PUBLIC } as Task;
 const inputOf = (id: string, edit: boolean): TaskFileInput => ({
   relPath: pathOf(id), content: `- id: ${id}\n  repo: ${PUBLIC}\n  note: landing edit\n`,
   claim: `the landing edits ${id}`, proof: `grep: landing edit in ${pathOf(id)}`, ...(edit ? {} : { newFile: true }),
@@ -85,7 +88,7 @@ function fixture(t: TestContext, options: {
   let reject: string | undefined;
   const effects = buildSweepEffects({
     owner: OWNER, repo: instance, localRepoName: PUBLIC, repoRoot: publicDir, config: { root } as Config,
-    ledgerPath: join(root, "ledger.ndjson"), runId: "ops-landing", plan: { tasks: [], byId: new Map() },
+    ledgerPath: join(root, "ledger.ndjson"), runId: "ops-landing", plan: { tasks: instance === PUBLIC ? [] : [OPS_HELD_PUBLIC_RECORD], byId: new Map() },
     ciGateRequired: [], log: (step, fields) => rows.push({ step, ...fields }),
     ghJsonImpl: args => {
       if (args[0] === "pr" && args[1] === "list") {
