@@ -26,9 +26,15 @@ test("a review.run_threw row ends the wait that names its attempt through the at
 });
 
 test("a review.run_threw row ends the wait of the run its run_id names", () => {
-  assertWait([{ ...wait, review_run: run }, threw, acted], false);
+  const direct = [{ ...wait, review_run: run }, threw, acted];
+  assertWait(direct, false);
+  assert.equal(fixAttemptYieldedToReview([wait, provenance, threw, acted], pr), fixAttemptYieldedToReview(direct, pr),
+    "a throw named through its attempt and the same throw named by its run restore fix dedup equally");
 });
 
 test("a review.posted row still ends a wait named by its review_attempt_id", () => {
-  assertWait([wait, { ...threw, step: "review.posted", review_attempt_id: attempt }, acted], false);
+  const posted = [wait, { ...threw, step: "review.posted", review_attempt_id: attempt }, acted];
+  assertWait(posted, false);
+  assert.equal(fixAttemptYieldedToReview([wait, provenance, threw, acted], pr), fixAttemptYieldedToReview(posted, pr),
+    "the reconstructed attempt ends its wait just as an explicit attempt on a posted verdict does");
 });
