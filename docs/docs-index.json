@@ -710,6 +710,12 @@
       "grepHint": "risk-judge.ts forensics"
     },
     {
+      "path": "docs/forensics/rmd-launcher-worker-sandbox-eperm.md",
+      "title": "rmd launcher in the worker sandbox: tsx IPC and loader parity",
+      "summary": "The tsx CLI fails while listening on its own Unix IPC socket; the loader launch and a current review bundle reach help in the same worker sandbox.",
+      "grepHint": "rmd launcher in the worker sandbox: tsx IPC and loader parity"
+    },
+    {
       "path": "docs/forensics/root-helper-codemod-suite-timing.md",
       "title": "Root-helper codemod rule suite: measured timing (W1-T12080)",
       "summary": "Measured 2026-11-10 on one Azure host (8 cores, load average 25-37 throughout, MemAvailable 14-16 GB), inside a",
