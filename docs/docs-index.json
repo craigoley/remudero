@@ -842,6 +842,12 @@
       "grepHint": "Storage permission fixtures: paired controls and Azure evidence limits"
     },
     {
+      "path": "docs/forensics/sweep-fix-dispatch-failed.md",
+      "title": "sweep.fix.dispatch_failed: error shapes and emit paths",
+      "summary": "The observed step combines dispatch refusals, lost children and abandoned admission; its message alone does not establish a retry policy or a common repair.",
+      "grepHint": "sweep.fix.dispatch_failed: error shapes and emit paths"
+    },
+    {
       "path": "docs/forensics/sweep-map.md",
       "title": "Removed block map — `src/lib/sweep.ts`",
       "summary": "Every comment block compacted out of `src/lib/sweep.ts`, mapped to the heading in",
@@ -1224,6 +1230,12 @@
       "title": "What recycled the core container in October 2026",
       "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
       "grepHint": "What recycled the core container in October 2026"
+    },
+    {
+      "path": "docs/research/escalation-close-path.md",
+      "title": "Trace and document the existing escalation close path for sweep reuse",
+      "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
+      "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
       "path": "docs/research/model-evidence-program.md",
