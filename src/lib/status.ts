@@ -4601,14 +4601,12 @@ export function readRequiredStatusCheckContexts(owner: string, repo: string, bra
   let raw: string;
   try {
     const requiredArgs = requiredStatusChecksArgs(owner, repo, branch);
-    raw = ghExec(requiredArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    raw = ghExec(requiredArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   } catch (e) {
     // THE FACT THIS TASK EXISTS TO PRESERVE. Classified at the point of failure, because nothing downstream can
     // recover it: an absent binary, an unprivileged token, a network error and a 404 on an unprotected branch
     // all land here and all used to become a bare `undefined`.
-    const unreadable: RequiredContextsRead = { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" };
-    return rulesetRequiredContextsAfter(e, unreadable, () =>
-      ghExec(branchRulesArgs(owner, repo, branch), { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+    return { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" };
   }
   return requiredContextsFromProtection(raw, branch);
 }
@@ -4623,15 +4621,16 @@ export async function readRequiredStatusCheckContextsAsync(
   try {
     raw = await readText(requiredStatusChecksArgs(owner, repo, branch));
   } catch (e) {
-    const unreadable: RequiredContextsRead = { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" };
+    const unreadable = { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" } as const;
+    // W1-T17005: only GitHub's "Branch not protected" sends the read to the branch's rulesets; any other failure stands.
     if (!classicProtectionAbsent(e)) return unreadable;
     let rules: string;
     try {
       rules = await readText(branchRulesArgs(owner, repo, branch));
-    } catch {
-      return unreadable;
+    } catch (rulesError) {
+      return { ...unreadable, reason: `${unreadable.reason}; the ruleset read failed: ${firstLine((rulesError as Error)?.message) || "gh read failed"}` };
     }
-    return rulesetRequiredContextsAfter(e, unreadable, () => rules);
+    return rulesetRequiredContextsFrom(rules, unreadable);
   }
   return requiredContextsFromProtection(raw, branch);
 }
@@ -4654,33 +4653,32 @@ function classicProtectionAbsent(error: unknown): boolean {
 }
 
 /** W1-T17005 — the required checks a ruleset-only branch declares (oley-arcade: ruleset 17999751 requires
- *  `verify`). Only a positive answer replaces the classic read's `unreadable`: a non-404 failure, a rules read
- *  that throws or does not parse, and rules naming no required check all keep it, so nothing is ever judged
- *  more permissively on a read that did not happen. */
-function rulesetRequiredContextsAfter(
-  classicError: unknown,
-  unreadable: RequiredContextsRead,
-  readRules: () => string,
+ *  `verify`). Only a positive answer replaces the classic read's `unreadable`: rules that do not parse, or that
+ *  name no required check, keep it with the reason, so nothing is judged more permissively on a read that did not
+ *  answer. Only the async read (the sweep's and the review's) asks: the sync form stays one spawn on the loop. */
+function rulesetRequiredContextsFrom(
+  rulesText: string,
+  unreadable: Extract<RequiredContextsRead, { kind: "unreadable" }>,
 ): RequiredContextsRead {
-  if (!classicProtectionAbsent(classicError)) return unreadable;
+  const kept = (why: string): RequiredContextsRead => ({ ...unreadable, reason: `${unreadable.reason}; the ruleset read ${why}` });
   let body: unknown;
   try {
-    body = JSON.parse(readRules());
+    body = JSON.parse(rulesText);
   } catch {
-    return unreadable;
+    return { ...unreadable, reason: `${unreadable.reason}; the ruleset read did not parse` };
   }
-  if (!Array.isArray(body)) return unreadable;
+  if (!Array.isArray(body)) return kept("is not a rule list");
   const contexts: string[] = [];
   for (const rule of body as Array<{ type?: unknown; parameters?: { required_status_checks?: unknown } } | null>) {
     if (rule?.type !== "required_status_checks") continue;
     const checks = rule.parameters?.required_status_checks;
-    if (!Array.isArray(checks)) return unreadable;
+    if (!Array.isArray(checks)) return kept("names a required-checks rule with no check list");
     for (const check of checks as Array<{ context?: unknown } | null>) {
-      if (typeof check?.context !== "string" || check.context.length === 0) return unreadable;
+      if (typeof check?.context !== "string" || check.context.length === 0) return kept("names a required check with no context");
       contexts.push(check.context);
     }
   }
-  return contexts.length > 0 ? { kind: "contexts", contexts: [...new Set(contexts)] } : unreadable;
+  return contexts.length > 0 ? { kind: "contexts", contexts: [...new Set(contexts)] } : kept("names no required check");
 }
 
 function requiredContextsFromProtection(raw: string, branch: string): RequiredContextsRead {

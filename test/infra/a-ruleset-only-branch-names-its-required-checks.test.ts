@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync } from "#src/lib/status.js";
+import { readRequiredStatusCheckContextsAsync } from "#src/lib/status.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 
 // OBSERVED 2026-12-15 (oley-arcade #142): main is protected only by ruleset 17999751 (requires `verify`). The classic
@@ -39,7 +39,7 @@ test("W1-T17005 criterion 1: a branch protected only by a ruleset answers that r
   assert.deepEqual(read, { kind: "contexts", contexts: ["verify"] });
   assert.deepEqual(calls, ["repos/craigoley/oley-arcade/branches/main/protection/required_status_checks",
     "repos/craigoley/oley-arcade/rules/branches/main?per_page=100"]);
-  const real = await withGhShim(realGhRoutes(RULES), () => readRequiredStatusCheckContexts("craigoley", "oley-arcade", "main"));
+  const real = await withGhShim(realGhRoutes(RULES), () => readRequiredStatusCheckContextsAsync("craigoley", "oley-arcade", "main"));
   assert.deepEqual(real, { kind: "contexts", contexts: ["verify"] });
 });
 
@@ -52,7 +52,7 @@ test("W1-T17005 criterion 2: invariant:no-read-no-narrowing — a non-404 failur
     const read = await readRequiredStatusCheckContextsAsync("o", "r", "main", reader(new Error(NOT_PROTECTED), rules));
     assert.equal(read.kind, "unreadable", String(rules));
   }
-  const real = await withGhShim(realGhRoutes("[]"), () => readRequiredStatusCheckContexts("o", "r", "main"));
+  const real = await withGhShim(realGhRoutes("[]"), () => readRequiredStatusCheckContextsAsync("o", "r", "main"));
   assert.equal(real.kind, "unreadable", "the real read with no required rule stays unreadable");
   const classic = await readRequiredStatusCheckContextsAsync("o", "r", "main",
     reader('{"contexts":["ci-gate"],"checks":[{"context":"ci-gate"}]}', new Error("never read")));
