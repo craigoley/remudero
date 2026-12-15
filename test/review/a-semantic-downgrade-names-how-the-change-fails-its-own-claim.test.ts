@@ -125,7 +125,7 @@ function reviewFixture(t: TestContext, criterion: Criterion, failingCriterion?: 
     const ledgerPath = join(repo.dir, opts.ledger ?? "ledger.ndjson");
     const runId = `semantic-downgrade-${prompts.length}`;
     const verdict = await reviewCommand.runReview(reviewFixtureHost(head), {
-      owner: "acme", repo: "remudero", prUrl, ...(opts.headRefName ? { headRefName: opts.headRefName } : {}),
+      owner: "acme", repo: "remudero", prUrl, platform: "linux", ...(opts.headRefName ? { headRefName: opts.headRefName } : {}),
       task: { id: "W1-T13849", files: [target], acceptance: criteria },
       report: criteria.map(c => `${c.claim}\n${c.proof}`).join("\n"),
       reviewInputBody: opts.inputBody, shadow: opts.shadow, settingsFile: join(repo.dir, "settings.json"),
