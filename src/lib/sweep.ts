@@ -8846,8 +8846,11 @@ export function coverageLedgerCancellationOnly(
  *  (ci.yml, W1-T3345). Matched after the `::error::` prefix, so a log line and an annotation both match. */
 export const COVERAGE_SHARD_CANCELLED_TOKEN = /coverage-ratchet: SHARD HANG\W+the matrix was cancelled/;
 
-/** W1-T17009: the sweep.disposed field that claims a head's one cancelled-coverage-shard rerun. */
+/** W1-T17009: the sweep.disposed field that reports a head's one cancelled-coverage-shard rerun. */
 export const SHARD_CANCEL_RERUN_FIELD = "shard_cancel_rerun_attempted";
+/** W1-T17009: the receipt that CLAIMS that rerun, a step of its own so rotation keeps it (DECISION_RELEVANT_LEDGER_STEPS):
+ *  a field on sweep.disposed is dropped once a later marker-free poll of the same head becomes its pr@head row. */
+export const SHARD_CANCEL_RERUN_STEP = "sweep.coverage_shard_rerun.claimed";
 
 /** A log or annotation line naming a test, type or coverage verdict: a real failure, never a cancellation. */
 const NAMED_FAILURE_LINE = /AssertionError|(?:^|\n)\s*not ok\s+\d+|# fail\s+[1-9]|\berror TS\d{4}\b|diff-coverage: FAIL/i;
@@ -33060,8 +33063,7 @@ async function runSweepPinned(
               const shardCancel = ledgerCancel === undefined ? coverageShardCancellationOnly(ciFailuresForFix,
                 stillRedRequiredNames(pr.redRequiredChecks ?? [], ciGateRollup), cancelledChecks.map((c) => c.name)) : undefined;
               const shardCancelClaimed = (rows: ReadonlyArray<Record<string, unknown>>) => rows.some(row =>
-                row.step === "sweep.disposed" && row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
-                row[SHARD_CANCEL_RERUN_FIELD] === true);
+                row.step === SHARD_CANCEL_RERUN_STEP && row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
               if (shardCancel !== undefined && !shardCancelClaimed(ledgerLines) && deps.rerunCoverageShardRun && !deps.dryRun) {
                 const named = `${cancelledChecks.length} coverage shard(s) were cancelled at an unchanged head ${pr.headSha} and no test failed`;
                 acted = false;
@@ -33070,8 +33072,8 @@ async function runSweepPinned(
                   break;
                 }
                 // Claimed before the write: a crash or a partial remedy never repeats this head.
-                appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.disposed",
-                  pr_number: pr.prNumber, head_sha: pr.headSha, disposition: "wait", acted: false, [SHARD_CANCEL_RERUN_FIELD]: true });
+                appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: SHARD_CANCEL_RERUN_STEP,
+                  pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, ratchet_job_id: shardCancel.jobId ?? null });
                 spent = false;
                 const result = await deps.rerunCoverageShardRun(pr, shardCancel).catch((error: unknown) =>
                   ({ outcome: "unavailable" as const, runId: undefined, reason: String((error as Error)?.message ?? error) }));

@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import type { Config } from "#src/lib/config.js";
 import type { Plan } from "#src/lib/plan.js";
-import { coverageShardCancellationOnly, SHARD_CANCEL_RERUN_FIELD, type CiFailure } from "#src/lib/sweep.js";
+import { rotateLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { coverageShardCancellationOnly, SHARD_CANCEL_RERUN_STEP, type CiFailure } from "#src/lib/sweep.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import {
   buildSweepEffects, DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps,
 } from "#test/helpers/sweep-test.js";
@@ -66,7 +71,7 @@ function fixture(opts: { run?: { head_sha: string; status: string }; liveHead?: 
       throw new Error(`unexpected read ${path}`);
     },
     ghRunImpl: (_file, args) => {
-      assert.equal(ledger.some(row => row[SHARD_CANCEL_RERUN_FIELD] === true), true, "the receipt precedes the rerun");
+      assert.equal(ledger.some(row => row.step === SHARD_CANCEL_RERUN_STEP && row.head_sha === HEAD), true, "the receipt precedes the rerun");
       writes.push([...args]);
     },
   });
@@ -146,4 +151,24 @@ test("a genuine failure beside cancelled shards still reaches the fix round", as
   await f.pass();
   assert.deepEqual(f.writes, [], "no rerun is spent on a real red");
   assert.equal(f.dispatched.length, 1, "the ordinary fix path runs");
+});
+
+test("a cancelled coverage rerun claim survives ledger rotation, so a repeat at that head takes the existing repair path", async (t) => {
+  // Sol's review of #22400: a marker-free poll of the same head becomes its pr@head sweep.disposed row, and rotation then
+  // dropped a claim carried as a field on sweep.disposed, so a repeated cancellation was re-run a second time.
+  const f = fixture();
+  await f.pass();
+  assert.deepEqual(f.writes, [RERUN]);
+  const poll = { step: "sweep.disposed", run_id: "poll", task_id: TASK, pr_number: PR, head_sha: HEAD, disposition: "wait", acted: false };
+  const noise = Array.from({ length: 250 }, (_, n) => ({ step: "ci.polling", run_id: `noise-${n}`, task_id: "W1-NOISE", detail: "x".repeat(64) }));
+  const ledgerPath = join(ownedFixtureDir(t, "shard-cancel-rotation").dir, "ledger.ndjson");
+  writeFileSync(ledgerPath, [...f.ledger, poll, poll, ...noise].map(row => JSON.stringify(row)).join("\n") + "\n");
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 2000 }).rotated, true);
+  const live = readLedgerLines(ledgerPath);
+  assert.equal(live.some(row => row.run_id === "noise-0"), false, "the rotation really archived rows");
+  f.ledger.splice(0, f.ledger.length, ...live);
+
+  await f.pass();
+  assert.deepEqual(f.writes, [RERUN], "the claim outlived rotation: the head is never re-run a second time");
+  assert.notDeepEqual([f.dispatched.length, f.requeued.length], [0, 0], "the existing cancelled-check path decides the repeat");
 });
