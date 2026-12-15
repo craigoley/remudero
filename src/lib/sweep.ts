@@ -35992,7 +35992,8 @@ export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
  * head stayed reserved until a review that never settled did. W1-T8088's dead-owner takeover could not fire, since the
  * owner was this live process. Runs before the pass reads its reservations, so a freed head is admitted as usual.
  */
-async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], deps: SweepDeps, policy: SweepPolicy, now: number): Promise<void> {
+async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: readonly OpenPrView[], deps: SweepDeps,
+  policy: SweepPolicy, now: number): Promise<void> {
   const ceilingMs = policy.pendingCeilingMinutes * 60_000;
   const record = (pr: OpenPrView, fields: Record<string, unknown>): void => {
     if (!deps.dryRun) (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
@@ -36026,6 +36027,65 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], deps: SweepDe
     void stuck.settled.then(() => { if (reclaimedInProcessReviews.get(key) === stuck.settled) freeHead(key); });
     // One loop turn for an abort that settles at once, so this pass admits the freed head itself.
     await Promise.race([stuck.settled, new Promise<void>((resolve) => setImmediate(resolve))]);
+  }
+  await reclaimStuckOffListReviews(queuePrs, deps, policy, now, freeHead);
+}
+
+// W1-T16880: in-process reviews the reclaim aborted after their pull request left the open list, by settlement.
+const reclaimedOffListReviews = new Map<Promise<void>, ReviewRegistration>();
+
+/**
+ * W1-T16880 — A STUCK REVIEW OF A MERGED OR CLOSED PULL REQUEST IS RECLAIMED TOO. The open-PR walk above never visits a
+ * review whose PR merged or closed while it hung (#22201's landing review, 2026-12-13), so it stayed registered: counted
+ * by the restart drain, a running review lane, and its head held. A review past the pending ceiling whose PR is missing
+ * from the pass's open list is read live at act time; only a read naming it merged or closed aborts it. An open,
+ * unreadable or unwired read leaves it. Aborted, it releases as the open-PR walk does: its head when it settles, and
+ * the registration itself on the next pass if it never does.
+ */
+async function reclaimStuckOffListReviews(queuePrs: readonly OpenPrView[], deps: SweepDeps, policy: SweepPolicy, now: number,
+  freeHead: (key: string) => void): Promise<void> {
+  const record = (review: ReviewRegistration, fields: Record<string, unknown>): void => {
+    if (!deps.dryRun) (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: review.taskId ?? "SWEEP",
+      step: REVIEW_IN_PROCESS_RECLAIMED_STEP, pr_number: review.prNumber,
+      ...(review.headSha === undefined ? {} : { head_sha: review.headSha }),
+      ceiling_minutes: policy.pendingCeilingMinutes, ...fields });
+  };
+  const headKeyOf = (review: ReviewRegistration): string | undefined =>
+    review.headSha === undefined ? undefined : `${review.prNumber}@${review.headSha}`;
+  for (const [settled, review] of [...reclaimedOffListReviews]) {
+    // Aborted a pass ago and still unsettled (a settled one has left this map): forget it and free its head.
+    reclaimedOffListReviews.delete(settled);
+    abandonInProcessReview(settled);
+    const key = headKeyOf(review);
+    if (key !== undefined) freeHead(key);
+    record(review, { outcome: "released-unsettled" });
+  }
+  const read = deps.readLiveStateAtAct;
+  // A light pass always holds at least its own PRs; another listed PR's URL names this repository's pull requests.
+  const [listedPr] = queuePrs;
+  if (read === undefined || listedPr === undefined) return;
+  const listed = new Set(queuePrs.map((pr) => pr.prNumber));
+  const abortedOnList = new Set(reclaimedInProcessReviews.values());
+  const ceilingMs = policy.pendingCeilingMinutes * 60_000;
+  for (const [settled, review] of [...inFlightReviewRuns]) {
+    const prNumber = review.prNumber;
+    if (prNumber === undefined || listed.has(prNumber) || abortedOnList.has(settled) || reclaimedOffListReviews.has(settled)) continue;
+    const ageMs = now - review.admittedAtMs;
+    if (ageMs < ceilingMs) continue;
+    const view: OpenPrView = { ...listedPr, prNumber, prUrl: listedPr.prUrl.replace(/\d+\/?$/, `${prNumber}`),
+      headSha: review.headSha ?? "", taskId: review.taskId };
+    const live = await Promise.resolve().then(() => read(view)).catch((): LiveStateResult => ({ ok: false }));
+    const terminal = live.ok === true ? terminalStateReason(live.state) : undefined;
+    if (terminal === undefined || !/\b(MERGED|CLOSED)\b/i.test(terminal)) continue;
+    // The read awaited: the review may have settled, or an overlapping pass reclaimed it, meanwhile.
+    if (!inFlightReviewRuns.has(settled) || reclaimedOffListReviews.has(settled)) continue;
+    inFlightReviewStops.get(settled)?.abort();
+    reclaimedOffListReviews.set(settled, review);
+    record(review, { outcome: "aborted", run_age_ms: ageMs, live_state: live.state });
+    const key = headKeyOf(review);
+    void settled.then(() => { if (reclaimedOffListReviews.delete(settled) && key !== undefined) freeHead(key); });
+    // One loop turn for an abort that settles at once, so this pass admits a lane it frees.
+    await Promise.race([settled, new Promise<void>((resolve) => setImmediate(resolve))]);
   }
 }
 // W1-T5931: full-pass reviews in flight; with the light reservations, one process-wide review count.
@@ -36555,7 +36615,7 @@ async function runSweepLightPassCore(
   const queueDepth = deps.snapshotOpenPrs === undefined ? ownQueueDepth
     : reviewAdmissionQueueDepth(queuePrs, policy, now, outcomes, selectionLedgerLines);
   // W1-T11340: free a head whose in-process review outlived its pending ceiling before reading the reservations.
-  await reclaimStuckInProcessReviews(openPrs, deps, policy, now);
+  await reclaimStuckInProcessReviews(openPrs, queuePrs, deps, policy, now);
   // W1-T7095: candidates for the host-memory demand row, read BEFORE this pass reserves its own spawning heads.
   const demandCandidates = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
   // W1-T7955: the heads an OVERLAPPING pass already holds, keyed by head (`<pr>@<head>`), never by PR number
