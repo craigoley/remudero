@@ -1112,6 +1112,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(fixProgressFailure) && fixProgressFailureEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(fixProgressFailure);
   }
+  // W1-T15375: keep the scout's healed-tree regression with the recorded reviewer-health changes.
+  const healedTreeUnavailable = suitePath("test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts");
+  const healedTreeUnavailableEdges = [
+    "src/lib/reviewer-health.ts",
+    suitePath("test/review/a-regression-blame-names-a-merge-that-matches-the-failure.test.ts"),
+    suitePath("test/review/a-reviewer-regression-heals-itself.test.ts"),
+  ];
+  if (input.files.has(healedTreeUnavailable) && healedTreeUnavailableEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(healedTreeUnavailable);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
