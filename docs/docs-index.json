@@ -698,6 +698,12 @@
       "grepHint": "Pooled test runs and the daemon's exit latches"
     },
     {
+      "path": "docs/forensics/pr-20348-unknown-retry-classification.md",
+      "title": "PR #20348 follow-up retry: the unknown outcome did not reproduce",
+      "summary": "Retry run: `work-fix-dispatch-PR-20348-1795393422901-b5e4`, the fix-lane round on PR 20348 at",
+      "grepHint": "PR #20348 follow-up retry: the unknown outcome did not reproduce"
+    },
+    {
       "path": "docs/forensics/promise-source-w1-t15163.md",
       "title": "The PR 21137 promise source: which input left it unavailable, and where the W1-T15163 record lives",
       "summary": "Read-only finding for W1-T15687. Nothing in `src/` changed. Measured on 2026-12-11 against core",
