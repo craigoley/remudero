@@ -1176,11 +1176,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // sha-bound, before the sweep claims a fix round. Dropping either row lifts or re-imposes a hold nobody changed.
   "fix.hold_engaged",
   "fix.hold_released",
-  // W1-T1215: `armRunIdFromLedger` (run-task.ts) reads these rows to name WHICH lane armed a PR
-  // that merged behind a refused verdict; dropping them turns that attribution into "unattributed".
+  // W1-T1215: preserve attribution for arms that merged behind a refused verdict.
+  // W1-T16859: retain the unreadable guard receipt and any later failed arm that ends its retry.
   "automerge.armed",
   "automerge.arm_skipped",
-  // W1-T16859: the Dependabot retry needs its unreadable guard receipt, and a later failed arm supersedes it.
   "automerge.arm_failed",
   "automerge.shared_commits_refused",
   // W1-T968: `priorArmOnHead` (run-task.ts) reads a withdrawal on the same head as superseding the
