@@ -145,6 +145,16 @@ function refreshPathMatches(glob: string, path: string): boolean {
   return new RegExp(`^${parts.join("[^/]*")}$`).test(path);
 }
 
+/**
+ * A regenerated index is not a file two PRs share. Every docs PR rewrites docs/docs-index.json, so with
+ * it counted, any docs PR landing refreshed every other passed docs PR: from 2026-12-13 19:09Z to
+ * 2026-12-15 00:07Z #22193, #22214 and #22203 were refreshed 23 times and none merged; 12 of those
+ * refreshes had docs/docs-index.json as their only cause. Each entry is one doc's own line set, so git
+ * merges two PRs' entries cleanly or reports a conflict (not mergeable, which takes its own path), and
+ * every later PR's docs-index-check runs on its merge with main, so a stale index would fail there.
+ */
+export const OWN_FILE_OVERLAP_EXEMPT: ReadonlySet<string> = new Set(["docs/docs-index.json"]);
+
 /** W1-T5696 — does `main` carry a change this PR must re-run against, and which files say so? A
  *  missing map entry, unknown PR file list or truncated base list is `distance-unknown`: today's
  *  refresh is kept. */
@@ -156,7 +166,7 @@ export function distanceRefreshCause(
 ): { reason: "distance-overlap" | "distance-baseline" | "distance-ceiling" | "distance-unknown" | undefined; files: string[] } {
   if (base === undefined || prFiles === undefined || base.truncated) return { reason: "distance-unknown", files: [] };
   const own = new Set(prFiles);
-  const overlap = base.files.filter((f) => own.has(f));
+  const overlap = base.files.filter((f) => own.has(f) && !OWN_FILE_OVERLAP_EXEMPT.has(f));
   if (overlap.length > 0) return { reason: "distance-overlap", files: overlap };
   const relevant = base.files.filter((f) => REFRESH_RELEVANT_BASE_PATHS.some((glob) => refreshPathMatches(glob, f)));
   if (relevant.length > 0) return { reason: "distance-baseline", files: relevant };
