@@ -357,6 +357,19 @@ export const AUTHORITY_TABLE: readonly AuthorityRow[] = [
     note: "Gated on sweep.supersessionDisposal (default off in policy.ts's type doc). W1-T921: never carries --delete-branch, unlike the merge paths beside it.",
   },
   {
+    id: "wipe-test-close-arm-pr",
+    action: "close the sandbox PR a wipe-test arm opened, with a comment naming the pair, keeping its branch",
+    module: "src/lib/wipe-test.ts",
+    symbol: "closeWipeTestArmPrs (runWipeTestPair)",
+    boundary: "gh-pr-close",
+    gate: "always",
+    ledgerSteps: ["wipetest.arm_pr_closed"],
+    verb: "rmd wipe-test / daemon wipe-test cadence rung",
+    note: "Fires once per arm PR after both arms ran, on the wipe-test target only (remudero-sandbox unless --allow-non-sandbox). " +
+      "W1-T1256 forbids an arm from merging its own PR, and no instance manages the sandbox, so an unclosed arm PR stays open. " +
+      "A merged arm is skipped; never carries --delete-branch.",
+  },
+  {
     id: "sweep-ready-draft-pr",
     action: "mark an open draft PR ready for review",
     module: "src/lib/sweep.ts",
