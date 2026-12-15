@@ -12984,6 +12984,25 @@ function opsScopeAmendmentRevision(
   return row && createHash("sha256").update(JSON.stringify([row.amendment_url, [...new Set(row.paths)].sort()])).digest("hex");
 }
 
+/** W1-T16835: the paths a failing review's merge-base scope refusal cites, when every one is already declared in the
+ *  task's current ops record. Review reads an ops task's scope at the PR merge base, so only a head that took main lets
+ *  it read that declaration; the revision keys the refresh to the cited paths, once per head. */
+function reviewScopeRefusalRevision(pr: OpenPrView, readCatalog: () => OpsCatalogShadowInput | undefined,
+  readPublicPlan: (() => Plan | undefined) | undefined): string | undefined {
+  if (pr.taskId === undefined || pr.reviewState !== "failure") return undefined;
+  const refusals = pr.unmetCriteria.filter(criterion => !criterion.met && typeof criterion.reason === "string" &&
+    criterion.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`));
+  const cited = [...new Set(refusals.flatMap(criterion => mergeBaseScopeQuotedPaths(criterion.reason)))].sort();
+  if (cited.length === 0) return undefined;
+  const publicPlan = readPublicPlan?.();
+  if (publicPlan === undefined || publicPlan.byId.has(pr.taskId)) return undefined;
+  const snapshot = readCatalog();
+  if (snapshot?.lastGood !== undefined) return undefined;
+  const files = snapshot?.plan?.byId.get(pr.taskId)?.files;
+  if (files === undefined || !cited.every(path => files.includes(path))) return undefined;
+  return createHash("sha256").update(JSON.stringify(["review-scope", pr.taskId, cited])).digest("hex");
+}
+
 /** One selected capability over the whole light snapshot; the generic fanout update port stays closed. */
 export async function lightPassHeadContractRefresh(
   prs: readonly OpenPrView[],
@@ -13012,19 +13031,25 @@ export async function lightPassHeadContractRefresh(
       .sort((a, b) => a.pr.prNumber - b.pr.prNumber)[0];
     if (selected === undefined) {
       // An ops amendment uses the slot only when the existing public selection has no pending refresh.
-      const ops = sweepTaskReaders.getStore()?.opsCatalogForContract;
+      const readers = sweepTaskReaders.getStore();
+      const ops = readers?.opsCatalogForContract;
       const updateBranch = deps.updateBranch;
-      const opsRevisionFor = (pr: OpenPrView) =>
-        opsScopeAmendmentRevision(lines, pr, () => readBoundOpsCatalog(ops, dirname(deps.ledgerPath)));
-      for (const candidate of [...prs].sort((a, b) => a.prNumber - b.prNumber)) {
-        const revision = opsRevisionFor(candidate);
-        if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision)) continue;
-        return {
-          readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
-          headContractOpsScopeRefreshFor: pr => pr.prNumber === candidate.prNumber && pr.headSha === candidate.headSha &&
-            pr.taskId === candidate.taskId
-            ? { revision, updateBranch, isCurrent: () => opsRevisionFor(pr) === revision } : undefined,
-        };
+      const readOps = () => readBoundOpsCatalog(ops, dirname(deps.ledgerPath));
+      const opsRevisionFor = (pr: OpenPrView) => opsScopeAmendmentRevision(lines, pr, readOps);
+      // W1-T16835: a fix-lane amendment row keeps its turn; a review refusal the current record answers comes after.
+      const reviewRevisionFor = (pr: OpenPrView) => reviewScopeRefusalRevision(pr, readOps, readers?.reloadPlanForFixImpl);
+      const sorted = [...prs].sort((a, b) => a.prNumber - b.prNumber);
+      for (const revisionFor of [opsRevisionFor, reviewRevisionFor]) {
+        for (const candidate of sorted) {
+          const revision = revisionFor(candidate);
+          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision)) continue;
+          return {
+            readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
+            headContractOpsScopeRefreshFor: pr => pr.prNumber === candidate.prNumber && pr.headSha === candidate.headSha &&
+              pr.taskId === candidate.taskId
+              ? { revision, updateBranch, isCurrent: () => revisionFor(pr) === revision } : undefined,
+          };
+        }
       }
       return {};
     }
@@ -22999,7 +23024,11 @@ export function gateScopeExceededPaths(pr: Pick<OpenPrView, "ciFailures">): stri
   if (gateRefusalClass(pr) !== SCOPE_EXCEEDED_GATE_REFUSAL) return [];
   const failure = (pr.ciFailures ?? []).find((f) => f.name === "acceptance-author-gate" &&
     AUTHOR_GATE_REFUSAL_LINE.exec(f.logTail ?? "")?.[1] === SCOPE_EXCEEDED_GATE_REFUSAL);
-  const message = AUTHOR_GATE_REFUSAL_LINE.exec(failure?.logTail ?? "")?.[2] ?? "";
+  return mergeBaseScopeQuotedPaths(AUTHOR_GATE_REFUSAL_LINE.exec(failure?.logTail ?? "")?.[2] ?? "");
+}
+
+/** The quoted path list a canonical-task-scope-exceeded message names after its merge-base scope phrase, in order. */
+function mergeBaseScopeQuotedPaths(message: string): string[] {
   const listed = message.split(/ outside its merge-base scope: /)[1] ?? "";
   const paths: string[] = [];
   for (const quoted of listed.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
